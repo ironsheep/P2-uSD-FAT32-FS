@@ -49,14 +49,17 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
     # A "#bench" entry is the formatter's bench build, which declares the regression card table
     # and is otherwise built only at the bench, by the runners, for the card in the socket: here
-    # with a sample serial number ($0000_0F14), so a break in it is seen before a visit.
-    DEFS=""
+    # with a sample serial number ($0000_0F14), so a break in it is seen before a visit. Its binary
+    # goes to a scratch directory (-o) and is removed, so src/UTILS/SD_format_card.bin stays the
+    # user build the plain SD_format_card.spin2 entry wrote.
+    DEFS=""; BENCH=0
     if [[ "$f" == *"#watch" ]]; then
         f="${f%"#watch"}"
         DEFS="-D RT_WATCH -D RT_WATCH_PROBE"
     elif [[ "$f" == *"#bench" ]]; then
         f="${f%"#bench"}"
         DEFS="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
+        BENCH=1
     fi
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
@@ -76,7 +79,13 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     relpath="${f#"$ROOT"/}"
     [[ -n "$DEFS" ]] && relpath+=" ($DEFS)"
     rel() { python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$d"; }
-    out="$(cd "$d" && $TMO pnut-ts -d $CACHE $DEFS \
+    OUTARG=(); BENCH_DIR=""
+    if [[ $BENCH -eq 1 ]]; then
+        BENCH_DIR="$(mktemp -d)" || { echo "FATAL: cannot create a scratch directory for the formatter's bench build" >&2; exit 2; }
+        trap 'rm -rf "$BENCH_DIR"' EXIT
+        OUTARG=(-o "$BENCH_DIR/SD_format_card_bench")
+    fi
+    out="$(cd "$d" && $TMO pnut-ts -d $CACHE $DEFS ${OUTARG[@]+"${OUTARG[@]}"} \
             -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
             -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
             "$b" 2>&1)"
@@ -99,7 +108,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # enough to be safe -- it names an object image, which no source error does.
     if [[ -n "$CACHE" ]] && grep -q "Invalid object image found" <<<"$out"; then
         printf 'CACHE %s -- stale object image, retrying without the cache\n' "$relpath"
-        out="$(cd "$d" && $TMO pnut-ts -d $DEFS \
+        out="$(cd "$d" && $TMO pnut-ts -d $DEFS ${OUTARG[@]+"${OUTARG[@]}"} \
                 -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
                 -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
                 "$b" 2>&1)"
@@ -108,13 +117,18 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
         stale_retries=$((stale_retries+1))
     fi
 
-    if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out"; then
+    if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out" \
+            || { [[ -n "$BENCH_DIR" ]] && [[ ! -f "$BENCH_DIR/SD_format_card_bench" ]]; }; then
         fail=$((fail+1)); failed+="  $relpath"$'\n'
         printf 'FAIL  %s\n' "$relpath"
         grep -E ":[0-9]+:error:" <<<"$out" | head -2 | sed 's/^/        /'
         [[ $rc -ne 0 ]] && grep -qv ":[0-9]+:error:" <<<"$out" && printf '        (exit %d)\n' "$rc"
     else
         pass=$((pass+1))
+    fi
+    if [[ -n "$BENCH_DIR" ]]; then
+        rm -rf "$BENCH_DIR"; BENCH_DIR=""
+        trap - EXIT
     fi
 done
 

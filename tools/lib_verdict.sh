@@ -154,8 +154,11 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #                                 a cog the run started was still running when the totals were
 #                                 printed: the driver's worker after stop(), the suite cog after its
 #                                 done flag, one of the suite's own, or one it recorded with
-#                                 noteLeftRunning() in a run that scored no failure; or, in such a
-#                                 run, a launch was refused onto a recorded cog
+#                                 noteLeftRunning() in a run that scored no failure
+#   "*  COGS LEFT RUNNING: cogs $<mask> ..."
+#                                 a cog the suite recorded with noteLeftRunning() has stopped by the
+#                                 totals (on its own, stopped, or freed and launched again), and the
+#                                 run scored no failure for the record to follow
 #   "WATCH NOT RUNNING: results void"
 #                                 the hub-write watch (isp_rt_watch) was not running, or its cog was
 #                                 another program's, when its results were read: nothing it reports holds
@@ -211,8 +214,8 @@ RV_TOTALS_TEXT='Tests - Pass:'
 # The whole totals line, as ShowTestEndCounts() prints it. A line that carries RV_TOTALS_TEXT and
 # not this pattern was cut: the serial capture ended inside it.
 RV_TOTALS_WHOLE_PATTERN='Cog[0-7] +\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+'
-RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* +EXPECT MISMATCH|\* +CLOCK MISMATCH|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION|(\* +)?LEDGER WRITERS?: |(\* +)?HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |\* +COGS STILL RUNNING: |WATCH NOT RUNNING: results void|\* STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|\* SUITE COG: (STOPPED|TIMED OUT) after)'
-RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: |LEDGER WRITERS?: |HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |COGS STILL RUNNING: |WATCH NOT RUNNING: results void|STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|SUITE COG: (STOPPED|TIMED OUT) after'
+RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* +EXPECT MISMATCH|\* +CLOCK MISMATCH|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION|(\* +)?LEDGER WRITERS?: |(\* +)?HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |\* +COGS (STILL|LEFT) RUNNING: |WATCH NOT RUNNING: results void|\* STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|\* SUITE COG: (STOPPED|TIMED OUT) after)'
+RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: |LEDGER WRITERS?: |HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |COGS (STILL|LEFT) RUNNING: |WATCH NOT RUNNING: results void|STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|SUITE COG: (STOPPED|TIMED OUT) after'
 RV_TEST_START_PATTERN='(^|[]] )Cog[0-7] +\* Test #[0-9_]+: '
 
 # rv_scan_markers <log>
@@ -326,6 +329,9 @@ rv_scan_markers() {
 #   scores     the "[assert]" and "[bare]" score lines of the tests not on the list equal the
 #              declared asserts and bare; a declaration with no "EXPECT: asserts=" line names no
 #              single scores and fails, so a suite not yet declaring them cannot pass
+#   one runs   the head line's card-dependent count is below its test count, so at least one test
+#              always runs (declareSuite() refuses a list that leaves none): a declaration whose every
+#              test may be NOT RUN fails, whatever its verdict line says
 #   entries    every card-dependent entry names a token: a bare entry is refused
 #   listed run every card-dependent test that ran (a header and no NOT RUN) has one "runs" line,
 #              and its own exec= total lies in min..max and its [assert] and [bare] lines equal the
@@ -523,6 +529,7 @@ END {
     }
     if (decls > 1) why("the declaration is printed " decls " times")
     if (nListed != expListed) why("the card-dependent list holds " nListed " of the " expListed " tests its head line says")
+    if (expListed >= expTests) why("the head line lists " expListed " card-dependent test(s) of " expTests ": a declaration leaves at least one test that always runs")
     if (totalsSeen == 0) why("the transcript has no totals line")
     else if (totalsTests != expTests) why("the totals line counts " totalsTests " tests, " expTests " declared")
     if (headers != expTests || maxHeader != expTests || dupHeaders > 0) why(headers + 0 " test header(s), highest #" maxHeader + 0 ", " dupHeaders + 0 " repeated; " expTests " declared")

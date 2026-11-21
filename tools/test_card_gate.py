@@ -622,10 +622,67 @@ class CardGate(unittest.TestCase):
             self.assertEqual(code, 2, "%s: %s" % (name, out))
             self.assertIn("step-1 transcript", out, name)
 
+    def test_step1_accepts_a_clean_id_read_with_vbr_skipped(self):
+        code, out = self.gate(self.step1_text(), "--step1")
+        self.assertEqual(code, 0, out)
+        code, out = self.gate(self.step1_text(replace=("vbr=0", "vbr=skipped")), "--step1")
+        self.assertEqual(code, 0, out)
+
+    def test_step1_refuses_each_id_read_status_that_is_not_zero(self):
+        for field in ("cid", "scr", "csd", "sdstatus", "sector0", "vbr"):
+            marker = "%s=0" % field
+            code, out = self.gate(self.step1_text(replace=(marker, "%s=-5" % field)), "--step1")
+            self.assertEqual(code, 1, "%s: %s" % (field, out))
+            self.assertIn("READ-FAILED", out)
+            self.assertIn("%s=-5" % field, out)
+
+    def test_step1_refuses_an_id_read_field_that_is_missing_or_not_a_number(self):
+        for field in ("scr", "sector0", "vbr"):
+            marker = "%s=0" % field
+            code, out = self.gate(self.step1_text(replace=(marker, "")), "--step1")
+            self.assertEqual(code, 1, "%s missing: %s" % (field, out))
+            self.assertIn("%s=absent" % field, out)
+            code, out = self.gate(self.step1_text(replace=(marker, "%s=x" % field)), "--step1")
+            self.assertEqual(code, 1, "%s non-numeric: %s" % (field, out))
+            self.assertIn("%s=x" % field, out)
+
+    def test_step1_refuses_a_cid_read_line(self):
+        text = self.step1_text() + "[2026-11-20T10:00:30.000] Cog0    CID-READ: status=-7\n"
+        code, out = self.gate(text, "--step1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("READ-FAILED", out)
+        self.assertIn("CID-READ", out)
+        code, out = self.gate(self.identify_log(cid_status=-7), "--step1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("CID-READ: status=-7", out)
+
+    def test_step1_refuses_a_failed_read_even_when_the_card_is_permitted_by_its_cid(self):
+        code, out = self.gate(self.step1_text(replace=("sdstatus=0", "sdstatus=-2")))
+        self.assertEqual(code, 0, out)
+        code, out = self.gate(self.step1_text(replace=("sdstatus=0", "sdstatus=-2")), "--step1")
+        self.assertEqual(code, 1, out)
+
     def test_step1_refuses_a_mid_match_of_0(self):
         code, out = self.gate(self.step1_text(replace=("mid_match=1", "mid_match=0")), "--step1")
         self.assertEqual(code, 1, out)
         self.assertIn("MID-MATCH", out)
+        # SD_card_identify prints mid_match=0 for a different ID, for an init that held 0, and for its own failed CID read
+        self.assertIn("(a different ID, init could not read the CID and holds 0, or this identify's own CID read failed)", out)
+
+    def test_step1_names_every_cause_of_crc_on_after_stop_1(self):
+        # the driver keeps its record as it was on a CMD59(0) the card refuses (Physical Layer 4.6.1: a refused command is
+        # not executed) or that draws no reply, and stop() sends nothing once the worker has stopped
+        code, out = self.gate(self.step1_text(replace=("crc_on_after_stop=0", "crc_on_after_stop=1")), "--step1")
+        self.assertEqual(code, 2, out)
+        for cause in ("CMD59(0) was refused (on its CRC-7 or with an illegal-command, address or parameter bit)",
+                      "or drew no reply", "the worker had already stopped and stop() sent the card nothing"):
+            self.assertIn(cause, out)
+        self.assertNotIn("the driver's CMD59(0) drew no reply, so", out)
+        # the docstring names the same causes
+        doc = " ".join(CG.__doc__.split())
+        self.assertIn("1 is any of: the CMD59(0) refused, on its CRC-7 or with an illegal-command, address or parameter bit; "
+                      "the CMD59(0) unanswered; or, with checking recorded on, the worker already stopped", doc)
+        self.assertNotIn("one that the card refused, as off", doc)
 
     def test_a_manufacturer_id_of_00_is_judged_by_its_cid_and_not_by_mid_match(self):
         # a card whose manufacturer ID is $00 shows mid_match=1 whether or not init read its CID (the driver holds 0 then),
@@ -645,7 +702,7 @@ class CardGate(unittest.TestCase):
     def test_step1_without_an_id_read_line_names_what_it_does_not_state(self):
         code, out = self.gate(self.step1_text(drop="ID-READ:"), "--step1")
         self.assertEqual(code, 2, out)
-        self.assertIn("whether the manufacturer ID init read matches the CID is not stated", out)
+        self.assertIn("whether this read's manufacturer ID is the one the driver holds from init is not stated", out)
 
     def test_step1_refuses_a_psn_printed_with_the_wrong_number_of_digits(self):
         text = self.step1_text() + "[2026-11-20T10:00:30.000] Cog0    L1: MID $AD x SN:$0F14 2023/06\n"

@@ -48,14 +48,19 @@
    the serial number of the one card it may format as eight FORMAT_PSN_<position>_<hex digit>
    symbols, refuses before its first write when the card's CID could not be read or its bytes
    0-14 read all equal (a stuck line), when the regression suites' card table
-   (src/regression-tests/isp_rt_cards.spin2) refuses the card, as it does the never-format
-   card $0000_0E2F and a misread of it, or when the card's serial number is not the one the
-   build was given. A card it lets through is named by a "FORMAT-PERMITTED expect=$XXXX_XXXX"
-   line, so a transcript shows that the refusal was compiled in and for which serial number.
-   It needs SD_INCLUDE_REGISTERS and the card table, which the project's test runner
-   (tools/run_test.sh) puts on the include path; it is for the project's own test runners,
-   and a user's build never defines it. The rule and the lines it prints are at
-   cardPermitted() and cardRefusal().
+   (src/regression-tests/isp_rt_cards.spin2) refuses the CID, or when the card's serial number
+   is not the one the build was given. The table refuses the never-format card $0000_0E2F and
+   a misread of it whatever any row says. A failed CRC-7, a manufacturer ID of $00 or $FF and
+   a near miss by model are cleared by a MAY_FORMAT row that equals the CID in all 16 bytes
+   (unless the CID is a near miss by model that also fails one of the other two), so this
+   build lets through $0000_03FB (manufacturer ID $00) and the three counterfeits that store
+   CID byte 15 as $00. A refusal names the table's own word for its rule. A card it lets
+   through is named by a "FORMAT-PERMITTED expect=$XXXX_XXXX" line, so a transcript shows that
+   the refusal was compiled in and for which serial number. It needs SD_INCLUDE_REGISTERS and
+   the card table, which every build of it in the project's tools puts on the include path
+   (tools/run_test.sh, tools/check_compiles.sh and tools/compile_one.sh); it is for the
+   project's own test runners, and a user's build never defines it. The rule and the lines it
+   prints are at cardPermitted() and cardRefusal().
 }
 
 CON
@@ -1174,7 +1179,7 @@ CON
     ' cardRefusal()'s answers
     CARD_PERMITTED      = 0
     CARD_UNREAD         = 1           ' FORMAT-REFUSED reason=unread
-    CARD_NEVER_FORMAT   = 2           ' FORMAT-REFUSED reason=never-format
+    CARD_TABLE_REFUSED  = 2           ' FORMAT-REFUSED reason=<the card table's word, refusalToken()>
     CARD_WRONG          = 3           ' FORMAT-REFUSED reason=wrong-card
 #endif
 
@@ -1184,9 +1189,10 @@ OBJ
     fifo : "isp_string_fifo"            ' FIFO for cog-based output
 #ifdef FORMAT_EXPECT_CID
     ' The bench build only: the regression suites' card table, whose write gate is the bench
-    ' build's never-format rule (cardRefusal()). The project's test runner, tools/run_test.sh,
-    ' which makes every bench build, puts src/regression-tests on the include path, where this
-    ' object is. A user's build never compiles this line.
+    ' build's never-format rule (cardRefusal()). The project's tools that build it,
+    ' tools/run_test.sh, tools/check_compiles.sh and tools/compile_one.sh, put
+    ' src/regression-tests on the include path, where this object is. A user's build never
+    ' compiles this line.
     cards : "isp_rt_cards"
 #endif
 
@@ -1839,17 +1845,18 @@ PRI sayCardId() : status | pOut, idx
 
 #ifdef FORMAT_EXPECT_CID
 
-PRI cardPermitted(cidStatus) : bPermitted | reason
+PRI cardPermitted(cidStatus) : bPermitted | reason, pRule
 ' Whether the bench build may write the card whose CID sayCardId() read. A card it lets through
 ' prints the machine line "FORMAT-PERMITTED expect=$XXXX_XXXX", the serial number the build
 ' was given: only a build with the refusal compiled in prints it, so a transcript shows the
 ' guard was there and which card it held. A refusal prints the machine line
-' "FORMAT-REFUSED reason=<word>" and an ERROR line that says why, and leaves the format FALSE
-' with nothing written.
+' "FORMAT-REFUSED reason=<word>" (the words are at cardRefusal()) and an ERROR line that says
+' why, and leaves the format FALSE with nothing written.
 '
 ' @param cidStatus - The driver's status for the CID read
 ' @returns bPermitted - TRUE if cardRefusal() names no refusal
 ' @local reason - cardRefusal()'s CARD_ code
+' @local pRule - The card table's word for the rule that refused the CID (refusalToken())
 
     reason := cardRefusal(cidStatus)
     bPermitted := (reason == CARD_PERMITTED)
@@ -1863,9 +1870,10 @@ PRI cardPermitted(cidStatus) : bPermitted | reason
                     say(@"ERROR: this bench build writes no card whose CID it could not read")
                 else
                     say(@"ERROR: this bench build writes no card whose CID reads as a stuck line (bytes 0-14 equal)")
-            CARD_NEVER_FORMAT:
-                say(@"FORMAT-REFUSED reason=never-format")
-                sayFmt1(@"ERROR: the card table's write gate refuses this card (%s): it is never written", cards.refusalToken(@cidBuf))
+            CARD_TABLE_REFUSED:
+                pRule := cards.refusalToken(@cidBuf)
+                sayFmt1(@"FORMAT-REFUSED reason=%s", pRule)
+                sayFmt1(@"ERROR: the card table's write gate refuses this CID (%s): nothing is written", pRule)
             other:
                 say(@"FORMAT-REFUSED reason=wrong-card")
                 sayFmt2(@"ERROR: the card's serial number is %x; this bench build formats only %x", cidPsn(), EXPECT_PSN)
@@ -1876,18 +1884,31 @@ PRI cardRefusal(cidStatus) : reason | idx, bStuck
 ' FORMAT-REFUSED line gives each:
 '   unread       the read failed, or bytes 0-14 are all equal (a zeroed buffer is a read that
 '                never happened; any other run of one value is a floating or stuck line)
-'   never-format the card table's write gate refuses the CID: isp_rt_cards refusalToken()
-'                names a rule (THE WRITE GATE in that object). That is the never-format card
-'                $0000_0E2F by its key or its serial number, a misread of it within the
-'                table's NEAR_MISS_BITS, and every other rule the table holds: a failed CRC-7,
-'                a manufacturer ID of $00 or $FF, a near miss by model, or a table that
-'                cannot be trusted. The ERROR line names the table's word. A card the table
-'                marks never-format is refused here as soon as its row is in the table.
+'   the card table's own word
+'                the card table's write gate refuses the CID: isp_rt_cards refusalToken()
+'                names the rule (THE WRITE GATE and WHY A CARD IS REFUSED in that object), and
+'                the line gives that word:
+'                  never-format-row  the key of a never-format card ($0000_0E2F today)
+'                  never-format-psn  a never-format card's serial number
+'                  near-miss         a misread of a never-format key within the table's
+'                                    NEAR_MISS_BITS, or another unit of its model
+'                  bad-crc           byte 15 fails the CRC-7 or end bit bytes 0-14 require
+'                  degenerate        a manufacturer ID of $00 or $FF
+'                  bad-table         the table cannot be trusted (no entry, not a whole number
+'                                    of records, or no never-format entry)
+'                A failed CRC-7, a manufacturer ID of $00 or $FF and a near miss by model are
+'                cleared by a MAY_FORMAT row that equals the CID in all 16 bytes, unless the
+'                CID is a near miss by model that also fails one of the other two. So this
+'                build lets through the catalog cards that rows name in full: $0000_03FB
+'                (manufacturer ID $00), the three counterfeits that store byte 15 as $00
+'                ($0000_01F4, $0000_1680, $0001_9B39) and the violet card $0000_0F14 (the
+'                never-format card's model). A card the table marks never-format is refused
+'                here as soon as its row is in the table.
 '   wrong-card   the serial number is not EXPECT_PSN, the one the build was given
 '
 ' @param cidStatus - The driver's status for the CID read
 ' @returns reason - CARD_PERMITTED when the card may be written, else CARD_UNREAD,
-'                   CARD_NEVER_FORMAT or CARD_WRONG
+'                   CARD_TABLE_REFUSED or CARD_WRONG
 ' @local idx - The CID byte being compared
 ' @local bStuck - TRUE while every byte of 0-14 equals byte 0
 
@@ -1900,7 +1921,7 @@ PRI cardRefusal(cidStatus) : reason | idx, bStuck
             bStuck := false
     if bStuck
         return
-    reason := CARD_NEVER_FORMAT
+    reason := CARD_TABLE_REFUSED
     if cards.refusalToken(@cidBuf) <> 0
         return
     reason := CARD_WRONG

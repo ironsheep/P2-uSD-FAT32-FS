@@ -73,6 +73,15 @@ class OwedParsing(unittest.TestCase):
         text = "\n".join(restore_lines(300, old) + ["RESTORED lba=300"] + restore_lines(300, new))
         self.assertEqual(RR.owed(text), ([(300, new)], []))
 
+    def test_a_complete_set_followed_by_a_different_complete_set_owes_the_second(self):
+        first, second = sector(30), sector(31)
+        text = "\n".join(restore_lines(500, first) + restore_lines(500, second))
+        self.assertEqual(RR.owed(text), ([(500, second)], []))
+
+    def test_a_complete_set_followed_by_a_bare_restored_is_not_owed(self):
+        text = "\n".join(restore_lines(510, sector(32)) + ["Cog1  RESTORED lba=510"])
+        self.assertEqual(RR.owed(text), ([], []))
+
     def test_incomplete_set_is_reported_not_owed(self):
         data = sector(5)
         text = "\n".join(restore_lines(400, data, offs=(0, 64, 128, 192, 256, 320)))   # the suite died at line 6

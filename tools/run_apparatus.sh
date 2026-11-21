@@ -27,12 +27,15 @@
 # BUILD line's defines= exactly the arm's symbols (and SD_PINS_EXTERNAL with --external).
 #
 # THE KEYS EACH .expect STATES. Before anything runs, every line of every .expect that is not blank
-# (empty, or only spaces and tabs) and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
+# and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
 # (EXPECT_KEYS below), each key stated once; a key whose empty value means something (defines,
 # scored_nothing, failed_tests, not_run) may be empty, every other must hold a value, and a needle
-# key (lines, host_expect, host_clock) must hold at least one needle that is not empty. A misspelled
-# key, a second copy, or a needle list with nothing to find would otherwise leave its check unmade
-# while the arm still matched, so each is a failure (EXPECT).
+# key (lines, host_expect, host_clock) must hold at least one needle that is not empty. One class of
+# character is whitespace in all three rules, [[:space:]] (space, tab, and the vertical tab, form
+# feed and carriage return): a line of only those is blank, a value of only those is empty, and a
+# needle list of only those and '|' has nothing to find. A misspelled key, a second copy, or a
+# needle list with nothing to find would otherwise leave its check unmade while the arm still
+# matched, so each is a failure (EXPECT).
 #
 # HOW IT JUDGES. Each run's log, the one run_test.sh names on its "Log file:" line, and its exit
 # code go to rv_compare_expect, the function check_runner_verdicts.sh proves against canned logs.
@@ -114,9 +117,12 @@ RT_apparatus_clockprobe.control
 RT_apparatus_cogs
 RT_apparatus_cogs.control
 RT_apparatus_cogs.helper_left
+RT_apparatus_cogs.left_ended
 RT_apparatus_cogs.left_noted
 RT_apparatus_cogs.left_noted_failed
 RT_apparatus_cogs.left_refused
+RT_apparatus_cogs.left_refused_failed
+RT_apparatus_cogs.left_refused_running
 RT_apparatus_cogs.no_observer
 RT_apparatus_cogs.suite_lingers
 RT_apparatus_declare
@@ -133,7 +139,9 @@ RT_apparatus_declare.suite_alt_high
 RT_apparatus_declare.suite_alt_same
 RT_apparatus_declare.suite_checks_neg
 RT_apparatus_declare.suite_code_high
+RT_apparatus_declare.suite_code_zero
 RT_apparatus_declare.suite_descending
+RT_apparatus_declare.suite_duplicate
 RT_apparatus_declare.suite_past_track
 RT_apparatus_declare.suite_test_past
 RT_apparatus_declare.suite_zero_tests
@@ -203,6 +211,7 @@ RT_apparatus_helpers
 RT_apparatus_helpers.control
 RT_apparatus_helpers.early_sub
 RT_apparatus_helpers.empty_match
+RT_apparatus_helpers.left_answer
 RT_apparatus_helpers.nonce_rerun
 RT_apparatus_helpers.nonce_rerun_same
 RT_apparatus_helpers.self_match
@@ -409,7 +418,7 @@ for exp in "$APP_REL"/*.expect; do
         case "$line" in
             "#"*) continue ;;
         esac
-        [[ -z "${line//[[:space:]]/}" ]] && continue  # blank: empty, or spaces and tabs only, which rv_expect_get reads as no key
+        [[ -z "${line//[[:space:]]/}" ]] && continue  # blank: empty, or [[:space:]] only, which rv_expect_get reads as no key
         if [[ "$line" != *=* ]]; then
             echo "EXPECT   $name: the line [$line] is neither a '#' comment nor <key>=<value>"
             FAILED=$((FAILED + 1))
@@ -425,10 +434,10 @@ for exp in "$APP_REL"/*.expect; do
             FAILED=$((FAILED + 1))
         else
             keys_seen="$keys_seen $key"
-            if [[ -z "${value// /}" ]] && ! _app_has_word "$key" "$EXPECT_KEYS_MAY_BE_EMPTY"; then
+            if [[ -z "${value//[[:space:]]/}" ]] && ! _app_has_word "$key" "$EXPECT_KEYS_MAY_BE_EMPTY"; then
                 echo "EXPECT   $name: $key= is stated with no value"
                 FAILED=$((FAILED + 1))
-            elif _app_has_word "$key" "$EXPECT_KEYS_NEEDLES" && [[ -z "${value//[| ]/}" ]]; then
+            elif _app_has_word "$key" "$EXPECT_KEYS_NEEDLES" && [[ -z "${value//[|[:space:]]/}" ]]; then
                 echo "EXPECT   $name: $key= is stated with nothing to find"
                 FAILED=$((FAILED + 1))
             fi

@@ -13,10 +13,11 @@
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE. Built as it stands, every case but the note-formatting one is handed one
-'' input that breaks its claim, so the run fails on purpose; its log is judged against
-'' RT_apparatus_helpers.expect by
-'' tools/run_apparatus.sh. Built with -D CONTROL, the same cases are handed their proper input and
-'' the run passes (RT_apparatus_helpers.control.expect). Four more builds hold one case each:
+'' input, or one expected value, that breaks its claim (cases 5, 6, 7, 8 and 17 a wrong expected
+'' value, the others a wrong input), so the run fails on purpose; its log is judged against
+'' RT_apparatus_helpers.expect by tools/run_apparatus.sh. Built with -D CONTROL, the same cases are
+'' handed their proper input and expectation and the run passes (RT_apparatus_helpers.control.expect).
+'' Five more builds hold one case each:
 ''   EMPTY_MATCH  evaluateBufferMatch() of an empty range: it must score a failure
 ''   SELF_MATCH   evaluateBufferMatch() of one buffer against itself: it must score a failure
 ''   EARLY_SUB    a sub-check made before any test is open: it must be counted, and scored as a
@@ -26,6 +27,10 @@
 ''                RT_apparatus_helpers.nonce_rerun against the control build, and
 ''                RT_apparatus_helpers.nonce_rerun_same against nonce_rerun, the same binary
 ''                downloaded again
+''   LEFT_ANSWER  cogFreeForLaunch()'s answer for a cog recorded with noteLeftRunning() that still
+''                runs: it must be FALSE, so a suite's guarded launch does not restart that cog. The
+''                build parks a helper on cog 3, records it, reads the answer (test 2), stops the
+''                helper and scores the failure the record follows (test 3)
 ''
 '' The cases, in the order the .expect files number them:
 ''   1-4    the seeded pattern: a round trip, two seeds that differ at every byte, a window taken
@@ -40,9 +45,11 @@
 ''          baseline; and the read-vouching wrappers
 ''   16     note formatting, including a line cut inside a final %s
 ''   17     launchedOn()
-'' A launch refused onto a cog recorded with noteLeftRunning() is RT_apparatus_cogs' to prove
-'' (LEFT_NOTED_FAILED and LEFT_REFUSED): a run that records a cog and scores no failure fails at
-'' its totals, so no passing control build of this probe can hold that case.
+'' A run that records a cog with noteLeftRunning() and scores no failure fails at its totals, so no
+'' passing control build of this probe can hold a launch refused onto a recorded cog. The LEFT_ANSWER
+'' build holds the refusal's answer, in a run that scores the failure the record follows;
+'' RT_apparatus_cogs (LEFT_NOTED_FAILED, LEFT_REFUSED and the arms beside them) holds the refusal's
+'' line and how the record is scored at the totals.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -52,7 +59,8 @@ CON
 
      _CLKFREQ        = 320_000_000
 
-     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started, but for the
+     ' parked helper of LEFT_ANSWER (cog 3), which never prints.
      DEBUG_COGS      = %0000_0011
 
      ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
@@ -61,9 +69,10 @@ CON
      DEBUG_BAUD      = 2_000_000
 
      SUITE_STACK_LONGS = 1024
+     HELPER_LONGS      = 32                             ' LEFT_ANSWER: usable longs of the parked helper's stack
 
-     ' 1 in the probe build: each case is handed an input that breaks its claim.
-     ' 0 in the control build: the same cases see their proper input.
+     ' 1 in the probe build: each case is handed an input, or an expected value, that breaks its claim.
+     ' 0 in the control build: the same cases see their proper input and expectation.
 #ifdef CONTROL
      BAD             = 0
 #else
@@ -117,6 +126,11 @@ DAT { probe cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
+
+#ifdef LEFT_ANSWER
+    ' The parked helper's one stack and the guard long after it, as prepWorkerStacks() lays it.
+    helper_stack    LONG    0[HELPER_LONGS + 1]
+#endif
 
 DAT { fixtures }
 
@@ -506,10 +520,16 @@ PUB go() | suiteCog
 '' END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+#ifdef LEFT_ANSWER
+    utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
 
+#ifdef LEFT_ANSWER
+    utils.reportWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+#endif
     utils.ShowTestEndCounts(0, 0)
     debug(" ")
     debug("END_SESSION")
@@ -541,6 +561,8 @@ PRI runTests()
     utils.setCheckCountPerTest(2)
     nonceChecks()
     utils.showSubTestResults()
+#elseifdef LEFT_ANSWER
+    leftAnswerCases()
 #else
     seededCases()
     byteCases()
@@ -650,9 +672,11 @@ PRI byteCases()
 PRI nonceChecks() | nonce
 ' Two sub-checks of perRunNonce(), and its value printed. Inside one run a constant nonce cannot be
 ' told from a drawn one, so the line is what fails a constant: run_apparatus.sh reads it from this
-' run and from another download's (the NONCE_RERUN arm against the control build's) and requires
-' the two to differ. The checks here are the ones one run can make: a second call answers the
-' first, and the value is not the zero a capture that never ran would leave.
+' run and from another download's and requires the two to differ, in two pairings
+' (RT_apparatus_helpers.nonce_rerun against the control build's, and
+' RT_apparatus_helpers.nonce_rerun_same against nonce_rerun's, the same binary downloaded again).
+' The checks here are the ones one run can make: a second call answers the first, and the value
+' is not the zero a capture that never ran would leave.
 '
 ' @local nonce - perRunNonce() at the first call here
 
@@ -1250,6 +1274,39 @@ PRI launchCases() | cogFound
     utils.evaluateSubValue(cogFound, @"launchedOn() of a cog nothing started", BAD ? SPARE_COG : -1)
     utils.evaluateSubValue(utils.launchedOn(SPARE_COG, SPARE_COG), @"launchedOn() of a cog whose launch returned it and that has already ended", SPARE_COG)
     utils.showSubTestResults()
+
+#ifdef LEFT_ANSWER
+PRI parkHelper()
+' Runs on the helper cog: waits for an attention no cog sends, so it runs until it is stopped.
+
+    repeat
+        waitatn()
+
+PRI leftAnswerCases()
+' The LEFT_ANSWER build's three tests. The helper is started through the cog-map guard on its
+' registered stack and recorded with noteLeftRunning(), as a suite records a worker it gives up on.
+' Test 1 is the premise: cog 3 runs. Test 2 reads cogFreeForLaunch()'s answer for that cog, which
+' must be FALSE: a TRUE would let a suite's guarded launch restart a cog the suite left running. Its
+' line prints the answer, so a wrong one shows in the line as well as in the totals. Nothing is
+' launched on the answer. The helper is then stopped, and test 3 is the bare failure the record
+' follows, as a suite scores the timeout that made it give a worker up.
+
+    utils.startTestGroup(@"A launch refused onto a recorded cog")
+
+    utils.startTest(@"the parked helper recorded with noteLeftRunning() runs on cog 3")
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"parked helper")
+        cogspin(utils.COG_HELPER_BASE, parkHelper(), utils.workerStack(@helper_stack, 0, HELPER_LONGS))
+    utils.noteLeftRunning(utils.COG_HELPER_BASE)
+    utils.evaluateBool(cogchk(utils.COG_HELPER_BASE) <> 0, @"cog 3 runs, as the answer below needs", TRUE)
+
+    utils.startTest(@"cogFreeForLaunch() answers FALSE for a recorded cog that still runs")
+    utils.evaluateBool(utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"a second parked helper"), @"cogFreeForLaunch() of recorded cog 3, which still runs", FALSE)
+
+    cogstop(utils.COG_HELPER_BASE)                      ' the helper ends before the totals: only its record is left
+
+    utils.startTest(@"a failure the run scores, which the record of cog 3 follows")
+    utils.recordFail()
+#endif
 
 con { license }
 

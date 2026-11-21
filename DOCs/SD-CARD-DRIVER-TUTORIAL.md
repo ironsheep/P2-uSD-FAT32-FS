@@ -1212,7 +1212,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
 | -2 | `E_NO_RESPONSE` | RESERVED -- never produced; a card that does not answer reports `E_TIMEOUT` or `E_BAD_RESPONSE` |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
-| -4 | `E_CRC_ERROR` | Data CRC mismatch |
+| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -8 | `E_NO_CARD` | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |

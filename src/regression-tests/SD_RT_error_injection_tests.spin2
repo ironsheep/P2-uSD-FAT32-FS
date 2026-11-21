@@ -91,11 +91,14 @@
 ''     card unknown. The second test judges the stop by what the driver documents for it: a stop
 ''     that is not an unconfirmed CMD12, with no busy past the write ceiling by the test's own
 ''     clock, must be a confirmed CMD12 stop (an R1 on the grid or the line held busy), whose
-''     status check takes the forged reply on a card whose CMD13 is relied on (a card whose CMD13
-''     is flagged unreliable is sent none), and the card is ready; a stop the card did not
-''     confirm, or a busy past the write ceiling, makes no status check, so the forged reply is
-''     not taken, and the card is unknown. The second test is NOT RUN when the card stopped
-''     answering, or when the group's gate keeps the group from running)
+''     status check is made: it takes the forged reply on a card whose CMD13 is relied on, and is
+''     counted as skipped on a card whose CMD13 is flagged unreliable, which is sent no CMD13; and
+''     the card is ready. A stop the card did not confirm, or a busy past the write ceiling, makes
+''     no status check, so no forged reply is taken and no check is counted as skipped; its stop
+''     case is the one the stop sent implies (none recorded when no stop was sent, a confirmed
+''     CMD12 when a CMD12 was followed by the busy past the ceiling), and the card is unknown. The
+''     second test is NOT RUN when the card stopped answering, or when the group's gate keeps the
+''     group from running)
 ''   - Multi-Block Streamer Stall On A Write Recovers (a CMD25 whose first block is expired, and
 ''     a second CMD25 stall whose post-write status check is forced to fail)
 ''   - Single-Block Streamer Stall On A Write Recovers (the same through CMD24)
@@ -385,8 +388,8 @@ CON
      TRAFFIC6_CHECKS              = 5    ' the rejected-data-response test: the rejection, the next command, a normal write, its read, the block it left
      POS_DRESP_FORGED             = 5120 ' the run's pattern position of the block the rejected write carried
      POS_DRESP_AFTER              = 5632 ' ... and of the normal write that follows it
-     CHECKS_FORCED_STOP_CONFIRMED = 3    ' the forced refusal's stop test after a confirmed stop: the stop confirmed, the status check made where CMD13 is relied on (the forged reply taken), the card's state
-     CHECKS_FORCED_STOP_UNCONFIRMED = 2  ' ... after an unconfirmed stop or a busy past the ceiling: no status check (the forged reply not taken), the card unknown
+     CHECKS_FORCED_STOP_CONFIRMED = 3    ' the forced refusal's stop test after a confirmed stop: the stop confirmed, the status check made (the forged reply taken where CMD13 is relied on, the check counted as skipped where it is flagged unreliable), the card's state
+     CHECKS_FORCED_STOP_UNCONFIRMED = 3  ' ... after an unconfirmed stop or a busy past the ceiling: the stop case the stop sent implies, no status check (no forged reply taken, no check skipped), the card unknown
      CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
@@ -585,7 +588,8 @@ frStopMech      LONG    0
 frCmd13         LONG    0
 frInjections    LONG    0                       ' the injections the forced call took (getTestErrorCount()): the forged data response, and the forged status reply when the call made a status check
 frCardState     LONG    0
-frChecked       LONG    0
+frChecked       LONG    0                       ' the card's CMD13 is relied on (CW_CMD13_UNRELIABLE clear), so a status check sends a CMD13 and can take the forged reply
+frSkips         LONG    0                       ' the status checks the forced call skipped (debugGetStatusChecksSkipped()): on a card whose CMD13 is flagged unreliable, the status check the call made
 
 ' Set when a write-stall control or recovery check found the scratch pair in a state the stall tests
 ' could not account for: the groups after them are then NOT RUN, so they do not measure a pair left in doubt.
@@ -2482,7 +2486,9 @@ PRI testMisalignedRead(testSector, runState) : outcome | mbReadStatus, mbCmd12R1
 PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStatus, restoreStatus, mbWriteStatus, mbCmd25Stop, mbFailPath, mbCardState, mbRunsBefore, mbRunsAfter, mbRecoverReadStatus, mbRecoverWriteStatus, gate, bEdgesCaptured, mbStopCase, offset0, offset1, mbToken, offsetArmed
 ' The multi-block misaligned-write group: one test. Its premise is that the card is not checking
 ' the write CRC, which the group makes true by turning CMD59 off first; setCommandCRCChecking(FALSE)
-' is documented as always honoured, so when that call fails the test fails. It writes the scratch
+' is documented to succeed on a card that takes the frame or refuses it with a fatal bit, and to
+' return E_CRC_ERROR, with checking still on, only for a frame refused on its CRC-7. So when that
+' call fails the premise is not true and the test fails. It writes the scratch
 ' pair, so it is skipped, with its test counted, when the run state is not GROUP_DONE or the pair
 ' is no longer free, and it is NOT RUN, before anything is written, on a card whose write-CRC
 ' measurement found it refusing a bad CRC with CMD59 already off: turning CMD59 off then does not
@@ -2539,8 +2545,12 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
 
     ' Decided before anything is written: a card that refused a bad write CRC while CMD59 was off
     ' (PREMISE_UNJUDGED) enforces it whatever the setting, and the premise below cannot be made true.
-    ' Such a card does not follow the CMD59 setting, so the NOT RUN stands for cmd-crc, which a card
-    ' whose row says it has that capability then fails.
+    ' No capability code names a card that enforces the write CRC whatever CMD59 says, and cmd-crc
+    ' is not that property: it is the card checking command CRC-7 once CMD59 is on. The NOT RUN is
+    ' filed under cmd-crc on purpose all the same, so that the deviation is red on a catalogued card
+    ' whose card line says it has cmd-crc (a NOT RUN for a capability the card has fails, and that
+    ' is how the red reads). It is accepted on a card whose line says it lacks cmd-crc, and recorded
+    ' unjudged on one whose line does not state it, a card the catalogue does not know included.
     if measuredPremise == PREMISE_UNJUDGED
         skipPremise(@ttlMisWrite, utils.NEEDS_CMD_CRC, @"write_crc_premise", measuredPremise, @"the write-CRC measurement found the card refusing a bad CRC with CMD59 already off, so turning CMD59 off does not make it accept the misaligned block and the derivation of this group does not hold")
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")                ' the earlier transfers all landed in spanBuffer; a broken guard fails this test
@@ -2551,15 +2561,15 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
         return GROUP_DONE
 
     ' The premise is set before the limbs run, so that the control write below runs under the same
-    ' setting as the armed one. setCommandCRCChecking(FALSE) is documented as always honoured, so
-    ' a card that does not accept it fails the test: the limbs are not run, and the CRC setting
+    ' setting as the armed one. setCommandCRCChecking(FALSE) is documented to succeed unless the
+    ' card refused the frame on its CRC-7, so a call that does not succeed fails the test: the limbs are not run, and the CRC setting
     ' the mount chose is given back and judged.
     utils.startTest(@ttlMisWrite)
     bCrcWasOn := sd.commandCRCChecking()                                       ' the mount's choice for this card, restored after limb 5
     premiseStatus := sd.setCommandCRCChecking(false)                            ' premise (1), by construction
     utils.setCheckCountPerTest((premiseStatus == sd.SUCCESS) ? CHECKS_MISALIGN_WRITE : CHECKS_MISALIGN_WRITE_REFUSED)
     sd.clearTestErrors()
-    utils.evaluateSubValue(premiseStatus, @"premise: CMD59 is turned off, which setCommandCRCChecking() always honours", sd.SUCCESS)
+    utils.evaluateSubValue(premiseStatus, @"premise: CMD59 is turned off (setCommandCRCChecking(false) returns SUCCESS)", sd.SUCCESS)
     mbRecoverReadStatus := sd.SUCCESS                                           ' a status the limbs below replace; they do not run when the premise was refused
     mbRecoverWriteStatus := sd.SUCCESS
     if premiseStatus <> sd.SUCCESS
@@ -2661,7 +2671,7 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
         ifnot cardAnswers(testSector)
             return cardLostLine(@"the misaligned write test", testSector)
 
-PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMech, stopsBefore, stopsSent, runsBefore, readStatus, startCt, offset0, offset1, gate, bEdgesCaptured, ctlStatus, bLost, injectionsBefore
+PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMech, stopsBefore, stopsSent, runsBefore, readStatus, startCt, offset0, offset1, gate, bEdgesCaptured, ctlStatus, bLost, injectionsBefore, skipsBefore, bCaseOk
 ' The forced-refusal group: two tests, run on every card. The first block's data response is forged
 ' $0B, so the driver takes the path of a refused block and stops the write with CMD12, listened
 ' to (stopWriteAfterError()), whatever the card does: the card really accepted the block, and the
@@ -2680,18 +2690,26 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 ' card reads after it, with the recovery ladder run once when the call left the card unknown and
 ' not at all when it left it ready.
 '
-' The second test judges the stop by what the driver documents for it. A CMD12 stop the card did
-' not confirm (WSC_UNCONFIRMED), and a busy that outlasted the write ceiling by the test's own
-' clock, are each documented to make no status check and to leave the card unknown, so that is
-' asserted: the call took the forged token and not the forged reply, and the card's state is
-' unknown. Any other stop must be a confirmed CMD12 stop (an R1 on the grid, or the line held
-' busy), which is followed by the status check: it takes the forged reply on a card whose CMD13 is
-' relied on (a card whose CMD13 is flagged unreliable is sent none), and the card is ready: a
-' confirmed CMD12 stop leaves it known even when the check after it fails, and the forged reply is
-' not one that cannot be true, so it raises no doubt. A forged reply the call did not take is
-' disarmed straight after it, before the recovery read. An unconfirmed stop is also counted on a
-' CANARY line. The second test is NOT RUN when the card stopped answering, or when the group's
-' gate keeps the group from running.
+' The second test judges the stop by what the driver documents for it. A status check after the
+' stop shows in one of two counts, by the card: on a card whose CMD13 is relied on it sends CMD13
+' and takes the forged reply (getTestErrorCount() one past the forged token), and on a card whose
+' CMD13 is flagged unreliable it sends none and is counted as skipped (debugGetStatusChecksSkipped()
+' one more). Both counts are read around the call and both are judged, so whether a check was made
+' can be told on either kind of card. A CMD12 stop the card did not confirm (WSC_UNCONFIRMED), and
+' a busy that outlasted the write ceiling by the test's own clock, are each documented to make no
+' status check and to leave the card unknown, so that is asserted: the call took the forged token
+' only and skipped no check, and the card's state is unknown. The stop case is held to the stop
+' that was sent: WSC_NONE when none was sent; a confirmed case (an R1 on the grid, or the line held
+' busy) for a CMD12 followed by a busy past the ceiling, because a busy that runs out before the
+' stop sends no stop and only a confirmed stop is given a busy wait after it; and WSC_UNCONFIRMED
+' otherwise, the case that branch is entered on. Any other stop must be a confirmed CMD12 stop,
+' which is followed by the status check: it takes the forged reply on a card whose CMD13 is relied
+' on and is counted as skipped on one whose CMD13 is flagged unreliable, and the card is ready: a
+' confirmed CMD12 stop leaves it known even when the check after it fails or was skipped, and the
+' forged reply is not one that cannot be true, so it raises no doubt. A forged reply the call did
+' not take is disarmed straight after it, before the recovery read. An unconfirmed stop is also
+' counted on a CANARY line. The second test is NOT RUN when the card stopped answering, or when the
+' group's gate keeps the group from running.
 '
 ' The pair is written with patterns of the group's own first and read back, under a seed no
 ' earlier group leaves on the pair, the armed write carries a pair of its own, and the second
@@ -2718,6 +2736,8 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 ' @local ctlStatus - The control write's status
 ' @local bLost - The recovery read failed and the card did not answer another
 ' @local injectionsBefore - getTestErrorCount() just before the call
+' @local skipsBefore - debugGetStatusChecksSkipped() just before the call
+' @local bCaseOk - The stop case is the one the stop that was sent implies
 
     outcome := GROUP_DONE
     utils.startTestGroup(@grpForced)
@@ -2744,20 +2764,24 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 
     ' The armed write carries a pair of its own, so a second block that landed would show on the
     ' second sector, which must still hold the control write's pattern. The forged status reply is
-    ' armed beside the forged token, so the next test can tell from the injection count whether the
-    ' call made a status check after its stop; where one was made it took the forged reply and
+    ' armed beside the forged token, so the next test can tell from the injection count, and on a
+    ' card whose CMD13 is flagged unreliable from the count of skipped status checks, whether the
+    ' call made a status check after its stop; where one sent CMD13 it took the forged reply and
     ' failed, so this test's status, path and card state are those left after that failed check.
     fillPair(@stallPattern, SEED_FORCED_ARMED)
     runsBefore := runsNow()
     sd.setTestForceDataResponse($0B)
     sd.debugForceCMD13Response(FORCED_CMD13_R1, FORCED_CMD13_STATUS, 1)
     injectionsBefore := sd.getTestErrorCount()
+    skipsBefore := sd.debugGetStatusChecksSkipped()
     stopsBefore := sd.getTestCmd12StopCount()
     startCt := getct()
     status := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @stallPattern)
     frBusyOut := busyOutByTime((getct() - startCt) / (clkfreq / 1000), FALSE)
     scoreBusyFlag(frBusyOut)
     frInjections := sd.getTestErrorCount() - injectionsBefore
+    frSkips := sd.debugGetStatusChecksSkipped() - skipsBefore
+    frChecked := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) == 0               ' a card whose CMD13 is flagged unreliable is sent no CMD13: its status check is counted as skipped, and no reply is taken
     stopsSent := sd.getTestCmd12StopCount() - stopsBefore
     failPath := sd.getLastCMD25FailPath()
     stopMech := sd.getLastCMD25Stop()
@@ -2766,7 +2790,7 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     frCmd13 := sd.getLastCMD13()
     frCardState := cardStateNow()
     sd.clearTestErrors()                                                        ' a forged status reply the call did not take must not reach the recovery read's status check
-    utils.noteValues2(@"  [forced-refusal] injections the call took: %d (the forged token, and the forged status reply when a status check was made); last CMD13 %w", frInjections, frCmd13)
+    utils.noteValues3(@"  [forced-refusal] injections the call took: %d (the forged token, and the forged status reply when a CMD13 was sent); status checks skipped %d; last CMD13 %w", frInjections, frSkips, frCmd13)
     utils.noteValues3(@"  [forced-refusal] CMD12 stops sent: before the call %u, after it %u, so the call sent %d", stopsBefore, stopsBefore + stopsSent, stopsSent)
     utils.noteValues5(@"  [forced-refusal] status=%d sectors=%d fail path=%d stop=%d stop case=%d", status, sd.lastRawSectorCount(), failPath, stopMech, frStopCase)
 
@@ -2800,12 +2824,16 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 
     ' The stop's own test, by what the driver documents for the stop it reports. A stop the card
     ' did not confirm, and a busy past the write ceiling (by the test's own timing), are documented
-    ' to make no status check and to leave the card unknown: the call took the forged token only.
-    ' Any other stop must be a confirmed CMD12 stop, which is followed by the status check: that
-    ' check takes the forged reply on a card whose CMD13 is relied on, and the card is ready, since
-    ' the forged reply can be true and a confirmed stop stands when the check after it fails. The
-    ' test is NOT RUN when the card stopped answering (and, above, when the group's gate kept the
-    ' group).
+    ' to make no status check and to leave the card unknown: the call took the forged token only
+    ' and skipped no check. Their stop case is the one the stop that was sent implies: WSC_NONE
+    ' when no CMD12 was sent, a confirmed case for a CMD12 followed by a busy past the ceiling
+    ' (only a confirmed stop is given a busy wait), and WSC_UNCONFIRMED for the unconfirmed stop
+    ' the branch was entered on. Any other stop must be a confirmed CMD12 stop, which is followed
+    ' by the status check: that check takes the forged reply on a card whose CMD13 is relied on and
+    ' is counted as skipped on one whose CMD13 is flagged unreliable, and the card is ready, since
+    ' the forged reply can be true and a confirmed stop stands when the check after it fails or was
+    ' skipped. The test is NOT RUN when the card stopped answering (and, above, when the group's
+    ' gate kept the group).
     bLost := FALSE
     if readStatus <> sd.SUCCESS
         ifnot cardAnswers(testSector)
@@ -2817,17 +2845,23 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     elseif frBusyOut OR (frStopMech == sd.WS_STOP_CMD12 AND frStopCase == sd.WSC_UNCONFIRMED)
         if NOT frBusyOut
             noteUnconfirmedStop(TEST_FORCED_STOP, frStopCase)
-        utils.noteValues4(@"  [forced-refusal] busy past the ceiling %d, stop %d, stop case %d; injections the call took %d", frBusyOut, frStopMech, frStopCase, frInjections)
+        utils.noteValues6(@"  [forced-refusal] busy past the ceiling %d, stop %d, stop case %d, CMD13 relied on %d; injections the call took %d, status checks skipped %d", frBusyOut ? 1 : 0, frStopMech, frStopCase, frChecked ? 1 : 0, frInjections, frSkips)
         utils.setCheckCountPerTest(CHECKS_FORCED_STOP_UNCONFIRMED)
-        utils.evaluateSubValue(frInjections, @"forced $0B: no status check followed an unconfirmed stop or a busy past the ceiling: the call took the forged token and not the forged status reply", 1)
+        if frStopMech <> sd.WS_STOP_CMD12
+            bCaseOk := frStopCase == sd.WSC_NONE                                ' no CMD12 stop of the refused block was sent
+        elseif frBusyOut
+            bCaseOk := frStopCase == sd.WSC_R1_ON_GRID OR frStopCase == sd.WSC_TOKEN_BUSY  ' the busy that ran out followed the stop, and only a confirmed stop is waited on
+        else
+            bCaseOk := frStopCase == sd.WSC_UNCONFIRMED                         ' the unconfirmed stop this branch was entered on
+        utils.evaluateSubBool(bCaseOk, @"forced $0B: the stop case is the stop's: WSC_NONE with no CMD12, a confirmed case for a CMD12 before a busy past the ceiling, WSC_UNCONFIRMED otherwise", true)
+        utils.evaluateSubBool(frInjections == 1 AND frSkips == 0, @"forced $0B: no status check followed an unconfirmed stop or a busy past the ceiling: the call took the forged token only, and skipped no check", true)
         utils.evaluateSubValue(frCardState, @"forced $0B: the card is unknown after an unconfirmed stop or a busy past the ceiling", sd.CS_UNKNOWN)
         utils.showSubTestResults()
     else
-        frChecked := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) == 0           ' a card whose CMD13 is flagged unreliable is sent no status check, so there is no reply to take or judge
-        utils.noteValues4(@"  [forced-refusal] stop case %d, last CMD13 %w, status check relied on %d; injections the call took %d", frStopCase, frCmd13, frChecked ? 1 : 0, frInjections)
+        utils.noteValues5(@"  [forced-refusal] stop case %d, last CMD13 %w, CMD13 relied on %d; injections the call took %d, status checks skipped %d", frStopCase, frCmd13, frChecked ? 1 : 0, frInjections, frSkips)
         utils.setCheckCountPerTest(CHECKS_FORCED_STOP_CONFIRMED)
         utils.evaluateSubBool(frStopCase == sd.WSC_R1_ON_GRID OR frStopCase == sd.WSC_TOKEN_BUSY, @"forced $0B: the stop was confirmed -- an R1 on the grid, or the line held busy", true)
-        utils.evaluateSubValue(frInjections, @"forced $0B: the status check followed the confirmed stop: the call took the forged token, and the forged status reply on a card whose CMD13 is relied on", frChecked ? 2 : 1)
+        utils.evaluateSubBool(frInjections == (frChecked ? 2 : 1) AND frSkips == (frChecked ? 0 : 1), @"forced $0B: the status check followed the confirmed stop: it took the forged reply where CMD13 is relied on, and was counted as skipped where it is flagged unreliable", true)
         utils.evaluateSubValue(frCardState, @"forced $0B: the card is ready after a confirmed stop (the forged status reply, where its check took it, is one that can be true)", sd.CS_READY)
         utils.showSubTestResults()
     if bLost
@@ -3267,7 +3301,7 @@ PRI testStallWrites(testSector) : code | premise, pSkip, bLost
         pSkip := @txtSkipLost
         bLost := TRUE
     utils.noteValues3(@"  stall coverage: the write-CRC premise is %d (0 accepts, 1 refuses, 2 refuses with CMD59 off, 4 stores with CMD59 on), the card was lost: %d, CMD13 flagged unreliable: %d", premise, bLost ? 1 : 0, ((sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0) ? 1 : 0)
-    utils.note(@"  stall coverage: every premise runs the seven tests, but those after a lost card, the armed and recovery tests of a failed control, and test 44 where CMD13 is flagged unreliable are NOT RUN")
+    utils.noteValue(@"  stall coverage: every premise runs the seven tests, but those after a lost card, the armed and recovery tests of a failed control, and test %d where CMD13 is flagged unreliable are NOT RUN", STALL_TEST_CMD25_STATUS)
     if bLost
         return GROUP_CARD_LOST
 

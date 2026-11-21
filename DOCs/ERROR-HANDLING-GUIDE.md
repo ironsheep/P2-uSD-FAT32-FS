@@ -510,7 +510,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
 | -2 | `E_NO_RESPONSE` | **Reserved** — never produced; a card that does not answer reports `E_TIMEOUT` (-1) or `E_BAD_RESPONSE` (-3) |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
-| -4 | `E_CRC_ERROR` | Data CRC mismatch. A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC mid-stream, and `lastRawSectorCount()` says how many landed |
+| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()` returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC mid-stream, and `lastRawSectorCount()` says how many landed |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |

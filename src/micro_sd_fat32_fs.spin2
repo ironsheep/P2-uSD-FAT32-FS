@@ -515,7 +515,7 @@ CON ' error codes
   E_TIMEOUT                = -1                                               ' Card didn't respond in time
   E_NO_RESPONSE            = -2                                               ' RESERVED -- never produced; a card that does not answer reports E_TIMEOUT (-1) or E_BAD_RESPONSE (-3). The code and its meaning stand; do not document it as a possible return
   E_BAD_RESPONSE           = -3                                               ' Unexpected response from card
-  E_CRC_ERROR              = -4                                               ' Data CRC mismatch
+  E_CRC_ERROR              = -4                                               ' A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (R1 bit 3, as setCommandCRCChecking() returns)
   E_WRITE_REJECTED         = -5                                               ' Card rejected write operation
   E_CARD_BUSY              = -6                                               ' Card busy
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
@@ -1980,10 +1980,14 @@ DAT  ' ---- Singleton Control ----
         ' The three sector tags below, and h_buf_sector, hold -1 ($FFFF_FFFF) for "no sector", so the
         ' sector $FFFF_FFFF cannot be told from "none" by its tag. No card that meets the
         ' specification has that sector: the largest SDXC C_SIZE, $3F_FEFF, gives $FFFC_0000
-        ' sectors, whose last LBA is $FFFB_FFFF. It is reached only by a raw read on a card whose
-        ' size init could not learn, or by a geometry that names it, and readSector() never takes a
-        ' read of it for a cache hit: a tag of -1 always means the tier holds no sector. The range
-        ' walks over the tags (refreshHandleBuffers(), reloadHandleBuffers()) skip an empty tag, so
+        ' sectors, whose last LBA is $FFFB_FFFF. It is reached only by a raw read or write on a card
+        ' whose size init could not learn, or by a geometry that names it. readSector() never takes a
+        ' read of it for a cache hit, so for these three tags -1 always means the tier holds no
+        ' sector. A file handle's h_buf_sector is not yet held to that rule: its compares with
+        ' h_sector take an empty buffer for one holding $FFFF_FFFF, so a handle positioned there is
+        ' served its buffer without a read, and pastCardEnd() never sees the sector, whatever the
+        ' card's size. Only a volume whose geometry names that sector reaches it: mount() does not
+        ' bound the volume by the card's size. The range walks over the tags (refreshHandleBuffers(), reloadHandleBuffers()) skip an empty tag, so
         ' a range ending at $FFFF_FFFF does not copy into, or read the card for, a handle that holds
         ' nothing.
         dir_sec_in_buf                          LONG    -1                       ' Directory sector currently in dir_buf
@@ -2839,10 +2843,10 @@ PUB stop() : status | me, bAlive, data
 '' already off; on a card that no longer answers (pulled, wedged) it costs the 1 s R1
 '' timeout every command has. Its failure does not fail stop() and does not change the status returned:
 '' the caller is told about its data, and a card that will not answer CMD59 has nothing
-'' left to lose. Afterwards commandCRCChecking() reads FALSE if the card took the CMD59(0)
-'' or refused it as illegal or out of range (checking is then off, the state asked for). It
-'' stays TRUE if the card never answered, or refused the frame on its CRC-7, because the card
-'' may then still be checking.
+'' left to lose. Afterwards commandCRCChecking() reads FALSE only if the card took the
+'' CMD59(0) with a clean R1. It stays TRUE if the card never answered or refused the frame
+'' (on its CRC-7 or with a fatal bit), because a card that refuses a command keeps its state
+'' (spec 4.6.1), so it may still be checking.
 ''
 '' A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THIS: the card stays in CRC ON until
 '' it loses power. Whether CMD0 alone (a software reset in SPI mode) returns it to CRC OFF
@@ -5259,8 +5263,11 @@ PUB lastStatusUnverified() : sites
 '' A bit is set by a call at that site that skipped its check, and cleared by the next call at
 '' that site that made it, so it describes the latest transfer of that kind. The bits are
 '' cleared when mount() or initCardOnly() starts to initialise the card, before the CMD13 probe
-'' decides whether this card's CMD13 works. On a card whose CMD13 works this reads SU_NONE ($00)
-'' always. On a card with CW_CMD13_UNRELIABLE the sector reads the mount makes itself (the
+'' decides whether this card's CMD13 works. On a card whose CMD13 works this reads SU_NONE ($00),
+'' except SU_READ_SECTORS after a multi-block read that delivered every sector but whose CMD12
+'' stop the card did not confirm (getLastCMD18FailPath() 5, readSectorsRaw()), on either the CMD12
+'' or the CMD23 path: that read sends no CMD13 on any card.
+'' On a card with CW_CMD13_UNRELIABLE the sector reads the mount makes itself (the
 '' boot-record reads and the SCK ceiling probe's reads) skip their check too, so straight after
 '' a mount SU_READ_SECTOR is already set there: it describes those reads, not a read of yours.
 ''
@@ -5395,18 +5402,19 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' floor in storeSector() exists because a corrupted argument can send a coherent FAT
 '' sector to LBA 0 although no code path in the driver computes 0.
 ''
-'' TURNING IT OFF. setCommandCRCChecking(FALSE) returns SUCCESS on a card that takes the CMD59(0),
-'' and also on one that answers it with a fatal R1 bit (illegal command, address or parameter),
-'' because checking is then off, the state asked for. A card that answers it with the
-'' command-CRC-error bit checked the frame's CRC-7 and refused it, so it is still checking: the
-'' call returns E_CRC_ERROR and commandCRCChecking() stays TRUE. The setting holds until the
+'' TURNING IT OFF. setCommandCRCChecking(FALSE) returns SUCCESS on a card that takes the CMD59(0)
+'' with a clean R1. A card that refuses it does not execute it and keeps its state (spec 4.6.1),
+'' so checking stays as it was and commandCRCChecking() still reads TRUE if it was on: the call
+'' returns E_CRC_ERROR for a frame refused on its CRC-7, and E_NOT_SUPPORTED for one refused with a
+'' fatal bit (illegal command, address or parameter). The setting holds until the
 '' next mount() or initCardOnly(), which re-apply the default above. Turning it off on a
 '' card that enforces gives up write-data protection: a wire error during a write is then
 '' stored silently instead of refused and re-sent.
 ''
 '' TURNING IT ON YOURSELF. Refused with E_NOT_SUPPORTED on a CW_NO_CMD_CRC card, rather
-'' than repeating the thing that broke it, and refused with E_NOT_SUPPORTED, leaving checking
-'' as it was, by a card that answers CMD59 with a fatal R1 bit. Accepted on any other card --
+'' than repeating the thing that broke it. A card that refuses the CMD59(1) leaves checking as it
+'' was: E_NOT_SUPPORTED for a fatal R1 bit, E_CRC_ERROR for a frame refused on its CRC-7. Accepted
+'' with a clean R1 on any other card --
 '' including one the default left off. Before relying on the protection, check cardCapabilities() &
 '' CC_CRC_SUPPORTED: a card can take CMD59 and check nothing, which getCommandCRCProbe()
 '' reports as CRCP_NO_ENFORCE and which makes this call succeed while buying nothing. On
@@ -5424,8 +5432,9 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' unaffected, since every frame it sends carries a correct CRC-7.
 ''
 '' @param enabled - Non-zero turns the card's CRC checking ON, zero turns it OFF
-'' @returns status - SUCCESS (0), or E_NOT_MOUNTED, E_NOT_SUPPORTED, E_TIMEOUT, or E_CRC_ERROR (a
-''                   disable the card refused on its CRC-7: checking is still on)
+'' @returns status - SUCCESS (0) on a clean R1, or E_NOT_MOUNTED, E_TIMEOUT, E_NOT_SUPPORTED (refused
+''                   with a fatal bit) or E_CRC_ERROR (refused on its CRC-7); on every refusal
+''                   checking is as it was
 '' @local crc_arg - CMD59 argument bit, normalized from the caller's flag
 
   crc_arg := (enabled <> 0) ? CMD59_CRC_ON : CMD59_CRC_OFF
@@ -5906,9 +5915,10 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' stopped with CMD12, and CMD23 is turned off for the session (getCmd23Supported() reads
 '' FALSE). When the card confirms that CMD12, the status check follows as after any read. When it
 '' does not, the card is deselected and no status check follows, as on the CMD12 path: every
-'' sector arrived and validated, so the read returns SUCCESS with every sector counted, and
-'' getLastCMD18FailPath() reads 5. A CMD23 read cut short is stopped with CMD12 and infers
-'' nothing about CMD23.
+'' sector arrived and validated, so the read returns SUCCESS with every sector counted,
+'' getLastCMD18FailPath() reads 5, the stop's reply is recorded for getLastReplyFault()
+'' (RF_READ_STOP), and lastStatusUnverified() reports SU_READ_SECTORS, the check it skipped. A
+'' CMD23 read cut short is stopped with CMD12 and infers nothing about CMD23.
 ''
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for is in your buffer and validated; anything else is the negative error code, the same
@@ -5925,7 +5935,8 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' A COUNT OF 0 returns SUCCESS and reads nothing: p_buffer is not written, and
 '' lastRawSectorCount() reads 0. It sends the card nothing, unless an earlier call left the
 '' card's state unknown: the recovery ladder runs first then, as it does before any call that
-'' may talk to the card. A NEGATIVE COUNT is refused before any command is sent:
+'' may talk to the card, and when that ladder fails the call returns E_CARD_WEDGED instead,
+'' still reading nothing. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, p_buffer is not written,
 '' lastRawSectorCount() reads 0, and nothing is recorded against a mounted volume.
 ''
@@ -5985,7 +5996,8 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' A COUNT OF 0 returns SUCCESS and writes nothing: no sector is addressed, and
 '' lastRawSectorCount() reads 0. It sends the card nothing, unless an earlier call left the
 '' card's state unknown: the recovery ladder runs first then, as it does before any call that
-'' may talk to the card. A NEGATIVE COUNT is refused before any command is sent:
+'' may talk to the card, and when that ladder fails the call returns E_CARD_WEDGED instead,
+'' still writing nothing. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, lastRawSectorCount() reads 0, and
 '' nothing is recorded against a mounted volume.
 ''
@@ -6633,7 +6645,9 @@ PUB getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Se
 '' A call that succeeds, even by its own re-send or fallback, leaves the state CS_READY, and
 '' no ladder runs after it. A call can leave CS_READY and still fail when the card has
 '' answered it and said where it is: a multi-block write block that the card refused and whose
-'' CMD12 stop was confirmed and whose status reply could be true, and one the card accepted and stored
+'' CMD12 stop was confirmed and whose status reply could be true, or that got no status reply
+'' because the card's CMD13 is flagged unreliable (CW_CMD13_UNRELIABLE: the check after the stop
+'' sends no CMD13, and lastStatusUnverified() reports SU_WRITE_SECTORS), and one the card accepted and stored
 '' after its data burst expired (getLastCMD25FailPath() 11) whose $FD stop ended and whose status
 '' check did not fail. A write whose busy ran past the write ceiling after its answer or its stop
 '' leaves the state CS_UNKNOWN, sends no status check and keeps its path. The next call
@@ -6966,7 +6980,8 @@ PUB getLastCMD18FailPath() : failPathCode
 ''   4 = CMD13 fail
 ''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands. It is the
 ''       stop of the CMD12 path, or of a CMD23 read whose byte after its last block showed
-''       the card still sending (getLastCMD23Used()); no status check follows it
+''       the card still sending (getLastCMD23Used()); no status check follows it, and the
+''       stop's reply is recorded for getLastReplyFault() (RF_READ_STOP)
 ''   6 = R1 timeout (CMD18 never acknowledged at all)
 ''   7 = data CRC mismatch on a received sector -- the transfer was stopped
 ''   8 = RS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
@@ -8996,7 +9011,10 @@ PUB setTestForceCmd23Demotion(strayByte, stopFails)
 '' changes. With stopFails non-zero that CMD12 goes out, and the card's answer is recorded in the
 '' CMD12 getters as ever, but the read is told it was not confirmed: the card is deselected, no
 '' status check follows, and the read stands with failure path 5, SUCCESS and every sector
-'' counted. Each forged value adds 1 to getTestErrorCount().
+'' counted. The read records the stop as one not confirmed, whatever the card answered:
+'' getLastReplyFault() names RF_READ_STOP with the card's CMD12 R1 (getLastCMD12R1()), and
+'' lastStatusUnverified() reports SU_READ_SECTORS. Each forged value adds 1 to
+'' getTestErrorCount().
 ''
 '' *** ON A CARD THAT HONOURS CMD23 THE CMD12 MEETS A CARD THAT HAS STOPPED. *** The forged byte
 '' says the card is still sending, so the stop goes to a card with no stream to stop, and what it
@@ -21401,11 +21419,16 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             ' CMD13 follows: a command sent while the card may still be sending data can disturb
             ' the transfer (Physical Layer 7.2.8, the note at the end). Every sector arrived and
             ' matched its own data CRC, so the read stands, recorded as the CMD12 path records the
-            ' same event: path 5. The read returns SUCCESS, and the worker makes the card's state
-            ' unknown only for a call that failed, so the doubt alone runs no recovery ladder.
+            ' same event: path 5, and the stop's reply for getLastReplyFault() (RF_READ_STOP). The
+            ' status check it skips is recorded too (SU_READ_SECTORS in lastStatusUnverified()), so
+            ' that report describes this read. The read returns SUCCESS, and the worker makes the
+            ' card's state unknown only for a call that failed, so the doubt alone runs no recovery
+            ' ladder.
             recoverToIdle()
             card_doubt := TRUE                                                  ' the stop of a stream still running was not confirmed
             last_cmd18_fail := 5                                                ' Path 5: CMD12 fail, tolerated
+            noteOutOfStep(RF_READ_STOP, CMD12, last_cmd12_r1)
+            noteStatusCheck(SU_READ_SECTORS, CSTAT_NOT_CHECKED)                 ' no CMD13 was sent: the read is reported unverified
             DEBUG[CH_SECTOR]("  [readSectors] CMD23 demotion: CMD12 not confirmed, tolerated")
           else
             pinh(cs)                                                            ' Deselect card
@@ -21435,10 +21458,12 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           ' while the data transfer is perfect. The stop's reply is recorded for
           ' getLastReplyFault() (RF_READ_STOP). No status command is added after it: a command
           ' sent while the card may still be sending data can disturb the transfer
-          ' (Physical Layer 7.2.8, the note at the end).
+          ' (Physical Layer 7.2.8, the note at the end). A read that stands with every sector
+          ' records the check it skips (SU_READ_SECTORS in lastStatusUnverified()).
           if sectors_read == count
             last_cmd18_fail := 5                                                ' Path 5: CMD12 fail, tolerated
             noteOutOfStep(RF_READ_STOP, CMD12, last_cmd12_r1)
+            noteStatusCheck(SU_READ_SECTORS, CSTAT_NOT_CHECKED)                 ' no CMD13 was sent: the read is reported unverified
             DEBUG[CH_SECTOR]("  [readSectors] CMD12 R1 error (tolerated, all ", udec_(count), " sectors received)")
           else
             last_cmd18_fail := 3                                                ' Path 3: CMD12 fail, data incomplete
@@ -24849,23 +24874,25 @@ PRI do_set_cmd_crc(bEnable) : status | resp
 ' switch covers (command CRC-7 AND write-data CRC-16), is on setCommandCRCChecking().
 ' Called by the CMD_SET_CMD_CRC dispatch and by enableCrcByDefault() at init.
 '
+' A REFUSED CMD59 CHANGES NOTHING. A card that refuses a command does not execute it and
+' keeps its state (spec 4.6.1: on a CRC failure "the card does not change its state", and on an
+' illegal command it "shall not change its state"), so cmd_crc_on moves only on a clean R1, in
+' either direction.
+'
 ' @param bEnable - Non-zero to turn the card's CRC checking on
-' @returns status - SUCCESS, E_TIMEOUT, E_NOT_SUPPORTED (an enable the card refused), or
-'                   E_CRC_ERROR (a disable the card refused on its CRC-7, checking left on); a
-'                   disable refused with a fatal R1 bit is SUCCESS, with checking recorded off
+' @returns status - SUCCESS on a clean R1; E_TIMEOUT when no R1 came; E_CRC_ERROR when the card
+'                   refused the frame on its CRC-7; E_NOT_SUPPORTED when it refused it with a
+'                   fatal bit (illegal command, address or parameter). On every status but
+'                   SUCCESS, cmd_crc_on is as it was.
 ' @local resp - R1 response byte
 
   resp := cmd(CMD59, bEnable ? CMD59_CRC_ON : CMD59_CRC_OFF)
   if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
     status := E_TIMEOUT
-  elseif not bEnable and (resp & R1_CRC_ERROR)
-    status := E_CRC_ERROR                                                  ' the card checked this frame's CRC-7 and refused it, so it is still checking: cmd_crc_on stays as it was
+  elseif resp & R1_CRC_ERROR
+    status := E_CRC_ERROR                                                  ' refused on its CRC-7: not executed, cmd_crc_on stays as it was
   elseif resp & R1_FATAL_MASK
-    if bEnable
-      status := E_NOT_SUPPORTED
-    else
-      cmd_crc_on := FALSE                                                  ' a CMD59(0) refused as illegal or out of range leaves checking off, the state asked for
-      status := SUCCESS
+    status := E_NOT_SUPPORTED                                              ' refused with an illegal-command, address or parameter bit: not executed, cmd_crc_on stays as it was
   else
     cmd_crc_on := bEnable ? TRUE : FALSE
     status := SUCCESS

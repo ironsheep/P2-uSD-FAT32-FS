@@ -15,7 +15,8 @@
 #
 # WHAT IT DOES, by what <path> is
 #   not a .spin2 (doc, script, ...)  Compiles nothing, says so, exits 0.
-#   a program                        Compiles exactly that file. A program is a regression
+#   a program                        Compiles exactly that file (SD_format_card also gets its
+#                                    bench build, below). A program is a regression
 #                                    suite (SD_RT_*_tests, always, even though a
 #                                    diagnostic program names some of them as objects),
 #                                    or any other .spin2 that no .spin2 names in an OBJ
@@ -31,7 +32,9 @@
 #                                    driver). The set is every regression suite that
 #                                    reaches it plus every EXAMPLES / DEMO / UTILS
 #                                    program that reaches it, so a public-method change
-#                                    cannot pass here and break a shipped consumer.
+#                                    cannot pass here and break a shipped consumer, and
+#                                    SD_format_card's bench build when SD_format_card is
+#                                    one of them (below).
 #
 # WHY THE GREP IS TRUSTED
 #   This tree uses no preprocessor includes; the only way one file pulls in another is an
@@ -47,11 +50,26 @@
 #                            -d -I <src> -I <src/UTILS> -I <src/DEMO> -I .
 #   src/EXAMPLES/*           Phase 1c: cwd = that directory, -I ..
 #   src/DEMO/*               Phase 1c: cwd = that directory, -I .. -I ../UTILS
-#   src/UTILS/*              Phase 1c: cwd = that directory, -d -I ..
+#   src/UTILS/*              Phase 1c: cwd = that directory, -d -I ..; with -D FORMAT_EXPECT_CID, the
+#                            include set of check_compiles.sh's "#bench" entry instead (below)
 #   anything else (diagnostic-tests/*, ...)
 #                            run_test.sh: cwd = that directory,
 #                            -d -I <src> -I <src/UTILS> -I <src/DEMO> -I <src/regression-tests>
 #   The pnut-ts object cache is $PROJECT_ROOT/.pnut-cache, as everywhere else.
+#
+# THE FORMATTER'S BENCH BUILD
+#   SD_format_card's bench build (-D FORMAT_EXPECT_CID) compiles code its user build does not:
+#   isp_format_utility's refusal and the regression card table it declares
+#   (src/regression-tests/isp_rt_cards.spin2). So whenever SD_format_card is one of the programs
+#   built -- it is the path, or the path is a source it reaches, isp_format_utility.spin2,
+#   isp_rt_cards.spin2 and the driver among them -- the bench build is compiled too, the way
+#   check_compiles.sh's "#bench" entry compiles it: cwd src/UTILS, its -D symbols (read from
+#   that entry, for the sample serial number $0000_0F14) and the include path
+#   -I ../ -I ./ -I ../DEMO/ -I ../regression-tests/, plus any -D given here. Its binary goes
+#   to a scratch directory and is removed, so src/UTILS/SD_format_card.bin stays the user build.
+#   It is reported as "src/UTILS/SD_format_card.spin2#bench". When -D FORMAT_EXPECT_CID is given
+#   here, the build of SD_format_card is itself a bench build: it takes that include path, and
+#   no second one is made.
 #
 # ENVIRONMENT (same meaning as in run_regression.sh and run_test.sh)
 #   USE_CACHE=0      Do not use the object cache.
@@ -99,6 +117,12 @@ while [[ "${1-}" == "-D" || "${1-}" == "--map" ]]; do
     DEFINE_FLAGS+=" -D $2"
     shift 2
 done
+
+# The formatter's bench build (THE FORMATTER'S BENCH BUILD above): its include path, relative to
+# src/UTILS, and whether the -D symbols given here already make every build of SD_format_card one.
+BENCH_INCLUDES="-I ../ -I ./ -I ../DEMO/ -I ../regression-tests/"
+BENCH_GIVEN=0
+[[ " $DEFINE_FLAGS " == *" -D FORMAT_EXPECT_CID "* ]] && BENCH_GIVEN=1
 
 if [[ $# -ne 1 || "$1" == -* ]]; then
     echo "Usage: $0 [--map] [-D <sym>]... <path>"
@@ -188,7 +212,11 @@ _compile() {
         "$PROJECT_ROOT/src/DEMO")
             flags="$CACHE_FLAGS -I .. -I ../UTILS" ;;
         "$PROJECT_ROOT/src/UTILS")
-            flags="-d $CACHE_FLAGS -I .." ;;
+            if [[ "$BENCH_GIVEN" -eq 1 ]]; then
+                flags="-d $CACHE_FLAGS $BENCH_INCLUDES"
+            else
+                flags="-d $CACHE_FLAGS -I .."
+            fi ;;
         *)
             flags="-d $CACHE_FLAGS -I $(_relpath "$PROJECT_ROOT/src" "$dir")/ -I $(_relpath "$PROJECT_ROOT/src/UTILS" "$dir")/ -I $(_relpath "$PROJECT_ROOT/src/DEMO" "$dir")/ -I $(_relpath "$PROJECT_ROOT/src/regression-tests" "$dir")/" ;;
     esac
@@ -207,6 +235,36 @@ _compile() {
         FAILED+=("$rel")
     fi
     rm -f "$out"
+}
+
+# --- Compile SD_format_card's bench build (THE FORMATTER'S BENCH BUILD above) ---
+_compile_bench() {
+    local dir="$PROJECT_ROOT/src/UTILS"
+    local rel="src/UTILS/SD_format_card.spin2#bench"
+    local defs scratch out
+    # check_compiles.sh owns the sample build's symbols: they are read from its "#bench" entry, never copied here
+    defs="$(sed -n 's/^[[:space:]]*DEFS="\(-D FORMAT_EXPECT_CID[^"]*\)"[[:space:]]*$/\1/p' "$SCRIPT_DIR/check_compiles.sh" | head -1)"
+    if [[ -z "$defs" ]]; then
+        echo -e "  ${RED}FAIL${NC}: $rel"
+        echo "  the bench build's -D symbols could not be read from tools/check_compiles.sh's \"#bench\" entry"
+        FAILED+=("$rel")
+        return
+    fi
+    scratch="$(mktemp -d)"
+    out="$scratch/pnut-ts.out"
+    # shellcheck disable=SC2086
+    if (cd "$dir" && pnut-ts -d $CACHE_FLAGS $defs $DEFINE_FLAGS $BENCH_INCLUDES -o "$scratch/SD_format_card_bench" "SD_format_card.spin2") >"$out" 2>&1 \
+            && [[ -f "$scratch/SD_format_card_bench" ]]; then
+        local size
+        size=$(wc -c < "$scratch/SD_format_card_bench" | tr -d ' ')
+        echo -e "  ${GREEN}OK${NC}: $rel ($defs) (${size} bytes)"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "  ${RED}FAIL${NC}: $rel ($defs)"
+        grep -i error "$out" || true
+        FAILED+=("$rel")
+    fi
+    rm -rf "$scratch"
 }
 
 # --- Decide what to build ---
@@ -256,9 +314,14 @@ if [[ ${#TO_BUILD[@]} -eq 0 ]]; then
 fi
 
 echo "  Compiler: $(pnut-ts --version 2>&1 | head -1)"
+BUILDS_FORMATTER=0
 for f in "${TO_BUILD[@]}"; do
     _compile "$f"
+    [[ "$f" == "$PROJECT_ROOT/src/UTILS/SD_format_card.spin2" ]] && BUILDS_FORMATTER=1
 done
+if [[ "$BUILDS_FORMATTER" -eq 1 && "$BENCH_GIVEN" -eq 0 ]]; then
+    _compile_bench
+fi
 
 echo ""
 echo -e "  Compile results: ${GREEN}${PASSED} pass${NC}, ${RED}${#FAILED[@]} fail${NC}"

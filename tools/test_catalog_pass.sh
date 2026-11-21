@@ -26,9 +26,11 @@
 # The write gate: an identify that meets step 1's whole standard runs straight before every write (each format attempt,
 # each suite, the load arm, the capacity check, every reformat), and every way it can fail (no answer, any exit but 0,
 # another card, the never-format card, a transcript that is not whole) stops or blocks before the write. The formatter is
-# built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried,
-# and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks every later write. A
-# never-format marker file that changes during the visit refuses it at step 1 or at the next write gate.
+# built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried
+# but for the card table's bad-crc and degenerate (a misread, retried once behind its own gate), each of the table's
+# words is routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks every later write. A
+# never-format marker file that changes during the visit refuses it at step 1, at the next write gate or identify after a
+# hang (a --census-only one too), or straight before the next write's own run_test.sh call.
 # The pinned copies are what runs, a mid-visit edit to the tree changes nothing or stops the visit, the folder moves
 # only when the visit ends, and run_regression.sh's reformat runs its own gate and the formatter's bench build.
 #
@@ -144,9 +146,13 @@ fi
 exit "$code"
 EOF
 chmod +x "$T/run_test.sh"
-# a date that answers FAKE_TS for the visit's folder stamp, so two visits can share one second
+# a date that answers FAKE_TS for the visit's folder stamp, so two visits can share one second.
+# STUB_DATE_HOOK=<command>: once "$STUB/date_armed" exists, the command runs at the runner's next now_utc stamp, and
+# the file is removed. After an identify that passes, the next stamp is the start of the step it clears, taken before
+# that step's run_test.sh call: a STUB_HOOK that arms it at the identify's run makes an edit that lands after the
+# identify's own checks and before the write's run_test.sh call.
 REAL_DATE="$(command -v date)"
-printf '#!/bin/sh\nif [ -n "${FAKE_TS:-}" ] && [ "$*" = "-u +%%y%%m%%d-%%H%%M%%S" ]; then echo "$FAKE_TS"; exit 0; fi\nexec %s "$@"\n' "$REAL_DATE" > "$W/bin/date"
+printf '#!/bin/sh\nif [ -n "${FAKE_TS:-}" ] && [ "$*" = "-u +%%y%%m%%d-%%H%%M%%S" ]; then echo "$FAKE_TS"; exit 0; fi\nif [ -n "${STUB_DATE_HOOK:-}" ] && [ -f "$STUB/date_armed" ] && [ "$*" = "-u +%%Y-%%m-%%dT%%H:%%M:%%SZ" ]; then rm -f "$STUB/date_armed"; eval "$STUB_DATE_HOOK"; fi\nexec %s "$@"\n' "$REAL_DATE" > "$W/bin/date"
 chmod +x "$W/bin/date"
 
 # stub pnut-ts: --version, or a compile whose last argument is the .spin2: writes the .bin beside it, named by the program.
@@ -277,6 +283,10 @@ mkrefused() {
 mkrefused ident_other wrong-card fmt_refused_wrong.log
 mkrefused ident_violet never-format fmt_refused_never.log
 mkrefused none unread fmt_refused_unread.log
+# the card table's own words, as cardPermitted() prints refusalToken()'s answer
+for w in never-format-row never-format-psn near-miss bad-table bad-crc degenerate; do
+    mkrefused ident_violet "$w" "fmt_refused_$w.log"
+done
 # a stuck line: the formatter read a CID whose bytes 0-14 are all equal, printed it, and refused it unread
 { echo "[2026-11-20T10:00:00.000] Cog0  REG-CID: \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55"
   sed 's/CID-READ: status=-7/CID-READ: status=0/' "$STUB/fixtures/fmt_refused_unread.log"; } > "$STUB/fixtures/fmt_refused_stuck.log"
@@ -287,6 +297,10 @@ mkrefused none unread fmt_refused_unread.log
 # a gate identify whose card needed the driver's recovery ladder at init
 sed 's/recovery: state 0 runs 0 rung reached 0 recovered at 0/recovery: state 0 runs 1 rung reached 2 recovered at 2/' \
     "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_ladder.log"
+# a recovery identify whose init drew no reply to any of its five CMD0s, the one case in which init runs its ladder, which
+# brought the card back at rung 2 with every read after it succeeding
+sed 's/CMD0 tries 1 replies \$FFFF_FF01 last \$01/CMD0 tries 5 replies $FFFF_FFFF last $FF/' \
+    "$STUB/fixtures/ident_ladder.log" > "$STUB/fixtures/ident_ladder_init.log"
 # a census that exited 0 with 'instrument ok' and names the card, and printed no capability row: no answer
 grep -av 'op=capability' "$STUB/fixtures/census_yes.log" > "$STUB/fixtures/census_nocap.log"
 mkfix ident_lerdisk ident_max.log --psn 5BFECCD8
@@ -302,7 +316,7 @@ mkfix ident_lerdisk ident_join.log --cid-psn 000001F5
 grep -av 'CLOCK' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noclock.log"
 # a failing mount test that the generator sets aside on a dummy-CRC card (its premise is a real data CRC)
 sed 's/Test #4: .*/Test #4: Probe CRC mismatch does not leave sector 0 cached/' "$STUB/fixtures/suite_fail.log" > "$STUB/fixtures/suite_fail_setaside.log"
-# a mid_match of 0: the manufacturer ID the driver's init read is not the CID's byte 0
+# a mid_match of 0: this read's manufacturer ID is not the one the driver holds from init
 sed 's/mid_match=1/mid_match=0/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_midmatch0.log"
 # incomplete cold identifies
 grep -av 'IDENTIFY-RESULT' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noresult.log"
@@ -351,9 +365,10 @@ IDN="SD_card_identify"; FMT="SD_format_card"; CEN="SD_card_census CENSUS_ONESHOT
 CRC="SD_RT_crc_validation_tests"; REG="SD_RT_register_tests"; MB="SD_RT_multiblock_tests"; RAW="SD_RT_raw_sector_tests"
 MNT="SD_RT_mount_tests"; EI="SD_RT_error_injection_tests"; HS="SD_hs_load_arm"; CAP="SD_capacity_check"
 reset() {
-    rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/args.txt" "$STUB/term_calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs"
+    rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/args.txt" "$STUB/term_calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs" \
+           "$STUB/date_armed"
     unset STUB_DRIFT STUB_NOCLOCK STUB_NOUNIQUE CATALOG_EXPECT CATALOG_CARDS_DIR STUB_BO_FAIL STUB_BO_LIE STUB_HOOK_AT STUB_HOOK FAKE_TS \
-          STUB_BO_HOOK_AT STUB_BO_HOOK
+          STUB_BO_HOOK_AT STUB_BO_HOOK STUB_DATE_HOOK
     mkdir -p "$STUB/q" "$STUB/default"
     # a healthy card: violet by default
     printf '0 ident_violet.log\n' > "$STUB/default/SD_card_identify"
@@ -984,6 +999,8 @@ expect_eq "a format that read the card and printed no FORMAT-PERMITTED line bloc
 expect_has "the missing guard line is a FORMAT-UNGUARDED canary" "$(canary 00000F14)" "step 2: FORMAT-UNGUARDED: the formatter read the card and printed no FORMAT-PERMITTED line"
 expect_eq "a format with no guard line: nothing more is written, the read-only steps run" "$(calls)" "$IDN $FMT $CEN $IDN "
 expect_has "the skipped writing steps name the missing guard" "$(grep '^3a	' "$T/logs/catalog/00000F14/steps.tsv")" "does not show its write guard"
+expect_has "step 2 says what blocked the writes" "$OUTTXT" "writing steps will be skipped: the formatter's transcript does not show its write guard"
+expect_lacks "a format that said FORMAT SUCCESSFUL is not reported as one that did not complete" "$OUTTXT" "did not complete"
 reset
 queue SD_format_card "0 fmt_guard_other.log"
 run '$00000F14'
@@ -1029,12 +1046,50 @@ expect_eq "a formatter refusal is never retried, and nothing runs after it" "$(c
 expect_has "the refusal is a CANARY saying nothing was written" "$(canary 00000F14)" "FORMAT-REFUSED reason=wrong-card: the formatter refused the card before its first write; nothing was written to the card"
 expect_has "the refusal carries the identity comparison" "$(canary 00000F14)" "SAME-CARD REFUSED"
 expect_eq "a refused format's visit goes to _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+# the card table's words for the never-format card, a near miss of it and a table that cannot be trusted end the visit
+for w in never-format-row never-format-psn near-miss bad-table; do
+    reset
+    queue SD_format_card "5 fmt_refused_$w.log"
+    run '$00000F14'
+    expect_eq "a formatter refusal reason=$w ends the visit 20" "$RC" 20
+    expect_has "the $w refusal is recorded as not retried" "$(canary 00000F14)" "FORMAT-REFUSED reason=$w: the formatter refused the card before its first write; nothing was written to the card, and it is not retried"
+    expect_eq "a $w refusal is never retried: nothing runs after it" "$(calls)" "$IDN $FMT "
+    expect_has "the $w refusal ends the visit as a refusal" "$OUTTXT" "REFUSED: the formatter refused the card (reason=$w)"
+done
+# a word the runner does not know ends the visit as a refusal too
 reset
 queue SD_format_card "5 fmt_refused_never.log"
 run '$00000F14'
-expect_eq "a formatter that refuses the card as never-format ends the visit 20" "$RC" 20
-expect_has "the never-format refusal is recorded" "$(canary 00000F14)" "FORMAT-REFUSED reason=never-format"
-expect_eq "a never-format refusal: nothing runs after it" "$(calls)" "$IDN $FMT "
+expect_eq "a refusal word the runner does not know (never-format) ends the visit 20" "$RC" 20
+expect_has "the unknown-word refusal is recorded" "$(canary 00000F14)" "FORMAT-REFUSED reason=never-format: the formatter refused the card before its first write"
+expect_eq "an unknown refusal word: nothing runs after it" "$(calls)" "$IDN $FMT "
+# bad-crc and degenerate: a misread of a CID the card gate permitted, retried once behind its own write gate as a format
+# that failed on the card's side is; twice blocks the writes
+for w in bad-crc degenerate; do
+    reset
+    queue SD_format_card "5 fmt_refused_$w.log"
+    run '$00000F14'
+    expect_eq "a formatter refusal reason=$w is retried and the visit goes on" "$RC" 0
+    expect_eq "a $w refusal: its gate, then the retry's gate and the retry, then the suites" "$(calls | sed 's/SD_RT_.*//')" "$IDN $FMT $IDN $FMT $IDN "
+    expect_has "the $w refusal is a CANARY that says it is retried" "$(canary 00000F14)" "step 2: FORMAT-REFUSED reason=$w: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card, and it is retried once behind its own write gate"
+    expect_lacks "a $w refusal is not recorded as a refusal that is not retried" "$(canary 00000F14)" "it is not retried"
+    expect_lacks "a $w refusal does not end the visit as a refusal" "$OUTTXT" "REFUSED: the formatter refused the card"
+    reset
+    queue SD_format_card "5 fmt_refused_$w.log"
+    queue SD_format_card "5 fmt_refused_$w.log"
+    run '$00000F14'
+    expect_eq "two $w refusals block the writes (11)" "$RC" 11
+    expect_has "the second $w refusal is recorded at the retry" "$(canary 00000F14)" "step 2-retry: FORMAT-REFUSED reason=$w: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card, a second time"
+    expect_has "two $w refusals are the formatter failing twice" "$(canary 00000F14)" "step 2: the formatter failed twice"
+    expect_lacks "two $w refusals write nothing more" "$(calls)" "SD_RT_"
+done
+# a misread, then the never-format card at the retry: the retry's refusal ends the visit
+reset
+queue SD_format_card "5 fmt_refused_bad-crc.log"
+queue SD_format_card "5 fmt_refused_never-format-row.log"
+run '$00000F14'
+expect_eq "a bad-crc refusal, then never-format-row at the retry, ends the visit 20" "$RC" 20
+expect_eq "a never-format-row refusal at the retry: nothing runs after it" "$(calls)" "$IDN $FMT $IDN $FMT "
 reset
 queue SD_format_card "5 fmt_refused_unread.log"
 run '$00000F14'
@@ -1044,6 +1099,15 @@ expect_eq "an unread refusal is not retried; no writing step runs; the read-only
 expect_lacks "an unread refusal is not an identity fault" "$(canary 00000F14)" "IDENTITY-UNKNOWN"
 expect_has "the writing steps skipped after a refusal say the formatter refused" "$(canary 00000F14)" "step 3a: skipped: the formatter refused the card (FORMAT-REFUSED reason=unread)"
 expect_lacks "a refusal is never recorded as a failed format" "$(cat "$T/logs/catalog/00000F14/steps.tsv")" "format failed"
+expect_has "an unread refusal at step 2: the skip says no volume was written" "$(grep '^3a	' "$T/logs/catalog/00000F14/steps.tsv")" "so no volume was written"
+reset
+queue SD_RT_register_tests "5 suite_fail.log"
+queue SD_format_card "0 fmt_violet.log"
+queue SD_format_card "5 fmt_refused_unread.log"  # the reformat's formatter cannot read the CID
+run '$00000F14'
+expect_eq "an unread refusal at a mid-visit reformat blocks the writes (11)" "$RC" 11
+expect_has "an unread refusal at a reformat: the skip says the reformat wrote nothing" "$(grep '^3c	' "$T/logs/catalog/00000F14/steps.tsv")" "so the reformat wrote nothing and the volume the steps before it left is not clean"
+expect_lacks "an unread refusal at a reformat: the skip does not say no volume was written" "$(cat "$T/logs/catalog/00000F14/steps.tsv")" "no volume was written"
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
 queue SD_format_card "0 fmt_violet.log"
@@ -1167,6 +1231,7 @@ expect_eq "SD_SPEC 0 census exits 0" "$RC" 0
 expect_lacks "SD_SPEC 0: no load arm" "$(calls)" "SD_hs_load_arm"
 expect_has "SD_SPEC 0: skipped as SD 1.0x, no CMD6" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
 expect_has "the census's SD_SPEC differing from the cold identify's is a canary" "$(canary 00000F14)" "SD_SPEC DISAGREEMENT"
+expect_has "build.txt records the census's change of the card flags" "$(cat "$T/logs/catalog/00000F14/build.txt")" "card flags after the census: no_cmd6=1"
 
 # the table says no_cmd6 and the card's own SCR says SD_SPEC 2: a canary, and the card's register is taken
 reset
@@ -1514,6 +1579,7 @@ expect_eq "a census that exited 5 with an SD_SPEC-0 SCR over a cold SD_SPEC 2: t
 expect_has "that census's step 5 skip is by failure" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "step 4 did not end clean (run_test.sh exit 5"
 expect_lacks "that census does not skip step 5 as an SD 1.0x card" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "SD 1.0x"
 expect_has "the SD_SPEC disagreement is still recorded" "$(canary 00000F14)" "SD_SPEC DISAGREEMENT"
+expect_lacks "a census that did not end clean changes no card flag" "$(cat "$T/logs/catalog/00000F14/build.txt")" "card flags after the census"
 
 # --- an instrument that says BROKEN is a canary and the pass goes on ------------------------------------------------------
 reset
@@ -1699,7 +1765,7 @@ expect_has "the ladder at the gate of 3b is a CANARY naming that gate" "$(canary
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
 idq 6 "0 ident_violet.log"
-queue SD_card_identify "0 ident_ladder.log"      # the identify after the hang ran the ladder to recover the card
+queue SD_card_identify "0 ident_ladder_init.log" # the identify after the hang: init ran the ladder to recover the card
 run '$00000F14'
 expect_lacks "the ladder of the identify after a hang is the recovery it was run for, not a CANARY" "$(canary 00000F14)" "step R1: recovery ladder"
 expect_has "the rung that recovered the card after a hang is a NOTE naming the recovery identify" "$(cat "$(cdir 00000F14)/NOTES" 2>/dev/null)" "step R1: recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2"
@@ -1712,7 +1778,7 @@ run --census-only '$00000F14'
 expect_eq "census-only: a census that exited 0 with no answer ends 11" "$RC" 11
 expect_has "census-only: the census's missing answer is named" "$(canary 00000F14)" "CENSUS INCOMPLETE: the census did not end clean (run_test.sh exit 0, instrument ok, answers=0)"
 
-# --- the never-format marker files are on record, and a change before step 1's check refuses ------------------------------
+# --- the never-format marker files are on record, and a change refuses at step 1, a gate, a recovery identify or a write's call
 reset
 run '$00000F14'
 for f in CARD-STATE.md CARD-STATE-NOTES.md; do
@@ -1741,6 +1807,37 @@ git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
 expect_eq "a marker file changed before the identify after a hang refuses the reformat (20)" "$RC" 20
 expect_has "the recovery identify names the changed marker file" "$(canary 00000F14)" "step R1: MARKER-FILE-CHANGED: CARD-STATE.md"
 expect_eq "a marker file changed before the recovery identify: no reformat" "$(calls)" "$HUNG_3E"
+# a marker added after a gate's own check, before its write's run_test.sh call, refuses the card before that write
+reset
+STUB_HOOK_AT=3 STUB_HOOK='touch "$STUB/date_armed"' \
+    STUB_DATE_HOOK="echo 'never-format \$0000_0F14 (added during the visit)' >> '$P/DOCs/cards/CARD-STATE-NOTES.md'" run '$00000F14'
+notes_after="$(cat "$P/DOCs/cards/CARD-STATE-NOTES.md")"
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
+expect_has "the marker was added after the gate of 3a had run its checks" "$notes_after" "added during the visit"
+expect_eq "a marker added after the gate of 3a, before its write, refuses the visit (20)" "$RC" 20
+expect_eq "a marker added after the gate of 3a: the suite that gate cleared never ran" "$(calls)" "$IDN $FMT $IDN "
+expect_has "step 3a's own check names the changed marker file" "$(canary 00000F14)" "step 3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
+expect_has "step 3a is recorded as not run" "$(grep '^3a	' "$(cdir 00000F14)/steps.tsv")" "not-run"
+expect_eq "a marker added after the gate of 3a: the folder is under _refused/" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+# the same after step 1, the gate of the first format
+reset
+STUB_HOOK_AT=1 STUB_HOOK='touch "$STUB/date_armed"' \
+    STUB_DATE_HOOK="echo 'never-format \$0000_0F14 (added during the visit)' >> '$P/DOCs/cards/CARD-STATE-NOTES.md'" run '$00000F14'
+notes_after="$(cat "$P/DOCs/cards/CARD-STATE-NOTES.md")"
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
+expect_has "the marker was added after step 1 had run its checks" "$notes_after" "added during the visit"
+expect_eq "a marker added after step 1, before the format, refuses the visit (20)" "$RC" 20
+expect_eq "a marker added after step 1: the format never ran" "$(calls)" "$IDN "
+expect_has "step 2's own check names the changed marker file" "$(canary 00000F14)" "step 2: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
+# the identify after a census hang in a --census-only visit makes the marker check too, though no write follows it
+reset
+queue SD_card_census "3 census_yes.log"
+STUB_HOOK_AT=3 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run --census-only '$00000F14'
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
+expect_eq "census-only: a marker file changed before the identify after a census hang ends the visit 20" "$RC" 20
+expect_has "census-only: the recovery identify names the changed marker file" "$(canary 00000F14)" "step R1: MARKER-FILE-CHANGED: CARD-STATE.md"
+expect_eq "census-only: nothing but the identifies and the census ran" "$(calls)" "$IDN $CEN $IDN "
+expect_eq "census-only: that visit is filed under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
 
 # --- the md5s each step expects are read from the pinned table ----------------------------------------------------------
 reset
@@ -1763,6 +1860,19 @@ WD="$(ls -d "$T/logs/catalog"/_work-00000F14-* 2>/dev/null | tail -1)"
 expect_eq "the unmoved folder's build.txt ends with the exit the script gave" "$(tail -1 "$WD/build.txt" 2>/dev/null)" "visit_exit=30"
 expect_eq "the unmoved folder's steps.tsv ends with that exit" "$(tail -1 "$WD/steps.tsv" 2>/dev/null | cut -f1,3,4)" "visit	end	30"
 expect_has "the end row names the failed move" "$(tail -1 "$WD/steps.tsv" 2>/dev/null)" "could not be moved"
+# a refusal before step 1, after the work folder exists, whose folder cannot be moved: left at _work-, its records say 20
+reset
+mkdir -p "$T/logs/catalog"
+: > "$T/logs/catalog/_refused"                    # a file where the refused folder must go
+STUB_BO_LIE=SD_RT_mount_tests run '$00000F14'
+rm -f "$T/logs/catalog/_refused"
+expect_eq "a pre-flight refusal whose folder cannot be moved exits 20" "$RC" 20
+expect_has "the failed move is named" "$OUTTXT" "could not be moved to _refused/"
+WD="$(ls -d "$T/logs/catalog"/_work-00000F14-* 2>/dev/null | tail -1)"
+expect_eq "the refusal's folder is left at _work-" "$([ -n "$WD" ] && [ -d "$WD" ] && echo left || echo gone)" left
+expect_eq "the unmoved refusal's build.txt ends with 20" "$(tail -1 "$WD/build.txt" 2>/dev/null)" "visit_exit=20"
+expect_eq "the unmoved refusal's steps.tsv ends with 20" "$(tail -1 "$WD/steps.tsv" 2>/dev/null | cut -f1,3,4)" "visit	end	20"
+expect_eq "a pre-flight refusal ran nothing" "$(calls)" ""
 
 # --- run_regression.sh's reformat: its own card gate, the formatter's bench build for that card, its refusal ------------
 rr() { OUTTXT="$(cd "$T" && ./run_regression.sh --reformat-only 2>&1)"; RC=$?; }

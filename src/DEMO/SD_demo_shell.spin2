@@ -1077,7 +1077,7 @@ PUB do_demo()
     serial.fstr0(@"Demo files created.\r\n")
 
 PUB do_card_info() | wasMounted, card_ok,               ...
-  ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth,           ...
+  ocr, sectors, sizeMB, spiHz, psn, mdtYear, mdtMonth,  ...
   pnm[2], p_mfr, p_type, p_spec, p_fs,                  ...
   oemBuf[3], partStart, idx, nLen
 '' Display detailed card identification summary. Works mounted or unmounted.
@@ -1087,6 +1087,7 @@ PUB do_card_info() | wasMounted, card_ok,               ...
   ' @local wasMounted - True if card was already mounted on entry
   ' @local card_ok - True if card is ready for register reads
   ' @local ocr - OCR register value from card
+  ' @local sectors - Card capacity in 512-byte sectors
   ' @local sizeMB - Card capacity in megabytes
   ' @local spiHz - Current SPI frequency in Hz
   ' @local psn - Product serial number from CID
@@ -1121,7 +1122,8 @@ PUB do_card_info() | wasMounted, card_ok,               ...
       sd.readCIDRaw(@cid)
       sd.readSCRRaw(@scr)
       ocr := sd.getOCR()
-      sizeMB := sd.cardSizeSectors() +/ SECTORS_PER_MB                          ' unsigned: 1 TB and over is 2^31 sectors and over
+      sectors := sd.cardSizeSectors()
+      sizeMB := sectors +/ SECTORS_PER_MB                                       ' unsigned: 1 TB and over is 2^31 sectors and over
       spiHz := sd.getSPIFrequency()
 
       ' Parse CID: product name (5 bytes, null-terminated)
@@ -1137,7 +1139,7 @@ PUB do_card_info() | wasMounted, card_ok,               ...
 
       ' Look up descriptive strings
       p_mfr := lookupMID(cid.mid)
-      p_type := getCardType(ocr, sizeMB)
+      p_type := getCardType(ocr, sectors)
       p_spec := getSDSpecVersion(@scr)
       p_fs := detectFilesystem()
 
@@ -1907,18 +1909,20 @@ PRI hexDigit(nibble) : ch
   if nibble < 10
     ch := "0" + nibble
 
-PRI getCardType(ocr, sizeMB) : p_type
+PRI getCardType(ocr, sectors) : p_type
 ' Determine card type string from OCR CCS bit and card capacity.
-' CCS=0: SDSC, CCS=1 and <=32GB: SDHC, CCS=1 and >32GB: SDXC
+' CCS=0: SDSC. CCS=1 and under 67,108,864 sectors: SDHC. CCS=1 and 67,108,864 sectors (32 GB)
+' and over: SDXC. That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE
+' ranges (C_SIZE $00_FFFF; SDHC ends at $00_FF5F).
 '
 ' @param ocr - OCR register value from card
-' @param sizeMB - Card capacity in megabytes
+' @param sectors - Card capacity in 512-byte sectors, compared unsigned
 ' @returns p_type - Pointer to card type string ("SDSC", "SDHC", or "SDXC")
 
   p_type := @ctSDHC
   if (ocr & (1 << 30)) == 0
     p_type := @ctSDSC
-  elseif sizeMB > 32768
+  elseif sectors +>= 67_108_864
     p_type := @ctSDXC
 
 PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | sdSpec, spec3, spec4, specX

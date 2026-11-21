@@ -3,7 +3,7 @@
 # test_run_apparatus_keys.sh -- run_apparatus.sh's .expect key check (THE KEYS EACH .expect STATES in
 # its header) refuses each malformed line it exists to refuse, and passes a well-formed apparatus.
 #
-# Usage:  tools/test_run_apparatus_keys.sh
+# Usage:  bash tools/test_run_apparatus_keys.sh
 #
 # It never touches the real tree. It builds a scratch project in a temp directory: a copy of
 # run_apparatus.sh and lib_verdict.sh in tools/, every apparatus program and .expect, and the
@@ -17,11 +17,14 @@
 #   unknown     a misspelled key (failed_test=) is refused: exit 1, "unknown key [failed_test]"
 #   empty       a required key with no value (totals=) is refused: "totals= is stated with no value"
 #   empty host  host_expect= with only a space is refused the same way
+#   empty tab   totals= with only a tab is refused the same way: a tab is no value, as a space is
 #   twice       a key stated twice (hang=) is refused: "hang= is stated twice"
 #   needles     lines= of only '|' and spaces is refused: "lines= is stated with nothing to find"
+#   needles tab lines= of only '|' and tabs is refused the same way
 #   no '='      a line with no '=' is refused: "is neither a '#' comment nor <key>=<value>"
 #   blank       a line of spaces and a line of a tab are blank, as an empty line is: exit 0
-#   may be empty  failed_tests= with no value is accepted: exit 0
+#   may be empty  not_run= with no value, a may-be-empty key the target does not already state,
+#               is accepted: exit 0
 #   portability this test holds none of the constructs bash 3.2 lacks
 #
 # Bash 3.2 clean.
@@ -37,7 +40,8 @@ trap 'rm -rf "$W"' EXIT
 SD=src/regression-tests
 APP=$SD/apparatus
 P="$W/p"
-TARGET=RT_apparatus_cogs.control.expect                 # the .expect each case rewrites; it states lines=
+TARGET=RT_apparatus_cogs.control.expect                 # the .expect each case rewrites; it states lines= and not not_run=
+TAB=$'\t'
 
 mkdir -p "$P/tools" "$P/$APP" || exit 2
 cp "$REAL_ROOT/tools/run_apparatus.sh" "$REAL_ROOT/tools/lib_verdict.sh" "$P/tools/" || exit 2
@@ -87,11 +91,17 @@ refused "empty" "totals= is stated with no value"
 printf 'host_expect= \n' >> "$P/$APP/$TARGET"
 refused "empty host" "host_expect= is stated with no value"
 
+sed "s/^totals=.*/totals=$TAB/" "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+refused "empty tab" "totals= is stated with no value"
+
 printf 'hang=none\n' >> "$P/$APP/$TARGET"
 refused "twice" "hang= is stated twice"
 
 sed 's/^lines=.*/lines=| | |/' "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
 refused "needles" "lines= is stated with nothing to find"
+
+sed "s/^lines=.*/lines=$TAB|$TAB/" "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+refused "needles tab" "lines= is stated with nothing to find"
 
 printf 'this line names no key\n' >> "$P/$APP/$TARGET"
 refused "no '='" "is neither a '#' comment nor <key>=<value>"
@@ -99,7 +109,8 @@ refused "no '='" "is neither a '#' comment nor <key>=<value>"
 printf '   \n\t\n\n' >> "$P/$APP/$TARGET"
 accepted "blank"
 
-sed 's/^failed_tests=.*/failed_tests=/' "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+grep -q '^not_run=' "$P/$APP/$TARGET" && bad "may be empty: $TARGET already states not_run=, so the case would change nothing"
+printf 'not_run=\n' >> "$P/$APP/$TARGET"
 accepted "may be empty"
 
 # portability: bash 3.2 lacks these; this test must hold none

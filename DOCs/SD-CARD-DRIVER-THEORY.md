@@ -1652,7 +1652,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_TIMEOUT` | -1 | Card didn't respond in time |
 | `E_NO_RESPONSE` | -2 | RESERVED -- never produced; a card that does not answer reports `E_TIMEOUT` or `E_BAD_RESPONSE` |
 | `E_BAD_RESPONSE` | -3 | Unexpected response from card |
-| `E_CRC_ERROR` | -4 | Data CRC mismatch |
+| `E_CRC_ERROR` | -4 | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 |
 | `E_WRITE_REJECTED` | -5 | Card rejected write operation |
 | `E_CARD_BUSY` | -6 | Card busy timeout |
 | `E_IO_ERROR` | -7 | General I/O error |

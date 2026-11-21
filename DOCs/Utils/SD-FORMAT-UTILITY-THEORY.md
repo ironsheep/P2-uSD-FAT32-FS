@@ -282,10 +282,11 @@ The host reads these lines from the transcript: `tools/catalog_pass.sh` and `too
 `CLOCK:` line, `Sectors/cluster:`, and `FORMAT SUCCESSFUL` or `FORMAT FAILED`; `tools/card_gate.py` reads the `REG-CID:`
 line (a `CID-READ:` line is no `REG-CID:` line, so the card is not named); `tools/run_regression.sh` reads `FORMAT
 SUCCESSFUL`, `FORMAT FAILED` and `Sectors/cluster:`. `tools/catalog_pass.sh` (`format_refusal`) and
-`tools/run_regression.sh` (`_reformat_card`) read the bench build's `FORMAT-REFUSED reason=<word>`, and a refusal is
-never retried: in `catalog_pass.sh`, `reason=unread` blocks every later write and any other word ends the visit; in
-`run_regression.sh` any refusal ends the sweep. `tools/catalog_pass.sh` requires the bench build's
-`FORMAT-PERMITTED expect=$XXXX_XXXX`, naming the PSN it passed, before it accepts `FORMAT SUCCESSFUL`;
+`tools/run_regression.sh` (`_reformat_card`) read the bench build's `FORMAT-REFUSED reason=<word>`. In
+`catalog_pass.sh`, `reason=unread` blocks every later write; `bad-crc` and `degenerate` are a misread CID, recorded as a
+canary and retried once behind a fresh write gate, as a format that failed on the card's side is; any other word ends
+the visit. In `run_regression.sh` any refusal ends the sweep and is never retried. `tools/catalog_pass.sh` requires
+the bench build's `FORMAT-PERMITTED expect=$XXXX_XXXX`, naming the PSN it passed, before it accepts `FORMAT SUCCESSFUL`;
 `tools/run_regression.sh` does not read that line.
 
 ## The bench build
@@ -312,8 +313,15 @@ in this order:
 | Machine line | When |
 |--------------|------|
 | `FORMAT-REFUSED reason=unread` | The CID read failed, or CID bytes 0-14 are all one value (a zeroed buffer is a read that never happened; any other value is a floating or stuck line) |
-| `FORMAT-REFUSED reason=never-format` | The card table's write gate refuses the CID (`refusalToken()` in `src/regression-tests/isp_rt_cards.spin2` names a rule): the never-format card `$0000_0E2F` by its key or its PSN, a misread of it within the table's `NEAR_MISS_BITS`, a failed CRC-7, a manufacturer ID of `$00` or `$FF`, a near miss by model, or a table that cannot be trusted. The `ERROR:` line names the table's word |
+| `FORMAT-REFUSED reason=<the table's word>` | The card table's write gate refuses the CID, and the line gives the word `refusalToken()` in `src/regression-tests/isp_rt_cards.spin2` names its rule by: `never-format-row` (the never-format card `$0000_0E2F` by its key), `never-format-psn` (by its PSN), `near-miss` (a misread of it within the table's `NEAR_MISS_BITS`, or another unit of its model), `bad-crc` (a failed CRC-7 or end bit), `degenerate` (a manufacturer ID of `$00` or `$FF`), or `bad-table` (a table that cannot be trusted) |
 | `FORMAT-REFUSED reason=wrong-card` | The PSN is not the one the build was given |
+
+The table refuses the never-format card's key, its PSN and a misread of it within `NEAR_MISS_BITS` whatever any row
+says. A failed CRC-7, a manufacturer ID of `$00` or `$FF` and a near miss by model are cleared by a `MAY_FORMAT` row
+that equals the CID in all 16 bytes, unless the CID is a near miss by model that also fails one of the other two (THE
+WRITE GATE in `isp_rt_cards.spin2`). So the bench build lets through `$0000_03FB` (manufacturer ID `$00`), the three
+counterfeits that store CID byte 15 as `$00` (`$0000_01F4`, `$0000_1680`, `$0001_9B39`), and the violet card
+`$0000_0F14`, which shares the never-format card's model.
 
 A card that no rule refuses is let through with the machine line `FORMAT-PERMITTED expect=$XXXX_XXXX`, the PSN the
 build was given, printed after the `REG-CID:` line and before the first write. Only the bench build prints it, so a
@@ -321,9 +329,12 @@ transcript shows that the refusal was compiled in and which card it held. Which 
 [The runner](#the-runner).
 
 The never-format rule is the card table's own write gate. The bench build declares the regression suites' card table
-(`isp_rt_cards.spin2`) under `FORMAT_EXPECT_CID`, and `tools/run_test.sh`, which makes every bench build, puts
-`src/regression-tests` on the include path. The utility holds no copy of the never-format card's key, PSN or
-`NEAR_MISS_BITS`: a row the table marks never-format is refused on the chip as soon as it is in the table. A user's
+(`isp_rt_cards.spin2`) under `FORMAT_EXPECT_CID`. The project's tools that build it put `src/regression-tests` on the
+include path: `tools/run_test.sh`, which makes the build that reaches a card; `tools/check_compiles.sh`, which builds it
+for a sample PSN (`$0000_0F14`); and `tools/compile_one.sh`, which builds the same sample beside the user build
+whenever a scoped compile builds `SD_format_card.spin2` (a change to it, to `isp_format_utility.spin2`, to
+`isp_rt_cards.spin2` or to anything either reaches), and gives a build with `-D FORMAT_EXPECT_CID` that include path.
+The utility holds no copy of the never-format card's key, PSN or `NEAR_MISS_BITS`: a row the table marks never-format is refused on the chip as soon as it is in the table. A user's
 build never compiles that declaration, so it needs no file from `src/regression-tests`. The host's card gate
 (`tools/card_gate.py`) applies the same table before the run.
 

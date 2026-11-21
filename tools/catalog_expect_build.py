@@ -122,9 +122,9 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
         if "scr" in ident and len(CG.reg_bytes(ident["scr"])) == 8:
             scr = CG.decode_scr(CG.reg_bytes(ident["scr"]))
             ident["sd_spec"] = scr["sd_spec"]
-            # An all-zero SCR on a card that failed (the dead EVO, HS column stage1) reads SD_SPEC 0 and is not a
-            # version 1.0x card: the SCR must be non-zero and the card must have answered.
-            if scr["sd_spec"] == 0 and any(CG.reg_bytes(ident["scr"])) and not hs.startswith("stage"):
+            # Only a valid SCR (CG.scr_valid(): SD_BUS_WIDTHS bits 0 and 2 set, so never an all-zero one such as the
+            # dead EVO's, HS column stage1) says SD_SPEC 0 means a version 1.0x card; the card must also have answered.
+            if scr["sd_spec"] == 0 and CG.scr_valid(CG.reg_bytes(ident["scr"])) and not hs.startswith("stage"):
                 flags["no_cmd6"] = True
                 flag_src["no_cmd6"] = ("CARD-STATE.md raw SCR %s: SD_SPEC 0 (SCR[59:56]), version 1.0x: the driver "
                                        "does not ask for CMD6" % ident["scr"])
@@ -162,6 +162,8 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
             if "RETIRED" in row["line"]:
                 cards[psn]["scope"] = "retired"
                 cards[psn]["scope_reason"] = "CARD-STATE-NOTES.md: retired 2026-10-29, replaced by $31899471"
+            continue
+        if "cells" not in row:          # a list line (a superseded or withheld card's hand-kept note), not a table row
             continue
         key = row["cells"][1].strip("`$")
         mid, pnm, prv = key.split("_", 2)

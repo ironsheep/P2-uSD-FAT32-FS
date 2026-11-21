@@ -14,14 +14,20 @@ then prints the sector's bytes, 8 lines of 64 bytes:
 
     RESTORE lba=<decimal> off=<0,64,...,448> bytes=<128 upper-case hex digits>
 
-and, once it has written the sector back:
+and, to close the sector's record:
 
     RESTORED lba=<decimal>
 
+RESTORED says one of three things: the sector was written back and read back as its last record holds; the case that
+recorded it wrote nothing to it; or the record is withdrawn because its bytes may no longer be written back. In every
+sense nothing is owed for that lba.
+
 For each lba the LAST event decides. A complete set of eight RESTORE lines (offsets 0 to 448) with no RESTORED after
 it is OWED: the suite ended, by a timeout, a silence stop or a kill, before it gave the sector back. A RESTORE line
-at offset 0 starts a set afresh; a set that is missing an offset is INCOMPLETE and cannot be written back, so it is
-reported and never guessed at. Lines are found anywhere in the text (a headless log glues a line to the one before
+at offset 0 starts a set afresh, so a set printed again for the same lba, with different bytes, replaces the one
+before it: the latest complete set is the one owed, and a RESTORED line closes the record the sector holds, which is
+that latest set. A bare RESTORED, with no set of its own after the one it follows, closes that set: not owed. A set
+that is missing an offset is INCOMPLETE and cannot be written back, so it is reported and never guessed at. Lines are found anywhere in the text (a headless log glues a line to the one before
 it), after the terminal's colour codes are removed.
 
 `owed` prints one line per owed sector and one per incomplete set. When a sector is owed, the card line decides whose

@@ -674,8 +674,10 @@ under `RT_USER_BUILD` and marks them NOT RUN.
 **The cog map.** Every suite launches onto the same fixed ids, each launch behind
 `utils.cogFreeForLaunch()`, which refuses (a scored failure, nothing launched) when the cog is
 already running. A cog the suite deliberately left running after a worker timed out inside a
-driver call, recorded with `utils.noteLeftRunning()`, is refused without a second score: the
-refusal is a consequence of that timeout, which the suite has already scored.
+driver call, recorded with `utils.noteLeftRunning()`, is refused while it still runs, and the
+refusal is printed and not scored when it is made: it is a consequence of that timeout, which the
+suite is to score. The record is judged at the totals instead: in a run that scored no failure it
+fails the run once for that cog, whether the cog still runs then or has ended.
 
 | Cog | Role |
 |-----|------|
@@ -699,15 +701,19 @@ test scores the status `stop()` returns, and a `stop()` that answered SUCCESS wi
 running would pass that score. So `ShowTestEndCounts()` reads every cog but the one that calls it,
 the suite cog included (it has ended once it set its done flag): one still running (the driver's
 worker, on whatever cog it started, the suite cog, or a cog the suite started itself and never
-reaped) fails the run once, after `*  COGS STILL RUNNING: cogs <mask> at the totals ...`, which the
-host also reads as a failure. A program that runs its tests on cog 0 with no observer is read the
-same way, so the worker the driver started on cog 1 is held too. The framework's own diagnostic cogs
-are left out. A cog recorded with `utils.noteLeftRunning()` is always named, and is left out only
-when the run has already scored a failure (a `COG MAP:` line); in a run that scored none it fails
-the run on a `*  COGS STILL RUNNING:` line like any other cog, so a cog left running can never read
-green. When the observer stopped the suite cog before its end (a timeout, a dead suite cog, a worker
-overflow or a wipe, each scored already) the cogs still running are named on a `COG MAP:` line and
-not scored again. A suite needs no code of its own for this. The lock clause of `stop()`'s contract is not
+reaped) fails the run once, after `*  COGS STILL RUNNING: cogs <mask> ...`, which the host also
+reads as a failure. A program that runs its tests on cog 0 with no observer is read the same way, so
+the worker the driver started on cog 1 is held too. The framework's own diagnostic cogs are left
+out. A cog recorded with `utils.noteLeftRunning()` is always named, and the record stays until the
+totals whatever the cog does after it. It is left out only when the run has scored a failure (a
+`COG MAP:` line). In a run that scored none the record fails the run once per recorded cog, so a run
+that records a cog can never read green: a recorded cog still running on a `*  COGS STILL RUNNING:`
+line, like any other cog, and one that has stopped since (on its own, stopped by the suite, or
+freed by `cogFreeForLaunch()` and launched again) on a `*  COGS LEFT RUNNING: cogs <mask> ...` line.
+A launch refused onto a recorded cog adds nothing of its own at the totals; the record is what is
+judged. When the observer stopped the suite cog before its end (a timeout, a dead suite cog, a
+worker overflow or a wipe, each scored already) the cogs still running, and the recorded cogs that
+have stopped, are named on `COG MAP:` lines and not scored again. A suite needs no code of its own for this. The lock clause of `stop()`'s contract is not
 checked centrally: the mount suite counts the free locks after its `stop()`.
 
 **The observer is not optional.** A declared suite whose `go()` never calls `observeSuiteCog()`
@@ -772,11 +778,14 @@ CID bytes 0-14 (manufacturer, OEM, product name, revision, serial number, manufa
 holds the card's whole CID, byte 15 as the card stores it; `findCard()` finds an entry only for a CID
 whose last byte is the CRC-7 and end bit bytes 0-14 require and that equals the entry in all 16 bytes:
 command CRC and data CRC (the specification's answers), CMD23 in SPI mode (measured per card; the
-specification lists it as reserved), high speed, card class, and a never-format column. A test compares
-the driver's own probe result with this table, never uses the probe to choose what to expect, and marks
-itself NOT RUN where the table holds no answer (a card it does not know, or a column no source states
-yet); call `isYes()` or `isNo()`, never compare the three-valued answer to one constant, so UNKNOWN is
-never read as NO. The never-format column means NEVER WRITTEN: no format, raw write, file or erase. Only
+specification lists it as reserved), high speed, card class, whether the card garbles its reply to the
+CMD12 that stops a multi-block read (`cmd12Garbled()`: the specification's NO for every compliant card,
+UNKNOWN for the counterfeits; the stop of a refused multi-block write is not this column's), and a
+never-format column, the record's last byte. A record is the 16 CID bytes and one byte per column, 23
+bytes in all (`RECORD_BYTES`). A test compares the driver's own probe result with this table, never uses
+the probe to choose what to expect, and marks itself NOT RUN where the table holds no answer (a card it
+does not know, or a column no source states yet, the CMD12 column included); call `isYes()` or `isNo()`,
+never compare the three-valued answer to one constant, so UNKNOWN is never read as NO. The never-format column means NEVER WRITTEN: no format, raw write, file or erase. Only
 the explicit permit `MAY_FORMAT` allows a write. `neverFormat()` answers TRUE (refuse) for a never-format
 entry's key, whatever byte 15 is; for a near miss of one (manufacturer ID, OEM ID and product name
 equal, the rest not); for a CID buffer left zeroed or unread, or bytes 0-14 all equal; for a CID whose
@@ -801,7 +810,7 @@ These helpers record the card's profile so a transcript can be reproduced. A reg
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
 | `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument. It is also how the framework pairs a launch with its stack: every cog from cog 2 up cleared by `cogFreeForLaunch()` must be started on a base handed out here, from a registered array, or the totals fail with `HELPER STACKS NOT REGISTERED`. A launch that skips the guard is in no stack check; it is caught only if it is still running at the totals, or scores |
 | `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
-| `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding. Call it after scoring the timeout: at the totals the cog is named, and is not scored again only when the run has scored a failure; in a run that scored none it fails the run on a `*  COGS STILL RUNNING:` line |
+| `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; while the cog still runs, a later `cogFreeForLaunch()` onto it is refused and reported as a consequence of that timeout, not scored at the refusal. Call it beside the score of the timeout, before or after it. The record stays until the totals, whatever the cog does after it: there the cog is named, and is not scored only when the run has scored a failure; in a run that scored none the record fails the run once, on a `*  COGS STILL RUNNING:` line if the cog still runs and a `*  COGS LEFT RUNNING:` line if it has stopped (a refused launch onto it included) |
 
 The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
 `SD_RT_cogcwd_tests`) lay their worker stacks back to back in one DAT array using this

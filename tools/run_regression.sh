@@ -892,8 +892,11 @@ _in_list() {   # _in_list <needle> <haystack...>
 # Every reformat is preceded by its own identify and card gate (_card_gate: a whole identify, the CID permitted, and
 # the card the sweep began with), and the formatter is its bench build for the card that gate named: -D
 # FORMAT_EXPECT_CID and the card's serial number (FORMAT_CARD_DEFS). That build reads the CID again before its first
-# write and refuses, writing nothing, when it is unread, the never-format card or a misread of it, or another card's;
-# a FORMAT-REFUSED line in its log ends the sweep. With no defines the plain formatter is never built: no reformat.
+# write and refuses, writing nothing, with "FORMAT-REFUSED reason=<word>": unread when the CID is unread or reads as a
+# stuck line; the card table's own word (isp_rt_cards refusalToken(): never-format-row, never-format-psn, near-miss,
+# bad-crc, degenerate, bad-table) when the table's write gate refuses the CID; wrong-card when the CID carries another
+# serial number. A FORMAT-REFUSED line in its log, whatever its word, ends the sweep. With no defines the plain
+# formatter is never built: no reformat.
 _reformat_card() {
     local why="$1"
     local start end elapsed exit_code log clean ok spc console refusal

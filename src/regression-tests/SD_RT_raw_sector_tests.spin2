@@ -61,9 +61,11 @@
 ''   away from each of the five, and holds each of them to what it held then: each must read,
 ''   deliver a sector (a read that returns SUCCESS and leaves the buffer's fill fails), hold the
 ''   bytes it held before the first write, and hold none of this run's markers. The sweep of those
-''   one bit away must read at least as many sectors as clearing one set address bit names below
-''   the five, a count taken from the five's own addresses (aliasFloor()), so a sweep that read
-''   none cannot pass. It also reads the five a second way (CMD18). These checks are made once the
+''   one bit away must name exactly the sectors worked out from the five's own addresses by
+''   subtracting each set bit's weight and adding each clear bit's (aliasExpected()), those below
+''   the five and those above them, inside the card and outside the five, and read every one, so a
+''   sweep that named too few, too many, only one side, or none cannot pass. It also reads the five
+''   a second way (CMD18). These checks are made once the
 ''   status-check test (test 19) has made its writes (test 20), and again after the zeroing writes
 ''   that end the run (test 24), so a write of the five that landed on one of those sectors is
 ''   seen, whatever it carried, unless it wrote the very bytes the sector already held (zeros onto
@@ -181,11 +183,15 @@ CON
     ' a block a later read cannot mistake for any sector the suite wrote
     SENTINEL_FILL   = $A7
 
-    ' A refusal the driver makes before sending the card anything is a request the worker
-    ' answers at once, without a card command, in microseconds. A request sent to the card and
-    ' left to it waits on the card's own limits: 100 ms for a read of a high-capacity card (SD
-    ' Physical Layer Simplified Specification v9.10, 4.6.2.1), and for a write a busy of up to
-    ' 250 ms, or 500 ms on an SDXC card (4.6.2.2). So 5 ms separates a refusal from either.
+    ' The time a refusal of a sector past the card's end must return within. readSectorRaw() and
+    ' writeSectorRaw() document that refusal as made at once, before the card is sent anything:
+    ' the worker answers it without a card command, in microseconds, and this bound holds the
+    ' call to "at once". It does not tell a refusal the driver made from one the card made. A card
+    ' may report an out-of-range address in the R1 of the read or write command itself (SD
+    ' Physical Layer Simplified Specification v9.10, 4.20.3), which also arrives in microseconds,
+    ' and the 100 ms read timeout (4.6.2.1) and the 250 ms or 500 ms write busy (4.6.2.2) are the
+    ' longest a card may take, not how long it takes. What shows that nothing was sent is the
+    ' driver's count of SPI transfers (getRxCallCount()), which must not move across the call.
     REFUSAL_MS_MAX  = 5
 
     ' The out-of-reach probes' pin set, in a pin group with nothing attached on the rig
@@ -978,17 +984,18 @@ PRI outsideLba(idx) : lba | twin
             if scratchBase + SCRATCH_SECTORS +< verifiedSectors
                 lba := scratchBase + SCRATCH_SECTORS
 
-PRI snapshotOutside() : bOk | idx, bitIdx, alias, bApplies, status, bDelivered, nAliases, nFloor
+PRI snapshotOutside() : bOk | idx, bitIdx, alias, bApplies, status, bDelivered, nAliases, nApply, nExpected, nWrong
 ' Read and hash the sectors held outside the five before the first write: up to six (the MBR,
 ' the boot sector, the FAT1 sector with its twin when the volume keeps one, and the sectors
 ' either side of the five that lie in the card), then every sector one address bit away from
 ' each of the five (aliasOf()). Each alias read must deliver a sector (readDelivered()), so the
-' hash it is later held to is of the card's bytes and not of a fill, and the alias sectors taken
-' must be at least aliasFloor(), so a snapshot that named none is refused. Counts the held
-' sectors that read all zero, where a later write of zeros would leave nothing a read can see.
+' hash it is later held to is of the card's bytes and not of a fill, and aliasOf() must name the
+' very sectors aliasExpected() works out without it, as many as it counts and never none, so a
+' snapshot that named too few, too many, or none is refused. Counts the held sectors that read
+' all zero, where a later write of zeros would leave nothing a read can see.
 '
-' @returns bOk - every sector that applies was read, every alias read delivered a sector, and the
-'                alias sectors taken were at least aliasFloor()
+' @returns bOk - every sector that applies was read, every alias read delivered a sector, and
+'                aliasOf() named the sectors aliasExpected() gives, at least one, and each was taken
 ' @local idx - which held sector, then which of the five
 ' @local bitIdx - the address bit flipped
 ' @local alias - the sector one address bit away
@@ -996,14 +1003,18 @@ PRI snapshotOutside() : bOk | idx, bitIdx, alias, bApplies, status, bDelivered, 
 ' @local status - a read's status
 ' @local bDelivered - the alias read delivered a sector
 ' @local nAliases - alias sectors read and hashed
-' @local nFloor - the fewest alias sectors the five's addresses give (aliasFloor())
+' @local nApply - held sectors that apply to this volume and card
+' @local nExpected - the alias sectors the five's addresses give (aliasExpected())
+' @local nWrong - address bits where aliasOf() named another sector (aliasExpected())
 
     outTaken := 0
     outZero := 0
+    nApply := 0
     bOk := true
     repeat idx from 0 to OUT_COUNT - 1
         outLba[idx] := outsideLba(idx)
         if outLba[idx] <> -1                                                    ' -1 is "does not apply"; a sector at $8000_0000 or above is a sector
+            nApply++
             status := readPoisoned(outLba[idx], READ_POISON_A)
             if status == sd.SUCCESS
                 outHash[idx] := hashBlock(@read_buf)
@@ -1013,7 +1024,7 @@ PRI snapshotOutside() : bOk | idx, bitIdx, alias, bApplies, status, bDelivered, 
             else
                 bOk := false
                 utils.noteValues3(@"  OUTSIDE SECTOR NOT READ: item %u, LBA %u, status %d", idx, outLba[idx], status)
-    utils.noteValues3(@"  sectors held outside the five: %u of %u, taken before the first write (%u read all zero)", ones32(outTaken), OUT_COUNT, outZero)
+    utils.noteValues3(@"  sectors held outside the five: %u of the %u that apply, taken before the first write (%u read all zero)", ones32(outTaken), nApply, outZero)
     aliasZero := 0
     nAliases := 0
     repeat idx from 0 to SCRATCH_SECTORS - 1
@@ -1029,33 +1040,55 @@ PRI snapshotOutside() : bOk | idx, bitIdx, alias, bApplies, status, bDelivered, 
                 else
                     bOk := false
                     utils.noteValues5(@"  ALIAS NOT TAKEN: sector %u (bit %u of %u flipped), read status %d, delivered %d (0 after SUCCESS: the read left its fill)", alias, bitIdx, scratchBase + idx, status, bDelivered)
-    nFloor := aliasFloor()
-    utils.noteValues3(@"  sectors one address bit away from the five: %u taken before the first write (%u read all zero), at least %u expected", nAliases, aliasZero, nFloor)
-    if nFloor == 0 OR nAliases +< nFloor
+    nExpected, nWrong := aliasExpected()
+    utils.noteValues4(@"  sectors one address bit away from the five: %u taken before the first write (%u read all zero), %u expected, %u address bits where aliasOf() names another", nAliases, aliasZero, nExpected, nWrong)
+    if nExpected == 0 OR nWrong <> 0 OR nAliases <> nExpected
         bOk := false
-        utils.noteValues2(@"  ALIAS SNAPSHOT TOO SMALL: %u sectors taken, at least %u (and never 0) expected from the five's addresses", nAliases, nFloor)
+        utils.noteValues3(@"  ALIAS SNAPSHOT WRONG: %u sectors taken, %u (and never 0) expected from the five's addresses, %u address bits where aliasOf() names another", nAliases, nExpected, nWrong)
 
-PRI aliasFloor() : nFloor | idx, bitIdx, sector
-' The fewest sectors aliasOf() must name over the five, counted from their addresses alone:
-' for each of the five, the set bits of its address whose weight exceeds its offset in the five.
-' Clearing such a bit gives a sector below the address, so inside the card, and more than the
-' offset below it, so below the five. The five lie in the data area past its first cluster, so
-' the first of them is sector 4 or above; then the highest set bit of each weighs more than half
-' its address, so more than its offset, and each of the five gives at least one. The sweep and
-' the snapshot are held to this count, which does not come from aliasOf(): a fault there that
-' names too few sectors, or none, fails them.
+PRI aliasExpected() : nExpected, nWrong | idx, bitIdx, sector, weight, expect, bExpect, alias, bApplies
+' The sectors one address bit away from the five, worked out without aliasOf(), and a check of
+' aliasOf() against them. For each of the five and each address bit, a set bit is cleared by
+' subtracting its weight, giving a sector below, and a clear bit is set by adding it, giving a
+' sector above (no carry: the bit was clear). One below lies below the five when the weight
+' exceeds its offset in the five; one above lies above them when its offset plus the weight is
+' at least SCRATCH_SECTORS; either counts only when it lies inside the card (verifiedSectors).
+' aliasOf() uses an XOR and a range test instead. With nWrong 0, aliasOf() names exactly these
+' sectors, those below the five and those above them alike, and no other, so a sweep that read
+' nExpected sectors read every one of them. The five lie in the data area past its first
+' cluster, so the first of them is sector 4 or above; then the highest set bit of each weighs
+' more than half its address, so more than its offset, and each of the five gives at least one
+' below: nExpected is never 0 for five inside the card.
 '
-' @returns nFloor - that count
+' @returns nExpected - the sectors one address bit away that lie inside the card and outside the five
+' @returns nWrong - address bits where aliasOf() names another sector, names one where none
+'                   applies, or names none where one does
 ' @local idx - which of the five
 ' @local bitIdx - the address bit
 ' @local sector - the idx-th of the five
+' @local weight - the bit's weight
+' @local expect - the sector one bit away, by subtraction or addition
+' @local bExpect - it lies inside the card and outside the five
+' @local alias - the sector aliasOf() names
+' @local bApplies - aliasOf() says it applies
 
-    nFloor := 0
+    nExpected := 0
+    nWrong := 0
     repeat idx from 0 to SCRATCH_SECTORS - 1
         sector := scratchBase + idx
         repeat bitIdx from 0 to ADDRESS_BITS - 1
-            if (sector >> bitIdx) & 1 AND (1 << bitIdx) +> idx
-                nFloor++
+            weight := 1 << bitIdx
+            if sector & weight
+                expect := sector - weight
+                bExpect := weight +> idx AND expect +< verifiedSectors
+            else
+                expect := sector + weight
+                bExpect := weight +>= SCRATCH_SECTORS - idx AND expect +< verifiedSectors
+            if bExpect
+                nExpected++
+            alias, bApplies := aliasOf(idx, bitIdx)
+            if (bApplies <> 0) <> (bExpect <> 0) OR (bExpect AND alias <> expect)
+                nWrong++
 
 PRI noteScratchBefore() | idx, nHeld, nUnread, status
 ' Say how many of the five scratch sectors held anything but zeros before the first write. They
@@ -1837,7 +1870,7 @@ PRI testCardSize()
     utils.evaluateSubValue(drvSectors, @"cardSizeSectors() returns the capacity the CSD gives (sectors)", csdSectors)
     utils.showSubTestResults()
 
-PRI testWritesLanded(bSnapped) | nChanged, nHits, bMulti, nFloor
+PRI testWritesLanded(bSnapped) | nChanged, nHits, bMulti, nExpected, nWrong
 ' The five patterns were written and read back, each later write left each earlier sector alone,
 ' and the status-check test then rewrote pattern A's sector with pattern A: 15 writeSectorRaw()
 ' calls (three in each of its four resetSingleSites() fixtures, three of its own), 20 blocks on
@@ -1851,7 +1884,8 @@ PRI testWritesLanded(bSnapped) | nChanged, nHits, bMulti, nFloor
 '     that lie in the card), read before the first write, hold what they held;
 '   - every sector one address bit away from any of the five (aliasSweep()) could be read,
 '     delivered a sector, holds what it held before the first write, and holds none of this
-'     run's head or tail markers, and the sweep read at least aliasFloor() of them, never none;
+'     run's head or tail markers, and the sweep named and read exactly the sectors
+'     aliasExpected() works out without aliasOf(), below the five and above them, never none;
 '   - the five read by CMD18 (a command and transfer path of their own, though from the same
 '     addresses and through the same sector-to-address step) hold the patterns written.
 '
@@ -1859,19 +1893,20 @@ PRI testWritesLanded(bSnapped) | nChanged, nHits, bMulti, nFloor
 ' @local nChanged - held sectors that changed
 ' @local nHits - alias sectors holding this run's markers
 ' @local bMulti - the CMD18 read matched
-' @local nFloor - the fewest alias sectors the sweep must read (aliasFloor())
+' @local nExpected - the alias sectors the sweep must read (aliasExpected())
+' @local nWrong - address bits where aliasOf() named another sector (aliasExpected())
 
     nChanged := outsideChanged()
     nHits := aliasSweep()
     bMulti := multiBlockMatches(false)
-    nFloor := aliasFloor()
+    nExpected, nWrong := aliasExpected()
     utils.noteValues5(@"  alias sweep: %u sectors read, %u unreadable, %u left their fill, %u changed, %u holding this run's markers", aliasProbed, aliasReadFail, aliasUndelivered, aliasChanged, nHits)
-    utils.noteValue(@"  alias sweep: at least %u sectors expected from the five's addresses", nFloor)
+    utils.noteValues2(@"  alias sweep: %u sectors expected from the five's addresses, %u address bits where aliasOf() names another", nExpected, nWrong)
     utils.startTest(@"The writes landed only on the five sectors: no sector held outside them changed, none holds their markers, and CMD18 reads the same five")
     utils.setCheckCountPerTest(8)
     utils.evaluateSubBool(bSnapped, @"precondition: the sectors held outside the five were read before the first write", true)
     utils.evaluateSubValue(nChanged, @"the MBR, boot sector, FAT1 sector, its twin and the neighbours of the five, those that apply, are as they were (sectors changed)", 0)
-    utils.evaluateSubBool(nFloor > 0 AND aliasProbed +>= nFloor, @"the sweep read at least aliasFloor() sectors, the count the five's own addresses give, and not none", true)
+    utils.evaluateSubBool(nExpected > 0 AND nWrong == 0 AND aliasProbed == nExpected, @"the sweep named and read exactly the sectors one address bit away that the five's own addresses give (aliasExpected()), and not none", true)
     utils.evaluateSubValue(aliasReadFail, @"every sector one address bit away could be read (reads that failed)", 0)
     utils.evaluateSubValue(aliasUndelivered, @"every sweep read that returned SUCCESS delivered a sector (reads that left their fill)", 0)
     utils.evaluateSubValue(aliasChanged, @"every sector one address bit away holds what it held before the first write (sectors changed)", 0)
@@ -2107,7 +2142,8 @@ PRI testReadsPastEnd() | idx, lba, bArmed, bArmedAll, nApplied, nRefused, nErr, 
 ' driver's refusal, not the card's, for each of the sectors pastEndProbe() names:
 '   - the code is E_INVALID_PARAM and ERROR() carries it (armed first, for each);
 '   - nothing was sent: the driver's count of SPI byte transfers (getRxCallCount()) does not move;
-'   - it is at once: inside REFUSAL_MS_MAX, far below the card's own 100 ms read timeout;
+'     this check, not the timing, is what tells the driver's refusal from the card's;
+'   - it is at once, as documented: inside REFUSAL_MS_MAX;
 '   - the refused read leaves the buffer as it was given, and the guard zone is whole;
 '   - the card still reads afterwards.
 '
@@ -2285,7 +2321,7 @@ PRI noteLastSectorWrite(bWroteE)
     else
         utils.noteValues2(@"  the card's last sector (%u) is outside the verified free region (ends at %u): its write is not tested", verifiedSectors - 1, scratchBase + SCRATCH_SECTORS - 1)
 
-PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChanged, nHits, bMulti, nFloor
+PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChanged, nHits, bMulti, nExpected, nWrong
 ' Leave the five scratch sectors zero, not the patterns, and show it by a raw read of each. The
 ' five lie in clusters free by FAT1 and, when the volume keeps a second FAT, by its twin; what
 ' they held before the run was overwritten without being saved (noteScratchBefore() printed
@@ -2296,7 +2332,8 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
 ' testWritesLanded() made them after the pattern and status-check writes: the sectors held
 ' outside the five that apply (up to six) are as they were, and every sector one address bit
 ' away could be read, delivered a sector, holds what it held before the first write and holds
-' none of this run's markers, the sweep read at least aliasFloor() of them and never none, and
+' none of this run's markers, the sweep named and read exactly the sectors aliasExpected() gives
+' and never none, and
 ' the five read by CMD18 hold zeros. A zeroing block carries no marker, so what shows one that
 ' landed on a held sector is that sector's change from its bytes before the first write. A
 ' sector that already held only zeros shows no change from a zero write, so for those the check
@@ -2311,7 +2348,8 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
 ' @local nChanged - held sectors that changed
 ' @local nHits - alias sectors holding this run's markers
 ' @local bMulti - the CMD18 read of the five held zeros
-' @local nFloor - the fewest alias sectors the sweep must read (aliasFloor())
+' @local nExpected - the alias sectors the sweep must read (aliasExpected())
+' @local nWrong - address bits where aliasOf() named another sector (aliasExpected())
 
     bytefill(@write_buf, 0, BLOCK_BYTES)
     nWriteFailed := 0
@@ -2327,16 +2365,16 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
     nChanged := outsideChanged()
     nHits := aliasSweep()
     bMulti := multiBlockMatches(true)
-    nFloor := aliasFloor()
+    nExpected, nWrong := aliasExpected()
     utils.noteValues5(@"  alias sweep after zeroing: %u sectors read, %u unreadable, %u left their fill, %u changed, %u holding this run's markers", aliasProbed, aliasReadFail, aliasUndelivered, aliasChanged, nHits)
-    utils.noteValue(@"  alias sweep after zeroing: at least %u sectors expected from the five's addresses", nFloor)
+    utils.noteValues2(@"  alias sweep after zeroing: %u sectors expected from the five's addresses, %u address bits where aliasOf() names another", nExpected, nWrong)
     utils.noteValues4(@"  held sectors that read all zero before the first write, where a zero write shows no change: %u of the %u around the five, %u of the %u one address bit away", outZero, ones32(outTaken), aliasZero, aliasProbed)
     utils.startTest(@"The five scratch sectors are left zero, and after the zeroing no sector held outside them has changed")
     utils.setCheckCountPerTest(9)
     utils.evaluateSubValue(nWriteFailed, @"every zeroing write returns SUCCESS (writes that did not)", 0)
     utils.evaluateSubValue(nNotZero, @"every scratch sector reads back all zero (sectors that did not)", 0)
     utils.evaluateSubValue(nChanged, @"after the zeroing, the MBR, boot sector, FAT1 sector, its twin and the neighbours of the five, those that apply, are as they were (sectors changed)", 0)
-    utils.evaluateSubBool(nFloor > 0 AND aliasProbed +>= nFloor, @"after the zeroing, the sweep read at least aliasFloor() sectors, the count the five's own addresses give, and not none", true)
+    utils.evaluateSubBool(nExpected > 0 AND nWrong == 0 AND aliasProbed == nExpected, @"after the zeroing, the sweep named and read exactly the sectors one address bit away that the five's own addresses give (aliasExpected()), and not none", true)
     utils.evaluateSubValue(aliasReadFail, @"after the zeroing, every sector one address bit away could be read (reads that failed)", 0)
     utils.evaluateSubValue(aliasUndelivered, @"every sweep read that returned SUCCESS delivered a sector (reads that left their fill)", 0)
     utils.evaluateSubValue(aliasChanged, @"every sector one address bit away holds what it held before the first write (sectors changed)", 0)

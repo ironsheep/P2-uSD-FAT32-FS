@@ -42,16 +42,22 @@ says (FLOOR, which the table's never-format-psn rule already gives while the tab
 --expect-psn a permitted CID is refused unless its bytes 9-12 equal the serial number the caller was given (PSN-JOIN).
 Each refusal has its own wording.
 
-With --step1 the transcript must be a COMPLETE cold identify: an IDENTIFY-RESULT line with answers=1, an ID-READ line
-whose mid_match is 1 (this read's manufacturer ID, CID byte 0, equals the one the driver holds from init; mid_match=0,
+With --step1 the transcript is REFUSED (exit 1, READ-FAILED) when it holds a CID-READ line (the CID read failed) or an
+ID-READ line on which any status of cid, scr, csd, sdstatus, sector0 or vbr is non-zero, absent or not a number (vbr=skipped
+is not a failure; catalog_generate.id_read_failures() owns the rule). It must be a COMPLETE cold identify: an IDENTIFY-RESULT
+line with answers=1, an ID-READ line (without one the identify cannot be judged, exit 2) whose mid_match is 1 (this read's manufacturer ID, CID byte 0, equals the one the driver holds from init; mid_match=0,
 a different ID or a failed read here, is refused). When init could not read the CID the driver holds 0, so mid_match=0
 also refuses that init for every card but one whose manufacturer ID is $00: such a card shows mid_match=1 either way,
 and mid_match does not show that its init read the CID (the driver exposes nothing that does). Its identity does not
-rest on that: the PSN judged here is this read's own CRC-checked CID, and a manufacturer ID of $00 is permitted only
-by an exact MAY_FORMAT row. Then 'instrument ok', a STOP line with status 0 and crc_on_after_stop=0,
-no truncated line, and a serial number printed as exactly 8 hex digits wherever it is printed. crc_on_after_stop=0 is
-the state the stop asks for: the driver records a CMD59(0) that the card took, and one that the card refused, as off;
-only a CMD59(0) that drew no reply leaves 1. A transcript that lacks any of this cannot be judged.
+rest on that: the PSN judged here is this read's own CID, and a manufacturer ID of $00 is permitted only
+by a MAY_FORMAT row equal to it in all 16 bytes. Then 'instrument ok', a STOP line with status 0 and crc_on_after_stop=0,
+no truncated line, and a serial number printed as exactly 8 hex digits wherever it is printed. crc_on_after_stop is the
+driver's record of the card's command-CRC checking, and 0 is the state the stop asks for: the card took stop()'s
+CMD59(0) with a clean reply, or checking was already recorded off. A card that refuses a command does not execute it
+and keeps its state (Physical Layer 4.6.1), and the driver keeps its record as it was, so 1 is any of: the CMD59(0)
+refused, on its CRC-7 or with an illegal-command, address or parameter bit; the CMD59(0) unanswered; or, with checking
+recorded on, the worker already stopped, so that stop() sent the card nothing. A transcript that lacks any of this
+cannot be judged.
 
 --same-as compares the log with the cold identify's transcript, and FAILS CLOSED: the log must carry a REG-CID line
 whose 16 bytes equal the cold CID's, and every serial number it prints (L1, CATALOG-CARD, CARD:) must equal the cold
@@ -292,6 +298,13 @@ def step1_problem(path):
         parsed = cg.parse_log(path)
     except OSError as err:
         return UNJUDGED, "cannot read %s: %s" % (path, err)
+    for line in parsed["lines"]:
+        if line.startswith("CID-READ:"):
+            return REFUSE, "READ-FAILED: the identify's CID read failed (%s): the card is not shown to have answered" % line
+    failed = cg.id_read_failures(parsed)
+    if failed:
+        return REFUSE, ("READ-FAILED: the ID-READ line shows %s: a read of the card failed or is not shown to have "
+                        "succeeded" % ", ".join(failed))
     result = parsed.get("identify_result")
     if result is None:
         return UNJUDGED, "no IDENTIFY-RESULT line: the identify did not run to its end"
@@ -305,16 +318,19 @@ def step1_problem(path):
     if stop.get("status") != 0:
         return UNJUDGED, "STOP: status=%s, not 0" % stop.get("status")
     if stop.get("crc_on_after_stop") != 0:
-        return UNJUDGED, ("STOP: crc_on_after_stop=%s, not 0: the driver's CMD59(0) drew no reply, so whether the card "
-                          "still checks command CRC is not known" % stop.get("crc_on_after_stop"))
+        return UNJUDGED, ("STOP: crc_on_after_stop=%s, not 0: the card may still check command CRC, because stop()'s "
+                          "CMD59(0) was refused (on its CRC-7 or with an illegal-command, address or parameter bit) or drew "
+                          "no reply, or the worker had already stopped and stop() sent the card nothing"
+                          % stop.get("crc_on_after_stop"))
     if parsed.get("truncated"):
         return UNJUDGED, "a machine line hit the buffer cap (a *-TRUNCATED line)"
     idr = parsed.get("id_read")
     if idr is None:
-        return UNJUDGED, "no ID-READ line: whether the manufacturer ID init read matches the CID is not stated"
+        return UNJUDGED, "no ID-READ line: whether this read's manufacturer ID is the one the driver holds from init is not stated"
     if idr.get("mid_match") == 0:
         return REFUSE, ("MID-MATCH: mid_match=0: the CID's byte 0 read here is not the manufacturer ID the driver holds "
-                        "from init (a different ID, or init could not read the CID and holds 0)")
+                        "from init (a different ID, init could not read the CID and holds 0, or this identify's own CID "
+                        "read failed)")
     if idr.get("mid_match") != 1:
         return UNJUDGED, "ID-READ mid_match is %r" % idr.get("mid_match")
     for where, raw, valid, _ in printed_psns(parsed):

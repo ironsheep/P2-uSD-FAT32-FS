@@ -14,8 +14,8 @@
 '' A test-side table. A suite reads the card's 16 raw CID bytes (the driver's readCIDRaw()), asks
 '' findCard() for the card's entry, and asks the entry what the card is known to do: whether it
 '' checks command CRC-7, whether its data CRC is real or a dummy, whether CMD23 works in SPI mode,
-'' whether it switches to high speed, its card class, whether it is known to garble its replies to
-'' CMD12, and whether it may be written. The driver's probe is then checked against that answer; it
+'' whether it switches to high speed, its card class, whether it is known to garble its reply to the
+'' CMD12 that stops a multi-block read, and whether it may be written. The driver's probe is then checked against that answer; it
 '' never chooses the answer.
 ''
 '' A CARD THE TABLE DOES NOT KNOW answers EXPECT_UNKNOWN to every capability question and
@@ -57,7 +57,9 @@
 '' twin's key (byte 11 $0F against $0E, one bit; byte 12 $14 against $2F, five). shadowedRows()
 '' counts the MAY_FORMAT entries of this table whose own card the gate refuses, by this rule or any
 '' other, and shadowedRowsIn() those of any table; the apparatus holds the first to none, and the
-'' second to one for each table it builds with one such entry.
+'' second to one for each table it builds with one such entry. A table the gate cannot trust
+'' shadows every MAY_FORMAT entry it holds (TABLE_ROWS, 8, for this table with no never-format
+'' row; 6 for a table one byte short of whole), and a table with no whole record shadows none.
 '' tools/test_card_gate.py holds every catalog card that may be written outside the distance, and
 '' tools/card_gate.py applies the same distance on the host.
 ''
@@ -81,13 +83,14 @@
 '' WHAT A SUITE STATES OF THE CARD. needsMasks() turns an entry's answers into the two masks
 '' isp_rt_utilities noteCard() takes: a definite YES sets the capability's bit in has, a definite
 '' NO in lacks, and UNKNOWN in neither. The CMD12 column is not one of the codes noteCard() takes,
-'' so it is in neither mask: a suite reads it with cmd12Garbled() and isYes() itself.
+'' so it is in neither mask: a suite reads it with cmd12Garbled(), isYes() and isNo() itself.
 ''
 '' NOT RUN. A limb that needs an expectation is NOT RUN (isp_rt_utilities recordNotRun()) where
 '' the table holds EXPECT_UNKNOWN for that question: for a card the table does not know, and for a
 '' column of a known card that no source states yet (an entry's comment says which). Where the
 '' table holds YES or NO, skipping that limb is a failure. A caller asks isYes() or isNo(), never
-'' compares the three-valued answer to one constant, so UNKNOWN is never read as NO.
+'' compares the three-valued answer to one constant, so UNKNOWN is never read as NO. The rule holds
+'' for every column, the CMD12 column included.
 ''
 '' THE KEY. CID bytes 0 to 14, in the order readCIDRaw() delivers them: the manufacturer ID (byte
 '' 0), the OEM ID (1-2), the product name (3-7), the product revision (8), the serial number (9-12)
@@ -134,15 +137,26 @@
 ''                 1; bit 1 is High-Speed), not from the driver's verdict.
 ''   class ....... From the card's own registers (OCR CCS bit, CSD capacity), as its card page
 ''                 under DOCs/cards/ or a log decodes them.
-''   CMD12 garbled NO for every compliant card, from the specification: Table 7-3 "Commands and
+''   CMD12 garbled Whether the card garbles its reply to the CMD12 that stops a multi-block READ.
+''                 NO for every compliant card, from the specification: Table 7-3 "Commands and
 ''                 Arguments" (page 297) gives CMD12, STOP_TRANSMISSION, the response R1b in SPI
-''                 mode, so a compliant card answers the stop of a multi-block read, and the stop
-''                 of a refused multi-block write block, with an R1 the driver reads clean. A card
-''                 whose reply to CMD12 the driver cannot read (a multi-block read ending on
-''                 failure path 5, a refused write's stop ending WSC_UNCONFIRMED) departs from it
-''                 and is listed YES only with a captured log showing it. A suite accepts those
-''                 two outcomes as the card's only on a card listed YES; on any other card the
-''                 table holds they are failures.
+''                 mode, and says it "Forces the card to stop transmission in Multiple Block Read
+''                 Operation", so a compliant card answers that stop with an R1 the driver reads
+''                 clean. A card whose reply to it the driver cannot read (a multi-block read
+''                 ending on failure path 5) departs from it and is listed YES only with a
+''                 captured log showing it. The column says nothing of the CMD12 that stops a
+''                 refused multi-block write block (section 7.3.3.1, page 305: on a CRC or write
+''                 error "the host shall stop the data transmission using CMD12"): a card that
+''                 confirms that stop may answer an R1 or hold the line busy, and what a card still
+''                 in the write's data phase does with the frame the specification does not
+''                 define. The counterfeit entries hold UNKNOWN. A suite that holds a read's own
+''                 stop to the card (SD_RT_multiblock_tests) reads the column as every other: a
+''                 read on path 5 is the card's own outcome on a card listed YES and a failure on
+''                 one listed NO, and a limb that needs a clean read stop is NOT RUN where the
+''                 table holds UNKNOWN, for a card the table holds as for one it does not know
+''                 (NOT RUN above). A stop that follows a fault a suite injected itself is not
+''                 the card's own answer and is not judged by this column
+''                 (SD_RT_error_injection_tests accepts it on any card).
 ''   never format  NEVER WRITTEN, of any kind. NEVER_FORMAT means no write of any kind to the card:
 ''                 no format, no raw sector write, no file, no erase. Only MAY_FORMAT, the explicit
 ''                 permit, allows a write; any other byte, zero included, forbids it. The permit
@@ -239,8 +253,8 @@ CON
   ' cardClass(). UNKNOWN is the zero value.
   CLASS_UNKNOWN     = 0
   CLASS_SDSC        = 1       ' CSD v1.0, byte addressing
-  CLASS_SDHC        = 2       ' CSD v2.0, up to 32 GB
-  CLASS_SDXC        = 3       ' CSD v2.0, above 32 GB
+  CLASS_SDHC        = 2       ' CSD v2.0, C_SIZE up to $00_FF5F (below 67,108,864 sectors)
+  CLASS_SDXC        = 3       ' CSD v2.0, C_SIZE from $00_FFFF (67,108,864 sectors and up, Part 1 5.3.3)
 
   ' CID byte offsets (readCIDRaw() order, most significant byte first)
   CID_MID           = 0
@@ -664,9 +678,10 @@ PUB highSpeed(index) : expect
     expect := answer(index, REC_HIGH_SPEED)
 
 PUB cmd12Garbled(index) : expect
-'' Whether the card is known to garble its replies to CMD12: a multi-block read whose stop the
-'' driver could not read (failure path 5), or a refused multi-block write block whose stop it could
-'' not confirm (WSC_UNCONFIRMED), is that card's outcome only where this answers YES
+'' Whether the card is known to garble its reply to the CMD12 that stops a multi-block read: a read
+'' whose stop the driver could not read (failure path 5) is that card's outcome only where this
+'' answers YES, and a failure where it answers NO. The stop of a refused multi-block write block is
+'' not this column's (see CMD12 garbled in the header).
 ''
 '' @param index - a findCard() result
 '' @returns expect - EXPECT_YES, EXPECT_NO, or EXPECT_UNKNOWN for CARD_UNKNOWN

@@ -360,7 +360,7 @@ The project supports three Spin2 compilers. Each handles flag propagation differ
 |----------|----------------|------------------|
 | **Spin Tools IDE** (not verified for 1.8) | `__SPINTOOLS__` | `#define` is documented to propagate to child objects |
 | **flexspin** | `__FLEXSPIN__` | Requires both `#define` and `#pragma exportdef` |
-| **pnut-ts** | *(neither defined)* | Requires both `#define` and `#pragma exportdef` (case insensitive) |
+| **pnut-ts** | *(neither defined)* | `#pragma exportdef` alone propagates; add `#define` only if the file itself tests the flag (case insensitive) |
 
 > **DRAFT for the 1.8 release notes (charter §7.5 step 10; rewrite when the sealed build is known):** v1.8.0 is
 > certified on hardware with pnut-ts. flexspin is compile-checked and not run on hardware. *(Holds only once the
