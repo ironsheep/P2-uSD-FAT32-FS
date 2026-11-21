@@ -6,23 +6,25 @@
 
 The audit utility is the **read-only mode of the fsck engine**. It runs the same four-pass scan as `SD_FAT32_fsck.spin2` — itemized boot-sector checks, structural integrity, directory and chain validation with lost-cluster detection, and FAT sync with free count — and reports every problem the repair run would fix, but writes nothing to the card. Use it to verify filesystem integrity after testing, before deployment, or to diagnose a card that will not mount.
 
-`SD_FAT32_audit.spin2` is a thin wrapper. It calls `startAudit()` on `isp_fsck_utility`, pumps the utility's output strings to `debug()` until the utility cog reports it is done, stops the utility, waits 500 ms so the last line (`STATUS:`) is not cut off by the headless terminal's shutdown, and then emits `END_SESSION`. All of the checking lives in `isp_fsck_utility.spin2`, which serves both modes.
+`SD_FAT32_audit.spin2` is a thin wrapper. It calls `startAudit()` on `isp_fsck_utility`, pumps the utility's output strings to `debug()` until the utility cog reports it is done, stops the utility, waits 500 ms so the last line (`STATUS:`) is not cut off by the headless terminal's shutdown, and then emits `END_SESSION`. A run that shows no output line and reads no sector for 60 seconds is asked to stop (`requestStop()`), and its closing lines are still shown; one that does not stop within 5 more seconds is halted, and the wrapper prints `=== AUDIT COMPLETE ===` and `STATUS: ERRORS REMAIN` itself. All of the checking lives in `isp_fsck_utility.spin2`, which serves both modes.
 
 This document covers what is specific to audit mode. **The mechanics of the passes — the cluster bitmap, windowing, chain validation, the FAT cache, geometry extraction and timing — are described once, in [SD-FAT32-FSCK-THEORY.md](SD-FAT32-FSCK-THEORY.md), and are not repeated here.**
 
 ## Design Philosophy
 
-The audit is read-only by construction, not by convention. `startAudit()` selects `MODE_AUDIT`, which sets a `dryRun` flag, and every sector write in the engine goes through one routine, `doRepairWrite()`. In dry-run mode that routine returns "written" without touching the card. The FAT cache flush (`flushFAT()`) goes through the same routine, so even the FAT-entry repairs of pass 2 and pass 3 cannot reach the card. Only the in-memory cache is altered in audit mode.
+The audit is read-only by construction, not by convention. `startAudit()` selects `MODE_AUDIT`, which sets a `dryRun` flag, and every sector write in the engine goes through one routine, `doRepairWrite()`. In dry-run mode that routine returns "written" without touching the card, and the FAT writes (`writeFatPair()`) return before reaching it.
+
+**The audit predicts the fsck run.** A FAT cell change a repair would make is held in a small table of simulated cells (64) instead of the FAT cache, and every FAT read of the later passes consults it, so they see what fsck would have written: pass 1's root cell, and pass 2's chain ends. Pass 3's freed clusters are counted, and pass 4 adds them, and the table's own changes, to the free count it predicts. A run whose simulated changes exceed the table says, in a `[NOTE]`, that what it predicts past that point is partial. The FAT cache itself is never altered by a simulated repair, so no later read loses one when the cache is refilled.
 
 A second single choke point, `repairTag()`, keeps the wording honest. Each finding names the *problem*, and the tag in front of it is `repaired` in fsck mode and `needs repair` in audit mode, so the same finding reads `needs repair: 2 lost clusters` under audit and `repaired: 2 lost clusters` under fsck. A new repair site that formats its line with `repairTag()` gets the correct voice for free.
 
 The utility never calls `mount()`. It uses `initCardOnly()` and `readSectorRaw()`, bypassing the filesystem layer entirely, so it can examine a card whose filesystem is too damaged to mount. A consequence is that the audit says nothing about whether the driver's `mount()` would succeed.
 
-The utility runs in a temporary cog and owns the SPI pins while it runs, so a caller must `sd.stop()` the driver before `startAudit()` and re-mount after `stop()` on the utility.
+The utility runs in a temporary cog and owns the SPI pins while it runs, so a caller must `sd.stop()` the driver before `startAudit()` and re-mount after `stop()` on the utility. The utility stops the driver's worker at its end only when its own `initCardOnly()` started it; an init refused because a caller's session still runs (a volume mounted, a worker on other pins) leaves that session as it was. `SD_demo_shell`'s `audit` command unmounts a mounted volume first, and that unmount writes what the session left to write (open files' data and entries, FSInfo, FAT[1]'s state bits); the audit then reads the volume as the unmount left it.
 
 ## Run Sequence
 
-For a card the utility can initialize (`initCardOnly()` failing is reported as `FATAL: Cannot initialize card` together with the returned status code), the run is:
+For a card the utility can initialize, the run is:
 
 ```
 === FAT32 Filesystem Audit ===
@@ -30,15 +32,16 @@ Read-only -- nothing on this card is changed.
 Card: <sectors> sectors (<MB> MB)
 
 readGeometry()      MBR -> partition start, VBR -> geometry
+checkCardCapacity() the volume fits the card
 auditMBR()          5 itemized MBR checks
 auditVBR()          18 itemized VBR checks
-Pass 1              structural integrity
+Pass 1              FAT1 against FAT2, then structural integrity
 Pass 2 (+ pass 3)   directory walk, chain validation, lost clusters (per bitmap window)
-Pass 4              FAT1/FAT2 sync, free count
+Pass 4              FAT1/FAT2 after writes, free count and next-free hint
 summary             closing banner, totals and the status line
 ```
 
-If the MBR or VBR cannot be read, carries a bad signature, has a zero partition start, has a zero in a critical BPB field, declares other than one or two FATs, declares a sectors-per-FAT larger than any FAT32 table can have, or leaves no data region, `readGeometry()` reports an `ERROR:` or `FATAL: Cannot read filesystem geometry` line and the run ends there: nothing after the geometry can be located without it. A boot sector that describes more clusters than its FAT has cells for does not stop the run: `readGeometry()` reports it as an `ERROR:`, counts it, and measures the volume at the FAT's capacity so no pass reads past the table.
+Every run ends with the summary, its banner and a status line, whatever stopped it. `initCardOnly()` failing is reported as `FATAL: Cannot initialize card` together with the returned status code, counted as an error, and followed by the summary. If the MBR or VBR cannot be read, carries a bad signature, has a zero partition start, has a zero in a critical BPB field, declares other than one or two FATs, declares a sectors-per-FAT larger than any FAT32 table can have, or leaves no data region, `readGeometry()` reports an `ERROR:` line, the run prints `FATAL: the boot records could not be read, or describe no volume this tool checks`, runs no pass, and ends with the summary and `STATUS: ERRORS REMAIN`: nothing after the geometry can be located without it. A legal volume the driver does not support gets no `FATAL` line: it ends with the summary and `STATUS: UNSUPPORTED`. A boot sector that describes more clusters than its FAT has cells for does not stop the run: `readGeometry()` reports it as an `ERROR:`, counts it, and measures the volume at the FAT's capacity so no pass reads past the table. A volume that does not fit the card (partition start plus total sectors past the card's sector count), or a card whose size could not be read, is an error too, and fsck then writes nothing.
 
 ### Itemized MBR and VBR checks
 
@@ -97,25 +100,29 @@ The passes are the ones in [SD-FAT32-FSCK-THEORY.md](SD-FAT32-FSCK-THEORY.md). I
 
 | Pass | Finding reported as `needs repair` |
 |------|-------------------------------------|
-| 1 | Backup VBR (the sector `BPB_BkBootSec` names; none when it is 0) differs from the primary |
-| 1 | FSInfo (the sector `BPB_FSInfo` names) lead, structure or trailing signature wrong |
+| 1 | Backup VBR (the sector `BPB_BkBootSec` names; none when it is 0) differs from the primary in a field other than the geometry and FAT fields, or is absent (all zero, or no boot signature), and the primary passed every check |
+| 1 | FSInfo (the sector `BPB_FSInfo` names, when at least one signature is right or the sector is all zero) lead, structure or trailing signature wrong |
 | 1 | FAT[0] is not `$0FFFFF00` plus the BPB media byte; FAT[1] has a bit other than its clean-shutdown and no-disk-error bits clear (those two bits are volume state, not damage); the root cluster's FAT cell (the cluster the boot sector names, usually 2) is marked free |
-| 2 | A chain with a free or reserved next reference, or one that leaves the volume |
-| 2 | A chain that reaches a cluster marked bad: the chain would be ended at the cluster before it (also an error; the bad cluster stays marked bad) |
-| 2 | An end-of-directory marker with live entries stranded beyond it |
-| 2/3 | Lost clusters: allocated in the FAT, referenced by no directory entry |
-| 4 | FAT2 sectors that differ from FAT1 |
-| 4 | FSInfo free count that differs from the count taken from FAT1 |
+| 2 | A file's chain with a reserved next reference, a free one after its first cluster, or one that leaves the volume |
+| 2 | A file's chain that reaches a cluster marked bad: the chain would be ended at the cluster before it (also an error; the bad cluster stays marked bad) |
+| 2 | An end-of-directory marker with plausible entries, and nothing else, stranded beyond it (also an error) |
+| 2/3 | Lost clusters: allocated in the FAT, referenced by no directory entry, after a walk that read the whole tree |
+| 4 | FAT2 sectors that differ from FAT1 after the run's own FAT writes (fsck only: the audit writes no FAT) |
+| 4 | FSInfo free count that differs from the count taken from FAT1 (and the simulated repairs), or is above the volume's clusters; a next-free hint that names no cluster of the volume |
 
 When `BPB_ExtFlags` bit 7 is set the FAT is not mirrored: one FAT is live and the other is not a copy. The specification allows it, so the audit refuses the volume before pass 1 (see above) as unsupported, not as damaged: `BPB_ExtFlags $N -- FAT mirroring is disabled, which is legal; only a mirrored volume is checked`, with `[UNSUPPORTED]` and `STATUS: UNSUPPORTED`, and no error counted; no pass compares the FATs or reads the free count.
 
 FAT[0] is compared against the card's *actual* media byte from the BPB rather than a fixed `$F8`, because a volume formatted with media byte `$F0` carries `$0FFFFFF0` in FAT[0] legitimately.
 
-Other findings are errors or warnings, because neither engine repairs them: cross-linked clusters, a bad directory start cluster, a directory entry other than `..` with no first cluster, a subdirectory whose `.` does not name its own first cluster or whose `..` does not name its parent's first cluster (0 when the parent is the root), a file with a size but no cluster, a file of size 0 with a first cluster, a chain too short for its file's size, a chain longer than the safety limit, and a directory nested deeper than 16 levels (warning). A chain longer than its file's size needs, with a size above 0, is legal (a chain may be longer than the size needs) and is a `[NOTE]`, neither an error nor a warning. Fragmented files are counted and reported but are not a finding. The stranded-entry finding counts as both an error and a repair, so a run that reports it ends `ERRORS REMAIN`.
+Other findings are errors or warnings, because neither engine repairs them: FAT1 and FAT2 that differ before anything is written (the differing sectors are named, and fsck then writes nothing), cross-linked clusters, a directory chain that breaks, leaves the volume or reaches a bad cluster (a directory chain is never cut), an entry whose own first cell is free, a bad directory start cluster, a directory entry other than `..` with no first cluster, a subdirectory that does not begin with `.` and `..`, a subdirectory whose `.` does not name its own first cluster or whose `..` does not name its parent's first cluster (0 when the parent is the root), a file with a size but no cluster, a file of size 0 with a first cluster, a chain too short for its file's size, a chain longer than a directory or the volume can hold, a volume label (or an entry with both the directory and label bits, or a misplaced `.` or `..`) that names a cluster or a size, a short name with a character a short name may not hold, reserved attribute bits set, a directory entry with a size, long-name entries out of order, with a wrong checksum, orphaned, or naming a cluster, entries past an end-of-directory marker beside bytes that are not entries, an FSInfo sector that holds no FSInfo, and a volume that does not fit the card. Warnings: bytes past an end-of-directory marker that are not entries, and a directory nested deeper than 16 levels. A chain longer than its file's size needs, with a size above 0, is legal (a chain may be longer than the size needs) and is a `[NOTE]`, neither an error nor a warning; so is an FSInfo free count of `$FFFFFFFF` (not known), which fsck fills in. Fragmented files are counted and reported but are not a finding. The stranded-entry finding counts as both an error and a repair, so a run that reports it ends `ERRORS REMAIN`.
+
+Many of these leave part of the tree unread, and then no lost cluster is freed, in either mode; the clusters that look lost are a warning. The full list is *What Makes a Walk Incomplete* in [SD-FAT32-FSCK-THEORY.md](SD-FAT32-FSCK-THEORY.md).
+
+**Not checked:** duplicate short names in one directory, lower-case letters in a short name (they make an entry past an end-of-directory marker implausible, and are not otherwise reported), the MBR's CHS fields, the FSInfo copy beside the backup boot record, and the backup boot record's second and third sectors.
 
 ### Unreadable sectors
 
-An unreadable sector is never certified clean. `readOrFail()` reports `ERROR: Could not read sector N -- contents unknown` and counts an error, and the caller skips whatever it was about to conclude from that sector. Pass 4 withholds its sync verdict and does not report a free count when its FAT scan is aborted, so the run cannot end `CLEAN`. A FAT sector that could not be read is substituted with zeroes for walking purposes and flagged, so no chain is judged from the substitute.
+An unreadable sector is never certified clean. `readOrFail()` reports `ERROR: Could not read sector N -- contents unknown` and counts an error, and the caller skips whatever it was about to conclude from that sector. A FAT sector that cannot be read leaves the comparison of FAT1 and FAT2 unfinished, so fsck writes nothing; pass 4 withholds its sync verdict and does not report a free count, so the run cannot end `CLEAN`. A FAT sector that could not be read is substituted with zeroes for walking purposes and flagged, so no chain is judged from the substitute.
 
 ## Verdict and Summary
 
@@ -133,18 +140,19 @@ STATUS: REPAIRS NEEDED
 
 A `Fragmented files:` line follows `Directories:` when any file is fragmented.
 
-followed by one of four statuses, computed from the error count and the repair count:
+followed by one of five statuses, computed from the error count, the repair count and whether the walk read the whole tree:
 
 | Status | Condition |
 |--------|-----------|
-| `STATUS: CLEAN` | No errors and no repairs needed |
-| `STATUS: REPAIRS NEEDED` | No errors, but at least one repair would be made. The text says nothing was repaired and points to `SD_FAT32_fsck` |
+| `STATUS: CLEAN` | No errors, no repairs needed, and the whole tree walked |
+| `STATUS: REPAIRS NEEDED` | No errors and the whole tree walked, but at least one repair would be made. The text says nothing was repaired and points to `SD_FAT32_fsck` |
 | `STATUS: ERRORS REMAIN` | At least one error |
-| `STATUS: UNSUPPORTED` | The volume is legal but has a feature this driver does not support (one FAT, FAT mirroring disabled, other than 512 bytes per sector). Nothing was checked or changed. Printed in place of the summary, which a refused volume never reaches; no error is counted |
+| `STATUS: UNSUPPORTED` | The volume is legal but has a feature this driver does not support (one FAT, FAT mirroring disabled, other than 512 bytes per sector). Nothing was checked or changed; no error is counted |
+| `STATUS: INCOMPLETE` | No error, but part of the tree was not checked (a tree nested past 16 levels, bytes past an end-of-directory marker that are not entries, a stop the caller asked for), so nothing would be freed as lost. A warning says why |
 
-A run that cannot read or accept the boot record (the MBR or the VBR could not be read, or a boot signature is wrong) reports the error, counts it, checks nothing, and ends with `STATUS: ERRORS REMAIN`.
+Every run prints the banner and the summary before its status line: a card that could not be initialised, a boot record that cannot be read or accepted (the MBR or the VBR could not be read, or a boot signature is wrong; the error is counted, nothing is checked, and the status is `ERRORS REMAIN`) and a refused volume included. The stack guard of the utility's cog is checked first: a run that overran its stack counts that as an error, and the status follows from it.
 
-`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line. Every failed damage check counts its own error, and the summary counts one more if a check failed and no error or repair was counted, so a failed structural check can never end in `CLEAN`. A `[NOTE]` is in no count.
+`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`, and counts only repairs whose write read back as written. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line. Every failed damage check counts its own error, and the summary counts one more if a check failed and no error was counted, whatever repair was counted beside it, so a failed structural check can never end in `CLEAN` or `REPAIRS NEEDED`. A `[NOTE]` is in no count.
 
 ## Which Inconsistencies Are Benign
 
@@ -163,10 +171,14 @@ The audit's checks follow that ranking. It **accepts** `$0B` or `$0C`. It does n
 the MBR's CHS fields, which many tools leave unmaintained and the driver ignores.
 
 A backup-VBR mismatch is judged by WHAT differs:
-- **A geometry field differs** (bytes per sector, sectors per cluster, reserved sectors, number of FATs, sectors per
-  FAT, total sectors, root cluster, FSInfo sector, backup-boot sector, or hidden sectors). That is an error. Nothing
-  shows which copy is right, so fsck withholds every repair that run and writes nothing.
-- **Only a non-geometry field differs.** That is a repair the fsck utility makes ("needs repair: backup VBR out of
+- **The backup is absent**: every byte zero, or no boot signature. A volume can name a backup that was never written.
+  That is a repair ("needs repair: the backup boot sector is empty or has no boot signature"), made by copying the
+  primary only when the primary passed every boot-sector check.
+- **A geometry or FAT field differs** (bytes per sector, sectors per cluster, reserved sectors, number of FATs, sectors
+  per FAT, total sectors, root cluster, FSInfo sector, backup-boot sector, hidden sectors, `BPB_ExtFlags`, the media
+  byte, or the filesystem version). That is an error. Nothing shows which copy is right, so fsck withholds every
+  repair that run and writes nothing.
+- **Only another field differs.** That is a repair the fsck utility makes ("needs repair: backup VBR out of
   sync with the primary"), and the run finishes with `STATUS: REPAIRS NEEDED`. The fix copies the primary over the
   backup, and it is made only when the primary passed every boot-sector check.
 
@@ -176,10 +188,10 @@ The audit and FSCK are two front-ends over one engine. Everything the audit repo
 
 | Feature | Audit | FSCK |
 |---------|-------|------|
-| Modifies card | No | Yes, except a run that withholds its repairs: a boot sector that failed a check or disagrees with its backup in geometry, a cluster count the FAT cannot hold, or (for lost clusters only) a directory walk that could not finish |
+| Modifies card | No | Yes, except a run that withholds its repairs: a boot sector that failed a check or disagrees with its backup in geometry or FAT fields, a cluster count the FAT cannot hold, a volume that does not fit the card, FAT1 and FAT2 that differ or cannot both be read, or (for lost clusters only) a directory walk that could not finish |
 | Itemized MBR and VBR checks | Yes | Yes |
-| Passes 1 to 4 | Detect and report | Detect and repair |
-| FAT consistency | FAT1 against FAT2, every sector | FAT1 against FAT2, every sector; FAT2 rewritten from FAT1 |
+| Passes 1 to 4 | Detect and report | Detect and repair; every repaired sector read back |
+| FAT consistency | FAT1 against FAT2, every sector, before pass 1 | The same, and a difference withholds every repair; after the run's own FAT writes, a FAT2 sector that did not take its write is rewritten from FAT1 |
 | Walks directory tree | Yes | Yes |
 | Detects lost clusters and cross-links | Yes | Yes (lost clusters freed; cross-links reported, not untangled) |
 | Free count against FSInfo | Reports | Corrects |
@@ -199,5 +211,9 @@ The audit and FSCK are two front-ends over one engine. Everything the audit repo
 | `startAudit(cs, mosi, miso, sck)` | Launch the read-only scan in a new cog; returns TRUE if the cog started |
 | `hasOutput()` / `getOutput()` | Poll the FIFO for the next output string (pointer, or 0 when empty) |
 | `isDone()` | TRUE when the cog has finished its work; drain remaining output before stopping |
+| `progress()` | Sectors the run has read or written so far: a caller that sees neither this nor the output move for a long time may give the run up |
 | `getResults(...)` | Copy pass, fail, repair, error, warning, directory and file counts to caller variables |
-| `stop()` | Stop the utility cog and the SD driver it started |
+| `requestStop()` | Ask the run to stop at its next safe point (between sectors, never between the FAT1 and FAT2 writes of one FAT sector); it writes and frees nothing more, and ends with its banner and status line |
+| `stop()` | Ask an unfinished run to stop and wait for it, discarding its lines; halt it after two seconds, never mid FAT sector pair, and stop the SD driver worker it started. A finished run has stopped its own worker, and nothing is stopped |
+
+A second `startAudit()` or `startFsck()` while a run is under way is refused (returns FALSE).

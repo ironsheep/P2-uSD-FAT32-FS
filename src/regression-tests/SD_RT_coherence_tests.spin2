@@ -91,14 +91,18 @@ CON
 ' Raw sector access for the oracle and the raw rewrite
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
@@ -109,6 +113,12 @@ OBJ
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format is not written
+
+VAR
+
+    BYTE    cidBuf[cards.CID_BYTES]             ' the card's CID, read raw before anything is written
+    BYTE    cidBuf_guard[16]
 
 CON { suite declaration }
 
@@ -123,6 +133,13 @@ CON { suite declaration }
   ' here is counted again from a transcript.
   EXPECT_TESTS         = 5
   EXPECT_FIXED_CHECKS  = 17
+
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores
+  ' of the tests that are not card-dependent. Only the worker-cog test scores by assertion (one
+  ' evaluateSingleValue()); every other test scores through its sub-check record, and the suite
+  ' makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 1
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
@@ -185,6 +202,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -197,7 +215,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -206,12 +224,14 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
-' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored.
+' the worker and returns the status of its own final unmount, which is SUCCESS once the closing
+' unmount() has run. It gives E_NOT_MOUNTED only for a worker that was running before unmount()
+' and is gone by the time stop() is called, so the body reads the worker's cog again just before
+' the call; the expected value never comes from stop()'s own answer. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -219,8 +239,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -238,6 +259,18 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
 
     ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle reads the card's geometry")
         return

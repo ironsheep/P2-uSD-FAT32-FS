@@ -7,28 +7,55 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 08 NOV 2026
-''   Updated.... 8 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' A test-side table. A suite reads the card's 16 raw CID bytes (the driver's readCIDRaw()), asks
 '' findCard() for the card's entry, and asks the entry what the card is known to do: whether it
 '' checks command CRC-7, whether its data CRC is real or a dummy, whether CMD23 works in SPI mode,
-'' whether it switches to high speed, its card class, and whether it may be formatted. The
-'' driver's probe is then checked against that answer; it never chooses the answer. A card the
-'' table does not know answers EXPECT_UNKNOWN to every question and "unknown" for its name. A
-'' limb that needs an expectation is NOT RUN (isp_rt_utilities recordNotRun()) only for a card
-'' the table does not know; for a card it knows, skipping that limb is a failure.
+'' whether it switches to high speed, its card class, and whether it may be written. The driver's
+'' probe is then checked against that answer; it never chooses the answer.
 ''
-'' THE KEY. Manufacturer ID, OEM ID, product name and product serial number: CID bytes 0, 1-2, 3-7
-'' and 9-12, byte 0 being the first byte readCIDRaw() delivers (the MID). The product revision and
-'' the manufacturing date are not part of the key.
+'' A CARD THE TABLE DOES NOT KNOW answers EXPECT_UNKNOWN to every capability question and
+'' "unknown" for its name. neverFormat() refuses (TRUE) when the table cannot be trusted (it holds
+'' no entry, its size is not a whole number of records, or no entry is never-format), when the card's
+'' identity cannot be established, or when it resembles a never-format card: a never-format entry
+'' (its key, bytes 0-14, whatever byte 15 is); a near miss of one (manufacturer ID, OEM ID and
+'' product name equal, the rest not); a buffer left zeroed or unread; a CID whose byte 15 fails its
+'' CRC-7 or end bit; a degenerate CID (bytes 0-14 all equal, or a manufacturer ID of $00 or $FF,
+'' which is what a floating or idle line reads and what a CRC-7 cannot catch). An EXACT MAY_FORMAT
+'' entry, one that equals the CID in all 16 bytes, byte 15 included, clears the CRC-7 rule and the
+'' manufacturer ID rule for that card, and never the bytes-all-equal rule, a never-format entry or
+'' a near miss of one. Every entry is consulted, and a never-format entry whose key is the CID's
+'' refuses wherever it stands. It answers FALSE for a correctly read CID (CRC-7 valid) that matches
+'' no never-format entry and is no near miss of one, known or not: every catalog card may be
+'' written except the never-format ones. Every other default is the safe value: EXPECT_UNKNOWN,
+'' CLASS_UNKNOWN and a never-format byte that is anything but MAY_FORMAT are all what a dropped,
+'' shifted or missing byte reads as.
+''
+'' NOT RUN. A limb that needs an expectation is NOT RUN (isp_rt_utilities recordNotRun()) where
+'' the table holds EXPECT_UNKNOWN for that question: for a card the table does not know, and for a
+'' column of a known card that no source states yet (an entry's comment says which). Where the
+'' table holds YES or NO, skipping that limb is a failure. A caller asks isYes() or isNo(), never
+'' compares the three-valued answer to one constant, so UNKNOWN is never read as NO.
+''
+'' THE KEY. CID bytes 0 to 14, in the order readCIDRaw() delivers them: the manufacturer ID (byte
+'' 0), the OEM ID (1-2), the product name (3-7), the product revision (8), the serial number (9-12)
+'' and the manufacturing date (13-14). Each entry holds the card's whole CID: the key, then byte 15,
+'' the CRC-7 and end bit, as that card stores it. A card that computes its CRC-7 stores
+'' (CRC-7 << 1) | 1, where the CRC-7 is computed over bytes 0 to 14 as SD Physical Layer Simplified
+'' Specification v9.10 (DOCs/Specs/) section 4.5 (page 93) defines it, G(x) = x^7 + x^3 + 1, 120
+'' protected bits. findCard() requires a CID's byte 15 to equal that value and all 16 bytes to equal
+'' an entry's; a CID that fails is a misread and finds no entry. A card that stores a byte 15 its key
+'' does not give (the counterfeits below store $00) is therefore never found, and every capability
+'' question answers for it as for an unknown card. Its entry is there for neverFormat(), which an
+'' exact match of all 16 bytes lets permit it; any other CID whose byte 15 fails is refused.
 ''
 '' WHERE EACH COLUMN COMES FROM. The source is the same for every entry unless the entry says
 '' otherwise. A value no source states is EXPECT_UNKNOWN, never a guess.
-''   command CRC . YES for every compliant card, from the specification: SD Physical Layer
-''                 Simplified Specification v9.10 (DOCs/Specs/), Table 7-2 "Command Classes in
-''                 SPI Mode" (pages 294-295) lists CMD59 as "Mandatory", class 0, and section
+''   command CRC . YES for every compliant card, from the specification: Table 7-2 "Command Classes
+''                 in SPI Mode" (pages 294-295) lists CMD59 as "Mandatory", class 0, and section
 ''                 7.2.2 (page 289) reads "The host can turn the CRC option on and off using the
 ''                 CRC_ON_OFF command (CMD59)". A compliant card therefore checks command CRC-7
 ''                 once CMD59 turns it on.
@@ -37,181 +64,300 @@
 ''                 standard CCITT polynomial x16+x12+x5+1" and "every transferred block has its
 ''                 suffix of 16-bit CRC". A card that sends a dummy CRC departs from the
 ''                 specification and is listed DATA_CRC_DUMMY only with a captured log showing it.
-''   CMD23 ....... NO in SPI mode for every compliant card, from the specification: Table 7-2
-''                 (pages 294-295) lists no CMD23, so CMD23 is not an SPI-mode command. The
-''                 SCR's CMD_SUPPORT bits describe SD mode only, so a card that advertises CMD23
-''                 there and refuses it in SPI mode is compliant.
-''   high speed .. From the card's own CMD6 switch-status bytes as a log recorded them. No log
-''                 on record carries those bytes for any entry yet, so each value here is
-''                 labelled "baseline: driver verdict", the driver's attemptHighSpeed() answer
-''                 on that card with an earlier build: a regression baseline, not an independent
-''                 truth. An entry with neither is EXPECT_UNKNOWN.
+''   CMD23 ....... MEASURED PER CARD, not derived. Table 7-3 "Commands and Arguments" (page 297)
+''                 lists CMD21 to CMD23 as "reserved" in SPI mode: the specification defines no
+''                 SPI-mode CMD23, so it neither requires a card to refuse it nor to accept it,
+''                 and cards differ (some accept it). Each entry's value is the driver's own CMD23
+''                 probe on that card (a real CMD23 answered R1 $00 or not; capability bit $02),
+''                 quoted from a log: a baseline, not an independent truth. The SCR's CMD_SUPPORT
+''                 bits describe SD mode only and say nothing of SPI mode.
+''   high speed .. From the card's own CMD6 switch-status bytes as a log recorded them. No log on
+''                 record carries those bytes for any entry yet, so each value here is labelled
+''                 "baseline: driver verdict", the driver's attemptHighSpeed() answer on that card
+''                 with an earlier build: a regression baseline, not an independent truth. An entry
+''                 with neither is EXPECT_UNKNOWN. EVERY BASELINE WAS TAKEN AT 350 MHz (sysclk,
+''                 the log's clkfreq or CATALOG-CARD sysclk), on the bench's first board, whose
+''                 hub RAM errs at that clock (measured 2026-11-10; every value here predates it).
+''                 The release's formal clock range ends at 320 MHz, and high speed was never
+''                 recorded at it. THE COLUMN IS OWED a measurement at 320 MHz on the second
+''                 board, read from the CMD6 switch-function status data (check mode, SD Physical
+''                 Layer Table 4-13, page 86, bits [415:400], the support bits of function group
+''                 1; bit 1 is High-Speed), not from the driver's verdict.
 ''   class ....... From the card's own registers (OCR CCS bit, CSD capacity), as its card page
 ''                 under DOCs/cards/ or a log decodes them.
-''   never format  From the project's standing rule for that physical card, quoted in the
-''                 entry. neverFormat() answers it from the card's CID.
+''   never format  NEVER WRITTEN, of any kind. NEVER_FORMAT means no write of any kind to the card:
+''                 no format, no raw sector write, no file, no erase. Only MAY_FORMAT, the explicit
+''                 permit, allows a write; any other byte, zero included, forbids it. The permit
+''                 is the project's standing rule, kept here because CLAUDE.md, the memory notes
+''                 and .claude/rig-state are not in a checkout. Stephen, 2026-09-12, widening a
+''                 grant of 2026-08-30: "all cards in the catalog can be formatted, with one
+''                 exception that is the one held back (64GB Gigasonte unmarked) - they are in the
+''                 catalog for this purpose". And the exception: "$0000_0E2F may be seated and
+''                 read, never formatted" (CLAUDE.md, Settled), narrowed on 2026-11-20 to out of the
+''                 1.8 release, read-only and not seated. Each MAY_FORMAT entry cites the rule and
+''                 the catalog's own listing of its PSN (tools/catalog_expect.json, scope full, no
+''                 never-format flag). neverFormat() answers from the card's CID.
+''
+'' BASELINE IDENTITY. The logs behind a "baseline: driver verdict" line print no CID, except where
+'' an entry says so. Their identity with the entry rests on time adjacency to a log that names the
+'' card (an identify log's PSN), until the suites print a card-table line (the card's name and the
+'' answers the table gives) in their own transcripts and a baseline is taken again with it.
 ''
 '' THE LOGS ARE NOT IN THE REPOSITORY. tools/logs/ is ignored by git (.gitignore "*/logs/"), and
-'' so is .claude/. Every log or rig-state line an entry relies on is therefore quoted beside it,
-'' so a checkout holds the evidence even where it does not hold the file.
+'' so is .claude/. Every log line an entry relies on is therefore quoted beside it, so a checkout
+'' holds the evidence even where it does not hold the file.
+''
+'' ADDING A ROW. Put its two BYTE lines before cardTableEnd (the CID's 16 bytes, then the six
+'' answers), and its name string, in the same position, before nameEnd. The count is derived from
+'' the table's size; the apparatus (apparatus/RT_apparatus_helpers.spin2) fails a table whose names
+'' do not match its rows, that repeats a key, or whose rows do not each find themselves.
 ''
 '' This object declares no driver and holds read-only DAT, so it is safe to declare anywhere and to
 '' call from any cog.
 ''
 '' =================================================================================================
 
+OBJ
+
+  ids : "isp_card_ids"                                          ' the one CRC-7
+
 CON
 
-  CARD_UNKNOWN      = -1      ' findCard() for a CID the table does not hold
+  CARD_UNKNOWN      = -1     ' findCard() for a CID the table does not hold
 
-  ' The answer to each capability question
-  EXPECT_NO         = 0
-  EXPECT_YES        = 1
-  EXPECT_UNKNOWN    = 2
+  ' The answer to each capability question. UNKNOWN is the zero value: a byte the table does not
+  ' hold, or a read of one that is not there, is never a definite answer.
+  EXPECT_UNKNOWN    = 0
+  EXPECT_NO         = 1
+  EXPECT_YES        = 2
 
   ' dataCrc(): the kind of CRC-16 the card sends after a data block on a read
   DATA_CRC_DUMMY    = EXPECT_NO     ' a fixed placeholder, the CW_NO_DATA_CRC kind of card
   DATA_CRC_REAL     = EXPECT_YES
 
-  ' cardClass()
-  CLASS_SDSC        = 0       ' CSD v1.0, byte addressing
-  CLASS_SDHC        = 1       ' CSD v2.0, up to 32 GB
-  CLASS_SDXC        = 2       ' CSD v2.0, above 32 GB
-  CLASS_UNKNOWN     = 3
+  ' cardClass(). UNKNOWN is the zero value.
+  CLASS_UNKNOWN     = 0
+  CLASS_SDSC        = 1       ' CSD v1.0, byte addressing
+  CLASS_SDHC        = 2       ' CSD v2.0, up to 32 GB
+  CLASS_SDXC        = 3       ' CSD v2.0, above 32 GB
 
   ' CID byte offsets (readCIDRaw() order, most significant byte first)
   CID_MID           = 0
   CID_OID           = 1       ' 2 bytes
   CID_PNM           = 3       ' 5 bytes
+  CID_PRV           = 8
   CID_PSN           = 9       ' 4 bytes
+  CID_MDT           = 13      ' 2 bytes: reserved nibble, year (since 2000), month
+  CID_CRC           = 15      ' CRC-7 in bits 7:1, end bit 1 in bit 0
+  CID_BYTES         = 16
+  CID_KEY_BYTES     = 15      ' bytes 0 to 14: the key, and the bytes the CRC-7 covers
 
-  ' The never-format column of a record
-  MAY_FORMAT        = 0
+  ' The never-format column of a record: NEVER_FORMAT means no write of any kind. Anything that is
+  ' not MAY_FORMAT forbids writing, the zero a missing byte reads as included.
+  MAY_FORMAT        = $A5
   NEVER_FORMAT      = 1
 
-  ' One table record: the 12 key bytes, then the six answers
-  REC_MID           = 0
-  REC_OID           = 1
-  REC_PNM           = 3
-  REC_PSN           = 8
-  REC_CMD_CRC       = 12
-  REC_DATA_CRC      = 13
-  REC_CMD23         = 14
-  REC_HIGH_SPEED    = 15
-  REC_CLASS         = 16
-  REC_NEVER_FORMAT  = 17
-  RECORD_BYTES      = 18
-
-  CARD_COUNT        = 4
+  ' One table record: the card's 16 CID bytes (the 15 key bytes, then byte 15 as the card stores
+  ' it), then the six answers
+  REC_KEY           = 0
+  REC_CID_CRC       = 15      ' CID byte 15, as the card stores it
+  REC_CMD_CRC       = 16
+  REC_DATA_CRC      = 17
+  REC_CMD23         = 18
+  REC_HIGH_SPEED    = 19
+  REC_CLASS         = 20
+  REC_NEVER_FORMAT  = 21
+  RECORD_BYTES      = 22
 
 DAT { the table }
 
   ' Each entry: the evidence for its key and for every value the column sources above leave to
   ' the card, then the record. A "baseline: driver verdict" line is the driver's own answer on
   ' that card with an earlier build, kept as a regression baseline: it agrees with the value
-  ' and does not set it, except in the high-speed column, which has no other source yet.
+  ' and does not set it, except in the high-speed and CMD23 columns, which have no other source.
 
   ' 0: Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB, VIOLET-marked, CARD-ID
-  '    $12_ASTC_2.0_00000F14_202306. One of the two rig cards (.claude/rig-state).
-  '    key ......... CID $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0F $14 $01 $76 $4D,
-  '                  DOCs/cards/gigastone-astc-64gb.md, Raw Registers
+  '    $12_ASTC_2.0_00000F14_202306. One of the two rig cards.
+  '    key ......... CID $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0F $14 $01 $76 $4D (full
+  '                  CID on record; its CRC-7 byte checks), DOCs/cards/gigastone-astc-64gb.md, Raw
+  '                  Registers
   '    command CRC . YES, the specification. Baseline: driver verdict, "command-CRC probe=1
   '                  capabilities=$08 warnings=$00",
   '                  tools/logs/SD_RT_crc_validation_tests_261106-222003.log
   '    data CRC .... REAL, the specification. Baseline: driver verdict, "warnings=$00"
   '                  (CW_NO_DATA_CRC clear), the same log; the card page says "Real-CRC card:
   '                  cardWarnings() = $00"
-  '    CMD23 ....... NO in SPI mode, the specification. Baseline: driver verdict, "Card
-  '                  capabilities: $08" then "CMD23: not supported in SPI mode",
-  '                  tools/logs/SD_RT_multiblock_tests_261106-221137.log. The SCR's byte 3 is
-  '                  $83, whose low bits list CMD23 among the commands the card supports in SD
-  '                  mode; the card page decodes that field as $00
+  '    CMD23 ....... NO, measured: "Card capabilities: $08" (bit $02 clear) then "CMD23: not
+  '                  supported in SPI mode",
+  '                  tools/logs/SD_RT_multiblock_tests_261106-221137.log:34-35. The SCR's byte 3
+  '                  is $83, whose low bits list CMD23 among the commands the card supports in SD
+  '                  mode; the card page decodes the card's CMD_SUPPORT field as $03
   '    high speed .. YES. Baseline: driver verdict, "attemptHighSpeed: -1 isHSActive: -1
-  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261106-221609.log; the card page
-  '                  records a benchmark at 43_750_000 Hz in high speed on 2026-08-26
+  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261106-221609.log, clkfreq
+  '                  350_000_000 (line 23); the card page records a benchmark at 43_750_000 Hz
+  '                  in high speed on 2026-08-26
   '    class ....... SDXC: OCR $C0FF_8000 (CCS set), 58 GB, the card page
-  '    never format  NO: the formattable roster, .claude/rig-state
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0000_0F14 with scope full and no never-format flag
   '    Those logs follow tools/logs/SD_card_identify_261106-220616.log, which names PSN $0000_0F14.
-  cardTable     BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $00, $00, $0F, $14
+  cardTable     BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
                 BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT
 
   ' 1: Gigastone 10x High Endurance 8GB MLC microSD HC I U1, CARD-ID $9F_00000_0.0_0001B9D5_202109.
-  '    The other rig card (.claude/rig-state).
-  '    key ......... CID $9F $54 $49 $30 $30 $30 $30 $30 $00 $00 $01 $B9 $D5 $01 $59 $93,
-  '                  DOCs/cards/gigastone-00000-8gb.md, Raw Registers
+  '    The other rig card.
+  '    key ......... CID $9F $54 $49 $30 $30 $30 $30 $30 $00 $00 $01 $B9 $D5 $01 $59 $93 (full
+  '                  CID on record; its CRC-7 byte checks), DOCs/cards/gigastone-00000-8gb.md,
+  '                  Raw Registers
   '    command CRC . YES, the specification. Baseline: driver verdict, "command-CRC probe=1
   '                  capabilities=$08 warnings=$00",
   '                  tools/logs/SD_RT_crc_validation_tests_261104-133843.log
   '    data CRC .... REAL, the specification. Baseline: driver verdict, "warnings=$00", the
   '                  same log
-  '    CMD23 ....... NO in SPI mode, the specification. Baseline: driver verdict, "Card
-  '                  capabilities: $08" then "CMD23: not supported in SPI mode",
-  '                  tools/logs/SD_RT_multiblock_tests_261104-132602.log. The SCR's byte 3 is
-  '                  $43, whose low bits list CMD23 in SD mode; the card page decodes that field
-  '                  as $00
+  '    CMD23 ....... NO, measured: "Card capabilities: $08" then "CMD23: not supported in SPI
+  '                  mode", tools/logs/SD_RT_multiblock_tests_261104-132602.log:37-38. The SCR's
+  '                  byte 3 is $43, whose low bits list CMD23 in SD mode; the card page decodes
+  '                  the card's CMD_SUPPORT field as $03
   '    high speed .. YES. Baseline: driver verdict, "attemptHighSpeed: -1 isHSActive: -1
-  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261104-132935.log
+  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261104-132935.log, clkfreq
+  '                  350_000_000 (line 26)
   '    class ....... SDHC: OCR $C0FF_8000 (CCS set), 7 GB, the card page
-  '    never format  NO: the formattable roster, .claude/rig-state
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0001_B9D5 with scope full and no never-format flag
   '    Those logs lie between tools/logs/SD_card_identify_261104-131914.log and
   '    SD_card_identify_261104-143409.log, both naming PSN $0001_B9D5.
-                BYTE    $9F, $54, $49, $30, $30, $30, $30, $30, $00, $01, $B9, $D5
+                BYTE    $9F, $54, $49, $30, $30, $30, $30, $30, $00, $00, $01, $B9, $D5, $01, $59, $93
                 BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, MAY_FORMAT
 
   ' 2: Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB, UNMARKED: the violet card's twin,
-  '    CARD-ID $12_ASTC_2.0_00000E2F_202306. It shares entry 0's MID, OID and product name and
-  '    differs in its serial number, PSN $0000_0E2F. No card page holds it yet: the violet card's
-  '    page says "Its unmarked twin is also retained and has no record yet".
-  '    key ......... CID $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0E $2F $01 $76 $A1, from
+  '    CARD-ID $12_ASTC_2.0_00000E2F_202306. It shares entry 0's MID, OID, product name and
+  '    revision and differs in its serial number, PSN $0000_0E2F. No card page holds it yet: the
+  '    violet card's page says "Its unmarked twin is also retained and has no record yet". NEVER
+  '    WRITTEN: out of the 1.8 release, read-only, not seated; every suite that writes refuses
+  '    it before its first write.
+  '    key ......... CID $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0E $2F $01 $76 $A1 (full
+  '                  CID on record; its CRC-7 byte checks), from
   '                  "CID: $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0E $2F $01 $76 $A1" and
   '                  "Gigastone OEM ASTC SDXC 64GB [FAT32] SD 6.x rev2.0 SN:$0000_0E2F 2023/06",
   '                  tools/logs/SD_card_characterize_260822-155415.log; the same 16 bytes on
   '                  "CID raw:" beside "SERIAL PSN=$0000_0E2F", tools/logs/
   '                  SD_performance_benchmark_260821-173643.log
   '    command CRC . YES, the specification. Agrees: "L4: command-CRC ENFORCES (probe=1);
-  '                  capabilities=$08, warnings=$00", tools/logs/SD_card_identify_260831-132050.log
+  '                  capabilities=$08, warnings=$00", tools/logs/SD_card_identify_260831-132050.log:25
   '    data CRC .... REAL, the specification. Agrees: "warnings=$00", the same line
-  '    CMD23 ....... NO in SPI mode, the specification
-  '    high speed .. UNKNOWN: no log on record carries this card's CMD6 switch-status bytes or a
-  '                  driver high-speed verdict on it
+  '    CMD23 ....... NO, measured: capabilities=$08 on the same line, bit $02 clear
+  '    high speed .. YES. Baseline: driver verdict, "[do_attempt_high_speed] VERIFIED - 50 MHz
+  '                  high-speed mode ACTIVE" (line 35), "Successfully switched to high-speed mode"
+  '                  (line 33) and "CATALOG-ROW: instr=census op=capability hs_ok=1 hs_err=0
+  '                  hs_active=1" (line 42), tools/logs/SD_card_census_260824-221359.log, whose
+  '                  CATALOG-CARD line names psn=$00000E2F and sysclk=350000000; the card page
+  '                  DOCs/internal-use/gigastone-astc-64gb-0E2F.md records 43750 kHz
   '    class ....... SDXC: "Gigastone OEM ASTC SDXC 58GB" on the "L1:" line,
   '                  tools/logs/SD_card_identify_260831-132050.log
-  '    never format  YES. The project's standing rule (CLAUDE.md, gitignored): "`$0000_0E2F` may
-  '                  be seated and read, never formatted"; .claude/rig-state: "Never: UNMARKED
-  '                  Gigastone $0000_0E2F"
-                BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $00, $00, $0E, $2F
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_UNKNOWN, CLASS_SDXC, NEVER_FORMAT
+  '    never format  NEVER: the standing rule's exception in the header, "$0000_0E2F may be seated
+  '                  and read, never formatted", and the 2026-11-20 ruling that the card is out of
+  '                  the 1.8 release, read-only and not seated
+                BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, NEVER_FORMAT
 
   ' 3: Lexar Red microSD XC A1 V30 U3 64GB, the unit in service, CARD-ID
   '    $AD_MSSD0_6.1_31899471_202411. Its card page, DOCs/cards/lexar-mssd0-64gb.md, lists the
   '    raw registers of a retired unit of the same model (PSN $3354_9024), so this key comes
   '    from a log of this unit.
-  '    key ......... CID $AD $4C $53 $4D $53 $53 $44 $30 $61 $31 $89 $94 $71 $71 $8B $7D, from
+  '    key ......... CID $AD $4C $53 $4D $53 $53 $44 $30 $61 $31 $89 $94 $71 $71 $8B $7D (full
+  '                  CID on record; its CRC-7 byte checks), from
   '                  "CID raw: $AD $4C $53 $4D $53 $53 $44 $30 $61 $31 $89 $94 $71 $71 $8B $7D"
   '                  beside "SERIAL PSN=$3189_9471", tools/logs/
   '                  SD_performance_benchmark_260821-230402.log
   '    command CRC . YES, the specification. Agrees: "L4: command-CRC ENFORCES (probe=1);
   '                  capabilities=$08, warnings=$00", tools/logs/SD_card_identify_261031-130737.log
   '    data CRC .... REAL, the specification. Agrees: "warnings=$00", the same line
-  '    CMD23 ....... NO in SPI mode, the specification. Baseline: driver verdict, "Card
-  '                  capabilities: $08" then "CMD23: not supported in SPI mode",
-  '                  tools/logs/SD_RT_multiblock_tests_261029-143607.log. The card page's SCR
-  '                  byte 3 is $87, whose low bits list CMD23 in SD mode
+  '    CMD23 ....... NO, measured: "Card capabilities: $08" then "CMD23: not supported in SPI
+  '                  mode", tools/logs/SD_RT_multiblock_tests_261029-143607.log:37-38. The card
+  '                  page's SCR byte 3 is $87, whose low bits list CMD23 in SD mode; the page
+  '                  decodes the CMD_SUPPORT field as $07 and says CMD23 is rejected in SPI mode
   '    high speed .. YES. Baseline: driver verdict, "attemptHighSpeed: -1 isHSActive: -1
-  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261029-143653.log, which follows
-  '                  "CID: MID=$AD PSN=$3189_9471", tools/logs/SD_RT_register_tests_261029-143630.log
+  '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261029-143653.log, clkfreq
+  '                  350_000_000 (line 26), which follows "CID: MID=$AD PSN=$3189_9471",
+  '                  tools/logs/SD_RT_register_tests_261029-143630.log
   '    class ....... SDXC: "Longsys/Lexar MSSD0 SDXC 58GB" on the "L1:" line,
   '                  tools/logs/SD_card_identify_261031-130737.log; OCR $C0FF_8000, the card page
-  '    never format  NO: .claude/rig-state names it on the roster, "red Lexar 64GB = $3189_9471"
-                BYTE    $AD, $4C, $53, $4D, $53, $53, $44, $30, $31, $89, $94, $71
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $3189_9471 with scope full and no never-format flag (the retired unit
+  '                  $3354_9024 is scope retired, and is not this row)
+                BYTE    $AD, $4C, $53, $4D, $53, $53, $44, $30, $61, $31, $89, $94, $71, $71, $8B, $7D
                 BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT
+
+  ' 4: Gigastone 10x High Endurance 16GB MLC microSD HC I U3 V30, CARD-ID
+  '    $00_SD16G_2.0_000003FB_202502. Its manufacturer ID is $00, which neverFormat() refuses for
+  '    a card no row names: this row names it.
+  '    key ......... CID $00 $34 $32 $53 $44 $31 $36 $47 $20 $00 $00 $03 $FB $01 $92 $D5 (full
+  '                  CID on record; its CRC-7 byte checks), DOCs/cards/gigastone-sd16g-16gb.md,
+  '                  Raw Registers, and tools/catalog_expect.json identify.cid for PSN $0000_03FB
+  '    command CRC . YES, the specification. The catalog's August row records warnings $00
+  '    data CRC .... REAL, the specification. The same row, warnings $00
+  '    CMD23 ....... NO, measured: the catalog's August row records the driver's CMD23 capability
+  '                  as 0 (caps_cmd23). The SCR's CMD_SUPPORT field is $03, which lists CMD23 in SD
+  '                  mode only
+  '    high speed .. YES. Baseline: driver verdict, the catalog's August row (hs_august yes); the
+  '                  card page records 43_750 kHz
+  '    class ....... SDHC: OCR $C0FF_8000 (CCS set), 15_238 MB, the card page
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0000_03FB with scope full and no never-format flag
+                BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, MAY_FORMAT
+
+  ' 5: "Lerdisk" 1 GB SDSC, a counterfeit (the twin of the Cloudisk "asdfg" cards), CARD-ID
+  '    $05_asdfg_2.2_000001F4_202512. It stores CID byte 15 as $00: no CRC-7, and an end bit of 0.
+  '    findCard() never finds it, so every capability question answers as for an unknown card; the
+  '    entry is here for neverFormat(), which an exact match of all 16 bytes lets permit the card.
+  '    key ......... CID $05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $00 $01 $F4 $01 $9C $00 (full
+  '                  CID on record; byte 15 is $00 where its CRC-7 and end bit would be $49),
+  '                  tools/catalog_expect.json identify.cid for PSN $0000_01F4
+  '    capabilities  UNKNOWN in every column: findCard() never answers this entry, so no value is
+  '                  read; catalog_expect.json flags the card counterfeit (its stated capacity is no
+  '                  evidence of its class) and dummy_crc
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0000_01F4 with scope full and no never-format flag
+                BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+
+  ' 6: "Cloudisk" 2 GB SDSC, a counterfeit (the twin of the Lerdisk "asdfg" card), CARD-ID
+  '    $05_asdfg_2.2_00001680_202511. It stores CID byte 15 as $00, as entry 5 does.
+  '    key ......... CID $05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $00 $16 $80 $01 $9B $00 (full
+  '                  CID on record; byte 15 is $00 where its CRC-7 and end bit would be $3F),
+  '                  tools/catalog_expect.json identify.cid for PSN $0000_1680
+  '    capabilities  UNKNOWN in every column, as entry 5
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0000_1680 with scope full and no never-format flag
+                BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+
+  ' 7: Cloudisk 2 GB SDSC, a counterfeit, the second unit, CARD-ID $05_asdfg_2.2_00019B39_202511.
+  '    It stores CID byte 15 as $00, as entry 5 does.
+  '    key ......... CID $05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $01 $9B $39 $01 $9B $00 (full
+  '                  CID on record; byte 15 is $00 where its CRC-7 and end bit would be $97),
+  '                  tools/catalog_expect.json identify.cid for PSN $0001_9B39
+  '    capabilities  UNKNOWN in every column, as entry 5
+  '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
+  '                  $0001_9B39 with scope full and no never-format flag
+                BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+  cardTableEnd
 
 DAT { names }
 
-  nameGigastone64   BYTE    "Gigastone Camera Plus 64GB (violet) $12_ASTC_2.0_00000F14_202306", 0
-  nameGigastone8    BYTE    "Gigastone High Endurance 8GB $9F_00000_0.0_0001B9D5_202109", 0
-  nameGigastone64U  BYTE    "Gigastone Camera Plus 64GB (unmarked, NEVER FORMAT) $12_ASTC_2.0_00000E2F_202306", 0
-  nameLexarRed      BYTE    "Lexar Red 64GB $AD_MSSD0_6.1_31899471_202411", 0
+  ' One name per entry, in the table's order, between nameFirst and nameEnd. cardName() walks them
+  ' by position, and nameCount() counts them so the apparatus can hold the count to the table's.
+  nameFirst         BYTE    "Gigastone Camera Plus 64GB (violet) $12_ASTC_2.0_00000F14_202306", 0
+                    BYTE    "Gigastone High Endurance 8GB $9F_00000_0.0_0001B9D5_202109", 0
+                    BYTE    "Gigastone Camera Plus 64GB (unmarked, NEVER WRITE) $12_ASTC_2.0_00000E2F_202306", 0
+                    BYTE    "Lexar Red 64GB $AD_MSSD0_6.1_31899471_202411", 0
+                    BYTE    "Gigastone High Endurance 16GB $00_SD16G_2.0_000003FB_202502", 0
+                    BYTE    "Lerdisk 1GB counterfeit (CID byte 15 $00) $05_asdfg_2.2_000001F4_202512", 0
+                    BYTE    "Cloudisk 2GB counterfeit (CID byte 15 $00) $05_asdfg_2.2_00001680_202511", 0
+                    BYTE    "Cloudisk 2GB counterfeit, 2nd unit (CID byte 15 $00) $05_asdfg_2.2_00019B39_202511", 0
+  nameEnd
+
   nameUnknown       BYTE    "unknown", 0
   textYes           BYTE    "yes", 0
   textNo            BYTE    "no", 0
@@ -222,40 +368,135 @@ PUB null()
 ''
 '' (Instantiate as an OBJ from a test suite and call the methods below)
 
-PUB findCard(pCid) : index | entry, pRec, idx
+PUB cardCount() : count
+'' How many entries the table holds, from its size
+''
+'' @returns count - the table's bytes divided by RECORD_BYTES; tableBytes() is a multiple of RECORD_BYTES
+
+    count := tableBytes() / RECORD_BYTES
+
+PUB tableBytes() : bytes
+'' The table's size in bytes, the distance between its first byte and cardTableEnd
+''
+'' @returns bytes - RECORD_BYTES times the number of entries
+
+    bytes := @cardTableEnd - @cardTable
+
+PUB tableAddress() : pTable
+'' Where the table's first byte is, so a test can copy it and damage the copy
+''
+'' @returns pTable - the address of the first record; tableBytes() bytes follow it
+
+    pTable := @cardTable
+
+PUB nameCount() : count | pName
+'' How many names the names list holds
+''
+'' @returns count - the zero-terminated strings between nameFirst and nameEnd
+
+    count := 0
+    pName := @nameFirst
+    repeat while pName < @nameEnd
+        count++
+        pName += strsize(pName) + 1
+
+PUB cidCrcByte(pCid) : crcByte
+'' The value CID byte 15 must hold: the CRC-7 of bytes 0 to 14, shifted left one, with the end bit set
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes (only bytes 0 to 14 are read)
+'' @returns crcByte - (CRC-7 << 1) | 1
+
+    crcByte := (ids.crc7(pCid, CID_KEY_BYTES) << 1) | 1
+
+PUB cidValid(pCid) : bOk
+'' Whether a CID's last byte is the CRC-7 and end bit its other bytes require
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
+'' @returns bOk - TRUE when byte 15 equals cidCrcByte(); FALSE for a misread CID and for a buffer left zeroed
+
+    bOk := BYTE[pCid][CID_CRC] == cidCrcByte(pCid)
+
+PUB rowCid(index, pDest)
+'' The 16-byte CID of an entry: its 15 key bytes and byte 15 as the entry stores it
+''
+'' @param index - an entry, 0 to cardCount() - 1; any other value fills pDest with zeros
+'' @param pDest - pointer to 16 bytes to fill
+
+    if index < 0 or index >= cardCount()
+        bytefill(pDest, 0, CID_BYTES)
+        return
+    bytemove(pDest, @cardTable + index * RECORD_BYTES + REC_KEY, CID_BYTES)
+
+PUB duplicateKeys() : pairs | rowA, rowB, idx, bSame, nEntries
+'' How many pairs of entries hold the same key
+''
+'' @returns pairs - 0 for a table whose keys are all different
+'' @local rowA - the first entry of a pair
+'' @local rowB - the second
+'' @local idx - the key byte being compared
+'' @local bSame - the two keys are equal so far
+'' @local nEntries - the entry count
+
+    pairs := 0
+    nEntries := cardCount()
+    if nEntries < 2
+        return
+    repeat rowA from 0 to nEntries - 2
+        repeat rowB from rowA + 1 to nEntries - 1
+            bSame := TRUE
+            repeat idx from 0 to CID_KEY_BYTES - 1
+                if BYTE[@cardTable][rowA * RECORD_BYTES + idx] <> BYTE[@cardTable][rowB * RECORD_BYTES + idx]
+                    bSame := FALSE
+                    quit
+            if bSame
+                pairs++
+
+PUB findCard(pCid) : index | entry, pRec, idx, nEntries
 '' The table entry of the card whose CID this is
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
-'' @returns index - the entry, 0 to CARD_COUNT - 1, or CARD_UNKNOWN
+'' @returns index - the entry, 0 to cardCount() - 1, or CARD_UNKNOWN: for a CID the table does not
+''                  hold, for a CID whose CRC-7 byte does not check (a misread, a buffer left
+''                  zeroed, or a card that stores a byte 15 its key does not give, whose entry is
+''                  therefore never found) and for an entry whose 16 CID bytes are not all equal.
+''                  The first of two equal keys would win; duplicateKeys() holds the table to none.
 '' @local entry - the entry being compared
 '' @local pRec - its record
-'' @local idx - byte of the key being compared
+'' @local idx - byte of the CID being compared
+'' @local nEntries - the entry count
 
     index := CARD_UNKNOWN
-    repeat entry from 0 to CARD_COUNT - 1
+    ifnot cidValid(pCid)
+        return
+    nEntries := cardCount()
+    if nEntries < 1
+        return
+    repeat entry from 0 to nEntries - 1
         pRec := @cardTable + entry * RECORD_BYTES
         index := entry
-        repeat idx from 0 to 7                                  ' MID, OID and PNM: CID bytes 0-7
-            if BYTE[pCid][CID_MID + idx] <> BYTE[pRec][REC_MID + idx]
+        repeat idx from 0 to CID_BYTES - 1                      ' MID, OID, PNM, PRV, PSN, MDT and the stored byte 15: CID bytes 0-15
+            if BYTE[pCid][idx] <> BYTE[pRec][REC_KEY + idx]
                 index := CARD_UNKNOWN
                 quit
         if index <> CARD_UNKNOWN
-            repeat idx from 0 to 3                              ' PSN: CID bytes 9-12
-                if BYTE[pCid][CID_PSN + idx] <> BYTE[pRec][REC_PSN + idx]
-                    index := CARD_UNKNOWN
-                    quit
-        if index <> CARD_UNKNOWN
             quit
 
-PUB cardName(index) : pName
+PUB cardName(index) : pName | idx
 '' The entry's name, with its CARD-ID
 ''
 '' @param index - a findCard() result
-'' @returns pName - pointer to a zero-terminated name; "unknown" for CARD_UNKNOWN
+'' @returns pName - pointer to a zero-terminated name; "unknown" for CARD_UNKNOWN and for an entry the names list does not reach
+'' @local idx - names passed over
 
-    if index < 0 or index >= CARD_COUNT
+    if index < 0 or index >= cardCount()
         return @nameUnknown
-    pName := lookupz(index : @nameGigastone64, @nameGigastone8, @nameGigastone64U, @nameLexarRed)
+    pName := @nameFirst
+    idx := index
+    repeat while idx > 0                                        ' step over one name per entry before this one
+        pName += strsize(pName) + 1
+        idx--
+    if pName >= @nameEnd
+        return @nameUnknown
 
 PUB commandCrc(index) : expect
 '' Whether the card checks command CRC-7 (it refuses a command whose CRC is wrong once CMD59 is on)
@@ -274,7 +515,7 @@ PUB dataCrc(index) : expect
     expect := answer(index, REC_DATA_CRC)
 
 PUB cmd23(index) : expect
-'' Whether CMD23 (SET_BLOCK_COUNT) works on the card in SPI mode
+'' Whether CMD23 (SET_BLOCK_COUNT) works on the card in SPI mode, as measured on that card
 ''
 '' @param index - a findCard() result
 '' @returns expect - EXPECT_YES, EXPECT_NO, or EXPECT_UNKNOWN for CARD_UNKNOWN
@@ -289,32 +530,133 @@ PUB highSpeed(index) : expect
 
     expect := answer(index, REC_HIGH_SPEED)
 
+PUB isYes(expect) : bYes
+'' Whether an answer is a definite yes
+''
+'' @param expect - a commandCrc(), dataCrc(), cmd23() or highSpeed() answer
+'' @returns bYes - TRUE only for EXPECT_YES; FALSE for NO and for UNKNOWN
+
+    bYes := expect == EXPECT_YES
+
+PUB isNo(expect) : bNo
+'' Whether an answer is a definite no
+''
+'' @param expect - a commandCrc(), dataCrc(), cmd23() or highSpeed() answer
+'' @returns bNo - TRUE only for EXPECT_NO; FALSE for YES and for UNKNOWN
+
+    bNo := expect == EXPECT_NO
+
 PUB cardClass(index) : cls
 '' The card's class
 ''
 '' @param index - a findCard() result
 '' @returns cls - CLASS_SDSC, CLASS_SDHC, CLASS_SDXC, or CLASS_UNKNOWN for CARD_UNKNOWN
 
-    if index < 0 or index >= CARD_COUNT
+    if index < 0 or index >= cardCount()
         return CLASS_UNKNOWN
     cls := BYTE[@cardTable + index * RECORD_BYTES][REC_CLASS]
 
-PUB neverFormat(pCid) : bNever | index
-'' Whether the card whose CID this is must never be formatted
+PUB neverFormat(pCid) : bNever
+'' Whether the card whose CID this is must never be written
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
-'' @returns bNever - TRUE when the CID is that of a table entry marked never-format; FALSE for
-''                   every other CID, including one the table does not know
-'' @local index - the card's entry (findCard())
-''
-'' The answer is only as good as the CID read: bytes from a read that failed match no entry and
-'' answer FALSE. A caller about to format therefore refuses on a failed CID read itself, before
-'' it asks.
+'' @returns bNever - the answer of neverFormatIn() for this object's own table
 
-    index := findCard(pCid)
-    if index < 0 or index >= CARD_COUNT
-        return false
-    bNever := BYTE[@cardTable + index * RECORD_BYTES][REC_NEVER_FORMAT] == NEVER_FORMAT
+    bNever := neverFormatIn(pCid, @cardTable, tableBytes())
+
+PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPrefix, bKey, bNeverRow, bHasNever, nExact, bNear, bMidBad, bCrcOk
+'' Whether the card whose CID this is must never be written, judged against a table of records
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
+'' @param pTable - pointer to the first record of the table (RECORD_BYTES each)
+'' @param nBytes - the table's size in bytes
+'' @returns bNever - TRUE for: a table with no entry, a size that is not a whole number of records,
+''                   or no never-format entry; a buffer left zeroed or unread; a CID whose bytes
+''                   0-14 are all equal; a CID whose bytes 0-14 equal the key of any entry whose
+''                   never-format byte is not MAY_FORMAT, whatever its byte 15; a CID whose byte 15
+''                   fails its CRC-7 or end bit, unless a MAY_FORMAT entry equals it in all 16
+''                   bytes and no never-format entry is a near miss of it; a CID that carries bytes
+''                   0-7 (manufacturer ID, OEM ID, product name) of a never-format entry and not
+''                   its key, unless its CRC-7 checks, a MAY_FORMAT entry equals it in all 16 bytes
+''                   and its manufacturer ID is not $00 or $FF; a manufacturer ID of $00 or $FF,
+''                   unless a MAY_FORMAT entry equals the CID in all 16 bytes and no never-format
+''                   entry is a near miss of it. FALSE otherwise: a CID that a MAY_FORMAT entry
+''                   equals in all 16 bytes, or a correctly read CID that is no never-format
+''                   entry's key and no near miss of one, known or not.
+'' @local nRecs - the entry count
+'' @local entry - the entry being compared
+'' @local pRec - its record
+'' @local idx - the byte being compared
+'' @local bPrefix - bytes 0-7 of the CID equal the entry's
+'' @local bKey - bytes 0-14 of the CID equal the entry's
+'' @local bNeverRow - the entry's never-format byte is anything but MAY_FORMAT
+'' @local bHasNever - the table holds a never-format entry
+'' @local nExact - MAY_FORMAT entries that equal the CID in all 16 bytes
+'' @local bNear - an entry that is not MAY_FORMAT shares the CID's bytes 0-7
+'' @local bMidBad - the manufacturer ID is $00 or $FF, which is what a floating or idle line reads
+'' @local bCrcOk - byte 15 is the CRC-7 and end bit bytes 0-14 require
+''
+'' Identity must be established before a card may be written: a CID that fails its CRC-7 is
+'' refused, unless a MAY_FORMAT entry holds those very 16 bytes, which names a card that stores
+'' that byte 15. A card the table does not know is not refused for that alone. A caller about to
+'' write clears its CID buffer before readCIDRaw() and refuses on a failed read itself, so a read
+'' that never happened is a zeroed buffer and answers TRUE here too. Every entry is scanned, so a
+'' MAY_FORMAT entry listed above a never-format one with the same key does not permit the card.
+
+    bNever := TRUE
+    if nBytes < RECORD_BYTES                                    ' no entry: a table that holds nothing cannot name a never-format card
+        return
+    if nBytes // RECORD_BYTES <> 0                              ' a record dropped or added by a byte: the rows after it are shifted
+        return
+    if stuckCid(pCid)                                           ' a zeroed buffer, an idle or stuck line: a CRC-7 can pass it, and no entry clears it
+        return
+    bCrcOk := cidValid(pCid)                                    ' unread or misread, unless a MAY_FORMAT entry holds all 16 bytes
+    bMidBad := midBad(pCid)                                     ' a floating line's manufacturer ID, unless a row names the card
+    nRecs := nBytes / RECORD_BYTES
+    bHasNever := FALSE
+    nExact := 0
+    bNear := FALSE
+    repeat entry from 0 to nRecs - 1
+        pRec := pTable + entry * RECORD_BYTES
+        bNeverRow := BYTE[pRec][REC_NEVER_FORMAT] <> MAY_FORMAT
+        if bNeverRow
+            bHasNever := TRUE
+        bPrefix := TRUE
+        repeat idx from CID_MID to CID_PRV - 1                  ' MID, OID and PNM: CID bytes 0-7
+            if BYTE[pCid][idx] <> BYTE[pRec][REC_KEY + idx]
+                bPrefix := FALSE
+                quit
+        bKey := bPrefix
+        if bKey
+            repeat idx from CID_PRV to CID_KEY_BYTES - 1        ' PRV, PSN and MDT: CID bytes 8-14
+                if BYTE[pCid][idx] <> BYTE[pRec][REC_KEY + idx]
+                    bKey := FALSE
+                    quit
+        if bNeverRow
+            if bKey                                             ' a never-format entry's key: refused whatever byte 15 says
+                return
+            if bPrefix
+                bNear := TRUE
+        elseif bKey and BYTE[pCid][CID_CRC] == BYTE[pRec][REC_CID_CRC]
+            nExact++                                            ' a MAY_FORMAT entry that equals the CID in all 16 bytes
+    ifnot bHasNever                                             ' a table that names no never-format card has lost its rows
+        return
+    if nExact == 0
+        if bNear or bMidBad or not bCrcOk                       ' a near miss, a floating line's manufacturer ID or a failed CRC-7, and no entry names the card
+            return
+    elseif bNear and (bMidBad or not bCrcOk)                    ' an exact entry clears these two rules only where no never-format entry is a near miss
+        return
+    bNever := FALSE
+
+PUB degenerateCid(pCid) : bDegenerate
+'' Whether a CID is what a floating, idle or stuck line reads rather than a card's identity
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes
+'' @returns bDegenerate - TRUE when bytes 0-14 are all equal, or the manufacturer ID is $00 or $FF.
+''                        neverFormatIn() lets an exact MAY_FORMAT row clear the manufacturer ID half
+''                        and never the bytes-all-equal half
+
+    bDegenerate := stuckCid(pCid) or midBad(pCid)
 
 PUB expectText(expect) : pText
 '' The word for an answer, for a report line
@@ -327,6 +669,19 @@ PUB expectText(expect) : pText
         EXPECT_NO:  pText := @textNo
         other:      pText := @textUnknown
 
+PRI stuckCid(pCid) : bStuck | idx
+' Whether bytes 0-14 of a CID are all equal
+'
+' @param pCid - pointer to the card's 16 raw CID bytes
+' @returns bStuck - TRUE when every key byte equals the manufacturer ID byte
+' @local idx - the byte being compared
+
+    bStuck := TRUE
+    repeat idx from 1 to CID_KEY_BYTES - 1
+        if BYTE[pCid][idx] <> BYTE[pCid][CID_MID]
+            bStuck := FALSE
+            quit
+
 PRI answer(index, recOffset) : expect
 ' One answer from an entry's record
 '
@@ -334,9 +689,17 @@ PRI answer(index, recOffset) : expect
 ' @param recOffset - REC_CMD_CRC, REC_DATA_CRC, REC_CMD23 or REC_HIGH_SPEED
 ' @returns expect - the byte stored there, or EXPECT_UNKNOWN for CARD_UNKNOWN
 
-    if index < 0 or index >= CARD_COUNT
+    if index < 0 or index >= cardCount()
         return EXPECT_UNKNOWN
     expect := BYTE[@cardTable + index * RECORD_BYTES][recOffset]
+
+PRI midBad(pCid) : bBad
+' Whether a CID's manufacturer ID is $00 or $FF, which is what a floating or idle line reads
+'
+' @param pCid - pointer to the card's 16 raw CID bytes
+' @returns bBad - TRUE when the manufacturer ID byte is $00 or $FF
+
+    bBad := BYTE[pCid][CID_MID] == $00 or BYTE[pCid][CID_MID] == $FF
 
 con { license }
 

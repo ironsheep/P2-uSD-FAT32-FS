@@ -30,6 +30,10 @@
 #               run_apparatus.sh writes, digest= the framework digest the sweep computes, and
 #               status= (green | red | stale | none | unavailable) what the sweep must conclude;
 #               stamp=absent reads a stamp that does not exist.
+#   kind=clockhz  the build record, as a unit: words= (the -D words run_test.sh hands the compile)
+#               go through rv_requested_clock_hz, giving hz= (empty for none); the line
+#               rv_record_build_clock then appends to a scratch log is build_line= ("none" when it
+#               writes none); and rv_build_record reads back clock_hz= and defines= from it.
 #
 # Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
 #   log  pnut_exit  rt_exit  rt_exit2_cause  rt_markers  rt_hang  rt_not_run  vehicle_ok  rr_state
@@ -48,11 +52,19 @@
 #   expectations; judged for its other behaviour, so it is scored with RV_UNDECLARED_FAILS=0. Every
 #   fixture without the key, and the shipped library, scores an undeclared suite as a failure. The
 #   key goes on exactly the fixtures that need it: the proof removes it and requires a failure.
+#   clock_lines_ok=1 (the same kinds): a transcript recorded or derived before the framework printed
+#   its CLOCK END line and run_test.sh its BUILD line, scored with RV_CLOCK_LINES_REQUIRED=0; proven
+#   the same way.
+#   rt_unjudged and rr_unjudged (kind=log) are rv_unjudged_phrase after run_test.sh's scan and on the
+#   sweep's row; unjudged_lines (kind=final) are the sweep's UNJUDGED_LINES ('|' separated).
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
 # the same check is run again; it must now report a mismatch. A check that cannot be made to
 # fail certifies nothing, and that is reported as a failure of this script. --no-prove skips it.
+# A fixture that states an rr_reason also has each of its '; ' separated fragments blanked in turn,
+# and each blanked copy must mismatch, so no rule the reason names is carried by the fixture
+# without being compared. A kind=clockhz fixture has its hz= flipped.
 # A kind=probe fixture is proven harder, because the compare function is what it certifies:
 # its compare is flipped, and when it states a match, every probe key it states is changed in
 # turn to a value its log does not hold; each change must make the compare report a mismatch.
@@ -163,12 +175,14 @@ check_one() (
         log)
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
+            has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
             local pnut tmp=""
             run_as_run_test
             want rt_exit "$RV_EXIT"
             want rt_exit2_cause "${RV_EXIT2_CAUSE:-}"
             want rt_markers "$RV_ERR_COUNT"
             want rt_hang "$RV_HANG_SIG"
+            want rt_unjudged "$(rv_unjudged_phrase)"
             rv_not_run "$tmp"
             got="$(rv_not_run_phrase)"
             want rt_not_run "$got"
@@ -194,12 +208,14 @@ check_one() (
                 want rr_not_run_note "$RR_NOT_RUN_NOTE"
                 want rr_expect_state "$RR_EXPECT_STATE"
                 want rr_undeclared "$RR_UNDECLARED_LINE"
+                want rr_unjudged "$RR_UNJUDGED_NOTE"
                 summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail${RR_NOT_RUN_NOTE:+ / $RR_NOT_RUN_NOTE}"
             fi
             ;;
         probe)
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
+            has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
             local pnut tmp="" compared
             run_as_run_test
             if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
@@ -240,7 +256,8 @@ check_one() (
             PREFLIGHT_FSCK_FAIL="$(get_key "$exp" preflight_fsck_fail)" || PREFLIGHT_FSCK_FAIL=false
             CARD_LEFT_DIRTY=false
             FAILED_SUITES=(); AUDIT_FAILED_SUITES=(); HANG_LINES=(); TERMINAL_ANOMALIES=(); INFRA_SUITES=()
-            NOT_RUN_LINES=(); PLANTED_REFORMATS=(); UNDECLARED_LINES=()
+            NOT_RUN_LINES=(); PLANTED_REFORMATS=(); UNDECLARED_LINES=(); UNJUDGED_LINES=()
+            v="$(get_key "$exp" unjudged_lines)" && IFS='|' read -r -a UNJUDGED_LINES <<< "$v"
             v="$(get_key "$exp" failed_suites)" && IFS='|' read -r -a FAILED_SUITES <<< "$v"
             v="$(get_key "$exp" hang_lines)" && IFS='|' read -r -a HANG_LINES <<< "$v"
             v="$(get_key "$exp" infra_suites)" && IFS='|' read -r -a INFRA_SUITES <<< "$v"
@@ -276,6 +293,7 @@ check_one() (
             # process. The two must be of one size, or the case would not be the one it names.
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
+            has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
             local la lb same ref m1 m2
             la="$(get_key "$exp" log)"; lb="$(get_key "$exp" log2)"
             same="$WORK/$name.same.log"; ref="$WORK/$name.mtime"
@@ -321,6 +339,24 @@ check_one() (
                 bad="${bad}${bad:+; }digest does not change when these change: $cmiss"
             fi
             summary="framework digest covers ${#cp_list[@]} path(s)"
+            ;;
+        clockhz)
+            # The build record as a unit: the -D words to the Hz, the Hz and the words to the BUILD
+            # line run_test.sh appends, and that line read back from a log by rv_build_record.
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local words hz scratch built
+            words="$(get_key "$exp" words)" || words=""
+            hz="$(rv_requested_clock_hz "$words")"
+            want hz "$hz"
+            scratch="$WORK/$name.build.log"
+            printf 'Cog0  * a line the program printed\n' > "$scratch"
+            rv_record_build_clock "$scratch" "$hz" "$words"
+            built="$(LC_ALL=C grep -a '^\[SYSTEM\] run_test\.sh BUILD ' "$scratch" | tail -1)"
+            want build_line "${built:-none}"
+            rv_build_record "$scratch"
+            want clock_hz "$RV_BUILD_CLOCK_HZ"
+            want defines "$RV_BUILD_DEFINES"
+            summary="+ rv_requested_clock_hz \"$words\" -> [${hz}]; BUILD line [${built:-none}]"
             ;;
         apparatus)
             # The framework's proof (rv_apparatus_status): the stamp is the fixture log, the
@@ -460,6 +496,19 @@ prove_one() {
         echo "an uncovered path caught"
         return 0
     fi
+    if [[ "$(get_key "$exp" kind)" == "clockhz" ]]; then
+        value="$(get_key "$exp" hz)" || { echo "no hz to flip"; return 1; }
+        if [[ "$value" == "320000000" ]]; then flipped=250000000; else flipped=320000000; fi
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" hz "$flipped" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "hz [$value]->[$flipped] NOT caught"
+            return 1
+        fi
+        echo "hz [$value]->[$flipped] caught"
+        return 0
+    fi
     if [[ "$(get_key "$exp" kind)" == "apparatus" ]]; then
         value="$(get_key "$exp" status)" || { echo "no status to flip"; return 1; }
         if [[ "$value" == "green" ]]; then flipped=stale; else flipped=green; fi
@@ -492,12 +541,13 @@ prove_one() {
     # NOT RUN changes no exit code, so the flip above cannot reach it: each NOT RUN key the
     # fixture states is changed in turn as well, and each change must be caught.
     local nr_key nr_value nr_tried=0 nr_missed=""
-    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines; do
+    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines rt_unjudged rr_unjudged unjudged_lines; do
         nr_value="$(get_key "$exp" "$nr_key")" || continue
         nr_tried=$((nr_tried + 1))
         case "$nr_key" in
             rr_not_run)    nr_value=$((nr_value + 1)) ;;
             not_run_lines) nr_value="SD_RT_no_such_tests: 9 not run" ;;   # a different total, which final_says must catch
+            unjudged_lines) nr_value="SD_RT_no_such_tests: 9 NOT RUN accepted unjudged" ;;
             *)             nr_value="${nr_value:+$nr_value }WRONG" ;;
         esac
         plant_value "$exp" "$nr_key" "$nr_value" "$copy"
@@ -509,33 +559,51 @@ prove_one() {
         echo "$key $value->$flipped caught; NOT RUN key changes NOT caught: $nr_missed"
         return 1
     fi
-    if [[ $nr_tried -gt 0 ]]; then
-        echo "$key $value->$flipped caught; $nr_tried NOT RUN key change(s) caught"
-    else
-        echo "$key $value->$flipped caught"
+    # Each fragment of the stated reason, blanked in turn: every rule the reason names is compared.
+    local reason frag rest kept f_tried=0 f_missed=""
+    if reason="$(get_key "$exp" rr_reason)" && [[ -n "$reason" ]]; then
+        rest="$reason"
+        while [[ -n "$rest" ]]; do
+            if [[ "$rest" == *"; "* ]]; then frag="${rest%%; *}"; rest="${rest#*; }"; else frag="$rest"; rest=""; fi
+            f_tried=$((f_tried + 1))
+            kept="${reason/"$frag"/}"
+            plant_value "$exp" rr_reason "$kept" "$copy"
+            if check_one "$copy" >/dev/null 2>&1; then
+                f_missed="${f_missed}${f_missed:+ | }$frag"
+            fi
+        done
     fi
+    if [[ -n "$f_missed" ]]; then
+        echo "$key $value->$flipped caught; rr_reason fragments blanked and NOT caught: $f_missed"
+        return 1
+    fi
+    local said="$key $value->$flipped caught"
+    [[ $nr_tried -gt 0 ]] && said="$said; $nr_tried NOT RUN key change(s) caught"
+    [[ $f_tried -gt 0 ]] && said="$said; $f_tried rr_reason fragment(s) blanked, each caught"
+    echo "$said"
     return 0
 }
 
-# prove_undeclared_ok <expect file> -- the key's own proof: undeclared_ok=1 must be what lets the
-# fixture match, so a copy with the key removed must fail. Prints the result; 0 when it failed.
-prove_undeclared_ok() {
-    local exp="$1" name copy line
+# prove_key_ok <expect file> <key> -- an opt-out key's own proof: <key>=1 (undeclared_ok,
+# clock_lines_ok) must be what lets the fixture match, so a copy with the key removed must fail.
+# Prints the result; 0 when it failed.
+prove_key_ok() {
+    local exp="$1" key="$2" name copy line
     name="$(basename "$exp" .expect)"
     mkdir -p "$WORK/flip"
-    copy="$WORK/flip/$name.nokey.expect"
+    copy="$WORK/flip/$name.no-$key.expect"
     : > "$copy"
     while IFS= read -r line || [[ -n "$line" ]]; do
         case "$line" in
-            "undeclared_ok="*) ;;
-            *)                 echo "$line" >> "$copy" ;;
+            "$key="*) ;;
+            *)        echo "$line" >> "$copy" ;;
         esac
     done < "$exp"
     if check_one "$copy" >/dev/null 2>&1; then
-        echo "undeclared_ok removed NOT caught"
+        echo "$key removed NOT caught"
         return 1
     fi
-    echo "undeclared_ok removed caught"
+    echo "$key removed caught"
     return 0
 }
 
@@ -551,10 +619,12 @@ for exp in "$FIXTURES"/*.expect; do
         MATCHED=$((MATCHED + 1))
         if [[ "$PROVE" == true ]]; then
             proof="$(prove_one "$exp")"; prc=$?
-            if [[ $prc -eq 0 ]] && has_key "$exp" undeclared_ok; then
-                kproof="$(prove_undeclared_ok "$exp")" || prc=1
-                proof="$proof; $kproof"
-            fi
+            for okkey in undeclared_ok clock_lines_ok; do
+                if [[ $prc -eq 0 ]] && has_key "$exp" "$okkey"; then
+                    kproof="$(prove_key_ok "$exp" "$okkey")" || prc=1
+                    proof="$proof; $kproof"
+                fi
+            done
             if [[ $prc -eq 0 ]]; then
                 PROVEN=$((PROVEN + 1))
                 line="$line | can fail: $proof"

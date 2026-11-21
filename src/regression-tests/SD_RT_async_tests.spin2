@@ -118,16 +118,37 @@ CON
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_ASYNC
+' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
+' A build that takes its flags from the build line has them only when the line names them.
+#pragma exportdef SD_INCLUDE_REGISTERS
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
+' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
+#ifdef SD_INCLUDE_ALL
+#define RT_CID_GATE
+#endif
+#ifdef SD_INCLUDE_REGISTERS
+#ifndef RT_CID_GATE
+#define RT_CID_GATE
+#endif
+#endif
+#ifdef SD_TEST_HS_ALWAYS
+#ifndef RT_CID_GATE
+#define RT_CID_GATE
+#endif
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
-    stk   : "isp_stack_check"                   ' the per-cog async group's callers' stacks
+#ifdef RT_CID_GATE
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+#endif
 
 DAT
 
@@ -150,6 +171,13 @@ act_stacks      LONG    0[ACTOR_COUNT * (ACTOR_STACK_LONGS + 1)]
 
 svc_log         LONG    0[sd.SERVICE_LOG_LEN]
 q_entries       LONG    0[8]
+
+#ifdef RT_CID_GATE
+' The card's CID, read raw before anything is written
+cidBuf          BYTE    0[cards.CID_BYTES]
+cidBuf_guard    BYTE    0[16]
+                ALIGNL
+#endif
 
 ' T27: the three refused calls' results in each phase (queued, served, uncollected), whether
 ' the served phase was seen, and where the refused calls read into
@@ -232,15 +260,17 @@ CON { suite declaration }
 DAT { suite declaration }
 
 #ifdef RT_USER_BUILD
-' The tests whose run depends on the build, by number. Each is marked NOT RUN, and is held to its own
-' declared check count should it run:
+' The tests whose run depends on the build, by number. Each is marked NOT RUN for the build
+' (utils.NEEDS_BUILD, through recordNotRunForBuild() naming SD_INCLUDE_STACK_CHECK). The list exists
+' only in the build that lacks it, where the five never run, so no run of them is declared
+' (utils.declareListedChecks()); in any other build they are fixed tests with these counts:
 '   16  A cog's request is queued at most once (8 checks)
 '   17  An async owner is refused at once in every phase (12 checks)
 '   18  Calls refused while an async read is outstanding leave its result (6 checks)
 '   19  Several cogs each with an async read outstanding (5 checks)
 '   22  isComplete() once the worker has stopped (3 checks)
                 ALIGNL
-cardDependentTests LONG 16, 17, 18, 19, 22, 0
+cardDependentTests LONG 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 18 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 0
 #else
 ' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
                 ALIGNL
@@ -279,8 +309,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
-    prepActorStacks()
+    utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -295,7 +326,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -305,11 +336,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored.
+' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
+' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
+' and no expectation comes from stop()'s own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -317,10 +350,58 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+#ifdef RT_CID_GATE
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
+#endif
 
 PRI runTests() | status
 '' Main entry point -- runs non-blocking file I/O tests.
@@ -338,6 +419,13 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+#ifdef RT_CID_GATE
+    ifnot cardMayBeWritten()
+        return
+#else
+    utils.note(@"  IN-SUITE WRITE GATE NOT BUILT: this build has no readCIDRaw(); the runner's identity gate stands in for it")
+#endif
 
     ' Create test file with known content. Gated: every test below depends on
     ' this seed, so a failure is one named, scored setup failure -- not a dozen
@@ -1675,13 +1763,6 @@ PRI actorCall(idx, cmd) : callResult
         ACT_REFUSALS:       callResult := actorRefusals(idx)
         other:              callResult := NO_RESULT
 
-PRI prepActorStacks() | idx
-' Fill each caller's stack with the measurement sentinel and write its guard long, at the stride
-' utils.workerStack() and utils.reportWorkerStacks() use.
-
-    repeat idx from 0 to ACTOR_COUNT - 1
-        stk.prepStackForCheck(utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS), ACTOR_STACK_LONGS)
-
 PRI startActors(callerCount) : bOk | idx, cog
 ' Start callers 0 .. callerCount-1, caller idx on cog ACTOR_FIRST_COG + idx, each behind
 ' cogFreeForLaunch().
@@ -1814,7 +1895,7 @@ PRI noQueue(pTitle) : bSkipped
     bSkipped := false
 #ifdef RT_USER_BUILD
     utils.startTest(pTitle)
-    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_STACK_CHECK", @"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
     bSkipped := true
 #endif
 

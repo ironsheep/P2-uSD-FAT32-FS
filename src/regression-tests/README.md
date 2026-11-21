@@ -148,6 +148,13 @@ cd tools/
 
 What it does for you:
 
+- **Card gate** — before anything is written (a sweep, or `--reformat-only`), runs the read-only
+  `SD_card_identify` once, takes the card's raw CID from its `REG-CID` line and judges it with
+  `tools/card_gate.py`, which applies `neverFormat()`'s rule from the table in `isp_rt_cards.spin2`.
+  A never-format card (`$0000_0E2F`), a near miss of one, a CID that was not read or is all zero, or one
+  whose byte 15 fails its CRC-7 (unless a `MAY_FORMAT` row holds all 16 of its bytes) refuses the whole
+  run (exit 1, nothing written). The in-suite check needs `SD_INCLUDE_REGISTERS`, which the
+  single-flag builds (`--flags core`) must not add; this gate holds in every build. There is no bypass.
 - **Preflight** — identifies the card (capacity, geometry, SN, warnings) and runs
   a read-only FAT32 audit of the card's incoming state, so the transcript records
   which card produced the results.
@@ -184,6 +191,10 @@ sources would then be taken for the default build's, and it skips the shipped-co
 | `--hs-always` | Every mount negotiates high speed: `-D SD_TEST_HS_ALWAYS` alone; the driver takes it to imply `SD_INCLUDE_SPEED` and `SD_INCLUDE_REGISTERS`. The driver starts every mount in `HS_ALWAYS` and resets it to `HS_ALWAYS` at unmount. It does not combine with `--flags` |
 
 `--user-build`, `--max-open-files` and `--debug-channels` combine, and each narrows the roster.
+
+### The write watch (a diagnostic build)
+
+`-D RT_WATCH` builds a suite with `isp_rt_watch.spin2`, a hub write watch, and `-D RT_WATCH_PROBE` adds one write to its canary long so the log shows a write is seen. The suite arms the watch through `armWatch()`, and the observer prints each change as a pair of `WATCH #<n>` lines (when, address, old and new value, then the driver's queue block, lock 15, the running cogs and the pass number), `WATCH armed` and `WATCH span` lines at arm time, one `WATCH table full` line when the record table fills, and `WATCH summary` at the end. A log that shows `WATCH NOT RUNNING: results void` says nothing about stray writes. The watch runs on cog 6, which the cog map leaves free, and it adds about 80 KB of DAT that moves later hub addresses, so a watched binary is a different binary. It is diagnostic only: its lines are read by eye and never score a test, and `run_regression.sh` never builds it. `tools/check_compiles.sh` compiles the mount suite with both symbols so the watch does not stop compiling unseen. It cannot be combined with `RT_MEM_WATCH`.
 
 ### The shipped programs
 
@@ -297,7 +308,7 @@ pnut-term-ts -r SD_RT_testcard_validation.bin
 
 * Test #1: Initialize card
    mount() returns true: result = 4_294_967_295
-    -> pass
+    -> pass [assert]
 
 ...
 
@@ -314,8 +325,13 @@ END_SESSION
 ```
 * Test #5: Verify file content
    byte at 0: result = 65 (expected 0)
-    -> FAIL
+    -> FAIL [assert]
 ```
+
+The mark after the arrow says which kind of score it is: `[assert]` for a single `evaluate*()` call and
+`[bare]` for a suite's own `recordPass()` or `recordFail()`. A sub-check record's score, and a score the
+framework makes itself, carries no mark. The host counts the same marked scores against the suite's
+`declareScores()`.
 
 ### Count Check Output
 
@@ -334,18 +350,86 @@ of its own, so it is not counted a second time by the count check.
 
 ### NOT RUN Output
 
-A test that cannot run because **the card** lacks a capability calls `utils.recordNotRun(@"<reason>")`.
-The test scores neither a pass nor a failure; it keeps its number, so the totals line's test count is
-Pass + Fail + NOT RUN, and the count check leaves it out of the comparison. Every NOT RUN test is listed
-before the totals:
+A test that cannot run because **the card** (or the build, the volume or the run) lacks a capability calls
+`utils.recordNotRunFor(<NEEDS>, @"<reason>")`, or `utils.skipTestFor(@"<title>", <NEEDS>, @"<reason>")` to open
+and mark it in one call. The test scores neither a pass nor a failure; it keeps its number, so the totals
+line's test count is Pass + Fail + NOT RUN, and the count check leaves it out of the comparison. Every NOT RUN
+test is listed before the totals, and a NOT RUN that names a capability prints a `NOT RUN NEEDS:` line:
 
 ```
-* Test #12: The card refuses a command with a bad CRC-7
-   -> NOT RUN: card not in the card table (unknown CID)
+* CARD: name=Example card
+* CARD: has=cmd-crc
+* CARD: lacks=cmd23
+...
+* Test #12: The card takes CMD23 in SPI mode
+   -> NOT RUN: the card table says this card does not take CMD23
+   NOT RUN NEEDS: test #12 cmd23
 ...
 * NOT RUN: 2 (test #12 15)
 * 40 Tests - Pass: 37, Fail: 1
 ```
+
+**The NEEDS tokens.** Each card-dependent entry of `declareSuite()`'s list is the test number plus one `NEEDS_*`
+value (`12 + utils.NEEDS_CMD23`), and the NOT RUN of that test must carry the same value. A test that carries one
+of two values from call to call names both, the second shifted by `NEEDS_ALT_SHIFT`:
+`10 + utils.NEEDS_CMD_CRC + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT)`, printed `needs=cmd-crc,data-crc`, and
+its NOT RUN may carry either. A declared suite names a value in every entry: `declareSuite()` refuses a bare test
+number (`NEEDS_UNNAMED`), and the framework and the host both fail a NOT RUN that names nothing. `recordNotRun()`
+names nothing, so it is for a suite that declares nothing.
+
+**The premise.** The card's own tokens (`card-known` through `high-speed`) are judged against the card line. The
+others are facts of the build or the run, so the NOT RUN says first, in the same test, what decided it:
+
+```
+* Test #19: debugGetWriteRefusedCount() counts a refused write
+* PREMISE: test #19 build=SD_INCLUDE_DEBUG
+   -> NOT RUN: the build has no SD_INCLUDE_DEBUG, the tier of debugGetWriteRefusedCount()
+   NOT RUN NEEDS: test #19 build
+* Test #28: the sectors past the cluster belong to the next cluster
+* PREMISE: test #28 sectors_per_cluster=1
+   -> NOT RUN: one sector per cluster: the two sectors past the cluster are not both in the next cluster
+   NOT RUN NEEDS: test #28 volume
+```
+
+`utils.recordNotRunForBuild(@"<symbol>", @"<reason>")` (or `skipTestForBuild()`) marks a `build` NOT RUN and names
+the `-D` symbol the test needs; `run_test.sh` records the build's whole `-D` set on its `BUILD` line, and the host
+fails the NOT RUN when that set holds the symbol, or when no set is recorded. For `volume`, `card-state`, `clock` and
+`timing`, `utils.notePremise(@"<name>", value)` prints the observation and its value before `recordNotRunFor()` (or
+`skipTestForPremise()` does both); a NOT RUN of those with no premise line before it fails. The name is one word.
+
+**What the host could not judge.** A NOT RUN of a card token the card line does not state, and every NOT RUN
+resting on a premise the host cannot check, is accepted unjudged: `run_test.sh` prints `<n> NOT RUN accepted
+unjudged (test #...)`, the sweep's row carries it, and the sweep's verdict lists it per suite under `NOT RUN
+ACCEPTED UNJUDGED`. A row added to the card table moves a card token's NOT RUN into the judged ones.
+
+| Token | `NEEDS_*` | What the test waits on |
+|-------|-----------|------------------------|
+| `card-known` | `NEEDS_CARD_KNOWN` | the card table knows the card at all |
+| `cmd-crc` | `NEEDS_CMD_CRC` | the card checks the command CRC-7 |
+| `data-crc` | `NEEDS_DATA_CRC` | the card sends a real data CRC-16 |
+| `cmd23` | `NEEDS_CMD23` | the card takes CMD23 in SPI mode |
+| `high-speed` | `NEEDS_HIGH_SPEED` | the card switches to high speed |
+| `build` | `NEEDS_BUILD` | the build includes the feature the test needs |
+| `volume` | `NEEDS_VOLUME` | the volume's layout holds what the test needs |
+| `card-state` | `NEEDS_CARD_STATE` | the card did in this run what the test needs |
+| `clock` | `NEEDS_CLOCK` | the system clock is one the test can run at |
+| `timing` | `NEEDS_TIMING` | a moment the test needs occurred in the run |
+
+**The `* CARD:` line.** A suite that declares the card table calls `utils.noteCard(pName, hasMask, lacksMask)`
+once, after it reads the card, with `needsBit()` of each card code (`card-known` through `high-speed`) built
+from `isYes()` and `isNo()`. It prints `* CARD: name=<name>`, then one `* CARD: has=<token>` or
+`* CARD: lacks=<token>` per code it states; a code in neither mask is unknown. The run is judged against it: a
+NOT RUN for a capability the card line says the card has fails, and so does a NOT RUN carrying a token other
+than the ones its entry names. A call whose masks contradict an earlier call (a code stated as had, then as
+lacked) is refused. The other tokens (`build` through `timing`) are not the card's: they are held to their
+premise (above), not to the card line.
+
+**A card-dependent test that runs.** Listing a test takes it out of the fixed totals, so each listed test that may
+run declares its run from `go()`, after `declareSuite()`: `utils.declareListedChecks(test, minChecks, maxChecks,
+asserts, bare)`, printed `* EXPECT: card-dependent test #<n> runs checks=<min>..<max> asserts=<n> bare=<n>`. A listed
+test that runs with no such declaration fails, and so does one whose sub-checks fall outside min..max or whose
+assertions or bare scores differ. A range is for a count the card table or the card's own geometry decides, never
+one the driver's answer decides.
 
 `run_test.sh` prints `2 not run (test #12, 15)`, the sweep's row carries it, and the sweep's verdict
 lists every NOT RUN test by suite and says how many in its result line. NOT RUN never fails a run and
@@ -507,13 +591,16 @@ DAT
     suite_guard LONG 0                      ' MUST stay immediately after suite_stack
     suite_done  LONG 0
 
-    ' The test numbers whose run depends on the card in the socket, ascending, zero-ended
+    ' The test numbers whose run depends on the card in the socket, ascending, zero-ended, each with the
+    ' NEEDS_* value its NOT RUN stands for (12 + utils.NEEDS_CMD23); each one that may run also gets
+    ' utils.declareListedChecks() in go()
     cardDependentTests LONG 0
 
 PUB go() | suiteCog
     ' Cog 0 launches the suite, watches it, reports, and emits END_SESSION. It touches no SD hardware.
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)   ' first: it waits out the loader before anything prints
     utils.declareSuite(3, 2, @cardDependentTests)   ' tests, checks in the tests not card-dependent, that list; counted from a transcript (see THEORY-OF-OPERATIONS.md, 2.4)
+    utils.declareScores(2, 0)                       ' single evaluate*() calls and the suite's own recordPass()/recordFail() calls in the tests that are not card-dependent
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -526,15 +613,16 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")                    ' REQUIRED, and never from the suite body
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0     ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0      ' read again, just before stop(): a worker that ran before unmount() and is gone now was stopped some other way
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' SUCCESS with no worker running before unmount() and for the stop that ran; E_NOT_MOUNTED only for a worker that was running before unmount() and is gone by stop()
     utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
 
@@ -556,7 +644,10 @@ PRI runTests() | status, pLabel
 A test that runs several records of the same checks (a loop) calls `utils.setCheckRecordCount(n)` after
 `setCheckCountPerTest()`, so the declared total is records times checks. The declaration's numbers are counted from a
 transcript and corrected the way `THEORY-OF-OPERATIONS.md` (section 2.4) describes; the `3, 2` above are the template's
-own: its three tests (the worker's cog, the label, the closing test) and the closing test's two checks.
+own: its three tests (the worker's cog, the label, the closing test) and the closing test's two checks. `declareScores(asserts,
+bare)` declares the other two kinds of score: the `2, 0` above are the worker-cog test's `evaluateSingleValue()` and the label
+test's `evaluateRange()`, and no `recordPass()` or `recordFail()`. A test that closes several records calls
+`utils.endCheckRecord()` after each one.
 
 **The two guards the build arms need.** A suite takes part in `--user-build` when its flag block puts the
 `SD_INCLUDE_STACK_CHECK` export behind `#ifndef RT_USER_BUILD` and gives `observeSuiteCog()` no worker state
@@ -576,9 +667,9 @@ refusal is a consequence of that timeout, which the suite has already scored.
 | 0 | Observer: `go()` |
 | 1 | Suite body: `COG_SUITE` |
 | 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()` |
-| 3-5 | Helper cogs a suite starts: `COG_HELPER_BASE` .. `COG_HELPER_LAST` |
-| 6 | Unassigned |
-| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, never in `DEBUG_COGS` |
+| 3-7 | The suite's own cogs, helpers and callers alike, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6 |
+| 6 | Also the write watch's cog in an `RT_WATCH` build, and the cog-0 witness's in an `RT_MEM_WATCH` build |
+| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite and never armed by a suite, so a caller may use it; never in `DEBUG_COGS` |
 
 A suite that starts helpers launches helper `idx` with
 `cogspin(utils.COG_HELPER_BASE + idx, ...)` behind `cogFreeForLaunch()`.
@@ -591,11 +682,17 @@ it leaves the worker running and the locks allocated.
 **The closing test asks the hardware which value the driver documents, and a refused mount scores once.**
 `unmount()` returns E_NOT_MOUNTED exactly when no worker is running, so the body reads `cogchk(utils.COG_WORKER)`
 just before the closing `unmount()` and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does (a mount
-refused before a worker started leaves none). `stop()` is expected to return SUCCESS, and also E_NOT_MOUNTED when no
-worker ran. Both checks are made on every path, so the refused mount is scored once, by `requireSetup()`. A worker that
-died mid-run reads as no worker, so a stopped worker is caught by the suite's own tests and the worker-cog check, not
-by this one; a suite that stops the driver mid-run for its own purposes starts it again (`mount()` or
-`initCardOnly()`) before `runTests()` returns.
+refused before a worker started leaves none). `stop()` is expected to return SUCCESS on nearly every path: the driver's
+`stop()` documentation gives SUCCESS when no driver was running and, for the stop that ran, the final unmount's
+status, which is SUCCESS once the closing `unmount()` has run. It gives E_NOT_MOUNTED only for a worker that was
+running before the closing `unmount()` and is gone by the time `stop()` is called (stopped some other way, a COGSTOP or
+a COGINIT over its cog). So the body reads `bWorkerNow := cogchk(utils.COG_WORKER) <> 0` immediately before `stop()`
+and expects `(bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS`: a worker that ran before `unmount()`
+and is still there stops cleanly, and one that never ran leaves nothing to stop. The expected value never comes from
+the status under test. Both checks are made on every path, so the refused mount is scored once, by `requireSetup()`. A
+worker that died mid-run is caught here, as the E_NOT_MOUNTED it earns, only when it was running before the closing
+`unmount()`; the suite's own tests and the worker-cog check catch it earlier. A suite that stops the driver mid-run for
+its own purposes starts it again (`mount()` or `initCardOnly()`) before `runTests()` returns.
 
 **Key Functions:**
 | Function | Purpose |
@@ -608,41 +705,66 @@ by this one; a suite that stops the driver mid-run for its own purposes starts i
 | `evaluateSubValue(...)` | Check value within multi-check test |
 | `setCheckCountPerTest(n)` | Set expected sub-checks per record for the current test |
 | `setCheckRecordCount(n)` | Set how many records of that many checks the current test runs (1 until called) |
-| `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, the tests the suite opens, the sub-checks of its tests that are not card-dependent, and the zero-ended list of card-dependent test numbers |
-| `recordNotRun(pReason)` | Mark the open test NOT RUN: the card lacks what it needs (see *NOT RUN Output*) |
+| `endCheckRecord()` | Close one record of a test that declared more than one (`setCheckRecordCount()`): the checks since the test began, or since the record before, must be exactly `setCheckCountPerTest()`'s count |
+| `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, the tests the suite opens, the sub-checks of its tests that are not card-dependent, and the zero-ended list of card-dependent entries (a test number plus its `NEEDS_*` value, see *NOT RUN Output*) |
+| `declareScores(asserts, bare)` | Declare, from `go()` right after `declareSuite()`, the single `evaluate*()` calls and the suite's own `recordPass()` and `recordFail()` calls in the tests that are not card-dependent; a declared suite that does not call it fails |
+| `requireSetup(condition, pLabel)` | Gate a setup step: on FALSE it records one named failing test and returns FALSE, so the caller skips the dependent work. A setup that failed is a failure, never a NOT RUN |
+| `declareListedChecks(test, minChecks, maxChecks, asserts, bare)` | Declare, from `go()` after `declareSuite()`, the run of one card-dependent test when the card lets it run; a listed test that runs with none declared fails (see *NOT RUN Output*) |
+| `recordNotRun(pReason)` | Mark the open test NOT RUN, naming no capability (`NEEDS_UNNAMED`); for a suite that declares nothing, since a declared suite fails a NOT RUN that names nothing |
+| `recordNotRunFor(needs, pReason)` | Mark the open test NOT RUN for a named capability, one of the `NEEDS_*` values; it must be a value the test's declared entry names, and `volume`, `card-state`, `clock` and `timing` need a `notePremise()` line before it |
+| `recordNotRunForBuild(pSymbol, pReason)` | Mark the open test NOT RUN for `NEEDS_BUILD`, naming the `-D` symbol it needs; the host fails it when the build defined that symbol |
+| `notePremise(pName, value)` | Print `* PREMISE: test #<n> <name>=<value>`: what the open test found that stops it, before its NOT RUN |
+| `skipTest(pTitle, pReason, bFail)`, `skipTestFor(pTitle, needs, pReason)`, `skipTestForPremise(pTitle, needs, pName, value, pReason)`, `skipTestForBuild(pTitle, pSymbol, pReason)` | Open a test and mark it NOT RUN (or, with `bFail`, a failed setup) in one call, for a test number the suite must keep; the last two print the premise as well |
+| `noteCard(pName, hasMask, lacksMask)`, `needsBit(needs)` | State what the card in the socket is known to have and to lack, from the card table (`isYes()` and `isNo()`), so a NOT RUN for a capability the card has fails; `needsBit()` builds a mask bit from a `NEEDS_*` value. Prints the `* CARD:` lines |
 | `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Display the final pass/fail summary; the arguments are the worker's watermark and size from the driver (`sd.reportStackDepth()`, `sd.STACK_SIZE`), or 0, 0 for a suite with no driver |
 
 **Scratch region (a run of sectors a raw test may overwrite):**
 | Function | Purpose |
 |----------|---------|
 | `scratchBootSector(pMbr)` | The boot sector to read, from the MBR's partition entry 1 |
-| `scratchRegion(pMbr, pBoot, cardSectors, sectorCount)` | From the MBR and boot sector bytes the suite read raw: checks the signatures, FAT32 partition type, 512 bytes per sector, the number of FATs read from the BPB and a power-of-two cluster size, then returns the first of `sectorCount` sectors in the highest whole clusters of the data area, or a negative `SCRATCH_E_*` status. It prints the region or the refusal |
-| `scratchFatSector()` | The FAT1 sector holding every cell of the region, to read raw next |
-| `scratchClustersFree(pFatSector)` | 0 when every cluster of the region reads free in that sector; nothing may be written before it returns 0 |
+| `scratchRegionRead(pMbr, mbrStatus, pBoot, bootLba, bootStatus, cardSectors, sectorCount)` | What a suite calls: `scratchRegion()` on two reads the suite vouches for. A read that did not succeed is `SCRATCH_E_UNREAD`, and a boot sector read from a sector other than the one partition entry 1 names is `SCRATCH_E_PART_LBA`; either refusal is printed and no region is chosen |
+| `scratchRegion(pMbr, pBoot, cardSectors, sectorCount)` | The same on the bytes alone: checks the signatures, FAT32 partition type, 512 bytes per sector, the number of FATs read from the BPB, a power-of-two cluster size, the volume inside its partition and the card, and that FAT1 is the live FAT, then returns the first of `sectorCount` sectors in the highest whole clusters of the data area, or a negative `SCRATCH_E_*` status. It prints the region or the refusal. It cannot tell a buffer the read never filled |
+| `scratchFatSector()`, `scratchFatTwinSector()` | The FAT1 sector holding every cell of the region, and the same sector of FAT2 (0 when the volume keeps one FAT), to read raw next |
+| `scratchClustersFreeRead(pFat, fatLba, fatStatus, pTwin, twinLba, twinStatus)` | What a suite calls: 0 when both reads succeeded from the sectors named, the two agree byte for byte and every cluster of the region reads free; else a printed `SCRATCH_E_*` status. Nothing may be written before it returns 0 |
+| `scratchClustersFree(pFatSector)` | The same on the FAT1 bytes alone: it cannot tell a stale buffer, or a FAT1 that is not the live one |
 | `scratchStatusText(status)`, `scratchDataStart()` | The words for a status; the data area's first sector, for a report |
 
-The framework declares no driver, so the suite does the three raw reads (sector 0, the boot sector,
-the FAT1 sector) and hands over the bytes.
+The framework declares no driver, so the suite does the raw reads (sector 0, the boot sector, the FAT1
+sector and its FAT2 twin) and hands over the bytes with each read's status and sector.
 
 **Card expectations (`isp_rt_cards.spin2`):** what each catalog card is known to support, keyed by its
-CID (manufacturer, OEM, product name, serial): command CRC, real or dummy data CRC, CMD23 in SPI mode,
-high speed, and card class. A test compares the driver's own probe result with this table, never uses
-the probe to choose what to expect, and marks itself NOT RUN for a card the table does not know.
+CID bytes 0-14 (manufacturer, OEM, product name, revision, serial number, manufacturing date). Each entry
+holds the card's whole CID, byte 15 as the card stores it; `findCard()` finds an entry only for a CID
+whose last byte is the CRC-7 and end bit bytes 0-14 require and that equals the entry in all 16 bytes:
+command CRC and data CRC (the specification's answers), CMD23 in SPI mode (measured per card; the
+specification lists it as reserved), high speed, card class, and a never-format column. A test compares
+the driver's own probe result with this table, never uses the probe to choose what to expect, and marks
+itself NOT RUN where the table holds no answer (a card it does not know, or a column no source states
+yet); call `isYes()` or `isNo()`, never compare the three-valued answer to one constant, so UNKNOWN is
+never read as NO. The never-format column means NEVER WRITTEN: no format, raw write, file or erase. Only
+the explicit permit `MAY_FORMAT` allows a write. `neverFormat()` answers TRUE (refuse) for a never-format
+entry's key, whatever byte 15 is; for a near miss of one (manufacturer ID, OEM ID and product name
+equal, the rest not); for a CID buffer left zeroed or unread, or bytes 0-14 all equal; for a CID whose
+byte 15 fails its CRC-7 or end bit; and for a manufacturer ID of $00 or $FF. A `MAY_FORMAT` entry equal to
+the CID in all 16 bytes clears the CRC-7 rule (a card that stores a byte 15 its key does not give, such
+as the three counterfeits that store $00) and the manufacturer ID rule, and never a never-format entry,
+a near miss of one or bytes 0-14 all equal. It answers FALSE for a correctly read CID that matches no
+never-format entry and is no near miss of one, known or not: every catalog card may be written except
+the never-format ones. The zero value of every other column is the safe one.
 
 **Card-Aware Test Helpers (v1.5.2+):**
 | Function | Purpose |
 |----------|---------|
 | `cacheCardProfile(eraseBlk, capacity, readT, writeT, maxSpiHz, mfrId, cardClass)` | Cache card characteristics from driver getters; call once after mount |
-| `safeTestRegionStart()` | First erase-block-aligned sector past FAT32 metadata (100,000 unaligned when no erase block size is cached) |
 | `profileReport()` | Format-print cached profile for test reproducibility |
 
-These helpers keep a test that means to measure driver behavior from landing on a card-physics issue (erase-block stress).
+These helpers record the card's profile so a transcript can be reproduced. A region a raw test may overwrite comes from the scratch region above, never from a fixed sector.
 
 **Worker Stack Guard Helpers (v1.8.0+):**
 | Function | Purpose |
 |----------|---------|
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
-| `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument |
+| `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument. It is also how the framework pairs a launch with its stack: every helper cog (cog 3 up) cleared by `cogFreeForLaunch()` must be started on a base handed out here, from a registered array, or the totals fail with `HELPER STACKS NOT REGISTERED` |
 | `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
 | `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding |
 

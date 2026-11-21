@@ -420,19 +420,35 @@ CON { suite declaration }
   ' changes the run's count and fails the run until the number here is counted again. The
   ' numbers are a count of this source, path by path, and the first transcript of a run on a
   ' card that runs everything confirms or corrects them.
-  EXPECT_TESTS         = 96
-  EXPECT_FIXED_CHECKS  = 1019
+  '
+  ' The count includes the create before any mount (the first test), the free-space test (the one
+  ' before the clean-up), and, after the closing unmount, the create after it and the create in
+  ' raw mode: 96 tests of the groups, plus these four. The free-space test adds its seven checks
+  ' to EXPECT_FIXED_CHECKS (1019 + 7).
+  EXPECT_TESTS         = 100
+  EXPECT_FIXED_CHECKS  = 1026
+
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Nine assertions: the create before any mount, the
+  ' worker-cog test (evaluateSingleValue()), the oracle's self-check (evaluateSingleValueHex()),
+  ' the legal-names clean-up (evaluateSingleValue()), the cap test's clean-up (evaluateBool()),
+  ' the nibble test's clean-up (evaluateBool()), the create after the unmount and the create in
+  ' raw mode (evaluateSingleValue()) and the FAT[1] write-back (evaluateBool()). Every other
+  ' test scores through its sub-check record, and the suite makes no recordPass() or
+  ' recordFail() call.
+  EXPECT_ASSERTS       = 9
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
 ' its own declared check count when it runs:
-'   81  A write that would pass MAX_FILE_SIZE (the volume has room for the chain the cap needs,
+'   82  A write that would pass MAX_FILE_SIZE (the volume has room for the chain the cap needs,
 '       and every cluster of it is free in both FATs)
-'   82  A write that ends exactly at MAX_FILE_SIZE (the same)
-'   83  An open of a file of exactly MAX_FILE_SIZE (the same)
+'   83  A write that ends exactly at MAX_FILE_SIZE (the same)
+'   84  An open of a file of exactly MAX_FILE_SIZE (the same)
                 ALIGNL
-cardDependentTests LONG 81, 82, 83, 0
+cardDependentTests LONG 82 + utils.NEEDS_VOLUME, 83 + utils.NEEDS_VOLUME, 84 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -458,6 +474,7 @@ DAT { buffers }
     wrBuf           LONG    0[WR_BUF_BYTES / 4]             ' the bytes of one write call
     entBuf          LONG    0[ENTRY_BYTES / 4]              ' one directory slot read raw
     cidBuf          LONG    0[4]                            ' the card's CID
+    cidBuf_guard    BYTE    0[16]
 
     ' The mixed-length calls: the lengths of "Hello, World!", CR LF, a 44-character line, CR LF
     ' and a 36-character line, ended by 0
@@ -694,6 +711,10 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(82, 14, 14, 0, 0)                    ' capCase(0): twelve checks and the two of the first write
+    utils.declareListedChecks(83, 14, 14, 0, 0)                    ' capCase(1): the same
+    utils.declareListedChecks(84, 12, 12, 0, 0)                    ' capCase(2): twelve checks, no first write
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -706,7 +727,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, handle, bRaw, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. FAT[1] is written back after the last unmount, in raw mode, so no later driver
 ' write of FAT[1] follows it, and the write-back is scored. The done flag is set here so an
 ' early return from runTests() still reaches it.
@@ -714,37 +735,61 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns
 ' unmount() returns SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when
 ' no worker is running, so the body reads the worker's cog just before it and expects SUCCESS
 ' when a worker runs and E_NOT_MOUNTED when none does. stop() halts the worker and returns the
-' status of its own final unmount; it is expected to return SUCCESS, and also E_NOT_MOUNTED when
-' no worker ran. Both results are scored.
+' status of its own final unmount; it is expected to return SUCCESS, and E_NOT_MOUNTED only for a
+' worker that ran before unmount() and is gone just before stop(), which the body reads again
+' there. The expected value never comes from stop()'s own status. Both results are scored.
+'
+' After the unmount a create is refused with E_NOT_MOUNTED, and so is one in the raw mode
+' initCardOnly() then leaves; FAT[1] is written back in that raw mode.
 '
 ' @local status - unmount()'s, then stop()'s status
+' @local handle - A create's answer after the unmount, then in raw mode
+' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"createFileNew() after unmount")
+    handle := sd.createFileNew(@nmEmpty)
+    utils.evaluateSingleValue(handle, @"createFileNew()", sd.E_NOT_MOUNTED)
+    closeIfOpen(handle)
+    bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.startTest(@"createFileNew() in RAW mode")
+    handle := sd.createFileNew(@nmEmpty)
+    utils.evaluateSingleValue(handle, @"createFileNew()", sd.E_NOT_MOUNTED)
+    closeIfOpen(handle)
     if map.fat1Saved()
         bRestored := FALSE
-        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+        if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
             bRestored := map.restoreFat1()
         utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
 ' The groups, in the order the header lists them.
 '
-' @local status - mount()'s status
+' @local status - mount()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - File Write Tests")
+
+    ' No worker has been started yet, so a command-sending call refuses with E_NOT_MOUNTED.
+    utils.startTestGroup(@"Operations before mount should fail gracefully")
+    utils.startTest(@"createFileNew() before mount")
+    status := sd.createFileNew(@nmEmpty)
+    utils.evaluateSingleValue(status, @"createFileNew()", sd.E_NOT_MOUNTED)
+    closeIfOpen(status)
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
@@ -753,9 +798,22 @@ PRI runTests() | status
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+
     ifnot oracleReady()
         return
-    map.saveFat1()                          ' FAT[1] of each FAT as the suite found it, for map.restoreFat1()
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the cleanup can put it back as found")
+        return
     showCard()
     ifnot fixturesReady()
         return
@@ -780,6 +838,7 @@ PRI runTests() | status
     syncPublishGroup()
     labelGroup()
     maxNameGroup()
+    freeSpaceGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask, cardMask
@@ -822,8 +881,42 @@ PRI showCard() | status, index
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
     utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    noteCardLine(index)
     debug[utils.CH_DETAIL]("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
     debug[utils.CH_DETAIL]("  CRC checking ", sdec_(sd.commandCRCChecking()), ", card capabilities ", uhex_(sd.cardCapabilities()))
+
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI fixturesReady() : bOk | status, freeCount, hint, fsiStatus
 ' Delete what an earlier run left, then take FSInfo's free count after a sync() as the count
@@ -1151,6 +1244,99 @@ PRI restoreLabelSectors()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bCapLabel := FALSE
 
+PRI freeSpaceGroup()
+' freeSpace() against the card: the count the driver maintains follows the clusters a write takes
+' and a delete gives back.
+
+    utils.startTestGroup(@"freeSpace() follows the clusters a write takes and a delete gives back")
+    freeSpaceFollowsWrites()
+
+PRI freeSpaceFollowsWrites() | spc, clusBytes, fileBytes, held, chunks, idx, handle, bWrote, bClosed, bDeleted, bRaw0, raw0, cached0, exact0, cached1, bRaw2, raw2, cached2
+' freeSpace() returns the count the driver maintains and freeSpaceExact() counts the FAT. Three
+' full-FAT passes in all: a raw count of FAT1's free cells (the oracle) with a freeSpaceExact()
+' that must equal it, so the maintained count starts known and exact, and one more raw count at
+' the end. Between them nothing scans: a file of nearly two clusters is written and closed, and
+' freeSpace() must have fallen by exactly the clusters the file holds (worked out from its size
+' and the cluster size); the file is deleted, and freeSpace() must be what it was; the final raw
+' count must equal it. So a maintained count that stopped following allocations or releases fails
+' its own line, and so does a scan that stopped counting the FAT. The file is a sector short of
+' two clusters, so its size does not sit on a cluster boundary. The file is FWEMPTY.BIN's name,
+' which the clean-up removes whatever this test leaves.
+'
+' @local spc - Sectors per cluster
+' @local clusBytes - Bytes per cluster
+' @local fileBytes - The file's size
+' @local held - Clusters that size needs
+' @local chunks - Sector writes that make the file
+' @local idx - Write counter
+' @local handle - The probe file's handle, or the refusal create returned
+' @local bWrote - The create succeeded and every write took the whole sector
+' @local bClosed - The close succeeded
+' @local bDeleted - The delete succeeded
+' @local bRaw0 - The first raw count was taken
+' @local raw0 - Raw free sectors, first count
+' @local cached0 - freeSpace() before the file
+' @local exact0 - freeSpaceExact() before the file
+' @local cached1 - freeSpace() with the file written
+' @local bRaw2 - The last raw count was taken
+' @local raw2 - Raw free sectors, last count
+' @local cached2 - freeSpace() after the delete
+
+    utils.startTest(@"freeSpace() and freeSpaceExact() agree with the raw count before, after a file is written, and after it is deleted")
+    utils.setCheckCountPerTest(7)
+
+    spc := sd.sectorsPerCluster()
+    clusBytes := sd.clusterBytes()
+    chunks := (2 * clusBytes) / sd.SECTOR_SIZE - 1
+    fileBytes := chunks * sd.SECTOR_SIZE
+    held := (fileBytes + clusBytes - 1) / clusBytes
+    sd.deleteFile(@nmEmpty)                             ' a file an aborted run left would make the create fail: its status is not the point, absence is
+
+    bRaw0, raw0 := countFreeSectorsRaw()                ' full-FAT pass 1
+    exact0 := sd.freeSpaceExact()                       ' full-FAT pass 2: the count is exact from here
+    cached0 := sd.freeSpace()
+
+    bWrote := FALSE
+    bClosed := FALSE
+    handle := sd.createFileNew(@nmEmpty)
+    if handle >= 0
+        bWrote := TRUE
+        utils.fillBufferWithValue(@wrBuf, sd.SECTOR_SIZE, "F")
+        repeat idx from 1 to chunks
+            bWrote := sd.writeHandle(handle, @wrBuf, sd.SECTOR_SIZE) == sd.SECTOR_SIZE AND bWrote
+        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+    cached1 := sd.freeSpace()
+
+    bDeleted := sd.deleteFile(@nmEmpty) == sd.SUCCESS
+    cached2 := sd.freeSpace()
+    bRaw2, raw2 := countFreeSectorsRaw()                ' full-FAT pass 3
+
+    utils.noteValues5(@"  free sectors: raw before %u, freeSpaceExact() %u, freeSpace() before/written/deleted %u/%u/%u", raw0, exact0, cached0, cached1, cached2)
+    utils.noteValues3(@"  free sectors: raw after %u; the file holds %u clusters of %u sectors", raw2, held, spc)
+    utils.evaluateSubBool(bRaw0 AND bRaw2 AND bWrote AND bClosed AND bDeleted, @"precondition: both raw counts were taken and the file was created, written, closed and deleted", TRUE)
+    utils.evaluateSubValue(exact0, @"freeSpaceExact() before the writes is the raw count", raw0)
+    utils.evaluateSubValue(cached0, @"freeSpace() before the writes is the raw count", raw0)
+    utils.evaluateSubValue(cached0 - cached1, @"freeSpace() with the file written fell by exactly the clusters the file holds, in sectors", held * spc)
+    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is what it was before", cached0)
+    utils.evaluateSubValue(raw2, @"precondition: the delete gave back everything the file took (raw count as before)", raw0)
+    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is the final raw count", raw2)
+    utils.showSubTestResults()
+
+PRI countFreeSectorsRaw() : bCounted, freeSectors | freeClusters, status
+' Count the free cells of FAT1 raw with the oracle and turn them into sectors: the number
+' freeSpace() reports.
+'
+' @returns bCounted - TRUE when every FAT1 sector of the volume was read
+' @returns freeSectors - Free cells times sectors per cluster; 0 when bCounted is FALSE
+' @local freeClusters - Free cells found
+' @local status - The count's status
+
+    freeClusters, status := map.countFree(0, map.lastCluster())
+    bCounted := status == sd.SUCCESS
+    freeSectors := 0
+    if bCounted
+        freeSectors := freeClusters * map.secPerClus()
+
 PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError
 ' Delete every file the suite made, then check the volume as the run leaves it, scored once as
 ' clean-up. Whether each name is gone is read raw; the deletes' own answers are not scored. A
@@ -1373,8 +1559,7 @@ PRI syncHandleTests() | pName, pSfn, salt, newClus, moreClus, handle, accepted, 
     reportShortWrite()
 
     ifnot (handle >= 0 AND syncStatus == sd.SUCCESS)
-        utils.startTest(@"After syncHandle() the handle stays open and a later write appends: the close puts the whole size on the card, every byte holds the pattern, the chain is as long as the size needs, and the close writes no FSInfo sector (raw)")
-        utils.recordNotRun(@"the syncHandle() before it did not succeed on an open handle")
+        utils.skipTest(@"After syncHandle() the handle stays open and a later write appends: the close puts the whole size on the card, every byte holds the pattern, the chain is as long as the size needs, and the close writes no FSInfo sector (raw)", @"the syncHandle() before it did not succeed on an open handle", TRUE)
         closeIfOpen(handle)
         return
 
@@ -1474,8 +1659,7 @@ PRI syncAllTest() | pName, pSfn, salt, newClus, moreClus, handle, accepted, stat
     reportShortWrite()
 
     ifnot (handle >= 0 AND syncStatus == sd.SUCCESS)
-        utils.startTest(@"After syncAllHandles() the handle stays open and a later write appends: the close puts the whole size on the card under the same first cluster, every byte holds the pattern, and the close writes no FSInfo sector (raw)")
-        utils.recordNotRun(@"the syncAllHandles() before it did not succeed on an open handle")
+        utils.skipTest(@"After syncAllHandles() the handle stays open and a later write appends: the close puts the whole size on the card under the same first cluster, every byte holds the pattern, and the close writes no FSInfo sector (raw)", @"the syncAllHandles() before it did not succeed on an open handle", TRUE)
         closeIfOpen(handle)
         return
 
@@ -3866,6 +4050,7 @@ PRI capTests() | bFixture, entSec, entOfs, clus, pWhy, bFree, status, bSaved, bP
     capRunArmed := FALSE
     capLastSaved := FALSE
     pWhy := 0
+    bFree := FALSE                                          ' read only when the chain fits the volume
     bSaved := sd.sync() == sd.SUCCESS
     ifnot utils.requireSetup(bSaved, @"SETUP: the volume synced, so the FSInfo sector saved next is current")
         return
@@ -3900,7 +4085,10 @@ PRI capTests() | bFixture, entSec, entOfs, clus, pWhy, bFree, status, bSaved, bP
     elseif pWhy <> 0
         repeat caseIdx from 0 to CAP_CASES - 1
             capStartTest(caseIdx)
-            utils.recordNotRun(pWhy)
+            utils.notePremise(@"cap_chain_last_cluster", capLastClus)
+            utils.notePremise(@"volume_last_cluster", map.lastCluster())
+            utils.notePremise(@"cap_run_cells_free", bFree)             ' 0 also when the chain does not fit and its cells were not read
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, pWhy)
     bRestored := capRestore()
     utils.startTest(@"CLEAN-UP: the cap test's chain is zeroed, FWCAP.BIN's cell in both FATs, its entry, the chain's last sector and the FSInfo sector are put back as found, and read back so (raw)")
     utils.evaluateBool(bRestored, @"chain, cell, entry, last sector and FSInfo restored", TRUE)

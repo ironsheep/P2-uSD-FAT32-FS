@@ -124,6 +124,8 @@ CON
 ' directory, and the write-at-the-cap group reads and writes the FAT and directory sectors
 ' it changes.
 #pragma exportdef SD_INCLUDE_RAW
+' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
+#pragma exportdef SD_INCLUDE_REGISTERS
 
 CON { fixtures }
 
@@ -189,8 +191,13 @@ OBJ
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle: declares the driver with the same overrides, so one image
     mon   : "isp_bus_monitor"                   ' idle (cog 7 free) unless built with BUS_RECORDER
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
 DAT
+
+' The card's CID, read raw before anything is written
+cidBuf          BYTE    0[cards.CID_BYTES]
+cidBuf_guard    BYTE    0[16]
 
 ' Seed files: four files of known content that most groups open
 testfile1       BYTE    "MHTEST1.TXT", 0
@@ -303,6 +310,21 @@ CON { suite declaration }
   EXPECT_FIXED_CHECKS  = 530
 #endif
 
+  ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls, counted
+  ' from the source along the path of a run that finds nothing wrong; the suite makes no
+  ' recordPass() or recordFail() call. They are the worker's cog (1), the refused create's leftover
+  ' (1), the free space after the clean-up (1) and the FAT[1] write-back (1): 4, which is all a
+  ' build with another pool runs. The default pool adds handleError() of a closed handle (1), the
+  ' six invalid-handle calls (6), the three cache-range tests (3), the unmount with open handles
+  ' (1) and the delete of the 2 GB chain (1): 12 more, 16.
+#ifdef RT_MAX_OPEN_FILES_1
+  SCORES_ASSERTS       = 4
+#elseifdef RT_MAX_OPEN_FILES_8
+  SCORES_ASSERTS       = 4
+#else
+  SCORES_ASSERTS       = 16
+#endif
+
 DAT { suite declaration }
 
 ' The test numbers whose run depends on the card in the socket: none
@@ -397,6 +419,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
 #ifdef BUS_RECORDER
     if mon.arm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
         mon.trigger()
@@ -442,7 +465,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out. FAT[1] is written
@@ -451,11 +474,14 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is gone
+' by the call; the cog is read again just before stop(), and no expectation comes from stop()'s own
+' status.
 '
 ' @local status - unmount()'s status, then stop()'s
 ' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -469,10 +495,56 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
 
 PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
 '' Main entry point for multi-handle regression tests
@@ -499,7 +571,11 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
-    map.saveFat1()                                      ' before the first write of the session
+    ifnot cardMayBeWritten()
+        return
+
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the cleanup can put it back as found")
+        return
 
     debug(" ")
     debug("* SD Card Information:")

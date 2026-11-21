@@ -229,6 +229,14 @@ CON { suite declaration }
   EXPECT_TESTS         = 36
   EXPECT_FIXED_CHECKS  = 274
 
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Three assertions: the worker-cog test's
+  ' evaluateSingleValue(), the oracle self-check's evaluateSingleValueHex() and the FAT[1]
+  ' write-back's evaluateBool(). Every other test scores through its sub-check record, and the
+  ' suite makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 3
+  EXPECT_BARE          = 0
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
@@ -236,7 +244,7 @@ DAT { suite declaration }
 '   15, 17, 19  the size tests on a file of a cluster and a sector, which a 512-byte cluster
 '               cannot hold (9, 11 and 9 checks)
                 ALIGNL
-cardDependentTests LONG 15, 17, 19, 0
+cardDependentTests LONG 15 + utils.NEEDS_VOLUME, 17 + utils.NEEDS_VOLUME, 19 + utils.NEEDS_VOLUME, 0
 
 DAT { buffers }
 
@@ -248,6 +256,7 @@ DAT { buffers }
     plantSave       LONG    0[ENTRY_LONGS]                  ' the planted slot as found
     cellSave        LONG    0[SECTOR_LONGS]                 ' the planted FAT1 sector as found
     cidBuf          LONG    0[4]                            ' the card's CID
+    cidBuf_guard    BYTE    0[16]
     wrBuf           LONG    0[WR_BUF_BYTES / 4]             ' the bytes of one write call
     rawBuf          LONG    0[READ_MAX / 4]                 ' the card's bytes at a read's file offsets, read raw
     rdArea          BYTE    0[READ_MAX]                     ' a read's destination: it ends at the guard
@@ -300,6 +309,10 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(15, 9, 9, 0, 0)                      ' sizeCase(): eight checks and the snapshot's
+    utils.declareListedChecks(17, 11, 11, 0, 0)                    ' lastSectorFailCase(): ten checks and the snapshot's
+    utils.declareListedChecks(19, 9, 9, 0, 0)                      ' lastSectorHeldCase(): eight checks and the snapshot's
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -312,18 +325,21 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as found. The done
 ' flag is set here so an early return from runTests() still reaches it.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' return SUCCESS; it gives E_NOT_MOUNTED only for a worker that ran before unmount() and is gone
+' just before stop(), so the body reads the worker's cog again there. The expected value never
+' comes from stop()'s own status.
 '
 ' @local status - unmount()'s status, then stop()'s
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -338,8 +354,9 @@ PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -349,7 +366,7 @@ PRI runTests() | status
 ' FSInfo's free count whatever an earlier session left. The clean-up runs whenever the fixtures
 ' were started.
 '
-' @local status - initCardOnly()'s status
+' @local status - initCardOnly()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - Seek Tests")
@@ -361,12 +378,23 @@ PRI runTests() | status
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+
     ifnot oracleReady()
         return
-    map.saveFat1()
-    bPlantedClean := FALSE
-    if map.fat1Saved()                                        ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save
-        bPlantedClean := plantFat1Clean()
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: in raw mode, before the session's first write, FAT[1] of each FAT read so the cleanup can put it back as found")
+        return
+    bPlantedClean := plantFat1Clean()
     ifnot utils.requireSetup(bPlantedClean, @"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
         return
     ifnot utils.requireSetup(toMounted(), @"SETUP: mount SD card")
@@ -425,7 +453,41 @@ PRI showCard() | status, index
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
     utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    noteCardLine(index)
     debug[utils.CH_DETAIL]("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
+
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 ' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
@@ -1423,7 +1485,9 @@ PRI largeTest() | bPlanted, firstClus, secondClus, decoy, handle, started, bHigh
     firstClus := fxChain[F_MULTI * CHAIN_MAX]
     secondClus := fxChain[F_MULTI * CHAIN_MAX + 1]
     if (firstClus >> map.CELL_SHIFT) <> (secondClus >> map.CELL_SHIFT)
-        utils.recordNotRun(@"SKMULTI.BIN's first two clusters have their cells in different FAT sectors, so every hop of the walk to 2 GiB would read the card")
+        utils.notePremise(@"first_cluster_fat_sector", firstClus >> map.CELL_SHIFT)
+        utils.notePremise(@"second_cluster_fat_sector", secondClus >> map.CELL_SHIFT)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"SKMULTI.BIN's first two clusters have their cells in different FAT sectors, so every hop of the walk to 2 GiB would read the card")
         return
     decoy := map.clusterSector(firstClus) + map.secPerClus() - 1
     bPlanted := plant(fxEntSec[F_MULTI], fxEntOfs[F_MULTI], sd.MAX_FILE_SIZE)
@@ -2053,7 +2117,9 @@ PRI snapFits(firstIdx, secondIdx) : bFits | rows
     bFits := rows +<= SNAP_CAP
     ifnot bFits
         utils.noteValues2(@"  snapshot needs %u rows, SNAP_CAP is %u", rows, SNAP_CAP)
-        utils.recordNotRun(@"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root is too long")
+        utils.notePremise(@"snapshot_rows", rows)
+        utils.notePremise(@"snapshot_cap", SNAP_CAP)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root is too long")
 
 PRI rootRows() : rows | length, status
 ' The snapshot rows of the root's chain: every sector of every cluster.
@@ -2114,7 +2180,8 @@ PRI fixtureMade(idx) : bMade
 
     bMade := idx <> F_PART OR fxSize[F_PART] <> 0
     ifnot bMade
-        utils.recordNotRun(@"at 512-byte clusters every multiple of 512 is a whole number of clusters, so no file of a sector-multiple size that is not a cluster multiple exists")
+        utils.notePremise(@"sectors_per_cluster", map.secPerClus())
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"at 512-byte clusters every multiple of 512 is a whole number of clusters, so no file of a sector-multiple size that is not a cluster multiple exists")
 
 PRI saltOf(idx) : salt
 ' A fixture's pattern salt.

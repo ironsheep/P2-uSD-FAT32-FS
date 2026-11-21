@@ -34,9 +34,11 @@
 '' WHICH CARDS. Test 2 reads the CID and asks the card table (isp_rt_cards), never the driver's own
 '' probe, whether the card switches to high speed. On a card the table says switches, every
 '' high-speed test runs and a failed negotiation fails it. On a card the table says does not, test
-'' 2 asserts the decline and tests 4 to 13 are NOT RUN. On a card the table does not hold, tests 2
-'' and 4 to 13 are NOT RUN. Tests 1, 3, 14 and 15 always run. The decision is made before anything
-'' is written; the first write is test 3's. A never-format card fails setup and is not written.
+'' 2 asserts the decline and tests 4 to 13 are NOT RUN. On a card the table knows but holds no
+'' high-speed answer for, tests 2 and 4 to 13 are NOT RUN. Tests 1, 3, 14 and 15 always run. The
+'' decision is made before anything is written; the first write is test 3's. A never-format card, a
+'' near miss of one, and a CID that is unread or fails its CRC-7 each fail setup and are not
+'' written. A valid CID the table does not know passes setup and the suite runs.
 ''
 '' KNOWN ANSWER. Tests 3 and 14 open and close the window with the same four checks at the default
 '' rate: two test seeds differ at every byte; the comparator finds an exact fill and a flipped byte;
@@ -327,16 +329,22 @@ CON { suite declaration }
   ' test's two), which run the same checks on every card. Both were counted from the source, path
   ' by path; no transcript of a run has confirmed them yet, and the first run's transcript
   ' confirms or corrects them.
+  ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
+  ' test 1 scores once with one evaluateSingleValue(); no test makes a bare recordPass() or
+  ' recordFail() call, and the known-answer tests and the closing test score by records.
   EXPECT_TESTS         = 15
   EXPECT_FIXED_CHECKS  = 2 * KA_CHECKS + 2
+  EXPECT_ASSERTS       = 1
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number: test 2 (the card table's answer), and tests
-' 4 to 13, each NOT RUN on a card the table says does not switch to high speed or does not hold.
+' 4 to 13, each NOT RUN on a card the table says does not switch to high speed or holds no answer for.
+' Each NOT RUN waits on high-speed, the capability the card table answers.
 ' Each is held to its own declared check count when it runs.
                 ALIGNL
-cardDependentTests LONG 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0
+cardDependentTests LONG 2 + utils.NEEDS_HIGH_SPEED, 4 + utils.NEEDS_HIGH_SPEED, 5 + utils.NEEDS_HIGH_SPEED, 6 + utils.NEEDS_HIGH_SPEED, 7 + utils.NEEDS_HIGH_SPEED, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 11 + utils.NEEDS_HIGH_SPEED, 12 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_HIGH_SPEED, 0
 
 CON { suite cog }
 
@@ -366,6 +374,22 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.prepWorkerStacks(@helperStacks, HELPER_COUNT, HELPER_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
+
+    ' What each listed test makes when it runs: a fixed count of sub-checks, no single assertion and
+    ' no bare score. Every high-speed test is the test's own checks, the HS_FRAME_CHECKS around its
+    ' I/O (hsFrame()), the one of hsLeave(), and the oracle's.
+    utils.declareListedChecks(2, 3, 4, 0, 0)               ' 4 on a card the table says switches, 3 on one it says does not
+    utils.declareListedChecks(4, 6 + HS_FRAME_CHECKS, 6 + HS_FRAME_CHECKS, 0, 0)                    ' 13
+    utils.declareListedChecks(5, 6 + HS_FRAME_CHECKS, 6 + HS_FRAME_CHECKS, 0, 0)                    ' 13
+    utils.declareListedChecks(6, 5 + HS_FRAME_CHECKS + 1, 5 + HS_FRAME_CHECKS + 1, 0, 0)            ' 13
+    utils.declareListedChecks(7, 9 + HS_FRAME_CHECKS, 9 + HS_FRAME_CHECKS, 0, 0)                    ' 16
+    utils.declareListedChecks(8, 9 + HS_FRAME_CHECKS, 9 + HS_FRAME_CHECKS, 0, 0)                    ' 16
+    utils.declareListedChecks(9, 8 + HS_FRAME_CHECKS, 8 + HS_FRAME_CHECKS, 0, 0)                    ' 15
+    utils.declareListedChecks(10, 24 + HS_FRAME_CHECKS, 24 + HS_FRAME_CHECKS, 0, 0)                 ' 31
+    utils.declareListedChecks(11, 13 + HS_FRAME_CHECKS, 13 + HS_FRAME_CHECKS, 0, 0)                 ' 20
+    utils.declareListedChecks(12, 21 + HS_FRAME_CHECKS, 21 + HS_FRAME_CHECKS, 0, 0)                 ' 28
+    utils.declareListedChecks(13, 11 + HS_FRAME_CHECKS + 1, 11 + HS_FRAME_CHECKS + 1, 0, 0)         ' 19
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -379,9 +403,17 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")                    ' REQUIRED, and never from the suite body
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog; the done flag is set here so an early return from runTests() still
 ' reaches it, and the one session end is here, scored against the worker the body finds.
+' stop() returns SUCCESS when a worker runs and when no driver was running, and E_NOT_MOUNTED only
+' for a worker that was running before the closing unmount() and is gone by the time stop() is
+' called, so the worker's cog is read again just before it; the expected value never comes from
+' stop()'s own answer.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0     ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
@@ -389,8 +421,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
 
@@ -428,6 +461,10 @@ PRI runTests() | status, setStatus, bHsMounted, hzMounted, cardIdx, hsExpect, pR
     cardIdx := cards.findCard(@cidBuf)
     hsExpect := cards.highSpeed(cardIdx)
     utils.noteValues2(@"   card: %s; switches to high speed: %s", cards.cardName(cardIdx), cards.expectText(hsExpect))
+    noteCardLine(cardIdx)
+    ' IDENTITY GATE. Nothing above this line writes; the first write below is deleteLeftovers()'s.
+    ' neverFormat() is TRUE for a never-format card, a near miss of one, and a CID that is unread
+    ' or fails its CRC-7; a valid CID the table does not know passes and the suite runs.
     ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: the card may be written (it is not a never-format card)")
         return
 
@@ -443,7 +480,7 @@ PRI runTests() | status, setStatus, bHsMounted, hzMounted, cardIdx, hsExpect, pR
     ifnot utils.requireSetup(knownAnswer(@txtTest3, P_KA_START), @"SETUP: the known answer at the start of the window passed")
         return
 
-    if hsExpect == cards.EXPECT_YES
+    if cards.isYes(hsExpect)
         utils.startTestGroup(@"Raw sectors at high speed")
         testRawSingleWrite()
         testRawMultiWrite()
@@ -458,11 +495,11 @@ PRI runTests() | status, setStatus, bHsMounted, hzMounted, cardIdx, hsExpect, pR
         testConcurrentWriters()
         testAsyncAcrossCogs()
     else
-        pReason := (hsExpect == cards.EXPECT_NO) ? @"card does not negotiate high speed" : @"card not in the card table"
+        pReason := cards.isNo(hsExpect) ? @"card does not negotiate high speed" : @"the card table holds no high-speed answer for this card"
         utils.startTestGroup(@"High-speed tests")
         repeat idx from 4 to 13
             utils.startTest(hsTitle(idx))
-            utils.recordNotRun(pReason)
+            utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, pReason)
 
     sd.setSPISpeed(DEFAULT_REQUEST_HZ)
     utils.startTestGroup(@"Known answer at the end of the window")
@@ -472,18 +509,51 @@ PRI runTests() | status, setStatus, bHsMounted, hzMounted, cardIdx, hsExpect, pR
 ' TESTS
 ' ═══════════════════════════════════════════════════════════════════════════
 
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
+
 PRI testNegotiation(setStatus, mountStatus, bHs, hz, hsExpect)
 ' Test 2: HS_ALWAYS at mount against the card table. A card that switches is in high speed at
 ' RT_HS_HZ; one that does not is not, and its mount still succeeded.
 
     utils.startTest(@txtTest2)
-    if hsExpect <> cards.EXPECT_YES AND hsExpect <> cards.EXPECT_NO
-        utils.recordNotRun(@"card not in the card table")
+    if NOT (cards.isYes(hsExpect) OR cards.isNo(hsExpect))
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table holds no high-speed answer for this card")
         return
-    utils.setCheckCountPerTest((hsExpect == cards.EXPECT_YES) ? 4 : 3)
+    utils.setCheckCountPerTest(cards.isYes(hsExpect) ? 4 : 3)
     utils.evaluateSubValue(setStatus, @"setHighSpeedNegotiation(HS_ALWAYS) before mount()", sd.SUCCESS)
     utils.evaluateSubValue(mountStatus, @"mount() under HS_ALWAYS", sd.SUCCESS)
-    if hsExpect == cards.EXPECT_YES
+    if cards.isYes(hsExpect)
         utils.evaluateSubBool(bHs, @"isHighSpeedActive() after the mount, on a card the table says switches", true)
         utils.evaluateSubValue(hz, @"getSPIFrequency() after the mount: RT_HS_HZ", utils.RT_HS_HZ)
     else
@@ -669,8 +739,8 @@ PRI testRawMultiRead() | run, len, first, idx, nErr, nRec, nBad, status, bWrote,
     utils.evaluateSubValue(nRec, @"CMD18 runs whose getLastCMD18SectorsRead() is not the run's length", 0)
     utils.evaluateSubValue(nBad, @"sectors read at high speed that differ from the default-rate reads", 0)
     hsLeave()
-    status := sd.readSectorRaw(utils.scratchFatSector(), @sectorBuf)
-    utils.evaluateSubBool(status == sd.SUCCESS AND utils.scratchClustersFree(@sectorBuf) == 0, @"the region's FAT1 cells still read free", true)
+    status := freeInBothFats()
+    utils.evaluateSubBool(status == 0, @"the region's cells still read free in FAT1 and in its FAT2 twin", true)
     utils.evaluateSubBool(neighboursUnchanged(), @"the sectors either side of the region are as they were before the first write", true)
     snapCheck()
     finishTest()
@@ -1160,29 +1230,57 @@ PRI fileOracle(dirClus, pSfn, pName, expSize, salt) : clus | status, sector, ofs
         bad := -2
     utils.evaluateSubValue(bad, @"its first byte read raw that is not its pattern (-1 none, -2 unread)", -1)
 
-PRI setupRegion() : bOk | status
+PRI setupRegion() : bOk | status, mbrStatus, bootStatus, bootLba
 ' The oracle's geometry, then the scratch region from the card's own MBR and boot sector, free in
-' FAT1, and the sectors either side of it as found.
+' FAT1 and its FAT2 twin, and the sectors either side of it as found.
+'
+' @returns bOk - TRUE when the region is chosen and free
+' @local status - The oracle's, then the FAT1 read's, then the free check's status
+' @local mbrStatus - The MBR read's status
+' @local bootStatus - The boot sector read's status
+' @local bootLba - The sector the boot sector was read from
 
     bOk := false
     status := map.loadVolume()
     if status <> sd.SUCCESS OR map.fatCount() <> 2
         utils.noteValues2(@"   the oracle's loadVolume() returned %d with %d FATs", status, map.fatCount())
         return
-    status := sd.readSectorRaw(0, @sectorBuf)
-    if status == sd.SUCCESS
-        status := sd.readSectorRaw(utils.scratchBootSector(@sectorBuf), @bootBuf)
-    if status <> sd.SUCCESS
+    mbrStatus := sd.readSectorRaw(0, @sectorBuf)
+    bootStatus := mbrStatus
+    bootLba := 0
+    if mbrStatus == sd.SUCCESS
+        bootLba := utils.scratchBootSector(@sectorBuf)
+        bootStatus := sd.readSectorRaw(bootLba, @bootBuf)
+    if mbrStatus <> sd.SUCCESS OR bootStatus <> sd.SUCCESS
         return
-    regionLba := utils.scratchRegion(@sectorBuf, @bootBuf, sd.cardSizeSectors(), SCRATCH_SECTORS)
+    regionLba := utils.scratchRegionRead(@sectorBuf, mbrStatus, @bootBuf, bootLba, bootStatus, sd.cardSizeSectors(), SCRATCH_SECTORS)
     if regionLba < 0
         return
-    status := sd.readSectorRaw(utils.scratchFatSector(), @sectorBuf)
-    if status <> sd.SUCCESS OR utils.scratchClustersFree(@sectorBuf) <> 0
+    status := freeInBothFats()
+    if status <> 0
         return
     nbrLoOk := sd.readSectorRaw(regionLba - 1, @nbrBefore) == sd.SUCCESS
     nbrHiOk := sd.readSectorRaw(regionLba + SCRATCH_SECTORS, @nbrBefore + SECTOR_BYTES) == sd.SUCCESS
     bOk := true
+
+PRI freeInBothFats() : status | fatLba, fatStatus, twinLba, twinStatus
+' Read the sector of FAT1 that holds the region's cells and its FAT2 twin, and have the framework
+' judge that every cell of the region reads free, the two FATs agree and both reads succeeded.
+' sectorBuf takes FAT1's sector and bootBuf the twin's.
+'
+' @returns status - 0 when the region is free, else the framework's SCRATCH_E_* status
+' @local fatLba - The FAT1 sector
+' @local fatStatus - Its read's status
+' @local twinLba - The FAT2 sector that mirrors it, 0 when the volume keeps one FAT
+' @local twinStatus - Its read's status
+
+    fatLba := utils.scratchFatSector()
+    twinLba := utils.scratchFatTwinSector()
+    fatStatus := sd.readSectorRaw(fatLba, @sectorBuf)
+    twinStatus := sd.SUCCESS
+    if twinLba > 0
+        twinStatus := sd.readSectorRaw(twinLba, @bootBuf)
+    status := utils.scratchClustersFreeRead(@sectorBuf, fatLba, fatStatus, @bootBuf, twinLba, twinStatus)
 
 PRI neighboursUnchanged() : bSame
 ' The sectors either side of the region against the copies setupRegion() took. A neighbour past the

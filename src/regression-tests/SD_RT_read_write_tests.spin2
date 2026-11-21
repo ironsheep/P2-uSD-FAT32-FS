@@ -235,22 +235,33 @@ OBJ
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: the worker's cog (1), the oracle's self-check (2), the
-  ' two latch sessions (3, 4), seven reads of written files (5 to 11), two by name (12, 13), the
-  ' empty file (14), four refusals (15 to 18), eight on planted entries (19 to 26), six on
-  ' planted links (27 to 32), two on card read failures (33, 34), five on paths (35 to 39),
-  ' three on handles (40 to 42), the clean-up (43), the end-of-session open (44), the mark for
-  ' repair after the unmount (45), the FAT[1] write-back (46) and the closing test (47).
-  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 289. The reasons a
-  ' test is marked NOT RUN here are a snapshot that does not fit (a root or directory longer than
-  ' the formatter's fresh one), an FSInfo count unknown at the start (the setup refuses it) and a
-  ' mark-for-repair check that finds no E_BAD_CHAIN seen (the latch tests before it see one). The
-  ' procedure controls each, so none is accepted: an unprepared card fails the run loudly. No
-  ' card geometry or capability marks a test NOT RUN in this suite. No build arm changes either
+  ' suite opens, a NOT RUN one included: the open before any mount (1), the worker's cog (2),
+  ' the oracle's self-check (3), the two latch sessions (4, 5), seven reads of written files (6
+  ' to 12), two by name (13, 14), the empty file (15), four refusals (16 to 19), eight on
+  ' planted entries (20 to 27), six on planted links (28 to 33), two on card read failures (34,
+  ' 35), five on paths (36 to 40), three on handles (41 to 43), the clean-up (44), the
+  ' end-of-session open (45), the mark for repair after the unmount (46), the FAT[1]
+  ' write-back (47) and the closing test (48).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 289. A test is marked
+  ' NOT RUN here for a snapshot that does not fit (a root or directory longer than the
+  ' formatter's fresh one) or an FSInfo count unknown at the start (the setup refuses it). The
+  ' procedure controls each, so none is accepted: an unprepared card fails the run loudly. The
+  ' mark-for-repair test (45) has two preconditions, FAT[1] planted clean and an E_BAD_CHAIN met
+  ' in the run; a missing one is a failed setup scored in its place. No card geometry or
+  ' capability marks a test NOT RUN in this suite. No build arm changes either
   ' number. The numbers are a count of the source, to be confirmed by the first transcript of a
   ' run.
-  EXPECT_TESTS         = 47
+  EXPECT_TESTS         = 48
   EXPECT_FIXED_CHECKS  = 289
+
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list (none is). Five assertions: the open before any mount
+  ' (evaluateSingleValue()), the worker-cog test (evaluateSingleValue()), the oracle's self-check
+  ' (evaluateSingleValueHex()), the mark for repair after the unmount (evaluateBool()) and the
+  ' FAT[1] write-back (evaluateBool()). Every other test scores through its sub-check record, and
+  ' the suite makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 5
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
@@ -275,6 +286,7 @@ DAT { buffers }
     plantSave       LONG    0[ENTRY_LONGS]                  ' the planted slot as found
     cellSave        LONG    0[SECTOR_LONGS]                 ' the planted FAT1 sector as found
     cidBuf          LONG    0[4]                            ' the card's CID
+    cidBuf_guard    BYTE    0[16]
     wrBuf           LONG    0[WR_BUF_BYTES / 4]             ' the bytes of one write call
     rawBuf          LONG    0[READ_MAX / 4]                 ' the card's bytes at a read's file offsets, read raw
     rdArea          BYTE    0[READ_MAX]                     ' a read's destination: it ends at the guard
@@ -374,6 +386,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -386,21 +399,25 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bMarkable, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. After the last unmount: openFileRead() with no volume, then, in raw mode,
 ' FAT[1] as the session left it, then FAT[1] written back as found. The done flag is set here
 ' so an early return from runTests() still reaches it.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' return SUCCESS; it gives E_NOT_MOUNTED only for a worker that ran before unmount() and is gone
+' just before stop(), so the body reads the worker's cog again there. The expected value never
+' comes from stop()'s own status.
 '
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 ' @local status - unmount()'s status, then stop()'s
 ' @local unmounted - openFileRead() after the unmount
 ' @local rawMode - openFileRead() in raw mode
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bMarked - FAT[1]'s clean-shutdown bit reads clear in both FATs after the unmount
+' @local bMarkable - FAT[1] was planted clean and a call of the run met E_BAD_CHAIN, so the mark is owed
 ' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
@@ -422,12 +439,13 @@ PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored, bWork
     utils.evaluateSubValue(rawMode, @"openFileRead() in raw mode", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
-    utils.startTest(@"The unmount of a session in which a read and an open met E_BAD_CHAIN leaves FAT[1]'s clean-shutdown bit clear in both FATs: the volume is marked for repair (raw)")
-    if NOT bPlantedClean
-        utils.recordNotRun(@"FAT[1] was not planted clean before the session, so the mark cannot be seen")
-    elseif NOT bBadChainSeen
-        utils.recordNotRun(@"no call of this run returned E_BAD_CHAIN")
-    else
+    ' Both preconditions are the run's own work, so a missing one is a failed setup in this test's
+    ' place (the test keeps its number), never a NOT RUN
+    bMarkable := utils.requireSetup(bPlantedClean, @"SETUP: FAT[1] was planted clean before the session, so the mark for repair can be seen at the unmount")
+    if bMarkable
+        bMarkable := utils.requireSetup(bBadChainSeen, @"SETUP: a call of this run returned E_BAD_CHAIN, so the unmount owes the mark for repair")
+    if bMarkable
+        utils.startTest(@"The unmount of a session in which a read and an open met E_BAD_CHAIN leaves FAT[1]'s clean-shutdown bit clear in both FATs: the volume is marked for repair (raw)")
         utils.evaluateBool(bMarked, @"clean-shutdown bit clear in FAT1 and FAT2 (raw)", TRUE)
 
     if map.fat1Saved()
@@ -439,8 +457,9 @@ PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored, bWork
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -450,10 +469,16 @@ PRI runTests() | status
 ' FSInfo's free count whatever an earlier session left. The clean-up runs whenever the fixtures
 ' were started.
 '
-' @local status - initCardOnly()'s status
+' @local status - initCardOnly()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - File Read Tests")
+
+    ' No worker has been started yet, so a command-sending call refuses with E_NOT_MOUNTED.
+    utils.startTestGroup(@"Operations before mount should fail gracefully")
+    utils.startTest(@"openFileRead() before mount")
+    status := sd.openFileRead(@nmSmall)
+    utils.evaluateSingleValue(status, @"openFileRead()", sd.E_NOT_MOUNTED)
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card started in raw mode (initCardOnly)")
@@ -462,12 +487,23 @@ PRI runTests() | status
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+
     ifnot oracleReady()
         return
-    map.saveFat1()
-    bPlantedClean := FALSE
-    if map.fat1Saved()                                        ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save
-        bPlantedClean := plantFat1Clean()
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: in raw mode, before the session's first write, FAT[1] of each FAT read so the cleanup can put it back as found")
+        return
+    bPlantedClean := plantFat1Clean()
     ifnot utils.requireSetup(bPlantedClean,@"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
         return
     ifnot utils.requireSetup(toMounted(), @"SETUP: mount SD card")
@@ -592,7 +628,41 @@ PRI showCard() | status, index
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
     utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    noteCardLine(index)
     debug[utils.CH_DETAIL]("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
+
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 ' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
@@ -2390,7 +2460,9 @@ PRI snapFits(firstIdx, secondIdx, firstDir, secondDir) : bFits | rows
     bFits := rows +<= SNAP_CAP
     ifnot bFits
         debug("  snapshot needs ", udec_(rows), " rows, SNAP_CAP is ", udec_(SNAP_CAP))
-        utils.recordNotRun(@"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root or a directory is too long")
+        utils.notePremise(@"snapshot_rows", rows)
+        utils.notePremise(@"snapshot_cap", SNAP_CAP)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root or a directory is too long")
 
 PRI dirRows(clus) : rows | length, status
 ' The snapshot rows of a directory's chain: every sector of every cluster.

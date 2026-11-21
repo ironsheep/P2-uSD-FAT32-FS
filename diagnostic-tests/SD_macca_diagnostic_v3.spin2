@@ -123,6 +123,7 @@ CON
 
 OBJ
     sd : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before a cell writes
 
 DAT { sysclk values in Hz }
     sysclks         LONG    200_000_000, 250_000_000, 270_000_000, 300_000_000, 320_000_000
@@ -140,6 +141,8 @@ VAR
     BYTE    writeBuf[SECTOR_SIZE]
     BYTE    readBuf[SECTOR_SIZE]
     BYTE    rowStr[40]                                                           ' Scratch for matrix row formatting
+    BYTE    cidBuf[cards.CID_BYTES]                                              ' the card's CID, read raw before each write
+    LONG    gateNever                                                            ' TRUE once the CID named a card that must never be written
 
     ' Tracking for "known-good cell" used by Phases 3+4
     LONG    knownGoodSysclk
@@ -307,12 +310,37 @@ PRI tryAlignOffsetSweep() : outcome | offset_idx, offset_val
     outcome := OUT_VERIFY_FAIL
 
 
+PRI writeGateOpen() : bOpen | status
+' The CID of the card the last init reached, read raw before a write; a CID that cannot be read,
+' or that names a card that must never be written, closes the gate and the caller writes nothing.
+' A card that was refused once stays refused for the rest of the run.
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    if gateNever
+        return
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("    WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        gateNever := TRUE
+        debug("    WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
+
+
 PRI runRoundTrip(pLabel) : outcome | writeStatus, readStatus, errors, write_start, read_start, write_ms, read_ms, post_busy_errors
 ' Single instrumented write/read/verify cycle. Returns outcome code.
 '
 ' Instrumentation:
 '   - elapsed write/read time per cycle (ms)
 '   - confirm-via-read on E_CARD_BUSY (distinguishes B from F)
+
+    ifnot writeGateOpen()
+        return OUT_SKIPPED
 
     fillRandom(@writeBuf, SECTOR_SIZE)
 
@@ -371,6 +399,8 @@ PRI runSustainedLoadPhase() | initStatus, sector_idx, target_sector, writeStatus
     initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if initStatus < 0
         debug("  PHASE 3: init FAILED at known-good config (status=", sdec_(initStatus), ")")
+        return
+    ifnot writeGateOpen()
         return
     sd.setSPISpeed(knownGoodSpi)
     sd.debugSetSampleMode(SAMPLE_AUTO)
@@ -432,6 +462,8 @@ PRI runMultiBlockPhase() | initStatus, writeStatus, readStatus, idx, errors
     initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if initStatus < 0
         debug("  PHASE 4: init FAILED at known-good config (status=", sdec_(initStatus), ")")
+        return
+    ifnot writeGateOpen()
         return
     sd.setSPISpeed(knownGoodSpi)
     sd.debugSetSampleMode(SAMPLE_AUTO)

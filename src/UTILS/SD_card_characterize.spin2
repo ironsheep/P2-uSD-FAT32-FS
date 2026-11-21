@@ -63,7 +63,8 @@ CON
 #endif
 
 OBJ
-  sd : "micro_sd_fat32_fs"
+  sd  : "micro_sd_fat32_fs"
+  ids : "isp_card_ids"
 
 DAT
   ' Register buffers
@@ -186,43 +187,6 @@ DAT
   ' The optional pieces of the designator's second line, each zero-ended and empty when absent
   app_part            BYTE    0[6]        ' ", A1" or ", A2"
   oem_part            BYTE    0[14]       ' "  [" + up to 8 OEM characters + "]"
-
-  ' Manufacturer lookup table (ID, Name)
-  mfr_table     BYTE    $00, "Budget OEM", 0
-                BYTE    $01, "Panasonic", 0
-                BYTE    $02, "Toshiba/Kioxia", 0
-                BYTE    $03, "SanDisk", 0
-                BYTE    $06, "Ritek", 0
-                BYTE    $09, "ATP", 0
-                BYTE    $12, "Gigastone OEM", 0
-                BYTE    $13, "Kingmax", 0
-                BYTE    $19, "Dynacard", 0
-                BYTE    $1A, "PQI", 0
-                BYTE    $1B, "Samsung", 0
-                BYTE    $1C, "Bravera", 0
-                BYTE    $1D, "AData", 0
-                BYTE    $27, "Phison", 0
-                BYTE    $28, "Lexar (old)", 0
-                BYTE    $31, "Silicon Power", 0
-                BYTE    $41, "Kingston", 0
-                BYTE    $45, "SanDisk", 0
-                BYTE    $4D, "SanDisk", 0
-                BYTE    $53, "SanDisk", 0
-                BYTE    $55, "SanDisk", 0
-                BYTE    $5D, "SwissBit", 0
-                BYTE    $6F, "STMicro", 0
-                BYTE    $73, "SanDisk", 0
-                BYTE    $74, "Transcend", 0
-                BYTE    $76, "Patriot", 0
-                BYTE    $82, "Sony", 0
-                BYTE    $89, "Silicon Motion", 0
-                BYTE    $9C, "Barun", 0
-                BYTE    $9E, "GSKILL", 0
-                BYTE    $9F, "Shared OEM", 0
-                BYTE    $AD, "Longsys/Lexar", 0
-                BYTE    $C9, "BIWIN/Longsys", 0
-                BYTE    $FE, "PNY OEM", 0
-                BYTE    $FF                   ' End marker
 
   ' TRAN_SPEED unit table (bits [2:0])
   tran_unit_table   LONG    100_000       ' 0: 100 kbit/s
@@ -445,8 +409,8 @@ PRI displayCID() | p_mfr, oid_c1, oid_c2
   debug("[INFO] = Informational only")
   debug(" ")
 
-  p_mfr := lookupManufacturer(cid_mid)
-  debug("[USED] MID (Manufacturer ID):     ", uhex_byte_(cid_mid), " (", zstr_(p_mfr), ")")
+  p_mfr := ids.vendorGuess(cid_mid)
+  debug("[USED] MID (Manufacturer ID):     ", uhex_byte_(cid_mid), " (vendor guess: ", zstr_(p_mfr), ")")
 
   oid_c1 := cid_oid >> 8
   oid_c2 := cid_oid & $FF
@@ -462,26 +426,6 @@ PRI displayCID() | p_mfr, oid_c1, oid_c2
   debug("[INFO] MDT (Manufacturing Date): ", zstr_(buildMDTStr("-")))
 
   debug("[INFO] CRC7:                      ", uhex_byte_(cid_crc))
-
-PRI lookupManufacturer(mid) : p_name | p_entry, entry_id
-' Look up manufacturer name from manufacturer ID.
-'
-' @param mid - Manufacturer ID byte from CID
-' @returns p_name - Pointer to manufacturer name string
-
-  p_name := @"Unknown"
-  p_entry := @mfr_table
-  repeat
-    entry_id := BYTE[p_entry]
-    if entry_id == $FF
-      quit
-    if entry_id == mid
-      p_name := p_entry + 1
-      quit
-    p_entry++
-    repeat while BYTE[p_entry] <> 0
-      p_entry++
-    p_entry++
 
 ' ============================================================
 ' CSD PARSING AND DISPLAY
@@ -1061,10 +1005,11 @@ PRI generateCardID() | p_dst, p_mfr, idx, ch
 
   p_dst := @card_id_str
 
-  ' Manufacturer name (replace spaces with nothing)
-  p_mfr := lookupManufacturer(cid_mid)
+  ' Manufacturer name, letters and digits only (a vendor guess such as "Gigastone/Transcend" keeps no
+  ' separator, so the ID stays one token)
+  p_mfr := ids.vendorGuess(cid_mid)
   repeat while (ch := BYTE[p_mfr++]) <> 0
-    if ch <> " "
+    if (ch >= "0" and ch <= "9") or (ch >= "A" and ch <= "Z") or (ch >= "a" and ch <= "z")
       BYTE[p_dst++] := ch
 
   BYTE[p_dst++] := "_"
@@ -1208,7 +1153,7 @@ PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
   debug("  CARD DESIGNATOR")
   debug("##############################################")
 
-  p_mfr := lookupManufacturer(cid_mid)
+  p_mfr := ids.vendorGuess(cid_mid)
   p_type := getCardTypeStr()
   p_fs := getFilesystemStr()
   buildSDSpecStr()

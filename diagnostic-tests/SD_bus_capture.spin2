@@ -1279,6 +1279,7 @@ CON ' ---- Clock arms: the two axes of the scaling test ----
 ' methods below use mon as a local.
 OBJ
     sd     : "micro_sd_fat32_fs"
+    cards  : "isp_rt_cards"                     ' the write gate: a card that must never be written is refused before the pattern is written
     busmon : "isp_bus_monitor" | MON_CLKFREQ = _CLKFREQ
 
 CON ' ---- The four-wire harness ----
@@ -2633,6 +2634,9 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' *** RECORD THAT THE CARD IS OPEN, AND ONLY HERE. *** finish() unmounts only if this is
     ' set, so the no-card arms end without touching a card API. See cardOpened's DAT comment.
     cardOpened := TRUE
+    ifnot writeGateOpen()                       ' the pattern and the captured call may write the card
+        finish()
+        return
     mark(MK_CARD_UP)
 
 #ifdef FSPI_HS
@@ -8315,6 +8319,24 @@ PRI runWitnessCal() | idx, nPrime, gotA, gotB
 #endif
 
 
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug(zstr_(@pzWg1), " ", sdec_(status))
+    elseif cards.neverFormat(@cidBuf)
+        debug(zstr_(@pzWg2))
+    else
+        bOpen := TRUE
+
+
 PRI finish()
 ' *** unmount() ONLY IF A CARD WAS EVER OPENED. ***
 ' finish() is reached from every arm, and the HARNESS_CONTINUITY arm is defined by performing
@@ -9004,6 +9026,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz174    BYTE    "  [finish] unmount returned", 0
     pz175    BYTE    "  [finish] pre-waitms", 0
     pz176    BYTE    "  [finish] post-waitms -- emitting marker", 0
+    pzWg1    BYTE    "  WRITE GATE CLOSED: the card's CID could not be read, status", 0
+    pzWg2    BYTE    "  WRITE GATE CLOSED: this card must never be written; nothing was written", 0
+    cidBuf   BYTE    0[cards.CID_BYTES]                         ' the card's CID, read raw before anything is written
 
     pz200    BYTE    "  *** .cap CERTIFICATION LIMB. NO CARD IS OPENED AND NO PIN IS READ. ***", 13, 10
              BYTE    "  *** No capture is taken, the streamer is never armed and the capture cog is", 13, 10

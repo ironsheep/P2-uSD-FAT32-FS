@@ -16,7 +16,9 @@
 #   re-audit    a new clean row at the current commit turns a STALE file CLEAN
 #   pass        a project whose every file is CLEAN exits 0
 #   --sheet     a sheet naming a STALE suite exits 1; naming only CLEAN files exits 0; one naming an apparatus program;
-#               one naming nothing; an unreadable sheet exits 2
+#               one naming nothing; an unreadable sheet exits 2; a suite named only below the first DONE or WITHDRAWN
+#               block is not judged; a suite brings the framework in; catalog_pass.sh brings in what its
+#               --list-binaries prints (exit 2 when that cannot be read) and run_apparatus.sh every apparatus program
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   faults      a malformed ledger row and a commit git cannot resolve each exit 2; so do bad options
 #   portability the gate and this test hold none of the constructs bash 3.2 lacks
@@ -216,13 +218,43 @@ run_gate "$P1" --sheet "$W/sheet_stale.md"
 expect_eq    "sheet: a STALE suite fails the sheet" "$RC" "1"
 expect_line  "sheet: bbb STALE" "$OUT" STALE "SD_RT_bbb_tests" "+1 -0 lines since"
 expect_line  "sheet: aaa CLEAN" "$OUT" CLEAN "SD_RT_aaa_tests" "unchanged since"
-expect_has   "sheet: verdict" "$OUT" "RESULT: FAIL -- 1 of 2 not CLEAN"
+expect_has   "sheet: verdict" "$OUT" "RESULT: FAIL -- 1 of 3 not CLEAN"
 expect_lacks "sheet: a suite the sheet does not name is not listed" "$OUT" "SD_RT_ccc_tests"
+expect_line  "sheet: a sheet naming a suite is judged on the framework too" "$OUT" CLEAN "isp_rt_fw" "unchanged since"
 
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
-expect_has   "sheet: one suite named once however often the sheet says it" "$OUT" "names 1 suite"
+expect_has   "sheet: one suite named once however often the sheet says it, plus the framework" "$OUT" "names 2 suite"
 expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
+
+# only the visit being sent is judged: a finished or withdrawn block below it is not
+printf 'run SD_RT_aaa_tests.spin2\n\n# DONE — an earlier crossing\nrun SD_RT_fff_tests.spin2\n' > "$W/sheet_done.md"
+run_gate "$P1" --sheet "$W/sheet_done.md"
+expect_eq    "sheet: a suite named only in a DONE block is not judged" "$RC" "0"
+expect_lacks "sheet: the DONE block's suite is not listed" "$OUT" "SD_RT_fff_tests"
+printf 'run SD_RT_aaa_tests.spin2\n\n# (WITHDRAWN, not run) an earlier draft\nrun SD_RT_fff_tests.spin2\n' > "$W/sheet_withdrawn.md"
+run_gate "$P1" --sheet "$W/sheet_withdrawn.md"
+expect_eq    "sheet: a suite named only in a WITHDRAWN block is not judged" "$RC" "0"
+printf 'run SD_RT_fff_tests.spin2\n\n# DONE — later text\n' > "$W/sheet_current_never.md"
+run_gate "$P1" --sheet "$W/sheet_current_never.md"
+expect_eq    "sheet: a NEVER suite above the first DONE block still fails the sheet" "$RC" "1"
+
+# a runner stands for what it runs: catalog_pass.sh for its --list-binaries, run_apparatus.sh for the apparatus
+printf '#!/bin/bash\n[ "$1" = --list-binaries ] && echo ../src/regression-tests/SD_RT_fff_tests.bin\n' > "$P1/tools/catalog_pass.sh"
+chmod +x "$P1/tools/catalog_pass.sh"
+printf 'step 2: ./catalog_pass.sh 0001B9D5\n' > "$W/sheet_catalog.md"
+run_gate "$P1" --sheet "$W/sheet_catalog.md"
+expect_eq    "sheet: catalog_pass.sh brings in the suites it runs" "$RC" "1"
+expect_line  "sheet: the catalog pass's suite is judged" "$OUT" NEVER "SD_RT_fff_tests" "no audit on record"
+expect_line  "sheet: and the framework under it" "$OUT" CLEAN "isp_rt_fw" "unchanged since"
+printf '#!/bin/bash\nexit 3\n' > "$P1/tools/catalog_pass.sh"
+run_gate "$P1" --sheet "$W/sheet_catalog.md"
+expect_eq    "sheet: a catalog_pass.sh whose list cannot be read is exit 2, not a pass" "$RC" "2"
+rm -f "$P1/tools/catalog_pass.sh"
+printf 'step 1: ./run_apparatus.sh\n' > "$W/sheet_apparatus.md"
+run_gate "$P1" --sheet "$W/sheet_apparatus.md"
+expect_eq    "sheet: run_apparatus.sh brings in every apparatus program" "$RC" "1"
+expect_line  "sheet: the apparatus program is judged" "$OUT" NEVER "apparatus/RT_apparatus_app" "no audit on record"
 
 run_gate "$P1" --sheet "$W/sheet_never.md"
 expect_eq    "sheet: a NEVER suite fails the sheet" "$RC" "1"
@@ -313,7 +345,8 @@ expect_line  "deleted: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "file no
 P9="$W/p9"
 cp -R "$P2" "$P9"
 put_file "$P9" "src/UTILS/SD_card_identify.spin2" 5
-put_file "$P9" "tools/catalog_pass.sh" 5
+printf '#!/bin/bash\n[ "$1" = --list-binaries ] && echo ../src/UTILS/SD_card_identify.bin\n' > "$P9/tools/catalog_pass.sh"
+chmod +x "$P9/tools/catalog_pass.sh"
 put_file "$P9" "$SD/SD_RT_new_tests.spin2" 5
 K9=$(commit_all "$P9" roster)
 {
@@ -337,7 +370,7 @@ run_gate "$P9"
 expect_line  "roster: an audited roster file is CLEAN" "$OUT" CLEAN "tools/catalog_pass.sh" "unchanged since"
 printf 'step 3: ./catalog_pass.sh 00000F14\nstep 4: run SD_card_identify.spin2 and SD_RT_one_tests\n' > "$W/sheet_roster.md"
 run_gate "$P9" --sheet "$W/sheet_roster.md"
-expect_has   "roster sheet: three files named" "$OUT" "names 3 suite, apparatus program or roster file(s)"
+expect_has   "roster sheet: four files named (the framework under the suite included)" "$OUT" "names 4 suite, apparatus program or roster file(s)"
 expect_line  "roster sheet: a utility named with its extension" "$OUT" NEVER "SD_card_identify" "no audit on record"
 expect_line  "roster sheet: a tool named by its file name" "$OUT" CLEAN "tools/catalog_pass.sh" "unchanged since"
 expect_lacks "roster sheet: a roster file the sheet does not name is not listed" "$OUT" "SD_RT_new_tests"

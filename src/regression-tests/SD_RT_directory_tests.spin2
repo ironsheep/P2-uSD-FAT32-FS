@@ -329,8 +329,20 @@ CON { suite declaration }
   ' here is counted again from a transcript of a run on a card that runs everything.
   ' These two numbers are counted from the source, path by path, and the first transcript of a
   ' run on such a card confirms or corrects them.
-  EXPECT_TESTS         = 94
+  '
+  ' The first test is the changeDirectory() before any mount; the 94 tests of the groups follow it.
+  EXPECT_TESTS         = 95
   EXPECT_FIXED_CHECKS  = 657
+
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Four assertions: the changeDirectory() before any mount
+  ' (evaluateSingleValue()), the worker-cog test (evaluateSingleValue()), the oracle's self-check
+  ' (evaluateSingleValueHex()) and the FAT[1] write-back (evaluateBool()). The hint write-back and
+  ' the sectors-4-GiB-below test also score by evaluateBool(), and both are on the list. Every
+  ' other test scores through its sub-check record, and the suite makes no recordPass() or
+  ' recordFail() call.
+  EXPECT_ASSERTS       = 4
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
@@ -339,12 +351,12 @@ DAT { suite declaration }
 ' on the list: the suite needs a volume made by the driver's formatter (a short root of one
 ' cluster, a default label, no free clusters scattered below the allocator), and a run on any
 ' other volume fails the declared count.
-'   52  A create into a directory whose first sector is full (a cluster of two sectors or more)
-'   89  A directory past LBA 8,388,608 (a free cluster above 4 GiB)
-'   90  The sectors 4 GiB below it are as before (a lower cluster outside the root's chain)
-'   93  FSInfo's next-free hint written back (the past-4-GiB group planted one)
+'   53  A create into a directory whose first sector is full (a cluster of two sectors or more)
+'   90  A directory past LBA 8,388,608 (a free cluster above 4 GiB)
+'   91  The sectors 4 GiB below it are as before (a lower cluster outside the root's chain)
+'   94  FSInfo's next-free hint written back (the past-4-GiB group planted one)
                 ALIGNL
-cardDependentTests LONG 52, 89, 90, 93, 0
+cardDependentTests LONG 53 + utils.NEEDS_VOLUME, 90 + utils.NEEDS_VOLUME, 91 + utils.NEEDS_VOLUME, 94 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -369,6 +381,7 @@ DAT { buffers }
     cdSave          LONG    0[ENTRY_BYTES / 4]              ' the slot the sized-file fixture is planted in, as found
     chainBuf        LONG    0[CHAIN_MAX]                    ' a directory's clusters, for wipeDir()
     cidBuf          LONG    0[4]                            ' the card's CID
+    cidBuf_guard    BYTE    0[16]
     fillName        BYTE    "XF000000TMP"                   ' the stored name of the next filler entry
     labelText       BYTE    0[16]                           ' the volume label as a name
 
@@ -606,6 +619,11 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(53, 9, 9, 0, 0)                      ' spanCase(): CG_BASE_CHECKS (7) + growChecks(GROW_NONE) (1) + 1
+    utils.declareListedChecks(90, 6, 6, 0, 0)                      ' the past-4-GiB directory: six checks
+    utils.declareListedChecks(91, 0, 0, 1, 0)                      ' the sectors 4 GiB below: one evaluateBool()
+    utils.declareListedChecks(94, 0, 0, 1, 0)                      ' the hint write-back: one evaluateBool()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -618,7 +636,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns
+PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as the suite found
 ' it before its first write, and FSInfo's next-free hint too, as found then, when the past-4-GiB
 ' group planted one, so no later driver write follows them; each write-back is scored, and the
@@ -628,14 +646,17 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns
 ' unmount() returns E_NOT_MOUNTED exactly when no worker is running, so the body reads the
 ' worker's cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none
 ' does. stop() halts the worker and returns the status of its own final unmount; it is expected
-' to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. Both results are scored. The done
-' flag is set here so an early return from runTests() still reaches it.
+' to return SUCCESS, and E_NOT_MOUNTED only for a worker that ran before unmount() and is gone
+' just before stop(), which the body reads again there. The expected value never comes from
+' stop()'s own status. Both results are scored. The done flag is set here so an early return from
+' runTests() still reaches it.
 '
 ' @local status - unmount()'s status, then stop()'s
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bFat1 - map.restoreFat1()'s answer
 ' @local bHint - restoreHint()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the first unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -656,22 +677,30 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns
             bHint := restoreHint()
         utils.evaluateBool(bHint, @"next-free hint restored", TRUE)
     else
-        utils.recordNotRun(@"the past-4-GiB group planted no hint")
+        utils.notePremise(@"hint_planted", bHintPlanted)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the past-4-GiB group planted no hint: the volume has no free cluster for it above 4 GiB, or its setup failed and was scored there")
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
 ' The groups, in the order the header lists them.
 '
-' @local status - mount()'s status
+' @local status - mount()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - Directory Tests")
+
+    ' No worker has been started yet, so a command-sending call refuses with E_NOT_MOUNTED.
+    utils.startTestGroup(@"Operations before mount should fail gracefully")
+    utils.startTest(@"changeDirectory() before mount returns error")
+    status := sd.changeDirectory(@"TESTDIR")
+    utils.evaluateSingleValue(status, @"changeDirectory()", sd.E_NOT_MOUNTED)
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
@@ -680,9 +709,22 @@ PRI runTests() | status
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+
     ifnot oracleReady()
         return
-    map.saveFat1()
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the cleanup can put it back as found")
+        return
     saveHint()
     showCard()
     ifnot fixturesReady()
@@ -765,8 +807,42 @@ PRI showCard() | status, index
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
     utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    noteCardLine(index)
     debug[utils.CH_DETAIL]("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
     debug[utils.CH_DETAIL]("  CRC checking ", sdec_(sd.commandCRCChecking()), ", card capabilities ", uhex_(sd.cardCapabilities()))
+
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI fixturesReady() : bOk | status, freeCount, fsiStatus, rootStatus
 ' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
@@ -1073,7 +1149,7 @@ PRI labelCase() | status, kind, bFound
         cdRefusal(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)", -1, @labelText, sd.E_FILE_NOT_FOUND)
     else
         utils.startTest(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)")
-        utils.recordNotRun(@"the root holds no volume label entry")
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root holds no volume label entry")
 
 PRI readFailCase() | fromClus, fromSec, status, bEntered
 ' changeDirectory() whose search cannot read the working directory's first sector returns the
@@ -1369,6 +1445,7 @@ PRI nestingGroup() | level, bChain, parentClus, clus, status, dotClus, dotDotClu
         dotClus, dotDotClus, status := map.dirDots(clus)
         utils.evaluateSubBool(bChain AND status == sd.SUCCESS AND dotClus == clus AND dotDotClus == ((level == 1) ? 0 : parentClus), @"its . names itself and its .. the level above, 0 for the root (raw)", TRUE)
         parentClus := clus
+        utils.endCheckRecord()
     utils.showSubTestResults()
 
     ' A create in the fifth level, by a bare name: where its entry lands is the directory clause
@@ -1390,6 +1467,7 @@ PRI nestingGroup() | level, bChain, parentClus, clus, status, dotClus, dotDotClu
         bChain := bChain AND status == sd.SUCCESS
         clus := (level == 1) ? map.rootCluster() : dirClusOrRoot(D_DEEP1 + level - 2)
         utils.evaluateSubBool(bChain AND clus > 0 AND sd.debugGetDirSec() == map.clusterSector(clus), @"the working directory is the level above's first sector (raw)", TRUE)
+        utils.endCheckRecord()
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -1917,7 +1995,8 @@ PRI spanCase() | clus, firstSec, bOk, handle, closeStatus, eStatus, eSec, eOfs
 
     if map.secPerClus() < 2
         utils.startTest(@"A create into a directory whose first sector is full takes the first slot of its second sector and grows nothing (raw)")
-        utils.recordNotRun(@"a cluster of one sector: the directory's second sector is in another cluster")
+        utils.notePremise(@"sectors_per_cluster", map.secPerClus())
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"a cluster of one sector: the directory's second sector is in another cluster")
         return
     clus := dirClusOrRoot(D_STALE)
     firstSec := map.clusterSector(clus)
@@ -2248,9 +2327,13 @@ PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakCl
         debug[utils.CH_DETAIL]("  free clusters below the growth: ", udec_(nHoles), " (the test marks up to ", udec_(HOLE_MAX), ")")
         if nHoles > HOLE_MAX
             utils.startTest(pTitle)
-            utils.recordNotRun(@"more than 256 free clusters lie below the growth, so the test cannot mark them all allocated")
+            utils.notePremise(@"free_clusters_below_growth", nHoles)
+            utils.notePremise(@"hole_max", HOLE_MAX)
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"more than 256 free clusters lie below the growth, so the test cannot mark them all allocated")
             utils.startTest(pNextTitle)
-            utils.recordNotRun(@"the failing call before it did not run")
+            utils.notePremise(@"free_clusters_below_growth", nHoles)
+            utils.notePremise(@"hole_max", HOLE_MAX)
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the failing call before it did not run, because more than 256 free clusters lie below the growth")
             sd.changeDirectory(@"/")
             return
         bHoles := holePlant(nHoles)
@@ -2357,11 +2440,17 @@ PRI rootSecondClusterCase() | rootClus, firstSec, bOk, bFilled, bFull, status, c
         bOk, pWhy := planRootFill()
     if pWhy <> 0
         utils.startTest(@"newDirectory() in a root whose first cluster has no free slot puts the entry past that cluster and names the root, 0, in ..; the cluster it takes read free and holds . and .. and zero beyond; nothing else changed, FSInfo lower by the clusters taken (raw)")
-        utils.recordNotRun(pWhy)
+        utils.notePremise(@"root_clusters", rootOrigLen)
+        utils.notePremise(@"root_deleted_slots", rootDelCount)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, pWhy)
         utils.startTest(@"changeDirectory() of a directory whose entry is past the root's first cluster moves to the first sector of the cluster its raw entry names, and changeDirectory(..) from it moves to the root's first sector (raw)")
-        utils.recordNotRun(@"the directory past the root's first cluster was not made")
+        utils.notePremise(@"root_clusters", rootOrigLen)
+        utils.notePremise(@"root_deleted_slots", rootDelCount)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the directory past the root's first cluster was not made, because this volume's root cannot be filled and cut back exactly (the reason above)")
         utils.startTest(@"CLEAN-UP: the root is cut back to how it was: ROOT2ND deleted, the filled slots written back, the clusters it gained cut from its chain and freed in both FATs, its sectors, FAT window cells and FSInfo's free count as found (raw)")
-        utils.recordNotRun(@"the root was not filled")
+        utils.notePremise(@"root_clusters", rootOrigLen)
+        utils.notePremise(@"root_deleted_slots", rootDelCount)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root was not filled, because this volume's root cannot be filled and cut back exactly (the reason above); nothing was written")
         return
     ifnot utils.requireSetup(bOk, @"SETUP: the root's chain, its last cell in both FATs and FSInfo's count read raw, its sectors snapshotted, and its first cluster read (raw)")
         return
@@ -3067,9 +3156,15 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, next
             highClus := 0
     if highClus == 0 OR highClus +>= map.lastCluster()
         utils.startTest(@"A directory past LBA 8,388,608 and a file's entry in it are written at their own sectors (raw)")
-        utils.recordNotRun(@"the volume has no free cluster above 4 GiB whose sectors 4 GiB lower still lie past the data area's start by a few clusters")
+        utils.notePremise(@"high_cluster", highClus)
+        utils.notePremise(@"first_high_cluster", firstHigh)
+        utils.notePremise(@"last_cluster", map.lastCluster())
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has no free cluster above 4 GiB whose sectors 4 GiB lower still lie past the data area's start by a few clusters")
         utils.startTest(@"The sectors 4 GiB below that directory's cluster are as before (raw snapshot)")
-        utils.recordNotRun(@"the volume has no free cluster above 4 GiB whose sectors 4 GiB lower still lie past the data area's start by a few clusters")
+        utils.notePremise(@"high_cluster", highClus)
+        utils.notePremise(@"first_high_cluster", firstHigh)
+        utils.notePremise(@"last_cluster", map.lastCluster())
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has no free cluster above 4 GiB whose sectors 4 GiB lower still lie past the data area's start by a few clusters")
         return
     lowerSec := map.clusterSector(highClus) - LBA_PAST_4GIB
     pLowerWhy := lowerWhy(lowerSec)
@@ -3128,7 +3223,9 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, next
 
     utils.startTest(@"The sectors 4 GiB below that directory's cluster are as before (raw snapshot)")
     if pLowerWhy <> 0
-        utils.recordNotRun(pLowerWhy)
+        utils.notePremise(@"lower_sector", lowerSec)
+        utils.notePremise(@"data_start_sector", map.dataStart())
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, pLowerWhy)
     else
         allowReset()
         bClean := snapClean()

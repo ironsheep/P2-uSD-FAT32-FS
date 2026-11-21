@@ -93,6 +93,7 @@ CON
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_DEFRAG
@@ -103,6 +104,8 @@ CON
 #pragma exportdef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
@@ -111,9 +114,28 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
+' A build that takes its flags from the build line has them only when the line names them.
+#pragma exportdef SD_INCLUDE_REGISTERS
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+#endif
+
+' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
+' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
+#ifdef SD_INCLUDE_ALL
+#define RT_CID_GATE
+#endif
+#ifdef SD_INCLUDE_REGISTERS
+#ifndef RT_CID_GATE
+#define RT_CID_GATE
+#endif
+#endif
+#ifdef SD_TEST_HS_ALWAYS
+#ifndef RT_CID_GATE
+#define RT_CID_GATE
 #endif
 #endif
 
@@ -133,8 +155,18 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+#ifdef RT_CID_GATE
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+#endif
 
 DAT
+
+#ifdef RT_CID_GATE
+' The card's CID, read raw before anything is written
+cidBuf          BYTE    0[cards.CID_BYTES]
+cidBuf_guard    BYTE    0[16]
+                ALIGNL
+#endif
 
 ' Test filenames
 fileA           BYTE    "DEFRAG_A.TXT", 0
@@ -193,6 +225,19 @@ CON { suite declaration }
   EXPECT_FIXED_CHECKS  = 78
 #endif
 
+  ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
+  ' tests that are not listed, counted from the source along the path of a run that finds nothing
+  ' wrong. They are the worker's cog (1), fileFragments() and isFileContiguous() on a fresh file
+  ' (2), the fragmented file (1), the four compactFile() status tests on a contiguous, an open, a
+  ' missing and an empty file (4), and the constrained createFileContiguous() (1): 9. A build
+  ' without the hooks lists that last test, so it counts 8. The suite makes no recordPass() call,
+  ' and its recordFail() calls are on the paths where a fixture could not be made.
+#ifdef DFR_HOOKS
+  SCORES_ASSERTS       = 9
+#else
+  SCORES_ASSERTS       = 8
+#endif
+
 DAT { suite declaration }
 
 #ifdef DFR_HOOKS
@@ -200,13 +245,15 @@ DAT { suite declaration }
                 ALIGNL
 cardDependentTests LONG 0
 #else
-' The tests whose run depends on the build, by number. Each is marked NOT RUN, and is held to its own
-' declared check count should it run:
+' The tests whose run depends on the build, by number. Each is marked NOT RUN for the build
+' (utils.NEEDS_BUILD, through recordNotRunForBuild() naming SD_INCLUDE_TEST_HOOKS). The list exists
+' only in the build that lacks the hooks, where the three never run, so no run of them is declared
+' (utils.declareListedChecks()); in a build with the hooks they are fixed tests with the counts below:
 '   13  createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained (needs the hook that limits the FAT's clusters)
 '   23  createFileContiguous() keeps the high nibble of the cells it takes (8 checks; needs the hook that drops the sector caches)
 '   24  compactFile() of a read-only file returns E_FILE_PROTECTED (3 checks; the same)
                 ALIGNL
-cardDependentTests LONG 13, 23, 24, 0
+cardDependentTests LONG 13 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 0
 #endif
 
 CON { suite cog }
@@ -241,6 +288,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -253,7 +301,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -263,11 +311,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored.
+' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
+' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
+' and no expectation comes from stop()'s own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -275,10 +325,58 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+#ifdef RT_CID_GATE
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
+#endif
 
 PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, secPerClus, clstrBytes, freeSec, freeClus, needClus, bBystandOk, bystandBytes, bContiguous, bDataIntact, freeAfter
 '' Main entry point for defragmentation regression tests
@@ -297,6 +395,13 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+#ifdef RT_CID_GATE
+    ifnot cardMayBeWritten()
+        return
+#else
+    utils.note(@"  IN-SUITE WRITE GATE NOT BUILT: this build has no readCIDRaw(); the runner's identity gate stands in for it")
+#endif
 
     debug(" ")
     debug("* SD Card mounted OK")
@@ -661,7 +766,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
         sd.deleteFile(@fileContig)
     sd.clearTestErrors()                                                         ' Reset test_max_clusters
 #else
-    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to limit the FAT's clusters")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to limit the FAT's clusters")
 #endif
 
     ' --- Test 13: duplicate name allocates nothing (leak witness) ---
@@ -760,7 +865,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     contiguousNibbleCase()
 #else
     utils.startTest(@"createFileContiguous() links and ends its run keeping each cell's high nibble, in both FATs")
-    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
 #endif
 
     ' =========================================================================
@@ -771,7 +876,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     readOnlyCompactCase()
 #else
     utils.startTest(@"compactFile() of a read-only file returns E_FILE_PROTECTED and changes nothing")
-    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
 #endif
 
     utils.startTestGroup(@"A contiguous file with no data holds no cluster on the card")

@@ -44,7 +44,7 @@ sd-card-driver/
     │   ├── README.md                         Full utility documentation
     │   ├── SD_format_card.spin2              FAT32 card formatter
     │   ├── isp_format_utility.spin2          FAT32 format library
-    │   ├── SD_card_identify.spin2            Four-line card identification
+    │   ├── SD_card_identify.spin2            Card identification summary and catalog lines
     │   ├── SD_card_characterize.spin2        Card register reader
     │   ├── SD_performance_benchmark.spin2    Throughput measurement
     │   ├── SD_FAT32_audit.spin2              Filesystem validator (read-only)

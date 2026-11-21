@@ -11,7 +11,7 @@ Standalone utility programs for card formatting, characterization, performance t
 | Utility | Purpose | Destructive? |
 |---------|---------|:------------:|
 | **SD_format_card.spin2** | FAT32 card formatter (standalone) | Yes |
-| **SD_card_identify.spin2** | Four-line card identification | No |
+| **SD_card_identify.spin2** | Card identification summary and catalog lines | No |
 | **SD_card_characterize.spin2** | Card register reader | No |
 | **SD_performance_benchmark.spin2** | Throughput measurement | Yes* |
 | **SD_FAT32_audit.spin2** | Deep filesystem scan, read-only (same engine as fsck) | No |
@@ -64,17 +64,39 @@ pnut-ts -d -I .. SD_format_card.spin2
 pnut-term-ts -r SD_format_card.bin
 ```
 
-**WARNING:** This will **ERASE ALL DATA** on the SD card!
+**WARNING:** The program **formats the seated card at once**, with no confirmation, and
+destroys the filesystem on it. It is a **quick format**: the structures are rewritten and the old
+data area becomes inaccessible through the new filesystem, but it is **not overwritten**. The
+program does not check which card is seated; the refusal to format the cards that must never be
+formatted lives in the catalog runner and in `run_regression`'s card gate
+(`tools/card_gate.py`), not in this utility.
 
-**Creates:**
-- MBR with single FAT32 LBA partition (type $0C)
-- 4MB-aligned partition start (sector 8192)
-- VBR (Volume Boot Record) with standard BPB
-- The boot record's third sector (sector 2: zeros and the boot signature)
-- Backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8
-- FSInfo sector with free cluster tracking
-- Dual FAT tables (FAT1 and FAT2)
-- Root directory with volume label entry
+**Preconditions:** the driver is unmounted, and (if its worker already runs) on the same pins.
+
+**Writes, in this order (and no other sector):**
+1. Sector 0, zeroed - from here the card has no partition table until the last step
+2. Sectors 1-33 zeroed (where a GPT header and entries live)
+3. The card's last 33 sectors zeroed (where a GPT's backup lives)
+4. FAT1 and FAT2 (every sector), then the root directory's cluster, with the volume label entry
+5. FSInfo, the boot record's third sector (sector 2: zeros and the boot signature), and the backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8
+6. VBR (Volume Boot Record) with standard BPB, at the 4 MB-aligned partition start (sector 8192)
+7. The real MBR: single FAT32 LBA partition (type $0C), CHS start `82 03 00`, and a non-zero disk signature (the volume serial) at bytes 440-443
+
+The MBR is the commit point: a format that stops early (a failed write, a power loss) leaves a
+card with **no volume**, never one that points at half-written structures. Format it again.
+
+**Verified:** after the last write the utility clears its compare buffer and reads back, testing
+every read's status and comparing all 512 bytes of: the MBR, the VBR and its backup, FSInfo and
+its backup, the two third boot sectors, the first and last sector of each FAT, and the root
+directory's first sector. A failed read or a difference makes the format fail and names the
+sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds the instruction to
+power cycle the card. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
+`stop()` to succeed.**
+
+**Allocation-unit alignment:** the partition start is 4 MB-aligned, but the data area starts
+after the reserved sectors and both FATs, aligned to the cluster only (sector 38,080 on a 128 GB
+card), not to the card's allocation unit (up to 64 MB). That can cost write speed on some cards;
+correctness is not affected.
 
 The volume label is stored as the driver's `setVolumeLabel()` stores one: upper case, cut or
 space-padded to 11 characters. A label that starts with `$E5` is written to the root entry as
@@ -86,10 +108,8 @@ sectors hold `NO NAME`. The reserved area is 32 sectors plus the few that start 
 a cluster boundary, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
 divides FAT16 from FAT32).
 
-**Cross-OS Compatibility:**
-- Windows, macOS, and Linux compatible
-- Follows Microsoft FAT32 specification
-- Uses standard sector sizes and alignments
+**Specification and other systems:** the layout follows the Microsoft FAT32 specification
+(fatgen103). Mounting a card the utility formatted on Windows, macOS or Linux has not been verified.
 
 **Output:**
 ```
@@ -97,7 +117,8 @@ divides FAT16 from FAT32).
   SD Card Format Utility
 ======================================================
 
-WARNING: This will ERASE ALL DATA on the card!
+WARNING: This formats the seated card AT ONCE and destroys its filesystem!
+         (a quick format: the old data area is made inaccessible, not overwritten)
 
 Formatting card with label 'P2-BENCH'...
 
@@ -235,12 +256,13 @@ pnut-term-ts -r SD_FAT32_audit.bin
 |-----------|-------------|
 | **MBR** | Boot signature, boot flag, partition type, partition boundaries |
 | **VBR** | Jump instruction, BPB fields, extended signature; a boot sector the driver's `mount()` would refuse stops the run before any pass, in audit and fsck alike. A value the specification forbids (a sectors-per-cluster that is not a power of 2, no reserved sectors, a filesystem version other than 0:0, a FAT12/16 size field, a total beyond the partition) is damage: a failed check and an error. A legal value the driver does not support (1024, 2048 or 4096 bytes per sector, one FAT, FAT mirroring disabled) is `[UNSUPPORTED]`, not an error, and the run ends `STATUS: UNSUPPORTED`. A legal value that differs from the formatter's layout (root cluster other than 2, other hidden sectors, an absent extended boot signature while the serial number, label and type are zero) is a `[NOTE]` and changes nothing |
-| **Backup VBR** | Matches primary VBR, at the sector the boot sector's `BPB_BkBootSec` names (none when it is 0) |
-| **FSInfo** | All three signatures valid, in the sector the boot sector's `BPB_FSInfo` names |
-| **FAT Tables** | FAT[0], FAT[1] (its clean-shutdown and no-disk-error bits may be clear) and the root cluster's cell valid; FAT1 and FAT2 match in every sector. A volume with one FAT, or with FAT mirroring disabled, is legal but not supported: it is refused before any pass, nothing is changed, and the run ends `STATUS: UNSUPPORTED` |
-| **Directories and chains** | Every cluster chain valid and free of bad clusters, no cross-links, no stranded entries; a chain too short for its file's size, and a size of 0 with a first cluster, are errors (not repaired), a chain longer than the size needs is a note; each subdirectory's `.` and `..` name the right clusters (reported, not repaired), and no directory but `..` lacks a first cluster |
-| **Lost clusters** | Allocated clusters that no file or directory references |
-| **Free count** | FSInfo free count matches the FAT |
+| **Card** | The volume fits the card (partition start plus total sectors is not past the card's last sector) |
+| **Backup VBR** | Matches primary VBR, at the sector the boot sector's `BPB_BkBootSec` names (none when it is 0); an all-zero or signature-less backup is absent, and fsck writes it from a primary that passed |
+| **FSInfo** | All three signatures valid, in the sector the boot sector's `BPB_FSInfo` names, which must hold one of them already or be all zero |
+| **FAT Tables** | FAT[0], FAT[1] (its clean-shutdown and no-disk-error bits may be clear) and the root cluster's cell valid; FAT1 and FAT2 match in every sector, compared before anything is written. A volume with one FAT, or with FAT mirroring disabled, is legal but not supported: it is refused before any pass, nothing is changed, and the run ends `STATUS: UNSUPPORTED` |
+| **Directories and chains** | Every cluster chain valid and free of bad clusters, no cross-links, no stranded entries; a chain too short for its file's size, and a size of 0 with a first cluster, are errors (not repaired), a chain longer than the size needs is a note; an entry whose own first cell is free is an error; each subdirectory begins with `.` and `..` naming the right clusters (reported, not repaired), and no directory but `..` lacks a first cluster. Long-name sets, short-name characters, reserved attribute bits and directory sizes are checked, report only; duplicate short names are not |
+| **Lost clusters** | Allocated clusters that no file or directory references, counted as lost only after a walk of the whole tree |
+| **Free count** | FSInfo free count matches the FAT (`$FFFFFFFF`, not known, is a note), and the next-free hint names a cluster of the volume or is `$FFFFFFFF` |
 
 **Sample Output:** see
 [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md) — that document holds
@@ -270,38 +292,40 @@ pnut-ts -d -I .. SD_FAT32_fsck.spin2
 pnut-term-ts -r SD_FAT32_fsck.bin
 ```
 
-**WARNING:** This tool **modifies the card** to repair detected problems. Run the audit tool first if you want a read-only check.
+**WARNING:** This tool **modifies the card** to repair detected problems. Run the audit tool first if you want a read-only check. It never frees, cuts, adopts or rewrites what it cannot prove is damage, and it reads every repaired sector back.
 
 fsck writes nothing when it cannot be sure a repair is right. These cases are reported, and the run ends `ERRORS REMAIN`:
-- the boot sector fails a check, or disagrees with its backup in a geometry field;
+- the boot sector fails a check, or disagrees with its backup in a geometry or FAT field;
 - the boot sector describes more clusters than the FAT holds;
+- the volume does not fit the card;
+- FAT1 and FAT2 differ, or cannot both be read (the differing sectors are named; neither copy is chosen);
 - the FSInfo sector the boot sector names is not one an FSInfo may be in.
 
-When the directory walk cannot finish, the lost clusters are counted but not freed. See *When fsck Writes Nothing* in
-[`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md).
+When the directory walk cannot finish, the lost clusters are counted but not freed, and a directory's chain is never
+cut. See *When fsck Writes Nothing* in [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md).
 
 **Four-Pass Architecture:**
 
 | Pass | Name | Purpose |
 |------|------|---------|
-| **Pass 1** | Structural Integrity | Repair VBR backup, FSInfo signatures, FAT[0]/[1]/[2] entries |
-| **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains, detect cross-links, recover entries stranded past a spurious end-of-directory marker |
-| **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory |
-| **Pass 4** | FAT Sync & Free Count | Synchronize FAT1 -> FAT2, correct FSInfo free cluster count |
+| **Pass 1** | Structural Integrity | Compare FAT1 with FAT2; repair VBR backup, FSInfo signatures, FAT[0]/[1]/[2] entries |
+| **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains and entries, detect cross-links, recover entries stranded past a spurious end-of-directory marker |
+| **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory, after a walk of the whole tree |
+| **Pass 4** | FAT Sync & Free Count | Rewrite from FAT1 a FAT2 sector this run's write did not reach; correct FSInfo free cluster count and next-free hint |
 
 **Repairs Performed:**
 
 | Category | Repairs |
 |----------|---------|
-| **VBR** | Restore backup VBR from primary, when the primary passes its checks and only non-geometry fields differ |
+| **VBR** | Restore backup VBR from primary, when the primary passes its checks and only fields other than the geometry and FAT fields differ, or the backup is absent |
 | **FSInfo** | Fix lead/struct/trail signatures (the copy beside the backup boot sector is neither compared nor written) |
 | **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually FAT[2]) |
-| **Cluster chains** | Truncate chains with bad references |
+| **Cluster chains** | End a file's chain at a bad reference; a directory's chain is never cut |
 | **Cross-links** | Detect clusters referenced by multiple chains |
-| **Stranded entries** | Rewrite a spurious `$00` end-of-directory marker as `$E5` so live entries beyond it are reachable again |
+| **Stranded entries** | Rewrite a spurious `$00` end-of-directory marker as `$E5` so live entries beyond it are reachable again, when only plausible entries lie past it |
 | **Lost clusters** | Free allocated but unreferenced clusters, when the directory walk completed |
-| **FAT sync** | Copy FAT1 to FAT2 where sectors differ |
-| **Free count** | Recalculate and update FSInfo free cluster count |
+| **FAT sync** | Rewrite from FAT1 a FAT2 sector this run's write did not reach |
+| **Free count** | Recalculate and update FSInfo free cluster count and next-free hint |
 
 **Memory Requirements:**
 
@@ -311,16 +335,19 @@ The cluster bitmap uses 256KB (LONG[65536]) covering 2,097,152 clusters per wind
 [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md) — that document holds
 the canonical, capture-stamped transcript for this utility.
 
-**Status Messages:**
-- **CLEAN** - No errors or repairs needed
-- **REPAIRED** - Errors found and successfully repaired
-- **ERRORS REMAIN** - Some errors could not be automatically repaired
+**Status Messages:** every run ends with `=== FSCK COMPLETE ===` (`=== AUDIT COMPLETE ===` for the audit) and one of:
+- **CLEAN** - No errors or repairs needed, and the whole tree was walked
+- **REPAIRED** - Errors found and successfully repaired (fsck)
+- **REPAIRS NEEDED** - No errors, but the repairs listed are needed (audit)
+- **ERRORS REMAIN** - Some errors could not be automatically repaired, or the run wrote nothing over a cause above
+- **UNSUPPORTED** - A legal volume this driver does not support; nothing was checked or changed
+- **INCOMPLETE** - No errors, but part of the tree was not checked (nested past 16 levels, say), so nothing was freed
 
 **Use Cases:**
 - Repair filesystem after unexpected power loss or reset
 - Fix corruption after failed write operations
 - Recover lost disk space from orphaned cluster chains
-- Synchronize FAT1 and FAT2 after partial writes
+- Find FAT1 and FAT2 sectors that disagree after partial writes (named, and left for you to judge)
 - Verify and correct FSInfo free cluster count
 - Run after audit reports failures to auto-repair them
 
@@ -331,11 +358,12 @@ the canonical, capture-stamped transcript for this utility.
 ```
 UTILS/
 ├── SD_format_card.spin2            # FAT32 card formatter
-├── SD_card_identify.spin2          # Four-line card identification
+├── SD_card_identify.spin2          # Card identification summary and catalog lines
 ├── SD_card_characterize.spin2      # Card register reader
 ├── SD_performance_benchmark.spin2  # Throughput measurement
 ├── SD_FAT32_audit.spin2            # Filesystem validator
 ├── SD_FAT32_fsck.spin2             # Filesystem check & repair
+├── isp_card_ids.spin2              # Register CRC-7 and vendor table (used by the card utilities)
 ├── isp_format_utility.spin2        # FAT32 format library (used by SD_format_card)
 ├── isp_fsck_utility.spin2          # Combined FSCK + Audit library (runs in temp cog)
 └── isp_string_fifo.spin2           # Lock-free inter-cog string FIFO
@@ -349,7 +377,7 @@ UTILS/
 
 From the `tools/` directory:
 
-1. **Identify** - Quick four-line card summary
+1. **Identify** - Quick card summary (L1 to L4) and the catalog key lines
    ```bash
    ./run_test.sh ../src/UTILS/SD_card_identify.spin2
    ```

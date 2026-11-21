@@ -259,6 +259,14 @@ CON { suite declaration }
   EXPECT_TESTS         = 43
   EXPECT_FIXED_CHECKS  = 226
 
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Three assertions: the worker-cog test
+  ' (evaluateSingleValue()), the oracle's self-check (evaluateSingleValueHex()) and the FAT[1]
+  ' write-back (evaluateBool()). Every other test scores through its sub-check record, and the
+  ' suite makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 3
+  EXPECT_BARE          = 0
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the card's geometry, by number. Each may be marked NOT RUN and
@@ -268,7 +276,7 @@ DAT { suite declaration }
 '   28  The end at a chain's end (a cluster of two sectors or more)
 '   34  A failed read retried at the step to a next sector (a cluster of two sectors or more)
                 ALIGNL
-cardDependentTests LONG 28, 34, 0
+cardDependentTests LONG 28 + utils.NEEDS_VOLUME, 34 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -296,6 +304,7 @@ DAT { buffers }
     zeroClus        LONG    0[ZERO_MAX]                     ' a cluster whose tail a test filled ...
     zeroFrom        LONG    0[ZERO_MAX]                     ' ... from this sector on
     cidBuf          LONG    0[4]                            ' the card's CID
+    cidBuf_guard    BYTE    0[16]
     wrBuf           LONG    0[WR_BYTES / 4]                 ' the bytes of one write call
     rawBuf          LONG    0[READ_MAX / 4]                 ' a file's bytes, read raw
     nameText        BYTE    0[16]                           ' the text fileName() must return for the raw entry
@@ -384,6 +393,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(28, 7, 7, 0, 0)                      ' chainEndTest(): seven checks
+    utils.declareListedChecks(34, 8, 8, 0, 0)                      ' retryCase(RETRY_SECTOR): eight checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -396,19 +408,22 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as found.
 '
 ' unmount() returns E_NOT_MOUNTED exactly when no worker is running, so the body reads the
 ' worker's cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none
 ' does. stop() halts the worker and returns the status of its own final unmount; it is expected
-' to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. Both results are scored. The done
-' flag is set here so an early return from runTests() still reaches it.
+' to return SUCCESS, and E_NOT_MOUNTED only for a worker that ran before unmount() and is gone just
+' before stop(), which the body reads again there. The expected value never comes from stop()'s
+' own status. Both results are scored. The done flag is set here so an early return from
+' runTests() still reaches it.
 '
 ' @local status - unmount()'s status, then stop()'s
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the first unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -423,8 +438,9 @@ PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -433,7 +449,7 @@ PRI runTests() | status, bClean
 ' checked and FAT[1] planted clean in both FATs before the first mount. The clean-up runs whenever
 ' the session was mounted.
 '
-' @local status - initCardOnly()'s status
+' @local status - initCardOnly()'s status, then readCIDRaw()'s
 ' @local bClean - FAT[1] was planted clean
 
     debug(" ")
@@ -446,12 +462,23 @@ PRI runTests() | status, bClean
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+
     ifnot oracleReady()
         return
-    map.saveFat1()
-    bClean := FALSE
-    if map.fat1Saved()
-        bClean := plantFat1Clean()
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: in raw mode, before the session's first write, FAT[1] of each FAT read so the cleanup can put it back as found")
+        return
+    bClean := plantFat1Clean()
     ifnot utils.requireSetup(bClean, @"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
         return
     ifnot utils.requireSetup(toMounted(), @"SETUP: mount SD card")
@@ -517,7 +544,41 @@ PRI showCard() | status, index
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
     utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    noteCardLine(index)
     debug[utils.CH_DETAIL]("  volume: ", udec_(spc), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(rootClus), ", data from sector ", udec_(map.dataStart()))
+
+PRI noteCardLine(cardIdx) | hasMask, lacksMask
+' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a
+' NOT RUN for a capability the card has is a failure. A column the table holds as unknown is in
+' neither mask.
+'
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 ' Clear raw what an earlier run left planted, remove what it left, then take FSInfo's free count
@@ -827,16 +888,17 @@ PRI chainIs(clus, length) : bOk | got, status
     got, _, status := map.chainWalk(clus, 0, map.CHECK_FAT2)
     bOk := status == sd.SUCCESS AND got == length
 
-PRI unplantDirectory() : bOk | status, sec0, secIdx, cell
+PRI unplantDirectory() : bOk | status, sec0, secIdx, cell, first
 ' Put DHPLANT back as newDirectory() made it: the first cluster's cell ended and the second's
 ' freed in both FATs before any directory sector is touched, then both clusters zeroed after the
-' first's dot entries. Each step is read back.
+' first's dot entries. Each step is read back, the planted long-name pieces' sectors included.
 '
-' @returns bOk - TRUE when the chain is one cluster again, the second cluster's cells read free and the first cluster is zero after its dots
+' @returns bOk - TRUE when the chain is one cluster again, the second cluster's cells read free, the first cluster is zero after its dots and the second is zero throughout
 ' @local status - A step's status
 ' @local sec0 - The first cluster's first sector
 ' @local secIdx - A sector within a cluster
 ' @local cell - A FAT cell read back
+' @local first - The first byte of the second cluster that is not zero, or -1
 
     status := setCell(0, plantClus, END_MARK)
     if status == sd.SUCCESS
@@ -860,6 +922,9 @@ PRI unplantDirectory() : bOk | status, sec0, secIdx, cell
                 status := writeGuarded(sec0 + secIdx, @zeroBuf)
     sd.setTestInvalidateCaches()
     bOk := status == sd.SUCCESS AND oneClusterZero(plantClus)
+    if bOk
+        first, status := map.clusterZeroFrom(plant2Clus, 0)
+        bOk := status == sd.SUCCESS AND first == -1
     if bOk
         cell, status := map.fatCell(0, plant2Clus)
         bOk := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
@@ -1286,21 +1351,27 @@ PRI hiddenClearedTest() | bPlanted, handle, bOpened, bListed, closeStatus, bInde
     utils.evaluateSubBool(bBack, @"the hidden bit put back and read back, and the listing skips HIDE.TXT again (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSlot, bSame, bListed, bCount, bIndexed, bGone, status
+PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSlot, bSame, bListed, bCount, bIndexed, bGone, bCleared, status
 ' A create beside an orphan long-name piece, then both listings. Which slot the create takes and
 ' the piece left as it was are the create's clauses; they stay here with the listing they are
-' judged beside, because no other suite plants an orphan piece before a deleted slot.
+' judged beside, because no other suite plants an orphan piece before a deleted slot. The
+' directory is deleted, and the planted slots are then zeroed and read back raw, so no broken
+' long-name set stays on the card in the directory or in the cluster it freed; a directory the
+' delete left in place is deleted again after that.
 '
 ' @local clus - DHRESDIR's cluster
-' @local sector - Its first sector
+' @local sector - Its first sector, 0 until the plant was written
 ' @local bSlot - The new entry took the deleted slot under its own name
 ' @local bSame - The orphan piece is as planted
 ' @local bCount - The raw scan lists three entries
+' @local bGone - The delete removed DHRESDIR from the root
+' @local bCleared - The planted slots read zero raw and the root holds no DHRESDIR
 
     utils.startTest(@"A create beside an orphan long-name piece takes the deleted slot after it under its own name, leaving the piece as planted; both listing calls then return the raw scan's ., .. and RESNEW.TXT only (raw)")
     utils.setCheckCountPerTest(8)
     bMade := sd.newDirectory(@"/DHRESDIR") == sd.SUCCESS
     clus := 0
+    sector := 0
     bPlanted := FALSE
     if bMade
         clus, status := map.dirClusterOf(map.ROOT_DIR, @sfRes)
@@ -1340,6 +1411,13 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSl
     sd.deleteFile(@"/DHRESDIR")
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfRes)
     bGone := status == sd.E_FILE_NOT_FOUND
+    bCleared := TRUE
+    if sector <> 0                                          ' the plant was written, or tried: nothing of it stays
+        bCleared := clearSlots(sector, 2 * ENTRY_BYTES, 2)
+    ifnot bGone
+        sd.deleteFile(@"/DHRESDIR")                         ' the directory is judged above; here it is only removed
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfRes)
+    bCleared := bCleared AND status == sd.E_FILE_NOT_FOUND
     utils.evaluateSubBool(bPlanted, @"DHRESDIR made and confirmed; an orphan piece at slot 2 and a deleted entry at slot 3 planted (raw)", TRUE)
     utils.evaluateSubValue(closeStatus, @"createFileNew(/DHRESDIR/RESNEW.TXT) and closeFileHandle()", sd.SUCCESS)
     utils.evaluateSubBool(bSlot, @"slot 3 is a live file entry RESNEW  TXT (raw)", TRUE)
@@ -1347,7 +1425,7 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSl
     utils.evaluateSubBool(bCount, @"the raw scan lists ., .. and RESNEW.TXT only (raw)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's (raw)", TRUE)
     utils.evaluateSubBool(bIndexed, @"readDirectory() is the raw scan's (raw)", TRUE)
-    utils.evaluateSubBool(bGone, @"RESNEW.TXT and DHRESDIR deleted: the root holds no DHRESDIR (raw)", TRUE)
+    utils.evaluateSubBool(bGone AND bCleared, @"RESNEW.TXT and DHRESDIR deleted: the root holds no DHRESDIR, and the planted slots read zero (raw)", TRUE)
     utils.showSubTestResults()
 
 ' =================================================================================================
@@ -1366,12 +1444,13 @@ PRI endGroup()
     chainCase(@"readDirectoryHandle() of a directory whose FAT link names the cluster past the volume's last serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", lastClus + 1)
     cycleTest()
 
-PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, openStatus, delStatus, bIndexed, bKept, dirStatus, status, bGone
+PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, openStatus, delStatus, bIndexed, bKept, dirStatus, status, bGone, bCleared
 ' Entries planted after the end marker in a directory made for it: one in slot 4, and one in the
 ' marker sector's last slot, where a handle that ignored its ended state would read. The lookups
 ' of the planted name and the delete of the directory are the read and delete groups' clauses;
 ' they stay here, beside the listing they bracket, because no other suite plants an entry after
-' a $00 entry.
+' a $00 entry. After the delete the two planted slots are zeroed and read back raw, so no entry
+' stays in the cluster the delete freed; a directory the delete left in place is deleted again.
 '
 ' @local clus - DHENDDIR's cluster
 ' @local sector - Its first sector
@@ -1379,6 +1458,8 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
 ' @local badCalls - Calls after the end that served an entry or reported anything but the end
 ' @local reads1 - getTestReadCallCount() after them
 ' @local bKept - The planted entry is as planted afterwards
+' @local bGone - The delete removed DHENDDIR from the root
+' @local bCleared - The planted slots read zero raw and the root holds no DHENDDIR
 
     utils.startTest(@"A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)")
     utils.setCheckCountPerTest(10)
@@ -1430,6 +1511,14 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     dirStatus := sd.deleteFile(@"/DHENDDIR")
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfEnd)
     bGone := status == sd.E_FILE_NOT_FOUND
+    bCleared := TRUE
+    if sector <> 0                                          ' the plant was written, or tried: nothing of it stays
+        bCleared := clearSlots(sector, 4 * ENTRY_BYTES, 1)
+        bCleared := clearSlots(sector, (SLOTS - 1) * ENTRY_BYTES, 1) AND bCleared
+    ifnot bGone
+        sd.deleteFile(@"/DHENDDIR")                         ' the directory is judged below; here it is only removed
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfEnd)
+    bCleared := bCleared AND status == sd.E_FILE_NOT_FOUND
     utils.evaluateSubBool(bPlanted, @"DHENDDIR made and confirmed; AFTERED.TXT at slot 4 and AFTER15.TXT at slot 15 planted after the $00 at slot 2; the raw scan lists the dot entries only (raw)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the two dot entries, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(badCalls, @"three more calls that served an entry or reported anything but E_FILE_NOT_FOUND", 0)
@@ -1439,7 +1528,7 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     utils.evaluateSubValue(openStatus, @"openFileRead(/DHENDDIR/AFTERED.TXT)", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubValue(delStatus, @"deleteFile(/DHENDDIR/AFTERED.TXT)", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubBool(bKept, @"the planted entry is as planted (raw)", TRUE)
-    utils.evaluateSubBool(dirStatus == sd.SUCCESS AND bGone, @"deleteFile(/DHENDDIR) SUCCESS: the root holds no DHENDDIR (raw)", TRUE)
+    utils.evaluateSubBool(dirStatus == sd.SUCCESS AND bGone AND bCleared, @"deleteFile(/DHENDDIR) SUCCESS: the root holds no DHENDDIR, and the two planted entries read zero (raw)", TRUE)
     utils.showSubTestResults()
 
 PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack, cell, status
@@ -1459,12 +1548,14 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)")
     utils.setCheckCountPerTest(7)
     if spc < 2
-        utils.recordNotRun(@"one sector per cluster: the two sectors past the cluster are not both in the next cluster")
+        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"one sector per cluster: the two sectors past the cluster are not both in the next cluster")
         return
     ifnot snapFits(CHAIN_MAX)
         return
     nextClus := emptyClus + 1
     bFree := map.isDataCluster(nextClus)
+    cell := 0
     if bFree
         cell, status := map.fatCell(0, nextClus)
         bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
@@ -1472,7 +1563,10 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
         cell, status := map.fatCell(1, nextClus)
         bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
     ifnot bFree
-        utils.recordNotRun(@"the cluster after DHTEMPTY's is not free: the sectors past the chain belong to another file")
+        utils.notePremise(@"next_cluster", nextClus)
+        utils.notePremise(@"next_cluster_is_data", map.isDataCluster(nextClus))
+        utils.notePremise(@"next_cluster_cell", cell & map.CELL_MASK)           ' the cell last read: 0 when the cluster is no data cluster
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the cluster after DHTEMPTY's is not free: the sectors past the chain belong to another file")
         return
     foreignSec := map.clusterSector(nextClus)
     bPlanted := FALSE
@@ -1724,7 +1818,8 @@ PRI retryCase(pTitle, where) | failSec, stopSec, before, handle, bBefore, idx, e
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(8)
     if where == RETRY_SECTOR AND spc < 2
-        utils.recordNotRun(@"one sector per cluster: no step to a next sector inside a cluster")
+        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"one sector per cluster: no step to a next sector inside a cluster")
         return
     ifnot snapFits(CHAIN_MAX)
         return
@@ -1983,6 +2078,8 @@ PRI cleanup() | bUnplanted, bBack, bAbsent, syncStatus, freeCount, hint, status,
     bUnplanted := TRUE
     if bDirPlanted
         bUnplanted := unplantDirectory()
+        ifnot bUnplanted
+            bUnplanted := unplantDirectory()                ' once more: a planted long-name set left in DHPLANT would stay on the card
     removeTree()
     bAbsent := fixturesAbsent()
     syncStatus := sd.sync()
@@ -2318,7 +2415,9 @@ PRI snapFits(dirClusters) : bFits | rows
     bFits := rows +<= SNAP_CAP
     ifnot bFits
         utils.noteValues2(@"  snapshot needs %u rows, SNAP_CAP is %u", rows, SNAP_CAP)
-        utils.recordNotRun(@"the snapshot of the root and the directories this test lists needs more rows than SNAP_CAP: the card's root is too long")
+        utils.notePremise(@"snapshot_rows", rows)
+        utils.notePremise(@"snapshot_cap", SNAP_CAP)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the snapshot of the root and the directories this test lists needs more rows than SNAP_CAP: the card's root is too long")
 
 PRI snapBase() : status | fsiSec
 ' After a sync(), start the snapshot: FSInfo, each FAT's first sector, and the root's chain.
@@ -2475,6 +2574,21 @@ PRI putBack() : bOk | idx, secIdx, status, first
     ifnot bOk
         bDamage := TRUE
         utils.note(@"  put-back FAILED: later plants are refused")
+
+PRI clearSlots(sector, ofs, count) : bOk
+' Zero some directory slots of a sector raw, then read the sector raw and require them zero.
+'
+' @param sector - The absolute sector
+' @param ofs - The first slot's byte offset in it
+' @param count - The slots to zero
+' @returns bOk - TRUE when the write succeeded and the slots read back zero
+
+    bOk := map.writeSlots(sector, ofs, @zeroBuf, count) == sd.SUCCESS
+    sd.setTestInvalidateCaches()
+    if bOk
+        bOk := sd.readSectorRaw(sector, @ioBuf) == sd.SUCCESS
+    if bOk
+        bOk := utils.bytesAreZero(@ioBuf + ofs, count * ENTRY_BYTES)
 
 PRI setCell(fatCopy, clus, value) : status | sector, idx
 ' Write the low 28 bits of a cluster's cell in one FAT raw, keeping its high 4.

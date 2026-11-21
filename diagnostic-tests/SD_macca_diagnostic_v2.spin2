@@ -121,6 +121,7 @@ CON
 
 OBJ
     sd : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before a cell writes
 
 DAT { sysclk values in Hz }
     ' Ordered gentlest-first. A marginal card that latches after a failed write
@@ -142,6 +143,8 @@ DAT { Result matrix - one byte per (sysclk, SPI) cell }
 VAR
     BYTE    writeBuf[SECTOR_SIZE]
     BYTE    readBuf[SECTOR_SIZE]
+    BYTE    cidBuf[cards.CID_BYTES]                                             ' the card's CID, read raw before each write
+    LONG    gateNever                                                           ' TRUE once the CID named a card that must never be written
 
 PUB go() | sysclk_idx, spi_idx, target_sysclk, target_spi, baseline_status
 '' Main entry point.
@@ -222,6 +225,28 @@ PRI runFullCell(target_sysclk, target_spi) : outcome | initStatus
     outcome := runRoundTripCell(target_sysclk, target_spi)
 
 
+PRI writeGateOpen() : bOpen | status
+' The CID of the card the last init reached, read raw before a write; a CID that cannot be read,
+' or that names a card that must never be written, closes the gate and the caller writes nothing.
+' A card that was refused once stays refused for the rest of the run.
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    if gateNever
+        return
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("    WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        gateNever := TRUE
+        debug("    WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
+
+
 PRI runRoundTripCell(sysclk_for_log, spi_for_log) : outcome | writeStatus, readStatus, errors, write_start, read_start, write_ms, read_ms, post_busy_errors
 ' Instrumented single sector write+read+verify cycle. Returns outcome code.
 '
@@ -238,6 +263,9 @@ PRI runRoundTripCell(sysclk_for_log, spi_for_log) : outcome | writeStatus, readS
 '      write, the card actually finished the write - the driver was too
 '      impatient. We code this as OUT_FALSE_FAIL so it is distinguishable
 '      from a genuine BUSY_TIMEOUT (data not on disk).
+
+    ifnot writeGateOpen()
+        return OUT_SKIPPED
 
     fillRandom(@writeBuf, SECTOR_SIZE)
 

@@ -46,9 +46,11 @@ CON
 
 OBJ
     sd  : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the first write
 
 DAT
-    dirName     BYTE    "STKDIR", 0
+    cidBuf      BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
+    dirName    BYTE    "STKDIR", 0
     fileName    BYTE    "STKTEST.TXT", 0
     file2Name   BYTE    "STKTEST2.TXT", 0
     rootPath    BYTE    "/", 0
@@ -78,6 +80,12 @@ PUB go() | status, handle, idx, bytesRead
     if status <> 0
         debug("  mount() FAILED: ", sdec_(status))
         debug("  (depth samples below may be meaningless)")
+    else
+        ifnot writeGateOpen()                   ' the write gate: everything below writes the card
+            sd.unmount()
+            waitms(500)
+            debug("END_SESSION")
+            return
 
     ' --- directory create / chdir / newfile -- do_newdir gained 2 locals in f34610f
     sd.newDirectory(@dirName)
@@ -166,6 +174,23 @@ PUB go() | status, handle, idx, bytesRead
 
     waitms(500)                                 ' drain the debug FIFO before the marker
     debug("END_SESSION")
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
 
 PRI sample(pLabel) | depth
 ' Read the worker's high-water mark and fold it into the running peak.

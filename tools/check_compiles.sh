@@ -41,7 +41,16 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/regression-tests/TestCard/*.spin2 \
          "$ROOT"/src/EXAMPLES/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
-         "$ROOT"/src/DEMO/*.spin2; do
+         "$ROOT"/src/DEMO/*.spin2 \
+         "$ROOT/src/regression-tests/SD_RT_mount_tests.spin2#watch"; do
+    # A "#watch" entry is the same file built a second time with the opt-in write watch
+    # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
+    # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
+    DEFS=""
+    if [[ "$f" == *"#watch" ]]; then
+        f="${f%"#watch"}"
+        DEFS="-D RT_WATCH -D RT_WATCH_PROBE"
+    fi
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
     # `pnut-ts -i` writes <name>__pre.spin2 beside the source and normally removes it, but
@@ -58,8 +67,9 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # Report by repo-relative path: two files share a basename (diagnostic-tests/ and src/UTILS/
     # both carry SD_card_identify.spin2), and a basename sent a reader to the healthy one.
     relpath="${f#"$ROOT"/}"
-    rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
-    out="$(cd "$d" && $TMO pnut-ts -d $CACHE \
+    [[ -n "$DEFS" ]] && relpath+=" ($DEFS)"
+    rel() { python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$d"; }
+    out="$(cd "$d" && $TMO pnut-ts -d $CACHE $DEFS \
             -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
             -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
             "$b" 2>&1)"
@@ -82,7 +92,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # enough to be safe -- it names an object image, which no source error does.
     if [[ -n "$CACHE" ]] && grep -q "Invalid object image found" <<<"$out"; then
         printf 'CACHE %s -- stale object image, retrying without the cache\n' "$relpath"
-        out="$(cd "$d" && $TMO pnut-ts -d \
+        out="$(cd "$d" && $TMO pnut-ts -d $DEFS \
                 -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
                 -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
                 "$b" 2>&1)"

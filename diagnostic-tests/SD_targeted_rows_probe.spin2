@@ -167,14 +167,17 @@ CON
      SALT_CHAIN      = 60
      SALT_HINT       = 80
 
-' Raw access for the oracle and the plants, and the worker-stack check every driver suite builds
+' Raw access for the oracle and the plants, the card's registers for the write gate, and the
+' worker-stack check every driver suite builds
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the first write
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT { probe cog }
@@ -204,6 +207,8 @@ DAT { buffers }
     chainSaved      LONG    0[CHAIN_MAX]                    ' the chain file's clusters
     oneBuf          BYTE    0[8]                            ' one byte read raw
     arithBuf        BYTE    0[8]                            ' one pattern long, built by patternFill()
+    cidBuf          BYTE    0[cards.CID_BYTES]              ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
 
     ' Call lengths: writes and reads never share a rhythm, so the sector boundaries fall at different places
     chunkTab        WORD    4096, 1000, 512, 33, 2048, 7
@@ -303,6 +308,16 @@ PRI runTests() | status, lap
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' THE WRITE GATE: the card is named by its own CID, read raw, before anything is written
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
 
     ifnot oracleReady()
         return

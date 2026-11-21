@@ -60,9 +60,11 @@ CON
 
 OBJ
     sd : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any cycle writes
 
 DAT
-    hb_stack    LONG    0[64]                   ' heartbeat cog stack -- debug loop only, nothing deep
+    cidBuf      BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
+    hb_stack   LONG    0[64]                   ' heartbeat cog stack -- debug loop only, nothing deep
     churnName   BYTE    "MCPROBE.TMP", 0        ' the file each filesystem cycle makes and deletes
     churnData   BYTE    "0123456789ABCDEF"      ' the 16 bytes it holds
 
@@ -108,6 +110,12 @@ PUB go() | cycle, status, freeK, t0
   '                                          this campaign has never actually demonstrated.
   cogspin(NEWCOG, heartbeat(), @hb_stack)
   waitms(50)                                    ' let the first heartbeat land before phase A starts
+
+  ' THE WRITE GATE, before the first cycle: every phase below creates and deletes a file.
+  ifnot writeGateOpen()
+    waitms(500)
+    debug("END_SESSION")
+    return
 
 '' PHASE A -- mount/unmount cycles. Tests #19 and #23 both stalled on unmount().
 
@@ -271,6 +279,30 @@ PUB go() | cycle, status, freeK, t0
     ' from the summary -- but a checker grepping that line would score every run INCOMPLETE.
     waitms(500)
     debug("END_SESSION")
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw, in a raw session that is stopped again before the first cycle; a CID
+' that cannot be read, or that names a card that must never be written, closes the gate and the
+' probe writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - the status of the session start, then of the CID read
+
+  bOpen := FALSE
+  status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if status <> sd.SUCCESS
+    debug("WRITE GATE CLOSED: the card did not initialize, status ", sdec_(status), "; nothing was written")
+    sd.stop()
+    return
+  bytefill(@cidBuf, 0, cards.CID_BYTES)
+  status := sd.readCIDRaw(@cidBuf)
+  if status <> sd.SUCCESS
+    debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+  elseif cards.neverFormat(@cidBuf)
+    debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+  else
+    bOpen := TRUE
+  sd.stop()
 
 PRI churnCluster(phase, cycle) | handle, bOk
 ' With the volume mounted, take a cluster and give it back: create MCPROBE.TMP, write 16 bytes to

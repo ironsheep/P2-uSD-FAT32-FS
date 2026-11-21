@@ -274,6 +274,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any capture writes
     mon   : "isp_bus_monitor"                   ' armed as a flight recorder (cog 7)
 
 VAR
@@ -596,15 +597,15 @@ PRI stageS0() | dataEnd, varAt, extent, room, crcA, crcB
     utils.evaluateSubValueHex(crcA, @"CRC-16 of 512 bytes of $FF", $7FA1)
     utils.evaluateSubValueHex(crcB, @"CRC-16 of bytes 0..255 twice", $40DA)
 
-PRI setup() | st, ok, spiHz
+PRI setup() | st, ok, spiHz, writeOk
 ' Start the watcher, initialise the card in RAW mode, check that the scratch range lies on it,
 ' and read the register references the G1 captures are compared with. Nothing here is recorded.
 
     utils.startTest(@"SETUP: watcher started, card initialised in RAW mode, scratch range on the card, register references read")
 #ifdef AUDIT_HS
-    utils.setCheckCountPerTest(8)
+    utils.setCheckCountPerTest(9)
 #else
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
 #endif
     utils.initGuard(@refBuf_guard)
     utils.initGuard(@rdBuf_guard)
@@ -623,14 +624,22 @@ PRI setup() | st, ok, spiHz
     utils.noteValues9(@"REC SETUP arm=%s clk=%u card_sectors=%u crc_checking=%u cmd23=%u warnings=%x spi_hz=%u hp=%u scratch=%u", @txtArm, clkfreq, cardSectors, cardCrcOn & 1, ((cardCaps & sd.CC_CMD23_SUPPORTED) <> 0) & 1, sd.cardWarnings(), spiHz, hpOf(spiHz), SCRATCH_BASE)
     utils.noteValue(@"REC SETUP scratch_last=%u", SCRATCH_BASE + SCRATCH_SECTORS - 1)
     bytefill(@regRef, 0, 256)
-    utils.evaluateSubValue(sd.readCIDRaw(@regRef + REG_CID), @"readCIDRaw() reference", sd.SUCCESS)
+    st := sd.readCIDRaw(@regRef + REG_CID)
+    utils.evaluateSubValue(st, @"readCIDRaw() reference", sd.SUCCESS)
+    writeOk := st == sd.SUCCESS
+    if writeOk                                  ' its own if: Spin2's AND evaluates both sides, and a CID not read names no card
+        writeOk := NOT cards.neverFormat(@regRef + REG_CID)
+    utils.evaluateSubBool(writeOk, @"the CID was read and names a card that may be written (the write gate)", TRUE)
+    ok := ok AND writeOk
     utils.evaluateSubValue(sd.readCSDRaw(@regRef + REG_CSD), @"readCSDRaw() reference", sd.SUCCESS)
     utils.evaluateSubValue(sd.readSCRRaw(@regRef + REG_SCR), @"readSCRRaw() reference", sd.SUCCESS)
     utils.evaluateSubValue(sd.readSDStatusRaw(@regRef + REG_SDS), @"readSDStatusRaw() reference", sd.SUCCESS)
 #ifdef AUDIT_HS
     ' The known-answer sector, written and read back at the default speed, before any switch.
     utils.fillBufferWithNonce(@kaRef, 512, ((SCRATCH_BASE + 60) << 9) + $0F14_0000)
-    st := sd.writeSectorRaw(SCRATCH_BASE + 60, @kaRef)
+    st := sd.E_INVALID_PARAM                    ' the write gate refused the card: nothing is written
+    if writeOk
+        st := sd.writeSectorRaw(SCRATCH_BASE + 60, @kaRef)
     if st == sd.SUCCESS
         bytefill(@rdBuf, $A5, 512)
         st := sd.readSectorRaw(SCRATCH_BASE + 60, @rdBuf)

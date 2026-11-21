@@ -50,7 +50,12 @@
 ''  12. setTestForceRxExpiry(): one byte transfer, then one 32-bit transfer, of a raw read is
 ''      answered as an expired receive; the receive-timeout count takes one each time, the
 ''      read still returns the card's bytes, and the arming is one-shot, skippable and cleared
-''      by clearTestErrors().
+''      by clearTestErrors();
+''  13. setTestFailSector() on a read through the driver's CRC counters, sticky and one-shot, and
+''      what clearTestErrors() leaves armed: the five arming calls the other suites use and ten
+''      that act on the card's side of a transfer are armed, cleared, and a plain read and write
+''      then succeed with nothing injected and no recovery ladder run, with each of the ten also
+''      armed alone, so a hook the clear missed is named.
 ''
 '' THE CMD13 CAPTURE OFFSET. The CMD13 after a read stores what it receives in an 8-byte
 '' capture, and takes STATUS from the byte after R1 there; when R1 is the capture's last
@@ -217,6 +222,27 @@ CON
      WRITES_COUNTED  = 3                                ' raw writes made before a clearTestErrors() that arms nothing
      READS_COUNTED   = 2                                ' raw reads made before it
 
+     ' The card-facing hooks the residue test arms, one at a time and all together, and the checks it
+     ' makes: six after the clear with every hook armed (the five effects of the clear on the counts and the
+     ' transfers, and no recovery ladder run), then four for each hook alone (a plain read and a
+     ' plain write succeed, no injection fires, no ladder runs)
+     HOOK_STALL      = 0                                ' setTestForceStreamerStall()
+     HOOK_SHORT      = 1                                ' setTestForceShortClock(8)
+     HOOK_BUSY       = 2                                ' setTestForceBusyTimeout(1)
+     HOOK_NO_ANSWER  = 3                                ' setTestForceNoAnswer(TRUE)
+     HOOK_R1         = 4                                ' setTestForceR1() on CMD17
+     HOOK_DRESP      = 5                                ' setTestForceDataResponse($0B)
+     HOOK_UNKNOWN    = 6                                ' setTestForceCardUnknown()
+     HOOK_LEAD       = 7                                ' setTestForceR1Lead() on CMD17
+     HOOK_PRESELECT  = 8                                ' setTestForcePreselect() on CMD17
+     HOOK_CMD13      = 9                                ' debugForceCMD13Response()
+     HOOK_COUNT      = 10
+     RESIDUE_CHECKS  = 6 + 4 * HOOK_COUNT
+     R1_FORGED       = $04                              ' illegal command, the R1 the forged CMD17 and CMD13 answers carry
+     LEAD_FORGED     = $FE                              ' a leading byte with bit 7 set: no R1, off the grid
+     PRESELECT_FORGED = $55                             ' a preselect byte that is neither $FF nor a busy
+     DRESP_CRC_ERROR = $0B                              ' the data response token for a CRC error (Physical Layer 7.3.3.1)
+
 ' Raw sector access for the oracle and the plants, the card registers for the SCR, the debug
 ' getters and CMD13 capture, the test hooks, and the worker-stack check every driver suite builds
 #ifndef RT_FLAGS_FROM_BUILD
@@ -233,6 +259,7 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
+    cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 CON { suite declaration }
@@ -242,28 +269,39 @@ CON { suite declaration }
   ' getters (3 to 5), the cache invalidation (6 to 12), setTestFailSector() (13 to 18),
   ' setTestFailWriteAfter() (19 to 22), setTestFailReadAfter() (23, 24), setTestMaxClusters() (25
   ' to 31), setTestMaxDirEntries() (32 to 35), debugFreeLostCluster() (36 to 40), debugEraseBlock()
-  ' (41 to 43), the CMD13 capture offset (44, 45), the receive expiry (46 to 48), the clean-up
-  ' (49, 50), the FAT[1] write-back (51) and the closing test (52). EXPECT_FIXED_CHECKS is the
-  ' sub-checks of the tests not in cardDependentTests. A test that is NOT RUN only because an
-  ' earlier test failed is not listed: it runs on a card that passes the test before it. No
-  ' build arm changes either number. The numbers are a count of the source, to be confirmed by
-  ' the first transcript of a run.
-  EXPECT_TESTS         = 52
-  EXPECT_FIXED_CHECKS  = 217
+  ' (41 to 43), the CMD13 capture offset (44, 45), the receive expiry (46 to 48), the read
+  ' failure's counters and the clearing of every hook (49 to 51: a sticky TF_READ arming's
+  ' counters, a one-shot one's retry, and what clearTestErrors() leaves armed), the clean-up
+  ' (52, 53), the FAT[1] write-back (54) and the closing test (55). EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests: 3 to 33 make 177, 36 to 40 make 23, 46 to
+  ' 48 make 15, 49 to 51 make 4 + 3 + 46 = 53 (6 + 4 for each of the ten card-facing hooks in the
+  ' last), and the closing test makes 2: 270. A test that follows an earlier one and cannot run
+  ' when that one failed is not listed: it scores one failing check naming what is missing
+  ' (requirePrior()), so the failure is counted where it happened. No build arm changes either
+  ' number. The numbers are a count of the source, to be confirmed by the first transcript of a run.
+  ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
+  ' four assertions, in the worker's cog test (1), the oracle's self-check (2), the clean-up
+  ' removal (52) and the FAT[1] write-back (54); the suite makes no bare recordPass() or
+  ' recordFail() call.
+  EXPECT_TESTS         = 55
+  EXPECT_FIXED_CHECKS  = 270
+  EXPECT_ASSERTS       = 4
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
-' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
-' to its own declared check count when it runs:
+' The tests whose run depends on the card or the volume, by number. Each may be marked NOT RUN, and is
+' held to its own declared check count when it runs (utils.declareListedChecks() in go()). Each entry
+' names what its NOT RUN waits on, and the NOT RUN prints its premise first:
 '   34  A create into HKFULL's last slot grows it into a third cluster (a cluster to fill raw and
-'       a free one after it; 4 checks)
-'   35  The boundary of the directory size limit (the same, a third cluster to fill; 8 checks)
+'       a free one after it; 4 checks): volume
+'   35  The boundary of the directory size limit (the same, a third cluster to fill; 8 checks): volume
 '   41 to 43  debugEraseBlock() (an erase range and its neighbours inside free clusters near the
-'             top of the volume; 5, 2 and 5 checks)
-'   44, 45  The CMD13 capture offset (a card whose CMD13 was found reliable at mount; 5 and 6)
-'   50  FSInfo's free count after the clean-up (a count known before the suite made anything; 2)
+'             top of the volume; 5, 2 and 5 checks): volume
+'   44, 45  The CMD13 capture offset (a card whose CMD13 was found reliable at mount; 5 and 6): card-state
+'   53  FSInfo's free count after the clean-up (a count known before the suite made anything; 2): volume
                 ALIGNL
-cardDependentTests LONG 34, 35, 41, 42, 43, 44, 45, 50, 0
+cardDependentTests LONG 34 + utils.NEEDS_VOLUME, 35 + utils.NEEDS_VOLUME, 41 + utils.NEEDS_VOLUME, 42 + utils.NEEDS_VOLUME, 43 + utils.NEEDS_VOLUME, 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE, 53 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -293,7 +331,9 @@ DAT { buffers }
     dataBefore      BYTE    0[SECTOR_BYTES]                 ' the lost cluster's first sector before the free
     entBuf          BYTE    0[ENTRY_BYTES]
     scrReg          BYTE    0[SCR_BYTES]
-    preCap          BYTE    0[8]                            ' getLastCMD13PreCapture() writes 7
+    cidBuf          BYTE    0[16]                           ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
+    preCap         BYTE    0[8]                            ' getLastCMD13PreCapture() writes 7
     cmd13Cap        BYTE    0[CMD13_CAP_BYTES]              ' getLastCMD13Capture() writes 8
 
 DAT { names }
@@ -355,6 +395,18 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
+
+    ' What each listed test makes when it runs: a fixed count of sub-checks, no single assertion and
+    ' no bare score. The count is the test's own; the volume or the card only decides whether it runs.
+    utils.declareListedChecks(34, 4, 4, 0, 0)              ' the second growth of HKFULL
+    utils.declareListedChecks(35, 8, 8, 0, 0)              ' the size limit's boundary
+    utils.declareListedChecks(41, 5, 5, 0, 0)              ' the first erase and its probe
+    utils.declareListedChecks(42, 2, 2, 0, 0)              ' the erased range and its neighbours
+    utils.declareListedChecks(43, 5, 5, 0, 0)              ' the second erase and its probe
+    utils.declareListedChecks(44, 5, 5, 0, 0)              ' the CMD13 capture offset with R1 last
+    utils.declareListedChecks(45, 6, 6, 0, 0)              ' and one byte further
+    utils.declareListedChecks(53, 2, 2, 0, 0)              ' FSInfo's free count after the clean-up
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -367,18 +419,22 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored, bWorkerRuns
+PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. FAT[1] is written back after the last unmount, in raw mode, so no later
 ' driver write of FAT[1] follows it, and the write-back is scored; the done flag is set here so
 ' an early return still reaches it.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
-' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' started leaves none), so the body reads the worker's cog just before it. stop() returns SUCCESS
+' when a worker runs and when no driver was running; it returns E_NOT_MOUNTED only for a worker
+' that was running before the closing unmount() and is gone by the time stop() is called, so the
+' worker's cog is read again just before it. The expected value never comes from stop()'s own
+' answer.
 '
 ' @local status - unmount()'s status, then stop()'s
 ' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     utils.prepWorkerStacks(@helperStack, 1, HELPER_LONGS)
     runTests()
@@ -395,16 +451,18 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     utils.reportWorkerStacks(@helperStack, 1, HELPER_LONGS)
     suite_done := 1
 
-PRI runTests() | status
+PRI runTests() | status, cardIdx
 ' The groups, in the order the header lists them.
 '
-' @local status - mount()'s status
+' @local status - mount()'s status, then the CID read's
+' @local cardIdx - The card's entry in the card table, CARD_UNKNOWN when it has none
 
     debug(" ")
     debug("  SD Card Driver - Test Hook Tests")
@@ -415,6 +473,22 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' The write gate: the card's CID, read raw before the suite writes anything, must not be a
+    ' card that is never written. The card line states the card to the framework.
+    bytefill(@cidBuf, 0, 16)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
+    cardIdx := cards.findCard(@cidBuf)
+    if cardIdx == cards.CARD_UNKNOWN
+        utils.noteCard(cards.cardName(cardIdx), 0, utils.needsBit(utils.NEEDS_CARD_KNOWN))
+    else
+        utils.noteCard(cards.cardName(cardIdx), utils.needsBit(utils.NEEDS_CARD_KNOWN), 0)
 
     ifnot oracleReady()
         return
@@ -437,6 +511,7 @@ PRI runTests() | status
     eraseGroup()
     cmd13OffsetGroup()
     rxExpiryGroup()
+    readFailAndClearGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask
@@ -487,27 +562,44 @@ PRI fixturesReady() : bOk | status
         status := sd.readSectorRaw(hkDirSec, @ioBuf)
     bOk := utils.requireSetup(status == sd.SUCCESS AND dotsAt(@ioBuf) AND ioBuf[DOT_BYTES] == $00, @"SETUP: HKDIR made in the root; its first sector holds . and .. then the end mark (raw)")
 
-PRI chooseScratch() | status, start
+PRI chooseScratch() | status, mbrStatus, bootStatus, bootLba, start, fatLba, fatStatus, twinLba, twinStatus
 ' Choose two scratch sectors in the highest free cluster of the volume, from raw reads. It runs
 ' when the scratch sectors are first needed, after every earlier group has made its files, and
-' after a sync() so that the cluster the raw read finds free is free in the driver's FAT too.
+' after a sync() so that the cluster the raw read finds free is free in the driver's FAT too. The
+' cells must read free in FAT1 and in its FAT2 twin.
 '
-' @local status - A call's status
-' @local start - scratchRegion()'s answer
+' @local status - sync()'s status
+' @local mbrStatus - The MBR read's status
+' @local bootStatus - The boot sector read's status
+' @local bootLba - The sector the boot sector was read from
+' @local start - scratchRegionRead()'s answer
+' @local fatLba - The FAT1 sector holding the region's cells
+' @local fatStatus - Its read's status
+' @local twinLba - The FAT2 sector that mirrors it, 0 when the volume keeps one FAT
+' @local twinStatus - Its read's status
 
     scratchSec := -1
     status := sd.sync()
+    mbrStatus := -1
+    bootStatus := -1
+    bootLba := 0
     if status == sd.SUCCESS
-        status := sd.readSectorRaw(0, @ioBuf)
-    if status == sd.SUCCESS
-        status := sd.readSectorRaw(utils.scratchBootSector(@ioBuf), @refBuf)
+        mbrStatus := sd.readSectorRaw(0, @ioBuf)
+    if mbrStatus == sd.SUCCESS
+        bootLba := utils.scratchBootSector(@ioBuf)
+        bootStatus := sd.readSectorRaw(bootLba, @refBuf)
     start := -1
-    if status == sd.SUCCESS
-        start := utils.scratchRegion(@ioBuf, @refBuf, sd.cardSizeSectors(), 2)
+    if mbrStatus == sd.SUCCESS AND bootStatus == sd.SUCCESS
+        start := utils.scratchRegionRead(@ioBuf, mbrStatus, @refBuf, bootLba, bootStatus, sd.cardSizeSectors(), 2)
     if start >= 0
-        status := sd.readSectorRaw(utils.scratchFatSector(), @ioBuf)
-        if status == sd.SUCCESS                             ' its own if: Spin2's AND evaluates both sides, so the region check would print after a failed read
-            if utils.scratchClustersFree(@ioBuf) == 0
+        fatLba := utils.scratchFatSector()
+        twinLba := utils.scratchFatTwinSector()
+        fatStatus := sd.readSectorRaw(fatLba, @ioBuf)
+        twinStatus := sd.SUCCESS
+        if twinLba > 0
+            twinStatus := sd.readSectorRaw(twinLba, @refBuf)
+        if fatStatus == sd.SUCCESS AND twinStatus == sd.SUCCESS     ' the region check would print after a failed read
+            if utils.scratchClustersFreeRead(@ioBuf, fatLba, fatStatus, @refBuf, twinLba, twinStatus) == 0
                 scratchSec := start
     bScratch := utils.requireSetup(scratchSec >= 0, @"SETUP: two scratch sectors in a free cluster at the top of the volume (raw)")
 
@@ -671,7 +763,7 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
 
     bOneRead := FALSE
     utils.startTest(@"After setTestInvalidateCaches() the same search reads HKDIR's first sector from the card: one card read")
-    if notRunUnless(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
+    if requirePrior(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
         utils.setCheckCountPerTest(2)
         sd.setTestFailReadAfter(0)
         status := sd.openFileRead(@absentName)
@@ -683,7 +775,7 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
         utils.showSubTestResults()
 
     utils.startTest(@"An armed read failure does not fire on a cached sector, fires once on the card read setTestInvalidateCaches() makes, and is then spent")
-    if notRunUnless(bOneRead, @"the search after the drop did not make exactly one card read")
+    if requirePrior(bOneRead, @"the search after the drop did not make exactly one card read")
         utils.setCheckCountPerTest(6)
         errBefore := sd.getTestErrorCount()
         sd.setTestFailSector(hkDirSec, sd.TF_READ)
@@ -717,7 +809,7 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
     handle3 := sd.createFileNew(@hkrName)
     if utils.requireSetup(written == sd.E_DISK_FULL AND handle2 >= 0 AND handle3 >= 0, @"SETUP: under setTestMaxClusters(ROOT_CLUSTER) HKP.BIN's write is refused with E_DISK_FULL, and HKQ.BIN and HKR.BIN are made")
         utils.startTest(@"With FAT sector 0 cached, a refused allocation makes no card read; after setTestInvalidateCaches() the same refusal reads FAT sector 0 from the card, once")
-        if notRunUnless(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
+        if requirePrior(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
             utils.setCheckCountPerTest(5)
             ioBuf[0] := $5A
             sd.setTestFailReadAfter(0)
@@ -772,7 +864,7 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
         bSetup := utils.verifyBufferNonce(@ioBuf, PEEK_BYTES, POS_FILE)
     if utils.requireSetup(bSetup AND handle2 >= 0,@"SETUP: HKT.BIN written with this run's pattern, a handle has read its first bytes, and a second handle is open")
         utils.startTest(@"With HKT.BIN's first sector cached, a second handle's first read makes no card read; after setTestInvalidateCaches() a handle's own buffered sector still reads with no card read, and a new handle's first read reads that sector from the card, once")
-        if notRunUnless(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
+        if requirePrior(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
             utils.setCheckCountPerTest(10)
             bytefill(@ioBuf, 0, PEEK_BYTES)
             sd.setTestFailReadAfter(0)
@@ -939,7 +1031,7 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
 
     bBothLanded := FALSE
     utils.startTest(@"A sticky TF_BOTH arming fails a write of its sector with E_WRITE_REJECTED and a read with E_CRC_ERROR, and setTestFailSector(sector, TF_OFF) disarms it")
-    if notRunUnless(bUnderStored, @"the sticky TF_READ test's write under the arming did not store what it wrote, so what the sector held before the refused write is not known")
+    if requirePrior(bUnderStored, @"the sticky TF_READ test's write under the arming did not store what it wrote, so what the sector held before the refused write is not known")
         utils.setCheckCountPerTest(6)
         errBefore := sd.getTestErrorCount()
         sd.setTestFailSector(scratchSec, sd.TF_BOTH | sd.TF_STICKY)
@@ -966,7 +1058,7 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
     ' fails only the first attempt, which the retry recovers
     bSpentLanded := FALSE
     utils.startTest(@"A one-shot TF_BOTH arming is spent by the first transfer of its sector: a read, which its retry recovers, and the write after it lands")
-    if notRunUnless(bBothLanded, @"the sticky TF_BOTH test's write after the disarm did not land, so what the sector holds is not known")
+    if requirePrior(bBothLanded, @"the sticky TF_BOTH test's write after the disarm did not land, so what the sector holds is not known")
         utils.setCheckCountPerTest(6)
         errBefore := sd.getTestErrorCount()
         sd.setTestFailSector(scratchSec, sd.TF_BOTH)
@@ -988,7 +1080,7 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
 
     ' A write arming is for writes: a read of the armed sector neither fires it nor spends it
     utils.startTest(@"A one-shot TF_WRITE arming is neither fired nor spent by a read of its sector: the read succeeds with no injection, and the write after it is the one refused")
-    if notRunUnless(bSpentLanded, @"the one-shot TF_BOTH test's write did not land, so what the sector holds is not known")
+    if requirePrior(bSpentLanded, @"the one-shot TF_BOTH test's write did not land, so what the sector holds is not known")
         utils.setCheckCountPerTest(6)
         errBefore := sd.getTestErrorCount()
         sd.setTestFailSector(scratchSec, sd.TF_WRITE)
@@ -1256,7 +1348,7 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, written, clus, 
     utils.showSubTestResults()
 
     utils.startTest(@"With that limit still set, the next allocation is refused with E_DISK_FULL, makes no card write, and leaves the next free cluster free (raw)")
-    if notRunUnless(bFirst, @"the limited allocation did not take the lowest free cluster, so a cluster below the limit may still be free")
+    if requirePrior(bFirst, @"the limited allocation did not take the lowest free cluster, so a cluster below the limit may still be free")
         utils.setCheckCountPerTest(5)
         sd.sync()                               ' nothing left for the idle flush to write during the count
         written, writes, clus := refusedWrite(@hkbName, @sfnHkb)
@@ -1270,7 +1362,7 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, written, clus, 
     bNext := FALSE
     sd.setTestMaxClusters(0)
     utils.startTest(@"setTestMaxClusters(0) lifts the limit: the next allocation takes the next free cluster")
-    if notRunUnless(bFirst, @"the limited allocation did not take the lowest free cluster, so where the next one starts is not known")
+    if requirePrior(bFirst, @"the limited allocation did not take the lowest free cluster, so where the next one starts is not known")
         utils.setCheckCountPerTest(2)
         written, clus := writeNewFile(@hkcName, @sfnHkc)
         bNext := written == 1 AND clus == nextFree
@@ -1294,7 +1386,7 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, written, clus, 
     utils.showSubTestResults()
 
     utils.startTest(@"clearTestErrors() drops the cluster limit: the next allocation takes the next free cluster")
-    if notRunUnless(bNext, @"the allocation after the limit was lifted did not take the next free cluster, so where the next one starts is not known")
+    if requirePrior(bNext, @"the allocation after the limit was lifted did not take the next free cluster, so where the next one starts is not known")
         utils.setCheckCountPerTest(2)
         sd.setTestMaxClusters(sd.ROOT_CLUSTER)
         sd.clearTestErrors()
@@ -1370,7 +1462,7 @@ PRI maxClustersExtension() | handle, spc, sectorIdx, firstClus, written, writes,
     utils.showSubTestResults()
 
     utils.startTest(@"With the limit lifted, the write that was refused extends the chain by one cluster, linked from HKX.BIN's first in both FATs (raw)")
-    if notRunUnless(bRefused, @"the refused extensions did not leave the chain as it was")
+    if requirePrior(bRefused, @"the refused extensions did not leave the chain as it was")
         utils.setCheckCountPerTest(4)
         written := sd.writeHandle(handle, @ioBuf, 1)
         syncStatus := sd.syncHandle(handle)
@@ -1382,7 +1474,7 @@ PRI maxClustersExtension() | handle, spc, sectorIdx, firstClus, written, writes,
         utils.showSubTestResults()
     closeIfOpen(handle)
 
-PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, handle, cell, bLastTaken, bGrown, first, zeroStatus, bThird
+PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fourthClus, handle, cell, bLastTaken, bGrown, first, zeroStatus, bThird, bSetupOk, bRoom, bRoom2
 ' setTestMaxDirEntries() on HKFULL, a directory whose first cluster is filled raw up to its last
 ' slot. The driver grows a directory when a create takes the last slot of its last cluster,
 ' linking a zeroed cluster after it, unless the growth would take the directory past its size
@@ -1402,6 +1494,10 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
 ' @local first - clusterZeroFrom()'s answer
 ' @local zeroStatus - Its status
 ' @local bThird - The create after the limit was cleared grew HKFULL into a third cluster
+' @local fourthClus - The cluster a growth past the third takes
+' @local bSetupOk - The setup steps taken before the open test held
+' @local bRoom - A cluster is free for the growth the open test needs
+' @local bRoom2 - A cluster was free for the second growth, which the third test's growth follows
 
     utils.startTestGroup(@"setTestMaxDirEntries()")
 
@@ -1445,14 +1541,15 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
     utils.evaluateSubValue(handle, @"createFileNew(HKNEXT.TXT)", sd.E_DIR_FULL)
     utils.showSubTestResults()
 
-    ' HKLAST.TXT's delete frees the last slot again: the create below takes it, with the limit lifted
+    ' HKLAST.TXT's delete frees the last slot again: the create below takes it, with the limit lifted.
+    ' The delete is a setup step of that test, scored before the test opens when it fails.
     bGrown := FALSE
-    utils.startTest(@"setTestMaxDirEntries(0) lifts the limit: a create into HKFULL's last slot grows it by a zeroed cluster, the first free one after it, linked in both FATs (raw)")
-    if notRunUnless(bLastTaken, @"the limited create did not take HKFULL's last slot without growing it")
-        status := sd.deleteFile(@hkLastName)
-        if status <> sd.SUCCESS
-            utils.recordNotRun(@"HKLAST.TXT's delete, which frees the last slot, failed")
-        else
+    bSetupOk := TRUE
+    if bLastTaken
+        bSetupOk := utils.requireSetup(sd.deleteFile(@hkLastName) == sd.SUCCESS, @"SETUP: HKLAST.TXT deleted, which frees HKFULL's last slot for the create that grows it")
+    if bSetupOk
+        utils.startTest(@"setTestMaxDirEntries(0) lifts the limit: a create into HKFULL's last slot grows it by a zeroed cluster, the first free one after it, linked in both FATs (raw)")
+        if requirePrior(bLastTaken, @"the limited create did not take HKFULL's last slot without growing it")
             utils.setCheckCountPerTest(6)
             sd.setTestMaxDirEntries(0)
             handle := sd.createFileNew(@hkNextName)
@@ -1468,36 +1565,62 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
             utils.showSubTestResults()
 
     ' The new cluster is filled raw up to its last slot too, the limit set below HKFULL's size,
-    ' and then cleared: the create into that last slot must grow the directory again
+    ' and then cleared: the create into that last slot must grow the directory again. The fill and
+    ' the search for the cluster a further growth takes are setup steps of that test, scored
+    ' before the test opens when one fails; a volume with no cluster left to grow into marks the
+    ' test NOT RUN for the volume.
     bThird := FALSE
-    utils.startTest(@"clearTestErrors() drops the directory size limit: a create into the last slot of HKFULL's second cluster grows it into a third")
-    if notRunUnless(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
-        status := fillCluster(map.clusterSector(growClus), spc, FALSE)
-        if status == sd.SUCCESS
+    bSetupOk := TRUE
+    bRoom := FALSE
+    if bGrown
+        bSetupOk := utils.requireSetup(fillCluster(map.clusterSector(growClus), spc, FALSE) == sd.SUCCESS, @"SETUP: HKFULL's second cluster filled raw up to its last slot")
+        if bSetupOk
             growClus2, status := growthCluster(growClus)
-        if status <> sd.SUCCESS
-            utils.recordNotRun(@"HKFULL's second cluster could not be filled raw, or no cluster is free after it")
-        else
-            utils.setCheckCountPerTest(4)
-            sd.setTestMaxDirEntries(spc * sd.DIR_ENTRIES_PER_SECTOR)
-            sd.clearTestErrors()
-            handle := sd.createFileNew(@hkMoreName)
-            closeIfOpen(handle)
-            bThird := handle >= 0 AND cellLow(0, growClus) == growClus2 AND cellLow(1, growClus) == growClus2
-            utils.evaluateSubBool(handle >= 0, @"createFileNew(HKMORE.TXT)", TRUE)
-            utils.evaluateSubBool(slotNamed(map.clusterSector(growClus) + spc - 1, LAST_SLOT_OFS, @sfnHkMore), @"its entry is the second cluster's last slot (raw)", TRUE)
-            utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the second cluster", growClus2)
-            utils.evaluateSubValueHex(cellLow(1, growClus), @"FAT2 cell of the second cluster", growClus2)
-            utils.showSubTestResults()
+            bRoom := status == sd.SUCCESS
+            ifnot bRoom
+                bSetupOk := utils.requireSetup(status == sd.E_DISK_FULL, @"SETUP: the cluster a growth past HKFULL's second cluster takes found in FAT1 (raw)")
+    bRoom2 := bRoom
+    if bSetupOk
+        utils.startTest(@"clearTestErrors() drops the directory size limit: a create into the last slot of HKFULL's second cluster grows it into a third")
+        if requirePrior(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
+            if notRunUnlessFor(bRoom, utils.NEEDS_VOLUME, @"cluster_free_after_the_second", @"no cluster is free after HKFULL's second cluster")
+                utils.setCheckCountPerTest(4)
+                sd.setTestMaxDirEntries(spc * sd.DIR_ENTRIES_PER_SECTOR)
+                sd.clearTestErrors()
+                handle := sd.createFileNew(@hkMoreName)
+                closeIfOpen(handle)
+                bThird := handle >= 0 AND cellLow(0, growClus) == growClus2 AND cellLow(1, growClus) == growClus2
+                utils.evaluateSubBool(handle >= 0, @"createFileNew(HKMORE.TXT)", TRUE)
+                utils.evaluateSubBool(slotNamed(map.clusterSector(growClus) + spc - 1, LAST_SLOT_OFS, @sfnHkMore), @"its entry is the second cluster's last slot (raw)", TRUE)
+                utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the second cluster", growClus2)
+                utils.evaluateSubValueHex(cellLow(1, growClus), @"FAT2 cell of the second cluster", growClus2)
+                utils.showSubTestResults()
 
-    utils.startTest(@"With the limit one entry below the size a growth would reach, a create takes HKFULL's last slot without growing it and newDirectory() is refused with E_DIR_FULL, writing nothing; at exactly that size the create into the last slot grows it")
-    if notRunUnless(bThird, @"the lifted create did not grow HKFULL into a third cluster")
-        maxDirEntriesBoundary(growClus2, spc)
+    ' The third cluster is filled raw and the cluster a fourth would take is found before the test
+    ' opens, as the second's was: a failed step is a scored setup failure, and no cluster left is
+    ' the volume's, a NOT RUN for it.
+    fourthClus := 0
+    bSetupOk := TRUE
+    bRoom := FALSE
+    if bThird
+        bSetupOk := utils.requireSetup(fillCluster(map.clusterSector(growClus2), spc, FALSE) == sd.SUCCESS, @"SETUP: HKFULL's third cluster filled raw up to its last slot")
+        if bSetupOk
+            fourthClus, status := growthCluster(growClus2)
+            bRoom := status == sd.SUCCESS
+            ifnot bRoom
+                bSetupOk := utils.requireSetup(status == sd.E_DISK_FULL, @"SETUP: the cluster a growth past HKFULL's third cluster takes found in FAT1 (raw)")
+    if bSetupOk
+        utils.startTest(@"With the limit one entry below the size a growth would reach, a create takes HKFULL's last slot without growing it and newDirectory() is refused with E_DIR_FULL, writing nothing; at exactly that size the create into the last slot grows it")
+        if requirePrior(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
+            if notRunUnlessFor(bRoom2, utils.NEEDS_VOLUME, @"cluster_free_after_the_second", @"no cluster is free after HKFULL's second cluster, so HKFULL cannot reach a third")
+                if requirePrior(bThird, @"the create after the limit was cleared did not grow HKFULL into a third cluster")
+                    if notRunUnlessFor(bRoom, utils.NEEDS_VOLUME, @"cluster_free_after_the_third", @"no cluster is free after HKFULL's third cluster")
+                        maxDirEntriesBoundary(growClus2, fourthClus, spc)
 
     sd.setTestMaxDirEntries(0)
     sd.changeDirectory(@"/")
 
-PRI maxDirEntriesBoundary(thirdClus, spc) | status, handle, handle2, fourthClus, writes, subStatus, bKept, bGrownEnd
+PRI maxDirEntriesBoundary(thirdClus, fourthClus, spc) | handle, handle2, writes, subStatus, bKept, bGrownEnd
 ' The boundary of setTestMaxDirEntries() on HKFULL's third cluster, the open test's body: a
 ' growth to a fourth cluster would take the directory to four clusters' entries. The third
 ' cluster is filled raw up to its last slot. With the limit one below that size a create takes the
@@ -1505,24 +1628,15 @@ PRI maxDirEntriesBoundary(thirdClus, spc) | status, handle, handle2, fourthClus,
 ' is refused with E_DIR_FULL and writes nothing; with the limit exactly that size the create
 ' into the last slot, after the first is deleted, grows the directory.
 '
-' @param thirdClus - HKFULL's third cluster, empty
+' @param thirdClus - HKFULL's third cluster, filled raw up to its last slot
+' @param fourthClus - The cluster a growth past it takes
 ' @param spc - Sectors per cluster
-' @local status - A call's status
 ' @local handle - A create's handle
 ' @local handle2 - The second create's handle
-' @local fourthClus - The cluster a growth takes
 ' @local writes - Card writes counted across the refused newDirectory()
 ' @local subStatus - newDirectory()'s status
 ' @local bKept - The first create took the last slot and the chain still ends at the third cluster
 ' @local bGrownEnd - The create at exactly the size grew the directory
-
-    fourthClus := 0
-    status := fillCluster(map.clusterSector(thirdClus), spc, FALSE)
-    if status == sd.SUCCESS
-        fourthClus, status := growthCluster(thirdClus)
-    if status <> sd.SUCCESS
-        utils.recordNotRun(@"HKFULL's third cluster could not be filled raw, or no cluster is free after it")
-        return
 
     utils.setCheckCountPerTest(8)
     sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR - 1)
@@ -1640,7 +1754,7 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
     utils.showSubTestResults()
 
     utils.startTest(@"debugFreeLostCluster() changes nothing but the cluster's cell: the rest of both FAT sectors and the cluster's data are as before, and FSInfo counts one more free cluster with its next-free hint unchanged (raw)")
-    if notRunUnless(bFreed, @"debugFreeLostCluster() did not free the cluster in both FATs")
+    if requirePrior(bFreed, @"debugFreeLostCluster() did not free the cluster in both FATs")
         utils.setCheckCountPerTest(6)
         diffOfs, status := map.sectorSameExcept(lostFatSec[0], @fatBefore, cellOfs, 4)
         bSame1 := status == sd.SUCCESS AND diffOfs == -1
@@ -1659,7 +1773,7 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
         utils.showSubTestResults()
 
     utils.startTest(@"A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits")
-    if notRunUnless(bFreed, @"debugFreeLostCluster() did not free the cluster in both FATs")
+    if requirePrior(bFreed, @"debugFreeLostCluster() did not free the cluster in both FATs")
         utils.setCheckCountPerTest(3)
         utils.evaluateSubBool(nibbleFound[0] <> NO_NIBBLE AND nibbleFound[1] <> NO_NIBBLE, @"a high nibble was planted on the cell in both FATs (precondition)", TRUE)
         cell1, status := map.fatCell(0, lost)
@@ -1690,7 +1804,7 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
     utils.showSubTestResults()
 
     utils.startTest(@"debugFreeLostCluster() refuses a cell already free, clusters 0 and 1 and the cluster past the volume's last with E_INVALID_PARAM, and makes no card write")
-    if notRunUnless(bPutBack, @"the lost cluster was not left free")
+    if requirePrior(bPutBack, @"the lost cluster was not left free")
         utils.setCheckCountPerTest(7)
         sd.setTestFailWriteAfter(0)
         status1 := sd.debugFreeLostCluster(lost)
@@ -1744,11 +1858,14 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
         return
     if blockStart == BLOCK_NONE
         utils.startTest(@"debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names")
-        utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
+        utils.notePremise(@"erase_range_start", blockStart)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
         utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
-        utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
+        utils.notePremise(@"erase_range_start", blockStart)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
         utils.startTest(@"After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased")
-        utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
+        utils.notePremise(@"erase_range_start", blockStart)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
         return
 
     seedSec := blockStart + eraseSectors / 2
@@ -1768,7 +1885,7 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     bErased := eraseAndProbe(blockStart, seedSec, erasedByte)
 
     utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
-    if notRunUnless(bErased, @"the erase did not return SUCCESS")
+    if requirePrior(bErased, @"the erase did not return SUCCESS")
         utils.setCheckCountPerTest(2)
         nBad := 0
         repeat idx from 0 to RANGE_SEEDS - 1
@@ -1848,9 +1965,11 @@ PRI cmd13OffsetGroup() | status, status2, nBase, nArmed, nAfter, bBase, bLeadIdl
     sd.clearTestErrors()
     if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
         utils.startTest(@"With the CMD13 capture offset at 8 minus R1's unarmed position, a raw read's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the read succeeds")
-        utils.recordNotRun(@"this card's CMD13 was found unreliable at mount, so a read sends none")
+        utils.notePremise(@"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this card's CMD13 was found unreliable at mount, so a read sends none")
         utils.startTest(@"With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the read succeeds, and the next read is unarmed")
-        utils.recordNotRun(@"this card's CMD13 was found unreliable at mount, so a read sends none")
+        utils.notePremise(@"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this card's CMD13 was found unreliable at mount, so a read sends none")
         return
 
     status := sd.readSectorRaw(rootSec, @ioBuf)
@@ -1968,6 +2087,167 @@ PRI rxExpiryGroup() | status, bBase, nBefore, nAfter, nHook, nSkip
     utils.evaluateSubValue(sd.getRxTimeoutCount() - nBefore, @"receive timeouts since the arming: still none", 0)
     utils.showSubTestResults()
 
+PRI readFailAndClearGroup() | status, mismatchBefore, retryBefore, ladderBefore, ladderAfter, hook
+' setTestFailSector() on a read, seen through the driver's CRC counters, and what clearTestErrors()
+' leaves armed. A sticky TF_READ arming fails every attempt of a read, so the mismatch and retry
+' counters rise and every attempt is one injection; a one-shot one fails the first attempt, which
+' the retry recovers. Then every hook that fails, delays or forges a transfer is armed, the
+' arming is cleared, and the transfers that follow must go through as on a card nothing was done to.
+'
+' @local status - A call's status
+' @local mismatchBefore - getCRCMismatchCount() before an armed read
+' @local retryBefore - getCRCRetryCount() before it
+' @local ladderBefore - The recovery ladder's run count before the hooks were armed
+' @local ladderAfter - The same after the transfers that followed the clear
+' @local hook - The card-facing hook being armed, HOOK_STALL up to HOOK_CMD13
+
+    utils.startTestGroup(@"setTestFailSector() on reads, and what clearTestErrors() leaves armed")
+    ifnot bScratch
+        return
+    sd.clearTestErrors()
+
+    utils.startTest(@"A sticky TF_READ arming raises the CRC mismatch counter and the CRC retry counter")
+    utils.setCheckCountPerTest(4)
+    mismatchBefore := sd.getCRCMismatchCount()
+    retryBefore := sd.getCRCRetryCount()
+    sd.setTestFailSector(scratchSec, sd.TF_READ | sd.TF_STICKY)
+    bytefill(@refBuf, $A5, SECTOR_BYTES)
+    status := sd.readSectorRaw(scratchSec, @refBuf)
+    utils.evaluateSubValue(status, @"raw read returns E_CRC_ERROR", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(sd.getCRCMismatchCount() > mismatchBefore, @"CRC mismatch counter increased", TRUE)
+    utils.evaluateSubBool(sd.getCRCRetryCount() > retryBefore, @"CRC retry counter increased", TRUE)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"one injection per attempt", sd.MAX_READ_CRC_RETRIES)
+    utils.showSubTestResults()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+
+    utils.startTest(@"A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    retryBefore := sd.getCRCRetryCount()
+    sd.setTestFailSector(scratchSec, sd.TF_READ)
+    bytefill(@refBuf, $A5, SECTOR_BYTES)
+    status := sd.readSectorRaw(scratchSec, @refBuf)
+    utils.evaluateSubValue(status, @"raw read returns SUCCESS after the retry", sd.SUCCESS)
+    utils.evaluateSubBool(sd.getCRCRetryCount() > retryBefore, @"a retry was taken", TRUE)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"injection consumed exactly once", 1)
+    utils.showSubTestResults()
+
+    ' The five arms the suite's other tests use, and the ten that act on the card's side of a transfer.
+    ' Each of the ten is armed alone as well, so a hook the clear left armed is named by its probe.
+    utils.startTest(@"clearTestErrors() leaves no residue from any of the hooks that fail, delay or forge a transfer: a read and a write after it succeed, nothing is injected, and no recovery ladder runs")
+    utils.setCheckCountPerTest(RESIDUE_CHECKS)
+    _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
+    sd.setTestFailSector(scratchSec, sd.TF_BOTH | sd.TF_STICKY)
+    sd.setTestFailWriteAfter(1)
+    sd.setTestForceReadError(5)
+    sd.setTestForceWriteError(1)
+    sd.setTestMaxClusters(3)
+    repeat hook from 0 to HOOK_COUNT - 1
+        armCardHook(hook)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"error count zeroed", 0)
+    utils.evaluateSubValue(sd.getTestWriteCallCount(), @"write call count zeroed", 0)
+    bytefill(@refBuf, $A5, SECTOR_BYTES)
+    utils.evaluateSubValue(sd.readSectorRaw(scratchSec, @refBuf), @"read succeeds after the clear", sd.SUCCESS)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    utils.evaluateSubValue(sd.writeSectorRaw(scratchSec, @ioBuf), @"write succeeds after the clear", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"still nothing injected", 0)
+    _, _, _, _, ladderAfter, _, _ := sd.getCardRecovery()
+    utils.evaluateSubValue(ladderAfter - ladderBefore, @"recovery ladder runs between arming and the end of the two transfers", 0)
+    repeat hook from 0 to HOOK_COUNT - 1
+        residueProbe(hook)
+    utils.showSubTestResults()
+    sd.clearTestErrors()
+
+PRI armCardHook(hook)
+' Arm one of the hooks that act on the card's side of a transfer, each as a test arms it: a stalled
+' burst, a short clock, a busy wait that runs out, a silent card, a refused CMD17, a CRC-error
+' data response, a card whose state is doubted, a byte in front of CMD17's reply, a busy-looking
+' byte before CMD17, and a CMD13 that reports an error.
+'
+' @param hook - HOOK_STALL to HOOK_CMD13
+
+    case hook
+        HOOK_STALL:
+            sd.setTestForceStreamerStall()
+        HOOK_SHORT:
+            sd.setTestForceShortClock(8)
+        HOOK_BUSY:
+            sd.setTestForceBusyTimeout(1)
+        HOOK_NO_ANSWER:
+            sd.setTestForceNoAnswer(TRUE)
+        HOOK_R1:
+            sd.setTestForceR1(sd.CMD17, R1_FORGED, 1)
+        HOOK_DRESP:
+            sd.setTestForceDataResponse(DRESP_CRC_ERROR)
+        HOOK_UNKNOWN:
+            sd.setTestForceCardUnknown()
+        HOOK_LEAD:
+            sd.setTestForceR1Lead(sd.CMD17, LEAD_FORGED)
+        HOOK_PRESELECT:
+            sd.setTestForcePreselect(sd.CMD17, PRESELECT_FORGED)
+        HOOK_CMD13:
+            sd.debugForceCMD13Response(R1_FORGED, $00, 1)
+
+PRI hookName(hook) : pName
+' The call that arms a hook, for the line that names it.
+'
+' @param hook - HOOK_STALL to HOOK_CMD13
+' @returns pName - Pointer to its name
+
+    case hook
+        HOOK_STALL:
+            pName := @"setTestForceStreamerStall()"
+        HOOK_SHORT:
+            pName := @"setTestForceShortClock(8)"
+        HOOK_BUSY:
+            pName := @"setTestForceBusyTimeout(1)"
+        HOOK_NO_ANSWER:
+            pName := @"setTestForceNoAnswer(TRUE)"
+        HOOK_R1:
+            pName := @"setTestForceR1(CMD17)"
+        HOOK_DRESP:
+            pName := @"setTestForceDataResponse($0B)"
+        HOOK_UNKNOWN:
+            pName := @"setTestForceCardUnknown()"
+        HOOK_LEAD:
+            pName := @"setTestForceR1Lead(CMD17)"
+        HOOK_PRESELECT:
+            pName := @"setTestForcePreselect(CMD17)"
+        other:
+            pName := @"debugForceCMD13Response()"
+
+PRI residueProbe(hook) | ladderBefore, ladderAfter, readStatus, writeStatus, errCount
+' Four checks: one hook armed alone and cleared, then a plain read and a plain write of the scratch
+' sector. Both succeed, nothing is injected, and no recovery ladder runs: a hook the clear left
+' armed would fail or delay one of them (a stalled or short burst, a silent card, a refused or
+' forged command, a CRC-error data response, a busy wait that runs out, a status that reports an
+' error), put the card in doubt, or count an injection. The probe clears again afterwards, so a hook
+' that survived does not carry into the next probe, and the line before the checks names the hook.
+'
+' @param hook - HOOK_STALL to HOOK_CMD13
+' @local ladderBefore - The ladder's run count before the hook was armed
+' @local ladderAfter - The same after the read and the write
+' @local readStatus - The plain read's status
+' @local writeStatus - The plain write's status
+' @local errCount - getTestErrorCount() after both
+
+    _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
+    armCardHook(hook)
+    sd.clearTestErrors()
+    bytefill(@refBuf, $A5, SECTOR_BYTES)
+    readStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    writeStatus := sd.writeSectorRaw(scratchSec, @ioBuf)
+    errCount := sd.getTestErrorCount()
+    _, _, _, _, ladderAfter, _, _ := sd.getCardRecovery()
+    sd.clearTestErrors()
+    utils.noteValues5(@"  [residue] %s armed alone, then cleared: read %d, write %d, injections %u, ladder runs %d", hookName(hook), readStatus, writeStatus, errCount, ladderAfter - ladderBefore)
+    utils.evaluateSubValue(readStatus, @"a plain read after the clear succeeds (the line above names the hook)", sd.SUCCESS)
+    utils.evaluateSubValue(writeStatus, @"a plain write after the clear succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(errCount, @"injections fired by them", 0)
+    utils.evaluateSubValue(ladderAfter - ladderBefore, @"recovery ladder runs during them", 0)
+
 PRI sectorsMatch(pFirst, pSecond) : bMatch | idx
 ' Whether two sector buffers hold the same bytes.
 '
@@ -1998,7 +2278,7 @@ PRI cleanup() | bOk, status, freeEnd, fsStatus
     utils.evaluateBool(bOk AND status == sd.SUCCESS, @"every delete and the sync", TRUE)
 
     utils.startTest(@"CLEAN-UP: FSInfo's free count is what it was before the suite made anything (raw)")
-    if notRunUnless(bFsStart, @"FSInfo's free count was not read as a count before the suite made anything")
+    if notRunUnlessFor(bFsStart, utils.NEEDS_VOLUME, @"fsinfo_free_count_known", @"FSInfo's free count was not read as a count before the suite made anything")
         utils.setCheckCountPerTest(2)
         freeEnd, _, fsStatus := map.fsInfo()
         utils.evaluateSubValue(fsStatus, @"FSInfo read", sd.SUCCESS)
@@ -2009,8 +2289,11 @@ PRI cleanup() | bOk, status, freeEnd, fsStatus
 ' Helpers
 ' =================================================================================================
 
-PRI notRunUnless(bPrereq, pReason) : bRun
-' Mark the open test NOT RUN when what it needs from an earlier test is missing.
+PRI requirePrior(bPrereq, pReason) : bRun
+' Score the open test as failed, with one check naming what is missing, when what it needs from an
+' earlier test is missing: the earlier test failed, so this one has nothing to judge, and the
+' failure is counted here as well as there, never as a NOT RUN, which is for a card or a volume
+' that cannot give the test what it needs.
 '
 ' @param bPrereq - TRUE when the earlier test produced what this one needs
 ' @param pReason - What is missing
@@ -2018,7 +2301,24 @@ PRI notRunUnless(bPrereq, pReason) : bRun
 
     bRun := bPrereq <> 0
     ifnot bRun
-        utils.recordNotRun(pReason)
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubBool(FALSE, pReason, TRUE)
+        utils.showSubTestResults()
+
+PRI notRunUnlessFor(bPrereq, needs, pPremise, pReason) : bRun
+' Mark the open test NOT RUN when the volume or the card cannot give it what it needs, printing the
+' observation that decided it first.
+'
+' @param bPrereq - TRUE when the volume or the card gives the test what it needs
+' @param needs - The NEEDS_* value the open test's card-dependent entry names
+' @param pPremise - The observation's name, one word
+' @param pReason - What is missing
+' @returns bRun - bPrereq: TRUE when the test may run
+
+    bRun := bPrereq <> 0
+    ifnot bRun
+        utils.notePremise(pPremise, bPrereq)
+        utils.recordNotRunFor(needs, pReason)
 
 PRI removeFixtures() : bOk | dirClus, status
 ' Remove HKFULL and HKDIR with everything in them. HKFULL's planted fill slots are wiped raw

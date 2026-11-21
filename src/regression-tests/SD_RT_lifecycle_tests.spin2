@@ -133,6 +133,13 @@ CON
      OCCUPIER_LAST_COG        = 7
      OCCUPIER_COGS            = OCCUPIER_LAST_COG - OCCUPIER_FIRST_COG + 1
      OCCUPIER_STACK_LONGS     = 32
+     ' The occupiers' stacks as prepWorkerStacks() lays them: each OCCUPIER_STACK_LONGS-long slot is
+     ' OCCUPIER_USABLE_LONGS of stack and its guard long. Registered as two arrays, because a helper
+     ' array holds at most utils.HELPER_SLOTS stacks: the worker's cog's (2) and the helper cogs' (3 to 7).
+     OCCUPIER_USABLE_LONGS    = OCCUPIER_STACK_LONGS - 1
+     OCCUPIER_HELPER_FIRST    = utils.COG_HELPER_BASE
+     OCCUPIER_HELPER_STACKS   = OCCUPIER_LAST_COG - OCCUPIER_HELPER_FIRST + 1
+     OCCUPIER_LOW_STACKS      = OCCUPIER_HELPER_FIRST - OCCUPIER_FIRST_COG
 
      ' The serial object's start and stop pairs, and the baud rate it is started at on the
      ' unattached pins
@@ -274,11 +281,13 @@ CON { suite declaration }
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
-' its own declared check count (3) when it runs:
+' its own declared check count (3) when it runs. A NOT RUN of either stands for the card's command
+' CRC checking (utils.NEEDS_CMD_CRC): it is a card the table holds no command-CRC answer for that
+' broke under CRC checking in the init probe.
 '   16  stop() whose CMD59(0) is refused (a card the table holds a command-CRC answer for, or one that takes CRC checking)
 '   17  stop() whose CMD59(0) the card takes (the same)
                 ALIGNL
-cardDependentTests LONG 16, 17, 0
+cardDependentTests LONG 16 + utils.NEEDS_CMD_CRC, 17 + utils.NEEDS_CMD_CRC, 0
 
 CON { suite cog }
 
@@ -306,6 +315,11 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 2's one evaluateStringMatch(); every other test scores through its sub-checks
+    utils.declareListedChecks(16, 3, 3, 0, 0)           ' stop() with its CMD59(0) refused: 3 sub-checks
+    utils.declareListedChecks(17, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
+    utils.prepWorkerStacks(@occupyStacks, OCCUPIER_LOW_STACKS, OCCUPIER_USABLE_LONGS)
+    utils.prepWorkerStacks(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], OCCUPIER_HELPER_STACKS, OCCUPIER_USABLE_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -314,11 +328,13 @@ PUB go() | suiteCog
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 #endif
 
+    utils.reportWorkerStacks(@occupyStacks, OCCUPIER_LOW_STACKS, OCCUPIER_USABLE_LONGS)
+    utils.reportWorkerStacks(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], OCCUPIER_HELPER_STACKS, OCCUPIER_USABLE_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
@@ -327,11 +343,14 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's
 ' cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does.
 ' stop() halts the worker and returns the status of its own final unmount, which is only a real
-' unmount when a volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED
-' when no worker ran. Both results are scored.
+' unmount when a volume is still mounted; it is expected to return SUCCESS, with no driver
+' running and for the stop that ran, and E_NOT_MOUNTED only when the worker ran before the closing
+' unmount() and is gone just before stop(). The cog is read immediately before stop(), and no
+' expectation is taken from a status under test. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -339,8 +358,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -722,11 +742,14 @@ PRI initAfterStop() : bOk | status
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     utils.showSubTestResults()
 
-PRI findCardInTable() | status
-' Read the card's CID raw and look it up in the card table, into cardIdx. A CID that cannot be
-' read is a failed setup, scored here, and leaves the card unknown to the table.
+PRI findCardInTable() | status, has, lacks
+' Read the card's CID raw and look it up in the card table, into cardIdx, then state what the
+' table holds of the card (utils.noteCard()). A CID that cannot be read is a failed setup, scored
+' here, and leaves the card unknown to the table.
 '
 ' @local status - readCIDRaw()'s return
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
 
     cardIdx := cards.CARD_UNKNOWN
     bytefill(@cardCid, 0, CID_BYTES)
@@ -736,6 +759,31 @@ PRI findCardInTable() | status
     if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID for the card table")
         cardIdx := cards.findCard(@cardCid)
     debug[utils.CH_DETAIL]("   card table: ", zstr_(cards.cardName(cardIdx)), "; checks command CRC: ", zstr_(cards.expectText(cards.commandCrc(cardIdx))))
+    if status <> sd.SUCCESS                             ' the card was not read: the table has nothing to state of it
+        return
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
 
 PRI stopCrcRestore() : bOk | status, errCount, bAfter
 ' Two tests, each on a raw session with the card's CRC checking on, about the CMD59(0) with which
@@ -876,7 +924,7 @@ PRI checkingOnForStop(pTitle) : bOn | setStatus
     debug[utils.CH_DETAIL]("   setCommandCRCChecking(TRUE) ", sdec_(setStatus), ", commandCRCChecking() ", sdec_(sd.commandCRCChecking()))
     if setStatus == sd.E_NOT_SUPPORTED AND cards.commandCrc(cardIdx) == cards.EXPECT_UNKNOWN
         utils.startTest(pTitle)
-        utils.recordNotRun(@"the card table holds no command-CRC answer for this card, and it broke under CRC checking in the init probe: setCommandCRCChecking(TRUE) returns E_NOT_SUPPORTED")
+        utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table holds no command-CRC answer for this card, and it broke under CRC checking in the init probe: setCommandCRCChecking(TRUE) returns E_NOT_SUPPORTED")
     else
         utils.requireSetup(false, @"SETUP: turn the card's CRC checking on (setCommandCRCChecking)")
 
@@ -1054,8 +1102,20 @@ PRI occupyFreeCogs() : occupied | cogNum
             debug("   cog ", udec_(cogNum), " is run by the framework, so it is occupied already")
             next
         if utils.cogFreeForLaunch(cogNum, @"start() refusal occupier")
-            cogspin(cogNum, parkOccupier(), @occupyStacks[(cogNum - OCCUPIER_FIRST_COG) * OCCUPIER_STACK_LONGS])
+            cogspin(cogNum, parkOccupier(), occupierStack(cogNum))
             occupied |= 1 << cogNum
+
+PRI occupierStack(cogNum) : pStack
+' The guarded stack of cog cogNum's occupier, handed out by utils.workerStack() from the array
+' go() registered for it, so the framework pairs the launch with a stack its verdict covers.
+'
+' @param cogNum - The occupier's cog, OCCUPIER_FIRST_COG to OCCUPIER_LAST_COG
+' @returns pStack - The address cogspin() takes
+
+    if cogNum < OCCUPIER_HELPER_FIRST
+        pStack := utils.workerStack(@occupyStacks, cogNum - OCCUPIER_FIRST_COG, OCCUPIER_USABLE_LONGS)
+    else
+        pStack := utils.workerStack(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], cogNum - OCCUPIER_HELPER_FIRST, OCCUPIER_USABLE_LONGS)
 
 PRI frameworkRoleRuns(cogNum) : bRuns
 ' Is cog cogNum running a framework role? Only the memory watch's cog-0 witness runs on one of

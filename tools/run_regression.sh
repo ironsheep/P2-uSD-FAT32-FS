@@ -53,7 +53,7 @@
 #                          flag lists in the option parse say why. Feature suites and flags per set:
 #                            async       async                    ASYNC DEBUG RAW TEST_HOOKS
 #                            defrag      defrag                   DEFRAG RAW DEBUG
-#                            raw         raw_sector               RAW DEBUG SPEED REGISTERS
+#                            raw         raw_sector               RAW DEBUG SPEED REGISTERS TEST_HOOKS INSTRUMENT
 #                            registers   register                 REGISTERS RAW
 #                            speed       speed, v180_contract     SPEED REGISTERS RAW
 #                            debug       error_handling           DEBUG
@@ -473,7 +473,7 @@ while [[ $# -gt 0 ]]; do
             echo "                       health debug  that flag alone (debug: error_handling too)"
             echo "                       async        ASYNC + DEBUG + RAW + TEST_HOOKS (async suite)"
             echo "                       defrag       DEFRAG + RAW + DEBUG (defrag suite)"
-            echo "                       raw          RAW + DEBUG + SPEED + REGISTERS (raw_sector suite)"
+            echo "                       raw          RAW + DEBUG + SPEED + REGISTERS + TEST_HOOKS + INSTRUMENT (raw_sector suite)"
             echo "                       registers    REGISTERS + RAW (register suite)"
             echo "                       speed        SPEED + REGISTERS + RAW (speed, v180_contract suites)"
             echo "                       instrument   INSTRUMENT (implies DEBUG and HEALTH)"
@@ -672,7 +672,8 @@ if [[ -n "$FLAGS_SET" ]]; then
         #   async       the suite reads slot state through the debug getters, finds files with raw reads and
         #               holds the worker with the TEST_HOOKS hold command
         #   defrag      raw reads and writes plant the FAT, and the debug getters give its geometry
-        #   raw         raw_sector also drives the speed setters (SPEED needs REGISTERS) and the debug getters
+        #   raw         raw_sector also drives the speed setters (SPEED needs REGISTERS), the debug getters,
+        #               the test hooks that force its CMD13 answers and data responses, and the instrument getters
         #   registers   register reads start the card with initCardOnly(), which is RAW
         #   speed       its high-speed write and read-back go through raw sector calls
         #   debug       error_handling needs DEBUG alone
@@ -680,7 +681,7 @@ if [[ -n "$FLAGS_SET" ]]; then
         #   all         ALL does not include TEST_HOOKS; the suites in it use the hooks to build their fixtures
         async)       FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_DEBUG SD_INCLUDE_RAW SD_INCLUDE_TEST_HOOKS" ;;
         defrag)      FLAG_SYMBOLS="SD_INCLUDE_DEFRAG SD_INCLUDE_RAW SD_INCLUDE_DEBUG" ;;
-        raw)         FLAG_SYMBOLS="SD_INCLUDE_RAW SD_INCLUDE_DEBUG SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS" ;;
+        raw)         FLAG_SYMBOLS="SD_INCLUDE_RAW SD_INCLUDE_DEBUG SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS SD_INCLUDE_TEST_HOOKS SD_INCLUDE_INSTRUMENT" ;;
         registers)   FLAG_SYMBOLS="SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
         speed)       FLAG_SYMBOLS="SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
         health)      FLAG_SYMBOLS="SD_INCLUDE_HEALTH" ;;
@@ -974,7 +975,7 @@ _reformat_card() {
 # the transcript so the run is self-labeling (capacity, geometry, SN, warnings).
 # Returns non-zero if the card cannot be identified — no card, no run.
 _identify_card() {
-    local exit_code log line
+    local exit_code log line l1 result
     printf "  ${CYAN}[card]${NC}      %-36s " "identify"
     set +e
     "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/${IDENTIFY_VEHICLE_BASE}.spin2" \
@@ -983,13 +984,26 @@ _identify_card() {
     set -e
 
     log=$(_latest_log "$IDENTIFY_VEHICLE_BASE")
-    if ! rv_vehicle_completed "$exit_code" || [[ -z "$log" ]]; then
+    # *** A vehicle that exits 0 has not necessarily identified the card. *** A card that fails to
+    # initialize, or whose CID cannot be read, still ends the program normally; it then prints no L1
+    # line and says answers=0 in its IDENTIFY-RESULT line. OK is printed only for a log that has both
+    # an L1 line and answers=1.
+    l1=""
+    result=""
+    if [[ -n "$log" ]]; then
+        l1=$(_clean_log "$log" | grep -aoE "L1: .*" | sed -E 's/(\[SYSTEM\]|=== Headless).*$//' | head -1 || true)
+        result=$(_clean_log "$log" | grep -aoE "IDENTIFY-RESULT: answers=[01] init_status=-?[0-9]+" | tail -1 || true)
+    fi
+    if ! rv_vehicle_completed "$exit_code" || [[ -z "$log" || -z "$l1" || "$result" != *"answers=1"* ]]; then
         printf "${RED}FAILED${NC}\n"
         echo ""
         echo -e "${RED}============================================================${NC}"
         echo -e "${RED}  CARD IDENTIFY FAILED — is a card seated in the socket?${NC}"
         echo -e "${RED}============================================================${NC}"
         echo -e "  run_test.sh exit code: $exit_code"
+        if [[ -n "$log" && -z "$l1" ]]; then
+            echo -e "  no L1 line in the log: the card did not answer (${result:-no IDENTIFY-RESULT line})"
+        fi
         [[ -n "$log" ]] && echo -e "  ${CYAN}Log: $log${NC}"
         echo ""
         return 1
@@ -1158,12 +1172,150 @@ _run_fsck() {   # _run_fsck <label>
     return 0
 }
 
+# --- Card gate -------------------------------------------------------------------
+# Before anything of a hardware run writes (a reformat, a suite, a repair), the card in the
+# socket is identified by its raw CID and judged by card_gate.py with neverFormat()'s rule
+# (isp_rt_cards.spin2): a never-format card, a near miss of one, a CID that was not read or
+# fails its CRC-7 all refuse the whole run. The in-suite check needs readCIDRaw(), which only an
+# SD_INCLUDE_REGISTERS build has; this one holds in every build, flag builds included.
+# The vehicle is SD_card_identify (read-only), the program the preflight runs: it prints the raw CID as a
+# REG-CID line straight after the read, and prints none when the read failed. Its log is found
+# from run_test.sh's own "Log file:" line, so a run that produced none can never be judged from an
+# older log. The exit code of run_test.sh is not consulted: whatever log exists is judged, and no
+# CID line is a refusal.
+CARD_GATE_VEHICLE="src/UTILS/SD_card_identify.spin2"
+CARD_GATE_TIMEOUT=120
+_card_gate() {
+    local console log verdict rc
+    printf "  ${CYAN}[gate]${NC}      %-36s " "card identity (CID)"
+    console=$(mktemp "${TMPDIR:-/tmp}/card_gate.XXXXXX") || { printf "${RED}REFUSED${NC}\n  cannot create a scratch file\n"; return 1; }
+    set +e
+    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$CARD_GATE_VEHICLE" -t "$CARD_GATE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
+    set -e
+    log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
+    rm -f "$console"
+    set +e
+    if [[ -n "$log" && -f "$log" ]]; then
+        verdict=$(python3 "$SCRIPT_DIR/card_gate.py" "$log")
+        rc=$?
+    else
+        verdict="card gate: CANNOT JUDGE (the identity program left no log)"
+        rc=2
+    fi
+    set -e
+    if [[ $rc -eq 0 ]]; then
+        printf "${GREEN}OK${NC}\n"
+        echo "              ${verdict#card gate: }"
+        return 0
+    fi
+    printf "${RED}REFUSED${NC}\n"
+    echo ""
+    echo -e "${RED}============================================================${NC}"
+    echo -e "${RED}  CARD GATE: this run will not touch the card${NC}"
+    echo -e "${RED}============================================================${NC}"
+    echo "  $verdict"
+    [[ -n "$log" ]] && echo -e "  ${CYAN}Log: $log${NC}"
+    echo "  Nothing was written. Only a card whose CID was read, checks out and is no never-format"
+    echo "  card (or near miss of one) may be swept."
+    echo ""
+    return 1
+}
+
+# --- Restore replay ----------------------------------------------------------------
+# A suite that overwrites a sector it must give back prints the sector's bytes first
+# (RESTORE lba=<n> off=<0..448> bytes=<hex>, 8 lines) and RESTORED lba=<n> once it has written the
+# sector back. A suite that ends by timeout, a silence stop or a kill never prints the second, and
+# nothing on the card side knows what the sector held. restore_replay.py reads the suite's log
+# (for each lba the last event decides; a complete set with no later RESTORED is owed), the sectors
+# are written back through diagnostic-tests/SD_sector_restore.spin2, and the vehicle reads each one
+# back and compares. The suite names its card once (RESTORE-CARD cid=<hex>) before its first RESTORE
+# line; the plan carries that CID, and the vehicle writes nothing to a card whose CID is not it.
+# The card is identified afresh first (_card_gate): a never-format card refuses, loudly, and ends
+# the sweep. A sector that cannot be given back (an incomplete set, a failed write
+# or a read-back that differs) fails the sweep, whatever else passed.
+RESTORE_VEHICLE="diagnostic-tests/SD_sector_restore.spin2"
+RESTORE_PLAN="$PROJECT_ROOT/diagnostic-tests/restore/SD_sector_restore_plan.spin2"
+RESTORE_TIMEOUT=180
+declare -a RESTORE_FAILURES=()      # "<suite>: <what was not given back>" for the sweep verdict
+declare -a RESTORE_DONE=()          # "<suite>: lba <n>, ..." for every sector written back and read back equal
+_replay_restores() {   # _replay_restores <suite log> <suite>
+    local log="$1" suite="$2" listing rc lbas console vlog vrc vout
+    [[ -n "$log" && -f "$log" ]] || return 0
+    set +e
+    listing=$(python3 -I "$SCRIPT_DIR/restore_replay.py" owed "$log" --plan "$RESTORE_PLAN")
+    rc=$?
+    set -e
+    if [[ $rc -eq 0 ]]; then
+        return 0
+    fi
+    echo ""
+    echo -e "${YELLOW}============================================================${NC}"
+    echo -e "${YELLOW}  RESTORE REPLAY — $suite ended before it gave sectors back${NC}"
+    echo -e "${YELLOW}============================================================${NC}"
+    echo "$listing" | sed 's/^/  /'
+    echo -e "  ${CYAN}Log: $log${NC}"
+    if [[ $rc -ne 10 && $rc -ne 11 ]]; then          # 2 unreadable; 12, 13, 14 the sectors cannot be tied to one card
+        echo -e "  ${RED}The replay could not be planned (see above): nothing was written back.${NC}"
+        RESTORE_FAILURES+=("$suite: replay could not be planned")
+        return 1
+    fi
+    if echo "$listing" | grep -q '^INCOMPLETE'; then
+        RESTORE_FAILURES+=("$suite: $(echo "$listing" | grep -c '^INCOMPLETE') sector(s) with an incomplete RESTORE set, not written back")
+        echo -e "  ${RED}INCOMPLETE sets cannot be written back and are never guessed at: the card holds what the suite left there.${NC}"
+    fi
+    if [[ $rc -eq 11 ]]; then
+        return 1
+    fi
+
+    if ! _card_gate; then
+        python3 -I "$SCRIPT_DIR/restore_replay.py" empty "$RESTORE_PLAN"
+        echo -e "${RED}RESTORE REFUSED: the card in the socket is not one this run may write. Sectors owed by $suite were NOT written back.${NC}"
+        echo -e "${RED}The sweep is ended.${NC}"
+        exit 1
+    fi
+
+    lbas=$(echo "$listing" | sed -n 's/^OWED lba=\([0-9]*\).*/\1/p' | tr '\n' ',' | sed 's/,$//')
+    console=$(mktemp "${TMPDIR:-/tmp}/restore_replay.XXXXXX")
+    printf "  ${CYAN}[restore]${NC}   %-36s " "writing back lba ${lbas}"
+    set +e
+    USE_CACHE=0 "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$RESTORE_VEHICLE" -t "$RESTORE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
+    vrc=$?
+    set -e
+    vlog=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
+    rm -f "$console"
+    python3 -I "$SCRIPT_DIR/restore_replay.py" empty "$RESTORE_PLAN"          # the tree keeps the empty plan
+    if [[ -z "$vlog" || ! -f "$vlog" ]]; then
+        printf "${RED}FAILED${NC}\n"
+        echo -e "  ${RED}The write-back vehicle left no log (run_test.sh exit $vrc): the sectors are NOT restored.${NC}"
+        RESTORE_FAILURES+=("$suite: lba ${lbas} not restored (vehicle left no log)")
+        return 1
+    fi
+    set +e
+    vout=$(python3 -I "$SCRIPT_DIR/restore_replay.py" verify "$vlog" --lbas "$lbas")
+    rc=$?
+    set -e
+    if [[ $rc -ne 0 ]]; then
+        printf "${RED}FAILED${NC}\n"
+        echo "$vout" | sed 's/^/  /'
+        echo -e "  ${RED}Sectors NOT restored and verified. Vehicle log: $vlog${NC}"
+        RESTORE_FAILURES+=("$suite: lba ${lbas} not restored and verified; $vlog")
+        return 1
+    fi
+    printf "${GREEN}OK${NC}\n"
+    echo -e "  ${GREEN}Restored and read back equal: $suite, lba ${lbas}${NC}  (vehicle log $vlog)"
+    RESTORE_DONE+=("$suite: lba ${lbas}")
+    return 0
+}
+
 if [[ "$REFORMAT_ONLY" == true ]]; then
     if [[ "$COMPILE_ONLY" == true ]]; then
         echo -e "${RED}Error: --reformat-only and --compile-only are mutually exclusive${NC}"
         exit 1
     fi
     mkdir -p "$LOG_DIR"
+    if ! _card_gate; then
+        exit 1
+    fi
     echo ""
     echo -e "${BOLD}  Reformatting SD card (erases all data)${NC}"
     if [[ -n "$FORMAT_SPC" ]]; then
@@ -1388,14 +1540,15 @@ SUITES+=(
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
 # --include-format. Format: 240 s, from 44 s measured on the 8 GB card before the tier reshape plus
 # the added whole-card format, poison pass and FAT read-back (about 80 s), times 3; the suite's
-# own estimate is in SD_RT_format_tests.spin2. fsck: 240 s, about 95 s expected and
-# 232 s with every full audit or fsck pass at its 20 s limit (the arithmetic is in
-# SD_RT_fsck_tests.spin2, beside AUDIT_LIMIT_MS). The timeouts are multiplied by
+# own estimate is in SD_RT_format_tests.spin2. fsck: 540 s, about 95 s expected and a worst
+# case of about 332 s with every full audit or fsck pass at its 20 s limit (the suite has grown
+# past the 232 s its earlier arithmetic gave, which is in SD_RT_fsck_tests.spin2 beside
+# AUDIT_LIMIT_MS); 540 is that worst case with 60% margin. The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_format_tests.spin2:240")
-    SUITES+=("SD_RT_fsck_tests.spin2:240")
+    SUITES+=("SD_RT_fsck_tests.spin2:540")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -1922,7 +2075,7 @@ echo ""
 
 # --- Compute include paths once ---
 _relpath() {
-    python3 -c "import os; print(os.path.relpath('$1', '$2'))"
+    python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$2"
 }
 SRC_PATH="$(_relpath "$PROJECT_ROOT/src" "$REGTEST_DIR")"
 UTILS_PATH="$(_relpath "$PROJECT_ROOT/src/UTILS" "$REGTEST_DIR")"
@@ -2320,6 +2473,7 @@ declare -a AUDIT_FAILED_SUITES=()   # suites whose own tests may have passed, bu
 declare -a HANG_LINES=()            # "<suite>: <HANG SIGNATURE payload>" for every suite that hung
 declare -a NOT_RUN_LINES=()         # "<suite>: <n> not run (test #...)" for every suite that marked tests NOT RUN
 declare -a UNDECLARED_LINES=()      # "<suite>: declares no expected counts" for every suite that declared none
+declare -a UNJUDGED_LINES=()        # "<suite>: <n> NOT RUN accepted unjudged (test #...)" for the sweep summary
 declare -a PLANTED_REFORMATS=()     # "<suite> (<why>)" for every reformat forced by a hung suite that plants damage
 # Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
 # not infra -- reported separately so a flaky terminal is visible without contaminating
@@ -2338,6 +2492,9 @@ CLOSING_AUDIT_FAIL=false
 # mid-sweep), and the reported Repairs count is the per-run leak metric.
 # Identify is fatal (no card, no run); a dirty or failed fsck is informational —
 # the baseline reformat below establishes a known state regardless.
+if ! _card_gate; then
+    exit 1
+fi
 if [[ "$PREFLIGHT" == true ]]; then
     if ! _identify_card; then
         exit 1
@@ -2494,6 +2651,7 @@ for i in "${!SUITES[@]}"; do
     if [[ -n "$RR_UNDECLARED_LINE" ]]; then
         UNDECLARED_LINES+=("$RR_UNDECLARED_LINE")
     fi
+    if [[ -n "$RR_UNJUDGED_LINE" ]]; then UNJUDGED_LINES+=("$RR_UNJUDGED_LINE"); fi
     # Kept apart from the row's reason, which an audit below may extend.
     SUITE_NOT_RUN_NOTE="${RR_NOT_RUN_NOTE:+  [$RR_NOT_RUN_NOTE]}"
     if [[ -n "$RR_UNDECLARED_LINE" ]]; then
@@ -2505,6 +2663,20 @@ for i in "${!SUITES[@]}"; do
         PLANTED_HANG=true
         PLANTED_WHY="${HANG_SIG:+HANG ${HANG_SIG%% last_*}}"
         PLANTED_WHY="${PLANTED_WHY:-timeout}"
+    fi
+
+    # A suite that ended without reaching END_SESSION -- a timeout or silence stop (exit 3, or a hang
+    # signature), or a run that downloaded and started and was killed short of its end (exit 2, a
+    # partial run) -- may owe the card sectors it had printed and not yet written back. They are
+    # written back here, before the closing audit and any reformat, so both see the restored card.
+    RESTORE_ENDED=false
+    if [[ "$RUN_EXIT" -eq 3 || -n "$HANG_SIG" ]]; then
+        RESTORE_ENDED=true
+    elif [[ "$RUN_EXIT" -eq 2 && -n "$LATEST_LOG" && "$(rv_exit2_cause "$LATEST_LOG")" == "partial-run" ]]; then
+        RESTORE_ENDED=true
+    fi
+    if [[ "$RESTORE_ENDED" == true ]]; then
+        _replay_restores "$LATEST_LOG" "$BASENAME" || true
     fi
 
     # Capture the per-suite worker-stack watermark line (emitted by isp_rt_utilities
@@ -2802,11 +2974,35 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
     echo ""
 fi
 
+# --- Restored sectors ---------------------------------------------------------
+# What the restore replay wrote back, and what it could not. A sector not given back fails the
+# sweep whatever the suites scored.
+if [[ ${#RESTORE_DONE[@]} -gt 0 ]]; then
+    echo -e "${BOLD}  Sectors written back after a suite ended early (each read back equal)${NC}"
+    for j in "${!RESTORE_DONE[@]}"; do
+        echo "    ${RESTORE_DONE[$j]}"
+    done
+    echo ""
+fi
+RESTORE_VERDICT_FAIL=false
+if [[ ${#RESTORE_FAILURES[@]} -gt 0 ]]; then
+    RESTORE_VERDICT_FAIL=true
+    echo -e "  ${RED}SECTORS NOT GIVEN BACK (${#RESTORE_FAILURES[@]}) — the card holds what a suite left there:${NC}"
+    for j in "${!RESTORE_FAILURES[@]}"; do
+        echo -e "    ${RED}- ${RESTORE_FAILURES[$j]}${NC}"
+    done
+    echo ""
+fi
+
 # --- Verdict ------------------------------------------------------------------
 # Anything short of "every suite ran and passed, and the card ends healthy" is a
 # non-zero exit. Each condition is reported separately so the cause is explicit
 # (rr_final_verdict in lib_verdict.sh, which check_runner_verdicts.sh also drives).
 if ! rr_final_verdict; then
+    exit 1
+fi
+if [[ "$RESTORE_VERDICT_FAIL" == true ]]; then
+    echo -e "${RED}${#RESTORE_FAILURES[@]} sector set(s) not restored: exit 1${NC}"
     exit 1
 fi
 if [[ -n "$FLAGS_SET" && ${#ARM_OWED[@]} -gt 0 ]]; then

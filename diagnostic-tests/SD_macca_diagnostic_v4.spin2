@@ -134,6 +134,7 @@ CON
 
 OBJ
     sd : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before a cell writes
 
 DAT { Read sanity targets - includes sector 100,032 to check v3 leftover }
     readSectors     LONG    0, 32_000, 100_032, 200_000, 500_000, 1_000_000, 1_500_000, 1_900_000
@@ -161,6 +162,8 @@ VAR
     BYTE    writeBuf[SECTOR_SIZE]
     BYTE    readBuf[SECTOR_SIZE]
     BYTE    expectedBuf[SECTOR_SIZE]
+    BYTE    cidBuf[cards.CID_BYTES]                                             ' the card's CID, read raw before each write
+    LONG    gateNever                                                           ' TRUE once the CID named a card that must never be written
 
 
 PUB go() | initStatus, idx, sector, spi_idx, target_speed, outcome, anyF
@@ -330,6 +333,11 @@ PRI runEraseThenWritePhase() | initStatus, eraseStatus, outcome
         return
     sd.setSPISpeed(PHASE2_SPI_HZ)
 
+    ifnot writeGateOpen()
+        debug("  erase test skipped: nothing was erased or written")
+        debug(" ")
+        return
+
     debug("  target sector: ", udec_(ERASE_TEST_SECTOR), " (32-sector erase block: ", udec_(ERASE_TEST_SECTOR), "..", udec_(ERASE_TEST_SECTOR + sd.eraseBlockSectors() - 1), ")")
 
     eraseStatus := sd.debugEraseBlock(ERASE_TEST_SECTOR)
@@ -404,6 +412,28 @@ PRI runReadSanity(sector) | streamerStatus, slowStatus, streamerHash, slowHash, 
             debug("    -> sector 100,032 does NOT match v3 pattern (", udec_(v3matches), " bytes differ) - no v3 write persisted")
 
 
+PRI writeGateOpen() : bOpen | status
+' The CID of the card the last init reached, read raw before a write; a CID that cannot be read,
+' or that names a card that must never be written, closes the gate and the caller writes nothing.
+' A card that was refused once stays refused for the rest of the run.
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    if gateNever
+        return
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("    WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        gateNever := TRUE
+        debug("    WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
+
+
 PRI writeVerifyCell(sector, sector_idx, spi_speed, pLabel) : outcome | writeStatus, readStatus, write_start, read_start, write_ms, read_ms, mismatches, dataOnDisk, pre_cmd13, post_cmd13, diag_result, diag_r1, diag_dresp, diag_sector
 ' Write known pattern then verify-via-read regardless of driver status codes.
 ' Captures full diagnostic context per cell:
@@ -414,6 +444,9 @@ PRI writeVerifyCell(sector, sector_idx, spi_speed, pLabel) : outcome | writeStat
 '   - readStatus and elapsed time
 '   - post-read CMD13 state
 '   - byte-exact verify against expected pattern
+
+    ifnot writeGateOpen()
+        return OUT_SK
 
     pre_cmd13 := sd.testCMD13() & $FF                                            ' Issue fresh CMD13 to see card state before write
 

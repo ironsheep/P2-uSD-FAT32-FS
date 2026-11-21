@@ -235,6 +235,7 @@ CON
 ' Raw sector access for the oracle, the test hooks the fixtures use, and the worker-stack check every
 ' driver suite builds
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -245,6 +246,7 @@ OBJ
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format is not written
 
 CON { suite declaration }
 
@@ -270,6 +272,14 @@ CON { suite declaration }
   EXPECT_TESTS         = 31
   EXPECT_FIXED_CHECKS  = 111
 
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Two assertions: tests 1 and 2 (the worker's cog,
+  ' evaluateSingleValue(); the oracle's self-check, evaluateSingleValueHex()), which score with a
+  ' single result. Every other test scores through its sub-check record, and the suite makes no
+  ' recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 2
+  EXPECT_BARE          = 0
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, or runs a count
@@ -291,7 +301,9 @@ DAT { suite declaration }
 '   24  E_DISK_FULL after the whole scan (three free clusters within FAT_SPAN_MAX FAT sectors)
 '   26  link write refused (the same free run as test 3)
                 ALIGNL
-cardDependentTests LONG 3, 4, 5, 6, 7, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 0
+cardDependentTests LONG 3 + utils.NEEDS_VOLUME, 4 + utils.NEEDS_VOLUME, 5 + utils.NEEDS_VOLUME, 6 + utils.NEEDS_VOLUME, 7 + utils.NEEDS_VOLUME
+                    LONG 15 + utils.NEEDS_VOLUME, 16 + utils.NEEDS_VOLUME, 17 + utils.NEEDS_VOLUME, 18 + utils.NEEDS_VOLUME, 19 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_VOLUME
+                    LONG 21 + utils.NEEDS_VOLUME, 22 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 24 + utils.NEEDS_VOLUME, 26 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -317,6 +329,8 @@ DAT { buffers }
     entBuf          LONG    0[ENTRY_BYTES / 4]              ' one directory slot read raw
     entSave         LONG    0[ENTRY_BYTES / 4]              ' a slot as it was before a plant
     wipeList        LONG    0[WIPE_MAX]                     ' a leftover directory's clusters
+    cidBuf          BYTE    0[cards.CID_BYTES]              ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
 
 DAT { the card and the state of the run }
 
@@ -337,6 +351,9 @@ DAT { the card and the state of the run }
     ' The run
     bCapable        LONG    FALSE                           ' two FATs and a valid FSInfo sector
     pWhyNot         LONG    0                               ' what the card lacks, when it is not capable
+    fsiReadStatus   LONG    0                               ' fsInfo()'s status when the volume was read
+    pPremiseName    LONG    0                               ' the observation behind the reason a test's own check left in pNotRun
+    premiseValue    LONG    0                               ' ... and its value
     bCaptured       LONG    FALSE
     bRawNow         LONG    FALSE                           ' endSession() put the card in raw mode
     bDamage         LONG    FALSE                           ' a put-back failed: the fixture may still hold a plant
@@ -421,6 +438,23 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(3, 9, 9, 0, 0)                       ' linkCases(): three refuseCase() calls of three checks
+    utils.declareListedChecks(4, 9, 9, 0, 0)
+    utils.declareListedChecks(5, 9, 9, 0, 0)
+    utils.declareListedChecks(6, 9, 9, 0, 0)
+    utils.declareListedChecks(7, 9, 9, 0, 0)                       ' three refuseCase() calls
+    utils.declareListedChecks(15, 3, 3, 0, 0)                      ' ioCase()
+    utils.declareListedChecks(16, 3, 3, 0, 0)
+    utils.declareListedChecks(17, 8, 8, 0, 0)                      ' successCase()
+    utils.declareListedChecks(18, 4, 4, 0, 0)                      ' the volume mark: four bit checks
+    utils.declareListedChecks(19, 8, 8, 0, 0)                      ' partialCase(FALSE): FAT1's write refused
+    utils.declareListedChecks(20, 7, 7, 0, 0)                      ' partialCase(TRUE): FAT2's write refused
+    utils.declareListedChecks(21, 4 * N_HINTS, 4 * N_HINTS + 1, 0, 0)  ' four a hint, one more when a cell lies past the last cluster
+    utils.declareListedChecks(22, 4, 4, 0, 0)
+    utils.declareListedChecks(23, 4, 5, 0, 0)                      ' one more when a cell lies past the last cluster
+    utils.declareListedChecks(24, 7, 7, 0, 0)
+    utils.declareListedChecks(26, 7, 7, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -433,7 +467,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. The card is put back as captured on every exit path from runTests(), in raw mode,
 ' then mounted; that session ends here. The done flag is set here so an early return from runTests()
 ' still reaches it.
@@ -441,10 +475,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog
 ' just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop()
 ' halts the worker and returns the status of its own final unmount; it is expected to return
-' SUCCESS, and also E_NOT_MOUNTED when no worker ran. Both results are scored.
+' SUCCESS, and E_NOT_MOUNTED only for a worker that ran before unmount() and is gone just before
+' stop(), which the body reads again there. The expected value never comes from stop()'s own
+' status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - The driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - It was running just before stop()
 
     runTests()
     teardown()
@@ -453,15 +490,16 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
 ' The groups, in the order the header lists them. Every group starts and ends in raw mode.
 '
-' @local status - mount()'s status
+' @local status - mount()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - FAT-Maintenance Tests")
@@ -472,6 +510,18 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
 
     ifnot oracleReady()
         return
@@ -532,6 +582,7 @@ PRI oracleReady() : bReady | mask, cardMask, status, vbr
     spare := (spf * CELLS - padCell) #> 0
     vbr := map.vbrSector()
     _, _, status := map.fsInfo()
+    fsiReadStatus := status
     pWhyNot := 0
     if map.fatCount() <> 2
         pWhyNot := @"the volume has one FAT: the FAT2 mirror every FAT change is judged by is absent"
@@ -1628,6 +1679,8 @@ PRI lastTest() | cell, status, bFree, pWhy, bOk, wStatus, first, len, cStatus, s
         bFree := status == sd.SUCCESS AND cell & CELL_MASK == 0
     pWhy := 0
     ifnot bFree
+        pPremiseName := @"last_cluster_cell"
+        premiseValue := (status == sd.SUCCESS) ? cell & CELL_MASK : -1      ' -1: the cell could not be read
         pWhy := @"the volume's last cluster is in use on this card, so it cannot be taken"
     if begin(@"A free last cluster named by the next-free hint is taken, and the hint wraps to cluster 2 (raw)", 4, NOT bDamage, pWhy)
         bOk := fsiSession(0, plantCount, lastClus)
@@ -1750,8 +1803,12 @@ PRI diskFullTest() | bOk, firstFree, secondFree, thirdFree, status, handle, wSta
         if status == sd.SUCCESS
             thirdFree, status := map.findFreeCluster(secondFree + 1, lastClus, FALSE)
         if status == sd.E_DISK_FULL
+            pPremiseName := @"free_scan_status"
+            premiseValue := status
             pWhy := @"the volume has fewer than three free clusters"
         elseif status == sd.SUCCESS AND (thirdFree >> 7) - (firstFree >> 7) + 1 > FAT_SPAN_MAX
+            pPremiseName := @"fat_sectors_spanned"
+            premiseValue := (thirdFree >> 7) - (firstFree >> 7) + 1
             pWhy := @"the first three free clusters lie across more FAT sectors than the snapshot holds"
     if begin(@"E_DISK_FULL only after the whole scan: limited below the third free cluster with the hint at the second, a new file's first write returns E_DISK_FULL and changes no cell, count or hint; with the first freed, the next chain takes it (raw)", 7, NOT bDamage, pWhy)
         bOk := status == sd.SUCCESS
@@ -2361,15 +2418,20 @@ PRI begin(pTitle, nChecks, bReady, pNotRun) : bGo
 ' @param pTitle - The test's title
 ' @param nChecks - Its sub-checks
 ' @param bReady - Its fixture is ready
-' @param pNotRun - What this card lacks for it, or 0
+' @param pNotRun - What this card lacks for it, or 0; the check that chose it left the observation
+'                  behind it in pPremiseName and premiseValue, which are printed before the NOT RUN
 ' @returns bGo - TRUE when the test runs
 
     utils.startTest(pTitle)
     ifnot bCapable
-        utils.recordNotRun(pWhyNot)
+        utils.notePremise(@"fat_count", map.fatCount())
+        utils.notePremise(@"fsinfo_sector", fsiSec)
+        utils.notePremise(@"fsinfo_status", fsiReadStatus)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, pWhyNot)
         return FALSE
     if pNotRun <> 0
-        utils.recordNotRun(pNotRun)
+        utils.notePremise(pPremiseName, premiseValue)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, pNotRun)
         return FALSE
     ifnot bReady
         utils.setCheckCountPerTest(1)
@@ -2402,6 +2464,8 @@ PRI noCross() : pWhy
 
     pWhy := 0
     if bCapable AND hCross == 0
+        pPremiseName := @"crossing_run_start"
+        premiseValue := hCross
         pWhy := @"no free run of four clusters starts at the last cell of a FAT sector on this card, so the file that crosses a FAT-sector boundary cannot be placed"
 
 PRI fixName(idx) : pName83

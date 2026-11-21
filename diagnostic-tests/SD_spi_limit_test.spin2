@@ -69,8 +69,10 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the first write
 
 VAR
+    BYTE    cidBuf[cards.CID_BYTES]             ' the card's CID, read raw before anything is written
     BYTE    writeBuffer[MULTI_COUNT * sd.SECTOR_SIZE]
     BYTE    readBuffer[MULTI_COUNT * sd.SECTOR_SIZE]
     BYTE    readBuffer_guard[utils.GUARD_SIZE]
@@ -89,6 +91,11 @@ PUB go() | status, hp, actualHz, errors, iter, idx, sector, writeStatus, readSta
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("  MOUNT_FAIL")
+        debug("END_SESSION")
+        return
+
+    ifnot writeGateOpen()
+        sd.unmount()
         debug("END_SESSION")
         return
 
@@ -148,6 +155,23 @@ PUB go() | status, hp, actualHz, errors, iter, idx, sector, writeStatus, readSta
 
     sd.unmount()
     debug("END_SESSION")
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
 
 con { license }
 

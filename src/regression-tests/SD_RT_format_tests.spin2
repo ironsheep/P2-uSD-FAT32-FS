@@ -20,6 +20,12 @@
 ''
 ''  WARNING: This test ERASES ALL DATA on the card!
 ''
+''  IDENTITY GATE: before anything is written the card's CID is read raw and checked
+''  (isp_rt_cards neverFormat()). The suite refuses a card the card table marks never-format, a
+''  card that resembles one, and a card whose CID cannot be read or fails its CRC-7. A correctly
+''  read card the table does not know is formatted: every catalog card may be written except the
+''  never-format ones.
+''
 '' =================================================================================================
 
 CON
@@ -118,8 +124,10 @@ CON
     MBR_OTHER_ENTRIES   = $1CE                          ' partition entries 2-4, 48 bytes
     MBR_OTHER_BYTES     = 48
     PART_TYPE_FAT32_LBA = $0C
+    MBR_DISK_SIGNATURE  = 440                           ' the 4-byte disk signature: the volume serial, never 0
+    MBR_DISK_SIGNATURE_BYTES = 4
     ' Bytes 0 to MBR_BOOT_FLAG - 1 (0-445) come before the partition table: the formatter writes
-    ' no boot code, so they are zero
+    ' no boot code, so they are zero except the disk signature at 440-443
 
     ' FAT1's first sector past the four cells the formatter sets (FAT[0] to FAT[3])
     FIRST_ZERO_CELL     = 4
@@ -127,7 +135,7 @@ CON
     ' The formatter's documented layout (isp_format_utility format()): values it chooses where
     ' the specification allows several
     PARTITION_START     = 8192                          ' 4 MB
-    CHS_START_WRITTEN   = $00_0000                      ' 00 00 00
+    CHS_START_WRITTEN   = $00_0382                      ' 82 03 00: sector 8192 under 255 heads and 63 sectors per track (head 130, sector 3, cylinder 0), first byte lowest
     CHS_END_WRITTEN     = $FF_FFFE                      ' FE FF FF, first byte lowest
     NUM_FATS            = 2
     ROOT_CLUSTER_NUM    = 2
@@ -267,7 +275,7 @@ CON
 OBJ
 
     utils : "isp_rt_utilities"
-    cards : "isp_rt_cards"                      ' the identity gate: a card the table does not know, or marks never-format, is refused
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
     fmt   : "isp_format_utility"
     sd    : "micro_sd_fat32_fs"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
@@ -313,8 +321,8 @@ labelEntryTail  BYTE    $00, $00, $00, $00, $21, $00, $21, $00, $00, $00
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(), the same in every build. EXPECT_TESTS
-  ' is every test the suite opens on a card that passes the pre-flight gates (a catalog card of 64 MB
-  ' or more). The suite marks no test NOT RUN and no check count changes with the card, so it lists
+  ' is every test the suite opens on a card that passes the pre-flight gates (a card that may be
+  ' written, of 64 MB or more). The suite marks no test NOT RUN and no check count changes with the card, so it lists
   ' no card-dependent test and EXPECT_FIXED_CHECKS is the sub-checks of every test. The numbers are a
   ' count of the source path by path, to be confirmed by the first transcript of a run. A test added
   ' or removed, or a check added to or removed from one, changes the run's count and fails the run
@@ -335,6 +343,11 @@ CON { suite declaration }
   ' startFormat() 4; 64 label LABEL_CHECKS 10; 68 closing 2. Together 130.
   EXPECT_TESTS         = 68
   EXPECT_FIXED_CHECKS  = 130
+
+  ' What the suite declares to utils.declareScores() in go(): the other 42 of the 68 tests, each of
+  ' which scores one evaluate*() call (the suite makes no recordPass() or recordFail() call). Counted
+  ' from the source: 68 tests, less the 26 above that score by sub-checks.
+  SCORES_ASSERTS       = 42
 
 CON { suite cog }
 
@@ -400,7 +413,6 @@ DAT { report text held outside debug() }
     fClustersPlus2      BYTE    ", clusters + 2", 0
     fCidUnread          BYTE    "ERROR: the card's CID could not be read, so its identity is unknown. Nothing was erased.", 0
     fNeverFormat        BYTE    "ERROR: the card table marks this card never-format. Nothing was erased.", 0
-    fNotInTable         BYTE    "ERROR: the card table does not know this card. Nothing was erased.", 0
     fCardIs             BYTE    "  card:", 0
     fAsyncLine          BYTE    "  [format cog]", 0
     fAsyncWaited        BYTE    "  asynchronous format: isDone() read TRUE after (ms)", 0
@@ -419,6 +431,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, 0)
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -427,7 +440,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -436,10 +449,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' before each format, so an early return can leave none), so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount; it is expected to return SUCCESS,
-' and also E_NOT_MOUNTED when no worker ran. Both results are scored.
+' and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is gone by the call.
+' The cog is read again just before stop(), and no expectation comes from stop()'s own status.
+' Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - The driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - The worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -447,10 +463,44 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+PRI noteTheCard() | cardIdx, has, lacks
+' State what the card table holds of the card whose CID is in cidBuf (utils.noteCard()), once the
+' identity gate has passed.
+'
+' @local cardIdx - The card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
 
 PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedSectors, clusterSectors, volumeSectors, clusters, expectedValue, bReadOk
 '' Main entry point for FAT32 format regression tests
@@ -484,11 +534,12 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
 #endif
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A
-    ' card the card table does not know is refused here, because this suite formats only catalog
-    ' cards, and so is a card the table marks never-format. A CID that could not be read names no
-    ' card, so the gate refuses that too rather than ask the table about bytes the card did not
-    ' send. Each refusal leaves the worker in RAW mode with nothing written, for the session end
-    ' in runSuiteBody().
+    ' card the card table marks never-format is refused here, and so is a card that resembles one
+    ' (cards.neverFormat()). A card the table does not know is formatted when its CID reads
+    ' correctly: every catalog card may be written except the never-format ones. A CID that could
+    ' not be read names no card, so the gate refuses that too rather than ask the table about
+    ' bytes the card did not send. Each refusal leaves the worker in RAW mode with nothing
+    ' written, for the session end in runSuiteBody().
     bytefill(@cidBuf, 0, CID_BYTES)
     utils.initGuard(@cidBuf_guard)
     result := sd.readCIDRaw(@cidBuf)
@@ -497,12 +548,10 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
         debug(zstr_(@fCidUnread), " readCIDRaw() ", sdec_(result))
         return
     debug(zstr_(@fCardIs), " ", zstr_(cards.cardName(cards.findCard(@cidBuf))))
-    ifnot utils.requireSetup(cards.findCard(@cidBuf) <> cards.CARD_UNKNOWN, @"SETUP: card not in the card table: this suite formats only catalog cards")
-        debug(zstr_(@fNotInTable))
-        return
     ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be formatted")
         debug(zstr_(@fNeverFormat))
         return
+    noteTheCard()
 
     cardSectors := sd.cardSizeSectors()
     utils.noteValues2(@"  Card size: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
@@ -564,8 +613,9 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     utils.startTest(@"Partition 1 bootable flag")
     utils.evaluateSingleValueHex(buf[MBR_BOOT_FLAG], @"boot indicator (not bootable)", $00)
 
-    ' The CHS fields are the formatter's LBA-only values, and the table holds one partition
-    utils.startTest(@"Partition 1's CHS fields hold 00 00 00 and FE FF FF, and partition entries 2-4 are zero")
+    ' The CHS start is the computed CHS of sector 8192, the end is the beyond-CHS value, and the
+    ' table holds one partition
+    utils.startTest(@"Partition 1's CHS fields hold 82 03 00 and FE FF FF, and partition entries 2-4 are zero")
     utils.setCheckCountPerTest(3)
     utils.evaluateSubValueHex(buf[MBR_CHS_START] | (buf[MBR_CHS_START + 1] << 8) | (buf[MBR_CHS_START + 2] << 16), @"CHS start, first byte lowest", CHS_START_WRITTEN)
     utils.evaluateSubValueHex(buf[MBR_CHS_END] | (buf[MBR_CHS_END + 1] << 8) | (buf[MBR_CHS_END + 2] << 16), @"CHS end, first byte lowest", CHS_END_WRITTEN)
@@ -574,8 +624,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
 
     ' The formatter writes no boot code: every byte before the partition table is zero. The
     ' pre-flight left POISON_BYTE there, so an MBR the format did not write in full fails at 0.
-    utils.startTest(@"MBR bytes 0-445, before the partition table, are zero")
-    utils.evaluateSingleValue(firstNonZeroByte(@buf, MBR_BOOT_FLAG), @"first of bytes 0-445 that is not zero (-1 = none)", -1)
+    utils.startTest(@"MBR bytes 0-445, before the partition table, are zero except a non-zero disk signature at 440-443")
+    utils.evaluateSingleValue(mbrBeforeTableProblem(@buf), @"first of bytes 0-445 at fault: not zero outside 440-443, or a zero signature (-1 = none)", -1)
 
     utils.startTest(@"Partition 1 type")
     utils.evaluateSingleValueHex(buf[MBR_PART_TYPE], @"partition type ($0C, FAT32 LBA)", PART_TYPE_FAT32_LBA)
@@ -949,6 +999,21 @@ PRI firstNonZeroByte(pBytes, length) : offset | idx
             offset := idx
             quit
 
+PRI mbrBeforeTableProblem(pSector) : offset
+' The first fault in the MBR bytes before the partition table: a byte that is not zero in bytes
+' 0-439 (boot code area) or 444-445, or a disk signature (bytes 440-443) that is all zero.
+'
+' @param pSector - The MBR as read
+' @returns offset - The faulty byte's offset (440 for a zero signature), -1 when the bytes are as the formatter writes them
+
+    offset := firstNonZeroByte(pSector, MBR_DISK_SIGNATURE)
+    if offset == -1
+        offset := firstNonZeroByte(pSector + MBR_DISK_SIGNATURE + MBR_DISK_SIGNATURE_BYTES, MBR_BOOT_FLAG - MBR_DISK_SIGNATURE - MBR_DISK_SIGNATURE_BYTES)
+        if offset <> -1
+            offset += MBR_DISK_SIGNATURE + MBR_DISK_SIGNATURE_BYTES
+    if offset == -1 and LONG[pSector + MBR_DISK_SIGNATURE] == 0
+        offset := MBR_DISK_SIGNATURE
+
 PRI firstDifference(pFirst, pSecond, length) : offset | idx
 ' Where two byte ranges first differ.
 '
@@ -1290,8 +1355,8 @@ PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, st
 '
 ' startFormat() returns TRUE once the format's cog is launched. isDone() reads FALSE until that
 ' cog has finished, then TRUE, and getResult() is then TRUE for a format that succeeded. The
-' format's progress lines come through the utility's FIFO, which blocks the format cog when it
-' is full, so the suite drains it while it polls. The default label on the card (the
+' format's progress lines come through the utility's FIFO, which fails the format when it is full
+' and nobody takes a line for a few seconds, so the suite drains it while it polls. The default label on the card (the
 ' formatWithLabel() group left WHOLECARD there) is what shows the format was made.
 '
 ' @param cardSectors - The card's sector count measured before the first format

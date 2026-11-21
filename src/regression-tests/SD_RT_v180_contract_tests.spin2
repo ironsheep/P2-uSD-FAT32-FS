@@ -148,16 +148,29 @@ CON { suite declaration }
   EXPECT_TESTS         = 20
   EXPECT_FIXED_CHECKS  = 18
 
+  ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
+  ' tests that are not listed, counted from the source. They are the worker's cog (1), the four
+  ' mask tests (4), the default policy (1), the negative mode (1), the absent-file delete (1), the
+  ' policy after unmount (1), the remount (1), the stack guard (1) and the write-refused count
+  ' (1): 12. A build without the DEBUG tier lists that last test, so it counts 11. The suite
+  ' makes no recordPass() or recordFail() call.
+#ifdef V180_HAS_DEBUG
+  SCORES_ASSERTS       = 12
+#else
+  SCORES_ASSERTS       = 11
+#endif
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the build or the card, by number. Each may be marked NOT RUN:
 '   19  The write-refused counter is read through a DEBUG-tier getter, so the test is NOT RUN
-'       in a --flags build whose flags carry no DEBUG, INSTRUMENT or ALL
+'       for the build (utils.NEEDS_BUILD) in a --flags build whose flags carry no DEBUG,
+'       INSTRUMENT or ALL
                 ALIGNL
 #ifdef V180_HAS_DEBUG
 cardDependentTests LONG 0
 #else
-cardDependentTests LONG 19, 0
+cardDependentTests LONG 19 + utils.NEEDS_BUILD, 0
 #endif
 
 CON { suite cog }
@@ -192,6 +205,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -204,17 +218,20 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone just before stop(); the cog is read immediately before it, and no expectation is taken from
+' a status under test.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -222,8 +239,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -404,7 +422,7 @@ PRI runTests() | status, warnings, capabilities, mode, hsOk
     if sd.debugGetWriteRefusedCount() <> 0
         debug("  *** FLOOR FIRED: last refused sector = ", udec_(sd.debugGetWriteRefusedSector()), " ***")
 #else
-    utils.recordNotRun(@"the build has no SD_INCLUDE_DEBUG, the tier of debugGetWriteRefusedCount()")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_DEBUG", @"the build has no SD_INCLUDE_DEBUG, the tier of debugGetWriteRefusedCount()")
 #endif
 
 CON { license }

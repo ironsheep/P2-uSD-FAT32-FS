@@ -13,17 +13,26 @@
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE. The worker is a stand-in: fakeWorkerState() answers in workerStackState()'s
-'' shape from values the probe body sets. Two helper-stack arrays are registered, of 2 and 5 stacks.
+'' shape from values the probe body sets. Three helper-stack arrays are registered: two of 2 and 5
+'' stacks, and the one stack a helper cog runs on in the FOREIGN build.
 '' Built as it stands the body sets the stand-in's byte guard broken and breaks the guard of the
 '' fifth stack of the second array, so the run fails on purpose; each -D symbol builds one other
 '' case, and every one is judged against its own .expect by tools/run_apparatus.sh:
-''   CONTROL      nothing broken: the run passes, and the verdict names both arrays
+''   CONTROL      nothing broken: the run passes, and the verdict names every array
 ''   SUITE_DIES   the suite cog stops with a test open and a sub-check pending, never setting its
 ''                done flag: the observer says so and does not wait for its own timeout
 ''   LATE_WIPE    the worker is seen running and then reads "never ran" inside one tick window
-''   FOREIGN      a helper cog scores
+''   FOREIGN      a helper cog, started on its registered stack, scores
 ''   LAUNCH_FAIL  the suite cog was never launched (suiteCog is negative)
 ''   SUITE_GUARD  the suite cog breaks its own stack guard
+''   HELPER_UNREGISTERED  reportWorkerStacks() judges an array no registration holds
+''   HELPER_UNREPORTED    a registered array is never judged by reportWorkerStacks()
+''   HELPER_REREGISTER    an array is judged, then registered again with another count and not
+''                        judged again
+''   HELPER_LAUNCH_NO_REG    a helper cog is started on a stack workerStack() hands out from an array
+''                        no registration holds
+''   HELPER_LAUNCH_NO_STACK  a helper cog is started on a stack no workerStack() call handed out
+'' Each HELPER_ build otherwise runs clean, as CONTROL does.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -47,6 +56,22 @@ CON
      ARRAY_A_STACKS    = 2
      ARRAY_B_STACKS    = 5
      HELPER_STACK_LONGS = 256
+     HELPER_LONGS      = HELPER_STACK_LONGS - 1         ' helper_stack's usable longs: its last long is its guard
+     PARKED_LONGS      = 32                             ' usable longs of the stack no registration holds
+
+' The builds whose body breaks nothing
+#ifdef CONTROL
+#define CLEAN_BODY
+#endif
+#ifdef HELPER_UNREGISTERED
+#define CLEAN_BODY
+#endif
+#ifdef HELPER_UNREPORTED
+#define CLEAN_BODY
+#endif
+#ifdef HELPER_REREGISTER
+#define CLEAN_BODY
+#endif
 
 OBJ
     utils : "isp_rt_utilities"
@@ -65,6 +90,9 @@ DAT { probe cog }
     helperA         LONG    0[ARRAY_A_STACKS * (STACK_LONGS + 1)]
     helperB         LONG    0[ARRAY_B_STACKS * (STACK_LONGS + 1)]
 
+    ' A stack in no registration, for the HELPER_LAUNCH_ builds: one stack and its guard long.
+    parkedStack     LONG    0[PARKED_LONGS + 1]
+
     ' What the stand-in worker reports: a depth word (-1 never ran), and the two detectors
     ' (-1 intact, 0 broken).
     fakeDepth       LONG    -1
@@ -78,6 +106,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@helperA, ARRAY_A_STACKS, STACK_LONGS)
     utils.prepWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
+    utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
 #ifdef LAUNCH_FAIL
     utils.observeSuiteCog(-1, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
 #else
@@ -86,6 +115,17 @@ PUB go() | suiteCog
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
 #endif
 
+    utils.reportWorkerStacks(@helperA, ARRAY_A_STACKS, STACK_LONGS)
+#ifndef HELPER_UNREPORTED
+    utils.reportWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
+#endif
+    utils.reportWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+#ifdef HELPER_UNREGISTERED
+    utils.reportWorkerStacks(@helperA, 1, STACK_LONGS)  ' helperA is registered with two stacks, not one
+#endif
+#ifdef HELPER_REREGISTER
+    utils.prepWorkerStacks(@helperA, 1, STACK_LONGS)    ' judged above with two stacks; now kept with one and never judged so
+#endif
     utils.ShowTestEndCounts(0, 0)
     debug(" ")
     debug("END_SESSION")
@@ -109,6 +149,12 @@ PRI helperScores()
 
     utils.recordPass()
 
+PRI parkHelper()
+' Runs on a helper cog: waits for an attention no cog sends, until it is stopped.
+
+    repeat
+        waitatn()
+
 PRI runTests()
 ' The cases, in the order the .expect files number them.
 
@@ -128,21 +174,32 @@ PRI runTests()
 #elseifdef FOREIGN
     utils.startTest(@"a test a helper cog scores")
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"scoring helper")
-        cogspin(utils.COG_HELPER_BASE, helperScores(), @helper_stack)
+        cogspin(utils.COG_HELPER_BASE, helperScores(), utils.workerStack(@helper_stack, 0, HELPER_LONGS))
         waitms(300)
         cogstop(utils.COG_HELPER_BASE)
 #elseifdef SUITE_GUARD
     suite_guard := 0
 #elseifdef LAUNCH_FAIL
     utils.note(@"the body is never launched")
+#elseifdef HELPER_LAUNCH_NO_REG
+    fakeDepth := 5
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"parked helper")
+        cogspin(utils.COG_HELPER_BASE, parkHelper(), utils.workerStack(@parkedStack, 0, PARKED_LONGS))
+        waitms(100)
+        cogstop(utils.COG_HELPER_BASE)
+#elseifdef HELPER_LAUNCH_NO_STACK
+    fakeDepth := 5
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"parked helper")
+        cogspin(utils.COG_HELPER_BASE, parkHelper(), @parkedStack)
+        waitms(100)
+        cogstop(utils.COG_HELPER_BASE)
 #else
     fakeDepth := 5
     waitms(200)
-#ifndef CONTROL
+#ifndef CLEAN_BODY
     fakeGuard := 0                                      ' the stand-in worker's byte guard reads broken
     LONG[@helperB + (4 * (STACK_LONGS + 1) + STACK_LONGS) * 4] := 0     ' the guard long of the fifth stack of the second array
 #endif
-    utils.reportWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
 #endif
 
 con { license }

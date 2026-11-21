@@ -147,7 +147,7 @@ P2-uSD-FAT32-FS/
 │   ├── isp_stack_check.spin2       # Stack usage diagnostic
 │   ├── UTILS/                      # Standalone utility programs
 │   │   ├── SD_format_card.spin2           # FAT32 card formatter
-│   │   ├── SD_card_identify.spin2         # Four-line card identification
+│   │   ├── SD_card_identify.spin2         # Card identification summary and catalog lines
 │   │   ├── SD_card_characterize.spin2     # Card register reader (CID/CSD/SCR)
 │   │   ├── SD_performance_benchmark.spin2 # Read/write throughput bench
 │   │   ├── SD_FAT32_audit.spin2           # Filesystem validator (read-only)

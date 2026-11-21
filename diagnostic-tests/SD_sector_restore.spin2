@@ -1,0 +1,136 @@
+{{ =================================================================================================
+   File....... SD_sector_restore.spin2
+   Purpose.... Raw sector write-back vehicle: writes the sectors a suite owed the card, each from the
+               bytes the suite printed, then reads every one back and compares. The sectors come from
+               restore/SD_sector_restore_plan.spin2, which the tree holds as the empty plan (nothing is
+               written). tools/run_regression.sh, after a suite that ended by timeout, silence stop or
+               kill, has tools/restore_replay.py generate that file from the suite's RESTORE lines,
+               builds and runs this program, and writes the empty plan back.
+   Refuses.... before any write, the seated card when its CID cannot be read, when the card
+               table's neverFormat() refuses it, or when its 16 CID bytes are not plan_cid, the
+               CID of the card the suite read the sectors from. A refusal prints one line,
+               writes nothing, stops the worker and ends. The empty plan's plan_cid is all zero,
+               which no card's CID equals, so the tree's copy is always refused and writes
+               nothing.
+   Output..... RESTORE-REFUSED reason=cid-unread | never-format | cid-mismatch
+               RESTORE-WRITE lba=<n> status=<code>
+               RESTORE-VERIFY lba=<n> MATCH | MISMATCH | READ-FAILED
+               RESTORE-DONE planned=<n> written=<n> matched=<n>
+   Opens...... the card with initCardOnly(), so every sector below the volume is writable, and
+               stops the worker before it ends.
+   Author..... Stephen M Moraco
+   Started.... 20 NOV 2026
+================================================================================================= }}
+
+CON
+    _CLKFREQ        = 320_000_000
+    DEBUG_BAUD      = 2_000_000
+
+    ' SD card pin assignments
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+    ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+    SECTOR_SIZE     = 512
+    CID_BYTES       = 16
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                                                      ' the write gate: neverFormat() refuses a card that must never be written
+
+DAT
+    check_buf       BYTE    0[SECTOR_SIZE]
+    seatedCid       BYTE    0[CID_BYTES]                                        ' the seated card's CID, read raw
+
+#include "restore/SD_sector_restore_plan.spin2"                                  ' the count, the LBAs, the source card's CID and the bytes (the tree's copy is the empty plan)
+
+PUB go() | status, idx, byteIdx, lba, written, matched, ok
+
+    debug(" ")
+    debug("=== SD SECTOR RESTORE ===")
+    written := 0
+    matched := 0
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("FATAL: initCardOnly failed (", sdec_(status), ")")
+        flushAndEnd()
+        return
+
+    ifnot seatedIsPlanCard()                                                    ' refused: the reason is printed, nothing is written
+        status := sd.stop()
+        debug("  stop() status ", sdec_(status))
+        flushAndEnd()
+        return
+
+    idx := 0
+    repeat while idx < plan_count                                               ' a count of 0 must run nothing: "from 0 to -1" would count down
+        lba := LONG[@plan_lbas][idx]
+        status := sd.writeSectorRaw(lba, @plan_bytes + idx * SECTOR_SIZE)
+        debug("RESTORE-WRITE lba=", udec_(lba), " status=", sdec_(status))
+        if status == 0
+            written++
+            status := sd.readSectorRaw(lba, @check_buf)
+            if status < 0
+                debug("RESTORE-VERIFY lba=", udec_(lba), " READ-FAILED")
+            else
+                ok := TRUE
+                repeat byteIdx from 0 to SECTOR_SIZE - 1
+                    if check_buf[byteIdx] <> BYTE[@plan_bytes][idx * SECTOR_SIZE + byteIdx]
+                        ok := FALSE
+                        quit
+                if ok
+                    matched++
+                    debug("RESTORE-VERIFY lba=", udec_(lba), " MATCH")
+                else
+                    debug("RESTORE-VERIFY lba=", udec_(lba), " MISMATCH")
+        idx++
+
+    debug("RESTORE-DONE planned=", udec_(plan_count), " written=", udec_(written), " matched=", udec_(matched))
+    status := sd.stop()
+    debug("  stop() status ", sdec_(status))
+    flushAndEnd()
+
+
+PRI seatedIsPlanCard() : bSame | status, idx
+' Whether the seated card is the card the plan's sectors came from and may be written. Reads its
+' CID raw into a zeroed buffer and refuses, printing the reason, when the read fails, when the
+' card table's neverFormat() refuses the CID, or when any of the 16 bytes differs from plan_cid.
+'
+' @returns bSame - TRUE only when the CID was read, neverFormat() permits it, and it equals plan_cid
+' @local status - readCIDRaw()'s result
+' @local idx - the CID byte being compared
+
+    bSame := FALSE
+    bytefill(@seatedCid, 0, CID_BYTES)                                          ' an unread register is a zeroed one, which neverFormat() refuses
+    status := sd.readCIDRaw(@seatedCid)
+    if status <> sd.SUCCESS
+        debug("RESTORE-REFUSED reason=cid-unread")
+        return
+    if cards.neverFormat(@seatedCid)
+        debug("RESTORE-REFUSED reason=never-format")
+        return
+    repeat idx from 0 to CID_BYTES - 1
+        if seatedCid[idx] <> plan_cid[idx]
+            debug("RESTORE-REFUSED reason=cid-mismatch")
+            return
+    bSame := TRUE
+
+PRI flushAndEnd()
+' Give the headless terminal time to drain its log backlog before END_SESSION
+' triggers shutdown, otherwise the burst of lines is lost.
+
+    waitms(500)
+    debug(" ")
+    debug("END_SESSION")

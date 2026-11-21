@@ -1,9 +1,12 @@
 '' =================================================================================================
 ''
 ''   File....... RT_apparatus_expect.spin2
-''   Purpose.... Apparatus probe: a suite that declares what it runs (declareSuite()) is held to
-''               it -- a test missing, a check record added or missing, a NOT RUN no card accounts
-''               for, a run that opens no test, and a suite that declares nothing
+''   Purpose.... Apparatus probe: a suite that declares what it runs (declareSuite(),
+''               declareScores(), declareListedChecks()) is held to it -- a test missing, a check
+''               record added, missing or unbalanced, a count set late, a score of the wrong kind, a
+''               NOT RUN that stands for the wrong thing or for what the card has or with no premise,
+''               a card line refused, the clock changed during the run, a run that opens no test, and
+''               a suite that declares nothing
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -12,11 +15,12 @@
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE. It declares 4 tests and 5 checks in the tests that are not
-'' card-dependent (test 2 is the one card-dependent test), and runs:
+'' card-dependent (test 2 is the one card-dependent test; its entry names cmd23, and its run is
+'' declared as four checks), and runs:
 ''   test 1  two checks                     fixed
 ''   test 2  four checks                    card-dependent
 ''   test 3  three checks                   fixed
-''   test 4  no sub-checks
+''   test 4  no sub-checks: one recordPass()
 '' Built as it stands it opens tests 1 to 3 only, so the run fails on purpose: three tests opened
 '' of four declared. Each -D symbol builds one other case, and every one is judged against its own
 '' .expect by tools/run_apparatus.sh:
@@ -30,6 +34,27 @@
 ''                 of eight declared, and the run passes
 ''   RECORDS_REFUSED  test 3 asks for a record count of 0: the call is refused and fails the test once,
 ''                 and the count of one record stays
+''   UNBALANCED_RECORDS  test 3 declares two records of three checks and closes records of four and
+''                 two: six checks of six, and only the record delimiting fails it
+''   LATE_COUNT    test 3 runs one check, then sets its count to three, then runs two more: its record
+''                 balances, and the count set after its checks began fails the suite
+''   EMPTY_RECORDS test 3 sets a count of three checks and runs none: refused when it is flushed
+''   ASSERT_SWAP   test 4 scores by an assertion where its declaration says a bare score
+''   NEEDS_MISMATCH  test 2 is NOT RUN for high-speed, and its entry names cmd23
+''   NEEDS_CARD_HAS  the card line says the card has cmd23, and test 2 is NOT RUN for cmd23
+''   NOTECARD_BAD_MASK  test 1 states a card line holding a code that is not the card's own
+''   NOTECARD_CONFLICT  test 1 states the card has cmd23, then that it lacks it, in a second call
+''   PREMISE       test 2's entry names volume; it prints its premise and is NOT RUN: the run passes
+''   PREMISE_MISSING  the same NOT RUN with no premise line before it
+''   BUILD_SYMBOL  test 2's entry names build; it is NOT RUN for a symbol the build does not define:
+''                 the run passes
+''   BUILD_NO_SYMBOL  the same NOT RUN naming no symbol
+''   BUILD_SYMBOL_PRESENT  the NOT RUN names BUILD_SYMBOL_PRESENT, which this build defines: the
+''                 framework passes it and the host, from run_test.sh's BUILD line, fails it
+''   LISTED_UNDECLARED  test 2 runs and no run is declared for it
+''   LISTED_COUNT  test 2's run is declared as three checks and it runs four
+''   UNNAMED_ENTRY  test 2's entry names no capability: declareSuite() refuses the declaration
+''   CLOCK_END     the clock word is moved by 1 Hz just before the totals: the CLOCK END line fails
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -52,8 +77,17 @@ CON
      EXPECT_TESTS         = 4
 #ifdef RECORDS
      EXPECT_FIXED_CHECKS  = 8                           ' test 3 runs its three checks in two records
+#elseifdef UNBALANCED_RECORDS
+     EXPECT_FIXED_CHECKS  = 8                           ' test 3's two records, of four and two checks
 #else
      EXPECT_FIXED_CHECKS  = 5
+#endif
+
+     ' Test 2's declared run when it runs: four checks, no single score
+#ifdef LISTED_COUNT
+     LISTED_CHECKS        = 3                           ' one fewer than it runs
+#else
+     LISTED_CHECKS        = 4
 #endif
 
 ' The builds that run all four tests
@@ -78,6 +112,57 @@ CON
 #ifdef RECORDS_REFUSED
 #define FOURTH_TEST
 #endif
+#ifdef UNBALANCED_RECORDS
+#define FOURTH_TEST
+#endif
+#ifdef LATE_COUNT
+#define FOURTH_TEST
+#endif
+#ifdef EMPTY_RECORDS
+#define FOURTH_TEST
+#endif
+#ifdef ASSERT_SWAP
+#define FOURTH_TEST
+#endif
+#ifdef NEEDS_MISMATCH
+#define FOURTH_TEST
+#endif
+#ifdef NEEDS_CARD_HAS
+#define FOURTH_TEST
+#endif
+#ifdef NOTECARD_BAD_MASK
+#define FOURTH_TEST
+#endif
+#ifdef NOTECARD_CONFLICT
+#define FOURTH_TEST
+#endif
+#ifdef PREMISE
+#define FOURTH_TEST
+#endif
+#ifdef PREMISE_MISSING
+#define FOURTH_TEST
+#endif
+#ifdef BUILD_SYMBOL
+#define FOURTH_TEST
+#endif
+#ifdef BUILD_NO_SYMBOL
+#define FOURTH_TEST
+#endif
+#ifdef BUILD_SYMBOL_PRESENT
+#define FOURTH_TEST
+#endif
+#ifdef LISTED_UNDECLARED
+#define FOURTH_TEST
+#endif
+#ifdef LISTED_COUNT
+#define FOURTH_TEST
+#endif
+#ifdef UNNAMED_ENTRY
+#define FOURTH_TEST
+#endif
+#ifdef CLOCK_END
+#define FOURTH_TEST
+#endif
 
 OBJ
     utils : "isp_rt_utilities"
@@ -90,24 +175,51 @@ DAT { probe cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
-' The one test whose run depends on the card
+' The one test whose run depends on the card, and what its NOT RUN stands for
+#ifdef PREMISE
+cardDependentTests LONG 2 + utils.NEEDS_VOLUME, 0
+#elseifdef PREMISE_MISSING
+cardDependentTests LONG 2 + utils.NEEDS_VOLUME, 0
+#elseifdef BUILD_SYMBOL
+cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
+#elseifdef BUILD_NO_SYMBOL
+cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
+#elseifdef BUILD_SYMBOL_PRESENT
+cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
+#elseifdef UNNAMED_ENTRY
 cardDependentTests LONG 2, 0
+#else
+cardDependentTests LONG 2 + utils.NEEDS_CMD23, 0
+#endif
 
-PUB go() | suiteCog
+PUB go() | suiteCog, savedClock
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches
 '' it, prints the totals and END_SESSION, exactly as a suite does.
+''
+'' @local savedClock - The clock word, put back after the totals in the CLOCK_END build
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
 #ifndef UNDECLARED
 #ifndef ZERO_TESTS
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(0, 1)                                          ' counted from the source: test 4's one recordPass(); the other tests score as records
+#ifndef LISTED_UNDECLARED
+#ifndef UNNAMED_ENTRY
+    utils.declareListedChecks(2, LISTED_CHECKS, LISTED_CHECKS, 0, 0)   ' test 2, when it runs: one record of four checks
+#endif
+#endif
 #endif
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
 
+    savedClock := LONG[utils.CLKFREQ_HUB_ADDR]
+#ifdef CLOCK_END
+    LONG[utils.CLKFREQ_HUB_ADDR] := savedClock + 1      ' 1 Hz off: the CLOCK END line reads it; 3 parts per billion is nothing to the debug baud
+#endif
     utils.ShowTestEndCounts(0, 0)
+    LONG[utils.CLKFREQ_HUB_ADDR] := savedClock
     debug(" ")
     debug("END_SESSION")
 
@@ -127,8 +239,18 @@ PRI runTests()
 
     utils.startTest(@"two checks (fixed)")
 #ifdef ALL_NOT_RUN
-    utils.recordNotRun(@"the probe marks every test NOT RUN")
+    utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks every test NOT RUN")
 #else
+#ifdef NOTECARD_BAD_MASK
+    utils.noteCard(@"probe card", utils.needsBit(utils.NEEDS_BUILD), 0)      ' build is not one of the card's own codes
+#endif
+#ifdef NOTECARD_CONFLICT
+    utils.noteCard(@"probe card", utils.needsBit(utils.NEEDS_CMD23), 0)
+    utils.noteCard(@"probe card", 0, utils.needsBit(utils.NEEDS_CMD23))      ' the second call contradicts the first
+#endif
+#ifdef NEEDS_CARD_HAS
+    utils.noteCard(@"probe card", utils.needsBit(utils.NEEDS_CMD23), 0)
+#endif
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(1, @"check 1", 1)
     utils.evaluateSubValue(2, @"check 2", 2)
@@ -137,7 +259,22 @@ PRI runTests()
 
     utils.startTest(@"four checks (card-dependent)")
 #ifdef ALL_NOT_RUN
-    utils.recordNotRun(@"the probe marks every test NOT RUN")
+    utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks every test NOT RUN")
+#elseifdef NEEDS_MISMATCH
+    utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the probe marks test 2 NOT RUN for a capability its entry does not name")
+#elseifdef NEEDS_CARD_HAS
+    utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks test 2 NOT RUN for CMD23, which the card line says the card has")
+#elseifdef PREMISE
+    utils.notePremise(@"sectors_per_cluster", 1)
+    utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster")
+#elseifdef PREMISE_MISSING
+    utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster, and no premise says so")
+#elseifdef BUILD_SYMBOL
+    utils.recordNotRunForBuild(@"RT_APPARATUS_NO_SUCH_SYMBOL", @"the build has no RT_APPARATUS_NO_SUCH_SYMBOL")
+#elseifdef BUILD_NO_SYMBOL
+    utils.recordNotRunFor(utils.NEEDS_BUILD, @"the build lacks something the probe does not name")
+#elseifdef BUILD_SYMBOL_PRESENT
+    utils.recordNotRunForBuild(@"BUILD_SYMBOL_PRESENT", @"the probe says the build has no BUILD_SYMBOL_PRESENT, which this build defines")
 #else
     utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(1, @"check 1", 1)
@@ -149,7 +286,27 @@ PRI runTests()
 
     utils.startTest(@"three checks (fixed)")
 #ifdef ALL_NOT_RUN
-    utils.recordNotRun(@"the probe marks every test NOT RUN")
+    utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks every test NOT RUN")
+#elseifdef EMPTY_RECORDS
+    utils.setCheckCountPerTest(3)                       ' and no check runs: the flush at the next test refuses it
+#elseifdef LATE_COUNT
+    utils.evaluateSubValue(1, @"check 1", 1)
+    utils.setCheckCountPerTest(3)                       ' after its first check
+    utils.evaluateSubValue(2, @"check 2", 2)
+    utils.evaluateSubValue(3, @"check 3", 3)
+    utils.showSubTestResults()
+#elseifdef UNBALANCED_RECORDS
+    utils.setCheckCountPerTest(3)
+    utils.setCheckRecordCount(2)
+    utils.evaluateSubValue(1, @"record 1 check 1", 1)
+    utils.evaluateSubValue(2, @"record 1 check 2", 2)
+    utils.evaluateSubValue(3, @"record 1 check 3", 3)
+    utils.evaluateSubValue(4, @"record 1 check 4", 4)
+    utils.endCheckRecord()                              ' four checks in a record of three
+    utils.evaluateSubValue(1, @"record 2 check 1", 1)
+    utils.evaluateSubValue(2, @"record 2 check 2", 2)
+    utils.endCheckRecord()                              ' two in a record of three: six of six in all
+    utils.showSubTestResults()
 #else
     utils.setCheckCountPerTest(3)
 #ifdef RECORDS
@@ -157,6 +314,7 @@ PRI runTests()
     utils.evaluateSubValue(1, @"record 1 check 1", 1)
     utils.evaluateSubValue(2, @"record 1 check 2", 2)
     utils.evaluateSubValue(3, @"record 1 check 3", 3)
+    utils.endCheckRecord()
 #endif
 #ifdef RECORDS_REFUSED
     utils.setCheckRecordCount(0)
@@ -165,6 +323,9 @@ PRI runTests()
     utils.evaluateSubValue(2, @"check 2", 2)
 #ifndef SHORT_RECORD
     utils.evaluateSubValue(3, @"check 3", 3)
+#endif
+#ifdef RECORDS
+    utils.endCheckRecord()
 #endif
 #ifdef EXTRA_RECORD
     utils.evaluateSubValue(1, @"check 1 again", 1)
@@ -177,7 +338,9 @@ PRI runTests()
 #ifdef FOURTH_TEST
     utils.startTest(@"no sub-checks")
 #ifdef ALL_NOT_RUN
-    utils.recordNotRun(@"the probe marks every test NOT RUN")
+    utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks every test NOT RUN")
+#elseifdef ASSERT_SWAP
+    utils.evaluateBool(TRUE, @"an assertion where a bare score is declared", TRUE)
 #else
     utils.recordPass()
 #endif

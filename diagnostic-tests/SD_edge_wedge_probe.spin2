@@ -128,6 +128,7 @@ CON
 
 OBJ
     sd    : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any cycle
 
 DAT
 
@@ -136,7 +137,7 @@ workBuffer      BYTE    0[BUFFER_SIZE]
 rawBuffer       BYTE    0[BUFFER_SIZE]
 cid_pnm         BYTE    0[8]                    ' CID product name, extracted for the identity line
 
-PUB go() | cycle, verdict, wedged_at
+PUB go() | cycle, verdict, wedged_at, bMayWrite
 '' Run the wedge reproducer under one arm, stopping at the first wedge.
 
     debug(" ")
@@ -145,8 +146,15 @@ PUB go() | cycle, verdict, wedged_at
     debug("======================================================")
     debug("  SysClk: ", udec_(clkfreq / 1_000_000), " MHz")
     showArm()
-    showCardIdentity()
+    bMayWrite := showCardIdentity()
     debug(" ")
+
+    ' THE WRITE GATE: the identity read above is the card's CID, and every arm below mounts and
+    ' writes. A CID that was not read, or that names a card that must never be written, ends the run.
+    ifnot bMayWrite
+        debug("  WRITE GATE CLOSED: the card's CID was not read, or this card must never be written; nothing was written")
+        debug("END_SESSION")
+        return
 
 #ifdef RECOVERY
     runRecoveryLadder()
@@ -207,7 +215,7 @@ PRI showArm()
     else
         debug("  ARM: driver-computed safe speed (no clamp)")
 
-PRI showCardIdentity() | cid[4], idx, psn
+PRI showCardIdentity() : bMayWrite | cid[4], idx, psn
 ' Print WHICH CARD is in the socket. Without it, a null result from this probe would
 ' need a SEPARATE identify run to establish which card had produced it. A null result
 ' from a wedge probe is only interpretable if the transcript itself proves the card
@@ -216,10 +224,12 @@ PRI showCardIdentity() | cid[4], idx, psn
 ' Uses initCardOnly + readCIDRaw so identity is available even on a card that
 ' cannot mount a filesystem, which is exactly the state a wedged card is in.
 '
+' @returns bMayWrite - TRUE when the CID was read and names a card that may be written
 ' @local cid - 16-byte CID buffer
 ' @local idx - Byte index while copying the 5-char product-name field
 ' @local psn - Product serial number, CID bits [55:24]
 
+    bMayWrite := FALSE
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
         debug("  CARD: init FAILED -- identity unavailable (", sdec_(sd.ERROR()), ")")
         sd.stop()
@@ -228,6 +238,7 @@ PRI showCardIdentity() | cid[4], idx, psn
     if sd.readCIDRaw(@cid) < 0
         debug("  CARD: CID read FAILED -- identity unavailable")
     else
+        bMayWrite := NOT cards.neverFormat(@cid)
         psn := (BYTE[@cid][9] << 24) | (BYTE[@cid][10] << 16) | (BYTE[@cid][11] << 8) | BYTE[@cid][12]
         repeat idx from 0 to 4
             BYTE[@cid_pnm][idx] := BYTE[@cid][3 + idx]

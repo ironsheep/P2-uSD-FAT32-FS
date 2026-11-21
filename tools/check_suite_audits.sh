@@ -16,7 +16,13 @@
 #   tools/check_suite_audits.sh --sheet FILE   every suite or apparatus program the run sheet names
 #                                              (SD_RT_*_tests and RT_apparatus_* tokens), and every roster file
 #                                              whose name, with or without its extension, the sheet holds as a
-#                                              word: one line each. A bench sheet must pass this
+#                                              word: one line each. Only the visit being sent is read: the sheet
+#                                              up to its first "# DONE" or "# (WITHDRAWN" heading. A runner the
+#                                              sheet names stands for what it runs (catalog_pass.sh: each binary
+#                                              its --list-binaries prints; run_apparatus.sh: every apparatus
+#                                              program), and a sheet naming any suite or apparatus program is
+#                                              judged on the framework (isp_rt_*.spin2) too. A bench sheet must
+#                                              pass this
 #
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
@@ -288,12 +294,15 @@ EOF
 }
 
 mode_sheet() {
-    local sheet="$1" toks tok files f base stem
+    local sheet="$1" toks tok files f base stem text listed
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
+    # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
+    # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
+    text=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet")
     files=""
-    toks=$(grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' "$sheet" | sort -u)
+    toks=$(printf '%s\n' "$text" | grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' | sort -u)
     while IFS= read -r tok; do
         [ -n "$tok" ] || continue
         case "$tok" in
@@ -309,13 +318,41 @@ EOF
     while IFS= read -r f; do
         [ -n "$f" ] || continue
         base=$(basename "$f"); stem="${base%.*}"
-        if grep -q -w -F -- "$stem" "$sheet"; then
+        if printf '%s\n' "$text" | grep -q -w -F -- "$stem"; then
             files="$files
 $f"
         fi
     done <<EOF
 $(roster_files)
 EOF
+    # A runner the sheet names stands for every program it runs: catalog_pass.sh for each binary its --list-binaries
+    # prints (a suite, a utility or an instrument), run_apparatus.sh for every apparatus program.
+    if printf '%s\n' "$text" | grep -q -w -F -- "catalog_pass.sh"; then
+        if [ ! -x "$ROOT/tools/catalog_pass.sh" ] || ! listed=$(cd "$ROOT/tools" && ./catalog_pass.sh --list-binaries 2>/dev/null); then
+            echo "check_suite_audits: the sheet names catalog_pass.sh, and its --list-binaries could not be read" >&2; exit 2
+        fi
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            f="${f#../}"
+            files="$files
+${f%.bin}.spin2"
+        done <<EOF
+$listed
+EOF
+    fi
+    if printf '%s\n' "$text" | grep -q -w -F -- "run_apparatus.sh"; then
+        for f in "$ROOT/$APPARATUS_DIR"/RT_apparatus_*.spin2; do
+            [ -f "$f" ] && files="$files
+$APPARATUS_DIR/$(basename "$f")"
+        done
+    fi
+    # Every suite and apparatus program runs on the framework, so a sheet that names one is judged on it too.
+    if printf '%s\n' "$files" | grep -q -E "^($SUITE_DIR|$APPARATUS_DIR)/(SD_RT_|RT_apparatus_)"; then
+        for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2; do
+            [ -f "$f" ] && files="$files
+$SUITE_DIR/$(basename "$f")"
+        done
+    fi
     files=$(printf '%s\n' "$files" | grep . | sort -u)
     if [ -z "$files" ]; then
         echo "sheet $sheet names no regression suite, no apparatus program and no roster file"

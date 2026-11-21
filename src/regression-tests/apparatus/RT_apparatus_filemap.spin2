@@ -89,14 +89,19 @@ CON
      BAD                = 1
 #endif
 
-' Raw access for the plant and the restore, and the worker-stack check every driver suite builds
+' Raw access for the plant and the restore, the card's registers for the identity gate, and the
+' worker-stack check every driver suite builds
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
 #else
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
@@ -105,6 +110,7 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the object under test
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format is refused before the plant writes
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT { probe cog }
@@ -121,6 +127,8 @@ DAT { plant }
     unknownName83   BYTE    "NOSUCH  BIN"                   ' a name no entry has
     stampTag        BYTE    "APPSTAMP"
 
+    cidBuf          BYTE    0[cards.CID_BYTES]              ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
     secBuf          BYTE    0[512]                          ' work sector
     expBuf          BYTE    0[512]                          ' the stamp a sector must hold
     rootSaved       BYTE    0[512]                          ' the root sector the entry goes in, as found
@@ -188,6 +196,16 @@ PRI runTests() | status, idx, sector, clusBytes, bPlanted, bMounted, bRestored
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' IDENTITY GATE: the plant writes the card, so a card that must never be written is refused first
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
 
     bPlanted := plantFile()
     if utils.requireSetup(bPlanted, @"SETUP: plant a file by raw writes at three free clusters linked out of order")

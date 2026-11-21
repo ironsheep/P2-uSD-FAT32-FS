@@ -144,7 +144,13 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #   "LEDGER WRITERS: cogs $<mask> scored ..." and "LEDGER WRITER: cog <n> scored ..."
 #                                 a cog other than the observer and the suite cog scored
 #   "HELPER STACKS NOT KEPT: ..." a helper-stack registration was refused, so its stack was never
+#                                 judged; "HELPER STACKS NOT REGISTERED: ..." an array judged, or a
+#                                 suite's own cogs started, with no registration; "HELPER STACKS
+#                                 NOT REPORTED: ..." a registered array reportWorkerStacks() never
 #                                 judged
+#   "*  CLOCK MISMATCH"           the program's clock differs from the one its build asked for, at
+#                                 the start or at the end of the run (the host also checks every
+#                                 clkfreq= itself: see THE CLOCK below)
 #   "* STACK VERDICT (<when>): ... end=BROKEN" or "guard=BROKEN"
 #                                 a worker, suite or helper stack end mark, or the worker's byte
 #                                 guard, is broken
@@ -194,8 +200,8 @@ RV_TOTALS_TEXT='Tests - Pass:'
 # The whole totals line, as ShowTestEndCounts() prints it. A line that carries RV_TOTALS_TEXT and
 # not this pattern was cut: the serial capture ended inside it.
 RV_TOTALS_WHOLE_PATTERN='Cog[0-7] +\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+'
-RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* +EXPECT MISMATCH|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION|(\* +)?LEDGER WRITERS?: |(\* +)?HELPER STACKS NOT KEPT: |\* STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|\* SUITE COG: (STOPPED|TIMED OUT) after)'
-RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: |LEDGER WRITERS?: |HELPER STACKS NOT KEPT: |STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|SUITE COG: (STOPPED|TIMED OUT) after'
+RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* +EXPECT MISMATCH|\* +CLOCK MISMATCH|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION|(\* +)?LEDGER WRITERS?: |(\* +)?HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |\* STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|\* SUITE COG: (STOPPED|TIMED OUT) after)'
+RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: |LEDGER WRITERS?: |HELPER STACKS NOT (KEPT|REGISTERED|REPORTED): |STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|SUITE COG: (STOPPED|TIMED OUT) after'
 RV_TEST_START_PATTERN='(^|[]] )Cog[0-7] +\* Test #[0-9_]+: '
 
 # rv_scan_markers <log>
@@ -216,6 +222,11 @@ rv_scan_markers() {
     RV_EXP_STATE="none"
     RV_EXP_WHY=""
     RV_EXP_FAIL=0
+    RV_EXP_UNJUDGED=0
+    RV_EXP_UNJUDGED_TESTS=""
+    RV_CLK_FAIL=0
+    RV_CLK_WHY=""
+    RV_CLK_REQUESTED=""
     [[ -n "$log" && -r "$log" ]] || return 0
     _rv_clean "$log"
     clean="$RV_CLEAN_TEXT"
@@ -252,40 +263,83 @@ rv_scan_markers() {
     fi
     # The host's own reading of the suite's declaration, apart from the framework's verdict
     # line, so a transcript cut before that line, or one whose framework was wrong, still fails.
-    rv_expect_text "$clean"
+    # The log itself goes with the text: the build record run_test.sh appended is read from it.
+    rv_expect_text "$clean" "$log"
     RV_ERR_COUNT=$((RV_ERR_COUNT + RV_EXP_FAIL))
+    # And of the clock, against the one the runner built for (see THE CLOCK).
+    rv_clock_text "$clean" "$log"
+    RV_ERR_COUNT=$((RV_ERR_COUNT + RV_CLK_FAIL))
     return 0
 }
 
 # ---------------------------------------------------------------------------------------
 # THE SUITE'S DECLARATION (run_test.sh, run_regression.sh)
 # ---------------------------------------------------------------------------------------
-# A suite states what it runs in go(), before it launches (isp_rt_utilities declareSuite()), and
-# the framework prints it at the head of the transcript:
+# A suite states what it runs in go(), before it launches (isp_rt_utilities declareSuite(),
+# declareScores() and declareListedChecks()), and the framework prints it at the head of the
+# transcript:
 #     * EXPECT: tests=<n> checks=<n> card-dependent=<k>
-#     * EXPECT: card-dependent test #<t>                 (k of these)
+#     * EXPECT: card-dependent test #<t> needs=<token>[,<token>]       (k of these)
+#     * EXPECT: asserts=<n> bare=<n>
+#     * EXPECT: card-dependent test #<t> runs checks=<min>..<max> asserts=<n> bare=<n>
 # and closes the run with one of
 #     * EXPECT MET: ...                                  every declared fact held
 #     *  EXPECT MISMATCH: ...                            one line for each that did not (each also adds
 #                                                        one to the totals line's Fail count)
 #     * EXPECT: undeclared                               the suite declared nothing
-# The host does not trust that verdict. It recounts the declared facts from the transcript's own
-# lines and compares them with the declaration:
+# Between them, a NOT RUN that names what it stands for prints, after its "-> NOT RUN:" line,
+#     NOT RUN NEEDS: test #<t> <token>
+# and before it, for a token that is not the card's own, its premise:
+#     * PREMISE: test #<t> build=<symbol>                the -D symbol the test needs
+#     * PREMISE: test #<t> <name>=<value>                what the run found (volume, card-state,
+#                                                        clock, timing)
+# a suite that knows its card prints "* CARD: name=<name>" and one "* CARD: has=<token>" or
+# "* CARD: lacks=<token>" for each capability the card table states (isp_rt_utilities noteCard()),
+# every score line ends in " [assert]" (a single evaluate*() call) or " [bare]" (the suite's own
+# recordPass() or recordFail()) or in neither (a sub-check record, or a score the framework made),
+# a test the framework opens and scores on the spot inside another is followed by
+#     SCORES RETURN TO TEST #<t>
+# and a test whose check count changed once its checks began prints
+#     SUB-CHECK COUNT CHANGED LATE: test #<t>, ...
+# The host does not trust the framework's verdict. It recounts the declared facts from the
+# transcript's own lines and compares them with the declaration. Every score and check is charged
+# to the test of the last header, or of the last SCORES RETURN line after it, as the framework
+# charges it:
 #   tests      the totals line's test count, the "* Test #<n>:" headers (their number, their highest
 #              number, none twice) all equal the declared count
 #   checks     the "exec=" of every Sub-Test Results line printed in a test not on the card-dependent
 #              list adds up to the declared fixed checks
+#   scores     the "[assert]" and "[bare]" score lines of the tests not on the list equal the
+#              declared asserts and bare; a declaration with no "EXPECT: asserts=" line names no
+#              single scores and fails, so a suite not yet declaring them cannot pass
+#   entries    every card-dependent entry names a token: a bare entry is refused
+#   listed run every card-dependent test that ran (a header and no NOT RUN) has one "runs" line,
+#              and its own exec= total lies in min..max and its [assert] and [bare] lines equal the
+#              declared counts; a "runs" line for a test off the list fails
 #   NOT RUN    every test with a "-> NOT RUN:" line is on the list; the list is read from the head
-#              lines and must be as long as the head line says
+#              lines and must be as long as the head line says. The NOT RUN must carry one of its
+#              entry's tokens on its NOT RUN NEEDS line, and is then judged by what it stands for:
+#                card token   (card-known cmd-crc data-crc cmd23 high-speed) fails when the card line
+#                             says the card has it; with the card line silent on it, it is accepted
+#                             unjudged
+#                build        needs its "PREMISE: ... build=<symbol>" line, and fails when the build's
+#                             -D set (run_test.sh's BUILD line) holds the symbol or is not recorded
+#                volume, card-state, clock, timing
+#                             needs a PREMISE line in the same test before the NOT RUN; the host cannot
+#                             check the value, so it is accepted unjudged
+#   late count a test that changed its check count late is on the list
 #   verdict    the framework's own line is present: a declared transcript that ends without
 #              "EXPECT MET" or "EXPECT MISMATCH" was cut, or its framework printed none
-#   head       a transcript with "EXPECT MET", "EXPECT MISMATCH" or a card-dependent line and no
-#              "EXPECT: tests=" line lost its head, which is not the same as declaring nothing
+#   head       a transcript with "EXPECT MET", "EXPECT MISMATCH", a card-dependent line, a "runs"
+#              line or an "EXPECT: asserts=" line and no "EXPECT: tests=" line lost its head, which
+#              is not the same as declaring nothing
 # and a totals line of 0 tests fails in every suite, declared or not.
 #
-# Sets RV_EXP_STATE (declared | undeclared | none), RV_EXP_FAIL (1 when a rule above broke) and
-# RV_EXP_WHY (the broken rules, '; ' separated). "none" is a transcript with no declaration and no
-# totals line: a diagnostic, or a run that died first, which the other rules judge.
+# Sets RV_EXP_STATE (declared | undeclared | none), RV_EXP_FAIL (1 when a rule above broke),
+# RV_EXP_WHY (the broken rules, '; ' separated), RV_EXP_UNJUDGED (the NOT RUN tests accepted
+# unjudged, in a declared transcript) and RV_EXP_UNJUDGED_TESTS (their numbers, ascending). "none" is
+# a transcript with no declaration and no totals line: a diagnostic, or a run that died first,
+# which the other rules judge.
 #
 # AN UNDECLARED SUITE IS A FAILURE while RV_UNDECLARED_FAILS is 1: every suite declares, so a suite
 # that declares nothing lost its declaration and is not held to a count. Set to 0 it is only a note
@@ -296,7 +350,14 @@ RV_EXPECT_AWK='
 function ungroup(s) { gsub(/_/, "", s); return s }
 function num(s) { if (match(s, /^[0-9_]+/)) return ungroup(substr(s, 1, RLENGTH)) + 0; return -1 }
 function why(msg) { reasons = reasons (reasons == "" ? "" : "; ") msg }
-BEGIN { cur = 0; totalsSeen = 0; totalsTests = -1 }
+function isCardToken(t) { return t == "card-known" || t == "cmd-crc" || t == "data-crc" || t == "cmd23" || t == "high-speed" }
+function isPremiseToken(t) { return t == "volume" || t == "card-state" || t == "clock" || t == "timing" }
+function inList(t, list,   parts, k, m) { m = split(list, parts, ","); for (k = 1; k <= m; k++) if (parts[k] == t) return 1; return 0 }
+BEGIN {
+    cur = 0; totalsSeen = 0; totalsTests = -1
+    nDefs = split(defines, defList, " ")
+    for (k = 1; k <= nDefs; k++) defSet[defList[k]] = 1
+}
 {
     line = $0
     if (line ~ /^Cog[0-7] +\* EXPECT: tests=[0-9_]+ checks=[0-9_]+ card-dependent=[0-9_]+/) {
@@ -306,9 +367,57 @@ BEGIN { cur = 0; totalsSeen = 0; totalsTests = -1 }
         t = f[1]; sub(/^tests=/, "", t); expTests = num(t)
         c = f[2]; sub(/^checks=/, "", c); expChecks = num(c)
         d = f[3]; sub(/^card-dependent=/, "", d); expListed = num(d)
+    } else if (line ~ /^Cog[0-7] +\* EXPECT: card-dependent test #[0-9_]+ runs checks=[0-9_]+\.\.[0-9_]+ asserts=[0-9_]+ bare=[0-9_]+/) {
+        # The declared run of a listed test (declareListedChecks()); read before the list line,
+        # whose pattern it also matches.
+        n = num(substr(line, index(line, "test #") + 6))
+        runsDecl[n]++
+        nRuns++
+        s = substr(line, index(line, "checks=") + 7)
+        rMin[n] = num(s)
+        rMax[n] = num(substr(s, index(s, "..") + 2))
+        rAsserts[n] = num(substr(line, index(line, " asserts=") + 9))
+        rBare[n] = num(substr(line, index(line, " bare=") + 6))
     } else if (line ~ /^Cog[0-7] +\* EXPECT: card-dependent test #[0-9_]+/) {
         n = num(substr(line, index(line, "test #") + 6))
         if (!(n in listed)) { listed[n] = 1; nListed++ }
+        if (match(line, / needs=[a-z0-9,-]+/)) needsDecl[n] = substr(line, RSTART + 7, RLENGTH - 7)
+    } else if (line ~ /^Cog[0-7] +\* PREMISE: test #[0-9_]+ [^ =]+=/) {
+        # A premise counts for the open test only, and only before its NOT RUN.
+        s = substr(line, index(line, "test #") + 6)
+        n = num(s)
+        if (n > 0 && n == cur && !(cur in notRun)) {
+            s = substr(s, index(s, " ") + 1)
+            k = index(s, "=")
+            name = substr(s, 1, k - 1)
+            value = substr(s, k + 1)
+            if (index(value, " ") > 0) value = substr(value, 1, index(value, " ") - 1)
+            if (name == "build") buildSym[cur] = value
+            else premised[cur] = 1
+        }
+    } else if (line ~ /^Cog[0-7] +SCORES RETURN TO TEST #[0-9_]+/) {
+        cur = num(substr(line, index(line, "TEST #") + 6))
+    } else if (line ~ /^Cog[0-7] +\* EXPECT: asserts=[0-9_]+ bare=[0-9_]+/) {
+        scoreDecls++
+        s = substr(line, index(line, "asserts="))
+        split(s, f, " ")
+        a = f[1]; sub(/^asserts=/, "", a); expAsserts = num(a)
+        b = f[2]; sub(/^bare=/, "", b); expBare = num(b)
+    } else if (line ~ /^Cog[0-7] +NOT RUN NEEDS: test #[0-9_]+ [a-z0-9-]+/) {
+        s = substr(line, index(line, "test #") + 6)
+        n = num(s)
+        split(s, f, " ")
+        carried[n] = f[2]
+    } else if (line ~ /^Cog[0-7] +\* CARD: (has|lacks)=[a-z0-9-]+/) {
+        s = substr(line, index(line, "CARD: ") + 6)
+        split(s, f, " ")
+        split(f[1], kv, "=")
+        if (kv[1] == "has") cardHas[kv[2]] = 1; else cardLacks[kv[2]] = 1
+    } else if (line ~ /^Cog[0-7] +SUB-CHECK COUNT CHANGED LATE: test #[0-9_]+/) {
+        late[num(substr(line, index(line, "test #") + 6))] = 1
+    } else if (line ~ /^Cog[0-7] +-> (pass|FAIL)/ && (index(line, " [assert]") > 0 || index(line, " [bare]") > 0)) {
+        if (cur > 0 && !(cur in listed)) { if (index(line, " [assert]") > 0) fixedAsserts++; else fixedBare++ }
+        else if (cur > 0) { if (index(line, " [assert]") > 0) listedAsserts[cur]++; else listedBare[cur]++ }
     } else if (line ~ /^Cog[0-7] +\* EXPECT MET/) {
         met++
     } else if (line ~ /^Cog[0-7] +\* +EXPECT MISMATCH/) {
@@ -326,7 +435,7 @@ BEGIN { cur = 0; totalsSeen = 0; totalsTests = -1 }
         else if (!(cur in notRun)) { notRun[cur] = 1; if (!(cur in listed)) offList = offList " #" cur }
     } else if (index(line, "[exec=") > 0) {
         e = num(substr(line, index(line, "[exec=") + 6))
-        if (e >= 0) { if (cur in listed) listedChecks += e; else fixedChecks += e }
+        if (e >= 0) { if (cur in listed) listedChecks[cur] += e; else fixedChecks += e }
     } else if (line ~ /^Cog[0-7] +\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+/) {
         totalsSeen++
         totalsTests = num(substr(line, index(line, "* ") + 2))
@@ -334,14 +443,14 @@ BEGIN { cur = 0; totalsSeen = 0; totalsTests = -1 }
 }
 END {
     if (decls == 0) {
-        # A verdict line or a card-dependent line with no head line before it is a declaration that lost
-        # its head (the head never reached the capture, or was cut): that is not a suite that declared
-        # nothing, and it fails whatever else the transcript holds.
-        if (met + mism + nListed > 0) { print "declared-fail"; print "the declaration lost its head: a verdict or card-dependent line is present and the \"EXPECT: tests=\" line is not"; exit }
-        if (totalsSeen == 0) { print "none"; print ""; exit }
+        # A verdict line, a card-dependent line or a score line with no head line before it is a
+        # declaration that lost its head (the head never reached the capture, or was cut): that is
+        # not a suite that declared nothing, and it fails whatever else the transcript holds.
+        if (met + mism + nListed + nRuns + scoreDecls > 0) { print "declared-fail"; print "the declaration lost its head: a verdict, card-dependent or score line is present and the \"EXPECT: tests=\" line is not"; print "unjudged 0"; exit }
+        if (totalsSeen == 0) { print "none"; print ""; print "unjudged 0"; exit }
         if (totalsTests == 0) why("the totals line reports 0 tests")
         if (reasons == "" && undeclFails + 0 == 1) why("the suite declares nothing")
-        print (reasons == "" ? "undeclared" : "undeclared-fail"); print reasons; exit
+        print (reasons == "" ? "undeclared" : "undeclared-fail"); print reasons; print "unjudged 0"; exit
     }
     if (decls > 1) why("the declaration is printed " decls " times")
     if (nListed != expListed) why("the card-dependent list holds " nListed " of the " expListed " tests its head line says")
@@ -349,21 +458,66 @@ END {
     else if (totalsTests != expTests) why("the totals line counts " totalsTests " tests, " expTests " declared")
     if (headers != expTests || maxHeader != expTests || dupHeaders > 0) why(headers + 0 " test header(s), highest #" maxHeader + 0 ", " dupHeaders + 0 " repeated; " expTests " declared")
     if (fixedChecks + 0 != expChecks) why(fixedChecks + 0 " sub-check(s) in the fixed tests, " expChecks " declared")
+    if (scoreDecls == 0) why("the declaration names no single scores: no \"EXPECT: asserts=\" line (" fixedAsserts + 0 " assertion(s) and " fixedBare + 0 " bare score(s) in the fixed tests)")
+    else {
+        if (scoreDecls > 1) why("the score declaration is printed " scoreDecls " times")
+        if (fixedAsserts + 0 != expAsserts) why(fixedAsserts + 0 " assertion(s) in the fixed tests, " expAsserts " declared")
+        if (fixedBare + 0 != expBare) why(fixedBare + 0 " bare score(s) in the fixed tests, " expBare " declared")
+    }
     if (offList != "") why("NOT RUN outside the card-dependent list:" offList)
+    # Every entry names what its NOT RUN stands for, and a run is declared only for a listed test,
+    # once. In test order, so the reasons read the same on every awk.
+    for (n = 1; n <= expTests; n++) {
+        if ((n in listed) && !(n in needsDecl)) why("card-dependent test #" n " names no NEEDS_* token, so a NOT RUN of it could not be judged")
+        if ((n in runsDecl) && !(n in listed)) why("a run is declared for test #" n ", which is not card-dependent")
+        if ((n in runsDecl) && runsDecl[n] > 1) why("the run of test #" n " is declared " runsDecl[n] " times")
+    }
+    # Each listed test that ran is held to its declared run; each NOT RUN is judged by what it
+    # stands for (see the rules above).
+    unjudged = 0; unjudgedList = ""
+    for (n = 1; n <= maxHeader; n++) {
+        if (n in late && !(n in listed)) why("test #" n " changed its check count after its checks began and is not card-dependent")
+        if ((n in listed) && (n in seenHeader) && !(n in notRun)) {
+            if (!(n in runsDecl)) why("card-dependent test #" n " ran, and no \"runs\" line declares its run (declareListedChecks())")
+            else if (listedChecks[n] + 0 < rMin[n] || listedChecks[n] + 0 > rMax[n] || listedAsserts[n] + 0 != rAsserts[n] || listedBare[n] + 0 != rBare[n]) why("card-dependent test #" n " ran " listedChecks[n] + 0 " sub-check(s), " listedAsserts[n] + 0 " assertion(s) and " listedBare[n] + 0 " bare score(s); its declared run is " rMin[n] ".." rMax[n] ", " rAsserts[n] " and " rBare[n])
+        }
+        if (!(n in notRun) || !(n in listed)) continue
+        tok = (n in carried) ? carried[n] : ""
+        if (!(n in needsDecl)) continue
+        if (tok == "" || !inList(tok, needsDecl[n])) { why("test #" n " is NOT RUN for " (tok == "" ? "nothing named" : tok) ", and its declaration names " needsDecl[n]); continue }
+        if (tok in cardHas) { why("test #" n " is NOT RUN for " tok ", which the card is known to have"); continue }
+        if (isCardToken(tok)) {
+            if (!(tok in cardLacks)) { unjudged++; unjudgedList = unjudgedList " " n }
+        } else if (tok == "build") {
+            if (!(n in buildSym)) why("test #" n " is NOT RUN for build and names no build symbol: no \"* PREMISE: test #" n " build=\" line before it")
+            else if (definesRecorded + 0 != 1) why("test #" n " is NOT RUN for build symbol " buildSym[n] ", and the log records no -D set to judge it by (run_test.sh BUILD defines=)")
+            else if (buildSym[n] in defSet) why("test #" n " is NOT RUN for build symbol " buildSym[n] ", which the build defines")
+        } else if (isPremiseToken(tok)) {
+            if (!(n in premised)) why("test #" n " is NOT RUN for " tok " with no premise line before it (\"* PREMISE: test #" n " <name>=<value>\")")
+            else { unjudged++; unjudgedList = unjudgedList " " n }
+        } else { unjudged++; unjudgedList = unjudgedList " " n }
+    }
+    for (t in cardHas) if (t in cardLacks) conflict = conflict " " t
+    if (conflict != "") why("the card line says the card both has and lacks:" conflict)
     if (unattached > 0) why("a NOT RUN line before any test")
     if (met == 0 && mism == 0) why("no EXPECT MET or EXPECT MISMATCH line: the transcript was cut or the framework did not judge")
     if (met > 0 && mism > 0) why("the suite printed both EXPECT MET and EXPECT MISMATCH")
-    print (reasons == "" ? "declared" : "declared-fail"); print reasons
+    print (reasons == "" ? "declared" : "declared-fail"); print reasons; print "unjudged " unjudged unjudgedList
 }
 '
 
-# rv_expect_text <clean log text> -- reads the declaration from _clean_log output (above).
+# rv_expect_text <clean log text> [<log>] -- reads the declaration from _clean_log output (above).
+# The log, when given, is where the build record is read from (rv_build_record): without it no -D
+# set is recorded, and a NOT RUN for a build symbol fails.
 rv_expect_text() {
-    local out first
+    local out first rest unj
     RV_EXP_STATE="none"
     RV_EXP_WHY=""
     RV_EXP_FAIL=0
-    out=$(printf '%s\n' "$1" | LC_ALL=C awk -v undeclFails="$RV_UNDECLARED_FAILS" "$RV_EXPECT_AWK" 2>/dev/null) || out=""
+    RV_EXP_UNJUDGED=0
+    RV_EXP_UNJUDGED_TESTS=""
+    rv_build_record "${2:-}"
+    out=$(printf '%s\n' "$1" | LC_ALL=C awk -v undeclFails="$RV_UNDECLARED_FAILS" -v definesRecorded="$RV_BUILD_DEFINES_RECORDED" -v defines="$RV_BUILD_DEFINES" "$RV_EXPECT_AWK" 2>/dev/null) || out=""
     first="${out%%$'\n'*}"
     case "$first" in
         declared)        RV_EXP_STATE="declared" ;;
@@ -373,27 +527,219 @@ rv_expect_text() {
         *)               RV_EXP_STATE="none" ;;
     esac
     if [[ "$out" == *$'\n'* ]]; then
-        RV_EXP_WHY="${out#*$'\n'}"
+        rest="${out#*$'\n'}"
+        RV_EXP_WHY="${rest%%$'\n'*}"
+        if [[ "$rest" == *$'\n'* ]]; then
+            unj="${rest#*$'\n'}"
+            unj="${unj#unjudged }"
+            RV_EXP_UNJUDGED="${unj%% *}"
+            [[ "$RV_EXP_UNJUDGED" =~ ^[0-9]+$ ]] || RV_EXP_UNJUDGED=0
+            [[ "$unj" == *" "* ]] && RV_EXP_UNJUDGED_TESTS="$(_rv_words "${unj#* }")"
+        fi
     fi
     return 0
 }
 
 # rv_expect <log> -- rv_expect_text on a log file; a log that cannot be read has none.
 rv_expect() {
-    RV_EXP_STATE="none"; RV_EXP_WHY=""; RV_EXP_FAIL=0
+    RV_EXP_STATE="none"; RV_EXP_WHY=""; RV_EXP_FAIL=0; RV_EXP_UNJUDGED=0; RV_EXP_UNJUDGED_TESTS=""
     [[ -n "$1" && -r "$1" ]] || return 0
     _rv_clean "$1"
-    rv_expect_text "$RV_CLEAN_TEXT"
+    rv_expect_text "$RV_CLEAN_TEXT" "$1"
+}
+
+# rv_unjudged_phrase -- prints the words both runners use for the NOT RUN tests rv_expect_text
+# accepted unjudged, e.g. "2 NOT RUN accepted unjudged (test #7, 9)", or nothing when there are none.
+rv_unjudged_phrase() {
+    [[ "${RV_EXP_UNJUDGED:-0}" -gt 0 ]] || return 0
+    if [[ -n "$RV_EXP_UNJUDGED_TESTS" ]]; then
+        printf '%s NOT RUN accepted unjudged (test #%s)' "$RV_EXP_UNJUDGED" "${RV_EXP_UNJUDGED_TESTS// /, }"
+    else
+        printf '%s NOT RUN accepted unjudged' "$RV_EXP_UNJUDGED"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------
+# THE CLOCK (run_test.sh, run_regression.sh)
+# ---------------------------------------------------------------------------------------
+# A build picks its clock with -D SD_TEST_CLK_<MHz> (run_regression.sh --clock passes it); no symbol
+# is 320 MHz. The framework compares the clock the program runs at with RT_CLKFREQ, at the start
+# and again at the end, but both come from the same -D symbols, so a binary built without the
+# symbol the runner meant to pass runs at 320 MHz and reads green to itself. Only the runner knows
+# what it asked for, so run_test.sh records it in the log after the run, beside the binary's md5,
+# with the whole -D set the binary was built with:
+#     [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbol>,<symbol>,...
+# (rv_requested_clock_hz gives the Hz from the -D words, rv_record_build_clock appends the line).
+# THE BUILD LINE IS READ FROM THE LOG ITSELF, anchored at the start of a line, and the last one
+# counts (rv_build_record): run_test.sh appends it with no timestamp after everything the program
+# printed, so a program that prints the same words prints them behind a timestamp and a cog's
+# prefix, and before the real one.
+# The transcript carries the clock the program read, every time it read it:
+#     * CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> ...          the first line of the run
+#     * SUITE STACK: t=<s> ... clkfreq=<Hz> ...           each 5 s tick
+#     * CLOCK END: clkfreq=<Hz> RT_CLKFREQ=<Hz>           just before the totals
+# and the host holds each of them, numbers ungrouped:
+#   with the clock recorded   every clkfreq= and every RT_CLKFREQ= equals it, and a transcript that
+#                             carries the framework's totals or a declaration carries a CLOCK line
+#   with no clock recorded    every clkfreq= equals the RT_CLKFREQ= of the CLOCK line, when there is
+#                             one; and a log that names the binary run_test.sh downloaded (its
+#                             "BINARY md5=" line) and carries no BUILD line fails, clock not recorded:
+#                             with no record the framework would be compared with itself
+#   a whole totals line       needs a CLOCK END line before it, whatever was recorded
+# A transcript with no framework lines and no clock recorded (a diagnostic) is not judged. The two
+# line rules (CLOCK END, clock not recorded) are off while RV_CLOCK_LINES_REQUIRED is 0, which only
+# check_runner_verdicts.sh sets, for a fixture transcript recorded before those lines existed.
+#
+# Sets RV_CLK_FAIL (1 when a rule broke), RV_CLK_WHY (the broken rules, '; ' separated) and
+# RV_CLK_REQUESTED (the Hz the log records, or "").
+RV_CLOCK_LINES_REQUIRED=1
+RV_CLOCK_AWK='
+function ungroup(s) { gsub(/_/, "", s); return s }
+function why(msg) { reasons = reasons (reasons == "" ? "" : "; ") msg }
+function grab(line, key,   s) {
+    if (!match(line, key "[0-9_]+")) return ""
+    s = substr(line, RSTART + length(key), RLENGTH - length(key))
+    return ungroup(s) + 0
+}
+BEGIN { wh = ENVIRON["P_WH"] }
+{
+    line = $0
+    if (index(line, "Tests - Pass:") > 0 || line ~ /^Cog[0-7] +\* EXPECT: tests=/) framework = 1
+    if (line ~ wh) whole = 1
+    if (line ~ /^Cog[0-7] +\* CLOCK: clkfreq=/ || line ~ /^Cog[0-7] +\* CLOCK END: clkfreq=/) {
+        if (line ~ /\* CLOCK: /) clockLines++
+        else clockEndLines++
+        f = grab(line, "clkfreq=")
+        r = grab(line, "RT_CLKFREQ=")
+        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = (line ~ /CLOCK END/ ? "the CLOCK END line" : "the CLOCK line") }
+        if (r != "") { nBuilt++; built[nBuilt] = r }
+    } else if (line ~ /^Cog[0-7] +\* SUITE STACK: t=/ && index(line, " clkfreq=") > 0) {
+        f = grab(line, " clkfreq=")
+        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = "a tick line" }
+    }
+}
+END {
+    if (linesRequired + 0 == 1) {
+        if (binaryRecorded + 0 == 1 && requested == "") why("clock not recorded: the log names the binary run_test.sh downloaded (BINARY md5=) and carries no \"[SYSTEM] run_test.sh BUILD clock_hz=\" line, so nothing says which clock the build asked for")
+        if (whole && clockEndLines == 0) why("the totals line is whole and the transcript prints no \"* CLOCK END:\" line")
+    }
+    want = requested
+    if (want == "") {
+        if (nBuilt == 0) { print (reasons == "" ? "ok" : "fail"); print reasons; exit }
+        want = built[1]
+    } else {
+        want = want + 0
+        for (i = 1; i <= nBuilt; i++) if (built[i] != want) { why("the program was built for RT_CLKFREQ=" built[i] " and the runner asked for " want " Hz"); break }
+        if (framework && clockLines == 0) why("the runner asked for " want " Hz and the transcript prints no \"* CLOCK:\" line")
+    }
+    bad = 0
+    for (i = 1; i <= nSample; i++) if (sample[i] != want) { bad++; if (bad == 1) first = "clkfreq=" sample[i] " on " where[i] }
+    if (bad > 0) why(bad " clock reading(s) differ from " want " Hz, the first " first)
+    print (reasons == "" ? "ok" : "fail"); print reasons
+}
+'
+
+# rv_clock_text <clean log text> [<log>] -- the clock rules above, on _clean_log output. The BUILD
+# and BINARY lines run_test.sh appends are read from the log itself (rv_build_record), never from
+# the cleaned text, where they are glued to whatever line came before them.
+rv_clock_text() {
+    local out first
+    RV_CLK_FAIL=0
+    RV_CLK_WHY=""
+    RV_CLK_REQUESTED=""
+    rv_build_record "${2:-}"
+    RV_CLK_REQUESTED="$RV_BUILD_CLOCK_HZ"
+    out=$(printf '%s\n' "$1" | P_WH="$RV_TOTALS_WHOLE_PATTERN" LC_ALL=C awk -v requested="$RV_CLK_REQUESTED" -v binaryRecorded="$RV_BINARY_RECORDED" -v linesRequired="$RV_CLOCK_LINES_REQUIRED" "$RV_CLOCK_AWK" 2>/dev/null) || out=""
+    first="${out%%$'\n'*}"
+    if [[ "$first" == "fail" ]]; then
+        RV_CLK_FAIL=1
+        RV_CLK_WHY="${out#*$'\n'}"
+    elif [[ "$first" != "ok" ]]; then
+        RV_CLK_FAIL=1
+        RV_CLK_WHY="the clock reader returned nothing"
+    fi
+    return 0
+}
+
+# rv_requested_clock_hz <words> -- prints the clock, in Hz, that the -D words a build is given ask
+# for: the MHz of the one SD_TEST_CLK_<MHz> among them, or 320000000 when there is none. Two clock
+# symbols print nothing, as the framework refuses to compile them. A symbol of a clock the
+# framework's chain does not hold (SD_TEST_CLK_280) still prints the clock it names: such a build
+# runs at 320 MHz, and the clock rules then fail the run instead of passing it at the wrong clock.
+rv_requested_clock_hz() {
+    local w mhz="" n=0
+    for w in $1; do
+        case "$w" in
+            SD_TEST_CLK_[0-9]*) mhz="${w#SD_TEST_CLK_}"; n=$((n + 1)) ;;
+        esac
+    done
+    [[ $n -gt 1 ]] && return 0
+    [[ "$mhz" =~ ^[0-9]+$ ]] || mhz=320
+    printf '%s' "$((mhz * 1000000))"
+}
+
+# rv_record_build_clock <log> <Hz> [<define words>] -- appends the clock the run was built for, and
+# every symbol the define words pass with -D, to its log, where rv_build_record reads them:
+#     [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbol>,<symbol>,...
+# (defines= is empty for a build given no -D). A word after -D that is not a symbol is left out.
+# Nothing is written for an empty Hz, and the clock rules then fail the run as clock not recorded.
+rv_record_build_clock() {
+    local w prev="" defs=""
+    if [[ -n "$1" && -f "$1" && "$2" =~ ^[0-9]+$ ]]; then
+        for w in ${3:-}; do
+            if [[ "$prev" == "-D" && "$w" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                defs="${defs}${defs:+,}$w"
+            fi
+            prev="$w"
+        done
+        echo "[SYSTEM] run_test.sh BUILD clock_hz=$2 defines=$defs" >> "$1"
+    fi
+    return 0
+}
+
+# rv_build_record <log or ""> -- reads what run_test.sh recorded about the build from the log itself:
+# the last line that begins "[SYSTEM] run_test.sh BUILD " (no timestamp: run_test.sh appends it after
+# the run, so a program cannot print one that stands at the start of a line after it), and whether a
+# line begins "[SYSTEM] run_test.sh BINARY md5=". Sets RV_BUILD_RECORDED (1 = a BUILD line),
+# RV_BUILD_CLOCK_HZ (its clock_hz=, or ""), RV_BUILD_DEFINES_RECORDED (1 = it carries defines=),
+# RV_BUILD_DEFINES (those symbols, space separated) and RV_BINARY_RECORDED (1 = a BINARY line).
+rv_build_record() {
+    local line re_hz=' clock_hz=([0-9]+)( |$)' re_def=' defines=([A-Za-z0-9_,]*)( |$)'
+    RV_BUILD_RECORDED=0
+    RV_BUILD_CLOCK_HZ=""
+    RV_BUILD_DEFINES_RECORDED=0
+    RV_BUILD_DEFINES=""
+    RV_BINARY_RECORDED=0
+    [[ -n "$1" && -r "$1" ]] || return 0
+    if LC_ALL=C grep -aq '^\[SYSTEM\] run_test\.sh BINARY md5=' "$1" 2>/dev/null; then
+        RV_BINARY_RECORDED=1
+    fi
+    line="$(LC_ALL=C grep -a '^\[SYSTEM\] run_test\.sh BUILD ' "$1" 2>/dev/null | tail -1)"
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || return 0
+    RV_BUILD_RECORDED=1
+    line=" ${line#\[SYSTEM\] run_test.sh BUILD }"
+    if [[ "$line" =~ $re_hz ]]; then
+        RV_BUILD_CLOCK_HZ="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$line" =~ $re_def ]]; then
+        RV_BUILD_DEFINES_RECORDED=1
+        RV_BUILD_DEFINES="${BASH_REMATCH[1]//,/ }"
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------------------
 # NOT RUN TESTS (run_test.sh, run_regression.sh, run_apparatus.sh)
 # ---------------------------------------------------------------------------------------
-# A test the framework marked NOT RUN (isp_rt_utilities recordNotRun()) could not run because
-# the card under test lacks a capability it needs. It is neither a pass nor a failure, so it
-# never changes an exit code or a row's state -- and it is never silent: run_test.sh prints the
-# count and the tests, the sweep's row carries "<n> not run", and the sweep's verdict lists every
-# one by suite. ShowTestEndCounts() prints one line for them before the totals:
+# A test the framework marked NOT RUN (isp_rt_utilities recordNotRunFor()) could not run because
+# the card under test lacks a capability it needs. It is neither a pass nor a failure, and the
+# count of them changes no exit code or row state -- but it is never silent: run_test.sh prints
+# the count and the tests, the sweep's row carries "<n> not run", and the sweep's verdict lists
+# every one by suite. Whether each NOT RUN was allowed is the declaration's question (THE
+# SUITE'S DECLARATION above): off the card-dependent list, carrying a token other than its
+# entry's, or for a token the card is known to have, it fails the run there.
+# ShowTestEndCounts() prints one line for them before the totals:
 #     * NOT RUN: <n> (test #<a> <b> ...)        the first eight test numbers
 #     * NOT RUN: <n> (test #<a> ... and more)   more than it lists
 # The numbers are a debugger long array (udec_long_array_), so they are separated by spaces;
@@ -831,11 +1177,12 @@ _rv_hang_payload() {
 }
 
 # rv_binary_md5 <log> -- prints the md5 of the binary this run downloaded, from the line run_test.sh
-# appends to the log ("[SYSTEM] run_test.sh BINARY md5=<32 hex>"), or nothing when the log has none.
+# appends to the log ("[SYSTEM] run_test.sh BINARY md5=<32 hex>", at the start of a line, the last
+# one counting, as for the BUILD line), or nothing when the log has none.
 rv_binary_md5() {
     local line re='run_test\.sh BINARY md5=([0-9a-f]{32})'
     [[ -n "$1" && -r "$1" ]] || return 0
-    line="$(LC_ALL=C grep -a 'run_test.sh BINARY md5=' "$1" 2>/dev/null | tail -1)"
+    line="$(LC_ALL=C grep -a '^\[SYSTEM\] run_test\.sh BINARY md5=' "$1" 2>/dev/null | tail -1)"
     if [[ "$line" =~ $re ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
     fi
@@ -856,6 +1203,13 @@ rv_binary_md5() {
 #   RR_EXPECT_WHY        the declaration rules the transcript broke, '; ' separated, or ""
 #   RR_EXPECT_FAIL       1 when it broke any; the row is then fail with "expectation: <why>"
 #   RR_UNDECLARED_LINE   "<suite>: declares no expected counts" for the sweep's UNDECLARED block, or ""
+#   RR_UNJUDGED          NOT RUN tests the host accepted unjudged (rv_expect_text): a card capability the
+#                        card line does not state, or a premise it cannot check; never changes SUITE_STATE
+#   RR_UNJUDGED_NOTE     rv_unjudged_phrase ("2 NOT RUN accepted unjudged (test #7, 9)"), or ""
+#   RR_UNJUDGED_LINE     "<suite>: <note>" for the sweep's NOT RUN ACCEPTED UNJUDGED block, or ""
+#   RR_CLOCK_FAIL        1 when the clock rules broke (rv_clock_text); the row is then fail with
+#                        "clock: <why>"
+#   RR_CLOCK_WHY         those rules, '; ' separated, or ""
 #   RR_TOTALS_CUT        true when the log carries the totals text and no whole totals line (the
 #                        capture ended inside it); no count is read from such a line
 #   RR_INFRA_CAUSE       for an infra row, why: no-log | download-incomplete (rv_exit2_cause), else ""
@@ -898,6 +1252,11 @@ rr_score_suite() {
     RR_EXPECT_WHY=""
     RR_EXPECT_FAIL=0
     RR_UNDECLARED_LINE=""
+    RR_UNJUDGED=0
+    RR_UNJUDGED_NOTE=""
+    RR_UNJUDGED_LINE=""
+    RR_CLOCK_FAIL=0
+    RR_CLOCK_WHY=""
     RR_TOTALS_CUT=false
     RR_INFRA_CAUSE=""
     RR_BINARY_MD5=""
@@ -959,10 +1318,19 @@ rr_score_suite() {
             RR_NOT_RUN_LINE="${name}: ${RR_NOT_RUN_NOTE}"
         fi
         # The suite's declaration, read again from the transcript (see THE SUITE'S DECLARATION).
-        rv_expect_text "$CLEAN_LOG"
+        rv_expect_text "$CLEAN_LOG" "$log"
         RR_EXPECT_STATE="$RV_EXP_STATE"
         RR_EXPECT_WHY="$RV_EXP_WHY"
         RR_EXPECT_FAIL=$RV_EXP_FAIL
+        RR_UNJUDGED=$RV_EXP_UNJUDGED
+        RR_UNJUDGED_NOTE="$(rv_unjudged_phrase)"
+        if [[ -n "$RR_UNJUDGED_NOTE" ]]; then
+            RR_UNJUDGED_LINE="${name}: ${RR_UNJUDGED_NOTE}"
+        fi
+        # The clock, read again from the transcript and the runner's record (see THE CLOCK).
+        rv_clock_text "$CLEAN_LOG" "$log"
+        RR_CLOCK_FAIL=$RV_CLK_FAIL
+        RR_CLOCK_WHY="$RV_CLK_WHY"
     fi
 
     if [[ "$run_exit" -eq 4 ]]; then
@@ -1025,6 +1393,10 @@ rr_score_suite() {
         fi
         if [[ "$RR_EXPECT_STATE" == "undeclared" ]]; then
             RR_UNDECLARED_LINE="${name}: declares no expected counts"
+        fi
+        if [[ "$RR_CLOCK_FAIL" -eq 1 ]]; then
+            SUITE_STATE="fail"
+            SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }clock: ${RR_CLOCK_WHY}"
         fi
     fi
 
@@ -1097,13 +1469,18 @@ _rv_words() {
 }
 
 # The test numbers whose own score line reads FAIL, from _clean_log output. A plain FAIL line is
-# charged to the last "* Test #<n>:" header before it; a re-score line names its test. Prints
-# the numbers ascending, one space between, unique.
+# charged to the last "* Test #<n>:" header before it, or to the test a "SCORES RETURN TO TEST #<n>"
+# line after that header names; a re-score line names its test. Prints the numbers ascending, one
+# space between, unique.
 RV_FAILED_AWK='
 {
     i = index($0, "* Test #")
     if (i > 0) {
         t = substr($0, i + 8)
+        if (match(t, /^[0-9_]+/)) { cur = substr(t, 1, RLENGTH); gsub(/_/, "", cur) }
+    }
+    if ($0 ~ /^Cog[0-7] +SCORES RETURN TO TEST #[0-9_]+/) {
+        t = substr($0, index($0, "TEST #") + 6)
         if (match(t, /^[0-9_]+/)) { cur = substr(t, 1, RLENGTH); gsub(/_/, "", cur) }
     }
     if ($0 ~ /^Cog[0-7] +-> FAIL \(test #[0-9_]+ re-scored/) {
@@ -1246,6 +1623,7 @@ rv_compare_expect() {
 #   AUDIT_FAILED_SUITES[] HANG_LINES[] TERMINAL_ANOMALIES[] INFRA_SUITES[] CLOSING_AUDIT_FAIL
 #   AUDIT_LOG PREFLIGHT_FSCK_FAIL CARD_LEFT_DIRTY FROM_SUITE SUITES_RUN START_INDEX PREFLIGHT
 #   NOT_RUN_LINES[] (may be unset) PLANTED_REFORMATS[] (may be unset) UNDECLARED_LINES[] (may be unset)
+#   UNJUDGED_LINES[] (may be unset) -- "<suite>: <n> NOT RUN accepted unjudged (test #...)" per suite
 #   ROSTER_SUITES and SELECTION_NOTE (both may be unset or empty: a run of the whole roster) -- the
 #   suites in the whole roster, and the option that narrowed this run ("--layer L0", "--only seek")
 #   APPARATUS_STATE and APPARATUS_NOTE (may be unset) -- whether a green apparatus run is recorded
@@ -1257,7 +1635,7 @@ rv_compare_expect() {
 # tests went unproven in its result line, so a certification states what it did not prove on
 # this card.
 rr_final_verdict() {
-    local run_ok=true f _h _s _n _nr_total=0
+    local run_ok=true f _h _s _n _nr_total=0 _uj_total=0
 
     if [[ "$REFORMAT_FAILED" == true ]]; then
         echo -e "  ${RED}ABORTED: card reformat failed — see the block above.${NC}"
@@ -1342,6 +1720,21 @@ rr_final_verdict() {
         done
     fi
 
+    # OF THOSE, THE ONES NO RECORD JUDGED. A NOT RUN of a card capability the card table does not
+    # state for this card, or of a premise the host cannot check (the volume, the card's state, the
+    # clock, a moment of the run), was accepted on the suite's word. Each suite with any is listed,
+    # so a certification on a card the table does not know says how much of its NOT RUN it took
+    # on trust; rows added to the card table move these into the judged ones.
+    if [[ ${#UNJUDGED_LINES[@]} -gt 0 ]]; then
+        for _n in "${UNJUDGED_LINES[@]}"; do
+            [[ "$_n" =~ :\ ([0-9]+)\ NOT\ RUN\ accepted\ unjudged ]] && _uj_total=$((_uj_total + BASH_REMATCH[1]))
+        done
+        echo -e "  ${YELLOW}NOT RUN ACCEPTED UNJUDGED (${_uj_total} test(s) in ${#UNJUDGED_LINES[@]} suite(s)) — neither the card table nor the build record could hold them:${NC}"
+        for _n in "${UNJUDGED_LINES[@]}"; do
+            echo -e "    ${YELLOW}- ${_n}${NC}"
+        done
+    fi
+
     # UNDECLARED IS NEVER LEFT OUT OF THE VERDICT, AND DECIDES IT WHILE RV_UNDECLARED_FAILS IS 1.
     # A suite that declared no expected counts is held to no count: a test never opened, or
     # a check record missing, would not show. Every such suite is listed.
@@ -1368,6 +1761,9 @@ rr_final_verdict() {
     _s=""
     if [[ $_nr_total -gt 0 ]]; then
         _s=", ${_nr_total} test(s) NOT RUN"
+    fi
+    if [[ $_uj_total -gt 0 ]]; then
+        _s="${_s} (${_uj_total} accepted unjudged)"
     fi
     if [[ ${#UNDECLARED_LINES[@]} -gt 0 ]]; then
         _s="${_s}, ${#UNDECLARED_LINES[@]} suite(s) UNDECLARED"

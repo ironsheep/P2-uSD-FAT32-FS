@@ -7,20 +7,76 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
-''   Initializes the SD card (initCardOnly -- never mount) and prints an
-''   identification summary via debug():
+''   Initializes the SD card (initCardOnly -- never mount) and prints an identification summary
+''   with debug(), then the machine-readable lines the catalog tools read. Every line this program
+''   prints, in the order it prints it:
 ''
-''     L1: Samsung SE16G SDHC 14GB [FAT32] SD 3.x rev1.0 SN:4E3300C4 2018/07
-''     L2: Class 6, U0, V0, SPI 25 MHz  [MSWIN4.1]
-''     L3: CSD claims TRAN_SPEED = 50 MHz; cardWarnings() = $00
-''     L4: command-CRC <scan result> (probe=<code>); capabilities=$.., warnings=$..
+''     CLOCK: <sysclk Hz>
+''     init replies: CMD12 $FF, CMD0 tries 1 replies $FFFF_FF01 last $01, probe $0000_0000
+''     init notes: count 0, last cause 0 on CMD0 byte $00, busy waits before a command 0
 ''
-''   followed by the machine-readable catalog key lines SILICON-KEY, CARD-ID
-''   and CATALOG-CARD (see emitCatalogKeys).
+''   Those two lines show what the card said to init. A reply of $FF is no reply at all; "none"
+''   is a step init never reached. Then, when initCardOnly() succeeded (otherwise the line
+''   "initCardOnly() failed: error <n> -- the card is not readable" stands in for all of this):
+''
+''     REG-CID: $xx $xx ... (16 bytes)    printed straight after the CID read, raw, only on SUCCESS
+''     REG-SCR: $xx ... (8 bytes)         likewise
+''     REG-CSD: $xx ... (16 bytes)        likewise
+''     CID-READ: status=<n>               in place of REG-CID when the CID read failed (SCR-READ and
+''     SCR-READ: status=<n>               CSD-READ likewise); the register is not guessed from a
+''     CSD-READ: status=<n>               buffer a failed read left behind
+''     REG-CRC7: cid=<0|1> csd=<0|1|-1>   1 when the register's own CRC7 and end bit match the bytes
+''                                        read, -1 when the CSD was not read; absent without a CID
+''     LAYOUT: lba0=<mbr|vbr|nosig|unread> p1_type=$0C p1_start=$00002000 p1_start_ok=<0|1>
+''     ID-READ: cid=<n> scr=<n> csd=<n> sdstatus=<n> sector0=<n> vbr=<n|skipped> mid_match=<0|1>
+''
+''   The ID-READ numbers are the read statuses (0 is SUCCESS). mid_match says the manufacturer ID
+''   of this read is the one init read.
+''
+''     L1: MID $03 (vendor guess: SanDisk) SE16G SDHC claimed 14GB [FAT32] SD 3.x rev1.0 SN:$4E33_00C4 2018/07
+''     L2: Class 6, U0, V0, SPI 25000 kHz  [MSWIN4.1]
+''     L3: CSD claims TRAN_SPEED = 50 MHz (raw $5A); cardWarnings() = $00
+''     L4: command-CRC ENFORCES (probe=1); capabilities=$08, warnings=$00
+''       CRC-SCAN: probe=1 verdict=ENFORCES caps=$08 warnings=$00
+''       SILICON-KEY: $03_SE16G_1.0
+''       CARD-ID: $03_SE16G_1.0_4E3300C4_201807
+''     CATALOG-CARD: tool=card_identify drv=<version> mid=$03 pnm=SE16G prv=1.0 psn=$4E3300C4 mdt=2018/7
+''                   sysclk=<Hz> spi_hz=<Hz> oid=SD pnm_hex=<10 digits> csd_sectors=<n> csd_status=<n>
+''                   cid_crc7=<0|1> mdt_ok=<0|1>          (one line)
+''
+''   The manufacturer ID is a vendor GUESS, printed beside the ID and never keyed on. The size is
+''   what the CSD CLAIMS: "claimed unknown, CSD unread" stands in when it was not read. L1 carries
+''   "crc7-BAD" or "date-INVALID" ahead of SN: when the CID's CRC7 does not match or its date is
+''   not a month of 1 to 12 with the reserved bits clear. L3 reads "CSD unread" in place of the
+''   claim when the CSD was not read. A reserved SD Status or SCR value prints "reserved".
+''   The product name and OEM id in every line are sanitized: printable ASCII other than space
+''   and "_" passes, any other byte becomes "?" (an empty name is "-"); pnm_hex carries the
+''   five bytes exactly. L1 and every key line below it are WITHHELD when the CID read failed.
+''
+''     IDENTIFY-RESULT: answers=<0|1> init_status=<n>   answers is 1 only when L1 was printed
+''     recovery: state 0 runs 0 rung reached 0 recovered at 0 in 0 ms, L2 saw 0, L5 0
+''     STOP: status=<n> crc_on_after_stop=<0|1>         what stop() returned, and whether the driver
+''                                                      still believes the card checks command CRC
+''     instrument ok                                    or: instrument BROKEN: <reason>
+''     END_SESSION
+''
+''   The last two judge the instrument and never the card: the system clock is the one this
+''   program asks for, the CRC7 routine reproduces the CMD0 and CMD8 check values, no machine line
+''   reached the line buffer cap (a line that did is followed by IDENTIFY-TRUNCATED and must not
+''   be harvested), the product name and OEM id are clean, and REG-CID was printed when the CID
+''   was read.
+''
+''   READ-ONLY, WITH THREE CAVEATS. Every call this program makes reads: registers, SD Status and
+''   two sectors. Inside initCardOnly() the driver does more, and a card in a bad state is
+''   touched by it. (1) The command-CRC probe sends CMD59 and one deliberately wrong command.
+''   (2) When no CMD0 is answered idle, the recovery ladder runs, and its rungs can send CMD12,
+''   a $FD stop token, and a 512-byte $FF block with a bad CRC; a card that checks write CRC
+''   refuses that block, and one that does not may store it. (3) stop() sends CMD0, which ends any
+''   programming a card was still doing, so a card left mid-write can have the write abandoned.
 ''
 ''   Usage: ./run_test.sh ../src/UTILS/SD_card_identify.spin2
 ''
@@ -45,12 +101,29 @@ CON
     SD_SCK  = 61
 #endif
 
+    ' Machine-line buffer. A line that reaches the cap is reported, never passed quietly.
+    KEYBUF_LEN      = 256
+
+    SECTOR_BYTES    = 512
+    CID_BYTES       = 16
+    SCR_BYTES       = 8
+    CSD_BYTES       = 16
+    SDST_BYTES      = 64
+
+    ' What sector 0 turned out to be.
+    LBA0_UNREAD     = 0
+    LBA0_NOSIG      = 1
+    LBA0_VBR        = 2
+    LBA0_MBR        = 3
+
+    ' CRC7 check values: the check byte of CMD0 (arg 0) and CMD8 (arg $1AA) is the CRC7 << 1 | 1.
+    CRC7_CMD0_VALUE = $4A
+    CRC7_CMD8_VALUE = $43
+
 ' Enable register access for CID/SCR/SD Status reads.
 ' SD_INCLUDE_HEALTH is here for ONE method: getCommandCRCProbe(). It carries the CRCP_*
 ' verdict that is the whole point of the CRC scan below -- cardCapabilities() alone
 ' cannot distinguish a card that ENFORCES from one that merely accepted CMD59.
-' It was SD_INCLUDE_DEBUG until the gate-tier reshape; HEALTH is the tier for a reading
-' a SHIPPED utility takes about the card in front of it, and DEBUG is now ours alone.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
@@ -71,62 +144,91 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"                    ' machine-readable key lines (see emitCatalogKeys)
+    ids   : "isp_card_ids"                       ' the register CRC-7 and the vendor table
 
 DAT
 
-    ' Line buffer for the machine-readable key lines. Built with sFormatStr
-    ' rather than debug()'s formatters -- see emitCatalogKeys for why.
-    keyBuf        BYTE    0[160]
-    pnmKey        BYTE    0[8]
+    ' Line buffer for the machine-readable lines. Built with sFormatStr rather than debug()'s
+    ' formatters -- see emitCatalogKeys for why.
+    keyBuf        BYTE    0[KEYBUF_LEN]
+    pnmKey        BYTE    0[8]                 ' product name, sanitized and trimmed
+    oidKey        BYTE    0[4]                 ' OEM id, sanitized and trimmed
 
-    ' Sector buffer for MBR/VBR reads
-    sect_buf      BYTE    0[512]
+    ' Register buffers, zeroed before every read
+    cid_buf       BYTE    0[CID_BYTES]
+    scr_buf       BYTE    0[SCR_BYTES]
+    csd_buf       BYTE    0[CSD_BYTES]
+    sdst_buf      BYTE    0[SDST_BYTES]
 
-    ' SD Status buffer (ACMD13 - 64 bytes)
-    sdst_buf      BYTE    0[64]
+    ' Sector buffer for the MBR and boot-sector reads
+    sect_buf      BYTE    0[SECTOR_BYTES]
 
     ' Parsed field buffers
-    oemBuf        BYTE    0[9]         ' OEM name (8 chars + null)
+    oemBuf        BYTE    0[9]                 ' OEM name (8 chars + null)
+    mdtBuf        BYTE    0[8]                 ' manufacturing date, "2021/09"
 
-    ' Manufacturing date display string buffer (e.g., "2021/09")
-    mdtBuf        BYTE    0[8]
+    ' Text scratch, each rewritten before it is printed
+    txtA          BYTE    0[12]
+    txtB          BYTE    0[12]
+    vbrTxt        BYTE    0[12]
+    sizeTxt       BYTE    0[40]
+    clsTxt        BYTE    0[24]
+    uhsTxt        BYTE    0[16]
+    vidTxt        BYTE    0[16]
+    flagTxt       BYTE    0[32]
+    emptyStr      BYTE    0
 
-    ' Manufacturer lookup table (MID byte, then name string, null-terminated)
-    midTable      BYTE    $00, "Gigastone", 0
-                  BYTE    $01, "Panasonic", 0
-                  BYTE    $02, "Toshiba", 0
-                  BYTE    $03, "SanDisk", 0
-                  BYTE    $12, "Gigastone OEM", 0     ' was missing here while SD_card_characterize knew it
-                  BYTE    $1B, "Samsung", 0
-                  BYTE    $1D, "AData", 0
-                  BYTE    $27, "Phison", 0
-                  BYTE    $28, "Lexar", 0
-                  BYTE    $41, "Kingston", 0
-                  BYTE    $74, "Transcend", 0
-                  BYTE    $82, "Sony", 0
-                  BYTE    $9F, "SharedOEM", 0
-                  BYTE    $AD, "Longsys/Lexar", 0
-                  BYTE    $FE, "PNY OEM", 0
-                  BYTE    $FF             ' end sentinel
+    ' CRC7 check vectors for the self-check
+    cmd0_vec      BYTE    $40, 0, 0, 0, 0
+    cmd8_vec      BYTE    $48, 0, 0, $01, $AA
+
+    ' Read statuses, and what the reads showed
+    cidSt         LONG    0
+    scrSt         LONG    0
+    csdSt         LONG    0
+    sdstSt        LONG    0
+    s0St          LONG    0
+    vbrSt         LONG    0
+    vbrTried      LONG    0
+    midMatch      LONG    0
+    cidCrcMatch   LONG    0                     ' 1 when the CID read matches its own CRC7 and end bit; set by readRegisters()
+    lba0Kind      LONG    LBA0_UNREAD
+    p1Type        LONG    0
+    p1Start       LONG    0
+    p1StartOk     LONG    0
+    csdSectors    LONG    0
+    fsPtr         LONG    0
+
+    ' Self-check state
+    truncSeen     LONG    0                    ' a machine line reached the buffer cap
+    regCidEmitted LONG    0                    ' REG-CID was printed
+    nameBad       LONG    0                    ' the sanitizer let a byte through that it must not
 
     ' Card type strings
     ctSDSC        BYTE    "SDSC", 0
     ctSDHC        BYTE    "SDHC", 0
     ctSDXC        BYTE    "SDXC", 0
+    ctUnsized     BYTE    "SDHC/SDXC", 0
 
     ' Filesystem type strings
     fsFAT12       BYTE    "FAT12", 0
     fsFAT16       BYTE    "FAT16", 0
     fsFAT32       BYTE    "FAT32", 0
+    fsFAT32Hid    BYTE    "FAT32-hidden", 0
+    fsFAT32Q      BYTE    "FAT32?", 0
     fsExFAT       BYTE    "exFAT", 0
+    fsNTFS        BYTE    "NTFS", 0
     fsLinux       BYTE    "Linux", 0
     fsGPT         BYTE    "GPT", 0
     fsEmpty       BYTE    "Empty", 0
+    fsUnread      BYTE    "Unread", 0
     fsUnknown     BYTE    "???", 0
 
 
-PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits
+PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits, answers, stopStatus, crcOn
 '' Initialize the SD card (no mount) and display its identification summary.
+
+    emitClockLine()
 
     ' ARRIVAL PROTOCOL: initCardOnly(), never mount().
     '
@@ -139,17 +241,21 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     ' DOCs/cards/CATALOG-PROCEDURE.md, Arrival protocol.
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ' What the card said to init, read before anything else talks to it: the reply to the CMD12
-    ' init sends first, and to each CMD0 ($FF is no reply), so a card that will not come up
-    ' shows what it answered; then the last thing the driver noted in the card's traffic during
-    ' init (a byte it passed over, say), and how many there were, so a card in step shows none.
+    ' init sends first, and to each CMD0 ($FF is no reply, none is a step init never reached), so
+    ' a card that will not come up shows what it answered; then the last thing the driver noted
+    ' in the card's traffic during init (a byte it passed over, say), and how many there were,
+    ' so a card in step shows none.
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
-    debug("init replies: CMD12 ", uhex_byte_(cmd12R1), ", CMD0 tries ", udec_(cmd0Tries), " replies ", uhex_long_(cmd0R1s), " last ", uhex_byte_(cmd0Last), ", probe ", uhex_long_(sd.getLastInitProbe()))
+    debug("init replies: CMD12 ", zstr_(byteOrNone(@txtA, cmd12R1)), ", CMD0 tries ", udec_(cmd0Tries), " replies ", uhex_long_(cmd0R1s), " last ", zstr_(byteOrNone(@txtB, cmd0Last)), ", probe ", uhex_long_(sd.getLastInitProbe()))
     cause, op, value, faults, waits := sd.getLastReplyFault()
     debug("init notes: count ", udec_(faults), ", last cause ", udec_(cause), " on CMD", sdec_(op), " byte ", uhex_byte_(value), ", busy waits before a command ", udec_(waits))
+    answers := FALSE
     if status < 0
         debug("initCardOnly() failed: error ", sdec_(status), " -- the card is not readable")
     else
-        displayCardID()
+        answers := displayCardID()
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"IDENTIFY-RESULT: answers=%d init_status=%d", (answers <> 0) ? 1 : 0, status)
+    emitRow()
     ' What the driver's recovery ladder did during this init and the reads above: init runs it
     ' when no CMD0 is answered idle, and a call runs it when an earlier reply left the card's
     ' state unknown, so a card in step shows runs 0. A card that does not come up shows how far
@@ -157,73 +263,188 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
     debug("recovery: state ", udec_(state), " runs ", udec_(runs), " rung reached ", udec_(rungReached), " recovered at ", udec_(rungRecovered), " in ", udec_(elapsedMs), " ms, L2 saw ", udec_(l2Seen), ", L5 ", udec_(l5Block))
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
-    ' both paths; stop() is safe when the worker never started.
-    sd.stop()
+    ' both paths; stop() is safe when the worker never started. Its status and the CRC mode it
+    ' handed the card back in are printed: a card left checking command CRC fails the next
+    ' firmware's placeholder CRCs.
+    stopStatus := sd.stop()
+    crcOn := sd.commandCRCChecking()
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, (crcOn <> 0) ? 1 : 0)
+    emitRow()
+    emitVerdict()
+    ' Let the debug output drain before END_SESSION ends the capture: without it the closing
+    ' lines are cut off mid-line and the transcript is truncated.
     waitms(300)
     debug("END_SESSION")
 
 
-PRI displayCardID() | sd.cid_t cid, sd.scr_t scr, ...
-                       ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
-                       pnm[2], p_mfr, p_type, p_spec, p_fs, ...
-                       sdstOk, speedClass, uhsGrade, videoClass, p_mdt
-' Read card registers and display the identification summary lines L1-L3,
-' then emit the machine-readable catalog key lines.
+PRI byteOrNone(p_dst, value) : p_text
+' A reply byte as "$xx", or "none" for a negative value (a step the driver never reached).
+'
+' @param p_dst - Pointer to a buffer of at least 12 bytes
+' @param value - The reply byte, or a negative number for none
+' @returns p_text - p_dst, holding the text
 
-    sd.readCIDRaw(@cid)
-    sd.readSCRRaw(@scr)
+    p_text := p_dst
+    if value < 0
+        fmt.sFormatStr0(p_dst, 12, @"none")
+    else
+        fmt.sFormatStr1(p_dst, 12, @"$%.2x", value & $FF)
+
+
+PRI displayCardID() : answers | ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
+                                p_mfr, p_type, p_spec, p_mdt, mid, prv, ...
+                                cidCrcOk, dateOk, tranByte
+' Read card registers and the boot sectors, and display the identification lines L1-L4, then
+' emit the machine-readable catalog key lines.
+'
+' *** A READ THAT FAILED PRINTS NO REGISTER. *** The driver copies the bytes it received into
+' the caller's buffer before it checks their CRC, so a read that failed leaves corrupt bytes or
+' zeros there, and zeros read as a real card with serial number 0. Every status is checked; a
+' failed CID read withholds L1 and every key line.
+'
+' @returns answers - TRUE when the CID was read and L1 was printed
+' @local ocr - The cached OCR
+' @local sizeMB - Claimed capacity in MB
+' @local spiHz - The settled SPI clock
+' @local psn - CID product serial number
+' @local mdtYear - Manufacture year
+' @local mdtMonth - Manufacture month
+' @local p_mfr - Vendor-guess string
+' @local p_type - Card type string
+' @local p_spec - SD version string
+' @local p_mdt - Date string
+' @local mid - CID manufacturer ID
+' @local prv - CID product revision
+' @local cidCrcOk - 1 when the CID's CRC7 and end bit match
+' @local dateOk - 1 when the CID date is valid
+' @local tranByte - The CSD TRAN_SPEED byte
+
+    readRegisters()
     ocr := sd.getOCR()
-    sizeMB := sd.cardSizeSectors() +/ 2048                                      ' unsigned: 1 TB and over is 2^31 sectors and over
     spiHz := sd.getSPIFrequency()
 
-    ' Parse CID fields
-    bytemove(@pnm, @cid.pnm, 5)
-    BYTE[@pnm + 5] := 0
+    csdSectors := 0
+    if csdSt == sd.SUCCESS
+        csdSectors := csdSectorCount(@csd_buf)
+    sizeMB := csdSectors +/ 2048                                                ' unsigned: 1 TB and over is 2^31 sectors and over
+    detectLayout()
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"LAYOUT: lba0=%s p1_type=$%.2x p1_start=$%.8x p1_start_ok=%d", ...
+        lba0Name(), p1Type, p1Start, p1StartOk ? 1 : 0)
+    emitRow()
 
-    psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
-
-    mdtYear := 2000 + ((cid.mdt[0] & $0F) << 4) + ((cid.mdt[1] >> 4) & $0F)
-    mdtMonth := cid.mdt[1] & $0F
-
-    ' Look up display strings
-    p_mfr := lookupMID(cid.mid)
-    p_type := getCardType(ocr, sizeMB)
-    p_spec := getSDSpecVersion(@scr)
-    p_fs := detectFilesystem()
-    readOEMName()
-
-    ' Read SD Status (ACMD13) for speed class info
-    sdstOk := sd.readSDStatusRaw(@sdst_buf)
-    if sdstOk == sd.SUCCESS
-        speedClass := decodeSpeedClass(sdst_buf[8])
-        uhsGrade := sdst_buf[14] >> 4
-        videoClass := sdst_buf[15]
+    ' One line for every read status, so a missing register is never read as a quiet one.
+    if vbrTried
+        fmt.sFormatStr1(@vbrTxt, 12, @"%d", vbrSt)
     else
-        speedClass := 0
-        uhsGrade := 0
-        videoClass := 0
+        fmt.sFormatStr0(@vbrTxt, 12, @"skipped")
+    fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"ID-READ: cid=%d scr=%d csd=%d sdstatus=%d sector0=%d vbr=%s mid_match=%d", ...
+        cidSt, scrSt, csdSt, sdstSt, s0St, @vbrTxt, midMatch)
+    emitRow()
 
-    ' Line 1: identity
-    p_mdt := formatMDT(mdtYear, mdtMonth)
-    if sizeMB < 1024
-        debug("L1: ", zstr_(p_mfr), " ", zstr_(@pnm), " ", zstr_(p_type), " ", udec_(sizeMB), "MB [", zstr_(p_fs), "] ", zstr_(p_spec), " rev", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F), " SN:", uhex_long_(psn), " ", zstr_(p_mdt))
+    ' Line 1: identity, only from a CID that was read
+    if cidSt == sd.SUCCESS
+        mid := cid_buf[0]
+        prv := cid_buf[8]
+        psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
+        mdtYear := 2000 + ((cid_buf[13] & $0F) << 4) + ((cid_buf[14] >> 4) & $0F)
+        mdtMonth := cid_buf[14] & $0F
+        dateOk := (((cid_buf[13] >> 4) == 0) AND (mdtMonth >= 1) AND (mdtMonth <= 12)) ? 1 : 0
+        cidCrcOk := cidCrcMatch                                                 ' already checked when the CID was read
+        sanitizeName(@pnmKey, @cid_buf + 3, 5)
+        sanitizeName(@oidKey, @cid_buf + 1, 2)
+
+        p_mfr := ids.vendorGuess(mid)
+        p_type := getCardType(ocr, csdSectors <> 0)
+        p_spec := (scrSt == sd.SUCCESS) ? getSDSpecVersion(@scr_buf) : @"SD ?"
+        p_mdt := formatMDT(mdtYear, mdtMonth)
+        fmt.sFormatStr2(@flagTxt, 32, @"%s%s", (cidCrcOk == 0) ? @" crc7-BAD" : @emptyStr, (dateOk == 0) ? @" date-INVALID" : @emptyStr)
+        debug("L1: MID ", uhex_byte_(mid), " (vendor guess: ", zstr_(p_mfr), ") ", zstr_(@pnmKey), " ", zstr_(p_type), " claimed ", zstr_(sizeText(sizeMB)), " [", zstr_(fsPtr), "] ", zstr_(p_spec), " rev", udec_(prv >> 4), ".", udec_(prv & $0F), zstr_(@flagTxt), " SN:", uhex_long_(psn), " ", zstr_(p_mdt))
     else
-        debug("L1: ", zstr_(p_mfr), " ", zstr_(@pnm), " ", zstr_(p_type), " ", udec_(sizeMB / 1024), "GB [", zstr_(p_fs), "] ", zstr_(p_spec), " rev", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F), " SN:", uhex_long_(psn), " ", zstr_(p_mdt))
+        debug("CID unreadable: L1 and the catalog key lines are withheld")
 
     ' Line 2: performance + OEM
-    if sdstOk == sd.SUCCESS
-        debug("L2: Class ", udec_(speedClass), ", U", udec_(uhsGrade), ", V", udec_(videoClass), ", SPI ", udec_(spiHz / 1_000_000), " MHz  [", zstr_(@oemBuf), "]")
+    if sdstSt == sd.SUCCESS
+        speedClassText(sdst_buf[8])
+        uhsGradeText(sdst_buf[14] >> 4)
+        videoClassText(sdst_buf[15])
+        debug("L2: ", zstr_(@clsTxt), ", ", zstr_(@uhsTxt), ", ", zstr_(@vidTxt), ", SPI ", udec_((spiHz + 500) / 1000), " kHz  [", zstr_(@oemBuf), "]")
     else
-        debug("L2: SPI ", udec_(spiHz / 1_000_000), " MHz  [", zstr_(@oemBuf), "]  (ACMD13 unavailable)")
+        debug("L2: SPI ", udec_((spiHz + 500) / 1000), " kHz  [", zstr_(@oemBuf), "]  (ACMD13 unavailable)")
 
-    ' Line 3: CSD claim + driver warning flags (for analysis)
-    debug("L3: CSD claims TRAN_SPEED = ", udec_(sd.getCardMaxSpeed() / 1_000_000), " MHz; cardWarnings() = ", uhex_byte_(sd.cardWarnings()))
+    ' Line 3: CSD claim + driver warning flags (for analysis). The claim is read from the CSD
+    ' this program read; the driver's own copy would hold its default when init could not read one.
+    if csdSt == sd.SUCCESS
+        tranByte := csd_buf[3]
+        debug("L3: CSD claims TRAN_SPEED = ", udec_(csdTranHz(tranByte) / 1_000_000), " MHz (raw ", uhex_byte_(tranByte), zstr_(csdTranNote(tranByte)), "); cardWarnings() = ", uhex_byte_(sd.cardWarnings()))
+    else
+        debug("L3: CSD unread; cardWarnings() = ", uhex_byte_(sd.cardWarnings()))
 
     ' Line 4: the command-CRC scan. FREE -- probeCommandCrc() already ran
     ' inside initCardOnly(), so this reads three getters and seats no extra card.
     emitCrcScan()
 
-    emitCatalogKeys(cid.mid, cid.prv, psn, mdtYear, mdtMonth, spiHz, @pnm)
+    if cidSt == sd.SUCCESS
+        emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, cidCrcOk, dateOk)
+        answers := TRUE
+
+
+PRI readRegisters() | csdCrcOk
+' Read the CID, SCR, CSD and SD Status, each into a zeroed buffer, and print each register that
+' was read as a REG- line straight after its read. A failed read prints NAME-READ: status=<n>
+' and no REG- line, because a REG- line is stored by the catalog as a register.
+'
+' @local csdCrcOk - 1 when the CSD's CRC7 and end bit match, -1 when it was not read
+
+    bytefill(@cid_buf, 0, CID_BYTES)
+    bytefill(@scr_buf, 0, SCR_BYTES)
+    bytefill(@csd_buf, 0, CSD_BYTES)
+    bytefill(@sdst_buf, 0, SDST_BYTES)
+
+    cidSt := sd.readCIDRaw(@cid_buf)
+    if cidSt == sd.SUCCESS
+        emitRegHex(@"CID", @cid_buf, CID_BYTES)
+        midMatch := (sd.getManufacturerID() == cid_buf[0]) ? 1 : 0
+    else
+        midMatch := 0
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CID-READ: status=%d", cidSt)
+        emitRow()
+
+    scrSt := sd.readSCRRaw(@scr_buf)
+    if scrSt == sd.SUCCESS
+        emitRegHex(@"SCR", @scr_buf, SCR_BYTES)
+    else
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"SCR-READ: status=%d", scrSt)
+        emitRow()
+
+    csdSt := sd.readCSDRaw(@csd_buf)
+    if csdSt == sd.SUCCESS
+        emitRegHex(@"CSD", @csd_buf, CSD_BYTES)
+    else
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CSD-READ: status=%d", csdSt)
+        emitRow()
+
+    ' Whether each register carries a CRC7 and end bit that match the bytes read. This is the
+    ' register's own check, and the only one a card that sends placeholder data CRCs leaves.
+    if cidSt == sd.SUCCESS
+        csdCrcOk := -1
+        if csdSt == sd.SUCCESS
+            csdCrcOk := crcMatches(@csd_buf) ? 1 : 0
+        cidCrcMatch := crcMatches(@cid_buf) ? 1 : 0
+        fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"REG-CRC7: cid=%d csd=%d", cidCrcMatch, csdCrcOk)
+        emitRow()
+
+    ' SD Status (ACMD13) for the speed class
+    sdstSt := sd.readSDStatusRaw(@sdst_buf)
+
+
+PRI crcMatches(p_reg) : bOk
+' A 16-byte register's CRC7 (the top seven bits of its byte 15) matches its first 15 bytes, and
+' its end bit (bit 0 of byte 15) is 1.
+'
+' @param p_reg - Pointer to the 16 register bytes
+' @returns bOk - TRUE when both hold
+
+    bOk := (ids.crc7(p_reg, 15) == (BYTE[p_reg][15] >> 1)) AND ((BYTE[p_reg][15] & 1) == 1)
 
 
 PRI emitCrcScan() | code, caps, warns
@@ -258,9 +479,9 @@ PRI emitCrcScan() | code, caps, warns
 
     ' Machine-readable, same discipline as emitCatalogKeys: plain string, no debug()
     ' formatters, so no digit grouping can corrupt a numeric field for the harvester.
-    fmt.sFormatStr4(@keyBuf, 160, @"  CRC-SCAN: probe=%d verdict=%s caps=$%.2x warnings=$%.2x", ...
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CRC-SCAN: probe=%d verdict=%s caps=$%.2x warnings=$%.2x", ...
         code, crcProbeName(code), caps, warns)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
 PRI crcProbeName(code) : p_name
 ' Name a CRCP_* verdict. Every code gets a distinct spelling: collapsing any two of them
@@ -280,7 +501,74 @@ PRI crcProbeName(code) : p_name
         sd.CRCP_NO_RESTORE:    p_name := @"NO-RESTORE"
         other:                 p_name := @"UNKNOWN-unrecognized"
 
-PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, p_pnm) | nLen
+
+PRI emitRow() | lineLen
+' Emit keyBuf as one machine line, and REFUSE to let a truncation pass quietly.
+'
+' sFormatStr stops at maxLen and says nothing. A silently short line is worse than a missing
+' one: the harvester cannot tell a cut-off "csd_sectors=12" from a measured "csd_sectors=1".
+' So any line that reaches the cap is reported as a defect in its own right.
+'
+' *** THE debug() BELOW IS THE ONE THAT ACTUALLY PRINTS. *** Routing it through emitRow()
+' would recurse without end.
+'
+' @local lineLen - Characters in the line
+
+    lineLen := strsize(@keyBuf)
+    debug(zstr_(@keyBuf))
+    if lineLen >= KEYBUF_LEN - 1
+        truncSeen := TRUE
+        debug("IDENTIFY-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE LINE ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
+
+
+PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
+' Dump a register as raw hex, in the form a card record wants: "  REG-NAME: $xx $xx ...".
+'
+' @param p_label - Pointer to the register name
+' @param p_bytes - Pointer to the register bytes
+' @param byteCnt - How many bytes to print
+' @local nLen - Characters placed
+' @local idx - Byte index
+
+    nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"  REG-%s:", p_label)
+    repeat idx from 0 to byteCnt - 1
+        nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
+    emitRow()
+    if strcomp(p_label, @"CID")
+        regCidEmitted := TRUE
+
+
+PRI emitClockLine()
+' The system clock this program ran at, as the first line of its transcript.
+
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
+    emitRow()
+
+
+PRI emitVerdict() | p_reason
+' The one self-check line. It judges the instrument and never the card.
+'
+' @local p_reason - Why the instrument is broken, or 0
+
+    p_reason := 0
+    if clkfreq <> _CLKFREQ
+        p_reason := @"clock is not the one this program asks for"
+    elseif ids.crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or ids.crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
+        p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
+    elseif truncSeen
+        p_reason := @"a machine line reached the buffer cap"
+    elseif nameBad
+        p_reason := @"the product name or OEM id sanitizer passed a byte it must not"
+    elseif cidSt == sd.SUCCESS and not regCidEmitted
+        p_reason := @"the CID was read and no REG-CID line was printed"
+
+    if p_reason == 0
+        debug("instrument ok")
+    else
+        debug("instrument BROKEN: ", zstr_(p_reason))
+
+
+PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, cidCrcOk, dateOk) | nLen
 ' Emit the catalog's machine-readable key lines.
 '
 ' WHY THESE ARE BUILT AS STRINGS, not printed with debug()'s formatters
@@ -300,142 +588,379 @@ PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, p_pnm) | nLen
 ' Format follows src/DEMO/SD_demo_shell.spin2: %.2x / %.8x are exact-width hex
 ' with no sigil, %d is a plain integer, %.2d zero-pads the month.
 '
+' The product name in the keys is the sanitized pnmKey (see sanitizeName), so a space, an
+' underscore or a control byte in a card's name cannot split a key or a field; pnm_hex carries
+' the five raw bytes for the host to decode the name exactly.
+'
 ' @param mid - CID manufacturer ID byte
 ' @param prv - CID product revision byte (packed major/minor nibbles)
 ' @param psn - CID product serial number
 ' @param mdtYear - Manufacture year
 ' @param mdtMonth - Manufacture month
 ' @param spiHz - Settled SPI clock
-' @param p_pnm - Pointer to the 5-character product name
-' @local nLen - Characters placed by the first format call, for appending
+' @param cidCrcOk - 1 when the CID's CRC7 and end bit match
+' @param dateOk - 1 when the CID date is valid
+' @local nLen - Characters placed so far, for appending
 
-    ' The PNM is space-padded in the CID ("ASTC "), and a trailing space inside a
-    ' key would make two spellings of one card. Trim a copy for key use only.
-    bytemove(@pnmKey, p_pnm, 5)
-    pnmKey[5] := 0
-    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
-        pnmKey[strsize(@pnmKey) - 1] := 0
-
-    fmt.sFormatStr4(@keyBuf, 160, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
         mid, @pnmKey, prv >> 4, prv & $0F)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
-    nLen := fmt.sFormatStr4(@keyBuf, 160, @"  CARD-ID: $%.2x_%s_%d.%d", ...
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CARD-ID: $%.2x_%s_%d.%d", ...
         mid, @pnmKey, prv >> 4, prv & $0F)
-    fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 160 - nLen, @"_%.8x_%d%.2d", ...
+    fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @"_%.8x_%d%.2d", ...
         psn, mdtYear, mdtMonth)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
-    nLen := fmt.sFormatStr5(@keyBuf, 160, @"CATALOG-CARD: tool=card_identify drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+    nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_identify drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
         sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
-    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 160 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
+    nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
         psn, mdtYear, mdtMonth, clkfreq, spiHz)
-    debug(zstr_(@keyBuf))
+    nLen += fmt.sFormatStr6(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" oid=%s pnm_hex=%.2x%.2x%.2x%.2x%.2x", ...
+        @oidKey, cid_buf[3], cid_buf[4], cid_buf[5], cid_buf[6], cid_buf[7])
+    fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" csd_sectors=%u csd_status=%d cid_crc7=%d mdt_ok=%d", ...
+        csdSectors, csdSt, cidCrcOk, dateOk)
+    emitRow()
 
-PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | sdSpec, spec3, spec4, specX
-' Decode SD spec version from SCR register.
 
+PRI sanitizeName(p_dst, p_src, byteCnt) | len, idx, ch
+' Copy a CID text field (the product name or the OEM id) for use in a key and a display line.
+'
+' The field is space- or NUL-padded in the CID, and a trailing space inside a key would make two
+' spellings of one card, so the padding is cut first. Of what is left, printable ASCII other than
+' space and "_" passes; any other byte becomes "?". A space would end a key=value field and "_"
+' separates the parts of a key. A field that is all padding is "-", never empty, because an
+' empty value drops the field from a key=value line. nameBad is set if a byte that must not be
+' there gets through, which the self-check reports.
+'
+' @param p_dst - Pointer to a buffer of at least byteCnt + 1 bytes
+' @param p_src - Pointer to the field in the CID
+' @param byteCnt - Bytes in the field
+' @local len - Bytes kept after the padding is cut
+' @local idx - Byte index
+' @local ch - The byte under test
+
+    len := byteCnt
+    repeat
+        if len == 0
+            quit
+        ch := BYTE[p_src][len - 1]
+        if ch <> 0 and ch <> " "
+            quit
+        len--
+
+    if len == 0
+        BYTE[p_dst][0] := "-"
+        len := 1
+    else
+        repeat idx from 0 to len - 1
+            ch := BYTE[p_src][idx]
+            if ch >= $21 and ch <= $7E and ch <> "_"
+                BYTE[p_dst][idx] := ch
+            else
+                BYTE[p_dst][idx] := "?"
+    BYTE[p_dst][len] := 0
+
+    repeat idx from 0 to len - 1
+        ch := BYTE[p_dst][idx]
+        if ch < $21 or ch > $7E or ch == "_"
+            nameBad := TRUE
+
+
+PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | scrStruct, sdSpec, spec3, spec4, specX
+' Decode the SD Physical Layer version from the SCR register (Physical Layer Table 5-19).
+' A combination the table does not define reads "SD reserved".
+
+    scrStruct := (p_scr.sdSpec >> 4) & $0F
     sdSpec := p_scr.sdSpec & $0F
     spec3 := (p_scr.sdSpec3Ext >> 7) & 1
     spec4 := (p_scr.sdSpec3Ext >> 2) & 1
     specX := ((p_scr.sdSpec3Ext & $03) << 2) | ((p_scr.sdSpecXLo >> 6) & $03)
 
-    ' Physical Layer Table 5-19: a non-zero SD_SPECX names the version (5.xx and later)
-    ' whatever SD_SPEC4 holds -- a card may clear SD_SPEC4 there -- so SD_SPECX is tested first.
-    if sdSpec < 2
-        p_version := @"SD 1.x"
+    ' Table 5-19: a non-zero SD_SPECX names the version (5.xx and later) whatever SD_SPEC4
+    ' holds -- a card may clear SD_SPEC4 there -- so SD_SPECX is tested before SD_SPEC4.
+    if scrStruct <> 0 or sdSpec > 2
+        p_version := @"SD reserved"
+    elseif sdSpec < 2
+        if spec3 <> 0 or spec4 <> 0 or specX <> 0
+            p_version := @"SD reserved"
+        else
+            p_version := @"SD 1.x"
     elseif spec3 == 0
-        p_version := @"SD 2.0"
-    elseif specX == 0 AND spec4 == 0
-        p_version := @"SD 3.x"
+        if spec4 <> 0 or specX <> 0
+            p_version := @"SD reserved"
+        else
+            p_version := @"SD 2.0"
     elseif specX == 0
-        p_version := @"SD 4.x"
-    elseif specX == 1
-        p_version := @"SD 5.x"
-    elseif specX == 2
-        p_version := @"SD 6.x"
+        p_version := (spec4 == 0) ? @"SD 3.x" : @"SD 4.x"
     else
-        p_version := @"SD >6.x"
+        case specX
+            1: p_version := @"SD 5.x"
+            2: p_version := @"SD 6.x"
+            3: p_version := @"SD 7.x"
+            4: p_version := @"SD 8.x"
+            5: p_version := @"SD 9.x"
+            other: p_version := @"SD reserved"
 
 
-PRI lookupMID(mid) : p_name | pCursor, entryMID
-' Look up manufacturer name for a CID Manufacturer ID byte.
-
-    p_name := @"Unknown"
-    pCursor := @midTable
-    repeat
-        entryMID := BYTE[pCursor]
-        if entryMID == $FF
-            quit
-        if entryMID == mid
-            p_name := pCursor + 1
-            quit
-        pCursor++
-        repeat while BYTE[pCursor] <> 0
-            pCursor++
-        pCursor++
-
-
-PRI getCardType(ocr, sizeMB) : p_type
-' Classify card as SDSC, SDHC, or SDXC based on OCR CCS bit and capacity.
+PRI getCardType(ocr, bSizeKnown) : p_type
+' Classify card as SDSC, SDHC or SDXC from the OCR CCS bit and the claimed capacity. A card
+' with CCS set whose CSD gave no capacity is SDHC or SDXC and no more can be said.
 
     if (ocr & (1 << 30)) == 0
         p_type := @ctSDSC
-    elseif sizeMB > 32768
+    elseif not bSizeKnown
+        p_type := @ctUnsized
+    elseif csdSectors +> 67_108_864                                             ' more than 32 GB: 32768 MiB of 512-byte sectors
         p_type := @ctSDXC
     else
         p_type := @ctSDHC
 
 
-PRI detectFilesystem() : p_fsName | partTypeByte
-' Detect filesystem type from MBR partition type byte.
+PRI sizeText(sizeMB) : p_text
+' The claimed capacity as text: "14GB", "512MB", or why it is unknown.
 
-    sd.readSectorRaw(0, @sect_buf)
-    if WORD[@sect_buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
-        p_fsName := @fsUnknown
+    p_text := @sizeTxt
+    if csdSt <> sd.SUCCESS
+        fmt.sFormatStr0(@sizeTxt, 40, @"unknown, CSD unread")
+    elseif csdSectors == 0
+        fmt.sFormatStr1(@sizeTxt, 40, @"unknown, CSD structure %d", csd_buf[0] >> 6)
+    elseif sizeMB < 1024
+        fmt.sFormatStr1(@sizeTxt, 40, @"%dMB", sizeMB)
     else
-        partTypeByte := sect_buf[sd.MBR_PART_TYPE_OFFSET]
-        case partTypeByte
-            $00 : p_fsName := @fsEmpty
-            $01 : p_fsName := @fsFAT12
-            $04, $06, $0E : p_fsName := @fsFAT16
-            $0B, $0C : p_fsName := @fsFAT32
-            $07 : p_fsName := @fsExFAT
-            $83 : p_fsName := @fsLinux
-            $EE : p_fsName := @fsGPT
-            other : p_fsName := @fsUnknown
+        fmt.sFormatStr1(@sizeTxt, 40, @"%dGB", sizeMB / 1024)
 
 
-PRI readOEMName() | partStart, idx
-' Read OEM name from VBR of first partition. Result stored in oemBuf.
+PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
+' The capacity in 512-byte sectors that a CSD claims, or 0 when it gives none (CSD structure 2,
+' which this program does not decode, or a v1.0 block length under 512).
+'
+' CSD v2.0: C_SIZE [69:48], capacity (C_SIZE + 1) x 512 KiB.
+' CSD v1.0: C_SIZE [73:62], C_SIZE_MULT [49:47], READ_BL_LEN [83:80],
+'           capacity (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN bytes.
+' Bit n of the register is in byte 15 - n/8, bit n mod 8.
+'
+' @param p_csd - Pointer to the 16 CSD bytes
+' @returns sectors - Claimed 512-byte sectors, or 0
+' @local csdVer - CSD_STRUCTURE
+' @local cSize - C_SIZE
+' @local cMult - C_SIZE_MULT
+' @local readBlLen - READ_BL_LEN
 
-    sd.readSectorRaw(0, @sect_buf)
-    if WORD[@sect_buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE
-        partStart := LONG[@sect_buf + sd.MBR_PART_LBA_OFFSET]
-        if partStart > 0
-            sd.readSectorRaw(partStart, @sect_buf)
-            bytemove(@oemBuf, @sect_buf + 3, 8)
-            oemBuf[8] := 0
-            idx := 7
-            repeat while idx >= 0 and oemBuf[idx] == " "
-                oemBuf[idx] := 0
-                idx--
-        else
-            bytemove(@oemBuf, @"n/a", 4)
-    else
-        bytemove(@oemBuf, @"n/a", 4)
+    sectors := 0
+    csdVer := BYTE[p_csd] >> 6
+    if csdVer == 1
+        cSize := ((BYTE[p_csd + 7] & $3F) << 16) | (BYTE[p_csd + 8] << 8) | BYTE[p_csd + 9]
+        sectors := (cSize + 1) << 10
+    elseif csdVer == 0
+        cSize := ((BYTE[p_csd + 6] & $03) << 10) | (BYTE[p_csd + 7] << 2) | (BYTE[p_csd + 8] >> 6)
+        cMult := ((BYTE[p_csd + 9] & $03) << 1) | (BYTE[p_csd + 10] >> 7)
+        readBlLen := BYTE[p_csd + 5] & $0F
+        if readBlLen >= 9
+            sectors := (cSize + 1) << (cMult + 2 + readBlLen - 9)
 
 
-PRI decodeSpeedClass(classByte) : speedClass
-' Decode SD Status SPEED_CLASS byte to integer speed class.
+PRI csdTranHz(tranByte) : hz | timeX10, unitHz
+' The rate a CSD TRAN_SPEED byte claims, in Hz: time value [6:3] (tenths) times rate unit [2:0].
+' A reserved time value or unit returns 0.
+'
+' @param tranByte - CSD TRAN_SPEED (byte 3 of the CSD)
+' @returns hz - The claimed rate, or 0 when reserved
+' @local timeX10 - The time value times ten
+' @local unitHz - The rate unit in Hz
+
+    case (tranByte >> 3) & $0F
+        1:  timeX10 := 10
+        2:  timeX10 := 12
+        3:  timeX10 := 13
+        4:  timeX10 := 15
+        5:  timeX10 := 20
+        6:  timeX10 := 25
+        7:  timeX10 := 30
+        8:  timeX10 := 35
+        9:  timeX10 := 40
+        10: timeX10 := 45
+        11: timeX10 := 50
+        12: timeX10 := 55
+        13: timeX10 := 60
+        14: timeX10 := 70
+        15: timeX10 := 80
+        other: timeX10 := 0
+
+    case tranByte & $07
+        0: unitHz := 100_000
+        1: unitHz := 1_000_000
+        2: unitHz := 10_000_000
+        3: unitHz := 100_000_000
+        other: unitHz := 0
+
+    hz := (unitHz / 10) * timeX10
+
+
+PRI csdTranNote(tranByte) : p_note
+' ", reserved" for a TRAN_SPEED byte with a reserved field, else an empty string.
+
+    p_note := (csdTranHz(tranByte) == 0) ? @", reserved" : @emptyStr
+
+
+PRI speedClassText(classByte)
+' SD Status SPEED_CLASS (Table 4-45) into clsTxt: 0, 1, 2, 3, 4 are Class 0, 2, 4, 6, 10; 5 and
+' above are reserved.
 
     case classByte
-        $00 : speedClass := 0
-        $01 : speedClass := 2
-        $02 : speedClass := 4
-        $03 : speedClass := 6
-        $04 : speedClass := 10
-        other : speedClass := 0
+        $00 : fmt.sFormatStr1(@clsTxt, 24, @"Class %d", 0)
+        $01 : fmt.sFormatStr1(@clsTxt, 24, @"Class %d", 2)
+        $02 : fmt.sFormatStr1(@clsTxt, 24, @"Class %d", 4)
+        $03 : fmt.sFormatStr1(@clsTxt, 24, @"Class %d", 6)
+        $04 : fmt.sFormatStr1(@clsTxt, 24, @"Class %d", 10)
+        other : fmt.sFormatStr0(@clsTxt, 24, @"Class reserved")
+
+
+PRI uhsGradeText(grade)
+' SD Status UHS_SPEED_GRADE (Table 4-52) into uhsTxt: 0, 1 and 3 are defined; 2 and 4 to 15 are reserved.
+
+    case grade
+        0, 1, 3 : fmt.sFormatStr1(@uhsTxt, 16, @"U%d", grade)
+        other : fmt.sFormatStr0(@uhsTxt, 16, @"U reserved")
+
+
+PRI videoClassText(videoClass)
+' SD Status VIDEO_SPEED_CLASS (Table 4-54) into vidTxt: 0, 6, 10, 30, 60 and 90 are defined, the rest are reserved.
+
+    case videoClass
+        0, 6, 10, 30, 60, 90 : fmt.sFormatStr1(@vidTxt, 16, @"V%d", videoClass)
+        other : fmt.sFormatStr0(@vidTxt, 16, @"V reserved")
+
+
+PRI detectLayout()
+' Read sector 0 once, say what it is, and read a partition's boot sector only for a type that
+' holds one. Every status is checked, so a failed read never leaves the previous sector's bytes
+' to be read as this one's.
+'
+' Sector 0 is a boot sector (a superfloppy) when it ends in $AA55 and starts with a jump, otherwise
+' a partition table. Partition 1's type picks the next step: $0B and $0C (FAT32) and $07 (exFAT or
+' NTFS, which share the type) get their boot sector read; the other types are named from the
+' type byte alone. The file system is named from the boot sector's own strings, not the type.
+
+    p1Type := 0
+    p1Start := 0
+    p1StartOk := FALSE
+    vbrTried := FALSE
+    vbrSt := 0
+    lba0Kind := LBA0_UNREAD
+    fsPtr := @fsUnread
+    fmt.sFormatStr0(@oemBuf, 9, @"n/a")
+
+    bytefill(@sect_buf, 0, SECTOR_BYTES)
+    s0St := sd.readSectorRaw(0, @sect_buf)
+    if s0St <> sd.SUCCESS
+        return
+
+    if WORD[@sect_buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
+        lba0Kind := LBA0_NOSIG
+        fsPtr := @fsUnknown
+    elseif jumpOk(@sect_buf)
+        lba0Kind := LBA0_VBR
+        fsPtr := vbrFileSystem(@sect_buf)
+    else
+        lba0Kind := LBA0_MBR
+        p1Type := sect_buf[sd.MBR_PART_TYPE_OFFSET]
+        p1Start := LONG[@sect_buf + sd.MBR_PART_LBA_OFFSET]
+        case p1Type
+            $00 : fsPtr := @fsEmpty
+            $01 : fsPtr := @fsFAT12
+            $04, $06, $0E : fsPtr := @fsFAT16
+            $1B, $1C : fsPtr := @fsFAT32Hid
+            $83 : fsPtr := @fsLinux
+            $EE : fsPtr := @fsGPT
+            $0B, $0C, $07 : readPartitionBoot()
+            other : fsPtr := @fsUnknown
+
+
+PRI lba0Name() : p_name
+' What sector 0 turned out to be, as a word for the LAYOUT line.
+
+    case lba0Kind
+        LBA0_NOSIG:  p_name := @"nosig"
+        LBA0_VBR:    p_name := @"vbr"
+        LBA0_MBR:    p_name := @"mbr"
+        other:       p_name := @"unread"
+
+
+PRI readPartitionBoot()
+' Read partition 1's boot sector and name the file system from what it says about itself. The
+' start must be non-zero and, when the CSD gave a capacity, inside it.
+
+    p1StartOk := (p1Start <> 0) AND ((csdSectors == 0) OR (p1Start +< csdSectors))
+    if not p1StartOk
+        fsPtr := @fsUnknown
+        return
+
+    vbrTried := TRUE
+    bytefill(@sect_buf, 0, SECTOR_BYTES)
+    vbrSt := sd.readSectorRaw(p1Start, @sect_buf)
+    if vbrSt <> sd.SUCCESS
+        fsPtr := @fsUnread
+    elseif WORD[@sect_buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE and jumpOk(@sect_buf)
+        fsPtr := vbrFileSystem(@sect_buf)
+        if fsPtr == @fsUnknown and p1Type <> $07
+            fsPtr := @fsFAT32Q                                                  ' the type says FAT32 and the boot sector does not
+    else
+        fsPtr := @fsUnknown
+
+
+PRI jumpOk(p_sect) : bOk
+' The sector starts with a boot jump: $EB xx $90 or $E9.
+
+    bOk := ((BYTE[p_sect][0] == $EB) AND (BYTE[p_sect][2] == $90)) OR (BYTE[p_sect][0] == $E9)
+
+
+PRI vbrFileSystem(p_vbr) : p_fs
+' Name the file system a boot sector declares, and copy its OEM name into oemBuf.
+' exFAT and NTFS carry their name at offset 3, FAT32 at $52 and FAT12/16 at $36.
+'
+' @param p_vbr - Pointer to the sector
+' @returns p_fs - Pointer to the name, or "???" when the sector names none
+
+    copyOem(p_vbr)
+    if hasTag(p_vbr, 3, @"EXFAT", 5)
+        p_fs := @fsExFAT
+    elseif hasTag(p_vbr, 3, @"NTFS", 4)
+        p_fs := @fsNTFS
+    elseif hasTag(p_vbr, $52, @"FAT32", 5)
+        p_fs := @fsFAT32
+    elseif hasTag(p_vbr, $36, @"FAT16", 5)
+        p_fs := @fsFAT16
+    elseif hasTag(p_vbr, $36, @"FAT12", 5)
+        p_fs := @fsFAT12
+    else
+        p_fs := @fsUnknown
+
+
+PRI hasTag(p_buf, offset, p_tag, tagLen) : bMatch | idx
+' The tagLen bytes at p_buf + offset equal the text at p_tag.
+
+    bMatch := TRUE
+    repeat idx from 0 to tagLen - 1
+        if BYTE[p_buf][offset + idx] <> BYTE[p_tag][idx]
+            bMatch := FALSE
+
+
+PRI copyOem(p_vbr) | idx, ch
+' The boot sector's OEM name (offset 3, eight bytes) into oemBuf: printable bytes as they are, any
+' other as "?", and the trailing spaces cut.
+
+    repeat idx from 0 to 7
+        ch := BYTE[p_vbr][3 + idx]
+        oemBuf[idx] := (ch >= $20 AND ch <= $7E) ? ch : "?"
+    oemBuf[8] := 0
+    idx := 8
+    repeat while idx > 0
+        if oemBuf[idx - 1] <> " "
+            quit
+        oemBuf[idx - 1] := 0
+        idx--
+
 
 PRI formatMDT(year, month) : p_str | p_dst, scale
 ' Compose the manufacturing date as "YYYY/MM".
@@ -450,6 +975,8 @@ PRI formatMDT(year, month) : p_str | p_dst, scale
 ' @param year - Manufacturing year (four digits)
 ' @param month - Manufacturing month (1-12, printed as two digits)
 ' @returns p_str - Pointer to the composed null-terminated string
+' @local p_dst - Write cursor
+' @local scale - Decimal place being written
 
     p_str := @mdtBuf
     p_dst := p_str

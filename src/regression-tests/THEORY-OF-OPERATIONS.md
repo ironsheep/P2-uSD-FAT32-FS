@@ -34,15 +34,22 @@ All core test files use a shared utilities object that provides:
 | `evaluateSubValue(result, pMsg, expected)` | Assert value within a sub-test series |
 | `evaluateSubValueHex(result, pMsg, expected)` | Assert hex value within a sub-test series |
 | `evaluateSubBool(result, pMsg, expected)` | Assert boolean within a sub-test series |
-| `recordPass()` / `recordFail()` | Manual pass/fail for tests that verify implicitly |
-| `setCheckCountPerTest(n)` | Configure sub-test grouping divisor |
+| `recordPass()` / `recordFail()` | Manual pass/fail for tests that verify implicitly: a bare score, marked `[bare]` and counted (see 2.4) |
+| `setCheckCountPerTest(n)` | Configure sub-test grouping divisor, before the test's checks begin |
 | `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Print the final summary with pass/fail totals; the two values are the worker's stack watermark and size (0, 0 for a suite with no driver) |
 | `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, what the suite runs (see 2.4) |
+| `declareScores(asserts, bare)` | Declare, beside `declareSuite()`, the single scores of the tests that are not card-dependent (see 2.4) |
 | `setCheckRecordCount(n)` | Declare that the open test runs `n` records of `setCheckCountPerTest()` checks |
-| `recordNotRun(pReason)` | Mark the open test NOT RUN: the card lacks what it needs |
+| `endCheckRecord()` | Close one record of the open test; a test of more than one record closes each (see 2.4) |
+| `declareListedChecks(test, minChecks, maxChecks, asserts, bare)` | Declare, beside `declareSuite()`, the run of one card-dependent test when it runs (see 2.4) |
+| `recordNotRunFor(needs, pReason)` / `skipTestFor(pTitle, needs, pReason)` | Mark the open test (or a test opened for it) NOT RUN for one named capability, a `NEEDS_*` value |
+| `notePremise(pName, value)` / `skipTestForPremise(pTitle, needs, pName, value, pReason)` | Print `* PREMISE: test #<n> <name>=<value>`, what the run found, before a NOT RUN for `volume`, `card-state`, `clock` or `timing` (see 2.4) |
+| `recordNotRunForBuild(pSymbol, pReason)` / `skipTestForBuild(pTitle, pSymbol, pReason)` | Mark the open test NOT RUN for `build`, naming the `-D` symbol it needs, which the host holds to the build's recorded `-D` set |
+| `recordNotRun(pReason)` | The same naming no capability (`NEEDS_UNNAMED`): only in a suite that declares nothing |
+| `noteCard(pName, hasMask, lacksMask)` | State what the card in the socket is known to have and lack, from `isp_rt_cards`, as `needsBit()` masks |
 | `requireSetup(bOk, pLabel)` | Score a failed setup step as a failing test |
 
-An empty range (a length of 0 or less) is never a match: `evaluateBufferMatch()`, `bytesEqual()`, `bytesAreZero()`, `verifyBufferPattern()`, `verifyBufferValue()` and `verifyBufferNonce()` all report no match for it, and the fills write nothing.
+An empty range (a length of 0 or less) is never a match: `evaluateBufferMatch()`, `bytesEqual()`, `bytesAreZero()`, `verifyBufferPattern()`, `verifyBufferValue()` and `verifyBufferNonce()` all report no match for it, and the fills write nothing. Neither is a buffer compared with itself (`evaluateBufferMatch()` and `bytesEqual()` with equal pointers), nor a string match with a zero pointer on either side. `evaluateRange()` compares signed.
 
 **Pattern generation and verification:**
 
@@ -74,7 +81,7 @@ run_test.sh (from tools/ directory)
 - The test runner captures output until END_SESSION or timeout
 - Each test file is self-contained and has the one shape given in the "The suite template" section of `README.md` in this directory (link to it; it is not repeated here)
 
-**The clock chain.** Every program sets `_CLKFREQ` in its own `CON` from at most one `-D SD_TEST_CLK_<MHz>` symbol (200, 201, 250, 251, 300, 301 or 340; none is 320 MHz). The compiler does not take `_CLKFREQ` from an object constant, so the chain cannot live in `isp_rt_utilities`; the framework holds the hand values for the same symbols instead: `RT_CLKFREQ`, `RT_DEFAULT_HP` (the SPI half-period at the default rate, `ceil(RT_CLKFREQ / 50 MHz)`, at least 4), `RT_DEFAULT_HZ` (`RT_CLKFREQ / (2 * RT_DEFAULT_HP)`, rounded up, for a card whose TRAN_SPEED is 25 MHz) and `RT_HS_HZ` (`RT_CLKFREQ / 8`, rounded up: the half-period is 4 at every clock in verified high-speed mode). They are entered from the driver's formulas and never computed from the driver, so a suite can compare the two. `prepWatchedStack()` runs the check first: it prints `* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>` and, when the running clock differs from `RT_CLKFREQ`, prints `*  CLOCK MISMATCH` and fails a test of its own before any test opens. A program whose default is not 320 MHz gives itself a symbol with an in-file `#define` ahead of its chain (the benchmark takes `SD_TEST_CLK_300`, an exact 25 MHz SCK at half-period 6, unless the build line names a clock).
+**The clock chain.** Every program sets `_CLKFREQ` in its own `CON` from at most one `-D SD_TEST_CLK_<MHz>` symbol (200, 201, 250, 251, 300, 301 or 340; none is 320 MHz). The compiler does not take `_CLKFREQ` from an object constant, so the chain cannot live in `isp_rt_utilities`; the framework holds the hand values for the same symbols instead: `RT_CLKFREQ`, `RT_DEFAULT_HP` (the SPI half-period at the default rate, `ceil(RT_CLKFREQ / 50 MHz)`, at least 4), `RT_DEFAULT_HZ` (`RT_CLKFREQ / (2 * RT_DEFAULT_HP)`, rounded up, for a card whose TRAN_SPEED is 25 MHz) and `RT_HS_HZ` (`RT_CLKFREQ / 8`, rounded up: the half-period is 4 at every clock in verified high-speed mode). They are entered from the driver's formulas and never computed from the driver, so a suite can compare the two. `prepWatchedStack()` runs the check first: it prints `* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>` and, when the running clock differs from `RT_CLKFREQ`, prints `*  CLOCK MISMATCH` and fails a test of its own before any test opens. `ShowTestEndCounts()` prints `* CLOCK END: clkfreq=<Hz> RT_CLKFREQ=<Hz>` and checks again before the totals. Both checks take their two clocks from the same `-D` symbols, so neither sees a binary built without the symbol the runner meant to pass; the host does: `run_test.sh` records the clock it built for and the whole `-D` set (`[SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbol>,...`, appended at the start of a line after the run, so only the last such line counts and a program cannot print one), and `tools/lib_verdict.sh` holds every `clkfreq=` and `RT_CLKFREQ=` the transcript prints, the tick lines' included, to it (*THE CLOCK* there). A log that names its binary (`BINARY md5=`) and carries no BUILD line fails as clock not recorded, and a whole totals line with no `CLOCK END` line before it fails. A program whose default is not 320 MHz gives itself a symbol with an in-file `#define` ahead of its chain (the benchmark takes `SD_TEST_CLK_300`, an exact 25 MHz SCK at half-period 6, unless the build line names a clock).
 
 **Build arms.** `tools/run_regression.sh` builds the suites other ways through symbols the build line carries: `--user-build` (`RT_USER_BUILD`: no `SD_INCLUDE_STACK_CHECK`), `--flags <set>` (the smoke suite with the named flag alone; the set's feature suites with the set's expanded flag list and `RT_FLAGS_FROM_BUILD`, which makes a feature suite drop its own flag block; a feature suite that does not honor the symbol is owed, and an owed suite makes the set exit non-zero), `--max-open-files 1|8` (`RT_MAX_OPEN_FILES_1` or `_8`; `isp_rt_filemap` follows the same symbols, so one driver image is linked), `--debug-channels` (at most two channels per build) and the whole-sweep knobs `--clock <MHz>` (`SD_TEST_CLK_<MHz>`) and `--hs-always` (`SD_TEST_HS_ALWAYS`, which the driver takes to imply `SD_INCLUDE_SPEED` and `SD_INCLUDE_REGISTERS`; the driver starts every mount in `HS_ALWAYS` and resets it there at unmount). An arm builds the suites that honor it, lists the others with the reason and certifies only its own configuration. The options are described in `README.md` (*Build arms*).
 
@@ -85,17 +92,17 @@ run_test.sh (from tools/ directory)
 | 0 | Observer: `go()` launches the suite, watches it, reports and emits `END_SESSION`. It touches no SD hardware |
 | 1 | Suite body, started with `cogspin(COG_SUITE, runSuiteBody(), ...)` behind `cogFreeForLaunch()`, which refuses a launch onto a running cog and scores the refusal as a failure |
 | 2 | Driver worker, asserted to be on cog 2 |
-| 3-5 | Helper cogs a suite starts |
-| 6 | Unassigned |
-| 7 | The bus monitor (`isp_bus_monitor`), compiled idle into every suite and never armed by a suite |
+| 3-7 | The suite's own cogs, helpers and callers alike, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6 |
+| 6 | Also the write watch's cog in an `RT_WATCH` build, which a suite arms past its last test that starts a cog there, and the cog-0 witness's in an `RT_MEM_WATCH` build |
+| 7 | Reserved for the bus monitor (`isp_bus_monitor`), compiled idle into every suite and never armed by a suite, so a caller may use it |
 
 `DEBUG_COGS` lists only the cogs that print: the observer, the suite and the helpers that suite starts. The worker and the bus monitor are never in it.
 
-**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. The closing test asks the hardware which value the driver documents: it reads `cogchk(COG_WORKER)` just before the closing `unmount()`, which returns E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker started leaves none) and SUCCESS otherwise; `stop()` is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. A refused mount is scored once, by `requireSetup()`. Cog 0 then prints the end counts.
+**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. The closing test asks the hardware which value the driver documents: it reads `cogchk(COG_WORKER)` just before the closing `unmount()`, which returns E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker started leaves none) and SUCCESS otherwise; `stop()` is expected to return SUCCESS, which the driver's `stop()` documentation gives when no driver was running and, for the stop that ran, as the final unmount's status. The driver gives E_NOT_MOUNTED only for a worker that was running before the closing `unmount()` and is gone by the time `stop()` is called (stopped some other way, a COGSTOP or a COGINIT over its cog). So the body reads `bWorkerNow := cogchk(COG_WORKER) <> 0` immediately before `stop()` and expects `(bWorkerRuns AND NOT bWorkerNow) ? E_NOT_MOUNTED : SUCCESS`, where `bWorkerRuns` is the read made before `unmount()`; the expected value is never taken from the status under test. A refused mount is scored once, by `requireSetup()`. Cog 0 then prints the end counts.
 
-**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. When the observation ends, `STACK VERDICT` lines close the suite: one for the worker and the suite (`worker=<depth> of <size> end=<..> guard=<..> | suite=<depth> of <size> end=<..>`) and one for each helper-stack array the suite registered through `prepWorkerStacks()`, in registration order (`helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>`, the depths separated by spaces). Up to four arrays of up to five stacks are kept; a second registration is added beside the first, and one that cannot be kept fails the run. A broken worker end mark is scored as `WORKER STACK OVERFLOW`, and a broken worker byte guard as a failing test of its own. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it unless the build line names `RT_USER_BUILD` (the user-build arm, which gives `observeSuiteCog()` a 0 in place of the worker state). The observer reads the worker one last time after the suite ends, so a worker wiped inside the last five seconds is still named (signature C). It also reads the suite cog itself: a cog that has stopped with its done flag clear is reported at once as `* SUITE COG: STOPPED` with the pending sub-checks discarded and a failing test, instead of being waited on until a timeout.
+**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. When the observation ends, `STACK VERDICT` lines close the suite: one for the worker and the suite (`worker=<depth> of <size> end=<..> guard=<..> | suite=<depth> of <size> end=<..>`) and one for each helper-stack array the suite registered through `prepWorkerStacks()`, in registration order (`helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>`, the depths separated by spaces). Up to four arrays of up to five stacks are kept; a second registration is added beside the first, and one that cannot be kept fails the run. Every stack a suite's own cogs run on is registered there and judged by `reportWorkerStacks()`: an array judged that was never registered (`HELPER STACKS NOT REGISTERED`), a registered array never judged (`HELPER STACKS NOT REPORTED`, with each of its stacks' depth and guard printed; registering an array again clears its judged mark, so it is judged as it is now kept), and a suite that starts cogs from cog 3 up with no array registered each add one failure to the totals. Each launch is paired with its stack: `cogFreeForLaunch()` clears the cog and `workerStack()` hands out the base, in either order, on the cog that launches, and a helper cog started on a base that lies at no stack of a registered array, or with no base handed out, adds one failure too (`HELPER STACKS NOT REGISTERED: cogs <mask> ...`). A broken worker end mark is scored as `WORKER STACK OVERFLOW`, a broken worker byte guard as a failing test of its own, and a worker watermark that has reached its size as a third, from the worker's own state, so a suite that hands `ShowTestEndCounts()` no stack size still has it scored. A suite that finished with its watched stack still holding the sentinel throughout ran on some other stack, and fails (`SUITE STACK UNUSED`). The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it unless the build line names `RT_USER_BUILD` (the user-build arm, which gives `observeSuiteCog()` a 0 in place of the worker state). The observer reads the worker's state on every 50 ms poll, before the worker is seen and after (the driver's getter prints a line when the worker's byte guard is broken, so once a poll finds the guard broken only the ticks read it), and once more after the suite ends, so a worker wiped between two ticks, and restored by a later `start()`, is still named (signature C). It also reads the suite cog itself: a cog that has stopped with its done flag clear is reported at once as `* SUITE COG: STOPPED` with the pending sub-checks discarded and a failing test, instead of being waited on until a timeout.
 
-**One writer.** The ledger the counts live in is read and changed without a lock, which is sound only while the observer (cog 0, outside the suite cog's run) and the suite cog (cog 1) are the only cogs that score. A score from any other cog sets that cog's bit, prints `LEDGER WRITER: cog <n> scored`, and adds one failure per such cog to the totals line, after a `LEDGER WRITERS: cogs <mask> scored` line. A lock was not used because it would take a hardware lock from the program and still let a helper score.
+**One writer.** The ledger the counts live in is read and changed without a lock, which is sound only while the observer (cog 0, outside the suite cog's run) and the suite cog (cog 1) are the only cogs that change it, the suite cog only until it sets its done flag. Every call that changes it checks: a score, a sub-check, a check or record count, a declaration, a NOT RUN mark, a card line and a failure marked on the open test. A change from any other cog, or from the suite cog after its done flag, sets that cog's bit, prints `LEDGER WRITER: cog <n> scored`, and adds one failure per such cog to the totals line, after a `LEDGER WRITERS: cogs <mask> scored ...` line. A lock was not used because it would take a hardware lock from the program and still let a helper score.
 
 ### 2.3 Test Identification
 
@@ -111,23 +118,27 @@ A run in which tests never opened, an early return after the first test, or a ch
 
 ```
 utils.declareSuite(<tests>, <checks in the tests that are not card-dependent>, @cardDependentList)
+utils.declareScores(<assertions in those tests>, <bare scores in those tests>)
 ```
 
-The declaration holds three facts, kept apart.
+The declaration holds four facts, kept apart.
 
 - **The tests** are every number `startTest()` hands out, NOT RUN tests included (a NOT RUN test keeps its number). The totals line must read exactly that many.
 - **The fixed checks** are the sub-checks run in every test that is not on the card-dependent list, added up. They must come to exactly the declared number, so a record missing from, or added to, a test that still balances against its own divisor shows.
-- **The card-dependent list** is a zero-ended list of test numbers whose run depends on the card in the socket. It is the only place a NOT RUN is accepted: a NOT RUN test off the list fails the suite. The list must leave one test that always runs, so a suite that is NOT RUN throughout cannot pass. The checks of listed tests are not in the fixed total, because a card changes how many they run, but each listed test is still held to its own declared count (`setCheckCountPerTest()`, and `setCheckRecordCount()` for a test that runs several records) when it runs.
+- **The single scores** of those tests, by kind. A test scores once: by a sub-check record, by an assertion (one `evaluateSingleValue()`, `evaluateBool()`, `evaluateRange()`, `evaluateNotZero()`, `evaluateStringMatch()`, `evaluateBufferMatch()` or a hex form), or by a bare score (the suite's own `recordPass()` or `recordFail()`). Every score line says its kind: `-> pass [assert]`, `-> FAIL [bare]`, and a record's, or a score the framework makes itself, carries no mark. The assertions and the bare scores must each come to the declared number, so an assertion replaced by a bare `recordPass()` moves both and fails. A declared suite that does not call `declareScores()` fails, printing the counts its run made.
+- **The card-dependent list** is a zero-ended list of entries, ascending by test number, of the tests whose run depends on the card in the socket. It is the only place a NOT RUN is accepted: a NOT RUN test off the list fails the suite. The list must leave one test that always runs, so a suite that is NOT RUN throughout cannot pass. The checks and single scores of listed tests are not in the fixed totals, because a card changes how many they run; instead **each listed test that may run declares its run** with `declareListedChecks(test, minChecks, maxChecks, asserts, bare)` (printed `* EXPECT: card-dependent test #<n> runs checks=<min>..<max> asserts=<n> bare=<n>`), and a listed test that runs fails when it has none, when its sub-checks fall outside the range, or when its assertions or bare scores differ. **An entry names what its NOT RUN stands for**: it is the test number plus a `NEEDS_*` value (`12 + utils.NEEDS_CMD23`), or two for a test that carries one or the other from call to call (`10 + utils.NEEDS_CMD_CRC + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT)`, printed `needs=cmd-crc,data-crc`), and the NOT RUN is marked with `recordNotRunFor()` (or `skipTestFor()`) carrying one of them, which prints `NOT RUN NEEDS: test #<n> <token>` under it. A bare test number is refused, and a NOT RUN that carries another value, or none, fails; so does one for a capability the card line says the card has. The card line comes from `noteCard()`, called with the card table's answers (`isp_rt_cards`): `* CARD: name=<name>`, then `* CARD: has=<token>` or `* CARD: lacks=<token>` for each of `card-known`, `cmd-crc`, `data-crc`, `cmd23` and `high-speed` the table states; a call that contradicts an earlier one is refused. **A NOT RUN of a token that is not the card's own states its premise first, in the same test**: `build` through `recordNotRunForBuild()`, which prints `* PREMISE: test #<n> build=<symbol>` and is failed by the host when the build's recorded `-D` set holds that symbol (or none is recorded); `volume`, `card-state`, `clock` and `timing` after `notePremise()`, which prints `* PREMISE: test #<n> <name>=<value>`. One without its premise line fails, on the board and on the host. A NOT RUN of a card token the card line does not state (an unknown card, a column no source fills yet), and every premise-backed one but `build`, is accepted unjudged: the host counts them per suite (`<n> NOT RUN accepted unjudged`), and the sweep lists them.
 
-A test whose executed checks differ from its declared records times its declared count fails, whether the difference is a shortfall or an excess. A suite that never declares is reported `* EXPECT: undeclared` and is held only to the checks every suite gets, one of which is that a run that opens no test fails.
+A test whose executed checks differ from its declared records times its declared count fails, whether the difference is a shortfall or an excess. **Records are delimited.** A test of more than one record calls `endCheckRecord()` after each, and each closed record must hold exactly its declared checks, so records of 3 and 1 checks cannot pass as two of 2; in a declared suite a test that declared more than one record and did not close each one fails. A suite that never declares is reported `* EXPECT: undeclared`; on the board it is held only to the checks every suite gets (one of which is that a run that opens no test fails), and the host fails it (`RV_UNDECLARED_FAILS` in `tools/lib_verdict.sh`).
 
-**How a declaration is counted.** Never from the source and never by hand. Run the suite on a card that runs everything, read its transcript, and take the numbers from it: the test count from the totals line, and the fixed checks by adding the `exec=` operand of every `Sub-Test Results` line of the tests that are not card-dependent. The card-dependent tests are the ones that print `NOT RUN` on some card in the set. The numbers are written into the suite's `go()`. The one exception is a suite with no transcript yet: its numbers are counted from the source and pinned as unconfirmed, and the first transcript confirms or corrects them.
+**A declaration must not pin a driver fault.** A transcript holds what the driver did, so a count read from it pins whatever the driver returned. Every count a test declares (`setCheckCountPerTest()`, `setCheckRecordCount()`) is a constant of the suite, or follows only from the card table or the build, and is set before the test's checks begin. A test whose count would follow what the driver returned (entries found, a status, a branch the driver's answer chose) is card-dependent until its count is a constant. This is a rule and, for its one mechanical form, a check: a count changed once the test's checks have begun prints `SUB-CHECK COUNT CHANGED LATE: test #<n>, <old> to <new> after <k> check(s)`, and fails the suite unless the test is card-dependent. A count computed from driver data before the first check is not seen by the check, and is held by the rule and by review; it still moves the fixed tests' total, so a driver that answers a different number of entries than the run the declaration was counted from fails there. A fixed test that declares checks (a count above one, more than one record, or a record closed) and runs none is refused when it is flushed, whatever else it scored.
+
+**How a declaration is counted.** Never from the source and never by hand. Run the suite on a card that runs everything, read its transcript, and take the numbers from it: the test count from the totals line, the fixed checks by adding the `exec=` operand of every `Sub-Test Results` line of the tests that are not card-dependent, and the assertions and bare scores by counting the `[assert]` and `[bare]` score lines of those tests (the `EXPECT MET` line, and the mismatch a suite without `declareScores()` prints, give the same counts). The card-dependent tests are the ones that print `NOT RUN` on some card in the set, each with the token its NOT RUN stands for. The numbers are written into the suite's `go()`. The one exception is a suite with no transcript yet: its numbers are counted from the source and pinned as unconfirmed, and the first transcript confirms or corrects them.
 
 **How a declaration is corrected.** The first run on a card prints both numbers when they differ (`*  EXPECT MISMATCH: <n> test(s) opened, <m> declared`, `... <n> sub-check(s) run in the fixed tests, <m> declared`), and that mismatch adds one failure to the totals line. A mismatch after a suite was edited is a declaration to re-count, by the person who edited the suite, from a new transcript of a run that is otherwise clean. A mismatch with no edit is a finding, not a number to move.
 
-The lines the host reads: `* EXPECT: tests=<n> checks=<n> card-dependent=<n>` and one `* EXPECT: card-dependent test #<n>` per listed test open a declared transcript; `* EXPECT MET: <n> tests, <n> sub-checks in the fixed tests, <n> of <n> card-dependent tests NOT RUN` or one or more `*  EXPECT MISMATCH: ...` lines close it; `* EXPECT: undeclared` stands where a suite declared nothing. A refused declaration prints `  SUITE DECLARATION REFUSED:` and fails a test of its own.
+The lines the host reads: `* EXPECT: tests=<n> checks=<n> card-dependent=<n>`, one `* EXPECT: card-dependent test #<n> needs=<token>[,<token>]` per listed test, `* EXPECT: asserts=<n> bare=<n>` and one `* EXPECT: card-dependent test #<n> runs ...` per declared run open a declared transcript; `* EXPECT MET: <n> tests, <n> sub-checks in the fixed tests, <n> of <n> card-dependent tests NOT RUN, <n> assertion(s) and <n> bare score(s) in the fixed tests` or one or more `*  EXPECT MISMATCH: ...` lines close it; `* EXPECT: undeclared` stands where a suite declared nothing. Between them the host reads the `NOT RUN NEEDS:`, `* PREMISE:`, `* CARD:`, `SUB-CHECK COUNT CHANGED LATE:` and marked score lines, and recounts every fact from them rather than trusting the closing line. It charges each score and check to the last test header, or to the test a `SCORES RETURN TO TEST #<n>` line names after a test the framework opened and scored on the spot inside another, as the framework charges it. A refused declaration prints `  SUITE DECLARATION REFUSED:` (or `  SCORE DECLARATION REFUSED:`) and fails a test of its own.
 
-The other lines a failing run prints, all of which also move the totals line, so the host's pass/fail needs no new reading to catch them: `  SUB-CHECK SHORTFALL: <n> executed, <m> declared`, `  SUB-CHECK EXCESS: ...`, `*  LEDGER WRITERS: cogs <mask> scored ...`, `*  HELPER STACKS NOT KEPT: ...`, `* SUITE COG: STOPPED after <ms> ms -- the suite cog is no longer running and never set its done flag`, `  WORKER STACK BYTE GUARD BROKEN: ...`, and `*  SCORED NOTHING: test #<ids> and <N> more` where the count check names more tests than it lists, N being the number not listed. The apparatus oracle probe prints `* ORACLE: <n> check methods ran, <n> expectations made`, one line, for the sweep to record.
+The other lines a failing run prints, all of which also move the totals line, so the host's pass/fail needs no new reading to catch them: `  SUB-CHECK SHORTFALL: <n> executed, <m> declared`, `  SUB-CHECK EXCESS: ...`, `  SUB-CHECK RECORDS NOT DELIMITED: ...`, `*  LEDGER WRITERS: cogs <mask> scored ...`, `*  HELPER STACKS NOT KEPT: ...`, `*  HELPER STACKS NOT REGISTERED: ...`, `*  HELPER STACKS NOT REPORTED: ...`, `*  CLOCK MISMATCH at the end: ...`, `  SUITE STACK UNUSED: ...`, `* SUITE COG: STOPPED after <ms> ms -- the suite cog is no longer running and never set its done flag`, `  WORKER STACK BYTE GUARD BROKEN: ...`, and `*  SCORED NOTHING: test #<ids> and <N> more` where the count check names more tests than it lists, N being the number not listed. Every `Sub-Test Results` line carries `[exec=<checks run> decl=<records times checks>]`, a refused one included (`Sub-Test Results: refused [exec=..]`), so the host adds up the same checks the framework does. The apparatus oracle probe prints `* ORACLE: <n> check methods ran, <n> expectations made`, one line, for the sweep to record.
 
 ### 2.5 How the framework is proven, and what a desk program cannot prove
 
@@ -136,21 +147,25 @@ Each promise has a program in `apparatus/` with an `.expect` for the build that 
 | Program | Builds | What it proves |
 |---|---|---|
 | `RT_apparatus_scoring` | default, `CONTROL` | every `evaluate*()` passes and fails exactly when it should, with failing inputs that differ in every byte and both ends of the long; range edges one step past |
-| `RT_apparatus_expect` | default and six `-D` builds (`CONTROL`, `EXTRA_RECORD`, `SHORT_RECORD`, `ALL_NOT_RUN`, `ZERO_TESTS`, `UNDECLARED`) | the declared test count, fixed checks and NOT RUN list hold a run to them |
-| `RT_apparatus_helpers` | default, `CONTROL`, `EMPTY_MATCH`, `EARLY_SUB` | the seeded pattern's claims, the byte, word, fill, verify and nonce helpers and their empty ranges, `safeTestRegionStart()`, the card table, the scratch region, note formatting and a line cut inside a final `%s`, `launchedOn()`, a left-running cog; an empty-range buffer match fails; a sub-check made before any test is reported |
-| `RT_apparatus_observer` | default, `CONTROL`, `SUITE_DIES`, `LATE_WIPE`, `FOREIGN`, `LAUNCH_FAIL`, `SUITE_GUARD` | a suite cog that dies, a worker wiped in the last tick window, a broken worker byte guard, every helper-stack array named, a failed launch, a broken suite guard, abandoned sub-checks, `reportWorkerStacks()`, and a score from a cog that may not score |
+| `RT_apparatus_expect` | default and the `-D` builds its header lists (`CONTROL`, `EXTRA_RECORD`, `SHORT_RECORD`, `ALL_NOT_RUN`, `ZERO_TESTS`, `UNDECLARED`, `RECORDS`, `RECORDS_REFUSED`, `UNBALANCED_RECORDS`, `LATE_COUNT`, `EMPTY_RECORDS`, `ASSERT_SWAP`, `NEEDS_MISMATCH`, `NEEDS_CARD_HAS`, `NOTECARD_BAD_MASK`, `NOTECARD_CONFLICT`, `PREMISE`, `PREMISE_MISSING`, `BUILD_SYMBOL`, `BUILD_NO_SYMBOL`, `BUILD_SYMBOL_PRESENT`, `LISTED_UNDECLARED`, `LISTED_COUNT`, `UNNAMED_ENTRY`, `CLOCK_END`) | the declared test count, fixed checks, records, score kinds, card-dependent runs and NOT RUN list hold a run to them; a NOT RUN is held to its entry, the card line and its premise; a card line that contradicts itself is refused; the clock is checked again at the end |
+| `RT_apparatus_helpers` | default, `CONTROL`, `EMPTY_MATCH`, `EARLY_SUB` | the seeded pattern's claims, the byte, word, fill, verify and nonce helpers and their empty ranges, `clustersForBytes()`, the card table, the scratch region, note formatting and a line cut inside a final `%s`, `launchedOn()`, a left-running cog; an empty-range buffer match fails; a sub-check made before any test is reported |
+| `RT_apparatus_observer` | default, `CONTROL`, `SUITE_DIES`, `LATE_WIPE`, `FOREIGN`, `LAUNCH_FAIL`, `SUITE_GUARD`, `HELPER_UNREGISTERED`, `HELPER_UNREPORTED`, `HELPER_REREGISTER`, `HELPER_LAUNCH_NO_REG`, `HELPER_LAUNCH_NO_STACK` | a suite cog that dies, a worker wiped in the last tick window, a broken worker byte guard, every helper-stack array named, a failed launch, a broken suite guard, abandoned sub-checks, `reportWorkerStacks()`, a score from a cog that may not score, and each helper-coverage rule: an array judged unregistered, one never judged, one registered again and not judged again, and a helper launched on an unregistered stack or on none handed out |
 | `RT_apparatus_tracking` | default, `CONTROL`, `PAST_MAP` | 520 tests (past the identity map), NOT RUN tests past it, more unscored tests than the count check lists, and a double score past the map |
-| `RT_apparatus_oracle` | `RT_ORACLE_DROP_GROUP`, `CONTROL` | the file-map oracle's self-check fails when a check group is left out of its sequence |
+| `RT_apparatus_oracle` | `RT_ORACLE_DROP_GROUP`, `CONTROL` | the file-map oracle's self-check fails when a check group is left out of its sequence; the probe runs `selfCheck()` and then `selfCheckLarge()` (the large volume, files to 4 GiB), and the failing build sets two mask bits (`$000A_0000`: a check method did not run, and the expectations made differ from the number declared) |
 
-A program built with `-D CONTROL` must pass; its default build, with no symbol, fails on purpose in the scoring, expect, helpers, observer and tracking programs (the oracle probe's failing build is the one with `RT_ORACLE_DROP_GROUP`); the numbers in the helpers, observer and tracking `.expect` files were worked out from the code, not read from a transcript, and the first bench run confirms or corrects them as a declaration is corrected.
+A program built with `-D CONTROL` must pass; its default build, with no symbol, fails on purpose in the scoring, expect, helpers, observer and tracking programs (the oracle probe's failing build is the one with `RT_ORACLE_DROP_GROUP`, which also runs `selfCheckLarge()` whole and sets the two mask bits `$000A_0000`); the numbers in the helpers, observer and tracking `.expect` files, and in every `.expect` file marked DERIVED BY READING, were worked out from the code, not read from a transcript, and the first bench run confirms or corrects them as a declaration is corrected.
 
 What a desk program does not prove, and why:
 
 - **A suite stack that fills to its size.** The check is one comparison of the watermark with the size. Making it fire needs the cog to fill its own live stack, which overwrites the frames it is running on.
-- **The expectations inside a check group of the file-map oracle.** The oracle states how many check methods and expectations it ran and fails when a whole check method is missing; it does not pin the number of expectations, because that number can only be read from a transcript. A single expectation dropped from inside a method still reads clean until the number is pinned.
+- **The expectations inside a check group of the file-map oracle, as measured.** The oracle declares how many check methods and expectations each self-check makes (508 and 9) and compares what it made with them (`SC_COUNT`), so a single expectation dropped from inside a method fails, and the `.expect` files pin both numbers. The numbers were worked out from the source, not read from a transcript: they are unconfirmed until the first bench run of the probe, and a different count there is a recount of the check methods, never a number to adopt from the log.
 - **Cog 0's own stack.** The observer runs on the top-level program's stack, which the compiler places; no size and no overflow check are documented for it (P2 Knowledge Base, application note P2AN006, *top_level_stack*). The sentinel technique needs a buffer of known size with a sentinel long abutting its end, and this stack has neither, so it is not watched.
 - **The first-nonce race.** The nonce is taken by the cog that opens the run's first test, before any helper cog can exist, so there is no second caller to race; the capture cannot be driven to fail from a program.
 - **The host paths** (the silence stop, truncation, split markers, a pnut exit 0 without `END_SESSION`) are the runners' and are proven by `tools/check_runner_verdicts.sh`.
+
+### 2.6 The write watch, a diagnostic build
+
+`-D RT_WATCH` (with `-D RT_WATCH_PROBE` for a canary write) builds a suite with `isp_rt_watch.spin2`: one PASM cog, on cog 6, that compares a list of hub spans (the suite stack's tail, the worker's stack end mark, the debugger's hub, its own canary and a 32 KB checkerboard) against a baseline copied just before it starts. About one pass in 1.4 ms per 11,549 longs, it records each change with the system counter, the driver's queue block, lock 15 and the running cogs, and the observer prints those as `WATCH #<n>` lines, with `WATCH table full` once the 32-record table fills and `WATCH summary` at the end. It reads hub only and takes no lock, but its DAT is about 80 KB, so the watched binary lays out differently from the unwatched one. It is diagnostic only: nothing in it scores a test, `run_regression.sh` never builds it, and a log that prints `WATCH NOT RUNNING: results void` carries no information about stray writes. `tools/check_compiles.sh` compiles the mount suite with the watch so it keeps building.
 
 ---
 
@@ -237,256 +252,151 @@ A count cell of `-` is a suite whose count has not been taken; the total, the ve
 
 ### 4.1 SD_RT_mount_tests.spin2
 
-**Purpose:** Validate the driver lifecycle — initialization, mount, unmount, remount, and error handling for operations attempted without a mounted filesystem.
+**Purpose:** Validate the mount, unmount, stop and `initCardOnly()` contract: the refusals of `start()`, the pin rules, every refusal of a volume the mount reads, the boot-record judge, the high-speed mode at mount, the SPI-rate fallback and the raw-mode calls. The calls that open, create, list and free-space a mounted volume belong to the file, directory, volume and read/write suites; the volume label and the free-space count are the volume suite's (§4.13).
 
-**Why we test this:** The mount sequence is the entry point for all filesystem operations. If mounting fails or produces corrupt state, every subsequent operation is unreliable. This test file ensures the driver correctly initializes the SPI bus, performs the SD card identification protocol (CMD0/CMD8/ACMD41/CMD58), reads the MBR and VBR to locate the FAT32 partition, and properly tears down on unmount.
+**Why we test this:** The mount sequence is the entry point for all filesystem operations. If mounting fails or produces corrupt state, every subsequent operation is unreliable. The suite proves the driver initializes the SPI bus, identifies the card (CMD0/CMD8/ACMD41/CMD58), reads the MBR and boot sector to locate and judge the FAT32 volume, refuses a volume it cannot represent with the specific code, and tears down cleanly with the worker halted and both hardware locks returned.
+
+**The card is patched and put back.** The structural cases write one field of the MBR, the boot sector or a FAT cell, mount, and write the sector back as found. A run cut short inside a case would leave that sector patched, so before every patch the suite prints the note lines the host needs to restore it: `RESTORE-CARD cid=<32 hex digits>` once (a record is written back only to the card with that CID), then `RESTORE lba=<n> off=<o> bytes=<h>` (one sector as eight lines of 64 bytes) and `RESTORED lba=<n>` once the sector was written back and read back as found. For every lba the last record or `RESTORED` line decides. The sectors found (sector 0, the boot sector and its backup, the FSInfo sector, FAT[1] of both FATs) are recorded at the start and written back after the last unmount. A card the card table says is never written, or whose CID cannot be read, runs none of the writing tests.
 
 #### Test Groups
 
-**Group 1: Pre-Mount Error Handling**
-Tests that operations fail gracefully before any card is mounted. This catches null-pointer dereferences, uninitialized state access, and missing guard clauses.
+The suite runs its groups in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Operations before mount fail | `openFile()`, `read()`, `newFile()` | Returns false/error | Driver must not crash on pre-mount calls |
-| error() returns meaningful code | `error()` | Returns E_NOT_MOUNTED (-20) | Per-cog error system works before mount |
+| Group | What it proves |
+|-------|----------------|
+| Operations before mount | `freeSpace()` returns 0 with `E_NOT_MOUNTED` in `ERROR()` (the slot is first given another code, so the code read afterward was written by `freeSpace()`); `unmount()` with no worker returns `E_NOT_MOUNTED`; `stop()` with no driver returns `SUCCESS`, leaves `ERROR()` clear and no worker's cog running |
+| `start()` refusals reach `mount()` and `initCardOnly()` | Both calls return `E_NO_LOCK` while every lock is held and `E_NO_COG` while every cog is busy (parked occupiers on cogs 2 to 7), launch no worker and keep no lock; after a mount refused for its pins, `unmount()` returns `E_NOT_MOUNTED`, `stop()` returns `SUCCESS` and the free-lock count is what it was before any driver ran |
+| Pin offset validation (B-input +/-3 limit) | A MOSI 5 below SCK, MISO 4 below, MOSI 4 above, MISO 4 above and a CS above pin 63 each return `E_BAD_PIN_CONFIG`; a data pin exactly 3 from SCK, below and above, is not refused for its pins |
+| Mount SD card | A valid mount succeeds, counts no receive timeout and sets the mount-default clock |
+| Unmount, remount, cycles | `unmount()` succeeds; calls after it fail; the volume getters read 0 or empty and `volumeFlagsAtMount()` returns `E_NOT_MOUNTED`; the remount and three unmount/mount cycles succeed |
+| Pin validation after a prior mount | Bad geometry is still refused once the worker runs; a valid pin set for a different socket, or differing from the running one in CS, MOSI, MISO or SCK, is refused by `mount()` and `initCardOnly()` rather than ignored; the real pins still mount afterward |
+| Double-mount behavior | A second `mount()` returns `SUCCESS` and leaves the volume as it was |
+| SPI ceiling probe finds no clean rate | An exhausted probe leaves SCK at the identification rate and says so in `cardWarnings()`. Card-dependent (card-state): the fallback writes a scratch sector |
+| Init-time probe CRC | A forced probe-CRC mismatch does not leave sector 0 cached; on a card with a real data CRC the mount that follows succeeds because sector 0 was re-read (card-dependent, data-crc) |
+| Worker stopped elsewhere | `stop()` after the worker was stopped some other way returns `E_NOT_MOUNTED`, ends the dead session itself and returns both locks (card-state) |
+| A FAT sector that cannot be read fails the mount | The mount fails with the read's own code and describes no volume (card-state) |
+| Structural corruption fails the mount | Each case patches one field, proves the patch landed with a re-read, asserts the specific mount code, returns the driver to RAW mode, restores and verifies the restore. Refused-mount session tests (a mount refused after its worker started leaves the worker running and no volume; `unmount()` and `stop()` both say `SUCCESS`); the MBR partition type (only `$0B`/`$0C` mount; `$00`, `$06`, `$0E`, `$07` refuse with `E_NOT_FAT32`); a partition starting at sector 0 (`E_NOT_FAT32`); the MBR boot signature; bytes per sector other than 512 (`E_BAD_SECTOR_SIZE`); a FAT count other than 2; sectors per cluster 0 or not a power of two; root-cluster refusals (a free FAT cell, a bad-cluster mark, no volume left described); total sectors 0 or past the partition; the data-cluster ceiling and floor (65,525), each with the at-limit case that mounts; the boot sector's FAT32-fixed fields and the FAT-mirroring flag; a FAT too small for the clusters the BPB describes. Every case is card-dependent (card-state), and the ones that need a particular volume shape add a second premise (volume) |
+| Root directory away from cluster 2 | A root moved to a free cluster mounts, names the moved root's label and counts its free space (card-state and volume) |
+| `stop()` returns the status of its final unmount | `stop()` returns the final unmount's failure, writes it to `ERROR()`, and still halts the worker (card-state) |
+| High-speed negotiation at mount | Under `HS_AUTO` the mount enters no high-speed mode; under `HS_ALWAYS` the mount succeeds whatever the card answers, enters high speed exactly when the card table says the card switches, and `unmount()` leaves it and resets the setting. NOT RUN waiting on high-speed for a card the table holds no answer for |
+| RAW mode | `readVBRRaw()` is refused in RAW mode; `bpbRefusals()` passes the card's boot sector and names the rule each changed field breaks; `dataClusterCount()` and `fatClusterCapacity()` give known answers; a repeat `initCardOnly()` returns `SUCCESS`, sends nothing and leaves the clock as set; a CMD0 answered without the idle bit refuses the init (`E_BAD_RESPONSE`); an ACMD41 that never reports ready times the init out (`E_TIMEOUT`); `initCardOnly()` while mounted returns `E_NOT_MOUNTED`; the RAW to FILESYSTEM upgrade mounts the volume the boot sector describes; `readVBRRaw()` succeeds and matches `readSectorRaw()` of the VBR |
 
-**Group 2: Mount and Card Detection**
-Tests the full initialization sequence from `start()` through `mount()`.
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| start() returns valid cog ID | `start(CS, MOSI, MISO, SCK)` | Returns 0-7 | Worker cog launches successfully |
-| mount() succeeds | `mount()` | Returns true | Card init + filesystem parse works |
-| Card size is reasonable | `cardSizeSectors()` | > 0 | CSD register read and capacity calculation |
-| Volume label readable | `volumeLabel()` | Non-null pointer | FAT32 root directory parsed |
-| Free space available | `freeSpaceExact()` | > 0 | FAT scanned for free clusters (`freeSpace()` returns the driver's maintained count) |
-| SPI frequency correct | `getSPIFrequency()` | ~25 MHz | Smart pin clock configuration |
-
-**Group 3: Unmount and Remount**
-Tests that unmount properly flushes state and allows clean remount.
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| unmount() succeeds | `unmount()` | Returns true | Pending writes flushed, state cleared |
-| Operations after unmount fail | `openFile()` etc. | Returns false/error | State properly torn down |
-| Remount succeeds | `mount()` after unmount | Returns true | Fresh initialization works |
-| Data accessible after remount | `openFile()`, `read()` | Correct data | No stale state from prior session |
-
-**Group 4: Singleton Pattern**
-Verifies that repeated `start()` calls return the same cog ID, not allocate new cogs.
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Second start() returns same cog | `start()` (repeat call) | Same cog ID | Singleton enforced — prevents cog leak |
-| Third start() returns same cog | `start()` (third call) | Same cog ID | Pattern is stable |
+The suite's own comparison, restore-record and rate instruments are run on known answers before they are used. Two build arms add tests of their own and declare nothing: `COGMAP_NEG` (the cog-map guard refuses an occupied cog) and `STACK_NEG` (a command after the worker's end mark is broken reports the overflow). The closing test scores `unmount()`, `stop()`, that the worker's cog is stopped and that both of the driver's locks are free again.
 
 ---
 
 ### 4.2 SD_RT_file_ops_tests.spin2
 
-**Purpose:** Validate file lifecycle operations — create, open, close, delete, rename, and move using both legacy (single-file) and V3 (multi-handle) APIs.
+**Purpose:** The delete, rename and move silo: what `deleteFile()`, `rename()` and `moveFile()` do to a directory entry, its long-name pieces, its chain and the free count, plus the name rules `newDirectory()`, `createFileContiguous()` and `rename()` share. Creation (`createFileNew()` and its writes) is the file-write suite's (`SD_RT_file_write_tests.spin2`); `openFileRead()` and its lookups are the read/write suite's; a delete's chain rules are the FAT-chain suite's; a directory's growth by a create is the directory suite's.
 
-**Why we test this:** File operations are the primary user-facing API. They involve complex interactions between directory entry manipulation, FAT chain allocation, and sector caching. Bugs here manifest as data loss, phantom files, or filesystem corruption.
+**Why we test this:** These calls rewrite directory entries, long-name sets and FAT chains in place. Bugs here show as data loss, phantom or resurrected files, orphaned long-name pieces or a wrong free count.
+
+**How a call is judged.** The call makes the change; the raw-read oracle `isp_rt_filemap` and the driver's raw sector reads then read the card. The verdicts: the entry's 32 bytes before and after (a delete leaves `$E5` in byte 0 and every other byte as it was; a rename the new 11 name bytes and bytes 12 to 31 as they were; a move the source entry byte for byte with the archive bit added in the destination, and the source slot as a delete leaves it); each long-name piece the same way and the oracle's assembly of the set; every chain cell in FAT1 and FAT2, all 32 bits; FSInfo's free count read raw after a `sync()`; and a CRC snapshot of everything else the call may not write. **The fixtures:** every test makes its own in subdirectories A and B of the suite's directory `FOPS` in the root (through the driver, or planted raw through the oracle's builders), reads them back raw before the call (a fixture not as planned scores one failed SETUP check and makes no call), and ends with a CLEAN-UP sub-check. **The signature:** each session sets the driver's clock to a signature date that becomes the creation date of every entry the suite makes; leftovers that carry it are removed at the start and end, and ones that do not are reported and left alone. **The session:** before its first write, in raw mode, the suite plants FAT[1] clean in both FATs and FSInfo valid with a free count the mount trusts, and at the end puts FSInfo and FAT[0]/FAT[1] back as found. The suite needs a volume made by the driver's formatter (FAT32, two FATs, an FSInfo sector of its reserved area).
 
 #### Test Groups
 
-**Group 1: File Creation and Deletion**
+The groups run in this order, after the oracle's known answers (`selfCheck()`) and the worker-cog test.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| newFile() creates file | `newFile()` | Returns true | Directory entry created, cluster allocated |
-| File appears in directory | `readDirectory()` | File listed | Directory entry written to card |
-| deleteFile() removes file | `deleteFile()` | Returns true | Entry marked deleted ($E5), clusters freed |
-| Deleted file not in directory | `readDirectory()` | File absent | Deletion is visible |
-| Delete non-existent file fails | `deleteFile()` | Returns false | Error handling for missing file |
+| Group | What it proves |
+|-------|----------------|
+| `deleteFile()` | A file with a chain and a long name, and an empty directory; the refusals (`E_FILE_OPEN` for a file handle, a directory handle and a working directory, `E_DIR_NOT_EMPTY`, `E_FILE_PROTECTED` for read-only, hidden and system entries, `E_INVALID_PARAM` for the dot entries and a path ending in `./` or `../`, `E_FILE_NOT_FOUND` for the volume label and for a name longer than 8.3); a stored name with a forbidden character; long-name sets across a sector and a cluster, wholly in the sector before a short entry first in its own, starting two sectors back, sets that are not the file's (another checksum, broken ordinals, one piece more than a name can have), directories of long-name pieces; the long-name step failing after the chain was freed; an emptiness check whose read fails |
+| `deleteFile()` and `rename()` in a working directory that is not the root | Delete of an empty directory and of a file with data, and a rename, with a working directory below the root |
+| `rename()` | In place with bytes 12 to 31 kept; the archive bit; the bytes another system owns; the last component of the new name; the refusals (not a file name, not found, `E_FILE_EXISTS`, `E_FILE_OPEN`, `E_FILE_PROTECTED`); a directory with a file open in it; long-name pieces and both failure orders (short-entry write, then marking); a name that starts with `$E5` (stored `$05`); upper case; a lookup in any case; an extension rearrangement |
+| `moveFile()` | Between directories with the chain kept; by stored name bytes; a duplicate name; into the root; the refusals (same directory, a directory as source, `E_FILE_OPEN`, no destination, a file as destination, `E_DISK_FULL`, `E_DIR_FULL`, a directory read that fails); into a full directory that grows by one zeroed cluster; into the last slot; long-name pieces. After the same-directory refusal the caller's working directory is where it was (a relative `changeDirectory()` of the file's name returns `E_FILE_NOT_FOUND`, not `E_NOT_A_DIR`); the driver's documentation does not state this clause |
+| Names are refused whole | The names `newDirectory()`, `createFileContiguous()` and `rename()` refuse: too long, forbidden characters, not a file name |
+| `createFileContiguous()` | Into a directory with no free slot, which grows by one zeroed cluster for the entry |
 
-**Group 2: File Open/Close Cycle**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| openFile() existing file | `openFile()` | Returns true | Directory search finds file |
-| openFile() non-existent fails | `openFile()` | Returns false | Graceful error on missing file |
-| closeFile() succeeds | `closeFile()` | No error | Pending writes flushed, state cleaned |
-| File data persists after close | `openFile()` + `read()` | Original data | Write flush completed correctly |
-
-**Group 3: Rename and Move**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| rename() changes name | `rename()` | Returns true | Directory entry name updated |
-| Old name gone | `openFile()` old name | Returns false | Old entry invalidated |
-| New name works | `openFile()` new name | Returns true | New entry searchable |
-| moveFile() to subdirectory | `moveFile()` | Returns true | Cross-directory entry transfer |
-
-**Group 4: V3 Handle-Based Creation**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| createFileNew() returns handle | `createFileNew()` | Handle >= 0 | V3 creation path works |
-| createFileNew() existing fails | `createFileNew()` duplicate | E_FILE_EXISTS (-41) | Won't overwrite existing file |
-| writeHandle() + closeFileHandle() | `writeHandle()`, `closeFileHandle()` | Data persists | V3 write path to card |
+**Card-dependent tests (NEEDS volume).** The tests that need two sectors in a cluster (long-name sets across a sector, a short entry first in its sector, a set of twenty-one pieces, the long-name marking that fails, the emptiness check whose second sector cannot be read, a rename whose write or marking fails, a directory read failing in a move) are NOT RUN on a volume of one sector per cluster, and the twenty-piece set that starts two sectors back needs four; the volume-label test is NOT RUN when the root holds no label entry or a file or directory of the root has the label's stored name. Each premise prints before its NOT RUN and each listed test declares its checks. Not tested, and said so: `E_NOT_MOUNTED` with no volume, a move or rename whose directory chain is cyclic, a hidden or system file as `moveFile()`'s source, and the working directory after `moveFile()`'s other exits.
 
 ---
 
 ### 4.3 SD_RT_read_write_tests.spin2
 
-**Purpose:** Validate data integrity for read and write operations across various sizes, patterns, and boundary conditions.
+**Purpose:** The file-read silo: `openFileRead()`, `readHandle()`, `fileSizeHandle()`, `eofHandle()` and `closeFileHandle()` of a read handle, each judged by what raw sector reads show on the card. What a write puts on the card is the file-write suite's; `tellHandle()` and every seek are the seek suite's; a handle of a directory is the directory-handle suite's; a reader and a writer on one file at once is the multihandle suite's.
 
-**Why we test this:** Data integrity is the most critical property of a storage driver. The P2 driver uses the streamer for bulk transfers (4-5x faster than byte loops), which means timing alignment between the SPI clock smart pin and the streamer data path must be exact. A single-bit timing error produces silent data corruption. These tests catch such errors by writing known patterns and verifying every byte on readback.
+**Why we test this:** Data integrity is the most critical property of a storage driver. The P2 driver uses the streamer for bulk transfers, so the timing between the SPI clock smart pin and the streamer data path must be exact; a single-bit error is silent corruption. The suite reads files whose every byte is known and refuses to trust any driver call as the oracle of another.
+
+**How a read is judged.** Every file a read opens is written through the file-write calls (`createFileNew()`, `writeHandle()`, `closeFileHandle()`) with the raw-read oracle's position pattern, keyed by the run's nonce and the file's own salt, so no byte of an earlier run can pass for this one. Before any test reads it, the file is confirmed raw through `isp_rt_filemap`: exactly one live entry of the name holding the size and, for a file with data, a data cluster; the chain in FAT1 as long as the size needs, FAT2 equal to it; every byte below the size the pattern. A read is then judged byte for byte against the bytes the oracle reads raw at the same file offsets through that chain, and `fileSizeHandle()` against the entry's `DIR_FileSize`. **A read writes nothing:** each test takes a CRC snapshot after a `sync()` (FSInfo, each FAT's first sector, every sector of the root's chain and of the chains it reads, and the FAT sectors holding their cells), and no sector may differ after the calls, a damaged chain included.
+
+**Plants.** Some cases plant one field of an entry or one FAT1 cell raw; FAT2 keeps the chain as written. Each plant is read back, put back in the test that made it, and the put-back read back and scored; a failed put-back stops every later plant. Every session starts from FAT[1] planted clean in both FATs, and FAT[1] of both FATs is written back raw after the last unmount, since a session that met `E_BAD_CHAIN` leaves the volume marked for repair. The suite needs a FAT32 card with two FATs and an FSInfo count of known size; a test whose snapshot would not fit the table (a root or directory longer than the formatter's fresh one) is NOT RUN with that reason, and the declaration accepts none, so an unprepared card fails the run. No test is card-dependent.
 
 #### Test Groups
 
-**Group 1: Small Writes and Reads**
+The suite runs in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Write 1 byte, read back | `write(1)`, `read(1)` | Byte matches | Minimum transfer works |
-| Write string, read back | `write("Hello")`, `read(5)` | String matches | Multi-byte short transfer |
-| Write 10 bytes, verify | `write(10)`, `read(10)` | All bytes match | Small buffer integrity |
-
-**Group 2: Sector-Boundary Writes**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Write exactly 512 bytes | `write(512)`, `read(512)` | All match | Single sector, no boundary crossing |
-| Write 513 bytes (cross boundary) | `write(513)`, `read(513)` | All match | Forces second sector allocation |
-| Write 1024 bytes (2 sectors) | `write(1024)`, `read(1024)` | All match | Multi-sector sequential write |
-
-**Group 3: Pattern Verification**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Sequential pattern (0-255) | Write pattern, read all | Every byte correct | Detects byte-swap, offset, or shift errors |
-| Alternating AA/55 | Write alternating, verify | Pattern intact | Detects stuck bits or polarity errors |
-| All-FF pattern | Write $FF fill, verify | All $FF | Detects spurious zero bits |
-| All-00 pattern | Write $00 fill, verify | All $00 | Detects spurious one bits |
-| Random pattern | Write random, verify | Exact match | Catches any systematic corruption |
-
-**Group 4: Large File Writes**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Write 2KB (4 sectors) | `write(2048)`, `read(2048)` | All match | Multi-sector sequential integrity |
-| Write 4KB (8 sectors) | `write(4096)`, `read(4096)` | All match | Larger sequential transfer |
-| Cluster boundary crossing | Write past cluster boundary | Data intact | FAT chain followed during write |
-
-**Group 5: Overwrite and Append**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Overwrite shorter with longer | Write, close, rewrite longer | Longer data | File grows correctly |
-| Overwrite longer with shorter | Write, close, rewrite shorter | Shorter data, correct size | File truncation or size update |
-| Append via write at EOF | `seek(EOF)`, `write()` | Both parts intact | Append doesn't corrupt existing data |
+| Group | What it proves |
+|-------|----------------|
+| Operations before mount; the worker's cog; the oracle | `openFileRead()` before any mount fails; the worker runs on its mapped cog; the oracle's `selfCheck()` (`instrument ok` / `instrument BROKEN`), the card's records (`cardCheck()`) and the card's identity |
+| Opening a file by its name | A name starting `$E5` is opened by that name; a file stored upper case opens by its upper-case and mixed-case spelling |
+| The volume marked for repair, one finding per session | Two sessions, each with one `E_BAD_CHAIN` finding planted raw: a read's short count with its handle left open (only the handle's error latch records it, and `unmount()` reports it), and a refused open of an entry naming cluster 1 (only the command dispatcher's latch records it, `unmount()` returns `SUCCESS`); each leaves FAT[1]'s clean-shutdown bit clear in both FATs |
+| `readHandle()` of written files | A whole small file (size, bytes, then `eofHandle()` TRUE and a read returning 0, both with no error); a count of 0 (moves nothing); a count past the end (returns what the file holds, writes nothing past it); a negative count (`E_INVALID_PARAM`, moves nothing); one call of 1025 bytes across two sector boundaries; 512-byte calls each starting where the last ended; 300-byte calls across every sector and cluster boundary of a file of two clusters and one byte |
+| An empty file | Created and closed with no write (cluster 0, size 0): size 0, `eofHandle()` TRUE, reads return 0, nothing changes |
+| `openFileRead()` refusals, and a read-only file | A name the root does not hold, names that are not 8.3 (nine characters, four after the dot, a second dot) and an entry planted as a volume label each return `E_FILE_NOT_FOUND`; a read-only file opens and returns its bytes |
+| `openFileRead()` of entries planted raw | A first cluster of 1, past the volume or 2^31 and above, with a size and with none: `E_BAD_CHAIN`, the cluster judged before the size; a size and no first cluster; sizes above `MAX_FILE_SIZE`: `E_FILE_TOO_LARGE`; sizes of 2 GiB and of `MAX_FILE_SIZE` open (size read unsigned); an empty entry naming another file's cluster opens and that cluster is never read |
+| `readHandle()` over a first cluster's cell planted in FAT1 | A link of 0, of 1, the bad-cluster mark, past the volume's last cluster and an end mark before the size end the read with the specific error; a link back to itself is followed up to the size |
+| `readHandle()` over card read failures | A data sector that cannot be read returns the bytes before it with `handleError()` `E_CRC_ERROR`, then the error with nothing moved, and the next read after disarming goes on; the same for a FAT sector at a cluster boundary; the close reports the error |
+| `openFileRead()` of paths | Absolute paths one and two levels deep; a path open leaves the working directory alone; a directory and the dot name return `E_NOT_A_FILE`; a path through a directory entry naming cluster 0 returns `E_BAD_CHAIN`; a directory search meeting an unreadable second sector returns the read's own code |
+| Handles | `readHandle()` of a write handle is accepted (0 at the end, -1 `E_INVALID_PARAM`); a closed read handle returns `E_INVALID_HANDLE` on every call, also after another open takes its slot; values that are not handles (-1, the slot count, `POSX`, `NEGX`) return `E_INVALID_HANDLE` |
+| End of session | Every file and directory the suite made is gone and FSInfo holds the free count found at the start (less any cluster the root gained); `openFileRead()` with no volume mounted (after `unmount()` and in raw mode) returns `E_NOT_MOUNTED`; FAT[1] after the main session reads marked for repair; FAT[1] is written back as found |
 
 ---
 
 ### 4.4 SD_RT_directory_tests.spin2
 
-**Purpose:** Validate directory creation, navigation, enumeration, and cleanup across nested structures up to 5 levels deep.
+**Purpose:** The directory silo: `newDirectory()`, `changeDirectory()` and directory growth, each judged by what raw sector reads show on the card. Listing a directory is the directory-handle suite's (§4.12) and the suite makes no listing call: every "is it there" is a raw scan of the directory.
 
-**Why we test this:** Directory operations modify the FAT32 directory table structure — creating 32-byte entries, allocating clusters for new directories, and maintaining the `.` and `..` self/parent references. Navigation uses per-cog directory context (cog_dir_sec[]), which must be correctly maintained. Deep nesting tests the cluster chain following for directory data.
+**Why we test this:** Directory operations write the FAT32 directory table — 32-byte entries, clusters for new directories, the `.` and `..` self and parent references, and chains that must grow when a directory fills. The working directory is per cog state that every relative path depends on.
+
+**How a call is judged.** The oracle `isp_rt_filemap` reads the card through raw sector reads alone. A new directory: exactly one live entry of the name in the parent, the directory attribute alone, size 0, naming a cluster that read free in both FATs before the call; that cluster ended in both FATs; its first sector starting with `.` naming itself and `..` naming the parent's first cluster (0 for the root); every other byte of the cluster zero in every sector. A working directory: the calling cog's working-directory sector (`debugGetDirSec()`) is the first sector of the cluster the directory's entry names, and a relative create made next lands there. A directory that grows: its chain one cluster longer, FAT1 and FAT2 equal along it, the added cluster free before and zero outside the new entry's slot. Nothing else changed: the FAT window around the clusters a call can take, the parent's sector byte for byte outside the new slot, and a CRC snapshot of the parent directory, both boot records and the data clusters the call can take. FSInfo after `sync()` has the free count lower by the clusters taken and a next-free hint naming a data cluster. A refusal is judged the same way. What a call is expected to do comes from the raw state before it: a directory whose first free slot is the last slot of its last cluster grows before the slot is used, one with no free slot grows on demand, any other takes its first free slot; the clusters a call takes follow the allocator's rule read from the raw FAT.
 
 #### Test Groups
 
-**Group 1: Directory Creation**
+The groups run in this order. The suite needs a volume made by the driver's formatter (the declared counts assume its short root, default label and sequential allocation), a known FSInfo count and enough free clusters. It writes back FAT[1] and, when the past-4-GiB group planted one, FSInfo's next-free hint after the last unmount, and removes its directories and files at the end (an earlier run's leftovers first).
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| newDirectory() creates dir | `newDirectory()` | Returns true | Directory entry with attribute $10 created |
-| Directory appears in listing | `readDirectory()` | Directory listed | Entry visible in parent |
-| Duplicate directory fails | `newDirectory()` same name | Returns false | Name collision detected |
+| Group | What it proves |
+|-------|----------------|
+| Setup | `changeDirectory()` before mount returns an error; the worker's cog; a name longer than 8.3 returns `E_FILE_NOT_FOUND`, not the directory it begins like; the oracle's `selfCheck()` and the card's records |
+| `newDirectory()` | In the root, with a lower-case name, in the working directory, by a relative path, by an absolute path, and into a deleted slot before the directory's end mark (which it takes, not the end mark's) |
+| `changeDirectory()` | A subdirectory, a nested one, `..`, `/`, absolute and relative paths of several components, `.` alone and `./SUB`, `../..` |
+| `changeDirectory()` refusals | Each leaves the working directory where it was: `..` in the root, no such name, a name longer than 8.3, a file, an empty file whose entry names cluster 0, a path through a file or an empty file, the volume label, a directory read that fails (the read's own code); a directory entry other than `..` naming cluster 0 or a cluster past the volume is refused with `E_BAD_CHAIN` by `changeDirectory()` and by `newDirectory()` through it; a path through an empty file is refused by both with `E_FILE_NOT_FOUND` without marking the volume for repair (FAT[1] read raw after the unmount, in a session of its own). The volume-label test is NOT RUN (volume) when the root holds no label entry |
+| Nested directories | Five directories nested, each level's dot entries, a create in the fifth level, and the climb back with `..` |
+| `newDirectory()` refusals | The name taken by a directory and by a file (`E_FILE_EXISTS`); names that are not file names (`E_INVALID_PARAM`, whole); a missing parent; a full volume (`E_DISK_FULL`); a full parent at its size limit (`E_DIR_FULL`) and on a full volume (`E_DISK_FULL`); a cyclic parent chain (`E_BAD_CHAIN`); and a card failure at each step after the slot is found: the allocation's FAT1 write, the zeroing of the new cluster, the write and the read-back of its `.` and `..`, and the read and the write of the parent's entry sector, each leaving the card as documented |
+| `newDirectory()` zeroes the cluster it takes | A cluster written raw with the run's pattern holds `.` and `..` and is zero from there on; a create into a directory whose first sector is full takes the first slot of its second sector (NOT RUN, volume, on a volume of one sector per cluster) |
+| Directory growth | A create into the last slot of a directory's last cluster, and into a cluster's last slot that is not the directory's last; a full directory grown on demand by `createFileNew()` and by `newDirectory()`; `newDirectory()` into its parent's last slot; a last cluster whose link is 0, 1, the bad-cluster mark or past the volume, refused with nothing written; a `newDirectory()` whose parent grew and which then failed (its own cluster refused, its entry's write refused), leaving the parent one zeroed cluster longer that the next create uses; a directory made in a root whose first cluster has no free slot (entry past that cluster, `..` 0, `changeDirectory()` in and out); a full volume and the size limit |
+| A directory growth that fails is undone | The allocation, the zeroing and the link of a growth failing, each undone and then retried |
+| `deleteFile()` of a working directory | Refused with `E_FILE_OPEN` before the emptiness check; once the cog has left it, the same delete returns `E_DIR_NOT_EMPTY` |
+| No volume mounted | `newDirectory()` and `changeDirectory()` return `E_NOT_MOUNTED` and change nothing, after `unmount()` and in the raw mode `initCardOnly()` leaves; after the next mount the working directory is the root |
+| A directory past 4 GiB | A directory past LBA 8,388,608 and a file's entry in it are written at their own sectors, and the sectors 4 GiB lower do not change |
+| Clean-up | Every directory and file is removed and FSInfo holds the count found, less any cluster the root gained; FAT[1] (and, if planted, the hint) is written back as found |
 
-**Group 2: Directory Navigation**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| changeDirectory() into subdir | `changeDirectory()` | Returns true | Per-cog directory context updated |
-| Files visible inside subdir | `readDirectory()` | Files listed | Context switch to child cluster chain |
-| changeDirectory("..") to parent | `changeDirectory(@"..")` | Returns true | Parent navigation via ".." entry |
-| changeDirectory("/") to root | `changeDirectory(@"/")` | Returns true | Absolute path reset to root cluster |
-| Non-existent directory fails | `changeDirectory()` bad name | Returns false | Missing directory detected |
-
-**Group 3: Directory Enumeration**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Enumerate root contents | `readDirectory()` loop | All files/dirs listed | Sequential entry reading works |
-| File count matches | Count entries | Expected count | No phantom or missing entries |
-| Attributes correct | `attributes()` | $10 for dirs, $20 for files | Entry type detection |
-
-**Group 4: Deep Nesting (5 levels)**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Create 5-deep directory tree | 5x `newDirectory()` + `changeDirectory()` | All succeed | Deep nesting supported |
-| Create file at depth 5 | `newFile()` at level 5 | Returns true | File creation at deep nesting |
-| Navigate back via 5x ".." | 5x `changeDirectory(@"..")` | Reach root | Parent chain traversal |
-
-**Group 5: Boundary Conditions**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Empty directory listing | Create empty dir, enumerate | Only "." and ".." entries | FAT32 empty dir convention |
-| Max filename length (8.3) | `newFile(@"12345678.123")` | Created successfully | 8.3 name length limit |
-
-**Group 6: Cleanup**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Delete files and directories | `deleteFile()` on tree | All deleted | Recursive cleanup works |
+**Card-dependent tests (NEEDS volume).** Four tests are listed: the create into a directory whose first sector is full (a cluster of two sectors or more), the directory past LBA 8,388,608 (a free cluster above 4 GiB), the sectors 4 GiB below it (a lower cluster outside the root's chain) and the hint write-back (the past-4-GiB group planted one); each prints its premise before its NOT RUN and declares its checks. What the rest of the volume holds is not on the list: a volume that is not the formatter's fresh one (a root that cannot be filled and cut back exactly, more than 256 free clusters scattered below the growth) fails the declared run. The root-spanning test fills every free slot of the root's first cluster raw, then restores the root, its chain, its FAT cells and the count. Not tested, and said so: `newDirectory()`'s `E_IO_ERROR` for a read-back that differs from what was written (no proven hook changes the bytes a read returns).
 
 ---
 
 ### 4.5 SD_RT_seek_tests.spin2
 
-**Purpose:** Validate file position management — seek to absolute positions, cross-sector seeks, random access patterns, and boundary conditions including EOF.
+**Purpose:** The seek silo: `seekHandle()` and `tellHandle()`, and `eofHandle()` after a seek, each seek judged by what raw sector reads show on the card at the sought offset. The seek of a directory handle is the directory-handle suite's; a write followed by a seek on one handle is the interleaving suite's (§4.17a); `readHandle()` and `eofHandle()` at open are the read suite's (§4.3).
 
-**Why we test this:** Seek operations require the driver to locate the correct cluster and sector for any arbitrary byte position within a file. This involves following the FAT chain (cluster-to-cluster) and calculating the offset within a sector. Errors here produce reads from wrong positions — silent data corruption that's extremely hard to diagnose in applications.
+**Why we test this:** A seek makes the driver locate the cluster and sector of any byte position by following the FAT chain and computing the offset within a sector. An error produces reads from the wrong place — silent data corruption that is hard to diagnose in an application.
 
-#### Pre-Test Setup
-A 2048-byte file (4 sectors) is created with a position-dependent pattern: `byte[i] = i & $FF`. This means position 100 contains value 100, position 256 contains value 0, etc. — making it trivial to verify seek correctness.
+**How a seek is judged.** Every file a seek moves through is written through the file-write calls with the raw-read oracle's position pattern, keyed by the run's nonce and the file's own salt: no two positions below 4 GiB hold the same long, so a seek that lands anywhere but the sought offset reads bytes the card does not hold there. Before any test seeks in it the file is confirmed raw through `isp_rt_filemap`. Each seek is judged three ways: its status, `tellHandle()` at the sought position, and the bytes the next `readHandle()` returns, compared byte for byte with the bytes the oracle reads raw at the same file offsets through the chain. A refused seek is judged by its code, by `tellHandle()` still at the old position and, where the test says so, by the next read returning the card's bytes from there. **A seek writes nothing:** each test takes a CRC snapshot after a `sync()` (FSInfo, each FAT's first sector, the root's chain, the chains of the files it seeks in and the FAT sectors holding their cells), and no sector may differ afterward, a damaged chain included. The plants, the FAT[1] clean plant before each session, and the write-back of FAT[1] after the last unmount are as in §4.3. A test whose snapshot would not fit the table is NOT RUN with that reason, and the declaration accepts none.
 
 #### Test Groups
 
-**Group 1: Basic Seek Operations**
+The groups run in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| seek(0) — start of file | `seek(0)` + `read(1)` | Byte = 0 | Seek to beginning works |
-| seek(100) — mid-sector | `seek(100)` + `read(1)` | Byte = 100 | Absolute positioning works |
-| seek(255) — pattern boundary | `seek(255)` + `read(1)` | Byte = 255 | Near 256-byte pattern wrap |
-| seek(256) — pattern wraps | `seek(256)` + `read(1)` | Byte = 0 | Pattern repeats at 256 |
+| Group | What it proves |
+|-------|----------------|
+| Setup | The oracle's `selfCheck()`, the card's records and identity, FAT[1] planted clean before the first mount; files an earlier run left are removed |
+| The volume marked for repair by a seek | A session of its own with an early end of chain planted raw, whose only `E_BAD_CHAIN` is a seek's, leaves the clean-shutdown bit clear |
+| `seekHandle()` and `tellHandle()` on a read handle | On a file of three clusters and 700 bytes: `tellHandle()` at open and after a read; inside one sector forward and back; to sector boundaries and across sectors; to each cluster's first and last byte forward; backward to a cluster other than the first, to each cluster's first byte and to 0; to where the handle already is; from a read that ended on a sector boundary and back into the sector it finished, which must be read from the card again; a read past the end of the cluster a seek landed on; `eofHandle()` after seeks |
+| `seekHandle()` to the size | A size that is not a multiple of 512, a size of whole clusters, and a size of a cluster and a sector; for the last two, the read of the last sector failing, and the handle already holding the last sector, which is not read again. The cluster-and-a-sector case and the two cases built on it are card-dependent (volume): NOT RUN at 512-byte clusters, where a multiple of 512 that is not a cluster multiple does not exist |
+| `seekHandle()` and `tellHandle()` refusals | Positions above the size, unsigned, up to `$FFFF_FFFF`; an empty file; a closed handle; values that are not handles |
+| `tellHandle()` and `seekHandle()` on a write handle | `tellHandle()` follows writes on a new file; seeks on a write handle that holds nothing unwritten |
+| `seekHandle()` over a damaged chain | Planted in FAT1: a link of 0, of 1, the bad-cluster mark and past the volume's last cluster; a chain that ends before the size; a first cluster linked to itself; a size of `MAX_FILE_SIZE` over a cycle of two clusters so that positions of 2 GiB and over are reached and each lands in the cluster its index names (marked NOT RUN, with a volume premise, when the first two clusters' cells lie in different FAT sectors, where every hop would read the card; that test is not on the declaration's list); a FAT sector that cannot be read during the walk |
+| End of session | The files are removed and FSInfo's count is back where it started, less any cluster the root gained; FAT[1] is written back as found |
 
-**Group 2: Cross-Sector Seeks**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| seek(511) — last byte, sector 1 | `seek(511)` + `read(1)` | Byte = 255 | Sector boundary - 1 |
-| seek(512) — first byte, sector 2 | `seek(512)` + `read(1)` | Byte = 0 | Crosses 512-byte sector boundary |
-| seek(1023) — last byte, sector 2 | `seek(1023)` + `read(1)` | Byte = 255 | Second boundary approach |
-| seek(1024) — first byte, sector 3 | `seek(1024)` + `read(1)` | Byte = 0 | Second boundary crossing |
-
-**Group 3: Random Access Pattern**
-Tests 8 non-sequential positions (1500, 200, 1999, 0, 750, 2000, 512, 1024) to verify that seeking forward and backward works correctly — the driver must re-traverse the FAT chain for backward seeks.
-
-**Group 4: readByte() Direct Access**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| readByte(0), (100), (512), (1000) | `readByte(pos)` | Correct values | Combined seek+read API |
-
-**Group 5: Seek Edge Cases**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| seek() beyond EOF | `seek(size + 100)` | Returns false | Out-of-bounds rejected |
-| seek() to exact EOF-1 | `seek(size - 1)` | Returns true, correct byte | Last valid position |
-| seek(0) in empty file | Create 0-byte, seek(0) | Succeeds | Empty file handled |
-| seek(1) in empty file | Create 0-byte, seek(1) | Fails | Beyond empty EOF |
-
-**Group 6: Sequential vs Seek Consistency**
-Verifies that seeking back to position 0 and re-reading produces the same bytes as the initial sequential read — catches stale buffer bugs.
+Three tests are listed as card-dependent, all on the volume: the three size cases above, each declaring its checks.
 
 ---
 
@@ -498,44 +408,63 @@ Verifies that seeking back to position 0 and re-reading produces the same bytes 
 
 #### Test Groups
 
-**Group 1: Singleton Verification**
+**The declaration.** The suite declares every test it opens, in order: three `start()` calls, the mount and the worker's cog (tests 1 to 5), the singleton group (6 to 8), the concurrent reads (9, 10), the stress test (11, 12), the per-cog results (13) and the enumeration (14), the error slots (15, 16), the two-cog mount (17), `stop()` under load (18), eleven arrival-queue tests (19 to 29), the clean-up unmount and the closing test. No test depends on the card. A build with `RT_USER_BUILD` has no worker queue block, so the two-cog mount and five arrival-queue tests that read the queue block (FIFO order, the ring, a cog that asks again, `stop()` with cogs queued, the answer order) are NOT RUN there for the build (`NEEDS build`, naming `SD_INCLUDE_STACK_CHECK`) and are listed; in any other build they are fixed tests. Two error arms add to the run: `-D MC_ARM_STACK_OVERRUN` adds a group of two tests after the error slots (and the failing test `reportWorkerStacks()` opens for the overrun it makes), and `-D MC_ARM_WORKER_TIMEOUT` adds two checks to the error-slot test.
+
+#### Test Groups
+
+**Group 1: Singleton Pattern Verification** (tests 1 to 5)
 
 | Test | API Under Test | What We Verify | Why |
 |------|---------------|----------------|-----|
-| First start() returns valid cog | `start()` | cog ID 0-7 | Worker cog allocated |
-| Second start() returns same | `start()` again | Same cog ID | No duplicate cog allocation |
-| Third start() returns same | `start()` again | Same cog ID | Singleton is stable |
-| mount() succeeds | `mount()` | Returns true | Filesystem ready for multi-cog |
+| First, second and third `start()` | `start()` | Valid cog ID, then the same ID twice | No duplicate cog allocation |
+| `mount()` succeeds | `mount()` | `SUCCESS` | Filesystem ready for multi-cog |
+| Driver worker runs on its mapped cog | `start()` | Cog 2 | The cog map holds |
 
-**Group 2: Worker Cog Singleton Test**
-Launches 3 worker cogs via `cogspin()`. Each worker independently calls `start()` and records the returned cog ID.
+**Group 2: Multi-Cog Singleton — all cogs see the same driver** (tests 6 to 8)
+Launches 3 worker cogs via `cogspin()`. Each independently calls `start()` and records the returned cog ID: the launch succeeds, all workers see the main cog's ID, and all report success.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Workers launched | `cogspin()` x 3 | All launched | Cogs allocated for workers |
-| All workers see same cog ID | Worker results | All match main cog ID | Singleton spans cogs |
-| All workers report success | Worker status | All STATUS_PASS | No worker errors |
+**Group 3: Concurrent Read Operations** (tests 9, 10)
+3 worker cogs simultaneously open and read the same file. The arrival queue serves every cog: at most one cog communicates with the worker at a time, and the test fails on a deadlock or an unserved cog.
 
-**Group 3: Concurrent Read Operations**
-3 worker cogs simultaneously attempt to open and read the same file. The hardware lock serializes access — at most one cog communicates with the worker at a time.
+**Group 4: Stress Test — rapid sequential access** (tests 11, 12)
+Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tight loop; every worker completes and none crashes.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Concurrent reads complete | Worker completion | No deadlock | Lock mechanism works under contention |
+**Group 5: Per-Cog Results Under Contention** (test 13)
+Each worker has its own file of its own length; for 200 rounds it asks the size, seeks to a position no other worker uses, asks the position back and reads the whole file, and every answer is checked against that worker's own values. This is a regression guard only: nothing in it forces a window in which one cog's answer could reach another, so the enumeration group below is the one that discriminates.
 
-**Group 4: Stress Test**
-Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tight loop, hammering the lock and parameter block.
+**Group 6: Concurrent Directory Enumeration** (test 14)
+Two cogs each list a different directory repeatedly while opening each file they are handed. Every entry a cog receives (the 32 bytes behind the pointer, `fileName()`, `attributes()`, `fileSize()`) must be an entry of its own directory with that file's own size, and every listing returns exactly that directory's entries and ends cleanly while the other cog's listings and opens run between them.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Stress iterations complete | Worker iteration counts | All reach 10 | No crashes under heavy load |
-| All workers report success | Worker status | All STATUS_PASS | Sustained reliability |
+**Group 7: Per-Cog Error Storage** (tests 15, 16)
 
-**Group 5: Per-Cog Error**
+| Test | What We Verify | Why |
+|------|----------------|-----|
+| `error()` for the calling cog | Returns the slot of the calling cog (SUCCESS after the successful close of the fixture read-back) | `error()` uses `COGID()` correctly |
+| One cog's failure does not disturb another cog's slot | Two cogs never see each other's error slots | Every operation writes the slot on success as well as failure, so a shared slot would let one cog's success erase another's error |
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| error() returns per-cog value | `error()` | Valid code or 0 | Error isolation between cogs |
+**Group 8: Two Cogs Mount At Once** (test 17) — two cogs mounting at once mount the volume once, and the first cog's handle stays valid.
+
+**Group 9: `stop()` While Another Cog Calls the Driver** (test 18) — `stop()` waits out another cog's call, and every later call is refused.
+
+**Group 10: The Arrival Queue** (tests 19 to 29)
+
+| Test | What We Verify |
+|------|----------------|
+| A session holds exactly two hardware locks, and none is left after `stop()` | Lock accounting |
+| Cogs are served in the order they queued | Five callers released in descending id order are served so |
+| The ring keeps every entry | Ten FIFO rounds wrap it, and six callers queued at once are served in order |
+| A cog that asks again on its answer joins the back of the queue | No cog is served twice ahead of others |
+| `stop()` with cogs queued before and after it | Those before are served, those after drained |
+| An answer is read only once complete | A drained cog reads `E_NOT_MOUNTED`, not its previous status |
+| `stop()` while five cogs call the driver | Each finishes and `stop()` returns the pair of locks |
+| Two cogs stop the driver at once | Both return `SUCCESS` with the pair returned |
+| A `stop()` that read liveness before another cog's `stop()` finished | Still returns `SUCCESS` |
+| An append that takes the queue lock after the close | Refuses: the queue stays closed to it |
+| The orphan check reads the tail under the queue lock | An append made just before it is not answered by it |
+
+**Cleanup.** The suite's files are removed, `unmount()` succeeds, and the closing test scores the session end.
+
+**Stack Overrun (error arm, test-only).** Built with `-D MC_ARM_STACK_OVERRUN`: a worker is launched to overrun its own stack by exactly its guard long; the status it returns is not what scores the failure, the guard is, and no other suite memory is touched.
 
 ---
 
@@ -547,68 +476,40 @@ Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tigh
 
 #### Test Groups
 
-**Group 1: Multiple Read Handles**
+A handle is treated as opaque: its low byte is the pool slot, the only part of a handle value the suite asserts; anything else is checked only for distinctness. The suite returns every cluster it takes (free space at the end equals the start) and writes FAT[1] back as it found it. The fault-injection tests need `SD_INCLUDE_TEST_HOOKS` (`setTestFailWriteAfter()`, `setTestFailSector()`, `setTestFailReadAfter()`, `setTestEntrySize()`, `setTestInvalidateCaches()`, `testInvalidateCacheRange()`) and raw sector access (`SD_INCLUDE_RAW`) locates a file's first sector. No test is card-dependent. A build that overrides the pool (`-D RT_MAX_OPEN_FILES_1` or `RT_MAX_OPEN_FILES_8`) runs only the pool groups (allocation, limits, slot reuse, recycling) and the fixtures around them, so the declaration differs there.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Open 4 files, get unique handles | 4x `openFileRead()` | All valid, all unique | Handle allocation works |
-| Read from 4 handles, correct data | 4x `readHandle()` | Each returns its file's data | Independent data streams |
+#### Test Groups
 
-**Group 2: Independent Handle Positions**
+The groups run in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Same file, 2 handles | 2x `openFileRead()` same file | Both valid, different handles | Same file can be opened twice |
-| Seek one, both maintain position | `seekHandle(h1, 12)`, read both | h1 at offset 12, h2 at offset 0 | Positions are independent |
-
-**Group 3: Single-Writer Policy**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Second write-open returns error | 2x `openFileWrite()` same file | E_FILE_ALREADY_OPEN (-92) | Prevents concurrent write corruption |
-| Read allowed while write-open | `openFileWrite()` + `openFileRead()` | Both succeed | Readers don't block writers |
-
-**Group 4: Handle Limit Enforcement**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| 7th file open fails | Open 6, then 7th | E_TOO_MANY_FILES (-90) | Hard limit enforced (MAX_OPEN_FILES=6) |
-
-**Group 5: Handle Reuse**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Close frees slot for reuse | Open 4, close in mixed order, reopen | Valid handle obtained | Handle slots recycled |
-
-**Group 6: Write Persistence**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Write survives close/reopen | Create, write, close, reopen, read | Content matches | Data reaches card |
-
-**Group 7: Sync Operations**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| syncHandle() flushes to card | `syncHandle()` mid-write | Returns success | Dirty buffer written to card |
-| Continued writing after sync | Write more after sync | Data intact | Handle still usable |
-
-**Group 8: EOF Detection**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| eofHandle() state transitions | Check at start, after full read, after seek back | Correct at each point | EOF flag tracks position |
-
-**Group 9: Invalid Handle Errors**
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| readHandle(-1) | `readHandle(-1, ...)` | E_INVALID_HANDLE (-91) | Negative handle rejected |
-| readHandle(99) | `readHandle(99, ...)` | E_INVALID_HANDLE (-91) | Out-of-range rejected |
-| writeHandle on closed handle | `writeHandle()` after close | E_INVALID_HANDLE (-91) | Closed handle rejected |
-| seekHandle(-1) | `seekHandle(-1, 0)` | E_INVALID_HANDLE (-91) | Seek validates handle |
-| Double close | Close, then close again | E_INVALID_HANDLE on 2nd | Idempotent protection |
-| tellHandle(-1), fileSizeHandle(-1), syncHandle(-1), eofHandle(-1) | Various(-1) | All E_INVALID_HANDLE | All handle APIs validate |
+| Group | What it proves |
+|-------|----------------|
+| Handle Allocation | Four opens on an empty pool give distinct handles in slots 0 to 3; with a full pool and slots 3, 1, 4 closed the next three opens take slots 1, 3, 4 |
+| Independent Handle Positions | The same file on two handles keeps independent positions |
+| Single-Writer Policy | A second write-open returns `E_FILE_ALREADY_OPEN`; a read-open while the file is open for write succeeds, and a write-open while it is open for read; `createFileNew()` on a file open for write returns `E_FILE_EXISTS`; a write-open succeeds again once the writer closed |
+| Handle Pool Limits | On a full pool `openFileRead()`, `openFileWrite()`, `createFileNew()` and `openDirectory()` each return `E_TOO_MANY_FILES`, and a refused create leaves no file behind; a handle value of `MAX_OPEN_FILES` is refused by every handle method; `writeHandle(-1)` and `closeFileHandle(-1)` return `E_INVALID_HANDLE` |
+| Handle Pool Slot Reuse and Recycling | A closed slot is handed back and the open after is refused; with a file slot and a directory slot closed, a file open takes the file's slot and a directory open the directory's |
+| Wrong Kind of Handle | `closeFileHandle()` and the file methods on a directory handle, and `closeDirectoryHandle()` and `readDirectoryHandle()` on a file handle, return `E_NOT_A_DIR_HANDLE` and the handle stays open |
+| Transfer Counts | `readHandle()` with a count of 0 returns 0 and leaves the position; with -1 returns `E_INVALID_PARAM` and leaves it |
+| `handleError()` | `E_INVALID_HANDLE` on a closed handle and on -1, `MAX_OPEN_FILES` and 99 |
+| Invalid Handle Parameters | `readHandle()`, `seekHandle()`, `tellHandle()`, `fileSizeHandle()`, `syncHandle()` of -1 or 99 return `E_INVALID_HANDLE`, `eofHandle(-1)` reports TRUE with it in `ERROR()`, and a double close returns it on the second call |
+| Use-After-Close; EOF Detection | Read, seek, tell, size and end-of-file calls fail on a closed handle; `eofHandle()` is correct at the start, after a full read and after a seek back |
+| Cross-Handle Cache Coherence | A read handle sees another handle's flushed overwrite |
+| Interleaved Writers | Three files written interleaved a sector at a time each hold only their own bytes, read back through fresh handles |
+| Cache Range Invalidation Across Sector 2^31 | A range that crosses sector `$8000_0000` clears a tag inside it in all three caches and leaves a tag one sector below and one above alone (sector numbers are unsigned) |
+| Files With Open Handles | `deleteFile()`, `rename()` and `moveFile()` of a file with an open handle return `E_FILE_OPEN` |
+| Directory Handles And The Pool | `closeDirectoryHandle()` releases its slot; a directory handle shares the pool with file handles; several directory handles at once; a file and a directory handle coexist |
+| `syncAllHandles()` | Flushes several write handles, and with a read and write mix |
+| Three Files Open At Once; Writer And Reader Open At Once; Reader and Writer on One File | Three files open and each read back with its own data; the same file open for write and read; a reader opened before the writer's sync sees the old size and bytes, and after the sync the new size, not at EOF, with the new bytes |
+| Reader on a Sector Boundary (three groups) | A reader that stopped on a sector boundary reads on past it after another handle rewrites the sector that ends there, and a reader that seeks back into that sector reads the new bytes; the same after the other handle's write of that sector fails (the reader reads the bytes the card holds, the sync is retried, and the writer's close reports the first failure latched on it) and after the driver's re-read of the sector fails as well |
+| Stale Handles | A closed handle whose slot was reissued is refused by every handle method, and the reissued handle's position, size and file bytes are untouched |
+| Seek To The Exact Size | For a one-cluster, a two-cluster and a cluster-plus-sector file, a seek to the size returns `SUCCESS` and a write there appends; after a remount each file keeps every byte and the append follows |
+| Seek To A Nearby Position | Forward and back seeks read and write at that position; after a remount the rewritten bytes and size are right |
+| A Failed Step To The Next Cluster | A read at the end of a cluster whose FAT read fails returns `E_CRC_ERROR` after that one card read, and the same read made again returns the bytes of the second cluster, not of the sector after the first |
+| Unmount With Open Handles | `unmount()` with a dirty write handle, a read handle and a directory handle open returns `SUCCESS`; after it every handle method returns `E_NOT_MOUNTED` and `handleError()` of each handle held across it `E_INVALID_HANDLE`, also after the remount and once their slots are reissued; the dirty write handle's size and bytes read back from the card |
+| Unmount Reports Handle Failures | An `unmount()` whose dirty write handle cannot be flushed returns `E_WRITE_REJECTED`, releases the handle and the append that did not land is not there after the remount; `unmount()` returns a failure latched earlier on a handle whose data landed, and the file holds every byte of both writes |
+| Files Of 2 GB And Over | `isHandleError()` is TRUE for -1 to -255 and FALSE for every size and position; `createFileContiguous()` above `MAX_FILE_SIZE` returns `E_FILE_TOO_LARGE` and creates nothing; a file of 2 GB + 512 bytes opens with its whole size; seeks to 2 GB and over succeed and a seek past the size is refused; a write across 2 GB leaves the size and reads back after a remount; an entry above `MAX_FILE_SIZE` is refused by `openFileRead()` and one at the cap opens; `deleteFile()` frees the 2 GB chain |
+| Free Space Accounting | Free space after the clean-up equals free space at the start |
 
 ---
 
@@ -620,14 +521,32 @@ Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tigh
 
 #### Test Details
 
-| Test | Sectors | API Under Test | Pattern | What We Verify | Why |
-|------|:-------:|----------------|---------|----------------|-----|
-| Round-trip 8 sectors | 8 | `writeSectorsRaw()` + `readSectorsRaw()` | `(sector*17 + byte) & $FF` | All 4,096 bytes match | Basic multi-block integrity |
-| Multi-write, single-read | 8 | `writeSectorsRaw(8)`, then 8x `readSectorRaw()` | `(i*23 + byte + $A0) & $FF` | Each individual read matches | CMD25 write compatible with CMD17 reads |
-| Single-write, multi-read | 8 | 8x `writeSectorRaw()`, then `readSectorsRaw(8)` | `(i*31 + byte + $B0) & $FF` | Multi-read matches individual writes | CMD24 writes compatible with CMD18 read |
-| count=1 fallback | 1 | `writeSectorsRaw(1)` + `readSectorsRaw(1)` | — | Both return 1 | Single-sector via multi-block API |
-| count=0 edge case | 0 | `writeSectorsRaw(0)` + `readSectorsRaw(0)` | — | Both return 0 | Zero-count handled gracefully |
-| Large 64-sector transfer | 64 | `writeSectorsRaw(64)` + `readSectorsRaw(64)` | `(sector + byte) & $FF` | All 32,768 bytes match | Stress: 32KB continuous transfer |
+**How the suite is built.** The card is initialized with `initCardOnly()` (RAW mode), so a raw write is not a write of a volume session and nothing is written to FAT[1]. The scratch region is a set of whole clusters of the data area chosen by the scratch gate: the suite writes nothing until it has read the card's boot records and found every sector it will write inside the data area, in clusters the FAT calls free. A card that is never written, or whose gate refuses, skips every test that writes and runs the rest, printing why. Every sector's data is the run's nonce pattern at that sector's own position in the region, so no two sectors hold the same bytes and no run's data matches another's. Every multi-block write into the region is fenced: the sectors just before and just after its range are written first with content of their own and must still hold it afterwards. A buffer a read fills is first filled with the complement of what it must hold, so a byte the read did not write cannot match. Every successful transfer is also judged by its other channels: `lastRawSectorCount()` is the count asked for, `ERROR()` reads `SUCCESS`, and a write's failure path reads clear and its stop was the `$FD` token, each first set to a value the call must replace. What the card is known to do comes from the card table (`isp_rt_cards`) keyed by the CID: a limb that needs it is NOT RUN only where the table holds no answer, and a test whose expected outcome needs the card to behave a way the table cannot judge (the reply to CMD12, the content at the card's end) is NOT RUN on a card that does not, after printing the reading that decided it.
+
+**The CMD23 limb.** The specification lists CMD23 as reserved in SPI mode, so whether a card accepts it is the card's own. The driver decides at init (`probeCmd23`): the SCR must advertise CMD23 and a real CMD23 must be answered R1 `$00`. The card table records what each card does, and every card it holds records CMD23 NO, so the driver's own CMD23 branch is reached by forcing it (`setCmd23SupportOverride()`). That test asserts what the driver's code decides whatever the card does: CMD23 was sent, the blocks asked for were validated and delivered, and the path is kept exactly when the byte clocked after the last block read `$FF`; the status a read returns on a card that ignores CMD23 depends on that byte, which the card's timing chooses, so it is printed and not asserted.
+
+#### Test Details
+
+The suite runs these in order; the groups are named as the suite prints them.
+
+| Group | Test | What We Verify | Why |
+|-------|------|----------------|-----|
+| Raw Multi-Block Calls Without a Worker | With no worker running, both calls | `E_NOT_MOUNTED`, count 0, and no buffer touched | The calls refuse before any command |
+| Multi-Block Data Integrity | Round-trip 8 sectors | `writeSectorsRaw()` then `readSectorsRaw()` match | Basic multi-block integrity |
+| | Multi-write, single-read | 8 sectors by CMD25, each read back alone by `readSectorRaw()` | CMD25 write compatible with CMD17 reads |
+| | Single-write, multi-read | 8 single writes, read back by `readSectorsRaw()` | CMD24 writes compatible with CMD18 read |
+| | count=1 round trip; count=0; negative count | Count 1 round-trips; count 0 returns `SUCCESS`, reads and writes nothing and counts 0; a negative count returns `E_INVALID_PARAM`, refused before any command, nothing read or written | Edge counts handled gracefully |
+| | Large 64-sector transfer (32KB) | Round-trip, with sectors 17, 33, 49 and 64 also read back alone | Continuous transfer |
+| | Buffers at offsets 1, 2 and 3 from a long boundary | Written and read back | Buffer alignment is not assumed |
+| CMD25 Mid-Stream Rejection; CMD25 Error-Path Stop | A write whose block the card refuses | The call reports the blocks actually accepted; the write that follows an error-stopped one lands; the stop was a CMD12 (a test hook counts it); the card confirmed the CMD12's reply (card-dependent: NOT RUN when the reply to CMD12 could not be read either way) | A rejected stream stops cleanly and loses nothing |
+| CMD18 / CMD25 Post-Transfer Status | A post-transfer CMD13 fault in a read and in a write | The count is kept and the reason reported (the read's is NOT RUN when the card's CMD12 reply is garbled and no CMD13 follows) | A late status fault is not a lost transfer |
+| Skipped Status Check | Each multi-block site | A skipped status check is reported and fails no transfer (card-dependent: card state) | The check is observable |
+| CMD18 Short Count Without a Cause | A read cut short with no recorded cause | `E_IO_ERROR` (card-dependent: card state) | A short read is never reported as success |
+| The Card's End: Refused Ranges | A count that is huge or wraps past 2^32; a range crossing the card's end | Refused whole, before the card is sent anything | No partial transfer at the boundary |
+| Large Multi-Block Reads | Reads of 65, 128, 255 and 256 sectors | Hold what the same sectors hold read alone | Long runs are compared with single reads |
+| CMD23 (SET_BLOCK_COUNT) in SPI Mode | A two-sector read of the card's first sectors matches single reads; the init's verdict and the path a read takes are the card table's | The baseline, and the table's answer (card-dependent: NOT RUN waiting on CMD23 for a card the table does not hold or whose CMD23 column is empty) | |
+| The Card's End: Reads | A read ending on the card's last sector is an ordinary read; after a read of the last block a CMD13 `OUT_OF_RANGE` alone is ignored, and nowhere else | Card-dependent (card state): NOT RUN when the CMD12 reply is garbled or the card's last sectors cannot be planted | The end of the card is not an error |
+| CMD23 Path Forced | A read with the CMD23 path forced on | Sends CMD23, delivers its blocks, and keeps the path only if the card stopped | The driver's own CMD23 branch |
 
 ---
 
@@ -637,30 +556,28 @@ Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tigh
 
 **Why we test this:** Raw sector access is the foundation that the filesystem builds on. It exercises the SPI smart pin configuration, streamer data path, and CRC validation without any FAT32 complexity. Testing patterns that stress all 8 data bits (sequential, alternating, all-ones, all-zeros) catches bit-level errors in the SPI/streamer path.
 
-#### Phase 1: Write 5 Patterns
+The suite also covers the card-init calls a raw session is built on: what the raw calls answer before any worker runs, `initCardOnly()`'s pin checks and its repeat in RAW mode, the card's size against the capacity its own CSD gives, the single-sector transfers' status-check skips, `testCMD13()`, and the card's own end (its last sector reads, every sector past it is refused).
 
-Each pattern is written to a dedicated sector (100,000-100,004) with boundary markers (head: $DEADBEEF, tail: $CAFEBABE) and immediately read back for verification.
+**Where the test sectors are.** Five consecutive sectors chosen by `utils.scratchRegionRead()` from the card's own boot records: whole clusters in the data area that the FAT calls free. The suite writes nothing until they are chosen and checked, and a card the table never writes, or a gate that refuses, stops only the tests that write: every read-only test runs and the reason the writers were skipped is printed. **Markers and nonce.** Each sector has a head marker (sector number, pattern, `$DEADBEEF` XOR the run's nonce), a fill, and a tail marker (`$CAFEBABE` XOR the nonce); the nonce, a per-run 32-bit value, is stamped through the body in four-byte stamps at every 32-byte block, so a stale sector from another run, or data written to another sector, fails at its first stamp. Every check of `ERROR()` is armed first (a call before it leaves a code the call under test must replace), and every buffer a test judges is pre-filled with a value the expected content does not hold and followed by a guard zone.
 
-| Test | Sector | Pattern | What It Catches |
-|------|:------:|---------|-----------------|
-| Pattern A (sequential) | 100,000 | `i & $FF` (0-255 repeating) | Byte offset errors, shift errors |
-| Pattern B (alternating) | 100,001 | `$AA/$55` alternating | Stuck bits, polarity inversion |
-| Pattern C (all FF) | 100,002 | `$FF` fill | Spurious zero bits |
-| Pattern D (all 00) | 100,003 | `$00` fill | Spurious one bits |
-| Pattern E (offset) | 100,004 | `(i + $E0) & $FF` | Different offset than Pattern A |
+#### Test Groups
 
-#### Phase 2: Read in Reverse Order
-Re-reads all 5 sectors in reverse order (100,004 first) to verify that later writes didn't corrupt earlier sectors — catches sector address aliasing bugs.
+The groups run in this order.
 
-#### Phase 3: Full Data Verification
-Byte-by-byte verification of all 496 data bytes (excluding markers) for Patterns A and B.
+| Group | What it proves |
+|-------|----------------|
+| Raw Calls Before Card Init | The raw calls with no worker running return `E_NOT_MOUNTED` and write no buffer |
+| Card Init (`initCardOnly`) | Refuses a data pin 4 from SCK on either side, each negative pin and each pin of 64, and starts nothing; re-checks pins while the worker runs; a stale attention does not end a driver call early; a repeat call in RAW mode returns `SUCCESS` and runs no card init |
+| CMD13 Answers | `testCMD13()` on a card the table knows returns a clean R2 (card-dependent, card-known: NOT RUN for a card the table does not hold) and returns the card's R2 with the worker reporting `SUCCESS` for any answer |
+| Card Size | `cardSizeSectors()` equals the capacity the card's own CSD gives |
+| Pattern Writes with Immediate Read-Back | Patterns A (sequential), B (alternating `$AA`/`$55`), C (all `$FF`), D (all `$00`) and E (sequential plus `$E0`) each written to its sector and read back at once; each catches a different fault (byte offsets and shifts, stuck bits and polarity, spurious zero bits, spurious one bits, an offset other than A's) |
+| Later Writes Left Earlier Sectors Alone | Pattern E still in its sector (written last: the control), then D, C, B and A, each proving the later writes did not land on it |
+| Writes Landed Only Where Addressed | The sectors around and outside the five, read before the first write, are as they were after the last; every sector one address bit away from each of the five is read and none holds this run's markers; CMD18 reads the same five. The read and the write of a sector share one address computation, so a fault that moves both the same way would otherwise read back perfectly |
+| Skipped Status Checks | A skipped status check is reported by each single-sector site that makes one, and fails no transfer |
+| Sector Address Boundaries | The card's last sector (`cardSizeSectors()` - 1) reads, twice, with the same content; a read of each sector past the card's end is refused before the card is sent anything; a write of each is refused the same way and the MBR and the last sector are unchanged (only where the card may be written) |
+| Scratch Sectors Zeroed | The five scratch sectors are left zero |
 
-#### Phase 4: Address Boundaries
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Read sector 0 (MBR) | `readSectorRaw(0)` | Signature $55AA at 510-511 | LBA 0 addressing works |
-| Read sector 1,000,000 | `readSectorRaw(1_000_000)` | Completes without crash | Large LBA addressing |
+What this does not show: every re-read happens while the card may still hold the data in its own cache, so the suite shows the card returns what it was given, not that the data is durable; only a power cycle between the write and the read would show that, and the board's power is not under the suite's control.
 
 ---
 
@@ -674,59 +591,60 @@ Byte-by-byte verification of all 496 data bytes (excluding markers) for Patterns
 
 #### Test Groups
 
-**Group 1: Format Execution** (1 test)
-Runs the format utility and verifies it completes successfully.
+**Pre-flight: before anything is erased.** The card is initialized raw and measured before a byte is written, so a card below the FAT32 minimum is declined without being erased. **The identity gate:** the card's CID is read raw and checked (`isp_rt_cards` `neverFormat()`) before anything is written; the suite refuses a card the card table marks never-format, a card that resembles one, and a card whose CID cannot be read or fails its CRC-7 (a refused run leaves the worker in RAW mode with nothing written). A correctly read card the table does not know is formatted: every catalog card may be written except the never-format ones. The card table's answers are stated with `noteCard()`. The card must meet the FAT32 64 MB minimum (an unsigned size: a card of 1 TB or more has 2^31 sectors or more). Every sector the format must write, at the places the formatter's documented layout puts them for this card, is then filled with a poison byte, so a sector the format left alone cannot pass for one it wrote and an earlier format's copy of the same volume is gone.
 
-**Group 2: MBR Verification** (5 tests)
+**Group 1: Format Execution** (1 test)
+Runs the format utility with the default label and verifies `format()` returns true.
+
+**Group 2: MBR Verification**
 
 | Test | Field | Expected | Why |
 |------|-------|----------|-----|
 | Boot signature | WORD at $1FE | $AA55 | Universal MBR marker |
 | Partition 1 bootable flag | Byte at $1BE | $00 or $80 | Valid bootable indicator |
+| Partition 1 CHS fields | Start `82 03 00` (sector 8192 under 255 heads and 63 sectors per track), end `FE FF FF`; partition entries 2-4 zero | The formatter's documented values | Cross-OS tools read the CHS fields |
+| Bytes before the partition table | Bytes 0-445 zero except a non-zero disk signature at 440-443 | No boot code; the signature is the volume serial and never 0 | Clean MBR |
 | Partition 1 type | Byte at $1C2 | $0C (FAT32 LBA) | Correct partition type for SDHC/SDXC |
 | Partition 1 start sector | LONG at $1C6 | 8192 | 4MB-aligned for performance |
-| Partition 1 size | LONG at $1CA | > 0 | Partition has data space |
+| Partition 1 size | LONG at $1CA | The card's sectors past the partition start | The whole-card format's partition runs to the card's last sector |
 
-**Group 3: VBR Verification** (19 tests)
-Validates every critical field in the FAT32 Volume Boot Record:
+**Group 3: VBR Verification**
+Validates every critical field in the FAT32 Volume Boot Record. The partition start the MBR gives must be non-zero and on the card, or the later groups are skipped with that one reported failure.
 
 | Test | Field | Expected | Why |
 |------|-------|----------|-----|
-| Jump instruction | Byte at $00 | $EB or $E9 | Required boot jump |
 | Boot signature | WORD at $1FE | $AA55 | VBR signature |
-| OEM name | Bytes at $03 | Printable ASCII | OEM identification |
 | Bytes per sector | WORD at $0B | 512 | Standard sector size |
-| Sectors per cluster | Byte at $0D | Power of 2 | Valid cluster size |
-| Reserved sectors | WORD at $0E | 32 | Standard FAT32 reserved area |
+| Reserved sectors | WORD at $0E | 32 plus the padding that aligns the data area to the cluster size | Aligned data area |
 | Number of FATs | Byte at $10 | 2 | Dual FAT for redundancy |
 | Root entry count | WORD at $11 | 0 | FAT32 requirement (root is cluster chain) |
 | Total sectors 16-bit | WORD at $13 | 0 | FAT32 uses 32-bit field |
 | Media type | Byte at $15 | $F8 | Fixed disk media |
 | FAT size 16-bit | WORD at $16 | 0 | FAT32 uses 32-bit field |
-| Hidden sectors | LONG at $1C | Partition start | Offset matches MBR |
-| Total sectors 32-bit | LONG at $20 | > 0 | Total filesystem size |
-| FAT32 sectors per FAT | LONG at $24 | > 0 | FAT computed correctly |
+| Total sectors 32-bit | LONG at $20 | The card's volume sectors | Total filesystem size |
+| FAT32 sectors per FAT | LONG at $24 | The count the documented layout gives | FAT computed correctly |
 | Root cluster | LONG at $2C | 2 | Root at standard cluster 2 |
 | FSInfo sector | WORD at $30 | 1 | FSInfo at partition+1 |
 | Backup boot sector | WORD at $32 | 6 | Backup at partition+6 |
 | Extended boot sig | Byte at $42 | $29 | Extended signature present |
-| FS type label | Bytes at $52 | "FAT32   " | Filesystem identification |
 
-**Group 4: Backup VBR** (1 test)
-Byte-for-byte comparison of backup VBR (sector partition+6) against primary VBR — they must be identical for recovery.
+The jump bytes, OEM name, geometry hints, hidden sectors and file system type label are read by the boot-sector group below. The sectors per cluster, the FAT size and the 65,525-cluster FAT32 floor are checked by the geometry test, which the whole-card volume and each volume of a chosen size run.
 
-**Group 5: FSInfo Verification** (6 tests)
+**Group 4: Backup VBR Verification**
+Byte-for-byte comparison of the backup VBR (sector partition+6) against the primary VBR — they must be identical for recovery; the third sector of the boot record (partition+2) and of the backup (partition+8) are zeros and carry the boot signature.
+
+**Group 5: FSInfo Verification**
 
 | Test | Field | Expected | Why |
 |------|-------|----------|-----|
 | Lead signature | LONG at $000 | $41615252 (RRaA) | FSInfo identification |
 | Structure signature | LONG at $1E4 | $61417272 (rrAa) | Structure marker |
 | Trail signature | LONG at $1FC | $AA550000 | End marker |
-| Free cluster count | LONG at $1E8 | Non-zero or $FFFFFFFF | Free space initialized |
-| Next free hint | LONG at $1EC | 3 or $FFFFFFFF | First free after root |
 | Backup FSInfo matches | Sector partition+7 | Identical to primary | Backup integrity |
 
-**Group 6: FAT Table Verification** (6 tests)
+The free count, next-free hint and reserved areas are read by the boot-sector group below.
+
+**Group 6: FAT Table Verification**
 
 | Test | FAT Entry | Expected | Why |
 |------|-----------|----------|-----|
@@ -734,189 +652,169 @@ Byte-for-byte comparison of backup VBR (sector partition+6) against primary VBR 
 | FAT[1] | EOC marker | $0FFFFFFF | End of chain |
 | FAT[2] | Root dir EOC | $0FFFFFFF | Root directory terminator |
 | FAT[3] | First free | $00000000 | Available for allocation |
-| FAT2 mirrors FAT1 | Compare sectors | Identical | Redundancy validation |
-| Second sectors zeroed | FAT sectors | All $00 | Clean initialization |
+| FAT[4] to FAT[127] | The rest of FAT1's first sector | All zero | Clean initialization |
+| FAT2 mirrors FAT1 | Compare first sectors | Identical | Redundancy validation |
+| Every sector of both FATs after the first | Every FAT sector | All $00 | Clean initialization |
 
-**Group 7: Root Directory** (4 tests)
-Volume label entry, label name, entry sequence, unused space zeroed.
+**Group 7: Root Directory Verification**
+The default volume label is the same 11 bytes in the root entry and in both boot sectors, in an entry the formatter's way; the second entry is the end marker; the rest of the root's first sector and every other sector of the root cluster are zero.
 
-**Group 8: Mount and Usability** (3 tests)
-Mount the freshly formatted card, read volume label, check free space — confirms the formatted card is immediately usable.
+**Group 8: Boot Sector And FSInfo Fields The Formatter Writes**
+The boot sector starts `EB 58 90` and names its formatter `P2FMTER`; its geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values; FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas; and the whole-card volume's sectors per cluster follow the formatter's table, with a FAT that has a cell for every cluster (the geometry test).
+
+**Group 9: Format A Volume Of A Chosen Size**
+Through `formatVolume()`: a volume below the FAT32 minimum is refused and writes nothing (16 sampled sectors — the MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, a midpoint and the card's last two — read back unchanged); a volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters (the fewest the formatter makes) is made with an aligned data area and mounts with the free space and the label the format wrote; a volume of 1,048,576 sectors is made with that partition size, a FAT32 cluster count and an aligned data area, uses 8 sectors per cluster, and mounts the same way.
+
+**Group 10: Format Volume Label Normalization**
+A lower-case label starting `$E5` is formatted upper case, 11 bytes, `$E5` in the boot sectors and `$05` in the root entry, and the volume mounts with `volumeLabel()` giving the first byte `$E5`; a label with a character a FAT name may not hold is refused and writes nothing; an empty label leaves the root without a label entry and writes `NO NAME` in both boot sectors; a label of spaces only is no label either; a label that starts with a space is refused and writes nothing.
+
+**Group 11: Whole-Card Format With A Label**
+`formatWithLabel()` formats the whole card, makes the layout the documentation gives under the label it was given, and the volume mounts with the free space and label its format wrote.
+
+**Group 12: Whole-Card Format Restored, Through The Asynchronous API**
+The card is formatted again with the default label through `startFormat()` so it is left holding the volume the first format made: `isDone()` reads FALSE and then TRUE and `getResult()` is TRUE; the partition spans the card again; the default label is in both boot sectors and the root entry.
+
+**Group 13: Mount and Usability**
+Mount the freshly formatted card, read the volume label, check the free space reported — confirms the formatted card is immediately usable. The suite lists no card-dependent test: it marks none NOT RUN and no check count changes with the card.
 
 ---
 
 ### 4.11 SD_RT_read_write_tests.spin2 — Large File Multi-Cluster Addition (+9 tests)
 
-**Purpose:** Extend the existing read/write tests with large file verification (128KB and 256KB) that exercises FAT chain traversal across many clusters.
-
-**Why we test this:** The original tests maxed out at 64KB with a single repeated pattern. Real applications create files spanning dozens of clusters. These tests write uniquely-identifiable 2KB chunks (each with a different pattern start value), then verify random access across cluster boundaries — catching FAT chain following bugs, stale cache issues, and backward-seek failures in long chains.
-
-#### Test Group: Large File Multi-Cluster Verification
-
-| Test | File Size | What We Verify | Why |
-|------|-----------|----------------|-----|
-| Create 128KB file | 128KB (256 sectors, 16 clusters) | Size == 131072, 64 unique chunks written | Multi-cluster write chain allocation |
-| Verify first chunk | Read pos 0 | Pattern(0) matches | Start of chain correct |
-| Verify middle chunk | Seek to 65536, read | Pattern(256) matches | Mid-chain seek + read |
-| Verify last chunk | Seek to 129024, read | Pattern(504) matches | End-of-chain seek + read |
-| Sequential read all 128KB | Read 64 chunks | All 64 patterns match | Complete chain traversal |
-| Create 256KB file | 256KB (512 sectors, 32 clusters) | Size == 262144 | Longer chain allocation |
-| Random access across clusters | 4 seeks: 0, 32768, 131072, 260096 | All patterns match | Non-sequential cluster chain following |
-| Backward seek in large file | Read near end, seek to 0, read | Both reads correct | Backward seek re-traverses chain |
-| Delete reclaims space | Delete 256KB, check freeSpace | ~512 sectors reclaimed | FAT chain deallocation |
+**Purpose:** This heading describes a large-file group (128KB and 256KB files) that `SD_RT_read_write_tests.spin2` no longer holds: the suite is the file-read silo described in §4.3 and contains no test that writes or deletes a file of that size. Multi-cluster chain traversal is covered there by the 300-byte reads across every sector and cluster boundary of a file of two clusters and one byte, and by the planted-link tests; the seek across a long chain is the seek suite's (§4.5) and the FAT-chain rules of a delete the FAT-chain suite's. The 128KB buffer in the multi-block suite (§4.8) is a read buffer, not a file test.
 
 ---
 
 ### 4.12 SD_RT_dirhandle_tests.spin2
 
-**Purpose:** Validate the V3 directory handle enumeration API — `openDirectory()`, `readDirectoryHandle()`, `closeDirectoryHandle()` — including path handling, error conditions, and handle pool interaction.
+**Purpose:** The directory-listing silo: `openDirectory()`, `readDirectoryHandle()`, `closeDirectoryHandle()`, `readDirectory()`, and `fileName()`, `attributes()` and `fileSize()` of a listed entry, each listing judged by what raw sector reads show the directory holds. A pool of handles held at once (a full pool, a closed slot reused, two listings interleaved, a file and a directory handle together) is the multihandle suite's (§4.7); the entry buffer one cog's listing changes for another is the multicog suite's (§4.6).
 
-**Why we test this:** The directory handle API is the recommended way to enumerate directory contents in the V3 API. Directory handles share the same pool as file handles (MAX_OPEN_FILES=6), so interaction between file and directory handles must be correct. These tests verify enumeration works for root, subdirectories, empty directories, and absolute paths, while also testing error cases like opening a file as a directory.
+**Why we test this:** The directory handle API is the recommended way to enumerate directory contents. The listing rules (which entries are visible, where a directory ends) are the driver's own and must hold for every shape of directory a card can carry, including damaged ones.
 
-#### Pre-Test Setup
-Creates a test directory structure:
-```
-/DHTDIR1/DH1.TXT, DH2.TXT, DH3.TXT, DHSUB1/DHSUB.TXT
-/DHTEMPTY/   (empty directory)
-```
+**How a listing is judged.** Every directory a test lists is first read raw through `isp_rt_filemap`: every slot of every sector of every cluster of its chain. The oracle's own visibility rule is the one the listing calls document: deleted entries, long-name pieces, and hidden, system and volume-label entries are skipped, and the end marker (`$00`) ends the directory. Each entry the driver lists is compared with the next entry the raw scan shows, in directory order: its 32 bytes as the card holds them, `fileName()`'s text against the text the oracle builds from the 11 stored bytes, `attributes()` against the attribute byte, and `fileSize()` against `DIR_FileSize`, unsigned. When the raw scan ends, the driver's next call must return 0 with `ERROR()` `E_FILE_NOT_FOUND`, or the code the raw scan ended with (`E_BAD_CHAIN` at a link the volume cannot have). **A listing writes nothing:** each test takes a CRC snapshot after a `sync()` and no sector may differ afterward. The plants, the FAT[1] plant and write-back, and the card's requirements are as in §4.3; a test whose snapshot would not fit is NOT RUN with that reason, and the declaration accepts none.
+
+**The fixtures.** Made through the directory and file-write calls and confirmed raw: `DHTDIR1` (`DH1.TXT`, `DH2.TXT`, `DH3.TXT` and `DHSUB1`, which holds `DHSUB.TXT`), `DHTEMPTY`, and `DHPLANT`, whose two clusters are then planted raw with an entry of every kind the listing rules name: a deleted entry before live ones, a whole long-name set, an orphan long-name piece, hidden, system, label and read-only entries, a stored first byte of `$05`, a space inside a name, a blank extension, a directory with an extension, a size of `$8000_0001`, a maximal 8.3 name, live entries in a later sector and in the last slot of the first cluster, a second cluster linked in both FATs, and live entries after its end marker. `DHTEMPTY` is made after the plant, so the cluster after it is free.
 
 #### Test Groups
 
-**Group 1: Basic Enumeration** (5 tests)
+The groups run in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| openDirectory(".") | `openDirectory(@".")` | Handle >= 0, entries found | Current directory enumeration |
-| openDirectory("") | `openDirectory(@dhEmpty)` | Handle >= 0, entries found | Empty string = current dir |
-| openDirectory("DHTDIR1") | `openDirectory(@dhTestDir)` | >= 4 entries found | Named directory enumeration |
-| closeDirectoryHandle releases | Close, reopen | Second open succeeds | Slot recycled |
-| Enumerate finds all items | Count files and dirs | 3 files + 1 subdir | Complete enumeration |
+| Group | What it proves |
+|-------|----------------|
+| Setup | The worker's cog; the oracle's `selfCheck()`, the card's records and identity; what an earlier run left is cleared |
+| `openDirectory()` paths | `/`, `.` and the empty string at the root and in a working directory; a name; an absolute and a relative nested path; `..`; an empty directory; the open leaves the working directory where it was; a reopen after a partial listing lists from the start |
+| `openDirectory()` refusals | A name that is not there (alone and as the first component of a path) returns `E_FILE_NOT_FOUND`; a file returns `E_NOT_A_DIR`; an entry naming cluster 0 or a cluster past the volume returns `E_BAD_CHAIN`; a label's name `E_FILE_NOT_FOUND`; a directory sector that cannot be read returns the read's own code and, once disarmed, the same open lists the directory |
+| What a listing serves | `DHPLANT` whole, by handle and by `readDirectory(n)`, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after `$00`; `fileName()` uses the cog's one buffer; a hidden entry is listed once its bit is cleared and skipped again when it is put back; a create beside an orphan long-name piece takes the deleted slot after it and leaves the piece as planted |
+| The end of a directory and its chain | A live entry after a `$00` entry is never listed or found (both listing calls end at the `$00`, the end sticky and reading nothing; `openFileRead()` and `deleteFile()` of it return `E_FILE_NOT_FOUND`); a directory whose one cluster holds no `$00` entry ends at the chain's end (NOT RUN, volume: on one sector per cluster, or when the cluster after `DHTEMPTY`'s is not free); links of 0, 1, the bad-cluster mark and past the volume's last cluster; a cluster linked to itself holding a live entry is served for `maxDirClusters()` + 1 laps, then `E_BAD_CHAIN` |
+| A failed read keeps the handle's place | A failed read retried at the step to a later sector (NOT RUN, volume, on one sector per cluster), at the step to the next cluster, and at the FAT read of the link, each keeping the handle's place |
+| `closeDirectoryHandle()` and the kind of handle | A closed and a never-issued handle are refused with `E_INVALID_HANDLE`; each file method given a directory handle returns `E_WRONG_HANDLE_KIND` (`readHandle()` writing nothing, `eofHandle()` TRUE with that error) and the handle stays open; `readDirectoryHandle()` and `closeDirectoryHandle()` of a file handle return `E_WRONG_HANDLE_KIND` and the file handle stays open |
+| `deleteFile()` of a directory a directory handle has open | `E_FILE_OPEN` before the emptiness check: refused while open with a file in it; closed, `E_DIR_NOT_EMPTY`; emptied and open again, `E_FILE_OPEN` |
+| Clean-up | Every fixture removed (`DHPLANT` put back raw), FSInfo's count back where it started less any cluster the root gained, FAT[1] written back |
 
-**Group 2: Entry Inspection** (4 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| fileName() returns names | `fileName()` per entry | All non-empty | Name extraction works |
-| attributes() file vs dir | `attributes()` | Files and dirs distinguished | Attribute byte correct |
-| Empty dir has no entries | Enumerate DHTEMPTY | 0 entries (dots skipped) | readDirectoryHandle skips dot entries |
-| Subdirectory enumeration | openDirectory("/DHTDIR1/DHSUB1") | Found >= 1 file | Nested path enumeration |
-
-**Group 3: Error Conditions** (5 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Non-existent dir | `openDirectory(@"NXDIR999")` | E_FILE_NOT_FOUND (-40) | Missing directory handled |
-| File as directory | `openDirectory(@"DH1.TXT")` | E_NOT_A_DIR (-43) | File/dir type checked |
-| Invalid handle | `readDirectoryHandle(-1)` | Returns 0 | Negative handle rejected |
-| File handle to readDirHandle | Use file handle with readDirectoryHandle | Returns 0 | Handle type checked |
-| closeDirectoryHandle(-1) | Close invalid | No crash | Graceful error handling |
-
-**Group 4: Handle Pool Interaction** (4 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| 5 files + 1 dir = full pool | Open 5 files + 1 dir, try 7th | E_TOO_MANY_FILES (-90) | Dir handles share pool |
-| Multiple dir handles | 2 openDirectory() calls | Both valid, different | Concurrent enumeration |
-| File + dir coexist | Open file + open dir | Both usable | Mixed handle types |
-| Restart requires close+reopen | Partial read, close, reopen | Starts from beginning | No restart API |
-
-**Group 5: Path Handling** (4 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| openDirectory("/") | Root path | Entries found | Root enumeration via path |
-| Absolute path | openDirectory("/DHTDIR1") | Entries found | Absolute path works |
-| After changeDirectory | Change to subdir, openDirectory(".") | Reflects new CWD | CWD-relative enumeration |
-| openDirectory doesn't change CWD | Open DHTDIR1, verify still at root | CWD unchanged | Read-only operation |
+Two tests are listed as card-dependent (volume): the chain-end test (test 28) and the retry at the step to a later sector (test 34), each declaring its checks. Two tests also assert clauses of earlier groups on the fixture they plant: which slot a create beside an orphan long-name piece takes, and that a lookup and an emptiness check stop at a `$00` entry.
 
 ---
 
 ### 4.13 SD_RT_volume_tests.spin2
 
-**Purpose:** Validate volume-level operations — volume label get/set, VBR raw read, syncAllHandles, legacy sync, and setDate timestamp functionality.
+**Purpose:** The volume silo: `setVolumeLabel()`, `volumeLabel()`, `normalizeVolumeLabel()`, `freeSpace()`, `sync()`, the FSInfo sector the driver keeps, and FAT[1]'s volume bits, each judged by what raw sector reads show on the card. The suite no longer tests `readVBRRaw()` (the mount suite's RAW-mode group, §4.1), `syncAllHandles()` (the file-write suite) or `setDate()` (the timestamp suite, §4.18).
 
-**Why we test this:** These APIs affect the filesystem metadata layer. `setVolumeLabel()` modifies both the BPB and root directory label entry. `readVBRRaw()` exposes the boot sector for diagnostics. `syncAllHandles()` is used for safety checkpoints. `setDate()` controls file/directory timestamps. Bugs here cause cross-platform incompatibility or data loss.
+**Why we test this:** These calls write the filesystem's metadata layer. `setVolumeLabel()` changes the root's label entry and the boot sector's and backup boot sector's label field, and may grow the root; the FSInfo sector and FAT[1]'s clean-shutdown and hard-error bits are what other systems read to decide whether the volume was closed cleanly. A wrong write here is cross-platform incompatibility or a volume other systems mark dirty.
 
-**Pragma:** `#pragma exportdef SD_INCLUDE_REGISTERS` (for readVBRRaw)
+**How a call is judged.** The API call makes the change; the raw-read oracle `isp_rt_filemap` and the driver's raw sector reads then read the card, and every verdict comes from what they read: the root's label entry (found by the FAT specification's own test, in a scan of every slot of the root's whole chain); the entry's 11 name bytes and every other byte of its sector as before; the label field of the boot sector and of the backup; a CRC snapshot of the reserved area, both FATs' first sectors and every sector of the root's chain, of which only the sectors the call may write change; FSInfo byte for byte or by its count and hint; and FAT[1] read raw from both FATs while mounted and after the unmount. The known answer for `freeSpace()` is a raw count of FAT1's free cells made once in raw mode, and `freeSpace()` is called only where it is the call under test.
+
+**The card.** The card is named by its own CID, read raw, before anything is written; a card the table marks never-format, a near miss of one, an unread buffer and a CID that fails its CRC-7 are refused. Before its first write, in raw mode, the suite reads the boot sector, the backup, FSInfo, both FATs' first sectors and the root sectors holding its label entry and first free slot; at the end, on every exit path, it writes them back (FAT[0] and FAT[1] cell by cell), cuts back a root it grew, reads everything back and mounts the volume to show its label as found. The test hooks the fixtures use (`setTestFailSector()`, `setTestFailWriteAfter()`, `getTestWriteCallCount()`, `setTestMaxClusters()`, `setTestMaxDirEntries()`, `setTestInvalidateCaches()`, `debugFreeLostCluster()`, `clearTestErrors()`) are each proven by the test-hooks suite. A session that changes the FAT for the FSInfo tests frees a lost cluster: planted raw as an end-of-chain cell no chain reaches, freed through the driver's one FAT write path, ending as found.
+
+**Pragmas:** `SD_INCLUDE_RAW`, `SD_INCLUDE_REGISTERS`, `SD_INCLUDE_DEBUG` and `SD_INCLUDE_TEST_HOOKS` (all dropped when the build supplies the flags), plus the worker-stack check.
 
 #### Test Groups
 
-**Group 1: setVolumeLabel** (5 tests)
+The groups run in this order.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Set new label | `setVolumeLabel(@"TESTLABEL")` | Returns true | Label write succeeds |
-| Read back new label | `volumeLabel()` | Matches "TESTLABEL" | Label persisted in memory |
-| Max length (11 chars) | `setVolumeLabel(@"12345678901")` | Returns true | Full 11-char label works |
-| Persists through remount | Unmount, remount, read label | Matches "12345678901" | Written to card, not just cached |
-| Restore original | `setVolumeLabel(@origLabel)` | Returns true | Cleanup works |
+| Group | What it proves |
+|-------|----------------|
+| `normalizeVolumeLabel()`, before any mount | Pure: with no worker it answers every call and leaves `ERROR()` as it was, refusals included. Every byte `$01` to `$FF` between two letters is accepted or refused with `E_INVALID_PARAM` naming the byte in `badChar` as the documented forbidden list says; the cases: upper-casing and padding, the cut to 11 before judging, empty and all-space as `NO NAME`, a leading space refused with `badChar` 0, the first forbidden byte named with the destination converted, `$E5` kept |
+| Setup | The worker runs on its mapped cog; the identity gate; the oracle's `selfCheck()` (an `instrument ok` / `instrument BROKEN` line) and its reading of the card's geometry and records; the card is captured in raw mode |
+| No volume mounted | `setVolumeLabel()` and `sync()` return `E_NOT_MOUNTED` and write nothing; `volumeLabel()` is the pointer it was while mounted, to an empty string |
+| FSInfo: what the mount trusts, what `freeSpace()` repairs, what `sync()` and the unmount write | A volume found not closed cleanly (or with its hard-error bit clear) mounts with an unknown count, which a session that only reads leaves alone and one that changes the FAT writes as unknown; `freeSpace()` makes an unknown count known (written at the unmount and at `sync()`), writes nothing when the count it finds is the card's with the hint unchanged, and adopts nothing without a valid sector or from a scan that failed; a session that changes nothing writes nothing (`sync()`, the idle flush, the unmount); a raw write onto FSInfo makes the next update write it when the count is known and not when unknown; a hint that names no cluster is written as unknown; `sync()` leaves the volume marked in use and returns a refused FSInfo write, leaving it owed; a trail signature broken while mounted is `E_BAD_FSINFO` at the unmount, nothing written; a read failure outside the volume is not latched; a completed `freeSpaceExact()` replaces a wrong known count; and two backup-FSInfo cases (`BPB_BkBootSec` 0, and 20 with the next sector left alone). The re-seed test is card-dependent (data-crc: a card with no data CRC only fills in an unknown count; volume: no FSInfo sector with valid signatures); the others are never NOT RUN, so an unprepared card fails the run |
+| `setVolumeLabel()` and `volumeLabel()` | The entry is rewritten in place and the backup kept in step; the next mount reads the label from the root entry, and from the boot sector's field when the root has none; an attribute-`$28` entry is found and updated; an entry is created where none was; a label starting `$E5` is stored `$05` and returned `$E5`; a boot record without `BS_BootSig $29` has no label field (`NO NAME`, none written); a `BPB_BkBootSec` that names FSInfo, is 0 or equals the reserved count names no backup; a backup not ending `$AA55` is left alone; an empty label, an all-space label, a leading space, a forbidden character, the cut to 11 with lower case upper-cased; `volumeLabel()` leaves `ERROR()` and returns the same pointer each time |
+| `setVolumeLabel()`: a read or write that fails | The entry's read and write, the boot sector's, and the backup's, each failed once, and the state each leaves |
+| `setVolumeLabel()`: a root with no free slot | The last free slot taken without growing the root; `E_DIR_FULL` at the size limit and `E_DISK_FULL` on a full volume, each writing nothing; growth by one zeroed cluster, the first free after the last, with the entry in its first slot; the next mount finding the label there; a refused entry write and a refused boot-sector write after the growth, each leaving a valid longer chain; then a clean-up that puts the root back as it was |
+| FAT[1]'s clean-shutdown and hard-error bits | A volume FAT[1] marks not clean reports `VF_NOT_CLEAN` at mount and stays marked through a written session, FAT2's first sector then equal to FAT1's; an injected read failure clears the hard-error bit at the unmount and not before, and the next mount reports `VF_DISK_ERROR`, with `volumeFlagsAtMount()` leaving `ERROR()` alone; the session's first write marks the volume before it reaches the card, even when the card refuses it; a disk error latched before that first write rides its mark; a negative count to `readSectorsRaw()` or `writeSectorsRaw()` is refused with `E_INVALID_PARAM` and leaves no hard-error mark |
+| Clean-up | The boot records, FSInfo, the root sectors and FAT[0]/FAT[1] of both FATs are written back as found and read back so; the volume mounts with its label as the suite found it |
 
-**Group 2: readVBRRaw** (4 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Returns valid data | `readVBRRaw(@vbrBuf)` | Returns true | VBR sector read works |
-| Boot signature $AA55 | WORD at $1FE | == $AA55 | Valid boot sector |
-| Bytes per sector == 512 | WORD at $0B | == 512 | Standard sector size |
-| OEM name readable | Bytes at $03 | Printable ASCII | Metadata intact |
-
-**Group 3: syncAllHandles** (4 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| No handles open | `syncAllHandles()` | Returns 0 | Safe with empty pool |
-| Single write handle | Write, syncAll | Returns 0, file writable after | Flush without close |
-| Multiple write handles | 2 write handles, syncAll | Returns 0 | Batch flush works |
-| Mixed read+write | 1 read + 1 write, syncAll | Returns 0 | Only write handles flushed |
-
-**Group 4: sync (legacy)** (2 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Flush legacy write | `sync()` after `writeString()` | Returns true | Legacy API works |
-| No file open | `sync()` | Returns true | Safe when no file |
-
-**Group 5: setDate** (5 tests)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Timestamp on new file | Set date, create file | wrtDate/wrtTime match, year=46 | Date encoding correct |
-| Midnight Jan 1, 2000 | `setDate(2000,1,1,0,0,0)` | year=20, time=0 | Epoch boundary |
-| End-of-day Dec 31 | `setDate(2025,12,31,23,59,58)` | year=45, month=12, hour=23 | Date range boundary |
-| V3 createFileNew timestamp | Set date, `createFileNew()` | year=46, month=6 | V3 path uses date |
-| Timestamp on new directory | Set date, `newDirectory()` | year=46, month=3 | Directories get timestamps |
+Not tested, and said so in the suite: a FAT[1] mark retried by a later write after a failed FAT[1] write (the hooks are set aside while the driver writes FAT[1]), and a `freeSpace()` count of 2^31 or more.
 
 ---
 
 ### 4.14 SD_RT_register_tests.spin2
 
-**Purpose:** Validate CSD register access and derived timeout values — ensuring the raw CSD read works, the version and capacity fields are correct, and timeout values are reasonable.
+**Purpose:** Validate the card-register API (CSD, CID, SCR, SD Status, OCR), the cached getters that parse those registers, and how a register read handles the CRC-16 the card sends after the register and the R1 it answers with.
 
-**Why we test this:** The CSD register controls timing parameters (TRAN_SPEED, read/write timeouts) and reports card capacity. Incorrect parsing produces wrong timeout values (causing command timeouts) or wrong capacity (causing out-of-bounds sector access).
+**Why we test this:** The CSD controls timing parameters (TRAN_SPEED, read and write timeouts) and reports card capacity; the CID keys the card table. Incorrect parsing produces wrong timeouts (command timeouts) or a wrong capacity (out-of-bounds sector access), and a register read that swallows a bad CRC or a bad R1 hands the caller a register it cannot trust.
 
-**Pragmas:** `SD_INCLUDE_REGISTERS`, `SD_INCLUDE_RAW`, `SD_INCLUDE_SPEED`
+**Pragmas:** `SD_INCLUDE_REGISTERS`, `SD_INCLUDE_RAW`, `SD_INCLUDE_SPEED`; the fault-injection tests need `SD_INCLUDE_TEST_HOOKS` (the `REG_HOOKS` build arm).
+
+**How the suite runs.** The card is initialized raw (`initCardOnly()`), with no volume mounted, because the register commands sit outside the worker's filesystem-mode gate. Straight after the init the CID is read and looked up in the card table (`isp_rt_cards`): what a card is known to be (its class, its data-CRC kind, its flags) comes from the table, never from the driver's own verdict about the card. A limb whose expectation needs the table is NOT RUN for a card the table does not hold or records as unknown, and runs against the table's value for any other card. A CID that carries a table card's key but whose byte 15 does not check is taken as that card, misread. Every register is read twice into buffers filled with different bytes, so a byte the read did not deliver stays its fill and the two reads differ.
+
+**The register hooks.** `fetchDataRegisterOnce()` sends CMD9, CMD10, CMD6, ACMD51 and ACMD13 outside the command path the R1 and silent-card hooks sit in, so two hooks of their own reach it: `setTestForceRegisterR1()` replaces the R1 the card sent (bit 7 set reads as no answer, `E_TIMEOUT`; any other non-zero value is `E_BAD_RESPONSE`; a read that fails either way is not retried) and `setTestForceRegisterCrcValue()` replaces the received CRC (`$0000` and `$FFFF` are the placeholders a card that computes no register CRC sends and are accepted; any other value is compared and refused after every attempt). The CMD55 prefix of the SCR and SD Status reads goes through the command path and is covered by `setTestForceR1()` and `setTestForceNoAnswer()`.
 
 #### Test Groups
 
-**Group 1: readCSDRaw** (6 tests)
+The suite runs in this order; the numbers are the declaration's.
+
+**Group 1: Getters Before Any Card Init** (test 1) — `getOCR()` is 0 and `eraseBlockSectors()` is its documented default before any card init.
+
+**Group 2: Oracle Known Answers** (test 2) — the suite computes its own CRC-7, TRAN_SPEED decode, capacity and SDSC timeout from register bytes; each is run on an input whose answer is published or worked by hand (command frames CMD0, CMD8, CMD9, CMD10; TRAN_SPEED `$32` and `$5A`; a version 2.0 and a version 1.0 synthetic CSD; a TAAC), so a drifted oracle fails here and not as a wrong verdict on the driver.
+
+**Group 3: readCSDRaw** (tests 3 to 8)
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
-| readCSDRaw() returns data | Returns true, buffer filled | Raw read works |
-| CSD version valid (0 or 1) | CSD_STRUCTURE bits | SDSC=0, SDHC/SDXC=1 |
-| TRAN_SPEED in range ($32-$5A) | Byte 3 of CSD | $32=25MHz, $5A=50MHz |
-| Capacity > 0 | `cardSizeSectors()` | Card has space |
-| CSD capacity matches cardSizeSectors() | C_SIZE calculation vs API | Both paths agree |
-| Works via initCardOnly path | Unmount, initCardOnly, readCSD | Register access without filesystem |
+| 3 readCSDRaw() twice | Both reads succeed and agree over all 16 bytes | Raw read delivers every byte |
+| 4 CSD_STRUCTURE | The table's value for the card's class (0 or 1 for a card the table does not hold) | Card class is read, not assumed |
+| 5 CSD byte 15 | Stop bit set and the CRC-7 of bytes 0-14. Card-dependent (card-known): NOT RUN for a card the table does not hold whose byte 15 does not check | Catches a CSD delivered out of place |
+| 6 TRAN_SPEED | `$32` in default speed mode | Spec constant |
+| 7 Capacity | `cardSizeSectors()` equals the capacity computed from the CSD, and the cached capacity makes a raw read of the first sector past the end return `E_INVALID_PARAM` with the buffer untouched | Both paths agree and the bound is enforced |
+| 8 getCardMaxSpeed() | Equals the rate the CSD's TRAN_SPEED encodes | Parsing consistency |
 
-**Group 2: Timeout Values** (4 tests)
+**Group 4: Timeout Values** (tests 9 and 10) — `getReadTimeout()` is the value for the card's class (a fixed 100 ms for SDHC/SDXC, 100 times TAAC clamped for SDSC); `getWriteTimeout()` is the one fixed ceiling.
+
+**Group 5: CID / SCR / SD Status / OCR** (tests 11 to 17)
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
-| getReadTimeout() 50-500ms | Reasonable range | Not too fast or slow |
-| getWriteTimeout() 100-1000ms | Reasonable range | Write needs more time |
-| Write timeout >= read timeout | writeTimeout >= readTimeout | Spec requirement |
-| TRAN_SPEED matches getCardMaxSpeed() | Cross-check CSD byte vs API | Parsing consistency |
+| 11 readCIDRaw() twice | Both reads succeed and agree; `getManufacturerID()` equals CID byte 0 | CID delivered whole (PNM and MDT are printed, not scored) |
+| 12 CID byte 15 | Stop bit and CRC-7 of bytes 0-14. Card-dependent (card-known) | As test 5 |
+| 13 Flags against the table | `cardWarnings()` and `cardCapabilities()` carry the flags the table records for the card, one check per column the table answers. Card-dependent (cmd-crc): NOT RUN only when the table holds none of the card's command-CRC, data-CRC or CMD23 answers | The CMD23 column is a baseline |
+| 14 readSCRRaw() twice | SCR_STRUCTURE 0, the 1-bit and 4-bit widths listed, the two reads agree, CMD23 listed when the driver found CMD23 working in SPI mode | Register fields the specification fixes |
+| 15 readSDStatusRaw() twice | 1-bit bus, not secured, card type, speed class 0-4, the two reads agree over the 25 specified bytes, no byte keeps both fills | Reserved bytes may change, so are not compared |
+| 16 getOCR() | Power-up bit set, voltage window not empty, CCS agrees with the CSD version | Cached OCR is coherent |
+| 17 eraseBlockSectors() | Equals the CSD's SECTOR_SIZE plus one, and 128 on a version 2.0 CSD. The count follows the card's CSD; never NOT RUN, though its entry names card-known | Documented contract |
+
+**Group 6: Register Read Failure Limbs** (tests 18 to 27). Which outcome is expected for a corrupt CRC is the card's property, so the card table's data-CRC kind decides, never the driver's own `CW_NO_DATA_CRC` verdict. A build without `SD_INCLUDE_TEST_HOOKS` marks tests 18 to 27 NOT RUN for the build, each with its premise line.
+
+| Test | What We Verify | NOT RUN when |
+|------|----------------|--------------|
+| 18 | Real-CRC card: all four registers report `E_CRC_ERROR` after every attempt, with it in `ERROR()`, and a clean read follows. Dummy-CRC card: a corrupt CRC is not refused | data-crc: the table states no kind |
+| 19 | One corrupt CRC is retried, and all four registers return the register a clean read does | data-crc: no kind or a dummy one |
+| 20 | A failed CSD read makes `cardSizeSectors()` return 0 with the CSD's error in `ERROR()` | data-crc: no kind or a dummy one |
+| 21 | `readSCRRaw()` and `readSDStatusRaw()` report `E_BAD_RESPONSE` when the CMD55 prefix is refused | build |
+| 22 | Each register read leaves the status it returns in `ERROR()` | build |
+| 23 | Both application-command registers report `E_TIMEOUT` when the card answers nothing to the CMD55 prefix, and a clean read follows | build |
+| 24 | R1 forced to `$80` and `$FF`: every register read reports `E_TIMEOUT`, with it in `ERROR()` and one counted substitution, and a clean read follows | build |
+| 25 | R1 forced to `$04`: every register read reports `E_BAD_RESPONSE`, with one counted substitution | build |
+| 26 | CRC forced to the placeholders `$0000` and `$FFFF`: each read succeeds in one attempt with `SUCCESS` in `ERROR()` and returns the bytes a clean read returns; the forced value is then disarmed. Runs on every card | build |
+| 27 | CRC forced to `$0001`, `$FFFE` and `$8000`: `E_CRC_ERROR` after every attempt, for all four registers, then a disarm check | data-crc (real CRC only): the comparison is skipped on a dummy-CRC card |
+
+**Group 7: Cached Getters With The Worker Stopped** (tests 28 and 29)
+
+| Test | What We Verify | Why |
+|------|----------------|-----|
+| 28 | `stop()` succeeds; with no worker each register read and `cardSizeSectors()` report `E_NOT_MOUNTED`; the cached getters answer what they did and leave `ERROR()` as the last command left it | The getters are pure accessors |
+| 29 | `cardWarnings()` and `cardCapabilities()` report only their documented masks, `$35` and `$0A`, which do not overlap | Mask contract |
+
+The suite then initializes the card raw again so the closing test (30), the scored `unmount()` and `stop()`, runs on a live worker. The card-dependent list is tests 5, 12, 13, 17 and 18 to 20 and 27 (and, in a build without the hooks, 21 to 26 as well); each declares its checks with `declareListedChecks()`, and the suite declares its assertion count with `declareScores()`.
 
 ---
 
@@ -926,44 +824,42 @@ Creates a test directory structure:
 
 **Why we test this:** The speed API controls the SPI clock frequency and enables 50 MHz high-speed mode via CMD6. Incorrect frequency calculation produces communication failures. CMD6 mode switching is a complex protocol that can leave the card in an inconsistent state if not done correctly.
 
-**Pragmas:** `SD_INCLUDE_SPEED`, `SD_INCLUDE_REGISTERS`
+**Pragmas:** `SD_INCLUDE_SPEED`, `SD_INCLUDE_REGISTERS`; the fault-injection tests need `SD_INCLUDE_TEST_HOOKS` and the TX phase-cliff group needs `SD_INCLUDE_INSTRUMENT` (or `SD_INCLUDE_ALL`).
+
+**How the suite runs.** The speed API is tested on a card initialized raw (`initCardOnly()`), with no volume mounted. Every clock is asserted at the value `setSPISpeed()`'s documented rule gives, computed from `clkfreq`: the half-period is the request's, rounded up to whole system clocks and never below 4, and the rate reported for it is `clkfreq / (2 * half-period)` rounded up to the whole Hz, so `setSPISpeed(getSPIFrequency())` keeps the rate in use; the expectations therefore hold at any system clock, and the TX phase-cliff rungs are chosen by half-period rather than frequency. The card's mode is asserted through its CSD. What a card is known to do (its data-CRC kind, whether it switches to high speed) comes from the card table, keyed by the CID: a card the table does not hold, or a value it records as unknown, marks those tests NOT RUN, and for any other card each runs against the table's value. The integrity tests read and write one raw scratch sector; when none can be chosen the setup failure is scored once and only the round trips are skipped.
 
 #### Test Groups
 
-**Group 1: Always-Available Speed** (5 tests)
+The groups run in this order.
 
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| getSPIFrequency() ~25MHz after mount | 20-30 MHz range | Default speed correct |
-| getCardMaxSpeed() 25M-50M | Valid range | CSD TRAN_SPEED parsed |
-| isHighSpeedActive() false at 25MHz | Returns false | Not in HS mode yet |
-| setSPISpeed() changes frequency | Set 20MHz, verify | Frequency update works |
-| Data integrity at 20MHz | Write+read pattern at 20MHz | No corruption at non-default speed |
+| Group | Test | What We Verify | Why |
+|-------|------|----------------|-----|
+| Speed Calls With No Worker | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()` | Each reports `E_NOT_MOUNTED`, after a refused `setHighSpeedNegotiation()` has put another code in the cog's `ERROR()` slot | The call refused, not an answer |
+| Always-Available Speed Info | `getSPIFrequency()` after init | The standard 25 MHz rung on a card the table records as sending a real data CRC; any legal rung at or below it on a dummy-CRC card (NOT RUN, data-crc, for a card the table does not hold or records as unknown) | A probe that backed off fails a real-CRC card |
+| | The clock after init | A legal rung at or below the standard speed on every card | |
+| | `isHighSpeedActive()` | False at the standard clock | |
+| | `setSPISpeed()` | Changes the frequency; read/write integrity at 20 MHz | No corruption at a non-default speed |
+| CMD6 / High-Speed | `checkCMD6Support()` | Its answer pairs with `ERROR()` and agrees with the SCR's SD_SPEC | Parsing consistency |
+| | `checkHighSpeedCapability()` | Its answer pairs with `ERROR()` (card-dependent, high-speed: NOT RUN when the card is unknown and its SCR says SD_SPEC below 1, so there is no CMD6 to ask) | |
+| | `attemptHighSpeed()` | Consistent with `isHighSpeedActive()`: 2 checks when it declined, 3 when it switched; never NOT RUN | No inconsistency |
+| | The card table | `checkHighSpeedCapability()` and `attemptHighSpeed()` agree with the table (card-dependent, high-speed) | |
+| | After the attempt | Data integrity; after the restore HS is inactive at the standard clock | No corruption from the mode switch |
+| | Refused CMD55 (hooks) | `attemptHighSpeed()` reports `E_IO_ERROR`, not a decline, when the card cannot be asked | A failure to ask is not a "no" |
+| | Corrupted verify (hooks) | `attemptHighSpeed()` reports `E_IO_ERROR` when the 50 MHz verify read differs from the baseline and puts the card back in default speed mode (card-dependent, high-speed: NOT RUN when the table says the card does not switch) | |
+| | Negotiation setting (hooks) | `setHighSpeedNegotiation()` refuses an unknown mode with `E_INVALID_PARAM` and keeps the setting; an accepted setting leaves `ERROR()` alone and `HS_NEVER` makes `attemptHighSpeed()` decline without asking | |
+| Speed Boundaries | `setSPISpeed(400_000)` | The init speed; data integrity after the restore | |
+| | `setSPISpeed(25_000_000)` | The standard speed | |
+| High-Speed Mode Exits | `setSPISpeed()` exits high-speed mode | Card-dependent, high-speed (a card the table holds a high-speed answer for) | |
+| TX Phase-Cliff Rule (instrument) | The effective TX pad clears the measured cliff at every measured half-period; hp 5 moves the pad off the configured default; `debugSetTxPadRuleEnabled()` defeats and restores the rule; the shipped hp 7 configuration is untouched; `setSPISpeed(getSPIFrequency())` keeps the rate and half-period at every rung visited | NOT RUN for the build without `SD_INCLUDE_INSTRUMENT` | |
+| The CMD6 status block | `readSwitchStatusRaw()` | Returns the CMD6 status block; its high-speed support bit agrees with `checkHighSpeedCapability()`; `E_BAD_RESPONSE` on an SD_SPEC 0 card (1 check when the SCR could not be read or says SD_SPEC 0, else 6; never NOT RUN, its entry names high-speed) | The status block is the byte-13 oracle for the capability query |
 
-**Group 2: CMD6/High-Speed** (5 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| checkCMD6Support() returns boolean | true or false (not error) | API doesn't crash |
-| checkHighSpeedCapability() returns boolean | true or false | Card capability query works |
-| attemptHighSpeed() consistent with isHighSpeedActive() | State matches result | No inconsistency |
-| Data integrity after HS attempt | Write+read pattern | No corruption from mode switch |
-| getSPIFrequency() reflects HS state | >25MHz if HS, <=30MHz if not | Frequency matches mode |
-
-**Group 3: Speed Boundaries** (4 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| setSPISpeed(400_000) init speed | 300-500 kHz range | Low speed for card init |
-| setSPISpeed(25_000_000) standard | 20-30 MHz range | Standard speed restore |
-| getReadTimeout() reasonable | 50-500 ms | Timeout from CSD valid |
-| getWriteTimeout() reasonable | 100-1000 ms | Write timeout valid |
+The closing test scores `unmount()` and `stop()`. The suite no longer tests `getReadTimeout()` and `getWriteTimeout()`; they belong to the register suite (§4.14, Group 4).
 
 ---
 
 ### 4.16 CRC counters (now in SD_RT_crc_validation_tests.spin2)
 
-The read-CRC counters (`getCRCMatchCount()`, `getCRCMismatchCount()`, `getCRCRetryCount()`) are certified by the first test group of `SD_RT_crc_validation_tests.spin2`, before any fault is armed: zero mismatches and retries on a healthy card, one match counted per validated raw read, and the counts readable after `stop()` and restarted at the next card init.
+The read-CRC counters (`getCRCMatchCount()`, `getCRCMismatchCount()`, `getCRCRetryCount()`) are certified by the "CRC Counters on a Healthy Card" group of `SD_RT_crc_validation_tests.spin2`, which runs right after the init verdicts and before any fault is armed: zero mismatches and retries on a healthy card, one match counted per validated raw read (the init's matches plus the one read; validation skipped by construction on a card that sends a dummy data CRC), and the counts readable after `unmount()` and restarted at the next card init.
 
 ---
 
@@ -992,19 +888,19 @@ The read-CRC counters (`getCRCMatchCount()`, `getCRCMismatchCount()`, `getCRCRet
 |------|---------------|----------------|-----|
 | CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone | `openFileRead()`, `writeSectorsRaw()` | A priming open finds the file; the entry's sector is rewritten with the name changed; the new name opens and the old name returns `E_FILE_NOT_FOUND` | A multi-block write that invalidates no cache tier leaves the directory cache serving the pre-rename sector |
 
-The suite deletes everything it made at the start and at the end. It declares five tests (the worker's cog, the two listing tests, the rewrite and the closing test) and no card-dependent test.
+The suite deletes everything it made at the start and at the end. Before anything is written the card's identity is read raw (its CID, through `SD_INCLUDE_REGISTERS`) and a card the table marks never-format, a near miss of one, an unread buffer or a CID that fails its CRC-7 is refused; a correctly read unknown card passes. It declares five tests (the worker's cog, the two listing tests, the rewrite and the closing test), scores the worker-cog test by assertion and every other by sub-checks, and has no card-dependent test.
 
 ### 4.17a Suites that exist for a build arm or a tier
 
 These suites are named here with what each proves; a count cell in the tables above reads `-` until a transcript supplies it.
 
-**SD_RT_smoke_tests.spin2.** What every build of the driver must do, whatever feature flags it carries. It names no `SD_INCLUDE_*` flag: the build line gives it the flags under test, and a build with none is the core driver. It writes a three-sector file through the handle API and compares every byte of the read-back with the run's nonce pattern, unmounts and mounts, reads the last sector, deletes the file and checks the driver then reports it missing. With the raw tier in the build it also reads the file's sectors raw through its own FAT chain; that test and the oracle's declaration are left out of every other build, and the suite declares one test fewer there. It uses no fault injection, so it compiles and runs with `SD_INCLUDE_STACK_CHECK` present or absent. `run_regression.sh --flags <set>` builds it with the set's flag.
+**SD_RT_smoke_tests.spin2.** What every build of the driver must do, whatever feature flags it carries. It names no `SD_INCLUDE_*` flag: the build line gives it the flags under test, and a build with none is the core driver. It writes a three-sector file through the handle API and compares every byte of the read-back with the run's nonce pattern, unmounts and mounts, reads the last sector, deletes the file and checks the driver then reports it missing. With the raw tier in the build it also reads the file's sectors raw through its own FAT chain; that test and the oracle's declaration are left out of every other build, and the suite declares one test fewer there. It uses no fault injection, so it compiles and runs with `SD_INCLUDE_STACK_CHECK` present or absent. Before the first write, a build that carries a register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_SPEED` or `SD_INCLUDE_ALL`) reads the card's CID raw through `readCIDRaw()` and refuses a card that must never be written (a CID that cannot be read or fails its CRC-7 is refused too; a correctly read card the table does not know may be written), then states what the card table knows of the card; a build with none has no such call, so the gate is not built and the suite notes that the card was written without its identity read. `run_regression.sh --flags <set>` builds it with the set's flag.
 
-**SD_RT_hs_integrity_tests.spin2.** Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, one file across several clusters, four files at once (two in a subdirectory), async write and read, three helper cogs writing while the suite cog reads, and async and blocking calls interleaved across cogs. The judge is the default rate: data written at high speed is read back after the card has left high speed, by raw reads and by the file-map oracle; data read at high speed was placed at the default rate and raw-verified there first. Every high-speed test enters high speed with `attemptHighSpeed()` and asserts `isHighSpeedActive()` and `getSPIFrequency() == RT_HS_HZ` before and after its I/O, that the read CRC mismatch, read CRC retry and write CRC re-send counts did not move, and that nothing outside the test's own entries changed (the first FAT sectors of both FATs, the root, the subdirectory, FSInfo and the sectors either side of the scratch region). Test 2 asks the card table, never the driver's own probe, whether the card switches to high speed: on a card that does, a failed negotiation fails the test; on a card that does not, the decline is asserted and tests 4 to 13 are NOT RUN; on a card the table does not hold, tests 2 and 4 to 13 are NOT RUN. A known answer opens and closes the window (tests 3 and 14): two seeds differ at every byte, the comparator finds an exact fill and a flipped byte, a scratch sector written with one seed and then another reads back the second, and the clock and the default rate are the ones the build asked for. It prints `instrument ok` or `instrument BROKEN: <first failing check>`; built with `-D HSI_MUTATE` the media check expects the stale seed and must print `instrument BROKEN: media known answer`. It writes a 256-sector scratch region in the volume's highest clusters, which FAT1 must show free first, and a never-format card fails its setup and is not written.
+**SD_RT_hs_integrity_tests.spin2.** Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, one file across several clusters, four files at once (two in a subdirectory), async write and read, three helper cogs writing while the suite cog reads, and async and blocking calls interleaved across cogs. The judge is the default rate: data written at high speed is read back after the card has left high speed, by raw reads and by the file-map oracle; data read at high speed was placed at the default rate and raw-verified there first. Every high-speed test enters high speed with `attemptHighSpeed()` and asserts `isHighSpeedActive()` and `getSPIFrequency() == RT_HS_HZ` before and after its I/O, that the read CRC mismatch, read CRC retry and write CRC re-send counts did not move, and that nothing outside the test's own entries changed (the first FAT sectors of both FATs, the root, the subdirectory, FSInfo and the sectors either side of the scratch region). Test 2 asks the card table, never the driver's own probe, whether the card switches to high speed: on a card that does, a failed negotiation fails the test; on a card that does not, the decline is asserted and tests 4 to 13 are NOT RUN; on a card the table holds no high-speed answer for (an unknown card, or a known one with the column empty), tests 2 and 4 to 13 are NOT RUN. Each of those NOT RUN tests waits on high-speed, and tests 2 and 4 to 13 each declare their checks (`declareListedChecks()`). A known answer opens and closes the window (tests 3 and 14): two seeds differ at every byte, the comparator finds an exact fill and a flipped byte, a scratch sector written with one seed and then another reads back the second, and the clock and the default rate are the ones the build asked for. It prints `instrument ok` or `instrument BROKEN: <first failing check>`; built with `-D HSI_MUTATE` the media check expects the stale seed and must print `instrument BROKEN: media known answer`. It writes a 256-sector scratch region in the volume's highest clusters, which FAT1 must show free first, and the identity gate refuses to write a never-format card, a near miss of one, or a CID that is unread or fails its CRC-7 (each fails setup); a valid CID the table does not know passes and the suite runs.
 
-**SD_RT_write_read_seek_tests.spin2 (tier 2).** What one handle does when calls of more than one silo are interleaved on it, each judged by the handle's own answers and by raw sector reads: a cross-boundary in-place overwrite follows the chain (a three-cluster file with its first two clusters overwritten, so a boundary advance that orphans the tail shows), `writeHandle()` overwriting in place stops with `E_BAD_CHAIN` at a link of 0, a link of 1, the bad-cluster mark and a link past the volume, each planted in FAT1 raw, and a write left unsynced in the handle's buffer survives a seek to 0 and a read-back on the same handle. The single-silo versions of the read and seek cases belong to the read/write and seek suites.
+**SD_RT_write_read_seek_tests.spin2 (tier 2).** What one handle does when calls of more than one silo are interleaved on it, each judged by the handle's own answers and by raw sector reads: a cross-boundary in-place overwrite follows the chain (a three-cluster file with its first two clusters overwritten, so a boundary advance that orphans the tail shows), `writeHandle()` overwriting in place stops with `E_BAD_CHAIN` at a link of 0, a link of 1, the bad-cluster mark and a link past the volume, each planted in FAT1 raw, and a write left unsynced in the handle's buffer survives a seek to 0 and a read-back on the same handle. The single-silo versions of the read and seek cases belong to the read/write and seek suites. Before anything is written the suite reads the card's CID raw (`SD_INCLUDE_REGISTERS`) and refuses a never-format card, a near miss of one, an unread CID or one that fails its CRC-7, and it reads FAT[1] of both FATs raw as a setup step so the cleanup can put it back as found.
 
-**SD_RT_mount_interaction_tests.spin2 (tier 2).** What the card init leaves behind that mount() reads, and what a mount does to a session already open: an exhausted SPI-ceiling probe leaves no rejected bytes cached for mount(); after a high-speed attempt, unmount() and mount() leave high speed off and the card usable; a double mount keeps an open file handle and the working directory; FSInfo trust across a session (a count above the volume's clusters and a bad trail signature are unknown and left alone, a count the session takes out of range is written as unknown); and a root directory away from cluster 2 serves listing, file and directory operations, after which the card is restored. The card's identity is read raw from its CID, and the card table says what each card-dependent test expects; for a card it holds no answer for, that test is NOT RUN. The suite puts FAT[1] of both FATs and the FSInfo sector back at its end.
+**SD_RT_mount_interaction_tests.spin2 (tier 2).** What the card init leaves behind that mount() reads, and what a mount does to a session already open: an exhausted SPI-ceiling probe leaves no rejected bytes cached for mount(); after a high-speed attempt, unmount() and mount() leave high speed off and the card usable; a double mount keeps an open file handle and the working directory; FSInfo trust across a session (a count above the volume's clusters and a bad trail signature are unknown and left alone, a count the session takes out of range is written as unknown); and a root directory away from cluster 2 serves listing, file and directory operations, after which the card is restored. The card's identity is read raw from its CID, and the card table says what each card-dependent test expects; for a card it holds no answer for, that test (the high-speed unmount test, the one card-dependent test, which declares its four checks) is NOT RUN waiting on high-speed. A card that must never be written is refused before anything is written. The suite puts FAT[1] of both FATs and the FSInfo sector back at its end.
 
 ---
 
@@ -1012,15 +908,14 @@ These suites are named here with what each proves; a count cell in the tables ab
 
 #### SD_RT_error_handling_tests.spin2
 
-Focused testing of error conditions and edge cases:
-- `readHandle(99)` returns E_INVALID_HANDLE
-- Read past EOF returns partial data then 0
-- `newDirectory()` on existing directory returns false
-- `changeDirectory()` to non-existent directory returns false
-- Handle slot reuse after close
-- Same file open for write AND read simultaneously
-- `writeHandle()` on read-only handle returns E_WRONG_HANDLE_KIND
-- `tellHandle()`, `fileSizeHandle()`, `eofHandle()`, `syncHandle()` on dir handle return E_NOT_A_DIR_HANDLE
+Focused testing of error conditions that need a specific setup, in groups:
+- File State Errors: `readHandle(99)` on a never-opened handle returns `E_INVALID_HANDLE`; a read past EOF returns the partial data and then 0
+- Handle Reuse Patterns: a handle slot is reused after close
+- Handle Type Mismatch: `writeHandle()` on a read-only handle returns `E_WRONG_HANDLE_KIND`; `readHandle()` on a write handle is allowed and returns the bytes written; `tellHandle()`, `fileSizeHandle()`, `eofHandle()` (TRUE, with the code in `ERROR()`) and `syncHandle()` on a directory handle return `E_NOT_A_DIR_HANDLE` (the former name of `E_WRONG_HANDLE_KIND`, the same value)
+- Rename Edge Cases: `rename()` to an existing destination returns `E_FILE_EXISTS`
+- ERROR() Write-On-Exit Semantics: `ERROR()` reports the failing operation and does not clear on read; a successful operation clears it to `SUCCESS`; pure accessors do not disturb it; handle-tier and file-tier errors reach it
+
+The suite declares its tests and fixed checks and has no card-dependent test.
 
 #### SD_RT_error_injection_tests.spin2
 
@@ -1037,51 +932,52 @@ is for — `setTestFailSector()`, `setTestFailWriteAfter()`, `setTestMaxClusters
 `SD_INCLUDE_ALL` and deliberately **not** by `SD_INCLUDE_DEBUG`, so a consumer who
 wants diagnostics cannot accidentally build fault injection into a shipping product.
 
-**The instrument must be trustworthy before its readings are.** The first four groups
-test the injector itself, not the driver:
+**The instrument is proved elsewhere.** The hooks' own behavior (arming, disarming, the counters, the direction of a fail, a one-shot and a sticky fail) is held by the test-hooks suite (`SD_RT_test_hooks_tests.spin2`); `setTestForceReadError()` firing and the single-block short-clock and stall are held by the recovery suite, the forced read errors also by the CRC-validation suite, and the stall of a multi-block transfer also by the multi-block suite. This suite is the hooks turned on the driver: it no longer carries groups that test the injector itself, so a red here that smells of an arm that did not fire is judged against the test-hooks suite first. Several tests print a `CANARY` line when the card's answer contradicts the reading that decided whether a scenario ran.
 
-| Group | What it proves about the harness |
+Its groups, in the order the suite's header lists them:
+
+| Group | What it proves |
 |---|---|
-| Disarmed Behavior | With nothing armed, nothing fails — no injector residue leaks into other groups |
-| Targeted Read Failure | A named LBA fails on read, and only that LBA |
-| Targeted Write Failure | A named LBA fails on write, and only that LBA |
-| Arming Precision | `setTestFailWriteAfter(n)` fires on the nth write and not the n±1th; one-shot arms stay one-shot; sticky arms stay sticky; `clearTestErrors()` really disarms |
+| Primitive Failure Reporting | `readSector`/`writeSector` failures surface as specific codes, not as a generic false; a failed FAT read reaches the caller as an error instead of a stale chain walk |
+| Tier-1 Silent Corruption Paths | Allocation, delete, directory create, rename and move each check every metadata write (one failed metadata write per test), so a half-completed operation leaves the recoverable on-disk state and says so |
+| Search Failure Is Not Not-Found | A failed directory read is distinguishable from a genuine miss, and the create-path existence check fails **closed** rather than writing a second entry |
+| Short Count Is Not End Of File | A read or write that stops part-way returns a positive partial count and `handleError()` says why, so 0 from `readHandle()` means end of file and nothing else |
+| A Background Flush Failure Reaches Somebody | The idle auto-flush has no caller to return to, so its failure is retained for `lastFlushError()`. These tests are slow by nature: they wait out the driver's 200 ms idle window twice |
+| Operations That Could Not Fail, Now Can | `sync()`, `freeSpace()` and `stop()` propagate status; a `stop()` whose final unmount fails returns the failure, stops the worker and returns both locks |
+| Directory Extend Reports The True Code | An I/O failure while growing a directory reports `E_IO_ERROR`, not `E_DISK_FULL` |
+| A Card That Went Busy Mid-Write And Stopped Answering Is Wedged | A write's busy timeout, then silence, is `E_CARD_WEDGED`; the same silence is `E_NO_CARD` once the card has answered again and in a new session |
+| A Card Whose State Is Unknown Is Brought Back Before It Is Used | A healthy card forced to state unknown runs the recovery ladder at the next command, recovers at rung 1, gets its clock and CRC setting back, and reads and writes after it with no further ladder |
+| What The Driver Notes In The Card's Traffic | `setTestForceR1Lead()`, `setTestForcePreselect()` and `setTestForceDataResponse()` forge one byte a card out of step sends: a leading byte before an R1 and a byte before a command are recorded and the call succeeds with the card ready; a busy line is waited out; an unknown data response fails the write and makes the card unknown and the next call recovers it; a write its own re-send rescued leaves the card ready; a rejected data response leaves the card usable |
+| Sticky First Failure Reaches Close | A failure the caller walked past on one handle is still reported when the handle closes; a clean file does not inherit it |
+| Multi-Block Streamer Stall Stops With A Clean CMD12 | A CMD18 whose first burst is expired sends exactly one CMD12, which gets a clean R1, and the next multi-block read works |
+| Multi-Block Misaligned Read, Multi-Block Misaligned Write | A burst the card receives a few bits short: the read stops with one clean CMD12; the write fails with nothing counted, the media is read raw, and the card is recovered; each group first writes a fixture of its own to the scratch pair |
+| Multi-Block Forced Refusal | A block whose data response is forged `$0B`: the call fails, exactly one CMD12 stop is counted, and the card is recovered; a second test judges that the stop of an accepted block was confirmed and is NOT RUN on a card that does not confirm it |
+| Multi-Block Streamer Stall On A Write Recovers; Single-Block Streamer Stall On A Write Recovers | The CMD25 group (the control write read back, the armed write, the recovery read, and the stored block with a failed status check) and the CMD24 group (the same without the stored block). The write CRC enforcement is measured first on a plain CMD24 with a forced bad CRC and the groups branch on that reading; the card's documented answers are asserted once the armed write has run, by the token the card answered: a refused block (`$0B`, `$0D` or any other), a stored block, a block that got no data response, a stop the card did not confirm, and a block still busy past the ceiling. A fault that was not applied at all, and a block that ended with SCK short, are failed checks. Each stop is proved by a test-hook CMD12 stop counter, and the closing `unmount()` and `stop()` are scored against whether the worker cog runs |
+| Card Left As Found | The scratch pair, FAT[1] and the free count are what the suite found |
 
-Only then do the remaining groups turn the injector on the driver:
+**What a failure in this suite means.** A red here can mean the driver stopped reporting an error, or that a hook did not arm the failure; the armed write-stall tests fail when the injected fault was not applied at all (counted by `getTestErrorCount()`), and a test that cannot run keeps its number and is recorded NOT RUN with its reason before anything is written, or fails when the cause is a setup failure.
 
-| Group | The reporting hole it closes |
-|---|---|
-| Primitive Failure Reporting | `readSector`/`writeSector` failures surface as specific codes, not as a generic false |
-| Tier-1 Silent Corruption Paths | The A2–A10 family: allocation, delete, directory create, rename and move each check every metadata write, so a half-completed operation leaves the recoverable state and says so |
-| Search Failure Is Not Not-Found | B1 — a failed directory read is distinguishable from a genuine miss, and the create-path existence check fails **closed** rather than writing a second entry |
-| Short Count Is Not End Of File | C1/C2 — a read that stops early reports why via `handleError()`, so 0 from `readHandle()` means end of file and nothing else |
-| A Background Flush Failure Reaches Somebody | A6 — the idle auto-flush has no caller to return to, so its failure is retained for `lastFlushError()`. These tests are slow by nature: they wait out real 200 ms idle windows |
-| Operations That Could Not Fail, Now Can | `sync()`, `freeSpace()` and `stop()` propagate status where they previously could only report success |
-| Directory Extend Reports The True Code | S11 — an I/O failure while growing a directory reports `E_IO_ERROR`, not `E_DISK_FULL` |
-
-**What a failure in this suite means.** A red here is ambiguous in a way other suites'
-reds are not: it can mean the driver stopped reporting an error, *or* that the injector
-failed to arm the failure in the first place. The first four groups exist to
-disambiguate — if they are green, the instrument is sound and a later red is the
-driver's. Two tests in this suite were themselves defective on their first bench run
-(they armed a failure at a point the driver never reaches), which is exactly the trap
-this ordering is designed to expose.
+**Safety.** The suite's raw writes land on two consecutive scratch sectors in the highest whole clusters of the volume's data area (chosen by `utils.scratchRegion()` from the card's own MBR and boot sector), on the directory-extend fixture's own directory, and on FAT[1], and nowhere else. The FAT cells of every cluster the pair touches are read and must be free before the write-stall tests and before each later group that writes the pair; the pair is read and kept first, read again before the first write to it, and written back and compared at the end; the sectors either side of it must not change. FAT[1] of both copies is read before anything is injected and written back after the last unmount. On a card the suite may not write, or whose CID cannot be read, every test that writes is skipped, the reason is printed, and the tests that only read still run. A card that stops answering ends the suite there with the scratch pair not restored and the cleanup NOT RUN; a scratch cluster a file has taken since setup, or a write-stall check that finds the pair in a state it cannot account for, makes the groups that write the pair after it NOT RUN while the cleanup and the free-count check still run. The suite ends by asserting that the free count is the one it started with, and the run is long (a stalled write waits out the streamer's give-up, and a card still busy up to the driver's write ceiling).
 
 #### SD_RT_cogcwd_tests.spin2
 
-Per-cog working directory isolation. The driver maintains `cog_dir_sec[8]` — one CWD sector per cog. These tests launch a second cog and verify that `changeDirectory()` on one cog does not affect another cog's CWD.
+Per-cog working directory isolation: each cog's working directory is its own, no other cog's call moves it (a caller stopped inside a command included), and a stopped cog's working directory is released. The driver maintains `cog_dir_sec[8]` — one CWD sector per cog. These tests launch actor cogs on stacks the framework registers and verify that `changeDirectory()` on one cog does not affect another cog's CWD. The suite reads the card's CID raw before it writes (a never-format card, a near miss of one, or an unread or CRC-failing CID is refused) in builds that carry the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`), and has no card-dependent test.
 
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| Two cogs in different directories see different files | CWD array isolation | Proves per-cog indexing works |
-| One cog's cd doesn't affect another | Cross-cog independence | Detects M-B3 (wrong index) and M-D3 (wrong init) mutations |
-| Both cogs create files in own CWD | Write isolation | Cross-verified by reading from each cog's directory |
-| CWD survives repeated file operations | Stability | cog_dir_sec not corrupted by open/close cycles |
-| CWD isolation when one cog resets to root | Partial reset | cd "/" on cog A doesn't affect cog B |
+| Group | Test | What We Verify | Why |
+|-------|------|----------------|-----|
+| Basic CWD Independence | Two cogs in different dirs see different files | CWD array isolation | Proves per-cog indexing works |
+| | One cog's cd does not affect another cog's CWD | Cross-cog independence | Wrong index or wrong init |
+| | Both cogs create files in their own CWD | Write isolation | Cross-verified by reading from each cog's directory |
+| CWD Persistence Under Load | CWD survives repeated file operations | Stability | `cog_dir_sec` not corrupted by open/close cycles |
+| | CWD isolation when the worker resets to root | Partial reset | `cd "/"` on one cog does not affect another |
+| A Cog That Stops | A caller stopped inside a command moves no other cog's directory | Another cog's CWD unchanged | A command abandoned by its caller does not run against a neighbour's directory |
+| | A stopped cog's working directory is put back at the root | Release on stop | A new program on that cog id starts at the root |
+| A Stopped Caller's Request | A caller stopped while queued: its command is not run and its slot is answered once; a caller that stopped inside its append leaves no stuck slot (a new program on its id is served); a slot left in flight by such a caller is answered by the stop's close | Queue slot hygiene for a caller that disappears | Two tests of the suite read the worker's queue block, so in a build without `SD_INCLUDE_STACK_CHECK` they are NOT RUN for the build (`NEEDS build`, listed with no run declared); in any other build they are fixed tests of 3 checks each |
+| Deleting Another Cog's Working Directory | `deleteFile()` of a directory another running cog works in returns `E_FILE_OPEN` and leaves it on the card; once that cog has stopped the same delete succeeds | A working directory is held open for deletion purposes | |
 
 #### SD_RT_stress_tests.spin2
 
-Sustained concurrent load testing. Multiple cogs issue rapid file operations simultaneously to stress the worker's first-come, first-served queue and handle management.
+Sustained concurrent load testing. Multiple cogs issue rapid file operations simultaneously to stress the worker's first-come, first-served queue and handle management. In a build that carries the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`) the card's CID is read raw before the first write and a never-format card, a near miss of one, or an unread or CRC-failing CID is refused. The suite has no card-dependent test.
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
@@ -1092,35 +988,42 @@ Sustained concurrent load testing. Multiple cogs issue rapid file operations sim
 
 #### SD_RT_timestamp_tests.spin2
 
-Live clock timestamps via setDate/getDate and FAT32 directory entry verification.
+The date/time stamps the driver writes into a directory entry, read straight from the card. The clock itself (`getDate()`, `setDate()`, the calendar, the clock as session state, the date requests behind long commands, the clock's start and the sleeping idle worker) is in `SD_RT_clock_start_tests.spin2`, and this suite reads no more of the clock than the stamps need. The card's CID is read raw before the first write and a never-format card, a near miss of one, or an unread or CRC-failing CID is refused. `getDate()` is a request the worker serves, so every reading is judged against the count taken when the answer came back. The run is long (one counter wrap is 13.42 s at 320 MHz) and its limit is 600 s.
 
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| setDate creates correct timestamp | Packed FAT date/time in directory entry matches | The clock's packed stamp has the correct bit layout |
-| Mod timestamp updated on close | WrtDate/WrtTime equal the clock set before the close, not the one at create | Close path writes timestamp to directory entry |
-| Timestamps advance over time | File B later than file A (5s apart) | The clock advances in real time (stored in FAT's 2-second units) |
-| Timestamp fields are valid ranges | Year/month/day in plausible ranges | No overflow or adjacent-field corruption in the packed stamp |
-| getDate round-trip matches setDate | All 6 fields match after set+get | The queued setDate and the packed stamp round-trip correctly |
-| getDate advances after 5 seconds | Time-of-day increases by 4 to 6 s | The worker's clock keeps counting between commands |
+| Group | Test | What We Verify | Why |
+|-------|------|----------------|-----|
+| The mount default | With no `setDate()` the clock starts at the mount default, 2009-01-27 07:00:00, and a new file carries it | The stamp on the entry | The default a session without a date carries |
+| A create stamps the entry | A create writes the creation and write stamps from the clock; `setDate()` timestamp on a new directory | Packed FAT date/time in the entry matches the date set, the write stamp equal to the creation stamp | The clock's packed stamp has the correct bit layout |
+| `setDate` / `getDate` | `setDate` sets the correct write date and time | The entry holds the date set | |
+| | Mod timestamp updated on close | WrtDate/WrtTime equal the clock set before the close, not the one at create | Close path writes the timestamp to the entry |
+| | Timestamps advance over time | File B later than file A (5 s apart) | The clock advances in real time (FAT's 2-second units) |
+| Long commands and the stamps | After settle, a worker whose raw upper long reads two wraps behind keeps the carried value | Stamps and `getDate()` stay within 2 s for two wraps (simulated erratum E3) | The per-reading check after settle |
+| | A hold of more than one counter wrap loses no clock time | The clock and a file stamped right after it are within 2 s of this cog's count | A long command does not lose the clock |
+| | A FAT scan that holds the worker for more than one counter wrap loses no clock time | The scan made at least one whole-FAT pass; the clock and a stamp right after it stay within 2 s | Same, through the scan |
 
-The timestamp suite also holds the clock tests that need a file system: the calendar carries and the clamp at 2107, the clock as session state, setDate's exact count of a wait behind other commands, the clock across commands that hold the worker for more than a counter wrap, and a getDate() made while setDate() writes the clock.
+The hold test reads the worker's queue block, so it is NOT RUN for the build (`NEEDS build`) in a build with `RT_USER_BUILD`; in any other build it is a fixed test.
 
 #### SD_RT_clock_start_tests.spin2
 
-The clock's start and the sleeping idle worker, with no directory entry read. Under simulated erratum E3 it judges the larger of the starter's and the worker's 64-bit readings, the settle rule and its measured shift, and the rollover straddle; for the idle worker it judges the wake rate, the wake latency and the absence of a lost wake-up. Two tests run erratum E3 for real: a getDate() from a cog newly started in an idle group, and a card busy wait held across the closing rollover of an idle cog group of four (the worker started alone in cogs 4-7 whose group missed a rollover). Its run is long (a counter wrap is 13.42 s at 320 MHz) and its limit is 600 s.
+The clock-only silo: `setDate()` and `getDate()`, with no directory entry read (the stamps a file's entry carries are `SD_RT_timestamp_tests.spin2`'s). Before the worker starts, `setDate()` is refused with `E_NOT_MOUNTED`, `getDate()` reads 2009-01-27 07:00:00 and `stop()` returns `SUCCESS`; then `setDate()`/`getDate()` round-trip, the clock advances over 5 s, `setDate()` rejects each out-of-range field and accepts the boundary values, the calendar carries (the clamp at 2107-12-31 23:59:58 without a wrap to 1980, 2026-12-31 into 2027, 2028-02-29, 2100 not a leap year, `dateToDay()` at `MAX_FAT_DAY`), the clock belongs to the driver session (`stop()` ends it; `unmount()` and `mount()` keep it), and `getDate()` is a request the worker serves: refused with `E_ASYNC_BUSY` while the caller's own async operation is outstanding, waiting behind a hold of more than one counter wrap, `setDate()`'s exact count of a wait behind a hold of 3 s, one wrap and two wraps, and at the wrap phase, and a `getDate()` made while `setDate()` writes the clock reads a whole date (the old one or the new one, never a mix or the mount default). The four tests that hold the worker are NOT RUN for the build (`NEEDS build`) in a `RT_USER_BUILD` build, which has no worker queue block to read; the two-wrap hold is NOT RUN for the clock (`NEEDS clock`) below 160 MHz; and the wrap-phase test is NOT RUN (`NEEDS timing`) when no age sample lands in the 2 ms before the wrap in five runs. Under simulated erratum E3 it judges the larger of the starter's and the worker's 64-bit readings, the settle rule and its measured shift, and the rollover straddle; for the idle worker it judges the wake rate, the wake latency and the absence of a lost wake-up. Two tests run erratum E3 for real: a getDate() from a cog newly started in an idle group, and a card busy wait held across the closing rollover of an idle cog group of four (the worker started alone in cogs 4-7 whose group missed a rollover). Its run is long (a counter wrap is 13.42 s at 320 MHz) and its limit is 600 s.
 
 #### SD_RT_async_tests.spin2
 
 Non-blocking file I/O via `SD_INCLUDE_ASYNC` conditional compilation. Tests the two-phase start/getResult protocol.
 
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| Async read matches blocking read | startReadHandle + getResult == readHandle | Async path produces identical data |
-| Async write verified by blocking read | startWriteHandle data readable afterward | Write-through correct, lock released properly |
-| isComplete transitions FALSE to TRUE | Poll returns FALSE (or TRUE immediately on fast cards), then TRUE | Completion detection works |
-| cancelAsync releases lock for next op | Cancel + subsequent blocking read succeeds | Lock properly released by cancelAsync |
-| Async + blocking interleave from 2nd cog | Main async + helper blocking both succeed | Lock serializes async and blocking callers |
-| Double start returns E_ASYNC_BUSY | Second start without getResult returns -95 | Prevents double-lock acquisition |
+In a build that carries the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`) the card's CID is read raw before the first write and a never-format card, a near miss of one, or an unread or CRC-failing CID is refused.
+
+| Group | Test | What We Verify | Why |
+|-------|------|----------------|-----|
+| Async Read Operations | Async read matches blocking read; async write verified by blocking read | `startReadHandle` + `getResult` equals `readHandle`; `startWriteHandle` data is readable afterward | Write-through correct, lock released properly |
+| Async Lifecycle | `isComplete()` transitions FALSE to TRUE; `cancelAsync` completes the op, moves the position and frees the cog's slot | Poll returns FALSE (or TRUE at once on fast cards), then TRUE; a subsequent blocking read succeeds | Completion detection and release work |
+| Multi-Cog Async Interleave | Async + blocking interleave from a second cog | Main async + helper blocking both succeed | The arrival queue serializes async and blocking callers |
+| Async Error Cases | Double start returns `E_ASYNC_BUSY`; a second cog cannot collect or cancel another cog's async op; same-cog blocking calls during its own async return `E_ASYNC_BUSY`; an invalid handle surfaces at collect, not at start | | Prevents double submission and cross-cog collection |
+| Async Failure Paths | An injected read failure surfaces through `getResult()`; a partial count at the second sector carries its reason in `handleError()`; an async append is verified by blocking read-back; `error()` is `SUCCESS` immediately after a good start | | A failed async op reports like a blocking one |
+| An Owner That Stops | An async operation whose owner stops uncollected ends with it, through `stop()` and a new mount | | A dead owner leaves no stuck slot |
+| Every Cog's Own Async Slot | A cog's request is queued at most once (its second start and a blocking call are refused at once); an async owner is refused at once while its operation is queued, served or uncollected and other cogs are not; calls refused while an async read is outstanding leave its result; several cogs each with an async read outstanding collect their own count and bytes; `stop()` does not wait for another cog's uncollected result, which stays collectable; `stop()` with the calling cog's own async read outstanding cancels it; `isComplete()` reads TRUE within 2 ms once the worker has stopped and `getResult()` returns `E_NOT_MOUNTED` | | Each cog owns exactly one async slot |
+
+Five of these tests read the worker's queue block, so in a build without `SD_INCLUDE_STACK_CHECK` they are NOT RUN for the build (`NEEDS build`, listed with no run declared); in any other build they are fixed tests. The suite has no other card-dependent test.
 
 #### SD_card_info_tests.spin2 *(diagnostic-tests/)*
 
@@ -1269,20 +1172,20 @@ All critical gaps identified in the original analysis have been addressed:
 | Gap | Resolution | Test File |
 |-----|-----------|-----------|
 | **V3 Directory Handle API** | ~22 tests covering enumeration, handle limits, error cases, path handling | `SD_RT_dirhandle_tests.spin2` |
-| **syncAllHandles()** | 4 tests: no handles, single write, multiple writes, mixed read/write | `SD_RT_volume_tests.spin2` |
+| **syncAllHandles()** | 4 tests: no handles, single write, multiple writes, mixed read/write | `SD_RT_file_write_tests.spin2` |
 | **setVolumeLabel()** | 5 tests: set, read back, max length, persist through remount, restore | `SD_RT_volume_tests.spin2` |
 | **readCSDRaw()** | 6 tests: raw read, version, TRAN_SPEED, capacity, cross-check, initCardOnly path | `SD_RT_register_tests.spin2` |
-| **readVBRRaw()** | 4 tests: read, boot signature, bytes-per-sector, OEM name | `SD_RT_volume_tests.spin2` |
+| **readVBRRaw()** | 4 tests: read, boot signature, bytes-per-sector, OEM name | `SD_RT_mount_tests.spin2` (RAW-mode group, §4.1) |
 
 ### 6.2 Important Gaps — RESOLVED
 
 | Gap | Resolution | Test File |
 |-----|-----------|-----------|
 | **Speed/CMD6 API** | ~14 tests: frequency get/set, CMD6 query, HS mode, data integrity, boundaries | `SD_RT_speed_tests.spin2` |
-| **setDate()** | 5 tests: timestamp on file, epoch boundary, end-of-day, V3 path, directory | `SD_RT_volume_tests.spin2` |
+| **setDate()** | 5 tests: timestamp on file, epoch boundary, end-of-day, V3 path, directory | `SD_RT_timestamp_tests.spin2` (the stamps) and `SD_RT_clock_start_tests.spin2` (the clock) |
 | **sync() (legacy)** | 2 tests: flush legacy write, no file open | `SD_RT_volume_tests.spin2` |
 | **CRC diagnostic API** | CRC counters: healthy-card zeros, one match per raw read, readable after stop() | `SD_RT_crc_validation_tests.spin2` |
-| **Large file multi-cluster** | 9 tests: 128KB, 256KB, seek across clusters, backward seek, delete reclaims | `SD_RT_read_write_tests.spin2` |
+| **Large file multi-cluster** | 9 tests: 128KB, 256KB, seek across clusters, backward seek, delete reclaims | no suite holds this group now (§4.11) |
 
 ### 6.3 v1.4.0 Gaps — RESOLVED
 
@@ -1290,7 +1193,7 @@ All critical gaps identified in the original analysis have been addressed:
 |-----|-----------|-----------|
 | **Per-cog CWD isolation** | 5 tests: multi-cog CWD independence, cd isolation, create-in-own-CWD | `SD_RT_cogcwd_tests.spin2` |
 | **Concurrent stress** | 4 tests: reader/writer integrity, multi-reader, rapid open/close | `SD_RT_stress_tests.spin2` |
-| **Live timestamps** | 6 tests: setDate/getDate round-trip, clock advance, directory entry verification | `SD_RT_timestamp_tests.spin2` |
+| **Live timestamps** | 6 tests: setDate/getDate round-trip, clock advance, directory entry verification | `SD_RT_clock_start_tests.spin2` (the clock) and `SD_RT_timestamp_tests.spin2` (the entry stamps) |
 | **Non-blocking async I/O** | 6 tests: async read/write, isComplete, cancelAsync, multi-cog interleave, E_ASYNC_BUSY | `SD_RT_async_tests.spin2` |
 
 ### 6.4 Remaining Low Priority Gaps

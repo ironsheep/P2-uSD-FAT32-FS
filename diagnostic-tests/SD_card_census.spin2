@@ -1,31 +1,72 @@
 '' =================================================================================================
 ''
 ''   File....... SD_card_census.spin2
-''   Purpose.... Capability census -- what a card CAN do, measured read-only, in one seating.
+''   Purpose.... Capability census -- what a card CAN do, measured with no data sector written, in one seating.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... AUG 2026
-''   Updated.... 19 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' MACHINE LINES THE CATALOG GENERATOR READS
+'' EVERY LINE THIS PROGRAM PRINTS
 ''
-''   CLOCK: <sysclk Hz>          first line of a card's census
-''   REG-<NAME>: $xx $xx ...     raw register or sector bytes, decoded on the desk, never here:
-''                               CID, CSD, SCR, OCR, SDSTAT-LO, SDSTAT-HI, MBR-P1, MBR-SIG,
-''                               VBR-0, VBR-1, VBR-2
-''   REG-CRC7: cid=<0|1> csd=<0|1>   1 when the register's own CRC7 matches the bytes read
-''   CARD-DRV: sectors=<n> max_hz=<n> read_to_ms=<n> erase_sectors=<n>   the driver's values
-''   MBR-READ: status=<code>     sector 0 read status
-''   VBR-READ: lba=<n> status=<code>   boot record read, only for a type $0B / $0C partition 1
+'' Machine lines, built with sFormatStr, which the catalog generator reads:
+''
+''   CLOCK: <sysclk Hz>                first line of a card's census
+''   REG-<NAME>: $xx $xx ...           raw register or sector bytes, decoded on the desk, never here:
+''                                     CID, CSD, SCR, OCR, SDSTAT-LO, SDSTAT-HI, CMD6-LO, CMD6-HI,
+''                                     MBR-P1, MBR-SIG, VBR-0, VBR-1, VBR-2
+''   CID-READ: status=<code>           in place of the REG line when that read failed (CSD-READ, SCR-READ,
+''   CSD-READ: status=<code>           SDSTAT-READ and CMD6-READ likewise). The buffer was zeroed before
+''   SCR-READ: status=<code>           the read and nothing is derived from what a failed read left in it.
+''   SDSTAT-READ: status=<code>        CMD6 is asked only of a card whose SCR was read and says SD_SPEC 1 or
+''   CMD6-READ: status=<code>          above; REG-CMD6-LO (bytes 0-31) and REG-CMD6-HI (bytes 32-63) print on
+''                                     success only
+''   REG-CRC7: cid=<-1|0|1> csd=<-1|0|1>
+''                                     1 when the register's own CRC7 matches the bytes read and its end
+''                                     bit is 1, 0 when not, -1 when the register was not read
+''   CARD-DRV: sectors=<u> max_hz=<u> read_to_ms=<u> erase_sectors=<u> csd_parsed=<0|1>
+''                                     the driver's values; csd_parsed is 0 when the driver could not parse
+''                                     a CSD (sectors is then 0 and the other three are its own defaults)
+''   MBR-READ: status=<code>           sector 0 read status
+''   HS-VERIFY-SECTOR: lba=0 distinct_bytes=<n>
+''                                     how many different byte values sector 0, the sector the
+''                                     high-speed verify read compares, holds (1 to 256); a sector that
+''                                     is one value cannot tell a stuck line from data
+''   VBR-READ: lba=<u> status=<code>   boot record read, only for a type $0B / $0C partition 1 whose
+''                                     MBR carries the $55 $AA signature and whose start is above 0
+''   VBR-READ: skipped reason=<n>      the same partition, not read: 1 = no signature, 2 = start sector 0
+''   CATALOG-CARD: tool=card_census drv=<s> mid=$xx pnm=<s> prv=<m>.<n> psn=$xxxxxxxx mdt=<y>/<m> sysclk=<Hz> spi_hz=<Hz>
+''                                     pnm holds the five CID bytes, a byte that is not printable
+''                                     non-space ASCII shown as _
+''   CATALOG-CARD: tool=card_census drv=<s> cid=unread sysclk=<Hz> spi_hz=<Hz>
+''                                     when the CID read failed
+''   CATALOG-ROW: instr=census op=capability hs_ok=<0|1> hs_asked=<0|1> hs_err=<code> hs_active=<0|1> hs_traced=<0|1>
+''                                     hs_hz=<Hz> perm_wp=<-1|0|1> tmp_wp=<-1|0|1> warnings=<n> caps=<n>
+''                                     (one line; hs_asked is 0 when the card carries the SPI-unvalidated
+''                                     warning $20 or the negotiation is HS_NEVER, so the card was not asked)
+''   CATALOG-ROW: instr=census op=probe miso_held=<n> cmd0_resp=<n> flush_extra=<n> crc_std=<r>/<m> crc_hs=<r>/<m> crc_post=<r>/<m>
+''   CATALOG-ROW: instr=census op=raw_read range=<A|B|C> bytes=<512|32768> us=<n> ok=<0|1>
+''   CENSUS-NOINIT: status=<code> miso_held=<n> cmd0_resp=<n> flush_extra=<n>
+''                                     a card that would not initialize, with what the init observed
+''   CENSUS-NOINIT: status=<code> probe=stale
+''                                     the init failed before it touched the card, so the probe fields
+''                                     belong to an earlier card and are not printed
+''   READS-FAILED: <names>             before the verdict, when a register read failed: CID, CSD, SCR,
+''                                     SDSTAT, CMD6
+''   CENSUS-TRUNCATED: ...             a machine line reached the buffer cap
 ''   instrument ok | instrument BROKEN: <reason>   the self-check, the last line before END_SESSION
 ''
+'' Human lines, built with debug(): C1 to C5 (the card, write protect, the high-speed answer, the
+'' read times, the control note), "CENSUS: initCardOnly() failed: ..." in the one-shot build, the
+'' continuous build's banners, "!!" no-card notes and ">>> SAFE TO SWAP" prompts, and END_SESSION.
+''
 '' The self-check proves the instrument and never judges the card: the system clock is the one
-'' this program asks for, no machine line reached the buffer cap, and the CRC7 routine
-'' reproduces the CMD0 and CMD8 check values. A card whose register CRC7 is wrong is reported
-'' in REG-CRC7 as data.
+'' this program asks for, no machine line reached the buffer cap, the CRC7 routine reproduces the
+'' CMD0 and CMD8 check values, and the CID and the SCR could be read (a census with neither knows
+'' nothing about the card). A card whose register CRC7 is wrong is reported in REG-CRC7 as data.
 ''
 '' The one-shot build (-D CENSUS_ONESHOT) is the form that ends: it prints the verdict, then
 '' END_SESSION. The continuous build prints the verdict after every card and never ends.
@@ -35,6 +76,11 @@
 '' how far a failed negotiation got; the capability row's hs_traced field says whether it is in the
 '' build.
 ''
+'' NO DATA SECTOR IS WRITTEN; CARD CONFIGURATION IS RESTORED BY stop(). The census changes what the
+'' card is set to: the driver turns the card's CRC checking on, and attemptHighSpeed() switches the
+'' card to high speed. stop() puts both back. A census killed or timed out before stop() leaves the
+'' card as the census configured it, and the card then needs a power cycle before it is used again.
+''
 '' =================================================================================================
 ''
 '' WHY THIS EXISTS -- the sweep is split by what it COSTS
@@ -42,7 +88,7 @@
 '' The catalog sweep is two measurements, because two different measurements would
 '' otherwise travel under one word:
 ''
-''   CAPABILITY (this tool)  read-only, spends NO rested write state, informs DRIVER SHAPE.
+''   CAPABILITY (this tool)  writes no data sector, spends NO rested write state, informs DRIVER SHAPE.
 ''                           Runs BEFORE any driver change.
 ''   THROUGHPUT              expensive, perishable, gate-bearing. Runs ONCE, on the driver
 ''                           that ships.
@@ -51,11 +97,14 @@
 ''
 '' *** THAT RULES OUT A REGISTER-ONLY CENSUS. *** All three Lexars declare TRAN_SPEED = 25 MHz
 '' in their CSD and the Red negotiates 43_750 anyway. A register-derived prediction is a guess
-'' at exactly the value we care about, so this tool MEASURES the negotiation.
+'' at exactly the value we care about, so this tool MEASURES the negotiation. The card's CMD6
+'' status block is read too, in check mode, so the desk has the card's own support bits beside the
+'' measurement.
 ''
 '' It can afford to. attemptHighSpeed() is a capability probe, a baseline read, the CMD6
-'' switch and a 50 MHz verify read -- ALL READS. No writes, so no card's rested one-shot is
-'' spent and every write cell survives for the throughput sweep.
+'' switch and a verify read at the high-speed clock (40 MHz at a 320 MHz system clock). It
+'' writes no data sector, so no card's rested one-shot is spent and every write cell survives
+'' for the throughput sweep.
 ''
 '' AND IT MATTERS: card records measured at 27 MHz at SYSCLK 200 MHz, on an older driver,
 '' can assert CMD6 FAIL and a "Recommended Max: 25 MHz" that a current measurement does not
@@ -69,7 +118,7 @@
 ''
 '' *** AND A MOUNTED SESSION CAN WRITE. *** unmount() writes the FSInfo sector when the free
 '' count or the next-free hint changed, and FAT[1] when the session wrote anything, so a census
-'' that mounts is not guaranteed read-only. Staying in raw mode is what makes the read-only
+'' that mounts is not guaranteed to write no data sector. Staying in raw mode is what makes that
 '' claim true -- and it is also why this tool works on volume-less cards and on the counterfeits.
 ''
 '' THE READ TIMING, AND THE CONTROL THAT MAKES IT MEAN SOMETHING
@@ -87,6 +136,8 @@
 ''
 '' Two SIZES (512 B and 32 KB) at each range, because that is what makes the residual model
 '' computable per card:  total = payload + residual,  payload_us = bytes * 8 / spi_hz * 1e6.
+'' The 32 KB read starts LARGE_OFFSET sectors beyond the 512 B read, so neither is served from
+'' what the other left in the card, and every range is read the same way.
 '' On a card that negotiates we get residual at TWO clocks, and that is the discriminator:
 '' clock-INVARIANT residual is normal and the gain is payload shrinking; residual that GROWS
 '' with the clock means running faster is COSTING the card -- poll pressure, OURS and fixable.
@@ -133,6 +184,11 @@ CON
     LARGE_SECTORS   = 64                                        ' 32 KB
     LARGE_BYTES     = LARGE_SECTORS * 512
 
+    ' A range's 32 KB read starts this many sectors beyond its 512 B read (1 MB), far enough
+    ' that the card's read-ahead from the small read does not reach it, and near enough that
+    ' LBA_C plus it still lies inside the smallest card.
+    LARGE_OFFSET    = 2_048
+
     ' Swap-loop poll interval. An init against an EMPTY socket takes ~6 s to fail
     ' (measured), so the poll cost is dominated by that timeout, not by this.
     POLL_MS         = 500
@@ -170,14 +226,38 @@ CON
     MBR_P1_OFFSET   = $1BE
     MBR_P1_BYTES    = 16
     MBR_SIG_OFFSET  = $1FE
+    MBR_SIG_BYTE_0  = $55                                       ' the signature the sector ends with, $55 then $AA
+    MBR_SIG_BYTE_1  = $AA
     PART_TYPE_FAT32_CHS = $0B
     PART_TYPE_FAT32_LBA = $0C
     VBR_DUMP_BYTES  = 96                                        ' through the FAT32 file system type string at $52..$59
     VBR_DUMP_ROW    = 32
 
+    ' Why a boot record that would have been read was not (VBR-READ: skipped reason=)
+    VBR_SKIP_NO_SIGNATURE = 1
+    VBR_SKIP_NO_START     = 2
+
     ' CRC7 check values: the check byte of CMD0 (arg 0) and CMD8 (arg $1AA) is the CRC7 << 1 | 1.
     CRC7_CMD0_VALUE = $4A
     CRC7_CMD8_VALUE = $43
+
+    ' The register reads that can fail, one bit each in readFailMask
+    FAIL_CID        = $01
+    FAIL_CSD        = $02
+    FAIL_SCR        = $04
+    FAIL_SDSTAT     = $08
+    FAIL_CMD6       = $10
+    FAIL_NAMES_LEN  = 40                                        ' "CID CSD SCR SDSTAT CMD6" is 23 characters
+
+    ' SCR byte 0 bits [3:0] are SD_SPEC; CMD6 is mandatory from Physical Layer 1.10, which is 1
+    SD_SPEC_MASK    = $0F
+    SD_SPEC_CMD6_MIN = 1
+
+    ' The registers' sizes
+    CID_BYTES       = 16
+    SCR_BYTES       = 8
+    CMD6_BYTES      = 64
+    SECTOR_BYTES    = 512
 
 ' Census needs registers (CID/CSD/SCR/SD Status), raw sectors, CMD6 high speed,
 ' and the debug getters (getLastInitProbe, CRC counters).
@@ -193,6 +273,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"
+    ids   : "isp_card_ids"
 
 DAT
 
@@ -200,11 +281,16 @@ DAT
     pnmKey        BYTE    0[8]
     sdst_buf      BYTE    0[64]
     csd_buf       BYTE    0[16]
+    cmd6_buf      BYTE    0[CMD6_BYTES]
+    seenBuf       BYTE    0[256]                                ' which byte values a sector holds
+    failBuf       BYTE    0[FAIL_NAMES_LEN]                     ' the names of the failed reads
     read_buf      BYTE    0[LARGE_BYTES]
     ocr_buf       BYTE    0[4]
     cmd0_vec      BYTE    $40, 0, 0, 0, 0
     cmd8_vec      BYTE    $48, 0, 0, $01, $AA
     truncSeen     LONG    0                                     ' set when a machine line reached the buffer cap
+    readFailMask  LONG    0                                     ' FAIL_* bits of the register reads this card's census could not make
+    initStatus    LONG    0                                     ' what the last cardPresent() init returned, kept for the no-card row
 
     ' Per-range timings, us. Index 0 = A, 1 = B, 2 = C.
     smallUs       LONG    0[3]
@@ -249,7 +335,7 @@ PUB go() | status, nCards, tries, noInitSaid
 
     debug(" ")
     debug("=== CAPABILITY CENSUS -- continuous. Seat a card to begin. ===")
-    debug("    Read-only: initCardOnly() only. No mount, no write, no format.")
+    debug("    initCardOnly() only. No mount, no data sector written, no format.")
     debug("    Reset the P2 when the last card is done.")
     debug(" ")
 
@@ -279,7 +365,7 @@ PUB go() | status, nCards, tries, noInitSaid
                 debug("!! If the socket is EMPTY this is expected -- ignore the row below.")
                 debug("!! If a card IS seated, it does not initialize, and the row below is")
                 debug("!! its probe state. Record WHICH, because nothing here can tell.")
-                emitProbeOnly(sd.ERROR())
+                emitProbeOnly(initStatus)
             waitms(POLL_MS)
 
         nCards++
@@ -291,20 +377,24 @@ PUB go() | status, nCards, tries, noInitSaid
 
         ' ---- release the bus BEFORE inviting a swap -------------------------------------
         ' stop() first so the worker cog is not driving CS/SCK/MOSI while the card is
-        ' pulled. The card is read-only throughout, so nothing is mid-write, but a bus
-        ' left driven during a swap is a needless risk on a socket we cannot probe.
+        ' pulled, and so the card is handed back in its default configuration.
         sd.stop()
         debug(" ")
         debug(">>> SAFE TO SWAP. Remove this card and insert the next. <<<")
 
         ' ---- wait for it to LEAVE, then loop round --------------------------------------
-        repeat while cardPresent()
+        ' Every probe ends in stop(), so the worker never runs while the card is pulled and
+        ' the bus is never left driven under an operator's hands, whether the probe found
+        ' the card or not.
+        repeat while cardStillThere()
             waitms(POLL_MS)
         debug("    card removed.")
 
 
-PRI cardPresent() : bPresent | status
-' Ask the DRIVER, never the pins.
+PRI cardPresent() : bPresent
+' Ask the DRIVER, never the pins. On success the worker is left running, because the census
+' that follows needs it; on failure it is stopped. The init's status is kept in initStatus
+' for the no-card row, which is printed after the worker is gone.
 '
 ' *** A BUS READING TAKEN OUTSIDE THE DRIVER MEASURES THE BOARD. *** The retired
 ' SD_miso_presence_probe read CS/MISO from its own cog with no OBJ block at all, so the
@@ -313,10 +403,20 @@ PRI cardPresent() : bPresent | status
 ' question we have, and its cmd0_response measured separating a seated card from an empty
 ' socket 5/5 against 0/10.
 
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bPresent := (status == 0)
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bPresent := (initStatus == 0)
     if not bPresent
         sd.stop()
+
+
+PRI cardStillThere() : bPresent | status
+' The removal poll: the same question as cardPresent(), and the worker is stopped after it
+' whatever the answer. A repeat init in raw mode answers SUCCESS without sending the card
+' anything, so a worker left running would report a pulled card as present for ever.
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.stop()
+    bPresent := (status == 0)
 
 
 PRI emitRow() | lineLen
@@ -349,12 +449,21 @@ PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
 ' careful copy. The census already reads CID, CSD and SCR to do its own job, so emitting
 ' them costs one line each and makes ONE seating produce everything a record needs.
 '
-' Human-facing, so a reader can paste it. The harvester ignores any line that is not a
-' CATALOG line.
+' Human-readable, so a reader can paste it, and the catalog generator reads the same lines:
+' the label and the layout are its contract.
 
     nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"  REG-%s:", p_label)
     repeat idx from 0 to byteCnt - 1
         nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
+    emitRow()
+
+
+PRI emitReadFailed(p_label, status, failBit)
+' A register read that failed prints NAME-READ: status=<code> in place of its REG line, and is
+' counted for the verdict. The caller derives nothing from the buffer the read left behind.
+
+    readFailMask |= failBit
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"%s-READ: status=%d", p_label, status)
     emitRow()
 
 
@@ -365,21 +474,18 @@ PRI emitClockLine() | nLen
     emitRow()
 
 
-PRI crc7(p_bytes, byteCnt) : crc | idx, bitIdx, feedback
-' CRC7 (polynomial x^7 + x^3 + 1) over byteCnt bytes, most significant bit first.
+PRI crcMatches(p_reg) : bMatch
+' Whether a 16-byte register carries a CRC7 that matches its first 15 bytes. The CRC7 is the top
+' seven bits of byte 15, and byte 15 bit 0 is the end bit, which is always 1.
 
-    crc := 0
-    repeat idx from 0 to byteCnt - 1
-        repeat bitIdx from 7 to 0
-            feedback := ((crc >> 6) & 1) ^ ((BYTE[p_bytes][idx] >> bitIdx) & 1)
-            crc := (crc << 1) & $7F
-            if feedback
-                crc ^= $09
+    bMatch := 0
+    if ids.crc7(p_reg, 15) == BYTE[p_reg][15] >> 1 and (BYTE[p_reg][15] & 1) == 1
+        bMatch := 1
 
 
-PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, csdRead) | cidMatch, csdMatch
-' OCR as raw bytes, then whether the CID and CSD each carry a CRC7 that matches their first
-' 15 bytes. The CRC7 is the top seven bits of byte 15. The CSD is judged only when it was read.
+PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, cidRead, csdRead) | cidMatch, csdMatch
+' OCR as raw bytes, then whether the CID and CSD each carry a CRC7 and end bit that match their
+' first 15 bytes. A register is judged only when it was read: -1 says it was not.
 
     ocr_buf[0] := ocrValue >> 24
     ocr_buf[1] := ocrValue >> 16
@@ -387,26 +493,79 @@ PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, csdRead) | cidMatch, csdMatch
     ocr_buf[3] := ocrValue
     emitRegHex(@"OCR", @ocr_buf, 4)
 
-    cidMatch := (crc7(p_cid, 15) == BYTE[p_cid][15] >> 1) ? 1 : 0
+    cidMatch := -1
+    if cidRead
+        cidMatch := crcMatches(p_cid)
     csdMatch := -1
     if csdRead
-        csdMatch := (crc7(p_csd, 15) == BYTE[p_csd][15] >> 1) ? 1 : 0
+        csdMatch := crcMatches(p_csd)
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"REG-CRC7: cid=%d csd=%d", cidMatch, csdMatch)
     emitRow()
 
 
-PRI emitDriverValues() | nLen
-' The values the driver kept from the card's CSD at init, beside the raw CSD, so the desk can
-' check its own decode against them.
+PRI emitDriverValues() | nLen, sectors, csdParsed
+' The values the driver holds for the card, beside the raw CSD, so the desk can check its own
+' decode against them.
+'
+' cardSizeSectors() asks the card again (a fresh CMD9) and answers 0 when that read fails; the
+' other three are the values the driver kept at init, which are its own defaults (100 ms, 25 MHz,
+' 128 sectors) when init's CSD read failed. csd_parsed is 0 when the sector count is 0, so a desk
+' reading these four never takes a default for the card's value. A CSD that read at init and
+' not now shows 0 though the kept values stand.
 
-    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CARD-DRV: sectors=%d max_hz=%d read_to_ms=%d erase_sectors=%d", ...
-        sd.cardSizeSectors(), sd.getCardMaxSpeed(), sd.getReadTimeout(), sd.eraseBlockSectors())
+    sectors := sd.cardSizeSectors()
+    csdParsed := 0
+    if sectors <> 0
+        csdParsed := 1
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CARD-DRV: sectors=%u max_hz=%u read_to_ms=%u erase_sectors=%u", ...
+        sectors, sd.getCardMaxSpeed(), sd.getReadTimeout(), sd.eraseBlockSectors())
+    fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" csd_parsed=%d", csdParsed)
+    emitRow()
+
+
+PRI emitSwitchStatus(scrSt, sdSpec) | cmd6St
+' The card's CMD6 status block, read in check mode (nothing is switched), as two REG lines: its
+' function group 1 support bits say what the card offers. Asked only of a card whose SCR was read
+' and says SD_SPEC 1 or above: a card below that has no CMD6 and refuses it. Printed on success
+' only; a failed read prints CMD6-READ: status=<code> and no bytes, because a zero buffer would
+' decode as "high speed not supported", a false answer.
+'
+' Runs before the first CRC window and before attemptHighSpeed(), so it is in neither.
+
+    if scrSt == sd.SUCCESS and sdSpec >= SD_SPEC_CMD6_MIN
+        bytefill(@cmd6_buf, 0, CMD6_BYTES)
+        cmd6St := sd.readSwitchStatusRaw(@cmd6_buf)
+        if cmd6St == sd.SUCCESS
+            emitRegHex(@"CMD6-LO", @cmd6_buf, CMD6_BYTES / 2)
+            emitRegHex(@"CMD6-HI", @cmd6_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+        else
+            emitReadFailed(@"CMD6", cmd6St, FAIL_CMD6)
+
+
+PRI emitHsVerifySector() | idx, nDistinct
+' How many different byte values sector 0 holds, from the sector emitBootRecords() has just read.
+' The high-speed verify read compares sector 0 (a raw session's root sector), and a sector that
+' is all one value cannot tell a stuck line from data: hs_ok=1 over a sector of one value proves
+' nothing about the link.
+
+    bytefill(@seenBuf, 0, 256)
+    repeat idx from 0 to SECTOR_BYTES - 1
+        seenBuf[read_buf[idx]] := 1
+    nDistinct := 0
+    repeat idx from 0 to 255
+        nDistinct += seenBuf[idx]
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"HS-VERIFY-SECTOR: lba=0 distinct_bytes=%d", nDistinct)
     emitRow()
 
 
 PRI emitBootRecords() | readStatus, partType, partLba, idx
 ' Sector 0 and, for a FAT32 first partition, its boot record, as raw bytes. Read at default speed,
 ' before the timed reads, and only read: the census never mounts.
+'
+' The boot record is read only when sector 0 ends in $55 $AA and the partition's start is above 0.
+' Without the signature the table is not a partition table (a super-floppy's boot code can look
+' like one), and a start of 0 would read the MBR again and print it as the boot record. The
+' driver's mount refuses both for the same reasons.
 
     readStatus := sd.readSectorRaw(0, @read_buf)
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"MBR-READ: status=%d", readStatus)
@@ -414,16 +573,26 @@ PRI emitBootRecords() | readStatus, partType, partLba, idx
     if readStatus <> 0
         return
 
+    emitHsVerifySector()
     emitRegHex(@"MBR-P1", @read_buf + MBR_P1_OFFSET, MBR_P1_BYTES)
     emitRegHex(@"MBR-SIG", @read_buf + MBR_SIG_OFFSET, 2)
 
     partType := read_buf[MBR_P1_OFFSET + 4]
-    partLba  := LONG[@read_buf + MBR_P1_OFFSET + 8]
+    partLba  := read_buf[MBR_P1_OFFSET + 8] | (read_buf[MBR_P1_OFFSET + 9] << 8) | (read_buf[MBR_P1_OFFSET + 10] << 16) | (read_buf[MBR_P1_OFFSET + 11] << 24)
     if partType <> PART_TYPE_FAT32_CHS and partType <> PART_TYPE_FAT32_LBA
         return
 
+    if read_buf[MBR_SIG_OFFSET] <> MBR_SIG_BYTE_0 or read_buf[MBR_SIG_OFFSET + 1] <> MBR_SIG_BYTE_1
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"VBR-READ: skipped reason=%d", VBR_SKIP_NO_SIGNATURE)
+        emitRow()
+        return
+    if partLba == 0
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"VBR-READ: skipped reason=%d", VBR_SKIP_NO_START)
+        emitRow()
+        return
+
     readStatus := sd.readSectorRaw(partLba, @read_buf)
-    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"VBR-READ: lba=%d status=%d", partLba, readStatus)
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"VBR-READ: lba=%u status=%d", partLba, readStatus)
     emitRow()
     if readStatus <> 0
         return
@@ -433,16 +602,41 @@ PRI emitBootRecords() | readStatus, partType, partLba, idx
         emitRegHex(@pnmKey, @read_buf + idx * VBR_DUMP_ROW, VBR_DUMP_ROW)
 
 
-PRI emitVerdict() | p_reason
-' The one self-check line. It judges the instrument and never the card.
+PRI addFailName(nLen, failBit, p_name) : nNew
+' Append a failed read's name to failBuf, space-separated, when its bit is set.
+
+    nNew := nLen
+    if (readFailMask & failBit) <> 0
+        if nNew > 0
+            failBuf[nNew] := " "
+            nNew++
+        nNew += fmt.sFormatStr1(@BYTE[@failBuf][nNew], FAIL_NAMES_LEN - nNew, @"%s", p_name)
+
+
+PRI emitVerdict() | p_reason, nLen
+' The one self-check line. It judges the instrument and never the card. A register read that
+' failed is named on a READS-FAILED line before it; a CID or SCR that could not be read makes
+' the verdict BROKEN, because a census with neither has learned nothing about the card.
+
+    failBuf[0] := 0
+    nLen := addFailName(0, FAIL_CID, @"CID")
+    nLen := addFailName(nLen, FAIL_CSD, @"CSD")
+    nLen := addFailName(nLen, FAIL_SCR, @"SCR")
+    nLen := addFailName(nLen, FAIL_SDSTAT, @"SDSTAT")
+    nLen := addFailName(nLen, FAIL_CMD6, @"CMD6")
+    if readFailMask <> 0
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"READS-FAILED: %s", @failBuf)
+        emitRow()
 
     p_reason := 0
     if clkfreq <> _CLKFREQ
         p_reason := @"clock is not the one this program asks for"
-    elseif crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
+    elseif ids.crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or ids.crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
         p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
     elseif truncSeen
         p_reason := @"a machine line reached the buffer cap"
+    elseif (readFailMask & (FAIL_CID | FAIL_SCR)) <> 0
+        p_reason := @"the CID or the SCR could not be read"
 
     if p_reason == 0
         debug("instrument ok")
@@ -453,17 +647,28 @@ PRI emitVerdict() | p_reason
 PRI emitProbeOnly(status) | probe, nLen
 ' A card that will not initialize still produces ONE useful row: what initCard() observed.
 ' Emitting it is the difference between "we asked and it said nothing" and "we never asked".
+'
+' The probe fields are written only once the init reaches the card, and stop() does not clear
+' them. An init that failed before the card was touched (a bad pin set, no cog, no lock, a
+' mounted volume) leaves the PREVIOUS card's values in them, so only the four codes an init
+' that reached the card returns print them; any other status prints probe=stale instead.
 
-    probe := sd.getLastInitProbe()
-    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
-        status, probe & 1, (probe >> 1) & 1, probe >> 8)
+    case status
+        sd.E_NO_CARD, sd.E_CARD_WEDGED, sd.E_BAD_RESPONSE, sd.E_TIMEOUT:
+            probe := sd.getLastInitProbe()
+            nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+                status, probe & 1, (probe >> 1) & 1, probe >> 8)
+        other:
+            nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d probe=stale", status)
     emitRow()
 
 
 PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, mdtMonth, ...
-                  pnm[2], sdstOk, csdOk, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+                  pnm[2], cidSt, csdSt, scrSt, sdstSt, permWP, tmpWP, hsOk, hsAsked, hsErr, hsActive, idx, ...
                   spiStd, spiHs, crcR0, crcM0, ...
                   crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost
+
+    readFailMask := 0
 
     ' ---- 1. what initCard() observed, on EVERY card ------------------------------------------
     ' D1 needs flush_extra confirmed across several HEALTHY cards, not just the wedged
@@ -472,35 +677,59 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
     probe := sd.getLastInitProbe()
 
     ' ---- 2. registers -------------------------------------------------------------------------
-    sd.readCIDRaw(@cid)
-    sd.readSCRRaw(@scr)
-    csdOk  := sd.readCSDRaw(@csd_buf)
-    sdstOk := sd.readSDStatusRaw(@sdst_buf)
+    ' Every buffer is zeroed first, and a failed read's status decides what is derived: a read
+    ' that failed may leave nothing, or part of a block, and neither is the card's register.
+    bytefill(@cid, 0, CID_BYTES)
+    bytefill(@scr, 0, SCR_BYTES)
+    bytefill(@csd_buf, 0, 16)
+    bytefill(@sdst_buf, 0, 64)
+    bytefill(@pnm, 0, 8)
+    cidSt  := sd.readCIDRaw(@cid)
+    scrSt  := sd.readSCRRaw(@scr)
+    csdSt  := sd.readCSDRaw(@csd_buf)
+    sdstSt := sd.readSDStatusRaw(@sdst_buf)
     ocr    := sd.getOCR()
-    sizeMB := sd.cardSizeSectors() / 2048
+    sizeMB := sd.cardSizeSectors() +/ 2048
     spiStd := sd.getSPIFrequency()
 
-    bytemove(@pnm, @cid.pnm, 5)
-    BYTE[@pnm + 5] := 0
-    psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
-    mdtYear  := 2000 + ((cid.mdt[0] & $0F) << 4) + ((cid.mdt[1] >> 4) & $0F)
-    mdtMonth := cid.mdt[1] & $0F
+    psn      := 0
+    mdtYear  := 0
+    mdtMonth := 0
+    if cidSt == sd.SUCCESS
+        bytemove(@pnm, @cid.pnm, 5)
+        repeat idx from 0 to 4                                                  ' only printable non-space ASCII reaches a line
+            if BYTE[@pnm][idx] < $21 or BYTE[@pnm][idx] > $7E
+                BYTE[@pnm][idx] := "_"
+        psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
+        mdtYear  := 2000 + ((cid.mdt[0] & $0F) << 4) + ((cid.mdt[1] >> 4) & $0F)
+        mdtMonth := cid.mdt[1] & $0F
 
     ' ---- 2b. raw register dump, so one seating can write a card record -----------------------
-    emitRegHex(@"CID", @cid, 16)
-    if csdOk == sd.SUCCESS
+    if cidSt == sd.SUCCESS
+        emitRegHex(@"CID", @cid, CID_BYTES)
+    else
+        emitReadFailed(@"CID", cidSt, FAIL_CID)
+    if csdSt == sd.SUCCESS
         emitRegHex(@"CSD", @csd_buf, 16)
-    emitRegHex(@"SCR", @scr, 8)
-    if sdstOk == sd.SUCCESS
+    else
+        emitReadFailed(@"CSD", csdSt, FAIL_CSD)
+    if scrSt == sd.SUCCESS
+        emitRegHex(@"SCR", @scr, SCR_BYTES)
+    else
+        emitReadFailed(@"SCR", scrSt, FAIL_SCR)
+    if sdstSt == sd.SUCCESS
         emitRegHex(@"SDSTAT-LO", @sdst_buf, 32)
         emitRegHex(@"SDSTAT-HI", @sdst_buf + 32, 32)
-    emitOcrAndCrc7(ocr, @cid, @csd_buf, csdOk == sd.SUCCESS)
+    else
+        emitReadFailed(@"SDSTAT", sdstSt, FAIL_SDSTAT)
+    emitSwitchStatus(scrSt, BYTE[@scr][0] & SD_SPEC_MASK)
+    emitOcrAndCrc7(ocr, @cid, @csd_buf, cidSt == sd.SUCCESS, csdSt == sd.SUCCESS)
     emitDriverValues()
     emitBootRecords()
 
     ' ---- 3. write protect -- never checked on any card ---------------------------------------
     ' A candidate ROOT CAUSE for $0000_0E2F, whose writes "cannot land anyway".
-    if csdOk == sd.SUCCESS
+    if csdSt == sd.SUCCESS
         permWP := (csd_buf[CSD_WP_BYTE] & CSD_PERM_WP_BIT) <> 0 ? 1 : 0
         tmpWP  := (csd_buf[CSD_WP_BYTE] & CSD_TMP_WP_BIT) <> 0 ? 1 : 0
     else
@@ -510,18 +739,24 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
     ' ---- 4. read pair A, then B -- the CONTROL, nothing in between ---------------------------
     '
     ' *** THREE CRC WINDOWS, NOT ONE. *** A single delta spanning A, B, the high-speed
-    ' attempt and C conflates the FAILED 50 MHz verify reads with standard-speed bus margin.
+    ' attempt and C conflates the FAILED high-speed verify reads with default-speed bus margin.
     ' On $300E_D3B0 that publishes 2/3 where the benchmark measures 0/0 on the same card at
-    ' the same clock -- a stage-4 card would be reported as having CRC trouble at 25 MHz,
-    ' which it does not.
+    ' the same clock -- a stage-4 card would be reported as having CRC trouble at the default
+    ' clock, which it does not.
     crcR0 := sd.getCRCRetryCount()
     crcM0 := sd.getCRCMismatchCount()
     timeRange(0, LBA_A)
     timeRange(1, LBA_B)
-    crcRstd := sd.getCRCRetryCount() - crcR0                                    ' ranges A+B, 25 MHz
+    crcRstd := sd.getCRCRetryCount() - crcR0                                    ' ranges A+B, at the default-mode clock
     crcMstd := sd.getCRCMismatchCount() - crcM0
 
     ' ---- 5. MEASURE the negotiation. Do not read a claim about it. ---------------------------
+    ' hsAsked says whether the card is asked at all: a card carrying the SPI-unvalidated warning,
+    ' or a build whose negotiation is HS_NEVER, returns FALSE from attemptHighSpeed() with
+    ' ERROR() SUCCESS without any command sent, which reads exactly like a card that declined.
+    hsAsked := 1
+    if (sd.cardWarnings() & sd.CW_SPI_UNVALIDATED) <> 0 or sd.highSpeedNegotiation() == sd.HS_NEVER
+        hsAsked := 0
     crcR0    := sd.getCRCRetryCount()
     crcM0    := sd.getCRCMismatchCount()
     hsOk     := sd.attemptHighSpeed()
@@ -538,43 +773,51 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
     crcRpost := sd.getCRCRetryCount() - crcR0                                   ' range C, after
     crcMpost := sd.getCRCMismatchCount() - crcM0
 
-    emitHuman(@pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
-    emitCensusRows(cid.mid, cid.prv, psn, mdtYear, mdtMonth, @pnm, spiStd, spiHs, ...
-                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+    emitHuman(@pnm, cidSt == sd.SUCCESS, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsAsked, hsErr, hsActive, spiStd, spiHs)
+    emitCensusRows(cid.mid, cid.prv, psn, mdtYear, mdtMonth, @pnm, cidSt == sd.SUCCESS, spiStd, spiHs, ...
+                   probe, permWP, tmpWP, hsOk, hsAsked, hsErr, hsActive, ...
                    crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
 
 
 PRI timeRange(rangeIdx, lba) | startTicks, ticksPerUs, readStatus
-' Time a 512 B and a 32 KB read at one COLD range. Never re-reads a range measured earlier.
+' Time a 512 B and a 32 KB read at one COLD range. Never re-reads a range measured earlier, and
+' the 32 KB read starts LARGE_OFFSET sectors beyond the 512 B one, so the card's read-ahead from
+' the small read has not already fetched it. Elapsed ticks divide unsigned: a signed divide goes
+' negative past 6.7 s at 320 MHz.
 
-    ticksPerUs := clkfreq / 1_000_000
+    ticksPerUs := clkfreq +/ 1_000_000
 
     startTicks := getct()
     readStatus := sd.readSectorsRaw(lba, SMALL_SECTORS, @read_buf)  ' status, not count (v1.8.0) -- SUCCESS (0) or negative
-    smallUs[rangeIdx] := (getct() - startTicks) / ticksPerUs
+    smallUs[rangeIdx] := (getct() - startTicks) +/ ticksPerUs
     smallOk[rangeIdx] := (readStatus == 0) ? 1 : 0
 
     startTicks := getct()
-    readStatus := sd.readSectorsRaw(lba + SMALL_SECTORS, LARGE_SECTORS, @read_buf)  ' status, not count (v1.8.0) -- SUCCESS (0) or negative
-    largeUs[rangeIdx] := (getct() - startTicks) / ticksPerUs
+    readStatus := sd.readSectorsRaw(lba + LARGE_OFFSET, LARGE_SECTORS, @read_buf)  ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+    largeUs[rangeIdx] := (getct() - startTicks) +/ ticksPerUs
     largeOk[rangeIdx] := (readStatus == 0) ? 1 : 0
 
 
-PRI emitHuman(p_pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
+PRI emitHuman(p_pnm, cidRead, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsAsked, hsErr, hsActive, spiStd, spiHs)
 ' Human lines keep debug()'s formatters -- digit grouping helps a reader here.
 
-    debug("C1: ", zstr_(p_pnm), " ", udec_(sizeMB), "MB SN:", uhex_long_(psn), "  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
+    if cidRead
+        debug("C1: ", zstr_(p_pnm), " ", udec_(sizeMB), "MB SN:", uhex_long_(psn), "  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
+    else
+        debug("C1: CID UNREAD ", udec_(sizeMB), "MB  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
     debug("C2: write-protect perm=", sdec_(permWP), " tmp=", sdec_(tmpWP), "   warnings=", uhex_byte_(sd.cardWarnings()), " caps=", uhex_byte_(sd.cardCapabilities()))
     if hsOk
         debug("C3: HIGH SPEED NEGOTIATED -- ", udec_(spiStd / 1_000), " kHz -> ", udec_(spiHs / 1_000), " kHz, active=", udec_(hsActive))
+    elseif hsAsked
+        debug("C3: high speed DECLINED/FAILED -- ERROR()=", sdec_(hsErr), " (0 = the card said no), clock stayed ", udec_(spiHs / 1_000), " kHz")
     else
-        debug("C3: high speed DECLINED/FAILED -- ERROR()=", sdec_(hsErr), " (0 = clean decline), clock stayed ", udec_(spiHs / 1_000), " kHz")
+        debug("C3: high speed NOT ASKED (warning $20 or HS_NEVER) -- ERROR()=", sdec_(hsErr), " says nothing here, clock stayed ", udec_(spiHs / 1_000), " kHz")
     debug("C4: read us  A(512/32K)=", udec_(smallUs[0]), "/", udec_(largeUs[0]), "  B=", udec_(smallUs[1]), "/", udec_(largeUs[1]), "  C=", udec_(smallUs[2]), "/", udec_(largeUs[2]))
     debug("C5: A->B is the CONTROL (no intervention); B->C carries the high-speed attempt")
 
 
-PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
-                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, cidRead, spiStd, spiHs, ...
+                   probe, permWP, tmpWP, hsOk, hsAsked, hsErr, hsActive, ...
                    crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost) | nLen, idx, p_range, hsFlag, traced
 ' CATALOG-CARD, then a capability row, a probe row, and two CATALOG-ROWs per range
 ' (512 B and 32 KB) -- all instr=census.
@@ -582,16 +825,21 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
 ' instr= is what lets harvest_catalog.sh keep instruments apart -- the fix for the catalog's
 ' existing defect, where a table titled "10,000 random single-sector reads" silently contained
 ' raw-1x figures for five cards and its rows were not comparable to each other.
+'
+' p_pnm holds the five CID bytes with every byte that is not printable non-space ASCII already
+' replaced by _, so a NUL, a space or a line break cannot split or shift the line. A card whose
+' CID could not be read prints cid=unread and none of the fields derived from it.
 
-    bytemove(@pnmKey, p_pnm, 5)
-    pnmKey[5] := 0
-    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
-        pnmKey[strsize(@pnmKey) - 1] := 0
-
-    nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_census drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
-        sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
-    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
-        psn, mdtYear, mdtMonth, clkfreq, spiStd)
+    if cidRead
+        bytemove(@pnmKey, p_pnm, 5)
+        pnmKey[5] := 0
+        nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_census drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+            sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
+        fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
+            psn, mdtYear, mdtMonth, clkfreq, spiStd)
+    else
+        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_census drv=%s cid=unread sysclk=%d spi_hz=%d", ...
+            sd.driverVersionString(), clkfreq, spiStd)
     emitRow()
 
     ' One capability row -- the card's answers, independent of any range.
@@ -601,8 +849,8 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
 
     ' *** hs_active CANNOT IDENTIFY STAGE 4. ***
     '
-    ' Stage 4 IS the driver falling back to 25 MHz after a failed 50 MHz verify -- so by the
-    ' time attemptHighSpeed() returns, isHighSpeedActive() is 0. The pair one might key on
+    ' Stage 4 IS the driver falling back to the default-mode clock after a failed high-speed verify
+    ' -- so by the time attemptHighSpeed() returns, isHighSpeedActive() is 0. The pair one might key on
     ' (hs_active set, hs_ok clear) is made contradictory by the fallback itself and can never
     ' occur. $300E_D3B0 would publish as "could not be asked" although it was asked, said
     ' yes, switched, and then OUR read failed.
@@ -612,6 +860,10 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     ' recovered by the HARVESTER from the trace, and this row carries hs_traced to say whether
     ' the trace is even present -- because "no stage line found" must read as UNKNOWN, never
     ' as "never asked". A getter would be better and belongs in the one driver change.
+    '
+    ' hs_err=0 covers two different things, "the card said no" and "the card was never asked",
+    ' so hs_asked says which: 0 when the card carries the SPI-unvalidated warning $20 or the
+    ' negotiation is HS_NEVER, and a 0 there is not a decline.
 #ifdef SD_DBG_HSPEED
     traced := 1
 #else
@@ -623,8 +875,8 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     ' values. Growing the buffer alone would only move the cliff to the next field somebody
     ' adds, which is exactly how this arrived. Split, each line is roughly half the cap even
     ' at worst-case widths (flush_extra 65_536, warnings/caps $FF, hs_hz 43_750_000).
-    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d hs_traced=%d", ...
-        hsFlag, hsErr, hsActive, traced)
+    nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_asked=%d hs_err=%d hs_active=%d hs_traced=%d", ...
+        hsFlag, hsAsked, hsErr, hsActive, traced)
     fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
         spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
     emitRow()

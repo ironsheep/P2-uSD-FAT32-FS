@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 06 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -90,24 +90,26 @@ CON
 
     ' fsck geometry group: the VBR fields it corrupts (FAT32 specification offsets), the
     ' sectors-per-FAT it plants (twice it wraps to 0 in 32 bits), and the longest an audit or
-    ' fsck run may take before the group gives up on it: 20 s, over four times the 4.8 s a
-    ' full pass takes. Nine runs walk the whole volume (the geometry group's second case, the
-    ' moved root, the spec-valid volume, the planted tree, the partition-type control, the
-    ' chain-walk case, the FAT[1] state-bit case, the unreadable-FAT-sector case and the
-    ' bad-cluster chain case); the other twenty-one refuse the volume at its boot records and
-    ' take a card initialisation each, about 1.5 s.
+    ' fsck run may take before the group gives up on it: 20 s, over three times the 6 s a
+    ' full pass that repairs takes. Fourteen runs walk the whole volume (the geometry group's
+    ' second case, the moved root, the spec-valid volume, the planted tree, the partition-type
+    ' control, the chain-walk case, the FAT[1] state-bit case, the unreadable-FAT-sector case,
+    ' the bad-cluster chain case and the five directory-hold cases); the other twenty-one refuse
+    ' the volume at its boot records and take a card initialisation each, about 1.5 s. A full
+    ' pass reads both FATs before its first write, and both again in pass 4 when it wrote a FAT
+    ' sector, so one that repairs reads them twice: about 6 s, against 4.8 s for one that does not.
     ' The suite's time, in seconds (estimates from the 8 GB card's measured 69.6 s whole-card
     ' audit and 14 s format):
     '   the 512 MB volume's format          1 x 1.5  =  2
     '   the whole-card format at the end    1 x 14   = 14
-    '   nine full passes                    9 x 4.8  = 43
+    '   fourteen full passes                14 x 6   = 84
     '   twenty-one refusing runs            21 x 1.5 = 32
     '   the rest of the suite                         about 4
-    '   expected                                      about 95
-    ' With every full pass at its 20 s limit the nine passes cost 180 instead of 43, so the worst
-    ' case is about 232, inside the 240 s tools/run_regression.sh gives the suite. A pass at its
-    ' limit is itself a failure the suite reports, so the worst case is a failing run, not a
-    ' passing one.
+    '   expected                                      about 136
+    ' With every full pass at its 20 s limit the fourteen passes cost 280 instead of 84, so the
+    ' worst case is about 332, past the 240 s tools/run_regression.sh gives the suite. A pass at
+    ' its limit is itself a failure the suite reports, so the worst case is a failing run, not a
+    ' passing one, and the runner's limit ends it.
     BPB_TOTAL_SECTORS_OFFSET = $20
     BPB_FAT_SIZE_OFFSET      = $24
     CORRUPT_FAT_SECTORS      = $8000_0000
@@ -121,6 +123,7 @@ CON
     BPB_ROOT_CLUSTER_OFFSET  = $2C
     BPB_BACKUP_BOOT_OFFSET   = $32
     FAT_BAD_CLUSTER_MARK     = $0FFF_FFF7                ' FAT32 bad-cluster mark: just below the end-of-chain marks
+    FAT_FREE_CELL            = 0                         ' a free FAT cell
     FAT_CELL_BYTES           = 4
     MOVED_ROOT_CLUSTER       = 3
 
@@ -166,7 +169,7 @@ CON
     CHAIN_SIZE_NO_CLUSTER    = 100                       ' size of the entry that has no first cluster
     CHAIN_FLAG_SIZE_NO_CLUS  = %000001                   ' auditChainFlags: the lines the case looks for
     CHAIN_FLAG_UNTERM_ONE    = %000010
-    CHAIN_FLAG_UNTERM_ZERO   = %000100
+    CHAIN_FLAG_FREE_START    = %000100                   ' the file whose own first cell is free
     CHAIN_FLAG_LEAVES        = %001000
     CHAIN_FLAG_XLINK_CYCLE   = %010000
     CHAIN_FLAG_XLINK_SHARED  = %100000
@@ -184,6 +187,27 @@ CON
     ' whose own cell holds the bad-cluster mark
     BADCHAIN_FIRST_CLUSTER   = 40
     BADCHAIN_BAD_CLUSTER     = 41
+    BADCHAIN_LOST_CLUSTER    = 42                        ' allocated and reached by no entry: freed, the walk being complete
+
+    ' fsck directory-hold cases: the clusters each plants, all free on a fresh format and all with
+    ' their cells in each FAT's first sector. A cluster is 8 sectors (4 KB) on the volume the
+    ' suite formats.
+    DIRBREAK_CLUSTER         = 80                        ' a directory of two clusters, 80 then 81, whose cell 80 is damaged to free
+    DIRBREAK_NEXT            = 81
+    DIRBREAK_FILE            = 83                        ' the file the directory's second cluster lists
+    BADSTART_CLUSTER         = 70                        ' a directory whose entry's first cluster is damaged
+    BADSTART_FILE            = 71                        ' the file it lists
+    BADSTART_HIGH_WORD       = $0100                     ' DIR_FstClusHI after the damage: cluster $0100_0046, past the volume
+    FLIPPED_CLUSTER          = 60                        ' a file 60 -> 61 whose attribute byte gained the volume-label bit
+    FLIPPED_NEXT             = 61
+    FLIPPED_SIZE             = 5000                      ' two 4 KB clusters
+    ATTR_FLIPPED_LABEL       = $28                       ' archive plus volume label
+    SLOT15_FILES             = 14                        ' root entries 1 to 14, the terminator in slot 15
+    XLINK_FILE_CLUSTER       = 90                        ' a file 90 -> 91
+    XLINK_FILE_NEXT          = 91
+    XLINK_FILE_SIZE          = 8192                      ' two 4 KB clusters
+    XLINK_DIR_CLUSTER        = 92                        ' a directory whose cell links into the file's second cluster
+    XLINK_DATA_BYTE          = $41                       ' the file data planted in cluster 91
 
 ' Enable full driver features for fsck testing. The read-fault hooks the audit cases use
 ' (setTestFailReadAfter, clearTestErrors) live behind SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_ALL
@@ -209,11 +233,14 @@ OBJ
     utils : "isp_rt_utilities"
     fmt   : "isp_format_utility"                ' formats the volume the groups run on, and the whole card at the end
     fsck  : "isp_fsck_utility"                  ' the audit and fsck engine under test
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
     sd    : "micro_sd_fat32_fs"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 VAR
 
+    BYTE    cidBuf[cards.CID_BYTES]             ' the card's CID, read raw before anything is written
+    BYTE    cidBuf_guard[16]
     BYTE    buf[sd.SECTOR_SIZE]
     BYTE    buf_guard[16]
     BYTE    buf2[sd.SECTOR_SIZE]
@@ -261,6 +288,14 @@ VAR
     LONG    auditSawFlagsLeft                   ' fsck reported that it left the bits as found because errors remain
     LONG    auditSawFatUnreadable               ' fsck reported a chain it could not judge because its FAT sector was unreadable
     LONG    auditSawChainEnded                  ' fsck reported that it ended a chain before a bad cluster
+    LONG    auditSawLostHeld                    ' the run kept clusters that look lost because the walk was incomplete
+    LONG    auditSawDirFreeStart                ' the directory-break case's directory was reported as starting in a free cell
+    LONG    auditSawBadDirStart                 ' a directory entry's first cluster was reported as past the volume
+    LONG    auditSawLabelData                   ' an entry with the volume-label attribute was reported as naming data
+    LONG    auditSawXlinkFile                   ' the cross-link into the file's second cluster was reported
+    BYTE    xlinkFilePlanted[sd.SECTOR_SIZE]    ' directory cross-link case: the file's second cluster's first sector as planted
+    BYTE    xlinkDirPlanted[sd.SECTOR_SIZE]     ' directory cross-link case: the directory's first sector as planted
+    BYTE    emptyName[sd.SFN_TOTAL_LEN + 1]     ' slot-15 case: the name of the entry being planted
     BYTE    fat1NextSave[sd.SECTOR_SIZE]        ' unreadable-FAT-sector case: FAT1 sector 1 as found
     BYTE    fat2NextSave[sd.SECTOR_SIZE]        ' unreadable-FAT-sector case: FAT2 sector 1 as found
     BYTE    fat1NextPlanted[sd.SECTOR_SIZE]     ' unreadable-FAT-sector case: FAT1 sector 1 as planted
@@ -318,7 +353,7 @@ needleNoClus    BYTE    "has no first cluster", 0
 needleFewClusters BYTE  "a FAT32 volume has at least 65525", 0
 needleSizeNoClus BYTE   "File has size 100 but no cluster", 0
 needleUntermOne BYTE    "unterminated at cluster 10 -- next ref 1 is", 0
-needleUntermZero BYTE   "unterminated at cluster 11 -- next ref 0 is", 0
+needleFreeStart BYTE    "starts at cluster 11, whose FAT cell is free", 0
 needleLeaves    BYTE    "chain leaves the volume at cluster 12", 0
 needleXlinkCycle BYTE   "Cross-linked cluster 13", 0
 needleXlinkShared BYTE  "Cross-linked cluster 16", 0
@@ -330,7 +365,17 @@ needleMarkedClean BYTE  "Volume marked clean", 0
 needleFlagsLeft BYTE    "FAT[1] state bits left as found", 0
 needleFatUnreadable BYTE "its FAT sector was unreadable", 0
 needleChainEnded BYTE   "repaired: chain ended at cluster 40, before the bad cluster", 0
+needleLostHeld  BYTE    "look lost, but the directory walk was incomplete", 0
+needleDirFreeStart BYTE "TWOCLUS starts at cluster 80, whose FAT cell is free", 0
+needleBadDirStart BYTE  "Bad dir start cluster", 0
+needleLabelData BYTE    "FLIPPED.BIN is marked as a volume label but names", 0
+needleXlinkFile BYTE    "Cross-linked cluster 91", 0
 auditCopy       BYTE    0[AUDIT_LINE_MAX]                   ' the audit line as printed, with the runner's failure words in lower case
+
+DAT { identity gate }
+
+fCidUnread      BYTE    "ERROR: the card's CID could not be read, so its identity is unknown. Nothing was erased.", 0
+fNeverFormat    BYTE    "ERROR: the card table marks this card never-format, or it is a near miss of one or its CID fails its CRC-7. Nothing was erased.", 0
 
 CON { suite declaration }
 
@@ -341,8 +386,24 @@ CON { suite declaration }
   ' or a check added to or removed from one of those tests, changes the run's count and fails the
   ' run until the number here is counted again. The numbers are a count of this source, confirmed
   ' by the first transcript of a run on a card that runs everything.
-  EXPECT_TESTS         = 27
-  EXPECT_FIXED_CHECKS  = 190
+  '
+  ' The count, test by test (setCheckCountPerTest(), one record each): the closing unmount and
+  ' stop 2; the geometry group 4 + 5 + 3; the moved root 8 + 4; the unreadable FAT sector 10; the
+  ' bad-cluster chain 15; the FAT[1] state bits 8; the partition types 4 + 4; the MBR signature 9;
+  ' the MBR and VBR read failures 8 + 8; the 65,524 clusters 9; one FAT 9; the boot-sector fields
+  ' 9; 1024 bytes per sector 8; mirroring disabled 9; the spec-valid volume 12; the planted tree
+  ' 8 + 6; the chain walk 4 + 6 + 11 + 3 + 7; the directory break 11; the bad directory start 9;
+  ' the flipped label 10; the slot-15 terminator 7; the directory cross-link 9.
+  '   tests:  1 + 3 + 2 + 1 + 1 + 1 + 2 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 5 + 5 = 32
+  '   checks: 2 + 12 + 12 + 10 + 15 + 8 + 8 + 9 + 16 + 9 + 9 + 9 + 8 + 9 + 12 + 14 + 31 + 46 = 239
+  EXPECT_TESTS         = 32
+  EXPECT_FIXED_CHECKS  = 239
+
+  ' What the suite declares to utils.declareScores() in go(): every one of the 32 tests scores by
+  ' sub-checks, so the suite makes no evaluate*() call outside them and no recordPass() or
+  ' recordFail() call. Counted from the source.
+  SCORES_ASSERTS       = 0
+  SCORES_BARE          = 0
 
 DAT { suite declaration }
 
@@ -382,6 +443,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, SCORES_BARE)    ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -390,7 +452,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -400,11 +462,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored.
+' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
+' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
+' and no expectation comes from stop()'s own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -412,10 +476,44 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+PRI noteTheCard() | cardIdx, has, lacks
+' State what the card table holds of the card whose CID is in cidBuf (utils.noteCard()), once the
+' identity gate has passed.
+'
+' @local cardIdx - The card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
 
 PRI runTests() | result, cardSectors, bReady
 '' Main entry point for the audit and fsck regression tests
@@ -446,6 +544,25 @@ PRI runTests() | result, cardSectors, bReady
 
     ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.COG_WORKER, @"SETUP: driver worker runs on its mapped cog")
         return
+
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. This
+    ' suite formats the whole card, so a card the table marks never-format is refused, and so is a
+    ' near miss of one and a CID that fails its CRC-7; a valid CID the table does not know passes.
+    ' A CID that could not be read names no card, so the gate refuses that too rather than ask
+    ' the table about bytes the card did not send. Each refusal
+    ' leaves the worker running in RAW mode with nothing written, for the session end in
+    ' runSuiteBody().
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    result := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        debug(zstr_(@fCidUnread), " readCIDRaw() ", sdec_(result))
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be formatted")
+        debug(zstr_(@fNeverFormat))
+        return
+    noteTheCard()
 
     cardSectors := sd.cardSizeSectors()
     debug("  Card size: ", udec(cardSectors), " sectors (", udec(cardSectors / 2048), " MB)")
@@ -558,8 +675,8 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored
 ' corrupt. Only the VBR is changed, and it is written back afterwards.
 '
 ' Case 1 sets sectors-per-FAT to $8000_0000, where twice it wraps to 0 in 32 bits. The
-' engine must name the size as larger than any FAT32 table and stop at the boot sector
-' (no summary), instead of walking a FAT that size.
+' engine must name the size as larger than any FAT32 table and stop at the boot sector,
+' instead of walking a FAT that size, and still end with its summary, as every run does.
 '
 ' Case 2 doubles the total sector count, so the VBR describes twice the clusters its FAT
 ' has cells for. The engine must report that as an error, measure the volume at the FAT's
@@ -585,7 +702,7 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored
     bSaved := readVerifySector(partitionStart, @buf2, @buf2_guard)
     if utils.requireSetup(bSaved, @"SETUP: formatted VBR read and kept")
 
-        utils.startTest(@"Sectors-per-FAT larger than any FAT32 table is refused and the audit stops")
+        utils.startTest(@"Sectors-per-FAT larger than any FAT32 table is refused and the audit stops with its summary")
         utils.setCheckCountPerTest(4)
         bytemove(@buf, @buf2, sd.SECTOR_SIZE)
         LONG[@buf + BPB_FAT_SIZE_OFFSET] := CORRUPT_FAT_SECTORS
@@ -596,7 +713,7 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored
             bFinished := runAudit()
         utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
         utils.evaluateSubBool(auditSawFatTooBig, @"audit names the sectors-per-FAT size", true)
-        utils.evaluateSubBool(auditSawComplete, @"audit reached a summary", false)
+        utils.evaluateSubBool(auditSawComplete AND NOT auditSawPass1, @"audit walked no pass and ended with its summary", true)
         utils.showSubTestResults()
         restoreInitCard()
 
@@ -834,7 +951,16 @@ PRI runFsckConformanceGroup() | bSaved, reserved, bkRel, bkLba, fat1Lba, fat2Lba
 '
 ' Case 15: a file whose chain reaches a bad cluster, on a volume whose boot sectors pass every check,
 ' run as fsck: the chain is ended at the cluster before the bad one in both FATs, the bad cluster's
-' cell keeps the bad-cluster mark in both, and the loss is counted as the one error.
+' cell keeps the bad-cluster mark in both, the loss is counted as the one error, and a lost cluster
+' beside them is freed in both FATs.
+'
+' Cases 16 to 20, run as fsck, are damage fsck must not turn into data loss: each leaves part of the
+' tree unread or another file's data where a directory's chain runs, and each must free, cut and
+' rewrite nothing it cannot prove is damaged. Case 16: a two-cluster directory whose link between its
+' clusters is free. Case 17: a directory entry whose first cluster is past the volume. Case 18: a file
+' whose attribute byte gained the volume-label bit. Case 19: a healthy root whose end-of-directory
+' marker sits in the last slot of its sector. Case 20: a directory whose chain runs into a file's
+' second cluster.
 '
 ' @local bSaved - TRUE when every sector the cases change was read and the layout is the formatted one
 ' @local reserved - Reserved sectors from the VBR
@@ -888,6 +1014,11 @@ PRI runFsckConformanceGroup() | bSaved, reserved, bkRel, bkLba, fat1Lba, fat2Lba
         fsckVolumeFlagsCase(fat1Lba, fat2Lba)
         fsckFatReadFailureCase(fat1Lba, fat2Lba, dataLba)
         fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba)
+        fsckDirBreakCase(fat1Lba, fat2Lba, dataLba)
+        fsckBadDirStartCase(fat1Lba, fat2Lba, dataLba)
+        fsckFlippedLabelCase(fat1Lba, fat2Lba, dataLba)
+        fsckSlot15TerminatorCase(dataLba)
+        fsckDirCrossLinkCase(fat1Lba, fat2Lba, dataLba)
 
 PRI fsckFatReadFailureCase(fat1Lba, fat2Lba, dataLba) | unreadCluster, bSaved, bPlanted, bFinished, bSame, bRestored, errorCnt, injected, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
 ' Case 14 of runFsckConformanceGroup(): FAT sector 1 of both FATs holds cluster 128's cell, which
@@ -990,7 +1121,9 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
 ' valid chain never does: fsck names the file and counts one error, no repair undoes the loss, and it
 ' ends the chain at cluster 40, the cluster before the bad one. Cluster 40's cell must hold the
 ' end-of-chain mark in both FATs, cluster 41's cell must still hold the bad-cluster mark in both (a
-' write there would hand a bad cluster out), and the root entry is left as planted.
+' write there would hand a bad cluster out), and the root entry is left as planted. Cluster 42 is
+' allocated and reached by no entry; nothing leaves the walk incomplete, so it is a lost cluster, and
+' fsck frees it in both FATs.
 '
 ' @param fat1Lba - First sector of FAT1
 ' @param fat2Lba - First sector of FAT2
@@ -1006,8 +1139,8 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    utils.startTest(@"fsck ends a chain before a bad cluster in both FATs and leaves the bad cluster's mark, over boot sectors that pass")
-    utils.setCheckCountPerTest(13)
+    utils.startTest(@"fsck ends a chain before a bad cluster in both FATs, leaves the bad cluster's mark and frees a lost cluster, over boot sectors that pass")
+    utils.setCheckCountPerTest(15)
     bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
     putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"BADCHAINBIN", ATTR_ARCHIVE_BIT, BADCHAIN_FIRST_CLUSTER, 1)
     bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
@@ -1036,6 +1169,8 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, BADCHAIN_FIRST_CLUSTER), @"FAT2 cell 40 now ends the chain", sd.FAT32_EOC_MARK)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, BADCHAIN_BAD_CLUSTER), @"FAT1 cell 41 still holds the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, BADCHAIN_BAD_CLUSTER), @"FAT2 cell 41 still holds the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, BADCHAIN_LOST_CLUSTER), @"FAT1 cell 42, the lost cluster, is free", 0)
+    utils.evaluateSubValueHex(fatCellAt(fat2Lba, BADCHAIN_LOST_CLUSTER), @"FAT2 cell 42 is free", 0)
     utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector reads back as planted, that entry included", true)
 
     ' Put the root, both FATs' first sectors and the FSInfo (whose free count the run repaired) back
@@ -1047,13 +1182,358 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
     utils.showSubTestResults()
 
 PRI plantBadChainCells(pFatSector)
-' Set the two cells of the bad-cluster chain case in a FAT first sector: the first cluster of the
-' file links to the next, whose own cell holds the bad-cluster mark.
+' Set the three cells of the bad-cluster chain case in a FAT first sector: the first cluster of the
+' file links to the next, whose own cell holds the bad-cluster mark, and a lost cluster ends a chain
+' no entry reaches.
 '
 ' @param pFatSector - Pointer to the 512-byte FAT sector
 
     LONG[pFatSector + BADCHAIN_FIRST_CLUSTER * FAT_CELL_BYTES] := BADCHAIN_BAD_CLUSTER
     LONG[pFatSector + BADCHAIN_BAD_CLUSTER * FAT_CELL_BYTES] := FAT_BAD_CLUSTER_MARK
+    LONG[pFatSector + BADCHAIN_LOST_CLUSTER * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+
+PRI fsckDirBreakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, idx, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 16 of runFsckConformanceGroup(): a directory TWOCLUS of two clusters, 80 then 81. Its first
+' cluster holds "." and ".." and deleted entries only, so the directory goes on into cluster 81,
+' which lists FILEB.BIN at cluster 83. Cell 80, the link between the two clusters, is damaged to 0
+' (free) in both FATs; cells 81 and 83 end their chains. Run as fsck, the damage is reported and
+' nothing is written for it: cell 80 stays free, and clusters 81 and 83, which no walked entry
+' reaches any more, are reported as looking lost and kept in both FATs. Cutting the directory with
+' an end-of-chain mark at 80 and freeing 81 and 83 would destroy a file whose data is intact.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local clusterSectors - Sectors per cluster
+' @local idx - Slot index
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck frees nothing when the link between a two-cluster directory's clusters is free, and leaves the link as it is")
+    utils.setCheckCountPerTest(11)
+    clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+    bPlanted := clusterSectors > 0
+    if bPlanted
+        bytefill(@buf, 0, sd.SECTOR_SIZE)
+        putEntry(@buf, @".          ", sd.ATTR_DIRECTORY, DIRBREAK_CLUSTER, 0)
+        putEntry(@buf + sd.DIR_ENTRY_SIZE, @"..         ", sd.ATTR_DIRECTORY, 0, 0)
+        repeat idx from 2 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            buf[idx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
+        bPlanted := writeClusterFrom(clusterLba(dataLba, DIRBREAK_CLUSTER, clusterSectors), clusterSectors, true)
+    if bPlanted
+        bytefill(@buf, 0, sd.SECTOR_SIZE)
+        putEntry(@buf, @"FILEB   BIN", ATTR_ARCHIVE_BIT, DIRBREAK_FILE, 1)
+        bPlanted := writeClusterFrom(clusterLba(dataLba, DIRBREAK_NEXT, clusterSectors), clusterSectors, false)
+    if bPlanted
+        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"TWOCLUS    ", sd.ATTR_DIRECTORY, DIRBREAK_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    if bPlanted
+        bPlanted := plantFatCells(fat1Lba, fat2Lba, DIRBREAK_CLUSTER, FAT_FREE_CELL, DIRBREAK_NEXT, sd.FAT32_EOC_MARK, DIRBREAK_FILE, sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(bPlanted, @"a directory of clusters 80 and 81 with cell 80 free, and the file its second cluster lists, planted", true)
+    bFinished := false
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawDirFreeStart, @"the directory whose first cell is free is reported", true)
+    utils.evaluateSubBool(auditSawLostHeld, @"fsck reports clusters that look lost and frees none, the walk being incomplete", true)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, DIRBREAK_CLUSTER), @"FAT1 cell 80 is still free: the directory is not cut", FAT_FREE_CELL)
+    utils.evaluateSubValueHex(fatCellAt(fat2Lba, DIRBREAK_CLUSTER), @"FAT2 cell 80 is still free", FAT_FREE_CELL)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, DIRBREAK_NEXT), @"FAT1 cell 81, the directory's second cluster, is still allocated", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, DIRBREAK_FILE), @"FAT1 cell 83, the file it lists, is still allocated", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(fatCellAt(fat2Lba, DIRBREAK_NEXT) == sd.FAT32_EOC_MARK AND fatCellAt(fat2Lba, DIRBREAK_FILE) == sd.FAT32_EOC_MARK, @"FAT2 cells 81 and 83 are still allocated", true)
+    utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN", true)
+    utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @"root, FAT first sectors and FSInfo restored", true)
+    utils.showSubTestResults()
+
+PRI fsckBadDirStartCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 17 of runFsckConformanceGroup(): a directory DOCS whose chain is cluster 70, holding "." and
+' ".." and INNER.BIN at cluster 71, and a root entry for it whose DIR_FstClusHI is damaged to $0100,
+' so it names cluster $0100_0046, past the volume. Run as fsck, the bad first cluster is reported,
+' and since the directory is not walked, clusters 70 and 71 look lost: they are reported and kept in
+' both FATs. Freeing them would destroy the directory and everything under it.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local clusterSectors - Sectors per cluster
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck frees nothing under a directory whose entry names a first cluster past the volume")
+    utils.setCheckCountPerTest(9)
+    clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+    bPlanted := clusterSectors > 0
+    if bPlanted
+        bytefill(@buf, 0, sd.SECTOR_SIZE)
+        putEntry(@buf, @".          ", sd.ATTR_DIRECTORY, BADSTART_CLUSTER, 0)
+        putEntry(@buf + sd.DIR_ENTRY_SIZE, @"..         ", sd.ATTR_DIRECTORY, 0, 0)
+        putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, @"INNER   BIN", ATTR_ARCHIVE_BIT, BADSTART_FILE, 1)
+        bPlanted := writeClusterFrom(clusterLba(dataLba, BADSTART_CLUSTER, clusterSectors), clusterSectors, false)
+    if bPlanted
+        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DOCS       ", sd.ATTR_DIRECTORY, BADSTART_CLUSTER, 0)
+        WORD[@rootPlanted + 1 * sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET] := BADSTART_HIGH_WORD
+        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    if bPlanted
+        bPlanted := plantFatCells(fat1Lba, fat2Lba, BADSTART_CLUSTER, sd.FAT32_EOC_MARK, BADSTART_FILE, sd.FAT32_EOC_MARK, 0, 0)
+    utils.evaluateSubBool(bPlanted, @"a directory at cluster 70 holding a file at 71, and a root entry naming it past the volume, planted", true)
+    bFinished := false
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawBadDirStart, @"the directory's bad first cluster is reported", true)
+    utils.evaluateSubBool(auditSawLostHeld, @"fsck reports clusters that look lost and frees none, the walk being incomplete", true)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, BADSTART_CLUSTER), @"FAT1 cell 70, the directory, is still allocated", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, BADSTART_FILE), @"FAT1 cell 71, the file under it, is still allocated", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(fatCellAt(fat2Lba, BADSTART_CLUSTER) == sd.FAT32_EOC_MARK AND fatCellAt(fat2Lba, BADSTART_FILE) == sd.FAT32_EOC_MARK, @"FAT2 cells 70 and 71 are still allocated", true)
+    utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN", true)
+    utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @"root, FAT first sectors and FSInfo restored", true)
+    utils.showSubTestResults()
+
+PRI fsckFlippedLabelCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 18 of runFsckConformanceGroup(): a file FLIPPED.BIN of 5,000 bytes on the chain 60, 61, whose
+' attribute byte has gained the volume-label bit ($20 became $28). The driver tells a label by
+' (attr & (DIRECTORY | VOLUME_ID)) == VOLUME_ID, so this entry reads as a label, and a label is not
+' followed. But a label names no cluster and no size, so one that does is a damaged entry: run as
+' fsck, it is reported, its chain is not marked, the walk is incomplete, and clusters 60 and 61 are
+' reported as looking lost and kept in both FATs. The entry is left as planted.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck keeps the chain of a file whose attribute gained the volume-label bit")
+    utils.setCheckCountPerTest(10)
+    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+    putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"FLIPPED BIN", ATTR_FLIPPED_LABEL, FLIPPED_CLUSTER, FLIPPED_SIZE)
+    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    if bPlanted
+        bPlanted := plantFatCells(fat1Lba, fat2Lba, FLIPPED_CLUSTER, FLIPPED_NEXT, FLIPPED_NEXT, sd.FAT32_EOC_MARK, 0, 0)
+    utils.evaluateSubBool(bPlanted, @"a file on the chain 60, 61 with attribute $28 planted in the root and both FATs", true)
+    bFinished := false
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawLabelData, @"the label entry that names a cluster and a size is reported", true)
+    utils.evaluateSubBool(auditSawLostHeld, @"fsck reports clusters that look lost and frees none, the walk being incomplete", true)
+    utils.evaluateSubValue(fatCellAt(fat1Lba, FLIPPED_CLUSTER), @"FAT1 cell 60 still links to 61", FLIPPED_NEXT)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, FLIPPED_NEXT), @"FAT1 cell 61 still ends the chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(fatCellAt(fat2Lba, FLIPPED_CLUSTER) == FLIPPED_NEXT AND fatCellAt(fat2Lba, FLIPPED_NEXT) == sd.FAT32_EOC_MARK, @"FAT2 holds the same chain", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector reads back as planted, that entry included", true)
+    utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN", true)
+    utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @"root, FAT first sectors and FSInfo restored", true)
+    utils.showSubTestResults()
+
+PRI fsckSlot15TerminatorCase(dataLba) | idx, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 19 of runFsckConformanceGroup(): a healthy root whose first sector holds the volume label in
+' slot 0, fourteen empty files (size 0, first cluster 0) in slots 1 to 14, and the end-of-directory
+' marker in slot 15, the last of the sector; the rest of the root is zero, as formatted. Nothing
+' lies past the marker in its sector, so nothing is examined there. Run as fsck, the volume is
+' STATUS: CLEAN with no error and no repair, all fourteen files are counted, and the root's sector
+' is not written.
+'
+' @param dataLba - First sector of the root
+' @local idx - The file being planted, 1 to 14
+' @local bPlanted - TRUE when the root sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck calls a healthy directory whose end-of-directory marker is in a sector's last slot clean, and writes nothing")
+    utils.setCheckCountPerTest(7)
+    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+    bytefill(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
+    repeat idx from 1 to SLOT15_FILES
+        bytemove(@emptyName, @"EMPTY00 BIN", sd.SFN_TOTAL_LEN)
+        emptyName[5] := "0" + idx / 10
+        emptyName[6] := "0" + idx // 10
+        putEntry(@rootPlanted + idx * sd.DIR_ENTRY_SIZE, @emptyName, ATTR_ARCHIVE_BIT, 0, 0)
+    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted, @"the label, fourteen empty files and a terminator in slot 15 planted in the root's first sector", true)
+    bFinished := false
+    errorCnt := -1
+    repairCnt := -1
+    fileCnt := -1
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubValue(errorCnt, @"fsck errors", 0)
+    utils.evaluateSubBool(auditSawStatusClean AND repairCnt == 0, @"the verdict is STATUS: CLEAN, with no repair counted", true)
+    utils.evaluateSubValue(fileCnt, @"files counted: all fourteen", SLOT15_FILES)
+    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector reads back as planted: the marker was not rewritten", true)
+    utils.evaluateSubBool(restoreSector(dataLba, @rootSave), @"root restored", true)
+    utils.showSubTestResults()
+
+PRI fsckDirCrossLinkCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 20 of runFsckConformanceGroup(): DATA.BIN, 8,192 bytes on the chain 90, 91, is the root's
+' first entry after the label, and the directory XDIR at cluster 92 the next; XDIR holds "." and
+' ".." and nothing else, but its cell links to 91, the file's second cluster. The file's data in
+' cluster 91 is a sector of $41 bytes with one zeroed entry-sized run in its second slot, which a
+' walk reading cluster 91 as XDIR's entries would take for a marker with live entries past it.
+' Run as fsck, the file is walked first, so XDIR's chain meets cluster 91 already held: the
+' cross-link is reported, XDIR owns only cluster 92, and only that cluster is read as its entries.
+' Neither cluster 91's data nor XDIR's own sector is written, and no FAT cell changes.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local clusterSectors - Sectors per cluster
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck leaves a file's data alone when a directory's chain is cross-linked into it")
+    utils.setCheckCountPerTest(9)
+    clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+    bPlanted := clusterSectors > 0
+    if bPlanted
+        bytefill(@xlinkFilePlanted, XLINK_DATA_BYTE, sd.SECTOR_SIZE)
+        bytefill(@xlinkFilePlanted + sd.DIR_ENTRY_SIZE, 0, sd.DIR_ENTRY_SIZE)
+        bPlanted := (sd.writeSectorRaw(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @xlinkFilePlanted) == sd.SUCCESS)
+    if bPlanted
+        bytefill(@xlinkDirPlanted, 0, sd.SECTOR_SIZE)
+        putEntry(@xlinkDirPlanted, @".          ", sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
+        putEntry(@xlinkDirPlanted + sd.DIR_ENTRY_SIZE, @"..         ", sd.ATTR_DIRECTORY, 0, 0)
+        bytemove(@buf, @xlinkDirPlanted, sd.SECTOR_SIZE)
+        bPlanted := writeClusterFrom(clusterLba(dataLba, XLINK_DIR_CLUSTER, clusterSectors), clusterSectors, false)
+    if bPlanted
+        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DATA    BIN", ATTR_ARCHIVE_BIT, XLINK_FILE_CLUSTER, XLINK_FILE_SIZE)
+        putEntry(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"XDIR       ", sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    if bPlanted
+        bPlanted := plantFatCells(fat1Lba, fat2Lba, XLINK_FILE_CLUSTER, XLINK_FILE_NEXT, XLINK_FILE_NEXT, sd.FAT32_EOC_MARK, XLINK_DIR_CLUSTER, XLINK_FILE_NEXT)
+    utils.evaluateSubBool(bPlanted, @"a file on 90, 91 and a directory at 92 linked into 91 planted in the root, the data clusters and both FATs", true)
+    bFinished := false
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawXlinkFile, @"the cross-link at cluster 91 is reported", true)
+    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @xlinkFilePlanted), @"the file's data in cluster 91 reads back as planted", true)
+    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_DIR_CLUSTER, clusterSectors), @xlinkDirPlanted), @"the directory's own first sector reads back as planted", true)
+    utils.evaluateSubBool(fatCellAt(fat1Lba, XLINK_FILE_CLUSTER) == XLINK_FILE_NEXT AND fatCellAt(fat1Lba, XLINK_FILE_NEXT) == sd.FAT32_EOC_MARK AND fatCellAt(fat1Lba, XLINK_DIR_CLUSTER) == XLINK_FILE_NEXT, @"FAT1 cells 90, 91 and 92 read back as planted", true)
+    utils.evaluateSubBool(fatCellAt(fat2Lba, XLINK_FILE_CLUSTER) == XLINK_FILE_NEXT AND fatCellAt(fat2Lba, XLINK_FILE_NEXT) == sd.FAT32_EOC_MARK AND fatCellAt(fat2Lba, XLINK_DIR_CLUSTER) == XLINK_FILE_NEXT, @"FAT2 cells 90, 91 and 92 read back as planted", true)
+    utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN", true)
+    utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @"root, FAT first sectors and FSInfo restored", true)
+    utils.showSubTestResults()
+
+PRI clusterLba(dataLba, cluster, clusterSectors) : lba
+' The first sector of a data cluster.
+'
+' @param dataLba - First sector of the data region (cluster 2)
+' @param cluster - The cluster
+' @param clusterSectors - Sectors per cluster
+' @returns lba - Its first sector
+
+    lba := dataLba + (cluster - sd.ROOT_CLUSTER) * clusterSectors
+
+PRI writeClusterFrom(clusLba, clusterSectors, bDeletedRest) : bOk | idx
+' Write one cluster: buf to its first sector, then every other sector either zero or sixteen
+' deleted entries. buf is left holding the last of those.
+'
+' @param clusLba - First sector of the cluster
+' @param clusterSectors - Sectors per cluster
+' @param bDeletedRest - TRUE to fill the other sectors with deleted entries, FALSE with zeros
+' @returns bOk - TRUE when every sector of the cluster was written
+' @local idx - Sector or slot index
+
+    bOk := (sd.writeSectorRaw(clusLba, @buf) == sd.SUCCESS)
+    bytefill(@buf, 0, sd.SECTOR_SIZE)
+    if bDeletedRest
+        repeat idx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            buf[idx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
+    repeat idx from 1 to clusterSectors - 1 #> 1                                 ' Spin2 counts DOWN when the bound is below the start, so one-sector clusters write nothing here
+        if bOk AND clusterSectors > 1
+            bOk := (sd.writeSectorRaw(clusLba + idx, @buf) == sd.SUCCESS)
+
+PRI plantFatCells(fat1Lba, fat2Lba, cell1, value1, cell2, value2, cell3, value3) : bOk
+' Write both FATs' first sectors as found with up to three cells changed, the same in each. A cell
+' of 0 is left out (no case plants FAT[0]).
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param cell1 - First cell to plant
+' @param value1 - Its value
+' @param cell2 - Second cell to plant, 0 for none
+' @param value2 - Its value
+' @param cell3 - Third cell to plant, 0 for none
+' @param value3 - Its value
+' @returns bOk - TRUE when both sectors were written
+
+    bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+    bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+    if cell1
+        LONG[@fat1Moved + cell1 * FAT_CELL_BYTES] := value1
+        LONG[@fat2Moved + cell1 * FAT_CELL_BYTES] := value1
+    if cell2
+        LONG[@fat1Moved + cell2 * FAT_CELL_BYTES] := value2
+        LONG[@fat2Moved + cell2 * FAT_CELL_BYTES] := value2
+    if cell3
+        LONG[@fat1Moved + cell3 * FAT_CELL_BYTES] := value3
+        LONG[@fat2Moved + cell3 * FAT_CELL_BYTES] := value3
+    bOk := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
+    if bOk
+        bOk := (sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS)
+
+PRI restorePlantedCase(fat1Lba, fat2Lba, dataLba) : bRestored
+' Put the root's first sector, both FATs' first sectors and the FSInfo (whose free count a run may
+' have repaired) back as found, each read back equal. The planted data clusters are left: once
+' their cells are free again, that is data in free clusters, which a volume may hold.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @returns bRestored - TRUE when every sector reads back as found
+
+    bRestored := restoreSector(dataLba, @rootSave)
+    bRestored := restoreSector(fat1Lba, @fat1Save) AND bRestored
+    bRestored := restoreSector(fat2Lba, @fat2Save) AND bRestored
+    bRestored := restoreSector(partitionStart + 1, @fsiSave) AND bRestored
 
 PRI fsckVolumeFlagsCase(fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
 ' Case 13 of runFsckConformanceGroup(): FAT[1] with the clean-shutdown and hard-error bits both
@@ -1166,7 +1646,7 @@ PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted
 ' @param fat1Lba - First sector of FAT1
 ' @param fat2Lba - First sector of FAT2
 ' @param dataLba - First sector of the root
-' @returns bOk - TRUE when the type was written, the engine refused the volume, reached no pass and no summary, the MBR still held the planted type and the boot sector, backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged, and the formatted MBR was written back
+' @returns bOk - TRUE when the type was written, the engine refused the volume, reached no pass and ended with its summary, the MBR still held the planted type and the boot sector, backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged, and the formatted MBR was written back
 ' @local bPlanted - TRUE when the changed MBR was written
 ' @local bFinished - TRUE when the engine finished inside its time limit
 ' @local bSame - TRUE when every sector that must not change still holds what it held
@@ -1187,12 +1667,13 @@ PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted
     bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
     bSame := onCardEquals(dataLba, @rootSave) AND bSame
     bRestored := restoreSector(0, @mbrSave)
-    bOk := bPlanted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete AND bSame AND bRestored
+    bOk := bPlanted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND auditSawComplete AND bSame AND bRestored
 
 PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
 ' Case 9 of runFsckConformanceGroup(): byte 510 of the MBR cleared, and the read-only audit run. The
 ' MBR is refused before its partition entry is trusted, so the boot record is never read and no pass
-' runs. The verdict is STATUS: ERRORS REMAIN (never CLEAN, never UNSUPPORTED) and one error is counted.
+' runs; the run still ends with its summary. The verdict is STATUS: ERRORS REMAIN (never CLEAN, never
+' UNSUPPORTED) and one error is counted.
 ' The MBR reads back as planted before it is put back, and the boot sector as formatted.
 '
 ' @local bSaved - TRUE when the formatted MBR was read and kept
@@ -1224,7 +1705,7 @@ PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, fai
         utils.evaluateSubBool(auditSawInvalidMbr, @"the audit reports the invalid MBR signature", true)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the signature", 1)
-        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @"the audit reached a pass, or no summary", false)
         utils.evaluateSubBool(onCardEquals(0, @mbrPlanted), @"sector 0 unchanged: the MBR as planted", true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
         utils.evaluateSubBool(restoreSector(0, @mbrSave), @"formatted MBR written back and read back equal", true)
@@ -1232,8 +1713,8 @@ PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, fai
 
 PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
 ' Case 10 of runFsckConformanceGroup(): the first card read of the read-only audit, which is the
-' MBR, fails with no retry. The run must say so, end with the verdict STATUS: ERRORS REMAIN (never
-' CLEAN, never UNSUPPORTED), count one error, reach no pass and write nothing.
+' MBR, fails with no retry. The run must say so, end with its summary and the verdict STATUS: ERRORS
+' REMAIN (never CLEAN, never UNSUPPORTED), count one error, reach no pass and write nothing.
 '
 ' @local bSaved - TRUE when the formatted MBR was read and kept
 ' @local bFinished - TRUE when the audit finished inside its time limit
@@ -1256,7 +1737,7 @@ PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
         utils.evaluateSubBool(auditSawMbrReadFailed, @"the audit reports that the MBR (sector 0) read failed", true)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the failed read", 1)
-        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @"the audit reached a pass, or no summary", false)
         utils.evaluateSubValue(sd.getTestErrorCount(), @"injected read failures fired: one", 1)
         utils.evaluateSubBool(onCardEquals(0, @mbrSave), @"sector 0 unchanged: the formatted MBR", true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
@@ -1287,7 +1768,7 @@ PRI fsckVbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
         utils.evaluateSubBool(auditSawVbrReadFailed, @"the audit reports that the VBR read failed", true)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the failed read", 1)
-        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @"the audit reached a pass, or no summary", false)
         utils.evaluateSubValue(sd.getTestErrorCount(), @"injected read failures fired: one", 1)
         utils.evaluateSubBool(onCardEquals(0, @mbrSave), @"sector 0 unchanged: the formatted MBR", true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
@@ -1364,7 +1845,7 @@ PRI fsckFewClustersCase(bkLba, fat1Lba, fat2Lba, dataLba) | reserved, clusterSec
         utils.evaluateSubBool(bPlanted, @"boot sector describing 65,524 data clusters written", true)
         utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
         utils.evaluateSubBool(auditSawFewClusters, @"fsck names the cluster count and the 65,525 a FAT32 volume has", true)
-        utils.evaluateSubBool(auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete, @"the volume is refused before any pass", true)
+        utils.evaluateSubBool(auditSawRefused AND NOT auditSawPass1 AND auditSawComplete, @"the volume is refused before any pass, and the run ends with its summary", true)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the cluster count", 1)
         utils.evaluateSubBool(bSame, @"backup boot sector, FSInfo, FAT1, FAT2 and root first sectors unchanged", true)
@@ -1409,7 +1890,7 @@ PRI fsckOneFatCase(bkLba, fat1Lba, fat2Lba, dataLba) | bCorrupted, bFinished, bS
     utils.evaluateSubValue(errorCnt, @"errors counted: none, the volume is legal", 0)
     utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: UNSUPPORTED, neither ERRORS REMAIN nor CLEAN", true)
     utils.evaluateSubValue(fsck.getUnsupportedCount(), @"unsupported features counted", 1)
-    utils.evaluateSubBool(auditSawComplete, @"fsck reached a summary", false)
+    utils.evaluateSubBool(auditSawComplete AND NOT auditSawPass1, @"fsck walked no pass and ended with its summary", true)
     bSame := onCardEquals(bkLba, @bkVbrSave)
     bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
     bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
@@ -1452,7 +1933,7 @@ PRI bpbFieldRefused(fieldOffset, fieldBytes, value, bkLba, fat1Lba, fat2Lba, dat
 ' @param fat1Lba - First sector of FAT1
 ' @param fat2Lba - First sector of FAT2
 ' @param dataLba - First sector of the root
-' @returns bOk - TRUE when the planted value was written, the engine refused the volume, reached no pass and no summary, and the backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged
+' @returns bOk - TRUE when the planted value was written, the engine refused the volume, reached no pass and ended with its summary, and the backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged
 ' @local bCorrupted - TRUE when the changed boot sector was written
 ' @local bFinished - TRUE when the engine finished inside its time limit
 ' @local bSame - TRUE when every sector that must not change still holds what it held
@@ -1474,7 +1955,7 @@ PRI bpbFieldRefused(fieldOffset, fieldBytes, value, bkLba, fat1Lba, fat2Lba, dat
     bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
     bSame := onCardEquals(dataLba, @rootSave) AND bSame
     bRestored := restoreSector(partitionStart, @buf2)
-    bOk := bCorrupted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete AND bSame AND bRestored
+    bOk := bCorrupted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND auditSawComplete AND bSame AND bRestored
 
 PRI fsckAuditRefusalCase() | bCorrupted, bFinished, errorCnt, failCnt, passCnt, repairCnt, warnCnt, dirCnt, fileCnt
 ' Case 3 of runFsckConformanceGroup(): bytes per sector 1024, run as the read-only audit. 1024 is
@@ -1509,7 +1990,7 @@ PRI fsckAuditRefusalCase() | bCorrupted, bFinished, errorCnt, failCnt, passCnt, 
     utils.evaluateSubValue(failCnt, @"failed structural checks: none", 0)
     utils.evaluateSubValue(errorCnt, @"errors counted: none", 0)
     utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: UNSUPPORTED", true)
-    utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached a pass or a summary", false)
+    utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @"the audit reached a pass, or no summary", false)
     utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"boot sector restored", true)
     utils.showSubTestResults()
 
@@ -1561,7 +2042,7 @@ PRI fsckMirrorCase(bkLba, fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorC
     utils.evaluateSubBool(auditSawMirror, @"fsck says FAT mirroring is disabled", true)
     utils.evaluateSubValue(errorCnt, @"the refusal is counted as no error: disabling mirroring is legal", 0)
     utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors, @"the verdict is STATUS: UNSUPPORTED", true)
-    utils.evaluateSubBool(auditSawComplete, @"fsck reached a summary", false)
+    utils.evaluateSubBool(auditSawComplete AND NOT auditSawPass1, @"fsck walked no pass and ended with its summary", true)
     bSame := onCardEquals(fat1Lba, @fat1Moved)
     utils.evaluateSubBool(bSame, @"FAT1 first sector still holds the planted lost cluster", true)
     bSame := onCardEquals(fat2Lba, @fat2Moved)
@@ -1799,11 +2280,14 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
 ' Cluster 19 is allocated and reached by no entry (a lost cluster) and cluster 20 carries the
 ' bad-cluster mark and is reached by no entry. Three more entries follow: SHORTCH.BIN has a size
 ' of 5000 and a chain of the one cluster 22 (two 4 KB clusters are needed); ZEROSIZE.BIN has
-' size 0 and first cluster 23; LONGCHN.BIN has size 1 and the chain 24, 25. Five errors are
-' expected: the entry with no cluster, the cycle, the cross-link, the chain too short and the
-' empty file with a cluster; the longer chain is a note and no error. Chains 10, 11 and 12 are
-' ended, and nothing is written to the cycle, the cross-link or the chains of the three new
-' entries. The lost cluster is freed in both FATs; the bad one stays bad.
+' size 0 and first cluster 23; LONGCHN.BIN has size 1 and the chain 24, 25. Six errors are
+' expected: the entry with no cluster, the file whose own first cell is free, the cycle, the
+' cross-link, the chain too short and the empty file with a cluster; the longer chain is a note and
+' no error. Chains 10 and 12 are ended; nothing is written to cell 11 (an empty file owns no chain,
+' so adopting the cluster would leak it), the cycle, the cross-link or the chains of the three new
+' entries. NOCLUSF.BIN's chain, wherever it lies, is unreferenced, and so is whatever LINKZERO.BIN's
+' chain once held: the walk is incomplete, and the lost cluster is kept in both FATs and reported;
+' the bad one stays bad.
 '
 ' @param fat1Lba - First sector of FAT1
 ' @param fat2Lba - First sector of FAT2
@@ -1877,16 +2361,16 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
     utils.evaluateSubValue(fatCellAt(fat1Lba, CHAIN_ZERO_CLUSTER), @"FAT1 cell 23, the empty file's cluster, is left allocated", sd.FAT32_EOC_MARK)
     utils.showSubTestResults()
 
-    utils.startTest(@"fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors")
+    utils.startTest(@"fsck ends a chain whose next link is 1 or past the last cluster, writes nothing for a file whose first cell is free, and reports a cycle and a cross-link as errors")
     utils.setCheckCountPerTest(11)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_UNTERM_ONE) <> 0, @"cluster 10 linking to 1 is reported", true)
-    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_UNTERM_ZERO) <> 0, @"cluster 11 linking to 0 is reported", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_FREE_START) <> 0, @"LINKZERO.BIN starting at cluster 11, whose own cell is free, is reported", true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_LEAVES) <> 0, @"cluster 12 linking past the last cluster is reported", true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_XLINK_CYCLE) <> 0, @"the cycle 13, 14, 13 is reported at cluster 13", true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_XLINK_SHARED) <> 0, @"the cluster 16 two files reach is reported", true)
-    utils.evaluateSubValue(errorCnt, @"errors: the entry with no cluster, the cycle, the cross-link, the chain too short and the empty file with a cluster", 5)
+    utils.evaluateSubValue(errorCnt, @"errors: the entry with no cluster, the free first cell, the cycle, the cross-link, the chain too short and the empty file with a cluster", 6)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LINK_ONE_CLUSTER), @"FAT1 cell 10 now ends the chain", sd.FAT32_EOC_MARK)
-    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LINK_ZERO_CLUSTER), @"FAT1 cell 11 now ends the chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LINK_ZERO_CLUSTER), @"FAT1 cell 11 is still free: nothing was written for it", 0)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_PAST_CLUSTER), @"FAT1 cell 12 now ends the chain", sd.FAT32_EOC_MARK)
     utils.evaluateSubBool(fatCellAt(fat1Lba, CHAIN_CYCLE_CLUSTER) == CHAIN_CYCLE_NEXT AND fatCellAt(fat1Lba, CHAIN_CYCLE_NEXT) == CHAIN_CYCLE_CLUSTER, @"the cycle is left as planted, 13 -> 14 -> 13", true)
     utils.evaluateSubValue(fatCellAt(fat1Lba, CHAIN_SHARE_B_CLUSTER), @"FAT1 cell 17 still links to the shared cluster", CHAIN_SHARED_CLUSTER)
@@ -1900,11 +2384,12 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, 1), @"FAT2 cell 1", FAT1_STATE_CLEAR)
     utils.showSubTestResults()
 
-    utils.startTest(@"fsck frees a lost cluster in both FATs and leaves an unreferenced bad-cluster mark")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"fsck keeps a cluster that looks lost when an entry's chain cannot be followed, and leaves an unreferenced bad-cluster mark")
+    utils.setCheckCountPerTest(7)
     utils.evaluateSubBool(auditSawComplete, @"fsck reached its summary", true)
-    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LOST_CLUSTER), @"FAT1 cell 19, the lost cluster, is free", 0)
-    utils.evaluateSubValueHex(fatCellAt(fat2Lba, CHAIN_LOST_CLUSTER), @"FAT2 cell 19 is free", 0)
+    utils.evaluateSubBool(auditSawLostHeld, @"fsck reports clusters that look lost and frees none, the walk being incomplete", true)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LOST_CLUSTER), @"FAT1 cell 19, which looks lost, is still allocated", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat2Lba, CHAIN_LOST_CLUSTER), @"FAT2 cell 19 is still allocated", sd.FAT32_EOC_MARK)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_BAD_CLUSTER), @"FAT1 cell 20 is still marked bad", FAT_BAD_CLUSTER_MARK)
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, CHAIN_BAD_CLUSTER), @"FAT2 cell 20 is still marked bad", FAT_BAD_CLUSTER_MARK)
 
@@ -2091,6 +2576,11 @@ PRI runEngine(bRepair) : bFinished | startMs, pLine, bStarted
     auditSawFlagsLeft := false
     auditSawFatUnreadable := false
     auditSawChainEnded := false
+    auditSawLostHeld := false
+    auditSawDirFreeStart := false
+    auditSawBadDirStart := false
+    auditSawLabelData := false
+    auditSawXlinkFile := false
     bFinished := false
     sd.stop()
     if bRepair
@@ -2212,8 +2702,8 @@ PRI noteAuditLine(pLine)
         auditChainFlags |= CHAIN_FLAG_SIZE_NO_CLUS
     if lineHas(pLine, @needleUntermOne)
         auditChainFlags |= CHAIN_FLAG_UNTERM_ONE
-    if lineHas(pLine, @needleUntermZero)
-        auditChainFlags |= CHAIN_FLAG_UNTERM_ZERO
+    if lineHas(pLine, @needleFreeStart)
+        auditChainFlags |= CHAIN_FLAG_FREE_START
     if lineHas(pLine, @needleLeaves)
         auditChainFlags |= CHAIN_FLAG_LEAVES
     if lineHas(pLine, @needleXlinkCycle)
@@ -2236,6 +2726,16 @@ PRI noteAuditLine(pLine)
         auditSawFatUnreadable := true
     if lineHas(pLine, @needleChainEnded)
         auditSawChainEnded := true
+    if lineHas(pLine, @needleLostHeld)
+        auditSawLostHeld := true
+    if lineHas(pLine, @needleDirFreeStart)
+        auditSawDirFreeStart := true
+    if lineHas(pLine, @needleBadDirStart)
+        auditSawBadDirStart := true
+    if lineHas(pLine, @needleLabelData)
+        auditSawLabelData := true
+    if lineHas(pLine, @needleXlinkFile)
+        auditSawXlinkFile := true
 
 PRI printableAuditLine(pLine) : pCopy
 ' A copy of an audit line with the words the test runner treats as a failure written in lower

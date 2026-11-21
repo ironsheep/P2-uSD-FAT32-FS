@@ -1,7 +1,7 @@
 '' =================================================================================================
 ''
 ''   File....... RT_apparatus_helpers.spin2
-''   Purpose.... Apparatus probe: the framework's byte, word, buffer, pattern, card-profile,
+''   Purpose.... Apparatus probe: the framework's byte, word, buffer, pattern, cluster-arithmetic,
 ''               scratch-region, note-formatting and card-table helpers answer what their
 ''               documentation says, and the cases that used to pass wrongly now fail
 ''   Author..... Stephen M Moraco
@@ -23,7 +23,7 @@
 ''   1-4    the seeded pattern: a round trip, two seeds that differ at every byte, a window taken
 ''          256 bytes along that no longer reads as the pattern, and a period of 65,536 bytes
 ''   5-7    the byte and word helpers, the fill and verify helpers, the nonce helpers
-''   8-9    safeTestRegionStart() and the card-profile cache, and the card table
+''   8-9    clustersForBytes(), and the card table
 ''   10     the scratch region, from a synthetic MBR and boot sector
 ''   11     note formatting, including a line cut inside a final %s
 ''   12-13  launchedOn(), and a left-running cog that is refused without being scored again
@@ -59,6 +59,17 @@ CON
      SMALL_BYTES     = 16
      TEXT_BYTES      = 300
 
+     ' The card table case: the rows the table holds (its expectations are written out below, so a
+     ' row added to the table fails the case until they are), and the sub-checks the case runs
+     ' (the vectors' own checks are added by their count: one each, see the generated block)
+     TABLE_ROWS      = 8
+     GLOBAL_CARD_CHECKS = 34
+     ROW_CARD_CHECKS = 9
+
+     ' The generated vectors: 18 bytes each (table, answer, 16 CID bytes); table 255 is the card table itself
+     VEC_BYTES       = 18
+     VEC_REAL        = 255
+
 OBJ
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"
@@ -84,12 +95,312 @@ DAT { fixtures }
     fatBuf          BYTE    0[512]
     longText        BYTE    0[TEXT_BYTES + 1]
 
-    ' The CIDs of the violet Gigastone (table entry 0), its unmarked twin (entry 2) and a card the
-    ' table does not hold; cidWork is the copy a case may damage.
+    ' The CIDs of the violet Gigastone (table entry 0) and its unmarked twin (entry 2), as their
+    ' card pages and logs record them; cidZero is a CID buffer left zeroed by a read that failed;
+    ' cidWork is the copy a case may damage.
     cidViolet       BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
     cidUnmarked     BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1
-    cidOther        BYTE    $01, $02, $03, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
+    cidZero         BYTE    0[16]
     cidWork         BYTE    0[16]
+    cidRow          BYTE    0[16]
+
+    ' The byte 15 each table entry's CID carries on its card page, in its log or in
+    ' catalog_expect.json, entry by entry (violet, Gigastone 8 GB, the unmarked twin, red Lexar,
+    ' Gigastone 16 GB, then the three counterfeits, which store $00): the apparatus does not take them
+    ' from the object under test.
+    cidCrcExpected  BYTE    $4D, $93, $A1, $7D, $D5, $00, $00, $00
+
+    ' One table of rows to damage: a copy of the card table, held in RAM (cards.RECORD_BYTES a record)
+    tabCopy         BYTE    0[TABLE_ROWS * cards.RECORD_BYTES]
+
+DAT { card gate vectors }
+
+' BEGIN GENERATED card_gate_vectors.txt by tools/gen_card_vectors.py: do not edit; change the file and generate again
+' The scratch tables the vectors name (records of 22 bytes: 16 CID, 5 answers, the never-format byte)
+' then each table's offset and size (two bytes each, low first), then the vectors, then their names.
+' A vector is 18 bytes: its table (255: the project's own), the answer neverFormat() must give (1 refuse, 0 permit),
+' and the 16 CID bytes.
+    vecTabData      ' table ZERO, 44 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $00
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $A5
+                        ' table DUP_MAY_FIRST, 44 bytes
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $A5
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $01
+                        ' table DUP_NEVER_FIRST, 44 bytes
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $01
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $A5
+                        ' table EMPTY, 0 bytes
+                        ' table SHORT, 43 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00
+                        ' table LONG, 45 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $A5
+                    BYTE    $00
+                        ' table NO_NEVER_ROW, 22 bytes
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5, $00, $00, $00, $00, $00, $A5
+                        ' table SHARE, 44 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $21, $22, $23, $24, $25, $26, $27, $6B, $00, $00, $00, $00, $00, $A5
+                        ' table MIDROW, 66 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5, $00, $00, $00, $00, $00, $A5
+                    BYTE    $FF, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FC, $01, $92, $1F, $00, $00, $00, $00, $00, $A5
+                        ' table MIDNEAR, 44 bytes
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $21, $00, $00, $03, $FC, $01, $92, $8B, $00, $00, $00, $00, $00, $01
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5, $00, $00, $00, $00, $00, $A5
+                        ' table MIDNEVER, 44 bytes
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5, $00, $00, $00, $00, $00, $A5
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5, $00, $00, $00, $00, $00, $01
+                        ' table STUCK, 44 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $A5, $00, $00, $00, $00, $00, $A5
+                        ' table STORED, 88 bytes
+                    BYTE    $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D, $00, $00, $00, $00, $00, $01
+                    BYTE    $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $00, $00, $00, $00, $00, $00, $A5
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $00, $00, $00, $00, $00, $00, $A5
+                    BYTE    $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $00, $00, $00, $00, $00, $00, $A5
+                        ' table STORED_E2F, 66 bytes
+                    BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $00, $00, $00, $00, $00, $00, $A5
+                    BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $30, $01, $76, $00, $00, $00, $00, $00, $00, $A5
+                    BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1, $00, $00, $00, $00, $00, $01
+                        ' table STORED_MIDNEAR, 44 bytes
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $00, $00, $00, $00, $00, $00, $A5
+                    BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $21, $00, $00, $03, $FC, $01, $92, $8B, $00, $00, $00, $00, $00, $01
+    vecTabDir       BYTE    $00, $00, $2C, $00, $2C, $00, $2C, $00, $58, $00, $2C, $00, $84, $00, $00, $00, $84, $00, $2B, $00, $AF, $00, $2D, $00, $DC, $00, $16, $00, $F2, $00, $2C, $00, $1E, $01, $42, $00, $60, $01, $2C, $00, $8C, $01, $2C, $00, $B8, $01, $2C, $00, $E4, $01, $58, $00, $3C, $02, $42, $00, $7E, $02, $2C, $00
+    vecFirst        BYTE    255, 0, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D    ' row_violet_0F14
+                    BYTE    255, 0, $9F, $54, $49, $30, $30, $30, $30, $30, $00, $00, $01, $B9, $D5, $01, $59, $93    ' row_gigastone_8gb
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1    ' row_unmarked_0E2F
+                    BYTE    255, 0, $AD, $4C, $53, $4D, $53, $53, $44, $30, $61, $31, $89, $94, $71, $71, $8B, $7D    ' row_lexar_red
+                    BYTE    255, 0, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5    ' row_gigastone_16gb
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' row_lerdisk_01F4
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' row_cloudisk_1680
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' row_cloudisk_19B39
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $21, $00, $00, $0E, $2F, $01, $76, $77    ' near_0E2F_byte8
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $30, $01, $76, $47    ' near_0E2F_byte12
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $02, $76, $9B    ' near_0E2F_byte13
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $77, $B3    ' near_0E2F_byte14
+                    BYTE    255, 0, $13, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $65    ' flip_0E2F_byte0
+                    BYTE    255, 0, $12, $34, $56, $41, $52, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $71    ' flip_0E2F_byte4
+                    BYTE    255, 0, $12, $34, $56, $41, $53, $54, $43, $01, $20, $00, $00, $0E, $2F, $01, $76, $B5    ' flip_0E2F_byte7
+                    BYTE    255, 0, $AD, $4C, $53, $55, $53, $44, $30, $30, $20, $35, $84, $1E, $2E, $A1, $97, $27    ' valid_unknown_card
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4F    ' crc_wrong_violet
+                    BYTE    255, 1, $AD, $4C, $53, $4D, $53, $53, $44, $30, $61, $31, $89, $94, $71, $71, $8B, $7C    ' end_bit_clear_lexar
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A3    ' crc_wrong_0E2F
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $00    ' stored00_0E2F
+                    BYTE    255, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $30, $01, $76, $00    ' stored00_near_0E2F
+                    BYTE    255, 1, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00    ' all_zero
+                    BYTE    255, 1, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF    ' all_ff
+                    BYTE    255, 1, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00, $01    ' zeros_then_one
+                    BYTE    255, 1, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $A5    ' equal_bytes_55
+                    BYTE    255, 1, $00, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4F    ' mid_00_otherwise_ok
+                    BYTE    255, 1, $FF, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $0D    ' mid_ff_otherwise_ok
+                    BYTE    255, 1, $04, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte0
+                    BYTE    255, 1, $05, $01, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte1
+                    BYTE    255, 1, $05, $00, $0D, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte2
+                    BYTE    255, 1, $05, $00, $0C, $60, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte3
+                    BYTE    255, 1, $05, $00, $0C, $61, $72, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte4
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $65, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte5
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $67, $67, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte6
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $66, $22, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte7
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $23, $00, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte8
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $01, $00, $01, $F4, $01, $9C, $00    ' cf_01F4_byte9
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $01, $F4, $01, $9C, $00    ' cf_01F4_byte10
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $00, $F4, $01, $9C, $00    ' cf_01F4_byte11
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F5, $01, $9C, $00    ' cf_01F4_byte12
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $00, $9C, $00    ' cf_01F4_byte13
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9D, $00    ' cf_01F4_byte14
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $01    ' cf_01F4_byte15
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $49    ' cf_01F4_byte15_crc_valid
+                    BYTE    255, 1, $04, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte0
+                    BYTE    255, 1, $05, $01, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte1
+                    BYTE    255, 1, $05, $00, $0D, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte2
+                    BYTE    255, 1, $05, $00, $0C, $60, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte3
+                    BYTE    255, 1, $05, $00, $0C, $61, $72, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte4
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $65, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte5
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $67, $67, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte6
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $66, $22, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte7
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $23, $00, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte8
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $01, $00, $16, $80, $01, $9B, $00    ' cf_1680_byte9
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $16, $80, $01, $9B, $00    ' cf_1680_byte10
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $17, $80, $01, $9B, $00    ' cf_1680_byte11
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $81, $01, $9B, $00    ' cf_1680_byte12
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $00, $9B, $00    ' cf_1680_byte13
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9A, $00    ' cf_1680_byte14
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $01    ' cf_1680_byte15
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $3F    ' cf_1680_byte15_crc_valid
+                    BYTE    255, 1, $04, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte0
+                    BYTE    255, 1, $05, $01, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte1
+                    BYTE    255, 1, $05, $00, $0D, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte2
+                    BYTE    255, 1, $05, $00, $0C, $60, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte3
+                    BYTE    255, 1, $05, $00, $0C, $61, $72, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte4
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $65, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte5
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $67, $67, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte6
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $66, $22, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte7
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $23, $00, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte8
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $01, $01, $9B, $39, $01, $9B, $00    ' cf_19B39_byte9
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $9B, $39, $01, $9B, $00    ' cf_19B39_byte10
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9A, $39, $01, $9B, $00    ' cf_19B39_byte11
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $38, $01, $9B, $00    ' cf_19B39_byte12
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $00, $9B, $00    ' cf_19B39_byte13
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9A, $00    ' cf_19B39_byte14
+                    BYTE    255, 1, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $01    ' cf_19B39_byte15
+                    BYTE    255, 0, $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $97    ' cf_19B39_byte15_crc_valid
+                    BYTE    8, 0, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5    ' mid00_exact_may_row
+                    BYTE    8, 0, $FF, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FC, $01, $92, $1F    ' midff_exact_may_row
+                    BYTE    8, 1, $00, $35, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $29    ' mid00_unknown_card
+                    BYTE    8, 1, $FF, $35, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FC, $01, $92, $E3    ' midff_unknown_card
+                    BYTE    9, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5    ' mid00_may_row_near_miss
+                    BYTE    10, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5    ' mid00_may_row_never_row
+                    BYTE    8, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D7    ' mid00_may_row_crc_wrong
+                    BYTE    8, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D4    ' mid00_may_row_end_bit
+                    BYTE    11, 1, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $A5    ' stuck_bytes_may_row
+                    BYTE    255, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FA, $01, $92, $8B    ' mid00_off_one_bit_of_row
+                    BYTE    12, 0, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $00    ' stored_exact_may_row
+                    BYTE    12, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $02    ' stored_byte15_differs
+                    BYTE    12, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $01    ' stored_byte15_end_bit
+                    BYTE    12, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $16, $00    ' stored_key_byte_differs
+                    BYTE    12, 0, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' stored_row_key_crc_valid
+                    BYTE    12, 0, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $00    ' stored_mid00_exact
+                    BYTE    12, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $02    ' stored_mid00_byte15_wrong
+                    BYTE    12, 1, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $55, $00    ' stored_stuck_exact
+                    BYTE    13, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $00    ' stored_on_0E2F_key
+                    BYTE    13, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1    ' stored_on_0E2F_crc_valid
+                    BYTE    13, 1, $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $30, $01, $76, $00    ' stored_near_0E2F
+                    BYTE    14, 1, $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $00    ' stored_mid00_near_miss
+                    BYTE    0, 1, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D    ' zero_byte_row
+                    BYTE    0, 1, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $08, $D3    ' zero_byte_near_miss
+                    BYTE    0, 0, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' zero_table_may_row
+                    BYTE    0, 0, $80, $81, $82, $83, $84, $85, $86, $87, $31, $32, $33, $34, $35, $36, $37, $C1    ' zero_table_unknown
+                    BYTE    1, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' dup_may_above_never
+                    BYTE    2, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' dup_never_above_may
+                    BYTE    3, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' empty_table_valid
+                    BYTE    4, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' short_table_may_row
+                    BYTE    5, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' long_table_may_row
+                    BYTE    6, 1, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' no_never_row
+                    BYTE    6, 1, $80, $81, $82, $83, $84, $85, $86, $87, $31, $32, $33, $34, $35, $36, $37, $C1    ' no_never_row_other
+                    BYTE    7, 0, $60, $61, $62, $63, $64, $65, $66, $67, $21, $22, $23, $24, $25, $26, $27, $6B    ' share_may_row
+                    BYTE    7, 1, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D    ' share_never_row
+                    BYTE    7, 1, $60, $61, $62, $63, $64, $65, $66, $67, $31, $32, $33, $34, $35, $36, $37, $C9    ' share_near_miss
+                    BYTE    7, 0, $80, $81, $82, $83, $84, $85, $86, $87, $31, $32, $33, $34, $35, $36, $37, $C1    ' share_unrelated
+    vecEnd
+    vecNameFirst    BYTE    "row_violet_0F14", 0
+                    BYTE    "row_gigastone_8gb", 0
+                    BYTE    "row_unmarked_0E2F", 0
+                    BYTE    "row_lexar_red", 0
+                    BYTE    "row_gigastone_16gb", 0
+                    BYTE    "row_lerdisk_01F4", 0
+                    BYTE    "row_cloudisk_1680", 0
+                    BYTE    "row_cloudisk_19B39", 0
+                    BYTE    "near_0E2F_byte8", 0
+                    BYTE    "near_0E2F_byte12", 0
+                    BYTE    "near_0E2F_byte13", 0
+                    BYTE    "near_0E2F_byte14", 0
+                    BYTE    "flip_0E2F_byte0", 0
+                    BYTE    "flip_0E2F_byte4", 0
+                    BYTE    "flip_0E2F_byte7", 0
+                    BYTE    "valid_unknown_card", 0
+                    BYTE    "crc_wrong_violet", 0
+                    BYTE    "end_bit_clear_lexar", 0
+                    BYTE    "crc_wrong_0E2F", 0
+                    BYTE    "stored00_0E2F", 0
+                    BYTE    "stored00_near_0E2F", 0
+                    BYTE    "all_zero", 0
+                    BYTE    "all_ff", 0
+                    BYTE    "zeros_then_one", 0
+                    BYTE    "equal_bytes_55", 0
+                    BYTE    "mid_00_otherwise_ok", 0
+                    BYTE    "mid_ff_otherwise_ok", 0
+                    BYTE    "cf_01F4_byte0", 0
+                    BYTE    "cf_01F4_byte1", 0
+                    BYTE    "cf_01F4_byte2", 0
+                    BYTE    "cf_01F4_byte3", 0
+                    BYTE    "cf_01F4_byte4", 0
+                    BYTE    "cf_01F4_byte5", 0
+                    BYTE    "cf_01F4_byte6", 0
+                    BYTE    "cf_01F4_byte7", 0
+                    BYTE    "cf_01F4_byte8", 0
+                    BYTE    "cf_01F4_byte9", 0
+                    BYTE    "cf_01F4_byte10", 0
+                    BYTE    "cf_01F4_byte11", 0
+                    BYTE    "cf_01F4_byte12", 0
+                    BYTE    "cf_01F4_byte13", 0
+                    BYTE    "cf_01F4_byte14", 0
+                    BYTE    "cf_01F4_byte15", 0
+                    BYTE    "cf_01F4_byte15_crc_valid", 0
+                    BYTE    "cf_1680_byte0", 0
+                    BYTE    "cf_1680_byte1", 0
+                    BYTE    "cf_1680_byte2", 0
+                    BYTE    "cf_1680_byte3", 0
+                    BYTE    "cf_1680_byte4", 0
+                    BYTE    "cf_1680_byte5", 0
+                    BYTE    "cf_1680_byte6", 0
+                    BYTE    "cf_1680_byte7", 0
+                    BYTE    "cf_1680_byte8", 0
+                    BYTE    "cf_1680_byte9", 0
+                    BYTE    "cf_1680_byte10", 0
+                    BYTE    "cf_1680_byte11", 0
+                    BYTE    "cf_1680_byte12", 0
+                    BYTE    "cf_1680_byte13", 0
+                    BYTE    "cf_1680_byte14", 0
+                    BYTE    "cf_1680_byte15", 0
+                    BYTE    "cf_1680_byte15_crc_valid", 0
+                    BYTE    "cf_19B39_byte0", 0
+                    BYTE    "cf_19B39_byte1", 0
+                    BYTE    "cf_19B39_byte2", 0
+                    BYTE    "cf_19B39_byte3", 0
+                    BYTE    "cf_19B39_byte4", 0
+                    BYTE    "cf_19B39_byte5", 0
+                    BYTE    "cf_19B39_byte6", 0
+                    BYTE    "cf_19B39_byte7", 0
+                    BYTE    "cf_19B39_byte8", 0
+                    BYTE    "cf_19B39_byte9", 0
+                    BYTE    "cf_19B39_byte10", 0
+                    BYTE    "cf_19B39_byte11", 0
+                    BYTE    "cf_19B39_byte12", 0
+                    BYTE    "cf_19B39_byte13", 0
+                    BYTE    "cf_19B39_byte14", 0
+                    BYTE    "cf_19B39_byte15", 0
+                    BYTE    "cf_19B39_byte15_crc_valid", 0
+                    BYTE    "mid00_exact_may_row", 0
+                    BYTE    "midff_exact_may_row", 0
+                    BYTE    "mid00_unknown_card", 0
+                    BYTE    "midff_unknown_card", 0
+                    BYTE    "mid00_may_row_near_miss", 0
+                    BYTE    "mid00_may_row_never_row", 0
+                    BYTE    "mid00_may_row_crc_wrong", 0
+                    BYTE    "mid00_may_row_end_bit", 0
+                    BYTE    "stuck_bytes_may_row", 0
+                    BYTE    "mid00_off_one_bit_of_row", 0
+                    BYTE    "stored_exact_may_row", 0
+                    BYTE    "stored_byte15_differs", 0
+                    BYTE    "stored_byte15_end_bit", 0
+                    BYTE    "stored_key_byte_differs", 0
+                    BYTE    "stored_row_key_crc_valid", 0
+                    BYTE    "stored_mid00_exact", 0
+                    BYTE    "stored_mid00_byte15_wrong", 0
+                    BYTE    "stored_stuck_exact", 0
+                    BYTE    "stored_on_0E2F_key", 0
+                    BYTE    "stored_on_0E2F_crc_valid", 0
+                    BYTE    "stored_near_0E2F", 0
+                    BYTE    "stored_mid00_near_miss", 0
+                    BYTE    "zero_byte_row", 0
+                    BYTE    "zero_byte_near_miss", 0
+                    BYTE    "zero_table_may_row", 0
+                    BYTE    "zero_table_unknown", 0
+                    BYTE    "dup_may_above_never", 0
+                    BYTE    "dup_never_above_may", 0
+                    BYTE    "empty_table_valid", 0
+                    BYTE    "short_table_may_row", 0
+                    BYTE    "long_table_may_row", 0
+                    BYTE    "no_never_row", 0
+                    BYTE    "no_never_row_other", 0
+                    BYTE    "share_may_row", 0
+                    BYTE    "share_never_row", 0
+                    BYTE    "share_near_miss", 0
+                    BYTE    "share_unrelated", 0
+    vecNameEnd
+' END GENERATED card_gate_vectors.txt
 
 PUB go() | suiteCog
 '' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
@@ -230,46 +541,168 @@ PRI byteCases()
 PRI profileCases()
 ' Case 8.
 
-    utils.startTestGroup(@"The card-profile cache")
+    utils.startTestGroup(@"Cluster arithmetic")
 
-    utils.startTest(@"safeTestRegionStart() with and without an erase block size")
+    utils.startTest(@"clustersForBytes() rounds up, reads its count unsigned, and answers 0 for no cluster size")
     utils.setCheckCountPerTest(3)
-    utils.cacheCardProfile(0, 100_000, 0, 0, 0, 0, 1)
-    utils.evaluateSubValue(utils.safeTestRegionStart(), @"no erase block size, a capacity: unaligned, unclamped", 100_000)
-    utils.cacheCardProfile(128, 0, 0, 0, 0, 0, 1)
-    utils.evaluateSubValue(utils.safeTestRegionStart(), @"erase block 128, no capacity: rounded up to a block", BAD ? 100_097 : 100_096)
-    utils.cacheCardProfile(128, 100_000, 0, 0, 0, 0, 1)
-    utils.evaluateSubValue(utils.safeTestRegionStart(), @"erase block 128, capacity 100,000: clamped to half, aligned", 49_920)
+    utils.evaluateSubValue(utils.clustersForBytes(4_097, 4_096), @"4,097 bytes in 4 KB clusters", BAD ? 1 : 2)
+    utils.evaluateSubValue(utils.clustersForBytes($8000_0000, 32_768), @"2 GB in 32 KB clusters", 65_536)
+    utils.evaluateSubValue(utils.clustersForBytes(512, 0), @"no cluster size", 0)
     utils.showSubTestResults()
 
-PRI cardCases() | cardIdx
+PRI cardCases() | cardIdx, row, pos, stillFound, neverWrong, farWrong, crcFound, crcOpen, unnamed, crcDamage
 ' Case 9.
 '
 ' @local cardIdx - findCard()'s answer for the unmarked twin
+' @local row - the table entry being checked
+' @local pos - the key byte being damaged
+' @local stillFound - one-byte-off CIDs the table still found an entry for
+' @local neverWrong - one-bit-off CIDs (bytes 8-14) whose neverFormat() answer was not the near-miss answer
+' @local farWrong - one-bit-off CIDs (bytes 0-7) neverFormat() refused
+' @local crcFound - CIDs with a damaged CRC-7 byte the table still found an entry for
+' @local crcOpen - CIDs with a damaged CRC-7 byte neverFormat() did not refuse
+' @local unnamed - entries whose name is "unknown"
+' @local crcDamage - which damage to byte 15 is applied: 0 the CRC-7 wrong, 1 the end bit clear
 
-    utils.startTest(@"the card table answers by CID and refuses a CID it does not hold")
-    utils.setCheckCountPerTest(16)
+    utils.startTest(@"the card table answers by CID, fails closed on a CID it does not hold, and holds itself together")
+    utils.setCheckCountPerTest(GLOBAL_CARD_CHECKS + TABLE_ROWS * ROW_CARD_CHECKS + vectorCount())
     bytemove(@cidWork, @cidViolet, 16)
     if BAD
         cidWork[12] := $15                                      ' a serial number the table does not hold
     utils.evaluateSubValue(cards.findCard(@cidWork), @"findCard() of the violet card", 0)
     cardIdx := cards.findCard(@cidUnmarked)
     utils.evaluateSubValue(cardIdx, @"findCard() of the unmarked twin", 2)
-    utils.evaluateSubValue(cards.findCard(@cidOther), @"findCard() of a CID the table does not hold", cards.CARD_UNKNOWN)
+    makeVariant(@cidViolet, 0, $FF)                             ' a CID that checks (its CRC-7 is recomputed) and that the table does not hold
+    utils.evaluateSubValue(cards.findCard(@cidWork), @"findCard() of a CID the table does not hold", cards.CARD_UNKNOWN)
+    utils.evaluateSubBool(cards.neverFormat(@cidWork), @"neverFormat() of a valid CID the table does not hold and that is no near miss of a never-format card", FALSE)
     utils.evaluateSubValue(cards.commandCrc(0), @"commandCrc() of the violet card", cards.EXPECT_YES)
     utils.evaluateSubValue(cards.dataCrc(0), @"dataCrc() of the violet card", cards.DATA_CRC_REAL)
     utils.evaluateSubValue(cards.cmd23(0), @"cmd23() of the violet card", cards.EXPECT_NO)
     utils.evaluateSubValue(cards.highSpeed(0), @"highSpeed() of the violet card", cards.EXPECT_YES)
-    utils.evaluateSubValue(cards.highSpeed(cardIdx), @"highSpeed() of the unmarked twin", cards.EXPECT_UNKNOWN)
+    utils.evaluateSubValue(cards.highSpeed(cardIdx), @"highSpeed() of the unmarked twin", cards.EXPECT_YES)
     utils.evaluateSubValue(cards.cardClass(0), @"cardClass() of the violet card", cards.CLASS_SDXC)
     utils.evaluateSubValue(cards.commandCrc(cards.CARD_UNKNOWN), @"commandCrc() of an unknown card", cards.EXPECT_UNKNOWN)
     utils.evaluateSubValue(cards.cardClass(cards.CARD_UNKNOWN), @"cardClass() of an unknown card", cards.CLASS_UNKNOWN)
     utils.evaluateSubBool(cards.neverFormat(@cidUnmarked), @"neverFormat() of the unmarked twin", TRUE)
     utils.evaluateSubBool(cards.neverFormat(@cidViolet), @"neverFormat() of the violet card", FALSE)
-    utils.evaluateSubBool(cards.neverFormat(@cidOther), @"neverFormat() of an unknown card", FALSE)
+    utils.evaluateSubBool(cards.neverFormat(@cidZero), @"neverFormat() of a CID buffer left zeroed by a failed read", TRUE)
+    utils.evaluateSubValue(cards.findCard(@cidZero), @"findCard() of a CID buffer left zeroed", cards.CARD_UNKNOWN)
+    bytemove(@cidWork, @cidUnmarked, 16)                        ' the unmarked twin's manufacturer, OEM ID and product name, another serial number
+    cidWork[12] := $30
+    cidWork[15] := cards.cidCrcByte(@cidWork)
+    utils.evaluateSubBool(cards.neverFormat(@cidWork), @"neverFormat() of a near miss of a never-format entry (same MID, OID and PNM, other serial number)", TRUE)
+    utils.evaluateSubValue(cards.findCard(@cidWork), @"findCard() of that near miss", cards.CARD_UNKNOWN)
     utils.evaluateSubBool(strcomp(cards.cardName(cards.CARD_UNKNOWN), @"unknown"), @"cardName() of an unknown card", TRUE)
     utils.evaluateSubBool(strcomp(cards.expectText(cards.EXPECT_YES), @"yes"), @"expectText() of EXPECT_YES", TRUE)
+    utils.evaluateSubBool(cards.isYes(cards.EXPECT_YES), @"isYes() of EXPECT_YES", TRUE)
+    utils.evaluateSubBool(cards.isYes(cards.EXPECT_UNKNOWN), @"isYes() of EXPECT_UNKNOWN: unknown is not yes", FALSE)
+    utils.evaluateSubBool(cards.isNo(cards.EXPECT_NO), @"isNo() of EXPECT_NO", TRUE)
+    utils.evaluateSubBool(cards.isNo(cards.EXPECT_UNKNOWN), @"isNo() of EXPECT_UNKNOWN: unknown is not no", FALSE)
+    utils.evaluateSubValue(cards.EXPECT_UNKNOWN, @"EXPECT_UNKNOWN is the zero value", 0)
+    utils.evaluateSubValue(cards.CLASS_UNKNOWN, @"CLASS_UNKNOWN is the zero value", 0)
+    utils.evaluateSubBool(cards.MAY_FORMAT <> 0, @"MAY_FORMAT, the explicit permit, is not zero", TRUE)
+    utils.evaluateSubValue(cards.cardCount(), @"cardCount() is the number of rows the apparatus holds expectations for", TABLE_ROWS)
+    utils.evaluateSubValue(cards.tableBytes() // cards.RECORD_BYTES, @"the table's size is a whole number of records", 0)
+    utils.evaluateSubValue(cards.nameCount(), @"the names list holds one name per row", cards.cardCount())
+    utils.evaluateSubValue(cards.duplicateKeys(), @"no two rows hold the same key", 0)
+    unnamed := 0
+    repeat row from 0 to TABLE_ROWS - 1
+        if strcomp(cards.cardName(row), @"unknown")
+            unnamed++
+    utils.evaluateSubValue(unnamed, @"every row has a name", 0)
+    utils.evaluateSubBool(strcomp(cards.cardName(cards.cardCount()), @"unknown"), @"cardName() one past the last row", TRUE)
+
+    repeat row from 0 to TABLE_ROWS - 1                         ' every row, looked up by its own CID and damaged at every key byte
+        cards.rowCid(row, @cidRow)
+        utils.evaluateSubValue(cards.findCard(@cidRow), @"findCard() of a table row's own CID finds that row, and no row for one whose byte 15 fails its CRC-7", lookupz(row : 0, 1, 2, 3, 4, cards.CARD_UNKNOWN, cards.CARD_UNKNOWN, cards.CARD_UNKNOWN))
+        utils.evaluateSubValueHex(cidRow[15], @"the row's byte 15 is the one its card page, log or catalog_expect.json records", cidCrcExpected[row])
+        utils.evaluateSubBool(cards.neverFormat(@cidRow), @"neverFormat() of the row, against what the row's card may have done", lookupz(row : FALSE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE))
+        stillFound := 0
+        neverWrong := 0
+        farWrong := 0
+        repeat pos from 0 to cards.CID_KEY_BYTES - 1            ' every key byte, one bit off, the CRC-7 recomputed so only the key differs
+            makeVariant(@cidRow, pos, $01)
+            if cards.findCard(@cidWork) <> cards.CARD_UNKNOWN
+                stillFound++
+            if pos < cards.CID_PRV                              ' bytes 0-7 changed: no longer a near miss of the never-format card, a valid unknown CID; refused only for a manufacturer ID of $00 or $FF, which no row names now
+                if cards.neverFormat(@cidWork) <> (cidWork[0] == $00 or cidWork[0] == $FF)
+                    farWrong++
+            elseif cards.neverFormat(@cidWork) <> lookupz(row : TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, FALSE, FALSE)   ' bytes 8-14 changed: a near miss exactly when bytes 0-7 are the never-format card's; always for the row whose manufacturer ID is $00
+                neverWrong++
+        utils.evaluateSubValue(stillFound, @"a CID one bit off at any key byte finds no row", 0)
+        utils.evaluateSubValue(farWrong, @"a valid CID one bit off in bytes 0-7 is not never-format, unless its manufacturer ID is $00 or $FF", 0)
+        utils.evaluateSubValue(neverWrong, @"a valid CID one bit off in bytes 8-14 is never-format exactly when it is a near miss of the never-format card", 0)
+        crcFound := 0
+        crcOpen := 0
+        repeat crcDamage from 0 to 1                            ' byte 15 damaged twice: the CRC-7 wrong ($02), then the end bit clear ($01)
+            bytemove(@cidWork, @cidRow, 16)
+            cidWork[15] := cidWork[15] ^ lookupz(crcDamage : $02, $01)
+            if cards.findCard(@cidWork) <> cards.CARD_UNKNOWN
+                crcFound++
+            ifnot cards.neverFormat(@cidWork)
+                crcOpen++
+        utils.evaluateSubValue(crcFound, @"a CID whose CRC-7 or end bit is wrong finds no row", 0)
+        utils.evaluateSubValue(crcOpen, @"a CID whose CRC-7 or end bit is wrong is never-format", 0)
+        bytefill(@tabCopy, 0, TABLE_ROWS * cards.RECORD_BYTES)      ' the table held in RAM with this row's never-format byte zero: anything but MAY_FORMAT forbids
+        bytemove(@tabCopy, cards.tableAddress(), cards.tableBytes())
+        tabCopy[row * cards.RECORD_BYTES + cards.REC_NEVER_FORMAT] := 0
+        utils.evaluateSubBool(cards.neverFormatIn(@cidRow, @tabCopy, cards.tableBytes()), @"neverFormatIn() of the row's CID, its never-format byte zero", TRUE)
+    vectorChecks()
     utils.showSubTestResults()
+
+PRI vectorCount() : count
+' How many vectors the generated block holds
+'
+' @returns count - the block's vector bytes divided by VEC_BYTES
+
+    count := (@vecEnd - @vecFirst) / VEC_BYTES
+
+PRI vectorNames() : count | pName
+' How many names the generated block holds
+'
+' @returns count - the zero-terminated strings between vecNameFirst and vecNameEnd
+' @local pName - the name being passed over
+
+    count := 0
+    pName := @vecNameFirst
+    repeat while pName < @vecNameEnd
+        count++
+        pName += strsize(pName) + 1
+
+PRI vectorChecks() | idx, pVec, pName, pDir, bGot
+' Every vector of card_gate_vectors.txt through the Spin2 gate: neverFormat() for the card table, neverFormatIn()
+' for a scratch table. tools/test_card_gate.py runs the same vectors through card_gate.py.
+'
+' @local idx - the vector being run
+' @local pVec - its 18 bytes
+' @local pName - its name
+' @local pDir - its scratch table's offset and size
+' @local bGot - the gate's answer
+
+    utils.evaluateSubValue(vectorNames(), @"the vector names list holds one name per vector", vectorCount())
+    pName := @vecNameFirst
+    repeat idx from 0 to vectorCount() - 1
+        pVec := @vecFirst + idx * VEC_BYTES
+        bytemove(@cidWork, pVec + 2, 16)
+        if BYTE[pVec][0] == VEC_REAL
+            bGot := cards.neverFormat(@cidWork)
+        else
+            pDir := @vecTabDir + BYTE[pVec][0] * 4
+            bGot := cards.neverFormatIn(@cidWork, @vecTabData + BYTE[pDir][0] + (BYTE[pDir][1] << 8), BYTE[pDir][2] + (BYTE[pDir][3] << 8))
+        utils.evaluateSubBool(bGot, pName, BYTE[pVec][1] <> 0)
+        pName += strsize(pName) + 1
+
+PRI makeVariant(pSrc, pos, xorMask)
+' cidWork becomes a copy of a CID with one byte changed, and its CRC-7 byte recomputed so that
+' only the changed key byte differs from a CID that checks
+'
+' @param pSrc - pointer to the 16-byte CID to copy
+' @param pos - the byte to change, 0 to 14
+' @param xorMask - the bits to flip in it
+
+    bytemove(@cidWork, pSrc, 16)
+    cidWork[pos] := cidWork[pos] ^ xorMask
+    cidWork[15] := cards.cidCrcByte(@cidWork)
 
 PRI scratchCases() | start
 ' Case 10: a 1,000,000-sector volume at sector 8,192 on a 2,000,000-sector card, 8 sectors per
@@ -290,6 +723,7 @@ PRI scratchCases() | start
     mbrBuf[511] := $AA
     mbrBuf[450] := $0C
     utils.wr32(@mbrBuf, 454, 8_192)
+    utils.wr32(@mbrBuf, 458, 1_000_000)
     bootBuf[510] := $55
     bootBuf[511] := $AA
     utils.wr16(@bootBuf, $0B, 512)
@@ -341,11 +775,12 @@ PRI launchCases() | cogFound
     utils.startTestGroup(@"Launch bookkeeping")
 
     utils.startTest(@"launchedOn() names a running cog and refuses a stopped one")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(utils.launchedOn(utils.COG_SUITE, utils.COG_SUITE), @"launchedOn() of the running suite cog", utils.COG_SUITE)
     utils.evaluateSubValue(utils.launchedOn(utils.COG_SUITE, -1), @"launchedOn() of the suite cog whose launch returned -1", utils.COG_SUITE)
-    cogFound := utils.launchedOn(5, 5)
+    cogFound := utils.launchedOn(5, -1)
     utils.evaluateSubValue(cogFound, @"launchedOn() of a cog nothing started", BAD ? 5 : -1)
+    utils.evaluateSubValue(utils.launchedOn(5, 5), @"launchedOn() of a cog whose launch returned it and that has already ended", 5)
     utils.showSubTestResults()
 
     utils.startTest(@"a left-running cog is refused without being scored a second time")

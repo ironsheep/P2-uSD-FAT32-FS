@@ -302,8 +302,8 @@ cd "$TEST_DIR"
 # Include paths: src/ for driver, src/UTILS/ for utilities, src/regression-tests/ for test utilities
 # pnut-ts requires relative paths (does not support absolute -I paths)
 # Compute relative paths from TEST_DIR to project directories
-_relpath() {
-    python3 -c "import os; print(os.path.relpath('$1', '$2'))"
+_relpath() {   # the paths travel as arguments, never inside the program text: a quote or a space in one stays a path
+    python3 -c "import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))" "$1" "$2"
 }
 SRC_PATH="$(_relpath "$PROJECT_ROOT/src" "$TEST_DIR")/"
 UTILS_PATH="$(_relpath "$PROJECT_ROOT/src/UTILS" "$TEST_DIR")/"
@@ -388,20 +388,26 @@ else
     CACHE_VERIFY_WHY="set explicitly to $CACHE_VERIFY, version not consulted"
 fi
 
+# The cache directory is one word of its own, so a path with a space in it reaches pnut-ts whole. The -D flags are
+# plain words (a symbol never holds a space) and are split as before.
 if [[ "$CACHE_VERIFY" == "1" ]]; then
     CACHE_FLAGS="--cache-verify --cache-dir $CACHE_DIR"
+    CACHE_ARGS=(--cache-verify --cache-dir "$CACHE_DIR")
     echo "  Cache:    VERIFY ($CACHE_VERIFY_WHY)"
 elif [[ "$USE_CACHE" == "0" ]]; then
     CACHE_FLAGS=""
+    CACHE_ARGS=()
     echo "  Cache:    DISABLED (USE_CACHE=0)"
 else
     CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
+    CACHE_ARGS=(--cache --cache-dir "$CACHE_DIR")
     echo "  Cache:    on, unverified ($CACHE_VERIFY_WHY)"
 fi
 COMPILE_CMD="pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I $SRC_PATH -I $UTILS_PATH -I $DEMO_PATH -I $REGTEST_PATH $BASENAME.spin2"
 echo "  Command: $COMPILE_CMD"
 
-if ! $COMPILE_CMD; then
+# shellcheck disable=SC2086
+if ! pnut-ts -d ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I "$REGTEST_PATH" "$BASENAME.spin2"; then
     echo -e "${RED}=== Compilation FAILED ===${NC}"
     exit 1
 fi
@@ -448,6 +454,14 @@ mkdir -p "./logs"
 
 # Record time before running (to find new log files)
 BEFORE_TIME=$(date +%s)
+# TRANSCRIPT IDENTITY. The newest headless log written at or after BEFORE_TIME (a whole second) could be an earlier
+# run's, written in the same second in this shared directory. The logs that exist before this run starts are listed,
+# and a log on that list is never this run's: the transcript is a file this run created. (Names carry the terminal's
+# own timestamp, so a new run writes a new name.)
+PRE_LOGS="$(ls ./logs/headless_*.log 2>/dev/null)"
+_log_is_older() {   # _log_is_older <file>: true when the file was there before this run started
+    [[ -n "$PRE_LOGS" ]] && printf '%s\n' "$PRE_LOGS" | grep -qxF -- "$1"
+}
 
 # Run pnut-term-ts in headless mode.
 # NOTE: do NOT pass -b/--debugbaud on a -r download. pnut-term-ts reads the
@@ -481,6 +495,7 @@ _mtime() {   # _mtime <file>
 _run_log_now() {   # the newest headless log of THIS run, or nothing
     local f t
     for f in $(ls -t ./logs/headless_*.log 2>/dev/null); do
+        _log_is_older "$f" && continue
         t="$(_mtime "$f")"
         if [[ -n "$t" && "$t" -ge "$BEFORE_TIME" ]]; then echo "$f"; return 0; fi
     done
@@ -566,6 +581,7 @@ echo ""
 LOG_FILE=""
 if [[ -d "./logs" ]]; then
     for f in $(ls -t ./logs/headless_*.log 2>/dev/null); do
+        _log_is_older "$f" && continue
         if [[ "$(uname)" == "Darwin" ]]; then
             FILE_TIME=$(stat -f %m "$f" 2>/dev/null)
         else
@@ -588,6 +604,10 @@ fi
 # would be an unclassified hang.
 if [[ -n "$LOG_FILE" ]]; then
     echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE}" >> "$LOG_FILE"
+    # The clock and the whole -D set the binary was built with, from the same words the compile
+    # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock).
+    ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"
+    rv_record_build_clock "$LOG_FILE" "$(rv_requested_clock_hz "$ALL_DEFINE_FLAGS")" "$ALL_DEFINE_FLAGS"
     if [[ "$SILENCE_STOPPED" == true ]]; then
         rv_record_silence "$LOG_FILE" "${SILENCE_SILENT:-0}" "${SILENCE_LIMIT:-0}"
     fi
@@ -623,6 +643,9 @@ _show_markers() {   # the first lines that matched, and the no-totals marker whe
     fi
     if [[ "$RV_EXP_FAIL" -eq 1 ]]; then
         echo -e "${RED}      (and: the transcript is not what the suite declared: ${RV_EXP_WHY})${NC}"
+    fi
+    if [[ "$RV_CLK_FAIL" -eq 1 ]]; then
+        echo -e "${RED}      (and: clock: ${RV_CLK_WHY})${NC}"
     fi
 }
 
@@ -757,6 +780,10 @@ if [[ -n "$LOG_FILE" ]]; then
     if [[ "$RV_NOT_RUN_COUNT" -gt 0 ]]; then
         echo ""
         echo -e "${YELLOW}  $(rv_not_run_phrase) -- the card lacks what these tests need: neither passed nor failed, NOT proven on this card${NC}"
+    fi
+    # Of those, the ones the host could not hold to the card line or the build's -D set (rv_expect_text).
+    if [[ "${RV_EXP_UNJUDGED:-0}" -gt 0 ]]; then
+        echo -e "${YELLOW}  $(rv_unjudged_phrase) -- accepted on the suite's own word or premise, not checked against the card table or the build${NC}"
     fi
 
     echo ""

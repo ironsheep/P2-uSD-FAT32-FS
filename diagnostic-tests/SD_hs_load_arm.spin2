@@ -7,17 +7,28 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 19 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' WHAT IT DOES
 ''
-'' Mounts the card and asks for high speed. A card that declines, or that switches and then fails
-'' the driver's verify read, ends here: that is a result, printed as one line, and the instrument
-'' is ok. A card that is in high speed gets a scratch file reserved in the volume, and the
-'' file's own sectors are written and read back with distinct per-sector patterns, every byte
-'' compared:
+'' Everything that can go wrong in the volume or in the instrument is settled at the card's default
+'' rate, before high speed is asked for, so that a fault after the switch is the card's:
+''
+''   1. mount at the default rate; an existing HSLOAD.BIN is refused by name and never deleted;
+''   2. create the scratch file (a contiguous reservation), give it one block, sync it;
+''   3. read the geometry from the raw MBR and boot sector, not from the driver under test;
+''   4. find the file's entry in the root directory and walk its cluster chain in the raw FAT: the
+''      chain must reach ceil(384 / sectors-per-cluster) clusters, each one the next, every one at
+''      cluster 3 or above and none the root cluster;
+''   5. pre-fill the region with the complement of each sector's pattern and read it back, so that
+''      no sector can already hold what the load is about to write.
+''
+'' Only then is high speed asked for. A card that declines, or that switches and then fails the
+'' driver's verify read, ends there: that is a result, printed as one line, and the instrument is ok.
+'' A card in high speed has the file's own sectors written and read back with distinct per-sector
+'' patterns, every byte compared:
 ''
 ''   single_write  sectors 0..127 of the region, one CMD24 each
 ''   multi_write   sectors 128..383, CMD25 in runs of 64
@@ -27,49 +38,86 @@
 ''   xsingle_read  sectors 128..383 again by CMD17, the blocks that were written by CMD25
 ''
 '' It is a correctness check and prints no timing. The region is the scratch file's own cluster
-'' chain, found from its directory entry, so no reserved, FAT or root sector is written. The scratch
-'' file is deleted at the end and the clock is returned to the default rate before the unmount.
+'' chain, so no reserved, FAT or root sector is written. After the six phases the clock is returned
+'' to the default rate, the whole region is read once more there (a sector that differs was
+'' written or read wrongly at high speed; one that matches was moved correctly), the scratch file
+'' is deleted and the volume let go.
+''
+'' THE PATTERNS carry a nonce from getrnd(), drawn once per run and printed on the begin line. Each
+'' sector's pattern is a function of its LBA and the nonce, so data left on the card by an earlier
+'' run, or by the card's own previous use, cannot equal this run's.
+''
+'' THE CLOCK. The clock and the high-speed flag are sampled before the first phase and after every
+'' phase, and printed per phase. A phase that ends at another rate than the one it began at, or out
+'' of high speed, is clock_dropped=1: that is a fact about the card (the driver leaves high speed
+'' after a fault), judged whether or not an error was counted, and it never makes the instrument
+'' BROKEN. The driver's three single-block retry counters are read before the first phase and after
+'' the last, and their change is printed: a card that needs retries moves data correctly and still
+'' misbehaves at that clock.
 ''
 '' THAT THE MULTI-BLOCK COMMANDS RAN. writeSectorsRaw() is CMD25 and readSectorsRaw() is CMD18 by the
 '' driver's contract. The driver also keeps the block count of the last CMD25 it ran
 '' (getLastCMD25SectorsWritten(), zeroed when each CMD25 call starts) and of the last CMD18
-'' (getLastCMD18SectorsRead(), cleared only by a refused read). After every multi-block call that
-'' returned SUCCESS the arm reads that count and checks it equals the run's length; the multiblock
-'' line below reports runs and observations, and a run the driver did not record makes the
-'' instrument BROKEN. The limit: the CMD18 record is not zeroed for each call, so a count left by an
-'' earlier CMD18 of the same length could not be told from this call's.
+'' (getLastCMD18SectorsRead(), cleared only by a refused read). Before each multi-block read the
+'' arm therefore issues a read the driver must refuse (one sector at the card's size) and checks the
+'' record reads 0, then checks after the real read that it equals the run's length: a count left by
+'' an earlier call cannot pass for this one. A call the driver did not record makes the
+'' instrument BROKEN.
+''
+'' THE ERROR BUDGET. Phases stop, and the later phases are not run, at ERR_LIMIT errors in all or at
+'' the first E_CARD_WEDGED, so a card that fails every transfer costs a few timeouts. A phase that
+'' is not run prints skipped=.
 ''
 '' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY, and a mounted session marks the volume in use,
 '' so the volume is reformatted before anything that follows.
 ''
-'' *** $0000_0E2F IS NEVER WRITTEN. *** The CID is read before the mount; that serial number
-'' ends the run with a refusal.
+'' *** $0000_0E2F IS NEVER WRITTEN. *** The CID is read before the mount (into a buffer cleared
+'' first, so an unread register is a zeroed one) and held to the card table's neverFormat(): a
+'' never-format card, a near miss of one, a CID that fails its CRC-7, a degenerate CID and an unread
+'' one end the run with a refusal that names which.
+''
+'' THE BUILD. Exactly the tiers the arm uses are declared: RAW, REGISTERS, SPEED, HEALTH and DEFRAG.
+'' The DEBUG tier is not among them: it compiles diagnostic statements into the driver's timed read
+'' windows, and a result taken there is not the shipped driver's. The CARD line names the build as the
+'' driver reports it linked, and a build that differs from the five tiers makes the instrument BROKEN.
 ''
 '' MACHINE LINES (built with sFormatStr; debug() digit-groups numbers)
 ''
 ''   CLOCK: <sysclk Hz>
-''   CARD: psn=$xxxxxxxx
-''   HS-NEGOTIATE: ok=<0|1> err=<code> active=<0|1> spi_hz=<Hz>
-''   HS-LOAD: skipped switched=0 err=<code> spi_hz=<Hz>          not in high speed; nothing was written
+''   CARD: psn=$xxxxxxxx build=<tiers joined by +>
+''   CARD-REFUSED: reason=<unread|bad-crc|degenerate|never-format-row|near-miss>
 ''   HS-LOAD: scratch create=<handle or code> write=<n> sync=<code>   the scratch file could not be made
-''   HS-LOAD: begin spi_hz=<Hz> region_lba=<n> region_sectors=<n>
-''   HS-LOAD: phase=<name> sectors=<n> errors=<n> first_err=<code> mismatch_sectors=<n>   six lines
+''   HS-LOAD: geometry vbr=<n> spc=<n> fat_start=<n> data_start=<n> root_cluster=<n> first_cluster=<n> chain_clusters=<n>
+''   HS-LOAD: prefill sectors=<n> complement_ok=<n> expected_match=<n> other=<n> errors=<n>
+''   HS-NEGOTIATE: ok=<0|1> err=<code> active=<0|1> spi_hz=<Hz>
+''   HS-LOAD: skipped switched=0 err=<code> spi_hz=<Hz>          not in high speed; nothing was written there
+''   HS-LOAD: begin spi_hz=<Hz> region_lba=<n> region_sectors=<n> nonce=$xxxxxxxx
+''   HS-LOAD: progress phase=<name> done=<n> of=<n>              every PROGRESS_CHUNKS commands
+''   HS-LOAD: phase=<name> sectors=<n> errors=<n> first_err=<code> mismatch_sectors=<n> hz=<Hz> clock_dropped=<0|1>
+''                                                                six lines; a phase not run ends in skipped=<error-limit|wedged>
 ''   HS-LOAD: summary written=<n> read=<n> bytes_compared=<n> mismatch_sectors=<n> mismatch_bytes=<n>
 ''   HS-LOAD: first_mismatch lba=<n> offset=<n> errors=<n> first_err=<code>   -1 -1 when none
 ''   HS-LOAD: multiblock write_runs=<n> write_observed=<n> read_runs=<n> read_observed=<n>   multi-block calls that
 ''                                          returned SUCCESS, and those whose block count the driver recorded
-''   HS-LOAD: clock start_hz=<Hz> end_hz=<Hz> active_end=<0|1>
+''   HS-LOAD: clock start_hz=<Hz> end_hz=<Hz> active_end=<0|1> min_hz=<Hz> max_hz=<Hz> clock_dropped=<0|1>
+''   HS-LOAD: retries crc_mismatch=<n> read_retry=<n> write_retry=<n>   change over the six phases
 ''   HS-LOAD: returned spi_hz=<Hz> active=<0|1>
+''   HS-LOAD: default_reread mismatch_sectors=<n> errors=<n>      the region read again at the default rate
+''   HS-LOAD: known_answer write=<code> read=<code> mismatch_bytes=<n>
 ''   HS-LOAD: closed close=<code> delete=<code> unmount=<code> stop=<code>   close and delete 0 when no file was open
 ''   instrument ok | instrument BROKEN: <reason>
 ''
 '' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
-'' program asks for; the pattern generator gives distinct sectors; the comparator reports a
-'' planted one-byte difference at its offset and reports none on an exact copy; the scratch file
-'' was found; the high-speed clock was above the default rate when the load began and, unless
-'' an I/O error explains it, still was when it ended; no machine line reached the buffer cap; the
-'' driver recorded every multi-block call that returned SUCCESS; and the counts agree (every sector
-'' asked for was written and read when no error was returned, and every sector read was compared).
+'' program asks for; the build is the five declared tiers; the pattern generator gives distinct
+'' sectors and its complement differs from it; the comparator reports a planted one-byte
+'' difference at offsets 0, 300 and 511, a planted two-byte difference as two, and none on an exact
+'' copy; the scratch file was made, found and has the chain the region needs; the pre-fill read
+'' back as written at the default rate and no sector held its expected pattern before the load;
+'' the high-speed clock was above the default rate when the load began; the clock returned to the
+'' default rate; no machine line reached the buffer cap; the driver recorded every multi-block
+'' call that returned SUCCESS; the counts agree (every sector asked for was written and read when
+'' no error was returned, and every sector read was compared); and one known-answer sector, written
+'' and read through the card at the end, comes back as the bytes a separate formula gives.
 ''
 '' =================================================================================================
 
@@ -94,8 +142,6 @@ CON
     DEBUG_MASK      = 0
     DEBUG_BAUD      = 2_000_000
 
-    NEVER_FORMAT_PSN = $0000_0E2F
-
     ' The scratch region: the first SINGLE_SECTORS are moved one block per command, the rest in runs.
     SINGLE_SECTORS  = 128
     MULTI_SECTORS   = 256
@@ -105,43 +151,85 @@ CON
     CHUNK_BYTES     = CHUNK_SECTORS * 512
     READ_TOTAL      = REGION_SECTORS * 2                        ' every sector is read once by each command kind
 
-    ' A card that fails every transfer would cost its timeout each time; a phase stops at this many errors.
+    ' A card that fails every transfer would cost its timeout each time; the phases stop at this many errors in all.
     ERR_LIMIT       = 8
+    ' A progress line after this many commands in a phase, so the log keeps growing for the runner's silence watchdog.
+    PROGRESS_CHUNKS = 16
 
     NO_HANDLE       = -1
 
     DEFAULT_HZ      = 25_000_000
     ROOT_SCAN_SECTORS = 8
-    PATTERN_SALT    = $5EED_1234
     CONTROL_LBA     = $0012_3456
     PROBE_BASE_LBA  = $0010_0000
 
-    KEYBUF_LEN      = 256
+    FAT_ENTRY_MASK  = $0FFF_FFFF
+    FAT_EOC_MIN     = $0FFF_FFF8
 
+    KEYBUF_LEN      = 256
+    BUILD_LEN       = 96
+
+' Exactly the tiers this arm uses, and not SD_INCLUDE_ALL: ALL carries DEBUG, whose statements sit
+' inside the driver's timed read windows. RAW is the raw-sector calls, REGISTERS the CID and (with
+' SPEED) the switch, SPEED the negotiation and the clock, HEALTH the retry counters and the multi-block
+' records, DEFRAG the contiguous create.
 #ifdef __SPINTOOLS__
-#define SD_INCLUDE_ALL
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEFRAG
 #elseifdef __FLEXSPIN__
-#define SD_INCLUDE_ALL
-#pragma exportdef SD_INCLUDE_ALL
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_SPEED
+#define SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEFRAG
+#pragma exportdef SD_INCLUDE_DEFRAG
 #else
-#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_DEFRAG
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"
+    cards : "isp_rt_cards"                                      ' the write gate: neverFormat() refuses a card that must never be written
 
 DAT
 
     keyBuf        BYTE    0[KEYBUF_LEN]
+    buildBuf      BYTE    0[BUILD_LEN]
     wbuf          BYTE    0[CHUNK_BYTES]
     rbuf          BYTE    0[CHUNK_BYTES]
     expBuf        BYTE    0[512]
     dirBuf        BYTE    0[512]
+    fatBuf        BYTE    0[512]
     sums          LONG    0[REGION_SECTORS]
 
     scratchName   BYTE    "HSLOAD.BIN", 0
     scratchShort  BYTE    "HSLOAD  BIN"                         ' the 8.3 directory form, 11 bytes
+
+    ' The run's nonce, mixed into every pattern.
+    runSalt       LONG    0
+
+    scratchHandle LONG    -1                                    ' the open scratch file, NO_HANDLE when none
+    cardSecs      LONG    0                                     ' the card's size in sectors
+
+    ' The geometry, from the raw MBR and boot sector.
+    geoVbr        LONG    0
+    geoSpc        LONG    0
+    geoFatStart   LONG    0
+    geoDataStart  LONG    0
+    geoRootClus   LONG    0
+    geoChainClus  LONG    0
 
     ' The run's counters.
     nWritten      LONG    0
@@ -153,14 +241,35 @@ DAT
     firstMisOff   LONG    -1
     errCount      LONG    0
     firstErrCode  LONG    0
+    bWedged       LONG    0                                     ' E_CARD_WEDGED was returned: the later phases are not run
+    zeroWritten   LONG    0                                     ' sectors in write calls that returned SUCCESS
+    partialWritten LONG   0                                     ' sectors the driver counted in write calls that did not
     multiWriteRuns LONG   0                                     ' CMD25 calls that returned SUCCESS
     multiWriteSeen LONG   0                                     ' ... of which the driver recorded the run's block count
     multiReadRuns LONG    0                                     ' CMD18 calls that returned SUCCESS
     multiReadSeen LONG    0                                     ' ... of which the driver recorded the run's block count
+    refusedNotZero LONG   0                                     ' refused reads after which the CMD18 record did not read 0
     phaseOk       LONG    0
     phaseErr      LONG    0
     phaseFirstErr LONG    0
     phaseMis      LONG    0
+
+    ' The clock, sampled before the first phase and after each.
+    hzDefault     LONG    0
+    hzStart       LONG    0
+    phaseHz       LONG    0
+    phaseDropped  LONG    0
+    minHz         LONG    $7FFF_FFFF
+    maxHz         LONG    0
+    clockDropped  LONG    0
+
+    ' The default-rate passes.
+    preOk         LONG    0
+    preExpected   LONG    0
+    preOther      LONG    0
+    preErrors     LONG    0
+    rereadMis     LONG    0
+    rereadErr     LONG    0
 
     ' The verdict: the first reason found wins.
     brokenText    LONG    0
@@ -170,6 +279,8 @@ DAT
 
 
 PUB go()
+
+    runSalt := getrnd()
 
     emitClockLine()
 
@@ -241,11 +352,69 @@ PRI emitClockLine()
     emitRow()
 
 
-PRI fillPattern(p_buf, lba) | state, idx
-' One sector's pattern, from its LBA: a xorshift stream seeded by the LBA, with the LBA itself
-' and its complement in the first two longs.
+PRI appendTier(p_name) | len
+' Add a tier name to buildBuf, after a "+" when it is not the first.
 
-    state := ((lba * $9E37_79B1) ^ PATTERN_SALT) | 1
+    len := strsize(@buildBuf)
+    if len > 0
+        buildBuf[len++] := "+"
+    bytemove(@buildBuf + len, p_name, strsize(p_name) + 1)
+
+
+PRI nameBuild(mask)
+' buildBuf: the tiers the driver reports linked, in its own bit order, or "core".
+
+    buildBuf[0] := 0
+    if mask & sd.SD_FEAT_ASYNC
+        appendTier(@"async")
+    if mask & sd.SD_FEAT_DEFRAG
+        appendTier(@"defrag")
+    if mask & sd.SD_FEAT_RAW
+        appendTier(@"raw")
+    if mask & sd.SD_FEAT_REGISTERS
+        appendTier(@"registers")
+    if mask & sd.SD_FEAT_SPEED
+        appendTier(@"speed")
+    if mask & sd.SD_FEAT_HEALTH
+        appendTier(@"health")
+    if mask & sd.SD_FEAT_DEBUG
+        appendTier(@"debug")
+    if mask & sd.SD_FEAT_INSTRUMENT
+        appendTier(@"instrument")
+    if mask & sd.SD_FEAT_TEST_HOOKS
+        appendTier(@"test_hooks")
+    if mask & sd.SD_FEAT_STACK_CHECK
+        appendTier(@"stack_check")
+    if strsize(@buildBuf) == 0
+        appendTier(@"core")
+
+
+PRI refusalReason(p_cid) : p_text | idx, bAllZero
+' Why neverFormat() refused this CID, as a machine token.
+
+    bAllZero := TRUE
+    repeat idx from 0 to 15
+        if BYTE[p_cid][idx] <> 0
+            bAllZero := FALSE
+            quit
+
+    if bAllZero
+        p_text := @"unread"
+    elseif not cards.cidValid(p_cid)
+        p_text := @"bad-crc"
+    elseif cards.degenerateCid(p_cid)
+        p_text := @"degenerate"
+    elseif cards.findCard(p_cid) <> cards.CARD_UNKNOWN
+        p_text := @"never-format-row"
+    else
+        p_text := @"near-miss"
+
+
+PRI fillPattern(p_buf, lba) | state, idx
+' One sector's pattern, from its LBA and the run's nonce: a xorshift stream seeded by both, with
+' the LBA itself and its complement in the first two longs.
+
+    state := ((lba * $9E37_79B1) ^ runSalt) | 1
     repeat idx from 0 to 127
         state ^= state << 13
         state ^= state >> 17
@@ -253,6 +422,14 @@ PRI fillPattern(p_buf, lba) | state, idx
         LONG[p_buf][idx] := state
     LONG[p_buf][0] := lba
     LONG[p_buf][1] := !lba
+
+
+PRI fillComplement(p_buf, lba) | idx
+' One sector's pattern with every bit inverted.
+
+    fillPattern(p_buf, lba)
+    repeat idx from 0 to 127
+        LONG[p_buf][idx] := !LONG[p_buf][idx]
 
 
 PRI foldSector(p_buf) : sum | idx
@@ -276,13 +453,16 @@ PRI patternsDistinct(baseLba) : bDistinct | idx, jdx
                     bDistinct := FALSE
 
 
-PRI diffSector(p_buf, lba) : misCount, firstOff | idx
-' Compare one sector, byte by byte, with the pattern for its LBA.
+PRI diffAgainst(p_buf, lba, bComplement) : misCount, firstOff | idx
+' Compare one sector, byte by byte, with the pattern for its LBA, or with its complement.
 '
 ' @returns misCount - bytes that differ
 ' @returns firstOff - offset of the first one, -1 when none
 
-    fillPattern(@expBuf, lba)
+    if bComplement
+        fillComplement(@expBuf, lba)
+    else
+        fillPattern(@expBuf, lba)
     misCount := 0
     firstOff := -1
     repeat idx from 0 to 511
@@ -292,13 +472,26 @@ PRI diffSector(p_buf, lba) : misCount, firstOff | idx
             misCount++
 
 
+PRI diffSector(p_buf, lba) : misCount, firstOff
+' Compare one sector with the pattern for its LBA.
+
+    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
+
+
 PRI comparatorWorks() : bWorks | misCount, firstOff
-' The comparator against known answers: an exact copy differs nowhere, and a planted change
-' of the first and of the last byte is found, once, at its own offset.
+' The comparator against known answers: an exact copy differs nowhere; a planted change of one
+' byte at the first offset, at 300 and at the last is found once, at its own offset; two changed
+' bytes are counted as two and the first is the one named; and the complement is told from the
+' pattern.
 
     fillPattern(@wbuf, CONTROL_LBA)
     misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
     bWorks := (misCount == 0) and (firstOff == -1)
+
+    wbuf[0] ^= $FF
+    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 0)
+    wbuf[0] ^= $FF
 
     wbuf[300] ^= $FF
     misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
@@ -309,6 +502,19 @@ PRI comparatorWorks() : bWorks | misCount, firstOff
     misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
     bWorks := bWorks and (misCount == 1) and (firstOff == 511)
     wbuf[511] ^= $01
+
+    wbuf[10] ^= $01
+    wbuf[400] ^= $80
+    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 2) and (firstOff == 10)
+    wbuf[10] ^= $01
+    wbuf[400] ^= $80
+
+    fillComplement(@wbuf, CONTROL_LBA)
+    misCount, firstOff := diffAgainst(@wbuf, CONTROL_LBA, TRUE)
+    bWorks := bWorks and (misCount == 0)
+    misCount, firstOff := diffAgainst(@wbuf, CONTROL_LBA, FALSE)
+    bWorks := bWorks and (misCount > 0)
 
 
 PRI checkSector(p_buf, lba) | misCount, firstOff
@@ -329,24 +535,56 @@ PRI noteError(code)
 
     errCount++
     phaseErr++
+    if code == sd.E_CARD_WEDGED
+        bWedged := TRUE
     if firstErrCode == 0
         firstErrCode := code
     if phaseFirstErr == 0
         phaseFirstErr := code
 
 
-PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got, kdx
+PRI sampleClock() | bActive
+' The clock and the high-speed flag now. A rate other than the one the load began at, or no
+' high speed, is a drop; the lowest and highest rates seen are kept.
+
+    phaseHz := sd.getSPIFrequency()
+    bActive := sd.isHighSpeedActive()
+    phaseDropped := 0
+    if (phaseHz <> hzStart) or (not bActive)
+        phaseDropped := 1
+        clockDropped := 1
+    if phaseHz < minHz
+        minHz := phaseHz
+    if phaseHz > maxHz
+        maxHz := phaseHz
+
+
+PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got, kdx, chunkNo, p_why
 ' One pass over count sectors from firstLba, one command per sector or per run of CHUNK_SECTORS.
 ' A write pass fills each run with the patterns; a read pass clears the buffer first, so a
-' transfer that leaves it alone cannot match, and compares every sector that was returned.
+' transfer that leaves it alone cannot match, and compares every sector that was returned. A
+' multi-block read is preceded by a read the driver must refuse, which clears its CMD18 record, so
+' the count read afterwards is this call's own. The pass is not run once the error budget is spent
+' or the card is wedged.
 
     phaseOk := 0
     phaseErr := 0
     phaseFirstErr := 0
     phaseMis := 0
 
+    if errCount >= ERR_LIMIT or bWedged
+        p_why := @"error-limit"
+        if bWedged
+            p_why := @"wedged"
+        sampleClock()
+        fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: phase=%s sectors=0 errors=0 first_err=0 mismatch_sectors=0 hz=%d clock_dropped=%d skipped=%s", ...
+            p_name, phaseHz, phaseDropped, p_why)
+        emitRow()
+        return
+
     done := 0
-    repeat while done < count and phaseErr < ERR_LIMIT
+    chunkNo := 0
+    repeat while done < count and errCount < ERR_LIMIT and not bWedged
         if bMulti
             chunk := count - done
             if chunk > CHUNK_SECTORS
@@ -362,7 +600,9 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := chunk
                 if status <> 0
                     got := sd.lastRawSectorCount()
+                    partialWritten += got
                 else
+                    zeroWritten += chunk
                     multiWriteRuns++
                     if sd.getLastCMD25SectorsWritten() == chunk
                         multiWriteSeen++
@@ -371,11 +611,16 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := 1
                 if status <> 0
                     got := 0
+                else
+                    zeroWritten++
             nWritten += got
             phaseOk += got
         else
             bytefill(@rbuf, 0, chunk * 512)
             if bMulti
+                sd.readSectorsRaw(cardSecs, 1, @rbuf)                               ' refused: past the last sector, and it clears the CMD18 record
+                if sd.getLastCMD18SectorsRead() <> 0
+                    refusedNotZero++
                 status := sd.readSectorsRaw(firstLba + done, chunk, @rbuf)
                 got := chunk
                 if status <> 0
@@ -398,9 +643,14 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
         if status <> 0
             noteError(status)
         done += chunk
+        chunkNo++
+        if chunkNo // PROGRESS_CHUNKS == 0 and done < count
+            fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: progress phase=%s done=%d of=%d", p_name, done, count)
+            emitRow()
 
-    fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"HS-LOAD: phase=%s sectors=%d errors=%d first_err=%d mismatch_sectors=%d", ...
-        p_name, phaseOk, phaseErr, phaseFirstErr, phaseMis)
+    sampleClock()
+    fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"HS-LOAD: phase=%s sectors=%d errors=%d first_err=%d mismatch_sectors=%d hz=%d clock_dropped=%d", ...
+        p_name, phaseOk, phaseErr, phaseFirstErr, phaseMis, phaseHz, phaseDropped)
     emitRow()
 
 
@@ -414,14 +664,69 @@ PRI memEqual(p_a, p_b, byteCnt) : bEqual | idx
             quit
 
 
-PRI locateScratch(secPerClus, cardSectors) : lba | rootSec, dataSec, scan, secIdx, entIdx, off, clus
-' First sector of the scratch file's cluster chain, found from its entry in the root directory,
-' or -1. The region is accepted only when it lies in the data region and inside the card.
+PRI bootSectorOk(p_sec) : bOk
+' TRUE when the sector at p_sec looks like a FAT32 boot sector: signature, 512-byte sectors, a
+' power-of-two cluster size, reserved sectors, one or two FATs, a FAT length, a root cluster, and
+' the "FAT32" type text.
 
-    lba := -1
-    rootSec := sd.debugGetRootSec()
-    dataSec := sd.debugGetDataSec()
-    scan := secPerClus
+    bOk := FALSE
+    if WORD[p_sec][255] <> $AA55
+        return
+    if WORD[p_sec + 11] <> 512
+        return
+    if BYTE[p_sec][13] < 1 or BYTE[p_sec][13] > 128 or (BYTE[p_sec][13] & (BYTE[p_sec][13] - 1)) <> 0
+        return
+    if WORD[p_sec + 14] < 1
+        return
+    if BYTE[p_sec][16] < 1 or BYTE[p_sec][16] > 2
+        return
+    if LONG[p_sec + 36] < 1
+        return
+    if LONG[p_sec + 44] < 2
+        return
+    if not memEqual(p_sec + 82, @"FAT32", 5)
+        return
+    bOk := TRUE
+
+
+PRI readGeometry() : p_fail | partType
+' The volume's geometry from raw reads of sector 0 and the boot sector it names: sector 0 is a
+' boot sector itself, or an MBR whose first partition (type $0B or $0C) names one. Fills the geo
+' values. Returns 0, or a pointer to the reason it could not be read.
+
+    p_fail := 0
+    if sd.readSectorRaw(0, @dirBuf) <> 0
+        return @"sector 0 not read"
+    if WORD[@dirBuf + 510] <> $AA55
+        return @"sector 0 has no boot signature"
+
+    if bootSectorOk(@dirBuf)
+        geoVbr := 0
+    else
+        partType := BYTE[@dirBuf + 446 + 4]
+        if partType <> $0B and partType <> $0C
+            return @"sector 0 is neither a FAT32 boot sector nor an MBR with a FAT32 partition"
+        geoVbr := LONG[@dirBuf + 446 + 8]
+        if geoVbr < 1
+            return @"the FAT32 partition starts at sector 0"
+        if sd.readSectorRaw(geoVbr, @dirBuf) <> 0
+            return @"boot sector not read"
+        if not bootSectorOk(@dirBuf)
+            return @"the partition's first sector is not a FAT32 boot sector"
+
+    geoSpc := BYTE[@dirBuf + 13]
+    geoFatStart := geoVbr + WORD[@dirBuf + 14]
+    geoDataStart := geoFatStart + BYTE[@dirBuf + 16] * LONG[@dirBuf + 36]
+    geoRootClus := LONG[@dirBuf + 44]
+
+
+PRI locateScratch() : clus | rootSec, scan, secIdx, entIdx, off
+' The scratch file's first cluster, from its entry in the root directory, or -1. The root
+' directory's first sectors are read raw, from the geometry.
+
+    clus := -1
+    rootSec := geoDataStart + (geoRootClus - 2) * geoSpc
+    scan := geoSpc
     if scan > ROOT_SCAN_SECTORS
         scan := ROOT_SCAN_SECTORS
 
@@ -434,14 +739,228 @@ PRI locateScratch(secPerClus, cardSectors) : lba | rootSec, dataSec, scan, secId
                 return
             if memEqual(@dirBuf + off, @scratchShort, 11)
                 clus := (WORD[@dirBuf + off + 20] << 16) | WORD[@dirBuf + off + 26]
-                if clus >= 2
-                    lba := dataSec + (clus - 2) * secPerClus
-                    if lba < dataSec or lba + REGION_SECTORS > cardSectors
-                        lba := -1
                 return
 
 
-PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd, activeEnd, handle, wrote, syncStatus, base, secPerClus, cardSectors, backHz, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag
+PRI checkChain(firstClus) : p_fail | need, idx, clus, link, loaded, fatSec
+' Walk the file's chain in the raw FAT. It must reach ceil(REGION_SECTORS / sectors-per-cluster)
+' clusters, the first at cluster 3 or above, each linked to the next one, none the root cluster.
+' Returns 0, or a pointer to the reason.
+
+    p_fail := 0
+    need := (REGION_SECTORS + geoSpc - 1) / geoSpc
+    geoChainClus := need
+    if firstClus < 3
+        return @"the scratch file's first cluster is below 3"
+
+    loaded := -1
+    repeat idx from 0 to need - 1
+        clus := firstClus + idx
+        if clus == geoRootClus
+            return @"the scratch file's chain reaches the root cluster"
+        fatSec := geoFatStart + (clus >> 7)
+        if fatSec <> loaded
+            if sd.readSectorRaw(fatSec, @fatBuf) <> 0
+                return @"a FAT sector of the scratch chain was not read"
+            loaded := fatSec
+        link := LONG[@fatBuf][clus & 127] & FAT_ENTRY_MASK
+        if idx < need - 1
+            if link <> clus + 1
+                return @"the scratch file's chain is not consecutive"
+        elseif link <> clus + 1 and link < FAT_EOC_MIN
+            return @"the scratch file's chain ends in a free, bad or stray link"
+
+
+PRI prefillRegion(base) | done, chunk, kdx, status, got, kind, nSectors
+' Write the region's complement at the default rate, then read it back. A sector that reads as
+' its complement is as it should be; one that reads as the pattern the load will write is a fault
+' in the instrument (nothing wrote it); anything else is counted. A command that returns an error
+' is counted in preErrors.
+
+    preOk := 0
+    preExpected := 0
+    preOther := 0
+    preErrors := 0
+
+    done := 0
+    repeat while done < REGION_SECTORS
+        chunk := CHUNK_SECTORS
+        repeat kdx from 0 to chunk - 1
+            fillComplement(@wbuf + kdx * 512, base + done + kdx)
+        status := sd.writeSectorsRaw(base + done, chunk, @wbuf)
+        if status <> 0
+            preErrors++
+        done += chunk
+
+    nSectors := 0
+    done := 0
+    repeat while done < REGION_SECTORS
+        chunk := CHUNK_SECTORS
+        bytefill(@rbuf, 0, CHUNK_BYTES)
+        status := sd.readSectorsRaw(base + done, chunk, @rbuf)
+        got := chunk
+        if status <> 0
+            preErrors++
+            got := sd.lastRawSectorCount()
+        nSectors += got
+        if got > 0
+            repeat kdx from 0 to got - 1
+                kind := classifyPrefill(@rbuf + kdx * 512, base + done + kdx)
+                case kind
+                    0: preOk++
+                    1: preExpected++
+                    other: preOther++
+        done += chunk
+
+    fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"HS-LOAD: prefill sectors=%d complement_ok=%d expected_match=%d other=%d errors=%d", ...
+        nSectors, preOk, preExpected, preOther, preErrors)
+    emitRow()
+
+
+PRI classifyPrefill(p_buf, lba) : kind | misCount, firstOff
+' 0 when the sector is its complement, 1 when it is the pattern, 2 when it is neither.
+
+    misCount, firstOff := diffAgainst(p_buf, lba, TRUE)
+    if misCount == 0
+        return 0
+    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
+    if misCount == 0
+        return 1
+    return 2
+
+
+PRI rereadRegion(base) | done, chunk, status, got, kdx, misCount, firstOff
+' Read the whole region once at the default rate and count the sectors that are not the pattern
+' written. Sectors a read did not return are not compared, and the command is counted as an error.
+
+    rereadMis := 0
+    rereadErr := 0
+    done := 0
+    repeat while done < REGION_SECTORS
+        chunk := CHUNK_SECTORS
+        bytefill(@rbuf, 0, CHUNK_BYTES)
+        status := sd.readSectorsRaw(base + done, chunk, @rbuf)
+        got := chunk
+        if status <> 0
+            rereadErr++
+            got := sd.lastRawSectorCount()
+        if got > 0
+            repeat kdx from 0 to got - 1
+                misCount, firstOff := diffSector(@rbuf + kdx * 512, base + done + kdx)
+                if misCount > 0
+                    rereadMis++
+        done += chunk
+
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: default_reread mismatch_sectors=%d errors=%d", rereadMis, rereadErr)
+    emitRow()
+
+
+PRI knownAnswer(lba) | wst, rst, idx, bad
+' One sector with bytes from a formula that shares no code with the pattern generator or the
+' comparator, written and read back through the card and checked against the same formula. A
+' difference with both transfers returned is the instrument's.
+
+    repeat idx from 0 to 511
+        wbuf[idx] := (idx * 37 + 11) & $FF
+    wst := sd.writeSectorRaw(lba, @wbuf)
+    bytefill(@rbuf, 0, 512)
+    rst := sd.readSectorRaw(lba, @rbuf)
+    bad := 0
+    if wst == 0 and rst == 0
+        repeat idx from 0 to 511
+            if rbuf[idx] <> ((idx * 37 + 11) & $FF)
+                bad++
+        if bad > 0
+            setBrokenValue(@"the known-answer sector read back different bytes, count", bad)
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: known_answer write=%d read=%d mismatch_bytes=%d", wst, rst, bad)
+    emitRow()
+
+
+PRI buildIsDeclared(mask) : bOk
+' TRUE when the driver was built with the five tiers this arm declares and no other.
+
+    bOk := mask == (sd.SD_FEAT_RAW | sd.SD_FEAT_REGISTERS | sd.SD_FEAT_SPEED | sd.SD_FEAT_HEALTH | sd.SD_FEAT_DEFRAG)
+
+
+PRI emitScratchFailure(handle, wrote, syncStatus)
+
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: scratch create=%d write=%d sync=%d", handle, wrote, syncStatus)
+    emitRow()
+
+
+PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p_fail
+' Everything that is settled at the default rate: the scratch file made, synced and found, the
+' geometry read raw, the chain checked, the region pre-filled. Returns the region's first LBA, or -1
+' with the instrument marked BROKEN. The file's handle is left in scratchHandle.
+
+    base := -1
+    scratchHandle := NO_HANDLE
+
+    handle := sd.createFileContiguous(@scratchName, REGION_BYTES)
+    if handle == sd.E_FILE_EXISTS
+        setBrokenValue(@"HSLOAD.BIN already exists and is left alone, create status", handle)
+        return
+    if handle < 0
+        emitScratchFailure(handle, 0, 0)
+        setBrokenValue(@"scratch file not created, status", handle)
+        return
+    scratchHandle := handle
+
+    bytefill(@wbuf, 0, 512)
+    wrote := sd.writeHandle(handle, @wbuf, 512)
+    syncStatus := sd.syncHandle(handle)
+    if wrote <> 512 or syncStatus <> 0
+        emitScratchFailure(handle, wrote, syncStatus)
+        if syncStatus <> 0
+            setBrokenValue(@"scratch file sync failed, status", syncStatus)
+        else
+            setBrokenValue(@"scratch file write failed, bytes", wrote)
+        return
+
+    p_fail := readGeometry()
+    if p_fail <> 0
+        setBroken(p_fail)
+        return
+    if geoSpc <> sd.sectorsPerCluster()
+        setBrokenValue(@"sectors per cluster read raw differ from the driver's, raw", geoSpc)
+        return
+
+    firstClus := locateScratch()
+    if firstClus < 0
+        setBroken(@"scratch file not located")
+        return
+    p_fail := checkChain(firstClus)
+    if p_fail <> 0
+        setBroken(p_fail)
+        return
+
+    base := geoDataStart + (firstClus - 2) * geoSpc
+    fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"HS-LOAD: geometry vbr=%d spc=%d fat_start=%d data_start=%d root_cluster=%d first_cluster=%d chain_clusters=%d", ...
+        geoVbr, geoSpc, geoFatStart, geoDataStart, geoRootClus, firstClus, geoChainClus)
+    emitRow()
+    if base < geoDataStart or base + REGION_SECTORS > cardSectors
+        setBrokenValue(@"scratch region is outside the data region or the card, region_lba", base)
+        base := -1
+        return
+
+    if not patternsDistinct(base)
+        setBroken(@"pattern generator repeats a sector in the scratch region")
+        base := -1
+        return
+
+    prefillRegion(base)
+    if preErrors > 0
+        setBrokenValue(@"pre-fill at the default rate returned errors, count", preErrors)
+        base := -1
+    elseif preExpected > 0
+        setBrokenValue(@"sectors held the load's pattern before it was written, count", preExpected)
+        base := -1
+    elseif preOk <> REGION_SECTORS
+        setBrokenValue(@"pre-fill did not read back as written, sectors not complement", REGION_SECTORS - preOk)
+        base := -1
+
+
+PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEnd, base, cardSectors, backHz, backActive, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag, mask, crc0, retry0, wretry0, crcD, retryD, wretryD
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -449,18 +968,28 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
         sd.stop()
         return
 
+    bytefill(@cid, 0, 16)                                       ' an unread register is a zeroed one, which neverFormat() refuses
     status := sd.readCIDRaw(@cid)
     if status <> 0
         setBrokenValue(@"CID not read, status", status)
         sd.stop()
         return
 
+    mask := sd.compiledFeatures()
+    nameBuild(mask)
     psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
-    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD: psn=$%.8x", psn)
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CARD: psn=$%.8x build=%s", psn, @buildBuf)
     emitRow()
 
-    if psn == NEVER_FORMAT_PSN
-        setBroken(@"refused, never-format card")
+    if cards.neverFormat(@cid)
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD-REFUSED: reason=%s", refusalReason(@cid))
+        emitRow()
+        setBroken(@"refused, a card that must never be written")
+        sd.stop()
+        return
+
+    if not buildIsDeclared(mask)
+        setBrokenValue(@"the driver is not built with the declared tiers, feature mask", mask)
         sd.stop()
         return
 
@@ -470,6 +999,20 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
         sd.stop()
         return
 
+    hzDefault := sd.getSPIFrequency()
+    if sd.isHighSpeedActive()
+        setBrokenValue(@"the volume mounted in high speed, spi_hz", hzDefault)
+        closeDown()
+        return
+
+    cardSectors := sd.cardSizeSectors()
+    cardSecs := cardSectors
+    base := prepareScratch(cardSectors)
+    if base < 0
+        closeDown()
+        return
+
+    ' High speed is asked for only now, with the volume known and the region pre-filled.
     hsOk     := sd.attemptHighSpeed()
     hsErr    := sd.ERROR()
     hsActive := sd.isHighSpeedActive()
@@ -487,49 +1030,22 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
     if hsOkFlag == 0 or hsActiveFlag == 0
         fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: skipped switched=0 err=%d spi_hz=%d", hsErr, hzStart)
         emitRow()
-        closeDown(NO_HANDLE)
+        closeDown()
         return
 
     if hzStart <= DEFAULT_HZ
         setBrokenValue(@"high-speed clock is not above the default rate, spi_hz", hzStart)
-        closeDown(NO_HANDLE)
+        closeDown()
         return
 
-    secPerClus := sd.sectorsPerCluster()
-    cardSectors := sd.cardSizeSectors()
-
-    ' The scratch file: a contiguous chain reserved for the region, held open so the chain stays
-    ' allocated, and given one block of data so its directory entry names the first cluster.
-    sd.deleteFile(@scratchName)
-    handle := sd.createFileContiguous(@scratchName, REGION_BYTES)
-    if handle < 0
-        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: scratch create=%d write=%d sync=%d", handle, 0, 0)
-        emitRow()
-        closeDown(NO_HANDLE)
-        return
-
-    fillPattern(@wbuf, 0)
-    wrote := sd.writeHandle(handle, @wbuf, 512)
-    syncStatus := sd.syncHandle(handle)
-    if wrote <> 512 or syncStatus <> 0
-        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: scratch create=%d write=%d sync=%d", handle, wrote, syncStatus)
-        emitRow()
-        closeDown(handle)
-        return
-
-    base := locateScratch(secPerClus, cardSectors)
-    if base < 0
-        setBroken(@"scratch file not located")
-        closeDown(handle)
-        return
-
-    if not patternsDistinct(base)
-        setBroken(@"pattern generator repeats a sector in the scratch region")
-        closeDown(handle)
-        return
-
-    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: begin spi_hz=%d region_lba=%d region_sectors=%d", hzStart, base, REGION_SECTORS)
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: begin spi_hz=%d region_lba=%d region_sectors=%d nonce=$%.8x", ...
+        hzStart, base, REGION_SECTORS, runSalt)
     emitRow()
+
+    sampleClock()
+    crc0 := sd.getCRCMismatchCount()
+    retry0 := sd.getCRCRetryCount()
+    wretry0 := sd.getWriteCRCRetryCount()
 
     runPhase(@"single_write", base, SINGLE_SECTORS, FALSE, TRUE)
     runPhase(@"multi_write", base + SINGLE_SECTORS, MULTI_SECTORS, TRUE, TRUE)
@@ -538,6 +1054,9 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
     runPhase(@"xmulti_read", base, SINGLE_SECTORS, TRUE, FALSE)
     runPhase(@"xsingle_read", base + SINGLE_SECTORS, MULTI_SECTORS, FALSE, FALSE)
 
+    crcD := sd.getCRCMismatchCount() - crc0
+    retryD := sd.getCRCRetryCount() - retry0
+    wretryD := sd.getWriteCRCRetryCount() - wretry0
     hzEnd := sd.getSPIFrequency()
     activeEnd := sd.isHighSpeedActive()
     activeEndFlag := 0
@@ -553,50 +1072,62 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: multiblock write_runs=%d write_observed=%d read_runs=%d read_observed=%d", ...
         multiWriteRuns, multiWriteSeen, multiReadRuns, multiReadSeen)
     emitRow()
-    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: clock start_hz=%d end_hz=%d active_end=%d", ...
-        hzStart, hzEnd, activeEndFlag)
+    fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"HS-LOAD: clock start_hz=%d end_hz=%d active_end=%d min_hz=%d max_hz=%d clock_dropped=%d", ...
+        hzStart, hzEnd, activeEndFlag, minHz, maxHz, clockDropped)
+    emitRow()
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: retries crc_mismatch=%d read_retry=%d write_retry=%d", crcD, retryD, wretryD)
     emitRow()
 
     ' The self-check on what the run did, before the card is put back.
     if bytesCompared <> nRead * 512
         setBroken(@"bytes compared differ from sectors read")
+    if zeroWritten + partialWritten <> nWritten
+        setBroken(@"sectors written differ from the sum the write calls returned")
     if multiWriteSeen <> multiWriteRuns or multiReadSeen <> multiReadRuns
         setBroken(@"the driver did not record a multi-block call that returned SUCCESS")
+    if refusedNotZero > 0
+        setBrokenValue(@"a refused read did not clear the CMD18 record, times", refusedNotZero)
     if errCount == 0
         if multiWriteRuns == 0 or multiReadRuns == 0
             setBroken(@"no multi-block call ran")
-    if errCount == 0
         if nWritten <> REGION_SECTORS
             setBrokenValue(@"sectors written differ from sectors asked for with no error, written", nWritten)
         if nRead <> READ_TOTAL
             setBrokenValue(@"sectors read differ from sectors asked for with no error, read", nRead)
-        if activeEndFlag == 0 or hzEnd <> hzStart
-            setBrokenValue(@"clock left the high-speed rate with no error, end_hz", hzEnd)
 
-    ' Back to the default rate before the file is closed and the volume let go.
+    ' Back to the default rate: judged, then the region read again there.
     backHz := sd.setSPISpeed(DEFAULT_HZ)
+    backActive := sd.isHighSpeedActive()
     backActiveFlag := 0
-    if sd.isHighSpeedActive()
+    if backActive
         backActiveFlag := 1
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: returned spi_hz=%d active=%d", backHz, backActiveFlag)
     emitRow()
+    if backHz <= 0 or backHz > DEFAULT_HZ or backActive
+        setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
 
-    closeDown(handle)
+    rereadRegion(base)
+    knownAnswer(base)
+
+    closeDown()
 
 
-PRI closeDown(handle) | closeStatus, delStatus, umStatus, stStatus
-' Close the scratch file (when one is open), delete it, unmount, stop.
+PRI closeDown() | closeStatus, delStatus, umStatus, stStatus
+' Close the scratch file (when one is open), delete it, unmount, stop. A stop() that reports a
+' failure makes the instrument BROKEN.
 
     closeStatus := 0
     delStatus := 0
-    if handle >= 0
-        closeStatus := sd.closeFileHandle(handle)
+    if scratchHandle >= 0
+        closeStatus := sd.closeFileHandle(scratchHandle)
         delStatus := sd.deleteFile(@scratchName)
     umStatus := sd.unmount()
     stStatus := sd.stop()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: closed close=%d delete=%d unmount=%d stop=%d", ...
         closeStatus, delStatus, umStatus, stStatus)
     emitRow()
+    if stStatus < 0
+        setBrokenValue(@"stop() returned a failure, status", stStatus)
 
 
 CON { license }

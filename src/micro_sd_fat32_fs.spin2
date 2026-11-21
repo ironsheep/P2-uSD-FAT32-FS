@@ -471,6 +471,7 @@ CON ' command codes for worker cog
   CMD_ATTEMPT_HIGH_SPEED   = 83                                               ' Attempt 50 MHz high-speed: returns data0=boolean
   CMD_CHECK_HS_CAPABILITY  = 84                                               ' Check CMD6 high-speed support: returns data0=boolean
   CMD_SET_SPI_SPEED        = 85                                               ' Set SPI clock frequency: param0=target Hz, returns data0=actual Hz
+  CMD_READ_SWITCH_STATUS   = 96                                               ' Read the CMD6 mode-0 status block: param0=buffer ptr (64 bytes); switches nothing
 #endif
 
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -1555,7 +1556,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd23_verify                       BYTE    0                        ' Post-read verification byte: $FF=card stopped, other=still streaming
         last_cmd23_used                         BYTE    FALSE                    ' TRUE if CMD23 path was used for the last multi-block read
         cmd13_reliable                          BYTE    TRUE                     ' FALSE if CMD13 probe failed at init (default: enabled)
-        cmd23_supported                         BYTE    FALSE                    ' TRUE if card advertises CMD23 in SCR CMD_SUPPORT
+        cmd23_supported                         BYTE    FALSE                    ' TRUE if the SCR advertises CMD23 and a real CMD23 at init was answered R1 $00
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
         cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
@@ -2249,6 +2250,9 @@ DAT  ' ---- Singleton Control ----
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
         test_force_spi_ceiling_fail             BYTE    0                        ' Flag: make probeSpiCeiling RUN on any card and reject every sample, so the exhausted-ladder exit is reachable (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
+        test_force_register_r1                  LONG    -1                       ' Substitute R1 for a register read's command, so E_TIMEOUT and E_BAD_RESPONSE are reachable from a healthy card (-1 = disarmed)
+        test_force_register_r1_count            LONG    0                        ' How many more register-read attempts to substitute on
+        test_force_register_crc                 LONG    -1                       ' Exact value the received register CRC is replaced with, so a $0000/$FFFF placeholder is reachable (-1 = disarmed)
         test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
         test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
         test_force_ctrl_r1_call                 LONG    0                        ' Which control frame the substitution lands on: 1 = baseline, 2 = under checking, 3 = after the restore
@@ -5380,14 +5384,17 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' floor in storeSector() exists because a corrupted argument can send a coherent FAT
 '' sector to LBA 0 although no code path in the driver computes 0.
 ''
-'' TURNING IT OFF. setCommandCRCChecking(FALSE) is always honoured and holds until the
+'' TURNING IT OFF. setCommandCRCChecking(FALSE) is always honoured -- it returns SUCCESS even on
+'' a card that answers CMD59 with a fatal R1 bit, because checking is then off, the state
+'' asked for -- and holds until the
 '' next mount() or initCardOnly(), which re-apply the default above. Turning it off on a
 '' card that enforces gives up write-data protection: a wire error during a write is then
 '' stored silently instead of refused and re-sent.
 ''
 '' TURNING IT ON YOURSELF. Refused with E_NOT_SUPPORTED on a CW_NO_CMD_CRC card, rather
-'' than repeating the thing that broke it. Accepted on any other card -- including one
-'' the default left off. Before relying on the protection, check cardCapabilities() &
+'' than repeating the thing that broke it, and refused with E_NOT_SUPPORTED, leaving checking
+'' as it was, by a card that answers CMD59 with a fatal R1 bit. Accepted on any other card --
+'' including one the default left off. Before relying on the protection, check cardCapabilities() &
 '' CC_CRC_SUPPORTED: a card can take CMD59 and check nothing, which getCommandCRCProbe()
 '' reports as CRCP_NO_ENFORCE and which makes this call succeed while buying nothing. On
 '' a CW_NO_DATA_CRC card, whether the card checks write data correctly is unmeasured.
@@ -6254,6 +6261,33 @@ PUB checkHighSpeedCapability() : bCapable | status, data
     if status == SUCCESS
       bCapable := data                                  ' Same rule as readHandle: completed commands only
 
+PUB readSwitchStatusRaw(p_buf) : status
+'' Read the 64-byte CMD6 status block in check mode (mode 0, function group 1 query).
+'' Byte 13 bit 1 is the card's high-speed support, the bit checkHighSpeedCapability() reads;
+'' bytes 0-1 are the maximum current, bytes 12-13 the function group 1 support bits, byte 16
+'' bits [3:0] the function group 1 selection and byte 17 the data structure version.
+'' Routes through worker cog which owns the SPI pins.
+''
+'' Mode 0 only: the card is never switched, so its function selection and the clock stay as
+'' they were, and the capability answer kept for attemptHighSpeed() is not touched. The block's
+'' CRC-16 is checked and the read retried as readCIDRaw() describes, and the status is also
+'' left in ERROR(). A failed read may leave part of the block in the buffer: use no byte of it.
+''
+'' CMD6 is mandatory from Physical Layer version 1.10 on. An SD 1.0x card (SD_SPEC 0 in the
+'' SCR) refuses it, and the call then returns E_BAD_RESPONSE.
+''
+'' @param p_buf - Pointer to 64-byte buffer to receive the switch function status
+'' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
+''                   E_BAD_RESPONSE when the card refused CMD6 with an error R1 (an SD 1.0x card
+''                   does); E_CRC_ERROR when the CRC was wrong on every one of
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
+
+  status, _ := send_command(CMD_READ_SWITCH_STATUS, p_buf, 0, 0)
+  if status == SUCCESS
+    DEBUG[CH_HSPEED]("  [readSwitchStatusRaw] CMD6 status read successfully")
+  else
+    DEBUG[CH_HSPEED]("  [readSwitchStatusRaw] CMD6 status read FAILED")
+
 PUB setSPISpeed(freq) : actual_hz | status, data
 '' Set SPI clock frequency. Routes through worker cog which owns the SPI pins.
 '' SCK runs at the highest achievable frequency that does not exceed freq: the clock's
@@ -6482,6 +6516,17 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
   r1_resp := diag_write_r1
   data_resp := diag_write_dresp
   sector_num := diag_write_sector
+
+PUB getWriteBusyExpired() : bExpired
+'' Get whether a busy wait ran out in the last write. Every write clears the flag when it
+'' starts and reads it when it ends, so TRUE means one of that write's own busy waits
+'' reached its ceiling or was abandoned. A wait that is not a write's, such as the erase's
+'' or stop()'s, does not set it. It is the timeout's own record, where getWriteDiag() and
+'' getLastCMD25FailPath() report the path the call took.
+''
+'' @returns bExpired - TRUE when the last write's busy wait ran out, FALSE otherwise
+
+  bExpired := write_busy_expired <> 0
 
 PUB getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits
 '' Get what the single-block write's recovery ladder did. After the card refuses a block on
@@ -7124,7 +7169,9 @@ PUB getLastCMD23Verify() : verify_byte
 #ifdef SD_INCLUDE_HEALTH
 PUB getCmd23Supported() : bSupported
 '' Get whether the current card supports CMD23 (SET_BLOCK_COUNT).
-'' Determined from SCR CMD_SUPPORT field during init.
+'' Determined at init: the SCR's CMD_SUPPORT field must advertise CMD23, and a real CMD23 sent in
+'' SPI mode must then be answered R1 $00. A card that advertises CMD23 but refuses it in SPI mode
+'' reads FALSE.
 ''
 '' @returns bSupported - TRUE if CMD23 is available
 
@@ -8308,6 +8355,41 @@ PUB setTestForceRegisterCrcError(count)
 
   test_force_register_crc_error := (count > 0) ? count : 0
 
+PUB setTestForceRegisterR1(r1Value, count)
+'' Substitute the R1 a register read (CSD CMD9, CID CMD10, CMD6, SCR ACMD51, SD Status
+'' ACMD13) sees for the next `count` attempts. The substitute replaces the byte the card
+'' answered with, straight after the R1 wait ends and before it is judged:
+''   - an R1 with bit 7 set reads as no answer and the attempt reports E_TIMEOUT;
+''   - any other non-zero R1 (for example $04, illegal command) reports E_BAD_RESPONSE;
+''   - $00 lets the attempt go on to the data token.
+'' Each attempt consumes one count, and the application command's CMD55 prefix is not
+'' counted, so on ACMD51 and ACMD13 the substitution lands on the ACMD's own R1. A register
+'' read makes up to MAX_REG_CRC_ATTEMPTS attempts only on a CRC mismatch; a timeout or a bad
+'' R1 ends it at once, so count 1 is enough to reach either arm.
+''
+'' clearTestErrors() disarms it.
+''
+'' @param r1Value - The R1 byte to substitute
+'' @param count - Number of register-read attempts to substitute on (0 disarms)
+
+  test_force_register_r1 := r1Value & $FF
+  test_force_register_r1_count := (count > 0) ? count : 0
+
+PUB setTestForceRegisterCrcValue(crcValue)
+'' Replace the CRC the card sent after a register block with the exact value `crcValue`, on every
+'' register read until disarmed. Where setTestForceRegisterCrcError() always substitutes a
+'' value that is not a placeholder, this reaches the placeholder rule itself: $0000 and
+'' $FFFF are what a card that does not compute register CRCs sends, and are accepted without
+'' a comparison. Any other value is compared with the CRC-16 of the data and fails as
+'' E_CRC_ERROR unless it happens to match.
+''
+'' It is applied after setTestForceRegisterCrcError()'s corruption, so it decides the value
+'' when both are armed. clearTestErrors() disarms it.
+''
+'' @param crcValue - The 16-bit CRC to substitute (-1 disarms)
+
+  test_force_register_crc := (crcValue < 0) ? -1 : (crcValue & $FFFF)
+
 PUB setTestFailWriteAfter(writeIndex)
 '' Arm a failure on the nth subsequent writeSector() call, counting from the
 '' next one. Use this when the sector that must fail is not known in advance
@@ -8565,6 +8647,9 @@ PUB clearTestErrors()
   test_force_dresp := -1
   test_force_dresp_skip := 0
   test_force_register_crc_error := 0
+  test_force_register_r1 := -1
+  test_force_register_r1_count := 0
+  test_force_register_crc := -1
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
   test_force_ctrl_r1_call := 0
@@ -10575,6 +10660,11 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
       CMD_CHECK_HS_CAPABILITY:
         wk_data := do_check_hs_capability()
         wk_status := hs_query_error
+
+      CMD_READ_SWITCH_STATUS:
+        ' Check mode only ($00FFFFF1 switches nothing). It answers with its own status and
+        ' leaves hs_query_error alone, so it cannot change what a later capability query reports.
+        wk_status := issueCMD6($00FFFFF1, cmd_param0)
 
       CMD_SET_SPI_SPEED:
         ' A hand-set clock takes the card OUT of high-speed mode first. The CMD6
@@ -24616,14 +24706,19 @@ PRI do_set_cmd_crc(bEnable) : status | resp
 ' Called by the CMD_SET_CMD_CRC dispatch and by enableCrcByDefault() at init.
 '
 ' @param bEnable - Non-zero to turn the card's CRC checking on
-' @returns status - SUCCESS, E_TIMEOUT or E_NOT_SUPPORTED
+' @returns status - SUCCESS, E_TIMEOUT or E_NOT_SUPPORTED (an enable the card refused; a disable
+'                   the card refused is SUCCESS, with checking recorded off)
 ' @local resp - R1 response byte
 
   resp := cmd(CMD59, bEnable ? CMD59_CRC_ON : CMD59_CRC_OFF)
   if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
     status := E_TIMEOUT
   elseif resp & R1_FATAL_MASK
-    status := E_NOT_SUPPORTED
+    if bEnable
+      status := E_NOT_SUPPORTED
+    else
+      cmd_crc_on := FALSE                                                  ' a refused CMD59(0) leaves checking off, the state asked for
+      status := SUCCESS
   else
     cmd_crc_on := bEnable ? TRUE : FALSE
     status := SUCCESS
@@ -25277,6 +25372,15 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
     if (GETCT() - timeout) +>= clkfreq / 1000 * 1000    '  1s timeout
       quit
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: substitute the R1 this attempt saw, so the two failure arms below are
+  ' reachable from a healthy card.
+  if test_force_register_r1_count > 0
+    resp := test_force_register_r1
+    test_force_register_r1_count--
+    test_error_count++
+#endif
+
   if resp <> $00
     ' Either no R1 ever arrived (still $FF from the idle line) or the card reported an
     ' error in it. Those are different conditions with different remedies.
@@ -25312,6 +25416,10 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
         if recv_crc == $0000 OR recv_crc == $FFFF
           recv_crc := $1234
         test_force_register_crc_error--
+        test_error_count++
+      ' TEST HOOK: replace the received CRC with an exact value, on every attempt until disarmed.
+      if test_force_register_crc >= 0
+        recv_crc := test_force_register_crc & $FFFF
         test_error_count++
 #endif
 

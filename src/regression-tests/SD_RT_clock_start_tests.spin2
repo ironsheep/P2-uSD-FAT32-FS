@@ -194,11 +194,14 @@ OBJ
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
     cp    : "isp_rt_clockprobe"
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
 DAT
 
 tsTestFile4     BYTE    "TSTEST4.TXT", 0
 tsContent       BYTE    "Timestamp test data", 0
+cidBuf          BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
+cidBuf_guard    BYTE    0[16]
                 ALIGNL
 
 CON { suite declaration }
@@ -212,34 +215,49 @@ CON { suite declaration }
   ' transcript of a run on a card that runs everything. The user build (-D RT_USER_BUILD) has no
   ' worker queue block to read, so the four tests that hold the worker (14 to 17) are NOT RUN in it and
   ' are listed there, and the fixed checks are the other tests'. Test 18 holds the worker too and is
-  ' listed in every build.
+  ' listed in every build. In every other build test 17 is listed as well, because it is NOT RUN on a
+  ' clock below 160 MHz.
+  ' The checks of every test add up to 174, counted test by test (tests numbered as a run opens them):
+  ' 1 before start() 4, 3 the round trip 7, 4 getDate() advancing 3, 5 and 6 setDate()'s validation
+  ' 14 and 3, 7 getDate() refused while async 5, 8 the saturating clock 3, 9 the year carry 2, 10 leap
+  ' days 6, 11 the day numbers 8, 12 stop() ending the clock 7, 13 the clock across a remount 4, 14
+  ' getDate() behind a long command 8, 15 to 17 setDate() behind a hold 7 each, 18 setDate() at the
+  ' wrap phase 6, 19 a whole date 6, 20 to 22 the stale starts 8 each, 23 the larger reading 6, 24 the
+  ' straddle 4, 25 the deadline across a group's close 7, 26 getDate() from a stale group 6, 27 the
+  ' sleeping worker 6, 28 the wake latency 4, 29 the lost wake-up 8, 30 the closing unmount() and
+  ' stop() 2: 4+7+3+14+3+5+3+2+6+8+7+4+8+21+6+6+24+6+4+7+6+6+4+8+2 = 174.
+  ' With the stack check, 17 and 18 are listed and their 7 + 6 checks leave the total: 161.
+  ' In the user build, 14 to 18 are listed (8 + 7 + 7 + 7 + 6 = 35 checks): 139.
   EXPECT_TESTS         = 30
 #ifdef RT_USER_BUILD
   EXPECT_FIXED_CHECKS  = 139
 #else
-  EXPECT_FIXED_CHECKS  = 168
+  EXPECT_FIXED_CHECKS  = 161
 #endif
 
 DAT { suite declaration }
 
 #ifdef RT_USER_BUILD
-' The tests whose run depends on the build or the run, by number. Each may be marked NOT RUN, and is
-' held to its own declared check count should it run:
+' The tests whose run depends on the build or the run, by number. Each may be marked NOT RUN, for the
+' build (utils.NEEDS_BUILD), and is held to its own declared check count should it run:
 '   14  getDate() behind a hold of more than one counter wrap (8 checks)
 '   15  setDate() behind a 3 s hold (7 checks)
 '   16  setDate() behind a hold of one counter wrap (7 checks)
 '   17  setDate() behind a hold of two counter wraps (7 checks)
-'   18  setDate() whose last age sample came just before a counter wrap (6 checks; NOT RUN when no age
-'       sample landed in the 2 ms before the wrap in five runs, which no card decides)
+'   18  setDate() whose last age sample came just before a counter wrap (6 checks; the build is also
+'       what marks it NOT RUN, as the others, before it can look for the sample)
                 ALIGNL
-cardDependentTests LONG 14, 15, 16, 17, 18, 0
+cardDependentTests LONG 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 18 + utils.NEEDS_BUILD, 0
 #else
 ' The tests whose run depends on the run, by number. Each may be marked NOT RUN, and is held to its own
 ' declared check count when it runs:
-'   18  setDate() whose last age sample came just before a counter wrap (6 checks; NOT RUN when no age
-'       sample landed in the 2 ms before the wrap in five runs, which no card decides)
+'   17  setDate() behind a hold of two counter wraps (7 checks; NOT RUN, for the clock
+'       (utils.NEEDS_CLOCK), when the system clock is below 160 MHz, where the wait takes more than 54 s)
+'   18  setDate() whose last age sample came just before a counter wrap (6 checks; NOT RUN, for a
+'       moment the run did not reach (utils.NEEDS_TIMING), when no age sample landed in the 2 ms
+'       before the wrap in five runs, which no card decides)
                 ALIGNL
-cardDependentTests LONG 18, 0
+cardDependentTests LONG 17 + utils.NEEDS_CLOCK, 18 + utils.NEEDS_TIMING, 0
 #endif
 
 CON { suite cog }
@@ -303,9 +321,14 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 
     utils.prepWorkerStacks(@h0_stack, STACKS_FIRST_ARRAY, H0_STACK_LONGS)
-    utils.prepWorkerStacks(utils.workerStack(@h0_stack, STACKS_FIRST_ARRAY, H0_STACK_LONGS), STACKS_SECOND_ARRAY, H0_STACK_LONGS)
+    utils.prepWorkerStacks(@h0_stack[STACKS_FIRST_ARRAY * (H0_STACK_LONGS + 1)], STACKS_SECOND_ARRAY, H0_STACK_LONGS)
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 2's one evaluateSingleValue(); every other test scores through its sub-checks
+#ifndef RT_USER_BUILD
+    utils.declareListedChecks(17, 7, 7, 0, 0)           ' setDate() behind a hold of two counter wraps: 7 sub-checks
+#endif
+    utils.declareListedChecks(18, 6, 6, 0, 0)           ' setDate() at the wrap phase: 6 sub-checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -315,12 +338,12 @@ PUB go() | suiteCog
 #endif
 
     utils.reportWorkerStacks(@h0_stack, STACKS_FIRST_ARRAY, H0_STACK_LONGS)
-    utils.reportWorkerStacks(utils.workerStack(@h0_stack, STACKS_FIRST_ARRAY, H0_STACK_LONGS), STACKS_SECOND_ARRAY, H0_STACK_LONGS)
+    utils.reportWorkerStacks(@h0_stack[STACKS_FIRST_ARRAY * (H0_STACK_LONGS + 1)], STACKS_SECOND_ARRAY, H0_STACK_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body still tells the observer the suite finished.
 '
@@ -329,11 +352,14 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored.
+' volume is still mounted; it is expected to return SUCCESS, with no driver running and for the
+' stop that ran, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone just before stop(). The cog is read immediately before stop(), and no expectation is taken
+' from a status under test. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -341,13 +367,60 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
 
     cp.stopSampler()
     cp.stopHolder()
     suite_done := 1
+
+
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
 
 PRI runTests() | status
 '' Main entry point -- runs the clock start and idle worker tests.
@@ -371,6 +444,9 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ifnot cardMayBeWritten()
+        return
 
     ' ----------------------------------
     ' TEST GROUP: setDate / getDate, the calendar and the clock as session state
@@ -894,7 +970,9 @@ PRI testSetDateBehindHold(pTitle, wraps) | holdMs, wrapSecs, wrapRem, bHeld, sta
     utils.startTest(pTitle)
     if wraps == 2 AND clkfreq < TWO_WRAP_MIN_HZ
         debug("  clkfreq ", udec_(clkfreq), " Hz: two counter wraps take more than 54 s")
-        utils.recordNotRun(@"the clock is below 160 MHz, where a wait of two counter wraps takes more than 54 s")
+        utils.notePremise(@"clkfreq", clkfreq)
+        utils.notePremise(@"two_wrap_min_hz", TWO_WRAP_MIN_HZ)
+        utils.recordNotRunFor(utils.NEEDS_CLOCK, @"the clock is below 160 MHz, where a wait of two counter wraps takes more than 54 s")
         return
     utils.setCheckCountPerTest(7)
     wrapSecs, wrapRem := wrapParts()
@@ -981,7 +1059,9 @@ PRI testSetDateWrapPhase() | holdMs, wrapSecs, wrapRem, attempt, bHeld, status, 
             quit
 
     if fixes == 0 AND bHeld
-        utils.recordNotRun(@"no age sample landed in the 2 ms before the wrap in five runs")
+        utils.notePremise(@"wrap_fixes_counted", fixes)
+        utils.notePremise(@"runs_made", WRAP_PHASE_TRIES)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"no age sample landed in the 2 ms before the wrap in five runs")
         sd.setDate(2026, 3, 15, 14, 30, 0)
         return
 

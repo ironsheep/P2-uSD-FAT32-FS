@@ -13,11 +13,22 @@
 '' =================================================================================================
 ''
 '' WHAT IT IS FOR. A write that lands where it should not changes memory nobody meant to change.
-'' The watch cog sees the change within one pass over its spans (a few hundred microseconds) and
-'' records it. The record names the moment: the system counter, the driver's arrival-queue block
-'' (workerQueue(): the queue's head and tail, and which command was in service, for which cog), who
-'' held lock 15 (the debugger's lock), and which cogs were running. A record is written once per change; the copy is then updated, so a long that keeps
-'' changing records each new value until the record table is full.
+'' The watch cog sees the change within one pass over its spans and records it. A pass takes about
+'' 1.4 ms for 11,549 longs, in proportion to the longs watched (about 0.12 us per long). The record
+'' names the moment: the system counter, the driver's arrival-queue block (workerQueue(): the
+'' queue's head and tail, and which command was in service, for which cog), the state of lock 15
+'' (the debugger's lock), and which cogs were running. A record is written once per change; the
+'' copy is then updated, so a long that keeps changing records each new value until the record
+'' table is full.
+''
+'' DIAGNOSTIC ONLY, NEVER SCORED. This object prints; it does not fail a test. A WATCH record in a
+'' log is a finding to read, and a run with records still passes or fails on its tests alone. The
+'' reason is that the watched spans are not all quiet: the suite's done flag, watched with the
+'' stack tail, changes once, legitimately, so a clean run can still hold one record, and no run has
+'' yet shown that every other span is quiet in every suite. A verdict made from the records would
+'' fail clean runs or hide the difference between the done flag and a stray write. Only a run that
+'' cannot be trusted is stated: settle() and summary() print "WATCH NOT RUNNING: results void" when
+'' the watch cog is not running, and a log that shows it says nothing about stray writes.
 ''
 '' WHAT IT CAN AND CANNOT SEE.
 ''   - A record is the moment of DETECTION, up to one pass after the write: the queue, lock and
@@ -28,22 +39,36 @@
 ''   - The debugger's protected hub ($FC000..$FFFFF, write-protected by its HUBSET) can be written
 ''     only from inside a debug interrupt. A record there therefore names a write made by the
 ''     debugger's own code; a stray write from an ordinary cog is discarded by the hardware.
-''   - Only the spans added are watched, and only from start().
+''   - Only the spans added are watched, and only from start(): start() copies every span again
+''     just before the cog is launched, so that copy is the baseline and a change made between
+''     addSpan() and start() is not a record.
+''   - The record table holds MAX_RECORDS records. After that a change is counted, and the address
+''     and new value of the latest one are kept; report() prints one "table full" line the first
+''     time it finds the table full. A repeat of one address is not folded into one record: a
+''     record may already have been printed when it repeats, and the cog would have to rewrite a
+''     record the reader is reading.
 ''   - It writes its own DAT on every pass, so it cannot be combined with RT_MEM_WATCH, which
 ''     reports every changing block of hub as a stray write.
 ''
 '' WHAT IT COSTS THE SUBJECT. Nothing on any driver path: the cog only reads hub, except its own
 '' record table, its copy and its pass counter in this object's DAT. It runs no debug() and holds
 '' no lock. It does occupy a cog, so a suite starts it on a cog its map leaves free, at a point
-'' where no test needs every cog free.
+'' where no test needs every cog free. It does change the binary: its DAT is about 80 KB (the
+'' 32 KB checkerboard and the baseline copy), which moves every hub address placed after it, so a
+'' watched binary is a different binary from the unwatched one, and a fault that depends on where
+'' something sits may appear or vanish.
 ''
 '' READING LOCK 15 WITHOUT TOUCHING IT. LOCKREL clears a lock only when the releasing cog owns it
 '' (hub.sv: lock_cog == cogid), and with WC it returns the owner and the taken state. The watch cog
 '' never owns lock 15, so the LOCKREL below only reads it. Spin2's LOCKCHK is the same instruction.
+'' The long in a record is the returned owner with bit 31 set when the lock is taken: bits 3:0 are
+'' the owner while bit 31 is set and the LAST owner while it is clear. The documentation does not
+'' say bits 30:4 are zero, and the record keeps the long as returned.
 ''
 '' USE. addSpan() each region before start(); report() from the observer cog prints the records
 '' found since the last call. DAT holds the state, so every instance of this object shares it: the
-'' suite arms it and the framework's observer reports it.
+'' suite arms it and the framework's observer reports it. To arm again, stop() first; start()
+'' prints any records not yet reported before it clears them.
 ''
 '' -------------------------------------------------------------------------------------------------
 
@@ -56,82 +81,140 @@ CON
   REC_LONGS     = 10                                    ' longs per record (layout in report())
   REC_BYTES     = REC_LONGS * 4
   MBOX_LONGS    = 4                                     ' driver queue-block longs copied into a record (workerQueue())
+  HUB_TOP       = $10_0000                              ' one past the last hub RAM byte
 
-  ' Offsets, from w_nspans, of the longs the PASM cog reads and writes
+  ' Offsets, from w_nspans, of the longs the PASM cog reads and writes; start() checks each
+  ' against the DAT, because the PASM below addresses them by these numbers
   OFF_SPANS     = 4
   OFF_COUNT     = OFF_SPANS + MAX_SPANS * 12
   OFF_PASS      = OFF_COUNT + 4
   OFF_MISSED    = OFF_PASS + 4
-  OFF_MBOX      = OFF_MISSED + 4
-  OFF_RECS      = OFF_MBOX + 4
+  OFF_MISSADDR  = OFF_MISSED + 4
+  OFF_MISSNEW   = OFF_MISSADDR + 4
+  OFF_MBOX      = OFF_MISSNEW + 4
+  OFF_COGID     = OFF_MBOX + 4
+  OFF_RECS      = OFF_COGID + 4
 
 PUB null()
 '' This is not a top-level object
 
 PUB addSpan(pStart, nLongs) : bOk | slot
-'' Add a hub region to the watch, before start(). Its present contents become the baseline.
+'' Add a hub region to the watch, before start(). Its contents are copied as the baseline when
+'' start() launches the cog.
 ''
 '' @param pStart - Hub address of the region's first long (long-aligned)
 '' @param nLongs - Its length in longs, at least 1
 '' @returns bOk - TRUE when the region was added; FALSE when the span table or the copy is full,
-''                the length is under 1, or the watch is already running
+''                the length is under 1, the address is not long-aligned, the region does not lie
+''                within hub RAM, or the watch is already running
 '' @local slot - The span's entry in w_spans
 
   bOk := false
   if w_cog >= 0 OR nLongs < 1 OR w_nspans >= MAX_SPANS OR w_copyUsed + nLongs > COPY_LONGS
     return
+  if pStart < 0 OR pStart & 3 <> 0 OR pStart + nLongs * 4 > HUB_TOP
+    return
   slot := w_nspans * 3
   w_spans[slot] := pStart
   w_spans[slot + 1] := nLongs
   w_spans[slot + 2] := @w_copy + w_copyUsed * 4
-  longmove(@w_copy + w_copyUsed * 4, pStart, nLongs)
   w_copyUsed += nLongs
   w_nspans++
   bOk := true
 
-PUB start(watchCog, pQueue) : cog
+PUB start(watchCog, pQueue) : cog | idx, slot, msAt
 '' Start the watch cog on the spans added so far, on cog watchCog.
 ''
 '' The caller has already checked watchCog is stopped: COGINIT on a fixed id stops whatever runs
-'' there.
+'' there. Every span is copied again here, just before the launch, and that copy is the baseline.
+'' Records found by an earlier run and not yet reported are printed before they are cleared.
 ''
-'' @param watchCog - The cog to run on (fixed, so the suite's cog map is unchanged)
+'' @param watchCog - The cog to run on, 0 to 7 (fixed, so the suite's cog map is unchanged)
 '' @param pQueue - Hub address of the driver's queue block (sd.workerQueue()): the first of the
-''                 MBOX_LONGS longs copied into each record
-'' @returns cog - watchCog, or -1 when no span was added or it is already running
+''                 MBOX_LONGS longs copied into each record; it must lie in hub RAM
+'' @returns cog - watchCog, or -1 when no span was added, it is already running, the cog number
+''                or queue address is out of range, the DAT does not match the offsets the PASM
+''                uses, or the cog did not report in within 50 ms
+'' @local idx - Span index
+'' @local slot - The span's entry in w_spans
+'' @local msAt - The time at launch
 
   cog := -1
   if w_cog >= 0 OR w_nspans < 1
     return
+  if watchCog < 0 OR watchCog > 7
+    return
+  if pQueue < 1 OR pQueue + MBOX_LONGS * 4 > HUB_TOP
+    return
+  ifnot layoutOk()
+    debug("  WATCH layout mismatch: the PASM offsets do not match this object's DAT")
+    return
+  report()                                              ' records not yet printed, before the reset
+  repeat idx from 0 to w_nspans - 1
+    slot := idx * 3
+    longmove(w_spans[slot + 2], w_spans[slot], w_spans[slot + 1])
   w_mbox := pQueue
   w_count := 0
   w_pass := 0
   w_missed := 0
+  w_missAddr := 0
+  w_missNew := 0
   w_reported := 0
+  w_fullShown := 0
+  w_stopped := 0
+  w_cogid := -1
   coginit(watchCog, @watch_entry, @w_nspans)
+  msAt := getms()
+  repeat until w_cogid == watchCog OR getms() - msAt > 50
+  if w_cogid <> watchCog
+    cogstop(watchCog)
+    debug("  WATCH cog did not report in")
+    return
   cog := watchCog
   w_cog := cog
 
-PUB settle() | passAt, msAt
+PUB settle() : bOk | passAt, msAt
 '' Wait until the watch cog has made two more full passes, so a write that landed before this
-'' call has been compared and, if it changed a watched long, recorded. Returns at once when the
-'' watch is not running, and after 100 ms at most.
+'' call has been compared and, if it changed a watched long, recorded. Gives up after 100 ms.
+'' Prints "WATCH NOT RUNNING: results void" when the cog is not running or the passes did not
+'' come.
 ''
+'' @returns bOk - TRUE only when the pass count advanced by two and the watch cog is running
 '' @local passAt - The pass count on entry
 '' @local msAt - The time on entry
 
+  bOk := false
+  if w_cog >= 0
+    passAt := w_pass
+    msAt := getms()
+    repeat until w_pass - passAt >= 2 OR getms() - msAt > 100
+    bOk := w_pass - passAt >= 2 AND running()
+  ifnot bOk
+    debug("  WATCH NOT RUNNING: results void")
+
+PUB stop() : bStopped | passAt, msAt
+'' Stop the watch cog, if it is this object's own cog and running. Its records stay readable.
+'' The cog is stopped only when it has published its id here and its pass count moves within
+'' 20 ms, so a stored cog number that another program now holds is not stopped; that case prints
+'' "WATCH NOT RUNNING: results void". Either way the watch is then marked not running.
+''
+'' @returns bStopped - TRUE when the watch cog was running and has been stopped
+'' @local passAt - The pass count on entry
+'' @local msAt - The time on entry
+
+  bStopped := false
   if w_cog < 0
     return
   passAt := w_pass
   msAt := getms()
-  repeat until w_pass - passAt >= 2 OR getms() - msAt > 100
-
-PUB stop()
-'' Stop the watch cog, if it is running. Its records stay readable.
-
-  if w_cog >= 0
+  repeat until w_pass <> passAt OR getms() - msAt > 20
+  if w_pass <> passAt AND running()
     cogstop(w_cog)
-    w_cog := -1
+    w_stopped := 1
+    bStopped := true
+  else
+    debug("  WATCH NOT RUNNING: results void")
+  w_cog := -1
 
 PUB canary() : pCanary
 '' Hub address of a long this object owns and nothing else writes: a probe build writes it once,
@@ -144,19 +227,20 @@ PUB canary() : pCanary
 PUB pattern() : pPattern | idx
 '' Fill this object's 32 KB pattern region with a checkerboard and return its address, so a
 '' span over it measures memory nothing else writes, in every hub RAM slice and every bit in
-'' both states: $5555_5555 and $AAAA_AAAA alternate by long, so the eight slices each hold both.
+'' both states: $5555_5555 and $AAAA_AAAA alternate every eight longs, and a hub slice holds
+'' every eighth long, so each of the eight slices holds both.
 ''
 '' @returns pPattern - Address of the first of PATTERN_LONGS longs
 '' @local idx - Long index
 
   repeat idx from 0 to PATTERN_LONGS - 1
-    w_pattern[idx] := (idx & 1) ? $AAAA_AAAA : $5555_5555
+    w_pattern[idx] := ((idx >> 3) & 1) ? $AAAA_AAAA : $5555_5555
   pPattern := @w_pattern
 
 PUB isArmed() : bArmed
-'' @returns bArmed - TRUE while the watch cog runs
+'' @returns bArmed - TRUE while the watch cog is running and is this object's own
 
-  bArmed := w_cog >= 0
+  bArmed := running()
 
 PUB announce() | idx
 '' Print what is watched: the cog, each span and the total.
@@ -170,11 +254,14 @@ PUB announce() | idx
     debug("  WATCH span ", udec_(idx), ": ", uhex_long_(w_spans[idx * 3]), " for ", udec_(w_spans[idx * 3 + 1]), " longs")
 
 PUB report() | idx, pRec
-'' Print every record found since the last call, then nothing until the next is found.
+'' Print every record found since the last call, then nothing until the next is found. The first
+'' time the record table is found full, one "table full" line follows, with the address and new
+'' value of the latest change that found no room.
 ''
 '' A record reads: t (system counter, low 32 bits), addr, old, new, then the driver's queue-block
-'' longs (fifo_head, fifo_tail, serving_cog, serving_cmd), lock 15 (bit 31 = taken, bits 3:0 =
-'' owner cog), the running-cog mask (bit n = cog n running), and the watch pass number.
+'' longs (fifo_head, fifo_tail, serving_cog, serving_cmd), lock 15 (bit 31 = taken; bits 3:0 =
+'' the owner cog while taken, the last owner while free; bits 30:4 as the instruction returned
+'' them), the running-cog mask (bit n = cog n running), and the watch pass number.
 ''
 '' @local idx - Record index
 '' @local pRec - The record's address
@@ -185,11 +272,39 @@ PUB report() | idx, pRec
     debug("  WATCH #", udec_(idx), " t=", uhex_long_(LONG[pRec][0]), " addr=", uhex_long_(LONG[pRec][1]), " old=", uhex_long_(LONG[pRec][2]), " new=", uhex_long_(LONG[pRec][3]))
     debug("  WATCH #", udec_(idx), " fifo_head=", udec_(LONG[pRec][4]), " fifo_tail=", udec_(LONG[pRec][5]), " serving_cog=", uhex_byte_(LONG[pRec][6]), " serving_cmd=", sdec_(LONG[pRec][7]), " lock15=", uhex_long_(LONG[pRec][8]), " cogs=", ubin_byte_(LONG[pRec][9] & $FF), " pass=", udec_(LONG[pRec][9] >> 8))
     w_reported++
+  if w_missed > 0 AND w_fullShown == 0
+    w_fullShown := 1
+    debug("  WATCH table full: ", udec_(MAX_RECORDS), " records kept; later changes are only counted, the latest at ", uhex_long_(w_missAddr), " now ", uhex_long_(w_missNew))
 
 PUB summary()
-'' Print the watch's totals: passes made, records kept, changes past the table.
+'' Print the watch's totals: passes made, records kept, changes past the table. Prints
+'' "WATCH NOT RUNNING: results void" first when the watch cog is not running and was not stopped
+'' on purpose.
 
+  if NOT running() AND w_stopped == 0
+    debug("  WATCH NOT RUNNING: results void")
   debug("  WATCH summary: passes ", udec_(w_pass), ", records ", udec_(w_count), ", changes past the table ", udec_(w_missed), ", cog ", sdec_(w_cog))
+  if w_missed > 0
+    debug("  WATCH summary: latest change past the table at ", uhex_long_(w_missAddr), " now ", uhex_long_(w_missNew))
+
+PRI running() : bRun
+'' @returns bRun - TRUE when the stored cog runs and has published its own id into this object
+
+  bRun := w_cog >= 0 AND cogchk(w_cog) <> 0 AND w_cogid == w_cog
+
+PRI layoutOk() : bOk
+'' @returns bOk - TRUE when every offset the PASM uses equals the long's real place in the DAT
+
+  bOk := @w_spans - @w_nspans == OFF_SPANS
+  bOk &= @w_count - @w_nspans == OFF_COUNT
+  bOk &= @w_pass - @w_nspans == OFF_PASS
+  bOk &= @w_missed - @w_nspans == OFF_MISSED
+  bOk &= @w_missAddr - @w_nspans == OFF_MISSADDR
+  bOk &= @w_missNew - @w_nspans == OFF_MISSNEW
+  bOk &= @w_mbox - @w_nspans == OFF_MBOX
+  bOk &= @w_cogid - @w_nspans == OFF_COGID
+  bOk &= @w_recs - @w_nspans == OFF_RECS
+  bOk &= @w_canary - @w_recs == MAX_RECORDS * REC_BYTES
 
 DAT
                         ALIGNL
@@ -198,21 +313,31 @@ DAT
         w_count         LONG    0                       ' records written
         w_pass          LONG    0                       ' full passes over every span
         w_missed        LONG    0                       ' changes seen after the table filled
+        w_missAddr      LONG    0                       ' address of the latest of them
+        w_missNew       LONG    0                       ' its new value
         w_mbox          LONG    0                       ' address of the driver's queue block (workerQueue())
+        w_cogid         LONG    -1                      ' the PASM cog's own id, written as it starts
         w_recs          LONG    0[MAX_RECORDS * REC_LONGS]
         w_canary        LONG    0                       ' written only by a probe build
         w_pattern       LONG    0[PATTERN_LONGS]        ' written once, by pattern(), before it is watched
         w_cog           LONG    -1
         w_copyUsed      LONG    0
         w_reported      LONG    0
+        w_fullShown     LONG    0                       ' 1 once report() has printed the table-full line
+        w_stopped       LONG    0                       ' 1 once stop() has stopped the watch cog
         w_copy          LONG    0[COPY_LONGS]
 
 ' ---------------------------------------------------------------------------------------------
-' The watch cog. PTRA = @w_nspans. Each pass walks every span and compares each long with its
-' copy. A difference is recorded (when the table has room) and the copy takes the new value.
+' The watch cog. PTRA = @w_nspans. It first publishes its cog id, then each pass walks every span
+' and compares each long with its copy. A difference is recorded (when the table has room) and
+' the copy takes the new value.
 ' ---------------------------------------------------------------------------------------------
 DAT                     org     0
 watch_entry             mov     pbase, ptra
+                        cogid   t                       ' tells start() and stop() which cog this is
+                        mov     pc_, pbase
+                        add     pc_, ##OFF_COGID
+                        wrlong  t, pc_
 
 .pass                   rdlong  nspan, pbase            ' the span count
                         mov     sp, pbase
@@ -284,11 +409,15 @@ record                  mov     pc_, pbase
                         add     nrec, #1
                         wrlong  nrec, pc_
                         jmp     #.update
-.full                   mov     pc_, pbase
+.full                   mov     pc_, pbase              ' no room: count it, keep the latest address and value
                         add     pc_, ##OFF_MISSED
                         rdlong  t, pc_
                         add     t, #1
                         wrlong  t, pc_
+                        add     pc_, #4
+                        wrlong  a, pc_
+                        add     pc_, #4
+                        wrlong  v, pc_
 .update                 wrlong  v, c                    ' the copy takes the new value
                         ret
 

@@ -118,6 +118,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any cell writes
 
 DAT
 
@@ -258,7 +259,10 @@ PRI beginSocket(socketIdx, pName, cs, mosi, miso, sck) : ok | status
         sd.stop()
         return false
 
-    printCID()
+    ifnot printCID()
+        debug("  WRITE GATE CLOSED: the card's CID was not read, or this card must never be written; nothing was written -- socket skipped")
+        sd.stop()
+        return false
     debug("  hp  pad  cmd    result   (result: PASS, WRITE_ERR, READBACK_ERR, DATA_MISMATCH)")
     debug("  --  ---  -----  ------")
     ok := true
@@ -598,11 +602,15 @@ PRI runPhase3(hp) | status, idx
     sd.stop()
 
 
-PRI printCID() | status, psn, mdtYear, mdtMonth
+PRI printCID() : bMayWrite | status, psn, mdtYear, mdtMonth
 ' Read and print the CID of the card in the current socket (self-labeling transcript).
 ' The serial (PSN) and manufacture date are what identify which card a transcript
-' actually describes when the same model sits in both sockets.
+' actually describes when the same model sits in both sockets. The same read is the write
+' gate: a CID that was not read, or that names a card that must never be written, answers FALSE.
+'
+' @returns bMayWrite - TRUE when the CID was read and names a card that may be written
 
+    bMayWrite := FALSE
     utils.initGuard(@cidBuffer_guard)
     status := sd.readCIDRaw(@cidBuffer)
     utils.checkGuard(@cidBuffer_guard, @"cidBuffer guard")
@@ -616,6 +624,7 @@ PRI printCID() | status, psn, mdtYear, mdtMonth
     buildCidStrings(@cidBuffer)
     debug("  Card: MID=", uhex_byte_(cidBuffer[0]), " PNM='", zstr_(@cidPnm), "'")
     debug("  >>> SERIAL PSN=", uhex_long_(psn), "  mfg ", udec_(mdtYear), "/", udec_(mdtMonth), " <<<")
+    bMayWrite := NOT cards.neverFormat(@cidBuffer)
 
 
 PRI dumpMismatch(count) | row

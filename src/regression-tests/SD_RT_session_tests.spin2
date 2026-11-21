@@ -106,6 +106,7 @@ CON
      ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
      ACTOR_STACK_LONGS  = 256
      SPIN_STACK_LONGS   = 32
+     SPIN_USABLE_LONGS  = SPIN_STACK_LONGS - 1      ' spin_stack as prepWorkerStacks() lays one stack: its last long is the guard
 
      ' What a caller does (act_cmd)
      ACT_NONE           = 0
@@ -153,6 +154,7 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
 DAT
 
@@ -181,6 +183,7 @@ act_pair_lq     LONG    0[ACTOR_COUNT]          ' debugPairState()'s queue lock 
 
 ' Caller stacks: ACTOR_STACK_LONGS usable longs + 1 guard long each (utils.prepWorkerStacks)
 act_stacks      LONG    0[ACTOR_COUNT * (ACTOR_STACK_LONGS + 1)]
+' The spinner's stack: SPIN_USABLE_LONGS usable longs and the guard long after them (utils.prepWorkerStacks)
 spin_stack      LONG    0[SPIN_STACK_LONGS]
 spin_cog        LONG    -1                      ' the spinner's cog, or -1
 
@@ -197,6 +200,8 @@ held_locks      LONG    0[16]
 
 read_buf        BYTE    0[ACTOR_COUNT * 64]     ' one 64-byte read buffer per caller
 read_buf_guard  BYTE    0[utils.GUARD_SIZE]
+cidBuf          BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
+cidBuf_guard    BYTE    0[16]
                 ALIGNL
 
 CON { suite declaration }
@@ -221,17 +226,18 @@ DAT { suite declaration }
 
 ' The tests whose run depends on the build or on what the hardware locks hand out, by number.
 ' Each may be marked NOT RUN, and is held to its own declared check count when it runs:
-'   15  A stopper resuming inside a new start() (NOT RUN when start() did not issue the returned
-'       lock numbers again)
-'   18  An appender holding a number another owner now has (NOT RUN when the old queue-lock
-'       number was not issued to the suite again)
-' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN:
-'   11, 12, 16, 20 to 25, 27, 29, 30  The tests that read the queue block
+'   15  A stopper resuming inside a new start() (NOT RUN, timing, when start() did not issue the
+'       returned lock numbers again: the hardware lock allocator is not specified to reissue them)
+'   18  An appender holding a number another owner now has (NOT RUN, timing, when the old
+'       queue-lock number was not issued to the suite again)
+' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN
+' for the build (test 15 then carries the build, as it is never reached):
+'   11, 12, 15, 16, 20 to 25, 27, 29, 30  The tests that read the queue block
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 11, 12, 15, 16, 18, 20, 21, 22, 23, 24, 25, 27, 29, 30, 0
+cardDependentTests LONG 11 + utils.NEEDS_BUILD, 12 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 18 + utils.NEEDS_TIMING, 20 + utils.NEEDS_BUILD, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 27 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 0
 #else
-cardDependentTests LONG 15, 18, 0
+cardDependentTests LONG 15 + utils.NEEDS_TIMING, 18 + utils.NEEDS_TIMING, 0
 #endif
 
 CON { suite cog }
@@ -260,7 +266,13 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 2's one evaluateSingleValue(); every other test scores through its sub-checks
+#ifndef RT_USER_BUILD
+    utils.declareListedChecks(15, 5, 5, 0, 0)           ' a stopper resuming inside a new start(): 5 sub-checks (in the user build the test is never reached)
+#endif
+    utils.declareListedChecks(18, 6, 6, 0, 0)           ' an appender holding a number another owner now has: 6 sub-checks
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
+    utils.prepWorkerStacks(@spin_stack, 1, SPIN_USABLE_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -270,20 +282,24 @@ PUB go() | suiteCog
 #endif
 
     utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
+    utils.reportWorkerStacks(@spin_stack, 1, SPIN_USABLE_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
-' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone just before stop(); the cog is read immediately before it, and no expectation is taken from
+' a status under test.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -291,8 +307,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -312,6 +329,9 @@ PRI runTests() | status
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+
+    ifnot cardMayBeWritten()
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
@@ -438,6 +458,51 @@ PRI runTests() | status
 ' ═══════════════════════════════════════════════════════════════════════════
 ' TESTS: before the first call
 ' ═══════════════════════════════════════════════════════════════════════════
+
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
 
 PRI t49_InitialPair() | lq, la, wkCog
 ' Before any call, both lock variables read -1, and the first start() logs no lock-return
@@ -855,7 +920,11 @@ PRI t46_SessionRecheck() | startedCog, iNew1, iNew2, newLq, newLa, lqOld, laOld,
     iFail := logFind(sd.LK_RP_CHECK_FAIL, ANY, act_cog[2], 0)
     utils.startTest(@"A stopper resuming inside a new start() fails its re-check on the session, and the new session publishes")
     if newLq <> lqOld or newLa <> laOld
-        utils.recordNotRun(@"start() did not issue the returned lock numbers again")
+        utils.notePremise(@"old_queue_lock", lqOld)
+        utils.notePremise(@"new_queue_lock", newLq)
+        utils.notePremise(@"old_alive_lock", laOld)
+        utils.notePremise(@"new_alive_lock", newLa)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"start() did not issue the returned lock numbers again")
         return
     chk := (newLa >= 0) ? lockchk(newLa) : 0
     utils.setCheckCountPerTest(5)
@@ -968,7 +1037,9 @@ PRI t37b_StaleNumber() | lqOld, actorCog, status, bGot, startedCog, lqNew, iRelO
     iAppNew := logFind(sd.LK_AP_APPEND, lqNew, actorCog, iRelOld + 1)
     utils.startTest(@"An appender holding a number another owner now has gives it back and appends on the session's own")
     if not bGot
-        utils.recordNotRun(@"the old queue-lock number was not issued to the suite again")
+        utils.notePremise(@"old_queue_lock", lqOld)
+        utils.notePremise(@"old_queue_lock_issued_to_suite", bGot)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"the old queue-lock number was not issued to the suite again")
         return
     utils.setCheckCountPerTest(6)
     utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
@@ -1000,7 +1071,7 @@ PRI t48_PerCogScanTimer() | stuckCog, lateCog, bDied, lq, status, iFlag, iRet
     if bDied
         act_cog[0] := -1
         if utils.cogFreeForLaunch(stuckCog, @"spinner on a stopped caller's id")
-            spin_cog := utils.launchedOn(stuckCog, cogspin(stuckCog, spinner(), @spin_stack))
+            spin_cog := utils.launchedOn(stuckCog, cogspin(stuckCog, spinner(), utils.workerStack(@spin_stack, 0, SPIN_USABLE_LONGS)))
     lq, _, _, _ := sd.debugPairState()
     sd.testAppendGate(lateCog, sd.testFlagAddr(sd.TF_SCAN_STARTED), 12)
     post(1, ACT_TELL, 0, 0, 0)
@@ -1103,6 +1174,8 @@ PRI t07c_RestartInPlace() | wkCog, tKill, bA, bB, mountResult, tell, status
     holdAndQueue(2)
     wkCog := workerCog()
     tKill := getct()
+    ' Not behind the cog-map guard, so not handed out by workerStack(), which pairs a base only with
+    ' a launch the guard cleared: @spin_stack is the base of spin_stack's one registered stack.
     spin_cog := utils.launchedOn(wkCog, cogspin(wkCog, spinner(), @spin_stack))
     bA := answeredWithin(1, tKill, sd.E_NOT_MOUNTED, 10)
     bB := answeredWithin(2, tKill, sd.E_NOT_MOUNTED, 10)
@@ -1135,7 +1208,7 @@ PRI t07d_IdReused() | wkCog, tKill, bA, bB
     tKill := getct()
     cogstop(wkCog)
     if utils.cogFreeForLaunch(wkCog, @"spinner on the stopped worker's id")
-        spin_cog := utils.launchedOn(wkCog, cogspin(wkCog, spinner(), @spin_stack))
+        spin_cog := utils.launchedOn(wkCog, cogspin(wkCog, spinner(), utils.workerStack(@spin_stack, 0, SPIN_USABLE_LONGS)))
     bA := answeredWithin(1, tKill, sd.E_NOT_MOUNTED, 10)
     bB := answeredWithin(2, tKill, sd.E_NOT_MOUNTED, 10)
     if not (bA and bB)
@@ -1982,7 +2055,7 @@ PRI noQueue(pTitle) : bSkipped
     bSkipped := false
 #ifdef RT_USER_BUILD
     utils.startTest(pTitle)
-    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_STACK_CHECK", @"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
     bSkipped := true
 #endif
 

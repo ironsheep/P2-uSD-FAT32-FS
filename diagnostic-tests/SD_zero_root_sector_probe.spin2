@@ -74,8 +74,10 @@ CON
 
 OBJ
     sd  : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the fixture is built
 
 DAT
+    cidBuf      BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
     nameBuf     BYTE    "ZRS00.TXT", 0
     payload     BYTE    "zero-root-sector probe payload", 0
 
@@ -94,6 +96,11 @@ PUB go() | fileIdx, handle, status
 
     if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> 0
         debug("FATAL: mount failed -- is a card inserted?")
+        finish()
+        return
+
+    ifnot writeGateOpen()
+        sd.unmount()
         finish()
         return
 
@@ -239,6 +246,24 @@ PRI countFirstSectorEntries() : entryCount | pBuf, idx, firstByte
             quit
         if firstByte <> $E5                                                     ' $E5 = deleted
             entryCount++
+
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
 
 
 PRI finish()

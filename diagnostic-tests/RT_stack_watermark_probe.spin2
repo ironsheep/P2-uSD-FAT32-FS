@@ -29,12 +29,16 @@ CON
 ' per-suite watermark line (SD_INCLUDE_STACK_REPORT) to be lit.
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the file traffic
 
 DAT
+    cidBuf          BYTE    0[cards.CID_BYTES]  ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
     probeFile       BYTE    "WMPROBE.BIN", 0
     writeBuf        BYTE    0[512]
     readBuf         BYTE    0[512]
@@ -56,6 +60,17 @@ PUB go() | status, wRaw, wFs, handle
     utils.startTest(@"mount (filesystem session)")
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(status, @"mount status", sd.SUCCESS)
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        endRun()
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        endRun()
+        return
 
     utils.startTest(@"file traffic drives deep worker paths")
     sd.deleteFile(@probeFile)                           ' debris from a prior run is not an error
@@ -82,6 +97,11 @@ PUB go() | status, wRaw, wFs, handle
     utils.setCheckCountPerTest(2)
     utils.evaluateSubBool(wRaw > 0 and wRaw < sd.STACK_SIZE, @"W_raw in (0, STACK_SIZE)", true)
     utils.evaluateSubBool(wFs > 0 and wFs < sd.STACK_SIZE, @"W_fs in (0, STACK_SIZE)", true)
+
+    endRun()
+
+PRI endRun()
+' Ends the session: the filesystem is released and the totals and END_SESSION are printed.
 
     sd.unmount()
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)

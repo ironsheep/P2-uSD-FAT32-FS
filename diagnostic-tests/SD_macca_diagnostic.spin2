@@ -115,6 +115,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate: a card marked never-format is refused before D3 writes
 
 DAT { Phase B sample modes (driver convention: 0=pre-edge, 1=on-edge) }
     phaseBModes     LONG    0, 1                                                ' PRE-edge, ON-edge
@@ -139,6 +140,11 @@ VAR
     BYTE    streamerBuf[SECTOR_SIZE]
     BYTE    slowpathBuf[SECTOR_SIZE]
     BYTE    cmpBuf[SECTOR_SIZE]                                                 ' Phase B/C scratch buffer
+    BYTE    cidBuf[cards.CID_BYTES]                                             ' the card's CID, read raw before D3 writes
+    BYTE    mbrBuf[SECTOR_SIZE]                                                 ' D3 scratch region: sector 0
+    BYTE    bootBuf[SECTOR_SIZE]                                                ' D3 scratch region: partition 1's boot sector
+    BYTE    fatBuf[SECTOR_SIZE]                                                 ' D3 scratch region: the FAT1 sector holding the region's cells
+    BYTE    twinBuf[SECTOR_SIZE]                                                ' D3 scratch region: its FAT2 twin
 
     LONG    phaseAOutcome
     LONG    phaseAStreamerSig                                                   ' MBR signature word from A1
@@ -372,7 +378,15 @@ PRI runPhaseD() | poll_iter, sector_idx, sector, slowStatus, eraseStartSector, e
 
     ' --- D3: erase + write + read cycle ---
     debug("  D3: ERASE-RECOVER CYCLE")
-    eraseStartSector := utils.safeTestRegionStart()
+    ifnot writeGateOpen()
+        debug("    D3 SKIPPED: nothing was erased or written")
+        debug(" ")
+        return
+    eraseStartSector := scratchTarget()
+    if eraseStartSector < 0
+        debug("    D3 SKIPPED: no proven free scratch region (", zstr_(utils.scratchStatusText(eraseStartSector)), "); nothing was erased or written")
+        debug(" ")
+        return
     debug("    Target: erase block at sector ", udec_(eraseStartSector), " (", udec_(sd.eraseBlockSectors()), "-sector block)")
 
     eraseStatus := sd.debugEraseBlock(eraseStartSector)
@@ -395,6 +409,56 @@ PRI runPhaseD() | poll_iter, sector_idx, sector, slowStatus, eraseStartSector, e
             debug("    Step 4: streamer readback   -> status=", sdec_(readStatus), " errors=", udec_(countByteMismatches(@cmpBuf, @streamerBuf, SECTOR_SIZE)))
 
     debug(" ")
+
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a card that must never be written, or a CID that cannot be read,
+' closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("    WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status))
+    elseif cards.neverFormat(@cidBuf)
+        debug("    WRITE GATE CLOSED: this card must never be written")
+    else
+        bOpen := TRUE
+
+
+PRI scratchTarget() : start | mbrStatus, bootLba, bootStatus, fatLba, twinLba, fatStatus, twinStatus, freeStatus
+' The first sector of a run of eraseBlockSectors() sectors proven free: the MBR and boot sector
+' are read raw, the region is chosen from them, and the FAT1 sector and its twin that hold the
+' region's cells are read and checked
+'
+' @returns start - the region's first sector, or a negative scratch status
+' @local mbrStatus - the MBR read's status
+' @local bootLba - the sector the MBR names as the boot sector
+' @local bootStatus - the boot sector read's status
+' @local fatLba - the FAT1 sector holding the region's cells
+' @local twinLba - the same sector of FAT2, 0 when there is none
+' @local fatStatus - the FAT1 read's status
+' @local twinStatus - the FAT2 read's status
+' @local freeStatus - scratchClustersFreeRead()'s answer
+
+    mbrStatus := sd.readSectorRaw(0, @mbrBuf)
+    bootLba := utils.scratchBootSector(@mbrBuf)
+    bootStatus := sd.readSectorRaw(bootLba, @bootBuf)
+    start := utils.scratchRegionRead(@mbrBuf, mbrStatus, @bootBuf, bootLba, bootStatus, sd.cardSizeSectors(), sd.eraseBlockSectors())
+    if start < 0
+        return
+    fatLba := utils.scratchFatSector()
+    twinLba := utils.scratchFatTwinSector()
+    fatStatus := sd.readSectorRaw(fatLba, @fatBuf)
+    twinStatus := 0
+    if twinLba > 0
+        twinStatus := sd.readSectorRaw(twinLba, @twinBuf)
+    freeStatus := utils.scratchClustersFreeRead(@fatBuf, fatLba, fatStatus, @twinBuf, twinLba, twinStatus)
+    if freeStatus <> 0
+        start := freeStatus
 
 
 PRI runRetryLoop() | iter, status, sigOk

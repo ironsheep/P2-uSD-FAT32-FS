@@ -5,37 +5,70 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 5 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =========================================================================================
 
 { Description:
-   Runs in a temporary cog, communicates via FIFO strings.
-   Reusable library that runs FSCK or Audit in a temporary cog.
-   Output is sent via isp_string_fifo for the caller to display.
+   A FAT32 check that runs in a temporary cog and reports through isp_string_fifo strings,
+   for the caller to display.
 
-   Two modes, one 4-pass engine (structural integrity, chain validation,
-   lost-cluster detection, free-count):
-     MODE_AUDIT - full scan, read-only: reports every issue (incl. clusters
-                  orphaned by a faulty write path), writes nothing
-     MODE_FSCK  - the same full scan, plus repairs (writes to card)
+   Two modes, one 4-pass engine (structural integrity, chain validation, lost-cluster
+   detection, free count):
+     MODE_AUDIT - full scan, read-only: reports every issue, and every repair fsck would
+                  make, and writes nothing
+     MODE_FSCK  - the same full scan, plus the repairs (writes to the card)
 
-   Both report FAT[1]'s clean-shutdown and hard-error bits; neither counts them, since
-   they are the last session's account of itself rather than damage. A repair run that
-   ends with no error standing sets both, in both FATs, so the next mount finds the
-   volume marked clean.
+   THE RULE: FSCK NEVER FREES, TRUNCATES, ADOPTS OR REWRITES WHAT IT CANNOT PROVE IS DAMAGE.
+   Where it cannot follow something, it holds and says so.
+     - Lost clusters are freed only after a complete walk of the directory tree. A walk that
+       leaves part of the tree unread frees nothing, and the clusters that look lost are
+       reported and kept: a directory or FAT sector that cannot be read, a directory chain
+       that breaks or runs into another chain, an entry whose first cluster cannot be
+       followed, an entry skipped for its attribute that still names a cluster or a size, a
+       subdirectory that does not begin with "." and "..", bytes past an end-of-directory
+       marker that are not directory entries, a tree nested past MAX_DIR_DEPTH, and a stop
+       the caller asked for. Orphaned chains are never salvaged into files; they are freed
+       after a complete walk, or kept.
+     - A directory chain is never cut: a break in it is reported and the cell left as it is.
+       A file chain whose next link is reserved, past the volume or a bad cluster is ended at
+       its last good cluster. An entry whose own first cell is free is an error, and nothing
+       is written for it.
+     - FAT1 and FAT2 are compared before anything is written. When they differ, which copy
+       is right is not known: the sectors that differ are named and nothing is written.
+     - Every repaired sector is read back and compared. FAT2 is written only after FAT1's
+       write landed. A repair is counted, and said to be made, only once it read back as
+       written.
 
-   A REPAIR THAT CANNOT BE KNOWN TO BE RIGHT IS NOT MADE. MODE_FSCK writes nothing at all,
-   runs on as the audit does and says so in one REPAIRS WITHHELD line, when the primary
-   boot sector fails a damage check, when it and its backup disagree on the geometry, or
-   when it describes more clusters than its FAT has cells for: every repair would be
-   computed from geometry that is in doubt. A directory walk that did not finish frees no
-   lost cluster, in either mode: a cluster no walked entry reaches may belong to the part
-   of the tree that was not read. Such a run never ends CLEAN or REPAIRED.
+   MODE_FSCK writes nothing at all, runs on as the audit does and says so in one REPAIRS
+   WITHHELD line, when the primary boot sector fails a damage check, when it and its backup
+   disagree on the geometry or the FAT fields, when it describes more clusters than its FAT
+   has cells for, when the volume does not fit the card, and when the two FATs differ or
+   cannot both be read: every repair would be computed from structures that are in doubt.
+
+   Both modes report FAT[1]'s clean-shutdown and hard-error bits; neither counts them, since
+   they are the last session's account of itself rather than damage. A repair run that ends
+   with no error standing and the whole tree walked sets both, in both FATs, so the next mount
+   finds the volume marked clean.
+
+   EVERY RUN ENDS WITH ITS COMPLETION MARKER (=== AUDIT COMPLETE === or === FSCK COMPLETE ===),
+   the counts and one STATUS line, a card that cannot be initialised and a boot record that is
+   refused included:
+     CLEAN           no error, and nothing to repair
+     REPAIRED        (fsck) no error remains, and every repair found was made
+     REPAIRS NEEDED  (audit) no error, and fsck would make the repairs listed
+     ERRORS REMAIN   at least one error stands
+     UNSUPPORTED     a legal volume this driver does not mount; nothing checked or changed
+     INCOMPLETE      no error, but part of the tree was not checked, so nothing was freed
+
+   NOT CHECKED: duplicate short names in one directory, lower-case letters in a short name
+   (they make an entry past an end-of-directory marker implausible, and are not reported
+   elsewhere), the MBR's CHS fields, the FSInfo copy beside the backup boot record, and the
+   backup boot record's second and third sectors.
 
    Usage:
-     caller: sd.stop()
-     caller: fsck.startFsck(cs, mosi, miso, sck)   ' or startAudit() for read-only
+     caller: sd.stop()                                   ' the engine starts its own worker
+     caller: fsck.startFsck(cs, mosi, miso, sck)         ' or startAudit() for read-only
      caller: repeat
                if fsck.hasOutput()
                  display(fsck.getOutput())
@@ -43,6 +76,8 @@
                  drain remaining, quit
      caller: fsck.stop()
      caller: sd.mount(cs, mosi, miso, sck)
+   A caller that gives up on a run whose progress() stands still calls requestStop(), goes
+   on displaying output until isDone(), and then calls stop().
 }
 
 CON { suppress debug output }
@@ -91,9 +126,13 @@ CON { FAT32 structure constants }
   FSINFO_SIG2_OFFSET          = 484
   FSINFO_FREE_COUNT_OFFSET    = 488
   FSINFO_NEXT_FREE_OFFSET     = 492
+  FSINFO_TRAIL_OFFSET         = $1FC
+  FSINFO_UNKNOWN              = $FFFF_FFFF    ' FSI_Free_Count and FSI_Nxt_Free: "not known" (fatgen103)
 
   ' Directory processing constants
   DIR_END_MARKER      = $00
+  ATTR_RESERVED_BITS  = $C0                   ' DIR_Attr bits 6 and 7: reserved, set to 0 (fatgen103)
+  ATTR_TYPE_BITS      = sd.ATTR_DIRECTORY | sd.ATTR_VOLUME_ID
 
   ' FAT geometry constants
   CLUSTER_SHIFT         = 7
@@ -106,24 +145,45 @@ CON { FAT32 structure constants }
 
   ' Safety limits
   MAX_DIR_DEPTH       = 16
-  ' Ceiling on the look-ahead's walk of one directory's cluster chain. A corrupt chain can
-  ' loop, and the look-ahead runs on damaged filesystems by definition, so it must not be
-  ' able to spin forever. Far above any real directory.
-  MAX_DIR_CHAIN_HOPS  = 4096
-  ' A file's chain has no constant ceiling: a valid chain visits each of the volume's
-  ' clusters at most once, so the bound is the volume's own cluster count (totalClusters,
-  ' see fsckValidateChain). A round constant would call a long valid chain "too long" --
-  ' a file near 4 GB on clusters of 2 KB has a chain of about two million clusters.
+  ' A directory chain is bounded by the most clusters a directory may hold (dirClusterLimit(),
+  ' the driver's maxDirClusters() rule), and a file chain by the volume's cluster count: a
+  ' valid chain visits each of the volume's clusters at most once. A round constant would call
+  ' a long valid file "too long" -- a file near 4 GB on clusters of 2 KB has a chain of about
+  ' two million clusters.
 
-  ' Audit fail tracking
-  MAX_FAIL_NAMES    = 16
+  ' Simulated FAT changes. In a run that writes nothing (dryRun), the FAT cell changes a repair
+  ' would make are held here, and readFAT() reads them, so the later passes see what fsck would
+  ' have written. Pass 1's root cell and pass 2's chain ends land here; pass 3's freed clusters
+  ' are counted, never read again, and do not. A repair run sees a handful; past the last cell
+  ' the run says that what it predicts is partial.
+  OVERLAY_CELLS       = 64
+
+  ' FAT sectors named when FAT1 and FAT2 differ; the rest are counted
+  MAX_DIFF_LISTED     = 8
+
+  ' How long stop() waits for a run to reach a safe point before it halts the cog
+  STOP_WAIT_MS        = 2_000
 
   ' Stack for cogspin'd cog. The directory walk calls itself once per level, down to
-  ' MAX_DIR_DEPTH, and a tree that deep needs about 700 longs (tools/check_stack_budget.sh
-  ' measures the worst chain); this is that, with the checker's 32-long headroom, rounded up.
-  STACK_LONGS       = 736
-  STACK_GUARD_LONGS = 4
+  ' MAX_DIR_DEPTH; tools/check_stack_budget.sh computes the worst chain, and this is that with
+  ' the checker's 32-long headroom, rounded up. The guard follows the stack, before anything
+  ' else in the DAT, so an overrun is caught before it reaches the strings.
+  STACK_LONGS       = 800
+  STACK_GUARD_LONGS = 16
   STACK_GUARD_BYTE  = $CC
+
+  ' What the look-ahead past an end-of-directory marker found (liveEntriesPastMarker())
+  PAST_NONE   = 0                     ' only free slots: the marker ends a healthy directory
+  PAST_LIVE   = 1                     ' plausible entries, and nothing that is not one
+  PAST_JUNK   = 2                     ' bytes that are not directory entries, and no plausible entry
+  PAST_MIXED  = 3                     ' plausible entries beside bytes that are not entries
+  PAST_UNREAD = 4                     ' a sector or a link could not be read
+
+  ' What a directory slot is to the walk (classifyEntry())
+  ENT_END   = 0                       ' the directory ends here
+  ENT_SKIP  = 1                       ' nothing to follow
+  ENT_FILE  = 2                       ' a file whose chain is followed
+  ENT_DIR   = 3                       ' a subdirectory whose chain is followed and which may be entered
 
 ' Enable full driver features
 #ifdef __SPINTOOLS__
@@ -165,11 +225,13 @@ VAR
   BYTE    buf[sd.SECTOR_SIZE]              ' general purpose / directory entries
   BYTE    buf2[sd.SECTOR_SIZE]             ' comparison buffer
   BYTE    fatBuf[sd.SECTOR_SIZE]           ' FAT sector cache
+  BYTE    verifyBuf[sd.SECTOR_SIZE]        ' a repaired sector as read back (doRepairWrite())
 
   ' FAT cache state
   LONG    fatBufSector          ' which FAT1 sector is cached (-1 = none)
   LONG    fatBufDirty           ' TRUE if fatBuf needs writing
   LONG    fatBufUnknown         ' TRUE if the cached sector could NOT be read -- see readFAT
+  LONG    pendingLost           ' clusters freed in the cached sector, counted once it is written
 
   ' Filesystem geometry (populated by readGeometry)
   LONG    partitionStart
@@ -185,12 +247,13 @@ VAR
   LONG    mediaType             ' BPB media descriptor byte (a legal value is $F0 or $F8-$FF)
   LONG    fsInfoSector          ' BPB_FSInfo: the FSInfo sector, relative to the partition (see fsInfoWritable())
   LONG    backupBootSector      ' BPB_BkBootSec: the backup boot record, relative to the partition (0 = none)
+  LONG    fsInfoAccepted        ' TRUE once pass 1 found an FSInfo in the sector BPB_FSInfo names (see fsckPass1())
+  LONG    volumeChecked         ' TRUE once the boot records described a volume the passes walk
   LONG    dryRun                ' TRUE in MODE_AUDIT, or once a repair run withholds its repairs -- all repair writes suppressed
 
   ' Statistics / results
   LONG    v_passCount
   LONG    v_failCount
-  LONG    v_failNames[MAX_FAIL_NAMES]   ' pointers to failed test name strings
   LONG    v_repairCount
   LONG    v_errorCount
   LONG    v_unsupportedCount    ' legal volume features this driver and tool refuse (not damage, not counted in v_errorCount)
@@ -200,7 +263,8 @@ VAR
   LONG    scanDepth
   LONG    scanPath[MAX_DIR_DEPTH]       ' first cluster of each directory on the walk's current path, the root first
   LONG    scanIncomplete        ' TRUE once the directory walk left part of the tree unread -- pass 3 then frees nothing
-  LONG    v_lostCount           ' running count of lost clusters freed
+  LONG    stopNoted             ' TRUE once the run has reported a stop the caller asked for
+  LONG    v_lostCount           ' lost clusters freed (in a run that writes nothing: that would be freed)
   LONG    v_lostHeld            ' clusters that looked lost while the walk was incomplete -- reported, never freed
   LONG    v_fragmentedFileCount ' files with fragment_count > 1
   LONG    v_totalFragments      ' sum of all fragment counts
@@ -208,6 +272,27 @@ VAR
   LONG    windowEnd             ' last cluster+1 in current window (exclusive)
   LONG    currentWindow         ' current window index (0-based)
   LONG    windowCount           ' total windows needed
+  LONG    walkReports           ' TRUE on the one walk that reports, counts and repairs: the first round's first window
+  LONG    xlinkReports          ' TRUE on every walk that reports the cross-links its window can see: every window of the first round
+  LONG    lfnLast               ' ordinal of the long-name entry last seen in the directory being walked, 0 when no set is open
+  LONG    lfnSum                ' LDIR_Chksum of the set that is open
+
+  ' FAT1 against FAT2 (scanFats())
+  LONG    fatFreeCount          ' free cells FAT1 holds for clusters 2 .. totalClusters + 1, as the last scan counted
+  LONG    fatDiffCount          ' FAT sectors in which FAT1 and FAT2 differ, as the last scan found
+  LONG    fatScanComplete       ' TRUE when the comparison before pass 1 read every sector of both FATs
+  LONG    fatsDiffer            ' TRUE when that comparison found the two FATs different
+  LONG    fatWritten            ' TRUE once this run wrote a FAT sector (pass 4 then reads both FATs again)
+
+  ' Simulated FAT changes (see OVERLAY_CELLS)
+  LONG    ovCount
+  LONG    ovMin                 ' lowest and highest cluster held, so most reads skip the search
+  LONG    ovMax
+  LONG    ovOverflow            ' TRUE once a change did not fit
+  LONG    ovCluster[OVERLAY_CELLS]
+  LONG    ovValue[OVERLAY_CELLS]        ' the cell as the repair would leave it, reserved high bits as found
+  BYTE    ovOrigFree[OVERLAY_CELLS]     ' TRUE when the cell was free on the card, for the free count
+
 #ifdef SD_AUDIT_READ_DIAG
   LONG    v_readDiagCount       ' failed reads reported so far (see reportReadDiag)
 #endif
@@ -218,7 +303,7 @@ VAR
 DAT { singleton cog state }
 
 ' THE SHAPE HERE IS DELIBERATE AND CORRECT: class variables (this DAT) beside instance
-' variables (the VAR block below). There is ONE launched cog, so its id, its done/result
+' variables (the VAR block above). There is ONE launched cog, so its id, its done/result
 ' flags and ITS STACK are class state and must be DAT -- the cog is handed a pointer to that
 ' stack. Per-instance working state -- buffers, geometry, pin config -- stays in VAR.
 ' Nothing in this DAT is per-instance state.
@@ -227,16 +312,16 @@ DAT { singleton cog state }
 cog_id      LONG    -1                   ' cog number (-1 = not running)
 op_mode     LONG    0                    ' MODE_AUDIT or MODE_FSCK
 op_done     LONG    0                    ' TRUE when cog finished
+op_stop     LONG    0                    ' TRUE once requestStop() or stop() asked the run to end at its next safe point
+op_kill     LONG    0                    ' TRUE once stop() has waited its STOP_WAIT_MS: no FAT sector pair is begun after it
+op_fatPair  LONG    0                    ' TRUE while one FAT sector's FAT1 and FAT2 writes are in flight
+op_progress LONG    0                    ' sectors the run has read or written
+op_ownsWorker LONG  0                    ' TRUE when the run started the driver's worker itself (startedWorker())
 
 pin_cs      LONG    0                    ' SD pin configuration
 pin_mosi    LONG    0
 pin_miso    LONG    0
 pin_sck     LONG    0
-
-cog_stack   LONG    0[STACK_LONGS]
-cog_guard   LONG    0[STACK_GUARD_LONGS]
-
-tmpStr      BYTE    0[32]                ' temp buffer for string extraction
 
 ' The 8.3 name of the directory entry whose chain is being validated, so a chain
 ' finding can say WHICH object it is about. Without it, a report such as an
@@ -244,11 +329,15 @@ tmpStr      BYTE    0[32]                ' temp buffer for string extraction
 ' fsckValidateChain() call; "(root)" while the root directory is being walked.
 entryName   BYTE    0[16]
 
+cog_stack   LONG    0[STACK_LONGS]
+cog_guard   LONG    0[STACK_GUARD_LONGS]  ' STAYS IMMEDIATELY AFTER cog_stack: an overrun writes it first
+
 ' Repair-line voice. Each message names the PROBLEM, never the action, so the
 ' one text reads correctly under either tag: "needs repair: 2 lost clusters"
 ' (audit) and "repaired: 2 lost clusters" (fsck). See repairTag().
 tagRepair   BYTE    "repaired", 0
 tagWould    BYTE    "needs repair", 0
+tagFailed   BYTE    "NOT repaired", 0    ' a repair whose write failed (the failure is the line above)
 nameRoot    BYTE    "(root)", 0          ' entryName while the root chain is validated
 fat32TypeText BYTE  "FAT32   ", 0        ' BS_FilSysType as the specification gives it
 nameRootTest BYTE   "Root cluster is a cluster of the volume with a link or end-of-chain", 0   ' auditRootCluster()'s structural check
@@ -270,7 +359,8 @@ PUB startFsck(cs, mosi, miso, sck) : bStarted
 '' @param mosi - SD card MOSI pin
 '' @param miso - SD card MISO pin
 '' @param sck - SD card SCK pin
-'' @returns bStarted - TRUE if cog launched successfully
+'' @returns bStarted - TRUE if cog launched successfully; FALSE when it could not, and when a
+''                    run of this utility has not finished yet (a second start is refused)
 
     bStarted := doStart(cs, mosi, miso, sck, MODE_FSCK)
 
@@ -285,7 +375,8 @@ PUB startAudit(cs, mosi, miso, sck) : bStarted
 '' @param mosi - SD card MOSI pin
 '' @param miso - SD card MISO pin
 '' @param sck - SD card SCK pin
-'' @returns bStarted - TRUE if cog launched successfully
+'' @returns bStarted - TRUE if cog launched successfully; FALSE when it could not, and when a
+''                    run of this utility has not finished yet (a second start is refused)
 
     bStarted := doStart(cs, mosi, miso, sck, MODE_AUDIT)
 
@@ -312,6 +403,16 @@ PUB isDone() : bDone
 '' @returns bDone - TRUE if the cog has completed its work
 
     bDone := (op_done <> 0)
+
+
+PUB progress() : count
+'' How far the run has got: the sectors it has read or written so far. A caller that sees
+'' neither this count move nor a line of output for a long time may give the run up (see
+'' requestStop()); no single sector takes more than a second or two.
+''
+'' @returns count - Sectors read or written since the run started
+
+    count := op_progress
 
 
 PUB getResults(pPass, pFail, pRepairs, pErrors, pWarnings, pDirs, pFiles)
@@ -345,16 +446,42 @@ PUB getUnsupportedCount() : count
     count := v_unsupportedCount
 
 
-PUB stop()
-'' Stop the utility cog and clean up SD driver
-'' Safe to call even if cog already finished. The cog is stopped only while the run has
-'' not finished (isDone() FALSE): a finished run has ended its cog by itself, and the cog
-'' number may since have been given to another cog, which a cogstop() would then halt.
+PUB requestStop()
+'' Ask a run that has not finished to stop at its next safe point: between two sectors, never
+'' between the FAT1 and FAT2 writes of one FAT sector. The run then frees nothing more, writes
+'' nothing more, and ends with its completion marker and a STATUS line (INCOMPLETE, or ERRORS
+'' REMAIN if it found errors), which the caller reads as usual before stop().
 
     if cog_id >= 0 and not op_done
-        cogstop(cog_id)
+        op_stop := true
+
+
+PUB stop() | startMs
+'' Stop the utility. Safe to call when the run has finished.
+''
+'' A run that has not finished is asked to stop (requestStop()) and waited for; the lines it
+'' prints meanwhile are discarded, so a caller that wants them calls requestStop() first and
+'' reads until isDone(). A run that has not stopped after STOP_WAIT_MS is halted, but never
+'' while a FAT sector's FAT1 and FAT2 writes are in flight, and the driver worker it started
+'' is then stopped here. A finished run has stopped its own worker and its cog ended by
+'' itself, so nothing is stopped then: the cog number may since belong to another cog, which a
+'' cogstop() would halt, and a worker the run did not start belongs to whoever started it.
+
+    if cog_id >= 0 and not op_done
+        op_stop := true
+        startMs := getms()
+        repeat until op_done
+            fifo.getOutput()                                                    '  a run waiting for room in the FIFO reaches its safe point
+            if getms() - startMs > STOP_WAIT_MS
+                op_kill := true                                                 '  no FAT sector pair is begun after this
+                repeat while op_fatPair and not op_done
+                    fifo.getOutput()
+                if not op_done
+                    cogstop(cog_id)
+                    if op_ownsWorker
+                        sd.stop()
+                quit
     cog_id := -1
-    sd.stop()
 
 
 ' =========================================================================
@@ -362,7 +489,8 @@ PUB stop()
 ' =========================================================================
 
 PRI doStart(cs, mosi, miso, sck, mode) : bStarted
-' Store pin configuration, init FIFO, launch cog
+' Store pin configuration, init FIFO, launch cog. A run that has not finished is never joined
+' by a second: its cog, its FIFO and its card would be shared, so the start is refused.
 '
 ' @param cs - SD card CS pin
 ' @param mosi - SD card MOSI pin
@@ -370,6 +498,9 @@ PRI doStart(cs, mosi, miso, sck, mode) : bStarted
 ' @param sck - SD card SCK pin
 ' @param mode - MODE_AUDIT (read-only) or MODE_FSCK (repair)
 ' @returns bStarted - TRUE if cog launched
+
+    if cog_id >= 0 and not op_done
+        return false
 
     ' Store pins for the new cog to read
     pin_cs := cs
@@ -379,6 +510,11 @@ PRI doStart(cs, mosi, miso, sck, mode) : bStarted
     op_mode := mode
     dryRun := (mode == MODE_AUDIT)                              '  audit = full 4-pass scan with all writes suppressed
     op_done := false
+    op_stop := false
+    op_kill := false
+    op_fatPair := false
+    op_progress := 0
+    op_ownsWorker := false
 
     ' Initialize FIFO
     fifo.init()
@@ -398,14 +534,27 @@ PRI doStart(cs, mosi, miso, sck, mode) : bStarted
 PRI run() | initStatus, cardSectors
 ' Cog entry point -- initializes card and dispatches to audit or fsck
 ' When this method returns, the cog stops automatically
+'
+' @local initStatus - What initCardOnly() returned
+' @local cardSectors - The card's size in sectors
+
+    resetRun()
+    if dryRun
+        fifo.put(@"=== FAT32 Filesystem Audit ===")
+        fifo.put(@"Read-only -- nothing on this card is changed.")
+    else
+        fifo.put(@"=== FAT32 Filesystem Check & Repair ===")
 
     ' Initialize card for raw sector access
     initStatus := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
+    op_ownsWorker := startedWorker(initStatus)
     if initStatus < 0
         ' The returned code is reported, not discarded. "Cannot
         ' initialize card!" alone is the same sentence for a wedged card, an absent card
         ' and a wiring fault, so the specific code is what lets a failure be named.
         fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", initStatus)
+        v_errorCount++
+        finishRun()
     else
         cardSectors := sd.cardSizeSectors()
 #ifdef SD_AUDIT_READ_DIAG
@@ -415,16 +564,25 @@ PRI run() | initStatus, cardSectors
         ' One 4-pass engine for both modes; MODE_AUDIT runs it read-only (dryRun).
         runFsck(cardSectors)
 
-    ' Clean up the SD driver before finishing, on both paths: initCardOnly() starts the
-    ' worker cog before it initializes the card, so a card that fails to initialize leaves
-    ' the worker running. sd.stop() is safe when the worker never started.
-    sd.stop()
-    ' A run that overran this cog's stack has written past it into whatever follows, so it is
-    ' reported as an error whatever the checks found.
-    if not cogGuardIntact()
-        fifo.put(@"ERROR: the fsck cog overran its stack")
-        v_errorCount++
+    ' Stop the driver's worker when this run started it. A worker this run did not start --
+    ' the refusal that left a caller's own session running -- belongs to its caller.
+    if op_ownsWorker
+        sd.stop()
     op_done := true
+
+
+PRI startedWorker(initStatus) : bOwns
+' Whether this cog's initCardOnly() started the driver's worker, so that this cog stops it: a
+' success, or a card that failed to initialize once the worker had started (E_NO_CARD,
+' E_CARD_WEDGED, E_BAD_RESPONSE, E_TIMEOUT). A refusal made before the card was touched --
+' pins a running worker drives, a volume still mounted, no cog, no lock, a stop under way --
+' leaves the worker, if any, to whoever started it, and stopping it would end their session.
+' A caller that left its own raw session running hands it to the run, which stops it.
+'
+' @param initStatus - What initCardOnly() returned
+' @returns bOwns - TRUE when this cog is to stop the worker
+
+    bOwns := initStatus == sd.SUCCESS or initStatus == sd.E_NO_CARD or initStatus == sd.E_CARD_WEDGED or initStatus == sd.E_BAD_RESPONSE or initStatus == sd.E_TIMEOUT
 
 
 PRI cogGuardIntact() : bIntact | idx
@@ -440,15 +598,8 @@ PRI cogGuardIntact() : bIntact | idx
             quit
 
 
-' =========================================================================
-' FSCK orchestration
-' =========================================================================
-
-PRI runFsck(cardSectors) | vbrErrors
-' Run full 4-pass filesystem check and repair, then display summary.
-'
-' @param cardSectors - Total number of sectors on the card
-' @local vbrErrors - Error count before auditVBR(), to tell whether the primary boot sector failed a damage check
+PRI resetRun()
+' Zero every count and flag of a run, before its first line.
 
     v_repairCount := 0
     v_errorCount := 0
@@ -462,130 +613,191 @@ PRI runFsck(cardSectors) | vbrErrors
     v_totalFragments := 0
     v_passCount := 0
     v_failCount := 0
-    longfill(@v_failNames, 0, MAX_FAIL_NAMES)
     scanDepth := 0
     scanIncomplete := false
+    stopNoted := false
     fatBufSector := -1
     fatBufUnknown := false
     fatBufDirty := false
+    pendingLost := 0
+    fsInfoAccepted := false
+    volumeChecked := false
+    walkReports := true
+    xlinkReports := true
+    lfnLast := 0
+    fatFreeCount := 0
+    fatDiffCount := 0
+    fatScanComplete := false
+    fatsDiffer := false
+    fatWritten := false
+    ovCount := 0
+    ovOverflow := false
+
+
+' =========================================================================
+' FSCK orchestration
+' =========================================================================
+
+PRI runFsck(cardSectors) | vbrErrors
+' Run full 4-pass filesystem check and repair, then display summary.
+'
+' @param cardSectors - Total number of sectors on the card
+' @local vbrErrors - Error count before auditVBR(), to tell whether the primary boot sector failed a damage check
 
 #ifdef RT_PROBE_FSCK_PHASE
     probeRun++
     fifo.putFmt1(@"  [probeFsck] run %d start", probeRun)
 #endif
-    if dryRun
-        fifo.put(@"=== FAT32 Filesystem Audit ===")
-        fifo.put(@"Read-only -- nothing on this card is changed.")
-    else
-        fifo.put(@"=== FAT32 Filesystem Check & Repair ===")
     ' Unsigned: a card of 1 TB or more has 2^31 sectors or more, negative as a signed long
     fifo.putFmt2(@"Card: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
     fifo.put(@" ")
 
-    ' Read filesystem geometry
+    ' Read filesystem geometry. A volume it refuses is not walked; the run still ends with its
+    ' completion marker and a verdict a log consumer can key on.
     if not readGeometry()
-        fifo.put(@"FATAL: Cannot read filesystem geometry")
-        if v_unsupportedCount > 0 and v_errorCount == 0
-            ' Legal, but not a volume this driver mounts or this tool walks: nothing was
-            ' checked or changed, and the volume is not called damaged.
-            fifo.put(@"This volume is legal but not supported by this driver -- nothing was checked or changed.")
-            fifo.put(@"STATUS: UNSUPPORTED")
-        else
-            ' Damage, or a boot record that could not be read: either way the volume was not
-            ' checked, and the run still ends with a verdict a log consumer can key on.
-            fifo.put(@"The volume could not be checked -- see the errors above.")
-            fifo.put(@"STATUS: ERRORS REMAIN")
+        if v_unsupportedCount == 0 or v_errorCount <> 0
+            fifo.put(@"FATAL: the boot records could not be read, or describe no volume this tool checks")
+        finishRun()
+        return
+    volumeChecked := true
+    fifo.put(@" ")
+
+    ' A volume larger than the card it is on is damage, whatever its boot sector says
+    checkCardCapacity(cardSectors)
+
+    ' Structural validation: read-only itemized MBR + VBR field checks
+#ifdef RT_PROBE_FSCK_PHASE
+    fifo.putFmt1(@"  [probeFsck] run %d mbr+vbr enter", probeRun)
+#endif
+    auditMBR()
+    vbrErrors := v_errorCount
+    auditVBR()
+
+    ' Pass 1: Structural integrity. An error auditVBR() counted is a damage check the
+    ' primary boot sector failed (or a sector it could not read), and pass 1 then
+    ' withholds every repair of the run before its first write.
+#ifdef RT_PROBE_FSCK_PHASE
+    fifo.putFmt1(@"  [probeFsck] run %d pass1 enter", probeRun)
+#endif
+    fsckPass1(v_errorCount <> vbrErrors)
+
+    ' Pass 2: Directory walk + chain validation (windowed bitmap)
+#ifdef RT_PROBE_FSCK_PHASE
+    fifo.putFmt1(@"  [probeFsck] run %d pass2 enter", probeRun)
+#endif
+    fsckPass2()
+
+    ' Pass 4: FAT sync + free count
+#ifdef RT_PROBE_FSCK_PHASE
+    fifo.putFmt1(@"  [probeFsck] run %d pass4 enter", probeRun)
+#endif
+    fsckPass4()
+#ifdef RT_PROBE_FSCK_PHASE
+    fifo.putFmt1(@"  [probeFsck] run %d pass4 returned", probeRun)
+#endif
+
+    ' A failed structural check is damage. Each damage check counts its own error, so this
+    ' is the backstop that makes the verdict structural: a run with a failed check and no
+    ' error counted cannot end CLEAN, whatever was repaired beside it. It runs before the
+    ' volume is marked clean, so the error it counts also leaves FAT[1]'s state bits as found.
+    if v_failCount > 0 and v_errorCount == 0
+        fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
+        v_errorCount++
+
+    ' The same backstop for a directory walk that did not finish. Each place that leaves part
+    ' of the tree unread counts an error or a warning of its own; a run with neither would
+    ' otherwise not say why it ends INCOMPLETE.
+    if scanIncomplete and v_errorCount == 0 and v_warningCount == 0
+        fifo.put(@"  WARNING: part of the directory tree was not checked, so nothing was freed as lost")
+        v_warningCount++
+
+    ' A repair run that leaves no error standing and walked the whole tree marks the volume clean
+    fsckVolumeFlags()
+
+    finishRun()
+
+
+PRI finishRun()
+' Print the run's summary: the completion marker, the counts and the STATUS line. Every run
+' ends here, a card that could not be initialised and a boot record that was refused included.
+'
+' The stack guard is checked first. A run that overran this cog's stack has written past it
+' into whatever follows, so that is reported as an error whatever the checks found, and the
+' STATUS line below follows from it.
+'
+' The completion marker names the operation the caller asked for -- audit (read-only) or fsck
+' (repair) -- so a log identifies its own vehicle, even when a repair run withheld its repairs.
+' Log consumers key on these two markers and on the STATUS line.
+
+    if not cogGuardIntact()
+        fifo.put(@"ERROR: the fsck cog overran its stack -- nothing this run reported can be trusted")
+        v_errorCount++
+
+    fifo.put(@" ")
+    if op_mode == MODE_AUDIT
+        fifo.put(@"=== AUDIT COMPLETE ===")
     else
-        fifo.put(@" ")
-
-        ' Structural validation: read-only itemized MBR + VBR field checks
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] run %d mbr+vbr enter", probeRun)
-#endif
-        auditMBR()
-        vbrErrors := v_errorCount
-        auditVBR()
-
-        ' Pass 1: Structural integrity. An error auditVBR() counted is a damage check the
-        ' primary boot sector failed (or a sector it could not read), and pass 1 then
-        ' withholds every repair of the run before its first write.
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] run %d pass1 enter", probeRun)
-#endif
-        fsckPass1(v_errorCount <> vbrErrors)
-
-        ' Pass 2: Directory walk + chain validation (windowed bitmap)
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] run %d pass2 enter", probeRun)
-#endif
-        fsckPass2()
-
-        ' Pass 4: FAT sync + free count
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] run %d pass4 enter", probeRun)
-#endif
-        fsckPass4()
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] run %d pass4 returned", probeRun)
-#endif
-
-        ' A failed structural check is damage. Each damage check counts its own error (or
-        ' a repair), so this is the backstop that makes the verdict structural: a run with a
-        ' failed check and nothing counted cannot end CLEAN. It runs before the volume is
-        ' marked clean, so the error it counts also leaves FAT[1]'s state bits as found.
-        if v_failCount > 0 and v_errorCount == 0 and v_repairCount == 0
-            fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
-            v_errorCount++
-
-        ' The same backstop for a directory walk that did not finish. Most of the places that
-        ' leave part of the tree unread count an error of their own, but a tree nested past
-        ' MAX_DIR_DEPTH is legal and counts only a warning, which alone would let a run whose
-        ' tree was not all read end CLEAN or REPAIRED.
-        if scanIncomplete and v_errorCount == 0
-            fifo.put(@"  ERROR: the directory walk did not finish, so the volume cannot be called clean")
-            v_errorCount++
-
-        ' A repair run that leaves no error standing marks the volume clean in FAT[1]
-        fsckVolumeFlags()
-
-        ' Summary. The completion marker names the operation the caller asked
-        ' for -- audit (read-only) or fsck (repair) -- so a log identifies its
-        ' own vehicle, even when a repair run withheld its repairs. Log consumers
-        ' key on these two markers.
-        fifo.put(@" ")
-        if op_mode == MODE_AUDIT
-            fifo.put(@"=== AUDIT COMPLETE ===")
-        else
-            fifo.put(@"=== FSCK COMPLETE ===")
-        ' When nothing was written (an audit, or a repair run that withheld its repairs),
-        ' the repair count is the count of repairs that WOULD be made -- reported as such
-        ' rather than as "Repairs".
-        if dryRun
-            fifo.putFmt2(@"Errors: %d  Repairs needed: %d", v_errorCount, v_repairCount)
-        else
-            fifo.putFmt2(@"Errors: %d  Repairs: %d", v_errorCount, v_repairCount)
-        fifo.putFmt1(@"Warnings: %d", v_warningCount)
-        fifo.putFmt2(@"Structural checks: %d pass, %d fail", v_passCount, v_failCount)
-        fifo.putFmt2(@"Directories: %d  Files: %d", v_dirCount, v_fileCount)
-        if v_fragmentedFileCount > 0
-            fifo.putFmt2(@"Fragmented files: %d (%d fragments total)", v_fragmentedFileCount, v_totalFragments)
-        if v_errorCount == 0
-            if v_repairCount == 0
-                fifo.put(@"This filesystem is healthy.")
-                fifo.put(@"STATUS: CLEAN")
-            elseif dryRun
-                fifo.put(@"Nothing was repaired -- run SD_FAT32_fsck to fix what is listed above.")
-                fifo.put(@"STATUS: REPAIRS NEEDED")             '  read-only run -- nothing was written
-            else
-                fifo.put(@"Everything listed above has been repaired.")
-                fifo.put(@"STATUS: REPAIRED")
-        else
-            ' A repair run withholds its repairs only over a cause it counts as an error, so
-            ' such a run always ends here, and never with the audit's REPAIRS NEEDED advice
-            if dryRun and op_mode == MODE_FSCK
-                fifo.put(@"Nothing was written -- the repairs were withheld (see REPAIRS WITHHELD above).")
+        fifo.put(@"=== FSCK COMPLETE ===")
+    ' When nothing was written (an audit, or a repair run that withheld its repairs),
+    ' the repair count is the count of repairs that WOULD be made -- reported as such
+    ' rather than as "Repairs".
+    if dryRun
+        fifo.putFmt2(@"Errors: %d  Repairs needed: %d", v_errorCount, v_repairCount)
+    else
+        fifo.putFmt2(@"Errors: %d  Repairs: %d", v_errorCount, v_repairCount)
+    fifo.putFmt1(@"Warnings: %d", v_warningCount)
+    fifo.putFmt2(@"Structural checks: %d pass, %d fail", v_passCount, v_failCount)
+    fifo.putFmt2(@"Directories: %d  Files: %d", v_dirCount, v_fileCount)
+    if v_fragmentedFileCount > 0
+        fifo.putFmt2(@"Fragmented files: %d (%d fragments total)", v_fragmentedFileCount, v_totalFragments)
+    if ovOverflow
+        fifo.putFmt1(@"[NOTE] More than %d FAT changes were simulated, so what this run says past them is partial", OVERLAY_CELLS)
+    if v_errorCount > 0
+        ' A repair run withholds its repairs only over a cause it counts as an error, so
+        ' such a run always ends here, and never with the audit's REPAIRS NEEDED advice
+        if dryRun and op_mode == MODE_FSCK
+            fifo.put(@"Nothing was written -- the repairs were withheld (see REPAIRS WITHHELD above).")
+        if volumeChecked
             fifo.put(@"Some problems could not be repaired -- see the errors above.")
-            fifo.put(@"STATUS: ERRORS REMAIN")
+        else
+            fifo.put(@"The volume could not be checked -- see the errors above.")
+        fifo.put(@"STATUS: ERRORS REMAIN")
+    elseif v_unsupportedCount > 0
+        ' Legal, but not a volume this driver mounts or this tool walks: nothing was
+        ' checked or changed, and the volume is not called damaged.
+        fifo.put(@"This volume is legal but not supported by this driver -- nothing was checked or changed.")
+        fifo.put(@"STATUS: UNSUPPORTED")
+    elseif scanIncomplete
+        fifo.put(@"Part of the directory tree was not checked, so nothing was freed as lost -- see the warnings above.")
+        fifo.put(@"STATUS: INCOMPLETE")
+    elseif v_repairCount == 0
+        fifo.put(@"This filesystem is healthy.")
+        fifo.put(@"STATUS: CLEAN")
+    elseif dryRun
+        fifo.put(@"Nothing was repaired -- run SD_FAT32_fsck to fix what is listed above.")
+        fifo.put(@"STATUS: REPAIRS NEEDED")                                     '  read-only run -- nothing was written
+    else
+        fifo.put(@"Everything listed above has been repaired.")
+        fifo.put(@"STATUS: REPAIRED")
+
+
+PRI checkCardCapacity(cardSectors)
+' A volume must fit the card it is on: its partition start plus its total sectors may not be
+' past the card's last sector. A card that claims less than the boot sector describes (a
+' counterfeit's real capacity, or damage) would have every pass read and write sectors the
+' card does not hold, and a card whose size could not be read cannot be checked against at
+' all. Either is counted as an error, and a repair run then withholds every repair.
+'
+' @param cardSectors - The card's size in sectors, 0 when the query failed
+
+    if cardSectors == 0
+        fifo.put(@"  ERROR: the card's size could not be read, so the volume cannot be checked against it")
+    elseif totalSectors +> cardSectors or partitionStart +> cardSectors - totalSectors
+        fifo.putFmt2(@"  ERROR: the volume ends past the card: it reaches sector %u, the card has %u", partitionStart + totalSectors, cardSectors)
+    else
+        return
+    v_errorCount++
+    withholdRepairs(@"  REPAIRS WITHHELD: the volume does not fit the card it is on -- this run writes nothing")
 
 
 ' =========================================================================
@@ -617,6 +829,7 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus, fatCapacity, partSectors, 
 
     ' Read MBR to get partition start
     bGeometryOk := false
+    op_progress++
     rdStatus := sd.readSectorRaw(0, @buf)
     if rdStatus < 0
         fifo.putFmt1(@"  ERROR: MBR (sector 0) read failed, status %d", rdStatus)
@@ -643,6 +856,7 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus, fatCapacity, partSectors, 
         partSectors := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
 
         ' Read VBR (Volume Boot Record)
+        op_progress++
         rdStatus := sd.readSectorRaw(partitionStart, @buf)
         if rdStatus < 0
             fifo.putFmt1(@"  ERROR: VBR read failed, status %d", rdStatus)
@@ -846,6 +1060,7 @@ PRI readOrFail(sector, pBuf) : bRead | rdStatus
 ' @param pBuf - Pointer to the 512-byte destination
 ' @returns bRead - TRUE if the sector was read; FALSE if its contents are unknown
 
+    op_progress++
     rdStatus := sd.readSectorRaw(sector, pBuf)
     if rdStatus < 0
         fifo.putFmt2(@"  ERROR: Could not read sector %u (status %d) -- contents unknown", sector, rdStatus)
@@ -880,40 +1095,117 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 ' Every fsck repair site routes its write through here so audit mode can
 ' exercise the same detection logic with zero risk to the card.
 '
-' THE WRITE STATUS IS CHECKED. Were it discarded, a repair that never landed would
-' still print "repaired:" and still count toward the repair total.
-' An operator would be told a volume had been fixed while nothing on the card had
-' changed -- and the next thing anyone does with a volume believed repaired is
-' trust it. A failed repair is reported here, counted as an error so the run cannot
-' reach CLEAN, and returned FALSE so the caller does not count it as a repair.
+' A WRITE IS A REPAIR ONLY WHEN IT READS BACK AS WRITTEN. The write status is checked, and the
+' sector is then read back into verifyBuf and compared with what was written, byte for byte:
+' a card that acknowledges a write and drops it would otherwise have a volume reported fixed
+' that nothing changed, and the next thing anyone does with a volume believed repaired is
+' trust it. A failed write, a failed read-back and a read-back that differs are each reported,
+' counted as an error so the run cannot reach CLEAN, and returned FALSE so the caller neither
+' counts the repair nor says it was made.
 '
 ' @param sector - Sector number to write
 ' @param pBuf - Pointer to 512-byte buffer to write
-' @returns bWritten - TRUE if the sector was written (or the write skipped under dryRun)
+' @returns bWritten - TRUE if the sector was written and read back equal (or the write skipped under dryRun)
 
     if dryRun
         return true                                                             '  MODE_AUDIT, or repairs withheld -- detection only, no writes
+    op_progress++
     wrStatus := sd.writeSectorRaw(sector, pBuf)
     if wrStatus < 0
         fifo.putFmt2(@"  ERROR: repair write to sector %u FAILED (status %d) -- the card was NOT changed", sector, wrStatus)
         v_errorCount++
         return false
+    op_progress++
+    wrStatus := sd.readSectorRaw(sector, @verifyBuf)
+    if wrStatus < 0
+        fifo.putFmt2(@"  ERROR: repaired sector %u could not be read back (status %d) -- the repair is not confirmed", sector, wrStatus)
+        v_errorCount++
+        return false
+    if not sectorsSame(pBuf, @verifyBuf)
+        fifo.putFmt1(@"  ERROR: repaired sector %u reads back other than it was written -- the repair did not land", sector)
+        v_errorCount++
+        return false
     return true
+
+
+PRI writeFatPair(fatIndex, pBuf) : bWritten
+' Write one FAT sector to both FATs: FAT1 first, and FAT2 only once FAT1's write landed (read
+' back equal, see doRepairWrite()). A FAT1 write that failed leaves both copies as they were.
+' While the pair is in flight stop() does not halt the cog, and once stop() has run out of
+' patience no pair is begun. A run that writes nothing returns TRUE and writes nothing.
+'
+' @param fatIndex - The sector's index within a FAT (0 = the FAT's first sector)
+' @param pBuf - Pointer to the 512-byte sector
+' @returns bWritten - TRUE when both FATs hold the sector (or the writes were suppressed under dryRun)
+
+    if dryRun
+        return true
+    op_fatPair := true
+    if op_kill
+        op_fatPair := false
+        return false
+    fatWritten := true
+    bWritten := doRepairWrite(fat1Start + fatIndex, pBuf)
+    if bWritten
+        bWritten := doRepairWrite(fat2Start + fatIndex, pBuf)
+    op_fatPair := false
 
 
 PRI withholdRepairs(pLine)
 ' Turn a repair run into a read-only one, from here to its end, because a repair can no longer
-' be known to be right. Called before the run's first write, from readGeometry() and
-' fsckPass1(), and only over a cause that has been counted as an error. It sets dryRun, which
-' doRepairWrite() and fsckVolumeFlags() already obey, so not one sector is written; the passes
-' still run and report what they find, as "needs repair". The line is printed once, by the
-' first caller; on an audit nothing is printed, since there is nothing to withhold.
+' be known to be right. Called before the run's first write -- from readGeometry(),
+' checkCardCapacity() and fsckPass1() -- and only over a cause that has been counted as an
+' error. It sets dryRun, which doRepairWrite(), writeFatPair() and fsckVolumeFlags() already
+' obey, so not one sector is written; the passes still run and report what they find, as
+' "needs repair". The line is printed once, by the first caller; on an audit nothing is
+' printed, since there is nothing to withhold.
 '
 ' @param pLine - Pointer to the REPAIRS WITHHELD line that names the cause
 
     if not dryRun
         fifo.put(pLine)
         dryRun := true
+
+
+PRI stopRequested() : bStop
+' Whether the caller has asked the run to stop (requestStop(), stop()). Every loop that reads
+' the card asks between sectors, which is the run's safe point. The first time it says so the
+' walk becomes incomplete -- nothing is freed from then on -- and the run says why.
+'
+' @returns bStop - TRUE once a stop has been asked for
+
+    bStop := op_stop <> 0
+    if bStop and not stopNoted
+        stopNoted := true
+        scanIncomplete := true
+        fifo.put(@"  WARNING: the caller asked the run to stop -- the rest of the volume is not checked")
+        v_warningCount++
+
+
+PRI writtenTag(bWritten) : pStr
+' The tag for a repair line, once its write has been tried: repairTag()'s voice when the write
+' landed (or was suppressed under dryRun), and "NOT repaired" when it failed.
+'
+' @param bWritten - What the write returned
+' @returns pStr - Pointer to the tag
+
+    if bWritten
+        pStr := repairTag()
+    else
+        pStr := @tagFailed
+
+
+PRI repaired(bWritten) : pStr
+' The tag for a one-repair line, once its write has been tried, counting the repair only when
+' the write landed (see writtenTag()). Called as an argument of the line's own putFmt, so the
+' write is tried before the line is printed.
+'
+' @param bWritten - What the write returned
+' @returns pStr - Pointer to the tag
+
+    pStr := writtenTag(bWritten)
+    if bWritten
+        v_repairCount++
 
 
 ' =========================================================================
@@ -930,8 +1222,6 @@ PRI auditRunTest(pTestName, passed)
         v_passCount++
         fifo.putFmt1(@"  [PASS] %s", pTestName)
     else
-        if v_failCount < MAX_FAIL_NAMES
-            v_failNames[v_failCount] := pTestName
         v_failCount++
         fifo.putFmt1(@"  [FAIL] %s", pTestName)
 
@@ -1169,8 +1459,8 @@ PRI auditRootCluster() | rootCell
 ' A root cluster outside the volume leaves the passes no root to walk, and a root cell
 ' marked bad puts the root in a cluster that cannot hold data. Neither can be repaired here,
 ' so each is also counted as an error. A cell that reads free is repaired by pass 1, and a
-' link that names no cluster of the volume by pass 2's chain check, so those fail this check
-' without being counted as errors twice.
+' link that names no cluster of the volume is judged by pass 2's chain check, so those fail
+' this check without being counted as errors twice.
 '
 ' The cell's FAT sector is read into buf2, never through the FAT cache: pass 1 rewrites FAT
 ' sector 0 from buf, and a cached copy taken here would later be flushed back over that
@@ -1193,23 +1483,27 @@ PRI auditRootCluster() | rootCell
     fifo.putFmt1(@"    Root cluster: %u", rootCluster)
 
 
-PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSector, bRootRead, pRootCell, rootCell
+PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bRootRead, pRootCell, rootCell
 ' Check and repair structural elements.
-' Verifies the backup boot record (where BPB_BkBootSec says), the FSInfo signatures (the
-' sector BPB_FSInfo names), FAT[0], FAT[1], and the FAT cell of the root directory's first
-' cluster (BPB_RootClus, which is not always 2).
+' Compares FAT1 with FAT2, then verifies the backup boot record (where BPB_BkBootSec says),
+' the FSInfo signatures (the sector BPB_FSInfo names), FAT[0], FAT[1], and the FAT cell of the
+' root directory's first cluster (BPB_RootClus, which is not always 2).
 '
-' THE BOOT SECTOR DECIDES WHETHER THIS RUN MAY WRITE AT ALL, and this pass holds the run's
-' first write, so it decides before it: every repair of the run is withheld (withholdRepairs())
-' when the primary boot sector failed a damage check, or when it and its backup disagree on
-' the geometry (bootGeometryDiffers()). Every sector a repair writes is located from that
-' geometry. Only a backup that differs in some other field, from a primary that passed, is
-' rewritten from the primary.
+' THIS PASS DECIDES WHETHER THE RUN MAY WRITE AT ALL, and it holds the run's first write, so it
+' decides before it: every repair of the run is withheld (withholdRepairs()) when the primary
+' boot sector failed a damage check, when FAT1 and FAT2 differ or could not both be read
+' (compareFats()), or when the primary and its backup disagree on the geometry or the FAT
+' fields (bootGeometryDiffers()). Every sector a repair writes is located from that geometry
+' and judged from that FAT. Only a backup that differs in some other field, or that is empty,
+' from a primary that passed, is rewritten from the primary.
+'
+' Every FAT sector this pass repairs is written to FAT1 and then FAT2 (writeFatPair()), and
+' each repair is counted and printed only once its write read back as written.
 '
 ' @param bVbrDamaged - TRUE when auditVBR() counted an error: the primary boot sector failed a damage check or could not be read
-' @local idx - Byte index for the sector comparisons
-' @local mismatch - TRUE when a backup sector differs from its primary
-' @local fsinfoDirty - TRUE when an FSInfo signature was repaired
+' @local sigWrong - Which FSInfo signatures were wrong: bit 0 lead, bit 1 structure, bit 2 trailing
+' @local nSigs - How many were wrong
+' @local pTag - Repair tag for the FSInfo lines
 ' @local startRepairs - Repair count at the start of the pass
 ' @local rootSector - FAT1 sector holding the root cluster's cell
 ' @local bRootRead - TRUE when buf holds that sector
@@ -1220,6 +1514,11 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
     startRepairs := v_repairCount
     if bVbrDamaged
         withholdRepairs(@textWithheldBoot)
+
+    ' === FAT1 against FAT2, before anything is written ===
+    compareFats()
+    if stopRequested()
+        return                                                                  '  a run asked to stop writes nothing more
 
     ' === VBR backup (the sector BPB_BkBootSec names) ===
     ' BPB_BkBootSec is 0 when the volume has no backup boot record, and is otherwise the
@@ -1236,61 +1535,78 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
         if not readOrFail(partitionStart + backupBootSector, @buf2)
             return
 
-        mismatch := false
-        repeat idx from 0 to sd.SECTOR_SIZE - 1
-            if buf[idx] <> buf2[idx]
-                mismatch := true
-                quit
-
-        if not mismatch
+        if backupAbsent()
+            ' A backup that was never written holds zeros, or anything but a boot sector: it is
+            ' absent, not a second opinion on the geometry, and is written from a primary that
+            ' passed every check
+            if bVbrDamaged
+                fifo.put(@"  [--] The backup boot sector is empty or has no boot signature; the primary failed a check, so it is not copied")
+            else
+                fifo.putFmt1(@"  %s: the backup boot sector is empty or has no boot signature", repaired(doRepairWrite(partitionStart + backupBootSector, @buf)))
+        elseif sectorsSame(@buf, @buf2)
             fifo.put(@"  [OK] Backup VBR matches")
         elseif bootGeometryDiffers()
             ' DAMAGE: two copies of the boot sector disagree on where the volume's structures
-            ' are, and nothing here can tell which is right, so neither is rewritten
-            fifo.put(@"  ERROR: the backup boot sector disagrees with the primary on the geometry -- neither is rewritten")
+            ' are or on which FAT is live, and nothing here can tell which is right, so neither
+            ' is rewritten
+            fifo.put(@"  ERROR: the backup boot sector disagrees with the primary on the geometry or the FAT fields -- neither is rewritten")
             v_errorCount++
             withholdRepairs(@textWithheldBoot)
         elseif bVbrDamaged
             ' The primary is the damaged copy, so it is not copied over the backup
             fifo.put(@"  [--] Backup VBR differs from the damaged primary -- not rewritten from it")
         else
-            fifo.putFmt1(@"  %s: backup VBR out of sync with the primary", repairTag())
-            if doRepairWrite(partitionStart + backupBootSector, @buf)
-                v_repairCount++
+            fifo.putFmt1(@"  %s: backup VBR out of sync with the primary", repaired(doRepairWrite(partitionStart + backupBootSector, @buf)))
 
     ' === FSInfo signatures (the sector BPB_FSInfo names) ===
     ' Only the copy BPB_FSInfo points at is kept up to date; a copy beside the backup boot
     ' record is not compared and not written (fatgen103, the BPB_FSInfo row). A BPB_FSInfo
     ' that names no sector an FSInfo may be in has failed auditVBR()'s check, which counted
     ' the error; nothing is read or written here.
+    '
+    ' THE SECTOR IS AN FSINFO ONLY IF IT LOOKS LIKE ONE: at least one of its three signatures
+    ' already right, or every byte zero (an FSInfo never written). A sector with none of them
+    ' and other bytes in it is something else -- with BPB_BkBootSec 0, a damaged BPB_FSInfo can
+    ' name the boot code -- so it is reported and nothing is stamped into it.
     if not fsInfoWritable()
         fifo.putFmt1(@"  [--] BPB_FSInfo %u names no sector an FSInfo may be in -- FSInfo not checked", fsInfoSector)
     else
         if not readOrFail(partitionStart + fsInfoSector, @buf)
             return
-        fsinfoDirty := false
-
+        sigWrong := 0
         if LONG[@buf] <> sd.FSINFO_LEAD_SIG
-            fifo.putFmt1(@"  %s: FSInfo lead signature wrong", repairTag())
-            LONG[@buf] := sd.FSINFO_LEAD_SIG
-            fsinfoDirty := true
-            v_repairCount++
-
+            sigWrong |= %001
         if LONG[@buf + FSINFO_SIG2_OFFSET] <> sd.FSINFO_STRUCT_SIG
-            fifo.putFmt1(@"  %s: FSInfo structure signature wrong", repairTag())
-            LONG[@buf + FSINFO_SIG2_OFFSET] := sd.FSINFO_STRUCT_SIG
-            fsinfoDirty := true
-            v_repairCount++
+            sigWrong |= %010
+        if LONG[@buf + FSINFO_TRAIL_OFFSET] <> sd.FSINFO_TRAIL_SIG
+            sigWrong |= %100
 
-        if LONG[@buf + $1FC] <> sd.FSINFO_TRAIL_SIG
-            fifo.putFmt1(@"  %s: FSInfo trailing signature wrong", repairTag())
-            LONG[@buf + $1FC] := sd.FSINFO_TRAIL_SIG
-            fsinfoDirty := true
-            v_repairCount++
-
-        if fsinfoDirty
-            doRepairWrite(partitionStart + fsInfoSector, @buf)
+        if sigWrong == %111 and not sectorAllZero(@buf)
+            fifo.putFmt1(@"  ERROR: sector %u, which BPB_FSInfo names, holds no FSInfo signature and is not empty -- it is not written", fsInfoSector)
+            v_errorCount++
+        elseif sigWrong
+            fsInfoAccepted := true
+            nSigs := 0
+            if sigWrong & %001
+                LONG[@buf] := sd.FSINFO_LEAD_SIG
+                nSigs++
+            if sigWrong & %010
+                LONG[@buf + FSINFO_SIG2_OFFSET] := sd.FSINFO_STRUCT_SIG
+                nSigs++
+            if sigWrong & %100
+                LONG[@buf + FSINFO_TRAIL_OFFSET] := sd.FSINFO_TRAIL_SIG
+                nSigs++
+            pTag := writtenTag(doRepairWrite(partitionStart + fsInfoSector, @buf))
+            if pTag <> @tagFailed
+                v_repairCount += nSigs
+            if sigWrong & %001
+                fifo.putFmt1(@"  %s: FSInfo lead signature wrong", pTag)
+            if sigWrong & %010
+                fifo.putFmt1(@"  %s: FSInfo structure signature wrong", pTag)
+            if sigWrong & %100
+                fifo.putFmt1(@"  %s: FSInfo trailing signature wrong", pTag)
         else
+            fsInfoAccepted := true
             fifo.put(@"  [OK] FSInfo signatures")
 
     ' === FAT[0] media type ===
@@ -1305,10 +1621,8 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
     if mediaType <> $F0 and mediaType < $F8
         fifo.putFmt1(@"  [--] FAT[0] not checked -- the media byte $%x is not a legal value", mediaType)
     elseif (LONG[@buf] & sd.FAT32_ENTRY_MASK) <> (($0FFFFF00 | mediaType) & sd.FAT32_ENTRY_MASK)
-        fifo.putFmt1(@"  %s: FAT[0] media type byte wrong", repairTag())
         LONG[@buf] := ($0FFFFF00 | mediaType) | (LONG[@buf] & $F0000000)
-        if doRepairWrite(fat1Start, @buf)
-            v_repairCount++
+        fifo.putFmt1(@"  %s: FAT[0] media type byte wrong", repaired(writeFatPair(0, @buf)))
     else
         fifo.put(@"  [OK] FAT[0] media type")
 
@@ -1319,10 +1633,8 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
     ' not damage: the cell is wrong only when a bit other than they is 0. The reserved high
     ' 4 bits are left as found, here and in the repair.
     if ((LONG[@buf + 4] | FAT1_STATE_BITS) & sd.FAT32_ENTRY_MASK) <> sd.FAT32_EOC_MARK
-        fifo.putFmt1(@"  %s: FAT[1] end-of-chain marker wrong", repairTag())
         LONG[@buf + 4] := LONG[@buf + 4] | (sd.FAT32_EOC_MARK & !FAT1_STATE_BITS)
-        if doRepairWrite(fat1Start, @buf)
-            v_repairCount++
+        fifo.putFmt1(@"  %s: FAT[1] end-of-chain marker wrong", repaired(writeFatPair(0, @buf)))
     else
         fifo.put(@"  [OK] FAT[1] EOC marker")
 
@@ -1337,8 +1649,10 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
     ' which has already reported a root cluster outside the volume and a bad-marked cell).
     ' Its cell lies in FAT sector 0, which buf holds with the repairs above, or in a later
     ' one, read now. Only a free cell is repaired here: it becomes end-of-chain, the shape of
-    ' a one-cluster directory, so the root is not handed out as free space. A link that names
-    ' no cluster of the volume is left to pass 2's chain check, which repairs it there.
+    ' a one-cluster directory, so the root is not handed out as free space. In a run that
+    ' writes nothing the cell is held as simulated (overlaySet()), so pass 2 walks the root as
+    ' fsck would after this repair. A link that names no cluster of the volume is left to pass
+    ' 2's chain check.
     rootSector := fat1Start + (rootCluster >> CLUSTER_SHIFT)
     if rootCluster +< sd.ROOT_CLUSTER or rootCluster +>= totalClusters + 2
         fifo.put(@"  [--] Root cluster FAT cell not checked -- the root cluster is not a cluster of this volume")
@@ -1350,10 +1664,10 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
             pRootCell := @buf + (rootCluster & CLUSTER_OFFSET_MASK) * 4
             rootCell := LONG[pRootCell] & sd.FAT32_ENTRY_MASK
             if rootCell == FAT_FREE
-                fifo.putFmt2(@"  %s: root cluster %u marked free", repairTag(), rootCluster)
+                if dryRun
+                    overlaySet(rootCluster, sd.FAT32_EOC_MARK)
                 LONG[pRootCell] := sd.FAT32_EOC_MARK | (LONG[pRootCell] & $F0000000)
-                if doRepairWrite(rootSector, @buf)
-                    v_repairCount++
+                fifo.putFmt2(@"  %s: root cluster %u marked free", repaired(writeFatPair(rootSector - fat1Start, @buf)), rootCluster)
             elseif rootCell == FAT_BAD
                 fifo.putFmt1(@"  [--] Root cluster %u FAT cell is the bad-cluster mark (an error, reported above)", rootCluster)
             elseif rootCell +>= sd.FAT32_EOC_MIN or (rootCell +>= sd.ROOT_CLUSTER and rootCell +< totalClusters + 2)
@@ -1365,13 +1679,111 @@ PRI fsckPass1(bVbrDamaged) | idx, mismatch, fsinfoDirty, startRepairs, rootSecto
     fifo.put(@" ")
 
 
+PRI compareFats()
+' Compare FAT1 with FAT2, every sector, before the run's first write. A repair is judged from
+' FAT1 and written to both, so it is right only if FAT1 is: when the two differ, either may be
+' the good copy, nothing here can tell which, and choosing one would overwrite the other. So a
+' difference is counted as an error, the differing sectors are named (MAX_DIFF_LISTED of them,
+' the rest counted), and every repair of the run is withheld. FAT[1]'s two state bits are
+' state, not damage, and are left out of the comparison. A FAT sector that cannot be read
+' leaves the comparison unfinished, and withholds the repairs the same way.
+
+    if not scanFats(false)
+        if not stopNoted
+            fifo.put(@"  [--] FAT1 and FAT2 could not be compared in full")
+            withholdRepairs(@"  REPAIRS WITHHELD: FAT1 and FAT2 could not both be read -- this run writes nothing")
+        return
+    fatScanComplete := true
+    if fatDiffCount == 0
+        fifo.put(@"  [OK] FAT1 and FAT2 match")
+    else
+        if fatDiffCount > MAX_DIFF_LISTED
+            fifo.putFmt1(@"    ... and %u more", fatDiffCount - MAX_DIFF_LISTED)
+        fifo.putFmt1(@"  ERROR: FAT1 and FAT2 differ in %u sectors; which copy is right is not known, so neither is changed", fatDiffCount)
+        v_errorCount++
+        fatsDiffer := true
+        withholdRepairs(@"  REPAIRS WITHHELD: FAT1 and FAT2 differ -- this run writes nothing")
+
+
+PRI scanFats(bSync) : bComplete | fatSector, entIdx, clus, nSynced
+' Read both FATs sector by sector: count FAT1's free cells for clusters 2 .. totalClusters + 1
+' into fatFreeCount, and the sectors in which FAT2 differs from FAT1 into fatDiffCount
+' (fatSectorsDiffer()). Before pass 1 (bSync FALSE) each differing sector is named, up to
+' MAX_DIFF_LISTED. In pass 4, after this run's own FAT writes (bSync TRUE), FAT1 holds what
+' the run wrote and read back, so a FAT2 sector that differs is one whose write did not land,
+' and it is written from FAT1. readGeometry() refused a FAT of 0 sectors, so the loop's bound
+' is never below its start.
+'
+' @param bSync - TRUE to write each differing FAT2 sector from FAT1
+' @returns bComplete - TRUE when every sector of both FATs was read
+' @local fatSector - Sector index within a FAT
+' @local entIdx - Cell index within the sector
+' @local clus - Cluster whose cell is being counted
+' @local nSynced - FAT2 sectors written from FAT1
+
+    fatFreeCount := 0
+    fatDiffCount := 0
+    nSynced := 0
+    clus := 0
+    bComplete := true
+    repeat fatSector from 0 to sectorsPerFat - 1
+        if stopRequested()
+            bComplete := false
+            quit
+        if not readOrFail(fat1Start + fatSector, @buf)
+            bComplete := false
+            quit                                                                '  a FAT mismatch reported from stale bytes would be a lie
+        repeat entIdx from 0 to sd.FAT_ENTRIES_PER_SECTOR - 1
+            if clus +>= sd.ROOT_CLUSTER and clus +< totalClusters + 2
+                if (LONG[@buf + (entIdx * 4)] & sd.FAT32_ENTRY_MASK) == FAT_FREE
+                    fatFreeCount++
+            clus++
+        if not readOrFail(fat2Start + fatSector, @buf2)
+            bComplete := false
+            quit
+        if fatSectorsDiffer(fatSector)
+            fatDiffCount++
+            if bSync
+                if doRepairWrite(fat2Start + fatSector, @buf)
+                    nSynced++
+            elseif fatDiffCount <= MAX_DIFF_LISTED
+                fifo.putFmt1(@"    FAT1 and FAT2 differ in FAT sector %u", fatSector)
+    if nSynced > 0
+        fifo.putFmt2(@"  %s: %u FAT2 sectors did not match FAT1 after this run's FAT writes", repairTag(), nSynced)
+        v_repairCount += nSynced
+
+
+PRI fatSectorsDiffer(fatSector) : bDiffer | idx, cell1, cell2
+' Whether the FAT1 sector in buf and the FAT2 sector in buf2 differ, FAT[1]'s two state bits
+' aside: a driver may record a session's state in one copy's FAT[1] alone, and the bits are
+' state, not damage.
+'
+' @param fatSector - The sectors' index within a FAT
+' @returns bDiffer - TRUE when a cell differs
+' @local idx - Byte offset of the cell
+' @local cell1 - The FAT1 cell
+' @local cell2 - The FAT2 cell
+
+    bDiffer := false
+    repeat idx from 0 to sd.SECTOR_SIZE - 4 step 4
+        cell1 := LONG[@buf + idx]
+        cell2 := LONG[@buf2 + idx]
+        if fatSector == 0 and idx == 4
+            cell1 |= FAT1_STATE_BITS
+            cell2 |= FAT1_STATE_BITS
+        if cell1 <> cell2
+            bDiffer := true
+            quit
+
+
 PRI fsInfoWritable() : bWritable
 ' Whether BPB_FSInfo names a sector an FSInfo may be in, and so may be written: inside the
 ' reserved area, not sector 0 (the boot sector itself), and not one of the backup boot
 ' record's three sectors, BPB_BkBootSec to BPB_BkBootSec + 2, which are a copy of the boot
 ' record (fatgen103, the BPB_BkBootSec paragraph). When BPB_BkBootSec is 0 there is no backup
 ' boot record, and nothing else is ruled out. Writing an FSInfo to any other sector would
-' overwrite the boot sector or its backup.
+' overwrite the boot sector or its backup. Whether the sector holds an FSInfo is pass 1's
+' judgement (fsInfoAccepted).
 '
 ' @returns bWritable - TRUE when the FSInfo may be read and written where BPB_FSInfo says
 
@@ -1380,12 +1792,24 @@ PRI fsInfoWritable() : bWritable
         bWritable := false
 
 
+PRI backupAbsent() : bAbsent
+' Whether the backup boot sector in buf2 is absent rather than a copy: every byte zero, or no
+' boot signature. A volume can name a backup that was never written; such a sector is no
+' second opinion on the geometry.
+'
+' @returns bAbsent - TRUE when buf2 holds no boot sector
+
+    bAbsent := sectorAllZero(@buf2) or WORD[@buf2 + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
+
+
 PRI bootGeometryDiffers() : bDiffers
 ' Whether the primary boot sector in buf and the backup in buf2 disagree in a field that says
-' where the volume's structures are: bytes per sector, sectors per cluster, reserved sectors,
-' the number of FATs, sectors per FAT, total sectors, the root cluster, the FSInfo sector,
-' the backup boot sector and hidden sectors. Copying either over the other could then move
-' the volume, so a disagreement is never repaired.
+' where the volume's structures are or how its FATs are kept: bytes per sector, sectors per
+' cluster, reserved sectors, the number of FATs, sectors per FAT, total sectors, the root
+' cluster, the FSInfo sector, the backup boot sector, hidden sectors, BPB_ExtFlags (which FAT
+' is live), the media byte (what FAT[0] carries) and the filesystem version. Copying either
+' over the other could then move the volume or change which FAT is read, so a disagreement is
+' never repaired.
 '
 ' @returns bDiffers - TRUE when any of those fields differs
 
@@ -1410,75 +1834,108 @@ PRI bootGeometryDiffers() : bDiffers
         bDiffers := true
     if LONG[@buf + BPB_HIDDEN_SECS] <> LONG[@buf2 + BPB_HIDDEN_SECS]
         bDiffers := true
+    if WORD[@buf + BPB_EXT_FLAGS] <> WORD[@buf2 + BPB_EXT_FLAGS]
+        bDiffers := true
+    if buf[BPB_MEDIA_TYPE] <> buf2[BPB_MEDIA_TYPE]
+        bDiffers := true
+    if WORD[@buf + BPB_FS_VERSION] <> WORD[@buf2 + BPB_FS_VERSION]
+        bDiffers := true
 
 
 ' =========================================================================
 ' FSCK Pass 2: Directory walk + chain validation
 ' =========================================================================
 
-PRI fsckPass2() | startRepairs
+PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned
 ' Walk directory tree and validate all cluster chains using windowed bitmap.
 ' For cards >64GB, processes cluster space in 2M-cluster windows,
 ' re-walking the directory tree for each window.
-' After each window, runs pass 3 (lost cluster recovery) for that window.
 ' Every place the walk leaves part of the tree unread sets scanIncomplete, and from then on
 ' pass 3 frees nothing (see fsckPass3Window()).
+'
+' ONE WALK REPORTS, COUNTS AND REPAIRS: the first window's (walkReports). Later windows walk the
+' same tree again only to mark the clusters their bitmap covers, and report only the
+' cross-links that bitmap shows (xlinkReports), which no earlier window could see.
+'
+' ON A VOLUME OF MORE THAN ONE WINDOW NOTHING IS FREED UNTIL EVERY WINDOW HAS BEEN WALKED: a
+' cross-link only a later window can see makes the walk incomplete, and a cluster freed in an
+' earlier window would by then be gone. So the windows are walked twice. The first round
+' reports and repairs and frees nothing; the second marks again, silently, and runs pass 3 in
+' each window, freeing only when the first round left the walk complete. With one window the
+' first round is the only one, and pass 3 runs at its end.
+'
+' @local startRepairs - Repair count at the start of the pass
+' @local rounds - Rounds of windows walked: 1, or 2 when the volume needs more than one window
+' @local roundNo - The round being walked
+' @local rootOwned - Clusters of the root's chain its validation accepted (fsckValidateChain())
 
     fifo.put(@"--- Pass 2: Directory & Chain Validation ---")
     startRepairs := v_repairCount
 
-    ' Compute number of windows needed
+    ' Compute number of windows needed: at least 1, so the window loop never counts down
     windowCount := (totalClusters + 2 + MAX_BITMAP_CLUSTERS - 1) / MAX_BITMAP_CLUSTERS
+    rounds := 1
     if windowCount > 1
         fifo.putFmt2(@"  Using %d bitmap windows for %u clusters", windowCount, totalClusters + 2)
+        rounds := 2
+    v_dirCount := 0
+    v_fileCount := 0
 
-    repeat currentWindow from 0 to windowCount - 1
-        ' Set up window boundaries
-        windowStart := currentWindow * MAX_BITMAP_CLUSTERS
-        windowEnd := (windowStart + MAX_BITMAP_CLUSTERS) <# (totalClusters + 2)
+    repeat roundNo from 1 to rounds
+        repeat currentWindow from 0 to windowCount - 1
+            if stopRequested()
+                quit
+            walkReports := (roundNo == 1 and currentWindow == 0)
+            xlinkReports := (roundNo == 1)
 
-        ' Clear cluster bitmap for this window
-        longfill(@bitmapData, 0, BITMAP_LONGS)
+            ' Set up window boundaries
+            windowStart := currentWindow * MAX_BITMAP_CLUSTERS
+            windowEnd := (windowStart + MAX_BITMAP_CLUSTERS) <# (totalClusters + 2)
 
-        ' Mark clusters 0 and 1 as used (they don't exist as data clusters)
-        if windowStart == 0
-            setBit(0)
-            setBit(1)
+            ' Clear cluster bitmap for this window
+            longfill(@bitmapData, 0, BITMAP_LONGS)
 
-        ' Reset counters only on first window
-        if currentWindow == 0
-            v_dirCount := 0
-            v_fileCount := 0
+            ' Mark clusters 0 and 1 as used (they don't exist as data clusters)
+            if windowStart == 0
+                setBit(0)
+                setBit(1)
 
-        ' CRITICAL: Validate root chain BEFORE scanning directories
-        ' This prevents pass 3 from freeing root directory clusters
-        bytemove(@entryName, @nameRoot, strsize(@nameRoot) + 1)
+            ' CRITICAL: Validate root chain BEFORE scanning directories
+            ' This prevents pass 3 from freeing root directory clusters
+            bytemove(@entryName, @nameRoot, strsize(@nameRoot) + 1)
 #ifdef RT_PROBE_FSCK_PHASE
-        fifo.putFmt1(@"  [probeFsck] chain(root) enter, window %d", currentWindow)
+            fifo.putFmt1(@"  [probeFsck] chain(root) enter, window %d", currentWindow)
 #endif
-        fsckValidateChain(rootCluster, 0, true)
+            rootOwned := 0
+            if rootCluster +>= sd.ROOT_CLUSTER and rootCluster +< totalClusters + 2
+                rootOwned := fsckValidateChain(rootCluster, 0, true)
 #ifdef RT_PROBE_FSCK_PHASE
-        fifo.put(@"  [probeFsck] chain(root) returned")
-#endif
-
-        ' Scan directory tree
-        scanDepth := 0
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.put(@"  [probeFsck] scan(top) enter")
-#endif
-        fsckScanDir(rootCluster, 0)
-#ifdef RT_PROBE_FSCK_PHASE
-        fifo.put(@"  [probeFsck] scan(top) returned")
+            fifo.put(@"  [probeFsck] chain(root) returned")
 #endif
 
-        ' Run pass 3 (lost cluster recovery) for this window immediately
+            ' Scan directory tree
+            scanDepth := 0
 #ifdef RT_PROBE_FSCK_PHASE
-        fifo.put(@"  [probeFsck] pass3 enter")
+            fifo.put(@"  [probeFsck] scan(top) enter")
 #endif
-        fsckPass3Window()
+            fsckScanDir(rootCluster, 0, rootOwned)
 #ifdef RT_PROBE_FSCK_PHASE
-        fifo.put(@"  [probeFsck] pass3 returned")
+            fifo.put(@"  [probeFsck] scan(top) returned")
 #endif
+
+            ' Run pass 3 (lost cluster recovery) for this window, in the last round only
+            if roundNo == rounds
+#ifdef RT_PROBE_FSCK_PHASE
+                fifo.put(@"  [probeFsck] pass3 enter")
+#endif
+                fsckPass3Window()
+#ifdef RT_PROBE_FSCK_PHASE
+                fifo.put(@"  [probeFsck] pass3 returned")
+#endif
+            else
+                flushFAT()
+    walkReports := true
+    xlinkReports := true
 
     fifo.putFmt2(@"  Dirs: %d  Files: %d", v_dirCount, v_fileCount)
     if v_lostCount > 0
@@ -1495,46 +1952,50 @@ PRI fsckPass2() | startRepairs
     fifo.put(@" ")
 
 
-PRI fsckScanDir(dirCluster, dotDotCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, startClus, fSize, name0, nextClus, hops, firstClus, bIsRoot, childDotDot
+PRI fsckScanDir(dirCluster, dotDotCluster, nOwned) | dirDone, sector, entSector, entIdx, pEntry, kind, startClus, fSize, firstClus, nScanned, childOwned, childDotDot
 ' Recursively scan directory, validating all entries and chains.
 ' Re-reads parent sector after returning from subdirectory recursion.
-' On windows >0, suppresses counting and error messages (bitmap marking only).
-' The directory's own cluster chain is followed for at most MAX_DIR_CHAIN_HOPS
-' clusters, so a cycle in it is reported instead of scanned forever.
+'
+' THE WALK READS AS THIS DIRECTORY'S ENTRIES ONLY THE CLUSTERS ITS OWN VALIDATED CHAIN OWNS:
+' nOwned, the clusters fsckValidateChain() accepted for it before a break, a cross-link or the
+' directory's size limit stopped it. A cluster past that point belongs to another chain or to
+' nothing known, and reading it as entries would judge -- and rewrite -- another file's data.
 '
 ' A directory other than the root keeps "." and ".." as its first two entries (fatgen103, the
 ' dot and dotdot description): "." names the directory's own first cluster and ".." the first
-' cluster of its parent, 0 when the parent is the root. They are checked, not repaired, and
-' are otherwise skipped like any entry that is not a file or a directory of its own.
+' cluster of its parent, 0 when the parent is the root. A subdirectory is entered only when
+' those two names are there (hasDotPair()); their clusters are then checked, not repaired.
 '
-' A WALK THAT LEAVES PART OF THE TREE UNREAD SETS scanIncomplete: the root not a cluster of
-' the volume, nesting past MAX_DIR_DEPTH, a directory sector that cannot be read, a directory
-' chain that names no cluster of the volume or runs past MAX_DIR_CHAIN_HOPS, a subdirectory
-' whose first cluster another chain already holds, and the chain and look-ahead failures of
-' fsckValidateChain() and liveEntriesPastMarker(). Whatever lies below that point was never
+' A WALK THAT LEAVES PART OF THE TREE UNREAD SETS scanIncomplete: the root not a cluster of the
+' volume, nesting past MAX_DIR_DEPTH, a directory sector that cannot be read, and every place
+' an entry or a chain cannot be followed (classifyEntry(), scanFile(), enterableDir(),
+' fsckValidateChain(), liveEntriesPastMarker()). Whatever lies below that point was never
 ' marked, so pass 3 would take it for lost clusters.
-'
-' A subdirectory entry is entered only when its first cluster is not already marked. One that
-' names a directory on the current path ("." of itself, or an ancestor) is reported and not
-' entered again: what it holds is being walked already, and entering it would walk the
-' same entries once more for each such entry, at every level down to MAX_DIR_DEPTH.
 '
 ' @param dirCluster - First cluster of the directory to scan
 ' @param dotDotCluster - What ".." of this directory must name: its parent's first cluster, 0 for the root's children (unused for the root)
+' @param nOwned - Clusters of this directory's chain its validation accepted; 0 when nothing of it is to be read
+' @local dirDone - TRUE once the directory has ended, or cannot be read further
+' @local sector - First sector of the cluster being read
+' @local entSector - Sector offset within that cluster
+' @local entIdx - Entry index within the sector
+' @local pEntry - Address of the entry in buf
+' @local kind - What the entry is to the walk (ENT_)
+' @local startClus - The entry's first cluster
+' @local fSize - The entry's size
 ' @local firstClus - This directory's first cluster
-' @local bIsRoot - TRUE for the root directory, which has no "." or ".." entries
+' @local nScanned - Clusters of this directory read so far
+' @local childOwned - Clusters of a subdirectory's chain its validation accepted
 ' @local childDotDot - What ".." of a subdirectory of this one must name
 
-    if currentWindow == 0
+    if walkReports
         v_dirCount++
     scanDepth++
 #ifdef RT_PROBE_FSCK_PHASE
     fifo.putFmt2(@"  [probeFsck] scan depth %d clus %u", scanDepth, dirCluster)
 #endif
-    dirDone := false
     firstClus := dirCluster
-    bIsRoot := (scanDepth == 1)
-    if bIsRoot
+    if scanDepth == 1
         childDotDot := 0
     else
         childDotDot := firstClus
@@ -1543,23 +2004,26 @@ PRI fsckScanDir(dirCluster, dotDotCluster) | dirDone, sector, entSector, entIdx,
     ' first cluster); auditRootCluster() has reported and counted it. Nothing of the tree is read.
     if dirCluster +< 2 or dirCluster +>= totalClusters + 2
         scanIncomplete := true
+        nOwned := 0
 
+    ' Nesting past MAX_DIR_DEPTH is legal, but the walk goes no deeper: what lies below is not
+    ' checked, and the run says so and frees nothing
     if scanDepth > MAX_DIR_DEPTH
-        if currentWindow == 0
-            fifo.put(@"  WARNING: Max dir depth exceeded")
+        if walkReports
+            fifo.put(@"  WARNING: Max dir depth exceeded -- the directories below it are not checked")
             v_warningCount++
         scanIncomplete := true
-        dirDone := true
+        nOwned := 0
     else
         scanPath[scanDepth - 1] := firstClus
 
-    ' Follow the directory's cluster chain
-    repeat while dirCluster >= 2 and not dirDone
-        if dirCluster >= (totalClusters + 2)
+    lfnLast := 0
+    repeat while nScanned +< nOwned and not dirDone
+        if stopRequested()
             quit
         sector := clus2sec(dirCluster)
 
-        ' Read each sector in this cluster
+        ' Read each sector in this cluster (sectorsPerCluster is at least 1)
         repeat entSector from 0 to sectorsPerCluster - 1
             if dirDone
                 quit
@@ -1573,143 +2037,266 @@ PRI fsckScanDir(dirCluster, dotDotCluster) | dirDone, sector, entSector, entIdx,
                 if dirDone
                     quit
                 pEntry := @buf + (entIdx * sd.DIR_ENTRY_SIZE)
-                name0 := BYTE[pEntry]
-
-                ' The first two entries of a directory other than the root, whatever they hold
-                if not bIsRoot and currentWindow == 0 and dirCluster == firstClus and entSector == 0 and entIdx < 2
-                    checkDotEntry(pEntry, entIdx, firstClus, dotDotCluster)
-
-                ' End of directory
-                if name0 == DIR_END_MARKER
-                    ' Halting at $00 is CORRECT FAT32 and is what terminates every healthy
-                    ' directory -- so this is NOT treated as suspicious on its own. It is
-                    ' only wrong when live entries lie BEYOND it, which is the one case the
-                    ' look-ahead reports. A healthy directory never reaches the branch below.
-                    if liveEntriesPastMarker(dirCluster, entSector, entIdx)
-                        if currentWindow == 0
-                            fifo.put(@"  ERROR: Live entries stranded past end-of-directory marker")
-                            fifo.putFmt1(@"         %s: rewriting the marker as a deleted-entry tombstone", repairTag())
-                            v_errorCount++
-                            v_repairCount++
-                        ' $00 means "end of directory, stop"; $E5 means "deleted, keep
-                        ' scanning". Rewriting the terminator as a tombstone makes the
-                        ' stranded entries reachable to any conforming scan. No data is
-                        ' invented -- a terminator becomes a tombstone, nothing more.
-                        BYTE[pEntry] := sd.DIR_ENTRY_DELETED
-                        doRepairWrite(sector + entSector, @buf)
-                        next                                                    '  keep scanning: the entries beyond this are real
+                kind := classifyEntry(pEntry, dirCluster, entSector, entIdx, firstClus, dotDotCluster, nOwned - nScanned)
+                if kind == ENT_END
                     dirDone := true
                     quit
+                if kind == ENT_FILE or kind == ENT_DIR
+                    startClus := WORD[pEntry + sd.DE_CLUS_LO_OFFSET] | (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << 16)
+                    fSize := LONG[pEntry + sd.DE_FILESIZE_OFFSET]
+                if kind == ENT_FILE
+                    scanFile(startClus, fSize)
+                elseif kind == ENT_DIR
+                    childOwned := enterableDir(startClus)
+                    if childOwned
+                        fsckScanDir(startClus, childDotDot, childOwned)
+                        lfnLast := 0                                            '  this directory's long name closed at the subdirectory's entry
+                        ' Re-read our sector after recursion
+                        if not readOrFail(sector + entSector, @buf)
+                            dirDone := true                                     '  buf no longer holds this directory -- do not keep walking it
+                            scanIncomplete := true
+                            quit
 
-                ' Deleted entry, skip
-                if name0 == sd.DIR_ENTRY_DELETED
-                    next
-
-                attr := BYTE[pEntry + sd.DE_ATTR_OFFSET]
-
-                ' Long filename entry, skip
-                if (attr & sd.ATTR_LFN_MASK) == sd.ATTR_LFN
-                    next
-
-                ' Volume label, skip
-                if attr & sd.ATTR_VOLUME_ID
-                    next
-
-                ' Skip . and .. entries
-                if isDot(pEntry)
-                    next
-
-                ' Extract start cluster and file size
-                startClus := WORD[pEntry + sd.DE_CLUS_LO_OFFSET] | (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << 16)
-                fSize := LONG[pEntry + sd.DE_FILESIZE_OFFSET]
-
-                captureEntryName(pEntry)                    '  so a chain finding can name this object
-
-                if attr & sd.ATTR_DIRECTORY
-                    ' --- Subdirectory ---
-                    if startClus >= 2
-                        if startClus < (totalClusters + 2)
-                            if onScanPath(startClus)
-                                ' This directory or one it lies inside: being walked already
-                                if currentWindow == 0
-                                    fifo.putFmt2(@"  ERROR: Cross-linked cluster %u -- directory %s names a directory it is inside; not entered", startClus, @entryName)
-                                    v_errorCount++
-                            elseif testBit(startClus)
-                                ' Another chain holds it. The bitmap cannot tell whether that
-                                ' chain was walked as a directory, so it is not entered, and
-                                ' what this directory holds counts as unread
-                                if currentWindow == 0
-                                    fifo.putFmt2(@"  ERROR: Cross-linked cluster %u -- directory %s starts in another chain; not entered", startClus, @entryName)
-                                    v_errorCount++
-                                scanIncomplete := true
-                            else
-                                fsckValidateChain(startClus, 0, true)
-                                fsckScanDir(startClus, childDotDot)
-                                ' Re-read our sector after recursion
-                                if not readOrFail(sector + entSector, @buf)
-                                    dirDone := true                             '  buf no longer holds this directory -- do not keep walking it
-                                    scanIncomplete := true
-                                    quit
-                        elseif currentWindow == 0
-                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
-                            v_errorCount++
-                    elseif currentWindow == 0
-                        ' Cluster 0 is held only by ".." (for a parent that is the root), and the
-                        ' two dot entries never reach here. Any other directory without a first
-                        ' cluster has nowhere for its entries to be, and the driver refuses it too.
-                        if startClus == 0
-                            fifo.putFmt1(@"  ERROR: Directory %s has no first cluster", @entryName)
-                        else
-                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
-                        v_errorCount++
-                else
-                    ' --- Regular file ---
-                    ' The start cluster is unsigned (two 16-bit halves), so the range test
-                    ' is too. One that is neither 0 nor a cluster of this volume names no
-                    ' chain fsck can walk, and is reported as the subdirectory branch
-                    ' reports it, rather than passed over.
-                    if currentWindow == 0
-                        v_fileCount++
-                    if startClus == 0
-                        if fSize <> 0                                   '  unsigned: a size of 2 GB or more is negative as a signed long
-                            if currentWindow == 0
-                                fifo.putFmt1(@"  ERROR: File has size %u but no cluster", fSize)
-                                v_errorCount++
-                    elseif startClus +>= 2 and startClus +< (totalClusters + 2)
-                        fsckValidateChain(startClus, fSize, false)
-                    elseif currentWindow == 0
-                        fifo.putFmt1(@"  ERROR: Bad file start cluster %u", startClus)
-                        v_errorCount++
-
-        ' Advance to next cluster in directory chain
-        ' Each quit but the end-of-chain one leaves the rest of the chain unread. A FAT
-        ' sector that could not be read reads as 0 (see readFAT()), so it lands in the first.
-        if not dirDone
-            nextClus := readFAT(dirCluster) & sd.FAT32_ENTRY_MASK
-            if nextClus >= sd.FAT32_EOC_MIN
-                quit
-            if nextClus < 2
-                if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %u", nextClus)
-                    v_errorCount++
+        ' Advance to the next cluster this directory owns. The links were followed and
+        ' accepted by its validation, so one that is not a cluster of the volume now means the
+        ' chain is not what was validated, and nothing more of it is read.
+        nScanned++
+        if nScanned +< nOwned and not dirDone
+            dirCluster := readFAT(dirCluster) & sd.FAT32_ENTRY_MASK
+            if fatBufUnknown or dirCluster +< 2 or dirCluster +>= totalClusters + 2
                 scanIncomplete := true
                 quit
-            if nextClus >= (totalClusters + 2)
-                if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %u", nextClus)
-                    v_errorCount++
-                scanIncomplete := true
-                quit
-            hops++
-            if hops > MAX_DIR_CHAIN_HOPS                                        '  a cycle, or a chain no directory can have
-                if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Dir chain longer than %u clusters (cycle?)", MAX_DIR_CHAIN_HOPS)
-                    v_errorCount++
-                scanIncomplete := true
-                quit
-            dirCluster := nextClus
+
+    ' A directory read to the end of its chain without a terminator ends its last long name too
+    if not dirDone and nScanned == nOwned and lfnLast <> 0
+        lfnError(@"is a long name the directory's end cuts off", clus2sec(dirCluster) + sectorsPerCluster - 1, sd.DIR_ENTRIES_PER_SECTOR - 1)
+    lfnLast := 0
 
     scanDepth--
+
+
+PRI classifyEntry(pEntry, dirCluster, entSector, entIdx, firstClus, dotDotCluster, nLeft) : kind | sectorLba, name0, attr, past
+' Judge one directory slot, report what is wrong with it, and say what the walk is to do with
+' it. Every check is report-only: an error, never a repair, except the stranded-entry marker.
+'
+' The slot is the end of the directory ($00), unless plausible entries survive past it
+' (liveEntriesPastMarker()): then the marker is rewritten as a deleted-entry tombstone and the
+' walk goes on. A deleted entry ($E5) is passed over. A long-name entry is checked against the
+' set it belongs to (checkLfnEntry()); a short entry closes that set (lfnClose()). A short
+' entry is a volume label, or an invalid entry, exactly as the driver tells them apart
+' ((attr & (DIRECTORY | VOLUME_ID)) == VOLUME_ID for a label): neither is followed, so one that
+' still names a cluster or a size -- a file or directory whose attribute byte is damaged --
+' leaves its chain unmarked, and the walk is incomplete. "." and ".." are the driver's exact
+' names (isDotEntryName()); in a subdirectory's first two slots they are checked by
+' checkDotEntry(), anywhere else they are an error. Every other short entry is a file or a
+' directory, whose name characters, reserved attribute bits and (for a directory) size are
+' checked.
+'
+' @param pEntry - Address of the 32-byte entry in buf
+' @param dirCluster - Cluster holding the entry
+' @param entSector - Sector offset of the entry within that cluster
+' @param entIdx - Slot of the entry within its sector
+' @param firstClus - First cluster of the directory
+' @param dotDotCluster - What ".." of this directory must name
+' @param nLeft - Clusters of the directory's owned chain from dirCluster on, dirCluster included
+' @returns kind - ENT_END, ENT_SKIP, ENT_FILE or ENT_DIR
+' @local sectorLba - The entry's sector
+' @local name0 - First byte of DIR_Name
+' @local attr - DIR_Attr
+' @local past - What the look-ahead past an end-of-directory marker found
+
+    kind := ENT_SKIP
+    sectorLba := clus2sec(dirCluster) + entSector
+    name0 := BYTE[pEntry]
+
+    ' The first two entries of a directory other than the root, whatever they hold
+    if walkReports and scanDepth > 1 and dirCluster == firstClus and entSector == 0 and entIdx < 2
+        checkDotEntry(pEntry, entIdx, firstClus, dotDotCluster)
+
+    ' End of directory
+    if name0 == DIR_END_MARKER
+        ' Halting at $00 is CORRECT FAT32 and is what terminates every healthy directory --
+        ' so this is NOT treated as suspicious on its own. It is only wrong when live entries
+        ' lie BEYOND it, which is the one case the look-ahead reports. A healthy directory
+        ' never reaches the branch below.
+        past := liveEntriesPastMarker(dirCluster, entSector, entIdx, nLeft)
+        if past == PAST_LIVE
+            ' $00 means "end of directory, stop"; $E5 means "deleted, keep scanning".
+            ' Rewriting the terminator as a tombstone makes the stranded entries reachable to
+            ' any conforming scan. No data is invented -- a terminator becomes a tombstone,
+            ' nothing more. The later windows only walk on, as the first one did.
+            if walkReports
+                fifo.putFmt2(@"  ERROR: Live entries stranded past end-of-directory marker (sector %u slot %u)", sectorLba, entIdx)
+                v_errorCount++
+                BYTE[pEntry] := sd.DIR_ENTRY_DELETED
+                fifo.putFmt1(@"         %s: end-of-directory marker in front of live entries (it becomes a deleted-entry tombstone)", repaired(doRepairWrite(sectorLba, @buf)))
+            return ENT_SKIP                                                     '  keep scanning: the entries beyond this are real
+        lfnBreak(sectorLba, entIdx)
+        if walkReports
+            if past == PAST_MIXED
+                fifo.putFmt2(@"  ERROR: entries and non-entry bytes lie past the end-of-directory marker at sector %u slot %u -- not rewritten", sectorLba, entIdx)
+                v_errorCount++
+            elseif past == PAST_JUNK
+                fifo.putFmt2(@"  WARNING: bytes that are not entries lie past the end-of-directory marker at sector %u slot %u -- left as they are", sectorLba, entIdx)
+                v_warningCount++
+        if past == PAST_MIXED or past == PAST_JUNK
+            scanIncomplete := true                                              '  what they hold, if anything, is not followed
+        return ENT_END
+
+    ' Deleted entry, skip; it ends a long name it interrupts
+    if name0 == sd.DIR_ENTRY_DELETED
+        lfnBreak(sectorLba, entIdx)
+        return ENT_SKIP
+
+    attr := BYTE[pEntry + sd.DE_ATTR_OFFSET]
+    if attr & ATTR_RESERVED_BITS
+        if walkReports
+            fifo.putFmt3(@"  ERROR: the entry at sector %u slot %u has reserved attribute bits set ($%x)", sectorLba, entIdx, attr)
+            v_errorCount++
+
+    ' Long filename entry
+    if (attr & sd.ATTR_LFN_MASK) == sd.ATTR_LFN
+        checkLfnEntry(pEntry, sectorLba, entIdx)
+        return ENT_SKIP
+
+    ' A short entry: it closes the long name before it, if any
+    lfnClose(pEntry, sectorLba, entIdx)
+
+    ' "." and "..": checked above in a subdirectory's first two slots, an error anywhere else.
+    ' Their names are not captured: a finding about the directory names the directory.
+    if isDotEntryName(pEntry)
+        if scanDepth > 1 and dirCluster == firstClus and entSector == 0 and entIdx < 2
+            return ENT_SKIP
+        if walkReports
+            fifo.putFmt2(@"  ERROR: a '.' or '..' entry at sector %u slot %u, where a directory keeps none -- it is not followed", sectorLba, entIdx)
+            v_errorCount++
+        if entryNamesData(pEntry)
+            scanIncomplete := true
+        return ENT_SKIP
+
+    captureEntryName(pEntry)                                                    '  so a finding can name this object
+
+    ' Volume label: not followed. One that names a cluster or a size is a damaged entry, whose
+    ' chain is then not marked
+    if (attr & ATTR_TYPE_BITS) == sd.ATTR_VOLUME_ID
+        if entryNamesData(pEntry)
+            if walkReports
+                fifo.putFmt1(@"  ERROR: %s is marked as a volume label but names a cluster or a size -- it is not followed", @entryName)
+                v_errorCount++
+            scanIncomplete := true
+        return ENT_SKIP
+
+    ' Directory and volume label at once: no entry the specification defines
+    if (attr & ATTR_TYPE_BITS) == ATTR_TYPE_BITS
+        if walkReports
+            fifo.putFmt1(@"  ERROR: %s has both the directory and the volume-label attribute -- it is not followed", @entryName)
+            v_errorCount++
+        if entryNamesData(pEntry)
+            scanIncomplete := true
+        return ENT_SKIP
+
+    if walkReports
+        if not sfnNameLegal(pEntry, false)
+            fifo.putFmt1(@"  ERROR: %s has a character a short name may not hold", @entryName)
+            v_errorCount++
+        if (attr & sd.ATTR_DIRECTORY) and LONG[pEntry + sd.DE_FILESIZE_OFFSET] <> 0
+            fifo.putFmt2(@"  ERROR: Directory %s has a size of %u; a directory's size is 0", @entryName, LONG[pEntry + sd.DE_FILESIZE_OFFSET])
+            v_errorCount++
+
+    if attr & sd.ATTR_DIRECTORY
+        kind := ENT_DIR
+    else
+        kind := ENT_FILE
+
+
+PRI scanFile(startClus, fSize)
+' Follow a file entry's chain, or say why it cannot be followed. The start cluster is unsigned
+' (two 16-bit halves), so the range test is too. A file with a size and no first cluster, and
+' one whose first cluster is neither 0 nor a cluster of the volume, name no chain fsck can walk:
+' each is an error, and the chain the entry once had is unmarked, so the walk is incomplete.
+'
+' @param startClus - The entry's first cluster
+' @param fSize - The entry's size (unsigned)
+
+    if walkReports
+        v_fileCount++
+    if startClus == 0
+        if fSize <> 0                                                           '  unsigned: a size of 2 GB or more is negative as a signed long
+            if walkReports
+                fifo.putFmt1(@"  ERROR: File has size %u but no cluster", fSize)
+                v_errorCount++
+            scanIncomplete := true
+    elseif startClus +>= 2 and startClus +< (totalClusters + 2)
+        fsckValidateChain(startClus, fSize, false)
+    else
+        if walkReports
+            fifo.putFmt1(@"  ERROR: Bad file start cluster %u", startClus)
+            v_errorCount++
+        scanIncomplete := true
+
+
+PRI enterableDir(startClus) : nOwned
+' Validate a subdirectory entry's chain, and say how many of its clusters the walk may read as
+' the subdirectory's entries: 0 when it is not to be entered. Each refusal leaves what the
+' subdirectory holds unread, so the walk is incomplete:
+'   - a first cluster of 0 (only ".." of a child of the root names 0) or outside the volume;
+'   - a first cluster on the walk's current path (the directory itself or one it is inside):
+'     what it holds is being walked already, and entering it would walk it again at every level;
+'   - a first cluster another chain already holds: the bitmap cannot tell whether that chain was
+'     walked as a directory;
+'   - a first sector that does not begin with "." and ".." (hasDotPair()): it is not a directory,
+'     whatever the entry's attribute says. Its chain stays marked, as the entry's.
+'
+' @param startClus - The entry's first cluster
+' @returns nOwned - Clusters of its chain its validation accepted, or 0
+
+    nOwned := 0
+    if startClus == 0
+        if walkReports
+            fifo.putFmt1(@"  ERROR: Directory %s has no first cluster", @entryName)
+            v_errorCount++
+        scanIncomplete := true
+    elseif startClus +< 2 or startClus +>= totalClusters + 2
+        if walkReports
+            fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
+            v_errorCount++
+        scanIncomplete := true
+    elseif onScanPath(startClus)
+        if walkReports
+            fifo.putFmt2(@"  ERROR: Cross-linked cluster %u -- directory %s names a directory it is inside; not entered", startClus, @entryName)
+            v_errorCount++
+        scanIncomplete := true
+    elseif testBit(startClus)
+        if xlinkReports
+            fifo.putFmt2(@"  ERROR: Cross-linked cluster %u -- directory %s starts in another chain; not entered", startClus, @entryName)
+            v_errorCount++
+        scanIncomplete := true
+    else
+        nOwned := fsckValidateChain(startClus, 0, true)
+        if nOwned and not hasDotPair(startClus)
+            nOwned := 0
+
+
+PRI hasDotPair(startClus) : bDots
+' Whether a subdirectory's first sector begins with "." and "..", directory entries both, by the
+' driver's exact names (isDotEntryName()). Read into buf2, which holds nothing the caller needs.
+' A sector that cannot be read, and one without the pair, leave the subdirectory unread.
+'
+' @param startClus - The subdirectory's first cluster
+' @returns bDots - TRUE when the subdirectory may be entered
+
+    bDots := false
+    if not readOrFail(clus2sec(startClus), @buf2)
+        scanIncomplete := true
+        return
+    if isDotEntryName(@buf2) and BYTE[@buf2 + 1] == " " and isDotEntryName(@buf2 + sd.DIR_ENTRY_SIZE) and BYTE[@buf2 + sd.DIR_ENTRY_SIZE + 1] == "."
+        if (BYTE[@buf2 + sd.DE_ATTR_OFFSET] & sd.ATTR_DIRECTORY) and (BYTE[@buf2 + sd.DIR_ENTRY_SIZE + sd.DE_ATTR_OFFSET] & sd.ATTR_DIRECTORY)
+            bDots := true
+    if not bDots
+        if walkReports
+            fifo.putFmt1(@"  ERROR: Directory %s does not begin with '.' and '..' entries -- it is not entered", @entryName)
+            v_errorCount++
+        scanIncomplete := true
 
 
 PRI onScanPath(cluster) : bOnPath | idx
@@ -1722,119 +2309,157 @@ PRI onScanPath(cluster) : bOnPath | idx
 ' @local idx - Depth index into scanPath
 
     bOnPath := false
+    if scanDepth < 1
+        return                                                                  '  no path yet, and the loop below would count down
     repeat idx from 0 to (scanDepth - 1) <# (MAX_DIR_DEPTH - 1)
         if scanPath[idx] == cluster
             bOnPath := true
             quit
 
 
-PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expectedLen, fragCount, prevClus, errorsAtStart
+PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expectedLen, fragCount, prevClus, errorsAtStart, limit
 ' Follow a cluster chain and validate integrity.
 ' Marks each visited cluster in the bitmap to detect cross-links.
-' On window 0: repairs bad refs and reports errors.
-' On windows >0: bitmap marking only (chains already repaired).
+' On the reporting walk (walkReports): reports, and repairs file chains. On the later windows'
+' walks: bitmap marking, and the cross-links only their bitmap can see.
 '
-' @param startClus - First cluster of the chain
+' WHAT IS REPAIRED, AND WHAT IS ONLY REPORTED:
+'   - A DIRECTORY'S CHAIN IS NEVER CUT. A next link that is free or reserved, past the volume or
+'     a bad cluster is an error; the cell is left as it is, and the walk is incomplete: the
+'     clusters past the break, and every chain the entries in them list, are unmarked, and
+'     freeing them would destroy a directory's contents.
+'   - A FILE'S CHAIN whose next link is reserved or free, or past the volume, is ended at its
+'     cluster with an end-of-chain mark, and one that reaches a bad cluster is ended at the
+'     cluster before it (the bad cluster stays marked bad).
+'   - AN ENTRY WHOSE OWN FIRST CELL IS FREE is an error, file or directory, and nothing is
+'     written: an empty file owns no chain, so adopting the cluster would leak it, and the
+'     chain the entry once had may lie in clusters now unreferenced, so the walk is incomplete.
+'   - A cross-link stops the walk. A directory's walk then owns only the clusters before it,
+'     and the walk is incomplete; so is any walk whose cross-link only a later window saw.
+'   - A directory's chain longer than any directory may be (dirClusterLimit(), a cycle the
+'     bitmap cannot see across windows) stops there, with an error and the walk incomplete. A
+'     file's chain longer than the volume's cluster count is a cycle, never a long file.
+' Every repair is written at once (endChainAt()), and counted and printed only once it read
+' back as written.
+'
+' @param startClus - First cluster of the chain; a cluster of the volume (the callers check)
 ' @param fSize - Expected file size (0 for directories)
 ' @param isDir - TRUE if this chain belongs to a directory
+' @returns chainLen - Clusters the walk accepted, in chain order from startClus: those a directory's walk may read as its entries
+' @local clus - Cluster being examined
+' @local nextClus - Its FAT cell, reserved bits masked off
+' @local expectedLen - Clusters the file's size needs
+' @local fragCount - Fragments of the chain
 ' @local prevClus - The cluster before clus in the chain; 0 while clus is the first
 ' @local errorsAtStart - Error count when the walk began, to tell whether the walk counted one
+' @local limit - The most clusters the chain may hold
 
     errorsAtStart := v_errorCount
-    chainLen := 0
     fragCount := 1
-    prevClus := 0
     clus := startClus
+    if isDir
+        limit := dirClusterLimit()
+    else
+        limit := totalClusters
 
-    repeat while clus >= 2
-        if clus >= (totalClusters + 2)
-            quit
-
+    repeat
         ' Check for cross-link (cluster already referenced by another chain)
         if testBit(clus)
-            if currentWindow == 0
+            if xlinkReports
                 fifo.putFmt1(@"  ERROR: Cross-linked cluster %u", clus)
                 v_errorCount++
+            if isDir or currentWindow > 0
+                scanIncomplete := true
             quit
 
         ' Mark cluster as referenced
         setBit(clus)
         chainLen++
 
-        ' Safety: detect infinite loops. A valid chain visits each of the volume's clusters
-        ' at most once, so a walk that has visited more than totalClusters is a cycle, never
-        ' a long file. The cross-link test above catches a cycle only inside the current
-        ' bitmap window; this catches the rest.
-        if chainLen +> totalClusters
-            if currentWindow == 0
-                fifo.putFmt1(@"  ERROR: Chain too long from cluster %u", startClus)
+        ' A valid chain visits each of the volume's clusters at most once, and a directory's
+        ' holds at most dirClusterLimit(). The cross-link test above catches a cycle only inside
+        ' the current bitmap window; this catches the rest.
+        if chainLen +> limit
+            if walkReports
+                if isDir
+                    fifo.putFmt2(@"  ERROR: Directory %s has more than %u clusters, more than any directory holds (a cycle?)", @entryName, limit)
+                else
+                    fifo.putFmt1(@"  ERROR: Chain too long from cluster %u", startClus)
                 v_errorCount++
+            if isDir
+                scanIncomplete := true
+            chainLen := limit
             quit
 
         ' Read next cluster in chain
         nextClus := readFAT(clus) & sd.FAT32_ENTRY_MASK
 
         ' End of chain?
-        if nextClus >= sd.FAT32_EOC_MIN
+        if nextClus +>= sd.FAT32_EOC_MIN
+            quit
+
+        ' A cluster whose FAT cell holds the bad-cluster mark is a bad cluster, and a bad
+        ' cluster is never part of a valid chain (fatgen103, the FAT cell values). The file or
+        ' directory is named and the loss counted as an error, which no repair undoes. A file's
+        ' chain is ended at the cluster before the bad one; the bad cluster's own cell is NOT
+        ' written, so it stays marked bad and is never handed out (pass 3 leaves a bad-marked
+        ' cluster alone). A chain whose first cluster is the bad one has no cluster before it,
+        ' and its directory entry is not rewritten here.
+        if nextClus == FAT_BAD
+            if walkReports
+                fifo.putFmt2(@"  ERROR: chain of %s reaches cluster %u, which is marked bad", @entryName, clus)
+                v_errorCount++
+                if not isDir and prevClus <> 0
+                    fifo.putFmt2(@"  %s: chain ended at cluster %u, before the bad cluster; the bad cluster stays marked bad", repaired(endChainAt(prevClus)), prevClus)
+            if isDir
+                scanIncomplete := true
             quit
 
         ' Bad cluster reference?
         '
-        ' THESE TWO SITES SAY WHAT THEY FOUND, NOT WHAT A DIFFERENT CHECK FINDS.
-        ' Neither message may say "chain runs past the file size", which is
-        ' the language of the genuine size-vs-length check further down -- the one
-        ' that compares chainLen against expectedLen and emits a WARNING. Neither
-        ' site here looks at fSize at all; they fire on a malformed next-pointer, and
-        ' a message that implied a length mismatch would misdirect the reader when the
-        ' actual state is a chain whose next-pointer the FAT calls free.
-        '
-        ' There is no separate "ERROR:" line before each of these. It would never be
-        ' counted -- these increment v_repairCount, not v_errorCount -- so a log could
-        ' print ERROR and then summarise "Errors: 0". One line carries the cluster,
-        ' the bad reference and the repair state together.
-        if nextClus < 2
-            ' The zero-fill in readFAT is what makes an unreadable FAT sector SAFE to
-            ' walk -- but it also makes it look exactly like a free entry, and this is
-            ' the site that would then "repair" a chain on the strength of it -- for
-            ' example writing a root-directory FAT entry from a sector whose own
-            ' transcript line says "contents unknown". Report, do not repair.
-            ' The rest of the chain is unknown and was not marked, so the walk is incomplete.
+        ' THESE SITES SAY WHAT THEY FOUND, NOT WHAT A DIFFERENT CHECK FINDS.
+        ' No message here may say "chain runs past the file size", which is the language of
+        ' the genuine size-vs-length check further down. These sites fire on a malformed
+        ' next-pointer, and a message that implied a length mismatch would misdirect the
+        ' reader when the actual state is a chain whose next-pointer the FAT calls free.
+        if nextClus +< 2
+            ' The zero-fill in readFAT is what makes an unreadable FAT sector SAFE to walk --
+            ' but it also makes it look exactly like a free entry, and this is the site that
+            ' would then "repair" a chain on the strength of it. Report, do not repair. The
+            ' rest of the chain is unknown and was not marked, so the walk is incomplete.
             if fatBufUnknown
-                fifo.putFmt2(@"  ERROR: chain at cluster %u cannot be judged -- its FAT sector was unreadable (next ref %u is substituted, not read)", clus, nextClus)
-                v_errorCount++
+                if walkReports
+                    fifo.putFmt2(@"  ERROR: chain at cluster %u cannot be judged -- its FAT sector was unreadable (next ref %u is substituted, not read)", clus, nextClus)
+                    v_errorCount++
                 scanIncomplete := true
                 quit
-            if currentWindow == 0
-                writeFAT(clus, sd.FAT32_EOC_MARK)
-                fifo.putFmt3(@"  %s: chain unterminated at cluster %u -- next ref %u is a free/reserved entry", repairTag(), clus, nextClus)
+            if prevClus == 0 and nextClus == FAT_FREE
+                if walkReports
+                    fifo.putFmt2(@"  ERROR: %s starts at cluster %u, whose FAT cell is free -- nothing is written", @entryName, clus)
+                    v_errorCount++
+                scanIncomplete := true
+                quit
+            if isDir
+                if walkReports
+                    fifo.putFmt3(@"  ERROR: directory %s's chain breaks at cluster %u (next ref %u) -- left as it is", @entryName, clus, nextClus)
+                    v_errorCount++
+                scanIncomplete := true
+                quit
+            if walkReports
+                fifo.putFmt3(@"  %s: chain unterminated at cluster %u -- next ref %u is a free/reserved entry", repaired(endChainAt(clus)), clus, nextClus)
                 fifo.putFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
-                v_repairCount++
             quit
 
-        if nextClus >= (totalClusters + 2)
-            if nextClus <> FAT_BAD
-                if currentWindow == 0
-                    writeFAT(clus, sd.FAT32_EOC_MARK)
-                    fifo.putFmt3(@"  %s: chain leaves the volume at cluster %u -- next ref %u is past the last cluster", repairTag(), clus, nextClus)
-                    fifo.putFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
-                    v_repairCount++
+        if nextClus +>= (totalClusters + 2)
+            if isDir
+                if walkReports
+                    fifo.putFmt3(@"  ERROR: directory %s's chain leaves the volume at cluster %u (next ref %u) -- left as it is", @entryName, clus, nextClus)
+                    v_errorCount++
+                scanIncomplete := true
                 quit
-
-        ' A cluster whose FAT cell holds the bad-cluster mark is a bad cluster, and a bad
-        ' cluster is never part of a valid chain (fatgen103, the FAT cell values). The file or
-        ' directory is named and the loss counted as an error, which no repair undoes. The chain
-        ' is ended at the cluster before the bad one, as a link past the volume is; the bad
-        ' cluster's own cell is NOT written, so it stays marked bad and is never handed out
-        ' (pass 3 leaves a bad-marked cluster alone). A chain whose first cluster is the bad one
-        ' has no cluster before it, and its directory entry is not rewritten here.
-        if nextClus == FAT_BAD
-            if currentWindow == 0
-                fifo.putFmt2(@"  ERROR: chain of %s reaches cluster %u, which is marked bad", @entryName, clus)
-                v_errorCount++
-                if prevClus <> 0
-                    writeFAT(prevClus, sd.FAT32_EOC_MARK)
-                    fifo.putFmt2(@"  %s: chain ended at cluster %u, before the bad cluster; the bad cluster stays marked bad", repairTag(), prevClus)
-                    v_repairCount++
+            if walkReports
+                fifo.putFmt3(@"  %s: chain leaves the volume at cluster %u -- next ref %u is past the last cluster", repaired(endChainAt(clus)), clus, nextClus)
+                fifo.putFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
             quit
 
         ' Detect fragment transitions (non-contiguous cluster)
@@ -1844,44 +2469,71 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
         prevClus := clus
         clus := nextClus
 
-    ' Track fragmentation statistics (window 0 only, files only)
-    if currentWindow == 0
-        if not isDir
-            if chainLen > 0 and fragCount > 1
-                v_fragmentedFileCount++
-                v_totalFragments += fragCount
+    if not walkReports or isDir
+        return
 
-    ' For files, check the chain against the size. The size is unsigned and runs to 4 GB - 1,
-    ' so the test is <> 0 and the divide is +/ -- and the round-up is taken from size - 1,
+    ' Track fragmentation statistics (files only)
+    if chainLen > 0 and fragCount > 1
+        v_fragmentedFileCount++
+        v_totalFragments += fragCount
+
+    ' For files, check the chain against the size, when the walk counted no error of its own (that
+    ' error is the damage, and is not counted a second time). The size is unsigned and runs to
+    ' 4 GB - 1, so the test is <> 0 and the divide is +/ -- and the round-up is taken from size - 1,
     ' because size + cluster bytes - 1 would wrap for a size near 4 GB.
     '   - a chain too short to hold the size is DAMAGE (the entry promises bytes with no
     '     cluster to hold them). It is reported, not repaired: making the two agree means
     '     choosing between cutting the size and inventing clusters, and fsck does neither
-    '     (the same stance it takes for an entry with a size and no cluster). When the walk
-    '     already counted an error for this chain, that error is the damage and is not counted
-    '     a second time.
+    '     (the same stance it takes for an entry with a size and no cluster).
     '   - a size of 0 with a first cluster is DAMAGE: a file with no data has first cluster 0
     '     (the specification's DIR_FstClusHI/DIR_FstClusLO rule). Reported, not repaired; the
     '     chain stays referenced so pass 3 does not free it.
     '   - a chain LONGER than the size needs, with a size above 0, is legal ("a chain may be
     '     longer than the size needs", the specification's note on DIR_FileSize) and is only
     '     a note: it counts as neither error nor warning.
-    if currentWindow == 0
-        if not isDir
-            if fSize == 0
-                fifo.putFmt2(@"  ERROR: File %s has size 0 but first cluster %u (an empty file has first cluster 0)", @entryName, startClus)
-                v_errorCount++
-            else
-                expectedLen := (fSize - 1) +/ (sectorsPerCluster * sd.SECTOR_SIZE) + 1
-                if chainLen +< expectedLen
-                    if v_errorCount == errorsAtStart
-                        fifo.putFmt3(@"  ERROR: Chain of %s is %u clusters but its size needs %u (chain too short)", @entryName, chainLen, expectedLen)
-                        v_errorCount++
-                elseif chainLen +> expectedLen
-                    fifo.putFmt3(@"  [NOTE] Chain of %s is %u clusters, more than its size needs (%u); legal", @entryName, chainLen, expectedLen)
+    if v_errorCount <> errorsAtStart
+        return
+    if fSize == 0
+        fifo.putFmt2(@"  ERROR: File %s has size 0 but first cluster %u (an empty file has first cluster 0)", @entryName, startClus)
+        v_errorCount++
+    else
+        expectedLen := (fSize - 1) +/ (sectorsPerCluster * sd.SECTOR_SIZE) + 1
+        if chainLen +< expectedLen
+            fifo.putFmt3(@"  ERROR: Chain of %s is %u clusters but its size needs %u (chain too short)", @entryName, chainLen, expectedLen)
+            v_errorCount++
+        elseif chainLen +> expectedLen
+            fifo.putFmt3(@"  [NOTE] Chain of %s is %u clusters, more than its size needs (%u); legal", @entryName, chainLen, expectedLen)
 
 
-PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus, sector, entSector, entIdx, firstIdx, nameByte, hops
+PRI endChainAt(cluster) : bWritten
+' End a file's chain at a cluster: write the end-of-chain mark into its cell, and write the FAT
+' sector out at once, to FAT1 and then FAT2, so the repair is known to have landed before it is
+' counted. In a run that writes nothing the change is held as simulated (writeFAT()).
+'
+' @param cluster - The chain's new last cluster
+' @returns bWritten - TRUE when the cell was changed and its sector written to both FATs (or simulated)
+
+    bWritten := writeFAT(cluster, sd.FAT32_EOC_MARK)
+    if bWritten
+        bWritten := flushFAT()
+
+
+PRI dirClusterLimit() : limit | perClus
+' The most clusters a directory's chain may hold, by the driver's maxDirClusters() rule: the
+' clusters sd.MAX_DIR_ENTRIES entries fill (fatgen103: no directory is larger than 65,536 * 32 =
+' 2,097,152 bytes), rounded up, and never more than the volume's clusters. 512 clusters of 8
+' sectors, 32 of 128.
+'
+' @returns limit - Most clusters of one directory
+' @local perClus - Entries one cluster holds
+
+    limit := totalClusters
+    perClus := sectorsPerCluster * sd.DIR_ENTRIES_PER_SECTOR
+    if (sd.MAX_DIR_ENTRIES + perClus - 1) / perClus < limit
+        limit := (sd.MAX_DIR_ENTRIES + perClus - 1) / perClus
+
+
+PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx, nLeft) : verdict | clus, sector, entSector, entIdx, firstIdx, pSlot, bLive, bJunk
 ' Look past an end-of-directory marker for entries that are still alive.
 '
 ' A $00 first byte is the normal terminator of every healthy directory, so it cannot be
@@ -1892,95 +2544,290 @@ PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus,
 ' resurrect the moment the directory refills and the clusters have been handed to
 ' somebody else.
 '
+' "LIVE" MEANS A PLAUSIBLE ENTRY (entryPlausible()), not merely a byte that is not $00 or $E5:
+' stale bytes past a terminator are legal, and rewriting the terminator would make them
+' entries to every system that reads the directory. Only the clusters this directory's own
+' validated chain owns are read (nLeft of them, from the marker's): a cluster past that point
+' is another chain's data. The verdict:
+'   PAST_NONE   nothing but free slots: the marker ends the directory
+'   PAST_LIVE   plausible entries and nothing else: they are stranded, and the marker is rewritten
+'   PAST_JUNK   bytes that are not entries, no plausible one: left as they are, reported
+'   PAST_MIXED  plausible entries beside bytes that are not: not rewritten, reported as an error
+'   PAST_UNREAD a sector or a link could not be read: nothing is concluded
+' Each of the last three leaves part of the directory unjudged, and the walk incomplete.
+'
 ' Scans the remainder of the current sector, the remainder of the current cluster, and the
-' rest of the directory's cluster chain. Uses buf2 so the caller's buf -- which holds the
-' sector being walked -- is left untouched; buf2 is otherwise used only by passes 1 and 4.
+' rest of the directory's owned chain. Uses buf2 so the caller's buf -- which holds the
+' sector being walked -- is left untouched; buf2 is otherwise used only by passes 1 and 4
+' and by hasDotPair().
 '
 ' @param dirCluster - Cluster containing the marker
 ' @param fromEntSector - Sector offset within that cluster where the marker sits
 ' @param fromEntIdx - Entry index of the marker within that sector
-' @returns bLive - TRUE if any live entry exists past the marker
+' @param nLeft - Clusters of the directory's owned chain from dirCluster on, dirCluster included
+' @returns verdict - PAST_NONE, PAST_LIVE, PAST_JUNK, PAST_MIXED or PAST_UNREAD
 ' @local clus - Cluster being examined
 ' @local sector - First sector of clus
 ' @local entSector - Sector offset within clus
 ' @local entIdx - Entry index within the sector
 ' @local firstIdx - Where to start within the first sector examined
-' @local nameByte - First byte of the entry under test
-' @local hops - Chain-walk guard
+' @local pSlot - Address of the slot under test in buf2
+' @local bLive - TRUE once a plausible entry was seen
+' @local bJunk - TRUE once a slot that is neither free nor plausible was seen
 
-    bLive := false
     clus := dirCluster
-    hops := 0
-
-    repeat while clus >= 2 and clus < (totalClusters + 2) and not bLive
+    repeat while nLeft > 0
         sector := clus2sec(clus)
-        repeat entSector from fromEntSector to sectorsPerCluster - 1
+        repeat entSector from fromEntSector to sectorsPerCluster - 1           '  fromEntSector is a sector of the cluster, or 0: never past the bound
             if not readOrFail(sector + entSector, @buf2)
                 ' Unknown contents. Report NOTHING live: repairing a directory terminator
                 ' on the strength of bytes we could not read would be the worse mistake,
                 ' and readOrFail has already made the run non-CLEAN. Live entries may still
                 ' lie there, their chains unmarked, so the walk is incomplete.
                 scanIncomplete := true
-                return false
-            ' Only the sector holding the marker starts part-way in; every later sector
-            ' is examined from its first entry.
+                return PAST_UNREAD
+            ' Only the sector holding the marker starts part-way in; every later sector is
+            ' examined from its first entry. A marker in the sector's last slot has nothing
+            ' after it in that sector, and the loop is not entered (it would count down).
             firstIdx := 0
             if clus == dirCluster and entSector == fromEntSector
                 firstIdx := fromEntIdx + 1
-            repeat entIdx from firstIdx to sd.DIR_ENTRIES_PER_SECTOR - 1
-                nameByte := BYTE[@buf2 + (entIdx * sd.DIR_ENTRY_SIZE)]
-                ' Anything that is neither a terminator nor a tombstone is a live entry.
-                if nameByte <> DIR_END_MARKER and nameByte <> sd.DIR_ENTRY_DELETED
-                    bLive := true
-                    quit
-            if bLive
-                quit
+            if firstIdx +< sd.DIR_ENTRIES_PER_SECTOR
+                repeat entIdx from firstIdx to sd.DIR_ENTRIES_PER_SECTOR - 1
+                    pSlot := @buf2 + (entIdx * sd.DIR_ENTRY_SIZE)
+                    if BYTE[pSlot] <> DIR_END_MARKER and BYTE[pSlot] <> sd.DIR_ENTRY_DELETED
+                        if entryPlausible(pSlot)
+                            bLive := true
+                        else
+                            bJunk := true
 
-        ' Later clusters are examined in full
+        ' Later clusters are examined in full, as far as the directory's owned chain goes
         fromEntSector := 0
+        nLeft--
+        if nLeft > 0
+            clus := readFAT(clus) & sd.FAT32_ENTRY_MASK
+            if fatBufUnknown or clus +< 2 or clus +>= totalClusters + 2
+                scanIncomplete := true                                          '  the rest of the chain is unknown, and so is whether it holds live entries
+                return PAST_UNREAD
 
-        hops++
-        if hops > MAX_DIR_CHAIN_HOPS                                            '  refuse to ride a corrupt chain forever
+    if bJunk
+        if bLive
+            verdict := PAST_MIXED
+        else
+            verdict := PAST_JUNK
+    elseif bLive
+        verdict := PAST_LIVE
+    else
+        verdict := PAST_NONE
+
+
+PRI entryPlausible(pSlot) : bPlausible | attr, ord, clus
+' Whether a slot past an end-of-directory marker holds what a conforming system writes as a
+' directory entry. A long-name entry: an ordinal of 1 to 20 (with or without the last-entry
+' flag), LDIR_FstClusLO 0 and reserved attribute bits 0. A short entry: reserved attribute bits
+' 0, not both the directory and the volume-label attribute, a DIR_Name of the characters a short
+' name may hold, upper case only (fatgen103: "Lower case characters are not allowed in
+' DIR_Name"), and a first cluster of 0 or a cluster of the volume.
+'
+' @param pSlot - Address of the 32-byte slot
+' @returns bPlausible - TRUE when the slot reads as an entry
+' @local attr - DIR_Attr
+' @local ord - LDIR_Ord
+' @local clus - The short entry's first cluster
+
+    attr := BYTE[pSlot + sd.DE_ATTR_OFFSET]
+    if attr & ATTR_RESERVED_BITS
+        return false
+    if (attr & sd.ATTR_LFN_MASK) == sd.ATTR_LFN
+        ord := BYTE[pSlot]
+        return (ord & $80) == 0 and (ord & sd.LFN_ORD_MASK) >= 1 and (ord & sd.LFN_ORD_MASK) <= sd.LFN_MAX_ENTRIES and WORD[pSlot + sd.DE_CLUS_LO_OFFSET] == 0
+    if (attr & ATTR_TYPE_BITS) == ATTR_TYPE_BITS
+        return false
+    if not sfnNameLegal(pSlot, true)
+        return false
+    clus := WORD[pSlot + sd.DE_CLUS_LO_OFFSET] | (WORD[pSlot + sd.DE_CLUS_HI_OFFSET] << 16)
+    bPlausible := clus == 0 or (clus +>= 2 and clus +< totalClusters + 2)
+
+
+PRI sfnNameLegal(pEntry, bUpperOnly) : bLegal | idx, ch
+' Whether a short entry's 11-byte DIR_Name holds only characters a short name may hold: none
+' below a space (but a first byte of $05, which stands for $E5), none of " * + , . / : ; < = > ?
+' [ \ ] |, and a first byte that is not a space -- the driver's own rule for a name it creates.
+' With bUpperOnly, lower-case letters are refused too.
+'
+' @param pEntry - Address of the 32-byte entry
+' @param bUpperOnly - TRUE to refuse "a" to "z" as well
+' @returns bLegal - TRUE when every character may be in a short name
+' @local idx - Byte index within DIR_Name
+' @local ch - The byte under test
+
+    bLegal := BYTE[pEntry] <> " "
+    repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
+        ch := BYTE[pEntry + idx]
+        if idx == 0 and ch == sd.DIR_ENTRY_KANJI
+            next
+        if ch == "." or forbiddenNameChar(ch)
+            bLegal := false
             quit
-        clus := readFAT(clus) & sd.FAT32_ENTRY_MASK
-        if fatBufUnknown                                                        '  the rest of the chain is unknown, and so is whether it holds live entries
-            scanIncomplete := true
+        if bUpperOnly and ch >= "a" and ch <= "z"
+            bLegal := false
             quit
-        if clus >= sd.FAT32_EOC_MIN
-            quit
+
+
+PRI forbiddenNameChar(ch) : bForbidden
+' Whether a byte is one fatgen103 forbids in DIR_Name apart from the "." that separates a name
+' from its extension, as the driver's isForbiddenNameChar() says: a value below a space and
+' " * + , / : ; < = > ? [ \ ] |.
+'
+' @param ch - The byte under test
+' @returns bForbidden - TRUE when a name may not contain it
+
+    bForbidden := false
+    case ch
+        $00..$1F, $22, $2A..$2C, $2F, $3A..$3F, $5B..$5D, $7C : bForbidden := true
+
+
+PRI entryNamesData(pEntry) : bNames
+' Whether an entry names a first cluster or a size: data an entry the walk does not follow
+' would leave unmarked.
+'
+' @param pEntry - Address of the 32-byte entry
+' @returns bNames - TRUE when DIR_FstClusHI, DIR_FstClusLO or DIR_FileSize is not 0
+
+    bNames := WORD[pEntry + sd.DE_CLUS_LO_OFFSET] <> 0 or WORD[pEntry + sd.DE_CLUS_HI_OFFSET] <> 0 or LONG[pEntry + sd.DE_FILESIZE_OFFSET] <> 0
+
+
+PRI checkLfnEntry(pEntry, sectorLba, entIdx) | ord, chk
+' Check one long-name entry against the set it belongs to (fatgen103, the long directory entry
+' rules). The set's entries come on the card last first: the first carries the last-entry flag
+' ($40) and the set's highest ordinal, each after it the next lower ordinal, down to 1, all with
+' the same LDIR_Chksum; the short entry follows the entry of ordinal 1 (lfnClose()). An entry
+' that begins a set while another is open, an ordinal of 0 or above 20, an entry with no open
+' set, one out of order, and one whose checksum differs from its set's are errors, reported
+' only. LDIR_FstClusLO must be 0: an entry that names a cluster is a damaged entry whose chain
+' is not followed, so the walk is incomplete.
+'
+' @param pEntry - Address of the 32-byte entry
+' @param sectorLba - Its sector
+' @param entIdx - Its slot
+' @local ord - LDIR_Ord
+' @local chk - LDIR_Chksum
+
+    ord := BYTE[pEntry]
+    chk := BYTE[pEntry + sd.LFN_CHKSUM_OFFSET]
+    if WORD[pEntry + sd.DE_CLUS_LO_OFFSET] <> 0
+        lfnError(@"names a first cluster -- it is not followed", sectorLba, entIdx)
+        scanIncomplete := true
+    if ord & sd.LFN_ORD_LAST
+        if lfnLast <> 0
+            lfnError(@"begins a long name while the one before it is open", sectorLba, entIdx)
+        lfnLast := ord & sd.LFN_ORD_MASK
+        lfnSum := chk
+        if lfnLast == 0 or lfnLast > sd.LFN_MAX_ENTRIES
+            lfnError(@"has an ordinal outside 1 to 20", sectorLba, entIdx)
+            lfnLast := 0
+    elseif lfnLast == 0
+        lfnError(@"is part of no long name (an orphan)", sectorLba, entIdx)
+    elseif lfnLast == 1 or ord <> lfnLast - 1 or chk <> lfnSum
+        lfnError(@"breaks the order or the checksum of its long name", sectorLba, entIdx)
+        lfnLast := 0
+    else
+        lfnLast := ord
+
+
+PRI lfnClose(pEntry, sectorLba, entIdx)
+' At a short entry, close the long name before it: the set must have reached ordinal 1, and its
+' checksum must be that of this entry's DIR_Name (lfnChecksum()). Either failing is an error.
+'
+' @param pEntry - Address of the short entry
+' @param sectorLba - Its sector
+' @param entIdx - Its slot
+
+    if lfnLast == 0
+        return
+    if lfnLast <> 1
+        lfnError(@"ends a long name that lacks its first pieces", sectorLba, entIdx)
+    elseif lfnChecksum(pEntry) <> lfnSum
+        lfnError(@"does not match the checksum of the long name before it", sectorLba, entIdx)
+    lfnLast := 0
+
+
+PRI lfnBreak(sectorLba, entIdx)
+' At a slot that is not a short entry -- a deleted entry, the end of the directory -- a long name
+' still open has no short entry: an orphan, and an error.
+'
+' @param sectorLba - The slot's sector
+' @param entIdx - The slot
+
+    if lfnLast <> 0
+        lfnError(@"interrupts a long name before its short entry", sectorLba, entIdx)
+        lfnLast := 0
+
+
+PRI lfnError(pWhat, sectorLba, entIdx)
+' Report one long-name finding as an error, on the reporting walk.
+'
+' @param pWhat - What is wrong, as the end of the sentence
+' @param sectorLba - The slot's sector
+' @param entIdx - The slot
+
+    if walkReports
+        fifo.putFmt3(@"  ERROR: the entry at sector %u slot %u %s", sectorLba, entIdx, pWhat)
+        v_errorCount++
+
+
+PRI lfnChecksum(pName) : sum | idx
+' The checksum of an 11-byte short name that fatgen103 keeps in every long-name entry of the
+' set that belongs to it (LDIR_Chksum): an unsigned 8-bit rotate right by one, then add the next
+' byte, over all 11 bytes (the specification's ChkSum(), as the driver computes it).
+'
+' @param pName - Pointer to the 11 bytes of DIR_Name as stored on the card
+' @returns sum - The 8-bit checksum
+' @local idx - Byte index
+
+    sum := 0
+    repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
+        sum := (((sum & 1) << 7) + (sum >> 1) + BYTE[pName + idx]) & $FF
 
 
 ' =========================================================================
 ' FSCK Pass 3: Lost cluster recovery
 ' =========================================================================
 
-PRI fsckPass3Window() | clus, fatVal, startClus
+PRI fsckPass3Window() | clus, fatVal, lastClus
 ' Find and free lost clusters within the current bitmap window.
 ' A "lost" cluster is allocated in the FAT but not referenced by any directory entry.
-' Called once per window from fsckPass2(). Running count kept in v_lostCount.
+' Called from fsckPass2() once per window, in its last round. Freed clusters are counted in
+' v_lostCount once their FAT sector was written (flushFAT()); in a run that writes nothing they
+' are counted at once, and pass 4 adds them to the free count it predicts.
 '
 ' *** ONLY A COMPLETE WALK CAN SAY A CLUSTER IS LOST. *** "Not marked" means "no entry the
 ' walk read reaches it". Once the walk has left part of the tree unread (scanIncomplete),
 ' everything below that point is unmarked too, and freeing it would destroy live files and
 ' directories. So nothing is freed from then on, in this window or a later one: the clusters
 ' that look lost are counted in v_lostHeld, and fsckPass2() reports them as a warning.
+'
+' @local clus - Cluster under test
+' @local fatVal - Its FAT cell, reserved bits masked off
+' @local lastClus - The window's last cluster of the volume
 
-    startClus := windowStart #> 2
-    repeat clus from startClus to windowEnd - 1
-        if clus >= (totalClusters + 2)
+    lastClus := (windowEnd - 1) <# (totalClusters + 1)
+    clus := windowStart #> 2
+    repeat while clus +<= lastClus
+        if (clus & CLUSTER_OFFSET_MASK) == 0 and stopRequested()                '  between FAT sectors: the safe point
             quit
 
         ' If not in bitmap, it was not referenced by any file/dir
         if not testBit(clus)
             fatVal := readFAT(clus) & sd.FAT32_ENTRY_MASK
-            if fatVal <> FAT_FREE
-                if fatVal <> FAT_BAD
-                    if scanIncomplete
-                        v_lostHeld++                                            '  looks lost, is not known to be: never freed
-                        next
-                    ' Cluster is allocated but unreferenced - free it
-                    writeFAT(clus, FAT_FREE)
-                    v_lostCount++
+            if fatVal <> FAT_FREE and fatVal <> FAT_BAD
+                if scanIncomplete
+                    v_lostHeld++                                                '  looks lost, is not known to be: never freed
+                elseif dryRun
+                    v_lostCount++                                               '  would be freed
+                elseif writeFAT(clus, FAT_FREE)
+                    pendingLost++                                               '  counted once its sector is written
+        clus++
 
     ' Flush any pending FAT writes after this window
     flushFAT()
@@ -1990,20 +2837,44 @@ PRI fsckPass3Window() | clus, fatVal, startClus
 ' FSCK Pass 4: FAT sync + free count
 ' =========================================================================
 
-PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatch, idx, startRepairs, scanComplete
-' Synchronize FAT1 -> FAT2 and correct the free cluster count.
-' Reads each FAT1 sector, counts free entries, compares with FAT2, syncs if different.
+PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFillCount, pTag, startRepairs
+' Confirm FAT1 and FAT2 agree after this run's writes, and correct the FSInfo free count and
+' next-free hint.
+'
+' FAT1 and FAT2 were compared before the first write (compareFats()). When they differed,
+' nothing was written, and no copy is synced or counted from here. When they agreed and this
+' run wrote no FAT sector, that comparison's free count stands. When this run wrote FAT
+' sectors, both FATs are read again (scanFats()): FAT1 holds what the run wrote and read back,
+' and a FAT2 sector that differs is one whose write did not land, which is written from FAT1.
+' In a run that writes nothing, the free count is the card's plus what the simulated repairs
+' would change (pass 3's frees and overlayFreeDelta()), so the audit predicts the fsck run.
 '
 ' *** A SCAN THAT ABORTED HAS NO VERDICT TO RENDER, AND NOTHING TO REPAIR FROM. ***
 ' readOrFail()'s contract is that FALSE means "this sector's contents are unknown -- skip
 ' whatever you were about to conclude from it", and that has to reach the VERDICT, not just
-' the loop. A quit that reaches only the loop leaves syncCount at 0, which falls into
-' the else branch and prints "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
-' clean scan would produce the identical line. The free count would be printed from a partial
-' tally, indistinguishable from a genuinely full volume -- and then WRITTEN into the FSInfo
-' sector while calling itself "actually %u". On a card with a localized read failure and
-' working writes, that overwrites correct metadata with a count derived from a FAT never
-' finished. So scanComplete gates all three: never repair from a failed read.
+' the loop. A free count from a partial tally, indistinguishable from a genuinely full volume,
+' WRITTEN into the FSInfo sector while calling itself "actually %u", would overwrite correct
+' metadata with a count derived from a FAT never finished. So an incomplete scan gates both.
+'
+' THE FSINFO FIELDS (fatgen103, the FSI_Free_Count and FSI_Nxt_Free rows):
+'   - a free count of $FFFFFFFF is "not known", which a driver writes by design. It is a note in
+'     the audit; fsck writes the count it measured, and counts no repair.
+'   - a free count above the volume's clusters, or one other than the count measured, is wrong:
+'     a repair.
+'   - a next-free hint that is neither $FFFFFFFF nor a cluster of the volume (2 .. total + 1) is
+'     wrong, and is written as $FFFFFFFF, as the driver writes it: a repair.
+' Nothing is judged when BPB_FSInfo names no sector an FSInfo may be in, or pass 1 found no
+' FSInfo there (fsInfoAccepted).
+'
+' @local freeCount - Free clusters, as measured or predicted
+' @local bComplete - TRUE when the free count is from a scan of every FAT sector
+' @local stored - FSI_Free_Count as found
+' @local hint - FSI_Nxt_Free as found
+' @local bFixCount - TRUE when the free count is wrong
+' @local bFixHint - TRUE when the hint is wrong
+' @local bFillCount - TRUE when the free count is not known
+' @local pTag - Repair tag for the FSInfo lines
+' @local startRepairs - Repair count at the start of the pass
 
     fifo.put(@"--- Pass 4: FAT Sync & Free Count ---")
     startRepairs := v_repairCount
@@ -2011,57 +2882,28 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
     ' A volume with FAT mirroring disabled never gets here: readGeometry() refuses it, so FAT2
     ' is always a copy of FAT1 and the sync below cannot overwrite a live FAT with a stale one.
 
-    ' Ensure all prior FAT writes are flushed
+    if stopRequested()
+        fifo.put(@"  [--] Pass 4 not run: the caller asked the run to stop")
+        fifo.put(@" ")
+        return
+
+    ' Ensure all prior FAT writes are flushed; a sector still dirty after a failed write is tried again
     flushFAT()
 
-    freeCount := 0
-    syncCount := 0
-    clus := 0
-    scanComplete := true
+    if fatsDiffer
+        fifo.put(@"  [--] FAT1 and FAT2 differ (see pass 1): neither is synced, and no free count is judged")
+        fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
+        fifo.put(@" ")
+        return
 
-    ' readGeometry refused any FAT size above FAT32_MAX_FAT_SECTORS, so this bound is a
-    ' positive count that fits the volume
-    repeat fatSector from 0 to sectorsPerFat - 1
-        ' Read FAT1 sector
-        if not readOrFail(fat1Start + fatSector, @buf)
-            scanComplete := false
-            quit                                                                '  a FAT mismatch reported from stale bytes would be a lie
-
-        ' Count free clusters in this sector
-        repeat entIdx from 0 to sd.FAT_ENTRIES_PER_SECTOR - 1
-            if clus >= 2
-                if clus < (totalClusters + 2)
-                    fatVal := LONG[@buf + (entIdx * 4)] & sd.FAT32_ENTRY_MASK
-                    if fatVal == FAT_FREE
-                        freeCount++
-            clus++
-
-        ' Read FAT2 sector and compare
-        if not readOrFail(fat2Start + fatSector, @buf2)
-            scanComplete := false
-            quit
-
-        mismatch := false
-        repeat idx from 0 to sd.SECTOR_SIZE - 1
-            if buf[idx] <> buf2[idx]
-                mismatch := true
-                quit
-
-        if mismatch
-            ' Copy FAT1 to FAT2
-            if doRepairWrite(fat2Start + fatSector, @buf)
-                syncCount++
-
-    ' Sectors that DID compare and needed syncing were read successfully, so they are real
-    ' repairs and are reported either way. What an aborted scan cannot support is the [OK]:
-    ' nothing was compared past the failure, and "no mismatch seen" is not "no mismatch".
-    if syncCount > 0
-        fifo.putFmt2(@"  %s: %u FAT sectors out of sync with the backup", repairTag(), syncCount)
-        v_repairCount += syncCount
-    elseif scanComplete
+    if fatWritten
+        bComplete := scanFats(true)
+    else
+        bComplete := fatScanComplete
+    if bComplete and fatDiffCount == 0
         fifo.put(@"  [OK] FAT1 and FAT2 in sync")
 
-    if not scanComplete
+    if not bComplete
         fifo.put(@"  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD")
         fifo.put(@"       Free cluster count is UNMEASURED, so it is neither reported nor written.")
         fifo.put(@"       FSInfo left untouched: a count from a scan that did not finish would")
@@ -2070,23 +2912,52 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
         fifo.put(@" ")
         return
 
+    freeCount := fatFreeCount
+    if dryRun
+        freeCount += v_lostCount + overlayFreeDelta()
     fifo.putFmt1(@"  Free clusters: %u", freeCount)
 
-    ' Update FSInfo free cluster count: the sector BPB_FSInfo names, and only that one --
+    ' Update FSInfo free count: the sector BPB_FSInfo names, and only that one --
     ' it is the copy that is kept up to date (fatgen103, the BPB_FSInfo row). Never when
     ' BPB_FSInfo names no sector an FSInfo may be in: the write would land on the boot sector
     ' or its backup (auditVBR() counted the error).
     if not fsInfoWritable()
         fifo.putFmt1(@"  [--] BPB_FSInfo %u names no sector an FSInfo may be in -- free count not written", fsInfoSector)
+    elseif not fsInfoAccepted
+        fifo.put(@"  [--] Free count not judged: the sector BPB_FSInfo names holds no FSInfo (see pass 1)")
     else
         if not readOrFail(partitionStart + fsInfoSector, @buf)
+            fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
+            fifo.put(@" ")
             return
 
-        if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
-            fifo.putFmt3(@"  %s: FSInfo free count wrong (says %u, actually %u)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
-            LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
-            if doRepairWrite(partitionStart + fsInfoSector, @buf)
-                v_repairCount++
+        stored := LONG[@buf + FSINFO_FREE_COUNT_OFFSET]
+        hint := LONG[@buf + FSINFO_NEXT_FREE_OFFSET]
+        bFillCount := stored == FSINFO_UNKNOWN
+        bFixCount := not bFillCount and stored <> freeCount
+        bFixHint := hint <> FSINFO_UNKNOWN and (hint +< sd.ROOT_CLUSTER or hint +> totalClusters + 1)
+
+        if bFixCount or bFixHint or (bFillCount and not dryRun)
+            if bFixCount or bFillCount
+                LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
+            if bFixHint
+                LONG[@buf + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
+            pTag := writtenTag(doRepairWrite(partitionStart + fsInfoSector, @buf))
+            if bFixCount
+                if pTag <> @tagFailed
+                    v_repairCount++
+                if stored +> totalClusters
+                    fifo.putFmt3(@"  %s: FSInfo free count %u is above the volume's %u clusters", pTag, stored, totalClusters)
+                else
+                    fifo.putFmt3(@"  %s: FSInfo free count wrong (says %u, actually %u)", pTag, stored, freeCount)
+            if bFixHint
+                if pTag <> @tagFailed
+                    v_repairCount++
+                fifo.putFmt2(@"  %s: FSInfo next-free hint %u names no cluster of the volume (fsck writes $FFFFFFFF)", pTag, hint)
+            if bFillCount and pTag <> @tagFailed
+                fifo.putFmt1(@"  FSInfo free count was not known ($FFFFFFFF); it is written as %u", freeCount)
+        elseif bFillCount
+            fifo.putFmt1(@"  [NOTE] FSInfo free count is $FFFFFFFF (not known); fsck writes the count, %u", freeCount)
         else
             fifo.put(@"  [OK] FSInfo free count correct")
 
@@ -2119,13 +2990,14 @@ PRI reportVolumeFlags(fat1Cell)
 
 PRI fsckVolumeFlags()
 ' At the end of a repair run, mark the volume clean: set FAT[1]'s clean-shutdown and
-' hard-error bits, in FAT1 and in FAT2, when the run leaves no error standing. Every other bit
-' of the cell and every other cell of the sector is left as pass 4 left it, and FAT2's first
-' sector is written with FAT1's, which pass 4 has just made them agree on.
+' hard-error bits, in FAT1 and in FAT2, when the run leaves no error standing and walked the
+' whole tree. Every other bit of the cell and every other cell of the sector is left as pass 4
+' left it, and FAT2's first sector is written with FAT1's, which pass 4 has just made them
+' agree on.
 '
 ' A read-only audit writes nothing (pass 1 has reported the bits), nor does a repair run that
-' withheld its repairs, and a run with errors left leaves the bits as they are: a volume that
-' is not consistent must go on asking for repair.
+' withheld its repairs, and a run with errors left, or with part of the tree unchecked, leaves
+' the bits as they are: a volume that is not known to be consistent must go on asking for repair.
 ' The errors include the one runFsck() counts, before calling this, for a failed structural
 ' check that nothing else counted.
 ' Setting them is not counted as a repair -- the bits are state, not damage, and the audit
@@ -2136,6 +3008,9 @@ PRI fsckVolumeFlags()
     if v_errorCount <> 0
         fifo.put(@"  [--] FAT[1] state bits left as found: errors remain, so the volume is not marked clean")
         return
+    if scanIncomplete
+        fifo.put(@"  [--] FAT[1] state bits left as found: part of the tree was not checked, so the volume is not marked clean")
+        return
     if not readOrFail(fat1Start, @buf)
         return
     if (LONG[@buf + 4] & FAT1_STATE_BITS) == FAT1_STATE_BITS
@@ -2144,9 +3019,8 @@ PRI fsckVolumeFlags()
     LONG[@buf + 4] := LONG[@buf + 4] | FAT1_STATE_BITS
     if fatBufSector == fat1Start
         fatBufSector := -1                                                      '  the cached copy of that sector is now stale
-    if doRepairWrite(fat1Start, @buf)
-        if doRepairWrite(fat2Start, @buf)
-            fifo.put(@"  Volume marked clean: FAT[1] clean-shutdown and hard-error bits set in both FATs")
+    if writeFatPair(0, @buf)
+        fifo.put(@"  Volume marked clean: FAT[1] clean-shutdown and hard-error bits set in both FATs")
 
 
 ' =========================================================================
@@ -2168,8 +3042,23 @@ PRI repairTag() : pStr
         pStr := @tagRepair
 
 
-PRI readFAT(cluster) : fatEntry | sector, offset
-' Read a FAT entry with sector caching.
+PRI readFAT(cluster) : fatEntry | idx
+' Read a FAT entry: the card's (readFATCard()), unless a run that writes nothing holds a
+' simulated change for that cell (overlaySet()), which is what fsck would have written there.
+'
+' @param cluster - Cluster number to read
+' @returns fatEntry - Raw 32-bit FAT entry, or FAT_FREE if the sector could not be read
+' @local idx - The cell's place among the simulated changes
+
+    fatEntry := readFATCard(cluster)
+    if ovCount and cluster +>= ovMin and cluster +<= ovMax
+        idx := overlayFind(cluster)
+        if idx >= 0
+            fatEntry := ovValue[idx]
+
+
+PRI readFATCard(cluster) : fatEntry | sector, offset
+' Read a FAT entry from FAT1 with sector caching.
 '
 ' If the cache fill fails the entry cannot be known. Returning whatever the PREVIOUS FAT
 ' sector left in the buffer would send every chain walk off into unrelated clusters, so
@@ -2179,23 +3068,27 @@ PRI readFAT(cluster) : fatEntry | sector, offset
 '
 ' @param cluster - Cluster number to read
 ' @returns fatEntry - Raw 32-bit FAT entry, or FAT_FREE if the sector could not be read
+' @local sector - FAT1 sector holding the cell
+' @local offset - Byte offset of the cell in that sector
 
     sector := fat1Start + (cluster >> CLUSTER_SHIFT)
     offset := (cluster & CLUSTER_OFFSET_MASK) * 4
 
     if sector <> fatBufSector
-        flushFAT()
+        evictFAT()
         fatBufUnknown := false
         if not readOrFail(sector, @fatBuf)
-            longfill(@fatBuf, FAT_FREE, sd.FAT_ENTRIES_PER_SECTOR)                 '  never hand back the previous sector's links
+            longfill(@fatBuf, FAT_FREE, sd.FAT_ENTRIES_PER_SECTOR)              '  never hand back the previous sector's links
             fatBufUnknown := true                                               '  and never let a caller REPAIR from the substitute
         fatBufSector := sector
 
     fatEntry := LONG[@fatBuf + offset]
 
 
-PRI writeFAT(cluster, newEntry) | sector, offset, existing
-' Write a FAT entry with sector caching. Preserves upper 4 reserved bits.
+PRI writeFAT(cluster, newEntry) : bChanged | sector, offset
+' Change a FAT entry with sector caching. Preserves upper 4 reserved bits. The sector reaches
+' the card at flushFAT(). In a run that writes nothing the change is held as simulated instead
+' (overlaySet()), and the cache is left a copy of the card.
 '
 ' THIS IS A READ-MODIFY-WRITE over a whole FAT sector: 128 entries are read into the
 ' cache, one is changed, and the sector is written back. If the read fails, flushing the
@@ -2208,35 +3101,121 @@ PRI writeFAT(cluster, newEntry) | sector, offset, existing
 '
 ' @param cluster - Cluster number to write
 ' @param newEntry - New FAT entry value (only lower 28 bits used)
+' @returns bChanged - TRUE when the cached sector (or the simulated cell) holds the change; FALSE when the repair was abandoned
+' @local sector - FAT1 sector holding the cell
+' @local offset - Byte offset of the cell in that sector
+
+    if dryRun
+        overlaySet(cluster, newEntry)
+        return true
 
     sector := fat1Start + (cluster >> CLUSTER_SHIFT)
     offset := (cluster & CLUSTER_OFFSET_MASK) * 4
 
     if sector <> fatBufSector or fatBufUnknown                                  '  a substitute is never modified and written back
-        flushFAT()
+        evictFAT()
         if not readOrFail(sector, @fatBuf)
             fatBufSector := -1                                                  '  cache holds nothing trustworthy
             fatBufDirty := false                                                '  and must never be flushed over a live FAT sector
-            return
+            fatBufUnknown := false
+            return false
         fatBufSector := sector
         fatBufUnknown := false                                                  '  the cache now holds a sector that was read
 
-    existing := LONG[@fatBuf + offset]
-    LONG[@fatBuf + offset] := (newEntry & sd.FAT32_ENTRY_MASK) | (existing & $F0000000)
+    LONG[@fatBuf + offset] := (newEntry & sd.FAT32_ENTRY_MASK) | (LONG[@fatBuf + offset] & $F0000000)
     fatBufDirty := true
+    bChanged := true
 
 
-PRI flushFAT()
-' Write cached FAT sector to disk (both FAT1 and FAT2) if dirty.
+PRI flushFAT() : bWritten
+' Write the cached FAT sector, when it holds changes, to FAT1 and then FAT2 (writeFatPair()).
+' A sector whose write failed STAYS DIRTY, so a later flush tries it again; the clusters freed in
+' it are counted only once it is written.
+'
+' @returns bWritten - TRUE when nothing was waiting, or the sector reached both FATs
 
-    if fatBufDirty
-        ' -1 is the "nothing cached" sentinel, and it is tested for itself rather than as
-        ' "< 0": a sector number is unsigned, and a signed test would drop the repair of any
-        ' FAT sector at 2^31 or above without a word.
-        if fatBufSector <> -1
-            doRepairWrite(fatBufSector, @fatBuf)
-            doRepairWrite(fatBufSector - fat1Start + fat2Start, @fatBuf)
+    bWritten := true
+    ' -1 is the "nothing cached" sentinel, and it is tested for itself rather than as "< 0": a
+    ' sector number is unsigned, and a signed test would drop the repair of any FAT sector at
+    ' 2^31 or above without a word.
+    if fatBufDirty and fatBufSector <> -1
+        if writeFatPair(fatBufSector - fat1Start, @fatBuf)
             fatBufDirty := false
+            v_lostCount += pendingLost
+            pendingLost := 0
+        else
+            bWritten := false
+
+
+PRI evictFAT()
+' Make the FAT cache free for another sector: flush it, and if its write fails again, give its
+' changes up -- the cache holds one sector, and the walk must go on. The failed write has been
+' reported and counted; the card keeps the cells as they were.
+
+    if not flushFAT()
+        fifo.putFmt1(@"  [--] The repairs held for FAT sector %u are given up: its write failed (above)", fatBufSector - fat1Start)
+        fatBufDirty := false
+        pendingLost := 0
+
+
+PRI overlayFind(cluster) : idx
+' Where a cluster's simulated change is held.
+'
+' @param cluster - Cluster number
+' @returns idx - Its index, or -1 when none is held
+
+    idx := 0
+    repeat while idx < ovCount
+        if ovCluster[idx] == cluster
+            return
+        idx++
+    idx := -1
+
+
+PRI overlaySet(cluster, newEntry) | idx, orig
+' Hold a simulated change of a FAT cell, in a run that writes nothing, so readFAT() returns it.
+' The reserved high bits, and whether the cell was free, are taken from the card. A change past
+' OVERLAY_CELLS is not held, and the run says once that what it predicts from there is partial.
+'
+' @param cluster - Cluster number
+' @param newEntry - New FAT entry value (only lower 28 bits used)
+' @local idx - Its index among the held changes
+' @local orig - The cell as the card holds it
+
+    idx := overlayFind(cluster)
+    if idx >= 0
+        ovValue[idx] := (newEntry & sd.FAT32_ENTRY_MASK) | (ovValue[idx] & $F0000000)
+        return
+    if ovCount == OVERLAY_CELLS
+        if not ovOverflow
+            ovOverflow := true
+            fifo.putFmt1(@"  [NOTE] more than %d FAT changes simulated -- what this run predicts past here is partial", OVERLAY_CELLS)
+        return
+    orig := readFATCard(cluster)
+    ovCluster[ovCount] := cluster
+    ovValue[ovCount] := (newEntry & sd.FAT32_ENTRY_MASK) | (orig & $F0000000)
+    ovOrigFree[ovCount] := (orig & sd.FAT32_ENTRY_MASK) == FAT_FREE
+    if ovCount == 0 or cluster +< ovMin
+        ovMin := cluster
+    if ovCount == 0 or cluster +> ovMax
+        ovMax := cluster
+    ovCount++
+
+
+PRI overlayFreeDelta() : delta | idx
+' How the simulated changes move the free count: +1 for each cell they free, -1 for each free
+' cell they fill.
+'
+' @returns delta - Signed change of the free count
+' @local idx - Index of the held change
+
+    idx := 0
+    repeat while idx < ovCount
+        if (ovValue[idx] & sd.FAT32_ENTRY_MASK) == FAT_FREE
+            delta++
+        if ovOrigFree[idx]
+            delta--
+        idx++
 
 
 ' =========================================================================
@@ -2278,18 +3257,51 @@ PRI testBit(cluster) : bSet | idx
             bSet := true                                        ' TRUE (-1), not the raw 1 bit
 
 
-PRI isDot(pEntry) : bIsDot
-' Check if a directory entry is the "." or ".." special entry.
+PRI sectorsSame(pFirst, pSecond) : bSame | idx
+' Whether two 512-byte sectors hold the same bytes.
+'
+' @param pFirst - Pointer to the first sector
+' @param pSecond - Pointer to the second
+' @returns bSame - TRUE when every byte matches
+' @local idx - Byte offset of the long compared
+
+    bSame := true
+    repeat idx from 0 to sd.SECTOR_SIZE - 4 step 4
+        if LONG[pFirst + idx] <> LONG[pSecond + idx]
+            bSame := false
+            quit
+
+
+PRI sectorAllZero(pSector) : bZero | idx
+' Whether every byte of a 512-byte sector is zero.
+'
+' @param pSector - Pointer to the sector
+' @returns bZero - TRUE when every byte is 0
+' @local idx - Byte offset of the long tested
+
+    bZero := true
+    repeat idx from 0 to sd.SECTOR_SIZE - 4 step 4
+        if LONG[pSector + idx] <> 0
+            bZero := false
+            quit
+
+
+PRI isDotEntryName(pEntry) : bDot | idx
+' Whether a directory entry's 11-byte name is exactly that of the "." or ".." entry a
+' subdirectory keeps for itself and its parent: one or two dots, then spaces to the end of
+' DIR_Name -- the driver's own rule (its isDotEntryName()). Another name that begins with a
+' dot, "..BAK" among them, is not one of them.
 '
 ' @param pEntry - Pointer to 32-byte directory entry
-' @returns bIsDot - TRUE if entry is . or ..
+' @returns bDot - TRUE when DIR_Name is ".          " or "..         "
+' @local idx - Byte index within DIR_Name
 
-    bIsDot := false
-    if BYTE[pEntry] == "."
-        if BYTE[pEntry + 1] == " "
-            bIsDot := true
-        if BYTE[pEntry + 1] == "."
-            bIsDot := true
+    bDot := BYTE[pEntry] == "." and (BYTE[pEntry + 1] == "." or BYTE[pEntry + 1] == " ")
+    if bDot
+        repeat idx from 2 to sd.SFN_TOTAL_LEN - 1
+            if BYTE[pEntry + idx] <> " "
+                bDot := false
+                quit
 
 
 PRI checkDotEntry(pEntry, entryNum, selfClus, parentClus) | idx, expected0, expected1, bNameOk, gotClus, wantClus

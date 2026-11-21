@@ -35,6 +35,18 @@
    Test sizes (embedded use cases):
      Write: 512B (log entry), 4KB (config), 32KB (data batch)
      Read:  4KB (config), 32KB (icon), 128KB (small image), 256KB (large image)
+
+   What is printed as a figure. Each size prints a human-readable line and one CATALOG-ROW
+   line (fields: instr run op bytes avg_us min_us max_us kbps pct_bus limiter spi_hz crc_val
+   crc_retries crc_mismatch moved arm). moved= is the bytes one iteration moved; it always
+   equals bytes=, so a row can be checked from its own text. A row is printed only for a
+   transfer that was proven whole:
+     - raw read / raw write: every iteration returned SUCCESS. A raw write's row is printed
+       after its read-back compared equal, so a write that fails the read-back has no row.
+     - file write / file read: every iteration moved exactly the requested bytes and closed
+       with SUCCESS. Otherwise one line "ERROR: <what> moved <n> of <m> (status <s>)" is
+       printed and that size has no row.
+   A transcript carrying any ERROR: line is refused by tools/catalog_generate.py.
 }
 
 CON
@@ -634,7 +646,7 @@ PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us
 
         pct := pctOfCeiling(size, avg_us)
         debug("  ", udec_(count), " sector(s) (", udec_(size), "B): Min=", udec_(min_us), " Avg=", udec_(avg_us), " Max=", udec_(max_us), " us => ", udec_(kbps), " KB/s  [", udec_(pct), "% of bus, ", zstr_(limiterTag(pct)), "]")
-        emitCatalogRow(string("raw_read"), size, avg_us, min_us, max_us, kbps, pct)
+        emitCatalogRow(string("raw_read"), size, avg_us, min_us, max_us, kbps, pct, size)      ' every iteration returned SUCCESS, so all of size moved
 
 
 PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
@@ -724,7 +736,7 @@ PRI crcValidated() : bValidated
     bValidated := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
 
 
-PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
+PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct, bytes_confirmed) | nLen
 ' Emit one machine-parseable row for the catalog harvester.
 '
 ' WHY THIS EXISTS. Catalog numbers transcribed from transcripts by hand drift: the
@@ -746,6 +758,9 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 ' @param max_us - Slowest iteration
 ' @param kbps - Throughput in KB/s (KB = 1000)
 ' @param pct - Percent of the bus ceiling at the current clock
+' @param bytes_confirmed - Bytes the driver reported moving per iteration (moved=). The callers
+'                          print a row only when every transfer succeeded, so this equals
+'                          bytes_moved; the field lets a reader check the figure from the row.
 
   ' No card named, no row: the measurement is still printed for a reader above, once.
   ifnot cardNamed
@@ -760,8 +775,8 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
       currentRun, p_op, bytes_moved, avg_us, min_us)
   nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d kbps=%d pct_bus=%d limiter=%s spi_hz=%d", ...
       max_us, kbps, pct, limiterTag(pct), sd.getSPIFrequency())
-  nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
-      crcValidated() ? 1 : 0, sd.getCRCRetryCount() - crcRetryMark, sd.getCRCMismatchCount() - crcMismMark)
+  nLen += fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d moved=%d", ...
+      crcValidated() ? 1 : 0, sd.getCRCRetryCount() - crcRetryMark, sd.getCRCMismatchCount() - crcMismMark, bytes_confirmed)
 
   ' *** WHICH ARM PRODUCED THIS ROW. WITHOUT IT THE CONTAMINATION BELOW IS INVISIBLE. ***
   '
@@ -876,9 +891,10 @@ PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_u
 
         pct := pctOfCeiling(size, avg_us)
         debug("  ", udec_(count), " sector(s) (", udec_(size), "B): Min=", udec_(min_us), " Avg=", udec_(avg_us), " Max=", udec_(max_us), " us => ", udec_(kbps), " KB/s  [", udec_(pct), "% of bus, ", zstr_(limiterTag(pct)), "]")
-        emitCatalogRow(string("raw_write"), size, avg_us, min_us, max_us, kbps, pct)
+        ' The row is printed only once the read-back matched; a write that fails its verify leaves no row.
         if verifyRawWrite(count) == 0
             debug("    verify: ", udec_(size), " bytes match")
+            emitCatalogRow(string("raw_write"), size, avg_us, min_us, max_us, kbps, pct, size)
 
 
 PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
@@ -1035,9 +1051,13 @@ PRI runFileLevelBenchmarks()
     sd.deleteFile(@testFile)
 
 
-PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, written, pct, ok
+PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, written, closeStatus, pct, ok
 ' Benchmark file write: create + writeHandle + closeFileHandle.
 ' Measures the full cycle an application would perform.
+'
+' A row is printed only when every iteration wrote exactly `size` bytes and closed with
+' SUCCESS. Otherwise one "ERROR: ... moved <n> of <m> (status <s>)" line is printed and
+' no row is, so a short or failed transfer never yields a figure.
 '
 ' @param size - Number of bytes to write
 ' @param p_label - Pointer to label string for display
@@ -1059,11 +1079,20 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
         handle := sd.createFileNew(@testFile)
         if handle >= 0
             written := sd.writeHandle(handle, @testBuffer, size)
-            sd.closeFileHandle(handle)
+            closeStatus := sd.closeFileHandle(handle)
         elapsed_ct := getct() - start_ct
 
         if handle < 0
             debug("  ERROR: createFileNew failed (", sdec_(handle), ")")
+            ok := false
+            quit
+
+        if written <> size
+            debug("  ERROR: file write moved ", udec_(written #> 0), " of ", udec_(size), " (status ", sdec_(written < 0 ? written : 0), ")")
+            ok := false
+            quit
+        if closeStatus <> 0
+            debug("  ERROR: file write close moved ", udec_(written), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
             ok := false
             quit
 
@@ -1084,12 +1113,16 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
 
         pct := pctOfCeiling(size, avg_us)
         debug("  ", zstr_(p_label), ": Min=", udec_(min_us), " Avg=", udec_(avg_us), " Max=", udec_(max_us), " us => ", udec_(kbps), " KB/s  [", udec_(pct), "% of bus, ", zstr_(limiterTag(pct)), "]")
-        emitCatalogRow(string("file_write"), size, avg_us, min_us, max_us, kbps, pct)
+        emitCatalogRow(string("file_write"), size, avg_us, min_us, max_us, kbps, pct, written)
 
 
-PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, bytesRead, pct, ok
+PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, bytesRead, closeStatus, pct, ok
 ' Benchmark file read: openFileRead + readHandle + closeFileHandle.
 ' Creates a file of the target size first, then times repeated reads.
+'
+' A row is printed only when the file was written whole and every read returned exactly
+' `size` bytes and closed with SUCCESS. Otherwise one "ERROR: ... moved <n> of <m>
+' (status <s>)" line is printed and no row is.
 '
 ' @param size - Number of bytes to read per iteration
 ' @param p_label - Pointer to label string for display
@@ -1098,11 +1131,20 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
     sd.deleteFile(@testFile)
     handle := sd.createFileNew(@testFile)
     ok := handle >= 0
-    if ok
+    if not ok
+        debug("  ERROR: Could not create test file for read benchmark")
+    else
         fillBuffer(size, $A5)
-        sd.writeHandle(handle, @testBuffer, size)
-        sd.closeFileHandle(handle)
+        bytesRead := sd.writeHandle(handle, @testBuffer, size)                           ' here the bytes written to the test file
+        closeStatus := sd.closeFileHandle(handle)
+        if bytesRead <> size
+            debug("  ERROR: file read setup write moved ", udec_(bytesRead #> 0), " of ", udec_(size), " (status ", sdec_(bytesRead < 0 ? bytesRead : 0), ")")
+            ok := false
+        elseif closeStatus <> 0
+            debug("  ERROR: file read setup close moved ", udec_(bytesRead), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
+            ok := false
 
+    if ok
         min_us := $7FFF_FFFF
         max_us := 0
         total_us := 0
@@ -1114,11 +1156,20 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
             handle := sd.openFileRead(@testFile)
             if handle >= 0
                 bytesRead := sd.readHandle(handle, @testBuffer, size)
-                sd.closeFileHandle(handle)
+                closeStatus := sd.closeFileHandle(handle)
             elapsed_ct := getct() - start_ct
 
             if handle < 0
                 debug("  ERROR: openFileRead failed (", sdec_(handle), ")")
+                ok := false
+                quit
+
+            if bytesRead <> size
+                debug("  ERROR: file read moved ", udec_(bytesRead #> 0), " of ", udec_(size), " (status ", sdec_(bytesRead < 0 ? bytesRead : 0), ")")
+                ok := false
+                quit
+            if closeStatus <> 0
+                debug("  ERROR: file read close moved ", udec_(bytesRead), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
                 ok := false
                 quit
 
@@ -1139,9 +1190,7 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
 
             pct := pctOfCeiling(size, avg_us)
             debug("  ", zstr_(p_label), ": Min=", udec_(min_us), " Avg=", udec_(avg_us), " Max=", udec_(max_us), " us => ", udec_(kbps), " KB/s  [", udec_(pct), "% of bus, ", zstr_(limiterTag(pct)), "]")
-            emitCatalogRow(string("file_read"), size, avg_us, min_us, max_us, kbps, pct)
-    else
-        debug("  ERROR: Could not create test file for read benchmark")
+            emitCatalogRow(string("file_read"), size, avg_us, min_us, max_us, kbps, pct, bytesRead)
 
 
 ' FILE OPEN/CLOSE OVERHEAD

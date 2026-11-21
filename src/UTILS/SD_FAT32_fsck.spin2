@@ -2,21 +2,39 @@
 ''
 ''   File....... SD_FAT32_fsck.spin2
 ''   Purpose.... FAT32 filesystem check and repair utility (thin wrapper around isp_fsck_utility)
+''               *** THIS PROGRAM WRITES THE CARD: it repairs what it proves is damaged. ***
+''               Run SD_FAT32_audit first for a read-only check.
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 21 FEB 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =========================================================================================
 
 { Description:
    Thin wrapper that launches the FSCK library in a temporary cog
    and displays output via debug().
+
+   The run WRITES THE CARD: repairs are written to it, and each repaired sector is read back.
+   It writes nothing when it cannot be sure a repair is right (a damaged boot sector, FAT1 and
+   FAT2 that differ, a volume larger than the card), and frees no lost cluster unless it read
+   the whole directory tree. Every run ends with "=== FSCK COMPLETE ===" and one STATUS line.
+
+   A run that makes no progress -- no output line and no sector read or written -- for
+   NO_PROGRESS_MS is asked to stop at its next safe point, and its closing lines are still
+   shown; one that does not stop even then is halted, and this program prints the closing
+   lines itself.
 }
 
 CON
 
     _CLKFREQ        = 320_000_000
+
+    ' The longest the run may go with no output line and no sector read or written. A sector
+    ' takes well under a second, card initialisation with its recovery ladder a few seconds.
+    NO_PROGRESS_MS  = 60_000
+    ' After a stop was asked for, how long its closing lines may take to arrive
+    STOP_GRACE_MS   = 5_000
 
     ' SD card pin assignments
     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
@@ -36,8 +54,21 @@ OBJ
 
     fsck : "isp_fsck_utility"
 
-PUB go() | pStr
+PUB go() | pStr, lastMs, lastProgress, bStopAsked, bHalted, passCnt, failCnt, repairCnt, errorCnt, warnCnt, dirCnt, fileCnt
 '' Main entry point - runs FAT32 filesystem check and repair.
+''
+'' @local pStr - Pointer to one output line
+'' @local lastMs - When the run last made progress, in milliseconds
+'' @local lastProgress - The run's progress() count then
+'' @local bStopAsked - TRUE once the run was asked to stop
+'' @local bHalted - TRUE when the run did not stop and was halted
+'' @local passCnt - Run result: structural checks passed
+'' @local failCnt - Run result: structural checks failed
+'' @local repairCnt - Run result: repairs
+'' @local errorCnt - Run result: errors
+'' @local warnCnt - Run result: warnings
+'' @local dirCnt - Run result: directories
+'' @local fileCnt - Run result: files
 
     debug("==============================================")
     debug("  FAT32 FSCK (via isp_fsck_utility)")
@@ -46,19 +77,44 @@ PUB go() | pStr
 
     if fsck.startFsck(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         ' Pump FIFO output to debug
+        lastMs := getms()
+        lastProgress := fsck.progress()
         repeat
             pStr := fsck.getOutput()
             if pStr
                 debug(zstr_(pStr))
+                lastMs := getms()
             elseif fsck.isDone()
                 ' Drain any remaining output
                 repeat while (pStr := fsck.getOutput())
                     debug(zstr_(pStr))
                 quit
+            elseif fsck.progress() <> lastProgress
+                lastProgress := fsck.progress()
+                lastMs := getms()
+            elseif not bStopAsked and getms() - lastMs > NO_PROGRESS_MS
+                debug("ERROR: the check made no progress for 60 s -- it is asked to stop")
+                fsck.requestStop()
+                bStopAsked := true
+                lastMs := getms()
+            elseif bStopAsked and getms() - lastMs > STOP_GRACE_MS
+                bHalted := true
+                quit
 
         fsck.stop()
+        if bHalted
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            debug("ERROR: the check did not stop when asked and was halted -- what it did is not known")
+            debug(" ")
+            debug("=== FSCK COMPLETE ===")
+            debug("Errors: ", udec_(errorCnt + 1), "  Repairs: ", udec_(repairCnt))
+            debug("STATUS: ERRORS REMAIN")
     else
         debug("FATAL: Could not start FSCK cog")
+        debug(" ")
+        debug("=== FSCK COMPLETE ===")
+        debug("Errors: 1  Repairs: 0")
+        debug("STATUS: ERRORS REMAIN")
 
     ' Drain the headless terminal log backlog before END_SESSION triggers
     ' shutdown -- without this the last emitted line (STATUS:) is cut off.

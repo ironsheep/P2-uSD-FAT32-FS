@@ -221,16 +221,21 @@ CON { suite declaration }
   '
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript of a run on a card that runs everything.
+  ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
+  ' every test of the suite scores by a sub-check record, so there is no assertion and no bare
+  ' recordPass() or recordFail() call.
   EXPECT_TESTS         = 10
   EXPECT_FIXED_CHECKS  = 55
+  EXPECT_ASSERTS       = 0
+  EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
 ' its own declared check count when it runs:
-'   2   After a high-speed attempt, unmount() and mount() leave high speed off (the card table holds an answer for the card)
+'   2   After a high-speed attempt, unmount() and mount() leave high speed off (the card table holds an answer for the card): NOT RUN waits on high-speed
                 ALIGNL
-cardDependentTests LONG 2, 0
+cardDependentTests LONG 2 + utils.NEEDS_HIGH_SPEED, 0
 
 CON { suite cog }
 
@@ -258,6 +263,8 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
+    utils.declareListedChecks(2, 4, 4, 0, 0)               ' the high-speed unmount test: 4 sub-checks (the precondition, the remount, the HS flag, the round trip), no single score
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -270,7 +277,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
@@ -279,11 +286,15 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
-' ran. Both results are scored. FAT[1] and FSInfo are written back after the unmount.
+' volume is still mounted; it is expected to return SUCCESS, with no driver running and for the
+' stop that ran, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone just before stop(). The cog is read immediately before stop(), and no expectation is taken
+' from a status under test. Both results are scored. FAT[1] and FSInfo are written back after the
+' unmount.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -292,8 +303,9 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0         ' read again, immediately before stop(): restoreFound() may have started a worker of its own
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -314,12 +326,18 @@ PRI runTests() | status, errCount
     ' through the card table: the driver's own probe results never do. A CID that could not be
     ' read is a failed setup, and the card is then one the table does not know.
     cardIdx := cards.CARD_UNKNOWN
+    bytefill(@cidBuf, 0, CID_BYTES)
     utils.initGuard(@cidBuf_guard)
     status := sd.readCIDRaw(@cidBuf)
     utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
     if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the CID raw")
         cardIdx := cards.findCard(@cidBuf)
     debug("   card: ", zstr_(cards.cardName(cardIdx)), "; switches to high speed: ", zstr_(cards.expectText(cards.highSpeed(cardIdx))))
+    noteCardLine()
+    ' The write gate: the CID read above (a zeroed buffer when that read failed) must not be a
+    ' card that is never written. Nothing above this line writes.
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
     sd.clearTestErrors()
 
     utils.startTestGroup(@"Init-Time SPI Ceiling Probe")
@@ -394,14 +412,14 @@ PRI speedUnmountExit() | hsExpect, hsResult, errCode, remountStatus, writeStatus
 
     hsExpect := cards.highSpeed(cardIdx)
     utils.startTest(@"After a high-speed attempt, unmount() and mount() leave high speed off and the card usable")
-    if hsExpect <> cards.EXPECT_YES AND hsExpect <> cards.EXPECT_NO
-        utils.recordNotRun(@"the card table holds no high-speed answer for this card")
+    if NOT (cards.isYes(hsExpect) OR cards.isNo(hsExpect))
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table holds no high-speed answer for this card")
         return
     utils.setCheckCountPerTest(4)
     hsResult := sd.attemptHighSpeed()
     errCode := sd.ERROR()                                                       ' Capture before the unmount can move the slot
     debug("   attemptHighSpeed() ", sdec_(hsResult), ", ERROR() ", sdec_(errCode), "; the card table says it switches: ", zstr_(cards.expectText(hsExpect)))
-    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answers as the card table says (precondition)", hsExpect == cards.EXPECT_YES)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answers as the card table says (precondition)", cards.isYes(hsExpect))
     sd.unmount()
     remountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(remountStatus, @"mount() after the unmount", sd.SUCCESS)
@@ -1016,6 +1034,8 @@ PRI saveFound() : bSaved
     if bFat1Found
         bFat1Found := sd.readSectorRaw(fsiSecFound, @fsiFoundBuf) == sd.SUCCESS
     utils.checkGuard(@fsiFoundBuf_guard, @"fsiFoundBuf guard")
+    utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; read %d", map.fat1SavedSector(0), map.fat1SavedCell(0), map.fat1SavedCell(1), fsiSecFound, bFat1Found)
+    utils.noteValues2(@"   as found: clean shutdown and no hard error in both FATs %d; the FATs' first sectors agree outside FAT[1] %d", map.fat1FoundClean(), map.fat1FoundMirrored())
     bSaved := bFat1Found
 
 PRI restoreFound() | bOk
@@ -1034,6 +1054,38 @@ PRI restoreFound() | bOk
         bOk := map.restoreFat1()
         bOk := restoreSector(fsiSecFound, @fsiFoundBuf) AND bOk
     utils.requireSetup(bOk, @"CLEANUP: FAT[1] of both FATs and the FSInfo sector restored as the suite found them, and read back")
+
+PRI noteCardLine() | hasMask, lacksMask
+' State to the framework what the card table says the card (cardIdx) has and lacks
+' (utils.noteCard()), so a NOT RUN for a capability the card has is a failure. A column the table
+' holds as unknown is in neither mask.
+'
+' @local hasMask - needsBit() of each capability the table answers YES for
+' @local lacksMask - needsBit() of each capability it answers NO for
+
+    hasMask := 0
+    lacksMask := 0
+    if cardIdx == cards.CARD_UNKNOWN
+        lacksMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        hasMask |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        hasMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacksMask |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
 PRI findFreeCluster(fatLba, clusters) : freeClstr | cell, lastCell, loadedSector
 ' The first cluster after cluster 2 whose FAT cell reads free, searching no further than
@@ -1199,29 +1251,43 @@ PRI entryFirstCluster(firstLba, sectorCount, pName83) : clus | sector, idx, pEnt
         if clus >= 0
             quit
 
-PRI scratchSector() : lba | status
-' One scratch sector through utils.scratchRegion(), with its cluster checked free in FAT1. Reads
-' only: the MBR into mbrBuffer, the boot sector into bootBuffer, then the FAT1 sector into
-' mbrBuffer.
+PRI scratchSector() : lba | status, mbrStatus, bootStatus, bootLba, fatLba, twinLba, twinStatus
+' One scratch sector through utils.scratchRegionRead(), with its cluster checked free in FAT1 and
+' in its FAT2 twin. Reads only: the MBR into mbrBuffer, the boot sector into bootBuffer, then the
+' FAT1 sector into mbrBuffer and the twin into bootBuffer.
 '
 ' @returns lba - The sector, or a negative status
-' @local status - A read's status, then scratchClustersFree()'s
+' @local status - The FAT1 read's status, then scratchClustersFreeRead()'s
+' @local mbrStatus - The MBR read's status
+' @local bootStatus - The boot sector read's status
+' @local bootLba - The sector the boot sector was read from
+' @local fatLba - The FAT1 sector holding the region's cell
+' @local twinLba - The FAT2 sector that mirrors it, 0 when the volume keeps one FAT
+' @local twinStatus - The twin read's status
 
     utils.initGuard(@mbrBuffer_guard)
     utils.initGuard(@bootBuffer_guard)
-    status := sd.readSectorRaw(0, @mbrBuffer)
-    if status <> sd.SUCCESS
-        return status
-    status := sd.readSectorRaw(utils.scratchBootSector(@mbrBuffer), @bootBuffer)
-    if status <> sd.SUCCESS
-        return status
-    lba := utils.scratchRegion(@mbrBuffer, @bootBuffer, sd.cardSizeSectors(), 1)
+    mbrStatus := sd.readSectorRaw(0, @mbrBuffer)
+    if mbrStatus <> sd.SUCCESS
+        return mbrStatus
+    bootLba := utils.scratchBootSector(@mbrBuffer)
+    bootStatus := sd.readSectorRaw(bootLba, @bootBuffer)
+    if bootStatus <> sd.SUCCESS
+        return bootStatus
+    lba := utils.scratchRegionRead(@mbrBuffer, mbrStatus, @bootBuffer, bootLba, bootStatus, sd.cardSizeSectors(), 1)
     if lba < 0
         return
-    status := sd.readSectorRaw(utils.scratchFatSector(), @mbrBuffer)
+    fatLba := utils.scratchFatSector()
+    twinLba := utils.scratchFatTwinSector()
+    status := sd.readSectorRaw(fatLba, @mbrBuffer)
     if status <> sd.SUCCESS
         return status
-    status := utils.scratchClustersFree(@mbrBuffer)
+    twinStatus := sd.SUCCESS
+    if twinLba > 0
+        twinStatus := sd.readSectorRaw(twinLba, @bootBuffer)
+        if twinStatus <> sd.SUCCESS
+            return twinStatus
+    status := utils.scratchClustersFreeRead(@mbrBuffer, fatLba, sd.SUCCESS, @bootBuffer, twinLba, twinStatus)
     if status <> 0
         lba := status
     utils.checkGuard(@mbrBuffer_guard, @"mbrBuffer guard")

@@ -104,6 +104,7 @@ CON
 
 OBJ
     sd : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the first write
 
 DAT
     ' Test frequencies in Hz (ascending order, 200 -> 320 MHz)
@@ -142,6 +143,7 @@ VAR
     BYTE    single_read_buf[sd.SECTOR_SIZE]
     BYTE    write_buf[TEST_COUNT * sd.SECTOR_SIZE]                 ' Multi-block leg (CMD25 path)
     BYTE    read_buf[TEST_COUNT * sd.SECTOR_SIZE]
+    BYTE    cidBuf[cards.CID_BYTES]                                ' the card's CID, read raw before anything is written
     LONG    pass_count
     LONG    fail_count
 
@@ -266,6 +268,9 @@ PRI runSweepPass(results_ptr, mode) | freq_idx, test_freq, hp, errors, mount_sta
     if mount_status < 0
         debug("  ERROR: boot-anchor mount failed (", udec_(mount_status), ")")
         return
+    ifnot writeGateOpen()
+        sd.unmount()
+        return
     fillTestRandom()
 
     repeat freq_idx from 0 to FREQ_COUNT - 1
@@ -305,6 +310,24 @@ PRI runSweepPass(results_ptr, mode) | freq_idx, test_freq, hp, errors, mount_sta
         recordPassResult(results_ptr, freq_idx, errors)
 
     sd.unmount()
+
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
 
 
 PRI recordPassResult(results_ptr, freq_idx, errors)

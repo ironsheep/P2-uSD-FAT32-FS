@@ -250,6 +250,7 @@ CON
 ' Raw sector access for the oracle, the test hooks the fixtures use, createFileContiguous() for
 ' the name rules, and the worker-stack check every driver suite builds
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_DEFRAG
 #ifndef RT_USER_BUILD
@@ -261,6 +262,7 @@ OBJ
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format is not written
 
 CON { suite declaration }
 
@@ -278,6 +280,14 @@ CON { suite declaration }
   EXPECT_TESTS         = 65
   EXPECT_FIXED_CHECKS  = 403
 
+  ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
+  ' the tests that are not on the list. Two assertions: the worker-cog test
+  ' (evaluateSingleValue()) and the oracle's self-check (evaluateSingleValueHex()). Every other
+  ' test scores through its sub-check record, and the suite makes no recordPass() or recordFail()
+  ' call.
+  EXPECT_ASSERTS       = 2
+  EXPECT_BARE          = 0
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
@@ -293,7 +303,8 @@ DAT { suite declaration }
 '   41  A rename whose long-name marking fails (the same)
 '   57  A directory read failing in a move (the same)
                 ALIGNL
-cardDependentTests LONG 9, 13, 15, 16, 17, 22, 23, 40, 41, 57, 0
+cardDependentTests LONG 9 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_VOLUME, 15 + utils.NEEDS_VOLUME, 16 + utils.NEEDS_VOLUME, 17 + utils.NEEDS_VOLUME
+                    LONG 22 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 40 + utils.NEEDS_VOLUME, 41 + utils.NEEDS_VOLUME, 57 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -343,6 +354,7 @@ DAT { the card and the state of the run }
     ' The run
     bCapable        LONG    FALSE                           ' two FATs and a valid FSInfo sector
     pWhyNot         LONG    0                               ' what the card lacks, when it is not capable
+    fsiReadStatus   LONG    1                               ' fsInfo()'s status when the oracle read the volume; 1 until it did
     bCaptured       LONG    FALSE
     bRecount        LONG    FALSE                           ' FSInfo as found carried the plant mark
     bRawNow         LONG    FALSE                           ' endSession() put the card in raw mode
@@ -513,6 +525,8 @@ DAT { names }
     emptyName       BYTE    0
     labelName       BYTE    0[NAME_SLOT]                    ' the root label's 11 stored bytes
     labelSave       BYTE    0[ENTRY_BYTES]                  ' its slot as found
+    cidBuf          BYTE    0[cards.CID_BYTES]              ' the card's CID, read raw before anything is written
+    cidBuf_guard    BYTE    0[16]
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits
@@ -520,6 +534,18 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    ' Each listed test: its fixture() count plus closeTest()'s clean-up check
+    utils.declareListedChecks(9, 5, 5, 0, 0)                       ' the volume label's name: four checks
+    utils.declareListedChecks(13, 5, 5, 0, 0)                      ' a set across a sector boundary: four
+    utils.declareListedChecks(15, 5, 5, 0, 0)                      ' a short entry first in its sector: four
+    utils.declareListedChecks(16, 5, 5, 0, 0)                      ' a set of twenty pieces: four
+    utils.declareListedChecks(17, 5, 5, 0, 0)                      ' a set of twenty-one pieces: four
+    utils.declareListedChecks(22, 7, 7, 0, 0)                      ' a long-name marking that fails: six
+    utils.declareListedChecks(23, 4, 4, 0, 0)                      ' an emptiness check that cannot read: three
+    utils.declareListedChecks(40, 6, 6, 0, 0)                      ' a rename whose short-entry write fails: five
+    utils.declareListedChecks(41, 6, 6, 0, 0)                      ' a rename whose long-name marking fails: five
+    utils.declareListedChecks(57, 5, 5, 0, 0)                      ' a directory read failing in a move: four
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -532,7 +558,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on cog 1. The card is put back as captured on every exit path from runTests(), and the
 ' volume mounted; that session ends here. The done flag is set here so an early return from
 ' runTests() still reaches it.
@@ -540,11 +566,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' unmount() returns SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when
 ' no worker is running, so the body reads the worker's cog just before it and expects SUCCESS
 ' when a worker runs and E_NOT_MOUNTED when none does. stop() halts the worker and returns the
-' status of its own final unmount; it is expected to return SUCCESS, and also E_NOT_MOUNTED when
-' no worker ran. Both results are scored.
+' status of its own final unmount; it is expected to return SUCCESS, and E_NOT_MOUNTED only for a
+' worker that ran before unmount() and is gone just before stop(), which the body reads again
+' there. The expected value never comes from stop()'s own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - it was running just before stop()
 
     runTests()
     teardown()
@@ -553,15 +581,16 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
 ' The groups, in the order the header lists them.
 '
-' @local status - mount()'s status
+' @local status - mount()'s status, then readCIDRaw()'s
 
     debug(" ")
     debug("  SD Card Driver - Delete, Rename and Move Tests")
@@ -572,6 +601,18 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
+    ' CRC-7 are refused; a correctly read unknown card passes.
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return
 
     ifnot oracleReady()
         return
@@ -634,6 +675,7 @@ PRI oracleReady() : bReady | mask, cardMask, status, vbr
     nonceBase := utils.perRunNonce() & $00FF_0000
     vbr := map.vbrSector()
     _, _, status := map.fsInfo()
+    fsiReadStatus := status
     pWhyNot := 0
     if map.fatCount() <> 2
         pWhyNot := @"the volume has one FAT: the FAT2 mirror every FAT change is judged by is absent"
@@ -714,7 +756,8 @@ PRI teardown() | bRemoved, bGone, bWrites, bFound, copyIdx, rawFree, status
     utils.startTestGroup(@"Clean-up")
     utils.startTest(@"CLEAN-UP: FOPS and the suite's root files are removed, and FSInfo and FAT[0] and FAT[1] of both FATs are written back as found and read back so (raw)")
     ifnot bCapable
-        utils.recordNotRun(whyNot())
+        notePremiseCapable()
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, whyNot())
         return
     ifnot bCaptured
         utils.setCheckCountPerTest(1)
@@ -803,6 +846,7 @@ PRI removeLeftovers() : bOk | idx, status, sector, ofs, clus
         utils.note(@"  the root's FOPS names no data cluster: it is left as it is")
         return FALSE
     bOk := clearDir(clus, @txtFops, TRUE) AND bOk
+    bOk := holdsNoLongName(clus) AND bOk                    ' read raw: no planted long-name piece stays live in FOPS
     status, sector, ofs := map.findEntry83(map.ROOT_DIR, @nmFops)
     if status == sd.SUCCESS
         unprotectAt(sector, ofs)
@@ -970,6 +1014,35 @@ PRI sweepDir(dirAt, pName) : kind, clus | nClus, status, cIdx, secIdx, sector, s
         if bEnd
             quit
 
+PRI holdsNoLongName(dirAt) : bNone | nClus, status, cIdx, secIdx, slotIdx, slotKind
+' Whether a directory, read raw to its end marker, holds no live long-name entry: the check of
+' what sweepDir() marked, so a planted set, broken or whole, is not left on the card.
+'
+' @param dirAt - The directory's first cluster
+' @returns bNone - TRUE when the directory was read to its end marker (or its chain's end) and no slot is a live long-name entry
+' @local nClus - Clusters in its chain
+' @local status - The chain walk's status
+' @local cIdx - A cluster of it
+' @local secIdx - A sector of the cluster
+' @local slotIdx - A slot of the sector
+' @local slotKind - Its KIND_*
+
+    bNone := FALSE
+    nClus, status := map.chainList(dirAt, @wipeList, WIPE_MAX)
+    if status <> sd.SUCCESS OR nClus < 1
+        return
+    bNone := TRUE
+    repeat cIdx from 0 to nClus - 1
+        repeat secIdx from 0 to spc - 1
+            ifnot readSec(map.clusterSector(wipeList[cIdx]) + secIdx, @ioBuf)
+                return FALSE
+            repeat slotIdx from 0 to SLOTS - 1
+                slotKind := map.entryKind(@ioBuf + slotIdx * ENTRY_BYTES)
+                if slotKind == map.KIND_END
+                    return
+                if slotKind == map.KIND_LFN
+                    bNone := FALSE
+
 PRI badName(pEnt) : bBad | idx, ch
 ' Whether an entry's stored name is one the driver cannot address by text: it starts with a space
 ' or a dot, or holds a byte below $20 (a first byte of $05 excepted) or a "/".
@@ -1132,6 +1205,7 @@ PRI dropSub(dirIdx) : bOk | status, sector, ofs
     if dirClus[dirIdx] == 0
         return TRUE
     bOk := clearDir(dirClus[dirIdx], dirPath(dirIdx), FALSE)
+    bOk := holdsNoLongName(dirClus[dirIdx]) AND bOk         ' read raw: no planted long-name piece stays live in it
     status, sector, ofs := map.findEntry83(dirClus[DIR_FOPS], dirName83(dirIdx))
     if status == sd.SUCCESS
         unprotectAt(sector, ofs)
@@ -1925,12 +1999,21 @@ PRI ready() : bGo
     clearKeeps()
     chainLen := 0
     ifnot bCapable
-        utils.recordNotRun(whyNot())
+        notePremiseCapable()
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, whyNot())
         return FALSE
     ifnot bBase
         setupFail()
         return FALSE
     bGo := TRUE
+
+PRI notePremiseCapable()
+' What the oracle measured that made the volume one the suite cannot run on: the FATs, FSInfo's
+' sector and the read of it. Printed in the open test before its NOT RUN.
+
+    utils.notePremise(@"fat_count", map.fatCount())
+    utils.notePremise(@"fsinfo_sector", fsiSec)
+    utils.notePremise(@"fsinfo_status", fsiReadStatus)
 
 PRI whyNot() : pWhy
 ' What the card lacks, for a NOT RUN: the reason oracleReady() found, or, when the oracle never
@@ -1949,7 +2032,8 @@ PRI readyTwo() : bGo
 
     bGo := ready()
     if bGo AND spc < 2
-        utils.recordNotRun(@"the volume has one sector per cluster: the fixture's second sector of a cluster does not exist")
+        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster: the fixture's second sector of a cluster does not exist")
         bGo := FALSE
 
 PRI openFour(pTitle) : bGo
@@ -1962,7 +2046,8 @@ PRI openFour(pTitle) : bGo
     utils.startTest(pTitle)
     bGo := ready()
     if bGo AND spc < 4
-        utils.recordNotRun(@"the volume has fewer than four sectors per cluster: the fixture's third sector of a cluster does not exist")
+        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has fewer than four sectors per cluster: the fixture's third sector of a cluster does not exist")
         bGo := FALSE
 
 PRI setupFail()
@@ -2528,14 +2613,17 @@ PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, mov
             quit
     ifnot bFound
         if status == sd.SUCCESS OR status == sd.E_END_OF_FILE
-            utils.recordNotRun(@"the root holds no volume-label entry")
+            utils.notePremise(@"root_scan_status", status)
+            utils.notePremise(@"label_entries", 0)
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root holds no volume-label entry")
         else
             utils.noteValue(@"  the root could not be scanned to its end: %d", status)
             setupFail()
         return
     status := findIn(DIR_ROOT, @labelName)
     if status == sd.SUCCESS OR status == ORC_DUPLICATE
-        utils.recordNotRun(@"a file or directory of the root has the label's stored name, so the name addresses it")
+        utils.notePremise(@"label_name_lookup_status", status)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"a file or directory of the root has the label's stored name, so the name addresses it")
         return
     if status <> sd.E_FILE_NOT_FOUND
         setupFail()

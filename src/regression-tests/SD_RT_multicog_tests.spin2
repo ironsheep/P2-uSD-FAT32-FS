@@ -160,11 +160,14 @@ CON
 ' The arrival-queue group's holds (startTestHold()) are async requests.
 #pragma exportdef SD_INCLUDE_ASYNC
 
+' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
+#pragma exportdef SD_INCLUDE_REGISTERS
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
-    stk   : "isp_stack_check"                   ' the arrival-queue callers' stacks
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
 DAT
 
@@ -214,6 +217,11 @@ worker_stacks   LONG    0[NUM_WORKER_COGS * (STACK_SIZE + 1)]
 ' Read buffers for worker cogs (separate from stacks!)
 worker_buffers  BYTE    0[NUM_WORKER_COGS * 64]   ' 64 bytes per worker
 worker_buffers_guard BYTE 0[16]
+
+' The card's CID, read raw before anything is written
+cidBuf          BYTE    0[cards.CID_BYTES]
+cidBuf_guard    BYTE    0[16]
+                ALIGNL
 
 ' Worker status and results (shared between cogs)
 worker_status   LONG    0[NUM_WORKER_COGS]    ' Current status
@@ -295,16 +303,32 @@ CON { suite declaration }
 #endif
   EXPECT_FIXED_CHECKS  = FIXED_STANDARD + FIXED_ARM
 
+  ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
+  ' tests that always run, counted from the source. Tests 1 to 5 score one each (the three
+  ' start() calls, the mount and the worker's cog: 5), tests 6 to 11 one each (the launched
+  ' count of three groups and the three worker-result checks: 6), the error() test one, and
+  ' the clean-up unmount one: 13. The -D MC_ARM_STACK_OVERRUN arm adds the two tests of its group,
+  ' one score each. No listed test scores a single (they score by sub-checks), and the suite
+  ' makes no recordPass() or recordFail() call.
+#ifdef MC_ARM_STACK_OVERRUN
+  SCORES_ASSERTS       = 15
+#else
+  SCORES_ASSERTS       = 13
+#endif
+
 DAT { suite declaration }
 
 ' The tests whose run depends on the build, by number. None depends on the card; the build can
-' mark them NOT RUN. In a build with -D RT_USER_BUILD, which has no worker queue block:
+' mark them NOT RUN, each for the build (utils.NEEDS_BUILD, through recordNotRunForBuild() naming
+' SD_INCLUDE_STACK_CHECK). The list exists only in a build with -D RT_USER_BUILD, which has no
+' worker queue block and where the six never run, so no run of them is declared
+' (utils.declareListedChecks()); in any other build they are fixed tests:
 '   17  Two cogs mounting at once
 '   20 to 24  The arrival-queue tests that read the queue block (FIFO order, the ring, a cog that
 '             asks again, stop() with cogs queued, the answer order)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 17 + ARM_SHIFT, 20 + ARM_SHIFT, 21 + ARM_SHIFT, 22 + ARM_SHIFT, 23 + ARM_SHIFT, 24 + ARM_SHIFT, 0
+cardDependentTests LONG (17 + ARM_SHIFT) + utils.NEEDS_BUILD, (20 + ARM_SHIFT) + utils.NEEDS_BUILD, (21 + ARM_SHIFT) + utils.NEEDS_BUILD, (22 + ARM_SHIFT) + utils.NEEDS_BUILD, (23 + ARM_SHIFT) + utils.NEEDS_BUILD, (24 + ARM_SHIFT) + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -341,8 +365,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
-    prepActorStacks()
+    utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -357,7 +382,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -367,11 +392,13 @@ PRI runSuiteBody() | status, bWorkerRuns
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
 ' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no
-' worker ran. Both results are scored.
+' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
+' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
+' and no expectation comes from stop()'s own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -379,10 +406,56 @@ PRI runSuiteBody() | status, bWorkerRuns
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
     status := sd.stop()
-    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has := 0
+    lacks := 0
+    if cardIdx <> cards.CARD_UNKNOWN
+        has |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    else
+        lacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+    if cards.isYes(cards.commandCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    elseif cards.isNo(cards.commandCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD_CRC)
+    if cards.isYes(cards.dataCrc(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    elseif cards.isNo(cards.dataCrc(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_DATA_CRC)
+    if cards.isYes(cards.cmd23(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_CMD23)
+    elseif cards.isNo(cards.cmd23(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_CMD23)
+    if cards.isYes(cards.highSpeed(cardIdx))
+        has |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    elseif cards.isNo(cards.highSpeed(cardIdx))
+        lacks |= utils.needsBit(utils.NEEDS_HIGH_SPEED)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
 
 PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa
 '' Main entry point -- runs multi-cog concurrent access tests.
@@ -439,6 +512,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' fan into every worker assertion, and ALSO turn the stress-completion test
     ' vacuous (workers complete fine while 100% of their operations fail against
     ' the missing file).
+    ifnot cardMayBeWritten()
+        return
+
     ifnot utils.requireSetup(createTestFiles(), @"SETUP: create worker fixture MCOG1.TXT")
         cleanupTestFiles()
         sd.unmount()
@@ -622,6 +698,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
             showWorkerFailure(idx)
             utils.evaluateSubValue(worker_status[idx], @"worker finished its rounds (status, 2 = STATUS_PASS)", STATUS_PASS)
             utils.evaluateSubValue(worker_errors[idx], @"answers that were not the worker's own", 0)
+            utils.endCheckRecord()
         utils.showSubTestResults()
         stopWorkerCogs()
 
@@ -643,6 +720,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
             showWorkerFailure(idx)
             utils.evaluateSubValue(worker_status[idx], @"worker finished its listings (status, 2 = STATUS_PASS)", STATUS_PASS)
             utils.evaluateSubValue(worker_errors[idx], @"entries or listings that were not the worker's own", 0)
+            utils.endCheckRecord()
         utils.showSubTestResults()
         stopWorkerCogs()
 
@@ -1197,7 +1275,9 @@ PRI worker_stack_overrun_test(worker_id) | pGuard
     ' Wait for barrier
     repeat until sync_barrier <> 0
 
-    pGuard := utils.workerStack(@worker_stacks, worker_id, STACK_SIZE) + STACK_SIZE * 4
+    ' Worked out here and not through utils.workerStack(), which is for the launching cog's launch
+    ' and would leave a stack base handed out for no launch.
+    pGuard := @worker_stacks + (worker_id * (STACK_SIZE + 1) + STACK_SIZE) * 4
     LONG[pGuard] := !LONG[pGuard]                                               ' the first long past the stack, and only that one
     worker_result[worker_id] := pGuard
     worker_status[worker_id] := STATUS_PASS
@@ -2145,13 +2225,6 @@ PRI actorCall(idx, cmd) : callResult | t0, r2
             callResult := r2
         other:              callResult := NO_RESULT
 
-PRI prepActorStacks() | idx
-' Fill each caller's stack with the measurement sentinel and write its guard long, at the stride
-' utils.workerStack() and utils.reportWorkerStacks() use.
-
-    repeat idx from 0 to ACTOR_COUNT - 1
-        stk.prepStackForCheck(utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS), ACTOR_STACK_LONGS)
-
 PRI startActor(idx, cog) : bOk
 ' Start caller idx on cog, behind cogFreeForLaunch().
 
@@ -2312,7 +2385,7 @@ PRI noQueue(pTitle) : bSkipped
     bSkipped := false
 #ifdef RT_USER_BUILD
     utils.startTest(pTitle)
-    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    utils.recordNotRunForBuild(@"SD_INCLUDE_STACK_CHECK", @"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
     bSkipped := true
 #endif
 

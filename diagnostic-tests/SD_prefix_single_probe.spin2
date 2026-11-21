@@ -81,10 +81,12 @@ OBJ
 #else
     sd : "micro_sd_fat32_fs_v161"                   ' PRE-FIX driver, vendored from v1.6.1
 #endif
+    cards : "isp_rt_cards"                          ' the write gate: a card that must never be written is refused before the probe writes
 
 VAR
     BYTE    txBuf[512]
     BYTE    rxBuf[512]
+    BYTE    cidBuf[cards.CID_BYTES]                 ' the card's CID, read raw before anything is written
 
 DAT
 ' Never executed, never referenced. Its only job is to displace the DAT that follows,
@@ -140,6 +142,11 @@ PUB go() | verdictA, verdictB, initStatus, dSec, dType, dTok, dB0, dB1, dB2, dB3
         debug("END_SESSION")
         return
 
+    ifnot writeGateOpen()
+        waitms(500)
+        debug("END_SESSION")
+        return
+
     ' PROVE THE INDEPENDENT VARIABLE ACTUALLY MOVED.
     ' A pad that displaces this file's DAT but NOT the driver's would make the whole
     ' sweep a null experiment that reports all-correct and means nothing. So read the
@@ -165,6 +172,24 @@ PUB go() | verdictA, verdictB, initStatus, dSec, dType, dTok, dB0, dB1, dB2, dB3
     debug(" ")
     waitms(500)
     debug("END_SESSION")
+
+
+PRI writeGateOpen() : bOpen | status
+' The card's CID read raw; a CID that cannot be read, or that names a card that must never be
+' written, closes the gate and the caller writes nothing
+'
+' @returns bOpen - TRUE when the CID was read and names a card that may be written
+' @local status - readCIDRaw()'s status
+
+    bOpen := FALSE
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        debug("WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+    elseif cards.neverFormat(@cidBuf)
+        debug("WRITE GATE CLOSED: this card must never be written; nothing was written")
+    else
+        bOpen := TRUE
 
 
 PRI onePoint(patSel) : verdict | idx, xferStatus

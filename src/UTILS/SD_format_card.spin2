@@ -5,9 +5,29 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 01 MAR 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =========================================================================================
+
+{ Description:
+   This program formats the seated SD card with a FAT32 filesystem, labelled "P2-BENCH", and
+   then prints FORMAT SUCCESSFUL or FORMAT FAILED.
+
+   IT FORMATS AT ONCE. There is no confirmation: a headless run has no one to ask. The program
+   formats whatever card is in the socket the moment it starts, and destroys the filesystem on
+   it. It is a quick format: the structures are rewritten and the old data area becomes
+   inaccessible through the new filesystem, but it is not overwritten.
+
+   NO CARD IDENTITY CHECK. The refusal to format the cards that must never be formatted lives
+   in the catalog runner and in run_regression's card gate (tools/card_gate.py), not here: this
+   is the user's own utility and formats the card it is given. It does print the card it formats:
+   a CLOCK line first, and a "REG-CID: $xx ..." line (the card's 16 CID bytes) straight after the
+   card initialises and before the first write, so the transcript names the card.
+
+   SUCCESS needs both the format (written and read back, see isp_format_utility) and the
+   driver's stop() to succeed. The sectors the format writes, its commit order and its
+   verification are described in isp_format_utility.spin2.
+}
 
 CON
 
@@ -30,38 +50,52 @@ CON
     SD_SCK  = 61
 #endif
 ' Enable full driver features (inherited through isp_format_utility)
+' SD_INCLUDE_REGISTERS lets the format print the card's CID (a REG-CID line) before it writes.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_REGISTERS
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_REGISTERS
 #else
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_REGISTERS
 #endif
 
 OBJ
     fmt : "isp_format_utility"
 
-PUB go() | bFormatOk
+PUB go() | bFormatOk, stopStatus
 '' Main entry point - formats SD card with label "P2-BENCH".
-'' WARNING: This will ERASE ALL DATA on the card!
+'' WARNING: the format starts at once and destroys the filesystem on the card!
+''
+'' @local bFormatOk - TRUE if the format and its read-back verification succeeded
+'' @local stopStatus - The driver's stop() status
 
+    debug("CLOCK: ", udec_(clkfreq))
     debug(" ")
     debug("======================================================")
     debug("  SD Card Format Utility")
     debug("======================================================")
     debug(" ")
-    debug("WARNING: This will ERASE ALL DATA on the card!")
+    debug("WARNING: This formats the seated card AT ONCE and destroys its filesystem!")
+    debug("         (a quick format: the old data area is made inaccessible, not overwritten)")
     debug(" ")
 
     debug("Formatting card with label 'P2-BENCH'...")
     bFormatOk := fmt.formatWithLabel(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @label)
+    stopStatus := fmt.stop()
 
-    if bFormatOk
+    if stopStatus <> 0
+        debug("ERROR: the driver's stop() returned status ", sdec_(stopStatus))
+
+    if bFormatOk and stopStatus == 0
         debug(" ")
         debug("FORMAT SUCCESSFUL!")
     else
