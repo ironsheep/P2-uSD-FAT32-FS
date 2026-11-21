@@ -1,7 +1,8 @@
 #!/bin/bash
 # lib_test.sh -- the counters and assertions the tools' self-tests share, defined once.
 #
-# Sourced by test_check_suite_audits.sh and test_catalog_pass.sh. Nothing here runs anything.
+# Sourced by test_catalog_pass.sh, test_check_suite_audits.sh, test_harvest_catalog.sh and
+# test_run_apparatus_keys.sh. Nothing here runs anything.
 #
 #   PASS FAIL                  the counters; the caller prints them and decides the exit code
 #   ok                         counts one pass

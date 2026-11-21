@@ -500,9 +500,12 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
   ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
   ' A later launch onto one of them is refused as a consequence of that timeout, which the
-  ' suite has already scored, and is not scored again. At the totals one still running is
+  ' suite is to have scored, and is not scored there. At the totals one still running is
   ' named, and fails the run when the run scored no failure (see checkCogsEnded()).
   leftRunningMask   LONG    0
+  ' The recorded cogs a launch was refused onto (cogFree()). Never cleared during the run: a run
+  ' that scored no failure fails once for each at the totals, whether or not the cog still runs.
+  leftRefusedMask   LONG    0
 
   varSignature      LONG    0            ' Sentinel value for detecting uninitialized state
 
@@ -1118,7 +1121,8 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
 '' its tests on its own cog 0, with no suite cog, it is cogs 1 to 7 as well, so the worker the
 '' driver started on cog 1 is read. Not held to it: the framework's own diagnostic cogs; a cog the
 '' suite recorded with noteLeftRunning(), which is named and not scored again only when the run
-'' has scored a failure (otherwise it fails the run as any other cog does, see noteLeftRunning());
+'' has scored a failure (otherwise it fails the run as any other cog does, and so does a launch
+'' refused onto it, see noteLeftRunning());
 '' and every cog when the observer stopped the suite cog before its end (a timeout, a dead suite
 '' cog, an overflow or a wipe, each scored already), which is printed and not scored again. It
 '' must be called from the observer, after observeSuiteCog() has returned, or from a program that
@@ -1185,7 +1189,7 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
     ' and each helper-stack array that could not be kept for the stack verdict, adds one failure
     ' to the totals line.
     if foreignScorers <> 0
-      noteValue(@"*  LEDGER WRITERS: cogs %x scored when they may not: the suite cog until its done flag is set, the observer outside the suite cog's run", foreignScorers)
+      noteValue(@"*  LEDGER WRITERS: cogs %x scored when they may not; only the suite cog until its done flag is set, and the observer outside the suite cog's run, may score", foreignScorers)
       failCount += ones(foreignScorers)
     if helperRefused <> 0
       noteValue(@"*  HELPER STACKS NOT KEPT: %u registration(s) refused", helperRefused)
@@ -1851,9 +1855,9 @@ PUB requireSetup(condition, pLabel) : bOk
 PUB perRunNonce() : nonce
 '' Per-run nonce for suites that write deterministic data patterns
 ''
-'' @returns nonce - 32-bit value taken at the first call from the hardware random number
-''                  generator mixed with the system counter, and returned unchanged by every
-''                  later call in the run
+'' @returns nonce - 32-bit value taken once, from the hardware random number generator mixed
+''                  with the system counter, at the framework's first initialisation, and
+''                  returned unchanged by every call in the run
 ''
 '' Mixing this into written patterns makes each run's data distinguishable from
 '' stale data a prior run left on the card -- a read-back match proves THIS
@@ -1865,10 +1869,11 @@ PUB perRunNonce() : nonce
 '' nonceByte(), fillBufferWithNonce() and verifyBufferNonce(), which carry all 32 bits; a
 '' pattern built of longs can XOR the nonce in whole.
 ''
-'' The nonce is captured by the first cog to call this. initIfNotAlready() runs first and
-'' takes it on the cog that opens the run's first test, before any suite can have started a
-'' helper cog, so the first capture is made by one cog and a later reader never sees a
-'' different value.
+'' The nonce is taken once, by initIfNotAlready() on the cog that first calls the framework:
+'' cog 0, in prepWatchedStack() (through checkCompiledClock()), in every program that runs its
+'' suite on an observed cog, and the program's own cog in one that does not. That is before any
+'' suite can have started a helper cog, so the capture is made by one cog and a later reader
+'' never sees a different value; this method returns it.
 
     initIfNotAlready()
     if nonceCaptured == 0
@@ -2853,8 +2858,9 @@ PUB cogFreeForLaunch(cogNum, pRole) : bFree
 '' On TRUE it prints and scores nothing, so a healthy run's test count does not move. On FALSE
 '' nothing may be launched, and the refusal prints a line naming the cog and the role that
 '' expected it. It is then a scored failing test, except for a cog the suite recorded with
-'' noteLeftRunning(): that refusal is a consequence of a timeout the suite has already scored,
-'' and is printed and not scored again.
+'' noteLeftRunning(): that refusal is a consequence of a timeout the suite is to have scored, and
+'' is printed and not scored here. It is remembered, and a run that has scored no failure by its
+'' totals fails once for it there (see checkCogsEnded()).
 ''
 '' The failing test is counted here rather than opened with startTest(), which would first
 '' flush a pending sub-check record: a launch made inside a record, between its
@@ -2907,15 +2913,19 @@ PUB noteLeftRunning(cogNum)
 '' timeout instead of scoring it as a new finding. The record clears itself once the cog has
 '' stopped on its own.
 ''
-'' THE EXEMPTION IS BOUNDED AND NEVER SILENT. It exempts the cog from a second score, never from
-'' the first, so a run cannot read green with a cog left running. At the totals (checkCogsEnded())
-'' a recorded cog still running is always named. When the run has scored a failure, it is named on
-'' a "COG MAP:" line and not scored again: the timeout already failed the run. When the run has
-'' scored none, nothing stands behind the record, so the cog is named on a "*  COGS STILL
-'' RUNNING:" line, the line the host reads, and fails the run once, as an unrecorded cog does. The
-'' check is made at the totals rather than here so that a suite may score the timeout just before
-'' or just after this call: it needs no code beyond the call and its score, and the template
-'' (which leaves nothing running) needs none at all.
+'' THE EXEMPTION IS BOUNDED AND NEVER SILENT. It holds only when the run has scored a failure
+'' (failCount above 0 at the totals), so a run cannot read green with a cog left running or a
+'' launch refused for it. The suite is to have scored the timeout; the framework cannot tell which
+'' failure the run scored, so any failure stands behind the record. At the totals
+'' (checkCogsEnded()) a recorded cog still running is always named: after a scored failure on a
+'' "COG MAP:" line, and not scored again; with none, nothing stands behind the record, so on a
+'' "*  COGS STILL RUNNING:" line, the line the host reads, failing the run once, as an unrecorded
+'' cog does. A launch cogFreeForLaunch() refused onto a recorded cog is held the same way, even
+'' when the cog has ended by the totals: with no failure scored, each such cog is named on a
+'' "*  COGS STILL RUNNING:" line and fails the run once. The check is made at the totals rather
+'' than here so that a suite may score the timeout just before or just after this call: it needs
+'' no code beyond the call and its score, and the template (which leaves nothing running) needs
+'' none at all.
 ''
 '' @param cogNum - The cog being left running; a value outside 0..7 is ignored
 
@@ -4401,7 +4411,7 @@ PRI checkHelperCoverage() : broken | idx
         noteValue(@"*  HELPER STACKS NOT REGISTERED: cogs %x were started by the suite and no stack of theirs was registered with prepWorkerStacks()", helperLaunchMask)
         broken++
 
-PRI checkCogsEnded() : broken | cog, running, noted
+PRI checkCogsEnded() : broken | cog, running, noted, refused
 ' The end-of-run cog check (see ShowTestEndCounts()): every cog but the caller's that is still
 ' running, the suite cog's included, less the framework's own, adds one failure, after one line
 ' naming them all. The suite cog is read too: a suite cog sets its done flag as its last act and
@@ -4410,11 +4420,16 @@ PRI checkCogsEnded() : broken | cog, running, noted
 ' (the driver's worker starts there, the lowest free cog). COGCHK reads -1 for a running cog and
 ' does not disturb it (P2KB p2kbSpin2Cogchk).
 '
-' A cog recorded with noteLeftRunning() is held apart and always named. It is exempt only from a
-' second score: when the run has already scored a failure (the timeout that made the suite give
-' the cog up), it is named on a "COG MAP:" line and not scored again; when the run has scored no
-' failure, the exemption has no failure to stand on, so it is named on a "*  COGS STILL RUNNING:"
-' line, which the host reads, and fails the run once per cog.
+' A cog recorded with noteLeftRunning() is held apart and always named. It is exempt only when
+' the run has already scored a failure (failCount above 0; the suite is to have scored the
+' timeout that made it give the cog up, and which failure it was is not known here): it is then
+' named on a "COG MAP:" line and not scored again. When the run has scored no failure, the
+' exemption has no failure to stand on, so it is named on a "*  COGS STILL RUNNING:" line, which
+' the host reads, and fails the run once per cog. A recorded cog that cogFreeForLaunch() refused a
+' launch onto (see cogFree()) is held the same way whether or not it still runs: with no failure
+' scored it is named on a "*  COGS STILL RUNNING:" line of its own and fails the run once, so a
+' refused launch is never left unscored. A cog that is both refused and still running is scored
+' once, as a recorded cog still running.
 '
 ' When the observer stopped the suite cog before its end, the suite never reached its closing
 ' stop(), so a cog still running is the consequence of a failure already scored: it is named and
@@ -4424,6 +4439,7 @@ PRI checkCogsEnded() : broken | cog, running, noted
 ' @local cog - The cog being read
 ' @local running - The cogs found running that the check holds
 ' @local noted - The cogs found running that noteLeftRunning() recorded
+' @local refused - The recorded cogs a launch was refused onto that are not among noted
 
     broken := 0
     running := 0
@@ -4433,15 +4449,20 @@ PRI checkCogsEnded() : broken | cog, running, noted
     running &= !ownCogMask
     noted := running & leftRunningMask
     running &= !leftRunningMask
-    if running == 0 AND noted == 0
+    refused := leftRefusedMask & !noted
+    if running == 0 AND noted == 0 AND refused == 0
         return
     if pSuiteDone <> 0 AND LONG[pSuiteDone] == 0
-        noteValue(@"  COG MAP: cogs %x still running at the totals; the observer stopped the suite cog before its end, scored already, so they are not scored again", running | noted)
+        if (running | noted) <> 0
+            noteValue(@"  COG MAP: cogs %x still running at the totals; the observer stopped the suite cog before its end, scored already, so they are not scored again", running | noted)
         return
+    if refused <> 0 AND failCount == 0
+        noteValue(@"*  COGS STILL RUNNING: cogs %x were refused a launch while recorded with noteLeftRunning(), and the run scored no failure for the record to follow", refused)
+        broken += ones(refused)
     if noted <> 0
         if failCount == 0
             noteValue(@"*  COGS STILL RUNNING: cogs %x at the totals were recorded with noteLeftRunning(), and the run scored no failure for them to follow", noted)
-            broken := ones(noted)
+            broken += ones(noted)
         else
             noteValue(@"  COG MAP: cogs %x still running at the totals were recorded with noteLeftRunning() after a scored failure, so they are not scored again", noted)
     if running <> 0
@@ -4546,9 +4567,12 @@ PRI cogFree(cogNum, pRole, bSuiteCog) : bFree | me
         return
 
     ' A cog the suite deliberately left running after a worker timed out inside a driver
-    ' call (see noteLeftRunning()) is still busy because of THAT timeout, which the suite has
-    ' already scored. Refused, and said so, but not scored a second time as a new finding.
+    ' call (see noteLeftRunning()) is still busy because of THAT timeout, which the suite is to
+    ' have scored. Refused, and said so, but not scored here as a new finding. The refusal is
+    ' remembered, so a run that scored no failure at all is failed for it at the totals
+    ' (checkCogsEnded()), even when the cog has ended by then.
     if leftRunningMask & (1 << cogNum)
+        leftRefusedMask |= 1 << cogNum
         noteValues4(@"  COG MAP: cog %u %s %s %s", cogNum, @txtCogStillRunning, pRole, @txtCogNotLaunchedAgain)
         return
 
@@ -4614,6 +4638,7 @@ PRI initIfNotAlready()
         openTestScored := false
         openTestNotRun := false
         leftRunningMask := 0
+        leftRefusedMask := 0
         foreignScorers := 0
         expAsserts := -1
         expBare := -1
@@ -4639,7 +4664,7 @@ PRI initIfNotAlready()
         cardLacks := 0
         workerSatScored := false
         if nonceCaptured == 0
-            nonceValue := getrnd() ^ getct()            ' taken here, on the cog that opens the run, so later callers only read it
+            nonceValue := getrnd() ^ getct()            ' taken here, on the cog that first calls the framework, so later callers only read it
             nonceCaptured := 1
         varSignature := TEST_SIGNATURE
         note(@"* init VAR")

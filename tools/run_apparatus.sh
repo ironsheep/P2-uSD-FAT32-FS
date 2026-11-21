@@ -27,7 +27,7 @@
 # BUILD line's defines= exactly the arm's symbols (and SD_PINS_EXTERNAL with --external).
 #
 # THE KEYS EACH .expect STATES. Before anything runs, every line of every .expect that is not blank
-# and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
+# (empty, or only spaces and tabs) and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
 # (EXPECT_KEYS below), each key stated once; a key whose empty value means something (defines,
 # scored_nothing, failed_tests, not_run) may be empty, every other must hold a value, and a needle
 # key (lines, host_expect, host_clock) must hold at least one needle that is not empty. A misspelled
@@ -107,12 +107,36 @@ ONLY=()
 APPARATUS_ROSTER='
 RT_apparatus_busmon
 RT_apparatus_busmon.control
+RT_apparatus_busmon.lost_at_launch
+RT_apparatus_busmon.lost_at_wait
 RT_apparatus_clockprobe
 RT_apparatus_clockprobe.control
 RT_apparatus_cogs
 RT_apparatus_cogs.control
 RT_apparatus_cogs.helper_left
 RT_apparatus_cogs.left_noted
+RT_apparatus_cogs.left_noted_failed
+RT_apparatus_cogs.left_refused
+RT_apparatus_cogs.no_observer
+RT_apparatus_cogs.suite_lingers
+RT_apparatus_declare
+RT_apparatus_declare.control
+RT_apparatus_declare.listed_asserts_high
+RT_apparatus_declare.listed_asserts_neg
+RT_apparatus_declare.listed_bare_high
+RT_apparatus_declare.listed_bare_neg
+RT_apparatus_declare.listed_full
+RT_apparatus_declare.listed_max_high
+RT_apparatus_declare.listed_min_neg
+RT_apparatus_declare.listed_off_list
+RT_apparatus_declare.suite_alt_high
+RT_apparatus_declare.suite_alt_same
+RT_apparatus_declare.suite_checks_neg
+RT_apparatus_declare.suite_code_high
+RT_apparatus_declare.suite_descending
+RT_apparatus_declare.suite_past_track
+RT_apparatus_declare.suite_test_past
+RT_apparatus_declare.suite_zero_tests
 RT_apparatus_expect
 RT_apparatus_expect.all_not_run
 RT_apparatus_expect.alt_code
@@ -180,6 +204,7 @@ RT_apparatus_helpers.control
 RT_apparatus_helpers.early_sub
 RT_apparatus_helpers.empty_match
 RT_apparatus_helpers.nonce_rerun
+RT_apparatus_helpers.nonce_rerun_same
 RT_apparatus_helpers.self_match
 RT_apparatus_identity
 RT_apparatus_identity.balanced
@@ -382,8 +407,9 @@ for exp in "$APP_REL"/*.expect; do
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"                          # as rv_expect_get reads it
         case "$line" in
-            "#"*|"") continue ;;
+            "#"*) continue ;;
         esac
+        [[ -z "${line//[[:space:]]/}" ]] && continue  # blank: empty, or spaces and tabs only, which rv_expect_get reads as no key
         if [[ "$line" != *=* ]]; then
             echo "EXPECT   $name: the line [$line] is neither a '#' comment nor <key>=<value>"
             FAILED=$((FAILED + 1))

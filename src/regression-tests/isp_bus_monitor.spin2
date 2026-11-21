@@ -20,8 +20,9 @@
 ''   trigger flag. It then reduces the record to one long per change of the lane bits. The
 ''   caller reads the record from the buffers it supplied.
 ''
-''   Idle -- declared and never armed -- the object starts no cog, configures no pin and owns
-''   no capture buffer. Cog 7 stays free.
+''   Idle -- declared and never armed -- the object starts no cog, configures no pin, allocates
+''   no lock and owns no capture buffer. Cog 7 stays free. A launch holds one hardware lock from
+''   launch() until it is reclaimed or dropped.
 ''
 '' THE LAYOUT
 ''
@@ -59,13 +60,16 @@
 ''   trigger(), waitDone() and freeze() act only on a launch that has not been reclaimed
 ''   (launched()): before the first launch and after waitDone(), each returns FALSE and touches
 ''   no memory, because the control block they would address is the caller's and belongs to no
-''   capture then. A launch of this object's own whose cog still runs is never given up: arm()
-''   and launch() refuse while it is outstanding, before arm() clears any control block, so
-''   waitDone() can still stop its cog and return its lanes to the default. A launch not yet
-''   reclaimed whose cog has ended (it set CTL_DONE, or it was stopped from outside) is dropped by
-''   the next arm() or launch(), which then proceeds as from no launch; one stopped from outside
-''   has its lanes returned to the default then. stackIntact() and stackUsed() answer FALSE and
-''   -1 until a launch has laid the stack's sentinels.
+''   capture then. A launch's cog is known by the lock it holds (LOCK_HELD in the CON block), and
+''   no cog is stopped, and no lane touched, on the strength of a running cog alone. A launch of
+''   this object's own whose cog still runs is never given up: arm() and launch() refuse while it
+''   is outstanding, before arm() clears any control block, so waitDone() can still stop its cog
+''   and return its lanes to the default. A launch not yet reclaimed whose cog has ended (it set
+''   CTL_DONE, or it was stopped from outside) is dropped by the next arm() or launch(), which
+''   then proceeds as from no launch; one stopped from outside has its lanes returned to the
+''   default then. One whose cog id another program now runs on is dropped with a line, and that
+''   cog and its pins are left alone. stackIntact() and stackUsed() answer FALSE and -1 until a
+''   launch has laid the stack's sentinels.
 ''
 ''   The caller owns the memory the cog writes, so an idle object costs a suite none of it:
 ''
@@ -305,6 +309,15 @@ CON ' ---- Streamer capture configuration ----
     ' (p2kbSpin2Cogspin), so launch() reads COGCHK first.
     CAPTURE_COG    = 7
 
+    ' A launch's identity. launch() allocates a lock for each launch, and the capture cog takes it
+    ' as its first act and holds it until it stops: a cog's hold ends when it is stopped or
+    ' restarted (p2kbArchLocks, held_state). LOCKCHK reads bit 31 set while the lock is held and
+    ' the holder's cog id in bits 3:0 (p2kbSpin2Lockchk), so a hold by the capture cog's id proves
+    ' that the cog running there is this launch's and not a program started on that id since.
+    LOCK_HELD      = $8000_0000                 ' LOCKCHK bit 31: held
+    LOCK_OWNER     = $F                         ' LOCKCHK bits 3:0: the holder's cog id
+    LAUNCH_WAIT_MS = 100                        ' launch() waits this long for the new cog to take the lock
+
     CAP_XFRQ       = $8000_0000                 ' 1 sample per sysclk (p2kbArchNcoTiming)
 
     ' The streamer command's count field is 16 bits, and $FFFF is the PERPETUAL encoding: a
@@ -537,6 +550,7 @@ DAT ' ---- launch record ----
     capStackGuard LONG  CAP_STACK_FILL[STACK_GUARD_LONGS]
     capCog        LONG  0                       ' launched cog id + 1, or 0
     ctlAddr       LONG  0                       ' the control block of the launch not yet reclaimed, or 0
+    capLock       LONG  -1                      ' that launch's lock (LOCK_HELD above), or -1
     capFilled     LONG  0                       ' 1 once a launch has laid the stack's sentinels
 
     msgFatalBase   BYTE "  *** FATAL: capture base", 0
@@ -551,6 +565,10 @@ DAT ' ---- launch record ----
                    BYTE "  *** will not take the capture cog's id from whatever owns it. Nothing was", 13, 10
                    BYTE "  *** captured. Find what started a cog on that id before re-running. ***", 0
     msgOutstanding BYTE "  *** CAPTURE REFUSED: this object's last launch is still running. waitDone() reclaims it first; it is kept, and nothing was cleared. ***", 0
+    msgCogLost     BYTE "  *** CAPTURE COG LOST: the capture cog runs, but does not hold this object's launch lock, so it is another program's. The launch is dropped; that cog and its pins are left alone. ***", 0
+    msgNoLock      BYTE "  *** CAPTURE REFUSED: no hardware lock is free, and a launch is not started without one. Nothing was captured. ***", 0
+    msgNoReportMs  BYTE "  *** CAPTURE REFUSED: the capture cog did not take its launch lock within", 0
+    msgNoReportEnd BYTE " ms. It is not stopped, since nothing proves what runs there. Nothing was captured. ***", 0
 #ifndef BUS_RECORDER
     ' Padding, and nothing else. The one-shot build is smaller than the recorder that replaces
     ' it in a BUS_RECORDER build; this makes up the difference so both builds of this object
@@ -566,11 +584,15 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
 '' which the new cog has set its lanes up and reached its trigger poll; nothing observes that it
 '' has. The wait is not what makes the trigger safe: the trigger flag is a level the cog reads
 '' whenever it reaches the poll. Refuses, and starts nothing, when this object's last launch is
-'' still running, the cog is occupied, the window base is not a multiple of 8, or nSamples is not
-'' a length the build takes: below 1 for the one-shot; for the recorder (BUS_RECORDER) not a
-'' multiple of 64, below 192, or above 16_383 blocks of 64. The control block is cleared only
-'' once the checks that touch no memory have passed, so a refusal for a launch still running
-'' leaves that launch's block as it was, even when pCtl is that block.
+'' still running, the cog is occupied, no hardware lock is free, the window base is not a
+'' multiple of 8, or nSamples is not a length the build takes: below 1 for the one-shot; for the
+'' recorder (BUS_RECORDER) not a multiple of 64, below 192, or above 16_383 blocks of 64. It
+'' also refuses a launch whose cog does not take its lock within LAUNCH_WAIT_MS (see launch()).
+'' The control block is cleared only once the base, the length and the launch still running
+'' have been checked: a refusal by one of those leaves pCtl as it was, even when pCtl is the
+'' running launch's block, and a refusal inside launch() (the cog, the lock) leaves it cleared.
+'' After every refusal launched() is TRUE only for this object's own launch that is still
+'' running, and FALSE otherwise.
 ''
 '' @param pBuf - capture buffer, at least nSamples bytes (BUS_RECORDER: the ring, REC_RING)
 '' @param nSamples - samples to take (BUS_RECORDER: the ring's length in bytes, REC_RING_BYTES)
@@ -603,7 +625,7 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
     ok := TRUE
 
 
-PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
+PUB launch(pBuf, nSamples, pEvents, pCtl) : ok | deadline
 '' Start captureCog() on CAPTURE_COG, and only if that cog is free. The one launch site, so the
 '' id, the guard and the stack fill cannot differ between callers.
 ''
@@ -616,9 +638,16 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
 '' measure the first launch's marks.
 ''
 '' Before COGCHK, a launch of this object's own that has not been reclaimed is looked at
-'' (outstandingRefused()): one still running refuses this launch and is kept, so waitDone() can
-'' still stop its cog and return its lanes; one whose cog has ended is dropped, and the launch
-'' goes on as from no launch.
+'' (outstandingRefused()): one whose cog still holds its lock is still running, refuses this
+'' launch and is kept, so waitDone() can still stop its cog and return its lanes; one whose cog
+'' has ended, or whose cog id another program now runs on, is dropped, and the launch goes on as
+'' from no launch (and, for that other program, is then refused here by COGCHK).
+''
+'' Each launch allocates a lock (LOCK_HELD above) that the new cog takes as its first act, and
+'' launch() returns TRUE only once it has: the cog set CTL_DONE, or LOCKCHK reads the lock held
+'' by CAPTURE_COG. Without that within LAUNCH_WAIT_MS the launch is refused, the lock returned,
+'' and the cog left as it is, since nothing then proves it is this launch's. The lock is
+'' returned (LOCKRET) whenever the launch is reclaimed or dropped.
 ''
 '' The caller's control block must already be cleared (arm() does it; the reducer self-test sets
 '' CTL_REDUCE after clearing).
@@ -627,8 +656,10 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
 '' @param nSamples - samples the cog is to take, or reduce on the self-test path
 '' @param pEvents - EVENT_MAX longs for the reduced stream
 '' @param pCtl - CTL_LONGS longs shared with the cog
-'' @returns ok - TRUE if the cog was started; FALSE if it was refused: launched() is then still
-''               TRUE for a launch of this object's own that is still running, and FALSE otherwise
+'' @returns ok - TRUE if the cog was started and took its lock; FALSE if it was refused:
+''               launched() is then still TRUE for a launch of this object's own that is still
+''               running, and FALSE otherwise
+'' @local deadline - GETMS() by which the new cog must have taken its lock
 
     if outstandingRefused()
         return FALSE
@@ -636,11 +667,24 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
         debug(zstr_(@msgCogRefusedHead), "(", udec_(CAPTURE_COG), ")", zstr_(@msgReadsRunning))
         debug(zstr_(@msgCogBusy))
         return FALSE
+    capLock := LOCKNEW()
+    if capLock < 0                              '  none free: bit 31 set
+        capLock := -1
+        debug(zstr_(@msgNoLock))
+        return FALSE
     fillCapStack()
     capCog := COGSPIN(CAPTURE_COG, captureCog(pBuf, nSamples, pEvents, pCtl), @capStack) + 1
-    ok := capCog <> 0
-    if ok
-        ctlAddr := pCtl
+    if capCog == 0
+        dropLaunch()
+        return FALSE
+    ctlAddr := pCtl
+    deadline := GETMS() + LAUNCH_WAIT_MS
+    repeat until ownCogRunning() OR long[pCtl][CTL_DONE] <> 0
+        if GETMS() - deadline > 0
+            debug(zstr_(@msgNoReportMs), " ", udec_(LAUNCH_WAIT_MS), zstr_(@msgNoReportEnd))
+            dropLaunch()
+            return FALSE
+    ok := TRUE
 
 
 PUB trigger() : ok
@@ -658,21 +702,30 @@ PUB trigger() : ok
 
 PUB launched() : yes
 '' @returns yes - TRUE from a successful launch until waitDone() reclaims the cog, or until a
-''               later arm() or launch() finds its cog ended and drops it
+''               later arm() or launch() finds its cog ended, or no longer holding its lock,
+''               and drops it
 
     yes := capCog <> 0
 
 
-PUB waitDone(msLimit) : ok | deadline
+PUB waitDone(msLimit) : ok | deadline, bOwn
 '' Wait for the capture cog to set CTL_DONE, then reclaim the cog. CTL_DONE means the cog
 '' FINISHED, not that it captured a window: it is also set on the STAGE_NO_CS, STAGE_NO_BUSY and
 '' STAGE_NO_INIT_CLK paths, so the caller reads CTL_STAGE for what it did. A cog that has not
 '' finished by the limit is stopped where it is, and its lanes (P56, P57, P63 in the neighbour
 '' layout), which it would have returned to the default as its last act, are returned here.
 ''
+'' Only a cog that holds the launch's lock is stopped (ownCogRunning()). A cog that has stopped
+'' without setting CTL_DONE was stopped from outside before its own WRPIN #0, so its lanes are
+'' returned here too. A cog running on that id without the lock is another program's: it and
+'' its pins are left alone, with a line. In each case the launch is reclaimed and its lock
+'' returned.
+''
 '' @param msLimit - longest wait, in milliseconds
 '' @returns ok - TRUE if the cog set CTL_DONE inside msLimit; FALSE when it did not, and at once,
 ''               with nothing read, when no launch is outstanding (launched() FALSE)
+'' @local deadline - GETMS() at the end of the wait
+'' @local bOwn - the launch's own cog was still running when the wait ended
 
     if capCog == 0 OR ctlAddr == 0
         return FALSE
@@ -684,11 +737,15 @@ PUB waitDone(msLimit) : ok | deadline
             quit
         if GETMS() - deadline > 0
             quit
-    cogstop(capCog - 1)
-    capCog := 0
-    ctlAddr := 0
+    bOwn := ownCogRunning()
+    if bOwn
+        cogstop(capCog - 1)
     ifnot ok
-        releaseLanes()                          '  the cog was stopped before its own WRPIN #0
+        if bOwn OR COGCHK(capCog - 1) == 0
+            releaseLanes()                      '  the cog was stopped before its own WRPIN #0
+        else
+            debug(zstr_(@msgCogLost))
+    dropLaunch()
 
 
 PUB modeFor(pinBase) : mode
@@ -783,25 +840,58 @@ PRI lengthRefused(nSamples) : bBad
 
 PRI outstandingRefused() : bRefused
 ' Look at the launch not yet reclaimed, if any, before a new arm() or launch(). A launch whose cog
-' still runs and has not set CTL_DONE is still capturing (a cog running there is taken to be
-' it): the new one is refused with a line, and the launch is kept, so waitDone() can still stop
-' its cog and return its lanes. A launch whose cog set CTL_DONE has finished and returned its
-' lanes itself; one whose cog has stopped without it was stopped from outside before its own
-' WRPIN #0, so its lanes are returned here. Either is dropped, and the caller goes on as from no
-' launch.
+' has not set CTL_DONE and still holds the launch's lock is still capturing: the new one is
+' refused with a line, and the launch is kept, so waitDone() can still stop its cog and return
+' its lanes. Every other launch is dropped, and the caller goes on as from no launch:
+'   - its cog set CTL_DONE: it has finished and returned its lanes itself. A cog still holding
+'     the lock is between that and its own stop, and is stopped here, so the cog id is free;
+'   - its cog has stopped without CTL_DONE: it was stopped from outside before its own WRPIN #0,
+'     and its lanes are returned here;
+'   - a cog runs on its id without the lock: the launch's cog was stopped from outside and
+'     another program has started there since. Nothing proves the cog is this object's, so it
+'     and its pins are left alone, with a line, and launch()'s COGCHK then refuses.
 '
 ' @returns bRefused - TRUE when a launch of this object's own is still running
 
     bRefused := FALSE
     if capCog == 0 OR ctlAddr == 0
         return
-    if long[ctlAddr][CTL_DONE] == 0
-        if COGCHK(capCog - 1)
-            debug(zstr_(@msgOutstanding))
-            return TRUE
+    if long[ctlAddr][CTL_DONE] <> 0
+        if ownCogRunning()
+            cogstop(capCog - 1)
+    elseif ownCogRunning()
+        debug(zstr_(@msgOutstanding))
+        return TRUE
+    elseif COGCHK(capCog - 1)
+        debug(zstr_(@msgCogLost))
+    else
         releaseLanes()
+    dropLaunch()
+
+
+PRI ownCogRunning() : bOwn
+' TRUE while the cog of the launch not yet reclaimed holds that launch's lock. Only the cog
+' this object started for the launch takes the lock, and a cog's hold ends when it stops
+' (LOCK_HELD above), so a hold by the launch's cog id proves the cog running there is still
+' that launch's. LOCKCHK is LOCKREL with WC and releases a lock its own cog holds; this runs
+' only on a caller's cog, never on the capture cog, so here it only reads.
+'
+' @returns bOwn - TRUE when the launch's own cog is running
+
+    bOwn := FALSE
+    if capCog <> 0 AND capLock >= 0
+        bOwn := (LOCKCHK(capLock) & (LOCK_HELD | LOCK_OWNER)) == (LOCK_HELD | (capCog - 1))
+
+
+PRI dropLaunch()
+' Forget the launch not yet reclaimed and return its lock to the pool. LOCKRET ends any hold
+' too, and a lock number is reclaimed only by LOCKRET (p2kbArchLocks, the_rule).
+
     capCog := 0
     ctlAddr := 0
+    if capLock >= 0
+        LOCKRET(capLock)
+        capLock := -1
 
 
 PRI releaseLanes()
@@ -860,7 +950,13 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, nextBlocks, entry, tmp, ne
 ' SUB then ZEROX #19 (modulo 2^20), which moves PR6 (one CMPSUB keeps it below the ring length
 ' for REC_RING_BYTES; see REC_QUIET_CLKS) and stopLen (saturating), and PR7 becomes the new
 ' reading.
+'
+' Its first act, before ORG, takes the launch's lock (LOCK_HELD above), which it holds until the
+' cog stops. A lock it cannot take was already returned by launch(): the cog then touches no pin
+' and returns.
 
+    ifnot LOCKTRY(capLock)
+        return
     ORG
               MOV       tmp, pCtl
               ADD       tmp, #CTLB_MODE
@@ -1047,7 +1143,13 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
 ' (WRPIN #0) as its last act, so no other cog configures them and none is left configured after a
 ' completed capture. The reducer self-test path skips the configuration. DIRL clears only this
 ' cog's DIR bit; DIR is ORed across cogs.
+'
+' Its first act, before ORG, takes the launch's lock (LOCK_HELD above), which it holds until the
+' cog stops. A lock it cannot take was already returned by launch(): the cog then touches no pin
+' and returns.
 
+    ifnot LOCKTRY(capLock)
+        return
     ORG
               MOV       addrTmp, pCtl
               ADD       addrTmp, #CTLB_REDUCE

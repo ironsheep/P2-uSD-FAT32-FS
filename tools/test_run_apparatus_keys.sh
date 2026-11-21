@@ -1,0 +1,111 @@
+#!/bin/bash
+#
+# test_run_apparatus_keys.sh -- run_apparatus.sh's .expect key check (THE KEYS EACH .expect STATES in
+# its header) refuses each malformed line it exists to refuse, and passes a well-formed apparatus.
+#
+# Usage:  tools/test_run_apparatus_keys.sh
+#
+# It never touches the real tree. It builds a scratch project in a temp directory: a copy of
+# run_apparatus.sh and lib_verdict.sh in tools/, every apparatus program and .expect, and the
+# framework sources the build check reads (src/regression-tests/*.spin2, src/isp_stack_check.spin2,
+# src/micro_sd_fat32_fs.spin2). Each case rewrites one copied .expect, runs the copied
+# run_apparatus.sh --list (which runs every static check and touches no hardware), and puts the
+# copy back from the real file.
+#
+# Cases:
+#   baseline    the copied apparatus as it stands passes: exit 0, no EXPECT line
+#   unknown     a misspelled key (failed_test=) is refused: exit 1, "unknown key [failed_test]"
+#   empty       a required key with no value (totals=) is refused: "totals= is stated with no value"
+#   empty host  host_expect= with only a space is refused the same way
+#   twice       a key stated twice (hang=) is refused: "hang= is stated twice"
+#   needles     lines= of only '|' and spaces is refused: "lines= is stated with nothing to find"
+#   no '='      a line with no '=' is refused: "is neither a '#' comment nor <key>=<value>"
+#   blank       a line of spaces and a line of a tab are blank, as an empty line is: exit 0
+#   may be empty  failed_tests= with no value is accepted: exit 0
+#   portability this test holds none of the constructs bash 3.2 lacks
+#
+# Bash 3.2 clean.
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REAL_ROOT="$(cd "$HERE/.." && pwd)"
+W="$(mktemp -d "${TMPDIR:-/tmp}/run_apparatus_keys_test.XXXXXX")" || { echo "cannot make a temp directory"; exit 2; }
+trap 'rm -rf "$W"' EXIT
+
+. "$HERE/lib_test.sh" || { echo "cannot source $HERE/lib_test.sh"; exit 2; }
+
+SD=src/regression-tests
+APP=$SD/apparatus
+P="$W/p"
+TARGET=RT_apparatus_cogs.control.expect                 # the .expect each case rewrites; it states lines=
+
+mkdir -p "$P/tools" "$P/$APP" || exit 2
+cp "$REAL_ROOT/tools/run_apparatus.sh" "$REAL_ROOT/tools/lib_verdict.sh" "$P/tools/" || exit 2
+cp "$REAL_ROOT/$SD"/*.spin2 "$P/$SD/" || exit 2
+cp "$REAL_ROOT/$APP"/*.spin2 "$REAL_ROOT/$APP"/*.expect "$P/$APP/" || exit 2
+cp "$REAL_ROOT/src/isp_stack_check.spin2" "$REAL_ROOT/src/micro_sd_fat32_fs.spin2" "$P/src/" || exit 2
+[ -f "$P/$APP/$TARGET" ] || { echo "no $TARGET in the apparatus"; exit 2; }
+
+# run_list: runs the copied run_apparatus.sh --list; sets OUT and RC
+run_list() {
+    OUT=$( cd "$P/tools" && bash ./run_apparatus.sh --list 2>&1 )
+    RC=$?
+}
+# restore: the target back as the real tree holds it
+restore() {
+    cp "$REAL_ROOT/$APP/$TARGET" "$P/$APP/$TARGET"
+}
+# expect_line_out <name> <fragment>: an EXPECT line of the run names the target and holds the fragment
+expect_line_out() {
+    local line
+    line=$(printf '%s\n' "$OUT" | grep -F "EXPECT   ${TARGET%.expect}: " | grep -F -- "$2" | head -1)
+    if [ -n "$line" ]; then ok; else bad "$1: no EXPECT line for ${TARGET%.expect} holding [$2] in: $(printf '%s\n' "$OUT" | grep -v '^+ ' | head -c 1500)"; fi
+}
+# refused <name> <fragment>: the run fails, with that EXPECT line
+refused() {
+    run_list
+    expect_eq "$1: exit" "$RC" "1"
+    expect_line_out "$1" "$2"
+    restore
+}
+# accepted <name>: the run passes, with no EXPECT line
+accepted() {
+    run_list
+    expect_eq "$1: exit" "$RC" "0"
+    expect_lacks "$1: no EXPECT line" "$OUT" "EXPECT   "
+    restore
+}
+
+accepted "baseline"
+
+printf 'failed_test=3\n' >> "$P/$APP/$TARGET"
+refused "unknown" "unknown key [failed_test]"
+
+sed 's/^totals=.*/totals=/' "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+refused "empty" "totals= is stated with no value"
+
+printf 'host_expect= \n' >> "$P/$APP/$TARGET"
+refused "empty host" "host_expect= is stated with no value"
+
+printf 'hang=none\n' >> "$P/$APP/$TARGET"
+refused "twice" "hang= is stated twice"
+
+sed 's/^lines=.*/lines=| | |/' "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+refused "needles" "lines= is stated with nothing to find"
+
+printf 'this line names no key\n' >> "$P/$APP/$TARGET"
+refused "no '='" "is neither a '#' comment nor <key>=<value>"
+
+printf '   \n\t\n\n' >> "$P/$APP/$TARGET"
+accepted "blank"
+
+sed 's/^failed_tests=.*/failed_tests=/' "$REAL_ROOT/$APP/$TARGET" > "$P/$APP/$TARGET"
+accepted "may be empty"
+
+# portability: bash 3.2 lacks these; this test must hold none
+BANNED='declare -'"A|mapfile|readarray|\\$\\{[A-Za-z_0-9]+(,,|\\^\\^|@L|@U)|<\\(|&>>|\\|&"
+hits=$(grep -nE "$BANNED" "$HERE/test_run_apparatus_keys.sh" | grep -v 'BANNED=' | grep -v '^[0-9]*:#' || true)
+if [ -z "$hits" ]; then ok; else bad "portability: test_run_apparatus_keys.sh holds a construct bash 3.2 lacks: $hits"; fi
+
+echo "test_run_apparatus_keys: $PASS checks passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

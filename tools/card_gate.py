@@ -43,8 +43,12 @@ says (FLOOR, which the table's never-format-psn rule already gives while the tab
 Each refusal has its own wording.
 
 With --step1 the transcript must be a COMPLETE cold identify: an IDENTIFY-RESULT line with answers=1, an ID-READ line
-whose mid_match is 1 (the manufacturer ID the driver's init read equals the CID's byte 0; mid_match=0, the manufacturer
-ID differs or init could not read it, is refused), 'instrument ok', a STOP line with status 0 and crc_on_after_stop=0,
+whose mid_match is 1 (this read's manufacturer ID, CID byte 0, equals the one the driver holds from init; mid_match=0,
+a different ID or a failed read here, is refused). When init could not read the CID the driver holds 0, so mid_match=0
+also refuses that init for every card but one whose manufacturer ID is $00: such a card shows mid_match=1 either way,
+and mid_match does not show that its init read the CID (the driver exposes nothing that does). Its identity does not
+rest on that: the PSN judged here is this read's own CRC-checked CID, and a manufacturer ID of $00 is permitted only
+by an exact MAY_FORMAT row. Then 'instrument ok', a STOP line with status 0 and crc_on_after_stop=0,
 no truncated line, and a serial number printed as exactly 8 hex digits wherever it is printed. crc_on_after_stop=0 is
 the state the stop asks for: the driver records a CMD59(0) that the card took, and one that the card refused, as off;
 only a CMD59(0) that drew no reply leaves 1. A transcript that lacks any of this cannot be judged.
@@ -309,8 +313,8 @@ def step1_problem(path):
     if idr is None:
         return UNJUDGED, "no ID-READ line: whether the manufacturer ID init read matches the CID is not stated"
     if idr.get("mid_match") == 0:
-        return REFUSE, ("MID-MATCH: mid_match=0: the manufacturer ID the driver's init read differs from the CID's byte 0, "
-                        "or init could not read it")
+        return REFUSE, ("MID-MATCH: mid_match=0: the CID's byte 0 read here is not the manufacturer ID the driver holds "
+                        "from init (a different ID, or init could not read the CID and holds 0)")
     if idr.get("mid_match") != 1:
         return UNJUDGED, "ID-READ mid_match is %r" % idr.get("mid_match")
     for where, raw, valid, _ in printed_psns(parsed):

@@ -150,9 +150,12 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #                                 suite's own cogs started, with no registration; "HELPER STACKS
 #                                 NOT REPORTED: ..." a registered array reportWorkerStacks() never
 #                                 judged
-#   "*  COGS STILL RUNNING: cogs $<mask> at the totals ..."
-#                                 a cog the run started (the driver's worker after stop(), or one of
-#                                 the suite's own) was still running when the totals were printed
+#   "*  COGS STILL RUNNING: cogs $<mask> ..."
+#                                 a cog the run started was still running when the totals were
+#                                 printed: the driver's worker after stop(), the suite cog after its
+#                                 done flag, one of the suite's own, or one it recorded with
+#                                 noteLeftRunning() in a run that scored no failure; or, in such a
+#                                 run, a launch was refused onto a recorded cog
 #   "WATCH NOT RUNNING: results void"
 #                                 the hub-write watch (isp_rt_watch) was not running, or its cog was
 #                                 another program's, when its results were read: nothing it reports holds

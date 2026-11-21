@@ -60,7 +60,8 @@
 ''                                     warning $20 or the negotiation is HS_NEVER, so the card was not asked.
 ''                                     A card whose SCR says SD_SPEC 0 prints hs_asked=1 although the driver
 ''                                     sends it no CMD6; catalog_generate.py and harvest_catalog.sh read
-''                                     SD_SPEC from REG-SCR and report that card as sent no CMD6)
+''                                     SD_SPEC from REG-SCR and report that card as sent no CMD6, as they
+''                                     do a card whose REG-SCR is all zero or gives no SD_SPEC)
 ''   CATALOG-ROW: instr=census op=probe miso_held=<n> cmd0_resp=<n> flush_extra=<n> crc_std=<r>/<m> crc_hs=<r>/<m> crc_post=<r>/<m>
 ''   CATALOG-ROW: instr=census op=raw_read range=<A|B|C> bytes=<512|32768> us=<n> ok=<0|1>
 ''   CENSUS-NOINIT: status=<code> miso_held=<n> cmd0_resp=<n> flush_extra=<n>
@@ -71,9 +72,11 @@
 ''   READS-FAILED: <names>             before the verdict, when a register read failed: CID, CSD, SCR,
 ''                                     SDSTAT, CMD6
 ''   STOP: status=<code> crc_on_after_stop=<0|1> hs_active_after_stop=<0|1>
-''                                     what stop() returned, whether the driver still had the card's CRC
-''                                     checking on after it, and whether the driver still had the card in
-''                                     high speed after it (its hand-back CMD0 was not answered idle)
+''                                     what stop() returned, whether the driver still recorded the card's
+''                                     CRC checking on after it, and whether the driver still had the card
+''                                     in high speed after it; the hand-back paragraph below says when each
+''                                     stays 1. A hand-back CMD59(0) that fails does not change the status
+''                                     stop() returns, so crc_on_after_stop is the only place it shows
 ''   CENSUS-TRUNCATED: ...             a machine line reached the buffer cap
 ''   instrument ok | instrument BROKEN: <reason>   the self-check, the last line before END_SESSION
 ''
@@ -87,8 +90,8 @@
 '' both be read (either one unread makes the instrument BROKEN: a census without either has learned
 '' nothing about the card), a negotiation that verified high speed has its HS-VERIFY-SECTOR line
 '' (without it nothing shows the verify sector could tell a dead link from data), and stop()
-'' returned no failure, left the card's CRC checking off and left the card out of high speed. A
-'' card whose register CRC7 is wrong is reported in REG-CRC7 as data.
+'' returned no failure, after which the driver records the card's CRC checking off and the card out
+'' of high speed. A card whose register CRC7 is wrong is reported in REG-CRC7 as data.
 ''
 '' A CUT LINE IS JUDGED PER CARD. The continuous build names the line buffer afresh for each card,
 '' so a line cut on one card makes that card's verdict BROKEN and no later card's.
@@ -105,11 +108,22 @@
 '' of the card's settings: the driver turns the card's CRC checking on for a card that proves it
 '' enforces it, and an attemptHighSpeed() that verifies leaves the card in high speed (a failed one
 '' switches it back). stop() puts both back (CMD59(0), then CMD0). The STOP line gives what stop()
-'' returned and the driver's record of each setting afterwards: crc_on_after_stop stays 1 only when
-'' checking was on and the CMD59(0) drew no answer (or the card had never answered, so it was not
-'' sent), and hs_active_after_stop stays 1 only when a card left in high speed did not answer the
-'' CMD0 idle. Both are the driver's records, not a reading of the card; the verdict is BROKEN when
-'' either is 1. A census killed or timed out before stop() leaves whichever of the two was set.
+'' returned and the driver's record of each setting afterwards. crc_on_after_stop stays 1 only when
+'' checking was on and the CMD59(0) drew no answer, or the card refused it on its CRC-7 (the card
+'' checked that frame and is still checking; the driver keeps checking recorded on), or the card had
+'' never answered, so it was not sent. hs_active_after_stop stays 1 only when a card left in high
+'' speed did not answer the CMD0 idle. Either also stays as it was when stop() found the worker
+'' already stopped: that stop() sends the card nothing and returns E_NOT_MOUNTED, so the verdict is
+'' BROKEN on its status. Both are the driver's records, not a reading of the card; the verdict is
+'' BROKEN when either is 1. A census killed or timed out before stop() leaves whichever of the two
+'' was set.
+''
+'' THE CONTINUOUS BUILD'S REMOVAL POLL IS UNJUDGED. After the verdict, cardStillThere() runs a full
+'' initCardOnly() and a stop() every POLL_MS while the card stays seated. Each init turns an
+'' enforcing card's CRC checking back on and each stop() hands it back, with no STOP line and no
+'' verdict, so the STOP line covers the census's own stop() only. A P2 reset while a poll runs is a
+'' kill before stop(): take the last card out before resetting the P2. The one-shot build, which
+'' the catalog pass runs, has no poll.
 '' This driver's next mount() or initCardOnly() is unaffected: every frame it sends carries a
 '' correct CRC-7, and its init sends CMD0, which returns the switch function to the default (Physical
 '' Layer 4.3.10). Other firmware that sends placeholder CRCs needs the card power-cycled first;
@@ -364,7 +378,7 @@ PUB go() | status, nCards, tries, noInitSaid
     debug(" ")
     debug("=== CAPABILITY CENSUS -- continuous. Seat a card to begin. ===")
     debug("    initCardOnly() only. No mount, no data sector written, no format.")
-    debug("    Reset the P2 when the last card is done.")
+    debug("    When the last card is done, remove it, then reset the P2.")
     debug(" ")
 
     nCards := 0
@@ -530,7 +544,9 @@ PRI emitDriverValues() | nLen, sectors, probeStatus
 ' or past the card's end is refused with E_INVALID_PARAM before anything is sent, and only a
 ' driver that holds the card's size can refuse it. Sector $FFFF_FFFF is at or past the end of
 ' every size the driver can hold, so E_INVALID_PARAM there means init took this card's size from
-' its CSD, and the same parse set the kept values. Nothing is sent to the card on that path.
+' its CSD, and the same parse set the kept values. The read itself sends the card nothing on that
+' path; a recovery the driver owes from an earlier failure runs before it and sends the card its
+' own commands (see below).
 '
 ' When the driver holds no size, nothing is refused and the read goes to the card. That happens
 ' when init could not read the CSD, and when the CSD's size decodes to 0 (a CSD 2.0 C_SIZE of
@@ -539,7 +555,9 @@ PRI emitDriverValues() | nLen, sectors, probeStatus
 ' every card the specification allows. It refuses the read (an error status), or answers nothing
 ' and the read times out (E_TIMEOUT: the driver then treats the card's state as unknown and runs
 ' its recovery before the next command), or, on a card that does hold such a block, returns it
-' with SUCCESS. A read writes nothing, and emitBootRecords() overwrites whatever reached read_buf.
+' with SUCCESS. A read writes nothing, and nothing reads read_buf before emitBootRecords() or
+' timeRange() reads into it again (emitHsVerifySector() reads it only after a sector-0 read that
+' succeeded).
 '
 ' Any status but E_INVALID_PARAM prints the unknown form, with the kept values withheld and the
 ' status printed as probe_status. A failure the probe met before the size was consulted lands
@@ -682,7 +700,7 @@ PRI emitVerdict() | p_reason, nLen
     elseif stopStatus < 0
         p_reason := @"stop() returned a failure"
     elseif stopCrcOn
-        p_reason := @"stop() left the card's CRC checking on"
+        p_reason := @"after stop() the driver still records the card's CRC checking on"
     elseif stopHsOn
         p_reason := @"stop() left the card in high speed (its CMD0 was not answered idle)"
 

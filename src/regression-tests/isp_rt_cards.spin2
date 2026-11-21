@@ -14,8 +14,9 @@
 '' A test-side table. A suite reads the card's 16 raw CID bytes (the driver's readCIDRaw()), asks
 '' findCard() for the card's entry, and asks the entry what the card is known to do: whether it
 '' checks command CRC-7, whether its data CRC is real or a dummy, whether CMD23 works in SPI mode,
-'' whether it switches to high speed, its card class, and whether it may be written. The driver's
-'' probe is then checked against that answer; it never chooses the answer.
+'' whether it switches to high speed, its card class, whether it is known to garble its replies to
+'' CMD12, and whether it may be written. The driver's probe is then checked against that answer; it
+'' never chooses the answer.
 ''
 '' A CARD THE TABLE DOES NOT KNOW answers EXPECT_UNKNOWN to every capability question and
 '' "unknown" for its name.
@@ -79,7 +80,8 @@
 ''
 '' WHAT A SUITE STATES OF THE CARD. needsMasks() turns an entry's answers into the two masks
 '' isp_rt_utilities noteCard() takes: a definite YES sets the capability's bit in has, a definite
-'' NO in lacks, and UNKNOWN in neither.
+'' NO in lacks, and UNKNOWN in neither. The CMD12 column is not one of the codes noteCard() takes,
+'' so it is in neither mask: a suite reads it with cmd12Garbled() and isYes() itself.
 ''
 '' NOT RUN. A limb that needs an expectation is NOT RUN (isp_rt_utilities recordNotRun()) where
 '' the table holds EXPECT_UNKNOWN for that question: for a card the table does not know, and for a
@@ -132,6 +134,15 @@
 ''                 1; bit 1 is High-Speed), not from the driver's verdict.
 ''   class ....... From the card's own registers (OCR CCS bit, CSD capacity), as its card page
 ''                 under DOCs/cards/ or a log decodes them.
+''   CMD12 garbled NO for every compliant card, from the specification: Table 7-3 "Commands and
+''                 Arguments" (page 297) gives CMD12, STOP_TRANSMISSION, the response R1b in SPI
+''                 mode, so a compliant card answers the stop of a multi-block read, and the stop
+''                 of a refused multi-block write block, with an R1 the driver reads clean. A card
+''                 whose reply to CMD12 the driver cannot read (a multi-block read ending on
+''                 failure path 5, a refused write's stop ending WSC_UNCONFIRMED) departs from it
+''                 and is listed YES only with a captured log showing it. A suite accepts those
+''                 two outcomes as the card's only on a card listed YES; on any other card the
+''                 table holds they are failures.
 ''   never format  NEVER WRITTEN, of any kind. NEVER_FORMAT means no write of any kind to the card:
 ''                 no format, no raw sector write, no file, no erase. Only MAY_FORMAT, the explicit
 ''                 permit, allows a write; any other byte, zero included, forbids it. The permit
@@ -154,7 +165,7 @@
 '' so is .claude/. Every log line an entry relies on is therefore quoted beside it, so a checkout
 '' holds the evidence even where it does not hold the file.
 ''
-'' ADDING A ROW. Put its two BYTE lines before cardTableEnd (the CID's 16 bytes, then the six
+'' ADDING A ROW. Put its two BYTE lines before cardTableEnd (the CID's 16 bytes, then the seven
 '' answers), and its name string, in the same position, before nameEnd. The count is derived from
 '' the table's size. The gate refuses a MAY_FORMAT row's own card, whatever the row says, when the
 '' row lies within NEAR_MISS_BITS bits of a never-format key, carries a never-format serial number,
@@ -167,21 +178,40 @@
 '' TABLE_ROWS, cidCrcExpected, and the lookupz() lists of the per-row checks in cardCases(). A row
 '' also needs its vector in apparatus/card_gate_vectors.txt, and the apparatus copy generated
 '' again (tools/gen_card_vectors.py prints it, to be pasted between its markers).
-'' A NEVER_FORMAT ROW, OR A CHANGE TO NEAR_MISS_BITS, IS NOT MADE HERE ALONE. These hold their own
-'' copy of the never-format card ($0000_0E2F today) or of the distance, and nothing reads it from
-'' this file; each is changed with the row or the constant:
-''   - src/UTILS/isp_format_utility.spin2: NEVER_FORMAT_PSN and NEAR_MISS_BITS in its CON, and the
-''     card's key bytes 0-14 in its neverFormatKey DAT. The shipped format utility cannot declare
-''     this object, so a new never-format card is refused there only once it is added there;
-''   - tools/card_gate.py: NEAR_MISS_BITS, and FLOOR_PSN, the serial number refused whatever the
-''     table says (it reads the rows themselves from this file);
-''   - tools/test_card_gate.py: E2F_KEY, the never-format key its cases are built from;
+'' A NEVER_FORMAT ROW, OR A CHANGE TO NEAR_MISS_BITS, IS NOT MADE HERE ALONE. This is the one list
+'' of the places that hold their own copy of the never-format card ($0000_0E2F today) or of the
+'' distance. None takes its value from this file; where a test compares a copy with this file, the
+'' entry says so. Each is changed with the row or the constant:
+''   - tools/card_gate.py: NEAR_MISS_BITS, which tools/test_card_gate.py holds equal to this
+''     file's, and FLOOR_PSN, the serial number refused whatever the table says, which nothing
+''     compares (card_gate.py reads the rows themselves from this file);
+''   - tools/test_card_gate.py: E2F_KEY, the never-format key its cases are built from, which it
+''     holds to be one of this table's keys;
 ''   - tools/catalog_generate.py: NEVER_FORMAT_FLOOR, which tools/catalog_expect_build.py writes
-''     into tools/catalog_expect.json as its never_format_floor list;
+''     into tools/catalog_expect.json as its never_format_floor list, and the line naming the card
+''     that it prints into the card-state page;
+''   - tools/catalog_expect_build.py: its own record of the card ("00000E2F", never_format True,
+''     scope read-only-elsewhere), which a never-format card the census table does not hold needs
+''     too, or its floor loop fails; tools/catalog_expect.json is built again from it;
 ''   - tools/catalog_pass.sh: the PSN floor in its never_format_layer();
-''   - apparatus/RT_apparatus_helpers.spin2: cidUnmarked, and the vectors of
-''     apparatus/card_gate_vectors.txt built from the never-format key and the distance, its copy
-''     generated again.
+''   - apparatus/RT_apparatus_helpers.spin2: cidUnmarked, which case 9 finds at row 2;
+''     shadowChecks(), which writes the card's serial number as literals and builds its checks on
+''     row 2 being the never-format row, 6 bits from row 0; and the vectors of
+''     apparatus/card_gate_vectors.txt built from the never-format key and the distance (its
+''     header line "NEAR_MISS_BITS (5)" and the boundary pair misread_0E2F_5bit and
+''     far_0E2F_6bit), the apparatus copy generated again;
+''   - the test fixtures: tools/test_card_gate.py's cases, tools/test_catalog_pass.sh (the card's
+''     full CID and serial number in its fixtures), and tools/test_catalog_generate.py (its
+''     never-format set {"00000E2F"} and the card's scope). Each fails when it goes stale;
+''   - the headers that name the card while the program takes the gate itself from this object:
+''     diagnostic-tests/SD_capacity_check.spin2, SD_hs_load_arm.spin2, and
+''     src/UTILS/isp_format_utility.spin2 and SD_format_card.spin2.
+'' The format utility holds no copy. Only its bench build (FORMAT_EXPECT_CID) refuses a card: it
+'' declares this object and refuses what refusalToken() refuses (cardRefusal()). The build a
+'' user makes refuses no card.
+'' tools/test_catalog_generate.py holds the floors of catalog_generate.py, catalog_pass.sh and
+'' catalog_expect.json to name only cards this table marks never-format: a row lifted here fails
+'' there, but a row added here is not required there.
 ''
 '' This object declares no driver and holds read-only DAT, so it is safe to declare anywhere and to
 '' call from any cog.
@@ -226,11 +256,8 @@ CON
   CID_MODEL_BYTES   = 8       ' bytes 0 to 7: MID, OID and PNM, what a near miss by model shares
 
   ' The near-miss distance: a CID whose bytes 0-14 differ from a never-format key in this many
-  ' bits or fewer is refused (see THE NEAR-MISS DISTANCE in the header). Two files hold a copy:
-  ' tools/card_gate.py, which tools/test_card_gate.py holds equal to this one and the shared
-  ' vectors hold to it at the boundary, and src/UTILS/isp_format_utility.spin2, which the shipped
-  ' format utility cannot take from this object and nothing compares. A change is made in all
-  ' three (see ADDING A ROW in the header).
+  ' bits or fewer is refused (see THE NEAR-MISS DISTANCE in the header). A change is made in
+  ' every holder the list in ADDING A ROW names, not here alone.
   NEAR_MISS_BITS    = 5
 
   ' The never-format column of a record: NEVER_FORMAT means no write of any kind. Anything that is
@@ -239,7 +266,7 @@ CON
   NEVER_FORMAT      = 1
 
   ' One table record: the card's 16 CID bytes (the 15 key bytes, then byte 15 as the card stores
-  ' it), then the six answers
+  ' it), then the seven answers. The never-format byte is the record's last.
   REC_KEY           = 0
   REC_CID_CRC       = 15      ' CID byte 15, as the card stores it
   REC_CMD_CRC       = 16
@@ -247,8 +274,9 @@ CON
   REC_CMD23         = 18
   REC_HIGH_SPEED    = 19
   REC_CLASS         = 20
-  REC_NEVER_FORMAT  = 21
-  RECORD_BYTES      = 22
+  REC_CMD12_GARBLED = 21
+  REC_NEVER_FORMAT  = 22
+  RECORD_BYTES      = 23
 
   ' needsMasks()'s bits: isp_rt_utilities needsBit() of NEEDS_CARD_KNOWN, NEEDS_CMD_CRC,
   ' NEEDS_DATA_CRC, NEEDS_CMD23 and NEEDS_HIGH_SPEED (codes 1 to 5), the bits noteCard() takes.
@@ -288,11 +316,12 @@ DAT { the table }
   '                  350_000_000 (line 23); the card page records a benchmark at 43_750_000 Hz
   '                  in high speed on 2026-08-26
   '    class ....... SDXC: OCR $C0FF_8000 (CCS set), 58 GB, the card page
+  '    CMD12 garbled NO, the specification
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0000_0F14 with scope full and no never-format flag
   '    Those logs follow tools/logs/SD_card_identify_261106-220616.log, which names PSN $0000_0F14.
   cardTable     BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, EXPECT_NO, MAY_FORMAT
 
   ' 1: Gigastone 10x High Endurance 8GB MLC microSD HC I U1, CARD-ID $9F_00000_0.0_0001B9D5_202109.
   '    The other rig card.
@@ -312,12 +341,13 @@ DAT { the table }
   '                  ERROR(): 0", tools/logs/SD_RT_speed_tests_261104-132935.log, clkfreq
   '                  350_000_000 (line 26)
   '    class ....... SDHC: OCR $C0FF_8000 (CCS set), 7 GB, the card page
+  '    CMD12 garbled NO, the specification
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0001_B9D5 with scope full and no never-format flag
   '    Those logs lie between tools/logs/SD_card_identify_261104-131914.log and
   '    SD_card_identify_261104-143409.log, both naming PSN $0001_B9D5.
                 BYTE    $9F, $54, $49, $30, $30, $30, $30, $30, $00, $00, $01, $B9, $D5, $01, $59, $93
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, MAY_FORMAT
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, EXPECT_NO, MAY_FORMAT
 
   ' 2: Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB, UNMARKED: the violet card's twin,
   '    CARD-ID $12_ASTC_2.0_00000E2F_202306. It shares entry 0's MID, OID, product name and
@@ -344,11 +374,12 @@ DAT { the table }
   '                  DOCs/internal-use/gigastone-astc-64gb-0E2F.md records 43750 kHz
   '    class ....... SDXC: "Gigastone OEM ASTC SDXC 58GB" on the "L1:" line,
   '                  tools/logs/SD_card_identify_260831-132050.log
+  '    CMD12 garbled NO, the specification
   '    never format  NEVER: the standing rule's exception in the header, "$0000_0E2F may be seated
   '                  and read, never formatted", and the 2026-11-20 ruling that the card is out of
   '                  the 1.8 release, read-only and not seated
                 BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, NEVER_FORMAT
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, EXPECT_NO, NEVER_FORMAT
 
   ' 3: Lexar Red microSD XC A1 V30 U3 64GB, the unit in service, CARD-ID
   '    $AD_MSSD0_6.1_31899471_202411. Its card page, DOCs/cards/lexar-mssd0-64gb.md, lists the
@@ -372,11 +403,12 @@ DAT { the table }
   '                  tools/logs/SD_RT_register_tests_261029-143630.log
   '    class ....... SDXC: "Longsys/Lexar MSSD0 SDXC 58GB" on the "L1:" line,
   '                  tools/logs/SD_card_identify_261031-130737.log; OCR $C0FF_8000, the card page
+  '    CMD12 garbled NO, the specification
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $3189_9471 with scope full and no never-format flag (the retired unit
   '                  $3354_9024 is scope retired, and is not this row)
                 BYTE    $AD, $4C, $53, $4D, $53, $53, $44, $30, $61, $31, $89, $94, $71, $71, $8B, $7D
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, EXPECT_NO, MAY_FORMAT
 
   ' 4: Gigastone 10x High Endurance 16GB MLC microSD HC I U3 V30, CARD-ID
   '    $00_SD16G_2.0_000003FB_202502. Its manufacturer ID is $00, which neverFormat() refuses for
@@ -392,10 +424,11 @@ DAT { the table }
   '    high speed .. YES. Baseline: driver verdict, the catalog's August row (hs_august yes); the
   '                  card page records 43_750 kHz
   '    class ....... SDHC: OCR $C0FF_8000 (CCS set), 15_238 MB, the card page
+  '    CMD12 garbled NO, the specification
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0000_03FB with scope full and no never-format flag
                 BYTE    $00, $34, $32, $53, $44, $31, $36, $47, $20, $00, $00, $03, $FB, $01, $92, $D5
-                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, MAY_FORMAT
+                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDHC, EXPECT_NO, MAY_FORMAT
 
   ' 5: "Lerdisk" 1 GB SDSC, a counterfeit (the twin of the Cloudisk "asdfg" cards), CARD-ID
   '    $05_asdfg_2.2_000001F4_202512. It stores CID byte 15 as $00: no CRC-7, and an end bit of 0.
@@ -410,7 +443,7 @@ DAT { the table }
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0000_01F4 with scope full and no never-format flag
                 BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $01, $F4, $01, $9C, $00
-                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, EXPECT_UNKNOWN, MAY_FORMAT
 
   ' 6: "Cloudisk" 2 GB SDSC, a counterfeit (the twin of the Lerdisk "asdfg" card), CARD-ID
   '    $05_asdfg_2.2_00001680_202511. It stores CID byte 15 as $00, as entry 5 does.
@@ -421,7 +454,7 @@ DAT { the table }
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0000_1680 with scope full and no never-format flag
                 BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $00, $16, $80, $01, $9B, $00
-                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, EXPECT_UNKNOWN, MAY_FORMAT
 
   ' 7: Cloudisk 2 GB SDSC, a counterfeit, the second unit, CARD-ID $05_asdfg_2.2_00019B39_202511.
   '    It stores CID byte 15 as $00, as entry 5 does.
@@ -432,7 +465,7 @@ DAT { the table }
   '    never format  MAY: the standing rule in the header; tools/catalog_expect.json lists PSN
   '                  $0001_9B39 with scope full and no never-format flag
                 BYTE    $05, $00, $0C, $61, $73, $64, $66, $67, $22, $00, $01, $9B, $39, $01, $9B, $00
-                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT
+                BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, EXPECT_UNKNOWN, MAY_FORMAT
   cardTableEnd
 
 DAT { names }
@@ -630,10 +663,22 @@ PUB highSpeed(index) : expect
 
     expect := answer(index, REC_HIGH_SPEED)
 
+PUB cmd12Garbled(index) : expect
+'' Whether the card is known to garble its replies to CMD12: a multi-block read whose stop the
+'' driver could not read (failure path 5), or a refused multi-block write block whose stop it could
+'' not confirm (WSC_UNCONFIRMED), is that card's outcome only where this answers YES
+''
+'' @param index - a findCard() result
+'' @returns expect - EXPECT_YES, EXPECT_NO, or EXPECT_UNKNOWN for CARD_UNKNOWN
+''
+'' The answer is in neither of needsMasks()'s masks: noteCard() takes no code for it.
+
+    expect := answer(index, REC_CMD12_GARBLED)
+
 PUB isYes(expect) : bYes
 '' Whether an answer is a definite yes
 ''
-'' @param expect - a commandCrc(), dataCrc(), cmd23() or highSpeed() answer
+'' @param expect - a commandCrc(), dataCrc(), cmd23(), highSpeed() or cmd12Garbled() answer
 '' @returns bYes - TRUE only for EXPECT_YES; FALSE for NO and for UNKNOWN
 
     bYes := expect == EXPECT_YES
@@ -641,7 +686,7 @@ PUB isYes(expect) : bYes
 PUB isNo(expect) : bNo
 '' Whether an answer is a definite no
 ''
-'' @param expect - a commandCrc(), dataCrc(), cmd23() or highSpeed() answer
+'' @param expect - a commandCrc(), dataCrc(), cmd23(), highSpeed() or cmd12Garbled() answer
 '' @returns bNo - TRUE only for EXPECT_NO; FALSE for YES and for UNKNOWN
 
     bNo := expect == EXPECT_NO
@@ -654,6 +699,9 @@ PUB needsMasks(index) : has, lacks
 ''                answers YES for (isYes())
 '' @returns lacks - MASK_CARD_KNOWN for CARD_UNKNOWN, and the MASK_* bit of each capability the
 ''                  entry answers NO for (isNo()); a capability answered UNKNOWN is in neither mask
+''
+'' The four capabilities are command CRC, data CRC, CMD23 and high speed. cmd12Garbled() has no
+'' MASK_* bit, because noteCard() takes no code for it, and is in neither mask.
 ''
 '' A suite states the card with utils.noteCard(cards.cardName(index), has, lacks).
 
@@ -751,11 +799,11 @@ PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, bits, bN
 '' refused, unless an exact MAY_FORMAT entry holds those very 16 bytes, which names a card that
 '' stores that byte 15, and the CID is no near miss by model. No entry clears bytes 0-14 that are
 '' all equal, a never-format key, a never-format serial number or the near-miss distance (THE
-'' WRITE GATE in the header). A card
-'' the table does not know is not refused for that alone. A caller about to
-'' write clears its CID buffer before readCIDRaw() and refuses on a failed read itself, so a read
-'' that never happened is a zeroed buffer and is refused here too. Every entry is scanned, so a
-'' MAY_FORMAT entry listed above a never-format one with the same key does not permit the card.
+'' WRITE GATE in the header). A card the table does not know is not refused for that alone. A
+'' caller about to write clears its CID buffer before readCIDRaw() and refuses on a failed read
+'' itself, so a read that never happened is a zeroed buffer and is refused here too. Every entry
+'' is scanned, so a MAY_FORMAT entry listed above a never-format one with the same key does not
+'' permit the card.
 
     pToken := @tokBadTable
     if nBytes < RECORD_BYTES                                    ' no entry: a table that holds nothing cannot name a never-format card
@@ -933,7 +981,7 @@ PRI answer(index, recOffset) : expect
 ' One answer from an entry's record
 '
 ' @param index - a findCard() result
-' @param recOffset - REC_CMD_CRC, REC_DATA_CRC, REC_CMD23 or REC_HIGH_SPEED
+' @param recOffset - REC_CMD_CRC, REC_DATA_CRC, REC_CMD23, REC_HIGH_SPEED or REC_CMD12_GARBLED
 ' @returns expect - the byte stored there, or EXPECT_UNKNOWN for CARD_UNKNOWN
 
     if index < 0 or index >= cardCount()

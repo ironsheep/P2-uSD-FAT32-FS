@@ -34,31 +34,38 @@
 ''            same sectors hold read alone
 ''     23-24  CMD23: the read's baseline, and the card table's answer
 ''     25-26  A read that ends on the card's last sector; the OUT_OF_RANGE that may follow it
-''     27-30  CMD23 again: the honoured path on a card the table records as honouring it, a
-''            CMD23 read cut short, a read with the path forced on, and the CMD12 a demoted
-''            read sends
-''     31     Every multi-block read the suite sent to the card returned what its failure path
-''            documents; a read whose CMD12 reply was garbled (path 5) returned SUCCESS with
-''            every sector counted
-''     32     unmount() and stop() return what the driver documents
+''     27-31  CMD23 again: the honoured path on a card the table records as honouring it, a
+''            CMD23 read cut short, a read made to leave the CMD23 path whose CMD12 the card
+''            confirms and the read after it, the same read with its CMD12 reported not
+''            confirmed, and a read with the path forced on
+''     32     Every multi-block read the suite sent to the card returned what its failure path
+''            documents
+''     33     No read's CMD12 reply was garbled (path 5), on a card the card table records as
+''            replying clean
+''     34     unmount() and stop() return what the driver documents
 ''
 ''   What the card is known to do comes from the card table (isp_rt_cards), keyed by the card's
 ''   CID. A limb that needs it is NOT RUN where the table holds no answer, or (test 27) where the
 ''   table records that the card lacks it; on a card the table records as having it, it runs,
 ''   and its expectation is the table's. A test whose expected outcome needs the card to behave
-''   a way the table cannot judge (the reply to CMD12, the content at the card's end) is NOT RUN
-''   on a card that does not, after printing the reading that decided it.
+''   a way the table cannot judge (the content at the card's end) is NOT RUN on a card that does
+''   not, after printing the reading that decided it.
 ''
-''   A STOP THE CARD DID NOT CONFIRM IS THE CARD'S OUTCOME, AND THE DRIVER DOCUMENTS WHAT FOLLOWS
-''   FROM IT. A multi-block read whose CMD12 reply the driver could not read, with every sector
-''   arrived (failure path 5), is tolerated: it returns SUCCESS with every sector counted, so
-''   readChecked() accepts it and test 31 holds every such read to that. The tests that need a
-''   CMD13 after a read, or a CMD12 stop that reads clean, are then NOT RUN, after printing the
-''   count, because the driver sends no CMD13 after such a stop. A CMD12 that stops a refused
-''   write block and is not confirmed (WSC_UNCONFIRMED) fails its write, as any refused block
-''   does (tests 11 and 12 judge that); test 14, whose question it leaves unanswered, is then
-''   NOT RUN for the card's state. The CMD12 a CMD23 read sends is judged the same way (tests 28
-''   and 30).
+''   A STOP THE CARD DID NOT CONFIRM IS THE CARD'S OUTCOME ONLY WHERE THE CARD TABLE SAYS SO. A
+''   multi-block read whose CMD12 reply the driver could not read, with every sector arrived
+''   (failure path 5), returns SUCCESS with every sector counted, and a CMD12 that stops a refused
+''   write block and is not confirmed (WSC_UNCONFIRMED) fails its write, as any refused block does
+''   (test 11 judges that). The driver documents both. Whether either is the card's own outcome is
+''   the card table's answer (cards.cmd12Garbled()), never a value the driver computed: on a card
+''   the table records as garbling its replies to CMD12 both are accepted, and the tests whose
+''   question such a reply leaves unanswered (14, 15, 17, 18, 26 and 29) are NOT RUN for the
+''   card's state, after printing that column. On a card the table does not hold those tests are
+''   NOT RUN for the card's identity, after printing the unknown card, and so is test 33, the one
+''   that judges every read's path 5; readChecked() lets a read on path 5 pass there, leaving the
+''   judgement to that NOT RUN. On any other card the table holds, both are failures:
+''   readChecked() fails a read on path 5, test 33 fails a run in which any read took it, test 14
+''   fails an unconfirmed refused-write stop, and test 28 fails a stop of a read the card did not
+''   confirm.
 ''
 ''   THE CMD23 LIMB. The specification lists CMD23 as reserved in SPI mode (SD Physical Layer
 ''   v9.10, Table 7-3, page 297), so whether a card accepts it is the card's own. The driver
@@ -67,27 +74,34 @@
 ''   records CMD23 NO, so the path a card that honours CMD23 takes (test 27) is NOT RUN on
 ''   every one of them, and says so. The driver's own CMD23 branch is reached on any card by
 ''   forcing it (setCmd23SupportOverride()). A read cut short on that path (test 28) is
-''   stopped with one CMD12, whose outcome is recorded as one a read's stop can have. A full
-''   read on it (test 29) asserts what the driver's code decides whatever the card does: CMD23
-''   was sent, the blocks asked for were validated and delivered, the path is kept exactly when
-''   the byte clocked after the last block read $FF (getLastCMD23Used()), a CMD12 was sent
-''   exactly when it was not kept, and CMD23 is turned off for the session exactly then. What
-''   status that read returns on a card that ignores CMD23 depends on that byte, which the
-''   card's timing chooses, so it is printed and not asserted. When the driver sent the CMD12
-''   and the card confirmed it, the next read must succeed (test 30); when the card's timing
-''   kept the path there is no CMD12 to judge, and when the card did not confirm it the state
-''   the next read meets is the card's, so that test is then NOT RUN.
+''   stopped with one CMD12. The arm that leaves the CMD23 path, taken when the byte clocked
+''   after the last block shows the card still sending, is reached on demand by forging that
+''   byte (setTestForceCmd23Demotion()): with the CMD12 it then sends left to the card (test 29),
+''   which needs a card that does not honour CMD23 and whose CMD12 replies read clean, the card
+''   must confirm it and the next read must succeed; with that CMD12 reported not confirmed
+''   (test 30, any card), the card is deselected, no status check follows, and the read stands
+''   on failure path 5. A full read with the path forced on and nothing forged (test 31) asserts
+''   what the driver's code decides whatever the card does: CMD23 was sent, the blocks asked for
+''   were validated and delivered, the path is kept exactly when the byte clocked after the last
+''   block read $FF (getLastCMD23Used()), a CMD12 was sent exactly when it was not kept, and
+''   CMD23 is off for the session afterwards exactly then. Every card the table holds has CMD23
+''   off from its init, so on those that last check shows only that it stays off, and the test
+''   says so. What status that read returns on a card that ignores CMD23 depends on that byte,
+''   which the card's timing chooses, so it is printed and not asserted.
 ''
 ''   Every successful transfer is also judged by its other channels, each first set to a value
 ''   the call must replace: lastRawSectorCount() is the count asked for and ERROR() reads
-''   SUCCESS; a read's failure path reads clear (a refused read leaves it at 8 first); and a
-''   write's failure path reads clear and its stop was the $FD token (a refused write leaves
-''   them at 14 and WS_STOP_NONE first). Every multi-block write into the scratch region is
-''   fenced: the sectors just before and just after its range are written first with content
-''   of their own and must still hold it afterwards. A buffer a read fills is first filled so
-''   that a byte the read did not write cannot pass: with the complement of what it must hold
-''   where its content is known, and where it is compared with another read of the same
-''   sectors, with a fill different from the one that read's buffer was given.
+''   SUCCESS; a read's failure path reads clear, or 5 where the card table does not record the card
+''   as replying clean (a refused read leaves it at 8 first); and a write's failure path reads
+''   clear and its stop was the $FD token (a refused write leaves them at 14 and WS_STOP_NONE
+''   first). Every
+''   multi-block write into the scratch region is fenced: the sectors just before and just after
+''   its range are written first with content of their own and must still hold it afterwards. A
+''   buffer a read fills is first filled so that a byte the read did not write cannot pass: with
+''   the complement of what it must hold where its content is known. Where a multi-block read is
+''   compared with the same sectors read alone, the single reads land in a fill of their own
+''   (REFERENCE_FILL), and the multi-block read's buffer holds either SENTINEL_FILL, which differs
+''   from it, or the complement of its known content, which windowHolds() then checks.
 ''
 ''   The card is initialized with initCardOnly() (RAW mode): no filesystem is mounted, so a raw
 ''   write is not a write of a volume session and nothing is written to FAT[1].
@@ -237,7 +251,12 @@ CON
     COUNT_ZERO_WRITE_FILL   = $A5       ' what the count=0 write is handed; it must never reach the card
     NEGATIVE_COUNT          = -1        ' the negative count the refusal test asks for
     SENTINEL_FILL           = $A7       ' fills a buffer a differential read is to overwrite
-    REFERENCE_FILL          = SENTINEL_FILL ^ $FF ' fills the buffer of the single reads it is compared with, so a byte neither read wrote differs
+    REFERENCE_FILL          = SENTINEL_FILL ^ $FF ' fills the buffer of the single reads it is compared with, so where the other buffer holds SENTINEL_FILL a byte neither read wrote differs
+
+    ' The byte the demotion tests have the driver find after a CMD23 read's last block
+    ' (setTestForceCmd23Demotion()): a data start token, what a card that ignored the block count
+    ' sends as it begins the next block. Not $FF, so the driver leaves the CMD23 path.
+    CMD23_STRAY_BYTE        = $FE
     NOWORKER_READ_FILL      = $C3       ' read_buf as the no-worker read is handed it
     NOWORKER_WRITE_FILL     = $3C       ' write_buf as the no-worker write is handed it
 
@@ -338,7 +357,8 @@ VAR
     LONG    bWriters                            ' the tests that write run: the card may be written and the scratch gate passed
     LONG    cardEnd                             ' cardSizeSectors(), when driverHoldsCardEnd() shows the driver refuses at it; 0 otherwise
     LONG    cardReads                           ' multi-block reads the suite sent to the card after its init (rawRead()); refused ones are not counted
-    LONG    path5Reads                          ' those whose CMD12 reply was garbled and tolerated (failure path 5)
+    LONG    path5Reads                          ' those whose CMD12 reply was garbled and tolerated (failure path 5), the card's own: a read whose stop failure was forged is left out
+    LONG    bStopForced                         ' the read rawRead() is making has its CMD12 reported not confirmed by the test hook, so its path 5 is the hook's
     LONG    pathMismatches                      ' those whose status and failure path disagree with getLastCMD18FailPath()'s documentation
     LONG    bT1Valid                            ' test 2 wrote and read back its range, so later tests may read it
     LONG    bLongValid                          ' test 10 wrote and read back the long range, so test 22 may read it
@@ -360,45 +380,54 @@ CON { suite declaration }
   '   10 writes of 129 and 256 sectors (29)
   '   11 mid-stream rejection (11)      12 write after an error stop (16)
   '   13 the refused writes were stopped with CMD12 (4)
-  '   14 the card confirmed those stops (card state: 2)
-  '   15 the CMD18 status fault (card state: 9)          16 the CMD25 status fault (21)
-  '   17 the skipped status check (card state: 15)       18 the short read (card state: 10)
+  '   14 the card confirmed those stops (card known or card state: 2)
+  '   15 the CMD18 status fault (card known or card state: 9)
+  '   16 the CMD25 status fault (21)
+  '   17 the skipped status check (card known or card state: 15)
+  '   18 the short read (card known or card state: 10)
   '   19 counts that wrap or run past the card (23)      20 the range crossing the end (24)
   '   21 the write ending on the last sector (card state: 13)
   '   22 reads of 65 to 256 sectors (card state: 28)     23 CMD23 baseline (8)
   '   24 CMD23 is the card table's (cmd23: 3)            25 the read ending on the last sector (card state: 9)
-  '   26 the last-block OUT_OF_RANGE (card state: 8)     27 the CMD23-honoured read (cmd23: 9)
-  '   28 the CMD23 read cut short (16)                   29 CMD23 forced (8)
-  '   30 the read after a demoted read's CMD12 (card state: 2)
-  '   31 every read sent to the card returned what its failure path documents (2)
-  '   32 the closing test (2)
+  '   26 the last-block OUT_OF_RANGE (card known or card state: 8)
+  '   27 the CMD23-honoured read (cmd23: 9)              28 the CMD23 read cut short (16)
+  '   29 the demoted read whose CMD12 is confirmed, and the read after it (card known or card state: 13)
+  '   30 the demoted read whose CMD12 is reported not confirmed (12)
+  '   31 CMD23 forced (8)
+  '   32 every read sent to the card returned what its failure path documents (2)
+  '   33 no read took path 5, on a card the table records as replying clean (card known or card state: 1)
+  '   34 the closing test (2)
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests:
-  ' 11+15+10+10+15+15+15+19+42+29+11+16+4+21+23+24+8+16+8+2+2 = 316. No build arm changes either
-  ' number. EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to
+  ' tests 1-13 11+15+10+10+15+15+15+19+42+29+11+16+4 = 212; 16 21; 19 23; 20 24; 23 8; 28 16; 30 12;
+  ' 31 8; 32 2; 34 2; 212+21+23+24+8+16+12+8+2+2 = 328. No build arm changes either number.
+  ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to
   ' utils.declareScores(): the suite makes no single assertion and no bare recordPass() or
   ' recordFail() call, so every test scores by records only.
-  EXPECT_TESTS         = 32
-  EXPECT_FIXED_CHECKS  = 316
+  EXPECT_TESTS         = 34
+  EXPECT_FIXED_CHECKS  = 328
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
-' to its own declared check count when it runs:
-'   14  The card confirmed the refused writes' stops (2 checks): card-state, a stop the card did not confirm (WSC_UNCONFIRMED)
-'   15  The CMD18 status fault (9 checks): card-state, a card whose CMD12 reply is garbled sends no CMD13
-'   17  The skipped status check (15 checks): card-state, as 15
-'   18  The short read (10 checks): card-state, as 15: its cut-short read's stop is not confirmed either
+' to its own declared check count when it runs. "Card known or card state" is the card table's
+' CMD12 column (notRunForCmd12Reply()): card-known on a card the table does not hold, card-state
+' on a card it records as garbling its replies to CMD12, never a value the driver computed.
+'   14  The card confirmed the refused writes' stops (2 checks): card known or card state, a stop the card does not confirm (WSC_UNCONFIRMED) is its outcome only there
+'   15  The CMD18 status fault (9 checks): card known or card state, a card whose CMD12 reply is garbled sends no CMD13
+'   17  The skipped status check (15 checks): card known or card state, as 15
+'   18  The short read (10 checks): card known or card state, as 15: its cut-short read's stop may not be confirmed either
 '   21  The write ending on the last sector (13 checks): card-state, the card's last sectors lie inside a partition
 '   22  Reads of 65 to 256 sectors (28 checks): card-state, the long range was not written and read back this run
 '   24  CMD23 in SPI mode is the card table's (a card the table holds an answer for; 3 checks): cmd23
 '   25  The read ending on the last sector (9 checks): card-state, a tail that cannot show a shifted read and cannot be planted
-'   26  The last-block OUT_OF_RANGE (8 checks): card-state, as 15
+'   26  The last-block OUT_OF_RANGE (8 checks): card known or card state, as 15
 '   27  The CMD23-honoured read (9 checks): cmd23, a card the table records as honouring CMD23
-'   30  The read after a demoted read's CMD12 (2 checks): card-state, the card's timing kept the CMD23 path and no CMD12 was sent, or the card did not confirm the CMD12
+'   29  The demoted read whose CMD12 is confirmed, and the read after it (13 checks): card known or card state, as 14; also card-state where the table's CMD23 column is not NO
+'   33  No read took path 5 (1 check): card known or card state, as 14
                 ALIGNL
-cardDependentTests LONG 14 + utils.NEEDS_CARD_STATE, 15 + utils.NEEDS_CARD_STATE, 17 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 24 + utils.NEEDS_CMD23, 25 + utils.NEEDS_CARD_STATE, 26 + utils.NEEDS_CARD_STATE, 27 + utils.NEEDS_CMD23, 30 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 14 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 15 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 17 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 18 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 24 + utils.NEEDS_CMD23, 25 + utils.NEEDS_CARD_STATE, 26 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 27 + utils.NEEDS_CMD23, 29 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 33 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 0
 
 CON { suite cog }
 
@@ -505,7 +534,8 @@ PUB go() | suiteCog
     utils.declareListedChecks(25, 9, 9, 0, 0)              ' read ending on the last sector: readChecked's 5 and 4
     utils.declareListedChecks(26, 8, 8, 0, 0)              ' last-block OUT_OF_RANGE
     utils.declareListedChecks(27, 9, 9, 0, 0)              ' CMD23-honoured read: readChecked's 5 and 4
-    utils.declareListedChecks(30, 2, 2, 0, 0)              ' the read after a demoted read's confirmed CMD12
+    utils.declareListedChecks(29, 13, 13, 0, 0)            ' the demoted read whose CMD12 is confirmed, and the read after it
+    utils.declareListedChecks(33, 1, 1, 0, 0)              ' no read took path 5, on a card the table records as replying clean
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -652,8 +682,9 @@ PRI runTests() | result, cardSectors, bTailOk
         testLongWrites()
 
         ' TESTS 11 to 14: a mid-stream rejection reports a PARTIAL count, the write after an
-        ' error-stopped one lands, and each refused write was stopped with a CMD12 the card
-        ' confirmed
+        ' error-stopped one lands, each refused write was stopped with a CMD12, and the card
+        ' confirmed each of those stops (or test 14 says, from the card table, why that is not
+        ' judged on this card)
         utils.startTestGroup(@"CMD25 Mid-Stream Rejection")
         testCmd25MidStreamRejection()
         utils.startTestGroup(@"CMD25 Error-Path Stop")
@@ -703,18 +734,23 @@ PRI runTests() | result, cardSectors, bTailOk
         testReadEndsOnLastSector(cardEnd)
         testLastBlockOutOfRange(cardEnd)
 
-    ' TESTS 27 to 30: the CMD23 path on a card that honours it, cut short, and forced on
-    ' whatever the card does. The forced read runs last of the transfers because a card that
-    ' ignores CMD23 can be left streaming.
+    ' TESTS 27 to 31: the CMD23 path on a card that honours it, cut short, made to leave the
+    ' path with its CMD12 confirmed by the card and then reported not confirmed, and forced on
+    ' with nothing forged, whatever the card does. The last runs last of the transfers because
+    ' a card that ignores CMD23 can be left streaming by it.
     utils.startTestGroup(@"CMD23 Path")
     testCmd23Honoured()
     testCmd23AbortedRead()
+    testCmd23DemotionConfirmed()
+    testCmd23DemotionUnconfirmed()
     testCmd23Forced()
 
-    ' TEST 31: every multi-block read sent to the card returned what its failure path
-    ' documents. It sends nothing to the card.
+    ' TESTS 32 and 33: every multi-block read sent to the card returned what its failure path
+    ' documents, and none took path 5 on a card the card table records as replying clean. They
+    ' send nothing to the card.
     utils.startTestGroup(@"Multi-Block Read Records")
     testReadRecordsAgree()
+    testPath5AgainstTable()
 
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
@@ -1057,12 +1093,15 @@ PRI readChecked(lba, count, pBuf, pWhat) : status | bArmed, errCode, moved, fail
 ' Five sub-checks: with lastRawSectorCount() left at 0, ERROR() at E_BAD_PIN_CONFIG and the
 ' read's failure path at RS_FAIL_PAST_CARD_END first, readSectorsRaw() of count sectors returns
 ' SUCCESS, lastRawSectorCount() is count, ERROR() reads SUCCESS, and the read ended as one that
-' did not fail: its failure path reads clear, or 5, and the byte after a CMD23 read's last block
-' reads $FF. Path 5 is the card's CMD12 reply garbled with every sector arrived, which the driver
-' documents as the one path that does not mean the read failed; it is accepted here, and counted
-' and printed (rawRead()). The verify byte is $FF on a read that sent no CMD23;
-' getLastCMD23Verify() is one byte, so an expired receive reads $FF too, the value the driver
-' keeps the CMD23 path on. The caller fills the buffer first and arms its guards.
+' did not fail: its failure path reads clear, and the byte after a CMD23 read's last block reads
+' $FF. Path 5 is the CMD12 reply garbled with every sector arrived, which the driver documents as
+' the one path that does not mean the read failed; it is accepted here only where the card table
+' does not say the card replies clean (cmd12ReplyClean(): a card it records as garbling its
+' replies to CMD12, or one it does not hold, whose path 5 test 33 marks NOT RUN), and fails on any
+' other card. A path-5 read is counted and printed either way (rawRead()). The verify byte is $FF
+' on a read that sent no CMD23; getLastCMD23Verify() is one byte, so an expired receive reads $FF
+' too, the value the driver keeps the CMD23 path on. The caller fills the buffer first and arms
+' its guards.
 '
 ' @param lba - First sector to read
 ' @param count - Sectors to read
@@ -1083,22 +1122,26 @@ PRI readChecked(lba, count, pBuf, pWhat) : status | bArmed, errCode, moved, fail
     verifyByte := sd.getLastCMD23Verify()
     if status <> sd.SUCCESS
         debug(zstr_(@mFailReadRetStatus), " ", sdec_(status), " (validated ", udec_(moved), " of ", udec_(count), ")")
-        dumpCMD18Diag()
+        dumpCMD18Diag(count)
     utils.evaluateSubBool(bArmed, @"precondition: lastRawSectorCount() read 0, ERROR() E_BAD_PIN_CONFIG and the read failure path 8 before the read", true)
     utils.evaluateSubValue(status, pWhat, sd.SUCCESS)
     utils.evaluateSubValue(moved, @"lastRawSectorCount() after the read is the count asked for", count)
     utils.evaluateSubValue(errCode, @"ERROR() after the read reads SUCCESS", sd.SUCCESS)
-    utils.evaluateSubBool((failPath == 0 OR failPath == 5) AND verifyByte == $FF, @"the read ended as one that did not fail: failure path 0, or 5 (CMD12 reply garbled, every sector arrived), and $FF after a CMD23 read's last block", true)
+    utils.evaluateSubBool((failPath == 0 OR (failPath == 5 AND NOT cmd12ReplyClean())) AND verifyByte == $FF, @"the read ended as one that did not fail: failure path 0 (5, the CMD12 reply garbled with every sector arrived, only on a card the card table does not record as replying clean), and $FF after a CMD23 read's last block", true)
 
 PRI rawRead(lba, count, pBuf) : status | failPath, moved
-' readSectorsRaw(), counted: every multi-block read the suite makes after the card's init goes
-' through here, so test 31 can hold every one that reached the card to what its failure path
-' documents. A read the driver refused before the card was addressed (failure path 8) is not
-' counted. A read that took failure path 5 (the card's CMD12 reply garbled, tolerated because
-' every sector arrived) is counted in path5Reads and printed with the driver's CMD18 record. A
-' read whose status disagrees with its failure path as getLastCMD18FailPath() and
-' readSectorsRaw() document it is counted in pathMismatches and printed: SUCCESS with a short
-' count or a path other than 0 or 5, or path 5 with any other status or a short count.
+' readSectorsRaw(), counted: every multi-block read of one sector or more the suite makes after
+' the card's init goes through here, so test 32 can hold every one that reached the card to what
+' its failure path documents. A read that did not reach the card is not counted: one the driver
+' refused before the card was addressed (failure path 8), and one refused before the read ran
+' (E_NOT_MOUNTED, E_ASYNC_BUSY or E_CARD_WEDGED), whose failure path is still the previous
+' read's. A read that took failure path 5 (the CMD12 reply garbled, tolerated because every
+' sector arrived) is counted in path5Reads, which test 33 judges against the card table, and
+' printed with the driver's CMD18 record, unless its stop failure was forged (bStopForced, test
+' 30): that path 5 is the hook's, not the card's. A read whose status disagrees with its failure
+' path as getLastCMD18FailPath() and readSectorsRaw() document it is counted in pathMismatches and
+' printed: SUCCESS with a short count or a path other than 0 or 5, or path 5 with any other
+' status or a short count.
 '
 ' @param lba - First sector to read
 ' @param count - Sectors to read
@@ -1110,29 +1153,48 @@ PRI rawRead(lba, count, pBuf) : status | failPath, moved
     status := sd.readSectorsRaw(lba, count, pBuf)
     failPath := sd.getLastCMD18FailPath()
     moved := sd.lastRawSectorCount()
-    if count > 0 AND failPath <> sd.RS_FAIL_PAST_CARD_END
+    if count > 0 AND failPath <> sd.RS_FAIL_PAST_CARD_END AND status <> sd.E_NOT_MOUNTED AND status <> sd.E_ASYNC_BUSY AND status <> sd.E_CARD_WEDGED
         cardReads++
-        if failPath == 5
+        if failPath == 5 AND NOT bStopForced
             path5Reads++
             debug(zstr_(@mNoteCmd12))
             utils.noteValues2(@"  [cmd12-garbled] read of %u sectors at %u took path 5", count, lba)
-            dumpCMD18Diag()
+            dumpCMD18Diag(count)
         if (status == sd.SUCCESS AND (moved <> count OR (failPath <> 0 AND failPath <> 5))) OR (failPath == 5 AND (status <> sd.SUCCESS OR moved <> count))
             pathMismatches++
             utils.noteValues5(@"  [read record] read of %u sectors at %u returned %d with failure path %u and count %u", count, lba, status, failPath, moved)
 
-PRI cmd12ReplyGarbled() : bGarbled
-' Whether a read so far took failure path 5 (the card's CMD12 reply garbled, the data tolerated).
-' Such a read sends no CMD13, and its stop does not read clean, so the tests whose expected
-' outcome comes from that CMD13 or from a clean stop cannot run on the card. A test that is
-' marked NOT RUN for it prints the count first, as its premise for the card's state
-' (notePremiseFor(utils.NEEDS_CARD_STATE, @"path5_reads", path5Reads)), after it opens. The
-' read itself is one the driver documents as tolerated: readChecked() accepts it, and test 31
-' holds every such read to SUCCESS with every sector counted.
+PRI cmd12ReplyClean() : bClean
+' Whether the card table holds the card and does not record it as garbling its replies to CMD12
+' (isp_rt_cards cmd12Garbled()). On such a card a multi-block read whose stop the driver could
+' not read (failure path 5), and a refused write's stop it could not confirm (WSC_UNCONFIRMED),
+' are failures, as they are on a compliant card. The answer is the table's, never a value the
+' driver computed.
 '
-' @returns bGarbled - TRUE when at least one read took path 5
+' @returns bClean - TRUE for a card the table holds whose CMD12 column is not YES
 
-    bGarbled := path5Reads <> 0
+    bClean := cardIdx <> cards.CARD_UNKNOWN AND NOT cards.isYes(cards.cmd12Garbled(cardIdx))
+
+PRI notRunForCmd12Reply(pWhy) : bNotRun
+' Mark the open test NOT RUN when its expected outcome needs a reply to CMD12 that reads clean and
+' the card table does not promise one (cmd12ReplyClean() FALSE): on a card the table does not hold,
+' for the card's identity (NEEDS_CARD_KNOWN), after a premise line naming the unknown card; on a
+' card the table records as garbling its replies to CMD12, for the card's state
+' (NEEDS_CARD_STATE), after a premise line naming that column. Keyed on the table only. On any other
+' card it marks nothing and returns FALSE, the test runs, and a garbled reply fails it.
+'
+' @param pWhy - the NOT RUN's reason on a card the table records as garbling its replies to CMD12
+' @returns bNotRun - TRUE when the open test was marked NOT RUN
+
+    bNotRun := true
+    if cardIdx == cards.CARD_UNKNOWN
+        utils.notePremiseFor(utils.NEEDS_CARD_KNOWN, @"card_table_index", cardIdx)
+        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"the card is not in the card table (unknown CID), so whether its replies to CMD12 read clean is not known")
+    elseif cards.isYes(cards.cmd12Garbled(cardIdx))
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd12_garbled_column", cards.cmd12Garbled(cardIdx))
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, pWhy)
+    else
+        bNotRun := false
 
 PRI driverHoldsCardEnd(cardSectors) : bHolds | callsBefore, status, failPath, calls, lastStatus
 ' Whether the driver holds the card's size and it is cardSizeSectors(). cardSizeSectors() reads
@@ -1284,9 +1346,11 @@ PRI testEdgeCases() | sector, bHolds
 PRI testCountZero(sector) | bPlanted, bArmedW, writeStatus, writeErr, writeCount, writeCalls, bArmedR, readStatus, readErr, readCount, readCalls, bHolds
 ' TEST 6: count=0 returns SUCCESS at once and moves nothing in either direction:
 ' lastRawSectorCount() reads 0 and ERROR() SUCCESS after each call, and neither call sends the
-' card anything (getRxCallCount() does not move across it): with a count of 0 no sector is
-' addressed, and the one-sector read that arms the oracles has just left the card ready, so no
-' recovery runs first. The sector is first given content of its own (SHIFT_COUNT_ZERO). The
+' card anything (getRxCallCount() does not move across it). readSectorsRaw() documents that a
+' count of 0 sends the card nothing unless an earlier call left the card's state unknown, when
+' the recovery ladder runs first; the one-sector read that arms the oracles has just left the
+' card ready, so no ladder runs here, and the write's count of 0 is held to the same. The sector
+' is first given content of its own (SHIFT_COUNT_ZERO). The
 ' count=0 write is handed a buffer of COUNT_ZERO_WRITE_FILL, so a write that ran would change the
 ' sector; the count=0 read is handed read_buf filled with COUNT_ZERO_FILL, so a read that ran
 ' would overwrite it. Before each call lastRawSectorCount() is left at 1 and ERROR() at
@@ -1765,33 +1829,23 @@ PRI testRejectedStopConfirmed()
 ' TEST 14: the card confirmed the CMD12 that stopped each refused write, as the driver records
 ' it (getLastCMD25StopCase()): it answered an R1 on the byte grid, or held the line busy through
 ' the frame (WSC_R1_ON_GRID or WSC_TOKEN_BUSY). Both cases are printed. A stop whose reply the
-' driver could not read either way (WSC_UNCONFIRMED) is a card outcome the driver documents and
+' driver could not read either way (WSC_UNCONFIRMED) is an outcome the driver documents and
 ' handles: the write fails, as any refused block's does, and the recovery ladder runs before the
-' next command. On it the card did not answer the question this test asks, so when every case
-' is one the driver documents and one of them is WSC_UNCONFIRMED, the test is NOT RUN for the
-' card's state after printing both. Otherwise each case must be a confirmed one: WSC_NONE, or any
-' value the driver does not document, fails, since test 13 shows a CMD12 was sent.
+' next command. Whether it is the card's own outcome is the card table's answer
+' (notRunForCmd12Reply()): on a card the table records as garbling its replies to CMD12 the test
+' is NOT RUN for the card's state, and on a card the table does not hold it is NOT RUN for the
+' card's identity, each after printing that answer. On any other card each case must be a
+' confirmed one: WSC_UNCONFIRMED fails, and so does WSC_NONE or any value the driver does not
+' document, since test 13 shows a CMD12 was sent.
 
     utils.startTest(@"The card confirmed the CMD12 that stopped each refused multi-block write")
     utils.noteValues2(@"  [refused-write stops] mid-stream case %u, follow-write case %u (1 R1 on the grid, 2 line held busy, 3 unconfirmed)", midStopCase, followStopCase)
-    if stopCaseAnswered(midStopCase) AND stopCaseAnswered(followStopCase) AND (midStopCase == sd.WSC_UNCONFIRMED OR followStopCase == sd.WSC_UNCONFIRMED)
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"mid_stream_stop_case", midStopCase)
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"follow_write_stop_case", followStopCase)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card did not confirm a refused write's CMD12 stop (WSC_UNCONFIRMED), so whether it confirms one is not shown on it")
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so a refused write's stop it does not confirm (WSC_UNCONFIRMED) is its own outcome")
         return
     utils.setCheckCountPerTest(2)
     utils.evaluateSubBool(midStopCase == sd.WSC_R1_ON_GRID OR midStopCase == sd.WSC_TOKEN_BUSY, @"the card confirmed the mid-stream write's stop: an R1 on the grid, or the line held busy", true)
     utils.evaluateSubBool(followStopCase == sd.WSC_R1_ON_GRID OR followStopCase == sd.WSC_TOKEN_BUSY, @"the card confirmed the follow-write test's stop: an R1 on the grid, or the line held busy", true)
     utils.showSubTestResults()
-
-PRI stopCaseAnswered(stopCase) : bAnswered
-' Whether a refused write's stop case is one of the three answers the driver documents for a CMD12
-' it sent (WSC_R1_ON_GRID, WSC_TOKEN_BUSY or WSC_UNCONFIRMED), and not WSC_NONE or another value.
-'
-' @param stopCase - getLastCMD25StopCase() as kept
-' @returns bAnswered - TRUE for one of the three
-
-    bAnswered := stopCase == sd.WSC_R1_ON_GRID OR stopCase == sd.WSC_TOKEN_BUSY OR stopCase == sd.WSC_UNCONFIRMED
 
 PRI testCmd18Cmd13Fault() | sector, writeStatus, readStatus, errCount, reportedErr, failPath, cmd13Err, bSetup, bHolds
 ' TEST 15: Every sector arrived and validated, and THEN the card reported a fault about itself.
@@ -1808,10 +1862,11 @@ PRI testCmd18Cmd13Fault() | sector, writeStatus, readStatus, errCount, reportedE
 ' substitute inside cmd(), cannot touch CMD13; debugForceCMD13Response() is the hook that
 ' reaches it.
 '
-' A card whose CMD12 reply was garbled on an earlier read (path 5) sends no CMD13 after a
-' multi-block read, so there is no status to fault: the test is NOT RUN for the card's state.
-' The range holds its own pattern and the sectors the fault read delivers are compared with
-' it, and the fences are planted and checked.
+' After a CMD12 whose reply is garbled (path 5) the driver sends no CMD13, so there is no status
+' to fault. Whether that is the card's outcome is the card table's (notRunForCmd12Reply()): on a
+' card it records as garbling its replies to CMD12, or does not hold, the test is NOT RUN, and on
+' any other card a path 5 here fails the path check. The range holds its own pattern and the
+' sectors the fault read delivers are compared with it, and the fences are planted and checked.
 '
 ' @local sector - Base sector for the transfer
 ' @local writeStatus - Status from the setup write
@@ -1824,10 +1879,9 @@ PRI testCmd18Cmd13Fault() | sector, writeStatus, readStatus, errCount, reportedE
 ' @local bSetup - The fences were planted and the range written
 ' @local bHolds - The sectors the faulted read delivered are the sectors written
 
-    if cmd12ReplyGarbled()
+    ifnot cmd12ReplyClean()
         utils.startTest(@"Post-transfer CMD13 fault keeps the count and reports the reason")
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"path5_reads", path5Reads)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's CMD12 reply is garbled, so no CMD13 follows a multi-block read to fault")
+        notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so no CMD13 may follow a multi-block read to fault")
         return
 
     sector := scratchBase + OFF_CMD13
@@ -1967,9 +2021,10 @@ PRI testStatusCheckSkipped() | sector, ctlWrite, ctlRead, ctlMask, bCtlHolds, sk
 ' the mask grows by exactly the bit of the site just run, in order, so a site that records
 ' another site's bit, or none, fails its own line. Only the two multi-block bits are judged: the
 ' single-sector sites' bits are the other suite's, and a card whose CMD13 is unreliable has
-' them set already. Each phase writes content of its own and reads it back. A card whose CMD12
-' reply was garbled on an earlier read has its read skip the check for that reason, so the
-' test is NOT RUN for the card's state.
+' them set already. Each phase writes content of its own and reads it back. A read whose CMD12
+' reply is garbled (path 5) skips the check for that reason, so on a card the card table records
+' as garbling its replies to CMD12, or does not hold, the test is NOT RUN (notRunForCmd12Reply());
+' on any other card such a read fails the test.
 '
 ' @local sector - Base sector for the transfers
 ' @local ctlWrite - Phase 1: writeSectorsRaw() status
@@ -1986,9 +2041,7 @@ PRI testStatusCheckSkipped() | sector, ctlWrite, ctlRead, ctlMask, bCtlHolds, sk
 ' @local bFenced - The fences were planted
 
     utils.startTest(@"A skipped status check is reported by each multi-block site, and fails no transfer")
-    if cmd12ReplyGarbled()
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"path5_reads", path5Reads)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's CMD12 reply is garbled, so a multi-block read sends no CMD13 whether or not the check is forced")
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so a multi-block read may send no CMD13 whether or not the check is forced")
         return
     utils.setCheckCountPerTest(15)
     sector := scratchBase + OFF_CMD13
@@ -2051,10 +2104,11 @@ PRI testShortReadNoCause() | sector, readStatus, reportedErr, failPath, sectorCo
 ' really runs; the SCK pin is still given all its edges. The same read, unarmed, then runs
 ' straight after into a buffer holding the complement of what it must hold, and is judged by
 ' status, count, ERROR(), failure path and content. The range is test 2's, so the test needs
-' test 2 to have written and read it back (bT1Valid). On a card whose CMD12 reply was garbled on
-' an earlier read the cut-short read's own stop may not read clean either, which records path 3
-' and not the short count with no cause, and the recovery read may take path 5, so the test is
-' NOT RUN for the card's state.
+' test 2 to have written and read it back (bT1Valid). On a card whose CMD12 replies are garbled
+' the cut-short read's own stop may not read clean, which records path 3 and not the short count
+' with no cause, and the recovery read may take path 5. So on a card the card table records as
+' garbling its replies to CMD12, or does not hold, the test is NOT RUN (notRunForCmd12Reply());
+' on any other card both paths are held as below, and a path 3 or 5 fails the test.
 '
 ' @local sector - Base sector of the 8 sectors test 2 wrote
 ' @local readStatus - Status from the stalled readSectorsRaw()
@@ -2067,9 +2121,7 @@ PRI testShortReadNoCause() | sector, readStatus, reportedErr, failPath, sectorCo
 ' @local recoverPath - getLastCMD18FailPath() after it
 
     utils.startTest(@"A multi-block read cut short with no recorded cause returns E_IO_ERROR")
-    if cmd12ReplyGarbled()
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"path5_reads", path5Reads)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's CMD12 reply is garbled, so the cut-short read's stop may record path 3 and the recovery read path 5, and neither path can be held clear")
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so the cut-short read's stop may record path 3 and the recovery read path 5, and neither path can be held clear")
         return
     utils.setCheckCountPerTest(10)
     sector := scratchBase + OFF_T1
@@ -2371,9 +2423,12 @@ PRI isUniform(pBuf, length) : bUniform | idx
 
 PRI sectorsMatchSingles(firstLba, count, pMulti) : bSame | idx, status
 ' Whether each sector of a multi-block read equals the same sector read alone through
-' readSectorRaw(). Each single read lands in fence_buf filled with REFERENCE_FILL, which differs
-' from the SENTINEL_FILL the multi-block read's buffer is given, so a byte neither read wrote
-' differs. The first sector that is not read or differs is printed and ends the comparison.
+' readSectorRaw(). Each single read lands in fence_buf filled with REFERENCE_FILL. Where the caller
+' gave the multi-block read's buffer SENTINEL_FILL (test 25), which differs from it, a byte neither
+' read wrote differs. Where it gave that buffer the complement of its known content (test 22,
+' poisonWindow()), a byte of it can equal REFERENCE_FILL, and the caller's windowHolds() is the
+' check that finds a byte the multi-block read did not write. The first sector that is not read or
+' differs is printed and ends the comparison.
 '
 ' @param firstLba - The first sector
 ' @param count - Sectors to compare
@@ -2688,9 +2743,10 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
 ' Physical Layer Simplified Specification v9.10, 4.3.3 (p52), says a card may raise
 ' OUT_OF_RANGE after the last block of the user area is read with CMD18, and that the host
 ' should ignore it, so the read returns SUCCESS with every sector counted. Each sector it
-' delivers is then compared with the same sector read alone. On a card whose CMD12 reply is
-' garbled the read sends no CMD13 and ends on failure path 5, which the driver documents as a
-' read that stands, so it is judged the same way.
+' delivers is then compared with the same sector read alone. A read whose CMD12 reply is garbled
+' sends no CMD13 and ends on failure path 5, which the driver documents as a read that stands;
+' readChecked() accepts it on a card the card table records as garbling its replies to CMD12, or
+' does not hold, and fails it on any other card.
 '
 ' That comparison shows a shifted or misframed read only if the sectors differ from one another
 ' and none is uniform, which a card's unused tail often is not. The tail is read first and
@@ -2770,9 +2826,10 @@ PRI testLastBlockOutOfRange(cardSectors) | endStatus, endPath, endCmd13, midStat
 '   - R1 $00, status OUT_OF_RANGE plus another bit (R2_WP_VIOLATION), ending on the last sector:
 '     E_IO_ERROR, path 4.
 ' Every case only reads. The CMD13 check is forced to run even on a card whose CMD13 the
-' init's probe distrusted (setForceCmd13()), or there would be no status to report. A card
-' whose CMD12 reply was garbled on an earlier read sends no CMD13 after a read, so there is
-' nothing to report, and the test is NOT RUN for the card's state.
+' init's probe distrusted (setForceCmd13()), or there would be no status to report. A read whose
+' CMD12 reply is garbled is followed by no CMD13, so there is nothing to report: on a card the
+' card table records as garbling its replies to CMD12, or does not hold, the test is NOT RUN
+' (notRunForCmd12Reply()), and on any other card such a read fails it.
 '
 ' @param cardSectors - cardEnd: cardSizeSectors(), which the driver is shown to hold
 ' @local endStatus - the read ending on the last sector, OUT_OF_RANGE alone
@@ -2785,9 +2842,7 @@ PRI testLastBlockOutOfRange(cardSectors) | endStatus, endPath, endCmd13, midStat
 ' @local errCount - injections that fired, across the three reads
 
     utils.startTest(@"After a read of the card's last block a CMD13 OUT_OF_RANGE alone is ignored, and nowhere else")
-    if cmd12ReplyGarbled()
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"path5_reads", path5Reads)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's CMD12 reply is garbled, so a multi-block read sends no CMD13 to carry the forced report")
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so a multi-block read may send no CMD13 to carry the forced report")
         return
     utils.setCheckCountPerTest(8)
     bytefill(@read_buf, SENTINEL_FILL, END_SPAN * BLOCK_BYTES)
@@ -2875,12 +2930,15 @@ PRI testCmd23AbortedRead() | bTold, supportedBefore, stopsBefore, readStatus, re
 ' the two-sector read quits at its first block with no sector validated. readSectors() then
 ' takes its CMD23 abort arm: the card is still streaming by construction, so it sends one CMD12
 ' (getTestCmd12StopCount() moves by one), records no failure path of its own, keeps the CMD23
-' path for this read and leaves the capability as it was. How the card answers that CMD12 is
-' its own: getLastCMD12Result() is printed and must be one of the outcomes the driver documents
-' for a read's stop (0 to 3; a read's stop never gives 4); when the stop is not confirmed the
-' driver recovers the card there. The call fails E_IO_ERROR with a count of 0, as
-' any read cut short with no recorded cause does. The same read, unforced, then succeeds,
-' judged as every read is, and delivers the two sectors read alone first.
+' path for this read and leaves the capability as it was. getLastCMD12Result() is printed. On a
+' card the card table holds and does not record as garbling its replies to CMD12
+' (cmd12ReplyClean()) it must be 0, the stop confirmed; on any other card it must be one of the
+' outcomes the driver documents for a read's stop (0 to 3; a read's stop never gives 4). When the
+' stop is not confirmed the driver deselects the card and puts its state in doubt, so, the call
+' having failed, the recovery ladder runs before the next command. The call fails E_IO_ERROR
+' with a count of 0, as any read cut short with no recorded cause does. The same read,
+' unforced, then succeeds, judged as every read is, and delivers the two sectors read alone
+' first.
 '
 ' @local bTold - Sectors 0 and 1 read alone and can show a shifted read
 ' @local supportedBefore - getCmd23Supported() before the read
@@ -2937,35 +2995,205 @@ PRI testCmd23AbortedRead() | bTold, supportedBefore, stopsBefore, readStatus, re
     utils.evaluateSubBool(r1 <> $FF, @"CMD23 was sent: its R1 is not the $FF of not sent", true)
     utils.evaluateSubBool(bUsed <> 0, @"the read stayed on the CMD23 path", true)
     utils.evaluateSubValue(stops, @"the driver stopped the stream with exactly one CMD12", 1)
-    utils.evaluateSubBool(cmd12Result >= 0 AND cmd12Result <= 3, @"getLastCMD12Result() names an outcome a read's stop can have (0 to 3)", true)
+    utils.evaluateSubBool(cmd12Result == 0 OR (NOT cmd12ReplyClean() AND cmd12Result >= 0 AND cmd12Result <= 3), @"getLastCMD12Result() is 0 (the card confirmed the stop) on a card the card table records as replying clean, and an outcome a read's stop can have (0 to 3) on any other", true)
     utils.evaluateSubBool(supportedAfter == supportedBefore, @"nothing was inferred about CMD23: getCmd23Supported() is as it was", true)
     utils.evaluateSubBool(bRecover, @"and the read straight after delivers the two sectors read alone", true)
     utils.showSubTestResults()
 
-PRI testCmd23Forced() | bTold, supportedBefore, capBefore, readStatus, readErr, readCount, r1, verifyByte, bUsed, bSupportedAfter, capAfter, bMatch, stopsBefore, stops, cmd12Result, followStatus, bFollowMatch
-' TEST 29: a two-sector read of sectors 0 and 1 with the CMD23 path forced on
-' (setCmd23SupportOverride(1)), whatever the card does. What readSectors() decides from the
-' code, and what is asserted: CMD23 is sent (its R1 is recorded, not the $FF of not sent); the
-' blocks are read and checked against their data CRC whether or not the card honoured CMD23,
-' so both arrive and match the same sectors read alone; after the last block one byte is
-' clocked and the CMD23 path is kept exactly when it reads $FF (a card that stopped, or a read
-' that expired: getLastCMD23Verify() is one byte, so an expired receive reads $FF), which
-' getLastCMD23Used() reports; otherwise the stray byte is recorded, a CMD12 is sent and CMD23 is
-' turned off for the session (getCmd23Supported() and CC_CMD23_SUPPORTED read FALSE afterwards,
-' and are as they were when the path was kept). So the driver's count of CMD12 stops moves by
-' one exactly when the path was not kept. What status the call returns, and the state the card
-' is left in, depend on that byte, which the card's timing chooses, so they are printed (CMD23
-' R1, verify byte, whether the path was kept, status, ERROR(), count) and not asserted. The
-' override is cleared afterwards; a demoted capability stays demoted for the rest of the
-' session. The two sectors are read alone before the forced read and compared after it.
+PRI testCmd23DemotionConfirmed() | expect23, bTold, stopsBefore, readStatus, readErr, readCount, failPath, bUsed, verifyByte, stops, cmd12Result, errCount, bMatch, followStatus, bFollowMatch
+' TEST 29: a CMD23 read whose byte after its last block shows the card still sending is stopped
+' with a CMD12, and when the card confirms that CMD12 the read stands and the next read succeeds.
+' The path is forced on (setCmd23SupportOverride(1)) and that byte is forged
+' (setTestForceCmd23Demotion(CMD23_STRAY_BYTE, FALSE)), so the driver leaves the CMD23 path on
+' demand, not on the card's timing; the card's own byte is still clocked. On a card that does not
+' honour CMD23 the card is then still streaming, and the CMD12 is a real stop of a real stream.
+' The two-sector read of sectors 0 and 1 is judged: it was handed the forged byte and nothing else
+' was forged, it sent exactly one CMD12 and the card confirmed it (getLastCMD12Result() 0, this
+' read's own record, since the stop count moved by one), it returned SUCCESS with both sectors
+' counted, ERROR() SUCCESS and a clear failure path, it left the CMD23 path (getLastCMD23Used()
+' FALSE), and the two sectors are the two read alone first. A single read of sector 0 straight
+' after succeeds and delivers what it held.
 '
-' TEST 30 is opened here too, from the same reading: when the path was not kept and the card
-' confirmed the CMD12 the driver sent (getLastCMD12Result() 0, the record of this call's own
-' stop, since the stop count moved by one), a single read of sector 0 straight after must
-' succeed and deliver what it held. When the path was kept no CMD12 was sent and the card may
-' still be streaming, and when the card did not confirm the CMD12 the state the read meets is
-' the card's; either way there is nothing to judge, and the test is NOT RUN for the card's
-' state, after printing the reading that decided it.
+' What it needs of the card comes from the card table, never from the driver: a card whose
+' replies to CMD12 read clean (notRunForCmd12Reply(): NOT RUN for the card's identity on a card
+' the table does not hold, and for its state on one it records as garbling them), and a card the
+' table records as refusing CMD23 in SPI mode (NOT RUN for the card's state where that column is
+' not NO), since a card that stops itself after the count would meet the CMD12 with no stream to
+' stop.
+'
+' @local expect23 - The card table's CMD23 answer
+' @local bTold - Sectors 0 and 1 read alone and can show a shifted read
+' @local stopsBefore - getTestCmd12StopCount() before the read
+' @local readStatus - The read's status
+' @local readErr - ERROR() after it
+' @local readCount - lastRawSectorCount() after it
+' @local failPath - getLastCMD18FailPath() after it
+' @local bUsed - getLastCMD23Used() after it
+' @local verifyByte - getLastCMD23Verify() after it
+' @local stops - CMD12 stops the read sent
+' @local cmd12Result - getLastCMD12Result() after it
+' @local errCount - getTestErrorCount() after it: the values the test hooks forged
+' @local bMatch - The two sectors match their single reads
+' @local followStatus - A single read of sector 0 straight after
+' @local bFollowMatch - It delivered sector 0 as read alone first
+
+    utils.startTest(@"A CMD23 read whose byte after its last block shows the card still sending is stopped with a CMD12 the card confirms, and the next read succeeds")
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so whether it confirms the demoted read's CMD12 is its own")
+        return
+    expect23 := cards.cmd23(cardIdx)
+    ifnot cards.isNo(expect23)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd23_column", expect23)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card table does not record this card as refusing CMD23 in SPI mode, so it may stop itself and the demoted read's CMD12 would meet no stream")
+        return
+    utils.setCheckCountPerTest(13)
+    bTold := readFirstTwoAlone()
+    sd.clearTestErrors()
+    sd.setCmd23SupportOverride(1)
+    sd.setTestForceCmd23Demotion(CMD23_STRAY_BYTE, FALSE)
+    bytefill(@read_buf, SENTINEL_FILL, 2 * BLOCK_BYTES)
+    armGuards(BUF_READ)
+    utils.initGuard(@read_buf + 2 * BLOCK_BYTES)
+    stopsBefore := sd.getTestCmd12StopCount()
+    readStatus := rawRead(0, 2, @read_buf)
+    readErr := sd.ERROR()                                                       ' read BEFORE anything else touches the slot
+    readCount := sd.lastRawSectorCount()
+    failPath := sd.getLastCMD18FailPath()
+    bUsed := sd.getLastCMD23Used()
+    verifyByte := sd.getLastCMD23Verify()
+    stops := sd.getTestCmd12StopCount() - stopsBefore
+    cmd12Result := sd.getLastCMD12Result()
+    errCount := sd.getTestErrorCount()
+    sd.setCmd23SupportOverride(0)
+    sd.clearTestErrors()
+    utils.checkGuard(@read_buf + 2 * BLOCK_BYTES, @"read_buf overrun probe (two-sector read)")
+    checkGuards(BUF_READ)
+    bMatch := firstDifference(@read_buf, @large_read_buf, 2 * BLOCK_BYTES) == -1
+    bytefill(@fence_buf, SENTINEL_FILL, BLOCK_BYTES)
+    armGuards(BUF_FENCE)
+    followStatus := sd.readSectorRaw(0, @fence_buf)
+    checkGuards(BUF_FENCE)
+    bFollowMatch := (followStatus == sd.SUCCESS) AND utils.bytesEqual(@fence_buf, @large_read_buf, BLOCK_BYTES)
+
+    utils.noteValues6(@"  [cmd23-demoted] status %d, ERROR() %d, count %u, failure path %u, CMD12 stops %u, CMD12 result %u", readStatus, readErr, readCount, failPath, stops, cmd12Result)
+    utils.noteValues4(@"  [cmd23-demoted] verify byte %b, path kept %d, values forged %u, single read of sector 0 straight after %d", verifyByte, bUsed <> 0, errCount, followStatus)
+    utils.evaluateSubBool(bTold, @"precondition: sectors 0 and 1 read alone, and differ, and sector 0 is not uniform", true)
+    utils.evaluateSubValueHex(verifyByte, @"the read was handed the forged byte after its last block", CMD23_STRAY_BYTE)
+    utils.evaluateSubValue(errCount, @"that byte was the one value forged", 1)
+    utils.evaluateSubValue(stops, @"the read sent exactly one CMD12", 1)
+    utils.evaluateSubValue(cmd12Result, @"the card confirmed that CMD12 (getLastCMD12Result() 0)", 0)
+    utils.evaluateSubValue(readStatus, @"the read returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(readErr, @"and ERROR() reads SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(readCount, @"both blocks asked for were validated", 2)
+    utils.evaluateSubValue(failPath, @"and its failure path reads clear", 0)
+    utils.evaluateSubBool(bUsed <> 0, @"the read left the CMD23 path (getLastCMD23Used() FALSE)", false)
+    utils.evaluateSubBool(bMatch, @"the two sectors delivered are the two sectors read alone", true)
+    utils.evaluateSubValue(followStatus, @"a single read of sector 0 straight after succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(bFollowMatch, @"and delivers sector 0 as it was read alone before", true)
+    utils.showSubTestResults()
+
+PRI testCmd23DemotionUnconfirmed() | bTold, supportedBefore, stopsBefore, readStatus, readErr, readCount, failPath, bUsed, verifyByte, stops, errCount, bSupportedAfter, capAfter, bMatch
+' TEST 30: when the CMD12 of a read that leaves the CMD23 path is not confirmed, the read is
+' handled as readSectorsRaw() documents: the card is deselected, no status check follows, and the
+' read stands as on the CMD12 path, SUCCESS with every sector counted and failure path 5. The path
+' is forced on and the byte after the last block forged as in test 29, and the CMD12 the read then
+' sends is reported to it as not confirmed (setTestForceCmd23Demotion(CMD23_STRAY_BYTE, TRUE)):
+' the stop still goes out, so a card still streaming is stopped, and only what the read is told
+' changes. Runs on any card.
+'
+' "No status check follows" is shown by a CMD13 forced to run (setForceCmd13(TRUE)) and armed to
+' report a fault (debugForceCMD13Response()): a CMD13 after the stop would fire it, adding one to
+' getTestErrorCount() and turning the read into path 4 and E_IO_ERROR. So the values forged must
+' be exactly the hook's two, the byte and the stop. The read leaves the CMD23 path and CMD23 is off
+' for the session afterwards (getCmd23Supported() and CC_CMD23_SUPPORTED); on a card whose CMD23
+' its init already found unsupported, which is every card the table holds, those two show only
+' that it stays off, and a note says so. The two sectors are the two read alone first. The read's
+' path 5 is the hook's, not the card's, so rawRead() leaves it out of the count test 33 judges
+' (bStopForced).
+'
+' @local bTold - Sectors 0 and 1 read alone and can show a shifted read
+' @local supportedBefore - getCmd23Supported() before the read
+' @local stopsBefore - getTestCmd12StopCount() before the read
+' @local readStatus - The read's status
+' @local readErr - ERROR() after it
+' @local readCount - lastRawSectorCount() after it
+' @local failPath - getLastCMD18FailPath() after it
+' @local bUsed - getLastCMD23Used() after it
+' @local verifyByte - getLastCMD23Verify() after it
+' @local stops - CMD12 stops the read sent
+' @local errCount - getTestErrorCount() after it: the values the test hooks forged
+' @local bSupportedAfter - getCmd23Supported() after it
+' @local capAfter - CC_CMD23_SUPPORTED in cardCapabilities() after it
+' @local bMatch - The two sectors match their single reads
+
+    utils.startTest(@"When a demoted CMD23 read's CMD12 is not confirmed, no status check follows and the read stands on failure path 5")
+    utils.setCheckCountPerTest(12)
+    bTold := readFirstTwoAlone()
+    supportedBefore := sd.getCmd23Supported()
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override, so it is set after
+    sd.debugForceCMD13Response(R1_ILLEGAL_CMD, $00, 1)                          ' a CMD13 after the stop would fire this
+    sd.setCmd23SupportOverride(1)
+    sd.setTestForceCmd23Demotion(CMD23_STRAY_BYTE, TRUE)
+    bytefill(@read_buf, SENTINEL_FILL, 2 * BLOCK_BYTES)
+    armGuards(BUF_READ)
+    utils.initGuard(@read_buf + 2 * BLOCK_BYTES)
+    stopsBefore := sd.getTestCmd12StopCount()
+    bStopForced := true
+    readStatus := rawRead(0, 2, @read_buf)
+    bStopForced := false
+    readErr := sd.ERROR()                                                       ' read BEFORE anything else touches the slot
+    readCount := sd.lastRawSectorCount()
+    failPath := sd.getLastCMD18FailPath()
+    bUsed := sd.getLastCMD23Used()
+    verifyByte := sd.getLastCMD23Verify()
+    stops := sd.getTestCmd12StopCount() - stopsBefore
+    errCount := sd.getTestErrorCount()
+    bSupportedAfter := sd.getCmd23Supported()
+    capAfter := sd.cardCapabilities() & sd.CC_CMD23_SUPPORTED
+    sd.setCmd23SupportOverride(0)
+    sd.clearTestErrors()
+    sd.setForceCmd13(FALSE)
+    utils.checkGuard(@read_buf + 2 * BLOCK_BYTES, @"read_buf overrun probe (two-sector read)")
+    checkGuards(BUF_READ)
+    bMatch := firstDifference(@read_buf, @large_read_buf, 2 * BLOCK_BYTES) == -1
+
+    utils.noteValues6(@"  [cmd23-stop-unconfirmed] status %d, ERROR() %d, count %u, failure path %u, CMD12 stops %u, values forged %u", readStatus, readErr, readCount, failPath, stops, errCount)
+    if supportedBefore == 0
+        utils.note(@"  [cmd23-stop-unconfirmed] getCmd23Supported() read FALSE before the read, so the two checks of CMD23 afterwards show only that it stays off, not that the read turned it off")
+    utils.evaluateSubBool(bTold, @"precondition: sectors 0 and 1 read alone, and differ, and sector 0 is not uniform", true)
+    utils.evaluateSubValueHex(verifyByte, @"the read was handed the forged byte after its last block", CMD23_STRAY_BYTE)
+    utils.evaluateSubValue(errCount, @"the byte and the stop were the values forged, and the CMD13 armed to report a fault did not run: no status check followed", 2)
+    utils.evaluateSubValue(stops, @"the read sent exactly one CMD12", 1)
+    utils.evaluateSubValue(readStatus, @"the read stands: it returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(readErr, @"and ERROR() reads SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(readCount, @"both blocks asked for were validated", 2)
+    utils.evaluateSubValue(failPath, @"its failure path is 5, the CMD12 not confirmed with every sector arrived", 5)
+    utils.evaluateSubBool(bUsed <> 0, @"the read left the CMD23 path (getLastCMD23Used() FALSE)", false)
+    utils.evaluateSubBool(bSupportedAfter <> 0, @"getCmd23Supported() reads FALSE afterwards", false)
+    utils.evaluateSubBool(capAfter <> 0, @"CC_CMD23_SUPPORTED is clear afterwards", false)
+    utils.evaluateSubBool(bMatch, @"the two sectors delivered are the two sectors read alone", true)
+    utils.showSubTestResults()
+
+PRI testCmd23Forced() | bTold, supportedBefore, capBefore, readStatus, readErr, readCount, r1, verifyByte, bUsed, bSupportedAfter, capAfter, bMatch, stopsBefore, stops, cmd12Result
+' TEST 31: a two-sector read of sectors 0 and 1 with the CMD23 path forced on
+' (setCmd23SupportOverride(1)) and nothing forged, whatever the card does. What readSectors()
+' decides from the code, and what is asserted: CMD23 is sent (its R1 is recorded, not the $FF of
+' not sent); the blocks are read and checked against their data CRC whether or not the card
+' honoured CMD23, so both arrive and match the same sectors read alone; after the last block one
+' byte is clocked and the CMD23 path is kept exactly when it reads $FF (a card that stopped, or a
+' read that expired: getLastCMD23Verify() is one byte, so an expired receive reads $FF), which
+' getLastCMD23Used() reports; otherwise the stray byte is recorded, a CMD12 is sent and CMD23 is
+' off for the session (getCmd23Supported() and CC_CMD23_SUPPORTED read FALSE afterwards, and are
+' as they were when the path was kept). So the driver's count of CMD12 stops moves by one
+' exactly when the path was not kept. Those two checks show the read turning CMD23 off only
+' where getCmd23Supported() read TRUE before it; where it read FALSE, which is every card the
+' table holds (and every card after test 30), they show only that it stays off, and a note says
+' so. What status the call returns, and the state the card is left in, depend on that byte,
+' which the card's timing chooses, so they are printed (CMD23 R1, verify byte, whether the path
+' was kept, status, ERROR(), count, the CMD12's outcome) and not asserted: a card left streaming
+' is asked nothing more by this test, and the next command the suite sends is its closing
+' unmount() and stop(). The override is cleared afterwards. The two sectors are read alone
+' before the forced read and compared after it.
 '
 ' @local bTold - Sectors 0 and 1 read alone and can show a shifted read
 ' @local supportedBefore - getCmd23Supported() before the read
@@ -2982,8 +3210,6 @@ PRI testCmd23Forced() | bTold, supportedBefore, capBefore, readStatus, readErr, 
 ' @local stopsBefore - getTestCmd12StopCount() before the forced read
 ' @local stops - CMD12 stops it sent
 ' @local cmd12Result - getLastCMD12Result() after it
-' @local followStatus - A single read of sector 0 straight after
-' @local bFollowMatch - It delivered sector 0 as read alone first
 
     utils.startTest(@"A multi-block read with the CMD23 path forced on sends CMD23, delivers its blocks, and keeps the path only if the card stopped")
     utils.setCheckCountPerTest(8)
@@ -3015,14 +3241,11 @@ PRI testCmd23Forced() | bTold, supportedBefore, capBefore, readStatus, readErr, 
     utils.checkGuard(@read_buf + 2 * BLOCK_BYTES, @"read_buf overrun probe (two-sector read)")
     checkGuards(BUF_READ)
     bMatch := firstDifference(@read_buf, @large_read_buf, 2 * BLOCK_BYTES) == -1
-    bytefill(@fence_buf, SENTINEL_FILL, BLOCK_BYTES)
-    armGuards(BUF_FENCE)
-    followStatus := sd.readSectorRaw(0, @fence_buf)
-    checkGuards(BUF_FENCE)
-    bFollowMatch := (followStatus == sd.SUCCESS) AND utils.bytesEqual(@fence_buf, @large_read_buf, BLOCK_BYTES)
 
     utils.noteValues4(@"  [cmd23-forced] CMD23 R1 %b, verify byte %b, path kept %d, supported afterwards %d", r1, verifyByte, bUsed <> 0, bSupportedAfter <> 0)
-    utils.noteValues6(@"  [cmd23-forced] read status %d, ERROR() %d, count %u, CMD12 stops %u, CMD12 result %u, single read of sector 0 straight after %d", readStatus, readErr, readCount, stops, cmd12Result, followStatus)
+    utils.noteValues5(@"  [cmd23-forced] read status %d, ERROR() %d, count %u, CMD12 stops %u, CMD12 result %u", readStatus, readErr, readCount, stops, cmd12Result)
+    if supportedBefore == 0
+        utils.note(@"  [cmd23-forced] getCmd23Supported() read FALSE before the read, so the two checks of CMD23 afterwards show only that it stays off, not that the read turned it off")
     utils.evaluateSubBool(bTold, @"precondition: sectors 0 and 1 read alone, and differ, and sector 0 is not uniform", true)
     utils.evaluateSubBool(r1 <> $FF, @"CMD23 was sent: its R1 is not the $FF of not sent", true)
     utils.evaluateSubValue(readCount, @"both blocks asked for were validated", 2)
@@ -3033,37 +3256,41 @@ PRI testCmd23Forced() | bTold, supportedBefore, capBefore, readStatus, readErr, 
     utils.evaluateSubBool((capAfter <> 0) == ((bUsed <> 0) AND (capBefore <> 0)), @"CC_CMD23_SUPPORTED afterwards is clear when the path was not kept, and as it was when it was", true)
     utils.showSubTestResults()
 
-    utils.startTest(@"After a demoted CMD23 read's CMD12 is confirmed, the next read succeeds")
-    if bUsed <> 0
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"verify_byte", verifyByte)
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd12_stops_sent", stops)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the byte after the last block read $FF, so the driver kept the CMD23 path and sent no CMD12 to judge")
-        return
-    if cmd12Result <> 0
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd12_result", cmd12Result)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card did not confirm the CMD12 the demoted read sent, so the state the next read meets is the card's")
-        return
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(followStatus, @"a single read of sector 0 straight after succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(bFollowMatch, @"and delivers sector 0 as it was read alone before", true)
-    utils.showSubTestResults()
-
 PRI testReadRecordsAgree()
-' TEST 31: every multi-block read the suite sent to the card after its init (rawRead() counts
-' them; the reads the driver refused before addressing the card are left out) returned what
-' its failure path documents. getLastCMD18FailPath() says 5 is the only path that does not mean
-' the read failed, and readSectorsRaw() that SUCCESS means every sector asked for was read and
-' validated: so a read that returned SUCCESS counted every sector and ended on path 0 or 5, and
-' a read that took path 5 (the card's CMD12 reply garbled, every sector arrived) returned
-' SUCCESS with every sector counted. This holds every such read to it, those the tests judge
-' for themselves included, on any card; how many took path 5 is the card's, and is printed. It
-' sends nothing to the card.
+' TEST 32: every multi-block read the suite sent to the card after its init (rawRead() counts
+' them; the reads refused before they reached the card are left out) returned what its failure
+' path documents. getLastCMD18FailPath() says 5 is the only path that does not mean the read
+' failed, and readSectorsRaw() that SUCCESS means every sector asked for was read and validated:
+' so a read that returned SUCCESS counted every sector and ended on path 0 or 5, and a read that
+' took path 5 (the CMD12 reply garbled, every sector arrived) returned SUCCESS with every sector
+' counted. This holds every such read to it, those the tests judge for themselves included, on
+' any card. Whether a path 5 was the card's own outcome is test 33's question. It sends nothing to
+' the card.
 
     utils.startTest(@"Every multi-block read the suite sent to the card returned what its failure path documents")
     utils.setCheckCountPerTest(2)
-    utils.noteValues3(@"  [read records] %u multi-block reads sent to the card, %u took failure path 5 (CMD12 reply garbled, tolerated), %u disagreed with their failure path", cardReads, path5Reads, pathMismatches)
+    utils.noteValues3(@"  [read records] %u multi-block reads sent to the card, %u took failure path 5 on the card's own reply (CMD12 reply garbled, tolerated), %u disagreed with their failure path", cardReads, path5Reads, pathMismatches)
     utils.evaluateSubBool(cardReads > 0, @"the multi-block reads sent to the card were counted", true)
     utils.evaluateSubValue(pathMismatches, @"no read's status disagreed with its failure path (reads that did)", 0)
+    utils.showSubTestResults()
+
+PRI testPath5AgainstTable()
+' TEST 33: no multi-block read the suite sent to the card took failure path 5 on the card's own
+' reply (path5Reads: the CMD12 reply garbled with every sector arrived; test 30's forged stop
+' failure is left out), on a card the card table holds and does not record as garbling its
+' replies to CMD12. A compliant card answers CMD12 with an R1b the driver reads clean (isp_rt_cards
+' header, CMD12 garbled), so there any such read is a failure: a driver that misread every
+' CMD12 reply would make every read path 5. Whether path 5 is the card's own outcome is the
+' table's answer (notRunForCmd12Reply()): the test is NOT RUN for the card's state on a card it
+' records as garbling those replies, and for the card's identity on a card it does not hold. The
+' count is printed first either way. It sends nothing to the card.
+
+    utils.startTest(@"No multi-block read's CMD12 reply was garbled (failure path 5), on a card the card table records as replying clean")
+    utils.noteValue(@"  [cmd12 replies] %u multi-block reads took failure path 5 on the card's own reply", path5Reads)
+    if notRunForCmd12Reply(@"the card table records this card as garbling its replies to CMD12, so a read on failure path 5 is its own outcome")
+        return
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubValue(path5Reads, @"no read took failure path 5 (reads that did)", 0)
     utils.showSubTestResults()
 
 PRI firstDifference(pGot, pWant, length) : diffIdx | idx
@@ -3137,14 +3364,22 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
     if status <> 0
         start := status
 
-PRI dumpCMD18Diag() | ncr_len
-' Dump CMD18 diagnostic info: CMD23 status, R1, token, failure path, sectors read, and CMD12 details
+PRI dumpCMD18Diag(count) | ncr_len, path
+' Dump CMD18 diagnostic info: CMD23 status, R1, token, failure path, sectors read, and the CMD12
+' record when the read may have sent a CMD12. A read sends one on the CMD12 path, when it leaves
+' the CMD23 path (getLastCMD23Used() FALSE either way), and when a CMD23 read stops short of its
+' count (its sectors read fall short of count). It sends none when CMD18 was refused or never
+' answered (paths 1 and 6) or the range was refused (path 8); the CMD12 record is then an earlier
+' stop's, and is not printed.
 '
+' @param count - The sectors the read asked for
 ' @local ncr_len - Bytes captured through R1 in the CMD12 capture (the NCR gap plus R1 itself)
+' @local path - getLastCMD18FailPath()
 
-    utils.noteValues4(@"  DIAG: R1=%b tok=%b path=%u sread=%u", sd.getLastCMD18R1(), sd.getLastCMD18Token(), sd.getLastCMD18FailPath(), sd.getLastCMD18SectorsRead())
+    path := sd.getLastCMD18FailPath()
+    utils.noteValues4(@"  DIAG: R1=%b tok=%b path=%u sread=%u", sd.getLastCMD18R1(), sd.getLastCMD18Token(), path, sd.getLastCMD18SectorsRead())
     utils.noteValues4(@"  CMD23: supported=%u used=%u R1=%b verify=%b", sd.getCmd23Supported(), sd.getLastCMD23Used(), sd.getLastCMD23R1(), sd.getLastCMD23Verify())
-    if not sd.getLastCMD23Used()
+    if path <> 1 AND path <> 6 AND path <> sd.RS_FAIL_PAST_CARD_END AND (not sd.getLastCMD23Used() OR sd.getLastCMD18SectorsRead() <> count)
       utils.noteValues2(@"  CMD12: R1=%b result=%u", sd.getLastCMD12R1(), sd.getLastCMD12Result())
       sd.getLastCMD12PreCapture(@cmd12_pre_buf)
       utils.noteValues8(@"%s %b %b %b %b %b %b %b", @mCmd12Miso, cmd12_pre_buf[0], cmd12_pre_buf[1], cmd12_pre_buf[2], cmd12_pre_buf[3], cmd12_pre_buf[4], cmd12_pre_buf[5], cmd12_pre_buf[6])

@@ -22,11 +22,14 @@
 ''   CONTROL      nothing broken: the run passes, and the verdict names every array
 ''   SUITE_DIES   the suite cog stops with a test open and a sub-check pending, never setting its
 ''                done flag: the observer says so and does not wait for its own timeout
-''   LATE_WIPE    the worker is seen running and then reads "never ran" inside one tick window:
-''                the per-poll read catches it
+''   LATE_WIPE    the worker is seen running, then reads "never ran" for two polls inside one tick
+''                window, then is put back, as a restart would: neither a tick nor the read after
+''                the observer's loop sees the wipe, so only the poll's own latch can catch it
 ''   LATE_WIPE_QUIET  the worker is seen running with its byte guard broken, which ends the
 ''                per-poll read, and then reads "never ran" and the suite ends inside one tick
-''                window: only the read after the observer's loop can catch it
+''                window: only the read after the observer's loop can catch it. The body counts
+''                the stand-in's reads after the wipe and prints the count, so that the poll went
+''                quiet is in the log
 ''   FOREIGN      a helper cog, started on its registered stack, scores
 ''   LAUNCH_FAIL  the suite cog was never launched (suiteCog is negative)
 ''   SUITE_GUARD  the suite cog breaks its own stack guard
@@ -146,6 +149,9 @@ DAT { probe cog }
     fakeEnd         LONG    -1
     fakeGuard       LONG    -1
 
+    ' How many times the observer has read the stand-in (every call of fakeWorkerState())
+    fakeReads       LONG    0
+
 PUB go() | suiteCog
 '' Probe entry point: cog 0 registers the helper stacks, launches the body on cog 1, watches it,
 '' prints the totals and END_SESSION, exactly as a suite does.
@@ -196,8 +202,10 @@ PUB go() | suiteCog
     debug("END_SESSION")
 
 PUB fakeWorkerState() : depth, nLongs, bEndMarkIntact, bGuardIntact
-'' The stand-in for the driver's workerStackState(), in the same shape
+'' The stand-in for the driver's workerStackState(), in the same shape; each call is counted
+'' in fakeReads
 
+    fakeReads++
     depth := fakeDepth
     nLongs := FAKE_LONGS
     bEndMarkIntact := fakeEnd
@@ -220,8 +228,10 @@ PRI parkHelper()
     repeat
         waitatn()
 
-PRI runTests()
+PRI runTests() | quietFrom
 ' The cases, in the order the .expect files number them.
+'
+' @local quietFrom - LATE_WIPE_QUIET: fakeReads when the stand-in is wiped
 
     utils.startTest(@"the probe body runs")
     utils.recordPass()
@@ -234,14 +244,18 @@ PRI runTests()
 #elseifdef LATE_WIPE
     fakeDepth := 5
     waitms(400)                                         ' long enough for the observer's poll to see the worker running
-    fakeDepth := -1                                     ' wiped, and the suite ends well inside the 5 s between ticks: the per-poll read catches it
+    fakeDepth := -1                                     ' wiped, well inside the 5 s between ticks
+    waitms(100)                                         ' at least two polls read it; the first that does latches the wipe and stops this cog here
+    fakeDepth := 5                                      ' put back, as a restart would: no tick and no read after the loop can see the wipe now
     waitms(100)
 #elseifdef LATE_WIPE_QUIET
     fakeGuard := 0                                      ' the byte guard reads broken: the first poll that reads it stops reading
     fakeDepth := 5
     waitms(400)                                         ' long enough for several polls to see the worker running, and the guard broken
     fakeDepth := -1                                     ' wiped, with the poll quiet and no tick due: only the read after the loop is left
+    quietFrom := fakeReads
     waitms(100)
+    utils.noteValue(@"  stand-in reads after the wipe, before the done flag: %u", fakeReads - quietFrom)     ' 0: the poll went quiet
 #elseifdef FOREIGN
     utils.startTest(@"a test a helper cog scores")
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"scoring helper")

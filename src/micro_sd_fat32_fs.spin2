@@ -1977,15 +1977,15 @@ DAT  ' ---- Singleton Control ----
         n_sec                                   LONG    0                        ' Current sector number
         n_chain_hops                            LONG    0                        ' Cluster hops taken by readNextSector() since the current walk was started. Every walk that uses n_sec must zero this where it seeds n_sec -- readNextSector() refuses the hop that would take this count past maxDirClusters(), the most clusters a directory may hold, which is what stops a CYCLIC directory chain from spinning forever
         flags                                   LONG    0                        ' State flags (F_MOUNTED, F_NEWDIR)
-        ' The three sector tags below, and h_buf_sector, hold -1 ($FFFF_FFFF) for "no sector". The tag
-        ' compares are unsigned, so the real sector $FFFF_FFFF cannot be told from "none". A card can
-        ' have that sector: 2^32 sectors is 2 TiB, exactly the SDXC maximum, and its last LBA is
-        ' $FFFF_FFFF. Only a volume that runs to the card's last sector reaches it, and the cache
-        ' tiers cannot hold it: readSector() takes a read of it for a cache hit whenever the tier's
-        ' tag is empty, and a file handle positioned in it finds its empty buffer tag equal to
-        ' h_sector and serves the buffer without loading it. The range walks over the tags
-        ' (refreshHandleBuffers(), reloadHandleBuffers()) skip an empty tag, so a range ending at
-        ' $FFFF_FFFF does not copy into, or read the card for, a handle that holds nothing.
+        ' The three sector tags below, and h_buf_sector, hold -1 ($FFFF_FFFF) for "no sector", so the
+        ' sector $FFFF_FFFF cannot be told from "none" by its tag. No card that meets the
+        ' specification has that sector: the largest SDXC C_SIZE, $3F_FEFF, gives $FFFC_0000
+        ' sectors, whose last LBA is $FFFB_FFFF. It is reached only by a raw read on a card whose
+        ' size init could not learn, or by a geometry that names it, and readSector() never takes a
+        ' read of it for a cache hit: a tag of -1 always means the tier holds no sector. The range
+        ' walks over the tags (refreshHandleBuffers(), reloadHandleBuffers()) skip an empty tag, so
+        ' a range ending at $FFFF_FFFF does not copy into, or read the card for, a handle that holds
+        ' nothing.
         dir_sec_in_buf                          LONG    -1                       ' Directory sector currently in dir_buf
         fat_sec_in_buf                          LONG    -1                       ' FAT sector currently in fat_buf
         sec_in_buf                              LONG    -1                       ' Data sector currently in buf
@@ -2352,6 +2352,12 @@ DAT  ' ---- Singleton Control ----
         ' cleared or set aside, so a test reads it before and after a call to learn how many
         ' stops that call sent.
         test_cmd12_stops_sent                   LONG    0                        ' CMD12 stops sent since load (sendStopTransmission() and stopWriteAfterError())
+        ' The CMD23 demotion hook (setTestForceCmd23Demotion()): the byte the next CMD23 read is
+        ' handed after its last block, and whether the CMD12 it then sends is reported to it as not
+        ' confirmed. Not set aside by quietTestHooks(): only readSectors() reads it, and no FAT[1]
+        ' transfer of the driver's own is a multi-block read.
+        test_force_cmd23_stray                  LONG    -1                       ' The byte handed to the read ($00..$FE; -1 = disarmed; one-shot)
+        test_force_cmd23_stop_fail              LONG    0                        ' Flag: that read's CMD12 is reported not confirmed (one-shot, armed only with the byte)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -2834,9 +2840,9 @@ PUB stop() : status | me, bAlive, data
 '' timeout every command has. Its failure does not fail stop() and does not change the status returned:
 '' the caller is told about its data, and a card that will not answer CMD59 has nothing
 '' left to lose. Afterwards commandCRCChecking() reads FALSE if the card took the CMD59(0)
-'' or refused it with an error R1 (a card that refuses CMD59(0) is left with checking off,
-'' the state asked for), and stays TRUE only if the card never answered, because it may
-'' then still be checking.
+'' or refused it as illegal or out of range (checking is then off, the state asked for). It
+'' stays TRUE if the card never answered, or refused the frame on its CRC-7, because the card
+'' may then still be checking.
 ''
 '' A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THIS: the card stays in CRC ON until
 '' it loses power. Whether CMD0 alone (a software reset in SPI mode) returns it to CRC OFF
@@ -5389,9 +5395,11 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' floor in storeSector() exists because a corrupted argument can send a coherent FAT
 '' sector to LBA 0 although no code path in the driver computes 0.
 ''
-'' TURNING IT OFF. setCommandCRCChecking(FALSE) is always honoured -- it returns SUCCESS even on
-'' a card that answers CMD59 with a fatal R1 bit, because checking is then off, the state
-'' asked for -- and holds until the
+'' TURNING IT OFF. setCommandCRCChecking(FALSE) returns SUCCESS on a card that takes the CMD59(0),
+'' and also on one that answers it with a fatal R1 bit (illegal command, address or parameter),
+'' because checking is then off, the state asked for. A card that answers it with the
+'' command-CRC-error bit checked the frame's CRC-7 and refused it, so it is still checking: the
+'' call returns E_CRC_ERROR and commandCRCChecking() stays TRUE. The setting holds until the
 '' next mount() or initCardOnly(), which re-apply the default above. Turning it off on a
 '' card that enforces gives up write-data protection: a wire error during a write is then
 '' stored silently instead of refused and re-sent.
@@ -5416,7 +5424,8 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' unaffected, since every frame it sends carries a correct CRC-7.
 ''
 '' @param enabled - Non-zero turns the card's CRC checking ON, zero turns it OFF
-'' @returns status - SUCCESS (0), or E_NOT_MOUNTED, E_NOT_SUPPORTED or E_TIMEOUT
+'' @returns status - SUCCESS (0), or E_NOT_MOUNTED, E_NOT_SUPPORTED, E_TIMEOUT, or E_CRC_ERROR (a
+''                   disable the card refused on its CRC-7: checking is still on)
 '' @local crc_arg - CMD59 argument bit, normalized from the caller's flag
 
   crc_arg := (enabled <> 0) ? CMD59_CRC_ON : CMD59_CRC_OFF
@@ -5895,7 +5904,11 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 ''
 '' ON THE CMD23 PATH, a read whose byte after the last block shows the card still sending is
 '' stopped with CMD12, and CMD23 is turned off for the session (getCmd23Supported() reads
-'' FALSE). A CMD23 read cut short is stopped with CMD12 and infers nothing about CMD23.
+'' FALSE). When the card confirms that CMD12, the status check follows as after any read. When it
+'' does not, the card is deselected and no status check follows, as on the CMD12 path: every
+'' sector arrived and validated, so the read returns SUCCESS with every sector counted, and
+'' getLastCMD18FailPath() reads 5. A CMD23 read cut short is stopped with CMD12 and infers
+'' nothing about CMD23.
 ''
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for is in your buffer and validated; anything else is the negative error code, the same
@@ -5910,7 +5923,9 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' this method returns non-zero if you need to know what survived.
 ''
 '' A COUNT OF 0 returns SUCCESS and reads nothing: p_buffer is not written, and
-'' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
+'' lastRawSectorCount() reads 0. It sends the card nothing, unless an earlier call left the
+'' card's state unknown: the recovery ladder runs first then, as it does before any call that
+'' may talk to the card. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, p_buffer is not written,
 '' lastRawSectorCount() reads 0, and nothing is recorded against a mounted volume.
 ''
@@ -5968,7 +5983,9 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' (when it knows the count), over what the raw write put there.
 ''
 '' A COUNT OF 0 returns SUCCESS and writes nothing: no sector is addressed, and
-'' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
+'' lastRawSectorCount() reads 0. It sends the card nothing, unless an earlier call left the
+'' card's state unknown: the recovery ladder runs first then, as it does before any call that
+'' may talk to the card. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, lastRawSectorCount() reads 0, and
 '' nothing is recorded against a mounted volume.
 ''
@@ -6947,7 +6964,9 @@ PUB getLastCMD18FailPath() : failPathCode
 ''   2 = data token fail
 ''   3 = CMD12 fail, data incomplete
 ''   4 = CMD13 fail
-''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands
+''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands. It is the
+''       stop of the CMD12 path, or of a CMD23 read whose byte after its last block showed
+''       the card still sending (getLastCMD23Used()); no status check follows it
 ''   6 = R1 timeout (CMD18 never acknowledged at all)
 ''   7 = data CRC mismatch on a received sector -- the transfer was stopped
 ''   8 = RS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
@@ -7185,9 +7204,12 @@ PUB getLastCMD23Used() : used
 '' clocked after its last block read $FF (getLastCMD23Verify()), or the read stopped short of
 '' its count, which infers nothing about CMD23. FALSE when it sent no CMD23 (the CMD12 path),
 '' or when it sent CMD23 and the byte after its last block showed the card still sending: that
-'' read is stopped with CMD12 and CMD23 is turned off for the session, and getLastCMD23R1()
-'' still holds the reply to the CMD23 it sent. A read refused before the card was addressed (a
-'' count of 0 or less, or a range past the card's end) leaves it as it was.
+'' read is stopped with CMD12 and CMD23 is turned off for the session, whether or not the card
+'' confirmed that CMD12 (see readSectorsRaw()), and getLastCMD23R1() still holds the reply to the
+'' CMD23 it sent. A call that does not reach the card's read leaves it as it was: a count of 0 or
+'' less, a range past the card's end, and a call refused before the read runs -- E_NOT_MOUNTED
+'' (no worker running), E_ASYNC_BUSY, or E_CARD_WEDGED (the card's state was unknown and the
+'' recovery ladder did not bring it back).
 ''
 '' @returns used - TRUE when the read sent CMD23 and kept the CMD23 path; FALSE when it sent no CMD23, or sent it and was moved to the CMD12 stop
 
@@ -8738,6 +8760,8 @@ PUB clearTestErrors()
   test_force_hs_mismatch := 0
   test_force_rx_width := 0
   test_force_rx_skip := 0
+  test_force_cmd23_stray := -1
+  test_force_cmd23_stop_fail := 0
 
 PUB setTestCmd25StopVariant(variant, flushBytes)
 '' TEST HOOK: change how the next multi-block write stops after the card refused a block, so
@@ -8962,6 +8986,35 @@ PUB setTestForceRxExpiry(width, passFirst)
 
   test_force_rx_skip := passFirst #> 0
   test_force_rx_width := ((width == 8) OR (width == 32)) ? width : 0
+
+PUB setTestForceCmd23Demotion(strayByte, stopFails)
+'' TEST HOOK: the next multi-block read on the CMD23 path that reaches the byte after its last
+'' block is handed strayByte there instead of the byte the card sent, so it takes the arm that
+'' leaves the CMD23 path (readSectorsRaw(), getLastCMD23Used()) on any card: the stray byte is
+'' recorded (getLastCMD23Verify(), getLastReplyFault()), CMD23 is turned off for the session and
+'' a CMD12 is sent. The card's own byte is still clocked and read; only what the read is told
+'' changes. With stopFails non-zero that CMD12 goes out, and the card's answer is recorded in the
+'' CMD12 getters as ever, but the read is told it was not confirmed: the card is deselected, no
+'' status check follows, and the read stands with failure path 5, SUCCESS and every sector
+'' counted. Each forged value adds 1 to getTestErrorCount().
+''
+'' *** ON A CARD THAT HONOURS CMD23 THE CMD12 MEETS A CARD THAT HAS STOPPED. *** The forged byte
+'' says the card is still sending, so the stop goes to a card with no stream to stop, and what it
+'' answers is that card's. On a card that does not honour CMD23 (the path forced on with
+'' setCmd23SupportOverride()) the card is still streaming, and the CMD12 stops it.
+''
+'' A read cut short does not reach that byte and leaves the hook armed. One-shot: the read that
+'' reaches the byte consumes both values. clearTestErrors() disarms it.
+''
+'' @param strayByte - The byte the read is handed ($00..$FE); -1 or $FF disarms
+'' @param stopFails - Non-zero to report the CMD12 the read then sends as not confirmed
+
+  if strayByte < 0 OR (strayByte & $FF) == $FF
+    test_force_cmd23_stray := -1
+    test_force_cmd23_stop_fail := 0
+  else
+    test_force_cmd23_stray := strayByte & $FF
+    test_force_cmd23_stop_fail := (stopFails <> 0) ? 1 : 0
 
 PUB getTestCardRecovery(p_dest)
 '' TEST HOOK: copy getCardRecovery()'s seven values, in its order, as seven longs to the
@@ -21013,7 +21066,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' @local resp - Command response
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 ' @local bUseCmd23 - TRUE when this read sends CMD23 ahead of CMD18
-' @local stop_status - sendStopTransmission()'s status on the CMD12 path
+' @local stop_status - sendStopTransmission()'s status: the CMD12 path's stop, or the stop of a read moved off the CMD23 path
 ' @local bCrcDeferred - TRUE when the last block's data CRC is still to be checked after CMD12
 
   last_cmd18_fail := 0                                                          ' Clear failure path, so a count of 0 cannot report the last transfer's failure
@@ -21317,7 +21370,14 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           ' CMD23 path: card should have auto-stopped after N sectors
           ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
           resp := sp_transfer_8($FF)
+#ifdef SD_INCLUDE_TEST_HOOKS
+          if test_force_cmd23_stray >= 0
+            resp := test_force_cmd23_stray                                      '  the card's byte was clocked and read; the read is handed this one instead (setTestForceCmd23Demotion())
+            test_force_cmd23_stray := -1                                        '  one-shot
+            test_error_count++
+#endif
           last_cmd23_verify := resp
+          stop_status := SUCCESS                                                ' no CMD12 yet: the path is kept unless the byte says otherwise
           if resp <> $FF AND resp <> RX_EXPIRED                                 ' an expired receive is no evidence either way
             DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
             ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads.
@@ -21326,26 +21386,47 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             cmd23_supported := FALSE
             card_warning_flags &= !CC_CMD23_SUPPORTED                           ' the published bit follows the flag, or it advertises what we no longer do
             last_cmd23_used := FALSE
-            sendStopTransmission()
-          pinh(cs)                                                              ' Deselect card
-          DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
+            stop_status := sendStopTransmission()
+#ifdef SD_INCLUDE_TEST_HOOKS
+            if test_force_cmd23_stop_fail
+              test_force_cmd23_stop_fail := 0                                   '  one-shot
+              test_error_count++
+              stop_status := E_IO_ERROR                                         '  the stop went out and the card's answer is recorded; the read is told it was not confirmed
+#endif
+          if stop_status < 0
+            ' *** THE STOP OF A STREAM STILL RUNNING WAS NOT CONFIRMED. *** The byte above showed
+            ' the card still sending, and the CMD12 sent to stop it did not come back clean. This
+            ' is the abort arm's situation with every sector delivered, and it is handled as that
+            ' arm handles it: recoverToIdle() deselects, and the card's state is put in doubt. No
+            ' CMD13 follows: a command sent while the card may still be sending data can disturb
+            ' the transfer (Physical Layer 7.2.8, the note at the end). Every sector arrived and
+            ' matched its own data CRC, so the read stands, recorded as the CMD12 path records the
+            ' same event: path 5. The read returns SUCCESS, and the worker makes the card's state
+            ' unknown only for a call that failed, so the doubt alone runs no recovery ladder.
+            recoverToIdle()
+            card_doubt := TRUE                                                  ' the stop of a stream still running was not confirmed
+            last_cmd18_fail := 5                                                ' Path 5: CMD12 fail, tolerated
+            DEBUG[CH_SECTOR]("  [readSectors] CMD23 demotion: CMD12 not confirmed, tolerated")
+          else
+            pinh(cs)                                                            ' Deselect card
+            DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, verify byte ", uhex_byte_(resp))
 
-          ' CMD13: Verify card internal state after multi-block read
-          last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
-          ' Nested, never AND: Spin2's AND evaluates both sides, and lastBlockOutOfRange()
-          ' rewrites last_cmd18_cmd13_err -- after a check that did not fail it would turn
-          ' CSTAT_NOT_CHECKED into SUCCESS on an earlier CMD13's status bytes.
-          if last_cmd18_cmd13_err < 0
-            ifnot lastBlockOutOfRange(start_sector, count)
-              last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
-              ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
-              ' counted here arrived and matched its own data CRC, and this branch is reached
-              ' ONLY when the whole stream arrived. Zeroing would turn a fully delivered,
-              ' fully validated read into "0 sectors" because a FOLLOW-UP status transaction went wrong -- and two of
-              ' checkCardStatus()'s three failure limbs (E_TIMEOUT, and a non-zero R1) are
-              ' faults of that transaction, not statements about the data. The reason travels
-              ' in ERROR() instead, which is what the error guide tells a caller to consult.
-              DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
+            ' CMD13: Verify card internal state after multi-block read
+            last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
+            ' Nested, never AND: Spin2's AND evaluates both sides, and lastBlockOutOfRange()
+            ' rewrites last_cmd18_cmd13_err -- after a check that did not fail it would turn
+            ' CSTAT_NOT_CHECKED into SUCCESS on an earlier CMD13's status bytes.
+            if last_cmd18_cmd13_err < 0
+              ifnot lastBlockOutOfRange(start_sector, count)
+                last_cmd18_fail := 4                                            ' Path 4: CMD13 fail
+                ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
+                ' counted here arrived and matched its own data CRC, and this branch is reached
+                ' ONLY when the whole stream arrived. Zeroing would turn a fully delivered,
+                ' fully validated read into "0 sectors" because a FOLLOW-UP status transaction went wrong -- and two of
+                ' checkCardStatus()'s three failure limbs (E_TIMEOUT, and a non-zero R1) are
+                ' faults of that transaction, not statements about the data. The reason travels
+                ' in ERROR() instead, which is what the error guide tells a caller to consult.
+                DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
       else
         ' CMD12 path: CMD12 was sent above, and the card recovered or deselected there
         if stop_status < 0
@@ -24769,18 +24850,21 @@ PRI do_set_cmd_crc(bEnable) : status | resp
 ' Called by the CMD_SET_CMD_CRC dispatch and by enableCrcByDefault() at init.
 '
 ' @param bEnable - Non-zero to turn the card's CRC checking on
-' @returns status - SUCCESS, E_TIMEOUT or E_NOT_SUPPORTED (an enable the card refused; a disable
-'                   the card refused is SUCCESS, with checking recorded off)
+' @returns status - SUCCESS, E_TIMEOUT, E_NOT_SUPPORTED (an enable the card refused), or
+'                   E_CRC_ERROR (a disable the card refused on its CRC-7, checking left on); a
+'                   disable refused with a fatal R1 bit is SUCCESS, with checking recorded off
 ' @local resp - R1 response byte
 
   resp := cmd(CMD59, bEnable ? CMD59_CRC_ON : CMD59_CRC_OFF)
   if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
     status := E_TIMEOUT
+  elseif not bEnable and (resp & R1_CRC_ERROR)
+    status := E_CRC_ERROR                                                  ' the card checked this frame's CRC-7 and refused it, so it is still checking: cmd_crc_on stays as it was
   elseif resp & R1_FATAL_MASK
     if bEnable
       status := E_NOT_SUPPORTED
     else
-      cmd_crc_on := FALSE                                                  ' a refused CMD59(0) leaves checking off, the state asked for
+      cmd_crc_on := FALSE                                                  ' a CMD59(0) refused as illegal or out of range leaves checking off, the state asked for
       status := SUCCESS
   else
     cmd_crc_on := bEnable ? TRUE : FALSE
@@ -25514,8 +25598,9 @@ PRI parseCardSectors(p_csd) : sectorCount | c_size, read_bl_len, c_size_mult
 ' Simplified Specification v9.10, 5.3.2 for CSD version 1.0 and 5.3.3 for version 2.0,
 ' p234: "memory capacity = (C_SIZE+1) * 512KByte").
 '
-' A capacity of exactly 2 TB, the SDXC ceiling, is 2^32 sectors and reads 0 here, which
-' callers take as "size not known".
+' A CSD v2.0 C_SIZE of $3F_FFFF, past the SDXC maximum of $3F_FEFF (Part 1, 5.3.3), gives 2^32
+' sectors and reads 0 here, which callers take as "size not known". No card that meets the
+' specification reaches it.
 '
 ' @param p_csd - Pointer to the 16 CSD bytes, most significant byte first
 ' @returns sectorCount - Total number of 512-byte sectors in the user area

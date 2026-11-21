@@ -39,11 +39,15 @@ and reads back through `readSectorRaw`.
 - The driver must be unmounted. While a filesystem is mounted, `initCardOnly()` returns `E_NOT_MOUNTED`.
 - If the driver's worker is already running, the pins must be its pins. Any other pin set returns `E_BAD_PIN_CONFIG`;
   call `stop()` first to move to other pins.
-- A program that declares the driver itself (`micro_sd_fat32_fs`) as well as this utility must define
-  `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH` in its top-level file. The driver image the two share is then built with the
-  top-level set, and without those two the program does not compile. A program that declares only this utility gets
-  them from the utility. `SD_INCLUDE_REGISTERS` in the top-level file makes the format read and print the card's CID
-  before it writes; `SD_format_card.spin2` defines all three.
+- A program that declares the driver itself (`micro_sd_fat32_fs`) as well as this utility must export
+  `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH` from its top-level file with `#pragma exportdef`
+  ([the conditional-compilation guide](../CONDITIONAL-COMPILATION-GUIDE.md) gives the form each compiler needs). The
+  driver image the two share is then built with the top-level set, and without those two the program does not compile.
+  A program that declares only this utility gets them from the utility.
+- Exporting `SD_INCLUDE_REGISTERS` from the top-level file the same way makes the format read and print the card's CID
+  before it writes; `SD_format_card.spin2` defines and exports all three. Under pnut-ts and FlexSpin a `#define` alone
+  stays in the file that holds it and reaches neither this utility nor the driver: the format then prints no `REG-CID:`
+  line, no error says so, and the transcript does not name the card.
 
 ## Layout
 
@@ -267,7 +271,7 @@ does not affect correctness. The layout is unchanged; aligning it is recorded se
 
 ## The runner
 
-`SD_format_card.spin2` defines `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH` and `SD_INCLUDE_REGISTERS`. It prints
+`SD_format_card.spin2` defines and exports `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH` and `SD_INCLUDE_REGISTERS`. It prints
 `CLOCK: <Hz>` first, then its banner, then calls `formatWithLabel(..., "P2-BENCH")` and `stop()`. The library prints the
 card's CID straight after the card initialises and before the first write, as `  REG-CID: $xx ...` (16 bytes); when the
 read fails it prints `  CID-READ: status=<n>` and a `WARNING:` line instead, and goes on. The library's own summary ends
@@ -280,8 +284,9 @@ line (a `CID-READ:` line is no `REG-CID:` line, so the card is not named); `tool
 SUCCESSFUL`, `FORMAT FAILED` and `Sectors/cluster:`. `tools/catalog_pass.sh` (`format_refusal`) and
 `tools/run_regression.sh` (`_reformat_card`) read the bench build's `FORMAT-REFUSED reason=<word>`, and a refusal is
 never retried: in `catalog_pass.sh`, `reason=unread` blocks every later write and any other word ends the visit; in
-`run_regression.sh` any refusal ends the sweep. The bench build's `FORMAT-PERMITTED expect=$XXXX_XXXX` is read by no
-tool.
+`run_regression.sh` any refusal ends the sweep. `tools/catalog_pass.sh` requires the bench build's
+`FORMAT-PERMITTED expect=$XXXX_XXXX`, naming the PSN it passed, before it accepts `FORMAT SUCCESSFUL`;
+`tools/run_regression.sh` does not read that line.
 
 ## The bench build
 
@@ -307,7 +312,7 @@ in this order:
 | Machine line | When |
 |--------------|------|
 | `FORMAT-REFUSED reason=unread` | The CID read failed, or CID bytes 0-14 are all one value (a zeroed buffer is a read that never happened; any other value is a floating or stuck line) |
-| `FORMAT-REFUSED reason=never-format` | The PSN is `$0000_0E2F`, or bytes 0-14 are that card's or differ from them in 5 bits or fewer |
+| `FORMAT-REFUSED reason=never-format` | The card table's write gate refuses the CID (`refusalToken()` in `src/regression-tests/isp_rt_cards.spin2` names a rule): the never-format card `$0000_0E2F` by its key or its PSN, a misread of it within the table's `NEAR_MISS_BITS`, a failed CRC-7, a manufacturer ID of `$00` or `$FF`, a near miss by model, or a table that cannot be trusted. The `ERROR:` line names the table's word |
 | `FORMAT-REFUSED reason=wrong-card` | The PSN is not the one the build was given |
 
 A card that no rule refuses is let through with the machine line `FORMAT-PERMITTED expect=$XXXX_XXXX`, the PSN the
@@ -315,12 +320,12 @@ build was given, printed after the `REG-CID:` line and before the first write. O
 transcript shows that the refusal was compiled in and which card it held. Which tools read these lines is in
 [The runner](#the-runner).
 
-The never-format rule is the card table's rule for its never-format row (`src/regression-tests/isp_rt_cards.spin2`,
-the same 15 key bytes and the same `NEAR_MISS_BITS` of 5), carried for that one card, because the shipped utility cannot
-declare the regression suites' table. The utility's PSN, key and `NEAR_MISS_BITS` are a copy: the same values are in
-`isp_rt_cards.spin2`, `tools/card_gate.py` and `tools/test_card_gate.py`, and nothing compares the utility's copy with
-them, so a change is made in every holder (the utility's comments list them). The table's other rules (the CRC-7, the manufacturer ID, a near miss by model) are
-not carried: they need the table's `MAY_FORMAT` rows, and `tools/card_gate.py` has judged the card before the run.
+The never-format rule is the card table's own write gate. The bench build declares the regression suites' card table
+(`isp_rt_cards.spin2`) under `FORMAT_EXPECT_CID`, and `tools/run_test.sh`, which makes every bench build, puts
+`src/regression-tests` on the include path. The utility holds no copy of the never-format card's key, PSN or
+`NEAR_MISS_BITS`: a row the table marks never-format is refused on the chip as soon as it is in the table. A user's
+build never compiles that declaration, so it needs no file from `src/regression-tests`. The host's card gate
+(`tools/card_gate.py`) applies the same table before the run.
 
 A refusal prints an `ERROR:` line that says why, then `Nothing was written to the card.`, and the format returns FALSE,
 so the runner prints `FORMAT FAILED!`. The `REG-CID:` line, when the read worked, comes before the refusal.

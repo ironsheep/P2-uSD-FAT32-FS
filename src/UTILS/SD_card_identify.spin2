@@ -85,11 +85,15 @@
 ''   was read.
 ''
 ''   crc_on_after_stop is the driver's record, not a reading of the card. stop() sends CMD59(0)
-''   only when the driver records checking on and the card answered init; any other card is sent
-''   none, and its 0 means the driver never recorded checking on. A CMD59(0) the card refuses is
-''   still recorded as off (a refused switch-off is treated as done), so 0 includes a card that
-''   refused. 1 is left when the CMD59(0) drew no reply at all, or when stop() found the worker
-''   already stopped and so sent the card nothing.
+''   only when the driver records checking on and the card answered init. A card sent none keeps
+''   the record it had, which is 0 when checking was never recorded on. Of a CMD59(0) that was
+''   sent: one the card takes is recorded as off; one it refuses as illegal, or with an address
+''   or parameter error, is also recorded as off (checking is then off, the state asked for), so
+''   0 includes that refusal; one it refuses with the command-CRC-error bit stays recorded on,
+''   because the card checked that frame's CRC-7 and is still checking; and one that draws no
+''   reply at all leaves the record as it was. So 1 is left by a CMD59(0) refused on its CRC-7
+''   or unanswered, or, when checking was recorded on, by a stop() that found the worker already
+''   stopped and so sent the card nothing. STOP's status never carries the CMD59(0)'s result.
 ''
 ''   READ-ONLY, WITH FOUR CAVEATS. Every call this program makes reads: registers, SD Status and
 ''   two sectors. Inside initCardOnly() the driver does more, and a card in a bad state is
@@ -104,14 +108,20 @@
 ''   recovery ladder, whose last data rung can send a 512-byte $FF block with a bad CRC. It is
 ''   sent only when the ladder saw an idle line and no CMD0 of the run got any reply, and only
 ''   to a card the driver records as checking CRC and has not flagged as sending a dummy read
-''   CRC. Init records checking on in two cases: the command-CRC probe saw the card reject a
-''   command whose CRC-7 was deliberately wrong, the read-CRC probe did not find the card
-''   fabricating its read CRC, and the card then took CMD59(1) with a clean reply; or the
-''   probe's closing CMD59(0) left the card refusing a correct command, which the driver takes
-''   as checking still on. No probe sends the card a write. That the card refuses the block
-''   rests on CMD59 switching write-data CRC checking on together with command CRC checking, as
-''   the SD specification says; it is not tested, and a card that checks command CRC but
-''   ignores write-data CRC could store the block.
+''   CRC. Init records checking on in two cases. In the first, the command-CRC probe's verdict
+''   is CRCP_ENFORCES (ENFORCES, probe=1, on L4 and CRC-SCAN): the card rejected a command whose
+''   CRC-7 was deliberately wrong, with the CRC-error bit of its reply; the read-CRC probe did
+''   not find the card fabricating its read CRC; and the card then took CMD59(1) with a clean
+''   reply. A card that rejects that command with another error bit instead (CRCP_ODD_REJECT,
+''   ODD-REJECT, probe=3) has not shown that it checks CRC and is left off, the safe side. In
+''   the second, the probe's closing CMD59(0) left the card refusing a correct command
+''   (CRCP_NO_RESTORE, NO-RESTORE, probe=7), which the driver takes as checking still on. The
+''   SD specification (7.2.2) says CMD59 switches the checking of command CRC and says nothing
+''   of write data. That a card with checking on refuses a block whose CRC-16 is wrong is the
+''   driver's own measurement, on cards that honour CMD59 (see the driver's
+''   setCommandCRCChecking()). No probe sends this card a write, so whether this card refuses
+''   the block is untested, and a card that checks command CRC but ignores write-data CRC could
+''   store the block.
 ''   (4) stop() sends CMD0 to a card that answered init, which ends any programming the card was
 ''   still doing, so a card left mid-write can have the write abandoned.
 ''
@@ -302,10 +312,12 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     ' both paths; stop() is safe when the worker never started. Its status and the CRC mode it
     ' handed the card back in are printed: a card left checking command CRC fails the next
     ' firmware's placeholder CRCs. commandCRCChecking() is the driver's record. stop() sends
-    ' CMD59(0) only when the driver records checking on and the card answered init, so 0 also
-    ' means checking was never recorded on; a CMD59(0) the card refused is recorded as off, so 0
-    ' includes that case; 1 is left by a CMD59(0) with no reply at all, or by a stop() that found
-    ' the worker already stopped.
+    ' CMD59(0) only when the driver records checking on and the card answered init; a card sent
+    ' none keeps the record it had, 0 when checking was never recorded on. A CMD59(0) taken, or
+    ' refused as illegal or with an address or parameter error, is recorded as off; one refused
+    ' on its CRC-7 stays recorded on, and one with no reply leaves the record as it was. So 1 is
+    ' left by a CMD59(0) refused on its CRC-7 or unanswered, or, when checking was recorded on,
+    ' by a stop() that found the worker already stopped.
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, (crcOn <> 0) ? 1 : 0)
@@ -733,7 +745,7 @@ PRI getCardType(ocr, bSizeKnown) : p_type
         p_type := @ctSDSC
     elseif not bSizeKnown
         p_type := @ctUnsized
-    elseif csdSectors +> 67_108_864                                             ' more than 32 GB: 32768 MiB of 512-byte sectors
+    elseif csdSectors +>= 67_108_864                                            ' 32 GB and over: the SDXC minimum, 67,108,864 sectors (CSD v2.0 C_SIZE $00_FFFF)
         p_type := @ctSDXC
     else
         p_type := @ctSDHC

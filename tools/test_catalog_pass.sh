@@ -14,8 +14,8 @@
 #
 # Cases: dry runs (violet, a counterfeit, a never-format PSN in each layer, a cannot-run card) run nothing; a PSN
 # mismatch, a CID that names another card, a never-format CID (the real $0000_0E2F row, a near miss, a CID carrying the
-# never-format serial number), a bad CRC-7, a missing CID, a mid_match of 0 (the manufacturer ID init read is not the
-# CID's) and every incomplete step-1 transcript abort before the format;
+# never-format serial number), a bad CRC-7, a missing CID, a mid_match of 0 (this read's manufacturer ID is not the one
+# the driver holds from init) and every incomplete step-1 transcript abort before the format;
 # the happy path; a red suite triggers an identify, the gate and a reformat; run_test.sh exit 1, 2, 64 and others stop
 # the visit; a counterfeit adds the capacity check; a hang with an answering card reformats and goes on; a hang with a
 # silent card skips the rest; every step's transcript is compared with step 1's; a moved md5, a stale table, a dirty
@@ -26,7 +26,9 @@
 # The write gate: an identify that meets step 1's whole standard runs straight before every write (each format attempt,
 # each suite, the load arm, the capacity check, every reformat), and every way it can fail (no answer, any exit but 0,
 # another card, the never-format card, a transcript that is not whole) stops or blocks before the write. The formatter is
-# built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried.
+# built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried,
+# and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks every later write. A
+# never-format marker file that changes during the visit refuses it at step 1 or at the next write gate.
 # The pinned copies are what runs, a mid-visit edit to the tree changes nothing or stops the visit, the folder moves
 # only when the visit ends, and run_regression.sh's reformat runs its own gate and the formatter's bench build.
 #
@@ -55,7 +57,13 @@ done
 # the card gate reads the never-format table from the project's own tree
 mkdir -p "$P/src/regression-tests"
 cp "$REAL_ROOT/src/regression-tests/isp_rt_cards.spin2" "$P/src/regression-tests/isp_rt_cards.spin2" || { echo "cannot copy isp_rt_cards.spin2"; exit 1; }
-cp "$REAL_ROOT/DOCs/cards/CARD-STATE.md" "$REAL_ROOT/DOCs/cards/CARD-STATE-NOTES.md" "$P/DOCs/cards/"
+# the never-format marker files are fixture copies made here, never the tree's: generate --write rewrites those, and a
+# self-test must not change its answer when it does. They hold a card row and no marker, as the tree's do.
+printf '# Card state (fixture)\n\n| Card | PSN | HS |\n|---|---|---|\n| Gigastone "Camera Plus" 64GB SDXC | `$0000_0F14` | **yes** |\n' \
+    > "$STUB/fixtures/CARD-STATE.md"
+printf '# Card state notes (fixture)\n\n| PSN | Note |\n|---|---|\n| `$0000_01F4` | a counterfeit, held to its own row |\n' \
+    > "$STUB/fixtures/CARD-STATE-NOTES.md"
+cp "$STUB/fixtures/CARD-STATE.md" "$STUB/fixtures/CARD-STATE-NOTES.md" "$P/DOCs/cards/"
 cp "$REAL_ROOT/tools/lib_baton.sh" "$T/lib_baton.sh" || { echo "cannot copy lib_baton.sh"; exit 1; }
 cp "$REAL_ROOT/tools/run_test.sh" "$T/run_test_real.sh" || { echo "cannot copy run_test.sh"; exit 1; }   # the real one, for the build-pin cases
 chmod +x "$T/catalog_pass.sh" "$T/sheet_md5_table.sh" "$T/run_test_real.sh"
@@ -221,11 +229,20 @@ open(os.path.join(fx, dst), "w", encoding="latin-1").write(text)
 PY
 }
 
-# mkfmt <ident fixture> <out>: a formatter transcript that names the card of that identify (its REG-CID line) and says it succeeded
+# permitted_line <ident fixture>: the bench build's FORMAT-PERMITTED line for the serial number of that identify's CID
+# (bytes 9-12), as isp_format_utility.spin2 cardPermitted() prints it
+permitted_line() {
+    local d
+    d="$(grep -a 'REG-CID:' "$STUB/fixtures/${1%.log}.log" | head -1 | sed 's/.*REG-CID: *//' | awk '{ print $10 $11 $12 $13 }' | tr -d '$')"
+    echo "[2026-11-20T10:00:00.000] Cog0  FORMAT-PERMITTED expect=\$$(printf '%s' "$d" | cut -c1-4)_$(printf '%s' "$d" | cut -c5-8)"
+}
+# mkfmt <ident fixture> <out>: a formatter transcript that names the card of that identify (its REG-CID line), lets it
+# through (its FORMAT-PERMITTED line) and says it succeeded
 mkfmt() {
     {
         echo "[2026-11-20T10:00:00.000] Cog0  CLOCK: 270000000"
         grep -a 'REG-CID:' "$STUB/fixtures/${1%.log}.log" | head -1
+        permitted_line "$1"
         echo "[2026-11-20T10:00:00.000] Cog0  Sectors/cluster: 32"
         echo "[2026-11-20T10:00:00.000] Cog0  FORMAT SUCCESSFUL"
     } > "$STUB/fixtures/$2"
@@ -235,8 +252,16 @@ mkfmt ident_violet fmt_violet.log
 mkfmt ident_lerdisk fmt_lerdisk.log
 mkfmt ident_other fmt_other.log
 { echo "[2026-11-20T10:00:00.000] Cog0  Sectors/cluster: 32"; echo "[2026-11-20T10:00:00.000] Cog0  FORMAT SUCCESSFUL"; } > "$STUB/fixtures/fmt_nocid.log"
-# a format that failed after it named the card (the bench build prints the CID before it writes)
-{ grep -a 'REG-CID:' "$STUB/fixtures/ident_violet.log" | head -1; cat "$STUB/fixtures/format_fail.log"; } > "$STUB/fixtures/format_fail_cid.log"
+# a format that failed after it named the card and let it through (the bench build prints the CID before it writes)
+{ grep -a 'REG-CID:' "$STUB/fixtures/ident_violet.log" | head -1; permitted_line ident_violet; cat "$STUB/fixtures/format_fail.log"; } \
+    > "$STUB/fixtures/format_fail_cid.log"
+# a failed format whose REG-CID line is another card's, and one whose REG-CID line is damaged (15 bytes)
+{ grep -a 'REG-CID:' "$STUB/fixtures/ident_other.log" | head -1; cat "$STUB/fixtures/format_fail.log"; } > "$STUB/fixtures/format_fail_other.log"
+{ grep -a 'REG-CID:' "$STUB/fixtures/ident_violet.log" | head -1 | sed 's/ \$[0-9A-F][0-9A-F] *$//'; cat "$STUB/fixtures/format_fail.log"; } \
+    > "$STUB/fixtures/format_fail_damaged.log"
+# a successful format without the guard's line, and one whose guard holds another serial number
+grep -av 'FORMAT-PERMITTED' "$STUB/fixtures/fmt_violet.log" > "$STUB/fixtures/fmt_unguarded.log"
+sed 's/FORMAT-PERMITTED expect=\$0000_0F14/FORMAT-PERMITTED expect=$0000_01F4/' "$STUB/fixtures/fmt_violet.log" > "$STUB/fixtures/fmt_guard_other.log"
 # mkrefused <ident fixture or none> <reason> <out>: the bench build's refusal before its first write
 mkrefused() {
     {
@@ -270,7 +295,7 @@ sed 's/REG-CID: .*/REG-CID: $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0E $2F 
 # a near miss of that row (bytes 0-7 equal, another serial number, CRC-7 computed) under a text that names the same serial number
 mkfix ident_violet ident_near.log --psn 00000E30
 # a CID that carries $0000_0E2F in bytes 9-12 (one bit from that row's key: byte 0 changed) under an L1 that names
-# $0000_0F14: the table's never-format-psn rule, reported as FLOOR, refuses it before the distance is read
+# $0000_0F14: the table's never-format-psn rule, reported as FLOOR, refuses it before the near-miss distance is judged
 mkfix ident_violet ident_floor.log --cid-psn 00000E2F --set-byte 0=13
 # the CID's own serial number is not the one the text prints (a CRC-7 that checks): the join
 mkfix ident_lerdisk ident_join.log --cid-psn 000001F5
@@ -339,7 +364,7 @@ reset() {
     printf '0 census_yes.log\n' > "$STUB/default/SD_card_census"
     printf '0 load_ok.log\n' > "$STUB/default/SD_hs_load_arm"
     printf '0 cap_ok.log\n' > "$STUB/default/SD_capacity_check"
-    cp "$REAL_ROOT/DOCs/cards/CARD-STATE-NOTES.md" "$P/DOCs/cards/CARD-STATE-NOTES.md"
+    cp "$STUB/fixtures/CARD-STATE-NOTES.md" "$P/DOCs/cards/CARD-STATE-NOTES.md"
 }
 lerdisk() {   # the counterfeit $000001F4 is seated
     printf '0 ident_lerdisk.log\n' > "$STUB/default/SD_card_identify"
@@ -478,7 +503,7 @@ expect_eq "the underscore notation marks the card it names" "$RC" 20
 printf '\n$0000_0F14 is a fine card, nothing marks it\n' >> "$P/DOCs/cards/CARD-STATE.md"
 run --dry-run '$00000F14'
 expect_eq "a line that does not say never-format marks nothing" "$RC" 0
-cp "$REAL_ROOT/DOCs/cards/CARD-STATE.md" "$P/DOCs/cards/CARD-STATE.md"
+cp "$STUB/fixtures/CARD-STATE.md" "$P/DOCs/cards/CARD-STATE.md"
 
 # --- refusals before anything writes ----------------------------------------------------------
 reset
@@ -937,6 +962,42 @@ expect_eq "a format that fails twice on the card's side ends 11, not 30" "$RC" 1
 expect_has "the second failure is the formatter failing twice" "$(canary 00000F14)" "step 2: the formatter failed twice"
 expect_lacks "two failures on the card's side write nothing more" "$(calls)" "SD_RT_"
 expect_eq "two failures on the card's side: a seating, under <PSN>/" "$(tail -1 "$T/logs/catalog/00000F14/build.txt")" "visit_exit=11"
+# a failed format that names another card, or prints a damaged CID, stops the visit: it need not name the card, and it
+# names another one, so it is never retried
+reset
+queue SD_format_card "5 format_fail_other.log"
+run '$00000F14'
+expect_eq "a failed format whose REG-CID is another card's stops the visit with 30" "$RC" 30
+expect_has "a failed format that names another card is IDENTITY-CHANGED" "$(canary 00000F14)" "step 2: IDENTITY-CHANGED"
+expect_eq "a failed format that names another card is not retried" "$(calls)" "$IDN $FMT "
+reset
+queue SD_format_card "5 format_fail_damaged.log"
+run '$00000F14'
+expect_eq "a failed format whose REG-CID line is damaged stops the visit with 30" "$RC" 30
+expect_has "a failed format with a damaged CID is IDENTITY-UNKNOWN" "$(canary 00000F14)" "step 2: IDENTITY-UNKNOWN"
+expect_eq "a failed format with a damaged CID is not retried" "$(calls)" "$IDN $FMT "
+# the bench build's FORMAT-PERMITTED line for the visit's PSN is the evidence its write guard was compiled in
+reset
+queue SD_format_card "0 fmt_unguarded.log"
+run '$00000F14'
+expect_eq "a format that read the card and printed no FORMAT-PERMITTED line blocks the writes (11)" "$RC" 11
+expect_has "the missing guard line is a FORMAT-UNGUARDED canary" "$(canary 00000F14)" "step 2: FORMAT-UNGUARDED: the formatter read the card and printed no FORMAT-PERMITTED line"
+expect_eq "a format with no guard line: nothing more is written, the read-only steps run" "$(calls)" "$IDN $FMT $CEN $IDN "
+expect_has "the skipped writing steps name the missing guard" "$(grep '^3a	' "$T/logs/catalog/00000F14/steps.tsv")" "does not show its write guard"
+reset
+queue SD_format_card "0 fmt_guard_other.log"
+run '$00000F14'
+expect_eq "a FORMAT-PERMITTED line for another serial number blocks the writes (11)" "$RC" 11
+expect_has "the other serial number is named" "$(canary 00000F14)" "printed FORMAT-PERMITTED for 000001F4, not one for \$00000F14"
+expect_eq "a guard for another card: nothing more is written" "$(calls)" "$IDN $FMT $CEN $IDN "
+reset
+queue SD_RT_register_tests "5 suite_fail.log"
+queue SD_format_card "0 fmt_violet.log"
+queue SD_format_card "0 fmt_unguarded.log"       # the reformat's transcript has no guard line
+run '$00000F14'
+expect_eq "a mid-visit reformat with no guard line blocks the writes (11)" "$RC" 11
+expect_has "the reformat's missing guard is named" "$(canary 00000F14)" "step rf1: FORMAT-UNGUARDED"
+expect_lacks "no suite ran after the unguarded reformat" "$(calls | sed 's/.*SD_RT_register_tests//')" "SD_RT_"
 # a stuck line: the formatter printed the CID it read and refused it unread; the refusal, not a change of card
 reset
 queue SD_format_card "5 fmt_refused_stuck.log"
@@ -981,6 +1042,8 @@ expect_eq "a formatter that could not read the CID blocks the writes (11)" "$RC"
 expect_has "the unread refusal is recorded" "$(canary 00000F14)" "FORMAT-REFUSED reason=unread"
 expect_eq "an unread refusal is not retried; no writing step runs; the read-only steps do" "$(calls)" "$IDN $FMT $CEN $IDN "
 expect_lacks "an unread refusal is not an identity fault" "$(canary 00000F14)" "IDENTITY-UNKNOWN"
+expect_has "the writing steps skipped after a refusal say the formatter refused" "$(canary 00000F14)" "step 3a: skipped: the formatter refused the card (FORMAT-REFUSED reason=unread)"
+expect_lacks "a refusal is never recorded as a failed format" "$(cat "$T/logs/catalog/00000F14/steps.tsv")" "format failed"
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
 queue SD_format_card "0 fmt_violet.log"
@@ -1443,6 +1506,14 @@ reset
 printf '0 census_decline.log\n' > "$STUB/default/SD_card_census"
 run '$00000F14'
 expect_eq "a clean census that did not switch: step 5 is skipped by scope and the visit ends 0" "$RC" 0
+# a census that did not end clean cannot make the card SD_SPEC 0: its SCR is recorded, and step 5 is skipped by failure
+reset
+queue SD_card_census "5 census_spec0.log"
+run '$00000F14'
+expect_eq "a census that exited 5 with an SD_SPEC-0 SCR over a cold SD_SPEC 2: the visit ends 11, not 0" "$RC" 11
+expect_has "that census's step 5 skip is by failure" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "step 4 did not end clean (run_test.sh exit 5"
+expect_lacks "that census does not skip step 5 as an SD 1.0x card" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "SD 1.0x"
+expect_has "the SD_SPEC disagreement is still recorded" "$(canary 00000F14)" "SD_SPEC DISAGREEMENT"
 
 # --- an instrument that says BROKEN is a canary and the pass goes on ------------------------------------------------------
 reset
@@ -1630,7 +1701,9 @@ queue SD_RT_mount_tests "3 suite_hang.log"
 idq 6 "0 ident_violet.log"
 queue SD_card_identify "0 ident_ladder.log"      # the identify after the hang ran the ladder to recover the card
 run '$00000F14'
-expect_has "the rung that recovered the card after a hang is a CANARY naming the recovery identify" "$(canary 00000F14)" "step R1: recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2"
+expect_lacks "the ladder of the identify after a hang is the recovery it was run for, not a CANARY" "$(canary 00000F14)" "step R1: recovery ladder"
+expect_has "the rung that recovered the card after a hang is a NOTE naming the recovery identify" "$(cat "$(cdir 00000F14)/NOTES" 2>/dev/null)" "step R1: recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2"
+expect_eq "a hang the identify's ladder recovered: the visit ends 0" "$RC" 0
 
 # --- one definition of a census that ended clean ---------------------------------------------------------------------------
 reset
@@ -1652,13 +1725,29 @@ git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
 expect_eq "a marker file that changed during the visit refuses it before anything is written" "$RC" 20
 expect_has "the changed marker file is named" "$(canary 00000F14)" "MARKER-FILE-CHANGED: CARD-STATE.md"
 expect_eq "a changed marker file: nothing but the identify ran" "$(calls)" "$IDN "
+# a marker added after step 1 is found by the next write gate, before its write
+reset
+STUB_HOOK_AT=3 STUB_HOOK='printf "\nnever-format \$0000_0F14\n" >> "$SD/../DOCs/cards/CARD-STATE-NOTES.md"' run '$00000F14'
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
+expect_eq "a marker added during the visit refuses it at the next write gate (20)" "$RC" 20
+expect_has "the gate of 3a names the changed marker file" "$(canary 00000F14)" "step pre-3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
+expect_eq "a marker added during the visit: the suite after that gate never ran" "$(calls)" "$IDN $FMT $IDN "
+expect_eq "a marker added during the visit: the folder is under _refused/" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+reset
+queue SD_RT_mount_tests "3 suite_hang.log"
+idq 6 "0 ident_violet.log"
+STUB_HOOK_AT=13 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run '$00000F14'
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
+expect_eq "a marker file changed before the identify after a hang refuses the reformat (20)" "$RC" 20
+expect_has "the recovery identify names the changed marker file" "$(canary 00000F14)" "step R1: MARKER-FILE-CHANGED: CARD-STATE.md"
+expect_eq "a marker file changed before the recovery identify: no reformat" "$(calls)" "$HUNG_3E"
 
 # --- the md5s each step expects are read from the pinned table ----------------------------------------------------------
 reset
 sed "/SD_RT_mount_tests.bin/s/\`[0-9a-f]\{32\}\` |\$/\`00000000000000000000000000000000\` |/" "$T/catalog_md5_expected.md" > "$W/table.edited"
 expect_eq "the edited table differs from the committed one in one row" "$(diff "$T/catalog_md5_expected.md" "$W/table.edited" | grep -c '^>')" 1
 STUB_BO_HOOK_AT=SD_card_identify STUB_BO_HOOK="cp '$W/table.edited' \"\$SD/catalog_md5_expected.md\"" run '$00000F14'
-expect_eq "the tree's md5 table, edited during the pre-flight builds, changes nothing" "$(cat "$T/catalog_md5_expected.md" | grep -c '00000000000000000000000000000000')" 1
+expect_eq "the hook edited the tree's md5 table during the pre-flight builds" "$(cat "$T/catalog_md5_expected.md" | grep -c '00000000000000000000000000000000')" 1
 git -C "$P" checkout -q -- tools/catalog_md5_expected.md
 expect_eq "an md5 table edited during the pre-flight builds: the visit runs from the pinned copy" "$RC" 0
 expect_eq "an md5 table edited during the pre-flight builds: every step ran" "$(calls)" "$HAPPY"

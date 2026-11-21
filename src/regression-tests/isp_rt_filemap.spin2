@@ -77,20 +77,27 @@
 '' streamer mode, say) is still invisible; only a reader outside the driver (the host reading an
 '' image of the card) can see it.
 ''
-'' A READING CHANGES THE DRIVER'S DATA BUFFER. The driver's single-block raw read clears the tag
-'' of its data buffer (sec_in_buf), reads the sector from the card into that buffer and, when the
-'' read succeeds, tags the buffer with that sector (a failed read leaves it untagged). Whatever the
-'' buffer held before is gone: a later driver read of that same sector through the data buffer is
-'' served from it, now holding the card's bytes, and a read of any other data sector goes to the
-'' card. An oracle reading made between two driver calls therefore ends any staleness the data
-'' buffer held: a test that judges a driver read made after an oracle reading cannot see a
-'' stale-buffer defect left by the call before it. A test of a stale buffer makes the driver read
-'' first and reads with the oracle after. A test that needs the driver's next read of a sector to
-'' reach the card (to meet an armed read fault, or to be counted as a command) does not read that
-'' sector with the oracle in between. (The multi-block read leaves the tag alone. The oracle reads
-'' through it only in cardCheck(), because it replaces the driver's record of the last multi-block
-'' read and can turn CMD23 off for the session, both of which suites judge; a failure of either
-'' read path is recorded against a mounted volume alike.)
+'' A READING CHANGES THE DRIVER'S DATA BUFFER. For a read it sends to the card, the driver's
+'' single-block raw read clears the tag of its data buffer (sec_in_buf), reads the sector from
+'' the card into that buffer and, when the read succeeds, tags the buffer with that sector (a
+'' failed read leaves it untagged). Whatever the buffer held before is gone: a later driver read
+'' of that same sector through the data buffer is served from it, now holding the card's bytes,
+'' and a read of any other data sector goes to the card. A read the driver refuses before it
+'' reaches the card (a sector past the card's end, E_INVALID_PARAM, or no worker running,
+'' E_NOT_MOUNTED) leaves the buffer and its tag as they were. An oracle reading that reached the
+'' card, made between two driver calls, therefore ends any staleness the data buffer held: a test
+'' that judges a driver read made after such a reading cannot see a stale-buffer defect left by
+'' the call before it. A test of a stale buffer makes the driver read first and reads with the
+'' oracle after. EVERY ORACLE READING THE DRIVER DOES NOT REFUSE IS A CARD READ, of whatever
+'' sector: it meets or uses up a fault armed for the next transfer (a short clock, a streamer
+'' stall), is counted toward a fault armed for the nth read, and adds to any count of commands.
+'' A test that arms such a fault, or counts commands, makes no oracle reading between the arming
+'' (or the count's start) and the driver call it judges; a test that needs the driver's next read
+'' of a sector to reach the card does not read that sector with the oracle in between. (The
+'' multi-block read leaves the tag alone. The oracle reads through it only in cardCheck(),
+'' because it replaces the driver's record of the last multi-block read and can turn CMD23 off
+'' for the session, both of which suites judge; a failure of either read path is recorded against
+'' a mounted volume alike.)
 ''
 '' THE ORACLE READS THE CARD, NOT THE DRIVER'S BUFFERS. Data a write handle holds, a directory
 '' entry not yet published, and the FSInfo count are on the card only once the driver has
@@ -291,11 +298,11 @@ CON { kinds, faults, flags }
   ' made, or a loop that runs short, reports no failure of its own; the count does. Re-count them
   ' with any change to a check method. selfCheck(), by method: ckHarness 2, ckGeometry 8, ckFat 27, ckChain 29,
   ' ckData 35 (a loop of 11), ckPattern 24, ckScan 10, ckLookup 25, ckLfn 14, ckEntry 20, ckFree 15, ckZero 8,
-  ' ckLegacy 8, ckSnapshot 95, ckWrite 22, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
+  ' ckLegacy 8, ckSnapshot 97, ckWrite 22, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
   ' of 8), ckFsInfo 9 (a loop of 5, two trips making a second), ckCard 50 (loops of 3, 9 and 20),
   ' ckGeometryRefusals 60 (a loop of 24 making two), ckAltVolume 16, ckSaveRestore 62 (loops of 24 and 4).
   ' selfCheckLarge(): ckHarness 2 and ckLarge 8.
-  SELF_CHECK_EXPECTATIONS = 572
+  SELF_CHECK_EXPECTATIONS = 574
   SELF_CHECK_LARGE_EXPECTATIONS = 10
 
   ' Snapshot table: LONG [0] capacity, [1] rows held, [2] state, then per row: sector, CRC before, CRC after
@@ -1475,7 +1482,7 @@ PUB verifyFilePattern(firstClus, fileOffset, nBytes, salt) : badOffset, status |
 ''
 '' @param firstClus - The file's first cluster
 '' @param fileOffset - Where the stretch starts; unsigned, below $FFFF_FFFF
-'' @param nBytes - How many bytes; unsigned, 1 or more; the stretch's last byte must lie below $FFFF_FFFF, the last offset a file can hold being $FFFF_FFFE
+'' @param nBytes - How many bytes; unsigned, 0 or more (an empty stretch is answered with fileOffset, never -1); the stretch's last byte must lie below $FFFF_FFFF, the last offset a file can hold being $FFFF_FFFE
 '' @param salt - The salt it was written with
 '' @returns badOffset - -1 when every byte matches; else the file offset of the first byte that does not (fileOffset itself for an empty stretch, which is never -1); DIFF_UNKNOWN unless status is SUCCESS (never -1)
 '' @returns status - SUCCESS when the whole stretch was read; E_INVALID_PARAM for a stretch that starts at or reaches offset $FFFF_FFFF, an empty one included, where -1 would be both an offset and "every byte matches"; else as readFileBytes()
@@ -5226,15 +5233,16 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
 ' sectors must show it, in table order, against allow lists that match anywhere in the list.
 ' Then the allowance a MARK_ENTRY grants: FAT[1] alone, per FAT; and the cells snapExcuseCells()
 ' excuses, proved by the oracle against a before-copy that is the table's first reading, for one
-' verdict, with nothing else of the sector let change: in a FAT's first sector and in the sector
-' after it, in each FAT, with FAT[0] and FAT[1] never excused; and its refusals when every excuse
-' row is held and for a table a snapAdd() failed on.
+' verdict, with nothing else of the sector let change: in each FAT's first sector, where FAT[1]
+' passes by that FAT's own MARK_ENTRY (in FAT2's, not by FAT1's), and in each FAT's second sector,
+' with FAT[0] and FAT[1] never excused; and its refusals when every excuse row is held and for a
+' table a snapAdd() failed on.
 '
 ' @param pWork - Scratch: 512 bytes of before-copy, the table, the allow list, then 512 bytes of FAT before-copy, then the tables that hold every excuse row (240 bytes)
 ' @local pSnap - The table, 8 rows
 ' @local pBefore - The before-copy of sector 30, later of FAT1's second sector
 ' @local pAllow - The allow list, 8 entries; its last four also serve as the excused cell lists
-' @local pMark - The before-copy of FAT1's first sector, later of FAT2's second sector
+' @local pMark - The before-copy of FAT1's first sector, later of FAT2's first, then of FAT2's second sector
 ' @local idx - One of the tables that hold every excuse row
 ' @local pTab - That table
 ' @local sector - A FAT sector of it
@@ -5523,6 +5531,30 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     first := status
     status, nBad, diffOfs := snapUnexpected(pSnap, pAllow, 2)
     expect(first == sd.SUCCESS and excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 1 and status == sd.SUCCESS and nBad == 1 and diffOfs == SYN_FAT1, SC_SNAPSHOT)
+
+    ' Cells excused in FAT2's first sector: FAT2's cells 17 and 100 become FAT1's, and FAT2's FAT[1]
+    ' changes with them. FAT[1] there passes by FAT2's own MARK_ENTRY alone: FAT1's does not allow it
+    synthFatTouch := 0
+    snapInit(pSnap, 8)
+    status := snapAdd(pSnap, SYN_FAT2, 1)
+    if status == sd.SUCCESS
+        status := fatMarkSectorRead(1, pMark)
+    LONG[pAllow][4] := 17
+    LONG[pAllow][5] := 100
+    excStatus := snapExcuseCells(pSnap, SYN_FAT2, pMark, pAllow + 16, 2)                     ' cells 17 and 100
+    synthFatTouch := FT_FAT2_COPY | FT_FAT2_MARK
+    nChanged, changed := snapRecheck(pSnap)
+    LONG[pAllow][0] := MARK_ENTRY                           ' FAT1's mark alone
+    first := status
+    status, nBad, diffOfs := snapUnexpected(pSnap, pAllow, 1)
+    expect(first == sd.SUCCESS and excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 1 and status == sd.SUCCESS and nBad == 1 and diffOfs == SYN_FAT2, SC_SNAPSHOT)
+    excStatus := snapExcuseCells(pSnap, SYN_FAT2, pMark, pAllow + 16, 2)                     ' the same cells, for the next verdict
+    nChanged, changed := snapRecheck(pSnap)
+    LONG[pAllow][0] := MARK_ENTRY + 1                       ' FAT2's mark alone
+    status, nBad, first := snapUnexpected(pSnap, pAllow, 1)
+    expect(excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 1 and status == sd.SUCCESS and nBad == 0 and first == -1, SC_SNAPSHOT)
+    LONG[pAllow][0] := MARK_ENTRY                           ' both marks again, as the verdicts below expect
+    synthFatTouch := 0
 
     ' Cells excused in a FAT sector after the first, in each FAT: that sector's first cell is
     ' cluster 128's, so its cell 1 is cluster 129, a data cluster and no FAT[1]. The excused cell

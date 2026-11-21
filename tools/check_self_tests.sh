@@ -48,6 +48,8 @@ SELF_TESTS=(
     "python3 -I test_tx_verify.py"
     "bash test_catalog_pass.sh"
     "bash test_check_suite_audits.sh"
+    "bash test_run_apparatus_keys.sh"
+    "bash test_harvest_catalog.sh"
     "bash check_runner_verdicts.sh"
     "python3 -I gen_card_vectors.py --check"
     "python3 -I seed_fault.py --check"

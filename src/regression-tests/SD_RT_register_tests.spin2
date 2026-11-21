@@ -44,7 +44,7 @@
 ''
 '' What a card is known to be (its class, its data-CRC kind, its flags) comes from the card table,
 '' keyed by the CID read straight after the init. A limb whose expectation needs the table is NOT
-'' RUN for a card the table does not hold, or for a table value recorded as unknown; for any
+'' RUN for a card findCard() does not find, or for a table value recorded as unknown; for any
 '' other card it runs against the table's value. A CID that holds the key of a table card but whose
 '' byte 15 does not check is a misread of that card: the card is taken as the table's and the CID
 '' CRC-7 check is scored against it. A card whose whole CID equals a table card's is taken as that
@@ -57,20 +57,36 @@
 '' voltage window and an SDHC/SDXC card's SECTOR_SIZE of 7Fh are fields the specification fixes, and
 '' a register delivered out of place breaks them. A card that departs from the specification there
 '' fails them although the driver delivered what the card sent. For tests 5 and 12 that includes a
-'' card the table does not hold whose byte 15 is not the CRC-7 of its bytes 0-14 and is not $00:
-'' it is judged, and fails, whether or not the card computes a CRC-7 at all.
+'' card findCard() does not find (CARD_UNKNOWN) whose byte 15 is not the CRC-7 of its bytes 0-14
+'' and is not $00: it is judged, and fails, whether or not the card computes a CRC-7 at all.
 ''
 '' NO CATALOG CARD RUNS THE DUMMY-CRC LIMB, so the readCIDRaw() clause that the register CRC check
 '' is skipped on a card whose cardWarnings() carries CW_NO_DATA_CRC is asserted on no catalog card,
 '' the counterfeits whose init sets that flag included. The limb of test 18 that shows a corrupt
 '' register CRC is not refused on such a card runs only for a card the table records as sending a
-'' dummy data CRC, and no row of the table does: the table's dummy-CRC counterfeits store a byte 15
-'' their key does not give, so findCard() never finds them, and on them tests 18 to 20 and 27 are
-'' NOT RUN with the premise that the card is not in the table. The limb is not keyed on the
-'' driver's own CW_NO_DATA_CRC instead: whether a listed test runs, and what it counts, is the card
-'' table's or the card's to decide, never the answer of the driver under test. The driver offers
-'' no hook that sets CW_NO_DATA_CRC on a card that sends a real CRC, so the limb has no forced path
-'' either.
+'' dummy data CRC, and no row of the table does: the table's dummy-CRC counterfeits are rows that
+'' store a byte 15 their key does not give, so findCard() never finds them, and on them tests 18 to
+'' 20 and 27 are NOT RUN with the premise that findCard() did not find the card. The limb is not
+'' keyed on the driver's own CW_NO_DATA_CRC instead: which limb runs is the card table's to decide,
+'' never a flag or verdict the driver under test reports about the card. The driver offers no hook
+'' that sets CW_NO_DATA_CRC on a card that sends a real CRC, so the limb has no forced path either.
+''
+'' WHAT THE DELIVERED REGISTERS DECIDE. Three decisions read register bytes as the driver under
+'' test delivered them, because nothing else in the suite sees the card's registers; each is held
+'' by a check that a wrong delivery fails:
+''   - the card table is keyed by the CID read straight after the init. A CID delivered wrong is
+''     not found, or is found by its key alone and taken as that card misread, and test 12 then
+''     judges its byte 15 and fails it: a conforming CID's byte 14 holds the month, 1 to 12, so a
+''     CID read one byte late never carries the $00 that test 12 leaves unjudged in byte 15.
+''   - tests 5 and 12 are NOT RUN on a card findCard() does not find when the delivered byte 15
+''     is $00 and bytes 0-14 are not all one value. A CSD read one byte late, so that buffer byte
+''     i holds register byte i-1, lands there, since its byte 14 is commonly $00. Test 6 then
+''     fails it, as a version 2.0 CSD's NSAC (byte 2) is fixed to 00h and lands in the TRAN_SPEED
+''     byte, and test 4 fails it where the $FE token lands in byte 0 (CSD_STRUCTURE 3).
+''   - test 17's count, 2 or 1, follows the delivered CSD_STRUCTURE. Test 4 holds that field to
+''     the table's class where findCard() finds the card, and test 16 holds it against the OCR's
+''     CCS bit, which the init reads in a reply of its own (CMD58); the SECTOR_SIZE check runs on
+''     either count.
 ''
 '' THE REGISTER HOOKS. fetchDataRegisterOnce() sends CMD9, CMD10, CMD6, ACMD51 and ACMD13 outside
 '' the command path the R1 and silent-card hooks sit in, so two hooks of their own reach it:
@@ -184,7 +200,7 @@ CON
      ' The byte 15 the catalog's counterfeits that compute no register CRC-7 store in their CSD and
      ' CID: $00, which no computed byte 15 can be, since its stop bit is always 1. A card that
      ' computes none may store another byte, and is judged; this one is left unjudged, and only on
-     ' a card the table does not hold whose bytes 0-14 are not all one value
+     ' a card findCard() does not find (CARD_UNKNOWN) whose bytes 0-14 are not all one value
      NONCOMPUTED_CRC7_BYTE  = $00
 
      ' The attempts a register read makes: readCIDRaw() documents up to MAX_REG_CRC_ATTEMPTS in
@@ -354,8 +370,8 @@ DAT { suite declaration }
 
 ' The tests whose run depends on the card or the build, by number. Each may be marked NOT RUN,
 ' and is held to its own declared check count when it runs:
-'    5  The CSD's CRC-7 (2 checks; NOT RUN only for a card the table does not hold whose byte 15
-'       is $00, the byte the catalog's counterfeits that compute no register CRC-7 store, and
+'    5  The CSD's CRC-7 (2 checks; NOT RUN only for a card findCard() does not find whose byte
+'       15 is $00, the byte the catalog's counterfeits that compute no register CRC-7 store, and
 '       whose bytes 0-14 are not all one value): NOT RUN waits on card-known
 '   12  The CID's CRC-7 (the same; 2 checks): card-known
 '   13  The flags the card table records for the card (each check waits on its own column, so 1 to
@@ -363,9 +379,9 @@ DAT { suite declaration }
 '       table row with a command-CRC answer always runs at least that check, so this entry is
 '       never one the host can judge from the card line; it names the column the NOT RUN is for
 '   17  The erase block against the CSD (2 checks when CSD_STRUCTURE is 1, CSD Version 2.0;
-'       else 1): the count
-'       follows the CSD the card delivers and no table column, and the test is never NOT RUN; its
-'       entry names card-known, the card's own code, because the card's class decides the count
+'       else 1): the count follows the CSD as delivered and no table column, and the test is
+'       never NOT RUN; its entry names card-known, the card's own code, because the card's class
+'       decides the count
 '   18  The corrupt-CRC register reads (the card table's data-CRC kind: 14 checks for a real
 '       one, 4 for a dummy one, or NOT RUN)
 '   19  The register reads that recover from one corrupt CRC (20 checks, or NOT RUN)
@@ -597,7 +613,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' Test: CSD_STRUCTURE is the value for the card's class. For a card the table holds, the
     ' class is the table's, so the field must be exactly 0 (SDSC) or exactly 1 (SDHC/SDXC): a
     ' CSD read one bit or one byte out of place, or an SDHC card reporting structure 0, fails it.
-    ' For a card the table does not hold, only the two defined values are allowed (2 and 3 are
+    ' For a card findCard() does not find, only the two defined values are allowed (2 and 3 are
     ' reserved), so a CSD of $FF bytes (structure 3) fails it. A CSD that was never read fails it
     ' outright: the zero it would then read as is the SDSC value.
     utils.startTest(@"CSD_STRUCTURE is the card table's value for its class (0 or 1 when the table does not hold the card)")
@@ -608,7 +624,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
         elseif cardCls == cards.CLASS_SDHC OR cardCls == cards.CLASS_SDXC
             utils.evaluateSingleValue(csdVer, @"CSD_STRUCTURE of a card the table records as SDHC/SDXC", CSD_STRUCTURE_SDHC_SDXC)
         else
-            utils.evaluateRange(csdVer, @"CSD_STRUCTURE (card not in the card table: 0 or 1)", CSD_STRUCTURE_SDSC, CSD_STRUCTURE_SDHC_SDXC)
+            utils.evaluateRange(csdVer, @"CSD_STRUCTURE (card not found in the card table: 0 or 1)", CSD_STRUCTURE_SDSC, CSD_STRUCTURE_SDHC_SDXC)
     else
         utils.evaluateBool(false, @"CSD_STRUCTURE (CSD was never read)", true)
 
@@ -619,7 +635,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' Test: TRAN_SPEED is $32 (byte 3 of CSD). The card is in default speed mode here, where the
     ' field "shall be always" $32 = 25 MHz; $5A is the high-speed mode value. This judges the
     ' card's conformance as well as the delivery of byte 3, and it is the one content check of
-    ' this byte on a card the table does not hold.
+    ' this byte on a card findCard() does not find.
     utils.startTest(@"TRAN_SPEED is $32 in default speed mode")
     if bCsdOk
         utils.evaluateSingleValueHex(csdBuf[3], @"TRAN_SPEED byte", TRAN_SPEED_DEFAULT)
@@ -732,13 +748,16 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.showSubTestResults()
 
     ' Test: the CID's byte 15 is the CRC-7 of its bytes 0-14, with the stop bit set. This and the
-    ' MID check above are what catch a CID delivered out of place. A CID of a card the table
-    ' holds must check, and so must a CID of a card the table does not hold, except where its
-    ' byte 15 is $00 and its bytes 0-14 are not all one value: $00 is the byte the catalog's
+    ' MID check above are what catch a CID delivered out of place. A CID of a card findCard()
+    ' finds must check, and so must a CID of a card it does not find (CARD_UNKNOWN), except where
+    ' its byte 15 is $00 and its bytes 0-14 are not all one value: $00 is the byte the catalog's
     ' counterfeits that compute no register CRC-7 store, so whether such a card computes one at all
-    ' is unknown, and the test is NOT RUN there with the two bytes printed. A CID whose bytes 0-14
-    ' are all one value is what a floating or stuck line, or a buffer cleared and never written,
-    ' holds, never a card's identity; it is judged, and an all-zero one fails the stop-bit check.
+    ' is unknown, and the test is NOT RUN there with the two bytes printed. A conforming CID's byte
+    ' 14 holds the month, 1 to 12, so a CID read one byte late is judged. A CID whose bytes 0-14
+    ' are one value and whose byte 15 is $00, a register the driver zeroed and returned with
+    ' SUCCESS, is judged rather than NOT RUN, and fails the stop-bit check. An all-$FF CID passes
+    ' this test, since fifteen $FF bytes give byte 15 $FF; test 11's MID check catches it unless
+    ' the init's own CID read, which getManufacturerID() keeps, was delivered the same way.
     utils.startTest(@"CID byte 15 is the CRC-7 of bytes 0-14, stop bit set")
     registerCrc7(@cidBuf, bCidOk, cardIdx, @"CID")
 
@@ -842,10 +861,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' corrupt attempt is retried, and a failed CSD read fails cardSizeSectors(); on one it records
     ' as sending a dummy CRC, the corrupt CRC is not checked and the read succeeds (test 18), and
     ' the retry and exhaustion limbs have nothing to retry (tests 19 and 20 are NOT RUN). Only a
-    ' card the table does not hold, or whose data-CRC kind it records as unknown, marks all three
-    ' NOT RUN for lack of the kind. No row of the table records a dummy kind, so no catalog card
-    ' runs the dummy limb: a dummy-CRC card the table does not find is NOT RUN here as an unknown
-    ' card (the file header says why).
+    ' card findCard() does not find, or whose data-CRC kind the table records as unknown, marks
+    ' all three NOT RUN for lack of the kind. No row of the table records a dummy kind, so no
+    ' catalog card runs the dummy limb: a dummy-CRC card the table does not find is NOT RUN here
+    ' as an unknown card (the file header says why).
     utils.startTestGroup(@"Register Read Failure Limbs")
 
 #ifdef REG_HOOKS
@@ -1065,7 +1084,7 @@ PRI notRunDataCrc(cardIdx, expDataCrc)
 
     utils.noteValue(@"  premise: the card table's data-CRC answer for this card = %s", cards.expectText(expDataCrc))
     if cardIdx == cards.CARD_UNKNOWN
-        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not in the card table (unknown CID): whether it sends a real data CRC is unknown")
+        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not found in the card table (CARD_UNKNOWN): whether it sends a real data CRC is unknown")
     elseif cards.isNo(expDataCrc)
         utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table records a dummy data CRC: the driver skips the register CRC, so there is no corrupt CRC to retry or exhaust")
     else
@@ -1613,16 +1632,22 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
 PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual, bOneValue, idx
 ' The checks of the open test: a 16-byte register (CSD or CID) carries in byte 15 the CRC-7 of its
 ' bytes 0-14 in bits 7:1, and a stop bit of 1 in bit 0 (Physical Layer 4.5, 5.2, 5.3). The CRC-7
-' is computed here (ids.crc7()), not taken from the driver. A register delivered one byte out of place,
-' or with any of its 120 covered bits changed, fails the first check; a byte 15 of $00 fails the
-' stop-bit check, and the first check too unless the CRC-7 is 0. A register that was never read
-' fails. Byte 15 and the CRC-7 are printed for every card. For a card the table does not hold the
-' test is NOT RUN only when byte 15 is NONCOMPUTED_CRC7_BYTE ($00), the byte the catalog's
-' counterfeits that compute no register CRC-7 store, and bytes 0-14 are not all one value, because
-' whether such a card computes one at all is unknown. Any other byte 15 is judged, so a register
-' delivered wrong on such a card fails, and so is a register whose bytes 0-14 are all one value,
-' which is what a floating or stuck line, or a buffer cleared and never written, holds and never a
-' card's register: an all-zero one fails the stop-bit check.
+' is computed here (ids.crc7()), not taken from the driver. A register judged here that was
+' delivered one byte out of place, or with any of its 120 covered bits changed, fails the first
+' check; a byte 15 of $00 fails the stop-bit check, and the first check too unless the CRC-7 is 0.
+' A register that was never read fails. Byte 15 and the CRC-7 are printed for every card. For a
+' card findCard() does not find (CARD_UNKNOWN) the test is NOT RUN only when byte 15 is
+' NONCOMPUTED_CRC7_BYTE ($00), the byte the catalog's counterfeits that compute no register CRC-7
+' store, and bytes 0-14 are not all one value, because whether such a card computes one at all is
+' unknown. Any other byte 15 is judged, so a register delivered wrong on such a card fails. A
+' register shifted so that a $00 lands in byte 15 is NOT RUN here, not failed: a CSD read one byte
+' late is that case, since its byte 14 is commonly $00, and tests 6 and 4 catch that shift (the
+' file header says how); a conforming CID's byte 14 holds the month, 1 to 12, so a CID shifted the
+' same way is judged. A register whose bytes 0-14 are one value and whose byte 15 is $00, one the
+' driver zeroed and returned with SUCCESS, is judged rather than NOT RUN, and fails the stop-bit
+' check. An all-$FF register passes, since fifteen $FF bytes give byte 15 $FF; test 4 catches it in
+' the CSD (CSD_STRUCTURE 3), and test 11's MID check in the CID where the init's own CID read was
+' delivered right.
 '
 ' @param pReg - Pointer to the 16 register bytes, as read
 ' @param bReadOk - TRUE when the read that filled them succeeded
@@ -1648,7 +1673,7 @@ PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual, bOneValue, i
             bOneValue := false
             quit
     if cardIdx == cards.CARD_UNKNOWN AND actual == NONCOMPUTED_CRC7_BYTE AND NOT bOneValue
-        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID) and its byte 15 is $00, the byte the catalog's counterfeits that compute no register CRC-7 store: whether it computes one is unknown")
+        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not found in the card table (CARD_UNKNOWN) and its byte 15 is $00, the byte the catalog's counterfeits that compute no register CRC-7 store: whether it computes one is unknown")
         return
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValueHex(actual >> 1, @"byte 15 bits 7:1 equal the CRC-7 of bytes 0-14", computed)

@@ -31,23 +31,31 @@
      - The utility declares the driver's own object, so a program that also uses the driver
        shares one worker with it (see the driver's start()).
      - A program that declares the driver itself (micro_sd_fat32_fs) as well as this utility
-       must define SD_INCLUDE_RAW and SD_INCLUDE_HEALTH in its top-level file. The driver image
-       the two share is then built with the top-level set, and without those two the program
-       does not compile. A program that declares only this utility gets them from the utility.
-       Defining SD_INCLUDE_REGISTERS in the top-level file makes the format read the card's CID
-       and print it as a REG-CID line before the first write (SD_format_card does).
+       must export SD_INCLUDE_RAW and SD_INCLUDE_HEALTH from its top-level file with
+       #pragma exportdef (DOCs/CONDITIONAL-COMPILATION-GUIDE.md gives the form each compiler
+       needs). The driver image the two share is then built with the top-level set, and
+       without those two the program does not compile. A program that declares only this
+       utility gets them from the utility.
+     - Exporting SD_INCLUDE_REGISTERS from the top-level file the same way makes the format
+       read the card's CID and print it as a REG-CID line before the first write
+       (SD_format_card does). Under pnut-ts and FlexSpin a #define alone stays in the file
+       that holds it and reaches neither this utility nor the driver: the format then prints
+       no REG-CID line, no error says so, and the transcript does not name the card.
      - The utility does not check which card is seated. It formats whatever card answers. The
        one exception is a bench build, below.
 
    BENCH BUILD (-D FORMAT_EXPECT_CID). A build that defines FORMAT_EXPECT_CID, together with
    the serial number of the one card it may format as eight FORMAT_PSN_<position>_<hex digit>
    symbols, refuses before its first write when the card's CID could not be read or its bytes
-   0-14 read all equal (a stuck line), when the card is the never-format card $0000_0E2F or a
-   misread of it, or when the card's serial number is not the one the build was given. A card
-   it lets through is named by a "FORMAT-PERMITTED expect=$XXXX_XXXX" line, so a transcript
-   shows that the refusal was compiled in and for which serial number. It needs
-   SD_INCLUDE_REGISTERS, and it is for the project's own test runners; a user's build never
-   defines it. The rule and the lines it prints are at cardPermitted() and cardRefusal().
+   0-14 read all equal (a stuck line), when the regression suites' card table
+   (src/regression-tests/isp_rt_cards.spin2) refuses the card, as it does the never-format
+   card $0000_0E2F and a misread of it, or when the card's serial number is not the one the
+   build was given. A card it lets through is named by a "FORMAT-PERMITTED expect=$XXXX_XXXX"
+   line, so a transcript shows that the refusal was compiled in and for which serial number.
+   It needs SD_INCLUDE_REGISTERS and the card table, which the project's test runner
+   (tools/run_test.sh) puts on the include path; it is for the project's own test runners,
+   and a user's build never defines it. The rule and the lines it prints are at
+   cardPermitted() and cardRefusal().
 }
 
 CON
@@ -153,7 +161,7 @@ CON
 
 ' The driver features this object calls. In a program that declares only this object, these
 ' reach the driver it declares. A program that declares the driver itself as well
-' builds the image the two share with its top-level set, which must then hold SD_INCLUDE_RAW
+' builds the image the two share with its top-level set, which must then export SD_INCLUDE_RAW
 ' and SD_INCLUDE_HEALTH (see PRECONDITIONS).
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -1163,23 +1171,6 @@ CON
 #endif
     EXPECT_PSN = (EXPECT_PSN_D0 << 28) | (EXPECT_PSN_D1 << 24) | (EXPECT_PSN_D2 << 20) | (EXPECT_PSN_D3 << 16) | (EXPECT_PSN_D4 << 12) | (EXPECT_PSN_D5 << 8) | (EXPECT_PSN_D6 << 4) | EXPECT_PSN_D7
 
-    ' The never-format card: its serial number, the CID bytes that hold a serial number, the
-    ' bytes the near-miss distance is counted over (0-14, all but the CRC byte), and the
-    ' distance at or below which a CID is a misread of that card's.
-    ' THESE ARE A COPY, and nothing compares this copy with the others. The serial number and
-    ' NEAR_MISS_BITS are also held by src/regression-tests/isp_rt_cards.spin2 (NEAR_MISS_BITS
-    ' and the never-format row of its table) and tools/card_gate.py (NEAR_MISS_BITS and
-    ' FLOOR_PSN); tools/test_card_gate.py holds those two files' NEAR_MISS_BITS equal. The
-    ' serial number alone is also tools/catalog_generate.py's NEVER_FORMAT_FLOOR and
-    ' tools/catalog_pass.sh's PSN floor. The shipped utility cannot take them from
-    ' isp_rt_cards.spin2: that object is the regression suites' card table, outside the
-    ' utility's include path, and its key is a table row rather than a constant. A change to
-    ' any holder is made in every one, and in neverFormatKey below.
-    NEVER_FORMAT_PSN    = $0000_0E2F
-    CID_PSN_AT          = 9
-    CID_KEY_BYTES       = 15
-    NEAR_MISS_BITS      = 5
-
     ' cardRefusal()'s answers
     CARD_PERMITTED      = 0
     CARD_UNREAD         = 1           ' FORMAT-REFUSED reason=unread
@@ -1191,6 +1182,13 @@ OBJ
 
     sd   : "micro_sd_fat32_fs"           ' SD card driver (smart pins + streamer)
     fifo : "isp_string_fifo"            ' FIFO for cog-based output
+#ifdef FORMAT_EXPECT_CID
+    ' The bench build only: the regression suites' card table, whose write gate is the bench
+    ' build's never-format rule (cardRefusal()). The project's test runner, tools/run_test.sh,
+    ' which makes every bench build, puts src/regression-tests on the include path, where this
+    ' object is. A user's build never compiles this line.
+    cards : "isp_rt_cards"
+#endif
 
 VAR
 
@@ -1867,48 +1865,43 @@ PRI cardPermitted(cidStatus) : bPermitted | reason
                     say(@"ERROR: this bench build writes no card whose CID reads as a stuck line (bytes 0-14 equal)")
             CARD_NEVER_FORMAT:
                 say(@"FORMAT-REFUSED reason=never-format")
-                say(@"ERROR: this card is $0000_0E2F, or a misread of it, which is never formatted")
+                sayFmt1(@"ERROR: the card table's write gate refuses this card (%s): it is never written", cards.refusalToken(@cidBuf))
             other:
                 say(@"FORMAT-REFUSED reason=wrong-card")
                 sayFmt2(@"ERROR: the card's serial number is %x; this bench build formats only %x", cidPsn(), EXPECT_PSN)
 
-PRI cardRefusal(cidStatus) : reason | idx, bStuck, bits
+PRI cardRefusal(cidStatus) : reason | idx, bStuck
 ' The bench build's rule (FORMAT_EXPECT_CID): which card it may not write, by the CID read
 ' before the first write. The refusals, in the order the rules are tried, with the word the
 ' FORMAT-REFUSED line gives each:
 '   unread       the read failed, or bytes 0-14 are all equal (a zeroed buffer is a read that
 '                never happened; any other run of one value is a floating or stuck line)
-'   never-format the serial number, bytes 9-12, is $0000_0E2F; or bytes 0-14 are that card's,
-'                or differ from its in NEAR_MISS_BITS bits or fewer, a misread of it. This is
-'                the card table's rule for its never-format row (never-format-row,
-'                never-format-psn and near-miss there, and tools/card_gate.py's), carried for
-'                that one card; a card the table later marks never-format needs its own key
-'                here as well
+'   never-format the card table's write gate refuses the CID: isp_rt_cards refusalToken()
+'                names a rule (THE WRITE GATE in that object). That is the never-format card
+'                $0000_0E2F by its key or its serial number, a misread of it within the
+'                table's NEAR_MISS_BITS, and every other rule the table holds: a failed CRC-7,
+'                a manufacturer ID of $00 or $FF, a near miss by model, or a table that
+'                cannot be trusted. The ERROR line names the table's word. A card the table
+'                marks never-format is refused here as soon as its row is in the table.
 '   wrong-card   the serial number is not EXPECT_PSN, the one the build was given
-' The table's other rules (the CRC-7, the manufacturer ID and a near miss by model) are not
-' carried: they need the table's MAY_FORMAT rows, which the shipped utility cannot declare, and
-' the host's card gate has judged the card before the run.
 '
 ' @param cidStatus - The driver's status for the CID read
 ' @returns reason - CARD_PERMITTED when the card may be written, else CARD_UNREAD,
 '                   CARD_NEVER_FORMAT or CARD_WRONG
 ' @local idx - The CID byte being compared
 ' @local bStuck - TRUE while every byte of 0-14 equals byte 0
-' @local bits - The bits in which bytes 0-14 differ from the never-format card's
 
     reason := CARD_UNREAD
     if cidStatus <> sd.SUCCESS
         return
     bStuck := true
-    bits := 0
-    repeat idx from 0 to CID_KEY_BYTES - 1
+    repeat idx from 0 to cards.CID_KEY_BYTES - 1
         if cidBuf[idx] <> cidBuf[0]
             bStuck := false
-        bits += ones (cidBuf[idx] ^ neverFormatKey[idx])
     if bStuck
         return
     reason := CARD_NEVER_FORMAT
-    if cidPsn() == NEVER_FORMAT_PSN or bits <= NEAR_MISS_BITS
+    if cards.refusalToken(@cidBuf) <> 0
         return
     reason := CARD_WRONG
     if cidPsn() <> EXPECT_PSN
@@ -1920,17 +1913,7 @@ PRI cidPsn() : psn
 '
 ' @returns psn - The serial number
 
-    psn := (cidBuf[CID_PSN_AT] << 24) | (cidBuf[CID_PSN_AT + 1] << 16) | (cidBuf[CID_PSN_AT + 2] << 8) | cidBuf[CID_PSN_AT + 3]
-
-DAT { the bench build's never-format card }
-
-' CID bytes 0-14 of $0000_0E2F, the card that is never formatted. A COPY, which nothing
-' compares with the others: the same 15 bytes are the key of the never-format row in
-' src/regression-tests/isp_rt_cards.spin2 (which tools/card_gate.py reads) and E2F_KEY in
-' tools/test_card_gate.py, and the near-miss vectors of
-' src/regression-tests/apparatus/RT_apparatus_helpers.spin2 are built from them. A change is
-' made in every holder, and in NEVER_FORMAT_PSN and NEAR_MISS_BITS above.
-neverFormatKey  BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76
+    psn := (cidBuf[cards.CID_PSN] << 24) | (cidBuf[cards.CID_PSN + 1] << 16) | (cidBuf[cards.CID_PSN + 2] << 8) | cidBuf[cards.CID_PSN + 3]
 
 #endif
 

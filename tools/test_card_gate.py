@@ -627,6 +627,21 @@ class CardGate(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("MID-MATCH", out)
 
+    def test_a_manufacturer_id_of_00_is_judged_by_its_cid_and_not_by_mid_match(self):
+        # a card whose manufacturer ID is $00 shows mid_match=1 whether or not init read its CID (the driver holds 0 then),
+        # so its identity rests on this read's CID: the catalog's Gigastone $0000_03FB is permitted by its exact row, and
+        # a CID one bit from it, its CRC-7 computed again, is refused for its manufacturer ID
+        gigastone = "$00 $34 $32 $53 $44 $31 $36 $47 $20 $00 $00 $03 $FB $01 $92 $D5"
+        code, out = self.gate(self.identify_log(gigastone), "--step1", "--expect-psn", "000003FB")
+        self.assertEqual(code, 0, out)
+        self.assertIn("MAY_FORMAT", out)
+        near = [int(t[1:], 16) for t in gigastone.split()]
+        near[14] ^= 0x01
+        near[15] = (CG.cg.crc7(near[:15]) << 1) | 1
+        code, out = self.gate(self.identify_log(" ".join("$%02X" % v for v in near)), "--step1", "--expect-psn", "000003FB")
+        self.assertEqual(code, 1, out)
+        self.assertIn("manufacturer ID $00", out)
+
     def test_step1_without_an_id_read_line_names_what_it_does_not_state(self):
         code, out = self.gate(self.step1_text(drop="ID-READ:"), "--step1")
         self.assertEqual(code, 2, out)

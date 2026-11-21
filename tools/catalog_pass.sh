@@ -35,7 +35,8 @@
 #   2   format                   SD_format_card's bench build (-D FORMAT_EXPECT_CID and the visit's PSN as eight
 #                                -D FORMAT_PSN_<pos>_<hex digit>): it prints the card's REG-CID, and refuses before its
 #                                first write (FORMAT-REFUSED reason=unread|never-format|wrong-card) when the CID is
-#                                unread, the never-format card or a misread of it, or carries another serial number
+#                                unread, the never-format card or a misread of it, or carries another serial number;
+#                                a card it lets through it names by "FORMAT-PERMITTED expect=$XXXX_XXXX"
 #   3a-e crc_validation register multiblock raw_sector mount     (writing)
 #   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends) and
 #                                -D SD_DBG_HSPEED (without it the driver's high-speed stage lines are absent and a
@@ -76,7 +77,14 @@
 #   A format step's exit 5 with FORMAT SUCCESSFUL in its transcript is the vehicle, not a canary.
 #   A format that failed on the card's side (no FORMAT SUCCESSFUL, no FORMAT-REFUSED line: the formatter could not
 #   initialize the card, or failed after it named it) is a CANARY and is retried once behind its own write gate; a second
-#   failure blocks every later write (exit 11). Only run_test.sh exit 1, 2, 64 or an undefined code stops the visit.
+#   failure blocks every later write (exit 11). Of a failed format, run_test.sh exit 1, 2, 64 or an undefined code stops
+#   the visit by its exit; a transcript that names another card or prints a damaged CID, one the transcript checks
+#   refuse, and a checker that cannot read its facts stop it as below (exit 30).
+#   Every format transcript that shows the formatter read the card (a REG-CID or CID-READ line, or FORMAT SUCCESSFUL)
+#   and is not a refusal must carry the bench build's "FORMAT-PERMITTED expect=$XXXX_XXXX" line with the visit's PSN:
+#   only a build with the second write guard compiled in prints it. A transcript without it, or with another serial
+#   number, is a CANARY (FORMAT-UNGUARDED) and blocks every later write (exit 11). A formatter that could not
+#   initialize the card stops before that guard, and is retried as above.
 #   A format transcript with a FORMAT-REFUSED line wrote nothing and is never retried: reason=unread blocks every later
 #   write (exit 11); never-format, wrong-card or any other word ends the visit (exit 20). The refusal's REG-CID, when it
 #   printed one (a stuck line reads a CID whose bytes are all equal), is compared with step 1's and the comparison is
@@ -95,7 +103,8 @@
 #               SD_SPEC >= 1 is asked, and its load arm runs when the census's facts say it switched and verified
 #               (hs_verified=1), whether or not the census then ended clean. Step 5 is skipped by scope only when the
 #               census ended clean (exit 0, 'instrument ok', answers=1) and did not switch; a census that did not end
-#               clean and does not show a verified switch skips step 5 by failure
+#               clean and does not show a verified switch skips step 5 by failure. Only a census that ended clean can
+#               make the card SD_SPEC 0 (no CMD6): an SD_SPEC another census prints is recorded, never acted on
 #   dummy-CRC   (the table's flag and the cold identify's warnings bit $04 together: catalog_generate.py check-step decides it
 #               from the cold transcript) steps 3 and 6 run. The named data-CRC tests of 3b (register) and 3e (mount)
 #               that fail are written to PREMISE-INVALID; every other failure, in every suite, 3a included (it classifies
@@ -111,20 +120,23 @@
 #   10  the card stopped answering: its remaining steps were skipped and recorded (the next swap is its power cycle).
 #       Also: no answer at step 1, an identify before a write that is not an answer, a closing identify (step 7) that
 #       does not answer, and a --census-only census hang after which the card does not answer
-#   11  NOT PUT THROUGH EVERY STEP: some step was skipped by failure, not by scope (the formatter failed twice or
-#       refused the card unread, a reformat could not be done, step 5 skipped because the census did not end clean);
+#   11  NOT PUT THROUGH EVERY STEP: some step was skipped by failure, not by scope (the formatter failed twice,
+#       refused the card unread or printed no FORMAT-PERMITTED line for the visit's PSN, a reformat could not be done,
+#       step 5 skipped because the census did not end clean);
 #       the skips are in steps.tsv and the CANARY file, and the final line says whether the writes were blocked. Also: a
 #       --census-only visit whose census did not end clean (exit 3 with a card that answers afterwards, 4, 5, no
 #       'instrument ok', or no answers=1)
 #   12  PARTIAL BY SCOPE: a conditional card without --confirm-conditional got step 1 only. It is not a seating
 #   20  refused before anything wrote: bad PSN, never-format PSN, a never-format marker file missing, card not in scope,
 #       PSN mismatch, build pin failed, judging code or table dirty, the card gate, or a step-1 transcript that is not
-#       a whole identify. Also: the formatter's own refusal (never-format, wrong-card), after which nothing more is
-#       written
+#       a whole identify. Also: a never-format marker file that changed during the visit (MARKER-FILE-CHANGED, found at
+#       step 1 or at any later write gate, before that gate's write), and the formatter's own refusal (never-format,
+#       wrong-card), after which nothing more is written
 #   30  infrastructure fault (run_test.sh exit 1, 2, 64 or any code lib_verdict.sh does not define, a binary's md5
 #       moved, a judging file that changed during the visit, a checker that failed where its facts decide the next
 #       step, a transcript that is another step's, one with no CLOCK line, one that names another card, one that must
-#       name the card and does not, or a write gate's CID that the card gate refuses): the visit stops
+#       name the card and does not, or a write gate's CID that the card gate refuses): the visit stops. Also: a visit
+#       folder that could not be moved to where its end belongs (it is left at _work-..., and its records say 30)
 #   64  usage error (a malformed PSN, an unknown option, a second PSN, an option without its value, the script outside
 #       tools/)
 #
@@ -148,9 +160,10 @@
 # .claude/baton-flip.conf, which declares the source scope and is not tracked, is recorded by its hash. The active
 # CATALOG_EXPECT and CATALOG_CARDS_DIR paths are recorded, and either one set is a CANARY.
 # THE NEVER-FORMAT MARKER FILES (CARD-STATE.md and CARD-STATE-NOTES.md in the card-state directory) are read live, as
-# the safer reading (a marker added during the visit still refuses the card), and are recorded in build.txt by their
-# hash and state (pin-info lines). Their hashes are taken again before step 1's marker check: a file that changed
-# since then refuses the visit before anything is written.
+# the safer reading, and are recorded in build.txt by their hash and state (pin-info lines). Their hashes are taken again
+# before step 1's marker check and at every later write gate (whole_answer): a file that changed since build.txt recorded
+# it refuses the visit (MARKER-FILE-CHANGED, exit 20) before that gate's write, so a marker added during the visit still
+# refuses the card before anything more is written.
 # THE VISIT RUNS WHAT IT PINNED. card_gate.py, catalog_generate.py, the expectation table, the card table and the md5
 # table are copied into the work folder's pinned/ (as a tools/ and src/ tree) and every check after the pins runs those
 # copies, whose hashes must equal the pins: the md5 each step expects is read from the pinned table, so an edit to the
@@ -403,7 +416,7 @@ pinned_hash() {   # pinned_hash <path>: the hash pin_tools recorded for it, empt
     printf '%s\n' "$PIN_TABLE" | awk -v p="$1" '{ h = $1; sub(/^[^ ]* /, ""); if ($0 == p) { print h; exit } }'
 }
 # The never-format marker files: recorded by hash and state (pin-info, not judged: they are read live), and held to
-# those hashes before step 1's marker check.
+# those hashes before step 1's marker check and at every later write gate.
 MARKER_PINS=""
 marker_files() { printf '%s\n' "$CARDS_DIR/CARD-STATE.md" "$CARDS_DIR/CARD-STATE-NOTES.md"; }
 marker_pin_info() {   # prints a pin-info line per marker file and sets MARKER_PINS ("<hash> <path>" per line)
@@ -879,6 +892,7 @@ say "  every binary built once by run_test.sh --build-only; md5s match the table
 # Running one step
 # ---------------------------------------------------------------------------------------------
 STEP_EXIT=0; STEP_LOG=""; STEP_SECS=0; STEP_FACTS=""; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
+BLOCKED_WHY="the writes are blocked"     # what blocked them, the note of every writing step skipped for it
 INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
 GATED=0         # 1 only straight after an identify that passed the write gate: the next run_step clears it
 COLD_LOG=""; CENSUS_LOG=""; COLD_PSN=""
@@ -973,6 +987,18 @@ identity_against_cold() {   # identity_against_cold <id> <program key>
 format_refusal() {
     sed -E 's/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+\][[:space:]]?//; s/^\.?Cog[0-7][[:space:]]+//; s/^[[:space:]]+//' "$1" 2>/dev/null \
         | tr -d '\r' | sed -n 's/^FORMAT-REFUSED reason=\([^[:space:]]*\).*/\1/p' | head -1
+}
+# format_permitted <log>: the serial numbers of the formatter's "FORMAT-PERMITTED expect=$XXXX_XXXX" lines, as eight
+# hex digits, one per line, each once (empty when it printed none). Read as format_refusal reads its line.
+format_permitted() {
+    sed -E 's/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+\][[:space:]]?//; s/^\.?Cog[0-7][[:space:]]+//; s/^[[:space:]]+//' "$1" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/^FORMAT-PERMITTED expect=\$\([0-9A-F]\{4\}\)_\([0-9A-F]\{4\}\)[[:space:]]*$/\1\2/p' | sort -u
+}
+# format_reached_card <log>: 0 when the formatter's transcript shows it read the card (a REG-CID or CID-READ line) or
+# says FORMAT SUCCESSFUL: its guard ran, so it printed FORMAT-PERMITTED or FORMAT-REFUSED. A formatter that could not
+# initialize the card prints neither and stops before the guard.
+format_reached_card() {
+    grep -aqE 'REG-CID:|CID-READ:|FORMAT SUCCESSFUL' "$1" 2>/dev/null
 }
 
 run_step() {   # run_step <id> <name> <program key> <timeout>
@@ -1109,9 +1135,10 @@ post_step() {
 
 # whole_answer <id> <what>: after an identify's run_step and post_step, 0 when it meets the write gate: run_test.sh exit 0,
 # answers=1, the printed PSN the visit's, card_gate.py --step1 --expect-psn permitting the CID (a whole identify: answers,
-# 'instrument ok', STOP status 0 with crc_on_after_stop=0, mid_match=1, no truncated line), and its CID step 1's
-# (card_gate.py --same-as --require-cid). Sets GATED=1. An identify that is not an answer blocks every later write (the
-# card is recorded as not answering); one whose card the gate refuses or that is not step 1's card stops the visit.
+# 'instrument ok', STOP status 0 with crc_on_after_stop=0, mid_match=1, no truncated line), its CID step 1's
+# (card_gate.py --same-as --require-cid), and the never-format marker files the ones build.txt recorded. Sets GATED=1.
+# An identify that is not an answer blocks every later write (the card is recorded as not answering); one whose card
+# the gate refuses or that is not step 1's card stops the visit (30); a marker file that changed refuses it (20).
 whole_answer() {
     local id="$1" what="$2" out
     [ "$INFRA" -eq 0 ] || return 1
@@ -1134,6 +1161,12 @@ whole_answer() {
         record_canary "$id" "IDENTITY-CHANGED: ${out:-the card gate printed nothing}. Nothing more is written."
         INFRA=1
         return 1
+    fi
+    # the never-format marker files must still be the ones build.txt recorded: a marker added since refuses the write
+    out="$(markers_changed)"
+    if [ -n "$out" ]; then
+        record_canary "$id" "MARKER-FILE-CHANGED: $out changed since the visit recorded it in build.txt: what marks a card never-format is not the file on record. Nothing more is written."
+        finish $EX_REFUSED "REFUSED: a never-format marker file changed during the visit ($out); nothing more was written"
     fi
     GATED=1
     return 0
@@ -1171,7 +1204,7 @@ recover_after_timeout() {   # the identify is the software recovery (it runs the
 }
 
 do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry included, passes the write gate first.
-    local id="$1" name="$2" attempt=1 sid
+    local id="$1" name="$2" attempt=1 sid permitted
     FORMAT_OK=0
     while [ "$attempt" -le 2 ]; do
         sid="$id"; [ "$attempt" -eq 1 ] || sid="$id-retry"
@@ -1181,6 +1214,7 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
         if [ -n "$FORMAT_REFUSAL" ]; then
             # the bench build refused before its first write: nothing was written, and no retry can change its answer
             WRITES_BLOCKED=1
+            BLOCKED_WHY="the formatter refused the card (FORMAT-REFUSED reason=$FORMAT_REFUSAL), so no volume was written"
             record_canary "$sid" "FORMAT-REFUSED reason=$FORMAT_REFUSAL: the formatter refused the card before its first write; nothing was written to the card, and it is not retried${FORMAT_REFUSAL_ID:+ ($FORMAT_REFUSAL_ID)}"
             [ "$INFRA" -eq 0 ] || return 0
             case "$FORMAT_REFUSAL" in
@@ -1189,6 +1223,17 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
             esac
         fi
         [ "$INFRA" -eq 0 ] || return 0
+        # the bench build names the card it let through by its FORMAT-PERMITTED line: a transcript that shows the
+        # formatter read the card and lacks that line for this PSN is not proven to come from a build with the guard
+        if [ -n "$STEP_LOG" ] && format_reached_card "$STEP_LOG"; then
+            permitted="$(format_permitted "$STEP_LOG" | tr '\n' ' ' | sed 's/ $//')"
+            if [ "$permitted" != "$PSN" ]; then
+                WRITES_BLOCKED=1
+                BLOCKED_WHY="the formatter's transcript does not show its write guard for \$$PSN (no FORMAT-PERMITTED line for it)"
+                record_canary "$sid" "FORMAT-UNGUARDED: the formatter read the card and printed $([ -n "$permitted" ] && echo "FORMAT-PERMITTED for $permitted" || echo "no FORMAT-PERMITTED line"), not one for \$$PSN: the transcript does not show the bench build's write guard, so nothing more is written"
+                return 0
+            fi
+        fi
         if [ "$(fact_of format_ok "$STEP_FACTS")" = 1 ] && rv_vehicle_completed "$STEP_EXIT"; then
             FORMAT_OK=1; NEEDS_REFORMAT=0
             return 0
@@ -1196,6 +1241,7 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
         attempt=$((attempt + 1))
     done
     WRITES_BLOCKED=1
+    BLOCKED_WHY="the volume is unknown (the formatter failed twice)"
     record_canary "$id" "the formatter failed twice: the volume is unknown, so the writing steps are skipped"
 }
 
@@ -1211,11 +1257,11 @@ maybe_reformat() {   # before a writing step: put a clean volume back if a red o
 writing_step() {
     local id="$1" name="$2" key="$3" tmo="$4" suite="$5"
     if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "the volume is unknown (format failed)" 1; return 1; fi
+    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "$BLOCKED_WHY" 1; return 1; fi
     maybe_reformat "before-$name"
     stop_if_infra
     if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "the volume is unknown (format failed)" 1; return 1; fi
+    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "$BLOCKED_WHY" 1; return 1; fi
     if ! write_gate "$id"; then
         stop_if_infra
         skip_step "$id" "$name" "the card stopped answering" 1
@@ -1379,7 +1425,9 @@ else
         if [ -n "$cold_spec" ] && [ "$CENSUS_SPEC" != "$cold_spec" ]; then
             record_canary 4 "SD_SPEC DISAGREEMENT: the cold identify's SCR says SD_SPEC $cold_spec, the census's says $CENSUS_SPEC"
         fi
-        if [ "$CENSUS_SPEC" -eq 0 ]; then E_NOCMD6=1; fi
+        # only a census that ended clean sets the card's scope: an SD_SPEC another census prints is recorded above,
+        # and step 5 is then judged by the census's end, never skipped by scope on its word
+        if [ "$CENSUS_SPEC" -eq 0 ] && [ "$CENSUS_CLEAN" -eq 1 ]; then E_NOCMD6=1; fi
     fi
 fi
 

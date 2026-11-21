@@ -68,8 +68,9 @@ CON
      HELPER_WAIT_MS       = 1_000                ' the holder posts, the worker takes the hold, and a helper starts or stops, within this
      SETTLE_EXTRA_MS      = 2_000                ' the clock settles within one counter wrap and this, an idle worker by its straddle
 
-     ' The holder's commands. Leaving is not one of them: stopHolder() sets h0_quit, which only it
-     ' writes, so the holder's own return of h0_cmd to H0_IDLE cannot overwrite a stop.
+     ' The holder's commands. Leaving is not one of them: stopHolder() sets h0_quit, and
+     ' startHolder() clears it before a launch. The holder never writes it, so its own return of
+     ' h0_cmd to H0_IDLE cannot overwrite a stop.
      H0_IDLE              = 0
      H0_HOLD              = 1
      H0_STOP_MS           = 1_000
@@ -86,8 +87,8 @@ CON
 
      ' What samplesOutside() and samplesStepBack() answer when there is no whole log to judge:
      ' no reading (or, for a step back, fewer than two), a reading lost past SAMPLE_MAX, a
-     ' sampler still inside its run, or a log left by an earlier run after a run was refused
-     ' (samplerGo()). A count of 0 is a judgement; this is not.
+     ' sampler still inside its run, or a log marked void when a run was refused (samplerGo()). A
+     ' count of 0 is a judgement; this is not.
      NO_JUDGEMENT         = -1
 
      ' How a run counts its elapsed ms
@@ -151,7 +152,7 @@ DAT { the sampler cog }
     sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from (SP_BY_SLICES)
     sp_mode         LONG    SP_BY_SLICES
     sp_busy         LONG    0                               ' 1 while the sampler is inside a run
-    sp_void         LONG    0                               ' 1 when the log is an earlier run's: a run was refused while the sampler was still inside that one
+    sp_void         LONG    0                               ' 1 when the log is not a run's that started: a run was refused while the sampler was still inside the last one, or not started within its wait
     sp_n            LONG    0                               ' readings kept
     sp_lost         LONG    0                               ' readings due after the log filled, not made
     sp_secs         LONG    0[SAMPLE_MAX]                   ' each reading, seconds since 1980-01-01 00:00:00
@@ -372,8 +373,9 @@ PUB samplerRunFrom(baseCt, periodMs) : bOk
 '' @returns bOk - TRUE when the sampler started the run; FALSE, with a note, when it is not
 ''                running, is still inside its last run, the period is under 1, or it did not
 ''                start within HELPER_WAIT_MS. After a FALSE the log holds no reading of this
-''                run: it is empty, or (still inside its last run) void, so sampleCount() reads 0
-''                and the judges answer NO_JUDGEMENT
+''                run: it is empty, or void (still inside its last run, or a run not started
+''                within the wait, which may start late and take a reading before it sees the
+''                command withdrawn), so sampleCount() reads 0 and the judges answer NO_JUDGEMENT
 
     sp_base := baseCt
     bOk := samplerGo(periodMs, SP_BY_SLICES)
@@ -405,8 +407,8 @@ PUB samplerStopRun() : bLeft | t0
         utils.noteValues2(@"  the sampler on cog %d was still inside its run %u ms after the stop", sp_cog, HELPER_WAIT_MS)
 
 PUB sampleCount() : count
-'' The readings the last run kept: 0 when the last run was refused while an earlier run was still
-'' being left, whose readings are not this run's (samplerGo()).
+'' The readings the last run kept: 0 when the last run was refused with its log void, because an
+'' earlier run was still being left or the run did not start within its wait (samplerGo()).
 ''
 '' @returns count - Readings in the log
 
@@ -450,7 +452,7 @@ PUB samplesOutside(baseSecs, tolSecs) : nBad | idx
 '' @param tolSecs - The allowance, in seconds
 '' @returns nBad - The readings outside it, 0 or more; NO_JUDGEMENT when no reading was kept, a
 ''                 reading was lost past SAMPLE_MAX, the sampler is still inside its run, or the
-''                 log is an earlier run's after a refused run
+''                 log is void after a refused run
 '' @local idx - Reading being judged
 
     if sp_n < 1 OR sp_lost <> 0 OR sp_busy <> 0 OR sp_void <> 0
@@ -464,8 +466,7 @@ PUB samplesStepBack() : nBack | idx
 ''
 '' @returns nBack - The readings that stepped back, 0 or more; NO_JUDGEMENT when fewer than two
 ''                  readings were kept (no pair to compare), a reading was lost past SAMPLE_MAX,
-''                  the sampler is still inside its run, or the log is an earlier run's after a
-''                  refused run
+''                  the sampler is still inside its run, or the log is void after a refused run
 '' @local idx - Reading being judged
 
     if sp_n < 2 OR sp_lost <> 0 OR sp_busy <> 0 OR sp_void <> 0
@@ -807,7 +808,10 @@ PRI samplerGo(periodMs, mode) : bOk | t0
 ' NO_JUDGEMENT, during the old run and after it, until a run starts or a log is planted. Refused,
 ' with the log left empty, when the sampler is not running or the period is under 1 (the
 ' sampler's step to its next reading would never end). A run the sampler did not start within
-' HELPER_WAIT_MS is noted, and the command withdrawn.
+' HELPER_WAIT_MS is noted, the command withdrawn, and the log marked void: the withdrawal is a
+' read of sp_cmd and then a write, and a sampler that reads SP_RUN before the write enters the
+' run and can take a reading before it sees SP_IDLE, so the log may hold readings of a run this
+' reports as not started.
 '
 ' @param periodMs - The period, in ms
 ' @param mode - SP_BY_SLICES or SP_BY_STOPWATCH
@@ -837,6 +841,7 @@ PRI samplerGo(periodMs, mode) : bOk | t0
     ifnot bOk
         if sp_cmd == SP_RUN
             sp_cmd := SP_IDLE
+        sp_void := 1                                    ' a late start may write the log; a later samplerGo() clears it once the sampler is out
         utils.noteValues2(@"  the sampler on cog %d did not start its run within %u ms", sp_cog, HELPER_WAIT_MS)
 
 con { license }

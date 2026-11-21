@@ -43,11 +43,17 @@
 '' $FFFF, the only two values the driver takes for one. Where the table holds the answer it is the
 '' expectation, and the measurement is checked against it. Where it does not, the measurement
 '' decides: a placeholder is a dummy, and anything else is a real CRC. A card whose bytes are
-'' neither the sector's CRC-16 nor a placeholder keeps the driver's read-CRC validation on, so
-'' that first raw read fails its CRC on every attempt and the run ends at that scored setup step.
+'' neither the sector's CRC-16 nor a placeholder normally keeps the driver's read-CRC validation
+'' on, so that first raw read fails its CRC on every attempt and the run ends at that scored
+'' setup step. Where the read succeeds all the same -- the driver's CRC agreed with those bytes,
+'' or validation was skipped because the init's own byte-by-byte read saw a placeholder -- the
+'' bytes are reported as neither, a card the table holds no answer for is classed real, and the
+'' sector CRC test judges them.
 ''
 '' Where each test's gate comes from. The card table decides tests 1, 10 and 30 (and the counts
-'' of tests 16 and 19). Test 35 runs where the driver's getCmd23Supported() is TRUE; the table's
+'' of tests 16 and 19). Test 31 runs where the driver accepts an enable, and is NOT RUN for
+'' command-CRC checking elsewhere, which the card line makes a failure on a card the table records
+'' as checking. Test 36 runs where the driver's getCmd23Supported() is TRUE; the table's
 '' CMD23 answer is stated to the framework, so a NOT RUN on a card the table records CMD23 working
 '' for is a failure. Tests 20 to 25 run where the unforced probe reaches the step each forces,
 '' read from getCommandCRCProbe(), except that tests 20 to 23 are NOT RUN where it ended at
@@ -55,12 +61,21 @@
 '' scores, on every card the table holds a command-CRC answer for, that the probe ended at a
 '' verdict that answer allows: the wrong-CRC step for a card recorded as checking command CRC,
 '' and also a refused CMD59 or a control frame refused under checking for one recorded as not
-'' checking. On such a card a probe that ends anywhere else is a failure there.
+'' checking. On such a card a probe that ends anywhere else is a failure there. Test 30 reads
+'' the same answer the same way: on a card recorded as not checking whose probe ended at BROKE,
+'' which flags CW_NO_CMD_CRC and leaves checking off, no CMD59 the driver sends could change the
+'' state, so the test is NOT RUN for the capability the card lacks; on any other card the table
+'' holds an answer for, CW_NO_CMD_CRC with checking off comes from a verdict that answer does
+'' not allow, and is scored as a failure.
 ''
 '' A test that writes is NOT RUN, with its premise printed, on a card that is never written or on a
-'' volume that offers no scratch sector; every test that does not write runs. A sector the write
-'' gate needs that the driver cannot read is a failure of the driver, scored as a failed setup
-'' step, and the tests that write are then NOT RUN with the driver's status as their premise.
+'' volume that offers no scratch sector; every test that does not write runs. The gate checks the
+'' MBR before it follows it: a sector 0 that is not an MBR, a partition entry 1 that is not
+'' FAT32, or one whose first sector is past the card's end, is a fact about the card, refused
+'' unscored like every other volume the gate refuses. A sector inside the card that the gate
+'' needs and the driver cannot read is a failure of the driver: it is scored as a failed setup
+'' step, and the run ends there, at the closing test, as it does at the suite's other setup
+'' steps that leave nothing to run on.
 ''
 '' Limbs the card table gives no card to run on:
 ''   - the CMD23 demotion limb, which needs a card whose init found CMD23 working in SPI mode. The
@@ -72,6 +87,11 @@
 ''     the sector CRC test and the sent-CRC test). A data CRC is mandatory (section 7.2.3), and no
 ''     row of the table answers DUMMY. The branches run on a card the table does not find whose
 ''     measured class is a dummy, such as a card of the table's counterfeit rows.
+''   - every branch taken on a card the table records as not checking command CRC (test 10's
+''     checking-off limb on a card with a real data CRC, test 19's not-checking arm, and test
+''     30's NOT RUN for a probe that ended at BROKE). They need a row that answers NO for command
+''     CRC, and every row that answers that column records YES; a card the table does not find
+''     never takes them.
 ''
 '' Test groups:
 ''   - Init Verdicts Against the Card Table (the command-CRC probe and the CRC checking the init
@@ -90,7 +110,8 @@
 ''   - Command CRC-7 (the CRC-7 routine gives the published bytes, and the CMD12 and CMD13
 ''     constant bytes are the published ones)
 ''   - Command CRC Enable (CMD59 probe, INCLUDING its negative limb and its CMD59_REJECT and
-''     NO_BASELINE arms, and the public enable and disable)
+''     NO_BASELINE arms, the public enable and disable, and a disable the card refuses on its
+''     CRC-7 or with a fatal bit)
 ''   - Command Rejection (a command the card refuses on its CRC-7 or with a fatal R1)
 ''   - Recovery and Capability Agreement (an aborted CMD18 stream leaves CMD23 support alone)
 ''   - Card Init Refusals (a collapsed CMD58 or CMD8)
@@ -224,9 +245,10 @@ CON
      ' read free. A free cluster's content carries no meaning, so nothing is captured or
      ' restored. A card or a volume the gate refuses on what it read scores no failure for it:
      ' every test that writes is NOT RUN with the premise printed, and every test that does not
-     ' write still runs. A sector the gate cannot read at all is the driver's failure, and is
-     ' scored as a failed setup step before the same NOT RUNs. The
-     ' second sector is for the multi-block write; every single-block write uses the first.
+     ' write still runs. The MBR is checked before the boot sector it names is read, so a sector
+     ' the gate reads after it lies inside the card; such a read the driver fails is the driver's
+     ' failure, scored as a failed setup step that ends the run. The second sector is for the
+     ' multi-block write; every single-block write uses the first.
      CRC_SCRATCH_SECTORS = 2
 
      ' Every block this suite writes and then checks is this run's nonce pattern
@@ -311,8 +333,8 @@ cardCid_guard   BYTE    0[utils.GUARD_SIZE]
 scratchFirstData LONG   0
 
 ' The write gate's verdict, for every test that writes: TRUE when the card is one that is never
-' written, FALSE when the card may be written and the gate found no scratch sector (the volume
-' offered none, or a sector the gate needs could not be read)
+' written, FALSE when the card may be written and the gate found no scratch sector on the volume
+' (a gate read the driver failed ends the run, so no test that writes reads this after one)
 writerNeverWritten LONG 0
 
 ' The command-CRC probe code of the latest unforced init, which decides which forced arms can be reached
@@ -323,14 +345,15 @@ probeUnforced   LONG    0
 writeReading    LONG    0[2 * WR_FIELDS]
 
 ' The scratch sector scratchRegionStart() chose, or the utils SCRATCH_E_* status of its refusal.
-' It never holds a driver status, whose numbers overlap the SCRATCH_E_* ones: a driver read that
-' failed is kept apart in scratchReadStatus, and crcScratchSec then holds SCRATCH_E_UNREAD.
+' It never holds a driver status: utils.scratchStatusText() names only the SCRATCH_E_* statuses,
+' which start at -1001, past every driver code (0 to -96), and would print a driver status as
+' unknown. A driver read that failed is kept apart in scratchReadStatus, and crcScratchSec then
+' holds SCRATCH_E_UNREAD.
 crcScratchSec   LONG    0
 
-' The driver's status for the write gate's read that failed, and the sector it read; 0 and 0 when
-' every read the gate made succeeded
+' The driver's status for the write gate's read that failed; 0 when every read the gate made
+' succeeded. A failed read is scored at the gate and ends the run there.
 scratchReadStatus LONG  0
-scratchReadLba  LONG    0
 
 CON { suite declaration }
 
@@ -344,11 +367,11 @@ CON { suite declaration }
   ' source; the first transcript after a change, of a run on a card that runs everything (one
   ' the card table holds, with a scratch sector in the data area), confirms them. Test by test:
   ' 2: 2, 3: 2, 4: 3, 6: 6, 7: 5, 8: 2, 12: 7, 13: 11, 14: 5, 15: 4, 18: 17, 26: 6, 27: 3, 28: 6,
-  ' 29: 2, 31: 6, 33: 4, 34: 6, 36: 2, 37: 2 and the closing test 38: 3 -- 104.
+  ' 29: 2, 32: 6, 34: 4, 35: 6, 37: 2, 38: 2 and the closing test 39: 3 -- 104.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
   ' to utils.declareScores(): every test of this suite that is not on the list scores by
   ' sub-check records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 38
+  EXPECT_TESTS         = 39
   EXPECT_FIXED_CHECKS  = 104
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
@@ -359,8 +382,9 @@ DAT { suite declaration }
 ' NOT RUN, or runs a count of checks that follows the card, and is held to its own declared count
 ' when it runs (utils.declareListedChecks() in go()). Each entry names the token its NOT RUN waits on;
 ' a test that writes is NOT RUN when the write gate refuses the card or the volume, which is a
-' card-state NOT RUN with the gate's premise printed, and also when the gate could not read a
-' sector it needs, which the gate has already scored as a failed setup step:
+' card-state NOT RUN with the gate's premise printed. A sector the gate could not read is scored
+' at the gate as a failed setup step and ends the run before test 5, so no test after it opens
+' under a number other than its own:
 '   1   The init's command-CRC verdict and checking state agree with the card table (NOT RUN when the table holds no command-CRC answer): cmd-crc
 '   5   CRC counts made non-zero stay readable after unmount() and restart at the next init (never NOT RUN; 22 checks with a scratch sector, whose write makes the write re-send count non-zero, 17 without): card-state
 '   9   A forced write CRC error is counted with the card's checking off (writes): card-state
@@ -375,11 +399,12 @@ DAT { suite declaration }
 '   23  A control frame refused under checking is BROKE (NOT RUN when the unforced probe never sends that frame, or ended at NO_RESTORE, which overwrites the BROKE verdict): card-state
 '   24  A control frame refused after the restore is NO_RESTORE (NOT RUN when the unforced probe never sends that frame): card-state
 '   25  A CMD59 the card refuses at the probe is CMD59_REJECT (NOT RUN when the unforced probe never sends CMD59): card-state
-'   30  A CMD59 the card refuses: an enable is E_NOT_SUPPORTED, a disable is honoured (NOT RUN where no CMD59 the driver sends could change the state): cmd-crc
-'   32  A CMD24 refused on its CRC is re-sent (writes): card-state
-'   35  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
+'   30  A CMD59 the card refuses: an enable is E_NOT_SUPPORTED, a disable refused with a fatal bit is honoured (NOT RUN where no CMD59 the driver sends could change the state, on a card the table holds no command-CRC answer for, or records as not checking whose probe ended at BROKE; 1 check, a failure, on any other card the table knows that carries CW_NO_CMD_CRC with checking off): cmd-crc
+'   31  A CMD59(0) refused on its CRC-7 is E_CRC_ERROR with checking left on, and one refused with a fatal bit is SUCCESS with checking off (NOT RUN where the driver refuses an enable, so checking cannot be on first): cmd-crc
+'   33  A CMD24 refused on its CRC is re-sent (writes): card-state
+'   36  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
                 ALIGNL
-cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 9 + utils.NEEDS_CARD_STATE, 10 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 11 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_DATA_CRC, 17 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CMD_CRC, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 23 + utils.NEEDS_CARD_STATE, 24 + utils.NEEDS_CARD_STATE, 25 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CMD_CRC, 32 + utils.NEEDS_CARD_STATE, 35 + utils.NEEDS_CMD23, 0
+cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 9 + utils.NEEDS_CARD_STATE, 10 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 11 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_DATA_CRC, 17 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CMD_CRC, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 23 + utils.NEEDS_CARD_STATE, 24 + utils.NEEDS_CARD_STATE, 25 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CMD_CRC, 31 + utils.NEEDS_CMD_CRC, 33 + utils.NEEDS_CARD_STATE, 36 + utils.NEEDS_CMD23, 0
 
 CON { suite cog }
 
@@ -441,9 +466,10 @@ PUB go() | suiteCog
     utils.declareListedChecks(23, 6, 6, 0, 0)
     utils.declareListedChecks(24, 8, 8, 0, 0)
     utils.declareListedChecks(25, 11, 11, 0, 0)
-    utils.declareListedChecks(30, 1, 5, 0, 0)              ' 1 where the table knows the card carries CW_NO_CMD_CRC with checking off
-    utils.declareListedChecks(32, 9, 9, 0, 0)
-    utils.declareListedChecks(35, 4, 4, 0, 0)
+    utils.declareListedChecks(30, 1, 5, 0, 0)              ' 1 where a card the table knows carries CW_NO_CMD_CRC with checking off from a verdict its answer does not allow
+    utils.declareListedChecks(31, 12, 12, 0, 0)            ' the enable, the CRC-7 refusal and a read, the fatal-bit refusal, the restore
+    utils.declareListedChecks(33, 9, 9, 0, 0)
+    utils.declareListedChecks(36, 4, 4, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -463,7 +489,10 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop
 '
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' hands the card back, unmounts and stops. The card goes back with CMD59(0) sent here, whatever
-' state the last re-init left: setCommandCRCChecking(FALSE) is always honoured, and stop() sends
+' state the last re-init left: setCommandCRCChecking(FALSE) returns SUCCESS with checking off on
+' a card that takes the CMD59(0), and on one that refuses it with a fatal R1 bit; only a card that
+' refuses it on its CRC-7 (R1 bit 3) returns E_CRC_ERROR with checking still on, and every frame
+' the driver sends carries a correct CRC-7, so SUCCESS is the expectation. stop() sends
 ' CMD59(0) only when the driver believes checking is on. unmount() returns SUCCESS on a session
 ' that is still running and E_NOT_MOUNTED exactly when no worker is running (the cog is read just
 ' before the call). stop() returns SUCCESS when a worker runs and when no driver was running; the
@@ -488,7 +517,7 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop
     utils.startTest(@"CRC checking is handed back off, and unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(3)
     utils.noteValues5(@"  closing: worker running before unmount() %d and before stop() %d; setCommandCRCChecking(false) returned %d, unmount() %d, stop() %d", bWorkerRuns, bWorkerAtStop, offStatus, status, stopStatus)
-    utils.evaluateSubValue(offStatus, @"setCommandCRCChecking(false) is honoured, so the card is handed back with checking off", sd.SUCCESS)
+    utils.evaluateSubValue(offStatus, @"setCommandCRCChecking(false) is taken, so the card is handed back with checking off", sd.SUCCESS)
     utils.evaluateSubValue(status, @"unmount(): SUCCESS with the worker running, E_NOT_MOUNTED with none", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS, or E_NOT_MOUNTED only for a worker that ran before unmount() and was gone before stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -537,30 +566,25 @@ PRI openForced(bReached, pTitle, pWhy) : bOpen
 PRI printWriteGate()
 ' Print the write gate's premise: what the gate measured and which tests that write it skips.
 ' Called at the gate and by every test that writes and is NOT RUN, so each such NOT RUN is
-' preceded by the observation behind it. A gate read that failed is printed with the driver's own
-' status, never through scratchStatusText(), whose SCRATCH_E_* numbers overlap the driver's.
+' preceded by the observation behind it. A gate read the driver failed is never printed here: it
+' ends the run at the gate, where gateReadFailed() prints the driver's status and the sector.
 
     if writerNeverWritten
         utils.noteValues3(@"  [write gate] this card is never written: CID CRC-7 valid %d, degenerate CID %d, card-table rows %u; every test that writes is NOT RUN, every other test runs", cards.cidValid(@cardCid), cards.degenerateCid(@cardCid), cards.cardCount())
-    elseif scratchReadStatus <> sd.SUCCESS
-        utils.noteValues2(@"  [write gate] the driver could not read sector %u, which the gate needs: driver status %d, a failure scored at the gate; every test that writes is NOT RUN, every other test runs", scratchReadLba, scratchReadStatus)
     else
         utils.noteValues3(@"  [write gate] no scratch sector: %s (status %d), first data sector %u; every test that writes is NOT RUN, every other test runs", utils.scratchStatusText(crcScratchSec), crcScratchSec, scratchFirstData)
 
 PRI notRunWriter()
 ' Mark the open test NOT RUN because it writes and the write gate gave no scratch sector. The
 ' NOT RUN is a card-state one, and its premise names what the gate found: the identity fact for a
-' card that is never written, the driver's status for a sector the gate could not read (a failure
-' the gate has already scored as a failed setup step), and the scratch region's SCRATCH_E_* status
-' for a volume that offered none.
+' card that is never written, and the scratch region's SCRATCH_E_* status for a volume that
+' offered none. A sector the gate could not read ended the run at the gate, so no writer gets here
+' after one.
 
     printWriteGate()
     if writerNeverWritten
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"card_never_written", -1)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card is never written (the gate line above gives the identity facts)")
-    elseif scratchReadStatus <> sd.SUCCESS
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"scratch_gate_driver_read_status", scratchReadStatus)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the driver could not read a sector the write gate needs, a failure scored at the gate (the gate line above gives the sector and the status)")
     else
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"scratch_region_status", crcScratchSec)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the volume offers no scratch sector the suite may write (the gate line above gives the status)")
@@ -643,7 +667,7 @@ PRI guardedRead(sector, pBuf, pGuard, pRef) : status
     status := sd.readSectorRaw(sector, pBuf)
     utils.checkGuard(pGuard, @"guarded read buffer guard")
 
-PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, readStatus, failPath, probeCode, bNoCmdCrcCard, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, captureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, bReinit, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sectorIdx, bMbRefOk, wrRung, wrLandedBefore, wrFailedBefore, wrLanded, wrFailed, ladderRunsBefore, ladderRunsAfter, rfCause, rfOp, rfValue, rfFaults, recvCrc, indepCrc, calcCrc, sentCrc, bRealMeasured, pClass, pSource, bStep4Reached, bCtrlReached, bCmd59Reached, bEnableRefused, matchStopped, mismatchStopped, retryStopped, matchA, mismatchA, retryA, matchB, mismatchB, retryB, matchRead, unmountA, unmountB, initA, initB, expResend, bFlagSet, mismatchAfter, bPatternOk, bPlaceholder, fixtureRead, fixtureWrite, wretryBefore, wretryStopped, wretryA, wretryB, mbWriteStatus, mbReadStatus, bRestorable, bBrokeSeen
+PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, readStatus, failPath, probeCode, bNoCmdCrcCard, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, captureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, bReinit, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sectorIdx, bMbRefOk, wrRung, wrLandedBefore, wrFailedBefore, wrLanded, wrFailed, ladderRunsBefore, ladderRunsAfter, rfCause, rfOp, rfValue, rfFaults, recvCrc, indepCrc, calcCrc, sentCrc, bRealMeasured, pClass, pSource, bStep4Reached, bCtrlReached, bCmd59Reached, bEnableRefused, matchStopped, mismatchStopped, retryStopped, matchA, mismatchA, retryA, matchB, mismatchB, retryB, matchRead, unmountA, unmountB, initA, initB, expResend, bFlagSet, mismatchAfter, bPatternOk, bPlaceholder, fixtureRead, fixtureWrite, wretryBefore, wretryStopped, wretryA, wretryB, mbWriteStatus, mbReadStatus, bRestorable, bBrokeSeen, cmd59OnStatus, bCrcOnFirst, cmd59CrcStatus, crcRefusalUsed, bCrcAfterCrcRefusal, cmd59FatalStatus, fatalRefusalUsed, bCrcAfterFatalRefusal, cmd59RestoreStatus
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -826,18 +850,22 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' verdict and does not ask again. A card or a volume the gate refuses ends nothing: the tests
     ' that write are NOT RUN with the premise printed (printWriteGate()), the counter test below
     ' makes no write and leaves the write re-send count out, and every test that does not write
-    ' runs. A sector the gate needs that the driver cannot read is not the card's state but a
-    ' failure of the driver under test: scratchRegionStart() scores it as a failed setup step
-    ' before the same NOT RUNs follow. The gate's reads come after the three zero-count tests, so
-    ' they count nothing those tests read.
+    ' runs. An MBR that is not one, or that names no FAT32 partition starting inside the card, is
+    ' such a refusal: the gate checks it before it reads the boot sector it names. A sector inside
+    ' the card that the gate needs and the driver cannot read is not the card's state but a
+    ' failure of the driver under test: scratchRegionStart() scores it as a failed setup step, and
+    ' the run ends here, as at the other setup steps that leave nothing to run on, so no later
+    ' test opens under a number other than its own. The gate's reads come after the three
+    ' zero-count tests, so they count nothing those tests read.
     bScratchOk := FALSE
     crcScratchSec := utils.SCRATCH_E_NO_REGION
     scratchReadStatus := sd.SUCCESS
-    scratchReadLba := 0
     writerNeverWritten := TRUE
     ifnot cards.neverFormat(@cardCid)
         writerNeverWritten := FALSE
         crcScratchSec := scratchRegionStart(CRC_SCRATCH_SECTORS)
+        if scratchReadStatus <> sd.SUCCESS
+            return                                                              ' scored at the gate as a failed setup step
         bScratchOk := crcScratchSec >= 0
     ifnot bScratchOk
         printWriteGate()
@@ -858,9 +886,10 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' -- with one counted read between the two: the two inits make the same reads, so a count
     ' that restarted reads the same after the second as after the first, and one that was kept
     ' reads one more. On a dummy-CRC card validation is skipped, so the match count is 0
-    ' throughout: its unmount() check and its init check both compare 0 with 0 there, cannot
-    ' fail, and are labelled so, as in the zero-count tests above; the match count is followed
-    ' across unmount() and init on a real-CRC card only. With no scratch sector the write re-send
+    ' throughout: there its unmount() check holds the count at 0 before and after unmount(), and
+    ' its init check holds it at 0 after both inits, as the zero-count tests above do. Those two
+    ' checks say nothing about clearing, so the match count is followed across unmount() and
+    ' init on a real-CRC card only. With no scratch sector the write re-send
     ' count is not followed, so the test makes 17 checks, and 22 with one.
     utils.startTest(@"CRC counts made non-zero by a forced fault stay readable after unmount() and restart at the next init")
     utils.setCheckCountPerTest(bScratchOk ? 22 : 17)
@@ -910,7 +939,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubBool(wretryBefore > 0, @"precondition: the write re-send count is not zero before the unmount", true)
     utils.evaluateSubValue(unmountA, @"unmount() succeeds", sd.SUCCESS)
     if bDummyCrcCard
-        utils.evaluateSubValue(matchStopped, @"match count after unmount(): 0 before and after by construction here, validation is skipped on this card", matchBefore)
+        utils.evaluateSubBool(matchBefore == 0 AND matchStopped == 0, @"match count 0 before and after unmount(): validation is skipped on this card", true)
     else
         utils.evaluateSubValue(matchStopped, @"match count not cleared by unmount()", matchBefore)
     utils.evaluateSubValue(mismatchStopped, @"mismatch count not cleared by unmount()", mismatchBefore)
@@ -930,7 +959,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.evaluateSubValue(unmountB, @"the second unmount() succeeds", sd.SUCCESS)
     utils.evaluateSubValue(initB, @"initCardOnly() succeeds again", sd.SUCCESS)
     if bDummyCrcCard
-        utils.evaluateSubValue(matchB, @"match count after the second init: 0 after both inits by construction here, validation is skipped on this card", matchA)
+        utils.evaluateSubBool(matchA == 0 AND matchB == 0, @"match count 0 after both inits: validation is skipped on this card", true)
     else
         utils.evaluateSubValue(matchB, @"match count restarted at the init: the first init's count again, not that count plus the read", matchA)
     utils.evaluateSubValue(mismatchB, @"mismatch count after the second init", 0)
@@ -1061,7 +1090,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.setCheckCountPerTest(3)
 
         ' Limb 1: CMD59 OFF -- turned off by hand, because on an enforcing card it is no
-        ' longer how the init leaves it. Turning it off is always honoured.
+        ' longer how the init leaves it. A card that takes the CMD59(0) returns SUCCESS.
         status := sd.setCommandCRCChecking(false)
         utils.evaluateSubValue(status, @"OFF: setCommandCRCChecking(false) is accepted", sd.SUCCESS)
         errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, seedStatus := measureWriteCrcLimb(@"CMD59 OFF", POS_WCRC_OFF_SEED, POS_WCRC_OFF_BAD, 1)
@@ -1394,10 +1423,11 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubBool(bRealMeasured, @"the first read's measurement agrees with the card table: the card sends a real CRC exactly when the table records one", cards.isYes(expDataCrc))
     utils.showSubTestResults()
 
-    ' The write side: the CRC-16 a raw write sends (getLastSentCRC()) is the independent
-    ' routine's over the block, for the single-block write (CMD24) and for the multi-block write
-    ' (CMD25), whose blocks are sent by a loop of their own. getLastSentCRC() holds the CRC of the
-    ' last block a write sent, so the two-block write is judged by its second block. On a
+    ' The write side: the CRC-16 a raw write sends (getLastSentCRC()) is, on a card with a real
+    ' data CRC, the independent routine's over the block, for the single-block write (CMD24)
+    ' and for the multi-block write (CMD25), whose blocks are sent by a loop of their own.
+    ' getLastSentCRC() holds the CRC of the last block a write sent, so the two-block write is
+    ' judged by its second block. On a
     ' dummy-CRC card the expectation is the one getLastSentCRC() documents for it: this suite
     ' builds with SD_INCLUDE_TEST_HOOKS, and in that build a card flagged CW_NO_DATA_CRC is sent
     ' $FFFF filler in the CRC slot, on both paths, and the getter reports $FFFF. Each write is read
@@ -1405,7 +1435,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' and is read back into its last two, which are first set to the complement of what they must
     ' deliver. Four checks per write on every card: its status, the CRC it sent, the read-back's
     ' status and the content read back.
-    utils.startTest(@"The CRC-16 a raw write and a raw multi-block write send is the independent routine's over the block, and the blocks land")
+    utils.startTest(@"The CRC-16 a raw write and a raw multi-block write send is the block's CRC-16 (the $FFFF filler on a dummy-CRC card), and the blocks land")
     if bScratchOk
         utils.setCheckCountPerTest(8)
         sd.clearTestErrors()
@@ -1684,8 +1714,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' CC_CRC_SUPPORTED, and -- unlike a card that BROKE under checking -- raises no CW_NO_CMD_CRC,
     ' because nothing was concluded about the card's frames. The R1 of the probe's CMD59 is forged
     ' (the frame is not sent). The public setter then meets the same card: an enable the card
-    ' refuses returns E_NOT_SUPPORTED and leaves checking off, while a disable the card refuses is
-    ' still honoured, SUCCESS with checking off, because off is the state asked for. Each refusal
+    ' refuses returns E_NOT_SUPPORTED and leaves checking off, while a disable the card refuses
+    ' with a fatal R1 bit is still honoured, SUCCESS with checking off, because off is the state
+    ' asked for. Each refusal
     ' is a forged reply, so no real CMD59 reaches the card.
     if openForced(bCmd59Reached, @"A CMD59 refused at the probe is CRCP_CMD59_REJECT, a refused enable is E_NOT_SUPPORTED, and a refused disable is honoured", @"the unforced probe never sent CMD59 (probe code printed above), so the forced reply would never be consumed")
         utils.setCheckCountPerTest(11)
@@ -1709,7 +1740,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         status := sd.setCommandCRCChecking(false)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
-        utils.evaluateSubValue(status, @"a disable the card refuses is honoured: SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(status, @"a disable the card refuses with a fatal R1 bit is honoured: SUCCESS", sd.SUCCESS)
         utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking is OFF, the state asked for", false)
         utils.evaluateSubValue(errCount, @"both refusals used their forged reply", 2)
         utils.showSubTestResults()
@@ -1759,7 +1790,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' Enabling by hand is then either accepted or refused with E_NOT_SUPPORTED, and which
     ' one depends on what the card did: a card flagged CW_NO_CMD_CRC already broke once
     ' under CMD59 and must not be asked again, and a card whose probe was refused at CMD59
-    ' (CRCP_CMD59_REJECT) refuses the enable itself. Disabling is always honoured. The last check
+    ' (CRCP_CMD59_REJECT) refuses the enable itself. A disable the card takes returns SUCCESS
+    ' with checking off; the card's refusals of a disable are the two tests after next. The last check
     ' puts the card back in the init's state where the public enable can do that, so every test
     ' after this one runs in the shipping configuration rather than in whatever this test left. A
     ' card that refuses the enable and whose init left the state ON (NO_RESTORE) cannot be put
@@ -1782,7 +1814,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubValue(status, @"enable accepted", 0)
         utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking reports ON", true)
     status := sd.setCommandCRCChecking(false)
-    utils.evaluateSubValue(status, @"disable accepted: turning checking off is always honoured", 0)
+    utils.evaluateSubValue(status, @"disable accepted: the card takes CMD59(0)", 0)
     utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF again", false)
     if bRestorable
         sd.setCommandCRCChecking(true)                                          ' back to the init's choice; scored just below
@@ -1805,7 +1837,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' on a CW_NO_CMD_CRC card itself, before sending anything (the test above). Its other refusal
     ' is the card's: a CMD59 answered with a fatal R1 bit. For an enable that is E_NOT_SUPPORTED,
     ' and the state the driver reports must not move, because the card took nothing. For a disable
-    ' it is SUCCESS with checking off: turning checking off is always honoured, and a card that
+    ' refused with a fatal bit it is SUCCESS with checking off, the state asked for, and a card that
     ' refused CMD59(0) is not asked again. The forged R1 suppresses the frame, so the card really is
     ' left as it was, and the last check puts the driver and the card back in the state they were in.
     '
@@ -1814,19 +1846,25 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' disable would still report ON; a request equal to the state could not tell. On a
     ' CW_NO_CMD_CRC card an enable never reaches the card, so with checking OFF there is no request
     ' the card could refuse that would change the state. Where the card table holds no command-CRC
-    ' answer for the card, the test is NOT RUN there, with the card's readings printed. On a card the
-    ' table knows, a skip chosen by the driver's own flag would let a wrong probe verdict pass as a
-    ' quiet NOT RUN, so the flag is scored instead and fails.
+    ' answer for the card, the test is NOT RUN there, with the card's readings printed. The probe
+    ' raises CW_NO_CMD_CRC at BROKE and at NO_RESTORE. On a card the table records as not checking,
+    ' BROKE is a verdict that answer allows (the unforced probe test holds the card to the same
+    ' set), so there the test is NOT RUN too, for the capability the card line says the card lacks.
+    ' Anywhere else on a card the table knows -- a card recorded as checking, or NO_RESTORE on one
+    ' recorded as not -- a skip chosen by the driver's own flag would let a wrong probe verdict pass
+    ' as a quiet NOT RUN, so the flag is scored instead and fails.
     bCrcBefore := sd.commandCRCChecking()
     bCrcTarget := NOT bCrcBefore
-    utils.startTest(@"A CMD59 the card refuses: an enable returns E_NOT_SUPPORTED, a disable is honoured, and the checking state follows")
+    utils.startTest(@"A CMD59 the card refuses: an enable returns E_NOT_SUPPORTED, a disable refused with a fatal bit is honoured, and the checking state follows")
     if bCrcTarget AND bNoCmdCrcCard
         utils.noteValues3(@"  [cmd59 refused] command-CRC probe %u, warnings %b, CRC checking %d: the card carries CW_NO_CMD_CRC with checking OFF, so no CMD59 the driver sends could change the state", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
         if expCmdCrc == cards.EXPECT_UNKNOWN
             utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table holds no command-CRC answer for this card, and it carries CW_NO_CMD_CRC with checking OFF: no CMD59 the driver sends could change the state")
+        elseif cards.isNo(expCmdCrc) AND sd.getCommandCRCProbe() == sd.CRCP_BROKE
+            utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table records this card as not checking command CRC, and its probe ended at BROKE, a verdict that answer allows: BROKE carries CW_NO_CMD_CRC with checking OFF, so no CMD59 the driver sends could change the state")
         else
             utils.setCheckCountPerTest(1)
-            utils.evaluateSubBool(bNoCmdCrcCard, @"CW_NO_CMD_CRC on a card the card table knows, which leaves this test nothing to run", false)
+            utils.evaluateSubBool(bNoCmdCrcCard, @"CW_NO_CMD_CRC with checking OFF on a card the card table knows, from a probe verdict the table's answer does not allow", false)
             utils.showSubTestResults()
     else
         utils.setCheckCountPerTest(5)
@@ -1842,7 +1880,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
             utils.evaluateSubValue(status, @"the refused enable returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
             utils.evaluateSubValue(errCode, @"and ERROR() names it", sd.E_NOT_SUPPORTED)
         else
-            utils.evaluateSubValue(status, @"the refused disable is honoured: SUCCESS", sd.SUCCESS)
+            utils.evaluateSubValue(status, @"the disable refused with a fatal bit is honoured: SUCCESS", sd.SUCCESS)
             utils.evaluateSubValue(errCode, @"and ERROR() is SUCCESS", sd.SUCCESS)
         utils.evaluateSubBool(sd.commandCRCChecking(), @"the checking state is OFF after either request: the enable was not recorded, the disable was", false)
         ' The public enable refuses a CW_NO_CMD_CRC card before sending anything, so on such a card
@@ -1850,6 +1888,60 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         if bCrcBefore AND NOT bNoCmdCrcCard
             sd.setCommandCRCChecking(true)                                      ' the frame was suppressed, so the card is still checking: put the driver back
         utils.evaluateSubBool(sd.commandCRCChecking(), @"restored to the state the test found, where the public enable can restore it", bCrcBefore AND NOT bNoCmdCrcCard)
+        utils.showSubTestResults()
+
+    ' A DISABLE THE CARD REFUSES ON ITS CRC-7. A card that answers CMD59(0) with the R1
+    ' communication-CRC-error bit checked the frame's CRC-7 and refused it, so it is still
+    ' checking: setCommandCRCChecking(FALSE) returns E_CRC_ERROR and commandCRCChecking() stays
+    ' TRUE. A card that answers it with a fatal bit (illegal command, address or parameter) has
+    ' checking off, the state asked for: SUCCESS, and commandCRCChecking() FALSE. Both replies are
+    ' forged on CMD59 (the frame is not sent), one each, after a real enable has put checking ON
+    ' in the card and in the driver, so the refused disable is refused under checking, as a real
+    ' one would be. The card is read after the CRC-7 refusal, still checking, and a real CMD59 then
+    ' puts the card and the driver back in the state the test found. The test needs checking ON
+    ' first: on a card whose enable the driver refuses (CW_NO_CMD_CRC, or a CMD59 refused at the
+    ' probe) it is NOT RUN for command-CRC checking, the capability that card shows it lacks, so on
+    ' a card the table records as checking command CRC that NOT RUN is a failure.
+    bCrcBefore := sd.commandCRCChecking()
+    utils.startTest(@"A CMD59(0) the card refuses on its CRC-7 returns E_CRC_ERROR and leaves checking ON; one refused with a fatal bit returns SUCCESS with checking OFF")
+    if bEnableRefused
+        utils.noteValues3(@"  [cmd59(0) refused] command-CRC probe %u, warnings %b, CRC checking %d: the driver refuses an enable on this card, so checking cannot be put ON for a disable to be refused under", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
+        utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the driver refuses an enable on this card (CW_NO_CMD_CRC, or CMD59 refused at the probe), so checking cannot be ON for a refused disable to leave it on")
+    else
+        utils.setCheckCountPerTest(12)
+        sd.clearTestErrors()
+        cmd59OnStatus := sd.setCommandCRCChecking(true)                       ' a real CMD59(1): the card checks from here
+        bCrcOnFirst := sd.commandCRCChecking()
+        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
+        cmd59CrcStatus := sd.setCommandCRCChecking(false)
+        crcRefusalUsed := sd.getTestErrorCount()
+        sd.setTestForceR1(-1, 0, 0)
+        sd.clearTestErrors()
+        bCrcAfterCrcRefusal := sd.commandCRCChecking()
+        readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
+        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
+        cmd59FatalStatus := sd.setCommandCRCChecking(false)
+        fatalRefusalUsed := sd.getTestErrorCount()
+        sd.setTestForceR1(-1, 0, 0)
+        sd.clearTestErrors()
+        bCrcAfterFatalRefusal := sd.commandCRCChecking()
+        ' Both disables were suppressed, so the card is still checking: a real CMD59 puts the card
+        ' and the driver back where the test found them.
+        cmd59RestoreStatus := sd.setCommandCRCChecking(bCrcBefore)
+        utils.noteValues6(@"  [cmd59(0) refused] checking before %d, enable %d; CRC-7 refusal: status %d, checking %d, forged replies used %u; card read %d", bCrcBefore, cmd59OnStatus, cmd59CrcStatus, bCrcAfterCrcRefusal, crcRefusalUsed, readStatus)
+        utils.noteValues4(@"  [cmd59(0) refused] fatal-bit refusal: status %d, checking %d, forged replies used %u; restore %d", cmd59FatalStatus, bCrcAfterFatalRefusal, fatalRefusalUsed, cmd59RestoreStatus)
+        utils.evaluateSubValue(cmd59OnStatus, @"precondition: the real enable is accepted", sd.SUCCESS)
+        utils.evaluateSubBool(bCrcOnFirst, @"precondition: checking reports ON before the refused disable", true)
+        utils.evaluateSubValue(crcRefusalUsed, @"precondition: the CMD59(0) was sent and its R1 forged once, with the CRC-error bit", 1)
+        utils.evaluateSubValue(cmd59CrcStatus, @"a disable the card refuses on its CRC-7 returns E_CRC_ERROR", sd.E_CRC_ERROR)
+        utils.evaluateSubBool(bCrcAfterCrcRefusal, @"and checking stays ON: the card is still checking", true)
+        utils.evaluateSubValue(readStatus, @"the card still answers: sector 0 reads with checking ON", sd.SUCCESS)
+        utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
+        utils.evaluateSubValue(fatalRefusalUsed, @"precondition: the CMD59(0) was sent and its R1 forged once, with the illegal-command bit", 1)
+        utils.evaluateSubValue(cmd59FatalStatus, @"a disable the card refuses with a fatal bit returns SUCCESS", sd.SUCCESS)
+        utils.evaluateSubBool(bCrcAfterFatalRefusal, @"and checking is OFF, the state asked for", false)
+        utils.evaluateSubValue(cmd59RestoreStatus, @"a real CMD59 back to the state the test found is accepted", sd.SUCCESS)
+        utils.evaluateSubBool(sd.commandCRCChecking(), @"restored to the state the test found", bCrcBefore)
         utils.showSubTestResults()
 
     ' THE SETTING'S LIFETIME. A setting chosen with setCommandCRCChecking() holds
@@ -2427,7 +2519,7 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus, twinLba, twinStatus
+PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus, twinLba, twinStatus, cardSectors
 ' Choose sectorCount scratch sectors through utils.scratchRegionRead() and check their clusters
 ' are free in FAT1 and in its FAT2 twin. Reads only: the MBR into readBuffer, the boot sector into
 ' writeBuffer, then the FAT1 sector into readBuffer and the twin into writeBuffer, each through
@@ -2435,9 +2527,16 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
 ' scratchFirstData to the first data sector utils read from the boot sector (0 when it read
 ' none). utils prints the region it chose or why it refused.
 '
-' A read the driver fails is a failure of the driver under test, not a fact about the volume: it
-' is scored as a failed setup step (gateReadFailed()), the driver's status and the sector are
-' kept in scratchReadStatus and scratchReadLba, and SCRATCH_E_UNREAD is returned. The return is
+' The MBR is checked before the boot sector it names is read (mbrRefusal()): the driver refuses a
+' read of a sector past the card's end with E_INVALID_PARAM, as readSectorRaw() documents, so an
+' MBR that is not one, or names a partition that is not FAT32 or starts past the card's end, is a
+' fact about the card, refused with a SCRATCH_E_* status and scored as nothing. Every sector read
+' after that check lies inside the card: the boot sector by the check, and the FAT1 sector and its
+' twin because utils.scratchRegion() holds the volume inside the card before it names them. A
+' read of one of those, or of sector 0, that the driver fails is a request its contract says
+' succeeds, so it is a failure of the driver under test, not a fact about the volume: it is
+' scored as a failed setup step (gateReadFailed()), the driver's status is kept in
+' scratchReadStatus, the caller ends the run, and SCRATCH_E_UNREAD is returned. The return is
 ' therefore always a sector or a SCRATCH_E_* status, never a driver status, so the refusal it
 ' prints names the check that refused.
 '
@@ -2449,18 +2548,22 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
 ' @local bootStatus - the boot sector read's status
 ' @local twinLba - the FAT2 sector that mirrors FAT1's, 0 when the volume has none
 ' @local twinStatus - the twin read's status
+' @local cardSectors - the card's size in sectors, as the driver reports it
 
     scratchFirstData := 0
     scratchReadStatus := sd.SUCCESS
-    scratchReadLba := 0
     mbrStatus := guardedRead(0, @readBuffer, @readBuffer_guard, 0)
     if mbrStatus <> sd.SUCCESS
         return gateReadFailed(0, mbrStatus, @"SETUP: the write gate reads the MBR (sector 0)")
     lba := utils.scratchBootSector(@readBuffer)
+    cardSectors := sd.cardSizeSectors()
+    start := mbrRefusal(@readBuffer, lba, cardSectors)
+    if start < 0
+        return
     bootStatus := guardedRead(lba, @writeBuffer, @writeBuffer_guard, 0)
     if bootStatus <> sd.SUCCESS
-        return gateReadFailed(lba, bootStatus, @"SETUP: the write gate reads the boot sector partition entry 1 names")
-    start := utils.scratchRegionRead(@readBuffer, mbrStatus, @writeBuffer, lba, bootStatus, sd.cardSizeSectors(), sectorCount)
+        return gateReadFailed(lba, bootStatus, @"SETUP: the write gate reads the boot sector partition entry 1 names, inside the card")
+    start := utils.scratchRegionRead(@readBuffer, mbrStatus, @writeBuffer, lba, bootStatus, cardSectors, sectorCount)
     scratchFirstData := utils.scratchDataStart()
     if start < 0
         return
@@ -2478,10 +2581,35 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
     if status <> 0
         start := status
 
+PRI mbrRefusal(pMbr, bootLba, cardSectors) : status | partType
+' Check sector 0 before the gate follows it to the boot sector: its signature is $55 $AA,
+' partition entry 1 is FAT32 ($0B or $0C), and the partition's first sector is inside the card.
+' utils.scratchRegionRead() makes the first two checks again on the two records; they are made
+' here as well so that the boot-sector read is only ever of a sector the card holds. A card size
+' of 0 (not known, or the query failed) holds no sector, so it is refused here as
+' utils.scratchRegion() would refuse it after the read. A refusal is printed and scores nothing.
+'
+' @param pMbr - pointer to the 512 bytes of sector 0, read raw
+' @param bootLba - the sector partition entry 1 names (utils.scratchBootSector())
+' @param cardSectors - the card's size in sectors (the driver's cardSizeSectors())
+' @returns status - 0 when the gate may read bootLba, else the SCRATCH_E_* status of the check that refused
+' @local partType - partition entry 1's type byte
+
+    partType := BYTE[pMbr][utils.SCR_PART1_TYPE_OFFSET]
+    status := 0
+    if BYTE[pMbr][utils.SCR_SIG_OFFSET] <> $55 OR BYTE[pMbr][utils.SCR_SIG_OFFSET + 1] <> $AA
+        status := utils.SCRATCH_E_MBR_SIGNATURE
+    elseif partType <> utils.SCR_PART_TYPE_FAT32_CHS AND partType <> utils.SCR_PART_TYPE_FAT32_LBA
+        status := utils.SCRATCH_E_PARTITION_TYPE
+    elseif bootLba +>= cardSectors
+        status := utils.SCRATCH_E_PAST_CARD
+    if status < 0
+        utils.noteValues6(@"  SCRATCH REGION REFUSED: %s (MBR bytes 510-511 %x %x, partition 1 type %x, first sector %u, card %u sectors), before the boot sector is read", utils.scratchStatusText(status), BYTE[pMbr][utils.SCR_SIG_OFFSET], BYTE[pMbr][utils.SCR_SIG_OFFSET + 1], partType, bootLba, cardSectors)
+
 PRI gateReadFailed(lba, driverStatus, pLabel) : start
 ' Score a write-gate read the driver failed, as a failed setup step that names the read, and keep
-' the driver's status and the sector apart from the SCRATCH_E_* number space for the gate's line
-' and premise (printWriteGate(), notRunWriter()).
+' the driver's status apart from the SCRATCH_E_* number space in scratchReadStatus, which the
+' caller reads to end the run.
 '
 ' @param lba - the sector the read was of
 ' @param driverStatus - readSectorRaw()'s status for it
@@ -2489,7 +2617,6 @@ PRI gateReadFailed(lba, driverStatus, pLabel) : start
 ' @returns start - SCRATCH_E_UNREAD, scratchRegionStart()'s refusal for a record it could not read
 
     scratchReadStatus := driverStatus
-    scratchReadLba := lba
     utils.requireSetup(driverStatus == sd.SUCCESS, pLabel)
     utils.noteValues2(@"  scratch gate: the driver could not read sector %u (driver status %d)", lba, driverStatus)
     start := utils.SCRATCH_E_UNREAD

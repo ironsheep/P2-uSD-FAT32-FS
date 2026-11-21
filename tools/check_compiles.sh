@@ -42,14 +42,21 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/EXAMPLES/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2 \
-         "$ROOT/src/regression-tests/SD_RT_mount_tests.spin2#watch"; do
+         "$ROOT/src/regression-tests/SD_RT_mount_tests.spin2#watch" \
+         "$ROOT/src/UTILS/SD_format_card.spin2#bench"; do
     # A "#watch" entry is the same file built a second time with the opt-in write watch
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
+    # A "#bench" entry is the formatter's bench build, which declares the regression card table
+    # and is otherwise built only at the bench, by the runners, for the card in the socket: here
+    # with a sample serial number ($0000_0F14), so a break in it is seen before a visit.
     DEFS=""
     if [[ "$f" == *"#watch" ]]; then
         f="${f%"#watch"}"
         DEFS="-D RT_WATCH -D RT_WATCH_PROBE"
+    elif [[ "$f" == *"#bench" ]]; then
+        f="${f%"#bench"}"
+        DEFS="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
     fi
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
