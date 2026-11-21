@@ -2095,6 +2095,8 @@ class PerformanceFigures(unittest.TestCase):
 # --- the identify utility's transcript ------------------------------------------------------------------
 
 IDENTIFY_SOURCE = os.path.join(ROOT, "src", "UTILS", "SD_card_identify.spin2")
+# The machine-line emitter the identify prints through: the CLOCK line and the REG lines' format strings are built there.
+LINES_SOURCE = os.path.join(ROOT, "src", "UTILS", "isp_machine_lines.spin2")
 
 
 def fill_format(pattern, values):
@@ -2121,6 +2123,8 @@ class IdentifyTranscript(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         with open(IDENTIFY_SOURCE, encoding="utf-8") as handle:
             self.src = handle.read()
+        with open(LINES_SOURCE, encoding="utf-8") as handle:
+            self.lines_src = handle.read()
 
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
@@ -2132,7 +2136,10 @@ class IdentifyTranscript(unittest.TestCase):
         return [CG._COG.sub("", CG._TS.sub("", l)).strip() for l in identify_text(**kw).splitlines()]
 
     def literals(self, *patterns):
-        return "".join(hit for pattern in patterns for hit in re.findall(pattern, self.src))
+        # a machine line's format string, from the identify's source or the emitter it prints through; a literal both hold
+        # is joined twice and fails the comparison
+        text = self.src + "\n" + self.lines_src
+        return "".join(hit for pattern in patterns for hit in re.findall(pattern, text))
 
     def test_identify_fixture_lines_have_the_programs_own_keys(self):
         # every machine line of the fixture is the program's own format string with the fixture's values in it: a key renamed,

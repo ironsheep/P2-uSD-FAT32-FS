@@ -63,7 +63,7 @@ CON
      ' row added to the table fails the case until they are), and the sub-checks the case runs
      ' (the vectors' own checks are added by their count: one each, see the generated block)
      TABLE_ROWS      = 8
-     GLOBAL_CARD_CHECKS = 34
+     GLOBAL_CARD_CHECKS = 53
      ROW_CARD_CHECKS = 9
 
      ' The generated vectors: 18 bytes each (table, answer, 16 CID bytes); table 255 is the card table itself
@@ -647,8 +647,111 @@ PRI cardCases() | cardIdx, row, pos, stillFound, neverWrong, farWrong, crcFound,
         bytemove(@tabCopy, cards.tableAddress(), cards.tableBytes())
         tabCopy[row * cards.RECORD_BYTES + cards.REC_NEVER_FORMAT] := 0
         utils.evaluateSubBool(cards.neverFormatIn(@cidRow, @tabCopy, cards.tableBytes()), @"neverFormatIn() of the row's CID, its never-format byte zero", TRUE)
+    tokenChecks()
+    maskChecks()
     vectorChecks()
     utils.showSubTestResults()
+
+PRI tokenChecks() | row, pos, crcDamage, disagree
+' refusalToken() names each rule by its word, answers 0 for a card that may be written, and agrees
+' with neverFormat() on every CID the row checks above try; refusalTokenIn() names a table that
+' holds nothing (18 sub-checks with maskChecks(), counted in GLOBAL_CARD_CHECKS)
+'
+' @local row - the table entry whose CID is tried
+' @local pos - the key byte being damaged
+' @local crcDamage - which damage to byte 15 is applied: 0 the CRC-7 wrong, 1 the end bit clear
+' @local disagree - CIDs on which refusalToken() <> 0 and neverFormat() give different answers
+
+    utils.evaluateSubValue(cards.refusalToken(@cidViolet), @"refusalToken() of the violet card is 0, it may be written", 0)
+    utils.evaluateSubBool(strcomp(cards.refusalToken(@cidUnmarked), @"never-format-row"), @"refusalToken() of the unmarked twin is never-format-row", TRUE)
+    utils.evaluateSubBool(strcomp(cards.refusalToken(@cidZero), @"unread"), @"refusalToken() of a CID buffer left zeroed is unread", TRUE)
+    bytemove(@cidWork, @cidUnmarked, 16)                        ' the near miss above: the twin's MID, OID and PNM, another serial number
+    cidWork[12] := $30
+    cidWork[15] := cards.cidCrcByte(@cidWork)
+    utils.evaluateSubBool(strcomp(cards.refusalToken(@cidWork), @"near-miss"), @"refusalToken() of a near miss of the never-format entry is near-miss", TRUE)
+    bytemove(@cidWork, @cidViolet, 16)
+    cidWork[15] ^= $02
+    utils.evaluateSubBool(strcomp(cards.refusalToken(@cidWork), @"bad-crc"), @"refusalToken() of the violet card's CID with its CRC-7 wrong is bad-crc", TRUE)
+    makeVariant(@cidViolet, cards.CID_MID, $ED)                 ' manufacturer ID $FF, the CRC-7 recomputed: a CID that checks and that a floating line reads
+    utils.evaluateSubBool(strcomp(cards.refusalToken(@cidWork), @"degenerate"), @"refusalToken() of a CID that checks with manufacturer ID $FF is degenerate", TRUE)
+    utils.evaluateSubBool(strcomp(cards.refusalTokenIn(@cidViolet, @tabCopy, 0), @"bad-table"), @"refusalTokenIn() against a table that holds nothing is bad-table", TRUE)
+    disagree := 0
+    repeat row from 0 to TABLE_ROWS - 1                         ' the CIDs the row checks try: the row's own, one bit off at each key byte, and byte 15 damaged twice
+        cards.rowCid(row, @cidRow)
+        disagree += tokenDisagrees(@cidRow)
+        repeat pos from 0 to cards.CID_KEY_BYTES - 1
+            makeVariant(@cidRow, pos, $01)
+            disagree += tokenDisagrees(@cidWork)
+        repeat crcDamage from 0 to 1
+            bytemove(@cidWork, @cidRow, 16)
+            cidWork[15] ^= lookupz(crcDamage : $02, $01)
+            disagree += tokenDisagrees(@cidWork)
+    utils.evaluateSubValue(disagree, @"refusalToken() and neverFormat() agree on every row's CID and on each damaged copy of it", 0)
+
+PRI maskChecks() | idx, has, lacks, wantHas, wantLacks, wrong
+' needsMasks() states each capability in the bit noteCard() reads for it, and answers what the
+' answers it is built from say: for every row and for CARD_UNKNOWN, the masks equal the ones built
+' from commandCrc(), dataCrc(), cmd23() and highSpeed() through isYes(), isNo() and needsBit()
+'
+' @local idx - the findCard() result tried: CARD_UNKNOWN, then each row
+' @local has - needsMasks()'s first mask
+' @local lacks - its second
+' @local wantHas - the first mask built from the answers
+' @local wantLacks - the second
+' @local wrong - results whose masks differ
+
+    utils.evaluateSubValueHex(cards.MASK_CARD_KNOWN, @"MASK_CARD_KNOWN is needsBit(NEEDS_CARD_KNOWN)", utils.needsBit(utils.NEEDS_CARD_KNOWN))
+    utils.evaluateSubValueHex(cards.MASK_CMD_CRC, @"MASK_CMD_CRC is needsBit(NEEDS_CMD_CRC)", utils.needsBit(utils.NEEDS_CMD_CRC))
+    utils.evaluateSubValueHex(cards.MASK_DATA_CRC, @"MASK_DATA_CRC is needsBit(NEEDS_DATA_CRC)", utils.needsBit(utils.NEEDS_DATA_CRC))
+    utils.evaluateSubValueHex(cards.MASK_CMD23, @"MASK_CMD23 is needsBit(NEEDS_CMD23)", utils.needsBit(utils.NEEDS_CMD23))
+    utils.evaluateSubValueHex(cards.MASK_HIGH_SPEED, @"MASK_HIGH_SPEED is needsBit(NEEDS_HIGH_SPEED)", utils.needsBit(utils.NEEDS_HIGH_SPEED))
+    has, lacks := cards.needsMasks(0)                           ' the violet card: known, command CRC, real data CRC and high speed; no CMD23
+    utils.evaluateSubValueHex(has, @"needsMasks() of the violet card: has", cards.MASK_CARD_KNOWN | cards.MASK_CMD_CRC | cards.MASK_DATA_CRC | cards.MASK_HIGH_SPEED)
+    utils.evaluateSubValueHex(lacks, @"needsMasks() of the violet card: lacks", cards.MASK_CMD23)
+    has, lacks := cards.needsMasks(cards.CARD_UNKNOWN)
+    utils.evaluateSubValueHex(has, @"needsMasks() of an unknown card: has", 0)
+    utils.evaluateSubValueHex(lacks, @"needsMasks() of an unknown card: lacks", cards.MASK_CARD_KNOWN)
+    wrong := 0
+    repeat idx from cards.CARD_UNKNOWN to TABLE_ROWS - 1
+        has, lacks := cards.needsMasks(idx)
+        wantHas := 0
+        wantLacks := 0
+        if idx <> cards.CARD_UNKNOWN
+            wantHas |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+        else
+            wantLacks |= utils.needsBit(utils.NEEDS_CARD_KNOWN)
+        wantHas, wantLacks := sortAnswer(cards.commandCrc(idx), utils.NEEDS_CMD_CRC, wantHas, wantLacks)
+        wantHas, wantLacks := sortAnswer(cards.dataCrc(idx), utils.NEEDS_DATA_CRC, wantHas, wantLacks)
+        wantHas, wantLacks := sortAnswer(cards.cmd23(idx), utils.NEEDS_CMD23, wantHas, wantLacks)
+        wantHas, wantLacks := sortAnswer(cards.highSpeed(idx), utils.NEEDS_HIGH_SPEED, wantHas, wantLacks)
+        if has <> wantHas or lacks <> wantLacks
+            wrong++
+    utils.evaluateSubValue(wrong, @"needsMasks() of every row and of an unknown card equals the masks built from its answers", 0)
+
+PRI sortAnswer(expect, needs, hasIn, lacksIn) : has, lacks
+' One answer put into the mask it belongs in
+'
+' @param expect - a commandCrc(), dataCrc(), cmd23() or highSpeed() answer
+' @param needs - the NEEDS_* value of that capability
+' @param hasIn - the has mask so far
+' @param lacksIn - the lacks mask so far
+' @returns has - hasIn, with needsBit(needs) added for a YES
+' @returns lacks - lacksIn, with needsBit(needs) added for a NO
+
+    has := hasIn
+    lacks := lacksIn
+    if cards.isYes(expect)
+        has |= utils.needsBit(needs)
+    elseif cards.isNo(expect)
+        lacks |= utils.needsBit(needs)
+
+PRI tokenDisagrees(pCid) : count
+' Whether refusalToken() and neverFormat() give different answers for one CID
+'
+' @param pCid - pointer to the 16 CID bytes
+' @returns count - 1 when they disagree, 0 when they agree
+
+    count := ((cards.refusalToken(pCid) <> 0) <> cards.neverFormat(pCid)) ? 1 : 0
 
 PRI vectorCount() : count
 ' How many vectors the generated block holds
@@ -669,28 +772,37 @@ PRI vectorNames() : count | pName
         count++
         pName += strsize(pName) + 1
 
-PRI vectorChecks() | idx, pVec, pName, pDir, bGot
+PRI vectorChecks() | idx, pVec, pName, pDir, bGot, pToken, disagree
 ' Every vector of card_gate_vectors.txt through the Spin2 gate: neverFormat() for the card table, neverFormatIn()
-' for a scratch table. tools/test_card_gate.py runs the same vectors through card_gate.py.
+' for a scratch table. tools/test_card_gate.py runs the same vectors through card_gate.py. On every vector
+' refusalToken() (refusalTokenIn() for a scratch table) must refuse exactly where the gate does.
 '
 ' @local idx - the vector being run
 ' @local pVec - its 18 bytes
 ' @local pName - its name
 ' @local pDir - its scratch table's offset and size
 ' @local bGot - the gate's answer
+' @local pToken - the refusal word for the same CID and table, 0 for a permit
+' @local disagree - vectors on which the word and the gate's answer differ
 
     utils.evaluateSubValue(vectorNames(), @"the vector names list holds one name per vector", vectorCount())
     pName := @vecNameFirst
+    disagree := 0
     repeat idx from 0 to vectorCount() - 1
         pVec := @vecFirst + idx * VEC_BYTES
         bytemove(@cidWork, pVec + 2, 16)
         if BYTE[pVec][0] == VEC_REAL
             bGot := cards.neverFormat(@cidWork)
+            pToken := cards.refusalToken(@cidWork)
         else
             pDir := @vecTabDir + BYTE[pVec][0] * 4
             bGot := cards.neverFormatIn(@cidWork, @vecTabData + BYTE[pDir][0] + (BYTE[pDir][1] << 8), BYTE[pDir][2] + (BYTE[pDir][3] << 8))
+            pToken := cards.refusalTokenIn(@cidWork, @vecTabData + BYTE[pDir][0] + (BYTE[pDir][1] << 8), BYTE[pDir][2] + (BYTE[pDir][3] << 8))
+        if (pToken <> 0) <> bGot
+            disagree++
         utils.evaluateSubBool(bGot, pName, BYTE[pVec][1] <> 0)
         pName += strsize(pName) + 1
+    utils.evaluateSubValue(disagree, @"refusalToken() refuses exactly where neverFormat() does, on every vector", 0)
 
 PRI makeVariant(pSrc, pos, xorMask)
 ' cidWork becomes a copy of a CID with one byte changed, and its CRC-7 byte recomputed so that

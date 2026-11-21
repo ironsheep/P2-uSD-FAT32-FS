@@ -190,8 +190,12 @@ CON
   NEEDS_CODE_LAST    = 10         ' the highest code (a NEEDS_* value >> NEEDS_SHIFT)
   NEEDS_CARD_LAST    = 5          ' codes 1 .. this are the card's own, stated by noteCard()
   NEEDS_CARD_BITS    = ((1 << (NEEDS_CARD_LAST + 1)) - 1) & !1     ' noteCard()'s mask bits, one per card code
-  ' The codes whose NOT RUN needs a premise line (notePremise()) before it, one bit per code
-  NEEDS_PREMISE_BITS = (1 << (NEEDS_VOLUME >> NEEDS_SHIFT)) | (1 << (NEEDS_CARD_STATE >> NEEDS_SHIFT)) | (1 << (NEEDS_CLOCK >> NEEDS_SHIFT)) | (1 << (NEEDS_TIMING >> NEEDS_SHIFT))
+  ' The codes whose NOT RUN needs a premise line before it, one bit per code. Each kind of line
+  ' covers only its own codes: recordNotRunForBuild()'s build line covers build, and
+  ' notePremise()'s observation covers the rest, so neither stands in for the other.
+  NEEDS_BUILD_BIT    = 1 << (NEEDS_BUILD >> NEEDS_SHIFT)
+  NEEDS_NOTED_BITS   = (1 << (NEEDS_VOLUME >> NEEDS_SHIFT)) | (1 << (NEEDS_CARD_STATE >> NEEDS_SHIFT)) | (1 << (NEEDS_CLOCK >> NEEDS_SHIFT)) | (1 << (NEEDS_TIMING >> NEEDS_SHIFT))
+  NEEDS_PREMISE_BITS = NEEDS_BUILD_BIT | NEEDS_NOTED_BITS
 
   ' The card-dependent tests a suite declares a run of (declareListedChecks()): at most this many
   LISTED_MAX         = 64
@@ -449,9 +453,10 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
   ' Tests whose NOT RUN came after the premise line its code needs (notePremise(),
   ' recordNotRunForBuild()), and what the open test has printed so far; startTest() clears both.
+  ' openTestPremise holds the codes the open test's premise lines cover: NEEDS_NOTED_BITS once
+  ' notePremise() printed one, NEEDS_BUILD_BIT once recordNotRunForBuild() named its symbol.
   premiseMap        LONG    0[ID_MAP_LONGS]
-  openTestPremise   LONG    0            ' TRUE once notePremise() printed a premise for the open test
-  openTestBuildSym  LONG    0            ' TRUE once recordNotRunForBuild() named the open test's build symbol
+  openTestPremise   LONG    0            ' Codes covered by the open test's premise lines
 
   ' The run of each card-dependent test as declareListedChecks() declared it, and what the run
   ' made in it: row r is listed test listedTest[r]. listedRow is the open test's row, -1 for none.
@@ -961,8 +966,7 @@ PUB startTest(pTestDescription)
     openTest := numberTests
     openTestScored := false
     openTestNotRun := false
-    openTestPremise := false
-    openTestBuildSym := false
+    openTestPremise := 0
     openTestFlushed := false
     listedRow := rowOfListed(openTest)
     '  now show new test info
@@ -1341,7 +1345,7 @@ PUB notePremise(pName, value)
     initIfNotAlready()
     noteValues3(@"* PREMISE: test #%u %s=%d", openTest, pName, value)
     if openTest > 0 AND NOT openTestNotRun
-        openTestPremise := true
+        openTestPremise |= NEEDS_NOTED_BITS
 
 PUB recordNotRunForBuild(pSymbol, pReason)
 '' Mark the open test NOT RUN because the build lacks the -D symbol it needs
@@ -1360,7 +1364,7 @@ PUB recordNotRunForBuild(pSymbol, pReason)
         startTest(pReason)
     noteValues2(@"* PREMISE: test #%u build=%s", openTest, pSymbol)
     if NOT openTestNotRun
-        openTestBuildSym := true
+        openTestPremise |= NEEDS_BUILD_BIT
     recordNotRunFor(NEEDS_BUILD, pReason)
 
 PUB declareScores(expectedAsserts, expectedBare)
@@ -1680,7 +1684,7 @@ PUB recordNotRunFor(needs, pReason) | slot, bitMask
         recordedMap[slot] |= bitMask
         notRunMap[slot] |= bitMask
         notRunNeeds[openTest] := needs >> NEEDS_SHIFT
-        if (needs == NEEDS_BUILD AND openTestBuildSym) OR ((NEEDS_PREMISE_BITS >> (needs >> NEEDS_SHIFT)) & 1 AND openTestPremise)
+        if (openTestPremise >> (needs >> NEEDS_SHIFT)) & 1  ' a premise line of the kind this code needs came first
             premiseMap[slot] |= bitMask
     notRunCount++
     noteValue(@"   -> NOT RUN: %s", pReason)
@@ -4146,7 +4150,7 @@ PRI checkExpectation() : broken | idx, nNotRun, code, entry, idBit, row
                 elseif cardNoted AND (cardHas & (1 << code)) <> 0
                     noteValues2(@"*  EXPECT MISMATCH: test #%u is NOT RUN for %s, which the card is known to have", idx, needsText(code))
                     broken++
-                elseif (code == NEEDS_BUILD >> NEEDS_SHIFT OR (NEEDS_PREMISE_BITS >> code) & 1) AND (premiseMap[idx >> 5] & idBit) == 0
+                elseif (NEEDS_PREMISE_BITS >> code) & 1 AND (premiseMap[idx >> 5] & idBit) == 0
                     noteValues3(@"*  EXPECT MISMATCH: test #%u is NOT RUN for %s with no premise line before it (%s)", idx, needsText(code), code == NEEDS_BUILD >> NEEDS_SHIFT ? @"recordNotRunForBuild()" : @"notePremise()")
                     broken++
             elseif entry AND (recordedMap[idx >> 5] & idBit)
@@ -4413,8 +4417,7 @@ PRI initIfNotAlready()
         recordsBroken := false
         longfill(@lateCountMap, 0, ID_MAP_LONGS)
         longfill(@premiseMap, 0, ID_MAP_LONGS)
-        openTestPremise := false
-        openTestBuildSym := false
+        openTestPremise := 0
         openTestFlushed := false
         listedCount := 0
         listedRow := -1

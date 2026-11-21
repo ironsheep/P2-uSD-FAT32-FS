@@ -14,8 +14,10 @@
 ''   Not a top level object. SD_card_identify, SD_card_characterize and SD_card_census each
 ''   declare it, and every declaration shares the one table and the one CRC routine.
 ''
-''   crc7() .......... the CRC-7 a command frame and the CID and CSD registers carry
-''   vendorGuess() ... a manufacturer name for a CID manufacturer ID byte
+''   crc7() ............ the CRC-7 a command frame and the CID and CSD registers carry
+''   registerCrcOk() ... whether a 16-byte register carries a CRC-7 and end bit that match it
+''   crc7Works() ....... the CRC-7 routine against two known command check values
+''   vendorGuess() ..... a manufacturer name for a CID manufacturer ID byte
 ''
 ''   *** A VENDOR NAME IS A GUESS, NEVER AN IDENTITY. *** The manufacturer ID is assigned by the
 ''   SD Association to the maker of the controller, not to the brand on the label: several brands
@@ -23,6 +25,13 @@
 ''   leaves the byte at zero. A caller prints the ID beside the name and keys nothing on the name.
 ''
 '' =================================================================================================
+
+CON
+
+    ' CRC-7 check values: the check byte of CMD0 (argument 0) and of CMD8 (argument $1AA) is the
+    ' CRC-7 << 1 | 1, so their CRC-7s are these.
+    CRC7_CMD0_VALUE = $4A
+    CRC7_CMD8_VALUE = $43
 
 PUB null()
 '' This is not a top level object
@@ -48,6 +57,28 @@ PUB crc7(p_bytes, byteCnt) : crc | idx, bitIdx, feedback
                 crc := (crc << 1) & $7F
                 if feedback
                     crc ^= $09
+
+
+PUB registerCrcOk(p_reg) : bOk
+'' Whether a 16-byte register (the CID or the CSD) carries a CRC-7 that matches its first 15
+'' bytes and an end bit of 1. The CRC-7 is the top seven bits of byte 15, and bit 0 of byte 15 is
+'' the end bit.
+''
+'' @param p_reg - Pointer to the 16 register bytes, most significant byte first
+'' @returns bOk - TRUE when both hold, FALSE otherwise
+
+    bOk := (crc7(p_reg, 15) == (BYTE[p_reg][15] >> 1)) AND ((BYTE[p_reg][15] & 1) == 1)
+
+
+PUB crc7Works() : bOk
+'' The CRC-7 routine against known answers: the first five bytes of CMD0 (argument 0) and of CMD8
+'' (argument $1AA) give CRC7_CMD0_VALUE and CRC7_CMD8_VALUE. An instrument that judges a
+'' register's CRC-7 checks this first, so a broken routine is reported as the instrument's fault
+'' and never as the card's.
+''
+'' @returns bOk - TRUE when both check values are reproduced
+
+    bOk := (crc7(@cmd0Frame, 5) == CRC7_CMD0_VALUE) AND (crc7(@cmd8Frame, 5) == CRC7_CMD8_VALUE)
 
 
 PUB vendorGuess(mid) : p_name | pCursor, entryMID
@@ -76,6 +107,10 @@ PUB vendorGuess(mid) : p_name | pCursor, entryMID
 
 
 DAT
+
+    ' The command frames crc7Works() checks, without their check byte: the command byte, then the argument.
+    cmd0Frame     BYTE    $40, 0, 0, 0, 0
+    cmd8Frame     BYTE    $48, 0, 0, $01, $AA
 
     ' Manufacturer ID byte, then the name, zero-ended; $FF ends the table.
     ' Names carry no parentheses: SD_card_characterize puts a name into a card-ID string.

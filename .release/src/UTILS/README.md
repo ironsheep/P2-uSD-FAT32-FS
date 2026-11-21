@@ -365,6 +365,8 @@ UTILS/
 ├── SD_FAT32_audit.spin2            # Filesystem validator
 ├── SD_FAT32_fsck.spin2             # Filesystem check & repair
 ├── isp_card_ids.spin2              # Register CRC-7 and vendor table (used by the card utilities)
+├── isp_machine_lines.spin2         # Machine-line printer and self-check verdict (used by SD_card_identify)
+├── isp_boot_records.spin2          # Raw MBR and boot-sector reader (used by SD_card_identify)
 ├── isp_format_utility.spin2        # FAT32 format library (used by SD_format_card)
 ├── isp_fsck_utility.spin2          # Combined FSCK + Audit library (runs in temp cog)
 └── isp_string_fifo.spin2           # Lock-free inter-cog string FIFO

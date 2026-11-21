@@ -116,10 +116,6 @@ CON
     LBA0_VBR        = 2
     LBA0_MBR        = 3
 
-    ' CRC7 check values: the check byte of CMD0 (arg 0) and CMD8 (arg $1AA) is the CRC7 << 1 | 1.
-    CRC7_CMD0_VALUE = $4A
-    CRC7_CMD8_VALUE = $43
-
 ' Enable register access for CID/SCR/SD Status reads.
 ' SD_INCLUDE_HEALTH is here for ONE method: getCommandCRCProbe(). It carries the CRCP_*
 ' verdict that is the whole point of the CRC scan below -- cardCapabilities() alone
@@ -144,7 +140,9 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"                    ' machine-readable key lines (see emitCatalogKeys)
-    ids   : "isp_card_ids"                       ' the register CRC-7 and the vendor table
+    ids   : "isp_card_ids"                       ' the register CRC-7, its self-check and the vendor table
+    lines : "isp_machine_lines"                  ' prints keyBuf, notes a cut line
+    boot  : "isp_boot_records"                   ' sector 0's signature, jump and partition table
 
 DAT
 
@@ -178,10 +176,6 @@ DAT
     flagTxt       BYTE    0[32]
     emptyStr      BYTE    0
 
-    ' CRC7 check vectors for the self-check
-    cmd0_vec      BYTE    $40, 0, 0, 0, 0
-    cmd8_vec      BYTE    $48, 0, 0, $01, $AA
-
     ' Read statuses, and what the reads showed
     cidSt         LONG    0
     scrSt         LONG    0
@@ -200,7 +194,6 @@ DAT
     fsPtr         LONG    0
 
     ' Self-check state
-    truncSeen     LONG    0                    ' a machine line reached the buffer cap
     regCidEmitted LONG    0                    ' REG-CID was printed
     nameBad       LONG    0                    ' the sanitizer let a byte through that it must not
 
@@ -228,7 +221,8 @@ DAT
 PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits, answers, stopStatus, crcOn
 '' Initialize the SD card (no mount) and display its identification summary.
 
-    emitClockLine()
+    lines.start(@keyBuf, KEYBUF_LEN, @"IDENTIFY-TRUNCATED: a machine line hit the %d-byte cap -- THE LINE ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED", TRUE)
+    lines.clockLine()
 
     ' ARRIVAL PROTOCOL: initCardOnly(), never mount().
     '
@@ -255,7 +249,7 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     else
         answers := displayCardID()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"IDENTIFY-RESULT: answers=%d init_status=%d", (answers <> 0) ? 1 : 0, status)
-    emitRow()
+    lines.row()
     ' What the driver's recovery ladder did during this init and the reads above: init runs it
     ' when no CMD0 is answered idle, and a call runs it when an earlier reply left the card's
     ' state unknown, so a card in step shows runs 0. A card that does not come up shows how far
@@ -269,7 +263,7 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, (crcOn <> 0) ? 1 : 0)
-    emitRow()
+    lines.row()
     emitVerdict()
     ' Let the debug output drain before END_SESSION ends the capture: without it the closing
     ' lines are cut off mid-line and the transcript is truncated.
@@ -330,7 +324,7 @@ PRI displayCardID() : answers | ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
     detectLayout()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"LAYOUT: lba0=%s p1_type=$%.2x p1_start=$%.8x p1_start_ok=%d", ...
         lba0Name(), p1Type, p1Start, p1StartOk ? 1 : 0)
-    emitRow()
+    lines.row()
 
     ' One line for every read status, so a missing register is never read as a quiet one.
     if vbrTried
@@ -339,7 +333,7 @@ PRI displayCardID() : answers | ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
         fmt.sFormatStr0(@vbrTxt, 12, @"skipped")
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"ID-READ: cid=%d scr=%d csd=%d sdstatus=%d sector0=%d vbr=%s mid_match=%d", ...
         cidSt, scrSt, csdSt, sdstSt, s0St, @vbrTxt, midMatch)
-    emitRow()
+    lines.row()
 
     ' Line 1: identity, only from a CID that was read
     if cidSt == sd.SUCCESS
@@ -407,44 +401,34 @@ PRI readRegisters() | csdCrcOk
     else
         midMatch := 0
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CID-READ: status=%d", cidSt)
-        emitRow()
+        lines.row()
 
     scrSt := sd.readSCRRaw(@scr_buf)
     if scrSt == sd.SUCCESS
         emitRegHex(@"SCR", @scr_buf, SCR_BYTES)
     else
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"SCR-READ: status=%d", scrSt)
-        emitRow()
+        lines.row()
 
     csdSt := sd.readCSDRaw(@csd_buf)
     if csdSt == sd.SUCCESS
         emitRegHex(@"CSD", @csd_buf, CSD_BYTES)
     else
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CSD-READ: status=%d", csdSt)
-        emitRow()
+        lines.row()
 
     ' Whether each register carries a CRC7 and end bit that match the bytes read. This is the
     ' register's own check, and the only one a card that sends placeholder data CRCs leaves.
     if cidSt == sd.SUCCESS
         csdCrcOk := -1
         if csdSt == sd.SUCCESS
-            csdCrcOk := crcMatches(@csd_buf) ? 1 : 0
-        cidCrcMatch := crcMatches(@cid_buf) ? 1 : 0
+            csdCrcOk := ids.registerCrcOk(@csd_buf) ? 1 : 0
+        cidCrcMatch := ids.registerCrcOk(@cid_buf) ? 1 : 0
         fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"REG-CRC7: cid=%d csd=%d", cidCrcMatch, csdCrcOk)
-        emitRow()
+        lines.row()
 
     ' SD Status (ACMD13) for the speed class
     sdstSt := sd.readSDStatusRaw(@sdst_buf)
-
-
-PRI crcMatches(p_reg) : bOk
-' A 16-byte register's CRC7 (the top seven bits of its byte 15) matches its first 15 bytes, and
-' its end bit (bit 0 of byte 15) is 1.
-'
-' @param p_reg - Pointer to the 16 register bytes
-' @returns bOk - TRUE when both hold
-
-    bOk := (ids.crc7(p_reg, 15) == (BYTE[p_reg][15] >> 1)) AND ((BYTE[p_reg][15] & 1) == 1)
 
 
 PRI emitCrcScan() | code, caps, warns
@@ -481,7 +465,7 @@ PRI emitCrcScan() | code, caps, warns
     ' formatters, so no digit grouping can corrupt a numeric field for the harvester.
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CRC-SCAN: probe=%d verdict=%s caps=$%.2x warnings=$%.2x", ...
         code, crcProbeName(code), caps, warns)
-    emitRow()
+    lines.row()
 
 PRI crcProbeName(code) : p_name
 ' Name a CRCP_* verdict. Every code gets a distinct spelling: collapsing any two of them
@@ -502,47 +486,17 @@ PRI crcProbeName(code) : p_name
         other:                 p_name := @"UNKNOWN-unrecognized"
 
 
-PRI emitRow() | lineLen
-' Emit keyBuf as one machine line, and REFUSE to let a truncation pass quietly.
-'
-' sFormatStr stops at maxLen and says nothing. A silently short line is worse than a missing
-' one: the harvester cannot tell a cut-off "csd_sectors=12" from a measured "csd_sectors=1".
-' So any line that reaches the cap is reported as a defect in its own right.
-'
-' *** THE debug() BELOW IS THE ONE THAT ACTUALLY PRINTS. *** Routing it through emitRow()
-' would recurse without end.
-'
-' @local lineLen - Characters in the line
-
-    lineLen := strsize(@keyBuf)
-    debug(zstr_(@keyBuf))
-    if lineLen >= KEYBUF_LEN - 1
-        truncSeen := TRUE
-        debug("IDENTIFY-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE LINE ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
-
-
-PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
-' Dump a register as raw hex, in the form a card record wants: "  REG-NAME: $xx $xx ...".
+PRI emitRegHex(p_label, p_bytes, byteCnt)
+' Dump a register as raw hex, in the form a card record wants: "  REG-NAME: $xx $xx ...", through
+' lines.regHex(), and note that REG-CID was printed, which the self-check asks.
 '
 ' @param p_label - Pointer to the register name
 ' @param p_bytes - Pointer to the register bytes
 ' @param byteCnt - How many bytes to print
-' @local nLen - Characters placed
-' @local idx - Byte index
 
-    nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"  REG-%s:", p_label)
-    repeat idx from 0 to byteCnt - 1
-        nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
-    emitRow()
+    lines.regHex(p_label, p_bytes, byteCnt)
     if strcomp(p_label, @"CID")
         regCidEmitted := TRUE
-
-
-PRI emitClockLine()
-' The system clock this program ran at, as the first line of its transcript.
-
-    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
-    emitRow()
 
 
 PRI emitVerdict() | p_reason
@@ -553,9 +507,9 @@ PRI emitVerdict() | p_reason
     p_reason := 0
     if clkfreq <> _CLKFREQ
         p_reason := @"clock is not the one this program asks for"
-    elseif ids.crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or ids.crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
+    elseif not ids.crc7Works()
         p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
-    elseif truncSeen
+    elseif lines.truncated()
         p_reason := @"a machine line reached the buffer cap"
     elseif nameBad
         p_reason := @"the product name or OEM id sanitizer passed a byte it must not"
@@ -604,13 +558,13 @@ PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, cidCrcOk, dateOk) |
 
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
         mid, @pnmKey, prv >> 4, prv & $0F)
-    emitRow()
+    lines.row()
 
     nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CARD-ID: $%.2x_%s_%d.%d", ...
         mid, @pnmKey, prv >> 4, prv & $0F)
     fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @"_%.8x_%d%.2d", ...
         psn, mdtYear, mdtMonth)
-    emitRow()
+    lines.row()
 
     nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_identify drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
         sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
@@ -620,7 +574,7 @@ PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, cidCrcOk, dateOk) |
         @oidKey, cid_buf[3], cid_buf[4], cid_buf[5], cid_buf[6], cid_buf[7])
     fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" csd_sectors=%u csd_status=%d cid_crc7=%d mdt_ok=%d", ...
         csdSectors, csdSt, cidCrcOk, dateOk)
-    emitRow()
+    lines.row()
 
 
 PRI sanitizeName(p_dst, p_src, byteCnt) | len, idx, ch
@@ -841,6 +795,8 @@ PRI detectLayout()
 ' a partition table. Partition 1's type picks the next step: $0B and $0C (FAT32) and $07 (exFAT or
 ' NTFS, which share the type) get their boot sector read; the other types are named from the
 ' type byte alone. The file system is named from the boot sector's own strings, not the type.
+' The signature, the jump and the partition table are read by boot (isp_boot_records); nothing
+' here accepts a volume, so neither of its FAT32 rules is used.
 
     p1Type := 0
     p1Start := 0
@@ -856,16 +812,16 @@ PRI detectLayout()
     if s0St <> sd.SUCCESS
         return
 
-    if WORD[@sect_buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
+    if not boot.signatureOk(@sect_buf)
         lba0Kind := LBA0_NOSIG
         fsPtr := @fsUnknown
-    elseif jumpOk(@sect_buf)
+    elseif boot.hasBootJump(@sect_buf)
         lba0Kind := LBA0_VBR
         fsPtr := vbrFileSystem(@sect_buf)
     else
         lba0Kind := LBA0_MBR
-        p1Type := sect_buf[sd.MBR_PART_TYPE_OFFSET]
-        p1Start := LONG[@sect_buf + sd.MBR_PART_LBA_OFFSET]
+        p1Type := boot.partitionType(@sect_buf, 0)
+        p1Start := boot.partitionStart(@sect_buf, 0)
         case p1Type
             $00 : fsPtr := @fsEmpty
             $01 : fsPtr := @fsFAT12
@@ -901,18 +857,12 @@ PRI readPartitionBoot()
     vbrSt := sd.readSectorRaw(p1Start, @sect_buf)
     if vbrSt <> sd.SUCCESS
         fsPtr := @fsUnread
-    elseif WORD[@sect_buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE and jumpOk(@sect_buf)
+    elseif boot.signatureOk(@sect_buf) and boot.hasBootJump(@sect_buf)
         fsPtr := vbrFileSystem(@sect_buf)
         if fsPtr == @fsUnknown and p1Type <> $07
             fsPtr := @fsFAT32Q                                                  ' the type says FAT32 and the boot sector does not
     else
         fsPtr := @fsUnknown
-
-
-PRI jumpOk(p_sect) : bOk
-' The sector starts with a boot jump: $EB xx $90 or $E9.
-
-    bOk := ((BYTE[p_sect][0] == $EB) AND (BYTE[p_sect][2] == $90)) OR (BYTE[p_sect][0] == $E9)
 
 
 PRI vbrFileSystem(p_vbr) : p_fs
@@ -923,27 +873,18 @@ PRI vbrFileSystem(p_vbr) : p_fs
 ' @returns p_fs - Pointer to the name, or "???" when the sector names none
 
     copyOem(p_vbr)
-    if hasTag(p_vbr, 3, @"EXFAT", 5)
+    if boot.bytesAt(p_vbr, 3, @"EXFAT", 5)
         p_fs := @fsExFAT
-    elseif hasTag(p_vbr, 3, @"NTFS", 4)
+    elseif boot.bytesAt(p_vbr, 3, @"NTFS", 4)
         p_fs := @fsNTFS
-    elseif hasTag(p_vbr, $52, @"FAT32", 5)
+    elseif boot.bytesAt(p_vbr, $52, @"FAT32", 5)
         p_fs := @fsFAT32
-    elseif hasTag(p_vbr, $36, @"FAT16", 5)
+    elseif boot.bytesAt(p_vbr, $36, @"FAT16", 5)
         p_fs := @fsFAT16
-    elseif hasTag(p_vbr, $36, @"FAT12", 5)
+    elseif boot.bytesAt(p_vbr, $36, @"FAT12", 5)
         p_fs := @fsFAT12
     else
         p_fs := @fsUnknown
-
-
-PRI hasTag(p_buf, offset, p_tag, tagLen) : bMatch | idx
-' The tagLen bytes at p_buf + offset equal the text at p_tag.
-
-    bMatch := TRUE
-    repeat idx from 0 to tagLen - 1
-        if BYTE[p_buf][offset + idx] <> BYTE[p_tag][idx]
-            bMatch := FALSE
 
 
 PRI copyOem(p_vbr) | idx, ch

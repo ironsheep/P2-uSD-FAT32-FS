@@ -138,6 +138,8 @@ class CardGate(unittest.TestCase):
     # --- a transcript of SD_card_identify, the program the gate runs now -------------------------------------------------
 
     IDENTIFY_SOURCE = os.path.join(HERE, "..", "src", "UTILS", "SD_card_identify.spin2")
+    # the machine-line emitter the identify prints through: the REG lines' format strings are built there
+    LINES_SOURCE = os.path.join(HERE, "..", "src", "UTILS", "isp_machine_lines.spin2")
 
     def identify_log(self, cid_text=None, cid_status=0):
         """The lines SD_card_identify prints around the CID, in its order and its format: the CLOCK line, the init lines, the
@@ -157,7 +159,12 @@ class CardGate(unittest.TestCase):
     def test_the_identify_prints_the_lines_this_test_builds(self):
         with open(self.IDENTIFY_SOURCE, encoding="utf-8") as handle:
             src = handle.read()
-        for literal in ('@"  REG-%s:"', '@" $%.2x"', '@"CID-READ: status=%d"', '@"IDENTIFY-RESULT: answers=%d init_status=%d"'):
+        with open(self.LINES_SOURCE, encoding="utf-8") as handle:
+            lines_src = handle.read()
+        for literal in ('@"  REG-%s:"', '@" $%.2x"'):
+            self.assertIn(literal, lines_src)
+        self.assertIn("lines.regHex(p_label, p_bytes, byteCnt)", src)
+        for literal in ('@"CID-READ: status=%d"', '@"IDENTIFY-RESULT: answers=%d init_status=%d"'):
             self.assertIn(literal, src)
         self.assertIn('emitRegHex(@"CID", @cid_buf, CID_BYTES)', src)
 

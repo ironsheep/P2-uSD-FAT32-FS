@@ -34,6 +34,25 @@
 '' CLASS_UNKNOWN and a never-format byte that is anything but MAY_FORMAT are all what a dropped,
 '' shifted or missing byte reads as.
 ''
+'' WHY A CARD IS REFUSED. refusalToken() answers which rule refused the CID, as one stable word, and
+'' 0 when it may be written; neverFormat() is refusalToken() <> 0, so the two are one computation
+'' and cannot disagree. The words, which machine lines print and host tools read:
+''   unread ........... the 16 bytes are all zero: a buffer cleared before a read that never happened
+''   bad-crc .......... byte 15 is not the CRC-7 and end bit bytes 0-14 require
+''   degenerate ....... bytes 0-14 all equal, or a manufacturer ID of $00 or $FF
+''   never-format-row . bytes 0-14 are the key of a never-format entry
+''   near-miss ........ bytes 0-7 are a never-format entry's, and the rest are not
+''   bad-table ........ the table holds no entry, is not a whole number of records, or names no
+''                      never-format entry
+'' Where two rules refuse one CID the word is the first that applies, in this order: bad-table for a
+'' table with no entry or a size that is not a whole number of records; for a CID whose bytes 0-14
+'' are all equal, unread, then bad-crc, then degenerate; never-format-row; bad-table for a table
+'' that names no never-format entry; bad-crc; degenerate; near-miss.
+''
+'' WHAT A SUITE STATES OF THE CARD. needsMasks() turns an entry's answers into the two masks
+'' isp_rt_utilities noteCard() takes: a definite YES sets the capability's bit in has, a definite
+'' NO in lacks, and UNKNOWN in neither.
+''
 '' NOT RUN. A limb that needs an expectation is NOT RUN (isp_rt_utilities recordNotRun()) where
 '' the table holds EXPECT_UNKNOWN for that question: for a card the table does not know, and for a
 '' column of a known card that no source states yet (an entry's comment says which). Where the
@@ -168,6 +187,16 @@ CON
   REC_CLASS         = 20
   REC_NEVER_FORMAT  = 21
   RECORD_BYTES      = 22
+
+  ' needsMasks()'s bits: isp_rt_utilities needsBit() of NEEDS_CARD_KNOWN, NEEDS_CMD_CRC,
+  ' NEEDS_DATA_CRC, NEEDS_CMD23 and NEEDS_HIGH_SPEED (codes 1 to 5), the bits noteCard() takes.
+  ' This object declares no isp_rt_utilities, so they are stated here, and the apparatus
+  ' (apparatus/RT_apparatus_helpers.spin2) holds each equal to needsBit() of its code.
+  MASK_CARD_KNOWN   = 1 << 1
+  MASK_CMD_CRC      = 1 << 2
+  MASK_DATA_CRC     = 1 << 3
+  MASK_CMD23        = 1 << 4
+  MASK_HIGH_SPEED   = 1 << 5
 
 DAT { the table }
 
@@ -363,6 +392,14 @@ DAT { names }
   textNo            BYTE    "no", 0
   textUnknown       BYTE    "unknown", 0
 
+  ' refusalTokenIn()'s words (see WHY A CARD IS REFUSED in the header)
+  tokUnread         BYTE    "unread", 0
+  tokBadCrc         BYTE    "bad-crc", 0
+  tokDegenerate     BYTE    "degenerate", 0
+  tokNeverRow       BYTE    "never-format-row", 0
+  tokNearMiss       BYTE    "near-miss", 0
+  tokBadTable       BYTE    "bad-table", 0
+
 PUB null()
 '' This is not an application
 ''
@@ -546,6 +583,40 @@ PUB isNo(expect) : bNo
 
     bNo := expect == EXPECT_NO
 
+PUB needsMasks(index) : has, lacks
+'' What the table says the card has and lacks, as the two masks isp_rt_utilities noteCard() takes
+''
+'' @param index - a findCard() result
+'' @returns has - MASK_CARD_KNOWN for an entry, and the MASK_* bit of each capability the entry
+''                answers YES for (isYes())
+'' @returns lacks - MASK_CARD_KNOWN for CARD_UNKNOWN, and the MASK_* bit of each capability the
+''                  entry answers NO for (isNo()); a capability answered UNKNOWN is in neither mask
+''
+'' A suite states the card with utils.noteCard(cards.cardName(index), has, lacks).
+
+    has := 0
+    lacks := 0
+    if index <> CARD_UNKNOWN
+        has |= MASK_CARD_KNOWN
+    else
+        lacks |= MASK_CARD_KNOWN
+    if isYes(commandCrc(index))
+        has |= MASK_CMD_CRC
+    elseif isNo(commandCrc(index))
+        lacks |= MASK_CMD_CRC
+    if isYes(dataCrc(index))
+        has |= MASK_DATA_CRC
+    elseif isNo(dataCrc(index))
+        lacks |= MASK_DATA_CRC
+    if isYes(cmd23(index))
+        has |= MASK_CMD23
+    elseif isNo(cmd23(index))
+        lacks |= MASK_CMD23
+    if isYes(highSpeed(index))
+        has |= MASK_HIGH_SPEED
+    elseif isNo(highSpeed(index))
+        lacks |= MASK_HIGH_SPEED
+
 PUB cardClass(index) : cls
 '' The card's class
 ''
@@ -560,17 +631,40 @@ PUB neverFormat(pCid) : bNever
 '' Whether the card whose CID this is must never be written
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
-'' @returns bNever - the answer of neverFormatIn() for this object's own table
+'' @returns bNever - TRUE when refusalToken() names a refusal, FALSE when it answers 0
 
-    bNever := neverFormatIn(pCid, @cardTable, tableBytes())
+    bNever := refusalToken(pCid) <> 0
 
-PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPrefix, bKey, bNeverRow, bHasNever, nExact, bNear, bMidBad, bCrcOk
+PUB neverFormatIn(pCid, pTable, nBytes) : bNever
 '' Whether the card whose CID this is must never be written, judged against a table of records
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
 '' @param pTable - pointer to the first record of the table (RECORD_BYTES each)
 '' @param nBytes - the table's size in bytes
-'' @returns bNever - TRUE for: a table with no entry, a size that is not a whole number of records,
+'' @returns bNever - TRUE when refusalTokenIn() names a refusal, FALSE when it answers 0
+
+    bNever := refusalTokenIn(pCid, pTable, nBytes) <> 0
+
+PUB refusalToken(pCid) : pToken
+'' Why the card whose CID this is must never be written, judged against this object's own table
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
+'' @returns pToken - 0 when the card may be written; otherwise a pointer to the zero-terminated word
+''                   of the rule that refused it (see WHY A CARD IS REFUSED in the header)
+
+    pToken := refusalTokenIn(pCid, @cardTable, tableBytes())
+
+PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, idx, bPrefix, bKey, bNeverRow, bHasNever, nExact, bNear, bMidBad, bCrcOk, bRefuse
+'' Why the card whose CID this is must never be written, judged against a table of records: the
+'' one computation neverFormat(), neverFormatIn() and refusalToken() all answer from
+''
+'' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
+'' @param pTable - pointer to the first record of the table (RECORD_BYTES each)
+'' @param nBytes - the table's size in bytes
+'' @returns pToken - 0 when the card may be written; otherwise a pointer to the zero-terminated
+''                   word of the rule that refused it: "unread", "bad-crc", "degenerate",
+''                   "never-format-row", "near-miss" or "bad-table". A refusal is:
+''                   a table with no entry, a size that is not a whole number of records,
 ''                   or no never-format entry; a buffer left zeroed or unread; a CID whose bytes
 ''                   0-14 are all equal; a CID whose bytes 0-14 equal the key of any entry whose
 ''                   never-format byte is not MAY_FORMAT, whatever its byte 15; a CID whose byte 15
@@ -580,7 +674,7 @@ PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPre
 ''                   its key, unless its CRC-7 checks, a MAY_FORMAT entry equals it in all 16 bytes
 ''                   and its manufacturer ID is not $00 or $FF; a manufacturer ID of $00 or $FF,
 ''                   unless a MAY_FORMAT entry equals the CID in all 16 bytes and no never-format
-''                   entry is a near miss of it. FALSE otherwise: a CID that a MAY_FORMAT entry
+''                   entry is a near miss of it. 0 otherwise: a CID that a MAY_FORMAT entry
 ''                   equals in all 16 bytes, or a correctly read CID that is no never-format
 ''                   entry's key and no near miss of one, known or not.
 '' @local nRecs - the entry count
@@ -595,22 +689,29 @@ PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPre
 '' @local bNear - an entry that is not MAY_FORMAT shares the CID's bytes 0-7
 '' @local bMidBad - the manufacturer ID is $00 or $FF, which is what a floating or idle line reads
 '' @local bCrcOk - byte 15 is the CRC-7 and end bit bytes 0-14 require
+'' @local bRefuse - the rules the scan leaves to the end refuse the CID
 ''
 '' Identity must be established before a card may be written: a CID that fails its CRC-7 is
 '' refused, unless a MAY_FORMAT entry holds those very 16 bytes, which names a card that stores
 '' that byte 15. A card the table does not know is not refused for that alone. A caller about to
 '' write clears its CID buffer before readCIDRaw() and refuses on a failed read itself, so a read
-'' that never happened is a zeroed buffer and answers TRUE here too. Every entry is scanned, so a
+'' that never happened is a zeroed buffer and is refused here too. Every entry is scanned, so a
 '' MAY_FORMAT entry listed above a never-format one with the same key does not permit the card.
 
-    bNever := TRUE
+    pToken := @tokBadTable
     if nBytes < RECORD_BYTES                                    ' no entry: a table that holds nothing cannot name a never-format card
         return
     if nBytes // RECORD_BYTES <> 0                              ' a record dropped or added by a byte: the rows after it are shifted
         return
-    if stuckCid(pCid)                                           ' a zeroed buffer, an idle or stuck line: a CRC-7 can pass it, and no entry clears it
-        return
     bCrcOk := cidValid(pCid)                                    ' unread or misread, unless a MAY_FORMAT entry holds all 16 bytes
+    if stuckCid(pCid)                                           ' a zeroed buffer, an idle or stuck line: a CRC-7 can pass it, and no entry clears it
+        if zeroCid(pCid)
+            pToken := @tokUnread
+        elseif not bCrcOk
+            pToken := @tokBadCrc
+        else
+            pToken := @tokDegenerate
+        return
     bMidBad := midBad(pCid)                                     ' a floating line's manufacturer ID, unless a row names the card
     nRecs := nBytes / RECORD_BYTES
     bHasNever := FALSE
@@ -634,6 +735,7 @@ PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPre
                     quit
         if bNeverRow
             if bKey                                             ' a never-format entry's key: refused whatever byte 15 says
+                pToken := @tokNeverRow
                 return
             if bPrefix
                 bNear := TRUE
@@ -642,11 +744,18 @@ PUB neverFormatIn(pCid, pTable, nBytes) : bNever | nRecs, entry, pRec, idx, bPre
     ifnot bHasNever                                             ' a table that names no never-format card has lost its rows
         return
     if nExact == 0
-        if bNear or bMidBad or not bCrcOk                       ' a near miss, a floating line's manufacturer ID or a failed CRC-7, and no entry names the card
-            return
-    elseif bNear and (bMidBad or not bCrcOk)                    ' an exact entry clears these two rules only where no never-format entry is a near miss
+        bRefuse := bNear or bMidBad or not bCrcOk               ' a near miss, a floating line's manufacturer ID or a failed CRC-7, and no entry names the card
+    else
+        bRefuse := bNear and (bMidBad or not bCrcOk)            ' an exact entry clears these two rules only where no never-format entry is a near miss
+    if bRefuse
+        if not bCrcOk
+            pToken := @tokBadCrc
+        elseif bMidBad
+            pToken := @tokDegenerate
+        else
+            pToken := @tokNearMiss
         return
-    bNever := FALSE
+    pToken := 0
 
 PUB degenerateCid(pCid) : bDegenerate
 '' Whether a CID is what a floating, idle or stuck line reads rather than a card's identity
@@ -680,6 +789,19 @@ PRI stuckCid(pCid) : bStuck | idx
     repeat idx from 1 to CID_KEY_BYTES - 1
         if BYTE[pCid][idx] <> BYTE[pCid][CID_MID]
             bStuck := FALSE
+            quit
+
+PRI zeroCid(pCid) : bZero | idx
+' Whether all 16 bytes of a CID are zero, what a buffer cleared before a read that never happened holds
+'
+' @param pCid - pointer to the card's 16 raw CID bytes
+' @returns bZero - TRUE when every byte, byte 15 included, is zero
+' @local idx - the byte being compared
+
+    bZero := TRUE
+    repeat idx from 0 to CID_BYTES - 1
+        if BYTE[pCid][idx] <> 0
+            bZero := FALSE
             quit
 
 PRI answer(index, recOffset) : expect

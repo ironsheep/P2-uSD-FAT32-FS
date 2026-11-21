@@ -1,0 +1,298 @@
+'' =================================================================================================
+''
+''   File....... isp_boot_records.spin2
+''   Purpose.... Raw boot-record reading shared by the card instruments: the partition table in
+''               sector 0, a FAT32 boot sector's fields, and named tests of what a sector is
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+''   Not a top level object. SD_card_identify, SD_card_census, SD_hs_load_arm and
+''   SD_init_ladder_probe each declare it. It holds no state and reads no card: every method reads
+''   a sector the caller has already read raw, through a pointer to its 512 bytes, so these
+''   instruments learn a card's layout from its own bytes and never from the driver under test.
+''   Multi-byte fields are read byte by byte, little-endian, so a field at an odd offset reads
+''   the same wherever the buffer lies.
+''
+''   signatureOk() .......... the sector ends in $55 $AA
+''   partitionType() ........ a partition-table entry's type byte
+''   partitionStart() ....... a partition-table entry's first sector
+''   isFat32Type() .......... a type byte that names FAT32, $0B or $0C
+''   hasBootJump() .......... the sector starts with a boot jump, $EB xx $90 or $E9
+''   bytesAt() .............. bytes at an offset equal a reference
+''   bytesPerSector(), sectorsPerCluster(), reservedSectors(), fatCount(), fatSectors(),
+''   rootCluster() .......... a FAT32 boot sector's fields
+''   isFat32BootSector() .... THE STRICT RULE: a FAT32 boot sector whose fields can be trusted
+''   looksLikeFat32Boot() ... A RECOGNITION TEST, NOT AN ACCEPTANCE: worth examining as one
+''
+''   THE FAT32 ACCEPT RULE, PER USE. The instruments that read a boot sector do different things
+''   with the answer, and the safe direction is not the same for all of them, so there are two
+''   named tests and each caller's choice is recorded here.
+''
+''   isFat32BootSector(), strict: the signature, 512 bytes per sector, sectors per cluster a power
+''   of two from 1 to 128, at least one reserved sector, one or two FATs, a FAT length, a root
+''   cluster of 2 or more, and "FAT32" at offset 82. SD_hs_load_arm uses it at sector 0 and at
+''   partition 1's first sector. It computes from these fields where its own scratch file's
+''   clusters lie and writes there, so a field read wrong sends its writes somewhere else. A
+''   sector that fails ends the run before anything is written, and nothing passes by default,
+''   so the stricter the test the safer the arm.
+''
+''   looksLikeFat32Boot(), loose: a jump opcode ($EB or $E9) and "FAT3" at offset 82, and nothing
+''   about the fields. SD_init_ladder_probe uses it on sector 0 alone, to choose how sector 0 is
+''   read before it writes sectors 100_000 and 100_001: as a volume's boot sector, or as a
+''   partition table. There the looser test is the safer one. The probe reads an empty
+''   partition-table entry as nothing to protect, so a FAT32 boot sector at sector 0 that a
+''   stricter test turned away would be read as a table whose four entries are the bytes of its
+''   boot code; boot code that is zero there reads as four empty entries, and the probe would
+''   write without looking at the volume's FATs. Recognised loosely, the sector goes on to the
+''   probe's own geometry check (the signature, 512 bytes per sector, and a non-zero reserved
+''   count, FAT count and FAT length: the fields it needs to find the end of the last FAT), which
+''   refuses unless they read. A caller never trusts a field on this test alone.
+''
+''   Neither is used by SD_card_census, which prints the bytes of sector 0 and partition 1's boot
+''   sector and judges nothing, or by SD_card_identify, which names what each says it is from
+''   hasBootJump() and the text at the name offsets, and writes nothing.
+''
+'' =================================================================================================
+
+CON
+
+    SECTOR_BYTES        = 512
+
+    ' The end of sector 0 and of a boot sector: $55 then $AA.
+    SIGNATURE_OFFSET    = $1FE
+    SIGNATURE_BYTE_0    = $55
+    SIGNATURE_BYTE_1    = $AA
+
+    ' The partition table: four 16-byte entries from $1BE; in each, the type byte is at offset 4
+    ' and the first sector, a little-endian long, at offset 8.
+    PART_TABLE_OFFSET   = $1BE
+    PART_ENTRY_BYTES    = 16
+    PART_ENTRIES        = 4
+    PART_TYPE_AT        = 4
+    PART_START_AT       = 8
+    PART_TYPE_FAT32_CHS = $0B
+    PART_TYPE_FAT32_LBA = $0C
+
+    ' A FAT32 boot sector's fields, by byte offset.
+    BPB_BYTES_PER_SEC   = 11                                    ' word
+    BPB_SEC_PER_CLUS    = 13                                    ' byte
+    BPB_RSVD_SEC_CNT    = 14                                    ' word
+    BPB_NUM_FATS        = 16                                    ' byte
+    BPB_FAT_SZ32        = 36                                    ' long
+    BPB_ROOT_CLUS       = 44                                    ' long
+    BS_FIL_SYS_TYPE     = 82                                    ' eight bytes of text, "FAT32   "
+
+    ' The boot jump: $EB, a displacement, then $90; or $E9 and a two-byte displacement.
+    JUMP_SHORT          = $EB
+    JUMP_SHORT_NOP      = $90
+    JUMP_NEAR           = $E9
+
+
+PUB null()
+'' This is not a top level object
+
+
+PUB signatureOk(p_sec) : bOk
+'' Whether the sector ends in the boot signature, $55 at $1FE and $AA at $1FF.
+''
+'' @param p_sec - Pointer to the sector's 512 bytes
+'' @returns bOk - TRUE when it does
+
+    bOk := (BYTE[p_sec][SIGNATURE_OFFSET] == SIGNATURE_BYTE_0) AND (BYTE[p_sec][SIGNATURE_OFFSET + 1] == SIGNATURE_BYTE_1)
+
+
+PUB partitionType(p_sec, entryIdx) : partType
+'' The type byte of one partition-table entry of sector 0.
+''
+'' @param p_sec - Pointer to sector 0's 512 bytes
+'' @param entryIdx - The entry, 0 to 3 (0 is partition 1)
+'' @returns partType - The type byte
+
+    partType := BYTE[p_sec][PART_TABLE_OFFSET + PART_ENTRY_BYTES * entryIdx + PART_TYPE_AT]
+
+
+PUB partitionStart(p_sec, entryIdx) : startLba
+'' The first sector of one partition-table entry of sector 0.
+''
+'' @param p_sec - Pointer to sector 0's 512 bytes
+'' @param entryIdx - The entry, 0 to 3 (0 is partition 1)
+'' @returns startLba - The entry's first sector, as stored
+
+    startLba := fieldLong(p_sec, PART_TABLE_OFFSET + PART_ENTRY_BYTES * entryIdx + PART_START_AT)
+
+
+PUB isFat32Type(partType) : bIs
+'' Whether a partition type byte names FAT32: $0B or $0C.
+''
+'' @param partType - The type byte
+'' @returns bIs - TRUE when it does
+
+    bIs := (partType == PART_TYPE_FAT32_CHS) OR (partType == PART_TYPE_FAT32_LBA)
+
+
+PUB hasBootJump(p_sec) : bJump
+'' Whether the sector starts with a boot jump: $EB xx $90, or $E9.
+''
+'' @param p_sec - Pointer to the sector's 512 bytes
+'' @returns bJump - TRUE when it does
+
+    bJump := ((BYTE[p_sec][0] == JUMP_SHORT) AND (BYTE[p_sec][2] == JUMP_SHORT_NOP)) OR (BYTE[p_sec][0] == JUMP_NEAR)
+
+
+PUB bytesAt(p_sec, offset, p_ref, byteCnt) : bMatch | idx
+'' Whether byteCnt bytes at p_sec + offset equal those at p_ref: a name or a type text in a
+'' boot sector or a directory entry, or a whole sector read back.
+''
+'' @param p_sec - Pointer to the bytes examined
+'' @param offset - Where in them the comparison starts
+'' @param p_ref - Pointer to the reference bytes
+'' @param byteCnt - How many bytes to compare; 0 or less compares none and matches
+'' @returns bMatch - TRUE when every byte is the same
+'' @local idx - Byte index
+
+    bMatch := TRUE
+    if byteCnt > 0                                                              ' a repeat to byteCnt - 1 below zero would count down
+        repeat idx from 0 to byteCnt - 1
+            if BYTE[p_sec][offset + idx] <> BYTE[p_ref][idx]
+                bMatch := FALSE
+                quit
+
+
+PUB bytesPerSector(p_sec) : bps
+'' A boot sector's bytes per sector (BPB_BytsPerSec, the word at 11).
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns bps - The value as stored
+
+    bps := fieldWord(p_sec, BPB_BYTES_PER_SEC)
+
+
+PUB sectorsPerCluster(p_sec) : spc
+'' A boot sector's sectors per cluster (BPB_SecPerClus, the byte at 13).
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns spc - The value as stored
+
+    spc := BYTE[p_sec][BPB_SEC_PER_CLUS]
+
+
+PUB reservedSectors(p_sec) : rsv
+'' A boot sector's reserved sector count (BPB_RsvdSecCnt, the word at 14): the FATs start this
+'' many sectors after the boot sector.
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns rsv - The value as stored
+
+    rsv := fieldWord(p_sec, BPB_RSVD_SEC_CNT)
+
+
+PUB fatCount(p_sec) : nFats
+'' A boot sector's number of FATs (BPB_NumFATs, the byte at 16).
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns nFats - The value as stored
+
+    nFats := BYTE[p_sec][BPB_NUM_FATS]
+
+
+PUB fatSectors(p_sec) : fatSz
+'' A FAT32 boot sector's sectors per FAT (BPB_FATSz32, the long at 36).
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns fatSz - The value as stored
+
+    fatSz := fieldLong(p_sec, BPB_FAT_SZ32)
+
+
+PUB rootCluster(p_sec) : rootClus
+'' A FAT32 boot sector's root directory cluster (BPB_RootClus, the long at 44).
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns rootClus - The value as stored
+
+    rootClus := fieldLong(p_sec, BPB_ROOT_CLUS)
+
+
+PUB isFat32BootSector(p_sec) : bOk | spc
+'' THE STRICT RULE (see the header for who uses it and why): the signature, 512 bytes per
+'' sector, sectors per cluster a power of two from 1 to 128, at least one reserved sector, one
+'' or two FATs, a FAT length of at least one sector, a root cluster of 2 or more, and the type
+'' text "FAT32" at offset 82.
+''
+'' @param p_sec - Pointer to the sector's 512 bytes
+'' @returns bOk - TRUE when every test holds
+'' @local spc - Sectors per cluster
+
+    bOk := FALSE
+    if not signatureOk(p_sec)
+        return
+    if bytesPerSector(p_sec) <> SECTOR_BYTES
+        return
+    spc := sectorsPerCluster(p_sec)
+    if spc < 1 or spc > 128 or (spc & (spc - 1)) <> 0
+        return
+    if reservedSectors(p_sec) < 1
+        return
+    if fatCount(p_sec) < 1 or fatCount(p_sec) > 2
+        return
+    if fatSectors(p_sec) < 1
+        return
+    if rootCluster(p_sec) < 2
+        return
+    if not bytesAt(p_sec, BS_FIL_SYS_TYPE, @"FAT32", 5)
+        return
+    bOk := TRUE
+
+
+PUB looksLikeFat32Boot(p_sec) : bLooks
+'' A RECOGNITION TEST, NOT AN ACCEPTANCE (see the header for who uses it and why): the sector
+'' starts with a jump opcode, $EB or $E9, and has "FAT3" at offset 82. It says only that the
+'' sector is worth examining as a FAT32 boot sector; none of its fields is tested.
+''
+'' @param p_sec - Pointer to the sector's 512 bytes
+'' @returns bLooks - TRUE when both hold
+
+    bLooks := ((BYTE[p_sec][0] == JUMP_SHORT) OR (BYTE[p_sec][0] == JUMP_NEAR)) AND bytesAt(p_sec, BS_FIL_SYS_TYPE, @"FAT3", 4)
+
+
+PRI fieldWord(p_sec, offset) : value
+' The little-endian word at p_sec + offset, read byte by byte.
+
+    value := BYTE[p_sec][offset] | (BYTE[p_sec][offset + 1] << 8)
+
+
+PRI fieldLong(p_sec, offset) : value
+' The little-endian long at p_sec + offset, read byte by byte.
+
+    value := BYTE[p_sec][offset] | (BYTE[p_sec][offset + 1] << 8) | (BYTE[p_sec][offset + 2] << 16) | (BYTE[p_sec][offset + 3] << 24)
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

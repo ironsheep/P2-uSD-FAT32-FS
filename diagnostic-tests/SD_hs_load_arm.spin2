@@ -85,7 +85,8 @@
 ''
 ''   CLOCK: <sysclk Hz>
 ''   CARD: psn=$xxxxxxxx build=<tiers joined by +>
-''   CARD-REFUSED: reason=<unread|bad-crc|degenerate|never-format-row|near-miss>
+''   CARD-REFUSED: reason=<unread|bad-crc|degenerate|never-format-row|near-miss|bad-table>
+''                 the card table's refusalToken(), the word of the rule that refused the CID
 ''   HS-LOAD: scratch create=<handle or code> write=<n> sync=<code>   the scratch file could not be made
 ''   HS-LOAD: geometry vbr=<n> spc=<n> fat_start=<n> data_start=<n> root_cluster=<n> first_cluster=<n> chain_clusters=<n>
 ''   HS-LOAD: prefill sectors=<n> complement_ok=<n> expected_match=<n> other=<n> errors=<n>
@@ -160,7 +161,6 @@ CON
 
     DEFAULT_HZ      = 25_000_000
     ROOT_SCAN_SECTORS = 8
-    CONTROL_LBA     = $0012_3456
     PROBE_BASE_LBA  = $0010_0000
 
     FAT_ENTRY_MASK  = $0FFF_FFFF
@@ -202,6 +202,9 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"
     cards : "isp_rt_cards"                                      ' the write gate: neverFormat() refuses a card that must never be written
+    pat   : "isp_sector_pattern"                                ' the patterns, the comparator and its self-test, the known answer
+    lines : "isp_machine_lines"                                 ' prints keyBuf, notes a cut line, holds the verdict
+    boot  : "isp_boot_records"                                  ' the MBR and boot sector read raw, held to the strict FAT32 rule
 
 DAT
 
@@ -209,7 +212,6 @@ DAT
     buildBuf      BYTE    0[BUILD_LEN]
     wbuf          BYTE    0[CHUNK_BYTES]
     rbuf          BYTE    0[CHUNK_BYTES]
-    expBuf        BYTE    0[512]
     dirBuf        BYTE    0[512]
     fatBuf        BYTE    0[512]
     sums          LONG    0[REGION_SECTORS]
@@ -271,85 +273,32 @@ DAT
     rereadMis     LONG    0
     rereadErr     LONG    0
 
-    ' The verdict: the first reason found wins.
-    brokenText    LONG    0
-    brokenValue   LONG    0
-    brokenHasValue LONG   0
-    truncSeen     LONG    0
-
 
 PUB go()
 
     runSalt := getrnd()
+    pat.setSalt(runSalt)
+    lines.start(@keyBuf, KEYBUF_LEN, @"HS-LOAD-TRUNCATED: a machine line hit the cap and the line above it is incomplete", FALSE)
 
-    emitClockLine()
+    lines.clockLine()
 
     if clkfreq <> _CLKFREQ
-        setBroken(@"clock is not the one this program asks for")
+        lines.setBroken(@"clock is not the one this program asks for")
     elseif not patternsDistinct(PROBE_BASE_LBA)
-        setBroken(@"pattern generator repeats a sector")
-    elseif not comparatorWorks()
-        setBroken(@"comparator missed a planted difference or flagged an exact copy")
+        lines.setBroken(@"pattern generator repeats a sector")
+    elseif not pat.comparatorWorks()
+        lines.setBroken(@"comparator missed a planted difference or flagged an exact copy")
 
-    if brokenText == 0
+    if not lines.isBroken()
         runArm()
 
-    emitVerdict()
+    lines.verdict()
 
     ' Drain the headless terminal log backlog before END_SESSION triggers shutdown; without this the
     ' last lines above are cut off mid-word and never reach the log.
     waitms(300)
     debug(" ")
     debug("END_SESSION")
-
-
-PRI setBroken(p_text)
-' Record the first reason the instrument cannot be trusted.
-
-    if brokenText == 0
-        brokenText := p_text
-        brokenHasValue := FALSE
-
-
-PRI setBrokenValue(p_text, value)
-
-    if brokenText == 0
-        brokenText := p_text
-        brokenValue := value
-        brokenHasValue := TRUE
-
-
-PRI emitVerdict()
-
-    if brokenText == 0
-        debug("instrument ok")
-    elseif brokenHasValue
-        fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"instrument BROKEN: %s %d", brokenText, brokenValue)
-        emitRow()
-    else
-        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"instrument BROKEN: %s", brokenText)
-        emitRow()
-
-    if truncSeen
-        debug("HS-LOAD-TRUNCATED: a machine line hit the cap and the line above it is incomplete")
-
-
-PRI emitRow() | lineLen
-' Print keyBuf as one machine line, and note a line that reached the buffer cap, which
-' sFormatStr cuts without saying so. The print below is the one that prints: it is never to
-' be turned into a call of this method.
-
-    lineLen := strsize(@keyBuf)
-    debug(zstr_(@keyBuf))
-    if lineLen >= KEYBUF_LEN - 1
-        truncSeen := TRUE
-        setBroken(@"machine-line buffer truncated")
-
-
-PRI emitClockLine()
-
-    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
-    emitRow()
 
 
 PRI appendTier(p_name) | len
@@ -389,138 +338,23 @@ PRI nameBuild(mask)
         appendTier(@"core")
 
 
-PRI refusalReason(p_cid) : p_text | idx, bAllZero
-' Why neverFormat() refused this CID, as a machine token.
-
-    bAllZero := TRUE
-    repeat idx from 0 to 15
-        if BYTE[p_cid][idx] <> 0
-            bAllZero := FALSE
-            quit
-
-    if bAllZero
-        p_text := @"unread"
-    elseif not cards.cidValid(p_cid)
-        p_text := @"bad-crc"
-    elseif cards.degenerateCid(p_cid)
-        p_text := @"degenerate"
-    elseif cards.findCard(p_cid) <> cards.CARD_UNKNOWN
-        p_text := @"never-format-row"
-    else
-        p_text := @"near-miss"
-
-
-PRI fillPattern(p_buf, lba) | state, idx
-' One sector's pattern, from its LBA and the run's nonce: a xorshift stream seeded by both, with
-' the LBA itself and its complement in the first two longs.
-
-    state := ((lba * $9E37_79B1) ^ runSalt) | 1
-    repeat idx from 0 to 127
-        state ^= state << 13
-        state ^= state >> 17
-        state ^= state << 5
-        LONG[p_buf][idx] := state
-    LONG[p_buf][0] := lba
-    LONG[p_buf][1] := !lba
-
-
-PRI fillComplement(p_buf, lba) | idx
-' One sector's pattern with every bit inverted.
-
-    fillPattern(p_buf, lba)
-    repeat idx from 0 to 127
-        LONG[p_buf][idx] := !LONG[p_buf][idx]
-
-
-PRI foldSector(p_buf) : sum | idx
-' A 32-bit fold of one sector, to compare sectors cheaply.
-
-    sum := 0
-    repeat idx from 0 to 127
-        sum := ((sum << 5) | (sum >> 27)) ^ LONG[p_buf][idx]
-
-
 PRI patternsDistinct(baseLba) : bDistinct | idx, jdx
 ' TRUE when the REGION_SECTORS patterns from baseLba all fold to different values.
 
     bDistinct := TRUE
     repeat idx from 0 to REGION_SECTORS - 1
-        fillPattern(@wbuf, baseLba + idx)
-        sums[idx] := foldSector(@wbuf)
+        pat.fill(@wbuf, baseLba + idx)
+        sums[idx] := pat.fold(@wbuf)
         if idx > 0                                                              ' a repeat to idx - 1 below zero would count down
             repeat jdx from 0 to idx - 1
                 if sums[jdx] == sums[idx]
                     bDistinct := FALSE
 
 
-PRI diffAgainst(p_buf, lba, bComplement) : misCount, firstOff | idx
-' Compare one sector, byte by byte, with the pattern for its LBA, or with its complement.
-'
-' @returns misCount - bytes that differ
-' @returns firstOff - offset of the first one, -1 when none
-
-    if bComplement
-        fillComplement(@expBuf, lba)
-    else
-        fillPattern(@expBuf, lba)
-    misCount := 0
-    firstOff := -1
-    repeat idx from 0 to 511
-        if BYTE[p_buf][idx] <> BYTE[@expBuf][idx]
-            if misCount == 0
-                firstOff := idx
-            misCount++
-
-
-PRI diffSector(p_buf, lba) : misCount, firstOff
-' Compare one sector with the pattern for its LBA.
-
-    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
-
-
-PRI comparatorWorks() : bWorks | misCount, firstOff
-' The comparator against known answers: an exact copy differs nowhere; a planted change of one
-' byte at the first offset, at 300 and at the last is found once, at its own offset; two changed
-' bytes are counted as two and the first is the one named; and the complement is told from the
-' pattern.
-
-    fillPattern(@wbuf, CONTROL_LBA)
-    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
-    bWorks := (misCount == 0) and (firstOff == -1)
-
-    wbuf[0] ^= $FF
-    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
-    bWorks := bWorks and (misCount == 1) and (firstOff == 0)
-    wbuf[0] ^= $FF
-
-    wbuf[300] ^= $FF
-    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
-    bWorks := bWorks and (misCount == 1) and (firstOff == 300)
-    wbuf[300] ^= $FF
-
-    wbuf[511] ^= $01
-    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
-    bWorks := bWorks and (misCount == 1) and (firstOff == 511)
-    wbuf[511] ^= $01
-
-    wbuf[10] ^= $01
-    wbuf[400] ^= $80
-    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
-    bWorks := bWorks and (misCount == 2) and (firstOff == 10)
-    wbuf[10] ^= $01
-    wbuf[400] ^= $80
-
-    fillComplement(@wbuf, CONTROL_LBA)
-    misCount, firstOff := diffAgainst(@wbuf, CONTROL_LBA, TRUE)
-    bWorks := bWorks and (misCount == 0)
-    misCount, firstOff := diffAgainst(@wbuf, CONTROL_LBA, FALSE)
-    bWorks := bWorks and (misCount > 0)
-
-
 PRI checkSector(p_buf, lba) | misCount, firstOff
 ' Compare a sector that was read back and add the result to the run's counts.
 
-    misCount, firstOff := diffSector(p_buf, lba)
+    misCount, firstOff := pat.diff(p_buf, lba)
     bytesCompared += 512
     if misCount > 0
         misSectors++
@@ -579,7 +413,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
         sampleClock()
         fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: phase=%s sectors=0 errors=0 first_err=0 mismatch_sectors=0 hz=%d clock_dropped=%d skipped=%s", ...
             p_name, phaseHz, phaseDropped, p_why)
-        emitRow()
+        lines.row()
         return
 
     done := 0
@@ -594,7 +428,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
 
         if bWrite
             repeat kdx from 0 to chunk - 1
-                fillPattern(@wbuf + kdx * 512, firstLba + done + kdx)
+                pat.fill(@wbuf + kdx * 512, firstLba + done + kdx)
             if bMulti
                 status := sd.writeSectorsRaw(firstLba + done, chunk, @wbuf)
                 got := chunk
@@ -646,78 +480,46 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
         chunkNo++
         if chunkNo // PROGRESS_CHUNKS == 0 and done < count
             fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: progress phase=%s done=%d of=%d", p_name, done, count)
-            emitRow()
+            lines.row()
 
     sampleClock()
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"HS-LOAD: phase=%s sectors=%d errors=%d first_err=%d mismatch_sectors=%d hz=%d clock_dropped=%d", ...
         p_name, phaseOk, phaseErr, phaseFirstErr, phaseMis, phaseHz, phaseDropped)
-    emitRow()
-
-
-PRI memEqual(p_a, p_b, byteCnt) : bEqual | idx
-' TRUE when byteCnt bytes at p_a and p_b are the same.
-
-    bEqual := TRUE
-    repeat idx from 0 to byteCnt - 1
-        if BYTE[p_a][idx] <> BYTE[p_b][idx]
-            bEqual := FALSE
-            quit
-
-
-PRI bootSectorOk(p_sec) : bOk
-' TRUE when the sector at p_sec looks like a FAT32 boot sector: signature, 512-byte sectors, a
-' power-of-two cluster size, reserved sectors, one or two FATs, a FAT length, a root cluster, and
-' the "FAT32" type text.
-
-    bOk := FALSE
-    if WORD[p_sec][255] <> $AA55
-        return
-    if WORD[p_sec + 11] <> 512
-        return
-    if BYTE[p_sec][13] < 1 or BYTE[p_sec][13] > 128 or (BYTE[p_sec][13] & (BYTE[p_sec][13] - 1)) <> 0
-        return
-    if WORD[p_sec + 14] < 1
-        return
-    if BYTE[p_sec][16] < 1 or BYTE[p_sec][16] > 2
-        return
-    if LONG[p_sec + 36] < 1
-        return
-    if LONG[p_sec + 44] < 2
-        return
-    if not memEqual(p_sec + 82, @"FAT32", 5)
-        return
-    bOk := TRUE
+    lines.row()
 
 
 PRI readGeometry() : p_fail | partType
 ' The volume's geometry from raw reads of sector 0 and the boot sector it names: sector 0 is a
-' boot sector itself, or an MBR whose first partition (type $0B or $0C) names one. Fills the geo
+' boot sector itself, or an MBR whose first partition (type $0B or $0C) names one. Either sector
+' is held to boot.isFat32BootSector(), the strict rule (signature, 512-byte sectors, a power-of-two
+' cluster size, reserved sectors, one or two FATs, a FAT length, a root cluster, and the "FAT32"
+' type text), because the scratch region is placed from these fields and written. Fills the geo
 ' values. Returns 0, or a pointer to the reason it could not be read.
 
     p_fail := 0
     if sd.readSectorRaw(0, @dirBuf) <> 0
         return @"sector 0 not read"
-    if WORD[@dirBuf + 510] <> $AA55
+    if not boot.signatureOk(@dirBuf)
         return @"sector 0 has no boot signature"
 
-    if bootSectorOk(@dirBuf)
+    if boot.isFat32BootSector(@dirBuf)
         geoVbr := 0
     else
-        partType := BYTE[@dirBuf + 446 + 4]
-        if partType <> $0B and partType <> $0C
+        partType := boot.partitionType(@dirBuf, 0)
+        if not boot.isFat32Type(partType)
             return @"sector 0 is neither a FAT32 boot sector nor an MBR with a FAT32 partition"
-        geoVbr := LONG[@dirBuf + 446 + 8]
+        geoVbr := boot.partitionStart(@dirBuf, 0)
         if geoVbr < 1
             return @"the FAT32 partition starts at sector 0"
         if sd.readSectorRaw(geoVbr, @dirBuf) <> 0
             return @"boot sector not read"
-        if not bootSectorOk(@dirBuf)
+        if not boot.isFat32BootSector(@dirBuf)
             return @"the partition's first sector is not a FAT32 boot sector"
 
-    geoSpc := BYTE[@dirBuf + 13]
-    geoFatStart := geoVbr + WORD[@dirBuf + 14]
-    geoDataStart := geoFatStart + BYTE[@dirBuf + 16] * LONG[@dirBuf + 36]
-    geoRootClus := LONG[@dirBuf + 44]
+    geoSpc := boot.sectorsPerCluster(@dirBuf)
+    geoFatStart := geoVbr + boot.reservedSectors(@dirBuf)
+    geoDataStart := geoFatStart + boot.fatCount(@dirBuf) * boot.fatSectors(@dirBuf)
+    geoRootClus := boot.rootCluster(@dirBuf)
 
 
 PRI locateScratch() : clus | rootSec, scan, secIdx, entIdx, off
@@ -737,7 +539,7 @@ PRI locateScratch() : clus | rootSec, scan, secIdx, entIdx, off
             off := entIdx * 32
             if dirBuf[off] == 0
                 return
-            if memEqual(@dirBuf + off, @scratchShort, 11)
+            if boot.bytesAt(@dirBuf, off, @scratchShort, 11)
                 clus := (WORD[@dirBuf + off + 20] << 16) | WORD[@dirBuf + off + 26]
                 return
 
@@ -786,7 +588,7 @@ PRI prefillRegion(base) | done, chunk, kdx, status, got, kind, nSectors
     repeat while done < REGION_SECTORS
         chunk := CHUNK_SECTORS
         repeat kdx from 0 to chunk - 1
-            fillComplement(@wbuf + kdx * 512, base + done + kdx)
+            pat.fillComplement(@wbuf + kdx * 512, base + done + kdx)
         status := sd.writeSectorsRaw(base + done, chunk, @wbuf)
         if status <> 0
             preErrors++
@@ -805,28 +607,16 @@ PRI prefillRegion(base) | done, chunk, kdx, status, got, kind, nSectors
         nSectors += got
         if got > 0
             repeat kdx from 0 to got - 1
-                kind := classifyPrefill(@rbuf + kdx * 512, base + done + kdx)
+                kind := pat.classify(@rbuf + kdx * 512, base + done + kdx)
                 case kind
-                    0: preOk++
-                    1: preExpected++
+                    pat.KIND_COMPLEMENT: preOk++
+                    pat.KIND_PATTERN: preExpected++
                     other: preOther++
         done += chunk
 
     fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"HS-LOAD: prefill sectors=%d complement_ok=%d expected_match=%d other=%d errors=%d", ...
         nSectors, preOk, preExpected, preOther, preErrors)
-    emitRow()
-
-
-PRI classifyPrefill(p_buf, lba) : kind | misCount, firstOff
-' 0 when the sector is its complement, 1 when it is the pattern, 2 when it is neither.
-
-    misCount, firstOff := diffAgainst(p_buf, lba, TRUE)
-    if misCount == 0
-        return 0
-    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
-    if misCount == 0
-        return 1
-    return 2
+    lines.row()
 
 
 PRI rereadRegion(base) | done, chunk, status, got, kdx, misCount, firstOff
@@ -846,34 +636,32 @@ PRI rereadRegion(base) | done, chunk, status, got, kdx, misCount, firstOff
             got := sd.lastRawSectorCount()
         if got > 0
             repeat kdx from 0 to got - 1
-                misCount, firstOff := diffSector(@rbuf + kdx * 512, base + done + kdx)
+                misCount, firstOff := pat.diff(@rbuf + kdx * 512, base + done + kdx)
                 if misCount > 0
                     rereadMis++
         done += chunk
 
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: default_reread mismatch_sectors=%d errors=%d", rereadMis, rereadErr)
-    emitRow()
+    lines.row()
 
 
-PRI knownAnswer(lba) | wst, rst, idx, bad
-' One sector with bytes from a formula that shares no code with the pattern generator or the
-' comparator, written and read back through the card and checked against the same formula. A
-' difference with both transfers returned is the instrument's.
+PRI knownAnswer(lba) | wst, rst, bad
+' One sector of known-answer bytes (pat.knownFill(), a formula that shares no code with the pattern
+' generator or the comparator), written and read back through the card and checked against the
+' same formula by pat.knownMismatches(). A difference with both transfers returned is the
+' instrument's.
 
-    repeat idx from 0 to 511
-        wbuf[idx] := (idx * 37 + 11) & $FF
+    pat.knownFill(@wbuf)
     wst := sd.writeSectorRaw(lba, @wbuf)
     bytefill(@rbuf, 0, 512)
     rst := sd.readSectorRaw(lba, @rbuf)
     bad := 0
     if wst == 0 and rst == 0
-        repeat idx from 0 to 511
-            if rbuf[idx] <> ((idx * 37 + 11) & $FF)
-                bad++
+        bad := pat.knownMismatches(@rbuf)
         if bad > 0
-            setBrokenValue(@"the known-answer sector read back different bytes, count", bad)
+            lines.setBrokenValue(@"the known-answer sector read back different bytes, count", bad)
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: known_answer write=%d read=%d mismatch_bytes=%d", wst, rst, bad)
-    emitRow()
+    lines.row()
 
 
 PRI buildIsDeclared(mask) : bOk
@@ -885,7 +673,7 @@ PRI buildIsDeclared(mask) : bOk
 PRI emitScratchFailure(handle, wrote, syncStatus)
 
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: scratch create=%d write=%d sync=%d", handle, wrote, syncStatus)
-    emitRow()
+    lines.row()
 
 
 PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p_fail
@@ -898,11 +686,11 @@ PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p
 
     handle := sd.createFileContiguous(@scratchName, REGION_BYTES)
     if handle == sd.E_FILE_EXISTS
-        setBrokenValue(@"HSLOAD.BIN already exists and is left alone, create status", handle)
+        lines.setBrokenValue(@"HSLOAD.BIN already exists and is left alone, create status", handle)
         return
     if handle < 0
         emitScratchFailure(handle, 0, 0)
-        setBrokenValue(@"scratch file not created, status", handle)
+        lines.setBrokenValue(@"scratch file not created, status", handle)
         return
     scratchHandle := handle
 
@@ -912,66 +700,66 @@ PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p
     if wrote <> 512 or syncStatus <> 0
         emitScratchFailure(handle, wrote, syncStatus)
         if syncStatus <> 0
-            setBrokenValue(@"scratch file sync failed, status", syncStatus)
+            lines.setBrokenValue(@"scratch file sync failed, status", syncStatus)
         else
-            setBrokenValue(@"scratch file write failed, bytes", wrote)
+            lines.setBrokenValue(@"scratch file write failed, bytes", wrote)
         return
 
     p_fail := readGeometry()
     if p_fail <> 0
-        setBroken(p_fail)
+        lines.setBroken(p_fail)
         return
     if geoSpc <> sd.sectorsPerCluster()
-        setBrokenValue(@"sectors per cluster read raw differ from the driver's, raw", geoSpc)
+        lines.setBrokenValue(@"sectors per cluster read raw differ from the driver's, raw", geoSpc)
         return
 
     firstClus := locateScratch()
     if firstClus < 0
-        setBroken(@"scratch file not located")
+        lines.setBroken(@"scratch file not located")
         return
     p_fail := checkChain(firstClus)
     if p_fail <> 0
-        setBroken(p_fail)
+        lines.setBroken(p_fail)
         return
 
     base := geoDataStart + (firstClus - 2) * geoSpc
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"HS-LOAD: geometry vbr=%d spc=%d fat_start=%d data_start=%d root_cluster=%d first_cluster=%d chain_clusters=%d", ...
         geoVbr, geoSpc, geoFatStart, geoDataStart, geoRootClus, firstClus, geoChainClus)
-    emitRow()
+    lines.row()
     if base < geoDataStart or base + REGION_SECTORS > cardSectors
-        setBrokenValue(@"scratch region is outside the data region or the card, region_lba", base)
+        lines.setBrokenValue(@"scratch region is outside the data region or the card, region_lba", base)
         base := -1
         return
 
     if not patternsDistinct(base)
-        setBroken(@"pattern generator repeats a sector in the scratch region")
+        lines.setBroken(@"pattern generator repeats a sector in the scratch region")
         base := -1
         return
 
     prefillRegion(base)
     if preErrors > 0
-        setBrokenValue(@"pre-fill at the default rate returned errors, count", preErrors)
+        lines.setBrokenValue(@"pre-fill at the default rate returned errors, count", preErrors)
         base := -1
     elseif preExpected > 0
-        setBrokenValue(@"sectors held the load's pattern before it was written, count", preExpected)
+        lines.setBrokenValue(@"sectors held the load's pattern before it was written, count", preExpected)
         base := -1
     elseif preOk <> REGION_SECTORS
-        setBrokenValue(@"pre-fill did not read back as written, sectors not complement", REGION_SECTORS - preOk)
+        lines.setBrokenValue(@"pre-fill did not read back as written, sectors not complement", REGION_SECTORS - preOk)
         base := -1
 
 
-PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEnd, base, cardSectors, backHz, backActive, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag, mask, crc0, retry0, wretry0, crcD, retryD, wretryD
+PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEnd, base, cardSectors, backHz, backActive, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag, mask, crc0, retry0, wretry0, crcD, retryD, wretryD, p_why
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
-        setBrokenValue(@"card did not initialize, status", status)
+        lines.setBrokenValue(@"card did not initialize, status", status)
         sd.stop()
         return
 
     bytefill(@cid, 0, 16)                                       ' an unread register is a zeroed one, which neverFormat() refuses
     status := sd.readCIDRaw(@cid)
     if status <> 0
-        setBrokenValue(@"CID not read, status", status)
+        lines.setBrokenValue(@"CID not read, status", status)
         sd.stop()
         return
 
@@ -979,29 +767,30 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     nameBuild(mask)
     psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CARD: psn=$%.8x build=%s", psn, @buildBuf)
-    emitRow()
+    lines.row()
 
-    if cards.neverFormat(@cid)
-        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD-REFUSED: reason=%s", refusalReason(@cid))
-        emitRow()
-        setBroken(@"refused, a card that must never be written")
+    p_why := cards.refusalToken(@cid)                          ' 0 when the card may be written, else the word of the rule that refused it
+    if p_why <> 0
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD-REFUSED: reason=%s", p_why)
+        lines.row()
+        lines.setBroken(@"refused, a card that must never be written")
         sd.stop()
         return
 
     if not buildIsDeclared(mask)
-        setBrokenValue(@"the driver is not built with the declared tiers, feature mask", mask)
+        lines.setBrokenValue(@"the driver is not built with the declared tiers, feature mask", mask)
         sd.stop()
         return
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status <> 0
-        setBrokenValue(@"mount failed, status", status)
+        lines.setBrokenValue(@"mount failed, status", status)
         sd.stop()
         return
 
     hzDefault := sd.getSPIFrequency()
     if sd.isHighSpeedActive()
-        setBrokenValue(@"the volume mounted in high speed, spi_hz", hzDefault)
+        lines.setBrokenValue(@"the volume mounted in high speed, spi_hz", hzDefault)
         closeDown()
         return
 
@@ -1025,22 +814,22 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
         hsActiveFlag := 1
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-NEGOTIATE: ok=%d err=%d active=%d spi_hz=%d", ...
         hsOkFlag, hsErr, hsActiveFlag, hzStart)
-    emitRow()
+    lines.row()
 
     if hsOkFlag == 0 or hsActiveFlag == 0
         fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: skipped switched=0 err=%d spi_hz=%d", hsErr, hzStart)
-        emitRow()
+        lines.row()
         closeDown()
         return
 
     if hzStart <= DEFAULT_HZ
-        setBrokenValue(@"high-speed clock is not above the default rate, spi_hz", hzStart)
+        lines.setBrokenValue(@"high-speed clock is not above the default rate, spi_hz", hzStart)
         closeDown()
         return
 
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: begin spi_hz=%d region_lba=%d region_sectors=%d nonce=$%.8x", ...
         hzStart, base, REGION_SECTORS, runSalt)
-    emitRow()
+    lines.row()
 
     sampleClock()
     crc0 := sd.getCRCMismatchCount()
@@ -1065,35 +854,35 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
 
     fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"HS-LOAD: summary written=%d read=%d bytes_compared=%d mismatch_sectors=%d mismatch_bytes=%d", ...
         nWritten, nRead, bytesCompared, misSectors, misBytes)
-    emitRow()
+    lines.row()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: first_mismatch lba=%d offset=%d errors=%d first_err=%d", ...
         firstMisLba, firstMisOff, errCount, firstErrCode)
-    emitRow()
+    lines.row()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: multiblock write_runs=%d write_observed=%d read_runs=%d read_observed=%d", ...
         multiWriteRuns, multiWriteSeen, multiReadRuns, multiReadSeen)
-    emitRow()
+    lines.row()
     fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"HS-LOAD: clock start_hz=%d end_hz=%d active_end=%d min_hz=%d max_hz=%d clock_dropped=%d", ...
         hzStart, hzEnd, activeEndFlag, minHz, maxHz, clockDropped)
-    emitRow()
+    lines.row()
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: retries crc_mismatch=%d read_retry=%d write_retry=%d", crcD, retryD, wretryD)
-    emitRow()
+    lines.row()
 
     ' The self-check on what the run did, before the card is put back.
     if bytesCompared <> nRead * 512
-        setBroken(@"bytes compared differ from sectors read")
+        lines.setBroken(@"bytes compared differ from sectors read")
     if zeroWritten + partialWritten <> nWritten
-        setBroken(@"sectors written differ from the sum the write calls returned")
+        lines.setBroken(@"sectors written differ from the sum the write calls returned")
     if multiWriteSeen <> multiWriteRuns or multiReadSeen <> multiReadRuns
-        setBroken(@"the driver did not record a multi-block call that returned SUCCESS")
+        lines.setBroken(@"the driver did not record a multi-block call that returned SUCCESS")
     if refusedNotZero > 0
-        setBrokenValue(@"a refused read did not clear the CMD18 record, times", refusedNotZero)
+        lines.setBrokenValue(@"a refused read did not clear the CMD18 record, times", refusedNotZero)
     if errCount == 0
         if multiWriteRuns == 0 or multiReadRuns == 0
-            setBroken(@"no multi-block call ran")
+            lines.setBroken(@"no multi-block call ran")
         if nWritten <> REGION_SECTORS
-            setBrokenValue(@"sectors written differ from sectors asked for with no error, written", nWritten)
+            lines.setBrokenValue(@"sectors written differ from sectors asked for with no error, written", nWritten)
         if nRead <> READ_TOTAL
-            setBrokenValue(@"sectors read differ from sectors asked for with no error, read", nRead)
+            lines.setBrokenValue(@"sectors read differ from sectors asked for with no error, read", nRead)
 
     ' Back to the default rate: judged, then the region read again there.
     backHz := sd.setSPISpeed(DEFAULT_HZ)
@@ -1102,9 +891,9 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     if backActive
         backActiveFlag := 1
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: returned spi_hz=%d active=%d", backHz, backActiveFlag)
-    emitRow()
+    lines.row()
     if backHz <= 0 or backHz > DEFAULT_HZ or backActive
-        setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
+        lines.setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
 
     rereadRegion(base)
     knownAnswer(base)
@@ -1125,9 +914,9 @@ PRI closeDown() | closeStatus, delStatus, umStatus, stStatus
     stStatus := sd.stop()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: closed close=%d delete=%d unmount=%d stop=%d", ...
         closeStatus, delStatus, umStatus, stStatus)
-    emitRow()
+    lines.row()
     if stStatus < 0
-        setBrokenValue(@"stop() returned a failure, status", stStatus)
+        lines.setBrokenValue(@"stop() returned a failure, status", stStatus)
 
 
 CON { license }

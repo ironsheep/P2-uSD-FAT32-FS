@@ -156,6 +156,7 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the stability check writes
     fmt   : "isp_mem_strings"                   ' the reply-byte text
+    boot  : "isp_boot_records"                  ' sector 0 and the boot sectors, read raw: what the scratch range must lie past
 
 DAT
 
@@ -341,7 +342,7 @@ PRI writeGateOpen() : bOpen | status
     if status <> sd.SUCCESS
         debug("ERROR: WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
     elseif cards.neverFormat(@cidBuf)
-        debug("ERROR: WRITE GATE CLOSED: this card must never be written; nothing was written")
+        debug("ERROR: WRITE GATE CLOSED: this card must never be written; nothing was written (", zstr_(cards.refusalToken(@cidBuf)), ")")
     else
         bOpen := TRUE
 
@@ -378,11 +379,33 @@ PRI prepareScratch() : bOk | total, status, idx, firstLong
     bOk := TRUE
 
 
+PRI otherBootSector(p_sec) : bOther
+' Whether sector 0 is the boot sector of a volume with no partition table that is not FAT32
+' (exFAT, NTFS, FAT12 or FAT16). Read as a partition table, its boot code could hold zeros that
+' pass as four empty entries, so the range would be called clear over a volume nobody read. An
+' exFAT boot sector has zeros where a BPB stands, so it is known by its name at offset 3; the
+' others carry a BPB, known by a boot jump and 512 bytes per sector.
+'
+' @param p_sec - Pointer to sector 0's 512 bytes
+' @returns bOther - TRUE when the sector is such a boot sector
+
+    bOther := boot.bytesAt(p_sec, 3, @"EXFAT   ", 8) or boot.bytesAt(p_sec, 3, @"NTFS    ", 8) or (boot.hasBootJump(p_sec) and boot.bytesPerSector(p_sec) == 512)
+
 PRI layoutClear() : bClear | status, idx, typ
 ' Reads sector 0 raw and proves the scratch range lies past the boot area and FATs of every
 ' FAT32 volume the card holds. A sector 0 that is a FAT32 boot sector, or an MBR, is
-' followed; an MBR with a partition that is not FAT32 is refused (its layout is not read); a
+' followed; an MBR with a partition that is not FAT32 is refused (its layout is not read), and
+' so is a sector 0 that is the boot sector of a volume that is not FAT32 (otherBootSector()); a
 ' sector 0 with no boot signature holds nothing the range could overlap.
+'
+' Sector 0 is taken for a boot sector by boot.looksLikeFat32Boot(), the LOOSE test (a jump
+' opcode and "FAT3" at 82), and deliberately not by the strict one: an MBR entry of type 0 is
+' read as nothing to protect, so a boot sector turned away here would be read as a table of
+' boot-code bytes, and zeros there would pass as four empty entries. Recognised loosely, the
+' sector goes on to volumeClear(), which refuses unless the fields it needs read.
+'
+' The four entries are copied out before any is followed, because volumeClear() reads the boot
+' sector into stabIn over sector 0.
 '
 ' @returns bClear - TRUE when the range is shown clear or nothing is there to overlap
 ' @local status - A raw read's status
@@ -394,22 +417,24 @@ PRI layoutClear() : bClear | status, idx, typ
     if status <> sd.SUCCESS
         debug("sector 0 could not be read, status ", sdec_(status))
         return
-    if word[@stabIn][255] <> $AA55
+    if not boot.signatureOk(@stabIn)
         debug("layout: sector 0 has no boot signature; no volume found to protect")
         bClear := TRUE
-    elseif isFat32Boot()
+    elseif boot.looksLikeFat32Boot(@stabIn)
         debug("layout: sector 0 is a FAT32 boot sector")
         bClear := volumeClear(0)
+    elseif otherBootSector(@stabIn)
+        debug("layout: sector 0 is the boot sector of a volume that is not FAT32; its layout is not read, refused")
     else
         repeat idx from 0 to 3
-            partType[idx] := byte[@stabIn][450 + 16 * idx]
-            partLba[idx] := word[@stabIn][(454 + 16 * idx) / 2] | (word[@stabIn][(456 + 16 * idx) / 2] << 16)
+            partType[idx] := boot.partitionType(@stabIn, idx)
+            partLba[idx] := boot.partitionStart(@stabIn, idx)
         bClear := TRUE
         repeat idx from 0 to 3
             typ := partType[idx]
             if typ == 0
                 next
-            if typ == $0B OR typ == $0C
+            if boot.isFat32Type(typ)
                 if partLba[idx] == 0
                     debug("layout: FAT32 partition ", udec_(idx), " starts at sector 0")
                     bClear := FALSE
@@ -420,15 +445,11 @@ PRI layoutClear() : bClear | status, idx, typ
                 bClear := FALSE
 
 
-PRI isFat32Boot() : bIs
-' Whether the sector in stabIn is a FAT32 boot sector (a jump byte and the type text at 82).
-
-    bIs := (byte[@stabIn][0] == $EB OR byte[@stabIn][0] == $E9) AND byte[@stabIn][82] == "F" AND byte[@stabIn][83] == "A" AND byte[@stabIn][84] == "T" AND byte[@stabIn][85] == "3"
-
-
 PRI volumeClear(vbr) : bClear | status, bps, rsv, nFats, fatSz, fatEnd
 ' Reads the FAT32 boot sector at vbr and checks that the scratch range starts past the end of
-' its last FAT.
+' its last FAT. The probe's own minimum holds here, not boot.isFat32BootSector(): the signature,
+' 512 bytes per sector, and a non-zero reserved count, FAT count and FAT length, the fields the
+' end of the last FAT is computed from. A sector that fails is refused.
 '
 ' @param vbr - The boot sector's absolute sector
 ' @returns bClear - TRUE when PROBE_SECTOR lies past the volume's FATs
@@ -444,11 +465,11 @@ PRI volumeClear(vbr) : bClear | status, bps, rsv, nFats, fatSz, fatEnd
     if status <> sd.SUCCESS
         debug("layout: the boot sector at ", udec_(vbr), " could not be read, status ", sdec_(status))
         return
-    bps := byte[@stabIn][11] | (byte[@stabIn][12] << 8)
-    rsv := word[@stabIn][7]
-    nFats := byte[@stabIn][16]
-    fatSz := long[@stabIn][9]
-    if word[@stabIn][255] <> $AA55 OR bps <> SECTOR_BYTES OR rsv == 0 OR nFats == 0 OR fatSz == 0
+    bps := boot.bytesPerSector(@stabIn)
+    rsv := boot.reservedSectors(@stabIn)
+    nFats := boot.fatCount(@stabIn)
+    fatSz := boot.fatSectors(@stabIn)
+    if (not boot.signatureOk(@stabIn)) OR bps <> SECTOR_BYTES OR rsv == 0 OR nFats == 0 OR fatSz == 0
         debug("layout: the boot sector at ", udec_(vbr), " is not a readable FAT32 geometry (bytes/sector ", udec_(bps), ", reserved ", udec_(rsv), ", FATs ", udec_(nFats), ", sectors/FAT ", udec_(fatSz), ")")
         return
     fatEnd := vbr + rsv + nFats * fatSz
@@ -475,7 +496,7 @@ PRI restoreScratch() : bOk | status
     if status <> sd.SUCCESS
         debug("restore: reading the sectors back failed, status ", sdec_(status))
         return
-    if stabMatch(2, @origBuf)
+    if boot.bytesAt(@stabIn, 0, @origBuf, SECTOR_BYTES * 2)
         debug("restore: sectors ", udec_(PROBE_SECTOR), " and ", udec_(PROBE_SECTOR + 1), " read back as they were")
         bOk := TRUE
     else
@@ -540,7 +561,7 @@ PRI stabilityCheck() : fSingle, fMulti, fStatus | cycle, callStatus, t0, consec,
         if callStatus == sd.SUCCESS
             callStatus := sd.readSectorRaw(PROBE_SECTOR, @stabIn)
             if callStatus == sd.SUCCESS
-                if not stabMatch(1, @stabOut)
+                if not boot.bytesAt(@stabIn, 0, @stabOut, SECTOR_BYTES)
                     callStatus := 1
         if callStatus <> sd.SUCCESS
             fSingle++
@@ -558,7 +579,7 @@ PRI stabilityCheck() : fSingle, fMulti, fStatus | cycle, callStatus, t0, consec,
             if callStatus == sd.SUCCESS
                 callStatus := sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn)
                 if callStatus == sd.SUCCESS
-                    if not stabMatch(2, @stabOut)
+                    if not boot.bytesAt(@stabIn, 0, @stabOut, SECTOR_BYTES * 2)
                         callStatus := 1
             if callStatus <> sd.SUCCESS
                 fMulti++
@@ -622,18 +643,3 @@ PRI fillPattern(cycle, salt) | idx
 
     repeat idx from 0 to (SECTOR_BYTES * 2 / 4) - 1
         long[@stabOut][idx] := (cycle << 24) ^ (idx * $0001_0203) ^ salt
-
-
-PRI stabMatch(nSectors, p_ref) : bMatch | idx
-' Whether the first nSectors sectors of stabIn equal the reference.
-'
-' @param nSectors - 1 or 2
-' @param p_ref - Pointer to the reference sectors
-' @returns bMatch - TRUE when every long matches
-' @local idx - Long index
-
-    bMatch := TRUE
-    repeat idx from 0 to (SECTOR_BYTES * nSectors / 4) - 1
-        if long[@stabIn][idx] <> long[p_ref][idx]
-            bMatch := FALSE
-            quit

@@ -210,7 +210,8 @@ CON
     ' *** THE CARDS THAT WOULD TRUNCATE MOST ARE THE ONES THE CENSUS EXISTS TO FIND *** --
     ' and a half-written number renders as a WRONG value, not an absent one.
     ' Adding a field (hs_traced) can exhaust a resource nobody is watching. So the row is
-    ' SPLIT in two, and emitRow() refuses to let a truncation pass quietly.
+    ' SPLIT in two, and lines.row() refuses to let a truncation pass quietly: it prints
+    ' CENSUS-TRUNCATED straight after the cut line, and the verdict reads BROKEN.
     KEYBUF_LEN      = 256
 
     ' CSD write-protect bits. Confirmed against the SD Physical Layer specification, NOT recall:
@@ -221,25 +222,14 @@ CON
     CSD_PERM_WP_BIT = $20
     CSD_TMP_WP_BIT  = $10
 
-    ' Boot records, read at default speed before any timed read. The partition table's first
-    ' entry is 16 bytes at $1BE; its type byte is offset 4 and its first sector offset 8.
-    MBR_P1_OFFSET   = $1BE
-    MBR_P1_BYTES    = 16
-    MBR_SIG_OFFSET  = $1FE
-    MBR_SIG_BYTE_0  = $55                                       ' the signature the sector ends with, $55 then $AA
-    MBR_SIG_BYTE_1  = $AA
-    PART_TYPE_FAT32_CHS = $0B
-    PART_TYPE_FAT32_LBA = $0C
+    ' Boot records, read at default speed before any timed read. Their layout (the partition
+    ' table's place, its entries' size, the signature) is boot's, isp_boot_records.
     VBR_DUMP_BYTES  = 96                                        ' through the FAT32 file system type string at $52..$59
     VBR_DUMP_ROW    = 32
 
     ' Why a boot record that would have been read was not (VBR-READ: skipped reason=)
     VBR_SKIP_NO_SIGNATURE = 1
     VBR_SKIP_NO_START     = 2
-
-    ' CRC7 check values: the check byte of CMD0 (arg 0) and CMD8 (arg $1AA) is the CRC7 << 1 | 1.
-    CRC7_CMD0_VALUE = $4A
-    CRC7_CMD8_VALUE = $43
 
     ' The register reads that can fail, one bit each in readFailMask
     FAIL_CID        = $01
@@ -273,7 +263,9 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     fmt   : "isp_mem_strings"
-    ids   : "isp_card_ids"
+    ids   : "isp_card_ids"                                      ' the register CRC-7 and its self-check
+    lines : "isp_machine_lines"                                 ' prints keyBuf, notes a cut line
+    boot  : "isp_boot_records"                                  ' sector 0's partition table and signature
 
 DAT
 
@@ -286,9 +278,6 @@ DAT
     failBuf       BYTE    0[FAIL_NAMES_LEN]                     ' the names of the failed reads
     read_buf      BYTE    0[LARGE_BYTES]
     ocr_buf       BYTE    0[4]
-    cmd0_vec      BYTE    $40, 0, 0, 0, 0
-    cmd8_vec      BYTE    $48, 0, 0, $01, $AA
-    truncSeen     LONG    0                                     ' set when a machine line reached the buffer cap
     readFailMask  LONG    0                                     ' FAIL_* bits of the register reads this card's census could not make
     initStatus    LONG    0                                     ' what the last cardPresent() init returned, kept for the no-card row
 
@@ -318,8 +307,10 @@ PUB go() | status, nCards, tries, noInitSaid
 '' Build -D CENSUS_ONESHOT for a single pass -- that is the shake-out form, and the form
 '' to use for a one-shot or departing card where nobody should be waiting on a prompt.
 
+    lines.start(@keyBuf, KEYBUF_LEN, @"CENSUS-TRUNCATED: a machine line hit the %d-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED", TRUE)
+
 #ifdef CENSUS_ONESHOT
-    emitClockLine()
+    lines.clockLine()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("CENSUS: initCardOnly() failed: ", sdec_(status), " -- card not readable")
@@ -371,7 +362,7 @@ PUB go() | status, nCards, tries, noInitSaid
         nCards++
         debug(" ")
         debug("---- card ", udec_(nCards), " ----")
-        emitClockLine()
+        lines.clockLine()
         runCensus()
         emitVerdict()
 
@@ -419,67 +410,21 @@ PRI cardStillThere() : bPresent | status
     bPresent := (status == 0)
 
 
-PRI emitRow() | lineLen
-' Emit keyBuf as one machine line, and REFUSE to let a truncation pass quietly.
-'
-' sFormatStr stops at maxLen and says nothing. A silently short CATALOG-ROW is worse than
-' a missing one: the harvester cannot tell a cut-off "crc_std=12" from a measured
-' "crc_std=1". So any line that reaches the cap is reported as a defect in its own right,
-' loudly enough that a sweep cannot bank it.
-'
-' *** THE debug() BELOW IS THE ONE THAT ACTUALLY PRINTS. DO NOT LET A BLANKET EDIT TURN IT
-' INTO emitRow(). *** A search-and-replace that routes every debug(zstr_(@keyBuf)) call
-' through emitRow() also rewrites the one INSIDE emitRow(), giving unbounded recursion that
-' hangs the vehicle with no rows emitted -- and a grep to verify the change ("no raw
-' debug(zstr_) calls remain") reports the BUG as if it were the success condition.
-
-    lineLen := strsize(@keyBuf)
-    debug(zstr_(@keyBuf))                                                       ' NOT emitRow() -- see below
-    if lineLen >= KEYBUF_LEN - 1
-        truncSeen := TRUE
-        debug("CENSUS-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
-
-
-PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
-' Dump a register as raw hex, in the form a card record wants.
-'
-' *** THE RECORDS NEED THIS AND NOTHING EMITTED IT. *** Every "Raw Registers" block in
-' DOCs/cards/ was hand-transcribed: SD_card_characterize parses and displays FIELDS but
-' never dumps the bytes, so writing a new card record meant a separate seating and a
-' careful copy. The census already reads CID, CSD and SCR to do its own job, so emitting
-' them costs one line each and makes ONE seating produce everything a record needs.
-'
-' Human-readable, so a reader can paste it, and the catalog generator reads the same lines:
-' the label and the layout are its contract.
-
-    nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"  REG-%s:", p_label)
-    repeat idx from 0 to byteCnt - 1
-        nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
-    emitRow()
-
-
 PRI emitReadFailed(p_label, status, failBit)
 ' A register read that failed prints NAME-READ: status=<code> in place of its REG line, and is
 ' counted for the verdict. The caller derives nothing from the buffer the read left behind.
 
     readFailMask |= failBit
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"%s-READ: status=%d", p_label, status)
-    emitRow()
-
-
-PRI emitClockLine() | nLen
-' The system clock this census ran at, as the first line of a card's census.
-
-    nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
-    emitRow()
+    lines.row()
 
 
 PRI crcMatches(p_reg) : bMatch
-' Whether a 16-byte register carries a CRC7 that matches its first 15 bytes. The CRC7 is the top
-' seven bits of byte 15, and byte 15 bit 0 is the end bit, which is always 1.
+' 1 when a 16-byte register carries a CRC7 and end bit that match its first 15 bytes
+' (ids.registerCrcOk()), else 0: the value the REG-CRC7 line prints.
 
     bMatch := 0
-    if ids.crc7(p_reg, 15) == BYTE[p_reg][15] >> 1 and (BYTE[p_reg][15] & 1) == 1
+    if ids.registerCrcOk(p_reg)
         bMatch := 1
 
 
@@ -491,7 +436,7 @@ PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, cidRead, csdRead) | cidMatch, csdMatc
     ocr_buf[1] := ocrValue >> 16
     ocr_buf[2] := ocrValue >> 8
     ocr_buf[3] := ocrValue
-    emitRegHex(@"OCR", @ocr_buf, 4)
+    lines.regHex(@"OCR", @ocr_buf, 4)
 
     cidMatch := -1
     if cidRead
@@ -500,7 +445,7 @@ PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, cidRead, csdRead) | cidMatch, csdMatc
     if csdRead
         csdMatch := crcMatches(p_csd)
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"REG-CRC7: cid=%d csd=%d", cidMatch, csdMatch)
-    emitRow()
+    lines.row()
 
 
 PRI emitDriverValues() | nLen, sectors, csdParsed
@@ -520,7 +465,7 @@ PRI emitDriverValues() | nLen, sectors, csdParsed
     nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CARD-DRV: sectors=%u max_hz=%u read_to_ms=%u erase_sectors=%u", ...
         sectors, sd.getCardMaxSpeed(), sd.getReadTimeout(), sd.eraseBlockSectors())
     fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" csd_parsed=%d", csdParsed)
-    emitRow()
+    lines.row()
 
 
 PRI emitSwitchStatus(scrSt, sdSpec) | cmd6St
@@ -536,8 +481,8 @@ PRI emitSwitchStatus(scrSt, sdSpec) | cmd6St
         bytefill(@cmd6_buf, 0, CMD6_BYTES)
         cmd6St := sd.readSwitchStatusRaw(@cmd6_buf)
         if cmd6St == sd.SUCCESS
-            emitRegHex(@"CMD6-LO", @cmd6_buf, CMD6_BYTES / 2)
-            emitRegHex(@"CMD6-HI", @cmd6_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+            lines.regHex(@"CMD6-LO", @cmd6_buf, CMD6_BYTES / 2)
+            lines.regHex(@"CMD6-HI", @cmd6_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
         else
             emitReadFailed(@"CMD6", cmd6St, FAIL_CMD6)
 
@@ -555,7 +500,7 @@ PRI emitHsVerifySector() | idx, nDistinct
     repeat idx from 0 to 255
         nDistinct += seenBuf[idx]
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"HS-VERIFY-SECTOR: lba=0 distinct_bytes=%d", nDistinct)
-    emitRow()
+    lines.row()
 
 
 PRI emitBootRecords() | readStatus, partType, partLba, idx
@@ -569,37 +514,37 @@ PRI emitBootRecords() | readStatus, partType, partLba, idx
 
     readStatus := sd.readSectorRaw(0, @read_buf)
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"MBR-READ: status=%d", readStatus)
-    emitRow()
+    lines.row()
     if readStatus <> 0
         return
 
     emitHsVerifySector()
-    emitRegHex(@"MBR-P1", @read_buf + MBR_P1_OFFSET, MBR_P1_BYTES)
-    emitRegHex(@"MBR-SIG", @read_buf + MBR_SIG_OFFSET, 2)
+    lines.regHex(@"MBR-P1", @read_buf + boot.PART_TABLE_OFFSET, boot.PART_ENTRY_BYTES)
+    lines.regHex(@"MBR-SIG", @read_buf + boot.SIGNATURE_OFFSET, 2)
 
-    partType := read_buf[MBR_P1_OFFSET + 4]
-    partLba  := read_buf[MBR_P1_OFFSET + 8] | (read_buf[MBR_P1_OFFSET + 9] << 8) | (read_buf[MBR_P1_OFFSET + 10] << 16) | (read_buf[MBR_P1_OFFSET + 11] << 24)
-    if partType <> PART_TYPE_FAT32_CHS and partType <> PART_TYPE_FAT32_LBA
+    partType := boot.partitionType(@read_buf, 0)
+    partLba  := boot.partitionStart(@read_buf, 0)
+    if not boot.isFat32Type(partType)
         return
 
-    if read_buf[MBR_SIG_OFFSET] <> MBR_SIG_BYTE_0 or read_buf[MBR_SIG_OFFSET + 1] <> MBR_SIG_BYTE_1
+    if not boot.signatureOk(@read_buf)
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"VBR-READ: skipped reason=%d", VBR_SKIP_NO_SIGNATURE)
-        emitRow()
+        lines.row()
         return
     if partLba == 0
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"VBR-READ: skipped reason=%d", VBR_SKIP_NO_START)
-        emitRow()
+        lines.row()
         return
 
     readStatus := sd.readSectorRaw(partLba, @read_buf)
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"VBR-READ: lba=%u status=%d", partLba, readStatus)
-    emitRow()
+    lines.row()
     if readStatus <> 0
         return
 
     repeat idx from 0 to VBR_DUMP_BYTES / VBR_DUMP_ROW - 1
         fmt.sFormatStr1(@pnmKey, 8, @"VBR-%d", idx)
-        emitRegHex(@pnmKey, @read_buf + idx * VBR_DUMP_ROW, VBR_DUMP_ROW)
+        lines.regHex(@pnmKey, @read_buf + idx * VBR_DUMP_ROW, VBR_DUMP_ROW)
 
 
 PRI addFailName(nLen, failBit, p_name) : nNew
@@ -626,14 +571,14 @@ PRI emitVerdict() | p_reason, nLen
     nLen := addFailName(nLen, FAIL_CMD6, @"CMD6")
     if readFailMask <> 0
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"READS-FAILED: %s", @failBuf)
-        emitRow()
+        lines.row()
 
     p_reason := 0
     if clkfreq <> _CLKFREQ
         p_reason := @"clock is not the one this program asks for"
-    elseif ids.crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or ids.crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
+    elseif not ids.crc7Works()
         p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
-    elseif truncSeen
+    elseif lines.truncated()
         p_reason := @"a machine line reached the buffer cap"
     elseif (readFailMask & (FAIL_CID | FAIL_SCR)) <> 0
         p_reason := @"the CID or the SCR could not be read"
@@ -660,7 +605,7 @@ PRI emitProbeOnly(status) | probe, nLen
                 status, probe & 1, (probe >> 1) & 1, probe >> 8)
         other:
             nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d probe=stale", status)
-    emitRow()
+    lines.row()
 
 
 PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, mdtMonth, ...
@@ -705,21 +650,25 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
         mdtMonth := cid.mdt[1] & $0F
 
     ' ---- 2b. raw register dump, so one seating can write a card record -----------------------
+    ' SD_card_characterize parses and shows a register's FIELDS but never its bytes, and a card
+    ' record's "Raw Registers" block wants the bytes. The census reads the registers anyway, so
+    ' one REG line each makes one seating produce everything a record needs. The catalog
+    ' generator reads the same lines: the label and the layout are its contract.
     if cidSt == sd.SUCCESS
-        emitRegHex(@"CID", @cid, CID_BYTES)
+        lines.regHex(@"CID", @cid, CID_BYTES)
     else
         emitReadFailed(@"CID", cidSt, FAIL_CID)
     if csdSt == sd.SUCCESS
-        emitRegHex(@"CSD", @csd_buf, 16)
+        lines.regHex(@"CSD", @csd_buf, 16)
     else
         emitReadFailed(@"CSD", csdSt, FAIL_CSD)
     if scrSt == sd.SUCCESS
-        emitRegHex(@"SCR", @scr, SCR_BYTES)
+        lines.regHex(@"SCR", @scr, SCR_BYTES)
     else
         emitReadFailed(@"SCR", scrSt, FAIL_SCR)
     if sdstSt == sd.SUCCESS
-        emitRegHex(@"SDSTAT-LO", @sdst_buf, 32)
-        emitRegHex(@"SDSTAT-HI", @sdst_buf + 32, 32)
+        lines.regHex(@"SDSTAT-LO", @sdst_buf, 32)
+        lines.regHex(@"SDSTAT-HI", @sdst_buf + 32, 32)
     else
         emitReadFailed(@"SDSTAT", sdstSt, FAIL_SDSTAT)
     emitSwitchStatus(scrSt, BYTE[@scr][0] & SD_SPEC_MASK)
@@ -840,7 +789,7 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, cidRead, spiStd, spi
     else
         fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_census drv=%s cid=unread sysclk=%d spi_hz=%d", ...
             sd.driverVersionString(), clkfreq, spiStd)
-    emitRow()
+    lines.row()
 
     ' One capability row -- the card's answers, independent of any range.
     ' Resolved into a local rather than written inline: a bare ternary in an argument
@@ -879,13 +828,13 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, cidRead, spiStd, spi
         hsFlag, hsAsked, hsErr, hsActive, traced)
     fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
         spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
-    emitRow()
+    lines.row()
 
     nLen := fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=probe miso_held=%d cmd0_resp=%d flush_extra=%d", ...
         probe & 1, (probe >> 1) & 1, probe >> 8)
     fmt.sFormatStr6(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...
         crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
-    emitRow()
+    lines.row()
 
     ' Three timing rows. range= is what makes A->B usable as the control.
     repeat idx from 0 to 2
@@ -900,10 +849,10 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, cidRead, spiStd, spi
 
         fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=512 us=%d ok=%d", ...
             p_range, smallUs[idx], smallOk[idx])
-        emitRow()
+        lines.row()
         fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=%d us=%d ok=%d", ...
             p_range, LARGE_BYTES, largeUs[idx], largeOk[idx])
-        emitRow()
+        lines.row()
 
 
 CON { license }

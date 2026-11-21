@@ -1,0 +1,264 @@
+'' =================================================================================================
+''
+''   File....... isp_sector_pattern.spin2
+''   Purpose.... Per-sector test patterns and the byte-for-byte comparator the data instruments
+''               judge a card with, the comparator's own known-answer self-test, and a separate
+''               known-answer sector
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+''   Not a top level object. SD_capacity_check and SD_hs_load_arm each declare it once. Its state
+''   (the run's nonce and its working sectors) is in VAR, so each declaration is its own.
+''
+''   THE PATTERN. A sector's pattern is a function of its LBA and the run's nonce: a xorshift
+''   stream seeded by both, with the LBA itself and its complement in the first two longs, so a
+''   sector found anywhere names the sector it was written for, and data left by an earlier run
+''   cannot equal this run's. The program draws the nonce and hands it over with setSalt() before
+''   the first pattern is made.
+''
+''   setSalt() .............. the run's nonce
+''   fill() ................. a sector's pattern
+''   fillComplement() ....... the pattern with every bit inverted
+''   fold() ................. a 32-bit fold of a sector, to tell sectors apart cheaply
+''   diff() ................. bytes that differ from a sector's pattern, and the first offset
+''   diffAgainst() .......... the same against the pattern or its complement
+''   classify() ............. whether a sector is its complement, its pattern, or neither
+''   comparatorWorks() ...... the comparator against planted differences (the self-test)
+''   knownFill() ............ a sector of known-answer bytes
+''   knownMismatches() ...... bytes that differ from the known-answer bytes
+''
+''   THE KNOWN ANSWER SHARES NO CODE WITH THE PATTERN OR THE COMPARATOR. Its bytes come from a
+''   formula of the byte offset alone, (offset * 37 + 11) & $FF, and knownMismatches() compares
+''   with its own loop. A fault that made the pattern path agree with itself (a fill that wrote
+''   nothing, a comparison against the wrong buffer) cannot also make a known-answer sector that
+''   went through the card agree, and byte 0 of the formula is 11, so a read that left a cleared
+''   buffer alone does not pass either.
+''
+'' =================================================================================================
+
+CON
+
+    SECTOR_BYTES    = 512
+    SECTOR_LONGS    = SECTOR_BYTES / 4
+
+    ' What classify() says a sector is.
+    KIND_COMPLEMENT = 0                                         ' the complement of its pattern
+    KIND_PATTERN    = 1                                         ' its pattern
+    KIND_OTHER      = 2                                         ' neither
+
+    ' The LBA the comparator's self-test plants its differences in. Any value serves; it is only
+    ' the seed of the pattern compared.
+    CONTROL_LBA     = $0012_3456
+
+VAR
+
+    LONG runSalt                                                ' the run's nonce, mixed into every pattern
+    LONG expBuf[SECTOR_LONGS]                                   ' the pattern a sector is compared with
+    LONG workBuf[SECTOR_LONGS]                                  ' the sector the self-test plants differences in
+
+
+PUB null()
+'' This is not a top level object
+
+
+PUB setSalt(salt)
+'' Set the run's nonce. Every pattern made after this call mixes it in.
+''
+'' @param salt - The nonce, drawn once per run
+
+    runSalt := salt
+
+
+PUB fill(p_buf, lba) | state, idx
+'' One sector's pattern, from its LBA and the run's nonce: a xorshift stream seeded by both, with
+'' the LBA itself and its complement in the first two longs.
+''
+'' @param p_buf - Pointer to 512 bytes to fill
+'' @param lba - The sector the pattern is for
+'' @local state - The xorshift state
+'' @local idx - Long index
+
+    state := ((lba * $9E37_79B1) ^ runSalt) | 1
+    repeat idx from 0 to SECTOR_LONGS - 1
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        LONG[p_buf][idx] := state
+    LONG[p_buf][0] := lba
+    LONG[p_buf][1] := !lba
+
+
+PUB fillComplement(p_buf, lba) | idx
+'' One sector's pattern with every bit inverted.
+''
+'' @param p_buf - Pointer to 512 bytes to fill
+'' @param lba - The sector the pattern is for
+'' @local idx - Long index
+
+    fill(p_buf, lba)
+    repeat idx from 0 to SECTOR_LONGS - 1
+        LONG[p_buf][idx] := !LONG[p_buf][idx]
+
+
+PUB fold(p_buf) : sum | idx
+'' A 32-bit fold of one sector, to compare sectors cheaply.
+''
+'' @param p_buf - Pointer to the 512 bytes
+'' @returns sum - The fold
+'' @local idx - Long index
+
+    sum := 0
+    repeat idx from 0 to SECTOR_LONGS - 1
+        sum := ((sum << 5) | (sum >> 27)) ^ LONG[p_buf][idx]
+
+
+PUB diffAgainst(p_buf, lba, bComplement) : misCount, firstOff | idx
+'' Compare one sector, byte by byte, with the pattern for its LBA, or with its complement.
+''
+'' @param p_buf - Pointer to the 512 bytes read
+'' @param lba - The sector they were read from
+'' @param bComplement - TRUE to compare with the complement of the pattern
+'' @returns misCount - Bytes that differ
+'' @returns firstOff - Offset of the first one, -1 when none
+'' @local idx - Byte index
+
+    if bComplement
+        fillComplement(@expBuf, lba)
+    else
+        fill(@expBuf, lba)
+    misCount := 0
+    firstOff := -1
+    repeat idx from 0 to SECTOR_BYTES - 1
+        if BYTE[p_buf][idx] <> BYTE[@expBuf][idx]
+            if misCount == 0
+                firstOff := idx
+            misCount++
+
+
+PUB diff(p_buf, lba) : misCount, firstOff
+'' Compare one sector with the pattern for its LBA.
+''
+'' @param p_buf - Pointer to the 512 bytes read
+'' @param lba - The sector they were read from
+'' @returns misCount - Bytes that differ
+'' @returns firstOff - Offset of the first one, -1 when none
+
+    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
+
+
+PUB classify(p_buf, lba) : kind | misCount, firstOff
+'' What a sector read back before its pattern was written holds.
+''
+'' @param p_buf - Pointer to the 512 bytes read
+'' @param lba - The sector they were read from
+'' @returns kind - KIND_COMPLEMENT when every byte is the complement of the pattern, KIND_PATTERN
+''                 when every byte is the pattern, KIND_OTHER otherwise
+'' @local misCount - Bytes that differ
+'' @local firstOff - Offset of the first one
+
+    misCount, firstOff := diffAgainst(p_buf, lba, TRUE)
+    if misCount == 0
+        return KIND_COMPLEMENT
+    misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
+    if misCount == 0
+        return KIND_PATTERN
+    return KIND_OTHER
+
+
+PUB comparatorWorks() : bWorks | misCount, firstOff
+'' The comparator against known answers: an exact copy differs nowhere; a planted change of one
+'' byte at the first offset, at 300 and at the last is found once, at its own offset; two changed
+'' bytes are counted as two and the first is the one named; and the complement is told from the
+'' pattern. It works in a sector of its own, with the nonce setSalt() gave.
+''
+'' @returns bWorks - TRUE when every known answer is reproduced
+'' @local misCount - Bytes that differ
+'' @local firstOff - Offset of the first one
+
+    fill(@workBuf, CONTROL_LBA)
+    misCount, firstOff := diff(@workBuf, CONTROL_LBA)
+    bWorks := (misCount == 0) and (firstOff == -1)
+
+    BYTE[@workBuf][0] ^= $FF
+    misCount, firstOff := diff(@workBuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 0)
+    BYTE[@workBuf][0] ^= $FF
+
+    BYTE[@workBuf][300] ^= $FF
+    misCount, firstOff := diff(@workBuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 300)
+    BYTE[@workBuf][300] ^= $FF
+
+    BYTE[@workBuf][511] ^= $01
+    misCount, firstOff := diff(@workBuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 511)
+    BYTE[@workBuf][511] ^= $01
+
+    BYTE[@workBuf][10] ^= $01
+    BYTE[@workBuf][400] ^= $80
+    misCount, firstOff := diff(@workBuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 2) and (firstOff == 10)
+    BYTE[@workBuf][10] ^= $01
+    BYTE[@workBuf][400] ^= $80
+
+    fillComplement(@workBuf, CONTROL_LBA)
+    misCount, firstOff := diffAgainst(@workBuf, CONTROL_LBA, TRUE)
+    bWorks := bWorks and (misCount == 0)
+    misCount, firstOff := diffAgainst(@workBuf, CONTROL_LBA, FALSE)
+    bWorks := bWorks and (misCount > 0)
+
+
+PUB knownFill(p_buf) | idx
+'' A sector of known-answer bytes: byte n is (n * 37 + 11) & $FF. Shares no code with the pattern
+'' or the comparator.
+''
+'' @param p_buf - Pointer to 512 bytes to fill
+'' @local idx - Byte index
+
+    repeat idx from 0 to SECTOR_BYTES - 1
+        BYTE[p_buf][idx] := (idx * 37 + 11) & $FF
+
+
+PUB knownMismatches(p_buf) : bad | idx
+'' Bytes of a sector that differ from the known-answer bytes knownFill() writes, counted by a loop
+'' of its own.
+''
+'' @param p_buf - Pointer to the 512 bytes read
+'' @returns bad - Bytes that differ, 0 when the sector is the known answer
+'' @local idx - Byte index
+
+    bad := 0
+    repeat idx from 0 to SECTOR_BYTES - 1
+        if BYTE[p_buf][idx] <> ((idx * 37 + 11) & $FF)
+            bad++
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

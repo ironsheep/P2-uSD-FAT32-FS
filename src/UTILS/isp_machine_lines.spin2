@@ -1,0 +1,225 @@
+'' =================================================================================================
+''
+''   File....... isp_machine_lines.spin2
+''   Purpose.... The machine-line emitter shared by the card instruments: a line buffer printed as
+''               one line, a line that reached the buffer's cap reported, and the instrument's verdict
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+''   Not a top level object. SD_card_identify, SD_card_census, SD_capacity_check and
+''   SD_hs_load_arm each declare it once. Its state is in VAR, so each declaration is its own.
+''
+''   A program builds each machine line in its own buffer with isp_mem_strings, never with
+''   debug()'s formatters (they digit-group numbers, and a reader that parses "2_500" takes 2),
+''   and names that buffer once, in start(). Then:
+''
+''   row() .............. prints the buffer as one line, and notes a line that reached the cap
+''   regHex() ........... builds "  REG-<label>: $xx $xx ..." in the buffer and prints it
+''   clockLine() ........ builds "CLOCK: <sysclk Hz>" in the buffer and prints it
+''   truncated() ........ whether any line reached the cap
+''   setBroken() ........ records the first reason the instrument cannot be trusted
+''   setBrokenValue() ... the same, with a number printed after the reason
+''   isBroken() ......... whether a reason is recorded
+''   verdict() .......... prints "instrument ok", or "instrument BROKEN: <reason>" with the number
+''                        after it when one was given
+''
+''   A LINE THAT REACHES THE CAP. sFormatStr stops at the buffer's length and says nothing, and a
+''   cut line reads as a WRONG value, not an absent one ("crc_std=1" for "crc_std=12"). So a line
+''   whose length is the buffer's length less one is taken as cut: truncated() turns TRUE, the
+''   reason "machine-line buffer truncated" is recorded unless an earlier one was, and the
+''   program's truncation notice is printed, straight after the line or once after the verdict,
+''   as the program chose in start(). A program whose own verdict does not come from verdict()
+''   reads truncated() and ignores the recorded reason.
+''
+''   Every line, the notice and the verdict included, is printed by the one debug(zstr_()) in
+''   say(); the program's text reaches the terminal byte for byte as the program built it, and
+''   the emitter adds one DEBUG record to a program, never more.
+''
+'' =================================================================================================
+
+CON
+
+    NOTE_LEN        = 200                                       ' the truncation notice's buffer; the longest notice is about 115 characters
+
+OBJ
+    fmt   : "isp_mem_strings"
+
+VAR
+
+    LONG pLineBuf                                               ' the program's line buffer
+    LONG lineBufLen                                             ' its length in bytes, terminator included
+    LONG bNoteAtOnce                                            ' TRUE: the notice follows the cut line; FALSE: it follows the verdict
+    LONG truncSeen                                              ' a line reached the cap
+    LONG brokenText                                             ' the first reason the instrument cannot be trusted, 0 when none
+    LONG brokenValue                                            ' the number printed after it
+    LONG brokenHasValue                                         ' TRUE when the reason carries a number
+    BYTE noteBuf[NOTE_LEN]                                      ' the truncation notice, formatted once by start()
+
+
+PUB null()
+'' This is not a top level object
+
+
+PUB start(p_buf, bufLen, p_noteFormat, bAtOnce) | noteLen
+'' Name the program's line buffer and its truncation notice, and clear the state. Call it once,
+'' before the first line.
+''
+'' A notice that does not fit its own buffer would itself be cut, so it marks the instrument
+'' truncated and BROKEN at once.
+''
+'' @param p_buf - Pointer to the program's line buffer
+'' @param bufLen - The buffer's length in bytes, terminator included
+'' @param p_noteFormat - The truncation notice, an isp_mem_strings format: a %d in it is replaced
+''                       by bufLen
+'' @param bAtOnce - TRUE to print the notice straight after a cut line, FALSE to print it once,
+''                  after the verdict
+'' @local noteLen - Characters the notice took
+
+    pLineBuf := p_buf
+    lineBufLen := bufLen
+    bNoteAtOnce := bAtOnce
+    truncSeen := FALSE
+    brokenText := 0
+    brokenValue := 0
+    brokenHasValue := FALSE
+    noteLen := fmt.sFormatStr1(@noteBuf, NOTE_LEN, p_noteFormat, bufLen)
+    if noteLen >= NOTE_LEN - 1
+        truncSeen := TRUE
+        setBroken(@"the truncation notice does not fit its buffer")
+
+
+PUB row() | lineLen
+'' Print the line buffer as one machine line, and note a line that reached the buffer cap.
+''
+'' @local lineLen - Characters in the line
+
+    lineLen := strsize(pLineBuf)
+    say(pLineBuf)
+    if lineLen >= lineBufLen - 1
+        truncSeen := TRUE
+        setBroken(@"machine-line buffer truncated")
+        if bNoteAtOnce
+            say(@noteBuf)
+
+
+PUB regHex(p_label, p_bytes, byteCnt) | nLen, idx
+'' Print bytes as raw hex on one line, "  REG-<label>: $xx $xx ...", two leading spaces, each byte
+'' as " $" and two hex digits. The catalog generator reads these lines: the label and the layout
+'' are its contract.
+''
+'' @param p_label - Pointer to the label
+'' @param p_bytes - Pointer to the bytes
+'' @param byteCnt - How many bytes to print
+'' @local nLen - Characters placed so far
+'' @local idx - Byte index
+
+    nLen := fmt.sFormatStr1(pLineBuf, lineBufLen, @"  REG-%s:", p_label)
+    if byteCnt > 0                                                              ' a repeat to byteCnt - 1 below zero would count down
+        repeat idx from 0 to byteCnt - 1
+            nLen += fmt.sFormatStr1(pLineBuf + nLen, lineBufLen - nLen, @" $%.2x", BYTE[p_bytes][idx])
+    row()
+
+
+PUB clockLine()
+'' Print "CLOCK: <sysclk Hz>", the system clock the program runs at.
+
+    fmt.sFormatStr1(pLineBuf, lineBufLen, @"CLOCK: %d", clkfreq)
+    row()
+
+
+PUB truncated() : bSeen
+'' Whether any line reached the buffer cap since start().
+''
+'' @returns bSeen - TRUE when one did
+
+    bSeen := truncSeen
+
+
+PUB setBroken(p_text)
+'' Record a reason the instrument cannot be trusted. Only the first reason recorded is kept.
+''
+'' @param p_text - Pointer to the reason, a zero-terminated string that stays in place
+
+    if brokenText == 0
+        brokenText := p_text
+        brokenHasValue := FALSE
+
+
+PUB setBrokenValue(p_text, value)
+'' Record a reason the instrument cannot be trusted, with a number printed after it. Only the
+'' first reason recorded is kept.
+''
+'' @param p_text - Pointer to the reason, a zero-terminated string that stays in place
+'' @param value - The number
+
+    if brokenText == 0
+        brokenText := p_text
+        brokenValue := value
+        brokenHasValue := TRUE
+
+
+PUB isBroken() : bBroken
+'' Whether a reason is recorded.
+''
+'' @returns bBroken - TRUE when the instrument has been found untrustworthy
+
+    bBroken := (brokenText <> 0)
+
+
+PUB verdict()
+'' Print the instrument's verdict: "instrument ok" when no reason is recorded, else
+'' "instrument BROKEN: <reason>", or "instrument BROKEN: <reason> <value>" when the reason
+'' carries a number. When the notice follows the verdict and a line reached the cap, the
+'' notice is printed next.
+
+    if brokenText == 0
+        fmt.sFormatStr0(pLineBuf, lineBufLen, @"instrument ok")
+    elseif brokenHasValue
+        fmt.sFormatStr2(pLineBuf, lineBufLen, @"instrument BROKEN: %s %d", brokenText, brokenValue)
+    else
+        fmt.sFormatStr1(pLineBuf, lineBufLen, @"instrument BROKEN: %s", brokenText)
+    row()
+
+    if truncSeen and not bNoteAtOnce
+        say(@noteBuf)
+
+
+PRI say(p_text)
+' Print one zero-terminated line.
+'
+' *** THE debug() BELOW IS THE ONE THAT PRINTS. *** It must never be turned into a call of row()
+' or say(): an edit that routes every debug(zstr_()) through them would rewrite this one too, and
+' the recursion would hang the program with no line printed.
+
+    debug(zstr_(p_text))
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}
