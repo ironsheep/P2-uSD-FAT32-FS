@@ -29,8 +29,8 @@
 # built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried
 # but for the card table's bad-crc and degenerate of a CID that is not step 1's (a misread, retried once behind its own
 # gate; of step 1's own CID every one of the table's words is a disagreement of the two gates and ends the visit), each
-# of the table's words is routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks
-# every later write. An identify that answers but one of whose reads failed (the card gate's READ-FAILED) is the card's
+# of the table's words is routed by the runner, and a format that read the card without printing FORMAT-PERMITTED
+# for the visit's PSN blocks every later write. An identify that answers but one of whose reads failed (the card gate's READ-FAILED) is the card's
 # side failing, at step 1, at a write gate and at an identify after a hang, never an identity refusal. A
 # never-format marker file that changes during the visit refuses it at step 1, at the next write gate or identify after a
 # hang (a --census-only one too), or straight before the next write's own run_test.sh call.
@@ -1160,12 +1160,13 @@ for w in bad-crc degenerate; do
     expect_has "two $w refusals are the formatter failing twice" "$(canary 00000F14)" "step 2: the formatter failed twice"
     expect_lacks "two $w refusals write nothing more" "$(calls)" "SD_RT_"
 done
-# a misread, then the never-format card at the retry: the retry's refusal ends the visit
+# a misread, then never-format-row of step 1's own CID at the retry (a GATE-DISAGREEMENT): the retry's refusal ends
+# the visit
 reset
 queue SD_format_card "5 fmt_refused_bad-crc.log"
 queue SD_format_card "5 fmt_refused_never-format-row.log"
 run '$00000F14'
-expect_eq "a bad-crc refusal, then never-format-row at the retry, ends the visit 20" "$RC" 20
+expect_eq "a bad-crc refusal, then never-format-row of step 1's own CID at the retry, ends the visit 20" "$RC" 20
 expect_eq "a never-format-row refusal at the retry: nothing runs after it" "$(calls)" "$IDN $FMT $IDN $FMT "
 # bad-crc and degenerate of step 1's own CID, which the card gate permitted: the host and target gates disagree. That
 # is never a misread: no retry, the visit ends 20

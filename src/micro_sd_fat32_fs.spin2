@@ -712,7 +712,7 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card, and CMD59 is never turned on for it by default
-  CW_NO_CMD_CRC        = $10                                                  ' Card took CMD59 and then failed a known-good frame; CRC checking (CMD59) is refused for this card and never turned on by default
+  CW_NO_CMD_CRC        = $10                                                  ' Card failed a known-good frame under CMD59(1) (CRCP_BROKE), or did not take the probe's CMD59(0) or failed a frame after it (CRCP_NO_RESTORE); CRC checking (CMD59) is refused for this card and never turned on by default
   CW_SPI_UNVALIDATED   = $20                                                  ' Card returns no data CRC and the SCK ceiling probe found no rate it could validate; the card runs at the 400 kHz identification rate
 
 CON ' high-speed negotiation policy [SD_INCLUDE_SPEED]
@@ -893,7 +893,7 @@ CON ' status-check skip flags -- which transfers were not verified by the card's
   CRCP_CMD59_REJECT    = 4                                                    ' CMD59(1) itself was refused or never answered -- the card will not turn checking on
   CRCP_BROKE           = 5                                                    ' CMD59(1) taken, then a KNOWN-GOOD frame failed. This is the CW_NO_CMD_CRC carrier
   CRCP_NO_BASELINE     = 6                                                    ' The control frame failed with checking still OFF -- CMD59 was never sent and NOTHING was concluded about this card
-  CRCP_NO_RESTORE      = 7                                                    ' The probe reached a verdict but CMD59(0) did not give back a working card. Overrides the verdict because it is the fact you need first
+  CRCP_NO_RESTORE      = 7                                                    ' The probe's CMD59(0) was refused or not answered, or a known-good frame failed after it -- the card may still be checking. Overrides the verdict (or a CMD59(1) refused on its CRC-7) because it is the fact you need first
 
 #ifdef SD_INCLUDE_TEST_HOOKS
 CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
@@ -5221,8 +5221,10 @@ PUB cardWarnings() : warning_flags
 ''                               zero BY CONSTRUCTION, not by health. The driver also does
 ''                               not turn the card's CRC checking on for it at mount, so its
 ''                               writes are not CRC-checked by the card either
-''   CW_NO_CMD_CRC       ($10) - card accepted CMD59 at init and then failed a known-good
-''                               command frame. CRC checking is left OFF at mount, and
+''   CW_NO_CMD_CRC       ($10) - at init the card failed a known-good command frame under
+''                               CMD59(1) (CRCP_BROKE), or did not take the probe's CMD59(0)
+''                               or failed a frame after it (CRCP_NO_RESTORE). CRC checking is
+''                               not turned on at mount, and
 ''                               setCommandCRCChecking(TRUE) is refused on this card rather
 ''                               than repeating what broke it
 ''   CW_SPI_UNVALIDATED  ($20) - the card has no data CRC (CW_NO_DATA_CRC) and the SCK ceiling
@@ -5457,10 +5459,13 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 ''
 '' @returns status - SUCCESS (0) on a clean R1, or E_NOT_MOUNTED, E_TIMEOUT (no reply: the record
 ''                   is kept and the card's state is not known), E_NOT_SUPPORTED (refused with a
-''                   fatal bit), E_CRC_ERROR (refused on its CRC-7, with or without a fatal
-''                   bit) or E_CARD_WEDGED (the recovery ladder ran first and brought no rung's
-''                   proof to pass, so nothing was sent); on every status but SUCCESS
-''                   commandCRCChecking() reads as it did
+''                   fatal bit, or an enable this driver refuses itself on a CW_NO_CMD_CRC card,
+''                   sending nothing), E_CRC_ERROR (refused on its CRC-7, with or without a fatal
+''                   bit), E_CARD_WEDGED (the card is wedged: the recovery ladder brought no
+''                   rung's proof to pass, or a reply did not come under a standing wedge
+''                   history), or a status any worker call can return (E_ASYNC_BUSY,
+''                   E_STACK_OVERFLOW); on every status but SUCCESS commandCRCChecking() reads as
+''                   it did
 '' @local crc_arg - CMD59 argument bit, normalized from the caller's flag
 
   crc_arg := (enabled <> 0) ? CMD59_CRC_ON : CMD59_CRC_OFF
@@ -8303,11 +8308,14 @@ PUB setTestForceCtrlR1(r1Value, callIndex)
 '' probe's CONTROL frame, and a healthy card walks neither -- so without this hook the
 '' two most alarming things the probe can report are the two nothing can test.
 ''
-'' The probe sends three control frames through one call, so the substitution names
+'' The probe sends up to three control frames through one call, so the substitution names
 '' WHICH one it lands on rather than firing on the first:
 ''   1 - the baseline, checking still off      -> forces CRCP_NO_BASELINE
 ''   2 - the same frame under checking          -> forces CRCP_BROKE
 ''   3 - the frame after CMD59(0) restores it   -> forces CRCP_NO_RESTORE
+'' Where CMD59(1) is refused, no frame runs under checking: on a refusal with R1 bit 3 the
+'' frames are 1 and the one after CMD59(0), which is then index 2 (forcing CRCP_NO_RESTORE);
+'' on any other refusal there is only frame 1. Index 3 then never fires.
 ''
 '' ARM THIS BEFORE mount(). probeCommandCrc() runs inside initCard(), inside mount(),
 '' so nothing armed afterwards can be seen by it. The arming is consumed by the frame it
@@ -24836,7 +24844,7 @@ PRI cmdCrcControlAccepted() : bAccepted | resp
 #endif
   bAccepted := (cmd_r1_ms >= 0) AND ((resp & R1_CTRL_REJECT_MASK) == 0)
 
-PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused
+PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused, bRestored
 ' Find out whether this card actually CHECKS the CRC-7 on the commands we send it.
 '
 ' Spec 7.2.2 makes CMD59 (CRC_ON_OFF) the only CRC enable in SPI mode, 7.2.7 makes it
@@ -24858,16 +24866,21 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused
 '      card which simply dislikes the control frame cannot be misread as a card that
 '      broke under CMD59.
 '   2. CMD59(1). Refused (a fatal bit, or R1 bit 3 for its CRC-7) or unanswered ->
-'      CRCP_CMD59_REJECT. A refusal on its CRC-7 alone also runs step 5: in CRC OFF mode a
-'      card ignores the CRC bits (spec 7.2.2), so a card that refuses the frame on its CRC-7
-'      may already be checking, and the restore makes it confirmed OFF like every other arm.
+'      CRCP_CMD59_REJECT. A refusal with R1 bit 3 set (with or without a fatal bit) also runs
+'      step 5: in CRC OFF mode a card ignores the CRC bits (spec 7.2.2), so a card that
+'      refuses the frame on its CRC-7 may already be checking, and step 5 asks it to stop.
+'      A fatal-bit refusal without bit 3, or no reply, runs no step 5: the card is left as
+'      it was, which a card that arrived ON (see step 5's note below) still is.
 '   3. The same known-good frame, now under checking. Fails -> CRCP_BROKE, and the
 '      card is flagged CW_NO_CMD_CRC so setCommandCRCChecking() will refuse to repeat
 '      what just broke it.
 '   4. THE NEGATIVE LIMB: the same frame with one CRC bit flipped. R1 bit 3 ->
 '      CRCP_ENFORCES and CC_CRC_SUPPORTED. A different fatal bit -> CRCP_ODD_REJECT.
 '      A clean R1 -> CRCP_NO_ENFORCE.
-'   5. CMD59(0). If the card will not work afterwards -> CRCP_NO_RESTORE.
+'   5. CMD59(0), then the known-good frame. A CMD59(0) refused or unanswered, or a frame the
+'      card then refuses -> CRCP_NO_RESTORE. Passing proves the card took CMD59(0) and still
+'      works; it cannot prove the card stopped checking, since every frame carries a correct
+'      CRC-7, and a card that took CMD59(0) with a clean R1 is recorded as not checking.
 '
 ' *** STEP 5 IS ALSO THE DEFENSIVE NORMALIZATION, AND IT IS WHY THERE IS NOT A SECOND
 ' ONE EARLIER. *** Spec 7.2.2 says checking follows the CMD59 setting "after the card
@@ -24912,11 +24925,11 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused
     ' the CMD59(1) on its CRC-7 does not execute it (spec 4.6.1), so steps 3 and 4 would test a
     ' setting the card never took. Such a refusal can come only from a card that judged the
     ' frame's CRC, which a card in CRC OFF mode does not do (7.2.2), so it may already be
-    ' checking: step 5 still sends CMD59(0), and the card ends confirmed OFF or NO_RESTORE.
+    ' checking: step 5 still sends CMD59(0), and the card ends CMD59_REJECT or NO_RESTORE.
     if cmd_r1_ms < 0 OR (resp & R1_CTRL_REJECT_MASK)                       ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
       cmd_crc_probe := CRCP_CMD59_REJECT
       msg_ptr := @msg_crcp_cmd59_reject
-      if cmd_r1_ms >= 0 AND (resp & R1_CTRL_REJECT_MASK) == R1_CRC_ERROR
+      if cmd_r1_ms >= 0 AND (resp & R1_CRC_ERROR)                               ' bit 3 is read first, as do_set_cmd_crc() reads it
         bCrcRefused := TRUE
     elseif NOT cmdCrcControlAccepted()                                          ' STEP 3: the same good frame, now under checking
       cmd_crc_probe := CRCP_BROKE
@@ -24954,8 +24967,12 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused
         msg_ptr := @msg_crcp_no_enforce
 
     if cmd_crc_probe <> CRCP_CMD59_REJECT OR bCrcRefused                        ' STEP 5: restore, and confirm the card came back
-      cmd(CMD59, CMD59_CRC_OFF)
-      if NOT cmdCrcControlAccepted()
+      resp := cmd(CMD59, CMD59_CRC_OFF)
+      if cmd_r1_ms < 0 OR (resp & R1_CTRL_REJECT_MASK)                     ' CMD59(0) refused or unanswered: the card did not take it
+        bRestored := FALSE
+      else
+        bRestored := cmdCrcControlAccepted()                                    ' and the card still answers a known-good frame
+      if NOT bRestored
         cmd_crc_probe := CRCP_NO_RESTORE
         card_warning_flags |= CW_NO_CMD_CRC
         ' WITHDRAW WHAT THE VERDICT STEP EARNED. The card may well have proved it
@@ -24966,14 +24983,17 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused
         card_warning_flags &= !CC_CRC_SUPPORTED
         msg_ptr := @msg_crcp_no_restore
 
-  ' *** REPORT WHAT THE CARD CONFIRMED, NOT WHAT WE ASKED FOR. *** Every arm but one
-  ' ends with the card confirmed not checking: CMD59 was never sent, or was refused (a
-  ' refusal on its CRC-7 alone is then restored like the arms below), or the restore's
-  ' control frame came back clean. CRCP_NO_RESTORE is the exception -- we
-  ' sent CMD59(0) and the card then REFUSED a known-good frame, which is evidence it is
-  ' STILL checking rather than evidence it stopped. commandCRCChecking() is public, so
-  ' recording FALSE there would publish to a caller the one thing this step just failed
-  ' to establish.
+  ' *** REPORT WHAT THE CARD SHOWED, NOT WHAT WE ASKED FOR. *** The record is FALSE where
+  ' the card took a CMD59(0) with a clean R1 and then answered a known-good frame (every
+  ' arm that reached step 5 and passed it), and where this probe never asked the card to
+  ' check: NO_BASELINE sends no CMD59, and a CMD59(1) refused without bit 3, or not
+  ' answered, was not taken. Those last arms leave the card as it arrived, which is OFF
+  ' unless something before this driver turned it on (step 5's note above). CRCP_NO_RESTORE
+  ' is the exception -- the card refused or did not answer the CMD59(0), or refused a
+  ' known-good frame after it, which is evidence it is STILL checking rather than evidence
+  ' it stopped. commandCRCChecking() is public, so recording FALSE there would publish to a
+  ' caller the one thing this step just failed to establish, and stop() sends its
+  ' hand-back CMD59(0) only while the record reads TRUE.
   cmd_crc_on := (cmd_crc_probe == CRCP_NO_RESTORE) ? TRUE : FALSE
   DEBUG[CH_STATUS]("    [probeCommandCrc] ", zstr_(msg_ptr))
 

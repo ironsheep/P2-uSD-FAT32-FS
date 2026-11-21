@@ -503,7 +503,8 @@ def card_class(ocr, csd):
     """SDSC, SDHC or SDXC: the OCR's CCS bit, then capacity, as SD_card_identify decides: SDXC from SDXC_MIN_SECTORS
     sectors up (section 5.3.3: "The Minimum user area size of SDXC Card is 67,108,864 sectors (32GB)", C_SIZE $00FFFF),
     SDHC below it. The CCS bit is valid only once the card's power-up routine is finished (OCR bit 31, Table 5-1); with
-    that bit clear the class is unknown. A CSD the driver gives no size for is "unknown" here too: a version 2.0 C_SIZE
+    that bit clear the class is unknown. With CCS clear the card is SDSC, and a structure-0 CSD with no OCR is SDSC,
+    whatever the CSD's size. Otherwise a CSD the driver gives no size for is "unknown" too: a version 2.0 C_SIZE
     of $3F_FFFF (past the SDXC maximum $3F_FEFF), a version 1.0 READ_BL_LEN outside 9..11 (Table 5-8), or a structure
     the driver does not decode (2, 3). The class is the driver's, so it is read from the CSD by the driver's rules, not
     from what an instrument printed for a CSD the driver gives no size."""
@@ -589,8 +590,8 @@ def parse_log(path):
     token that is not '$hh' or a byte count its register does not have in f["damaged_reg"] (and no bytes are kept for
     it), and a CATALOG-CARD psn= and an L1 SN: that differ in f["psn_conflict"]; transcript_unfit() refuses all three (the
     third through the L1 claim) and check_step() names each. A census line that does not end in card=<n> (CLOCK:,
-    CARD-DRV:, HS-VERIFY-SECTOR:, CATALOG-CARD:, a CATALOG-ROW of instr=census, STOP:) is recorded in f["cut_line"], and
-    both refuse the transcript for it."""
+    CARD-DRV:, HS-VERIFY-SECTOR:, CATALOG-CARD:, a CATALOG-ROW of instr=census, STOP:) is recorded in f["cut_line"];
+    transcript_unfit() refuses the transcript for it and check_step() names it."""
     lines = read_lines(path)
     f = {"path": path, "lines": lines, "regs": {}, "rows": [], "answers": False, "hs_evidence": {}, "repeated": []}
     first = {}

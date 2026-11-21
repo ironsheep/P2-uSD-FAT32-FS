@@ -1297,8 +1297,9 @@ from one that enforces, and a fallback would end up built for the wrong card.
 `getCommandCRCProbe()` (`SD_INCLUDE_HEALTH`) reports which of the outcomes was
 reached.
 
-**The fallback.** A card that accepts CMD59 and then fails the known-good frame is
-flagged `CW_NO_CMD_CRC`: checking is left off at mount, and
+**The fallback.** A card that accepts CMD59 and then fails the known-good frame, or that
+does not take the probe's closing `CMD59(0)` or fails the frame after it, is
+flagged `CW_NO_CMD_CRC`: checking is not turned on at mount, and
 `setCommandCRCChecking(TRUE)` is refused on it with `E_NOT_SUPPORTED` rather than
 repeating what broke it — the same shape as `CW_NO_DATA_CRC`, which disables
 read-CRC validation on cards that do not compute one.
@@ -1308,7 +1309,9 @@ setting "after the card is put into SPI mode ... including CMD0", and says nothi
 about a soft CMD0 clearing it, so a card left enabled by a bootloader or by a
 previous run — including this driver's own, if it ended in a P2 reset rather than
 `stop()` — arrives in a state a host would otherwise inherit blind. The probe's closing
-`CMD59(0)` is that normalization; the init's last step then turns checking back on
+`CMD59(0)` is that normalization on every arm that reaches it (each but `NO_BASELINE` and
+a `CMD59(1)` refused without its CRC bit, or not answered, which leave the card as it
+arrived); the init's last step then turns checking back on
 for an eligible card. A second, earlier normalization before ACMD41 — the mirror of
 the spec's own advice — was considered and deliberately not added: every frame the
 driver sends now carries its own correct CRC, so an inherited enabled state is benign
