@@ -1310,8 +1310,8 @@ about a soft CMD0 clearing it, so a card left enabled by a bootloader or by a
 previous run — including this driver's own, if it ended in a P2 reset rather than
 `stop()` — arrives in a state a host would otherwise inherit blind. The probe's closing
 `CMD59(0)` is that normalization on every arm that reaches it (each but `NO_BASELINE` and
-a `CMD59(1)` refused without its CRC bit, or not answered, which leave the card as it
-arrived); the init's last step then turns checking back on
+a `CMD59(1)` refused without its CRC bit, or not answered, which send no `CMD59(0)`: the
+card is as it arrived, or, after a lost R1, possibly checking); the init's last step then turns checking back on
 for an eligible card. A second, earlier normalization before ACMD41 — the mirror of
 the spec's own advice — was considered and deliberately not added: every frame the
 driver sends now carries its own correct CRC, so an inherited enabled state is benign
