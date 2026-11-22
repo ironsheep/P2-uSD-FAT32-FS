@@ -8,12 +8,15 @@
 # ./run_test.sh, one after another, in byte order of the .expect file names (so X.control runs
 # before X; one list, made once under LC_ALL=C), and the command is echoed before it runs. A shell
 # glob follows the locale's collation, which may differ between hosts; byte order is the same on
-# every host. Only the arms' run order is byte order: the MISSING and BUILD messages of the
-# static checks walk the probe sources by glob, and their order may differ between hosts. --only
-# keeps the run order. An arm whose nonce_differs_from names no arm, or an arm that does not come
-# before it in that order, is refused (exit 2) before anything runs, with both names. The probes are deliberately wrong programs: each makes exactly one thing go wrong, and its
-# .expect states what the log must then hold (the keys rv_compare_expect in lib_verdict.sh
-# defines). The control twin, built from the same source with -D CONTROL, must pass.
+# every host. The key, build and run checks walk the byte-order list, and so does the roster
+# check's second half; its first half walks APPARATUS_ROSTER's own fixed order. Only the MISSING
+# message and the BUILD message for a tested symbol no arm builds walk the probe sources by
+# glob, and their order may differ between hosts. --only keeps the run order. An arm whose
+# nonce_differs_from names no arm, or an arm that does not come before it in that order, is
+# refused (exit 2) before anything runs, with both names. The probes are deliberately wrong
+# programs: each makes exactly one thing go wrong, and its .expect states what the log must then
+# hold (the keys rv_compare_expect in lib_verdict.sh defines). The control twin, built from the
+# same source with -D CONTROL, must pass.
 #
 # THE ROSTER. The arms the apparatus is made of are listed below (APPARATUS_ROSTER), one .expect
 # name each. An .expect the roster does not name, and a name the roster holds with no .expect, are

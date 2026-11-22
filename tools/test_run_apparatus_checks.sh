@@ -187,11 +187,12 @@ expect_eq "arm order wired: the order refusal exits 2" "$refusal" "1"
 
 # arm order: the arms run in byte order whatever the locale, and an arm compared with another comes
 # after it. x_b.expect states nonce_differs_from=x. A shell glob follows the locale's collation,
-# which differs between hosts, so under some locale a glob walks x_b.expect before x.expect, where
+# which may differ between hosts, so under some locale a glob walks x_b.expect before x.expect, where
 # byte order puts x first. The x/x_b pair is a stand-in for the real pair (nonce_rerun and
 # nonce_rerun_same): the stand-in reverses under a collation that ignores punctuation and under
-# one that puts '_' below '.', the real pair only under the second. The case proves that
-# app_arm_list does not depend on the locale.
+# one that puts '_' below '.', the real pair only under the second. Where a locale that reverses
+# the pair is installed, the case proves that app_arm_list does not depend on the locale; where
+# none is, it says NOT EXERCISED and only the wiring checks above guard the run loops.
 ORD="$W/order"
 mkdir -p "$ORD" || exit 2
 expect_file "$ORD/x.expect" 'totals=1/1/0'
