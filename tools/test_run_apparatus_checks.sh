@@ -2,14 +2,15 @@
 #
 # test_run_apparatus_checks.sh -- the three keys run_apparatus.sh judges itself after each run
 # (host_expect, host_clock and nonce_differs_from, HOW IT JUDGES in its header) each fail when
-# what they state does not hold, and hold when it does.
+# what they state does not hold, and hold when it does; and the arms run in one byte order, an arm
+# whose nonce is compared with another's coming after it.
 #
 # Usage:  bash tools/test_run_apparatus_checks.sh
 #
-# It sources run_apparatus.sh, which then defines app_host_checks() and stops before it checks,
-# builds or runs anything, and feeds that function canned logs and .expect files written to a temp
-# directory: the function the runner calls on every run's log, not a copy of it. Nothing touches
-# the real tree or the hardware.
+# It sources run_apparatus.sh, which then defines app_host_checks(), app_arm_list() and
+# app_check_arm_order() and stops before it checks, builds or runs anything, and feeds those
+# functions canned logs and .expect files written to a temp directory: the functions the runner
+# calls, not a copy of them. Nothing touches the real tree or the hardware.
 #
 # Cases:
 #   wired             run_apparatus.sh's run loop calls app_host_checks on each readable log and
@@ -29,6 +30,12 @@
 #   nonce not run     the other arm left no .logpath: "did not run before this arm"
 #   nonce no log      the other arm's .logpath names no readable log: "ran and left no readable log"
 #   nonce missing     this run's log carries no nonce line: "a PER-RUN NONCE line is missing"
+#   arm order wired   run_apparatus.sh holds no loop over "$APP_REL"/*.expect, four loops over the one
+#                     arm list, and the order refusal with its exit 2
+#   arm order         the arm list is in byte order under a locale whose glob reverses the pair (when
+#                     none is installed, the note says only the wiring checks guard it), an arm
+#                     compared with an earlier one passes, and one compared with a later or itself
+#                     is refused naming both
 #   portability       this test holds none of the constructs bash 3.2 lacks
 #
 # Bash 3.2 clean.
@@ -169,9 +176,21 @@ reports "nonce no log" "$W/differs.log" "$W/no_log.expect" 'arm_no_log ran and l
 nonce_log "$W/missing.log" ''
 reports "nonce missing" "$W/missing.log" "$E" 'a PER-RUN NONCE line is missing (this run [], arm_first [$1A2B_3C4D])'
 
+# arm order, wired: no loop walks the .expect files by a glob, the four loops that walk the arms
+# (roster, keys, build, run) walk the one list, and the order refusal exits 2.
+globs=$(grep -cE 'in "\$APP_REL"/\*\.expect' "$HERE/run_apparatus.sh")
+expect_eq "arm order wired: no loop in \"\$APP_REL\"/*.expect remains" "$globs" "0"
+loops=$(grep -c 'for name in "${APP_ARMS\[@\]}"' "$HERE/run_apparatus.sh")
+expect_eq "arm order wired: four loops walk the arm list" "$loops" "4"
+refusal=$(grep -A3 'if ! order_msg="$(app_check_arm_order "$APP_REL")"' "$HERE/run_apparatus.sh" | grep -c 'exit 2')
+expect_eq "arm order wired: the order refusal exits 2" "$refusal" "1"
+
 # arm order: the arms run in byte order whatever the locale, and an arm compared with another comes
-# after it. x_b.expect states nonce_differs_from=x; a locale that ignores punctuation puts x_b before
-# x ("xbexpect" below "xexpect"), where a glob would walk it first, and byte order puts x first.
+# after it. x_b.expect states nonce_differs_from=x. A shell glob follows the locale's collation,
+# which differs between hosts, so under some locale a glob walks x_b.expect before x.expect, where
+# byte order puts x first. The x/x_b pair is a stand-in for the real pair (nonce_rerun and
+# nonce_rerun_same), which the bench's macOS ran in the other order; it reverses under any
+# collation that ignores punctuation or that puts '_' below '.'.
 ORD="$W/order"
 mkdir -p "$ORD" || exit 2
 expect_file "$ORD/x.expect" 'totals=1/1/0'
@@ -181,7 +200,7 @@ for loc in en_US.utf8 en_US.UTF-8; do
     if [[ "$(LC_ALL=$loc; cd "$ORD" && echo *.expect)" == "x_b.expect x.expect" ]]; then REVERSING="$loc"; break; fi
 done
 if [[ -z "$REVERSING" ]]; then
-    echo "arm order: no installed locale here collates x_b.expect before x.expect, so the reversal is not exercised (the byte-order result is still checked)"
+    echo "arm order: NOT EXERCISED -- no installed locale here collates x_b.expect before x.expect, so the checks below run under C and only the wiring checks above guard the run loops against a glob"
     REVERSING=C
 fi
 LC_ALL="$REVERSING" app_arm_list "$ORD"

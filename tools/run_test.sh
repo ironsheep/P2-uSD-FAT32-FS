@@ -56,6 +56,10 @@
 #       after the watchdog's signal from a flag that was empty or gone when read.
 #   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>
 #   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
+#   [SYSTEM] SANITIZED BY run_test.sh: <n> non-text control byte(s) -- and the five [SYSTEM] lines
+#       after it, which say what was done (only when the log held such bytes, which are then
+#       replaced with '~' in place)
+#   [SYSTEM] run_test.sh HANG SIGNATURE: <kind and facts>   (only when run_test.sh itself classifies a hang the log does not already name)
 #
 # Requirements:
 #   - Test source MUST output END_SESSION via debug() when complete

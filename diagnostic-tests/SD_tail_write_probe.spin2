@@ -16,8 +16,12 @@
 '' writeSectorsRaw(cardSectors - 33, 33, ...). This program repeats that call and five others near
 '' the card's end, with the bus recorded, and prints for each what the driver recorded beside what
 '' the card sent on the wire. It decides nothing about any card: its case lines are readings for
-'' the desk. It writes nothing new to the card: every write puts back the bytes read from the same
-'' sectors at the start.
+'' the desk. It writes no new data of its own: every write sends the bytes read from the same
+'' sectors at the start. A write that fails can still leave its sector holding other bytes (a
+'' block the card stored from a stalled burst, or one a write error left undefined), and the probe
+'' does not write the saved copy back; the compare line at the end is the check. When the recovery
+'' ladder runs, its rung L5 sends a deliberately wrong block only to a card shown to check write
+'' CRC, which refuses it.
 ''
 '' THE COMMAND, from tools/:
 ''
@@ -37,9 +41,10 @@
 ''      among them) or that findCard() does not know is refused here, after the CID and the
 ''      card's size (cardSizeSectors(), a CSD read) and before any sector is read or written, as a
 ''      scored setup failure. The card's PSN, name and sector count N are printed. A
-''      card whose cardWarnings() carries CW_NO_DATA_CRC gets no write case: in a build with the
-''      test hooks the driver sends $FFFF as such a card's write CRC, where the formatter's build
-''      sends the real one, so its wire would not be the formatter's.
+''      card whose cardWarnings() carries CW_NO_DATA_CRC ends in a scored setup failure and gets no
+''      write case: in a build with the test hooks the driver sends $FFFF as such a card's write
+''      CRC, where the formatter's build sends the real one, so its wire would not be the
+''      formatter's.
 ''   3. The save: readSectorsRaw(N - 34, 34) into RAM, one CMD18 that ends on the last sector, so
 ''      the driver's last-block OUT_OF_RANGE tolerance applies to it as to any read. When it does
 ''      not return SUCCESS no write case runs (a scored setup failure); the proof and C1 still run.
@@ -54,12 +59,16 @@
 ''        C6  writeSectorsRaw(N - 33, 33)         the formatter's call
 ''      Every write's source is the saved copy of the same sectors. A case whose recorder does not
 ''      start is not sent, and the cases stop there with the reason printed.
-''   6. After each case, the card's state: one idle CMD13 (sent without the recovery ladder when
-''      the driver holds the card's state unknown, so it reaches the card as the case left it),
-''      then, when that state is not CS_READY or the CMD13 got no answer, the driver's recovery
-''      ladder, run by one more CMD13 (setTestForceCardUnknown() first when the state read
-''      CS_READY), with its record. A card the ladder does not bring back ends the cases, with the
-''      reason printed.
+''   6. After each case, the card's state, sent one of three ways, and the `[after Ck]` line says
+''      which: when the driver holds the state CS_READY, one idle CMD13 as shipped; when it does
+''      not and commandCRCChecking() is TRUE, one CMD13 sent without the recovery ladder
+''      (setTestSkipCardCheck()), so it reaches the card as the case left it (with CRC checking on,
+''      a frame that a card still inside a write block takes as data fails its CRC and is
+''      refused); when it does not and CRC checking is off, no CMD13 is sent without the ladder,
+''      and the first CMD13 runs it. The ladder runs, by one more CMD13, when the state is not
+''      CS_READY or the idle CMD13 got no answer (setTestForceCardUnknown() first when the state
+''      read CS_READY), and its record is printed. A card the ladder does not bring back ends the
+''      cases, with the reason printed.
 ''   7. The compare: readSectorsRaw(N - 34, 34) again, against the saved copy.
 ''   8. The closing unmount() and stop(), scored as the suite template scores them.
 ''
@@ -72,12 +81,16 @@
 '' bytes, each its own transfer, the R1 among them; the driver keeps the MISO bytes of the frame
 '' (getLastCMD13PreCapture() [0..5]) and of the eight (getLastCMD13Capture()). An idle card drives
 '' $FF until its R1 of $00. So on the wire, from the CS fall: MOSI byte 0 is $4D; the 14 MISO bytes
-'' equal the driver's 14 (a byte agrees at the sample that first shows SCK high, S1, or at S1-1 or
-'' S1+1); the decoded bytes hold both a one bit and a zero bit, which proves the MISO lane; the
-'' driver's byte 0 is $FF; and the SCK rising edges fall into runs of 8, 32 and 8 edges and then
-'' runs of 8 only, 14 whole bytes in all, with no run that is not whole bytes. The last answer
-'' proves the run decoder below: its gap limit splits transfers the driver makes separately and
-'' does not split one transfer.
+'' equal the driver's 14, a byte agreeing when the driver's equals the wire's at the sample that
+'' first shows SCK high (S1), or at the sample before or after it (S1-1, S1+1), so a card that
+'' changes level inside a byte does not read as a disagreement; the decoded bytes hold both a one
+'' bit and a zero bit, which proves the MISO lane; the driver's byte 0 is $FF; and the SCK rising
+'' edges fall into runs of 8, 32 and 8 edges and then runs of 8 only, with no run that is not
+'' whole bytes: 14 bytes in all, or 15 when the driver's capture count is 8 (R1 was the eighth
+'' byte after the frame, so STATUS takes one more transfer). The last answer proves the run
+'' decoder below: its gap limit splits transfers the driver makes separately and does not split
+'' one transfer. The case lines compare the CMD13 frame the same way (S1-1, S1 or S1+1); the
+'' printed wR1 and wST, and every byte the run decoder forms, are read at S1.
 ''
 '' THE RUN DECODER. Every transfer the driver makes inside a transaction is whole bytes clocked by
 '' the SCK smart pin at one fixed period: a byte, the 32-bit argument, or a streamer burst of 4,096
@@ -92,40 +105,79 @@
 '' the CRC), the busy after it (MISO bytes until $FF), the stop (a MOSI $FD, or a MOSI $4C that
 '' starts CMD12), and the busy after the stop.
 ''
-'' THE OUTPUT CONTRACT. Each case prints, in order:
+'' WHICH TRANSACTION IS THE OPERATION. When the newest CS fall in the ring starts a CMD13 frame
+'' (the status check the driver sends after the call), the operation is the transaction before
+'' it: from the CS fall before that CMD13's preceding CS rise, when held, to that rise. When the
+'' newest CS fall does not start a CMD13 frame, that transaction itself is the operation, decoded
+'' from its CS fall to the first CS rise after it, or to the end of the window. When the
+'' operation's CS fall is held, its command byte (MOSI byte 1, after the preselect byte) is
+'' checked against the case's -- $51 or $52 for C1, $58 for C2, $59 for C3-C6 -- and a mismatch
+'' is printed, and the bytes of the operation are then not compared with the driver's. The
+'' operation's own R1 is printed from the wire whether or not a CMD13 followed it.
+''
+'' THE OUTPUT CONTRACT. Before the cases:
+''   `  session: ...`               sysclk, the SPI clock and hp, CMD23 support, capabilities,
+''                                  warnings and the run decoder's gap limit
+''   `  card: ...`                  the card's name, PSN, N and the card table's word
+''   `  save: ...`                  the save read's status and the driver's records of it
+''   `  [proof] ...` and `[wire]`   the idle CMD13, its frame against the driver's, and its runs
+''   `  instrument ok: ...` or `  instrument BROKEN: <why>`, then the scored proof test
+'' Each case prints, in order:
 ''   `  [Ck] <what> ...`            the call and its sectors
 ''   `  [Ck] driver: ...`           status, call time, lastRawSectorCount(), failure path, stop,
-''                                  CMD23 and the case's other driver records
+''                                  CMD23 and the case's other driver records; for C1 the CMD12
+''                                  fields only when the read sent CMD12 (getLastCMD23Used() 0)
 ''   `  [Ck] driver after the call: ...` the session's CMD23 support, the reply faults the call
 ''                                  added (getLastReplyFault()) and the card's state
 ''   `  [Ck] driver CMD13: ...`     getLastCMD13() as R1 and STATUS with their set bits named, the
-''                                  pre-capture and capture, and whether they changed in the call
+''                                  pre-capture and capture; whether they are the call's own is
+''                                  drvNew on the TAIL-CASE line
 ''   `  [wire] ...`                 the recorder's view: the segment, the CMD13 frame and its
 ''                                  comparison, the operation's transaction (what the ring holds of
-''                                  it and what it lost), the last block's tail, the stop and its
-''                                  busy, the tail's MOSI:MISO runs, and the count of bytes both
-''                                  the wire and the driver hold that agree
-''   `  [after Ck] ...`             the idle CMD13 after the case, and the ladder when it ran
-''   `TAIL-CASE: C<k> <key>=<value> ...` one line, its fields:
+''                                  it, what it lost, its command byte check and R1), the last
+''                                  block's tail, the stop and its busy, the tail's MOSI:MISO runs,
+''                                  and the count of bytes both the wire and the driver hold that
+''                                  agree
+''   `  [after Ck] ...`             the CMD13 after the case and which of the three ways it was
+''                                  sent, and the ladder's record when it ran
+''   `TAIL-CASE: C<k> <key>=<value> ...` one line, its fields in this order:
 ''        first, count  the case's first sector and sector count
 ''        status        the call's status and its name
 ''        n             lastRawSectorCount() (C1, C3-C6); `-` for C2
-''        path          C1 getLastCMD18FailPath(); C2 getWriteDiag()'s result code; C3-C6
-''                      getLastCMD25FailPath()
-''        drvR1, drvST  getLastCMD13()'s R1 and STATUS bytes
-''        wire          `whole` (the operation's CS fall is held), `tail` (only its end is held) or
-''                      `none` (no recorder view)
-''        blocks        whole data blocks the ring holds, of the case's count
-''        wTok          the byte before the last held data block: MOSI for a write, MISO for a read
-''        wDresp        the first MISO byte that is not $FF after the last block's CRC
-''        wBusyUs       the busy after it, in microseconds
-''        wStop         FD, CMD12 or none, as seen on MOSI after that busy
-''        wBusy2Us      the busy after the stop, in microseconds
-''        wR1, wST      the R1 and STATUS of the CMD13 frame on the wire
+''        path          C1 getLastCMD18FailPath(); C3-C6 getLastCMD25FailPath(); C2 getWriteDiag()'s
+''                      result code, which is set before C2's status check: 7 there means the
+''                      block was accepted and its busy ended, not that the call succeeded
+''        drvR1, drvST  getLastCMD13()'s R1 and STATUS bytes: the call's own only when drvNew=1,
+''                      and otherwise possibly an earlier CMD13's
+''        cmd13         yes when the newest CS fall in the ring starts a CMD13 frame, no otherwise
+''        drvNew        1 when cmd13=yes, so the driver's CMD13 record is the frame on the wire
+''                      after the operation; 0 otherwise
+''        wire          `none` no recorder view or no CS fall held; `cmd13` the CMD13 frame is held
+''                      but not the operation's CS rise; `tail` the operation's CS rise is held and
+''                      its fall is not; `whole` both are held; `open` its fall is held and no CS
+''                      rise after it
+''        blocks        whole data blocks held, of the case's count; `--` for wire none or cmd13
+''        wTok          the byte before the last held data block: MOSI for a write, MISO for a
+''                      read; `--` when no data block is held
+''        wDresp        the first MISO byte that is not $FF after the last block's CRC; `--` when
+''                      no data block is held or no such byte came
+''        wBusy         the busy after it: `none` (the next byte was $FF), `ended`, `open` (no $FF
+''                      before the operation's CS rise or the window's end), `--` not reached
+''        wBusyUs       its length in microseconds when ended; `--` otherwise
+''        wStop         FD or CMD12, seen on MOSI; `none` when the place for a stop was reached and
+''                      none came (for a write after that busy ended, for a read after the CRC);
+''                      `--` when it was not reached
+''        wBusy2        the busy after the stop, as wBusy
+''        wBusy2Us      its length when ended; `--` otherwise
+''        wR1, wST      the R1 and STATUS of the CMD13 frame on the wire, at S1; `--` when none
 ''        match         <agreeing>/<compared>: every byte both the wire and the driver hold
-''        after         the idle CMD13's R2 after the case ($FFFF: no answer)
+''        after         the R2 of the first CMD13 after the case: the idle one, or, when no CMD13
+''                      is sent without the ladder, the one the ladder runs before ($FFFF: no
+''                      answer)
 ''        ladder        none, rung<n> (the rung whose proof passed) or failed
-''      A value the run does not have reads `--`.
+'' After the cases:
+''   `  compare: ...`               the compare read's status and the sectors that differ, then the
+''                                  scored compare test
 ''   `TAIL-PROBE-RESULT: ...` one closing line: the card, N, the instrument verdict, each case's
 ''      status, the compare and why the cases stopped.
 ''
@@ -138,14 +190,17 @@
 '' THE ASSUMPTIONS IN FORCE. The build has the driver's DEBUG captures and test hooks, which the
 '' formatter's build lacks; their code runs outside the timed transfers, and the hook that changes
 '' the wire (CW_NO_DATA_CRC's CRC) is refused above. The sectors the formatter writes before its
-'' tail write (sector 0, then 1-33) are not written here. The recorder's lanes are as proven at
-'' 320 MHz and are proven again at 270 MHz by step 4. MOSI and MISO are read at S1 alone in the run
-'' decoder. The ladder's record names the highest rung started and the rung whose proof passed;
-'' that the rungs before it failed theirs is the ladder's documented order.
+'' tail write (sector 0, then 1-33) are not written here. The recorder's lanes at 270 MHz are
+'' proven by step 4. MOSI and MISO are read at S1 alone in the run decoder. The ladder's record
+'' names the highest rung started and the rung whose proof passed; that the rungs before it
+'' failed theirs is the ladder's documented order.
 ''
-'' WHY IT IS LONGER THAN 500 LINES. About 330 lines are the erase probe's, copied: the recorder
-'' code (sampleAt(), findCsEdge(), wireView(), decodeFrom(), compareFrame(), printFrameRows()) and
-'' the line builder with its status names. About 280 are the run decoder and its tail reader,
+'' WHY IT IS LONGER THAN 500 LINES. About 330 lines are adapted from SD_erase_busy_probe.spin2:
+'' sampleAt(), findCsEdge(), compareFrame() and printFrameRows() as they are there; wireView()
+'' with no raw-dump argument, printing the held span in microseconds and leaving wireJ0 at -1 when
+'' no CS fall is held; decodeFrom() keeping the wire arrays only (no aux arrays) and always ending
+'' at the frame's CS rise; and the line builder with a shorter list of status names and a `~`
+'' mark when a line is cut. About 280 are the run decoder and its tail reader,
 '' which the end of a multi-block transfer needs and the erase probe has no counterpart for. About
 '' 650 are the six cases and their printing, where each printed field is one line-builder call so
 '' that every format string stays data; the rest is this header, the declarations, the setup, the
@@ -295,7 +350,8 @@ cN              LONG    0
 cPath           LONG    0
 cR2             LONG    0
 cCapN           LONG    0
-cFresh          LONG    0                                                       ' the driver's CMD13 record changed during the call
+cCmd13          LONG    0                                                       ' TRUE when the newest CS fall in the ring starts a CMD13 frame
+cOpOk           LONG    0                                                       ' FALSE when the operation's held command byte is not the case's
 cWire           LONG    0                                                       ' 0 none, 1 tail, 2 whole
 cWR1            LONG    -1
 cWST            LONG    -1
@@ -343,6 +399,7 @@ tC12N           LONG    0
 tC12R1          LONG    -1
 tBusy2          LONG    0
 tBusy2First     LONG    -1
+tBusy2Seen      LONG    0                                                       ' TRUE once the reader reached the busy after a stop
 tBusy2Start     LONG    0
 tBusy2End       LONG    -1
 tTrail          LONG    0
@@ -368,8 +425,6 @@ readBuf         BYTE    0[SAVE_SECTORS * SECTOR_BYTES]
 cardCid         BYTE    0[16]
 cmd13Pre        BYTE    0[8]                                                    ' getLastCMD13PreCapture() copies 7
 cmd13Cap        BYTE    0[8]
-prevPre         BYTE    0[8]                                                    ' the record before a case's call
-prevCap         BYTE    0[8]
 c12Pre          BYTE    0[8]                                                    ' getLastCMD12PreCapture() copies 7
 c12Cap          BYTE    0[16]
 tC12            BYTE    0[24]                                                   ' MISO from the tail's CMD12 byte on
@@ -614,7 +669,7 @@ PRI compareTail() | status, idx, nDiff, firstDiff
     utils.evaluateSubBool(status == sd.SUCCESS AND nDiff == 0, @"the read succeeded and every sector equals the saved copy", true)
     utils.showSubTestResults()
 
-PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, bRuns
+PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, bRuns, frameBytes
 ' The instrument proof: an idle CMD13 recorded and decoded against the driver's capture, the
 ' MISO lane, and the run decoder's structure for that frame (THE KNOWN ANSWERS). Scored.
 '
@@ -626,7 +681,8 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
 ' @local pWhy - why the frame could not be decoded, 0 if it could
 ' @local nBad - wire bytes that matched the driver's at no sample point
 ' @local jEnd - held index of the CMD13's CS rise
-' @local bRuns - TRUE when the runs were 8, 32, 8 then 8s, 14 whole bytes
+' @local bRuns - TRUE when the runs were 8, 32, 8 then 8s, frameBytes whole bytes
+' @local frameBytes - the bytes the frame holds: 14, or 15 when the driver's capture count is 8
 
     bOk := false
     nBad := -1
@@ -658,7 +714,8 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
                 if jEnd <= wireJ0
                     jEnd := wireHold
                 decodeRuns(wireJ0, jEnd - 1, MODE_PROOF)
-                bRuns := dnRun3[0] == PROOF_RUN0 AND dnRun3[1] == PROOF_RUN1 AND dnRun3[2] == PROOF_RUN2 AND dnProofOdd == 0 AND dnPartial == 0 AND dnBytes == FRAME_BYTES
+                frameBytes := (lastCapCount == 8) ? FRAME_BYTES + 1 : FRAME_BYTES
+                bRuns := dnRun3[0] == PROOF_RUN0 AND dnRun3[1] == PROOF_RUN1 AND dnRun3[2] == PROOF_RUN2 AND dnProofOdd == 0 AND dnPartial == 0 AND dnBytes == frameBytes
                 lbReset()
                 lbStr(@"  [proof] runs: first three ")
                 lbDec(dnRun3[0])
@@ -672,7 +729,9 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
                 lbDec(dnPartial)
                 lbStr(@", bytes ")
                 lbDec(dnBytes)
-                lbStr(@" (14 expected), runs ")
+                lbStr(@" (")
+                lbDec(frameBytes)
+                lbStr(@" expected: 15 when the driver's capture count is 8), runs ")
                 lbDec(dnRuns)
                 lbFlush()
                 if nBad <> 0
@@ -682,7 +741,7 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
                 elseif idleByte <> IDLE_BYTE
                     pVerdictWhy := @"the driver's byte 0 of the idle CMD13 was not $FF"
                 elseif NOT bRuns
-                    pVerdictWhy := @"the run decoder did not find the frame's transfers as 8, 32, 8 then 8-edge runs, 14 whole bytes"
+                    pVerdictWhy := @"the run decoder did not find the frame's transfers as 8, 32, 8 then 8-edge runs, 14 whole bytes (15 when the driver's capture count is 8)"
                 else
                     bOk := true
     else
@@ -732,8 +791,6 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
         lbStr(@", from the saved copy of the same sectors")
     lbFlush()
 
-    sd.getLastCMD13PreCapture(@prevPre)
-    sd.getLastCMD13Capture(@prevCap)
     _, _, _, faults0, _ := sd.getLastReplyFault()
     bytefill(@readBuf, $5A, RUN_SECTORS * SECTOR_BYTES)
     bRec := startRecorder()
@@ -758,7 +815,6 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
     cR2 := sd.getLastCMD13()
     sd.getLastCMD13PreCapture(@cmd13Pre)
     cCapN := sd.getLastCMD13Capture(@cmd13Cap)
-    cFresh := NOT (utils.bytesEqual(@cmd13Pre, @prevPre, 7) AND utils.bytesEqual(@cmd13Cap, @prevCap, 8))
     cause, op, value, faults, _ := sd.getLastReplyFault()
     lbReset()
     lbStr(@"  [C")
@@ -784,10 +840,11 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
             lbHex(sd.getLastCMD23R1(), 2)
             lbStr(@" verify $")
             lbHex(sd.getLastCMD23Verify(), 2)
-            lbStr(@"; CMD12 R1 $")
-            lbHex(sd.getLastCMD12R1(), 2)
-            lbStr(@" result ")
-            lbDec(sd.getLastCMD12Result())
+            if sd.getLastCMD23Used() == 0
+                lbStr(@"; CMD12 R1 $")
+                lbHex(sd.getLastCMD12R1(), 2)
+                lbStr(@" result ")
+                lbDec(sd.getLastCMD12Result())
             if cStatus == sd.SUCCESS
                 lbStr(@"; data equal to the saved copy ")
                 lbBool(utils.bytesEqual(@readBuf, @savedBuf + SECTOR_BYTES, RUN_SECTORS * SECTOR_BYTES))
@@ -846,7 +903,6 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
     lbBytes(@cmd13Cap, 8)
     lbStr(@"; bytes through R1 ")
     lbDec(cCapN)
-    lbStr((cFresh) ? @"; changed in the call" : @"; UNCHANGED in the call (the record may be an earlier CMD13's)")
     lbFlush()
 
     caseWire(caseNum, bRec AND bFrozen, callUs)
@@ -865,17 +921,18 @@ PRI lbWriteDiag() | code, r1, dresp, sector
     cPath := code
     lbStr(@"; write diag result ")
     lbDec(code)
-    lbStr(@" (7 = the write succeeded) R1 $")
+    lbStr(@" (7 = block accepted and busy ended; the status check follows) R1 $")
     lbHex(r1, 2)
     lbStr(@" dresp $")
     lbHex(dresp, 2)
     lbStr(@" sector ")
     lbDec(sector)
 
-PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx, code, r1w, dresp, sector
+PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx
 ' The wire's view of a case: the newest CS fall's frame, compared with the driver's CMD13 when
-' it is one, then the operation's transaction before it, decoded by runs, and the bytes both the
-' wire and the driver hold compared.
+' it is one; then the operation (the transaction before that CMD13, or, when the newest CS fall
+' starts no CMD13 frame, that transaction itself), decoded by runs, its command byte checked, and
+' the bytes both the wire and the driver hold compared.
 '
 ' @param caseNum - the case
 ' @param bHeld - TRUE when the recorder ran and froze
@@ -883,24 +940,19 @@ PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx, code
 ' @local pWhy - why the newest frame is not a CMD13 to compare, 0 when it is
 ' @local nBad - frame bytes that matched at no sample point
 ' @local r1Idx - the wire byte holding the CMD13's R1
-' @local jr - held index of the operation's CS rise
+' @local jr - held index of the operation's CS rise, wireHold when none is held after its fall
 ' @local jf - held index of its CS fall, -1 when not held
 ' @local startIdx - where its decode starts
-' @local code - getWriteDiag()'s result code
-' @local r1w - getWriteDiag()'s R1
-' @local dresp - getWriteDiag()'s data response
-' @local sector - getWriteDiag()'s sector
 
     cWire := 0
+    cCmd13 := false
+    cOpOk := true
     cWR1 := -1
     cWST := -1
     cAgree := 0
     cCompared := 0
     dnDataRuns := 0
-    tFirst := -1
-    tStop := STOP_NONE
-    tBusy1 := 0
-    tBusy2 := 0
+    tailReset(TS_AFTER1)
     dnTokMosi := -1
     dnTokMiso := -1
     dnDataPartial := false
@@ -927,42 +979,87 @@ PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx, code
         printFrameRows(@cmd13Pre, @cmd13Cap, nBad)
         cCompared += FRAME_BYTES
         cAgree += FRAME_BYTES - nBad
-        if cWST >= 0
-            matchByte(@"CMD13 STATUS", cWST, cR2 & $FF)
+        matchByte(@"CMD13 R1", cWR1, (cR2 >> 8) & $FF)
+        matchByte(@"CMD13 STATUS", cWST, cR2 & $FF)
         lbReset()
         lbStr(@"  [wire] CMD13 frame: MOSI")
         lbBytes(@wireMosiS, FRAME_PRE_BYTES)
         lbStr(@"; R1 at wire byte ")
         lbDec(r1Idx)
-        lbStr(@" $")
-        lbHex(cWR1, 2)
+        lbChar(" ")
+        lbHexOr(cWR1)
         lbBits(cWR1, @nR1Bits)
-        lbStr(@", STATUS $")
-        lbHex(cWST, 2)
+        lbStr(@", STATUS ")
+        lbHexOr(cWST)
         lbBits(cWST, @nStatusBits)
         lbFlush()
+        cCmd13 := true
+        jr := findCsEdge(wireBase, wireJ0 - 1, true)
+        if jr < 0
+            cWire := 3
+            debug("  [wire] the operation's CS rise is not in the held window: only the CMD13 frame after it is held")
+            return
+        jf := findCsEdge(wireBase, jr - 1, false)
     else
         lbReset()
-        lbStr(@"  [wire] the newest CS fall's frame is not compared with the driver's CMD13: ")
+        lbStr(@"  [wire] the newest CS fall does not start a CMD13 frame (")
         lbStr(pWhy)
-        lbStr(@"; its MOSI byte 0 is $")
+        lbStr(@"; MOSI byte 0 $")
         lbHex(wireMosiS[0], 2)
-        lbStr(@" (the driver sent no CMD13 after the call, or the ring lost it); the transaction before it is decoded")
+        lbStr(@"): no CMD13 followed the operation, so that transaction is decoded as the operation")
         lbFlush()
-
-    jr := findCsEdge(wireBase, wireJ0 - 1, true)
-    if jr < 0
-        debug("  [wire] the operation's CS rise is not in the held window")
-        return
-    jf := findCsEdge(wireBase, jr - 1, false)
+        jf := wireJ0
+        jr := findCsEdge(wireBase, wireHold - 1, true)
+        if jr <= wireJ0
+            jr := wireHold
     startIdx := (jf >= 0) ? jf : 0
-    cWire := (jf >= 0) ? 2 : 1
+    if jf < 0
+        cWire := 1
+    elseif jr >= wireHold
+        cWire := 4
+    else
+        cWire := 2
     dnFallHeld := (jf >= 0)
     decodeRuns(startIdx, jr - 1, MODE_OP)
     printTransaction(jf, jr, callUs)
     printTail()
 
-    ' the bytes the driver also recorded
+    ' the operation's command byte, when its CS fall is held; a mismatch leaves its bytes uncompared
+    cOpOk := true
+    if dnFallHeld AND dnBytes > 1
+        cOpOk := (headMosi[1] == ($40 | lookup(cKind: 18, 24, 25))) OR (cKind == K_READ AND headMosi[1] == ($40 | 17))
+        lbReset()
+        lbStr(@"  [wire] the operation's command byte $")
+        lbHex(headMosi[1], 2)
+        if cOpOk
+            lbStr(@" is the case's")
+        else
+            lbStr(@" is NOT the case's ($")
+            lbHex($40 | lookup(cKind: 18, 24, 25), 2)
+            lbStr((cKind == K_READ) ? @" or $51); its bytes are not compared with the driver's" : @"); its bytes are not compared with the driver's")
+        lbStr(@"; its R1 on the wire ")
+        lbHexOr(cmdR1())
+        lbFlush()
+
+    if cOpOk
+        compareOperation()
+    lbReset()
+    lbStr(@"  [wire] wire and driver agree on ")
+    lbDec(cAgree)
+    lbStr(@" of ")
+    lbDec(cCompared)
+    lbStr(@" bytes both hold")
+    lbFlush()
+
+PRI compareOperation() | code, r1w, dresp, sector
+' Compare the operation's bytes the driver also recorded with the wire's, counting into the
+' case's match.
+'
+' @local code - getWriteDiag()'s result code
+' @local r1w - getWriteDiag()'s R1
+' @local dresp - getWriteDiag()'s data response
+' @local sector - getWriteDiag()'s sector
+
     if cKind == K_READ
         if dnDataRuns > 0 AND NOT dnDataPartial
             matchByte(@"CMD18 last block's data token", dnTokMiso, sd.getLastCMD18Token())
@@ -987,13 +1084,6 @@ PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx, code
             matchByte(@"CMD25 R1", cmdR1(), sd.getLastCMD25R1())
         if dnDataRuns > 0 AND tFirst >= 0 AND sd.getLastCMD25DataResponse() <> 0
             matchByte(@"refused block's data response", tFirst & $1F, sd.getLastCMD25DataResponse() & $1F)
-    lbReset()
-    lbStr(@"  [wire] wire and driver agree on ")
-    lbDec(cAgree)
-    lbStr(@" of ")
-    lbDec(cCompared)
-    lbStr(@" bytes both hold")
-    lbFlush()
 
 PRI cmdR1() : r1 | idx
 ' The R1 of the operation's command from the bytes kept after its CS fall: the first MISO byte
@@ -1059,32 +1149,45 @@ PRI printTransaction(jf, jr, callUs) | idx
 ' Print what the ring holds of the operation's transaction and what it lost.
 '
 ' @param jf - held index of its CS fall, -1 when not held
-' @param jr - held index of its CS rise
+' @param jr - held index of its CS rise, wireHold when none is held after its fall
 ' @param callUs - microseconds the call took
 ' @local idx - a kept byte
 
     lbReset()
-    lbStr(@"  [wire] the operation: CS rise at held sample ")
-    lbDec(jr)
-    if jf >= 0
-        lbStr(@", CS fall held at ")
+    lbStr(@"  [wire] the operation: ")
+    if jr >= wireHold
+        lbStr(@"no CS rise after its CS fall at held sample ")
         lbDec(jf)
+        lbStr(@" (CS still low at the window's end): ")
+        lbDec(usOf(jr - jf))
+        lbStr(@" us held")
+    elseif jf >= 0
+        lbStr(@"CS fall at held sample ")
+        lbDec(jf)
+        lbStr(@", CS rise at ")
+        lbDec(jr)
         lbStr(@": the whole transaction is held, ")
         lbDec(usOf(jr - jf))
         lbStr(@" us")
     else
+        lbStr(@"CS rise at held sample ")
+        lbDec(jr)
         lbStr(@"; its CS fall is NOT held: the window holds its last ")
         lbDec(usOf(jr))
         lbStr(@" us of a ")
         lbDec(callUs)
-        lbStr(@" us call, so about ")
+        lbStr(@" us call")
+    lbFlush()
+    if jf < 0
+        lbStr(@"  [wire] so about ")
         lbDec((callUs - usOf(jr)) #> 0)
-        lbStr(@" us of it are lost; the window's first run has ")
+        lbStr(@" us of the call are lost; the window's first run has ")
         lbDec(dnFirstEdges)
         lbStr(@" edges")
         if dnDataPartial
             lbStr(@" (a block the window's start cut)")
-    lbStr(@"; whole data blocks held ")
+        lbFlush()
+    lbStr(@"  [wire] whole data blocks held ")
     lbDec(dnDataRuns - (dnDataPartial ? 1 : 0))
     lbStr(@" of ")
     lbDec(cCount)
@@ -1134,9 +1237,11 @@ PRI printTail() | idx
             lbBin((tFirst >> 1) & 7, 3)
             lbStr(@")")
     lbStr(@"; busy after it ")
+    lbBusyState(tFirst >= 0, tBusy1, tBusy1End)
+    lbStr(@", ")
     lbDec(tBusy1)
     lbStr(@" bytes, ")
-    lbDec(busyUs(tBusy1Start, tBusy1End, tBusy1))
+    lbBusyUs(tBusy1, tBusy1Start, tBusy1End)
     lbStr(@" us")
     lbFlush()
     lbStr(@"  [wire] after that busy ")
@@ -1156,16 +1261,16 @@ PRI printTail() | idx
             lbHexOr(tC12R1)
             lbStr(@")")
         other:
-            lbStr(@"none on MOSI")
+            lbStr((stopReached()) ? @"none on MOSI" : @"-- (the place for a stop was not reached)")
     lbStr(@"; busy after the stop ")
+    lbBusyState(tBusy2Seen, tBusy2, tBusy2End)
+    lbStr(@", ")
     lbDec(tBusy2)
     lbStr(@" bytes, first ")
     lbHexOr(tBusy2First)
     lbStr(@", ")
-    lbDec(busyUs(tBusy2Start, tBusy2End, tBusy2))
-    lbStr(@" us, ended ")
-    lbBool(tBusy2End >= 0)
-    lbStr(@"; bytes to the CS rise after it ")
+    lbBusyUs(tBusy2, tBusy2Start, tBusy2End)
+    lbStr(@" us; bytes to the CS rise after it ")
     lbDec(tTrail)
     lbFlush()
 
@@ -1191,10 +1296,12 @@ PRI printTail() | idx
                 lbStr(@" more bytes not listed")
             lbFlush()
 
-PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms, runs1, r2a, r2b, byte0, bAns
-' The card's state after a case: one idle CMD13 (sent without the ladder when the driver holds the
-' state unknown), then the driver's recovery ladder when the state is not CS_READY or the CMD13
-' got no answer.
+PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms, runs1, r2a, r2b, byte0, bAns, bSkip
+' The card's state after a case, sent one of three ways: one idle CMD13 as shipped when the
+' driver holds the state CS_READY; one CMD13 without the ladder when it does not and command CRC
+' checking is on (a frame a card still inside a write block takes as data then fails its CRC and
+' is refused); and none without the ladder when CRC checking is off, so the first CMD13 runs it.
+' The driver's recovery ladder runs when the state is not CS_READY or the idle CMD13 got no answer.
 '
 ' @param caseNum - the case
 ' @returns bGoOn - FALSE when the card did not come back
@@ -1209,37 +1316,45 @@ PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms,
 ' @local r2b - the R2 of the CMD13 after the ladder
 ' @local byte0 - a CMD13's byte 0
 ' @local bAns - TRUE if a CMD13 got an R1
+' @local bSkip - TRUE when a CMD13 is sent without the ladder
 
     bGoOn := true
     cLadder := 0
     state0, _, _, _, runs0, _, _ := sd.getCardRecovery()
-    if state0 <> sd.CS_READY
-        sd.setTestSkipCardCheck()
-    byte0, bAns := cmd13Read()
-    r2a := sd.getLastCMD13()
-    if NOT bAns
-        r2a := NO_ANSWER
-    cAfter := r2a
+    bSkip := state0 <> sd.CS_READY AND sd.commandCRCChecking()
     lbReset()
     lbStr(@"  [after C")
     lbDec(caseNum)
     lbStr(@"] state as the case left it ")
     lbStr(nthString(@nStateNames, state0 <# 2))
-    lbStr((state0 <> sd.CS_READY) ? @"; idle CMD13 sent without the ladder: R2 $" : @"; idle CMD13: R2 $")
-    lbHex(r2a, 4)
-    lbBits(r2a & $FF, @nStatusBits)
-    lbStr(@", byte 0 $")
-    lbHex(byte0, 2)
-    lbStr(@", bytes through R1 ")
-    lbDec(lastCapCount)
-    lbFlush()
-    if state0 == sd.CS_READY AND bAns
-        return
+    if state0 == sd.CS_READY OR bSkip
+        if bSkip
+            sd.setTestSkipCardCheck()
+        byte0, bAns := cmd13Read()
+        r2a := sd.getLastCMD13()
+        if NOT bAns
+            r2a := NO_ANSWER
+        cAfter := r2a
+        lbStr((bSkip) ? @"; idle CMD13 sent without the ladder (command CRC checking on): R2 $" : @"; idle CMD13 as shipped: R2 $")
+        lbHex(r2a, 4)
+        lbBits(r2a & $FF, @nStatusBits)
+        lbStr(@", byte 0 $")
+        lbHex(byte0, 2)
+        lbStr(@", bytes through R1 ")
+        lbDec(lastCapCount)
+        lbFlush()
+        if state0 == sd.CS_READY AND bAns
+            return
+    else
+        lbStr(@"; command CRC checking is off, so no CMD13 is sent without the ladder: the first CMD13 runs it")
+        lbFlush()
 
     if state0 == sd.CS_READY
         sd.setTestForceCardUnknown()
     byte0, bAns := cmd13Read()
     r2b := (bAns) ? sd.getLastCMD13() : NO_ANSWER
+    if NOT (state0 == sd.CS_READY OR bSkip)
+        cAfter := r2b
     state1, reached, recovered, ms, runs1, _, _ := sd.getCardRecovery()
     cLadder := (recovered > 0) ? recovered : -1
     lbReset()
@@ -1288,22 +1403,36 @@ PRI printCaseLine(caseNum)
     lbHexOr((cR2 >> 8) & $FF)
     lbStr(@" drvST=")
     lbHexOr(cR2 & $FF)
+    lbStr(@" cmd13=")
+    lbStr((cCmd13) ? @"yes" : @"no")
+    lbStr(@" drvNew=")
+    lbBool(cCmd13)
     lbStr(@" wire=")
-    lbStr(lookupz(cWire: @"none", @"tail", @"whole"))
+    lbStr(lookupz(cWire: @"none", @"tail", @"whole", @"cmd13", @"open"))
     lbStr(@" blocks=")
-    lbDec(dnDataRuns - (dnDataPartial ? 1 : 0))
+    if cWire == 0 OR cWire == 3
+        lbStr(@"--")
+    else
+        lbDec(dnDataRuns - (dnDataPartial ? 1 : 0))
     lbChar("/")
     lbDec(cCount)
     lbStr(@" wTok=")
     lbHexOr((cKind == K_READ) ? dnTokMiso : dnTokMosi)
     lbStr(@" wDresp=")
     lbHexOr(tFirst)
+    lbStr(@" wBusy=")
+    lbBusyState(tFirst >= 0, tBusy1, tBusy1End)
     lbStr(@" wBusyUs=")
-    lbDec(busyUs(tBusy1Start, tBusy1End, tBusy1))
+    lbBusyUs(tBusy1, tBusy1Start, tBusy1End)
     lbStr(@" wStop=")
-    lbStr(lookupz(tStop: @"none", @"FD", @"CMD12"))
+    if tStop <> STOP_NONE
+        lbStr(lookupz(tStop: @"none", @"FD", @"CMD12"))
+    else
+        lbStr((stopReached()) ? @"none" : @"--")
+    lbStr(@" wBusy2=")
+    lbBusyState(tBusy2Seen, tBusy2, tBusy2End)
     lbStr(@" wBusy2Us=")
-    lbDec(busyUs(tBusy2Start, tBusy2End, tBusy2))
+    lbBusyUs(tBusy2, tBusy2Start, tBusy2End)
     lbStr(@" wR1=")
     lbHexOr(cWR1)
     lbStr(@" wST=")
@@ -1544,6 +1673,7 @@ PRI tailReset(state)
     tBusy2First := -1
     tBusy2Start := 0
     tBusy2End := -1
+    tBusy2Seen := false
     tTrail := 0
     rleN := 0
     rleDropped := 0
@@ -1601,6 +1731,7 @@ PRI tailByte(mosiByte, misoByte, at)
         TS_STUFF:
             tStuffMiso := misoByte
             tState := TS_BUSY2
+            tBusy2Seen := true
         TS_C12FRAME:
             if tC12N >= 7
                 tState := TS_C12R1
@@ -1608,6 +1739,7 @@ PRI tailByte(mosiByte, misoByte, at)
             if misoByte <> IDLE_BYTE
                 tC12R1 := misoByte
                 tState := TS_BUSY2
+                tBusy2Seen := true
         TS_BUSY2:
             if misoByte == IDLE_BYTE
                 tBusy2End := at
@@ -1652,17 +1784,47 @@ PRI cardState() : state
     state, _, _, _, _, _, _ := sd.getCardRecovery()
     state := 0 #> state <# 2
 
-PRI busyUs(startAt, endAt, nBytes) : us
-' The length of a busy the tail reader saw, in microseconds: 0 when it saw no busy byte or no end.
+PRI lbBusyState(bReached, nBytes, endAt)
+' Append a busy's state: `--` not reached, `none` (the first byte was $FF), `ended`, or `open` (no
+' $FF before the operation's CS rise or the window's end).
 '
+' @param bReached - TRUE when the tail reader reached the busy
+' @param nBytes - busy bytes seen
+' @param endAt - held index of the $FF byte that ended it, -1 when none did
+
+    if NOT bReached
+        lbStr(@"--")
+    elseif endAt < 0
+        lbStr(@"open")
+    elseif nBytes == 0
+        lbStr(@"none")
+    else
+        lbStr(@"ended")
+
+PRI lbBusyUs(nBytes, startAt, endAt)
+' Append a busy's length in microseconds when it was seen and ended, `--` otherwise.
+'
+' @param nBytes - busy bytes seen
 ' @param startAt - held index of the first busy byte
 ' @param endAt - held index of the $FF byte that ended it, -1 when none did
-' @param nBytes - busy bytes seen
-' @returns us - the busy's length
 
-    us := 0
     if nBytes > 0 AND endAt >= 0
-        us := usOf(endAt - startAt)
+        lbDec(usOf(endAt - startAt))
+    else
+        lbStr(@"--")
+
+PRI stopReached() : bReached
+' Whether the tail reader reached the place for a stop: a stop was seen; or, with a data block
+' held, a read's CRC was read, or a write's busy after the data response ended.
+'
+' @returns bReached - TRUE when a missing stop reads `none`, FALSE when it reads `--`
+
+    bReached := tStop <> STOP_NONE
+    if dnDataRuns > 0
+        if cKind == K_READ
+            bReached |= tCount >= 2
+        else
+            bReached |= tBusy1End >= 0
 
 PRI lbBool(value)
 ' Append 1 for a non-zero value, 0 for zero (a driver flag may be a byte TRUE of 255).
@@ -1720,7 +1882,7 @@ PRI lbBin(value, digits) | idx
     repeat idx from digits - 1 to 0
         lbChar(((value >> idx) & 1) ? "1" : "0")
 
-' ---- The erase probe's recorder code, copied: the frame decode and its comparison ----
+' ---- The recorder: the frame decode and its comparison ----
 
 PRI sampleAt(baseOff, idx) : sample
 ' One recorder sample, by position in the held window.
@@ -1813,10 +1975,11 @@ PRI wireView() : pWhy | segs, stopPtr, nTrue, nHold, baseOff, j0
     if wireMosiM[0] <> CMD13_FRAME_BYTE AND wireMosiS[0] <> CMD13_FRAME_BYTE AND wireMosiP[0] <> CMD13_FRAME_BYTE
         return @"the newest CS fall does not start a CMD13 frame"
 
-PRI decodeFrom(startIdx, endIdx, baseOff) | idx, sample, sPrev, prevSck, pend, bits, vMm, vM0, vMp, vXm, vX0, vXp, eMm, eM0, eXm, eX0, sckMask
-' Form the bytes of the clocks between held samples startIdx and endIdx. One bit per SCK rising
-' edge, MSB first. S1 is the first sample that shows SCK high: MISO and MOSI are each formed at
-' S1-1, S1 and S1+1. The first WIRE_MAX bytes are kept in the wire arrays; dcBytes counts all.
+PRI decodeFrom(startIdx, endIdx, baseOff) | idx, sample, sPrev, prevSck, pend, bits, vMm, vM0, vMp, vXm, vX0, vXp, eMm, eM0, eXm, eX0, sckMask, csMask
+' Form the bytes of the clocks between held samples startIdx and endIdx, ending at the first
+' sample with CS high (the frame's CS rise). One bit per SCK rising edge, MSB first. S1 is the
+' first sample that shows SCK high: MISO and MOSI are each formed at S1-1, S1 and S1+1. The
+' first WIRE_MAX bytes are kept in the wire arrays; dcBytes counts all.
 '
 ' @param startIdx - held sample index where the clocks start (the state before the first edge)
 ' @param endIdx - held sample index where they end, inclusive
@@ -1838,11 +2001,13 @@ PRI decodeFrom(startIdx, endIdx, baseOff) | idx, sample, sPrev, prevSck, pend, b
 ' @local eXm - MOSI at S1-1 of that edge
 ' @local eX0 - MOSI at S1 of that edge
 ' @local sckMask - SCK bit in a sample
+' @local csMask - CS bit in a sample
 
     dcBytes := 0
     if startIdx >= endIdx
         return
     sckMask := 1 << mon.CH_SCK
+    csMask := 1 << mon.CH_CS
     sPrev := sampleAt(baseOff, startIdx)
     prevSck := sPrev & sckMask
     pend := false
@@ -1855,6 +2020,8 @@ PRI decodeFrom(startIdx, endIdx, baseOff) | idx, sample, sPrev, prevSck, pend, b
     vXp := 0
     repeat idx from startIdx + 1 to endIdx
         sample := sampleAt(baseOff, idx)
+        if (sample & csMask) <> 0
+            quit
         if pend
             vMm := (vMm << 1) | eMm
             vM0 := (vM0 << 1) | eM0
@@ -1963,7 +2130,7 @@ PRI printFrameRows(pPre, pCap, nBad) | idx, drv
             lbHex(wireMisoP[idx], 2)
     lbFlush()
 
-' ---- The erase probe's line builder and status names ----
+' ---- The line builder and the status names ----
 
 PRI lbReset()
 ' Empty the line buffer.
@@ -1972,12 +2139,16 @@ PRI lbReset()
     lineBuf[0] := 0
 
 PRI lbChar(ch)
-' Append one character to the line buffer; characters past its end are dropped.
+' Append one character to the line buffer. A line that reaches LINE_MAX ends in a `~`, which
+' marks that the characters after it were dropped.
 '
 ' @param ch - the character
 
-    if lineLen < LINE_MAX
+    if lineLen < LINE_MAX - 1
         lineBuf[lineLen++] := ch
+        lineBuf[lineLen] := 0
+    elseif lineLen == LINE_MAX - 1
+        lineBuf[lineLen++] := "~"
         lineBuf[lineLen] := 0
 
 PRI lbStr(pStr) | ch

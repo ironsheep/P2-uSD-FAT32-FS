@@ -5,14 +5,14 @@
 # source (source=, relative to that directory), the -D symbols it is built with (defines=, space
 # separated; CONTROL builds a probe's control twin), the run_test.sh -t it needs (timeout=) and,
 # when the arm needs one, the run_test.sh --silence budget (silence=). Each is run through
-# ./run_test.sh, one after another, in byte order of the .expect names (one list, made once under
-# LC_ALL=C, where '.' sorts below '_' on every host; a glob would follow the locale), and the
-# command is echoed before it runs. --only keeps that order. An arm whose nonce_differs_from names
-# another arm must come after it in that order, or the run is refused (exit 2) before anything
-# runs, with both names. The probes are
-# deliberately wrong programs: each makes exactly one thing go wrong, and its .expect states what
-# the log must then hold (the keys rv_compare_expect in lib_verdict.sh defines). The control twin,
-# built from the same source with -D CONTROL, must pass.
+# ./run_test.sh, one after another, in byte order of the .expect file names (so X.control runs
+# before X; one list, made once under LC_ALL=C), and the command is echoed before it runs. A shell
+# glob follows the locale's collation, which differs between hosts; byte order is the same on
+# every host. --only keeps that order. An arm whose nonce_differs_from names another arm must come
+# after it in that order, or the run is refused (exit 2) before anything runs, with both names.
+# The probes are deliberately wrong programs: each makes exactly one thing go wrong, and its
+# .expect states what the log must then hold (the keys rv_compare_expect in lib_verdict.sh
+# defines). The control twin, built from the same source with -D CONTROL, must pass.
 #
 # THE ROSTER. The arms the apparatus is made of are listed below (APPARATUS_ROSTER), one .expect
 # name each. An .expect the roster does not name, and a name the roster holds with no .expect, are
@@ -85,7 +85,8 @@
 #       build compiled, and the same static checks hold); 1 a mismatch, a roster, build or key
 #       disagreement, a missing .expect or (--build-only) a build that did not compile; 2 cannot
 #       run (not in tools/, no lib_verdict.sh, no .expect files, bad usage, an --only NAME no
-#       .expect has).
+#       .expect has, an arm whose nonce_differs_from names an arm that does not come before it in
+#       the byte order).
 #
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
@@ -169,10 +170,10 @@ app_host_checks() {
 }
 
 # app_arm_list <directory> -- sets APP_ARMS to the name of every .expect in the directory (its file
-# name without .expect), in byte order: LC_ALL=C, where '.' (0x2E) sorts below '_' (0x5F) as it does
-# on every host. A shell glob sorts by the locale's collation instead, and a locale that ignores
-# punctuation puts RT_x.nonce_rerun_same before RT_x.nonce_rerun. Every loop over the arms walks
-# this one list, made once.
+# name without .expect), in byte order (LC_ALL=C), which is the same on every host. A shell glob
+# follows the locale's collation instead, which differs between hosts: on the bench's macOS the
+# arms once ran in an order that put RT_apparatus_helpers.nonce_rerun_same before nonce_rerun.
+# Every loop over the arms walks this one list, made once.
 app_arm_list() {
     local f
     APP_ARMS=()
@@ -187,7 +188,8 @@ app_arm_list() {
 # that does not; prints nothing and returns 0 otherwise. An arm named that has no .expect is not
 # an ordering matter: app_host_checks reports it when the arm runs.
 app_check_arm_order() {
-    local name other seen=" " all=" ${APP_ARMS[*]} "
+    local name other seen=" " all=" "
+    [[ ${#APP_ARMS[@]} -gt 0 ]] && all=" ${APP_ARMS[*]} "
     for name in ${APP_ARMS[@]+"${APP_ARMS[@]}"}; do
         if other="$(rv_expect_get "$1/$name.expect" nonce_differs_from)" && [[ -n "$other" ]]; then
             if [[ "$all" == *" $other "* && "$seen" != *" $other "* ]]; then
