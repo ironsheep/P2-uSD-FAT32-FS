@@ -169,6 +169,32 @@ reports "nonce no log" "$W/differs.log" "$W/no_log.expect" 'arm_no_log ran and l
 nonce_log "$W/missing.log" ''
 reports "nonce missing" "$W/missing.log" "$E" 'a PER-RUN NONCE line is missing (this run [], arm_first [$1A2B_3C4D])'
 
+# arm order: the arms run in byte order whatever the locale, and an arm compared with another comes
+# after it. x_b.expect states nonce_differs_from=x; a locale that ignores punctuation puts x_b before
+# x ("xbexpect" below "xexpect"), where a glob would walk it first, and byte order puts x first.
+ORD="$W/order"
+mkdir -p "$ORD" || exit 2
+expect_file "$ORD/x.expect" 'totals=1/1/0'
+expect_file "$ORD/x_b.expect" 'nonce_differs_from=x'
+REVERSING=""
+for loc in en_US.utf8 en_US.UTF-8; do
+    if [[ "$(LC_ALL=$loc; cd "$ORD" && echo *.expect)" == "x_b.expect x.expect" ]]; then REVERSING="$loc"; break; fi
+done
+if [[ -z "$REVERSING" ]]; then
+    echo "arm order: no installed locale here collates x_b.expect before x.expect, so the reversal is not exercised (the byte-order result is still checked)"
+    REVERSING=C
+fi
+LC_ALL="$REVERSING" app_arm_list "$ORD"
+expect_eq "arm order: byte order under $REVERSING" "${APP_ARMS[*]}" "x x_b"
+expect_eq "arm order: the compared arm comes first" "$(app_check_arm_order "$ORD")" ""
+expect_eq "arm order: held" "$(app_check_arm_order "$ORD" >/dev/null; echo $?)" "0"
+expect_file "$ORD/x.expect" 'nonce_differs_from=x_b'
+rm -f "$ORD/x_b.expect"
+expect_file "$ORD/x_b.expect" 'totals=1/1/0'
+app_arm_list "$ORD"
+reports_order="$(app_check_arm_order "$ORD")"
+expect_has "arm order: an arm compared with a later one is refused, both named" "$reports_order" "x has nonce_differs_from=x_b, but x_b does not come before x"
+
 # portability: bash 3.2 lacks these; this test must hold none
 BANNED='declare -'"A|mapfile|readarray|\\$\\{[A-Za-z_0-9]+(,,|\\^\\^|@L|@U)|<\\(|&>>|\\|&"
 hits=$(grep -nE "$BANNED" "$HERE/test_run_apparatus_checks.sh" | grep -v 'BANNED=' | grep -v '^[0-9]*:#' || true)

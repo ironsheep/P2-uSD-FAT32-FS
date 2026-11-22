@@ -48,6 +48,15 @@
 #     while no log exists for this run (still downloading), and the first output after the log
 #     appears gets an extra 60 s of download grace.
 #
+# Lines this script appends to the copied log, each at the start of a line with no timestamp:
+#   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source>
+#   [SYSTEM] run_test.sh TERMINAL exit=<raw code> silence_flag=<content, "empty" or "absent">
+#       pnut-term-ts's exit status and the silence flag file's first line, both read before either
+#       is remapped. A measurement only: it changes no verdict. It tells a terminal that exited 0
+#       after the watchdog's signal from a flag that was empty or gone when read.
+#   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>
+#   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
+#
 # Requirements:
 #   - Test source MUST output END_SESSION via debug() when complete
 #   - Uses 2 Mbaud debug serial
@@ -577,6 +586,18 @@ wait "$MONITOR_PID" 2>/dev/null
 SILENCE_STOPPED=false
 SILENCE_SILENT=""
 SILENCE_LIMIT=""
+# What the terminal and the flag file were before anything below remaps either: written to the log
+# as the TERMINAL line, so a silence stop that was not reported can be told apart (the terminal
+# exiting 0 after the watchdog's signal, against a flag that was empty or gone when read).
+RAW_PNUT_EXIT_CODE=$PNUT_EXIT_CODE
+if [[ ! -e "$SILENCE_FLAG" ]]; then
+    RAW_SILENCE_FLAG="absent"
+elif [[ ! -s "$SILENCE_FLAG" ]]; then
+    RAW_SILENCE_FLAG="empty"
+else
+    RAW_SILENCE_FLAG="$(head -n 1 "$SILENCE_FLAG" 2>/dev/null)"
+    [[ -n "$RAW_SILENCE_FLAG" ]] || RAW_SILENCE_FLAG="empty"
+fi
 if [[ -s "$SILENCE_FLAG" && $PNUT_EXIT_CODE -ne 0 ]]; then
     # killed by the monitor: its own exit status (143/137) says nothing, the outcome is a timeout
     SILENCE_STOPPED=true
@@ -626,6 +647,7 @@ if [[ -n "$LOG_FILE" ]]; then
     BIN_SRC="$ABS_TEST_FILE"
     [[ "$BIN_SRC" == "$PROJECT_ROOT/"* ]] && BIN_SRC="${BIN_SRC#"$PROJECT_ROOT/"}"
     echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}" >> "$LOG_FILE"
+    echo "[SYSTEM] run_test.sh TERMINAL exit=${RAW_PNUT_EXIT_CODE} silence_flag=${RAW_SILENCE_FLAG}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
     # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock).
     ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"

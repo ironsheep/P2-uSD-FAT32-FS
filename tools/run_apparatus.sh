@@ -5,7 +5,11 @@
 # source (source=, relative to that directory), the -D symbols it is built with (defines=, space
 # separated; CONTROL builds a probe's control twin), the run_test.sh -t it needs (timeout=) and,
 # when the arm needs one, the run_test.sh --silence budget (silence=). Each is run through
-# ./run_test.sh, one after another, and the command is echoed before it runs. The probes are
+# ./run_test.sh, one after another, in byte order of the .expect names (one list, made once under
+# LC_ALL=C, where '.' sorts below '_' on every host; a glob would follow the locale), and the
+# command is echoed before it runs. --only keeps that order. An arm whose nonce_differs_from names
+# another arm must come after it in that order, or the run is refused (exit 2) before anything
+# runs, with both names. The probes are
 # deliberately wrong programs: each makes exactly one thing go wrong, and its .expect states what
 # the log must then hold (the keys rv_compare_expect in lib_verdict.sh defines). The control twin,
 # built from the same source with -D CONTROL, must pass.
@@ -164,8 +168,40 @@ app_host_checks() {
     return 0
 }
 
+# app_arm_list <directory> -- sets APP_ARMS to the name of every .expect in the directory (its file
+# name without .expect), in byte order: LC_ALL=C, where '.' (0x2E) sorts below '_' (0x5F) as it does
+# on every host. A shell glob sorts by the locale's collation instead, and a locale that ignores
+# punctuation puts RT_x.nonce_rerun_same before RT_x.nonce_rerun. Every loop over the arms walks
+# this one list, made once.
+app_arm_list() {
+    local f
+    APP_ARMS=()
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && APP_ARMS+=("${f%.expect}")
+    done <<< "$(cd "$1" 2>/dev/null && LC_ALL=C ls | LC_ALL=C grep '\.expect$' | LC_ALL=C sort)"
+    return 0
+}
+
+# app_check_arm_order <directory> -- an arm whose nonce_differs_from names another arm of APP_ARMS
+# must come after that arm in the list. Prints a line naming both arms and returns 1 for the first
+# that does not; prints nothing and returns 0 otherwise. An arm named that has no .expect is not
+# an ordering matter: app_host_checks reports it when the arm runs.
+app_check_arm_order() {
+    local name other seen=" " all=" ${APP_ARMS[*]} "
+    for name in ${APP_ARMS[@]+"${APP_ARMS[@]}"}; do
+        if other="$(rv_expect_get "$1/$name.expect" nonce_differs_from)" && [[ -n "$other" ]]; then
+            if [[ "$all" == *" $other "* && "$seen" != *" $other "* ]]; then
+                echo "$name has nonce_differs_from=$other, but $other does not come before $name in the byte order the arms run in; an arm must come after the arm its nonce is compared with"
+                return 1
+            fi
+        fi
+        seen="$seen$name "
+    done
+    return 0
+}
+
 # Sourced (test_run_apparatus_checks.sh sources it to prove app_host_checks), the file stops here:
-# the function above is defined, and nothing is checked, built or run.
+# the functions above are defined, and nothing is checked, built or run.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 
 cd "$SCRIPT_DIR" || exit 2
@@ -394,6 +430,13 @@ for n in ${ONLY[@]+"${ONLY[@]}"}; do
     fi
 done
 
+# The one byte-order list of arms every loop below walks, and the order the nonce comparisons need.
+app_arm_list "$APP_REL"
+if ! order_msg="$(app_check_arm_order "$APP_REL")"; then
+    echo "run_apparatus: REFUSING -- $order_msg" >&2
+    exit 2
+fi
+
 # wanted <name> -- true when --only was not given, or names this run.
 wanted() {
     local n
@@ -472,8 +515,8 @@ for name in $APPARATUS_ROSTER; do
         FAILED=$((FAILED + 1))
     fi
 done
-for exp in "$APP_REL"/*.expect; do
-    name="$(basename "$exp" .expect)"
+for name in "${APP_ARMS[@]}"; do
+    exp="$APP_REL/$name.expect"
     if ! _app_has_word "$name" "$APPARATUS_ROSTER"; then
         echo "ROSTER   $name.expect is in $APP_REL and not on the roster in run_apparatus.sh"
         FAILED=$((FAILED + 1))
@@ -484,8 +527,8 @@ done
 EXPECT_KEYS="source defines timeout silence rt_exit totals bad_counts scored_nothing failed_tests not_run hang oracle lines host_expect host_clock nonce_differs_from"
 EXPECT_KEYS_MAY_BE_EMPTY="defines scored_nothing failed_tests not_run"
 EXPECT_KEYS_NEEDLES="lines host_expect host_clock"
-for exp in "$APP_REL"/*.expect; do
-    name="$(basename "$exp" .expect)"
+for name in "${APP_ARMS[@]}"; do
+    exp="$APP_REL/$name.expect"
     keys_seen=""
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"                          # as rv_expect_get reads it
@@ -535,8 +578,8 @@ FRAMEWORK_SYMBOLS="$(_app_tested_symbols "$PROJECT_ROOT"/src/regression-tests/is
                          "$PROJECT_ROOT"/src/isp_stack_check.spin2 \
                          "$PROJECT_ROOT"/src/micro_sd_fat32_fs.spin2)"
 ARMED_SYMBOLS=""                                      # "<source>:<symbol>" for every symbol an arm defines
-for exp in "$APP_REL"/*.expect; do
-    name="$(basename "$exp" .expect)"
+for name in "${APP_ARMS[@]}"; do
+    exp="$APP_REL/$name.expect"
     stem="${name%%.*}"
     source_rel="$(rv_expect_get "$exp" source)" || source_rel=""
     defines="$(rv_expect_get "$exp" defines)" || defines=""
@@ -585,8 +628,8 @@ for src in "$APP_REL"/RT_apparatus_*.spin2; do
     done
 done
 
-for exp in "$APP_REL"/*.expect; do
-    name="$(basename "$exp" .expect)"
+for name in "${APP_ARMS[@]}"; do
+    exp="$APP_REL/$name.expect"
     wanted "$name" || continue
     TOTAL=$((TOTAL + 1))
     if ! source_rel="$(rv_expect_get "$exp" source)" || [[ ! -f "$APP_REL/$source_rel" ]]; then
