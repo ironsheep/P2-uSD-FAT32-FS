@@ -7,10 +7,11 @@
 # when the arm needs one, the run_test.sh --silence budget (silence=). Each is run through
 # ./run_test.sh, one after another, in byte order of the .expect file names (so X.control runs
 # before X; one list, made once under LC_ALL=C), and the command is echoed before it runs. A shell
-# glob follows the locale's collation, which differs between hosts; byte order is the same on
-# every host. --only keeps that order. An arm whose nonce_differs_from names another arm must come
-# after it in that order, or the run is refused (exit 2) before anything runs, with both names.
-# The probes are deliberately wrong programs: each makes exactly one thing go wrong, and its
+# glob follows the locale's collation, which may differ between hosts; byte order is the same on
+# every host. Only the arms' run order is byte order: the MISSING and BUILD messages of the
+# static checks walk the probe sources by glob, and their order may differ between hosts. --only
+# keeps the run order. An arm whose nonce_differs_from names no arm, or an arm that does not come
+# before it in that order, is refused (exit 2) before anything runs, with both names. The probes are deliberately wrong programs: each makes exactly one thing go wrong, and its
 # .expect states what the log must then hold (the keys rv_compare_expect in lib_verdict.sh
 # defines). The control twin, built from the same source with -D CONTROL, must pass.
 #
@@ -85,8 +86,8 @@
 #       build compiled, and the same static checks hold); 1 a mismatch, a roster, build or key
 #       disagreement, a missing .expect or (--build-only) a build that did not compile; 2 cannot
 #       run (not in tools/, no lib_verdict.sh, no .expect files, bad usage, an --only NAME no
-#       .expect has, an arm whose nonce_differs_from names an arm that does not come before it in
-#       the byte order).
+#       .expect has, an arm whose nonce_differs_from names no arm or an arm that does not come
+#       before it in the byte order).
 #
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
@@ -171,9 +172,9 @@ app_host_checks() {
 
 # app_arm_list <directory> -- sets APP_ARMS to the name of every .expect in the directory (its file
 # name without .expect), in byte order (LC_ALL=C), which is the same on every host. A shell glob
-# follows the locale's collation instead, which differs between hosts: on the bench's macOS the
-# arms once ran in an order that put RT_apparatus_helpers.nonce_rerun_same before nonce_rerun.
-# Every loop over the arms walks this one list, made once.
+# follows the locale's collation instead, which may differ between hosts: the file times of a bench
+# run show RT_apparatus_helpers.nonce_rerun_same ran before nonce_rerun. Every loop over the arms
+# walks this one list, made once.
 app_arm_list() {
     local f
     APP_ARMS=()
@@ -184,15 +185,19 @@ app_arm_list() {
 }
 
 # app_check_arm_order <directory> -- an arm whose nonce_differs_from names another arm of APP_ARMS
-# must come after that arm in the list. Prints a line naming both arms and returns 1 for the first
-# that does not; prints nothing and returns 0 otherwise. An arm named that has no .expect is not
-# an ordering matter: app_host_checks reports it when the arm runs.
+# must come after that arm in the list, and must name an arm. Prints a line naming both arms and
+# returns 1 for the first that names no arm, or whose named arm does not come before it; prints
+# nothing and returns 0 otherwise.
 app_check_arm_order() {
     local name other seen=" " all=" "
     [[ ${#APP_ARMS[@]} -gt 0 ]] && all=" ${APP_ARMS[*]} "
     for name in ${APP_ARMS[@]+"${APP_ARMS[@]}"}; do
         if other="$(rv_expect_get "$1/$name.expect" nonce_differs_from)" && [[ -n "$other" ]]; then
-            if [[ "$all" == *" $other "* && "$seen" != *" $other "* ]]; then
+            if [[ "$all" != *" $other "* ]]; then
+                echo "$name has nonce_differs_from=$other, which names no arm: there is no $other.expect"
+                return 1
+            fi
+            if [[ "$seen" != *" $other "* ]]; then
                 echo "$name has nonce_differs_from=$other, but $other does not come before $name in the byte order the arms run in; an arm must come after the arm its nonce is compared with"
                 return 1
             fi

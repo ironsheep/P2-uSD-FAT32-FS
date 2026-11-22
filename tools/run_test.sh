@@ -53,7 +53,9 @@
 #   [SYSTEM] run_test.sh TERMINAL exit=<raw code> silence_flag=<content, "empty" or "absent">
 #       pnut-term-ts's exit status and the silence flag file's first line, both read before either
 #       is remapped. A measurement only: it changes no verdict. It tells a terminal that exited 0
-#       after the watchdog's signal from a flag that was empty or gone when read.
+#       after the watchdog's signal from a flag that was empty or gone when read. Exit 0 with a
+#       non-empty flag also fits a signal that was never sent; the terminal's own
+#       "[SYSTEM] Received SIGTERM signal" line in the log tells those apart.
 #   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>
 #   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
 #   [SYSTEM] SANITIZED BY run_test.sh: <n> non-text control byte(s) -- and the five [SYSTEM] lines

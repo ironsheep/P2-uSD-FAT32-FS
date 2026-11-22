@@ -30,12 +30,12 @@
 #   nonce not run     the other arm left no .logpath: "did not run before this arm"
 #   nonce no log      the other arm's .logpath names no readable log: "ran and left no readable log"
 #   nonce missing     this run's log carries no nonce line: "a PER-RUN NONCE line is missing"
-#   arm order wired   run_apparatus.sh holds no loop over "$APP_REL"/*.expect, four loops over the one
+#   arm order wired   run_apparatus.sh holds no for loop over a *.expect glob, four loops over the one
 #                     arm list, and the order refusal with its exit 2
 #   arm order         the arm list is in byte order under a locale whose glob reverses the pair (when
 #                     none is installed, the note says only the wiring checks guard it), an arm
-#                     compared with an earlier one passes, and one compared with a later or itself
-#                     is refused naming both
+#                     compared with an earlier one passes, and one compared with a later
+#                     one is refused naming both
 #   portability       this test holds none of the constructs bash 3.2 lacks
 #
 # Bash 3.2 clean.
@@ -178,8 +178,8 @@ reports "nonce missing" "$W/missing.log" "$E" 'a PER-RUN NONCE line is missing (
 
 # arm order, wired: no loop walks the .expect files by a glob, the four loops that walk the arms
 # (roster, keys, build, run) walk the one list, and the order refusal exits 2.
-globs=$(grep -cE 'in "\$APP_REL"/\*\.expect' "$HERE/run_apparatus.sh")
-expect_eq "arm order wired: no loop in \"\$APP_REL\"/*.expect remains" "$globs" "0"
+globs=$(grep -cE 'for .* in .*\*\.expect' "$HERE/run_apparatus.sh")
+expect_eq "arm order wired: no for loop walks a *.expect glob" "$globs" "0"
 loops=$(grep -c 'for name in "${APP_ARMS\[@\]}"' "$HERE/run_apparatus.sh")
 expect_eq "arm order wired: four loops walk the arm list" "$loops" "4"
 refusal=$(grep -A3 'if ! order_msg="$(app_check_arm_order "$APP_REL")"' "$HERE/run_apparatus.sh" | grep -c 'exit 2')
@@ -189,8 +189,9 @@ expect_eq "arm order wired: the order refusal exits 2" "$refusal" "1"
 # after it. x_b.expect states nonce_differs_from=x. A shell glob follows the locale's collation,
 # which differs between hosts, so under some locale a glob walks x_b.expect before x.expect, where
 # byte order puts x first. The x/x_b pair is a stand-in for the real pair (nonce_rerun and
-# nonce_rerun_same), which the bench's macOS ran in the other order; it reverses under any
-# collation that ignores punctuation or that puts '_' below '.'.
+# nonce_rerun_same): the stand-in reverses under a collation that ignores punctuation and under
+# one that puts '_' below '.', the real pair only under the second. The case proves that
+# app_arm_list does not depend on the locale.
 ORD="$W/order"
 mkdir -p "$ORD" || exit 2
 expect_file "$ORD/x.expect" 'totals=1/1/0'
