@@ -38,8 +38,9 @@
 '' cases each with two ring decodes of about a second, and the closing calls). The bound is the six
 '' cases plus up to one ladder run after each, and the driver bounds one ladder run at about 45 s
 '' (its LADDER_BUDGET_MS of 25 s plus one proof begun just before that runs out). When the cases
-'' end on a ladder that failed, the compare's readSectorsRaw() runs the ladder once more (the
-'' driver lets a read talk to a card whose state is unknown), a seventh run. A C2 write that
+'' end on a ladder that failed, the compare's readSectorsRaw() runs the ladder once more (a raw
+'' read may send the card a command, so the driver runs the ladder before it when the state is
+'' not CS_READY, and answers E_CARD_WEDGED if that fails), a seventh run. A C2 write that
 '' re-initialises the card for a re-send adds about 13 s inside the call. So the worst case is
 '' about 30 s plus seven times 45 s plus 13 s, 358 s, and the run is given -t 400.
 ''
@@ -120,9 +121,10 @@
 '' sp_poll_ff() run at least 46 sysclks of instructions (23 samples) from one byte's last rising
 '' edge to the next byte's first. So the edges are grouped into runs, a new run starting at any
 '' spacing above the gap limit, hp + 2 samples, which is above the spacing inside a transfer and,
-'' for any hp up to 20, below the pause between two, and bytes are formed within a run, MSB first,
-'' at S1. Above hp 20 the limit is not valid: the session line says so, and a proof whose run check
-'' fails then names hp. A run of 4,096 edges is a data block; so is the window's first run when it
+'' for any hp up to GAP_HP_MAX (18), below the pause between two (at hp 18 the limit is 20
+'' samples, against a pause counted, not measured, at 21 to 24), and bytes are formed within a
+'' run, MSB first, at S1. Above GAP_HP_MAX the limit is not held to be valid: the session line says
+'' so, and a proof whose run check fails then names hp. A run of 4,096 edges is a data block; so is the window's first run when it
 '' holds more than 64 edges and the operation's CS fall is not held (a block the window's start
 '' cut). A first run of 33 to 64 edges with the CS fall not held is not taken as a block, though no
 '' transfer but a block has more than the argument's 32 edges: it is the end of a cut block, and the
@@ -158,7 +160,7 @@
 '' THE OUTPUT CONTRACT. Before the cases:
 ''   `  session: ...`               sysclk, the SPI clock and hp, CMD23 support, capabilities,
 ''                                  warnings and the run decoder's gap limit, with a note when
-''                                  hp is above 20, where that limit is not valid
+''                                  hp is above GAP_HP_MAX (18), where that limit is not held valid
 ''   `  card: ...`                  the card's name, PSN, N and the card table's word
 ''   `  save: ...`                  the save read's status and the driver's records of it; its
 ''                                  CMD13 result (getLastCMD18CMD13Error()) only when the read
@@ -173,7 +175,7 @@
 ''                                  and its CMD13 result as on the save line. The call time is a
 ''                                  sysclk difference, which wraps at 2^32 (15.9 s at 270 MHz):
 ''                                  when getms() shows the call took 15 s or more it reads
-''                                  `>15900000 (wrapped)`, and the `[wire]` line then gives no
+''                                  `>=15000000 (may have wrapped)`, and the `[wire]` line then gives no
 ''                                  figure for the microseconds of the call the ring lost
 ''   `  [Ck] driver after the call: ...` the session's CMD23 support, the reply faults the call
 ''                                  added (getLastReplyFault()) and the card's state
@@ -362,7 +364,7 @@ CON
      ' A call's time: its sysclk difference wraps at 2^32, 15.9 s at 270 MHz
      CALL_WRAP_MS    = 15_000                                                   ' a call this long or longer is marked, not timed
      CALL_WRAPPED    = -1                                                       ' callUs for such a call
-     GAP_HP_MAX      = 20                                                       ' the highest hp the gap limit is valid for
+     GAP_HP_MAX      = 18                                                       ' the highest hp the gap limit is held valid for
 
      LINE_MAX        = 360                                                      ' above the longest TAIL-CASE line, about 350
 
@@ -646,7 +648,8 @@ PRI runProbe() | status, cardIdx, pToken, caseNum
     lbDec(gapLimit)
     lbStr(@" samples")
     if sessionHp > GAP_HP_MAX
-        lbStr(@"; gap limit not valid above hp 20")
+        lbStr(@"; gap limit not held valid above hp ")
+        lbDec(GAP_HP_MAX)
     lbFlush()
 
     bytefill(@cardCid, 0, 16)
@@ -856,7 +859,9 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
         if bRunsWhy AND sessionHp > GAP_HP_MAX
             lbStr(@"; hp is ")
             lbDec(sessionHp)
-            lbStr(@", above 20, where the gap limit does not separate the transfers")
+            lbStr(@", above ")
+            lbDec(GAP_HP_MAX)
+            lbStr(@", where the gap limit may not separate the transfers")
     lbFlush()
     utils.startTest(@cInstrTest)
     utils.setCheckCountPerTest(1)
@@ -2065,12 +2070,12 @@ PRI stopReached() : bReached
             bReached |= tBusy1End >= 0
 
 PRI lbCallUs(callUs)
-' Append a call's time in microseconds, or `>15900000 (wrapped)` for CALL_WRAPPED.
+' Append a call's time in microseconds, or `>=15000000 (may have wrapped)` for CALL_WRAPPED.
 '
 ' @param callUs - the time, or CALL_WRAPPED
 
     if callUs == CALL_WRAPPED
-        lbStr(@">15900000 (wrapped)")
+        lbStr(@">=15000000 (may have wrapped)")
     else
         lbDec(callUs)
 
