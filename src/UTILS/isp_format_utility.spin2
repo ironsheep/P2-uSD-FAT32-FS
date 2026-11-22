@@ -2295,7 +2295,7 @@ PRI writeSector(lba, pWhat) : bWritten | status
 
 PRI writeRun(lba, count, pWhat) : bWritten | status
 ' Write count sectors of zeros from zeroBuf with one CMD25 transfer. A failure prints the
-' status, what it means, how many sectors the card took and the driver's write diagnostic.
+' status, what it means, how many sectors the card took and the driver's multi-block write record.
 '
 ' @param lba - First sector to write
 ' @param count - Sectors to write, at most MULTI_BATCH_SIZE
@@ -2309,7 +2309,7 @@ PRI writeRun(lba, count, pWhat) : bWritten | status
         sayFmt3(@"ERROR: Writing %s failed at sector %u (status %d)", pWhat, lba, status)
         sayFmt2(@"  the card took %u of %u sectors", sd.lastRawSectorCount(), count)
         statusLine(status, false)
-        showWriteDiag()
+        showMultiWriteDiag()
 
 PRI verifySector(lba, kind, pWhat) : nBad | status, diff
 ' Read one sector back into verifyBuf and compare it with the content buildSector() makes for
@@ -2483,8 +2483,64 @@ PRI statusName(status) : pName
         other:
             pName := @"a status the driver documents elsewhere"
 
+PRI showMultiWriteDiag() | path, sector
+' Display the driver's record of the last multi-block (CMD25) write after it failed: where it
+' stopped, in words, the sectors the card accepted and programmed, and the sector the driver
+' names as the failing block. showWriteDiag() describes only a single-block write and is not
+' used for this one.
+'
+' @local path - The driver's CMD25 failure path code
+' @local sector - The failing sector the driver recorded, or -1 when it recorded none
+
+    path := sd.getLastCMD25FailPath()
+    sayFmt2(@"  CMD25 fail path %u: %s", path, multiPathName(path))
+    sayFmt1(@"  sectors written (accepted and programmed): %u", sd.getLastCMD25SectorsWritten())
+    sector := sd.getLastCMD25Sector()
+    if sector < 0
+        say(@"  failing sector: none recorded")
+    else
+        sayFmt1(@"  failing sector: %u", sector)
+
+PRI multiPathName(path) : pName
+' Name a CMD25 failure path as the driver's documentation words it.
+'
+' @param path - The code getLastCMD25FailPath() returns
+' @returns pName - Pointer to the name text
+
+    case path
+        0:
+            pName := @"no CMD25 failure path recorded"
+        1:
+            pName := @"CMD25 R1 never arrived"
+        2:
+            pName := @"CMD25 rejected (fatal R1 bits), nothing transferred"
+        3:
+            pName := @"no data response for a block"
+        4:
+            pName := @"block rejected by the card"
+        5:
+            pName := @"card stuck busy at a block gap"
+        6:
+            pName := @"card still programming after the stop"
+        7:
+            pName := @"CMD13 reported an error after the transfer"
+        9:
+            pName := @"refused by the metadata-region floor, nothing sent"
+        10:
+            pName := @"data burst expired, block refused by the card"
+        11:
+            pName := @"data burst expired, block accepted by the card"
+        12:
+            pName := @"data burst expired, no data response followed"
+        13:
+            pName := @"data burst expired before SCK finished"
+        14:
+            pName := @"range reaches past the card's last sector, nothing sent"
+        other:
+            pName := @"a path the driver documents elsewhere"
+
 PRI showWriteDiag() | wResult, wR1, wDresp, wSector
-' Display write diagnostic info from driver after a write failure.
+' Display write diagnostic info from the driver after a single-block write failure.
 
     wResult, wR1, wDresp, wSector := sd.getWriteDiag()
     sayFmt4(@"  DIAG: result=%u R1=%b dresp=%b sector=%u", wResult, wR1, wDresp, wSector)

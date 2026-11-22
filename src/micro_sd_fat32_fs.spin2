@@ -1219,6 +1219,7 @@ CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_ILLEGAL_CMD = $04                                                        ' Bit 2: the card does not implement this command. On CMD8 this is the LEGITIMATE Ver 1.x answer, not a fault
   R1_COLLAPSE_MASK = $0C                                                      ' Illegal ($04) + CRC ($08). Spec 7.3.2: on EITHER of these the card sends R1 ALONE and no multi-byte tail follows
   MAX_R7_ATTEMPTS = 3                                                         ' CMD8/CMD58 retries when the card refused the frame's CRC-7. Idempotent init reads, so retrying is free
+  R1_PARAM_ERROR = $40                                                        ' Bit 6: "The command's argument (e.g. address, block length) was outside the allowed range for this card" (7.3.2.1)
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
   R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq. READ THIS AS "not fatal", NEVER AS "safe to proceed": bit 3 in here is a REFUSAL of the frame the card did not execute. The only site allowed to treat it as a merely-noted bit is the CMD16-at-init log, which is observability-only by stated policy
   R1_CTRL_REJECT_MASK = R1_FATAL_MASK | R1_CRC_ERROR                          ' $6C: what makes a KNOWN-GOOD frame a refusal. Bit 3 belongs here and not in R1_FATAL_MASK -- a CRC refusal is not a fatal card condition, it is a rejection of the frame, and a probe asking "did you take this?" must count it as no
@@ -6060,6 +6061,18 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' even the sectors before the end. As for a count of 0, the recovery ladder may run first on a
 '' card whose state is unknown or wedged, and a failed ladder answers E_CARD_WEDGED.
 ''
+'' A WRITE THAT ENDS EXACTLY ON THE CARD'S LAST SECTOR is an ordinary write. After it, with every
+'' block accepted and the stop complete, a card may answer the status check (CMD13) with R1's
+'' parameter error ($40) and the status byte's OUT_OF_RANGE ($80): its address counter has
+'' stepped past the card's end, which the SD specification reports in those two bits (v9.10
+'' 7.3.2.1 and 4.10.1) and tells the host to ignore after a read of the last block (4.3.3).
+'' That report, with no other bit set, is taken as the end of the card: the call returns
+'' SUCCESS with every sector counted, getLastCMD25FailPath() [SD_INCLUDE_HEALTH] reads 0, the
+'' check counts as made (lastStatusUnverified() does not report SU_WRITE_SECTORS), and the card's
+'' state stays CS_READY (getCardRecovery()). getLastCMD13() [SD_INCLUDE_DEBUG] still shows the
+'' two bits the card sent. Any other error in the status report, or the same bits after a write
+'' that ended anywhere else, fails the call with E_IO_ERROR.
+''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
@@ -7094,7 +7107,11 @@ PUB getLastCMD25FailPath() : failPathCode
 ''   5 = card stuck busy at a block gap (the block is programmed but not counted: see below)
 ''   6 = card still programming after the stop (the $FD of a normal end, or the CMD12 after
 ''       a refused block)
-''   7 = CMD13 reported an error after the transfer completed
+''   7 = CMD13 reported an error after the transfer completed. One report is not recorded
+''       here: after a run that ends on the card's last sector, with every block accepted and
+''       the $FD stop complete, a CMD13 of R1 $40 (parameter error) and status $80
+''       (OUT_OF_RANGE) and no other bit says only that the card's address counter stepped
+''       past its end. The write succeeds and this reads 0 (see writeSectorsRaw())
 ''   9 = WS_FAIL_METADATA_FLOOR: refused by the metadata-region floor before the card
 ''       was addressed -- nothing was sent
 ''  14 = WS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
@@ -22866,6 +22883,12 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 '                            (path 7) can fail with every block acknowledged, so the caller
 '                            reads last_cmd25_fail through cmd25FailStatus() on every transfer
 '
+' ONE STATUS REPORT AFTER THE STOP IS NOT A FAILURE: a run that ends on the card's last sector,
+' every block accepted and the $FD stop complete, whose CMD13 answers R1 parameter error and
+' OUT_OF_RANGE and no other bit. That is the card's address counter past its end, and the run
+' succeeds with no path recorded (lastWriteBlockOutOfRange()). Any other error the check
+' reports stays path 7.
+'
 ' *** A SHORT COUNT IS THE ANSWER, NOT A PLACEHOLDER FOR ONE. *** Forcing the return to 0 on
 ' every failure path would tell a caller the range was untouched when
 ' blocks of it had already been overwritten -- and the true figure would go to a DEBUG line and
@@ -23320,11 +23343,23 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           ' CMD13: Verify card internal state after multi-block write
           ' A skipped check (CSTAT_NOT_CHECKED) is not path 7: no fault was reported, so the
           ' transfer stands, and the skip is recorded for lastStatusUnverified().
+          '
+          ' A failed check is path 7, except for the one report that says only that the card's
+          ' address counter stepped past its last block: every block taken and the $FD stop
+          ' complete on a run that ends on the card's last sector, then R1 parameter error and
+          ' OUT_OF_RANGE and nothing else (lastWriteBlockOutOfRange()). That check stands as
+          ' passed, so the write succeeds, nothing is recorded against it, and the card stays
+          ' ready.
           bStatusFailed := FALSE
           if noteStatusCheck(SU_WRITE_SECTORS, checkCardStatus(@"writeSectors")) < 0
-            bStatusFailed := TRUE
-            postloop_msg_ptr := @msg_ws_cmd13_failed
-            setPostLoopFail(7)                                                  ' Card reports an error after every block was acknowledged: the count stays full, and the dispatch reads this path (cmd25FailStatus()) to return E_IO_ERROR
+            ' Nested, never AND: Spin2's AND evaluates both sides. The end-of-card test reads the
+            ' last CMD13's bytes and reports what it decided, so it is asked only about a check
+            ' that failed: after a skipped one those bytes are an earlier CMD13's. readSectors()
+            ' asks lastBlockOutOfRange() the same way.
+            ifnot lastWriteBlockOutOfRange(start_sector, count, sectors_written)
+              bStatusFailed := TRUE
+              postloop_msg_ptr := @msg_ws_cmd13_failed
+              setPostLoopFail(7)                                                ' Card reports an error after every block was acknowledged: the count stays full, and the dispatch reads this path (cmd25FailStatus()) to return E_IO_ERROR
           ' A confirmed CMD12 stop whose busy ended leaves the card where the driver knows it
           ' is: the refused block's write is closed, and the status check above has looked at
           ' the card's own report of it (an implausible one is a doubt there).
@@ -23363,7 +23398,9 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
   ' its ceiling, or a burst that could not be closed (paths 1, 3, 5,
   ' 12, 13) leave the card where nothing was sent to stop it. A busy after the normal end's
   ' $FD (6) and a status check after it that failed (7) say the card is not where the stop
-  ' should have left it. A refused or rejected block (4, 10) is known only when its CMD12
+  ' should have left it; the end-of-card report after a run that ends on the card's last
+  ' sector (lastWriteBlockOutOfRange()) is not a failed check, records no path, and leaves the
+  ' card where the stop left it. A refused or rejected block (4, 10) is known only when its CMD12
   ' stop was confirmed and its busy ended (bStopKnown). An expired block the card accepted
   ' and stored (11) is known when its $FD stop's busy ended and the status check after it did
   ' not fail. A stop that was not confirmed, a status check that failed after a stored block,
@@ -23395,6 +23432,39 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(last_cmd25_sector), " R1=", uhex_byte_(last_cmd25_r1), " resp=", uhex_byte_(last_cmd25_dresp))
   if postloop_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(last_cmd25_written))
+
+PRI lastWriteBlockOutOfRange(start_sector, count, written) : bTolerate
+' Whether the CMD13 after a multi-block write reported only the end-of-card condition that
+' writing the card's last block may raise. The write-side counterpart of lastBlockOutOfRange().
+'
+' A multi-block transfer advances the card's address with each block. After the card's last
+' block is taken the address has stepped past the card's end, and a card may report that in
+' the CMD13 after the $FD stop as two bits: R1's parameter error, "The command's argument
+' (e.g. address, block length) was outside the allowed range for this card" (v9.10 7.3.2.1,
+' p302; the first byte of R2 is R1, 7.3.2.3), and the status byte's OUT_OF_RANGE, "The
+' command's argument was out of the allowed range for this card" (v9.10 4.10.1, Table 4-42,
+' clear condition C: cleared by the read that reports it). The two bits report one
+' condition: an address past the card's end, to which no block was sent. The specification
+' tells the host to ignore OUT_OF_RANGE when the last block is read with CMD18 (v9.10 4.3.3,
+' p52) and states no write counterpart; this is the same condition reported after CMD25.
+'
+' Tolerated only when all three hold: the run ended exactly on the card's last sector; it
+' is path 7 with the full count, every block accepted and programmed and the $FD stop and its
+' busy complete, with no earlier failure recorded; and the CMD13's R1 was exactly
+' R1_PARAM_ERROR and its status byte exactly CSR_OUT_OF_RANGE, no other bit in either. Any
+' other report, or the same bits after a run that ended anywhere else, stays path 7. Called
+' only after a status check that sent a CMD13 and failed.
+'
+' @param start_sector - First LBA of the write
+' @param count - Sectors in the write
+' @param written - Sectors the card accepted and programmed
+' @returns bTolerate - TRUE when the CMD13 failure is the end-of-card report alone
+
+  if card_sector_count <> 0 AND count +<= card_sector_count AND start_sector == card_sector_count - count
+    if written == count AND last_cmd25_fail == 0 AND last_cmd25_stop == WS_STOP_FD
+      bTolerate := last_cmd13_r1 == R1_PARAM_ERROR AND last_cmd13_status == CSR_OUT_OF_RANGE
+  if bTolerate
+    DEBUG[CH_SECTOR]("  [writeSectors] CMD13 PARAMETER_ERROR + OUT_OF_RANGE after writing the card's last block: taken as the end-of-card report, the write stands")
 
 PRI readR3R7(op, arg) : value | attempt
 ' Issue CMD8 or CMD58 and return the 32-bit R7/R3 payload, retrying a frame the card
@@ -23516,7 +23586,9 @@ PRI cmd18FailStatus() : status
 PRI cmd25FailStatus() : status
 ' Translate the CMD25 failure path into the error code ERROR() will carry.
 ' Called after every writeSectors(), not only a short one: path 7 (CMD13 reported an error
-' after the transfer) leaves the count full.
+' after the transfer) leaves the count full. The end-of-card report after a run that ends on
+' the card's last sector is not path 7 (lastWriteBlockOutOfRange()): no path is recorded, and
+' this returns SUCCESS.
 '
 ' The rejection path splits on the DATA RESPONSE TOKEN rather than lumping both
 ' rejections together, because they are different faults with different remedies: $0B is

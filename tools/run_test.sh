@@ -46,16 +46,20 @@
 #     because the stopped terminal leaves no timeout record, and the hang signature read from
 #     the log is kind S (silence-stop) with the observer's tick state. The budget is not armed
 #     while no log exists for this run (still downloading), and the first output after the log
-#     appears gets an extra 60 s of download grace.
+#     appears gets an extra 60 s of download grace. The monitor writes a flag file when it stops the
+#     terminal, and that flag alone makes the run a silence stop, whatever status the terminal
+#     exits with. The one exception: a log that carries END_SESSION is a run that finished, and is
+#     judged as if the flag had not been written.
 #
 # Lines this script appends to the copied log, each at the start of a line with no timestamp:
 #   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source>
 #   [SYSTEM] run_test.sh TERMINAL exit=<raw code> silence_flag=<content, "empty" or "absent">
 #       pnut-term-ts's exit status and the silence flag file's first line, both read before either
-#       is remapped. A measurement only: it changes no verdict. It tells a terminal that exited 0
-#       after the watchdog's signal from a flag that was empty or gone when read. Exit 0 with a
-#       non-empty flag also fits a signal that was never sent; the terminal's own
-#       "[SYSTEM] Received SIGTERM signal" line in the log tells those apart.
+#       is remapped. A measurement only: it changes no verdict. A non-empty flag is what makes the
+#       run a silence stop, whatever the terminal's status (a terminal that shuts down cleanly
+#       after the watchdog's signal exits 0), unless the log carries END_SESSION. The flag does not
+#       say the signal arrived; the terminal's own "[SYSTEM] Received SIGTERM signal" line in the
+#       log does.
 #   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>
 #   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
 #   [SYSTEM] SANITIZED BY run_test.sh: <n> non-text control byte(s) -- and the five [SYSTEM] lines
@@ -593,8 +597,8 @@ SILENCE_STOPPED=false
 SILENCE_SILENT=""
 SILENCE_LIMIT=""
 # What the terminal and the flag file were before anything below remaps either: written to the log
-# as the TERMINAL line, so a silence stop that was not reported can be told apart (the terminal
-# exiting 0 after the watchdog's signal, against a flag that was empty or gone when read).
+# as the TERMINAL line, so the terminal's own status and the flag that decided the verdict can be
+# read side by side afterwards.
 RAW_PNUT_EXIT_CODE=$PNUT_EXIT_CODE
 if [[ ! -e "$SILENCE_FLAG" ]]; then
     RAW_SILENCE_FLAG="absent"
@@ -604,8 +608,11 @@ else
     RAW_SILENCE_FLAG="$(head -n 1 "$SILENCE_FLAG" 2>/dev/null)"
     [[ -n "$RAW_SILENCE_FLAG" ]] || RAW_SILENCE_FLAG="empty"
 fi
-if [[ -s "$SILENCE_FLAG" && $PNUT_EXIT_CODE -ne 0 ]]; then
-    # killed by the monitor: its own exit status (143/137) says nothing, the outcome is a timeout
+if [[ -s "$SILENCE_FLAG" ]]; then
+    # The flag alone decides: only the monitor writes it, and only when it is stopping the run. The
+    # terminal's own exit status says nothing about it (a terminal that shuts down cleanly after the
+    # signal exits 0; one that is killed exits 143/137), so it is not consulted. The outcome is a
+    # timeout. A flag over a log that carries END_SESSION is withdrawn once the log is read, below.
     SILENCE_STOPPED=true
     PNUT_EXIT_CODE=124
     _silence_re='silence ([0-9]+)s limit ([0-9]+)s'
@@ -640,6 +647,22 @@ if [[ -d "./logs" ]]; then
             break
         fi
     done
+fi
+
+# The monitor can write its flag in the instant a run finishes on its own (it decides from a log size
+# read a moment earlier), or over a terminal that is slow to exit after END_SESSION, which also leaves
+# the log not growing. A log that carries END_SESSION is a run that reached its end, so it is no
+# silence stop: the terminal's own status stands, and the verdict is the one a run without the flag
+# would get.
+if [[ "$SILENCE_STOPPED" == true ]]; then
+    rv_completion "$LOG_FILE"
+    if [[ "$RV_RAN_TO_COMPLETION" == true ]]; then
+        echo -e "${YELLOW}  NOTE: the silence watchdog fired, but this run's log carries END_SESSION -- the run had finished; the stop is not reported.${NC}"
+        SILENCE_STOPPED=false
+        SILENCE_SILENT=""
+        SILENCE_LIMIT=""
+        PNUT_EXIT_CODE=$RAW_PNUT_EXIT_CODE
+    fi
 fi
 
 # The log itself carries what this script knows and the terminal does not: which binary was
