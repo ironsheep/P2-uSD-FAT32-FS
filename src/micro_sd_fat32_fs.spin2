@@ -841,7 +841,7 @@ CON ' the card's state, and the recovery ladder that brings a card back to a kno
   ' What L5 did (getCardRecovery()'s l5Block)
   LB_NOT_REACHED       = 0                                                    ' The ladder ended before L5
   LB_SENT              = 1                                                    ' The deliberately wrong block was sent
-  LB_SKIP_CRC_OFF      = 2                                                    ' Skipped: the card is not checking write CRC, so it could have stored the block
+  LB_SKIP_CRC_OFF      = 2                                                    ' Skipped: the card is not shown to check write CRC (checking off, CW_NO_DATA_CRC or CW_NO_CMD_CRC), so it could have stored the block
   LB_SKIP_NOT_WAITING  = 3                                                    ' Skipped: the card answered a command, or L2 saw traffic, so it is not waiting for a block
 
   ' WHAT THE DRIVER LAST NOTED IN A CARD'S TRAFFIC (getLastReplyFault()'s cause). The driver
@@ -5383,8 +5383,8 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' CMD59(1) when, and only when:
 ''   - cardCapabilities() & CC_CRC_SUPPORTED -- the init probe sent a deliberately wrong
 ''     CRC-7 and the card rejected it, so it is known to check, AND
-''   - cardWarnings() does NOT carry CW_NO_CMD_CRC -- the card did not break under CMD59
-''     in the probe, AND
+''   - cardWarnings() does NOT carry CW_NO_CMD_CRC -- the card neither broke under CMD59
+''     in the probe nor failed to come back from its CMD59(0), AND
 ''   - cardWarnings() does NOT carry CW_NO_DATA_CRC -- a card that fabricates the CRC-16
 ''     it SENDS on reads has not shown it computes the one it RECEIVES on writes, and a
 ''     card that miscomputes it would refuse every good write. (In a build with
@@ -5429,7 +5429,7 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' stored silently instead of refused and re-sent.
 ''
 '' TURNING IT ON YOURSELF. Refused with E_NOT_SUPPORTED on a CW_NO_CMD_CRC card, rather
-'' than repeating the thing that broke it. A card that refuses the CMD59(1) leaves checking as it
+'' than repeating what the probe saw it fail. A card that refuses the CMD59(1) leaves checking as it
 '' was: E_NOT_SUPPORTED for a fatal R1 bit, E_CRC_ERROR for a frame refused on its CRC-7. Accepted
 '' with a clean R1 on any other card --
 '' including one the default left off. Before relying on the protection, check cardCapabilities() &
@@ -5486,8 +5486,9 @@ PUB commandCRCChecking() : bEnabled
 '' After mount() or initCardOnly() it is TRUE on a card that proved it enforces and
 '' carries neither CW_NO_CMD_CRC nor CW_NO_DATA_CRC, and FALSE on every other card --
 '' see setCommandCRCChecking() for the rule. One exception reads TRUE on a card the
-'' default left alone: getCommandCRCProbe() = CRCP_NO_RESTORE, where the card refused a
-'' known-good frame after CMD59(0), which is evidence it is STILL checking.
+'' default left alone: getCommandCRCProbe() = CRCP_NO_RESTORE, where the card refused or did
+'' not answer the probe's CMD59(0), or refused a known-good frame after it, so it may STILL be
+'' checking.
 ''
 '' @returns bEnabled - TRUE if CMD59(1) is in force, FALSE otherwise
 
@@ -6714,8 +6715,9 @@ PUB getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Se
 '' @returns elapsedMs - How long the last run took, in milliseconds
 '' @returns runs - Ladder runs since the record was cleared
 '' @returns l2Seen - What L2 saw on MISO before it sent anything (LW_*)
-'' @returns l5Block - What L5 did (LB_*): LB_SKIP_CRC_OFF when the card was not checking write
-''                    CRC, so the deliberately wrong block that rung sends was not sent
+'' @returns l5Block - What L5 did (LB_*): LB_SKIP_CRC_OFF when the card was not shown to check
+''                    write CRC (checking off, CW_NO_DATA_CRC or CW_NO_CMD_CRC), so the
+''                    deliberately wrong block that rung sends was not sent
 
   state := card_state
   rungReached := ladder_reached
@@ -20145,9 +20147,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 
     ' STEP 10.5: Probe whether the card CHECKS the CRC-7 we send on every command.
     ' Grouped with the CMD13/CMD23 probes above because all three ask a command a
-    ' question and read R1; the data-block probes below start moving sectors. It ends
-    ' by turning checking back off, which establishes a KNOWN state on a card that may
-    ' have inherited one -- step 13 then decides whether this card ends with it on.
+    ' question and read R1; the data-block probes below start moving sectors. On every
+    ' arm that sent CMD59(1) and had it taken or refused on its CRC-7 it ends with
+    ' CMD59(0), which normalizes a card that may have inherited checking ON; the other
+    ' arms leave the card as it arrived -- step 13 then decides whether it ends with it on.
     probeCommandCrc()
 
     ' STEP 11: Probe data-block CRC behavior. Some cards (older SDSC and
@@ -24171,7 +24174,8 @@ PRI recoverCard() : status | rung
 '       and L4 again: a card that waits for a whole data block, given one it must refuse. The
 '       CRC-16 of 512 bytes of $FF is $7FA1 (Physical Layer 4.5), so $FFFF is wrong for the
 '       block, and the block is sent only to a card the session has checking write CRC
-'       (cmd_crc_on, and not CW_NO_DATA_CRC): a card that does not check it could store the
+'       (cmd_crc_on, and neither CW_NO_DATA_CRC nor CW_NO_CMD_CRC, whose record of checking
+'       on is unconfirmed): a card that does not check it could store the
 '       block. It is sent only when L2 saw an idle line and no CMD0 of the run got any R1, the
 '       one observation of a card waiting for data; otherwise L5 is skipped and says why
 '       (ladder_l5).
@@ -24496,14 +24500,16 @@ PRI ladderStop()
 PRI ladderBlock() : bSent
 ' L5: give a card that waits for a whole data block one it must refuse: CS low, the start token
 ' $FC, 512 bytes of $FF, and the CRC $FFFF (the block's own CRC-16 is $7FA1), then its data
-' response and its busy. Sent only to a card the session has checking write CRC, and only when
-' L2 saw an idle line and no CMD0 of the run got any R1. Otherwise nothing is sent, and
+' response and its busy. Sent only to a card the session has checking write CRC, and not to a
+' CW_NO_CMD_CRC card: on one left CRCP_NO_RESTORE the record reads checking on without the card
+' having shown it, and a card that does not check could store the block. Sent only when L2 saw
+' an idle line and no CMD0 of the run got any R1. Otherwise nothing is sent, and
 ' ladder_l5 says which reason stopped it. CS is high when it returns.
 '
 ' @returns bSent - TRUE when the block was sent
 
-  if NOT ladder_crc_on OR (card_warning_flags & CW_NO_DATA_CRC)
-    ladder_l5 := LB_SKIP_CRC_OFF                                                ' a card not checking write CRC could store the block
+  if NOT ladder_crc_on OR (card_warning_flags & (CW_NO_DATA_CRC | CW_NO_CMD_CRC))
+    ladder_l5 := LB_SKIP_CRC_OFF                                                ' a card not shown to check write CRC could store the block
     return FALSE
   if ladder_l2 <> LW_IDLE OR ladder_heard
     ladder_l5 := LB_SKIP_NOT_WAITING                                            ' the card answered, or the line was not idle: it is not waiting for a block
@@ -24869,8 +24875,9 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused, bRestored
 '      CRCP_CMD59_REJECT. A refusal with R1 bit 3 set (with or without a fatal bit) also runs
 '      step 5: in CRC OFF mode a card ignores the CRC bits (spec 7.2.2), so a card that
 '      refuses the frame on its CRC-7 may already be checking, and step 5 asks it to stop.
-'      A fatal-bit refusal without bit 3, or no reply, runs no step 5: the card is left as
-'      it was, which a card that arrived ON (see step 5's note below) still is.
+'      A fatal-bit refusal without bit 3, or no reply, runs no step 5: the card is not
+'      known to have taken the CMD59(1) (a lost R1 could hide one it took), and is recorded
+'      as not checking, as a card that arrived ON (see step 5's note below) may still be.
 '   3. The same known-good frame, now under checking. Fails -> CRCP_BROKE, and the
 '      card is flagged CW_NO_CMD_CRC so setCommandCRCChecking() will refuse to repeat
 '      what just broke it.
@@ -24896,8 +24903,8 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused, bRestored
 ' nothing extra -- the probe has to restore anyway -- and any failure of it lands as
 ' an attributable probe code instead of a mystery mount failure.
 '
-' THE PROBE DOES NOT DECIDE THE CARD'S FINAL STATE. It ends with checking OFF (or, on
-' CRCP_NO_RESTORE, unconfirmed); enableCrcByDefault() at the end of initCard() then turns
+' THE PROBE DOES NOT DECIDE THE CARD'S FINAL STATE. It ends with checking recorded OFF
+' (or, on CRCP_NO_RESTORE, ON and unconfirmed); enableCrcByDefault() at the end of initCard() then turns
 ' it back ON if this probe earned CC_CRC_SUPPORTED and the data-CRC probe that runs after
 ' it did not flag CW_NO_DATA_CRC. Turning it on here would be one CMD59 cheaper, and
 ' wrong: CW_NO_DATA_CRC is not known yet.
@@ -24987,8 +24994,9 @@ PRI probeCommandCrc() | resp, msg_ptr, bCrcRefused, bRestored
   ' the card took a CMD59(0) with a clean R1 and then answered a known-good frame (every
   ' arm that reached step 5 and passed it), and where this probe never asked the card to
   ' check: NO_BASELINE sends no CMD59, and a CMD59(1) refused without bit 3, or not
-  ' answered, was not taken. Those last arms leave the card as it arrived, which is OFF
-  ' unless something before this driver turned it on (step 5's note above). CRCP_NO_RESTORE
+  ' answered, is not known to have been taken. Those arms send no CMD59(0), so the card is
+  ' as it arrived (OFF unless something before this driver turned it on, step 5's note
+  ' above), or, after an R1 that was lost, possibly ON. CRCP_NO_RESTORE
   ' is the exception -- the card refused or did not answer the CMD59(0), or refused a
   ' known-good frame after it, which is evidence it is STILL checking rather than evidence
   ' it stopped. commandCRCChecking() is public, so recording FALSE there would publish to a
@@ -25123,7 +25131,7 @@ PRI enableCrcByDefault() | status
 ' reasons for each exclusion are on setCommandCRCChecking(); in short, ON when and only
 ' when:
 '   CC_CRC_SUPPORTED  -- probeCommandCrc() saw the card reject a deliberately wrong CRC-7
-'   no CW_NO_CMD_CRC  -- the card did not break under CMD59 in that probe
+'   no CW_NO_CMD_CRC  -- the card neither broke under CMD59 in that probe nor failed its CMD59(0)
 '   no CW_NO_DATA_CRC -- probeDataCrc() did not find a card that fabricates its read CRC
 '
 ' COST: one CMD59 frame and its R1, at the operating SPI clock (setOptimalSpeed() ran at

@@ -18,6 +18,14 @@ leaves this list only by one of those two outcomes.
 | 7 | test_catalog_generate.py, the decoders test | No case for a CCS=1 CSD v1.0 with READ_BL_LEN 8, 9, 11 and 12. | Four decoder cases. |
 | 8 | SD_RT_crc_validation_tests.spin2, test 9 | On a card the table does not record as checking, a refused CMD59(0) leaves checking ON and the OFF limb runs on a state it did not set. Its write checks are unaffected. | A premise NOT RUN (card-state) there, as tests 28, 31 and 32 do. |
 
+## From the round-8 audits (2026-11-21, read at 59e8aba)
+
+| # | File | Gap | Suggested test |
+|---|---|---|---|
+| 9 | SD_RT_crc_validation_tests.spin2, test 25 | Nothing shows that a CMD59(1) refused with a fatal bit and no bit 3 runs no step 5: a driver that ran step 5 there would still end CMD59_REJECT. | A fatal-bit-only forced refusal with setTestForceCtrlR1(…, 2) armed, expecting errCount 1 and CMD59_REJECT. |
+| 10 | SD_RT_crc_validation_tests.spin2, test 25 | On a card the table does not record as checking whose unforced probe ends CMD59_REJECT or NO_RESTORE, the whole test is NOT RUN, its fatal-bit and setter limbs included, because a NOT RUN covers a whole test. | Split the limbs that need the real CMD59(0) into their own test. |
+| 11 | micro_sd_fat32_fs.spin2, setTestForceCtrlR1() | A refused or unanswered CMD59(0) at step 5 sends no control frame, so an index-2 arming survives into the next mount; nothing reaches that arm (it needs setTestForceR1(CMD59, r1, 2)). | A test of the arm, or a hook disarm at the end of the probe. |
+
 ## Bench readings (not desk gaps)
 
 - RT_apparatus_busmon check 8.2 assumes nothing holds P58 or P59 at the driven level on the bench socket. Visit 1's

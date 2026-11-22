@@ -702,9 +702,12 @@ DAT { suite declaration }
 '          refusing a bad CRC with CMD59 already off, and for card-state when a group gate or an
 '          unmeasured premise keeps it, when the mount's checking is on on a card whose command-CRC
 '          probe could not restore it (the driver refuses the CMD59(1) that would give the record
-'          back), when the CMD59(0) meets a card the recovery ladder could not bring back, or when
-'          the card refuses, or does not answer, the CMD59(0) that turns its checking off and
-'          checking still reads on (after no answer the CMD59(1) is sent unscored, its status is
+'          back; accepted unjudged, since the test cannot run on that card), when the CMD59(0)
+'          returns E_CARD_WEDGED (the recovery ladder that runs first brought no rung's proof to
+'          pass, or no reply came under a standing wedge history, so it is not known whether the
+'          frame was sent), or when the card refuses, or does not answer, the CMD59(0) that turns
+'          its checking off and checking still reads on (after no answer, or E_CARD_WEDGED, the
+'          command that brings the card to the driver's record is sent unscored, its status is
 '          noted, and the card is probed)
 '   51     the stop of the forced refusal: NOT RUN for card-state when the card stopped answering, or
 '          when the group's gate keeps the group from running
@@ -2493,14 +2496,18 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
 ' the write CRC, which the group makes true by turning CMD59 off first. setCommandCRCChecking(FALSE)
 ' is documented to return SUCCESS, with checking then off, only for a CMD59(0) the card takes with a
 ' clean R1; a refusal (E_CRC_ERROR on the frame's CRC-7, E_NOT_SUPPORTED with a fatal bit) or no
-' reply (E_TIMEOUT) leaves checking as it was, and E_CARD_WEDGED means the recovery ladder that
-' runs first could not bring the card back, so nothing was sent. So the premise holds when the call
-' answers as documented and checking reads off after it, a refusal on a card whose checking was
-' already off included. Where the card refused or did not answer and checking still reads on, the
-' test is NOT RUN for the card's state, before anything is written (after no answer the card is
-' also probed); so it is after E_CARD_WEDGED, which is a card that is gone, and the card is probed.
-' A mount whose checking is on on a card carrying CW_NO_CMD_CRC is NOT RUN before anything is
-' sent. Any other answer (E_NOT_MOUNTED, a fixture fault, included) fails it. It writes the scratch
+' reply (E_TIMEOUT) leaves checking as it was, and E_CARD_WEDGED, which also leaves it as it was,
+' means the recovery ladder that runs first brought no rung's proof to pass, or no reply came under
+' a standing wedge history: whether the frame was sent is not known. So the premise holds when the
+' call answers as documented and checking reads off after it, a refusal on a card whose checking
+' was already off included. Where the card refused or did not answer and checking still reads on,
+' the test is NOT RUN for the card's state, before anything is written (after no answer the card
+' is also probed); so it is after E_CARD_WEDGED, where the card's state is as unknown as after no
+' answer, so the command that brings the card to the driver's record is sent, unscored, and the
+' card is probed. A mount whose checking is on on a card carrying CW_NO_CMD_CRC is NOT RUN before
+' anything is sent: it is accepted unjudged, because the driver refuses the CMD59(1) that would
+' give checking back, so the test cannot run on that card. Any other answer (E_NOT_MOUNTED, a
+' fixture fault, included) fails it. It writes the scratch
 ' pair, so it is skipped, with its test counted, when the run state is not GROUP_DONE or the pair
 ' is no longer free, and it is NOT RUN, before anything is written, on a card whose write-CRC
 ' measurement found it refusing a bad CRC with CMD59 already off: turning CMD59 off then does not
@@ -2517,16 +2524,18 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
 '
 ' @param testSector - The suite's scratch sector
 ' @param runState - The run state before the group
-' @returns outcome - GROUP_DONE, GROUP_CARD_LOST (a call after the group's first one failed, or
-'                    the first one was not answered or met a wedged card, and one more read
-'                    failed too) or GROUP_SCRATCH_TAKEN
+' @returns outcome - GROUP_DONE, GROUP_CARD_LOST (the premise call, the CMD59 that follows it, or
+'                    a call after it did not return SUCCESS, or the premise call was answered
+'                    outside the contract, and one more raw read failed too; a premise call
+'                    that returned E_NOT_MOUNTED is a fixture fault and is not probed) or
+'                    GROUP_SCRATCH_TAKEN
 ' @local bWedged - the premise call returned E_CARD_WEDGED with checking as it was
 ' @local premiseStatus - setCommandCRCChecking(false)'s status
 ' @local premiseErr - ERROR() straight after that call
 ' @local bCrcAfterOff - commandCRCChecking() after that call
 ' @local bPremiseLaw - that call answered as the setter documents
 ' @local bPremise - it did, and checking reads off: premise (1) holds
-' @local restoreStatus - The status of the CMD59(1) that follows an unanswered CMD59(0), or that gives the mount's CRC checking back
+' @local restoreStatus - The status of the CMD59 that follows an unanswered or wedged CMD59(0), or of the CMD59(1) that gives the mount's CRC checking back
 ' @local restoreErr - ERROR() straight after that call, SUCCESS when none was sent
 ' @local bRestoreBefore - commandCRCChecking() before giving it back
 ' @local bRestoreAfter - commandCRCChecking() after giving it back
@@ -2584,7 +2593,9 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
     ' The mount's choice for this card, given back after limb 5. Where it is on and the card carries
     ' CW_NO_CMD_CRC (the command-CRC probe could not restore the card's own setting), the driver
     ' refuses the CMD59(1) that would give the record back, so this group could not leave the card
-    ' as the mount did: it is NOT RUN for the card's state before anything is sent.
+    ' as the mount did: it is NOT RUN for the card's state before anything is sent. That is accepted
+    ' unjudged: the driver refuses the CMD59(1) that would give checking back, so the test cannot
+    ' run on that card.
     bCrcWasOn := sd.commandCRCChecking()
     if bCrcWasOn AND (sd.cardWarnings() & sd.CW_NO_CMD_CRC) <> 0
         skipPremise(@ttlMisWrite, utils.NEEDS_CARD_STATE, @"cmd_crc_probe", sd.getCommandCRCProbe(), @"the mount left CRC checking on, but the card carries the no-command-CRC warning, so the driver refuses the CMD59(1) that would give the mount's record back after CMD59(0); nothing was sent")
@@ -2603,24 +2614,30 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
     ' to the record (printed, not scored, since the test scores nothing here), and the card is
     ' probed, so a card that stopped answering is reported as lost. One failed probe read decides
     ' that: a CMD59 that times out leaves the driver's card state ready, so no recovery ladder runs
-    ' ahead of the read. A CMD59(1) that does not return SUCCESS leaves the card's CRC setting
-    ' unverified; the card still answers a read, so it is not reported as lost (that would be a
+    ' ahead of the read. A CMD59 that does not return SUCCESS leaves the card's CRC setting
+    ' unverified; if the card still answers a read it is not reported as lost (that would be a
     ' wrong claim about a card that reads, and would drop the groups after this one), and a note
-    ' says that those groups run with the setting unverified. E_CARD_WEDGED is a card that is gone:
-    ' the ladder that runs before the command failed and nothing was sent, so no CMD59(1) goes into
-    ' it, and the card is probed. Any other answer, E_NOT_MOUNTED (a fixture fault) among them,
-    ' fails the test: the limbs are not run, and the CRC setting the mount chose is given back and
-    ' judged.
+    ' says that those groups then run with the setting unverified. E_CARD_WEDGED, with checking as
+    ' it was, is treated as E_TIMEOUT is: the ladder that runs before the command found no rung's
+    ' proof, or no reply came under a standing wedge history, so whether the frame was sent is not
+    ' known, and the same command is sent and the card probed. The command sent is the one that
+    ' gives the card the driver's record (CMD59(1) where checking reads on). Any other answer,
+    ' E_NOT_MOUNTED (a fixture fault) among them, fails the test: the limbs are not run, and the
+    ' CRC setting the mount chose is given back and judged.
     premiseStatus := sd.setCommandCRCChecking(false)                            ' premise (1), by construction
     premiseErr := sd.ERROR()
     bCrcAfterOff := sd.commandCRCChecking()
     bPremiseLaw := (premiseStatus == sd.SUCCESS AND premiseErr == premiseStatus AND bCrcAfterOff == 0) OR ((premiseStatus == sd.E_CRC_ERROR OR premiseStatus == sd.E_NOT_SUPPORTED OR premiseStatus == sd.E_TIMEOUT) AND premiseErr == premiseStatus AND (bCrcAfterOff <> 0) == (bCrcWasOn <> 0))
     bWedged := premiseStatus == sd.E_CARD_WEDGED AND premiseErr == premiseStatus AND (bCrcAfterOff <> 0) == (bCrcWasOn <> 0)
     if bWedged
-        skipPremise(@ttlMisWrite, utils.NEEDS_CARD_STATE, @"cmd59_off_status", premiseStatus, @"the card is gone: the recovery ladder that runs before a command could not bring it back (E_CARD_WEDGED), so the CMD59(0) that turns CRC checking off was not sent and the card is not established as not checking the write CRC")
-        utils.noteValues3(@"  [misaligned-write] setCommandCRCChecking(false) returned %d, ERROR() %d, checking after it %d (-1 = on); nothing was sent", premiseStatus, premiseErr, bCrcAfterOff)
+        skipPremise(@ttlMisWrite, utils.NEEDS_CARD_STATE, @"cmd59_off_status", premiseStatus, @"the card is wedged (E_CARD_WEDGED), so it is not known whether the CMD59(0) that turns CRC checking off was sent, and the card is not established as not checking the write CRC")
+        utils.noteValues3(@"  [misaligned-write] setCommandCRCChecking(false) returned %d, ERROR() %d, checking after it %d (-1 = on); whether the frame was sent is not known", premiseStatus, premiseErr, bCrcAfterOff)
+        restoreStatus := sd.setCommandCRCChecking(bCrcAfterOff <> 0)
+        utils.noteValues2(@"  [misaligned-write] after the wedged CMD59(0), the command that brings the card to the driver's record returned %d, checking reads %d (-1 = on)", restoreStatus, sd.commandCRCChecking())
+        if restoreStatus <> sd.SUCCESS
+            utils.noteValue(@"  [misaligned-write] that command did not return SUCCESS (%d): the card's CRC setting is unverified, and if the card answers the probe below, the groups after this one run with it unverified", restoreStatus)
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
-        ifnot cardAnswersAfter(testSector, @"the wedged CMD59(0)")
+        ifnot cardAnswersAfter(testSector, @"the wedged CMD59(0) call")
             return cardLostLine(@"the misaligned write test", testSector)
         return GROUP_DONE
     if bPremiseLaw AND premiseStatus <> sd.SUCCESS AND bCrcAfterOff <> 0
@@ -2630,7 +2647,7 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
             restoreStatus := sd.setCommandCRCChecking(true)
             utils.noteValues2(@"  [misaligned-write] after the unanswered CMD59(0), setCommandCRCChecking(true) returned %d, checking reads %d (-1 = on)", restoreStatus, sd.commandCRCChecking())
             if restoreStatus <> sd.SUCCESS
-                utils.noteValue(@"  [misaligned-write] that CMD59(1) did not return SUCCESS (%d): the card's CRC setting is unverified, and the groups after this one run with it unverified", restoreStatus)
+                utils.noteValue(@"  [misaligned-write] that CMD59(1) did not return SUCCESS (%d): the card's CRC setting is unverified, and if the card answers the probe below, the groups after this one run with it unverified", restoreStatus)
             utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
             ifnot cardAnswersAfter(testSector, @"the unanswered CMD59(0)")
                 return cardLostLine(@"the misaligned write test", testSector)
@@ -2646,7 +2663,7 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
     mbRecoverWriteStatus := sd.SUCCESS
     ifnot bPremise
         if premiseStatus == sd.E_NOT_MOUNTED
-            utils.note(@"  [misaligned-write] FIXTURE FAULT: the filesystem is not mounted, so the CMD59(0) could not be sent")
+            utils.note(@"  [misaligned-write] FIXTURE FAULT: no driver session accepts requests (the worker is not running), so the CMD59(0) could not be sent")
         utils.noteValues4(@"  [misaligned-write] setCommandCRCChecking(false) returned %d, ERROR() %d, checking before %d, after %d (-1 = on): premise (1) is not established, so the limbs are not run", premiseStatus, premiseErr, bCrcWasOn, bCrcAfterOff)
     else
         ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block write succeeds,
@@ -2754,8 +2771,9 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
     utils.showSubTestResults()
     ' The probe asks about the card only when a call made after the armed one failed, or the
     ' premise call or the restore did: the armed call always fails, so its status says nothing
-    ' about the card.
-    if premiseStatus <> sd.SUCCESS OR restoreStatus <> sd.SUCCESS OR mbRecoverReadStatus <> sd.SUCCESS OR mbRecoverWriteStatus <> sd.SUCCESS
+    ' about the card. A premise call that returned E_NOT_MOUNTED is a fixture fault, not a card
+    ' fault: the test has failed on it, and the card is not probed.
+    if premiseStatus <> sd.E_NOT_MOUNTED AND (premiseStatus <> sd.SUCCESS OR restoreStatus <> sd.SUCCESS OR mbRecoverReadStatus <> sd.SUCCESS OR mbRecoverWriteStatus <> sd.SUCCESS)
         ifnot cardAnswersAfter(testSector, @"a failed call")
             return cardLostLine(@"the misaligned write test", testSector)
 

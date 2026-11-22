@@ -596,7 +596,7 @@ a driver defect — each is a documented property of the card in the socket.
 | `CC_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode | Used for multi-block transfers |
 | `CW_NO_DATA_CRC` ($04) | Card returns a placeholder data-block CRC | Read-side CRC validation disabled **for this card only**, and the card's own CRC checking is left off at mount |
 | `CC_CRC_SUPPORTED` ($08) | Card rejected a deliberately wrong command CRC-7 | Mount leaves the card's CRC checking **on** (commands and write data), unless `CW_NO_CMD_CRC` or `CW_NO_DATA_CRC` is also set |
-| `CW_NO_CMD_CRC` ($10) | Card took CMD59 and then failed a known-good frame | Checking left off at mount, and `setCommandCRCChecking(TRUE)` refused for this card |
+| `CW_NO_CMD_CRC` ($10) | Card failed a known-good frame under CMD59(1), or did not take the probe's CMD59(0) or failed a frame after it | Checking left off at mount, and `setCommandCRCChecking(TRUE)` refused for this card |
 | `CW_SPI_UNVALIDATED` ($20) | A `CW_NO_DATA_CRC` card whose SCK ceiling probe found no rate it could validate (no start token for its reference read, or every rate rejected) | SCK is held at the 400 kHz identification rate instead of a rate nothing vouched for: `attemptHighSpeed()` declines (`ERROR()` stays `SUCCESS`, no command sent), `setSPISpeed()` is limited to 400 kHz, and the re-initialisation after a refused write restores that rate |
 
 The `CC_*` half is read with `cardCapabilities()` and the `CW_*` half with
@@ -1232,7 +1232,7 @@ read returns it under a CRC that matches — invisible to the read path's own ch
 Rationale in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The
 last step of every init sends `CMD59(1)` when the probe below earned
 `CC_CRC_SUPPORTED` and the card carries neither `CW_NO_CMD_CRC` (it broke under
-CMD59) nor `CW_NO_DATA_CRC` (it fabricates the CRC it sends on reads, so whether it
+CMD59, or did not come back from the probe's CMD59(0)) nor `CW_NO_DATA_CRC` (it fabricates the CRC it sends on reads, so whether it
 computes the one it receives is unknown — and in a `SD_INCLUDE_TEST_HOOKS` build such
 a card is sent `$FFFF` filler in the write CRC slot). The cost is one CMD59 frame per
 mount. It is sent last rather than before ACMD41, as 7.2.2 suggests, because the rule

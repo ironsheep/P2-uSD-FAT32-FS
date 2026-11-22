@@ -118,7 +118,7 @@
 #   those words, or never-format-row, never-format-psn, near-miss or bad-table, for step 1's own CID, which the card
 #   gate permitted, is the host gate and the formatter's card table disagreeing: a GATE-DISAGREEMENT CANARY, and the
 #   visit ends (exit 20). For a CID that cannot be compared, bad-crc and degenerate are not shown to be a misread, and
-#   every refusal ends the visit as below. Any other refusal is never retried: reason=unread blocks every later write (exit 11); never-format-row,
+#   end the visit like every refusal but reason=unread, as below. Any other refusal is never retried: reason=unread blocks every later write (exit 11); never-format-row,
 #   never-format-psn, near-miss, bad-table, wrong-card or any other word ends the visit (exit 20).
 #   A transcript that says it did its job (an identify with answers=1, a census that exited 0, a format that reports
 #   FORMAT SUCCESSFUL) must name the card by its REG-CID, and the CID must be step 1's; a format or census that hung
