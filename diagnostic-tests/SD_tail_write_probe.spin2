@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 21 NOV 2026
+''   Updated.... 22 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -20,9 +20,13 @@
 '' sectors at the start. A write that fails can still leave its sector holding other bytes (a
 '' block the card stored from a stalled burst, or one a write error left undefined), and the probe
 '' does not write the saved copy back; the compare line at the end is the check, and a DIFFER there
-'' is not repaired. When the recovery ladder runs, its rung L5 sends a deliberately wrong block
-'' only to a card with CMD59 on and no CW_NO_* warning, which the driver infers will refuse it; the
-'' compare is the check of that too.
+'' is not repaired: the saved 34 sectors are held only in hub RAM. The gate admits only a card that
+'' an exact MAY_FORMAT entry of isp_rt_cards holds (findCard() finds an entry only by all 16 CID
+'' bytes, and refusalToken() refuses every never-format entry's card), so a sector a failed write
+'' leaves changed is on a card that may be formatted, and formatting it is the repair; after a
+'' DIFFER the compare line gives how many of the 34 differ and the first. When the recovery ladder
+'' runs, its rung L5 sends a deliberately wrong block only to a card with CMD59 on and no CW_NO_*
+'' warning, which the driver infers will refuse it; the compare is the check of that too.
 ''
 '' THE COMMAND, from tools/:
 ''
@@ -33,9 +37,11 @@
 '' recovery ladder's bounds. A clean run is estimated, not measured, at about 30 s (start-up, six
 '' cases each with two ring decodes of about a second, and the closing calls). The bound is the six
 '' cases plus up to one ladder run after each, and the driver bounds one ladder run at about 45 s
-'' (its LADDER_BUDGET_MS of 25 s plus one proof begun just before that runs out): 30 s plus six
-'' times 45 s is 300 s. A C2 write that re-initialises the card for a re-send (about 13 s) adds
-'' time inside the call that this bound leaves out, so the run is given -t 400.
+'' (its LADDER_BUDGET_MS of 25 s plus one proof begun just before that runs out). When the cases
+'' end on a ladder that failed, the compare's readSectorsRaw() runs the ladder once more (the
+'' driver lets a read talk to a card whose state is unknown), a seventh run. A C2 write that
+'' re-initialises the card for a re-send adds about 13 s inside the call. So the worst case is
+'' about 30 s plus seven times 45 s plus 13 s, 358 s, and the run is given -t 400.
 ''
 '' WHAT IT DOES, in order:
 ''   1. The formatter's conditions: _CLKFREQ 270 MHz and initCardOnly(), the call the formatter
@@ -66,12 +72,14 @@
 ''   6. After each case, the card's state, sent one of three ways, and the `[after Ck]` line says
 ''      which: when the driver holds the state CS_READY, one idle CMD13 as shipped; when it does
 ''      not and commandCRCChecking() is TRUE, one CMD13 sent without the recovery ladder
-''      (setTestSkipCardCheck()), so it shows the card as the case left it (a 14-byte frame cannot
-''      complete a 514-byte block, so a card still inside a write block is left waiting for the
-''      rest of it, and with CRC checking on the block it would form fails its CRC); when it does
-''      not and CRC checking is off, no CMD13 is sent without the ladder,
-''      and the first CMD13 runs it. The ladder runs, by one more CMD13, when the state is not
-''      CS_READY or the idle CMD13 got no answer (setTestForceCardUnknown() first when the state
+''      (setTestSkipCardCheck()), so it shows the card as the case left it; when it does not and
+''      CRC checking is off, no CMD13 is sent without the ladder, and the first CMD13 runs it. A
+''      card still inside a write block takes that 14-byte frame as more of the block: one owed more
+''      than 14 bytes of it is left waiting for the rest, and one within 14 bytes of the block's end
+''      (as a burst cut short of its clocks can leave it) can take the frame as the rest of the
+''      block, which then fails only if the card checks write-data CRC; commandCRCChecking() TRUE
+''      does not by itself show that it does. The ladder runs, by one more CMD13, when the state is
+''      not CS_READY or the idle CMD13 got no answer (setTestForceCardUnknown() first when the state
 ''      read CS_READY), and its record is printed. A card the ladder does not bring back ends the
 ''      cases, with the reason printed.
 ''   7. The compare: readSectorsRaw(N - 34, 34) again, against the saved copy.
@@ -113,8 +121,13 @@
 '' edge to the next byte's first. So the edges are grouped into runs, a new run starting at any
 '' spacing above the gap limit, hp + 2 samples, which is above the spacing inside a transfer and,
 '' for any hp up to 20, below the pause between two, and bytes are formed within a run, MSB first,
-'' at S1. A run of 4,096 edges is a data block; so is the window's first run when it holds more
-'' than 64 edges and the operation's CS fall is not held (a block the window's start cut). A block
+'' at S1. Above hp 20 the limit is not valid: the session line says so, and a proof whose run check
+'' fails then names hp. A run of 4,096 edges is a data block; so is the window's first run when it
+'' holds more than 64 edges and the operation's CS fall is not held (a block the window's start
+'' cut). A first run of 33 to 64 edges with the CS fall not held is not taken as a block, though no
+'' transfer but a block has more than the argument's 32 edges: it is the end of a cut block, and the
+'' tail reader's fields after it are not to be trusted. The `[wire] whole data blocks held` line
+'' prints the first run's edges in every case, so a first run of more than 32 is visible. A block
 '' whose burst a pause splits (a stalled burst) is two shorter runs and is not counted as a block:
 '' blocks= then reads low and its bytes are read as tail bytes; `runs not whole bytes` and the run
 '' count on the `[wire] whole data blocks held` line are the cue. The tail is every byte
@@ -144,7 +157,8 @@
 ''
 '' THE OUTPUT CONTRACT. Before the cases:
 ''   `  session: ...`               sysclk, the SPI clock and hp, CMD23 support, capabilities,
-''                                  warnings and the run decoder's gap limit
+''                                  warnings and the run decoder's gap limit, with a note when
+''                                  hp is above 20, where that limit is not valid
 ''   `  card: ...`                  the card's name, PSN, N and the card table's word
 ''   `  save: ...`                  the save read's status and the driver's records of it; its
 ''                                  CMD13 result (getLastCMD18CMD13Error()) only when the read
@@ -156,7 +170,11 @@
 ''   `  [Ck] driver: ...`           status, call time, lastRawSectorCount(), failure path, stop,
 ''                                  CMD23 and the case's other driver records; for C1 the CMD12
 ''                                  fields only when the read sent CMD12 (getLastCMD23Used() 0),
-''                                  and its CMD13 result as on the save line
+''                                  and its CMD13 result as on the save line. The call time is a
+''                                  sysclk difference, which wraps at 2^32 (15.9 s at 270 MHz):
+''                                  when getms() shows the call took 15 s or more it reads
+''                                  `>15900000 (wrapped)`, and the `[wire]` line then gives no
+''                                  figure for the microseconds of the call the ring lost
 ''   `  [Ck] driver after the call: ...` the session's CMD23 support, the reply faults the call
 ''                                  added (getLastReplyFault()) and the card's state
 ''   `  [Ck] driver CMD13: ...`     getLastCMD13() as R1 and STATUS with their set bits named
@@ -172,7 +190,7 @@
 ''   `  [after Ck] ...`             the CMD13 after the case and which of the three ways it was
 ''                                  sent, and the ladder's record when it ran, with what its L2
 ''                                  saw and what its L5 did (the driver's LW_* and LB_* codes)
-''   `TAIL-CASE: C<k> <key>=<value> ...` one line, its 27 fields in this order:
+''   `TAIL-CASE: C<k> <key>=<value> ...` one line, its 28 fields in this order:
 ''        first, count  the case's first sector and sector count
 ''        status        the call's status and its name
 ''        n             lastRawSectorCount() (C1, C3-C6); `-` for C2
@@ -183,7 +201,10 @@
 ''        retries       C2 `<n>,<rung>`: n is how far getWriteCRCRetryCount() rose over the call
 ''                      (the block sent again after a CRC refusal), rung is getWriteRecovery()'s
 ''                      lastRung (the driver's WR_RUNG_*: 0 none, 1 CMD13, 2 re-init, 3 busy);
-''                      getWriteDiag() describes only the last attempt; `--` for the others
+''                      getWriteDiag() describes only the last attempt; `--` for the others.
+''                      With n above 0 the wire's fields and match describe only the last of the
+''                      n+1 attempts (the transaction before the newest CMD13), and the wire block
+''                      prints `[wire] last of <n+1> attempts`
 ''        drvR1, drvST  getLastCMD13()'s R1 and STATUS bytes: the call's own only when drvNew=1,
 ''                      and otherwise possibly an earlier CMD13's; drvST is `--` when drvR1 has
 ''                      bit 7 set (no R1 came: the driver keeps the earlier STATUS then)
@@ -209,6 +230,7 @@
 ''        wStop         FD or CMD12, seen on MOSI; `none` when the place for a stop was reached and
 ''                      none came (for a write after that busy ended, for a read after the CRC);
 ''                      `--` when it was not reached; `n/a` for C2, a single-block write
+''        wStuff        the MISO byte of the stuff byte after a $FD stop; `--` when it was not read
 ''        wBusy2        the busy after the stop, as wBusy
 ''        wBusy2Us      its length when ended; `--` otherwise
 ''        wR1, wST      the R1 and STATUS of the CMD13 frame on the wire, at S1; `--` when none
@@ -250,7 +272,7 @@
 '' held; decodeFrom() keeping the wire arrays only (no aux arrays), zeroing them first and always
 '' ending at the frame's CS rise; and the line builder with a shorter list of status names and a
 '' `~` mark when a line is cut. About 280 are the run decoder and its tail reader, which the end
-'' of a multi-block transfer needs and the erase probe has no counterpart for. About 780 are the
+'' of a multi-block transfer needs and the erase probe has no counterpart for. About 800 are the
 '' six cases and their printing (runCase() through printCaseLine()), where each printed field is
 '' one line-builder call so that every format string stays data; the rest is this header, the
 '' declarations, the setup, the save, the compare, the proof, the closing line and the small
@@ -337,7 +359,12 @@ CON
      C12_WRITE_FRAME = 6
      R1_IDLE_BIT     = $01
 
-     LINE_MAX        = 360                                                      ' above the longest TAIL-CASE line, about 325
+     ' A call's time: its sysclk difference wraps at 2^32, 15.9 s at 270 MHz
+     CALL_WRAP_MS    = 15_000                                                   ' a call this long or longer is marked, not timed
+     CALL_WRAPPED    = -1                                                       ' callUs for such a call
+     GAP_HP_MAX      = 20                                                       ' the highest hp the gap limit is valid for
+
+     LINE_MAX        = 360                                                      ' above the longest TAIL-CASE line, about 350
 
      SUITE_STACK_LONGS = 1024
 
@@ -389,6 +416,7 @@ cardPsn         LONG    0
 bIdentified     LONG    0                                                       ' TRUE once the CID and the card's size are read
 bSaved          LONG    0                                                       ' TRUE once the save read returned SUCCESS
 bWritable       LONG    0                                                       ' TRUE when write cases may run
+sessionHp       LONG    0                                                       ' debugGetCurrentHp() after initCardOnly()
 gapLimit        LONG    8                                                       ' samples: an edge spacing above this starts a new run (hp + 2; set from the session's hp)
 pVerdictWhy     LONG    0                                                       ' why the proof failed, 0 = it held
 bProven         LONG    0
@@ -598,7 +626,8 @@ PRI runProbe() | status, cardIdx, pToken, caseNum
         printResult()
         return
     sd.clearTestErrors()
-    gapLimit := (sd.debugGetCurrentHp() #> 2) + 2
+    sessionHp := sd.debugGetCurrentHp()
+    gapLimit := (sessionHp #> 2) + 2
 
     lbReset()
     lbStr(@"  session: sysclk ")
@@ -606,7 +635,7 @@ PRI runProbe() | status, cardIdx, pToken, caseNum
     lbStr(@", SPI ")
     lbDec(sd.getSPIFrequency())
     lbStr(@" Hz (hp ")
-    lbDec(sd.debugGetCurrentHp())
+    lbDec(sessionHp)
     lbStr(@"), CMD23 supported ")
     lbBool(sd.getCmd23Supported())
     lbStr(@", capabilities $")
@@ -616,6 +645,8 @@ PRI runProbe() | status, cardIdx, pToken, caseNum
     lbStr(@", run gap limit ")
     lbDec(gapLimit)
     lbStr(@" samples")
+    if sessionHp > GAP_HP_MAX
+        lbStr(@"; gap limit not valid above hp 20")
     lbFlush()
 
     bytefill(@cardCid, 0, 16)
@@ -732,7 +763,7 @@ PRI compareTail() | status, idx, nDiff, firstDiff
     utils.evaluateSubBool(status == sd.SUCCESS AND nDiff == 0, @"the read succeeded and every sector equals the saved copy", true)
     utils.showSubTestResults()
 
-PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, bRuns, frameBytes, r1Idx
+PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, bRuns, frameBytes, r1Idx, bRunsWhy
 ' The instrument proof: an idle CMD13 recorded and decoded against the driver's capture, the
 ' MISO lane, and the run decoder's structure for that frame (THE KNOWN ANSWERS). Scored.
 '
@@ -748,10 +779,12 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
 ' @local frameBytes - the bytes the frame holds: 14, or, when the driver's capture count is 8 (R1
 '                     the eighth byte after the frame or later), the wire's R1 index plus 2
 ' @local r1Idx - the wire byte holding the R1
+' @local bRunsWhy - TRUE when the run check is the answer that failed
 
     bOk := false
     nBad := -1
     bRuns := false
+    bRunsWhy := false
     bRec := startRecorder()
     if bRec
         idleByte, bAns := cmd13Read()
@@ -808,6 +841,7 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
                 elseif idleByte <> IDLE_BYTE
                     pVerdictWhy := @"the driver's byte 0 of the idle CMD13 was not $FF"
                 elseif NOT bRuns
+                    bRunsWhy := true
                     pVerdictWhy := @"the run decoder did not find the frame's transfers as 8, 32, 8 then 8-edge runs, 14 whole bytes (the wire's R1 index plus 2 when the driver's capture count is 8)"
                 else
                     bOk := true
@@ -819,13 +853,17 @@ PRI proveInstrument() : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, jEnd, b
     else
         lbStr(@"  instrument BROKEN: ")
         lbStr(pVerdictWhy)
+        if bRunsWhy AND sessionHp > GAP_HP_MAX
+            lbStr(@"; hp is ")
+            lbDec(sessionHp)
+            lbStr(@", above 20, where the gap limit does not separate the transfers")
     lbFlush()
     utils.startTest(@cInstrTest)
     utils.setCheckCountPerTest(1)
     utils.evaluateSubBool(bOk, @"wire and driver agree on the idle CMD13, MISO shows both levels, byte 0 is $FF, and the runs are 8, 32, 8 then 8s", true)
     utils.showSubTestResults()
 
-PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause, op, value, retries0
+PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause, op, value, retries0, ms0
 ' One case: the call with the recorder around it, the driver's view, the wire's view, the card's
 ' state after it, and the TAIL-CASE line.
 '
@@ -834,13 +872,14 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
 ' @local bRec - TRUE if the recorder started
 ' @local bFrozen - TRUE if it froze
 ' @local t0 - GETCT() before the call
-' @local callUs - microseconds the call took, on this cog
+' @local callUs - microseconds the call took, on this cog; CALL_WRAPPED when it took 15 s or more
 ' @local faults0 - getLastReplyFault()'s count before the call
 ' @local faults - its count after
 ' @local cause - the newest reply fault's cause
 ' @local op - its command
 ' @local value - its byte
 ' @local retries0 - getWriteCRCRetryCount() before the call
+' @local ms0 - getms() before the call
 
     casesRun := caseNum
     cKind := lookup(caseNum: K_READ, K_SINGLE, K_MULTI, K_MULTI, K_MULTI, K_MULTI)
@@ -868,6 +907,7 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
         pStop := @"the bus recorder did not start, so the case was not sent"
         debug(zstr_(pStop))
         return false
+    ms0 := getms()
     t0 := getct()
     case cKind
         K_READ:
@@ -877,6 +917,9 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
         other:
             cStatus := sd.writeSectorsRaw(cFirst, cCount, @savedBuf + (cFirst - saveStart) * SECTOR_BYTES)
     callUs := (getct() - t0) +/ (clkfreq / 1_000_000)
+    ' the sysclk difference wraps at 2^32 (15.9 s at 270 MHz); getms() says when it may have
+    if getms() - ms0 >= CALL_WRAP_MS
+        callUs := CALL_WRAPPED
     bFrozen := freezeRecorder(bRec)
     caseStatus[caseNum - 1] := cStatus
 
@@ -894,7 +937,7 @@ PRI runCase(caseNum) : bGoOn | bRec, bFrozen, t0, callUs, faults0, faults, cause
     lbStr(@"] driver: status ")
     lbStatus(cStatus)
     lbStr(@" in ")
-    lbDec(callUs)
+    lbCallUs(callUs)
     lbStr(@" us")
     case cKind
         K_READ:
@@ -1036,6 +1079,13 @@ PRI caseWire(caseNum, bHeld, callUs) | pWhy, nBad, r1Idx, jr, jf, startIdx
     dnTokMosi := -1
     dnTokMiso := -1
     dnDataPartial := false
+    ' a re-sent single-block write: only the last attempt is the transaction decoded below
+    if cKind == K_SINGLE AND cRetries > 0
+        lbReset()
+        lbStr(@"  [wire] last of ")
+        lbDec(cRetries + 1)
+        lbStr(@" attempts")
+        lbFlush()
     ifnot bHeld
         lbReset()
         lbStr(@"  [wire] no recorder view of this case")
@@ -1276,17 +1326,18 @@ PRI printTransaction(jf, jr, callUs) | idx
         lbStr(@"; its CS fall is NOT held: the window holds its last ")
         lbDec(usOf(jr))
         lbStr(@" us of a ")
-        lbDec(callUs)
+        lbCallUs(callUs)
         lbStr(@" us call")
     lbFlush()
     if jf < 0
-        lbStr(@"  [wire] so about ")
-        lbDec((callUs - usOf(jr)) #> 0)
-        lbStr(@" us of the call are lost; the window's first run has ")
-        lbDec(dnFirstEdges)
-        lbStr(@" edges")
+        if callUs == CALL_WRAPPED
+            lbStr(@"  [wire] the call took 15 s or more, so no figure is given for the part of it the ring lost")
+        else
+            lbStr(@"  [wire] so about ")
+            lbDec((callUs - usOf(jr)) #> 0)
+            lbStr(@" us of the call are lost")
         if dnDataPartial
-            lbStr(@" (a block the window's start cut)")
+            lbStr(@"; the window's first run is a block the window's start cut")
         lbFlush()
     lbStr(@"  [wire] whole data blocks held ")
     lbDec(dnDataRuns - (dnDataPartial ? 1 : 0))
@@ -1296,6 +1347,9 @@ PRI printTransaction(jf, jr, callUs) | idx
     lbDec(dnRuns)
     lbStr(@", runs not whole bytes ")
     lbDec(dnPartial)
+    lbStr(@"; the window's first run has ")
+    lbDec(dnFirstEdges)
+    lbStr(@" edges")
     lbFlush()
     if jf >= 0 AND dnBytes > 0
         lbReset()
@@ -1411,8 +1465,9 @@ PRI printTail() | idx
 PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms, runs1, r2a, r2b, byte0, bAns, bSkip, l2Seen, l5Block
 ' The card's state after a case, sent one of three ways: one idle CMD13 as shipped when the
 ' driver holds the state CS_READY; one CMD13 without the ladder when it does not and command CRC
-' checking is on (a frame a card still inside a write block takes as data then fails its CRC and
-' is refused); and none without the ladder when CRC checking is off, so the first CMD13 runs it.
+' checking is on (a card still inside a write block takes the frame as more of the block; the
+' header says when that block can complete); and none without the ladder when CRC checking is
+' off, so the first CMD13 runs it.
 ' The driver's recovery ladder runs when the state is not CS_READY or the idle CMD13 got no answer.
 '
 ' @param caseNum - the case
@@ -1581,6 +1636,8 @@ PRI printCaseLine(caseNum) | bNoOp
         lbStr(lookupz(tStop: @"none", @"FD", @"CMD12"))
     else
         lbStr((stopReached()) ? @"none" : @"--")
+    lbStr(@" wStuff=")
+    lbHexOr((bNoOp) ? -1 : tStuffMiso)
     lbStr(@" wBusy2=")
     lbBusyState(tBusy2Seen AND NOT bNoOp, tBusy2, tBusy2End)
     lbStr(@" wBusy2Us=")
@@ -2006,6 +2063,16 @@ PRI stopReached() : bReached
             bReached |= tCount >= 2
         else
             bReached |= tBusy1End >= 0
+
+PRI lbCallUs(callUs)
+' Append a call's time in microseconds, or `>15900000 (wrapped)` for CALL_WRAPPED.
+'
+' @param callUs - the time, or CALL_WRAPPED
+
+    if callUs == CALL_WRAPPED
+        lbStr(@">15900000 (wrapped)")
+    else
+        lbDec(callUs)
 
 PRI wireR1Index() : r1Idx
 ' The wire byte holding the decoded CMD13 frame's R1: the first after the six frame bytes whose
