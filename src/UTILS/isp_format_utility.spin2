@@ -2309,7 +2309,7 @@ PRI writeRun(lba, count, pWhat) : bWritten | status
         sayFmt3(@"ERROR: Writing %s failed at sector %u (status %d)", pWhat, lba, status)
         sayFmt2(@"  the card took %u of %u sectors", sd.lastRawSectorCount(), count)
         statusLine(status, false)
-        showMultiWriteDiag()
+        showMultiWriteDiag(status)
 
 PRI verifySector(lba, kind, pWhat) : nBad | status, diff
 ' Read one sector back into verifyBuf and compare it with the content buildSector() makes for
@@ -2483,21 +2483,31 @@ PRI statusName(status) : pName
         other:
             pName := @"a status the driver documents elsewhere"
 
-PRI showMultiWriteDiag() | path, sector
+PRI showMultiWriteDiag(status) | path, sector
 ' Display the driver's record of the last multi-block (CMD25) write after it failed: where it
-' stopped, in words, the sectors the card accepted and programmed, and the sector the driver
-' names as the failing block. showWriteDiag() describes only a single-block write and is not
-' used for this one.
+' stopped, in words, the sectors written, and the sector the driver names as the failing block.
+' The driver clears that record only once a call reaches its multi-block write, so a call the
+' driver refused first (E_CARD_WEDGED, E_NOT_MOUNTED, E_ASYNC_BUSY) leaves the previous call's
+' record in place. That is told by the status, or by the record's sector count differing from
+' lastRawSectorCount(), which the driver documents as the same figure after a transfer; then a
+' line says there is no record instead of printing the old one. showWriteDiag() describes only
+' a single-block write and is not used for this one.
 '
+' @param status - The driver's status for the failed write
 ' @local path - The driver's CMD25 failure path code
 ' @local sector - The failing sector the driver recorded, or -1 when it recorded none
 
+    if status == sd.E_CARD_WEDGED or status == sd.E_NOT_MOUNTED or status == sd.E_ASYNC_BUSY or sd.getLastCMD25SectorsWritten() <> sd.lastRawSectorCount()
+        say(@"  no multi-block write record: the driver refused the call before the transfer")
+        return
     path := sd.getLastCMD25FailPath()
     sayFmt2(@"  CMD25 fail path %u: %s", path, multiPathName(path))
-    sayFmt1(@"  sectors written (accepted and programmed): %u", sd.getLastCMD25SectorsWritten())
+    sayFmt1(@"  sectors written: %u", sd.getLastCMD25SectorsWritten())
     sector := sd.getLastCMD25Sector()
-    if sector < 0
+    if sector == -1
         say(@"  failing sector: none recorded")
+    elseif path == 5 or path == 11
+        sayFmt1(@"  failing sector: %u (accepted by the card, not counted)", sector)
     else
         sayFmt1(@"  failing sector: %u", sector)
 
@@ -2513,7 +2523,7 @@ PRI multiPathName(path) : pName
         1:
             pName := @"CMD25 R1 never arrived"
         2:
-            pName := @"CMD25 rejected (fatal R1 bits), nothing transferred"
+            pName := @"CMD25 refused (R1 not $00); nothing was transferred"
         3:
             pName := @"no data response for a block"
         4:

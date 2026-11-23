@@ -1038,7 +1038,7 @@ terminates one that failed.
 
 | path | situation | what the driver sends |
 |---|---|---|
-| 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`) |
+| 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`), with one exception after a write that ends on the card's last sector (below) |
 | 1 | no data response arrived | no stop at all -- the card's state is in doubt -- straight to `recoverToIdle()`; the call fails, so the recovery ladder runs before the next call |
 | 2 | a block rejected by its data-response token: `$0B` (CRC) or `$0D` (write error) | wait for the card to release busy, then CMD12, listened to (below), its busy, CMD13 |
 | 2 | a block answered with a token that is none of the three defined, or an expired block the card accepted | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
@@ -1047,6 +1047,29 @@ terminates one that failed.
 `getLastCMD25Stop()` reports which mechanism ended the last transfer: `WS_STOP_NONE` (paths 1
 and 3), `WS_STOP_FD` (path 0, and path 2 for a block answered with anything but `$0B` or
 `$0D`) or `WS_STOP_CMD12` (path 2 for `$0B` or `$0D`).
+
+**The one status report after path 0 that does not fail the write.** One class of card has so
+far been seen to end every CMD25 whose last block is the card's last sector the same way: every
+block answered `$E5` (accepted), the `$FD` stop and its busy complete, and then CMD13 answers R1
+`$40` (parameter error) and status `$80` (out of range), no other bit. The same card answers
+`$00 $00` after a CMD24 to the last sector, after a CMD25 that ends one sector short of it, and
+after a CMD18 read that ends on it. `writeSectors()` takes that exact pair, after that exact
+run, as no fault (`lastWriteBlockOutOfRange()`): the write returns `SUCCESS` with every sector
+counted, no failure path is recorded, and the card stays ready. **That is a reading, not a
+fact.** The driver reads the pair as the card's address counter stepping past the card's end
+once the last block is taken -- the condition §4.3.3 tells the host to ignore after a CMD18
+read of the last block. The specification allows another reading: §7.2.4 says *"Some errors
+(e.g. address out of range, write protect violation etc.) are detected during programming
+only"*, read with CMD13 once programming completes, and §4.20.3 (p190) says an address or
+range error may show in the R1 of the next command, CMD12 or CMD13. Together those could mean
+the last block's programming failed. §4.3.3's ignore rule is for reads only, and nothing in the
+specification tells the host to ignore a range error after a write. So the call's `SUCCESS`
+here means the card accepted every block, not that the last one is proven programmed, and the
+rule holds only while a write of new content ending on the card's last sector reads back as
+written. Any other status error, or the same pair after a write that ends anywhere else, is
+still path 7 and `E_IO_ERROR`. The bit in the status byte is *"out of range | csd overwrite"*
+(§7.3.2.3, Figure 7-10); CSD overwrite comes only from programming the CSD (CMD27,
+PROGRAM_CSD), so after a data write it is out of range. `getLastCMD13()` still reads `$4080`.
 
 **Path 2 sends CMD12 for a refused block, and the card's answer says which kind of card it is.** The
 specification does not say whether a card stays in the write's data phase after it has

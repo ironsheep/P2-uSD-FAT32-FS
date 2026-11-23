@@ -1133,6 +1133,52 @@ rv_record_silence() {
     return 0
 }
 
+# rv_silence_decide <flag text> <terminal exit> <log>
+# Decides whether a run was a silence stop. <flag text> is the content of the flag file the monitor
+# writes when it stops the terminal (empty when it did not), <terminal exit> the terminal's own status,
+# <log> the run's copied log (read, and appended to when the flag is withdrawn).
+#
+# The flag alone decides. Only the monitor writes it, when it decides to stop the run, so the
+# terminal's status is not consulted: pnut-term-ts v1.1.2 shuts down cleanly after the watchdog's
+# SIGTERM and exits 0, and a killed terminal exits 143 or 137.
+#
+# One exception, on the terminal's own word: the monitor decides from a log size read a moment
+# earlier, so it can write its flag as a run reaches its end, or while a finished run's terminal is
+# slow to exit (the log does not grow after the end either). When the log carries the terminal's own
+# detection line (pnut-term-ts v1.1.2: [SYSTEM] End marker "END_SESSION" detected - initiating
+# shutdown) the run reached its end, the flag is withdrawn, the terminal's status stands, and
+# "[SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: <why>" is appended to the log. A bare END_SESSION in
+# the log is not enough: the terminal's banner names it before the program has run.
+#
+# Sets RV_SILENCE_STOPPED (true | false), RV_SILENCE_SILENT and RV_SILENCE_LIMIT (seconds, from the
+# flag; empty when not stopped or unparsed), RV_SILENCE_EXIT (124 for a stop, else the terminal's
+# status) and RV_SILENCE_WITHDRAWN (true | false).
+RV_TERMINAL_END_DETECTED='End marker "END_SESSION" detected - initiating shutdown'
+rv_silence_decide() {
+    local flag="$1" raw="$2" log="$3" re='silence ([0-9]+)s limit ([0-9]+)s'
+    RV_SILENCE_STOPPED=false
+    RV_SILENCE_SILENT=""
+    RV_SILENCE_LIMIT=""
+    RV_SILENCE_EXIT="$raw"
+    RV_SILENCE_WITHDRAWN=false
+    [[ -n "$flag" ]] || return 0
+    if [[ -n "$log" && -r "$log" ]]; then
+        _rv_clean "$log"
+        if [[ "$RV_CLEAN_TEXT" == *"$RV_TERMINAL_END_DETECTED"* ]]; then
+            RV_SILENCE_WITHDRAWN=true
+            [[ -w "$log" ]] && echo "[SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: the log carries the terminal's own end-marker detection, so the run had finished (terminal exit ${raw})" >> "$log"
+            return 0
+        fi
+    fi
+    RV_SILENCE_STOPPED=true
+    RV_SILENCE_EXIT=124
+    if [[ "$flag" =~ $re ]]; then
+        RV_SILENCE_SILENT="${BASH_REMATCH[1]}"
+        RV_SILENCE_LIMIT="${BASH_REMATCH[2]}"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------------------
 # COMPLETION EVIDENCE (run_test.sh) -- did a run whose terminal exited non-zero happen?
 # ---------------------------------------------------------------------------------------

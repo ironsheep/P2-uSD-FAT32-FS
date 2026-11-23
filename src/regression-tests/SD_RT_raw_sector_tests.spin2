@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 21 NOV 2026
+''   Updated.... 22 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -73,7 +73,7 @@
 ''   sweep that named too few, too many, only one side, or none cannot pass. It also reads the five
 ''   a second way (CMD18). These checks are made once the
 ''   status-check test (test 19) has made its writes (test 20), and again after the zeroing writes
-''   that end the run (test 31), so a write of the five that landed on one of those sectors is
+''   that end the run (test 32), so a write of the five that landed on one of those sectors is
 ''   seen, whatever it carried, unless it wrote the very bytes the sector already held (zeros onto
 ''   a sector of zeros): no read can see that write, and the run prints how many of the held
 ''   sectors read all zero before the first write.
@@ -128,49 +128,76 @@
 ''   exchanges of two address bits move one of them, which is the share of those exchanges a
 ''   volume laid out by another writer would show.
 ''
-''   THE CARD'S FIRST AND LAST SECTORS (tests 25 to 30). The driver must read and write every
+''   THE CARD'S FIRST AND LAST SECTORS (tests 25 to 31). The driver must read and write every
 ''   sector from 0 to cardSizeSectors() - 1 with every command it addresses a sector with, and
 ''   refuse only the sectors from cardSizeSectors() on. On a card the suite writes (the never-write
 ''   gate and the scratch-region checks below), the group reaches each of those commands through
 ''   the raw calls at the card's first sector and at its last, cardSizeSectors() - 1 as test 8
-''   holds it to the card's CSD. It touches the first EDGE_START sectors and the last EDGE_END:
+''   holds it to the card's CSD. It writes the card's first EDGE_START sectors and its last EDGE_END
+''   whatever they hold (on a card the table does not know, the last ones may hold live data), and
+''   restores them:
 ''     - CMD24 (writeSectorRaw()) writes sector 0 and the last sector, and CMD17 (readSectorRaw())
 ''       reads each back (test 25);
 ''     - CMD25 (writeSectorsRaw()) writes runs of 2 and 31 sectors from sector 0 (test 26), and of
 ''       2 and 33 sectors that end on the last sector (test 27). 33 is the length of the clear of
 ''       the card's last sectors SD_format_card makes, one CMD25 that ends on the last sector. Each
-''       run must return SUCCESS with lastRawSectorCount() naming every sector of it, and CMD17
-''       reads every sector of it back;
+''       run must return SUCCESS with lastRawSectorCount() naming every sector of it and
+''       getLastCMD25FailPath() reading 0, and CMD17 reads every sector of it back. After the runs
+''       at one end the other end's short run is re-read, so a write that reached it is seen;
+''     - the driver's reading of one CMD13 answer is held both ways on real CMD25 writes of 2
+''       sectors in the saved end span, each with one forged answer (debugForceCMD13Response(),
+''       test 28). R1 $40 with status $80 after a run ending on the last sector stands: SUCCESS,
+''       every sector counted, path 0, the card left CS_READY. The same answer after a run ending
+''       one sector short, and $40/$81, $00/$80 and $41/$80 after a run ending on it, are path 7,
+''       E_IO_ERROR. A path-7 write leaves the card CS_UNKNOWN by design, and the next call's
+''       recovery ladder brings it back. Every case's blocks read back as written;
 ''     - CMD18 (readSectorsRaw()) reads runs of 2 and 31 sectors from sector 0 and of 2 and 33
 ''       that end on the last sector, once CMD24 has written all 64 afresh, by each of its two
-''       paths, and each read is held to the path getLastCMD23Used() reports after it. Test 29,
-''       the CMD12 path, runs on every card: on a card the driver found taking CMD23
-''       (getCmd23Supported()) it forces that path with setCmd23SupportOverride(-1), and clears the
-''       override before test 30. Test 28, the CMD23 path, runs only where the driver found CMD23,
-''       and is NOT RUN for cmd23 on any other card: the path is never forced on, because a card
-''       without CMD23 then streams until CMD12, which shows nothing of that path's addressing.
+''       paths, and each read is held to the path getLastCMD23Used() reports after it. The path is
+''       chosen by getCmd23Supported() as read once, straight after init, and printed. Test 30, the
+''       CMD12 path, runs on every card: on a card the init found taking CMD23 it forces that path
+''       with setCmd23SupportOverride(-1), and clears the override before test 31. Test 29, the
+''       CMD23 path, runs only where the init found CMD23, and is NOT RUN for cmd23 on any other
+''       card: the path is never forced on, because a card without CMD23 then streams until CMD12,
+''       which shows nothing of that path's addressing. Every card isp_rt_cards holds records CMD23
+''       as NO, measured, so test 29 runs only on a card that honours CMD23 in SPI mode, and none
+''       of the table's cards does.
 ''   Every write is held to its content. A sector's 512 bytes are 128 longs: its own sector
 ''   number, then the run's nonce mixed with a value of the write pass's own, then longs that mix
-''   the two with their own index (edgeLong()). So a block left from an earlier pass or another run,
-''   a block written to another sector, and one dropped or delivered shifted cannot read back as
-''   the sector. The new content of every sector must differ from what the sector held; each
-''   read-back buffer is first filled with the complement of what it should hold, so a read that
-''   delivers nothing differs at every long. Every call's status is a check of its own and every
-''   compare another, so a call that returns SUCCESS and leaves the wrong bytes fails.
+''   the two with their own index (edgeLong()). Every pass has a value of its own (the two CMD18
+''   tests and the five forged cases included), so a block left from an earlier pass or another
+''   run, a block written to another sector, and one dropped or delivered shifted cannot read back
+''   as the sector. The new content of every sector must differ from what the sector last held: its
+''   saved bytes, or the content of the group's last pass there. Each read-back buffer is first
+''   filled with the complement of what it should hold, so a read that delivers nothing differs at
+''   every long. Every call's status is a check of its own and every compare another, so a call that
+''   returns SUCCESS and leaves the wrong bytes fails. The two sectors just outside the spans,
+''   sector 31 and the one before the card's last 33, are never written: they are held by hash from
+''   before the group's first write and checked after every pass, so a write that ran past its span
+''   is seen. A CMD18 run whose overrun probe is broken fails a check that names it.
 ''
-''   The 64 sectors are read twice by CMD17 before the first write, and kept only when the two
-''   reads agree, and their bytes are printed then, before any write, in the form
-''   tools/restore_replay.py reads:
+''   A WEDGED CARD. A call of tests 25 to 30 that returns E_CARD_WEDGED ends the group's calls: the
+''   checks the remaining parts would have made are scored as failures, not NOT RUN, and the group
+''   goes straight to test 31's restore, since every further call would run the recovery ladder
+''   again and the suite's time would go before the restore.
+''
+''   The 64 sectors are read twice by CMD17 before the group's first write (the suite has written
+''   since test 9), and kept only when the two reads agree, and their bytes are printed then, still
+''   before the group's first write, in the form tools/restore_replay.py reads:
 ''     RESTORE-CARD cid=<the card's 16 CID bytes as 32 upper-case hex digits>
 ''     RESTORE lba=<n> off=<0,64,...,448> bytes=<128 upper-case hex digits>   (8 lines a sector)
-''   64 sectors are the most a restore plan holds, which is why 31 are taken at the start. Once the
-''   tests have run, whatever they returned, test 30 writes each sector back by CMD24 (never CMD25,
-''   which test 27 may just have found failing), sector 0 first, reads it back by CMD17 into a
-''   buffer filled with the complement of the saved bytes, and writes it once more when it does not
-''   read back as saved. A sector that reads back as saved prints "RESTORED lba=<n>". After an
-''   E_CARD_WEDGED no further call is made: each would run the recovery ladder again. A sector with
-''   no RESTORED line (a failed restore, a timeout, a reset) is owed, and run_regression.sh puts it
-''   back itself when the suite ends before END_SESSION; otherwise, from the repository root:
+''   64 sectors are the most a restore plan holds, which is why 31 are taken at the start. Each
+''   saved sector's hash is taken from the bytes its lines print. Once the tests have run, whatever
+''   they returned, test 31 writes each sector back by CMD24 (never CMD25, which test 27 may just
+''   have found failing), sector 0 first, reads it back by CMD17 into a buffer filled with the
+''   complement of the saved bytes, and writes it once more when it does not read back as saved. A
+''   sector that reads back as saved prints "RESTORED lba=<n>". Before each write the saved bytes
+''   are hashed again: a sector whose saved bytes no longer match its printed lines is not written,
+''   prints "RESTORE SOURCE CHANGED lba=<n>" and stays owed, its printed lines being the truth.
+''   After an E_CARD_WEDGED no further call is made: each would run the recovery ladder again. A
+''   sector with no RESTORED line (a failed or refused restore, a timeout, a reset) is owed, and
+''   run_regression.sh puts it back itself when the suite ends before END_SESSION; otherwise, from
+''   the repository root:
 ''     1. python3 tools/restore_replay.py owed <this suite's log> --plan
 ''        diagnostic-tests/restore/SD_sector_restore_plan.spin2. Exit 10 means the plan is written;
 ''        any other exit means nothing may be written back.
@@ -480,13 +507,55 @@ CON
     CMD23_PATH_OFF   = -1                       ' force the CMD12 path
 
     ' The write passes of the group, each tagged with a value of its own (edgeTag()), so no two
-    ' passes and no two runs write the same content to a sector
+    ' passes and no two runs write the same content to a sector: each CMD18 test and each forged
+    ' case has a pass of its own
     PASS_SINGLE      = 1                        ' CMD24 of sector 0 and the last sector
     PASS_START_SHORT = 2                        ' CMD25 of EDGE_SHORT sectors from sector 0
     PASS_START_LONG  = 3                        ' CMD25 of EDGE_START sectors from sector 0
     PASS_END_SHORT   = 4                        ' CMD25 of EDGE_SHORT sectors ending on the last sector
     PASS_END_LONG    = 5                        ' CMD25 of EDGE_END sectors ending on the last sector
-    PASS_READS       = 6                        ' CMD24 of all EDGE_SECTORS, for the CMD18 reads
+    PASS_READS_CMD23 = 6                        ' CMD24 of all EDGE_SECTORS, for the CMD23-path reads
+    PASS_READS_CMD12 = 7                        ' CMD24 of all EDGE_SECTORS, for the CMD12-path reads
+    PASS_FORGED      = 8                        ' the first forged case's CMD25; case n is PASS_FORGED + n
+
+    ' The two sectors just outside the saved spans, never written by the group and held by hash
+    ' from before its first write (edgeOutsideLba()): EDGE_START, and the one before the last EDGE_END
+    OUTSIDE_FIRST   = 0
+    OUTSIDE_LAST    = 1
+    OUTSIDE_HELD    = OUTSIDE_LAST + 1
+
+    ' The forged-reply cases (testEdgeForged(), forgedCase()), each a CMD25 of EDGE_SHORT sectors
+    ' with one forged CMD13 answer after it
+    FORGE_TOLERATED = 0                         ' $40/$80 after a run ending on the last sector: the write stands
+    FORGE_NOT_END   = 1                         ' $40/$80 after a run ending one sector short of it
+    FORGE_LOCKED    = 2                         ' $40/$81 after a run ending on the last sector
+    FORGE_NO_PARAM  = 3                         ' $00/$80 after a run ending on the last sector
+    FORGE_IDLE      = 4                         ' $41/$80 after a run ending on the last sector
+    FORGED_CASES    = FORGE_IDLE + 1
+
+    ' The bits the forged answers carry (SD Physical Layer v9.10, 7.3.2.1 and 7.3.2.3): R1 parameter
+    ' error and in-idle-state; the status byte's out of range and card is locked
+    R1_PARAMETER    = $40
+    R1_IDLE         = $01
+    ST_OUT_OF_RANGE = $80
+    ST_CARD_LOCKED  = $01
+
+    ' getLastCMD25FailPath() values the suite judges: no failure, and the CMD13 after the transfer
+    ' reported an error
+    CMD25_PATH_NONE  = 0
+    CMD25_PATH_CMD13 = 7
+
+    ' The checks of the card-edge tests, so a skipped part scores as many failures as it would have
+    ' run (failWedged())
+    SINGLE_CHECKS   = 4                         ' each sector of testEdgeSingle()
+    RUN_CHECKS      = 7                         ' each run of testEdgeRuns()
+    TOLERATED_CHECKS = 8                        ' the tolerated forged case
+    FORGED_CHECKS   = 7                         ' each other forged case (no card-state check)
+    FIXTURE_CHECKS  = 3                         ' the CMD24 writes of a CMD18 test
+    READ_RUN_CHECKS = 4                         ' each run of a CMD18 test
+
+    ' readBackEdge()'s first differing long when no read was made
+    NOT_READ        = -2
 
     ' The odd multipliers edgeTag() and edgeLong() mix with: odd, so a product differs whenever its
     ' other factor does
@@ -567,6 +636,12 @@ VAR
     LONG    aliasReadFail                                                       ' Alias reads that did not return SUCCESS
     LONG    aliasUndelivered                                                    ' Alias reads that returned SUCCESS and left the buffer's fill
     LONG    aliasChanged                                                        ' Alias sectors that delivered bytes other than they held before the first write
+    LONG    cmd23AtInit                                                         ' getCmd23Supported() straight after initCardOnly()
+    LONG    edgeWedged                                                          ' a card-edge call returned E_CARD_WEDGED: the group's remaining calls before the restore are not made
+    LONG    savedHash[EDGE_SECTORS]                                             ' each saved slot's hash, of the bytes its RESTORE lines print
+    LONG    outsideHash[OUTSIDE_HELD]                                           ' the two sectors outside the spans, before the group's first write
+    LONG    edgeTagOf[EDGE_SECTORS]                                             ' the tag of the pass that last wrote each slot
+    BYTE    edgeWritten[EDGE_SECTORS]                                           ' TRUE once a pass of the group has written the slot
 
 CON { suite declaration }
 
@@ -577,19 +652,23 @@ CON { suite declaration }
   ' status-check skips, 20 where the writes landed, 21 the volume records, 22 the last sector, 23
   ' the reads past the end, 24 the writes past the end, 25 CMD24 and CMD17 at the card's first
   ' and last sectors, 26 the CMD25 runs from sector 0, 27 the CMD25 runs ending on the last
-  ' sector, 28 the CMD18 runs by the CMD23 path, 29 the CMD18 runs by the CMD12 path, 30 the
-  ' card's first and last sectors put back, 31 the scratch sectors zeroed and 32 the closing test.
-  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests (tests 6 and 28
+  ' sector, 28 the CMD25 runs with a forged CMD13 answer, 29 the CMD18 runs by the CMD23 path, 30
+  ' the CMD18 runs by the CMD12 path, 31 the card's first and last sectors put back, 32 the scratch
+  ' sectors zeroed and 33 the closing test.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests (tests 6 and 29
   ' are): 1: 12, 2: 12 probes of 4 = 48, 3: 10, 4: 9, 5: 5, 7: 6, 8: 5, 19: 12, 20: 8,
-  ' 21: 6, 22: 9, 23: 8, 24: 9, 25: 2 sectors of 4 = 8, 26: 2 runs of 5 = 10, 27: 2 runs of 5 =
-  ' 10, 29: 1 + 4 runs of 3 = 13, 30: 3, 31: 9, 32: 2; 12 + 48 + 10 + 9 + 5 + 6 + 5 + 12 + 8 + 6 +
-  ' 9 + 8 + 9 + 8 + 10 + 10 + 13 + 3 + 9 + 2 = 202. The pattern tests score once each and run no
-  ' sub-check. No build arm changes either number.
+  ' 21: 6, 22: 9, 23: 8, 24: 9 (147 in all); 25: 2 sectors of SINGLE_CHECKS (4) + 1 = 9; 26 and
+  ' 27: 2 runs of RUN_CHECKS (7) + 1 = 15 each; 28: TOLERATED_CHECKS (8) + 4 cases of
+  ' FORGED_CHECKS (7) = 36; 30: FIXTURE_CHECKS (3) + 4 runs of READ_RUN_CHECKS (4) = 19; 31: 4;
+  ' 32: 9; 33: 2. 147 + 9 + 15 + 15 + 36 + 19 + 4 + 9 + 2 = 256. A card-edge part skipped on a
+  ' wedged card scores as many failing checks as it declares (failWedged()), so no outcome moves
+  ' either number. The pattern tests score once each and run no sub-check. No build arm changes
+  ' either number.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' no test outside the list makes an assertion (test 6's one is on the list); the five pattern
   ' writes and the five re-reads each score once with a bare recordPass() or recordFail(), 10 in all.
-  EXPECT_TESTS         = 32
-  EXPECT_FIXED_CHECKS  = 202
+  EXPECT_TESTS         = 33
+  EXPECT_FIXED_CHECKS  = 256
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 10
 
@@ -597,11 +676,11 @@ DAT { suite declaration }
 
 ' The test numbers whose run depends on the card in the socket:
 '   6   The clean R2 of testCMD13() (a card the card table holds; a single check): NOT RUN waits on card-known
-'   28  The CMD18 runs by the CMD23 path (13 checks): NOT RUN waits on cmd23, a card the driver's
-'       init found taking CMD23 (getCmd23Supported()). The CMD12 path's test (29) is not listed: it
-'       runs on every card, forcing that path where the card takes CMD23
+'   29  The CMD18 runs by the CMD23 path (19 checks): NOT RUN waits on cmd23, a card the driver's
+'       init found taking CMD23 (getCmd23Supported() straight after init). The CMD12 path's test
+'       (30) is not listed: it runs on every card, forcing that path where the card takes CMD23
                 ALIGNL
-cardDependentTests LONG 6 + utils.NEEDS_CARD_KNOWN, 28 + utils.NEEDS_CMD23, 0
+cardDependentTests LONG 6 + utils.NEEDS_CARD_KNOWN, 29 + utils.NEEDS_CMD23, 0
 
 CON { suite cog }
 
@@ -706,7 +785,7 @@ PUB go() | suiteCog
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
     utils.declareListedChecks(6, 0, 0, 1, 0)               ' the clean R2: one evaluateSingleValueHex() and no sub-check
-    utils.declareListedChecks(28, 13, 13, 0, 0)            ' the CMD23-path reads: the CMD24 writes they read, then 4 runs of 3
+    utils.declareListedChecks(29, 19, 19, 0, 0)            ' the CMD23-path reads: FIXTURE_CHECKS (3), then 4 runs of READ_RUN_CHECKS (4)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -787,6 +866,8 @@ PRI runTests() | status, cardIdx, cardHas, cardLacks, bWriteOk, bSnapped, bAllWr
         return
 
     debug(zstr_(@qInitOk))
+    cmd23AtInit := sd.getCmd23Supported()                                       ' once, before any read could demote it: the card-edge CMD18 tests choose their paths by it
+    utils.noteValue(@"  getCmd23Supported() straight after init: %d (the CMD23-path reads run only when it is TRUE)", cmd23AtInit)
 
     testInitRechecksPins()
     testInitRepeatInRawMode()
@@ -2716,32 +2797,158 @@ PRI testWritesPastEnd() | idx, lba, sizeNow, bArmed, bArmedAll, nApplied, nRefus
     utils.evaluateSubBool(lastStatusB == sd.SUCCESS AND lastAfter == lastBefore, @"the card's last sector reads, and is as it was before the writes", true)
     utils.showSubTestResults()
 
-PRI testCardEdges() | bLines, bSaved, bSupported
+PRI testCardEdges() | bLines, bSaved
 ' The card's first EDGE_START and last EDGE_END sectors by every command the driver addresses a
 ' sector with (the file header, THE CARD'S FIRST AND LAST SECTORS). Nothing is written until the
-' restore record's lines build as tools/restore_replay.py reads them, every sector has been saved
-' from two CMD17 reads that agree, and the record of every one is printed; a setup that fails is
-' scored once (utils.requireSetup()) and nothing is written. Once anything is written, every test
-' runs, whatever the one before it returned, and the restore runs last.
+' restore record's lines build as tools/restore_replay.py reads them, every sector, and the two
+' just outside the spans, has been read by two CMD17 reads that agree, and the record of every
+' saved sector is printed; a setup that fails is scored once (utils.requireSetup()) and nothing is
+' written. Once anything is written, every test runs, whatever the one before it returned, and
+' the restore runs last. A card-edge call that returns E_CARD_WEDGED sets edgeWedged: from then
+' the tests before the restore make no call and score each check they did not make as a failure
+' (failWedged()), so the group reaches the restore at once.
 '
 ' @local bLines - the restore line builders give their known answers
 ' @local bSaved - every sector was read twice alike and saved
-' @local bSupported - getCmd23Supported() before the reads: the path the driver will choose
 
+    edgeWedged := false
+    bytefill(@edgeWritten, 0, EDGE_SECTORS)
     bLines := restoreLineKnown()
     bSaved := saveEdges()
-    if utils.requireSetup(bLines AND bSaved, @"SETUP: the restore record's lines build as tools/restore_replay.py reads them, and the card's first 31 and last 33 sectors were read twice alike by CMD17 and saved")
+    if utils.requireSetup(bLines AND bSaved, @"SETUP: the restore record's lines build as tools/restore_replay.py reads them, and the card's first 31 and last 33 sectors and the two just outside them were read twice alike by CMD17")
         printEdgeRecords()
         testEdgeSingle()
         testEdgeRuns(false)
         testEdgeRuns(true)
-        bSupported := sd.getCmd23Supported()
-        utils.noteValue(@"  getCmd23Supported() %d before the reads: the CMD23-path reads run only when it is TRUE; the CMD12-path reads run on every card, the path forced when it is TRUE", bSupported)
-        testEdgeReads(true, bSupported)
-        testEdgeReads(false, bSupported)
+        testEdgeForged()
+        utils.noteValue(@"  getCmd23Supported() as the init left it: %d. The CMD23-path reads run only when it is TRUE; the CMD12-path reads run on every card, the path forced when it is TRUE", cmd23AtInit)
+        testEdgeReads(true)
+        if sd.getCmd23Supported() <> cmd23AtInit
+            utils.noteValues2(@"  CMD23 SUPPORT CHANGED: getCmd23Supported() read %d after init and reads %d after the CMD23-path test", cmd23AtInit, sd.getCmd23Supported())
+        testEdgeReads(false)
         testEdgeRestore()
     else
         utils.note(@"  the card's first and last sectors are not written: the setup above failed, so nothing could be put back")
+
+PRI noteWedge(status)
+' Record a card-edge call's return: E_CARD_WEDGED sets edgeWedged, and the first one says what
+' follows
+'
+' @param status - the call's return
+
+    if status == sd.E_CARD_WEDGED
+        ifnot edgeWedged
+            utils.note(@"  CARD WEDGED: a card-edge call returned E_CARD_WEDGED. The group makes no more calls before the restore, and every check it does not make fails")
+        edgeWedged := true
+
+PRI failWedged(nChecks) | idx
+' Score the checks of a part of a card-edge test that was not run because the card is wedged:
+' each a failure, so the test runs the checks it declared
+'
+' @param nChecks - how many, 1 or more
+' @local idx - the check
+
+    repeat idx from 1 to nChecks
+        utils.evaluateSubBool(false, @"made: this check's calls were not made, because a card-edge call earlier in the group returned E_CARD_WEDGED", true)
+
+PRI edgeOutsideLba(idx) : lba
+' The sector the idx-th of the two sectors just outside the saved spans is
+'
+' @param idx - OUTSIDE_FIRST or OUTSIDE_LAST
+' @returns lba - EDGE_START, or the sector just before the card's last EDGE_END
+
+    if idx == OUTSIDE_FIRST
+        lba := EDGE_START
+    else
+        lba := verifiedSectors - EDGE_END - 1
+
+PRI outsideChangedNow() : nChanged | idx, status
+' Read the two sectors just outside the saved spans by CMD17 and count those that did not read
+' or do not hold what they held before the group's first write (outsideHash). No call is made
+' once the card is wedged; a sector not read counts as changed.
+'
+' @returns nChanged - 0 to OUTSIDE_HELD
+' @local idx - which of the two
+' @local status - the read's return
+
+    nChanged := 0
+    repeat idx from OUTSIDE_FIRST to OUTSIDE_HELD - 1
+        if edgeWedged
+            nChanged++
+        else
+            status := readPoisoned(edgeOutsideLba(idx), READ_POISON_A)
+            noteWedge(status)
+            if status <> sd.SUCCESS OR hashBlock(@read_buf) <> outsideHash[idx]
+                nChanged++
+                utils.noteValues2(@"  OUTSIDE SECTOR CHANGED: sector %u read %d, or no longer holds what it held before the group's first write", edgeOutsideLba(idx), status)
+
+PRI evaluateOutside()
+' One check, made after each pass of the group: the two sectors just outside the saved spans
+' hold what they held before its first write, so no write ran past the span it was given
+
+    if edgeWedged
+        failWedged(1)
+    else
+        utils.evaluateSubValue(outsideChangedNow(), @"the sectors just outside the spans (sector 31 and the one before the last 33), which the group never writes, hold what they held before its first write (sectors changed or unread)", 0)
+
+PRI lastHeldInto(pBuf, lba) | slot
+' Fill a buffer with what the group last left in a sector: the content of the pass that last
+' wrote it, or its saved bytes when no pass has
+'
+' @param pBuf - the 512-byte buffer
+' @param lba - a sector of the spans
+' @local slot - its slot
+
+    slot := edgeSlot(lba)
+    if edgeWritten[slot]
+        fillEdge(pBuf, lba, edgeTagOf[slot], false)
+    else
+        bytemove(pBuf, @edge_saved + slot * BLOCK_BYTES, BLOCK_BYTES)
+
+PRI isNewContent(pBuf, lba) : bNew
+' Whether a pass's content for a sector differs from what the sector last held (lastHeldInto(),
+' built in write_buf)
+'
+' @param pBuf - the content the pass will write
+' @param lba - the sector
+' @returns bNew - TRUE when the two differ
+
+    lastHeldInto(@write_buf, lba)
+    bNew := NOT utils.bytesEqual(pBuf, @write_buf, BLOCK_BYTES)
+
+PRI markWritten(lba, tag) | slot
+' Record that a pass's write of a sector was sent, so lastHeldInto() expects its content there
+'
+' @param lba - the sector
+' @param tag - the pass's tag
+' @local slot - its slot
+
+    slot := edgeSlot(lba)
+    edgeWritten[slot] := true
+    edgeTagOf[slot] := tag
+
+PRI changedSinceLast(first, count) : nChanged | idx, status
+' Re-read sectors of a span by CMD17 and count those that did not read or do not hold what the
+' group last left in them (lastHeldInto()). No call is made once the card is wedged; a sector
+' not read counts as changed.
+'
+' @param first - the first sector
+' @param count - how many
+' @returns nChanged - 0 to count
+' @local idx - the sector
+' @local status - the read's return
+
+    nChanged := 0
+    repeat idx from 0 to count - 1
+        if edgeWedged
+            nChanged++
+        else
+            status := readPoisoned(first + idx, READ_POISON_A)
+            noteWedge(status)
+            lastHeldInto(@write_buf, first + idx)
+            if status <> sd.SUCCESS OR NOT utils.bytesEqual(@read_buf, @write_buf, BLOCK_BYTES)
+                nChanged++
+                utils.noteValues2(@"  SECTOR CHANGED: sector %u read %d, or no longer holds what the group last wrote to it", first + idx, status)
 
 PRI edgeLba(slot) : lba
 ' The sector a slot of edge_saved holds: slots 0 to EDGE_START - 1 are sectors 0 up, the rest the
@@ -2755,16 +2962,17 @@ PRI edgeLba(slot) : lba
     else
         lba := verifiedSectors - EDGE_SECTORS + slot
 
-PRI edgeSaved(lba) : pSaved
-' Where edge_saved holds a sector's saved bytes
+PRI edgeSlot(lba) : slot
+' The slot of edge_saved, savedHash, edgeTagOf and edgeWritten a sector of the spans has (the
+' inverse of edgeLba())
 '
 ' @param lba - a sector of the first EDGE_START or the last EDGE_END
-' @returns pSaved - its 512 saved bytes
+' @returns slot - 0 to EDGE_SECTORS - 1
 
     if lba +< EDGE_START
-        pSaved := @edge_saved + lba * BLOCK_BYTES
+        slot := lba
     else
-        pSaved := @edge_saved + (lba - (verifiedSectors - EDGE_SECTORS)) * BLOCK_BYTES
+        slot := lba - (verifiedSectors - EDGE_SECTORS)
 
 PRI edgeTag(pass) : tag
 ' The value a write pass carries in every sector it writes: the run's nonce mixed with the pass,
@@ -2831,21 +3039,28 @@ PRI readBackEdge(lba, tag) : status, firstLong
 '
 ' @param lba - the sector
 ' @param tag - the pass's tag
-' @returns status - readSectorRaw()'s return
-' @returns firstLong - the first long that differs from what the pass wrote, -1 for none
+' @returns status - readSectorRaw()'s return, E_CARD_WEDGED when no read was made
+' @returns firstLong - the first long that differs from what the pass wrote, -1 for none, NOT_READ
+'                     when no read was made because the card is wedged
 
-    fillEdge(@read_buf, lba, tag, true)
-    utils.initGuard(@read_buf_guard)
-    status := sd.readSectorRaw(lba, @read_buf)
-    utils.checkGuard(@read_buf_guard, @"read_buf guard")
-    firstLong := edgeDiffers(@read_buf, lba, tag)
+    status := sd.E_CARD_WEDGED
+    firstLong := NOT_READ
+    ifnot edgeWedged
+        fillEdge(@read_buf, lba, tag, true)
+        utils.initGuard(@read_buf_guard)
+        status := sd.readSectorRaw(lba, @read_buf)
+        utils.checkGuard(@read_buf_guard, @"read_buf guard")
+        noteWedge(status)
+        firstLong := edgeDiffers(@read_buf, lba, tag)
 
-PRI saveEdges() : bOk | slot, lba, pSaved, st1, st2, nUnread, nUnlike
+PRI saveEdges() : bOk | slot, lba, pSaved, st1, st2, nUnread, nUnlike, idx
 ' Read each of the card's first EDGE_START and last EDGE_END sectors twice by CMD17, each read into
 ' a buffer filled with another value (readPoisoned()), and keep the first read in edge_saved. A
 ' sector is saved only when both reads return SUCCESS and hold the same 512 bytes, so a read that
-' delivered nothing (it leaves its fill, and the two fills differ) cannot be saved. Refused, and
-' nothing read, on a card smaller than EDGE_SECTORS, where the two spans would overlap.
+' delivered nothing (it leaves its fill, and the two fills differ) cannot be saved. The two
+' sectors just outside the spans (edgeOutsideLba()) are read the same way and held by their hash in
+' outsideHash; the group never writes them. Refused, and nothing read, on a card too small for
+' the spans and the two sectors outside them to be distinct.
 '
 ' @returns bOk - every sector was read twice alike
 ' @local slot - the slot of edge_saved
@@ -2855,11 +3070,12 @@ PRI saveEdges() : bOk | slot, lba, pSaved, st1, st2, nUnread, nUnlike
 ' @local st2 - the second read's return
 ' @local nUnread - sectors whose reads did not both return SUCCESS
 ' @local nUnlike - sectors whose two reads differ
+' @local idx - which of the two sectors outside the spans
 
     nUnread := 0
     nUnlike := 0
-    if verifiedSectors +< EDGE_SECTORS
-        utils.noteValues2(@"  the card has %u sectors, fewer than the %u the first and last sectors take: nothing is saved", verifiedSectors, EDGE_SECTORS)
+    if verifiedSectors +< EDGE_SECTORS + OUTSIDE_HELD
+        utils.noteValues2(@"  the card has %u sectors, fewer than the %u the first and last sectors and the two outside them need: nothing is saved", verifiedSectors, EDGE_SECTORS + OUTSIDE_HELD)
         bOk := false
     else
         repeat slot from 0 to EDGE_SECTORS - 1
@@ -2874,7 +3090,18 @@ PRI saveEdges() : bOk | slot, lba, pSaved, st1, st2, nUnread, nUnlike
             elseifnot utils.bytesEqual(pSaved, @read_buf, BLOCK_BYTES)
                 nUnlike++
                 utils.noteValue(@"  SECTOR NOT SAVED: sector %u read twice, and the two reads differ", lba)
-        utils.noteValues6(@"  sectors %u..%u and %u..%u read twice: %u not read, %u read unlike", 0, EDGE_START - 1, verifiedSectors - EDGE_END, verifiedSectors - 1, nUnread, nUnlike)
+        repeat idx from OUTSIDE_FIRST to OUTSIDE_HELD - 1
+            lba := edgeOutsideLba(idx)
+            st1 := readPoisoned(lba, READ_POISON_A)
+            outsideHash[idx] := hashBlock(@read_buf)
+            st2 := readPoisoned(lba, READ_POISON_B)
+            if st1 <> sd.SUCCESS OR st2 <> sd.SUCCESS
+                nUnread++
+                utils.noteValues3(@"  OUTSIDE SECTOR NOT HELD: sector %u read %d then %d", lba, st1, st2)
+            elseif hashBlock(@read_buf) <> outsideHash[idx]
+                nUnlike++
+                utils.noteValue(@"  OUTSIDE SECTOR NOT HELD: sector %u read twice, and the two reads differ", lba)
+        utils.noteValues8(@"  sectors %u..%u and %u..%u read twice, and %u and %u outside them: %u not read, %u read unlike", 0, EDGE_START - 1, verifiedSectors - EDGE_END, verifiedSectors - 1, edgeOutsideLba(OUTSIDE_FIRST), edgeOutsideLba(OUTSIDE_LAST), nUnread, nUnlike)
         bOk := nUnread == 0 AND nUnlike == 0
 
 PRI restoreLineKnown() : bOk | idx, pOut
@@ -2900,96 +3127,166 @@ PRI restoreLineKnown() : bOk | idx, pOut
 
 PRI printEdgeRecords() | slot, line
 ' Print the card line, then each saved sector as a restore record (RESTORE_LINES lines of
-' "RESTORE lba=<n> off=<o> bytes=<h>"), before the first write, so a run cut short at any later
-' point can be put back from the log alone. Each record stays owed until testEdgeRestore() prints
-' its RESTORED line.
+' "RESTORE lba=<n> off=<o> bytes=<h>"), before the group's first write, so a run cut short at any
+' later point can be put back from the log alone. Each slot's hash is taken from the very bytes
+' its lines print (savedHash), so testEdgeRestore() writes back only bytes that still match the
+' record. Each record stays owed until testEdgeRestore() prints its RESTORED line.
 '
 ' @local slot - the slot of edge_saved
 ' @local line - the line of its record
 
     printRestoreCard()
     repeat slot from 0 to EDGE_SECTORS - 1
+        savedHash[slot] := hashBlock(@edge_saved + slot * BLOCK_BYTES)
         repeat line from 0 to RESTORE_LINES - 1
             buildRestoreLine(edgeLba(slot), line, @edge_saved + slot * BLOCK_BYTES)
             utils.note(@restoreLine)
     utils.noteValue(@"  the %u sectors above are saved and owed until a RESTORED line names each; they are written now", EDGE_SECTORS)
 
-PRI singleWriteRead(lba, tag) : bNew, wStatus, rStatus, firstLong
-' Write one sector by CMD24 with a pass's content, then read it back by CMD17 (readBackEdge())
+PRI singleWriteRead(lba, tag) : bMade, bNew, wStatus, rStatus, firstLong
+' Write one sector by CMD24 with a pass's content, then read it back by CMD17 (readBackEdge()).
+' Nothing is sent once the card is wedged.
 '
 ' @param lba - the sector
 ' @param tag - the pass's tag
-' @returns bNew - the content written differs from the sector's saved bytes
+' @returns bMade - the write was made: the card was not wedged before it
+' @returns bNew - the content written differs from what the sector last held (lastHeldInto())
 ' @returns wStatus - writeSectorRaw()'s return
-' @returns rStatus - readSectorRaw()'s return
-' @returns firstLong - the first long of the read-back that differs from what was written, -1 for none
+' @returns rStatus - readSectorRaw()'s return, E_CARD_WEDGED when no read was made
+' @returns firstLong - the first long of the read-back that differs from what was written, -1 for
+'                     none, NOT_READ when no read was made
 
-    fillEdge(@multi_buf, lba, tag, false)
-    bNew := NOT utils.bytesEqual(@multi_buf, edgeSaved(lba), BLOCK_BYTES)
-    wStatus := sd.writeSectorRaw(lba, @multi_buf)
-    rStatus, firstLong := readBackEdge(lba, tag)
-    utils.noteValues4(@"  CMD24 then CMD17 at sector %u: write %d, read %d, first long that differs %d (-1: none)", lba, wStatus, rStatus, firstLong)
+    bMade := NOT edgeWedged
+    bNew := false
+    wStatus := sd.E_CARD_WEDGED
+    rStatus := sd.E_CARD_WEDGED
+    firstLong := NOT_READ
+    if bMade
+        fillEdge(@multi_buf, lba, tag, false)
+        bNew := isNewContent(@multi_buf, lba)
+        wStatus := sd.writeSectorRaw(lba, @multi_buf)
+        noteWedge(wStatus)
+        if wStatus <> sd.E_CARD_WEDGED
+            markWritten(lba, tag)
+        rStatus, firstLong := readBackEdge(lba, tag)
+        utils.noteValues4(@"  CMD24 then CMD17 at sector %u: write %d, read %d, first long that differs %d (-1: none, -2: not read)", lba, wStatus, rStatus, firstLong)
 
-PRI testEdgeSingle() | tag, bNewFirst, wFirst, rFirst, diffFirst, bNewLast, wLast, rLast, diffLast
+PRI testEdgeSingle() | tag, bMade, bNew, wStatus, rStatus, firstLong
 ' CMD24 (writeSectorRaw()) writes sector 0 and the card's last sector, and CMD17 (readSectorRaw())
-' reads each back as written. Each sector's content is new to it, each call returns SUCCESS, and
-' every long reads back as written.
+' reads each back as written. Each sector's content differs from its saved bytes (no pass of the
+' group has written it yet), each call returns SUCCESS, and every long reads back as written.
+' Then the two sectors just outside the spans are as they were (evaluateOutside()).
 '
 ' @local tag - the pass's tag
-' @local bNewFirst - sector 0's content differs from its saved bytes
-' @local wFirst - sector 0's write status
-' @local rFirst - its read-back status
-' @local diffFirst - the first long of it that differs, -1 for none
-' @local bNewLast - as bNewFirst, for the last sector
-' @local wLast - as wFirst, for the last sector
-' @local rLast - as rFirst, for the last sector
-' @local diffLast - as diffFirst, for the last sector
+' @local bMade - the sector's write was made
+' @local bNew - its content differs from its saved bytes
+' @local wStatus - its write status
+' @local rStatus - its read-back status
+' @local firstLong - the first long of it that differs, -1 for none
 
     utils.startTest(@"CMD24 writes sector 0 and the card's last sector, and CMD17 reads each back as written")
-    utils.setCheckCountPerTest(8)
+    utils.setCheckCountPerTest(SINGLE_CHECKS * 2 + 1)
     tag := edgeTag(PASS_SINGLE)
-    bNewFirst, wFirst, rFirst, diffFirst := singleWriteRead(0, tag)
-    bNewLast, wLast, rLast, diffLast := singleWriteRead(verifiedSectors - 1, tag)
-    utils.evaluateSubBool(bNewFirst, @"precondition: the content written to sector 0 differs from what it held", true)
-    utils.evaluateSubValue(wFirst, @"CMD24 of sector 0 returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValue(rFirst, @"CMD17 of sector 0 returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValue(diffFirst, @"sector 0 reads back as written (first long that differs, -1 for none)", -1)
-    utils.evaluateSubBool(bNewLast, @"precondition: the content written to the last sector differs from what it held", true)
-    utils.evaluateSubValue(wLast, @"CMD24 of the last sector returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValue(rLast, @"CMD17 of the last sector returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValue(diffLast, @"the last sector reads back as written (first long that differs, -1 for none)", -1)
+    bMade, bNew, wStatus, rStatus, firstLong := singleWriteRead(0, tag)
+    if bMade
+        utils.evaluateSubBool(bNew, @"precondition: the content written to sector 0 differs from its saved bytes, what it held before the group's first write", true)
+        utils.evaluateSubValue(wStatus, @"CMD24 of sector 0 returns SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(rStatus, @"CMD17 of sector 0 returns SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(firstLong, @"sector 0 reads back as written (first long that differs, -1 for none, -2 not read)", -1)
+    else
+        failWedged(SINGLE_CHECKS)
+    bMade, bNew, wStatus, rStatus, firstLong := singleWriteRead(verifiedSectors - 1, tag)
+    if bMade
+        utils.evaluateSubBool(bNew, @"precondition: the content written to the last sector differs from its saved bytes, what it held before the group's first write", true)
+        utils.evaluateSubValue(wStatus, @"CMD24 of the last sector returns SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(rStatus, @"CMD17 of the last sector returns SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(firstLong, @"the last sector reads back as written (first long that differs, -1 for none, -2 not read)", -1)
+    else
+        failWedged(SINGLE_CHECKS)
+    evaluateOutside()
     utils.showSubTestResults()
 
-PRI testEdgeRuns(bEnd) | run, start, count, tag, idx, nSame, wStatus, nWritten, failPath, cmd13, nReadFail, nWrong, rStatus, firstLong
+PRI writeRunTagged(start, count, tag) : nSame, wStatus, nWritten, failPath, cmd13 | idx
+' Fill multi_buf with a pass's content for a run, count the sectors whose content would not be new
+' to them, and write the run by CMD25. The caller makes this only while the card is not wedged.
+'
+' @param start - the run's first sector
+' @param count - its sectors, 1 to EDGE_END
+' @param tag - the pass's tag
+' @returns nSame - sectors whose new content equals what they last held (lastHeldInto())
+' @returns wStatus - writeSectorsRaw()'s return
+' @returns nWritten - lastRawSectorCount() after it
+' @returns failPath - getLastCMD25FailPath() after it
+' @returns cmd13 - getLastCMD13() after it: the last CMD13 answer, R1 high byte, status low
+' @local idx - the sector of the run
+
+    nSame := 0
+    repeat idx from 0 to count - 1
+        fillEdge(@multi_buf + idx * BLOCK_BYTES, start + idx, tag, false)
+        ifnot isNewContent(@multi_buf + idx * BLOCK_BYTES, start + idx)
+            nSame++
+    wStatus := sd.writeSectorsRaw(start, count, @multi_buf)
+    nWritten := sd.lastRawSectorCount()
+    failPath := sd.getLastCMD25FailPath()
+    cmd13 := sd.getLastCMD13()
+    noteWedge(wStatus)
+    if wStatus <> sd.E_CARD_WEDGED
+        repeat idx from 0 to count - 1
+            markWritten(start + idx, tag)
+
+PRI readBackRun(start, count, tag) : nReadFail, nWrong | idx, rStatus, firstLong
+' Read every sector of a run back by CMD17 (readBackEdge()) and count those that did not read
+' and those that read otherwise than the pass wrote. A sector not read because the card is
+' wedged counts as a failed read.
+'
+' @param start - the run's first sector
+' @param count - its sectors
+' @param tag - the pass's tag
+' @returns nReadFail - read-backs that did not return SUCCESS
+' @returns nWrong - sectors that read back otherwise than written
+' @local idx - the sector of the run
+' @local rStatus - a read-back's return
+' @local firstLong - the first long of it that differs, -1 for none
+
+    nReadFail := 0
+    nWrong := 0
+    repeat idx from 0 to count - 1
+        rStatus, firstLong := readBackEdge(start + idx, tag)
+        if rStatus <> sd.SUCCESS
+            nReadFail++
+        elseif firstLong <> -1
+            nWrong++
+
+PRI testEdgeRuns(bEnd) | run, start, count, tag, nSame, wStatus, nWritten, failPath, cmd13, nReadFail, nWrong
 ' CMD25 (writeSectorsRaw()) writes two runs at one end of the card, EDGE_SHORT sectors and then
 ' the whole span (EDGE_START from sector 0, or EDGE_END ending on the last sector, the length of
 ' SD_format_card's clear of the card's last sectors), and CMD17 reads every sector of each run
-' back. For each run: every sector's content is new to it, the write returns SUCCESS,
-' lastRawSectorCount() names every sector of the run, every read-back returns SUCCESS and every
-' sector reads back as written. The run's own line, printed before its checks, gives the CMD25
-' failure path and the last CMD13 answer the driver recorded.
+' back. For each run: every sector's content differs from what it last held, the write returns
+' SUCCESS, lastRawSectorCount() names every sector of the run, getLastCMD25FailPath() reads 0,
+' every read-back returns SUCCESS, every sector reads back as written, and the two sectors just
+' outside the spans are as they were (evaluateOutside()). The run's own line, printed before its
+' checks, gives the failure path and the last CMD13 answer. Then the other end's short run is
+' re-read: the sectors the group last wrote at the other end hold what it wrote, so no write here
+' reached them.
 '
 ' @param bEnd - FALSE for the runs from sector 0, TRUE for the runs that end on the last sector
 ' @local run - RUN_SHORT or RUN_SPAN
 ' @local start - the run's first sector
 ' @local count - its sectors
 ' @local tag - its pass's tag
-' @local idx - the sector of the run
-' @local nSame - sectors whose new content equals their saved bytes
+' @local nSame - sectors whose new content equals what they last held
 ' @local wStatus - writeSectorsRaw()'s return
 ' @local nWritten - lastRawSectorCount() after it
 ' @local failPath - getLastCMD25FailPath() after it
-' @local cmd13 - getLastCMD13Error() after it
+' @local cmd13 - getLastCMD13() after it
 ' @local nReadFail - read-backs that did not return SUCCESS
 ' @local nWrong - sectors that read back otherwise than written
-' @local rStatus - a read-back's return
-' @local firstLong - the first long of it that differs, -1 for none
 
     if bEnd
         utils.startTest(@"CMD25 runs that end on the card's last sector (2 and 33 sectors) are written whole, and CMD17 reads every sector back as written")
     else
         utils.startTest(@"CMD25 runs that start at sector 0 (2 and 31 sectors) are written whole, and CMD17 reads every sector back as written")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(RUN_CHECKS * WRITE_RUNS + 1)
     repeat run from RUN_SHORT to WRITE_RUNS - 1
         if run == RUN_SHORT
             count := EDGE_SHORT
@@ -3003,81 +3300,194 @@ PRI testEdgeRuns(bEnd) | run, start, count, tag, idx, nSame, wStatus, nWritten, 
         else
             start := 0
             tag := edgeTag(run == RUN_SHORT ? PASS_START_SHORT : PASS_START_LONG)
-        nSame := 0
-        repeat idx from 0 to count - 1
-            fillEdge(@multi_buf + idx * BLOCK_BYTES, start + idx, tag, false)
-            if utils.bytesEqual(@multi_buf + idx * BLOCK_BYTES, edgeSaved(start + idx), BLOCK_BYTES)
-                nSame++
-        wStatus := sd.writeSectorsRaw(start, count, @multi_buf)
-        nWritten := sd.lastRawSectorCount()
-        failPath := sd.getLastCMD25FailPath()
-        cmd13 := sd.getLastCMD13Error()
-        nReadFail := 0
-        nWrong := 0
-        repeat idx from 0 to count - 1
-            rStatus, firstLong := readBackEdge(start + idx, tag)
-            if rStatus <> sd.SUCCESS
-                nReadFail++
-            elseif firstLong <> -1
-                nWrong++
-        utils.noteValues8(@"  CMD25 of %u sectors from %u: status %d, lastRawSectorCount() %u, CMD25 failure path %d, last CMD13 error %w; CMD17 read-backs: %u failed, %u differ", count, start, wStatus, nWritten, failPath, cmd13, nReadFail, nWrong)
-        utils.evaluateSubValue(nSame, @"precondition: every sector's new content differs from what it held (sectors whose content equals it)", 0)
-        utils.evaluateSubValue(wStatus, @"the CMD25 run returns SUCCESS", sd.SUCCESS)
-        utils.evaluateSubValue(nWritten, @"lastRawSectorCount() names every sector of the run", count)
-        utils.evaluateSubValue(nReadFail, @"every CMD17 read-back of the run returns SUCCESS (reads that did not)", 0)
-        utils.evaluateSubValue(nWrong, @"every sector of the run reads back as written (sectors that differ)", 0)
+        if edgeWedged
+            failWedged(RUN_CHECKS)
+        else
+            nSame, wStatus, nWritten, failPath, cmd13 := writeRunTagged(start, count, tag)
+            nReadFail, nWrong := readBackRun(start, count, tag)
+            utils.noteValues8(@"  CMD25 of %u sectors from %u: status %d, lastRawSectorCount() %u, CMD25 failure path %d, last CMD13 %w; CMD17 read-backs: %u failed, %u differ", count, start, wStatus, nWritten, failPath, cmd13, nReadFail, nWrong)
+            utils.evaluateSubValue(nSame, @"precondition: every sector's new content differs from what it last held, its saved bytes or the last pass's content (sectors whose content equals it)", 0)
+            utils.evaluateSubValue(wStatus, @"the CMD25 run returns SUCCESS", sd.SUCCESS)
+            utils.evaluateSubValue(nWritten, @"lastRawSectorCount() names every sector of the run", count)
+            utils.evaluateSubValue(failPath, @"getLastCMD25FailPath() reads 0, no failure", CMD25_PATH_NONE)
+            utils.evaluateSubValue(nReadFail, @"every CMD17 read-back of the run returns SUCCESS (reads that did not)", 0)
+            utils.evaluateSubValue(nWrong, @"every sector of the run reads back as written (sectors that differ)", 0)
+            evaluateOutside()
+    if edgeWedged
+        failWedged(1)
+    elseif bEnd
+        utils.evaluateSubValue(changedSinceLast(0, EDGE_SHORT), @"sectors 0 and 1, re-read after these runs, hold what the group last wrote to them (sectors changed or unread)", 0)
+    else
+        utils.evaluateSubValue(changedSinceLast(verifiedSectors - EDGE_SHORT, EDGE_SHORT), @"the card's last two sectors, re-read after these runs, hold what the group last left in them (sectors changed or unread)", 0)
     utils.showSubTestResults()
 
-PRI testEdgeReads(bPath23, bSupported) | bForced, tag, slot, nWriteFail, run, start, count, idx, status, bUsed, nWrong
+PRI forgedCase(which) : start, r1, status, expStatus, expPath
+' The run and the forged CMD13 answer of one forged-reply case, and what the write must return
+'
+' @param which - FORGE_TOLERATED to FORGE_IDLE
+' @returns start - the run's first sector: EDGE_SHORT sectors ending on the last sector, or for
+'                  FORGE_NOT_END ending one sector before it
+' @returns r1 - the R1 the forged CMD13 answer reports
+' @returns status - the status byte it reports
+' @returns expStatus - what writeSectorsRaw() must return
+' @returns expPath - what getLastCMD25FailPath() must read after it
+
+    start := verifiedSectors - EDGE_SHORT
+    r1 := R1_PARAMETER
+    status := ST_OUT_OF_RANGE
+    expStatus := sd.E_IO_ERROR
+    expPath := CMD25_PATH_CMD13
+    case which
+        FORGE_TOLERATED:
+            expStatus := sd.SUCCESS
+            expPath := CMD25_PATH_NONE
+        FORGE_NOT_END:
+            start := verifiedSectors - EDGE_SHORT - 1
+        FORGE_LOCKED:
+            status := ST_OUT_OF_RANGE | ST_CARD_LOCKED
+        FORGE_NO_PARAM:
+            r1 := 0
+        FORGE_IDLE:
+            r1 := R1_PARAMETER | R1_IDLE
+
+PRI testEdgeForged() | which, start, r1, st, expStatus, expPath, tag, nSame, wStatus, nWritten, failPath, cmd13, nForged, state, nReadFail, nWrong
+' The driver reads one CMD13 answer after a CMD25, R1 $40 (parameter error) with status $80 (out
+' of range) and no other bit, as the card's address counter past its end, but only after a run
+' that ends on the card's last sector, every block accepted and the $FD stop complete; every other
+' answer that reports an error is path 7 (getLastCMD25FailPath(), E_IO_ERROR). Five real CMD25
+' writes of EDGE_SHORT sectors inside the saved end span, each of new tagged content and each
+' followed by one forged CMD13 answer (debugForceCMD13Response(), with setForceCmd13() so the
+' check is made on any card; clearTestErrors() first and after, so nothing stays armed):
+'   - $40/$80 after a run ending on the last sector: SUCCESS, every sector counted, path 0, and
+'     the card left CS_READY (getCardRecovery());
+'   - $40/$80 after a run ending one sector before it; $40/$81, $00/$80 and $41/$80 after a run
+'     ending on it: E_IO_ERROR, every sector counted, path 7.
+' In each, getTestErrorCount() reads 1, so the forged answer was the write's own CMD13, and CMD17
+' reads every sector of the run back as written (the blocks reached the card; only the answer is
+' forged). A path-7 write leaves the card CS_UNKNOWN by design: the line printed after it says so,
+' and the read-back's ladder brings it back, the hook already disarmed so the ladder's own CMD13
+' is the card's. The two sectors just outside the spans are checked after each case.
+'
+' @local which - the case, FORGE_TOLERATED to FORGE_IDLE
+' @local start - its run's first sector
+' @local r1 - the forged R1
+' @local st - the forged status byte
+' @local expStatus - what the write must return
+' @local expPath - what the failure path must read
+' @local tag - the case's pass tag
+' @local nSame - sectors whose new content equals what they last held
+' @local wStatus - writeSectorsRaw()'s return
+' @local nWritten - lastRawSectorCount() after it
+' @local failPath - getLastCMD25FailPath() after it
+' @local cmd13 - getLastCMD13() after it
+' @local nForged - getTestErrorCount() after it
+' @local state - the card's state after it (getCardRecovery())
+' @local nReadFail - read-backs that did not return SUCCESS
+' @local nWrong - sectors that read back otherwise than written
+
+    utils.startTest(@"CMD25 runs at the card's end with a forged CMD13 answer: $40/$80 after a run ending on the last sector stands, every other error answer is path 7")
+    utils.setCheckCountPerTest(TOLERATED_CHECKS + FORGED_CHECKS * (FORGED_CASES - 1))
+    repeat which from FORGE_TOLERATED to FORGED_CASES - 1
+        start, r1, st, expStatus, expPath := forgedCase(which)
+        if edgeWedged
+            failWedged(which == FORGE_TOLERATED ? TOLERATED_CHECKS : FORGED_CHECKS)
+        else
+            tag := edgeTag(PASS_FORGED + which)
+            sd.clearTestErrors()
+            sd.setForceCmd13(TRUE)                                              ' the check is made on a card whose CMD13 is flagged unreliable too
+            sd.debugForceCMD13Response(r1, st, 1)
+            nSame, wStatus, nWritten, failPath, cmd13 := writeRunTagged(start, EDGE_SHORT, tag)
+            nForged := sd.getTestErrorCount()
+            state, _, _, _, _, _, _ := sd.getCardRecovery()
+            sd.clearTestErrors()                                                ' disarms the hook and the CMD13 override before any other call
+            utils.noteValues10(@"  forged CMD13 %b/%b, CMD25 of %u from %u: status %d, count %u, path %d, last CMD13 %w, forged used %u, card state %d", r1, st, EDGE_SHORT, start, wStatus, nWritten, failPath, cmd13, nForged, state)
+            if state == sd.CS_UNKNOWN
+                utils.note(@"  the card is CS_UNKNOWN after this path-7 write, by design: the read-back's ladder runs first, with the forged answer already disarmed")
+            nReadFail, nWrong := readBackRun(start, EDGE_SHORT, tag)
+            utils.noteValues2(@"  its CMD17 read-backs: %u failed, %u differ", nReadFail, nWrong)
+            utils.evaluateSubValue(nSame, @"precondition: every sector's new content differs from what it last held, the content of the group's last pass there (sectors whose content equals it)", 0)
+            utils.evaluateSubValue(wStatus, @"the forged-answer CMD25 returns what the driver documents for its answer and where the run ends", expStatus)
+            utils.evaluateSubValue(nWritten, @"lastRawSectorCount() names every sector of the run", EDGE_SHORT)
+            utils.evaluateSubValue(failPath, @"getLastCMD25FailPath() reads 0 for the tolerated answer, 7 for every other", expPath)
+            utils.evaluateSubValue(nForged, @"the forged answer was the write's own CMD13 (getTestErrorCount())", 1)
+            if which == FORGE_TOLERATED
+                utils.evaluateSubValue(state, @"the tolerated answer leaves the card CS_READY (getCardRecovery())", sd.CS_READY)
+            utils.evaluateSubValue(nReadFail + nWrong, @"every sector of the run reads back as written by CMD17 (sectors that failed or differ)", 0)
+            evaluateOutside()
+    utils.showSubTestResults()
+
+PRI testEdgeReads(bPath23) | bForced, tag, slot, lba, st, nWriteFail, nSame, run, start, count, idx, pGuard, status, bUsed, bGuardOk, nWrong
 ' CMD18 (readSectorsRaw()) by one of its two paths reads runs at both ends of the card: EDGE_SHORT
 ' sectors and EDGE_START from sector 0, EDGE_SHORT and EDGE_END ending on the last sector. CMD24
-' first writes all EDGE_SECTORS with a pass's content, so every sector the reads deliver is known
-' and of this run. Each read's buffer is filled with the complement of what it should hold, and
-' an overrun probe follows the run. For each run: the read returns SUCCESS, it took this test's
-' path (getLastCMD23Used() TRUE for the CMD23 path, 0 for the CMD12 path), and every sector holds
-' what CMD24 wrote.
+' first writes all EDGE_SECTORS with a pass's content of this test's own (each CMD18 test has its
+' own pass, so neither can pass on the other's content), each new to its sector, so every sector
+' the reads deliver is known and of this run; then the two sectors outside the spans are checked.
+' Each read's buffer is filled with the complement of what it should hold, and an overrun probe
+' follows the run (multi_buf_guard itself for the EDGE_END run). For each run: the read returns
+' SUCCESS, it took this test's path (getLastCMD23Used() TRUE for the CMD23 path, 0 for the CMD12
+' path), every sector holds what CMD24 wrote, and the overrun probe is whole.
 '
-' The CMD12 path runs on every card. On a card the driver found taking CMD23 (getCmd23Supported())
-' the path is forced off for these reads (setCmd23SupportOverride(CMD23_PATH_OFF)), and the CMD12
-' path's test clears the override (CMD23_PATH_PROBE) at its one exit, before the restore. The
-' CMD23 path runs only where the driver found CMD23, and is NOT RUN for cmd23 elsewhere: it is
-' never forced on, because a card without CMD23 then streams until CMD12, which shows nothing of
-' the CMD23 path's addressing.
+' The CMD12 path runs on every card. On a card the init found taking CMD23 (cmd23AtInit) the path
+' is forced off for these reads (setCmd23SupportOverride(CMD23_PATH_OFF)), and the CMD12 path's
+' test clears the override (CMD23_PATH_PROBE) at its one exit, before the restore. The CMD23 path
+' runs only where the init found CMD23, and is NOT RUN for cmd23 elsewhere: it is never forced on,
+' because a card without CMD23 then streams until CMD12, which shows nothing of the CMD23 path's
+' addressing.
 '
 ' @param bPath23 - TRUE for the CMD23 path's test, FALSE for the CMD12 path's
-' @param bSupported - getCmd23Supported() before the reads
 ' @local bForced - the CMD12 path is forced on a card that takes CMD23
 ' @local tag - the pass's tag
 ' @local slot - the slot of a sector CMD24 writes
-' @local nWriteFail - CMD24 writes that did not return SUCCESS
+' @local lba - its sector
+' @local st - its write's return
+' @local nWriteFail - CMD24 writes that did not return SUCCESS or were not made
+' @local nSame - sectors whose new content equals what they last held
 ' @local run - which of the four runs, READ_START_SHORT to READ_END_SPAN
 ' @local start - its first sector
 ' @local count - its sectors
 ' @local idx - the sector of the run
+' @local pGuard - the overrun probe after the run
 ' @local status - readSectorsRaw()'s return
 ' @local bUsed - getLastCMD23Used() after it
+' @local bGuardOk - the overrun probe was whole after it
 ' @local nWrong - sectors of the run that differ from what CMD24 wrote
 
     if bPath23
         utils.startTest(@"CMD18 by the CMD23 path reads runs from sector 0 and runs ending on the card's last sector as CMD24 wrote them")
     else
         utils.startTest(@"CMD18 by the CMD12 path reads runs from sector 0 and runs ending on the card's last sector as CMD24 wrote them")
-    if bPath23 AND NOT bSupported
-        utils.recordNotRunFor(utils.NEEDS_CMD23, @"card has no CMD23: getCmd23Supported() is FALSE, so the driver reads by the CMD12 path and the CMD23 path is not exercised on this card")
+    if bPath23 AND NOT cmd23AtInit
+        utils.recordNotRunFor(utils.NEEDS_CMD23, @"card has no CMD23: getCmd23Supported() read FALSE after init, so the driver reads by the CMD12 path and the CMD23 path is not exercised on this card")
     else
-        bForced := bSupported AND NOT bPath23
+        utils.setCheckCountPerTest(FIXTURE_CHECKS + READ_RUN_CHECKS * READ_RUNS)
+        bForced := cmd23AtInit AND NOT bPath23
         if bForced
             sd.setCmd23SupportOverride(CMD23_PATH_OFF)
-            utils.note(@"  the card takes CMD23 (getCmd23Supported() TRUE): the CMD12 path is forced for these reads (setCmd23SupportOverride(-1)), and the override is cleared after them")
-        utils.setCheckCountPerTest(13)
-        tag := edgeTag(PASS_READS)
-        nWriteFail := 0
-        repeat slot from 0 to EDGE_SECTORS - 1
-            fillEdge(@multi_buf, edgeLba(slot), tag, false)
-            if sd.writeSectorRaw(edgeLba(slot), @multi_buf) <> sd.SUCCESS
-                nWriteFail++
-        utils.noteValues2(@"  CMD24 of the %u sectors the reads are held to: %u writes did not return SUCCESS", EDGE_SECTORS, nWriteFail)
-        utils.evaluateSubValue(nWriteFail, @"the CMD24 writes the reads are held to return SUCCESS (writes that did not)", 0)
+            utils.note(@"  the card takes CMD23 (getCmd23Supported() TRUE after init): the CMD12 path is forced for these reads (setCmd23SupportOverride(-1)), and the override is cleared after them")
+        tag := edgeTag(bPath23 ? PASS_READS_CMD23 : PASS_READS_CMD12)
+        if edgeWedged
+            failWedged(FIXTURE_CHECKS)
+        else
+            nWriteFail := 0
+            nSame := 0
+            repeat slot from 0 to EDGE_SECTORS - 1
+                lba := edgeLba(slot)
+                if edgeWedged
+                    nWriteFail++
+                else
+                    fillEdge(@multi_buf, lba, tag, false)
+                    ifnot isNewContent(@multi_buf, lba)
+                        nSame++
+                    st := sd.writeSectorRaw(lba, @multi_buf)
+                    noteWedge(st)
+                    if st <> sd.SUCCESS
+                        nWriteFail++
+                    if st <> sd.E_CARD_WEDGED
+                        markWritten(lba, tag)
+            utils.noteValues3(@"  CMD24 of the %u sectors the reads are held to: %u writes did not return SUCCESS or were not made, %u sectors' content not new", EDGE_SECTORS, nWriteFail, nSame)
+            utils.evaluateSubValue(nSame, @"precondition: every sector's new content differs from what it last held, the content of the group's last pass there (sectors whose content equals it)", 0)
+            utils.evaluateSubValue(nWriteFail, @"the CMD24 writes the reads are held to return SUCCESS (writes that did not, or were not made)", 0)
+            evaluateOutside()
         repeat run from READ_START_SHORT to READ_RUNS - 1
             if run == READ_START_SHORT OR run == READ_END_SHORT
                 count := EDGE_SHORT
@@ -3089,34 +3499,50 @@ PRI testEdgeReads(bPath23, bSupported) | bForced, tag, slot, nWriteFail, run, st
                 start := 0
             else
                 start := verifiedSectors - count
-            repeat idx from 0 to count - 1
-                fillEdge(@multi_buf + idx * BLOCK_BYTES, start + idx, tag, true)
-            utils.initGuard(@multi_buf + count * BLOCK_BYTES)                   ' overrun probe: the 16 bytes right after the sectors this read may fill (multi_buf_guard for EDGE_END)
-            status := sd.readSectorsRaw(start, count, @multi_buf)
-            bUsed := sd.getLastCMD23Used()
-            utils.checkGuard(@multi_buf + count * BLOCK_BYTES, @"multi_buf overrun probe (a CMD18 run at the card's edge)")
-            nWrong := 0
-            repeat idx from 0 to count - 1
-                if edgeDiffers(@multi_buf + idx * BLOCK_BYTES, start + idx, tag) <> -1
-                    nWrong++
-            utils.noteValues5(@"  CMD18 of %u sectors from %u: status %d, CMD23 path %d (getLastCMD23Used()), %u sectors differ from what CMD24 wrote", count, start, status, bUsed, nWrong)
-            utils.evaluateSubValue(status, @"the CMD18 run returns SUCCESS", sd.SUCCESS)
-            utils.evaluateSubBool(bUsed, @"it took this test's path (getLastCMD23Used() TRUE for the CMD23 path, FALSE for the CMD12 path)", bPath23)
-            utils.evaluateSubValue(nWrong, @"every sector of the run holds what CMD24 wrote (sectors that differ)", 0)
+            if edgeWedged
+                failWedged(READ_RUN_CHECKS)
+            else
+                repeat idx from 0 to count - 1
+                    fillEdge(@multi_buf + idx * BLOCK_BYTES, start + idx, tag, true)
+                if count == EDGE_END
+                    pGuard := @multi_buf_guard                                  ' the buffer's own guard, named, not found by where the VAR places it
+                else
+                    pGuard := @multi_buf + count * BLOCK_BYTES                  ' overrun probe: the 16 bytes right after the sectors this read may fill
+                utils.initGuard(pGuard)
+                status := sd.readSectorsRaw(start, count, @multi_buf)
+                bUsed := sd.getLastCMD23Used()
+                bGuardOk := utils.checkGuard(pGuard, @"multi_buf overrun probe (a CMD18 run at the card's edge)")
+                noteWedge(status)
+                nWrong := 0
+                repeat idx from 0 to count - 1
+                    if edgeDiffers(@multi_buf + idx * BLOCK_BYTES, start + idx, tag) <> -1
+                        nWrong++
+                utils.noteValues6(@"  CMD18 of %u sectors from %u: status %d, CMD23 path %d (getLastCMD23Used()), %u sectors differ from what CMD24 wrote, overrun probe whole %d", count, start, status, bUsed, nWrong, bGuardOk)
+                utils.evaluateSubValue(status, @"the CMD18 run returns SUCCESS", sd.SUCCESS)
+                utils.evaluateSubBool(bUsed, @"it took this test's path (getLastCMD23Used() TRUE for the CMD23 path, 0 for the CMD12 path)", bPath23)
+                utils.evaluateSubValue(nWrong, @"every sector of the run holds what CMD24 wrote (sectors that differ)", 0)
+                utils.evaluateSubBool(bGuardOk, @"the 16 bytes after the run's sectors in multi_buf are whole: the read wrote no more than the run", true)
     ifnot bPath23
         sd.setCmd23SupportOverride(CMD23_PATH_PROBE)                            ' every CMD12-path run clears it, forced or not, so the restore and every later read follow the probe
     utils.showSubTestResults()
 
-PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bWedged, nWriteFail, nReadFail, nOwed, cell
+PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bWedged, bSrcChanged, nWriteFail, nReadFail, nSrcChanged, nOwed, cell, pOut
 ' Put the card's first EDGE_START and last EDGE_END sectors back as saved, sector 0 first. Each is
 ' written by CMD24 (never CMD25, which testEdgeRuns() may just have found failing) and read back by
 ' CMD17 into read_buf, filled first with the complement of the saved bytes so a read that delivers
 ' nothing cannot match; one that does not read back as saved is written once more (EDGE_TRIES
-' writes in all). A sector that reads back as saved prints its RESTORED line. After an
-' E_CARD_WEDGED no further call is made: each would run the recovery ladder again. A sector left
-' unrestored keeps the record printEdgeRecords() printed before the first write, and the run says
-' how to put it back (the file header). Every write and every read-back is held to SUCCESS, and
-' every sector to its saved bytes.
+' writes in all). A sector that reads back as saved prints its RESTORED line. It runs whatever
+' edgeWedged says, so a wedged card is given this one more chance; within it, after an
+' E_CARD_WEDGED no further call is made: each would run the recovery ladder again.
+'
+' THE SOURCE IS HELD TO THE RECORD. Before each write the slot is hashed again and compared with
+' savedHash, the hash of the bytes its RESTORE lines printed. A slot that no longer matches (a
+' transfer that wrote past its buffer could reach edge_saved) is not written, prints "RESTORE SOURCE
+' CHANGED lba=<n>" and no RESTORED line, and stays owed: its printed lines are the truth.
+'
+' A sector left unrestored keeps the record printEdgeRecords() printed before the group's first
+' write, and the run says how to put it back (the file header). Every write and every read-back is
+' held to SUCCESS, every saved slot to its record and every sector to its saved bytes.
 '
 ' @local slot - the slot of edge_saved
 ' @local lba - its sector
@@ -3126,25 +3552,33 @@ PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bW
 ' @local rStatus - the last read-back's return, 0 when none was made
 ' @local bMatch - the read-back equals the saved bytes
 ' @local bWedged - the card is wedged; nothing more is sent
+' @local bSrcChanged - the slot's bytes no longer match its record
 ' @local nWriteFail - restore writes that did not return SUCCESS
 ' @local nReadFail - restore read-backs that did not return SUCCESS
+' @local nSrcChanged - slots whose bytes no longer match their record
 ' @local nOwed - sectors not read back as saved
 ' @local cell - the long of read_buf being filled
+' @local pOut - where the next character of the source-changed line goes
 
     utils.startTest(@"The card's first 31 and last 33 sectors are put back as saved: CMD24 writes each, CMD17 reads it back")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     nWriteFail := 0
     nReadFail := 0
+    nSrcChanged := 0
     nOwed := 0
     bWedged := false
     repeat slot from 0 to EDGE_SECTORS - 1
         lba := edgeLba(slot)
         pSaved := @edge_saved + slot * BLOCK_BYTES
         bMatch := false
+        bSrcChanged := false
         wStatus := 0
         rStatus := 0
         repeat attempt from 1 to EDGE_TRIES
             if bWedged
+                quit
+            if hashBlock(pSaved) <> savedHash[slot]
+                bSrcChanged := true
                 quit
             wStatus := sd.writeSectorRaw(lba, pSaved)
             rStatus := 0
@@ -3168,11 +3602,20 @@ PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bW
                 quit
         if bMatch
             printRestored(lba)
+        elseif bSrcChanged
+            nSrcChanged++
+            nOwed++
+            pOut := putText(@restoreLine, @"RESTORE SOURCE CHANGED lba=")
+            pOut := putDecimal(pOut, lba)
+            BYTE[pOut] := 0
+            utils.note(@restoreLine)
+            utils.note(@"  the saved bytes of the sector above no longer match its RESTORE lines, so nothing is written to it: it stays owed, and its RESTORE lines put it back")
         else
             nOwed++
             utils.noteValues3(@"  RESTORE OWED: sector %u was not read back as saved (last write %d, last read-back %d; 0 for a call not made); its RESTORE lines above hold its saved bytes", lba, wStatus, rStatus)
     if nOwed > 0
         utils.noteValue(@"  %u SECTORS OWED: their RESTORE lines above put them back (the steps are in this suite's header, THE CARD'S FIRST AND LAST SECTORS)", nOwed)
+    utils.evaluateSubValue(nSrcChanged, @"every saved sector still matches the RESTORE lines printed for it (sectors whose saved bytes changed)", 0)
     utils.evaluateSubValue(nWriteFail, @"every restore write (CMD24) returns SUCCESS (writes that did not)", 0)
     utils.evaluateSubValue(nReadFail, @"every restore read-back (CMD17) returns SUCCESS (reads that did not)", 0)
     utils.evaluateSubValue(nOwed, @"every sector reads back as saved (sectors still owed)", 0)

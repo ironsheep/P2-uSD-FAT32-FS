@@ -57,6 +57,10 @@
 #   the same way.
 #   rt_unjudged and rr_unjudged (kind=log) are rv_unjudged_phrase after run_test.sh's scan and on the
 #   sweep's row; unjudged_lines (kind=final) are the sweep's UNJUDGED_LINES ('|' separated).
+#   silence_flag=<text> (kind=log): the content of the flag file run_test.sh's monitor writes ("" for none).
+#   It goes through rv_silence_decide with pnut_exit as the terminal's own status, and the decision's
+#   exit is what the rest of the steps judge. silence_stopped and silence_withdrawn (true | false) and
+#   silence_withdrawn_line (the count of WITHDRAWN lines the decision appended to the log) are compared.
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
@@ -93,7 +97,7 @@ while [[ $# -gt 0 ]]; do
         --fixtures) FIXTURES="$2"; shift 2 ;;
         --run-test) RUN_TEST="$2"; shift 2 ;;
         --no-prove) PROVE=false; shift ;;
-        -h|--help)  sed -n '2,61p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,/^$/p' "$0"; exit 0 ;;     # the header, to its first blank line
         *)          echo "check_runner_verdicts: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -161,6 +165,19 @@ check_one() (
                 cp "$FIXTURES/$logname" "$tmp"
             fi
         fi
+        # silence_flag=<text>: the content of the flag file the monitor wrote ("" for none) is put
+        # through rv_silence_decide with pnut_exit as the terminal's own status, as run_test.sh does
+        # after copying the log; the exit the rest of the steps see is the decision's, and a stop is
+        # recorded in the log as run_test.sh records it.
+        sil_stopped=""; sil_withdrawn=""
+        if flagtext="$(get_key "$exp" silence_flag)"; then
+            rv_silence_decide "$flagtext" "$pnut" "$tmp"
+            sil_stopped="$RV_SILENCE_STOPPED"; sil_withdrawn="$RV_SILENCE_WITHDRAWN"
+            pnut="$RV_SILENCE_EXIT"
+            if [[ "$RV_SILENCE_STOPPED" == true ]]; then
+                rv_record_silence "$tmp" "${RV_SILENCE_SILENT:-0}" "${RV_SILENCE_LIMIT:-0}"
+            fi
+        fi
         rv_scan_markers "$tmp"
         RV_HANG_SIG=""; RV_HANG_SRC=""
         if [[ -n "$tmp" ]]; then
@@ -176,9 +193,14 @@ check_one() (
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
-            local pnut tmp=""
+            local pnut tmp="" sil_stopped sil_withdrawn flagtext
             run_as_run_test
             want rt_exit "$RV_EXIT"
+            if has_key "$exp" silence_flag; then
+                want silence_stopped "$sil_stopped"
+                want silence_withdrawn "$sil_withdrawn"
+                want silence_withdrawn_line "$(grep -ac 'run_test.sh SILENCE FLAG WITHDRAWN: ' "$tmp")"
+            fi
             want rt_exit2_cause "${RV_EXIT2_CAUSE:-}"
             want rt_markers "$RV_ERR_COUNT"
             want rt_hang "$RV_HANG_SIG"
@@ -216,7 +238,7 @@ check_one() (
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
-            local pnut tmp="" compared
+            local pnut tmp="" compared sil_stopped sil_withdrawn flagtext
             run_as_run_test
             if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
             want compare "$compared"
@@ -541,7 +563,7 @@ prove_one() {
     # NOT RUN changes no exit code, so the flip above cannot reach it: each NOT RUN key the
     # fixture states is changed in turn as well, and each change must be caught.
     local nr_key nr_value nr_tried=0 nr_missed=""
-    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines rt_unjudged rr_unjudged unjudged_lines; do
+    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines rt_unjudged rr_unjudged unjudged_lines silence_stopped silence_withdrawn silence_withdrawn_line; do
         nr_value="$(get_key "$exp" "$nr_key")" || continue
         nr_tried=$((nr_tried + 1))
         case "$nr_key" in

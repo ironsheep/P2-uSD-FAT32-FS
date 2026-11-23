@@ -252,8 +252,14 @@ FATs; the capacity check utility is the tool for that.
 
 ## Failure reports
 
-Every failure line carries the driver's status code and name. A failed write adds the driver's write diagnostic
-(`getWriteDiag()`), and a failed multi-sector write adds how many sectors the card took. `E_CARD_WEDGED` adds the
+Every failure line carries the driver's status code and name. A failed single-sector write adds the driver's
+record of that write (`getWriteDiag()`): a `DIAG:` line with its result code, R1, data response and sector. A failed
+multi-sector write adds how many sectors the card took, then the driver's record of that write: `CMD25 fail path <n>:`
+with the path's name, `sectors written: <n>`, and `failing sector: <lba>` (or `none recorded`; on the two paths where
+the card accepted the block but the driver did not count it, the line adds `(accepted by the card, not counted)`).
+When the driver refused the call before any transfer (`E_CARD_WEDGED`, `E_NOT_MOUNTED` or `E_ASYNC_BUSY`, or a record
+that does not match the sectors the call took), those three lines are replaced by
+`no multi-block write record: the driver refused the call before the transfer`. `E_CARD_WEDGED` adds the
 instruction to power cycle the card (not to reseat it). A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
 failure the utility says what the card is left holding:
 
