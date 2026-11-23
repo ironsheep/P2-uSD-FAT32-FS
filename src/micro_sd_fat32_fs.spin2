@@ -3679,12 +3679,14 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written | status
 '' names the cluster after the one taken (cluster 2 after the volume's last). An allocation
 '' that fails leaves the hint as it was: E_DISK_FULL, a FAT sector that could not be read, and
 '' a write that failed, including one that fails after the new cell reached FAT1 (that cluster
-'' stays marked in use and no chain reaches it: a leaked cluster, left for fsck, and the hint
-'' still does not name the cluster after it). A directory growth that is refused puts the hint
+'' stays marked in use, and the hint still does not name the cluster after it; when the new cell
+'' is all that landed no chain reaches it, a leaked cluster left for fsck, and when the link
+'' reached FAT1 and only its FAT2 copy failed, FAT1's chain reaches it and the two FATs differ,
+'' also left for fsck). A directory growth that is refused puts the hint
 '' back to what it was before the call, even when its cluster was allocated and then undone
 '' or left lost. A failure after a successful allocation (a later data or entry write) does
 '' not move the hint back. The hint is the driver's own value; the card's FSInfo sector
-'' receives it at sync() and unmount(). A directory that grows in newDirectory(), createFileNew(),
+'' receives it at sync(), at unmount() and at the idle flush. A directory that grows in newDirectory(), createFileNew(),
 '' createFileContiguous(), moveFile() or setVolumeLabel() follows the same rule: its new
 '' cluster is the first free one after its last. createFileContiguous() takes the file's own
 '' clusters differently: the first run of free clusters long enough, scanning from cluster 2
@@ -4103,7 +4105,8 @@ PUB readDirectory(entry) : pEntry | status
 '' @param entry - Entry index to read (0-based)
 '' @returns pEntry - Pointer to the calling cog's own 32-byte copy of the entry on success, 0
 ''                   if entry doesn't exist or on error (E_FILE_NOT_FOUND past the last entry;
-''                   E_BAD_CHAIN when the walk meets a link the volume cannot have; the failing
+''                   E_BAD_CHAIN when the walk meets a link the volume cannot have, or a chain
+''                   that links back on itself or is longer than a directory can be; the failing
 ''                   read's own code when a directory sector cannot be read;
 ''                   E_NOT_MOUNTED with no volume mounted; E_ASYNC_BUSY when the calling cog's
 ''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
@@ -4577,9 +4580,9 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 '' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. To change clkfreq, call
 '' unmount() first, change clkfreq with no driver call in between, then call mount(). The SPI
 '' clock is set from the system clock when mount() starts the card, so until then the bus
-'' would run at the old setting's rate for the new clock; unmount() writes the volume's state
-'' (FAT[1], and FSInfo if its count changed), so it must run before the change, at the rate the
-'' card was set up for. The driver cannot see the change itself, so the clock counts at the
+'' would run at the old setting's rate for the new clock; unmount() can write the volume's state
+'' (FAT[1] when the session wrote anything or found damage, and FSInfo when its count or hint
+'' changed), so it must run before the change, at the rate the card was set up for. The driver cannot see the change itself, so the clock counts at the
 '' old rate until the worker notices it, which is at the next driver call (that mount()), or
 '' with no call at the idle worker's next timed wake (about
 '' IDLE_WAKE_MS later, longer after a decrease). A lower clock leaves the clock slow by up to
@@ -9758,7 +9761,8 @@ PUB testIdleGapMs(ms)
 '' queue test and before its wait, with TF_IDLE_GAP set: the window in which an append's wake
 '' must not be lost. The hook is taken only by an idle pass that has run the timed duties this
 '' pass, owes no flush and has its clock settled; a pass that does not meet all three leaves the
-'' hook armed for a later one, so the wait after the gap has its full IDLE_WAKE_MS ahead of it.
+'' hook armed for a later one. The next timed wake stays IDLE_WAKE_MS after that pass's duties, so
+'' the wait after the gap is IDLE_WAKE_MS less the gap.
 '' The pause starts by clearing the hook (it never repeats), sets TF_IDLE_GAP for its whole length
 '' and clears it after. An append made inside the pause is queued and is served after it. The
 '' setter does not wake the worker: the gap comes at the first qualifying pass, which a worker
@@ -9818,7 +9822,7 @@ PUB testClkWritePauseMs(ms)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, the next clockSet() (the worker's write of the clock,
 '' which setDate() and a mount that gives the session the default date both run) pauses ms inside
 '' that write: after it has written the day and the second of the day and cleared the fraction, and
-'' before it writes the anchor or marks the clock running. The hook is cleared when the pause starts.
+'' before it writes the anchor or marks the clock running. The hook is cleared when the pause ends.
 '' A request queued meanwhile, getDate() among them, waits for the whole write, as it waits for any
 '' command. A negative or zero ms pauses for nothing.
 ''
@@ -10820,7 +10824,7 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
       ' The gap sits immediately before the wait, after this pass's duties, flush and straddle, so
       ' the deadline idleDelta() computes is taken after the gap and an append that lands inside
       ' it is latched in the attention flag before the wait begins.
-      if test_idle_gap_ms                               ' armed only on a pass that has just run the timed duties, with no flush owed and the clock settled: the wait below then has its full IDLE_WAKE_MS ahead of it
+      if test_idle_gap_ms                               ' armed only on a pass that has just run the timed duties, with no flush owed and the clock settled: the wait below is then IDLE_WAKE_MS from those duties, less the gap
         if bDuty
           if flush_done
             if tb_settled

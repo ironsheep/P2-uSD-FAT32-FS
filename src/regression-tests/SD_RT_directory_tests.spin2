@@ -312,7 +312,8 @@ CON
      D_NDFORGSUB     = 48
      D_E5DIR         = 49
      D_HINTMV        = 50
-     DIR_COUNT       = 51
+     D_HINTMV2       = 51
+     DIR_COUNT       = 52
      DATA_FILE_COUNT = 4                                ' the files dataFile() lists
 
 ' Raw sector access for the oracle, the card registers for the card's identity, the working-
@@ -563,8 +564,10 @@ DAT { names }
     dpE5dir         BYTE    "/", $E5, "DIR", 0              ' a first character of $E5 ...
     dsE5dir         BYTE    $05, "DIR       "              ' ... is stored as $05 (fatgen103 p.23)
     nmE5dir         BYTE    $E5, "DIR", 0                  ' the same name, relative
-    dpHintmv        BYTE    "/HINTMV", 0                    ' the directory made and deleted to move the next-free hint
+    dpHintmv        BYTE    "/HINTMV", 0                    ' the first directory made and deleted to move the next-free hint
     dsHintmv        BYTE    "HINTMV     "
+    dpHintmv2       BYTE    "/HINTMV2", 0                   ' the second, so the hint lands two past the cluster a growth takes
+    dsHintmv2       BYTE    "HINTMV2    "
 
     ' Files: the name, then the 11 stored bytes
     nmWit           BYTE    "CWDWIT.TXT", 0
@@ -3998,8 +4001,9 @@ PRI beginState(dirClus) : bOk | status, idx, copyIdx
 ' Take the before-state a call is judged against, after a sync() so nothing is left for the idle
 ' flush but FSInfo, which the snapshot does not hold: FSInfo's count and hint; the directory's
 ' chain; the clusters a call can take by the allocator's rule, from the raw FAT1 alone, as the
-' allocator reads it: the first free one at the next-free hint, where a new chain starts, the first free one after the directory's
-' last cluster, where a growth starts, and the first free one after that, where a new directory
+' allocator reads it: the first free one at the next-free hint, where a new chain starts, the
+' first free one after the directory's last cluster, where a growth starts, and the first free one
+' after that, where a new directory
 ' made after a growth starts; the FAT sectors holding those cells and the directory's last cell,
 ' and each FAT's first sector, in both FATs; the directory's first free slot, its sector copied;
 ' the growth that slot calls for and the cluster a newDirectory() there takes; and the snapshot.
@@ -4413,16 +4417,22 @@ PRI growthFixture(idx, fill) : bOk, clus
         bOk := enterIdx(idx)
 
 PRI moveHintOff(idx) : bOk
-' Move the driver's next-free hint off the cluster after the fixture directory's last, so that a
-' refused growth that puts the hint back can be told from one that leaves it where the growth
-' moved it, and from one that puts back the moved value. A directory made after the fixture takes
-' the cluster the hint names, which is that one, and leaves the hint one past it; deleting the
-' directory frees the cluster and does not move the hint. The fixture is entered again.
+' Move the driver's next-free hint two clusters past the one after the fixture directory's last,
+' so that a refused growth that puts the hint back can be told from one that leaves it where the
+' growth moved it (the cluster after the directory's last), from one that puts back the moved
+' value, and from one whose allocation landed before the refusal (the cluster after the one the
+' growth took). Two directories made after the fixture take the two clusters the hint names in
+' turn, and leave the hint one past the second; deleting both frees their clusters and does not
+' move the hint. The growth then takes the first of them again. The fixture is entered again.
 '
 ' @param idx - The fixture directory, one cluster long
-' @returns bOk - TRUE when the decoy directory was made and deleted and the fixture is the working directory
+' @returns bOk - TRUE when both decoy directories were made and deleted and the fixture is the working directory
 
     bOk, _ := makeDir(D_HINTMV)
+    if bOk
+        bOk, _ := makeDir(D_HINTMV2)
+    if bOk
+        bOk := sd.deleteFile(dirPath(D_HINTMV2)) == sd.SUCCESS
     if bOk
         bOk := sd.deleteFile(dirPath(D_HINTMV)) == sd.SUCCESS
     if bOk
@@ -4430,11 +4440,15 @@ PRI moveHintOff(idx) : bOk
 
 PRI hintMovedOrFail() : bOk
 ' Whether the before-state's next-free hint is a data cluster other than the one after the
-' directory's last cluster, scored as one named setup failure when it is not.
+' directory's last cluster and the one after that, scored as one named setup failure when it is
+' not.
 '
 ' @returns bOk - TRUE when it is
 
-    bOk := utils.requireSetup(map.isDataCluster(fsiHintBefore) AND fsiHintBefore <> lastClusBefore + 1, @"SETUP: the next-free hint names a data cluster other than the one after the directory's last, so a growth that leaves the hint moved or puts back the moved value shows (raw)")
+    bOk := map.isDataCluster(fsiHintBefore)
+    if bOk
+        bOk := fsiHintBefore <> lastClusBefore + 1 AND fsiHintBefore <> lastClusBefore + 2
+    bOk := utils.requireSetup(bOk, @"SETUP: the next-free hint names a data cluster two or more past the one after the directory's last, so a growth that moves, restores wrongly or allocates shows (raw)")
 
 PRI fillCluster(clus, bFirst, bKeepLast) : bOk | spc, secIdx, ofs, sector, dotClus, dotDotClus, status
 ' Fill a directory cluster raw with empty-file entries numbered one after another. The first
@@ -4906,6 +4920,8 @@ PRI dirInfo(idx) : pPath, pSfn, parent
             pPath, pSfn := @dpE5dir, @dsE5dir
         D_HINTMV:
             pPath, pSfn := @dpHintmv, @dsHintmv
+        D_HINTMV2:
+            pPath, pSfn := @dpHintmv2, @dsHintmv2
         other:
             pPath, pSfn := @dpNmdir, @dsNmdir
 

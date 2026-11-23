@@ -1041,7 +1041,7 @@ The date/time stamps the driver writes into a directory entry, read straight fro
 | | A hold of more than one counter wrap loses no clock time | A file stamped right after it is within 2 s of this cog's count | A long command does not lose the clock |
 | | A FAT scan that holds the worker for more than one counter wrap loses no clock time | The scan made at least one whole-FAT pass; a stamp right after it stays within 2 s | Same, through the scan |
 
-The hold test reads the worker's queue block, so it is NOT RUN for the build (`NEEDS build`) in a build with `RT_USER_BUILD`; in any other build it is a fixed test.
+The hold test reads the worker's queue block, so it is NOT RUN for the build (`NEEDS build`) in a build with `RT_USER_BUILD`; in any other build it is a fixed test. Two tests depend on a time window, and each is NOT RUN for timing (`NEEDS timing`), never red, when the window is missed: the mount-default test, when more than 4 s pass from the mount to the close, and the odd-second test, when its set, create and close cross a second twice.
 
 #### SD_RT_clock_start_tests.spin2
 

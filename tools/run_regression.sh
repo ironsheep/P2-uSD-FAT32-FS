@@ -1520,7 +1520,7 @@ SUITES+=(
 # Layer 5: Basic file I/O
 SUITES+=(
     # The delete, rename and move silo, estimated, not yet measured. 600 s, the bench's cap on one
-    # call. About 55 tests, each one or two CRC snapshots (a sync(), FSInfo, the FATs' first and
+    # call. 69 tests, each one or two CRC snapshots (a sync(), FSInfo, the FATs' first and
     # last sectors and up to four directories' sectors, taken and read again: at 64 sectors per
     # cluster about 530 raw reads) and a directory or two made and removed, about 45,000 sector
     # transfers in all, 60 to 120 s; about twice that at 128 sectors per cluster. Besides that the

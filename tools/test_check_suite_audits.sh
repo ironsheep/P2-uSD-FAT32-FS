@@ -17,7 +17,10 @@
 #   pass        a project whose every file is CLEAN exits 0
 #   --sheet     a sheet naming a STALE suite exits 1; naming only CLEAN files exits 0; one naming an apparatus program;
 #               one naming nothing; an unreadable sheet exits 2; a suite named only below the first DONE or WITHDRAWN
-#               block is not judged; a suite brings the framework in; catalog_pass.sh brings in what its
+#               block is not judged; a suite brings the framework in;
+#               a SURVEY RUN block's suites are listed SURVEY and not judged, run through run_regression.sh only
+#               (run_test.sh or no runner fails), judged when also named outside the block, the block ending at
+#               the next heading of its level; smoke with run_test.sh anywhere on a line is refused; catalog_pass.sh brings in what its
 #               --list-binaries prints (exit 2 when that cannot be read) and run_apparatus.sh every apparatus program;
 #               a program brings in the objects it reaches through OBJ lines, transitively, the driver excepted
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
@@ -238,6 +241,40 @@ expect_eq    "sheet: smoke through run_test.sh alone is refused" "$RC" "1"
 printf 'step 1: `./run_regression.sh --only SD_RT_smoke_tests`\n' > "$W/sheet_smoke_runner.md"
 run_gate "$P1" --sheet "$W/sheet_smoke_runner.md"
 expect_lacks "sheet: smoke through run_regression.sh is not refused for it" "$OUT" "run_test.sh"
+
+# an option between run_test.sh and the smoke file does not get it past the gate, in a survey block or out of one
+printf 'step 1: `./run_test.sh -t 120 ../src/regression-tests/SD_RT_smoke_tests.spin2`\n' > "$W/sheet_smoke_option.md"
+run_gate "$P1" --sheet "$W/sheet_smoke_option.md"
+expect_eq    "sheet: smoke through run_test.sh with an option between is refused" "$RC" "1"
+expect_has   "sheet: and says why" "$OUT" "through run_test.sh"
+printf 'run SD_RT_aaa_tests\n\n#### Block S -- SURVEY RUN (evidence only)\n`./run_test.sh -t 120 SD_RT_smoke_tests.spin2`\n' > "$W/sheet_smoke_survey.md"
+run_gate "$P1" --sheet "$W/sheet_smoke_survey.md"
+expect_eq    "sheet: smoke through run_test.sh inside a survey block is refused too" "$RC" "1"
+
+# a survey block: its suites are evidence, listed SURVEY, never judged; they run through run_regression.sh only
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n\n#### Block S -- SURVEY RUN (evidence only), the next batch\n`./run_regression.sh --only SD_RT_fff_tests`\n' > "$W/sheet_survey.md"
+run_gate "$P1" --sheet "$W/sheet_survey.md"
+expect_eq    "survey: a NEVER suite in a survey block run through run_regression.sh does not fail the sheet" "$RC" "0"
+expect_line  "survey: it is listed as SURVEY with its audit state" "$OUT" SURVEY "SD_RT_fff_tests" "NEVER: no audit on record"
+expect_has   "survey: the verdict counts only the judged files" "$OUT" "RESULT: PASS -- all 2 CLEAN"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n\n#### Block S -- SURVEY RUN (evidence only)\n`./run_test.sh ../src/regression-tests/SD_RT_fff_tests.spin2`\n' > "$W/sheet_survey_rt.md"
+run_gate "$P1" --sheet "$W/sheet_survey_rt.md"
+expect_eq    "survey: a survey suite run through run_test.sh fails the sheet" "$RC" "1"
+expect_has   "survey: and says why" "$OUT" "through run_test.sh"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n\n#### Block S -- SURVEY RUN (evidence only)\nsuite SD_RT_fff_tests.spin2 goes last\n' > "$W/sheet_survey_norun.md"
+run_gate "$P1" --sheet "$W/sheet_survey_norun.md"
+expect_eq    "survey: a survey line naming a suite and no runner fails the sheet" "$RC" "1"
+expect_has   "survey: and says why" "$OUT" "names a suite and no runner"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_fff_tests.spin2\n\n#### Block S -- SURVEY RUN (evidence only)\n`./run_regression.sh --only SD_RT_fff_tests`\n' > "$W/sheet_survey_both.md"
+run_gate "$P1" --sheet "$W/sheet_survey_both.md"
+expect_eq    "survey: a suite also named outside the block is judged, and fails when not CLEAN" "$RC" "1"
+expect_line  "survey: it is judged as NEVER" "$OUT" NEVER "SD_RT_fff_tests" "no audit on record"
+expect_lacks "survey: and not listed as SURVEY" "$OUT" "SURVEY "
+printf '#### Block S -- SURVEY RUN (evidence only)\n`./run_regression.sh --only SD_RT_aaa_tests`\n#### Block T -- the next block\n`./run_regression.sh --only SD_RT_fff_tests`\n' > "$W/sheet_survey_end.md"
+run_gate "$P1" --sheet "$W/sheet_survey_end.md"
+expect_eq    "survey: a block ends at the next heading of its level, and what follows is judged" "$RC" "1"
+expect_line  "survey: the suite before it is SURVEY" "$OUT" SURVEY "SD_RT_aaa_tests" "CLEAN"
+expect_line  "survey: the suite after it is judged" "$OUT" NEVER "SD_RT_fff_tests" "no audit on record"
 
 # only the visit being sent is judged: a finished or withdrawn block below it is not
 printf 'run SD_RT_aaa_tests.spin2\n\n# DONE — an earlier crossing\nrun SD_RT_fff_tests.spin2\n' > "$W/sheet_done.md"

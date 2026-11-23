@@ -195,8 +195,9 @@
 '' disarming by 0. testClkWritePauseMs() holds setDate() for the time named, counted on this
 '' cog; during the pause a helper cog reads the clock's day and second of the day (plain reads
 '' of the worker's state) as the new date while this cog is still inside setDate(), and its own
-'' getDate() returns only after the pause, as the new date; it pauses once and 0 disarms it. The
-'' clock's anchor is not readable without a request, so that it is not yet written is not shown.
+'' getDate() returns only after the pause, as the new date; it pauses once and 0 disarms it.
+'' debugClockAnchor() returns the anchor's day, second, clocks and rate, but not the counter
+'' reading the anchor is taken against, so that the counter reading is not yet written is not shown.
 '' testAgeStopBeforeWrap() is shown on a setDate() that waits one whole counter wrap and a
 '' little over, behind a hold a helper cog posts: this cog stops publishing its wait's age
 '' 100 ms before the wrap, so the worker reads an age whose last sample, with its top bit set,
@@ -2906,20 +2907,23 @@ PRI hookName(hook) : pName
         other:
             pName := @"debugForceCMD13Response()"
 
-PRI hookControl(hook) : bEffect | settleStatus, readStatus, writeStatus, errCount, ladderBefore, ladderAfter, mismatchBefore, retryBefore, mismatches, retries, bIntact
+PRI hookControl(hook) : bEffect | settleStatus, bSettled, readStatus, writeStatus, errCount, ladderBefore, ladderAfter, mismatchBefore, retryBefore, mismatches, retries, bIntact
 ' The positive control of one hook of the residue test: the hook armed alone and not cleared, then a
 ' read and a write of the scratch sector, which holds this run's pattern. The hook acted when any
-' of what no armed hook can leave alone changed: a status that is not SUCCESS, a read that is not
-' the pattern (a short clock leaves the last half byte of a read behind on a card that does not
-' check the read's CRC), an injection counted, a recovery ladder run (a card made unknown, a
-' silent card, a stalled burst), a read CRC mismatch counted, or a write re-sent. A hook that does
-' nothing leaves all of them as they were. A plain read before the arming takes the recovery an
-' earlier control's effect may have left owing, so that is not counted against this hook; if that
-' read fails, nothing is concluded and the control fails.
+' of what no armed hook can leave alone changed, each seen by the caller and not reported by the
+' hook itself: a status that is not SUCCESS, a read that is not the pattern (a short clock leaves
+' the last half byte of a read behind on a card that does not check the read's CRC), a recovery
+' ladder run (a card made unknown, a silent card, a stalled burst), a read CRC mismatch counted,
+' or a write re-sent. The hook's own injection count is printed and is not counted as its effect.
+' A hook that does nothing leaves all of them as they were. Before the arming, the pattern is
+' written unarmed and read back, which takes the recovery an earlier control's effect may have left
+' owing and puts back a sector an earlier armed write may have damaged; if either fails or the read
+' returns anything else, nothing is concluded and the control fails.
 '
 ' @param hook - HOOK_STALL to HOOK_PRESELECT
-' @returns bEffect - TRUE when the settling read succeeded and the hook's effect showed
-' @local settleStatus - The plain read made before the arming
+' @returns bEffect - TRUE when the settling read returned the pattern and the hook's effect showed
+' @local settleStatus - The unarmed write of the pattern made before the arming, then its read back
+' @local bSettled - Both succeeded and the read returned the pattern
 ' @local readStatus - The read after the arming
 ' @local writeStatus - The write after it
 ' @local errCount - getTestErrorCount() after both
@@ -2932,7 +2936,14 @@ PRI hookControl(hook) : bEffect | settleStatus, readStatus, writeStatus, errCoun
 ' @local bIntact - The read returned the sector's pattern
 
     sd.clearTestErrors()
-    settleStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    settleStatus := sd.writeSectorRaw(scratchSec, @ioBuf)
+    bSettled := FALSE
+    if settleStatus == sd.SUCCESS
+        bytefill(@refBuf, $A5, SECTOR_BYTES)
+        settleStatus := sd.readSectorRaw(scratchSec, @refBuf)
+        if settleStatus == sd.SUCCESS
+            bSettled := utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_LANDED)
     mismatchBefore := sd.getCRCMismatchCount()
     retryBefore := sd.getWriteCRCRetryCount()
     _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
@@ -2949,8 +2960,8 @@ PRI hookControl(hook) : bEffect | settleStatus, readStatus, writeStatus, errCoun
     mismatches := sd.getCRCMismatchCount() - mismatchBefore
     retries := sd.getWriteCRCRetryCount() - retryBefore
     sd.clearTestErrors()
-    utils.noteValues7(@"  [control] %s armed alone: settling read %d, read %d (pattern %d), write %d, injections %u, ladder runs %d", hookName(hook), settleStatus, readStatus, bIntact, writeStatus, errCount, ladderAfter - ladderBefore)
-    bEffect := settleStatus == sd.SUCCESS AND (readStatus <> sd.SUCCESS OR NOT bIntact OR writeStatus <> sd.SUCCESS OR errCount > 0 OR ladderAfter <> ladderBefore OR mismatches > 0 OR retries > 0)
+    utils.noteValues7(@"  [control] %s armed alone: settling write and read %d, read %d (pattern %d), write %d, injections %u, ladder runs %d", hookName(hook), settleStatus, readStatus, bIntact, writeStatus, errCount, ladderAfter - ladderBefore)
+    bEffect := bSettled AND (readStatus <> sd.SUCCESS OR NOT bIntact OR writeStatus <> sd.SUCCESS OR ladderAfter <> ladderBefore OR mismatches > 0 OR retries > 0)
 
 PRI forcedReadErrorControl() : bOk | settleStatus, readStatus, errCount, bChecked
 ' The positive control of setTestForceReadError(5), armed alone: on a card whose read CRC is checked

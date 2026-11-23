@@ -25,6 +25,19 @@
 #                                              apparatus program is judged on the framework (isp_rt_*.spin2) too.
 #                                              A bench sheet must pass this
 #
+# The survey block (charter section 7.5, the certification batches: one survey run of the next batch's
+# uncertified suites comes last in a bench visit, and its reds are evidence, never a verdict). A heading line
+# matching "^#+ .*SURVEY RUN" opens one; it runs to the next heading of the same or a higher level, or to the
+# first "# DONE" or "# (WITHDRAWN". A suite named only inside a survey block is not judged CLEAN: it is listed as
+# "SURVEY <file> (<its audit state>)" and does not fail the sheet. Three rules hold for it:
+#   - every line of a survey block that names a suite runs it through run_regression.sh (the host card gate); a
+#     line naming a suite and run_test.sh, or a suite and no runner at all, fails the sheet
+#   - a suite named both in a survey block and outside one is judged as a certification suite (it must be CLEAN)
+#   - the framework and apparatus files are judged exactly as without a survey block (a survey block's suites
+#     bring in neither their framework nor their objects)
+# The smoke rule: a judged sheet line holding both run_test.sh and SD_RT_smoke_tests, anywhere on the line, is
+# refused, in a survey block or out of one; the smoke suite runs only through run_regression.sh.
+#
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
 # It is a comment to the row parser, so a file is listed, as NEVER, before any audit of it exists. A
@@ -355,8 +368,25 @@ EOF
     printf '%s\n' "$all"
 }
 
+# report_survey <newline-separated repo-relative files>: each as "SURVEY <file> (<audit state>: <detail>)". A survey
+# suite is evidence only, so it is not counted and cannot fail the sheet (a ledger fault still does).
+report_survey() {
+    local f c s p n
+    [ -n "$1" ] || return 0
+    c=$N_CLEAN; s=$N_STALE; p=$N_PARTIAL; n=$N_NEVER
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        audit_state "$f"
+        printf 'SURVEY   %s  (%s: %s)\n' "$f" "$STATE" "$DETAIL"
+    done <<EOF
+$1
+EOF
+    N_CLEAN=$c; N_STALE=$s; N_PARTIAL=$p; N_NEVER=$n
+}
+
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed smoke_steps
+    local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
@@ -364,13 +394,39 @@ mode_sheet() {
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
     text=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet")
     # The smoke suite has a build (no register tier) with no gate on the target, and tools/run_test.sh has none: the
-    # card gate is tools/run_regression.sh's. A step whose command gives run_test.sh the smoke suite is refused.
-    smoke_steps=$(printf '%s\n' "$text" | grep -n -E 'run_test\.sh[[:space:]]+[^[:space:]|]*SD_RT_smoke_tests' || true)
+    # card gate is tools/run_regression.sh's. A line that holds both run_test.sh and the smoke suite is refused.
+    smoke_steps=$(printf '%s\n' "$text" | grep -n -E 'run_test\.sh.*SD_RT_smoke_tests|SD_RT_smoke_tests.*run_test\.sh' || true)
     if [ -n "$smoke_steps" ]; then
         echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke, or --flags <set>), which holds the card gate:" >&2
         printf '%s\n' "$smoke_steps" | sed 's/^/  sheet line /' >&2
         exit 1
     fi
+    # A survey block ("^#+ .*SURVEY RUN" heading, to the next heading of the same or a higher level) holds suites run
+    # for evidence only. Each line is marked S (inside one) or M (outside), and the two texts are split apart.
+    marked=$(printf '%s\n' "$text" | awk '
+        /^#+ / {
+            lvl = 0; while (substr($0, lvl + 1, 1) == "#") lvl++
+            if (insv && lvl <= svl) insv = 0
+            if (!insv && $0 ~ /^#+ .*SURVEY RUN/) { insv = 1; svl = lvl }
+        }
+        { print (insv ? "S " : "M ") $0 }')
+    survey_text=$(printf '%s\n' "$marked" | sed -n 's/^S //p')
+    main_text=$(printf '%s\n' "$marked" | sed -n 's/^M //p')
+    survey_bad=$(printf '%s\n' "$survey_text" | grep -E 'SD_RT_[A-Za-z0-9_]+_tests' | grep -F 'run_test.sh' || true)
+    if [ -n "$survey_bad" ]; then
+        echo "check_suite_audits: a survey block runs a suite through run_test.sh; every survey suite must run through run_regression.sh (the host card gate):" >&2
+        printf '%s\n' "$survey_bad" | sed 's/^/  survey line: /' >&2
+        exit 1
+    fi
+    survey_bad=$(printf '%s\n' "$survey_text" | grep -E 'SD_RT_[A-Za-z0-9_]+_tests' | grep -v -F 'run_regression.sh' || true)
+    if [ -n "$survey_bad" ]; then
+        echo "check_suite_audits: a survey block line names a suite and no runner; every survey suite must run through run_regression.sh (the host card gate):" >&2
+        printf '%s\n' "$survey_bad" | sed 's/^/  survey line: /' >&2
+        exit 1
+    fi
+    survey_toks=$(printf '%s\n' "$survey_text" | grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests' | sort -u)
+    # what is judged: everything outside survey blocks, and a survey block's non-suite names (apparatus, roster, runners)
+    text=$(printf '%s\n%s\n' "$main_text" "$(printf '%s\n' "$survey_text" | sed -E 's/SD_RT_[A-Za-z0-9_]+_tests//g')")
     files=""
     toks=$(printf '%s\n' "$text" | grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' | sort -u)
     while IFS= read -r tok; do
@@ -428,8 +484,21 @@ $SUITE_DIR/$(basename "$f")"
         done
     fi
     files=$(printf '%s\n' "$files" | grep . | sort -u)
+    # the survey-only suites: named in a survey block and nowhere that is judged
+    survey_files=""
+    while IFS= read -r tok; do
+        [ -n "$tok" ] || continue
+        if ! printf '%s\n' "$files" | grep -qxF -- "$SUITE_DIR/$tok.spin2"; then
+            survey_files="$survey_files
+$SUITE_DIR/$tok.spin2"
+        fi
+    done <<EOF
+$survey_toks
+EOF
+    survey_files=$(printf '%s\n' "$survey_files" | grep . || true)
     if [ -z "$files" ]; then
         echo "sheet $sheet names no regression suite, no apparatus program and no roster file"
+        report_survey "$survey_files"
         print_counts
         finish
     fi
@@ -440,6 +509,7 @@ $SUITE_DIR/$(basename "$f")"
     done <<EOF
 $files
 EOF
+    report_survey "$survey_files"
     print_counts
     finish
 }
