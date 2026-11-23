@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 08 NOV 2026
+''   Updated.... 22 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -18,10 +18,16 @@
 ''   - checkCMD6Support(), cross-checked against the SCR's SD_SPEC field
 ''   - checkHighSpeedCapability(), and its refusal with no worker running
 ''   - readSwitchStatusRaw(): the CMD6 status block, its high-speed support bit against
-''     checkHighSpeedCapability(), E_BAD_RESPONSE on an SD_SPEC 0 card
-''   - attemptHighSpeed(): its three outcomes, its refusal with no worker running, and the
-''     error it reports when the card cannot be asked
-''   - setHighSpeedNegotiation() / highSpeedNegotiation()
+''     checkHighSpeedCapability(), and E_BAD_RESPONSE when the card refuses CMD6 with an error R1
+''     (the real refusal of an SD_SPEC 0 card where one is in the socket, and a forced one in a
+''     build with the fault-injection hooks)
+''   - attemptHighSpeed(): its three outcomes, its refusal with no worker running, and, in a
+''     build with the fault-injection hooks, the error it reports when the card cannot be asked,
+''     when the baseline read fails, when the 50 MHz verify read fails and when it differs from
+''     the baseline. The failure of the CMD6 switch itself is not tested: no hook fails the switch
+''     without failing the query that precedes it
+''   - setHighSpeedNegotiation() / highSpeedNegotiation(), and, with the hooks, that HS_NEVER
+''     does not ask the card
 ''   - setSPISpeed(getSPIFrequency()) keeps the rate and the half-period, at every rung visited
 ''   - debugGetCurrentHp() / debugGetTxAlignDelay() / debugGetEffectiveTxAlignDelay()
 ''   - debugSetTxPadRuleEnabled() / debugSetOverspeedAllowed()   [SD_INCLUDE_INSTRUMENT]
@@ -111,6 +117,8 @@ CON
      POS_RESTORE         = 1024
      POS_NO_ASK          = 1536
      POS_MISMATCH        = 2048
+     POS_BASELINE_FAIL   = 2560
+     POS_VERIFY_FAIL     = 3072
 
      ' Speeds the tests ask for
      SPEED_STANDARD      = 25_000_000       ' the SD SPI-mode default-speed ceiling
@@ -163,8 +171,8 @@ CON
 
 
 ' Enable speed and register features, DEBUG getters and the INSTRUMENT knobs for the TX pad
-' rule, RAW reads and writes for the scratch sector, and the fault-injection hook the
-' could-not-ask limb of attemptHighSpeed() uses
+' rule, RAW reads and writes for the scratch sector, and the fault-injection hooks the
+' fault-path tests use
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_SPEED
 #define SD_INCLUDE_REGISTERS
@@ -237,8 +245,7 @@ hpProbe         LONG    7, 6, 5, 4, 14
 
 ' The losing residue measured at each of those half-periods, as literals: the table headed
 ' "hp    measured losing residue" in the comment of the driver's PRI effectiveTxAlignDelay()
-' (micro_sd_fat32_fs.spin2 lines 18230-18235: hp 4 -> 2, 5 -> 4, 6 -> 0, 7 -> 1, 14 -> 8).
-' Measured, not computed from the driver's model of it.
+' (hp 4 -> 2, 5 -> 4, 6 -> 0, 7 -> 1, 14 -> 8). Measured, not computed from the driver's model of it.
 hpResidue       LONG    1, 0, 4, 2, 8
 
 ' CSD register buffer (16 bytes), SCR register buffer (8 bytes), CID register buffer (16 bytes)
@@ -268,37 +275,38 @@ bScratchOk      LONG    0
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: 27 in every build, the tests a build lacks the tier for
+  ' suite opens, a NOT RUN one included: 31 in every build, the tests a build lacks the tier for
   ' keeping their numbers (test 26, the CMD6 status block read, is card-dependent and so is not
-  ' in the fixed checks below; the closing test is 27). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' in the fixed checks below; the closing test is 31). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
   ' cardDependentTests, on a card whose scratch sector is chosen (a card where it is not fails
   ' its setup by name):
-  '   with no worker (6), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
+  '   with no worker (9), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
   '   checkCMD6Support() (4), the round trip after the HS attempt (3), the restored clock (2),
-  '   the round trip after the restore (4), the 25 MHz setting (2), the closing test (2) = 32;
-  '   with the fault-injection hooks, the could-not-ask attempt (7) and the two negotiation-setting
-  '   tests (7 and 9) = 23 more;
+  '   the refused unknown negotiation mode (7), the accepted setting and HS_NEVER (8),
+  '   the round trip after the restore (4), the 25 MHz setting (2), the closing test (2) = 50;
+  '   with the fault-injection hooks, the could-not-ask attempt (7), the refused CMD6 status read
+  '   (3) and HS_NEVER not asking the card (7) = 17 more;
   '   with the INSTRUMENT tier, the pad at every hp (10), hp 5 (3), the rule's switch (2), hp 7 (2)
   '   and the reported-rate round trip (20) = 37 more.
-  ' The numbers are a count of the source, to be confirmed by the first transcript of a run.
+  ' The numbers are a count of the source.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores(),
-  ' the same in every build: test 4 (isHighSpeedActive() at 25 MHz, one evaluateBool()) and test 17
-  ' (the 400 kHz setting, one evaluateSingleValue()); the other tests off the list score by
-  ' records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 27
+  ' the same in every build: test 4 (isHighSpeedActive() at the standard speed, one evaluateBool())
+  ' and test 17 (the 400 kHz setting, one evaluateSingleValue()); the other tests off the list
+  ' score by records, and the suite makes no bare recordPass() or recordFail() call.
+  EXPECT_TESTS         = 31
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 92
+  EXPECT_FIXED_CHECKS  = 104
 #else
-  EXPECT_FIXED_CHECKS  = 55
+  EXPECT_FIXED_CHECKS  = 67
 #endif
 #else
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 69
+  EXPECT_FIXED_CHECKS  = 87
 #else
-  EXPECT_FIXED_CHECKS  = 32
+  EXPECT_FIXED_CHECKS  = 50
 #endif
 #endif
 
@@ -310,17 +318,20 @@ DAT { suite declaration }
 '    2  The clock after init (a card the table holds, by its data-CRC kind; one single assertion): data-crc
 '    8  The high-speed capability query (2 checks on a card whose SCR says CMD6; else not asked, which
 '       scores one failing check or is NOT RUN): high-speed
-'    9  attemptHighSpeed() against isHighSpeedActive() (2 checks when it declined, 3 when it
-'       switched); it is never NOT RUN, and its entry names high-speed, the card answer that sets the count
+'    9  attemptHighSpeed() against isHighSpeedActive() (3 checks when it switched, 4 when it did not);
+'       it is never NOT RUN, and its entry names high-speed, the card answer that sets the count
 '   10  The card table's high-speed answers (2 checks, 1 on a card the table records as not switching,
 '       or NOT RUN): high-speed
 '   14  The corrupted verify read (a card the table records as switching): high-speed, and
 '       build in a build without the hooks
 '   20  Leaving high speed (a card the table holds a high-speed answer for): high-speed
+'   27  The failed baseline read (a card the table records as switching): high-speed, and
+'       build in a build without the hooks
+'   28  The failed 50 MHz verify read (the same): high-speed, and build in a build without the hooks
 ' and, in a build without SD_INCLUDE_TEST_HOOKS, which marks them NOT RUN for the build:
 '   13  The refused CMD55 of the high-speed query
-'   15  The refused unknown negotiation mode
-'   16  The accepted setting and HS_NEVER
+'   29  The refused CMD6 status read
+'   30  HS_NEVER not asking the card
 ' and, in a build without SD_INCLUDE_INSTRUMENT or ALL, which marks them NOT RUN for the build:
 '   21 to 25  The TX phase-cliff group and the reported-rate round trip
 ' and in every build:
@@ -329,24 +340,22 @@ DAT { suite declaration }
                 ALIGNL
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 0
 #endif
 #else
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 0
 #endif
 #endif
 
 CON { suite cog }
 
-  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
-  ' is the measurement, and a stack sized before anyone has measured one would report
-  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
-  ' full sweep has reported them -- never up from a guess.
+  ' Stack for the launched suite cog. The observer reports its high-water mark, and this size
+  ' is read from that report, never guessed.
   SUITE_STACK_LONGS = 1024
 
 DAT { suite cog }
@@ -380,12 +389,14 @@ PUB go() | suiteCog
     ' A test a build lacks the tier for cannot run there and declares nothing.
     utils.declareListedChecks(2, 0, 0, 1, 0)               ' the clock after init: one evaluateSingleValue() or evaluateBool()
     utils.declareListedChecks(8, 1, 2, 0, 0)               ' 2 when the SCR gates the query in; 1 for a failure scored in its place
-    utils.declareListedChecks(9, 2, 3, 0, 0)               ' 2 when the attempt declined, 3 when it switched
+    utils.declareListedChecks(9, 3, 4, 0, 0)               ' 4 when the attempt did not switch, 3 when it switched
     utils.declareListedChecks(10, 1, 2, 0, 0)              ' 2 on a card the table records as switching, 1 on one it records as not
     utils.declareListedChecks(20, 5, 5, 0, 0)
     utils.declareListedChecks(26, 1, 6, 0, 0)              ' the CMD6 status block: 1 when the SCR could not be read or says SD_SPEC 0, else 6
 #ifdef SPD_HOOKS
     utils.declareListedChecks(14, 9, 11, 0, 0)             ' the verify mismatch: 9, and 2 more when the scratch sector round trip runs
+    utils.declareListedChecks(27, 10, 12, 0, 0)            ' the failed baseline read: 10, and 2 more when the scratch sector round trip runs
+    utils.declareListedChecks(28, 10, 12, 0, 0)            ' the failed verify read: 10, and 2 more when the scratch sector round trip runs
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -427,7 +438,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsCap, hsResult, scrStatus, sdSpec, writeStatus, readStatus, bMatch, computedSpeed, errCode, padIdx, hpNow, padEff, cliff, padDist, cardIdx, expHighSpeed, rungHz, hpComputed
+PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsCap, hsResult, scrStatus, sdSpec, writeStatus, readStatus, bMatch, computedSpeed, errCode, padIdx, hpNow, padEff, cliff, padDist, cardIdx, expHighSpeed, rungHz, hpComputed, hzNow, tranSpeed
 '' Main entry point for speed API regression tests
 
     debug(" ")
@@ -479,7 +490,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' ======================================================================
     utils.startTestGroup(@"Always-Available Speed Info")
 
-    ' Test: getSPIFrequency() is the standard 25 MHz after card init, as the clock divider yields it.
+    ' Test: getSPIFrequency() is the standard-speed rung after card init, as the clock divider yields it.
     ' setSPISpeed() documents the rule: the half-period is rounded UP to whole system clocks, so the
     ' bus runs at or below the request, and getSPIFrequency() reports that rate rounded UP to the
     ' whole Hz (achievableHz()). A card that sends a dummy data CRC is the one the
@@ -489,7 +500,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' CRC the clock is any rung above 0 and at or below the standard one, and a clock above it
     ' fails. A card the table does not hold, or whose data-CRC kind it records as unknown, is NOT
     ' RUN (the test after it still holds that card's clock to a legal rung).
-    utils.startTest(@"getSPIFrequency() is the standard 25 MHz after card init")
+    utils.startTest(@"getSPIFrequency() is the standard-speed rung after card init")
     spiFreq := sd.getSPIFrequency()
     expectedHz := achievableHz(SPEED_STANDARD)
     debug[utils.CH_DETAIL]("   SPI frequency: ", udec(spiFreq), " Hz, standard speed at this sysclk: ", udec(expectedHz), " Hz")
@@ -519,15 +530,14 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     utils.evaluateSubBool(computedSpeed > 0 AND computedSpeed <= achievableHz(SPEED_STANDARD), @"clock above 0 and at or below the standard speed's rung", true)
     utils.showSubTestResults()
 
-    ' Test: isHighSpeedActive() false at standard 25 MHz
-    utils.startTest(@"isHighSpeedActive() false at 25 MHz")
+    ' Test: isHighSpeedActive() false at the standard speed
+    utils.startTest(@"isHighSpeedActive() false at the standard speed")
     hsActive := sd.isHighSpeedActive()
     debug[utils.CH_DETAIL]("   High-speed active: ", sdec_(hsActive))
-    utils.evaluateBool(hsActive, @"HS active at 25 MHz", false)
+    utils.evaluateBool(hsActive, @"HS active at the standard speed", false)
 
-    ' Test: setSPISpeed() changes frequency. 20 MHz is not a rate this clock divides into evenly,
-    ' so the half-period rounds up and the clock is the next one down; that value differs from the
-    ' standard speed the card started at, so a setter that did nothing cannot produce it.
+    ' Test: setSPISpeed() changes frequency. The 20 MHz rung is below the standard speed's, so a
+    ' setter that did nothing cannot produce it.
     utils.startTest(@"setSPISpeed() changes frequency")
     utils.setCheckCountPerTest(2)
     expectedHz := achievableHz(SPEED_20MHZ)
@@ -645,11 +655,11 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     hsActive := sd.isHighSpeedActive()
     debug[utils.CH_DETAIL]("   attemptHighSpeed: ", sdec_(hsResult), " isHSActive: ", sdec_(hsActive), " ERROR(): ", sdec_(errCode))
     debug[utils.CH_DETAIL]("   SPI freq before: ", udec_(spiFreq), " Hz, after: ", udec(sd.getSPIFrequency()), " Hz")
-    ' If attemptHighSpeed failed, isHighSpeedActive must be false
-    ' If attemptHighSpeed succeeded, the mode must read as active AND the clock must have risen.
+    ' If attemptHighSpeed failed, isHighSpeedActive must be false, and the card and the clock are
+    ' as the driver documents for the outcome. If it succeeded, the mode must read as active and
+    ' the clock must be the highest rung at or below 50 MHz.
     ' The mode check is the point of this test: isHighSpeedActive() reports the CARD's mode, not
-    ' a clock threshold, so it holds at every sysclk (high speed is 40_000_000 Hz at 320 MHz --
-    ' the old frequency-threshold implementation answered FALSE there while the mode was active).
+    ' a clock threshold, so it holds at every sysclk.
     if hsResult == false
       ' FALSE alone is ambiguous by the driver's own contract, and the contract has
       ' THREE outcomes, not two:
@@ -657,12 +667,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
       '   FALSE + SUCCESS     -> the card declined; it does not offer the feature
       '   FALSE + error code  -> the query, the switch, or the verification FAILED
       '
-      ' Asserting FALSE => SUCCESS unconditionally would model only the
-      ' first two and call the third a defect. The Amazon Basics 64GB shows why:
-      ' that card ADVERTISES CMD6 capability (the preceding test reads
-      ' hsCap TRUE with no error) but its switch fails -- behaviour its card record
-      ' documents. The driver returns FALSE + E_IO_ERROR exactly as documented and
-      ' rolls back cleanly, and that is not a failure.
+      ' Asserting FALSE => SUCCESS unconditionally would model only the first two and call the
+      ' third a defect.
       '
       ' The capability answer already in hand is what disambiguates: a card that
       ' said it CAN and then did not is a failure and must carry an error code; a
@@ -678,12 +684,22 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
       ' CMD6 support - call checkCMD6Support() first" -- and the test must honour it.
       ' Mirror the driver's gate: capable means BOTH answers, which is what makes a
       ' later refusal a genuine failure rather than a card that was never eligible.
-      utils.setCheckCountPerTest(2)
+      ' A decline leaves the clock where it was; a failed attempt leaves it no higher than the
+      ' standard speed's rung. Neither leaves the card in high-speed mode: its CSD's TRAN_SPEED
+      ' is not the high-speed value.
+      utils.setCheckCountPerTest(4)
+      hzNow := sd.getSPIFrequency()
+      tranSpeed := readTranSpeed()
       utils.evaluateSubBool(hsActive == false, @"HS inactive after failure", true)
       if cmd6Sup AND hsCap
         utils.evaluateSubBool(errCode <> sd.SUCCESS, @"capable card that did not switch reports an error", true)
       else
         utils.evaluateSubValue(errCode, @"card declined cleanly, no error", sd.SUCCESS)
+      if errCode == sd.SUCCESS
+        utils.evaluateSubValue(hzNow, @"clock left where it was by a decline (Hz)", spiFreq)
+      else
+        utils.evaluateSubBool(hzNow > 0 AND hzNow <= achievableHz(SPEED_STANDARD), @"clock not above the standard speed after a failed attempt", true)
+      utils.evaluateSubBool(tranSpeed >= 0 AND tranSpeed <> TRAN_SPEED_HIGH, @"the card is not left in high-speed mode (CSD TRAN_SPEED is not the high-speed value)", true)
     else
       ' Success means the card switched, which it does only after saying it can: the capability
       ' answer must be TRUE. The clock is exactly the highest rung at or below 50 MHz that this
@@ -718,9 +734,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     if bScratchOk
         utils.startTest(@"Data integrity after HS attempt")
         utils.setCheckCountPerTest(3)
-        ' NOT card-specific. Leaving high-speed mode by hand-setting the clock strands the card on
-        ' high-speed output timing, and every operation after it returns E_IO_ERROR: a failed raw
-        ' write or read here IS the failure this test exists to catch.
+        ' Not card-specific: setSPISpeed() has left high-speed mode, so a failed raw write or read
+        ' here is a failure of that exit.
         writeStatus, readStatus, bMatch := rawRoundTrip(POS_POST_HS)
         debug[utils.CH_DETAIL]("   post-HS round trip: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
         utils.evaluateSubValue(writeStatus, @"raw write status post-HS", sd.SUCCESS)
@@ -742,13 +757,12 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
 #ifdef SPD_HOOKS
     attemptCannotAsk(computedSpeed)
     attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx)
-    negotiationSetting(computedSpeed)
 #else
     utils.skipTestForBuild(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the card cannot be asked", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
     utils.skipTestForBuild(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the 50 MHz verify read differs from the baseline, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the verify read")
-    utils.skipTestForBuild(@"setHighSpeedNegotiation() refuses an unknown mode with E_INVALID_PARAM and keeps the setting", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, and this test is built in the same method as the test that arms a hook")
-    utils.skipTestForBuild(@"An accepted setHighSpeedNegotiation() leaves ERROR() alone, and HS_NEVER makes attemptHighSpeed() decline without asking", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
 #endif
+    negotiationRefused()
+    negotiationNever(computedSpeed)
 
     ' ======================================================================
     ' TEST GROUP: Speed Boundaries
@@ -802,11 +816,11 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' ======================================================================
     ' TEST GROUP: High-Speed Mode Exits
     ' ======================================================================
-    ' The CMD6 high-speed switch is STICKY at the card: a host
-    ' that leaves high speed without switching the card back strands the link and
-    ' every following operation fails with E_IO_ERROR. There are FOUR ways out of
-    ' high-speed mode: the three failure paths are covered elsewhere, setSPISpeed() is the exit
-    ' below, and unmount() is the exit a mounted session takes.
+    ' The CMD6 high-speed switch is sticky at the card: a host that leaves high speed without
+    ' switching the card back strands the link. The ways out of high-speed mode are the attempt's
+    ' fallbacks (a failed verify read and a verify mismatch, tested in the hook builds; a failed
+    ' switch has no hook that reaches it), setSPISpeed(), which is the exit below, and
+    ' unmount(), the exit a mounted session takes.
     utils.startTestGroup(@"High-Speed Mode Exits")
 
     ' Test: setSPISpeed() exits high-speed mode
@@ -893,8 +907,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
         utils.evaluateSubBool(padDist >= CLIFF_MIN_DISTANCE, @"pad >= 2 sysclks from the measured cliff (-1: no residue measured at this hp)", true)
     utils.showSubTestResults()
 
-    ' Test: hp=5 is the rung the defect lives on, and the rule MOVES the pad there.
-    ' Guards the specific regression: if this ever reports 4 again, the cliff is back.
+    ' Test: hp=5 is the rung the cliff sits on, and the rule moves the pad there: the effective
+    ' pad is not the configured 4.
     utils.startTest(@"hp=5 moves the pad off the configured default")
     rungHz := rateForHp(HP_CLIFF)
     sd.setSPISpeed(rungHz)
@@ -938,10 +952,27 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     utils.skipTestForBuild(@"setSPISpeed(getSPIFrequency()) keeps the rate and the half-period at every rung visited", @"SD_INCLUDE_INSTRUMENT", @"the build has no SD_INCLUDE_INSTRUMENT, the tier of the TX pad and overspeed knobs")
 #endif
 
-    ' Test: readSwitchStatusRaw() returns the card's CMD6 status block. It runs last of the numbered
-    ' tests before the closing one, so the tests above keep their numbers; it needs only the SCR's
+    ' Test: readSwitchStatusRaw() returns the card's CMD6 status block. It needs only the SCR's
     ' SD_SPEC, which the CMD6 support test read.
     switchStatusRead(computedSpeed, scrStatus, sdSpec)
+
+    ' ======================================================================
+    ' TEST GROUP: High-Speed Fault Paths
+    ' ======================================================================
+    ' The failures of the attempt's reads, a refused CMD6 status read and the HS_NEVER lock, each
+    ' with a fault injected where the build has the hooks.
+    utils.startTestGroup(@"High-Speed Fault Paths")
+#ifdef SPD_HOOKS
+    attemptBaselineReadFails(computedSpeed, expHighSpeed, cardIdx)
+    attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx)
+    switchStatusRefused(computedSpeed)
+    negotiationNeverNotAsked(computedSpeed)
+#else
+    utils.skipTestForBuild(@"attemptHighSpeed() returns the read's code, not a decline, when the baseline read fails, and sends no switch", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the baseline read")
+    utils.skipTestForBuild(@"attemptHighSpeed() returns the read's code, not a decline, when the 50 MHz verify read fails, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read")
+    utils.skipTestForBuild(@"readSwitchStatusRaw() returns E_BAD_RESPONSE when the card refuses CMD6 with an error R1", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD6")
+    utils.skipTestForBuild(@"HS_NEVER makes attemptHighSpeed() decline without asking the card", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
+#endif
 
     ' ======================================================================
     ' Cleanup and Summary
@@ -958,8 +989,10 @@ PRI reportedRateRoundTrip(computedSpeed) | rungIdx, request, hzBefore, hpBefore,
 ' The rungs are the init's clock, the 20 MHz, 400 kHz, 25 MHz and high-speed requests, and the
 ' TX phase-cliff rungs. A rate reported rounded DOWN, clkfreq / (2 * hp) truncated, fails this
 ' wherever 2 * hp does not divide clkfreq: requested back, it rounds the half-period up to
-' hp + 1. At 320 MHz that is hp 6 (26,666,666 Hz back to hp 7) and the 25 MHz rung (hp 7); the
-' 20 MHz rung (hp 8) and the 400 kHz rung (hp 400) divide exactly there. Runs with overspeed allowed; no I/O is done at any rung.
+' hp + 1. At 320 MHz those rungs are hp 6 (26,666,666 Hz back to hp 7), hp 7 (the 25 MHz request
+' and the init's clock) and hp 14; the 20 MHz rung (hp 8), the 400 kHz rung (hp 400), the
+' high-speed request's rung (hp 4) and hp 5 divide exactly there. Runs with overspeed allowed;
+' no I/O is done at any rung.
 '
 ' @param computedSpeed - The driver's own clock after card init; the clock is left there
 ' @local rungIdx - Which rung, 0 .. ROUND_TRIP_RUNGS - 1
@@ -1059,25 +1092,28 @@ PRI switchStatusRead(computedSpeed, scrStatus, sdSpec) | status, bCapable, capEr
 PRI noWorkerRefusals() | result
 ' One test: with no worker running, attemptHighSpeed(), checkHighSpeedCapability() and
 ' setSPISpeed() each report E_NOT_MOUNTED in ERROR(), and return FALSE, FALSE and 0. Before each
-' call a refused setHighSpeedNegotiation() leaves E_INVALID_PARAM in the slot, so the code read
-' afterwards is the call's own.
+' call a refused setHighSpeedNegotiation() leaves E_INVALID_PARAM in the slot, and that is
+' scored, so the code read afterwards is the call's own.
 '
 ' @local result - The call's return value
 
     utils.startTest(@"With no worker, attemptHighSpeed(), checkHighSpeedCapability() and setSPISpeed() report E_NOT_MOUNTED")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(9)
 
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before attemptHighSpeed() (precondition)", sd.E_INVALID_PARAM)
     result := sd.attemptHighSpeed()
     utils.evaluateSubBool(result, @"attemptHighSpeed() with no worker", false)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after attemptHighSpeed()", sd.E_NOT_MOUNTED)
 
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before checkHighSpeedCapability() (precondition)", sd.E_INVALID_PARAM)
     result := sd.checkHighSpeedCapability()
     utils.evaluateSubBool(result, @"checkHighSpeedCapability() with no worker", false)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after checkHighSpeedCapability()", sd.E_NOT_MOUNTED)
 
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before setSPISpeed() (precondition)", sd.E_INVALID_PARAM)
     result := sd.setSPISpeed(SPEED_20MHZ)
     utils.evaluateSubValue(result, @"setSPISpeed() with no worker returns 0 (not set)", 0)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after setSPISpeed()", sd.E_NOT_MOUNTED)
@@ -1121,12 +1157,12 @@ PRI attemptCannotAsk(computedSpeed) | spiFreq, hsResult, errCode, writeStatus, r
         utils.evaluateSubBool(bMatch, @"raw read returns what was written after the failed attempt", true)
     utils.showSubTestResults()
 
-PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, hzBefore, tranSpeed, writeStatus, readStatus, bMatch
+PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
 ' One test, on a card the card table records as switching to high speed: when the 50 MHz verify
 ' read comes back with a wrong long (setTestForceHighSpeedMismatch()), attemptHighSpeed() returns
 ' FALSE with E_IO_ERROR in ERROR() -- a corrupting link is not a card that said no -- leaves
-' high speed inactive, the clock back at exactly the rate it had before the attempt (the card's
-' own default-mode rate, never a fixed 25 MHz above a lower CSD ceiling) and the card in default speed
+' high speed inactive, the clock back at the card's own default-mode rate (setOptimalSpeed():
+' the CSD's TRAN_SPEED ceiling, capped at the standard 25 MHz) and the card in default speed
 ' mode (TRAN_SPEED $32), and the link then carries a raw round trip (only when the scratch sector
 ' was chosen). A second attempt, unarmed, switches the card: the mismatch left nothing behind.
 ' The clock is put back at the driver's own rate at the end.
@@ -1139,7 +1175,6 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
 ' @local hookCount - Verify reads the hook corrupted
 ' @local bActive - isHighSpeedActive() after the armed attempt
 ' @local hz - The clock after the armed attempt
-' @local hzBefore - The clock just before it, at the driver's own rate
 ' @local tranSpeed - The CSD's TRAN_SPEED after it
 ' @local writeStatus - The round trip's raw write status
 ' @local readStatus - The round trip's raw read status
@@ -1154,7 +1189,6 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
         return
     utils.setCheckCountPerTest(bScratchOk ? 11 : 9)
     sd.setSPISpeed(computedSpeed)
-    hzBefore := sd.getSPIFrequency()
     sd.clearTestErrors()
     sd.setTestForceHighSpeedMismatch(1)
     hsResult := sd.attemptHighSpeed()
@@ -1169,7 +1203,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
     utils.evaluateSubValue(errCode, @"ERROR(): the link did not carry the bytes", sd.E_IO_ERROR)
     utils.evaluateSubBool(bActive, @"high speed active", false)
-    utils.evaluateSubValue(hz, @"clock back at the rate it had before the attempt", hzBefore)
+    utils.evaluateSubValue(hz, @"clock back at the card's default-mode rate: its TRAN_SPEED ceiling, capped at the standard speed (Hz)", achievableHz(sd.getCardMaxSpeed() <# SPEED_STANDARD))
     utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card is back in default speed mode", TRAN_SPEED_DEFAULT)
     if bScratchOk
         writeStatus, readStatus, bMatch := rawRoundTrip(POS_MISMATCH)
@@ -1183,20 +1217,210 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     sd.setSPISpeed(computedSpeed)                                               ' leaves high-speed mode, as the exit test does
     utils.showSubTestResults()
 
-PRI negotiationSetting(computedSpeed) | status, spiFreq, hsResult, hookCount
-' Two tests of the high-speed negotiation setting. setHighSpeedNegotiation() refuses a mode
-' outside HS_AUTO..HS_NEVER with E_INVALID_PARAM and keeps the setting, and highSpeedNegotiation()
-' reads it back. A setting that is accepted does not write ERROR(): the code a refusal left is
-' still there. With HS_NEVER, attemptHighSpeed() returns FALSE with ERROR() SUCCESS and leaves the
-' clock alone, as a card that declines does, and it does not ask the card: a CMD55 refusal is
-' armed first, and the high-speed query begins with the SCR read's CMD55, so a driver that asked
-' would consume it (and report E_IO_ERROR). The setting ends at HS_AUTO.
+PRI attemptBaselineReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, readCalls, bActive, hz, hzBefore, tranSpeed, writeStatus, readStatus, bMatch
+' One test, on a card the card table records as switching to high speed: when the read that
+' captures the baseline sector fails (setTestFailReadAfter(1), after the caches are dropped so
+' the baseline is a card read), attemptHighSpeed() returns FALSE with the read's code,
+' E_CRC_ERROR, in ERROR() -- not the SUCCESS of a decline -- and sends no switch: high speed
+' stays inactive, the clock stays where it was and the card stays in default speed mode
+' (TRAN_SPEED $32). The link then carries a raw round trip (only when the scratch sector was
+' chosen), and a second attempt, unarmed, switches the card: the failure left nothing behind. The
+' clock is put back at the driver's own rate at the end.
+'
+' @param computedSpeed - The driver's own clock after card init
+' @param expHighSpeed - What the card table records for this card's high speed
+' @param cardIdx - The card's index in the table
+' @local hsResult - attemptHighSpeed()'s answer
+' @local errCode - ERROR() right after the armed attempt
+' @local hookCount - Reads the hook failed
+' @local readCalls - Card reads the attempt made
+' @local bActive - isHighSpeedActive() after the armed attempt
+' @local hz - The clock after the armed attempt
+' @local hzBefore - The clock just before it
+' @local tranSpeed - The CSD's TRAN_SPEED after it
+' @local writeStatus - The round trip's raw write status
+' @local readStatus - The round trip's raw read status
+' @local bMatch - The round trip read back what it wrote
+
+    utils.startTest(@"attemptHighSpeed() returns the read's code, not a decline, when the baseline read fails, and sends no switch")
+    if cards.isNo(expHighSpeed)
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches the baseline read")
+        return
+    elseif NOT cards.isYes(expHighSpeed)
+        recordHighSpeedUnknown(cardIdx)
+        return
+    utils.setCheckCountPerTest(bScratchOk ? 12 : 10)
+    sd.setSPISpeed(computedSpeed)
+    hzBefore := sd.getSPIFrequency()
+    sd.clearTestErrors()
+    sd.setTestInvalidateCaches()
+    sd.setTestFailReadAfter(1)                                                  ' the baseline is the attempt's first card read
+    hsResult := sd.attemptHighSpeed()
+    errCode := sd.ERROR()
+    hookCount := sd.getTestErrorCount()
+    readCalls := sd.getTestReadCallCount()
+    sd.clearTestErrors()
+    bActive := sd.isHighSpeedActive()
+    hz := sd.getSPIFrequency()
+    tranSpeed := readTranSpeed()
+    debug[utils.CH_DETAIL]("   attemptHighSpeed() with the baseline read failed: ", sdec_(hsResult), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s) in ", udec_(readCalls), " card read(s), clock ", udec_(hz), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed))
+    utils.evaluateSubValue(hookCount, @"the baseline read was failed once (precondition)", 1)
+    utils.evaluateSubValue(readCalls, @"the failed read was the attempt's first and only card read (precondition)", 1)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
+    utils.evaluateSubValue(errCode, @"ERROR(): the read's code", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(bActive, @"high speed active", false)
+    utils.evaluateSubValue(hz, @"clock unchanged by the failed attempt (Hz)", hzBefore)
+    utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card was never switched", TRAN_SPEED_DEFAULT)
+    if bScratchOk
+        writeStatus, readStatus, bMatch := rawRoundTrip(POS_BASELINE_FAIL)
+        debug[utils.CH_DETAIL]("   round trip after the failed baseline read: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+        utils.evaluateSubValue(writeStatus, @"raw write after the failed baseline read", sd.SUCCESS)
+        utils.evaluateSubBool(bMatch, @"raw read returns what was written after the failed baseline read", true)
+    hsResult := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsResult, @"an unarmed attempt after it switches the card", true)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after the unarmed attempt", true)
+    utils.evaluateSubValueHex(readTranSpeed(), @"CSD TRAN_SPEED while it is active", TRAN_SPEED_HIGH)
+    sd.setSPISpeed(computedSpeed)                                               ' leaves high-speed mode, as the exit test does
+    utils.showSubTestResults()
+
+PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, readCalls, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
+' One test, on a card the card table records as switching to high speed: when the 50 MHz verify
+' read fails (setTestFailReadAfter(2): the baseline is the attempt's first card read, the verify
+' read its second), attemptHighSpeed() returns FALSE with the read's code, E_CRC_ERROR, in
+' ERROR() -- not the SUCCESS of a decline -- leaves high speed inactive, the clock back at the
+' card's default-mode rate (setOptimalSpeed(): the CSD's TRAN_SPEED ceiling, capped at the
+' standard 25 MHz) and the card in default speed mode (TRAN_SPEED $32), and the link then
+' carries a raw round trip (only when the scratch sector was chosen). A second attempt, unarmed,
+' switches the card: the failure left nothing behind. The clock is put back at the driver's own
+' rate at the end.
+'
+' @param computedSpeed - The driver's own clock after card init
+' @param expHighSpeed - What the card table records for this card's high speed
+' @param cardIdx - The card's index in the table
+' @local hsResult - attemptHighSpeed()'s answer
+' @local errCode - ERROR() right after the armed attempt
+' @local hookCount - Reads the hook failed
+' @local readCalls - Card reads the attempt made
+' @local bActive - isHighSpeedActive() after the armed attempt
+' @local hz - The clock after the armed attempt
+' @local tranSpeed - The CSD's TRAN_SPEED after it
+' @local writeStatus - The round trip's raw write status
+' @local readStatus - The round trip's raw read status
+' @local bMatch - The round trip read back what it wrote
+
+    utils.startTest(@"attemptHighSpeed() returns the read's code, not a decline, when the 50 MHz verify read fails, and puts the card back in default speed mode")
+    if cards.isNo(expHighSpeed)
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches the verify read")
+        return
+    elseif NOT cards.isYes(expHighSpeed)
+        recordHighSpeedUnknown(cardIdx)
+        return
+    utils.setCheckCountPerTest(bScratchOk ? 12 : 10)
+    sd.setSPISpeed(computedSpeed)
+    sd.clearTestErrors()
+    sd.setTestInvalidateCaches()
+    sd.setTestFailReadAfter(2)
+    hsResult := sd.attemptHighSpeed()
+    errCode := sd.ERROR()
+    hookCount := sd.getTestErrorCount()
+    readCalls := sd.getTestReadCallCount()
+    sd.clearTestErrors()
+    bActive := sd.isHighSpeedActive()
+    hz := sd.getSPIFrequency()
+    tranSpeed := readTranSpeed()
+    debug[utils.CH_DETAIL]("   attemptHighSpeed() with the verify read failed: ", sdec_(hsResult), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s) in ", udec_(readCalls), " card read(s), clock ", udec_(hz), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed))
+    utils.evaluateSubValue(hookCount, @"the verify read was failed once (precondition)", 1)
+    utils.evaluateSubValue(readCalls, @"the failed read was the attempt's second card read (precondition)", 2)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
+    utils.evaluateSubValue(errCode, @"ERROR(): the read's code", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(bActive, @"high speed active", false)
+    utils.evaluateSubValue(hz, @"clock back at the card's default-mode rate: its TRAN_SPEED ceiling, capped at the standard speed (Hz)", achievableHz(sd.getCardMaxSpeed() <# SPEED_STANDARD))
+    utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card is back in default speed mode", TRAN_SPEED_DEFAULT)
+    if bScratchOk
+        writeStatus, readStatus, bMatch := rawRoundTrip(POS_VERIFY_FAIL)
+        debug[utils.CH_DETAIL]("   round trip after the failed verify read: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+        utils.evaluateSubValue(writeStatus, @"raw write after the failed verify read", sd.SUCCESS)
+        utils.evaluateSubBool(bMatch, @"raw read returns what was written after the failed verify read", true)
+    hsResult := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsResult, @"an unarmed attempt after it switches the card", true)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after the unarmed attempt", true)
+    utils.evaluateSubValueHex(readTranSpeed(), @"CSD TRAN_SPEED while it is active", TRAN_SPEED_HIGH)
+    sd.setSPISpeed(computedSpeed)                                               ' leaves high-speed mode, as the exit test does
+    utils.showSubTestResults()
+
+PRI switchStatusRefused(computedSpeed) | status, errCode, hookCount
+' One test: when the card refuses CMD6 with an error R1 (setTestForceRegisterR1(): the card's own
+' transaction runs to its end and the forged status replaces the result, as a register read
+' refused with an error R1 leaves the card), readSwitchStatusRaw() returns E_BAD_RESPONSE and
+' leaves it in ERROR(). It needs no card's answer: the refusal is forced on any card.
+'
+' @param computedSpeed - The driver's own clock after card init; the clock is set to it first
+' @local status - readSwitchStatusRaw()'s status
+' @local errCode - ERROR() right after it
+' @local hookCount - Register reads the hook refused
+
+    utils.startTest(@"readSwitchStatusRaw() returns E_BAD_RESPONSE when the card refuses CMD6 with an error R1")
+    utils.setCheckCountPerTest(3)
+    sd.setSPISpeed(computedSpeed)
+    bytefill(@cmd6Buf, 0, CMD6_STATUS_BYTES)
+    utils.initGuard(@cmd6Buf_guard)
+    sd.clearTestErrors()
+    sd.setTestForceRegisterR1(sd.R1_ILLEGAL_CMD, 1)
+    status := sd.readSwitchStatusRaw(@cmd6Buf)
+    errCode := sd.ERROR()
+    hookCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
+    debug[utils.CH_DETAIL]("   readSwitchStatusRaw() with CMD6 refused: ", sdec_(status), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s)")
+    utils.evaluateSubValue(hookCount, @"the CMD6 refusal reached the read (precondition)", 1)
+    utils.evaluateSubValue(status, @"readSwitchStatusRaw() with CMD6 refused", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_BAD_RESPONSE)
+    utils.showSubTestResults()
+
+PRI negotiationNeverNotAsked(computedSpeed) | status, spiFreq, hsResult, hookCount
+' One test: with HS_NEVER set, attemptHighSpeed() does not ask the card. A CMD55 refusal is armed
+' first, and the high-speed query begins with the SCR read's CMD55, so a driver that asked would
+' consume it (and report E_IO_ERROR). The call returns FALSE with ERROR() SUCCESS, the answer
+' of a decline, and leaves the clock alone. A refused setting first leaves E_INVALID_PARAM in
+' ERROR(), and that is scored, so the SUCCESS read afterwards was written by the attempt. The
+' setting ends at the mode a mount starts in, and the hook is disarmed.
 '
 ' @param computedSpeed - The driver's own clock after card init
 ' @local status - setHighSpeedNegotiation()'s return
 ' @local spiFreq - The clock before the HS_NEVER attempt
 ' @local hsResult - attemptHighSpeed()'s answer under HS_NEVER
 ' @local hookCount - the CMD55 refusals used during the HS_NEVER attempt
+
+    utils.startTest(@"HS_NEVER makes attemptHighSpeed() decline without asking the card")
+    utils.setCheckCountPerTest(7)
+    sd.setSPISpeed(computedSpeed)
+    spiFreq := sd.getSPIFrequency()
+    sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before the attempt (precondition)", sd.E_INVALID_PARAM)
+    status := sd.setHighSpeedNegotiation(sd.HS_NEVER)
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_NEVER)", sd.SUCCESS)
+    sd.clearTestErrors()
+    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)                           ' consumed only if the card is asked
+    hsResult := sd.attemptHighSpeed()
+    hookCount := sd.getTestErrorCount()
+    sd.clearTestErrors()                                                        ' disarm: the refusal must not reach a later command
+    debug[utils.CH_DETAIL]("   HS_NEVER attempt: ", sdec_(hsResult), " ERROR(): ", sdec_(sd.ERROR()), " CMD55 refusals used: ", udec_(hookCount))
+    utils.evaluateSubValue(hookCount, @"under HS_NEVER the card was not asked (armed CMD55 refusal unused)", 0)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() under HS_NEVER", false)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() under HS_NEVER: a decline, not a failure", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"clock unchanged under HS_NEVER (Hz)", spiFreq)
+    status := sd.setHighSpeedNegotiation(HS_START_MODE)
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(the mount's starting mode)", sd.SUCCESS)
+    utils.showSubTestResults()
+
+#endif
+
+PRI negotiationRefused() | status
+' One test of the high-speed negotiation setting. setHighSpeedNegotiation() refuses a mode
+' outside HS_AUTO..HS_NEVER with E_INVALID_PARAM and keeps the setting, and highSpeedNegotiation()
+' reads it back. The setting ends at the mode a mount starts in.
+'
+' @local status - setHighSpeedNegotiation()'s return
 
     utils.startTest(@"setHighSpeedNegotiation() refuses an unknown mode with E_INVALID_PARAM and keeps the setting")
     utils.setCheckCountPerTest(7)
@@ -1212,12 +1436,30 @@ PRI negotiationSetting(computedSpeed) | status, spiFreq, hsResult, hookCount
     status := sd.setHighSpeedNegotiation(-1)
     utils.evaluateSubValue(status, @"setHighSpeedNegotiation(-1)", sd.E_INVALID_PARAM)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of -1", HS_START_MODE)
+#ifdef SD_TEST_HS_ALWAYS
+    status := sd.setHighSpeedNegotiation(sd.HS_AUTO)                           ' a mode other than the start mode, so the read-back can fail
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after HS_AUTO is accepted", sd.HS_AUTO)
+#else
     status := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after HS_ALWAYS is accepted", sd.HS_ALWAYS)
+#endif
     utils.showSubTestResults()
+    sd.setHighSpeedNegotiation(HS_START_MODE)                                   ' the setting ends where a mount starts it
 
-    utils.startTest(@"An accepted setHighSpeedNegotiation() leaves ERROR() alone, and HS_NEVER makes attemptHighSpeed() decline without asking")
-    utils.setCheckCountPerTest(9)
+PRI negotiationNever(computedSpeed) | status, spiFreq, hsResult
+' One test: an accepted setHighSpeedNegotiation() does not write ERROR(): the code a refusal left
+' is still there. With HS_NEVER, attemptHighSpeed() returns FALSE with ERROR() SUCCESS and leaves
+' the clock alone, as a card that declines does. A refused setting first leaves E_INVALID_PARAM in
+' ERROR(), so the SUCCESS read after the attempt was written by it. The setting ends at the mode
+' a mount starts in.
+'
+' @param computedSpeed - The driver's own clock after card init
+' @local status - setHighSpeedNegotiation()'s return
+' @local spiFreq - The clock before the HS_NEVER attempt
+' @local hsResult - attemptHighSpeed()'s answer under HS_NEVER
+
+    utils.startTest(@"An accepted setHighSpeedNegotiation() leaves ERROR() alone, and HS_NEVER makes attemptHighSpeed() decline")
+    utils.setCheckCountPerTest(8)
     sd.setSPISpeed(computedSpeed)
     spiFreq := sd.getSPIFrequency()
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)                                 ' leaves E_INVALID_PARAM in ERROR()
@@ -1225,22 +1467,15 @@ PRI negotiationSetting(computedSpeed) | status, spiFreq, hsResult, hookCount
     utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_NEVER)", sd.SUCCESS)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after an accepted setting: still the refusal's code", sd.E_INVALID_PARAM)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after HS_NEVER is accepted", sd.HS_NEVER)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)                           ' consumed only if the card is asked
     hsResult := sd.attemptHighSpeed()
-    hookCount := sd.getTestErrorCount()
-    sd.clearTestErrors()                                                        ' disarm: the refusal must not reach a later command
-    debug[utils.CH_DETAIL]("   HS_NEVER attempt: ", sdec_(hsResult), " ERROR(): ", sdec_(sd.ERROR()), " CMD55 refusals used: ", udec_(hookCount))
-    utils.evaluateSubValue(hookCount, @"under HS_NEVER the card was not asked (armed CMD55 refusal unused)", 0)
+    debug[utils.CH_DETAIL]("   HS_NEVER attempt: ", sdec_(hsResult), " ERROR(): ", sdec_(sd.ERROR()))
     utils.evaluateSubBool(hsResult, @"attemptHighSpeed() under HS_NEVER", false)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() under HS_NEVER: a decline, not a failure", sd.SUCCESS)
     utils.evaluateSubValue(sd.getSPIFrequency(), @"clock unchanged under HS_NEVER (Hz)", spiFreq)
-    status := sd.setHighSpeedNegotiation(sd.HS_AUTO)
-    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_AUTO)", sd.SUCCESS)
-    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting back at HS_AUTO", sd.HS_AUTO)
+    status := sd.setHighSpeedNegotiation(HS_START_MODE)
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(the mount's starting mode)", sd.SUCCESS)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting back at the mount's starting mode", HS_START_MODE)
     utils.showSubTestResults()
-
-#endif
 
 PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus, twinLba, twinStatus
 ' Choose sectorCount scratch sectors through utils.scratchRegionRead() and check their clusters

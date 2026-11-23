@@ -3207,8 +3207,13 @@ PUB unmount() : status
 '' buffered data and directory entry are written first. Then every handle -- file or
 '' directory, read or write -- is released, including one whose final write failed: once
 '' unmounted the card may be removed or swapped, and buffered data must never reach a
-'' different card. That data is lost, and its failure is what unmount() returns. After the
-'' unmount every handle method returns E_NOT_MOUNTED, handleError() returns
+'' different card. That data is lost, and its failure is what unmount() returns. When the
+'' file's directory entry on the card does not name the handle's clusters (its first data never
+'' reached the card in a sync), the clusters the handle allocated are freed with it, so the
+'' failure does not lower the free space; an entry that names them keeps its chain. If
+'' that entry cannot be read, or a FAT write of the release is refused, the clusters not yet
+'' freed stay counted as used until a filesystem check reclaims them.
+'' After the unmount every handle method returns E_NOT_MOUNTED, handleError() returns
 '' E_INVALID_HANDLE, and no handle from before it is accepted after the next mount().
 ''
 '' unmount() returns the first failure of its own steps. If every step succeeded, it returns
@@ -13344,8 +13349,8 @@ PRI do_unmount() : status | sync_status, close_status, idx
 ' repair sets it back. See finishVolumeFlags().
 '
 ' @returns status - SUCCESS on clean unmount; first non-SUCCESS encountered
-'                   among (do_sync_all, do_close, updateFSInfo, the FAT[1] write)
-'                   otherwise. An FSInfo failure reports its own reason (a card-level
+'                   among (do_sync_all, do_close, releaseEmptyReservation,
+'                   releaseUnnamedChain, updateFSInfo, the FAT[1] write) otherwise. An FSInfo failure reports its own reason (a card-level
 '                   code or E_BAD_FSINFO); a card with no FSInfo is not a failure. When
 '                   all of those succeed, the first failure latched on an open handle
 '                   (h_first_error) is returned instead of SUCCESS.
@@ -13364,11 +13369,19 @@ PRI do_unmount() : status | sync_status, close_status, idx
     status := close_status
 
   ' A write handle still open on a file that never received a byte gives its reserved chain
-  ' back before the free count is written (see releaseEmptyReservation()).
+  ' back before the free count is written (see releaseEmptyReservation()). So does a write
+  ' handle whose last sync failed while its entry on the card still names no cluster: its
+  ' data is discarded below, and nothing on the card reaches its chain (see
+  ' releaseUnnamedChain()).
   repeat idx from 0 to MAX_OPEN_FILES - 1
     close_status := releaseEmptyReservation(idx)
     if close_status == E_BAD_CHAIN
       vol_corrupt := TRUE                                                       ' found here, after the dispatcher's own check could see it
+    if close_status < 0 AND status == SUCCESS
+      status := close_status
+    close_status := releaseUnnamedChain(idx)
+    if close_status == E_BAD_CHAIN
+      vol_corrupt := TRUE
     if close_status < 0 AND status == SUCCESS
       status := close_status
 
@@ -13894,6 +13907,41 @@ PRI releaseEmptyReservation(handle) : status
     h_start_clus[handle] := 0
     h_cluster[handle] := 0
     DEBUG[CH_FILE]("  [releaseEmptyReservation] Released the chain of an empty file, status=", sdec_(status))
+
+PRI releaseUnnamedChain(handle) : status | rd_status
+' Give back the cluster chain of a write handle that the unmount is about to discard, when
+' the file's directory entry on the card does not name that chain.
+'
+' A handle whose last sync failed -- its data flush refused (HF_DIRTY still set) or its
+' entry update refused (HF_DIRSTALE) -- is released by the unmount with its data discarded.
+' If the entry on the card names a first cluster other than the handle's -- cluster 0, as a
+' file's entry does until its first data reaches the card in a sync, or the damaged cluster
+' of an empty entry, which do_open_write() does not adopt -- then no entry reaches the chain
+' the handle allocated: left alone it is a lost chain, counted as used until a check
+' reclaims it. It is freed here in both FATs, as a delete frees it. The entry is read from
+' the card to decide, because only the card says what the entry names; when that read
+' fails, the chain is left as it is.
+'
+' THE CHAIN FREED IS ALWAYS ONE THIS HANDLE ALLOCATED. A write handle's start cluster is the
+' entry's own first cluster (a file that held data when it was opened), or one its own first
+' write or contiguous reservation took, which the entry names only once a sync with data
+' lands. When the entry names the handle's start cluster, the entry reaches the chain, and
+' nothing is freed.
+'
+' @param handle - Slot of a handle the unmount is about to release
+' @returns status - SUCCESS (also when there was nothing to release), the entry read's code,
+'                   or freeClusterChain()'s code; the clusters freed before a failure stay freed
+' @local rd_status - The directory entry read's result
+
+  status := SUCCESS
+  if (h_flags[handle] & HF_WRITE) AND (h_flags[handle] & (HF_DIRTY | HF_DIRSTALE)) AND h_start_clus[handle] >= ROOT_CLUSTER
+    if (rd_status := readSector(h_dir_sector[handle], BUF_DIR)) < 0
+      status := rd_status
+    elseif dirEntStartClus(@dir_buf + h_dir_offset[handle]) <> h_start_clus[handle]
+      status := freeClusterChain(h_start_clus[handle])
+      h_start_clus[handle] := 0
+      h_cluster[handle] := 0
+      DEBUG[CH_FILE]("  [releaseUnnamedChain] Released the chain of a discarded handle its entry does not name, status=", sdec_(status))
 
 PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, next_cluster, wr_status, rd_status
 ' Handle-based read - reads data from file handle into user buffer.
@@ -18215,11 +18263,13 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
 ' A first cluster of 0 or 1 names no chain: nothing is read or written and the result is
 ' SUCCESS. A first cluster the volume does not have (past its last cluster, or 2^31 and above)
 ' is refused with E_BAD_CHAIN before anything is zeroed.
-' Used by do_delete(), compactFile() and releaseEmptyReservation(). do_delete() walks the
-' chain with validateChain() first and compactFile() counts it before it copies, both
-' reading only, so on those paths the link and loop-cap refusals below are reached only
-' by a chain changed between the two walks -- which nothing in the driver does -- or by
-' the test hooks that substitute a link here.
+' Used by do_delete(), compactFile(), releaseEmptyReservation() and releaseUnnamedChain().
+' do_delete() walks the chain with validateChain() first and compactFile() counts it before
+' it copies, both reading only, so on those paths the link and loop-cap refusals below are
+' reached only by a chain changed between the two walks -- which nothing in the driver does
+' -- or by the test hooks that substitute a link here. releaseEmptyReservation() and
+' releaseUnnamedChain() walk no chain first, so on their paths these refusals are the only
+' check of the chain's links.
 '
 ' *** THE FREE COUNT MOVES WITH THE CARD, NOT WITH THE CACHE. *** Cells are zeroed in
 ' fat_buf and reach the card one FAT sector at a time, so at any moment the buffer can

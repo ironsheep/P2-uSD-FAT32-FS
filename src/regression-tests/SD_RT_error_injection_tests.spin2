@@ -668,16 +668,16 @@ CON { suite declaration }
   '   13 free count 2 | 14 rename 3 | 15 move 3 | 16 duplicate 4 | 17 absent 2 | 18 read 4 |
   '   19 first sector 4 | 20 mid read 4 | 21 accepts nothing 3 | 22 mid write 4 | 23 handle 4 |
   '   24 clean flush 4 | 25 failed flush 5 | 26 traffic 3 | 27 syncHandle 4 | 28 sync 4 |
-  '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 5 | 34 extend 5 |
+  '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 8 | 34 extend 5 |
   '   35 nothing written 2 | 36 fixture 5 | 37 ignored 3 | 38 later write 3 | 39 reused 2 |
-  '   40 read stall 11 : 2..40 = 147
+  '   40 read stall 11 : 2..40 = 150
   '   50 forced refusal 14 | 52 wedge 18 | 53 6 | 54 7 | 55 10 | 56 ladder 13 | 58 preselect 10 |
   '   59 data response 10 | 62 rejected response 5 | 63 scratch 6 | 64 FAT copies 7 |
-  '   65 free count 2 | 66 unmount and stop 2 : 110. 147 + 110 = 257.
+  '   65 free count 2 | 66 unmount and stop 2 : 110. 150 + 110 = 260.
   ' Tests 41 to 49, 51, 57, 60 and 61 are on the list below and are held to the ranges
   ' declareListedChecks() gives them in go().
   EXPECT_TESTS         = 66
-  EXPECT_FIXED_CHECKS  = 257
+  EXPECT_FIXED_CHECKS  = 260
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 
@@ -829,7 +829,7 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
         utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, testSector, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, armSector, locksBefore, locksAfter, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, bIntact, runState, bExtNameOk, bExtOurs, bTargetOk
+PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, testSector, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, armSector, locksBefore, locksAfter, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, bIntact, runState, bExtNameOk, bExtOurs, bTargetOk, stopClus
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1939,11 +1939,18 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     ' unmount's handle sync makes: the unmount fails with that code, the shutdown completes anyway,
     ' the worker's cog has stopped and both hardware locks are free again. The locks are counted
     ' by claiming every free lock before and after the call, which is a count of the locks the
-    ' driver returned.
-    utils.startTest(@"stop() whose final unmount fails returns that failure, stops the worker and returns both locks")
-    utils.setCheckCountPerTest(5)
+    ' driver returned. The file's entry on the card never named the cluster its first write took,
+    ' because the refused write was that data's flush, so the unmount gives the cluster back with
+    ' the discarded handle: the free count after the remount is the count before the file was made,
+    ' and the cluster the first write took (predicted from the next-free hint before the file is
+    ' made) reads free in both FATs on the card.
+    utils.startTest(@"stop() whose final unmount fails returns that failure, stops the worker, returns both locks and gives back the discarded file's cluster")
+    utils.setCheckCountPerTest(8)
     remountTrusted()
     sd.deleteFile(@injFile)
+    freeBefore := settledFreeCount(FALSE, @"SETUP: the free count is known before the failing stop()")
+    stopClus := nextAllocation()
+    utils.requireSetup(stopClus >= SPEC_FIRST_DATA_CLUSTER, @"SETUP: the cluster the file's first write takes is predicted")
     handle := sd.createFileNew(@injFile)
     if handle >= 0
         sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE / 2)         ' left open and dirty
@@ -1963,6 +1970,11 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     sd.clearTestErrors()
     status := remountTrusted()
     utils.evaluateSubValue(status, @"driver remounts after stop()", 0)
+    freeAfter := settledFreeCount(FALSE, 0)
+    debug[utils.CH_DETAIL]("  [stop] free count before the file ", udec_(freeBefore), ", after the remount ", udec_(freeAfter))
+    utils.evaluateSubValue(freeAfter, @"the free count is what it was before the file was made (the discarded handle's cluster is given back)", freeBefore)
+    utils.evaluateSubValueHex(fatCell(1, stopClus), @"FAT1 cell of the discarded file's cluster: free", 0)
+    utils.evaluateSubValueHex(fatCell(2, stopClus), @"FAT2 cell of the discarded file's cluster: free", 0)
     utils.showSubTestResults()
     sd.deleteFile(@injFile)
 

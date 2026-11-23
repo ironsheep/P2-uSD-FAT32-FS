@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 13 NOV 2026
+''   Updated.... 22 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -45,8 +45,12 @@
 '' replace, and that code is read back as a precondition.
 ''
 '' What the card is known to do comes from the card table (isp_rt_cards), keyed by the card's
-'' CID. A limb that needs it is NOT RUN only where the table holds no answer; on a card the table
-'' knows, a limb that cannot run is a failure.
+'' CID. A limb that needs the card's command-CRC checking is NOT RUN only when the card cannot
+'' give it its premise, and the table does not record the card as enforcing command CRC: the
+'' table holds no answer for it, or the card refuses the CMD59(1) that turns its checking on. On
+'' a card the table records as enforcing it, a limb that cannot run is a failure. The RAW-mode
+'' unmount test is NOT RUN for the volume when the boot sector names no FSInfo sector or no
+'' backup boot sector.
 ''
 '' =================================================================================================
 
@@ -102,9 +106,10 @@ CON
      SD_SCK  = mon.SD_SCK
 #endif
 
-     ' The pin group the pin probes name, P32-P39, with either socket. The bench has never wired
-     ' it: no socket, harness or adapter uses it. The probes at exactly +/-3 from SCK are accepted
-     ' and briefly drive these pins, so the group must be one nothing is attached to.
+     ' The pin group the pin probes name, P32-P39, with either socket. The probes at exactly +/-3
+     ' from SCK are accepted and briefly drive pins, and every pin an accepted probe drives lies in
+     ' this group, so the group must be one nothing is attached to. A refused probe drives no pin; the
+     ' MOSI and MISO probes 4 below SCK, and FREE_FAR, name pins just below the group.
      PROBE_BASE = 32
 
      ' The release this suite certifies, written here by hand and not read from the driver: a
@@ -151,13 +156,15 @@ CON
      PIN_GROUP_STEP           = 64
 
      ' The pin set every probe that can be placed anywhere uses: a pin group with nothing
-     ' attached on the rig (PROBE_BASE), so a probe a defect accepted would drive only unattached
-     ' pins. FREE_FAR is five from FREE_SCK, out of the selector's reach; a CS above 63 is
-     ' FREE_CS one pin group up.
-     FREE_CS                  = PROBE_BASE + 4
-     FREE_MOSI                = PROBE_BASE + 3
+     ' attached (PROBE_BASE), so every probe the driver accepts drives only unattached pins. The
+     ' refused probes below the group (FREE_FAR, and MOSI or MISO 4 below SCK) name P30 and P31,
+     ' outside it.
+     ' FREE_FAR is five from FREE_SCK, out of the selector's reach; a CS above 63 is FREE_CS one
+     ' pin group up.
+     FREE_CS                  = PROBE_BASE + 1
+     FREE_MOSI                = PROBE_BASE + 4
      FREE_MISO                = PROBE_BASE + 2
-     FREE_SCK                 = PROBE_BASE + 5
+     FREE_SCK                 = PROBE_BASE + 3
      FREE_FAR                 = FREE_SCK - 5
 
      ' The reach boundary on both sides of FREE_SCK: a data pin 3 from SCK is the farthest the
@@ -208,6 +215,9 @@ CON
 
      CID_BYTES                = 16
 
+     ' The first byte of the ascending pattern a buffer holds before a read that must leave it as given
+     BUFFER_PATTERN_START     = $5A
+
 ' Exactly these features, so compiledFeatures() has one known answer: raw access (the card is
 ' initialized raw), the register reads (the card's CID, for the card table), the health
 ' getters (the reply the init drew from the card, for the stop() hand-back test), the hooks (the
@@ -251,6 +261,8 @@ DAT
 ' The LONG tables first, so each starts on a long boundary
 watchedLba      LONG    0[WATCHED_SECTORS]
 heldLocks       LONG    0[LOCK_COUNT]
+countedLocks    LONG    0[LOCK_COUNT]
+watchedAbsent   LONG    0                               ' findWatchedSectors(): bit 0 the boot sector names no FSInfo sector, bit 1 no backup boot sector
 occupyStacks    LONG    0[OCCUPIER_COGS * OCCUPIER_STACK_LONGS]
 cardIdx         LONG    0                               ' the card's entry in the card table, cards.CARD_UNKNOWN when it has none
 
@@ -272,31 +284,31 @@ CON { suite declaration }
   ' sub-checks of the tests not in cardDependentTests, which run the same checks on every card.
   ' A test added to or removed from the suite, or a check added to or removed from one of those
   ' tests, changes the run's count and fails the run until the number here is counted again. The
-  ' numbers are a count of this source, confirmed by the first transcript of a run on a card that
-  ' runs everything. Every build declares the same: the user build and the features expectation
-  ' change an expected value, not a test or a check.
+  ' numbers are a count of this source. Every build declares the same: the user build and the
+  ' features expectation change an expected value, not a test or a check.
   EXPECT_TESTS         = 21
-  EXPECT_FIXED_CHECKS  = 131
+  EXPECT_FIXED_CHECKS  = 122
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
-' its own declared check count (3) when it runs. A NOT RUN of either stands for the card's command
+' its own declared check count when it runs (3 for tests 16 and 17, 10 for test 20). A NOT RUN of test 16 or 17 stands for the card's command
 ' CRC checking (utils.NEEDS_CMD_CRC) on a card the table holds no command-CRC answer for that
 ' broke under CRC checking in the init probe, so the driver refuses the enable; or for the card's
-' state (utils.NEEDS_CARD_STATE), with the status as its premise, on a card that refused, or did
-' not answer, the CMD59(1) that turns its checking on, and stayed off.
+' state (utils.NEEDS_CARD_STATE), with the status as its premise, on a card the table does not
+' record as enforcing command CRC that refused, or did not answer, the CMD59(1) that turns its
+' checking on, and stayed off. Test 20 is NOT RUN for the volume (utils.NEEDS_VOLUME) when the
+' boot sector names no FSInfo sector or no backup boot sector.
 '   16  stop() whose CMD59(0) is refused (NOT RUN as above; 3 checks otherwise): cmd-crc, card-state
 '   17  stop() whose CMD59(0) the card takes (the same): cmd-crc, card-state
+'   20  unmount() in RAW mode writes nothing (NOT RUN as above; 10 checks otherwise): volume
                 ALIGNL
-cardDependentTests LONG 16 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 17 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 0
+cardDependentTests LONG 16 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 17 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 20 + utils.NEEDS_VOLUME, 0
 
 CON { suite cog }
 
-  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
-  ' is the measurement, and a stack sized before anyone has measured one would report
-  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
-  ' full sweep has reported them -- never up from a guess.
+  ' Stack for the launched suite cog. The observer reports its high-water mark, and this size
+  ' is read from that report, never guessed.
   SUITE_STACK_LONGS = 1024
 
 DAT { suite cog }
@@ -320,6 +332,7 @@ PUB go() | suiteCog
     utils.declareScores(1, 0)                           ' from a source count: test 2's one evaluateStringMatch(); every other test scores through its sub-checks
     utils.declareListedChecks(16, 3, 3, 0, 0)           ' stop() with its CMD59(0) refused: 3 sub-checks
     utils.declareListedChecks(17, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
+    utils.declareListedChecks(20, 3 + WATCHED_SECTORS, 3 + WATCHED_SECTORS, 0, 0) ' unmount() in RAW mode: 3 sub-checks and one per watched sector
     utils.prepWorkerStacks(@occupyStacks, OCCUPIER_LOW_STACKS, OCCUPIER_USABLE_LONGS)
     utils.prepWorkerStacks(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], OCCUPIER_HELPER_STACKS, OCCUPIER_USABLE_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -705,19 +718,22 @@ PRI startWhileRunning() | setupErr, workerCog
 PRI stopReleases() | freeRunning, status
 ' One test: stop() on a raw session returns SUCCESS, halts the worker's cog, gives back its
 ' two locks (two more locks are free than while it ran), and leaves no worker, so a raw read and the
-' card-size query refuse, as before any start. Before the card-size query a refused start()
+' card-size query refuse, as before any start. The refused raw read leaves the buffer it was
+' given as it was, a pattern written first. Before the card-size query a refused start()
 ' leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NOT_MOUNTED read after the
 ' query was written by it and not left by the raw read.
 
     utils.startTest(@"stop() halts the worker, gives back its locks and leaves no worker to ask")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     freeRunning := countFreeLocks()
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop() of a raw session", sd.SUCCESS)
     utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
     utils.evaluateSubValue(countFreeLocks(), @"free locks after stop(): two more than while it ran", freeRunning + 2)
     utils.initGuard(@sectorBuffer_guard)
+    utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, BUFFER_PATTERN_START)
     utils.evaluateSubValue(sd.readSectorRaw(0, @sectorBuffer), @"readSectorRaw() after stop()", sd.E_NOT_MOUNTED)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@sectorBuffer, sd.SECTOR_SIZE, BUFFER_PATTERN_START), @"the refused read left the buffer as it was given", true)
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     utils.evaluateSubValue(sd.ERROR(), @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
@@ -910,7 +926,9 @@ PRI checkingOnForStop(pTitle) : bOn | setStatus, setErr, bAfter, bDriverRefuses
 '     CMD59.
 '   - the card's own refusal or no answer -- E_CRC_ERROR (refused on its CRC-7), E_NOT_SUPPORTED
 '     (refused with a fatal bit) or E_TIMEOUT (no R1), with ERROR() naming it and checking still
-'     off, as it was: the test is NOT RUN for the card's state, with the status as its premise.
+'     off, as it was: the test is NOT RUN for the card's state, with the status as its premise,
+'     except on a card the table records as enforcing command CRC, which does not refuse a
+'     CMD59(1): there it is a failed setup.
 '   - any other answer breaks the contract and is a failed setup: SUCCESS with checking still
 '     off, a refusal that moved the state, an ERROR() that does not name the status, or a status
 '     outside that set.
@@ -938,7 +956,7 @@ PRI checkingOnForStop(pTitle) : bOn | setStatus, setErr, bAfter, bDriverRefuses
     if bDriverRefuses AND setStatus == sd.E_NOT_SUPPORTED AND setErr == setStatus AND bAfter == 0 AND cards.commandCrc(cardIdx) == cards.EXPECT_UNKNOWN
         utils.startTest(pTitle)
         utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table holds no command-CRC answer for this card, and the driver refuses the enable itself (E_NOT_SUPPORTED): the card broke under CRC checking in the init probe")
-    elseif NOT bDriverRefuses AND (setStatus == sd.E_CRC_ERROR OR setStatus == sd.E_NOT_SUPPORTED OR setStatus == sd.E_TIMEOUT) AND setErr == setStatus AND bAfter == 0
+    elseif NOT bDriverRefuses AND cards.commandCrc(cardIdx) <> cards.EXPECT_YES AND (setStatus == sd.E_CRC_ERROR OR setStatus == sd.E_NOT_SUPPORTED OR setStatus == sd.E_TIMEOUT) AND setErr == setStatus AND bAfter == 0
         utils.startTest(pTitle)
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd59_on_status", setStatus)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card refused or did not answer the CMD59(1) that turns its CRC checking on (status printed above), and checking stayed off, as it was, so the stop() under test would send no CMD59(0)")
@@ -950,8 +968,10 @@ PRI unmountInRawWritesNothing() | bRead, status, initStatus, idx
 ' SUCCESS and writes nothing: FAT1's first sector (FAT[1]'s volume bits), FAT2's first sector,
 ' the root directory's first sector, the FSInfo sector, the MBR (LBA 0), the boot sector and the
 ' backup boot sector, all found from the card's own boot records, read back byte for byte as
-' they were before it once the card is initialized raw again. Entered in RAW mode; left in RAW
-' mode.
+' they were before it once the card is initialized raw again. A volume whose boot sector names
+' no FSInfo sector or no backup boot sector has not those sectors to watch: the test is NOT RUN
+' for the volume, with the boot sector's two fields as its premise. Entered in RAW mode; left in
+' RAW mode.
 '
 ' @local bRead - The watched sectors were found and read before the unmount
 ' @local status - unmount()'s return
@@ -959,10 +979,14 @@ PRI unmountInRawWritesNothing() | bRead, status, initStatus, idx
 ' @local idx - Which watched sector
 
     utils.startTest(@"unmount() in RAW mode returns SUCCESS and writes nothing")
-    utils.setCheckCountPerTest(3 + WATCHED_SECTORS)
     utils.initGuard(@sectorBuffer_guard)
     utils.initGuard(@watchedSaved_guard)
     bRead := findWatchedSectors()
+    if NOT bRead AND watchedAbsent <> 0
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"no_fsinfo_or_backup_boot_mask", watchedAbsent)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume's boot sector names no FSInfo sector or no backup boot sector, so there is not one to watch")
+        return
+    utils.setCheckCountPerTest(3 + WATCHED_SECTORS)
     if bRead
         repeat idx from 0 to WATCHED_SECTORS - 1
             if sd.readSectorRaw(watchedLba[idx], @watchedSaved + idx * sd.SECTOR_SIZE) <> sd.SUCCESS
@@ -986,7 +1010,8 @@ PRI findWatchedSectors() : bOk | vbrLba, reserved, numFats, fatSize, secPerClus,
 '
 ' @returns bOk - TRUE when both records were read and describe two FATs, a root cluster, and an
 '                FSInfo sector and a backup boot sector inside the reserved area, apart from each
-'                other; watchedLba[] then holds the sectors
+'                other; watchedLba[] then holds the sectors. FALSE with watchedAbsent <> 0 when the
+'                boot sector is sound but names no FSInfo sector or no backup boot sector
 ' @local vbrLba - The boot sector, from the MBR's partition entry 1
 ' @local reserved - The BPB's reserved sectors
 ' @local numFats - The BPB's number of FATs
@@ -998,6 +1023,7 @@ PRI findWatchedSectors() : bOk | vbrLba, reserved, numFats, fatSize, secPerClus,
 ' @local fatLba - FAT1's first sector
 
     longfill(@watchedLba, 0, WATCHED_SECTORS)
+    watchedAbsent := 0
     if sd.readSectorRaw(0, @sectorBuffer) <> sd.SUCCESS
         debug("   the MBR could not be read")
         return false
@@ -1016,7 +1042,15 @@ PRI findWatchedSectors() : bOk | vbrLba, reserved, numFats, fatSize, secPerClus,
     fsiRel := utils.rd16(@sectorBuffer, BPB_FSINFO)
     bkRel := utils.rd16(@sectorBuffer, BPB_BACKUP_BOOT)
     debug[utils.CH_DETAIL]("   boot sector ", udec_(vbrLba), ": reserved ", udec_(reserved), ", FATs ", udec_(numFats), ", sectors per FAT ", udec_(fatSize), ", sectors per cluster ", udec_(secPerClus), ", root cluster ", udec_(rootClus), ", FSInfo +", udec_(fsiRel), ", backup boot +", udec_(bkRel))
-    if reserved == 0 or numFats <> 2 or fatSize == 0 or secPerClus == 0 or rootClus < FIRST_DATA_CLUSTER or fsiRel == 0 or fsiRel >= reserved or bkRel == 0 or bkRel >= reserved or bkRel == fsiRel
+    if reserved == 0 or numFats <> 2 or fatSize == 0 or secPerClus == 0 or rootClus < FIRST_DATA_CLUSTER
+        return false
+    if fsiRel == 0 or fsiRel == $FFFF                   ' a value of 0 or $FFFF names no such sector
+        watchedAbsent |= 1
+    if bkRel == 0 or bkRel == $FFFF
+        watchedAbsent |= 2
+    if watchedAbsent <> 0
+        return false
+    if fsiRel >= reserved or bkRel >= reserved or bkRel == fsiRel
         return false
     fatLba := vbrLba + reserved
     watchedLba[WATCH_FAT1] := fatLba
@@ -1101,11 +1135,19 @@ PRI releaseLocks(held) | idx
     repeat idx from 0 to held - 1
         lockret(heldLocks[idx])
 
-PRI countFreeLocks() : free
-' How many hardware locks are free: every free one is taken and given straight back.
+PRI countFreeLocks() : free | lockId, idx
+' How many hardware locks are free: every free one is taken into countedLocks[], which is not
+' heldLocks[] (a caller may hold locks there), and given straight back.
 
-    free := holdAllLocks()
-    releaseLocks(free)
+    free := 0
+    repeat while free < LOCK_COUNT
+        lockId := locknew()
+        if lockId < 0
+            quit
+        countedLocks[free++] := lockId
+    if free > 0
+        repeat idx from 0 to free - 1
+            lockret(countedLocks[idx])
 
 PRI occupyFreeCogs() : occupied | cogNum
 ' Launch a parked cog on every id from OCCUPIER_FIRST_COG to OCCUPIER_LAST_COG, each behind the
