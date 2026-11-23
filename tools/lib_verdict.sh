@@ -1153,7 +1153,12 @@ rv_record_silence() {
 # Sets RV_SILENCE_STOPPED (true | false), RV_SILENCE_SILENT and RV_SILENCE_LIMIT (seconds, from the
 # flag; empty when not stopped or unparsed), RV_SILENCE_EXIT (124 for a stop, else the terminal's
 # status) and RV_SILENCE_WITHDRAWN (true | false).
-RV_TERMINAL_END_DETECTED='End marker "END_SESSION" detected - initiating shutdown'
+#
+# The line is matched in the raw log, where it begins a line (after the terminal's timestamp): the
+# cleaned text joins a [SYSTEM] line onto the cog line before it, and a program that printed the
+# phrase would carry its cog prefix first, so it cannot withdraw a stop. The withdrawal stands only
+# when its line was appended; a log that cannot be appended to leaves the run a silence stop.
+RV_TERMINAL_END_DETECTED_RE='^(\[[-0-9T:.]+\] )?\[SYSTEM\] End marker "END_SESSION" detected - initiating shutdown'
 rv_silence_decide() {
     local flag="$1" raw="$2" log="$3" re='silence ([0-9]+)s limit ([0-9]+)s'
     RV_SILENCE_STOPPED=false
@@ -1162,11 +1167,9 @@ rv_silence_decide() {
     RV_SILENCE_EXIT="$raw"
     RV_SILENCE_WITHDRAWN=false
     [[ -n "$flag" ]] || return 0
-    if [[ -n "$log" && -r "$log" ]]; then
-        _rv_clean "$log"
-        if [[ "$RV_CLEAN_TEXT" == *"$RV_TERMINAL_END_DETECTED"* ]]; then
+    if [[ -n "$log" && -r "$log" ]] && LC_ALL=C grep -aqE -- "$RV_TERMINAL_END_DETECTED_RE" "$log" 2>/dev/null; then
+        if echo "[SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: the log carries the terminal's own end-marker detection, so the run had finished (terminal exit ${raw})" 2>/dev/null >> "$log"; then
             RV_SILENCE_WITHDRAWN=true
-            [[ -w "$log" ]] && echo "[SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: the log carries the terminal's own end-marker detection, so the run had finished (terminal exit ${raw})" >> "$log"
             return 0
         fi
     fi

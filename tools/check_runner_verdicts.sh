@@ -57,6 +57,9 @@
 #   the same way.
 #   rt_unjudged and rr_unjudged (kind=log) are rv_unjudged_phrase after run_test.sh's scan and on the
 #   sweep's row; unjudged_lines (kind=final) are the sweep's UNJUDGED_LINES ('|' separated).
+#   kind=glue   static: run_test.sh (the --run-test path) holds every line of needs= ('|' separated) as
+#               a whole line, in that order; proven by adding a line it does not hold.
+#   silence_silent and silence_limit (with silence_flag): the seconds parsed from the flag text.
 #   silence_flag=<text> (kind=log): the content of the flag file run_test.sh's monitor writes ("" for none).
 #   It goes through rv_silence_decide with pnut_exit as the terminal's own status, and the decision's
 #   exit is what the rest of the steps judge. silence_stopped and silence_withdrawn (true | false) and
@@ -170,9 +173,11 @@ check_one() (
         # after copying the log; the exit the rest of the steps see is the decision's, and a stop is
         # recorded in the log as run_test.sh records it.
         sil_stopped=""; sil_withdrawn=""
+        raw_pnut="$pnut"   # the summary shows the terminal's own status, not the decided one
         if flagtext="$(get_key "$exp" silence_flag)"; then
             rv_silence_decide "$flagtext" "$pnut" "$tmp"
             sil_stopped="$RV_SILENCE_STOPPED"; sil_withdrawn="$RV_SILENCE_WITHDRAWN"
+            sil_silent="$RV_SILENCE_SILENT"; sil_limit="$RV_SILENCE_LIMIT"
             pnut="$RV_SILENCE_EXIT"
             if [[ "$RV_SILENCE_STOPPED" == true ]]; then
                 rv_record_silence "$tmp" "${RV_SILENCE_SILENT:-0}" "${RV_SILENCE_LIMIT:-0}"
@@ -193,13 +198,19 @@ check_one() (
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
-            local pnut tmp="" sil_stopped sil_withdrawn flagtext
+            local pnut tmp="" sil_stopped sil_withdrawn sil_silent sil_limit flagtext
             run_as_run_test
             want rt_exit "$RV_EXIT"
             if has_key "$exp" silence_flag; then
                 want silence_stopped "$sil_stopped"
                 want silence_withdrawn "$sil_withdrawn"
-                want silence_withdrawn_line "$(grep -ac 'run_test.sh SILENCE FLAG WITHDRAWN: ' "$tmp")"
+                if [[ -n "$tmp" ]]; then
+                    want silence_withdrawn_line "$(grep -ac 'run_test.sh SILENCE FLAG WITHDRAWN: ' "$tmp")"
+                else
+                    want silence_withdrawn_line 0
+                fi
+                want silence_silent "$sil_silent"
+                want silence_limit "$sil_limit"
             fi
             want rt_exit2_cause "${RV_EXIT2_CAUSE:-}"
             want rt_markers "$RV_ERR_COUNT"
@@ -208,7 +219,7 @@ check_one() (
             rv_not_run "$tmp"
             got="$(rv_not_run_phrase)"
             want rt_not_run "$got"
-            summary="pnut $pnut -> run_test exit $RV_EXIT, markers $RV_ERR_COUNT (${RV_ERR_MODE:-not scanned})${RV_HANG_SIG:+, hang ${RV_HANG_SIG%% *}}${got:+, $got}"
+            summary="pnut ${raw_pnut} -> run_test exit $RV_EXIT, markers $RV_ERR_COUNT (${RV_ERR_MODE:-not scanned})${RV_HANG_SIG:+, hang ${RV_HANG_SIG%% *}}${got:+, $got}"
             if has_key "$exp" vehicle_ok; then
                 if rv_vehicle_completed "$RV_EXIT"; then got=yes; else got=no; fi
                 want vehicle_ok "$got"
@@ -238,7 +249,7 @@ check_one() (
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
             has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
-            local pnut tmp="" compared sil_stopped sil_withdrawn flagtext
+            local pnut tmp="" compared sil_stopped sil_withdrawn sil_silent sil_limit flagtext
             run_as_run_test
             if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
             want compare "$compared"
@@ -248,7 +259,7 @@ check_one() (
                     *) bad="${bad}${bad:+; }diff_has: [$says] not in the compare's disagreements [$RV_CMP_DIFF]" ;;
                 esac
             fi
-            summary="pnut $pnut -> run_test exit $RV_EXIT; compare $compared${RV_CMP_DIFF:+ (${RV_CMP_DIFF})}"
+            summary="pnut ${raw_pnut} -> run_test exit $RV_EXIT; compare $compared${RV_CMP_DIFF:+ (${RV_CMP_DIFF})}"
             ;;
         usage)
             local args rt_dir rc
@@ -379,6 +390,22 @@ check_one() (
             want clock_hz "$RV_BUILD_CLOCK_HZ"
             want defines "$RV_BUILD_DEFINES"
             summary="+ rv_requested_clock_hz \"$words\" -> [${hz}]; BUILD line [${built:-none}]"
+            ;;
+        glue)
+            # Static: run_test.sh (the --run-test path) holds each line of needs= ('|' separated) as a
+            # whole line, and in the order given, so the decision the cases above prove is the one the
+            # runner calls and takes its results from.
+            local needs n at prev=0 missing=""
+            needs="$(get_key "$exp" needs)" || { echo "FAIL $name: no needs="; exit 1; }
+            IFS='|' read -r -a need_list <<< "$needs"
+            for n in "${need_list[@]}"; do
+                at="$(grep -nxF -- "$n" "$RUN_TEST" 2>/dev/null | head -1 | cut -d: -f1)"
+                if [[ -z "$at" ]]; then missing="${missing}${missing:+; }absent: $n"
+                elif [[ "$at" -le "$prev" ]]; then missing="${missing}${missing:+; }out of order: $n"
+                else prev="$at"; fi
+            done
+            [[ -z "$missing" ]] || bad="${bad}${bad:+; }$(basename "$RUN_TEST") $missing"
+            summary="$(basename "$RUN_TEST") holds ${#need_list[@]} line(s), in order"
             ;;
         apparatus)
             # The framework's proof (rv_apparatus_status): the stamp is the fixture log, the
@@ -531,6 +558,19 @@ prove_one() {
         echo "hz [$value]->[$flipped] caught"
         return 0
     fi
+    if [[ "$(get_key "$exp" kind)" == "glue" ]]; then
+        # A line the runner does not hold is added to needs=; the check must now fail.
+        value="$(get_key "$exp" needs)" || { echo "no needs to extend"; return 1; }
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" needs "$value|# a line run_test.sh does not hold" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "a missing line NOT caught"
+            return 1
+        fi
+        echo "a missing line caught"
+        return 0
+    fi
     if [[ "$(get_key "$exp" kind)" == "apparatus" ]]; then
         value="$(get_key "$exp" status)" || { echo "no status to flip"; return 1; }
         if [[ "$value" == "green" ]]; then flipped=stale; else flipped=green; fi
@@ -563,7 +603,7 @@ prove_one() {
     # NOT RUN changes no exit code, so the flip above cannot reach it: each NOT RUN key the
     # fixture states is changed in turn as well, and each change must be caught.
     local nr_key nr_value nr_tried=0 nr_missed=""
-    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines rt_unjudged rr_unjudged unjudged_lines silence_stopped silence_withdrawn silence_withdrawn_line; do
+    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines rt_unjudged rr_unjudged unjudged_lines silence_stopped silence_withdrawn silence_withdrawn_line silence_silent silence_limit; do
         nr_value="$(get_key "$exp" "$nr_key")" || continue
         nr_tried=$((nr_tried + 1))
         case "$nr_key" in

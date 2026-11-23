@@ -184,14 +184,14 @@ suspect.
 
 Two status reports after a transfer that ends exactly on the card's last sector are not taken as
 faults, and the call returns `SUCCESS`. After a multi-sector read, out of range alone, which the
-SD specification tells the host to ignore there (§4.3.3). After a multi-sector write
-(`writeSectorsRaw()`), R1 `$40` (parameter error) with status `$80` (out of range) and no other
-bit, once every block was accepted and the stop completed. One class of card has so far been seen
-to send that after every multi-block write ending on its last sector. The driver reads it as the
+SD specification tells the host to ignore there (§4.3.3). After a `writeSectorsRaw()` call, of
+any count including one, R1 `$40` (parameter error) with status `$80` (out of range) and no other
+bit, once every block was accepted and the stop completed. One card has so far been seen to send
+that after every such write ending on its last sector. The driver reads it as the
 card's address counter stepping past the card's end; the specification also allows reading it as
 a failed programming of the last block, and gives no rule to ignore it on a write. So that
 `SUCCESS` means the card accepted every block, not that the last one is proven programmed. A
-single-sector write and any other status error are not affected. `getLastCMD13()` still shows
+`writeSectorRaw()` (CMD24) write and any other status error are not affected. `getLastCMD13()` still shows
 the bits the card sent.
 
 **This is why `0` is trustworthy.** A zero from `readHandle()` means a genuine end of file

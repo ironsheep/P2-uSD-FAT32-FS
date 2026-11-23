@@ -1048,8 +1048,8 @@ terminates one that failed.
 and 3), `WS_STOP_FD` (path 0, and path 2 for a block answered with anything but `$0B` or
 `$0D`) or `WS_STOP_CMD12` (path 2 for `$0B` or `$0D`).
 
-**The one status report after path 0 that does not fail the write.** One class of card has so
-far been seen to end every CMD25 whose last block is the card's last sector the same way: every
+**The one status report after path 0 that does not fail the write.** One card has so far been
+seen to end every CMD25 whose last block is the card's last sector the same way: every
 block answered `$E5` (accepted), the `$FD` stop and its busy complete, and then CMD13 answers R1
 `$40` (parameter error) and status `$80` (out of range), no other bit. The same card answers
 `$00 $00` after a CMD24 to the last sector, after a CMD25 that ends one sector short of it, and
@@ -1068,8 +1068,8 @@ here means the card accepted every block, not that the last one is proven progra
 rule holds only while a write of new content ending on the card's last sector reads back as
 written. Any other status error, or the same pair after a write that ends anywhere else, is
 still path 7 and `E_IO_ERROR`. The bit in the status byte is *"out of range | csd overwrite"*
-(§7.3.2.3, Figure 7-10); CSD overwrite comes only from programming the CSD (CMD27,
-PROGRAM_CSD), so after a data write it is out of range. `getLastCMD13()` still reads `$4080`.
+(§7.3.2.3, Figure 7-10). The specification ties CSD overwrite to programming the CSD (CMD27,
+PROGRAM_CSD), and on that basis the driver takes the bit, after a data write, as out of range. `getLastCMD13()` still reads `$4080`.
 
 **Path 2 sends CMD12 for a refused block, and the card's answer says which kind of card it is.** The
 specification does not say whether a card stays in the write's data phase after it has

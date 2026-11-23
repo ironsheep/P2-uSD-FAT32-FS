@@ -2457,7 +2457,7 @@ DAT  ' ---- Singleton Control ----
 
         ' writeSectors per-block / post-loop outcome labels
         msg_ws_cmd25_no_resp    BYTE "CMD25 R1 NEVER ARRIVED (cmd() timed out)", 0
-        msg_ws_cmd25_fatal      BYTE "CMD25 rejected (fatal R1 bits)", 0
+        msg_ws_cmd25_fatal      BYTE "CMD25 R1 not $00", 0
         msg_ws_no_dresp         BYTE "No data response (timeout)", 0
         msg_ws_rejected         BYTE "Data rejected", 0
         msg_ws_xfi_expired      BYTE "Data burst expired - see the fail path for what the card did", 0
@@ -6063,7 +6063,7 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' card whose state is unknown or wedged, and a failed ladder answers E_CARD_WEDGED.
 ''
 '' A WRITE THAT ENDS EXACTLY ON THE CARD'S LAST SECTOR is an ordinary write, with one report
-'' read differently. One class of card has so far been seen to end every such write the same
+'' read differently. One card has so far been seen to end every such write the same
 '' way: every block answered $E5 (accepted), the $FD stop and its busy complete, and then the
 '' status check (CMD13) answers R1 $40 (parameter error) and status $80 (OUT_OF_RANGE), no other
 '' bit. The driver reads that as the card's address counter stepping past the card's end, the
@@ -6079,7 +6079,8 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' CS_READY (getCardRecovery()). getLastCMD13() and getLastCMD13Error() [SD_INCLUDE_DEBUG] still
 '' read $4080, the bits the card sent. Any other error in the status report, or the same bits
 '' after a write that ended anywhere else, fails the call with E_IO_ERROR. The rule does not
-'' apply to a single-sector write (writeSectorRaw()) or to a read.
+'' apply to writeSectorRaw() (CMD24), or to a read, which has its own rule
+'' (getLastCMD18CMD13Error()).
 ''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
@@ -7126,10 +7127,10 @@ PUB getLastCMD25FailPath() : failPathCode
 ''   7 = CMD13 reported an error after the transfer completed. One report is not recorded
 ''       here: after a run that ends on the card's last sector, with every block answered $E5
 ''       (accepted) and the $FD stop and its busy complete, a CMD13 of R1 $40 (parameter
-''       error) and status $80 (OUT_OF_RANGE) and no other bit. One class of card has been
-''       seen to send it; the driver reads it as the card's address counter past its end,
-''       which the specification allows, as it also allows reading it as a failed programming
-''       of the last block. The write returns SUCCESS and this reads 0 (see writeSectorsRaw())
+''       error) and status $80 (OUT_OF_RANGE) and no other bit. One card has been seen to
+''       send it; the driver reads it, by analogy with the read rule of 4.3.3, as the card's
+''       address counter past its end; the specification also allows reading it as a failed
+''       programming of the last block. The write returns SUCCESS and this reads 0 (see writeSectorsRaw())
 ''   9 = WS_FAIL_METADATA_FLOOR: refused by the metadata-region floor before the card
 ''       was addressed -- nothing was sent
 ''  14 = WS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
@@ -22912,7 +22913,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' ONE STATUS REPORT AFTER THE STOP IS NOT TREATED AS A FAILURE: a run that ends on the card's
 ' last sector, every block accepted and the $FD stop and its busy complete, whose CMD13 answers
 ' R1 $40 (parameter error) and status $80 (OUT_OF_RANGE) and no other bit. It has been seen on
-' one class of card so far. This rule reads it as the card's address counter past its end, and
+' one card so far. This rule reads it as the card's address counter past its end, and
 ' the run succeeds with no path recorded; the specification also allows reading it as a failed
 ' programming of the last block (lastWriteBlockOutOfRange() gives both). Any other error the
 ' check reports stays path 7.
@@ -23375,7 +23376,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           ' A failed check is path 7, except for one report: on a run that ends on the card's
           ' last sector, every block answered $E5 (accepted) and the $FD stop and its busy
           ' complete, a CMD13 of R1 $40 (parameter error) and status $80 (OUT_OF_RANGE), no
-          ' other bit. That has been seen on one class of card so far. This rule reads it as the
+          ' other bit. That has been seen on one card so far. This rule reads it as the
           ' card's address counter past its end, not as a failed programming of the last block,
           ' which the specification also allows; lastWriteBlockOutOfRange() gives both readings.
           ' That check stands as passed: the write succeeds, nothing is recorded against it, and
@@ -23430,8 +23431,8 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
   ' $FD (6) and a status check after it that failed (7) say the card is not where the stop
   ' should have left it; the R1 $40 and status $80 that lastWriteBlockOutOfRange() takes after
   ' a run ending on the card's last sector is not treated as a failed check, records no path,
-  ' and leaves the card where the stop left it. A refused or rejected block (4, 10) is known only when its CMD12
-  ' stop was confirmed and its busy ended (bStopKnown). An expired block the card accepted
+  ' and leaves the card where the stop left it. A refused or rejected block (4, 10) is known
+  ' only when its CMD12 stop was confirmed and its busy ended (bStopKnown). An expired block the card accepted
   ' and stored (11) is known when its $FD stop's busy ended and the status check after it did
   ' not fail. A stop that was not confirmed, a status check that failed after a stored block,
   ' or a variant of the test hooks, leaves it unknown. A CMD25 the card refused with an R1 (2) leaves it
@@ -23468,7 +23469,7 @@ PRI lastWriteBlockOutOfRange(start_sector, count, written) : bTolerate
 ' ending on the card's last sector has been seen to raise. The write-side counterpart of
 ' lastBlockOutOfRange(), for CMD25 only.
 '
-' WHAT HAS BEEN OBSERVED. On one class of card so far, every CMD25 whose last block is the
+' WHAT HAS BEEN OBSERVED. On one card so far, every CMD25 whose last block is the
 ' card's last sector ends the same way: every block is answered $E5 (accepted), the $FD stop
 ' and its busy complete, and the CMD13 after them answers R1 $40 and status $80, no other bit.
 ' The same card answers $00 $00 after a CMD24 to the last sector, after a CMD25 ending one
@@ -23478,13 +23479,13 @@ PRI lastWriteBlockOutOfRange(start_sector, count, written) : bTolerate
 ' THE TWO BITS. R1 bit 6 is parameter error: "The command's argument (e.g. address, block
 ' length) was outside the allowed range for this card" (v9.10 7.3.2.1, p302). CMD13 answers
 ' with the SPI R2, whose first byte is that R1; bit 7 of its second byte is "out of range |
-' csd overwrite" (7.3.2.3, Figure 7-10, p302). Out of range is "The command argument was out
+' csd overwrite" (7.3.2.3, Figure 7-10, p303). Out of range is "The command argument was out
 ' of the allowed range for this card", cleared by the read that reports it (7.3.4, Table 7-6,
 ' p306, clear condition C). CSD overwrite is a mismatch with the CSD's read-only section or an
-' attempt to reverse its copy or permanent write-protect bits (Table 7-6). Each of those is a
-' fault of programming the CSD, which is PROGRAM_CSD, CMD27 (Table 7-3, p297; 5.3: the CSD's
-' programmable part "can be changed by CMD27"), so after a data write the bit is out of
-' range. The two bits are seen together here; the specification does not pair them.
+' attempt to reverse its copy or permanent write-protect bits (Table 7-6). The specification
+' ties those to programming the CSD, PROGRAM_CSD, CMD27 (Table 7-3, p297; 5.3: the CSD's
+' programmable part "can be changed by CMD27"); on that basis this rule takes the bit, after a
+' data write, as out of range. The two bits are seen together here; the specification does not pair them.
 '
 ' THE READING THIS RULE TAKES, AND THE OTHER ONE. This rule reads the pair as the card's
 ' address counter stepping past the card's end once the last block is taken, the address
