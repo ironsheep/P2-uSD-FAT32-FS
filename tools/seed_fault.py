@@ -96,11 +96,16 @@ def count_start_test(suite_text, title):
     # A title held in a DAT string (NAME BYTE "title", 0), which keeps it out of the debug data
     # image, is the argument of startTest(@NAME).
     holder = re.compile(r'(?m)^(\w+)[ \t]+BYTE[ \t]+' + re.escape('"' + title + '"') + r'[ \t]*,[ \t]*0[ \t]*$')
-    for name in holder.findall(suite_text):
+    names = holder.findall(suite_text)
+    for name in names:
         total += len(re.findall(r'startTest\s*\(\s*@' + re.escape(name) + r'\s*\)', suite_text))
     for helper in title_helpers(suite_text):
         call = re.compile(r'(?<![\w.])' + re.escape(helper) + r'\s*\(\s*' + re.escape(quoted))
         total += len(call.findall(suite_text))
+        # The DAT-string form through a helper: HELPER(@NAME, ...).
+        for name in names:
+            byname = re.compile(r'(?<![\w.])' + re.escape(helper) + r'\s*\(\s*@' + re.escape(name) + r'\s*[,)]')
+            total += len(byname.findall(suite_text))
     return total
 
 
@@ -299,7 +304,10 @@ def selftest():
                      'PRI runAll()\n    caseHelper(@"via helper", 1)\n    other(@"not a helper", 1)\n' \
                      'ttlHeld          BYTE    "held in a DAT string", 0\n' \
                      'ttlUnused        BYTE    "held but never started", 0\n' \
-                     'PRI heldTest()\n    utils.startTest(@ttlHeld)\n'
+                     'ttlViaHelper     BYTE    "held and given to a helper", 0\n' \
+                     'ttlOtherCall     BYTE    "held and given to a non-helper", 0\n' \
+                     'PRI heldTest()\n    utils.startTest(@ttlHeld)\n' \
+                     'PRI heldHelped()\n    caseHelper(@ttlViaHelper, 2)\n    other(@ttlOtherCall, 2)\n'
         expect("a title that is a startTest argument is found",
                count_start_test(suite_text, "real title") == 1)
         expect("a title passed to a helper that starts a test is found",
@@ -308,6 +316,9 @@ def selftest():
         expect("a title held in a DAT string that startTest() is given by address is found; one never started is not",
                count_start_test(suite_text, "held in a DAT string") == 1
                and count_start_test(suite_text, "held but never started") == 0)
+        expect("a title held in a DAT string that a helper is given by address is found; one given to a non-helper is not",
+               count_start_test(suite_text, "held and given to a helper") == 1
+               and count_start_test(suite_text, "held and given to a non-helper") == 0)
         expect("a title that appears only elsewhere in the file is not found",
                count_start_test(suite_text, "SETUP: named only here") == 0
                and count_start_test(suite_text, "comment title") == 0)

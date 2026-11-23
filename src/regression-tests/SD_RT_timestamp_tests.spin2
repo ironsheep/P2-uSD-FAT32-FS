@@ -2,12 +2,15 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_timestamp_tests.spin2
-''   Purpose.... This object tests the date/time timestamps the driver writes: the mount default
-''               a new file carries, the creation and write date and time stamped into a file's
-''               or a directory's entry from setDate, the modification stamp taken at close, the
-''               stamps of two files made seconds apart, and the clock across commands that hold
-''               the worker for more than a counter wrap (a hold, a FAT scan, and the per-reading
-''               check after settle), judged by the stamp of a file made right after. The clock
+''   Purpose.... This object tests the date and time stamps the driver writes into directory
+''               entries, each proven by reading the entry raw from the card: the mount default a
+''               new file carries, the creation and write stamps of a new file and of a new
+''               directory (its entry and its "." and ".." entries), the stamp setDate gives an
+''               entry, the write stamp taken at syncHandle(), sync() and close with the creation
+''               stamp kept, the same on a re-open for append, the truncation of an odd second to
+''               the even second below it, the stamps of two files made seconds apart, and the
+''               stamps of files made after commands that hold the worker for more than a counter
+''               wrap (a hold, a FAT scan, and the per-reading check after settle). The clock
 ''               itself (getDate, setDate and the date requests behind long commands, the calendar,
 ''               the clock's start under simulated erratum E3 and the sleeping idle worker) is
 ''               in SD_RT_clock_start_tests
@@ -15,21 +18,20 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
-''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 600
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 380
 ''
-'' getDate() IS A REQUEST THE WORKER SERVES. It waits behind the command the worker is running
-'' and answers with the time of the moment it was served, so every reading here is judged against
-'' the count taken when the answer came back.
+'' EVERY STAMP IS READ RAW and judged against this cog's own count of GETCT() slices, or against
+'' the date the test set, never against a driver reading.
 ''
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The per-reading check after settle runs two
-'' wraps (about 30 s), the hold of more than one wrap takes 21 s with its file and wait, and the
-'' FAT scan of more than one wrap 21 s (up to 31 s on a 64 GB card, whose FAT scan overshoots the
-'' requested length by up to one pass); the hold and the scan have the clock settled first, which
-'' the session already is by then. The limit is 600 s.
+'' wraps (about 30 s); the hold of more than one wrap runs one wrap plus 4 s, and the FAT scan of
+'' more than one wrap runs its requested length and up to one more pass on a 64 GB card; the hold
+'' and the scan have the clock settled first, which the session already is by then. The limit is
+'' 380 s.
 ''
 '' =================================================================================================
 
@@ -56,10 +58,10 @@ CON
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
-     ' cogs are the observer (cog 0) and the suite (cog 1), and it starts one helper cog (cog 3),
-     ' the holder, which posts the worker holds; the driver's worker (cog 2) is never in the
-     ' mask. Cog map: isp_rt_utilities COG_*.
-     DEBUG_COGS      = %0000_1011
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts one helper cog (cog 3),
+     ' the holder, which posts the worker holds and prints nothing, and the driver's worker
+     ' (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
      ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
@@ -95,15 +97,7 @@ CON
      EF_CREATE_DATE = ((2026 - 1980) << 9) | (3 << 5) | 15
      EF_CREATE_TIME = (14 << 11) | (30 << 5)
 
-     ' Volume fields the suite reads from the card itself to find the root directory.
-     ' BPB offsets are from the start of the VBR sector.
-     BPB_SEC_PER_CLUS   = $0D                   ' sectors per cluster (byte)
-     BPB_RESERVED_SECS  = $0E                   ' reserved sectors before the first FAT (word)
-     BPB_NUM_FATS       = $10                   ' number of FATs (byte)
-     BPB_SEC_PER_FAT32  = $24                   ' sectors per FAT (long)
-     BPB_ROOT_CLUS      = $2C                   ' first cluster of the root directory (long)
-     NAME83_LEN         = 11                    ' bytes in a directory entry's 8.3 name
-     MBR_SIG_OFFSET     = 510                   ' the $55,$AA signature at the end of sector 0
+     FSI_UNKNOWN        = $FFFF_FFFF            ' FSInfo's free count when the volume does not know it
 
      ' FAT time field: hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0
      TIME_HOUR_SHIFT    = 11
@@ -113,14 +107,11 @@ CON
      UNITS_PER_MINUTE   = 30                    ' 2-second units in a minute
      UNITS_PER_HOUR     = 1800                  ' 2-second units in an hour
 
-     ' Clock comparisons. A clock read with getDate(), or a stamp, is compared with this cog's own
-     ' count of GETCT() slices within CLOCK_TOLERANCE_SEC (getDate() reads even seconds).
-     POST_COMMAND_WAIT_MS = 3_000
+     ' Clock comparisons. A stamp is compared with this cog's own count of GETCT() slices within
+     ' CLOCK_TOLERANCE_SEC (a stamp holds even seconds).
      CLOCK_TOLERANCE_SEC  = 2
      MS_PER_SECOND        = cp.MS_PER_SECOND
      SECONDS_PER_HOUR     = cp.SECONDS_PER_HOUR
-     SECONDS_PER_MINUTE   = cp.SECONDS_PER_MINUTE
-     SECONDS_PER_DAY      = cp.SECONDS_PER_DAY
      LONG_TEST_HOUR       = 10                   ' the hour the long tests set the clock to
 
      ' The mount default the driver documents: 2009-01-27 07:00:00
@@ -131,12 +122,11 @@ CON
      DEFAULT_SLACK_SEC    = 4                    ' the clock may have run this long since a mount applied the default
 
      ' The holds and the scans
-     SAMPLE_PERIOD_MS     = 500                  ' the period of the stale-reading test's sampling
      HOLD_SLACK_MS        = 5_000                ' a hold is collected within its length and this
      SCAN_SLACK_MS        = 120_000              ' a scan request ends within its length and this (one more full scan of a large card)
 
      H0_STACK_LONGS       = 256                  ' every helper's stack is this long
-     HELPER_STACKS        = 2                    ' the holder and the sampler
+     HELPER_STACKS        = 1                    ' the holder
 
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
@@ -151,6 +141,7 @@ OBJ
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
     cp    : "isp_rt_clockprobe"
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
 
 DAT
 
@@ -166,41 +157,46 @@ efName          BYTE    "RTEFLD.TXT", 0                 ' the file the create-st
 efNameEntry     BYTE    "RTEFLD  TXT"
 dirStampName    BYTE    "RTDSTAMP", 0                   ' the directory the new-directory stamp test makes
 dirStampEntry   BYTE    "RTDSTAMP   "
-
-' Where the root directory is, read from the card's own MBR and VBR
-rawSector       BYTE    0[sd.SECTOR_SIZE]
-                ALIGNL
-rootSector      LONG    0                               ' first sector of the root directory; 0 when it could not be read
-rootSecPerClus  LONG    0                               ' sectors in the root's first cluster
-stampEntryOfs   LONG    0                               ' offset in rawSector of the entry readEntryStamp() last found
+tsName3Entry    BYTE    "TSTEST3 TXT"
 
 tsTestFile4    BYTE    "TSTEST4.TXT", 0
 tsName4Entry    BYTE    "TSTEST4 TXT"
+
+holdTitle       BYTE    "A hold of more than one counter wrap loses no stamp time: a file created right after it carries a stamp within 2 s of this cog's count", 0
+
+' The raw entries the stamp tests read: the one readEntryStamp() last found, and a new directory's "." and ".."
+entBuf          BYTE    0[map.ENTRY_BYTES]
+dotBuf          BYTE    0[map.ENTRY_BYTES]
+dotdotBuf       BYTE    0[map.ENTRY_BYTES]
+                ALIGNL
+nCleanBad       LONG    0                               ' cleanup deletes and clock put-backs that failed or left their entry
+freeStart       LONG    0                               ' FSInfo's free count, read raw, when the first test began
+rootStartLen    LONG    0                               ' clusters in the root's chain, read raw, when the first test began
 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included. EXPECT_FIXED_CHECKS is the sub-checks of the tests not
-  ' in cardDependentTests: the mount default (4), the create stamp (4), the new directory (3),
-  ' the setDate stamp (5), the stamp at close (4), the advance over time (3), the stale-upper-long
-  ' test (6), the hold past a wrap (6), the long scan (8) and the closing test (2). A build with
+  ' in cardDependentTests: the mount default (4), the create stamp (4), the new directory (8),
+  ' the setDate stamp (5), the stamp at close (9), the advance over time (3), the sync and close
+  ' stamps (6), the re-open (3), the odd second (3), the stale-upper-long test (4), the hold past
+  ' a wrap (5), the long scan (6), the cleanup test (4) and the closing test (2). A build with
   ' -D RT_USER_BUILD has no worker queue block to read, so the hold test is NOT RUN there and its
-  ' 6 checks are not in the total. The numbers are a count of the source, to be confirmed by the
-  ' first transcript of a run.
-  EXPECT_TESTS         = 11
+  ' 5 checks are not in the total.
+  EXPECT_TESTS         = 15
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 39
+  EXPECT_FIXED_CHECKS  = 61
 #else
-  EXPECT_FIXED_CHECKS  = 45
+  EXPECT_FIXED_CHECKS  = 66
 #endif
 
 DAT { suite declaration }
 
 ' The tests that may be NOT RUN, by number. None depends on the card; the build can (utils.NEEDS_BUILD):
-'    9  The hold past a counter wrap (NOT RUN in a --user-build build, which has no worker queue block)
+'   12  The hold past a counter wrap (NOT RUN in a --user-build build, which has no worker queue block)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 9 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 12 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -227,8 +223,8 @@ DAT { suite cog }
 DAT { the helper cogs }
 
 ' The helper stacks are laid out by prepWorkerStacks(): HELPER_STACKS stacks of H0_STACK_LONGS
-' longs, each followed by its guard long. The holder's is the first, the sampler's the second;
-' the holder and the sampler themselves are in isp_rt_clockprobe.
+' longs, each followed by its guard long. The holder's is the first; the holder itself is in
+' isp_rt_clockprobe.
     h0_stack        LONG    0[HELPER_STACKS * (H0_STACK_LONGS + 1)]
 
 PUB go() | suiteCog
@@ -285,7 +281,6 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
 
-    cp.stopSampler()
     cp.stopHolder()
     suite_done := 1
 
@@ -335,16 +330,20 @@ PRI runTests() | status
     ifnot cardMayBeWritten()
         return
 
-    status := loadRootGeometry()
-    if status <> sd.SUCCESS
-        debug("  root directory not located on the card, raw read returned ", sdec_(status))
-    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the root directory located on the card from the boot sector")
+    ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the volume's geometry read from the card's boot records by the oracle")
         return
 
-    ' Clean up any leftovers
+    ' Remove what an earlier run left, and prove none of the suite's names is in the root
+    sd.deleteFile(@efName)
+    sd.deleteFile(@dirStampName)
     sd.deleteFile(@tsTestFile1)
     sd.deleteFile(@tsTestFile2)
     sd.deleteFile(@tsTestFile3)
+    sd.deleteFile(@tsTestFile4)
+    ifnot utils.requireSetup(suiteNamesInRoot() == 0, @"SETUP: files an earlier run left are removed, and none of the suite's names is in the root (raw)")
+        return
+    ifnot utils.requireSetup(noteStartingPoint(), @"SETUP: sync() is SUCCESS, FSInfo holds a known free count, and the root's chain reads to its end (raw)")
+        return
 
     ' ----------------------------------
     ' TEST GROUP: the mount default (first: no setDate() has been made in this session)
@@ -362,31 +361,34 @@ PRI runTests() | status
     ' ----------------------------------
     ' TEST GROUP: what setDate() puts in an entry
     ' ----------------------------------
-    utils.startTestGroup(@"setDate / getDate")
-    runTest1_SetDateCreation()
-    runTest2_ModTimestampOnClose()
-    runTest3_TimestampsAdvance()
+    utils.startTestGroup(@"Stamps from setDate, sync and close")
+    testSetDateStamp()
+    testModStampOnClose()
+    testStampsAdvance()
+    testSyncAndCloseStamps()
+    testReopenStamps()
+    testOddSecondTruncates()
 
     ' ----------------------------------
     ' TEST GROUP: long commands and waits (the holder posts the holds)
     ' ----------------------------------
     utils.startTestGroup(@"Long commands and the stamps")
     cp.startHolder(utils.COG_HELPER_BASE, utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
-    cp.startSampler(utils.COG_HELPER_BASE + 1, utils.workerStack(@h0_stack, 1, H0_STACK_LONGS))
     testStaleAfterSettle()
-    ifnot cp.noQueue(@"A hold of more than one counter wrap loses no clock time: the clock and a file stamped right after it are within 2 s of this cog's count")
+    ifnot cp.noQueue(@holdTitle)
         testHoldPastWrap()
-    runTest9_LongCommandKeepsClock()
+    testLongScanKeepsClock()
 
     ' The date requests behind holds, the getDate() refused during an async hold, the whole-date
     ' record, the clock's start under simulated erratum E3 and the sleeping idle worker are in
     ' SD_RT_clock_start_tests.
 
-    ' Cleanup
-    sd.deleteFile(@tsTestFile1)
-    sd.deleteFile(@tsTestFile2)
-    sd.deleteFile(@tsTestFile3)
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' a mid-range date for anything after us
+    ' ----------------------------------
+    ' TEST GROUP: cleanup
+    ' ----------------------------------
+    utils.startTestGroup(@"The suite's cleanup")
+    putBackDate()                                       ' a mid-range date for anything after us
+    testCleanup()
 
     debug(" ")
     debug("* Timestamp Tests Complete")
@@ -407,7 +409,6 @@ PRI testCreateStamp() | handle, bFound, wrtDate, wrtTime, crtDate, crtTime
 ' @local crtDate - Its DIR_CrtDate
 ' @local crtTime - Its DIR_CrtTime
 
-    sd.deleteFile(@efName)
     utils.startTest(@"A create writes the creation and write stamps from the clock")
     utils.setCheckCountPerTest(4)
     sd.setDate(2026, 3, 15, 14, 30, 0)
@@ -418,78 +419,116 @@ PRI testCreateStamp() | handle, bFound, wrtDate, wrtTime, crtDate, crtTime
     crtDate := 0
     crtTime := 0
     if bFound
-        crtDate := utils.rd16(@rawSector, stampEntryOfs + DE_CRT_DATE)
-        crtTime := utils.rd16(@rawSector, stampEntryOfs + DE_CRT_TIME)
+        crtDate := utils.rd16(@entBuf, DE_CRT_DATE)
+        crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
     utils.evaluateSubBool(bFound, @"the entry was created", TRUE)
     utils.evaluateSubValueHex(crtDate, @"DIR_CrtDate is the date set", EF_CREATE_DATE)
     utils.evaluateSubBool(crtTime >= EF_CREATE_TIME AND crtTime <= EF_CREATE_TIME + 2, @"DIR_CrtTime is the time set (2-second units, within 4 s)", TRUE)
     utils.evaluateSubBool(wrtTime == crtTime AND wrtDate == EF_CREATE_DATE, @"the write time and date are the creation's", TRUE)
     utils.showSubTestResults()
-    sd.deleteFile(@efName)
+    dropFile(@efName, @efNameEntry)
 
-PRI testNewDirectoryStamp() | status, bFound, wrtDate, wrtTime
-' A new directory is stamped from the clock: its entry's write date is the date set. The entry is
-' read straight from the card.
+PRI testNewDirectoryStamp() | status, bFound, wrtDate, wrtTime, crtDate, crtTime, expDate, expTime, dirClus, sector, bDot, bDotDot
+' A new directory is stamped from the clock: its entry's creation and write date and time are the
+' date set, and so are those of its "." and ".." entries. The entries are read straight from the card.
 '
 ' @local status - newDirectory()'s status
-' @local bFound - The entry was found on the card
+' @local bFound - The directory's entry was found on the card
 ' @local wrtDate - Its DIR_WrtDate
 ' @local wrtTime - Its DIR_WrtTime
+' @local crtDate - Its DIR_CrtDate
+' @local crtTime - Its DIR_CrtTime
+' @local expDate - The date set, as a FAT date field
+' @local expTime - The time set, as a FAT time field
+' @local dirClus - The directory's first cluster
+' @local sector - The directory's first sector
+' @local bDot - The first slot is the "." entry with the date and time set
+' @local bDotDot - The second slot is the ".." entry with the date and time set
 
-    sd.deleteFile(@dirStampName)
-    utils.startTest(@"setDate() timestamp on new directory")
-    utils.setCheckCountPerTest(3)
+    utils.startTest(@"newDirectory() stamps the directory's entry and its . and .. entries from the clock: creation and write date and time are the date set")
+    utils.setCheckCountPerTest(8)
+    expDate := dateField(2026, 3, 1)
+    expTime := timeField(8, 0, 0)
     sd.setDate(2026, 3, 1, 8, 0, 0)
     status := sd.newDirectory(@dirStampName)
     utils.evaluateSubValue(status, @"newDirectory()", sd.SUCCESS)
     bFound, wrtDate, wrtTime := readEntryStamp(@dirStampEntry)
+    crtDate := 0
+    crtTime := 0
+    bDot := false
+    bDotDot := false
+    if bFound
+        crtDate := utils.rd16(@entBuf, DE_CRT_DATE)
+        crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
+        dirClus := map.entryCluster(@entBuf)
+        if map.isDataCluster(dirClus)
+            sector := map.clusterSector(dirClus)
+            if map.readEntry(sector, 0, @dotBuf) == sd.SUCCESS
+                bDot := map.entryKind(@dotBuf) == map.KIND_DOT
+                bDot := entryStampsAre(@dotBuf, expDate, expTime) AND bDot
+            if map.readEntry(sector, map.ENTRY_BYTES, @dotdotBuf) == sd.SUCCESS
+                bDotDot := map.entryKind(@dotdotBuf) == map.KIND_DOTDOT
+                bDotDot := entryStampsAre(@dotdotBuf, expDate, expTime) AND bDotDot
     utils.evaluateSubBool(bFound, @"the directory's entry was found (raw)", TRUE)
-    utils.evaluateSubValueHex(wrtDate, @"dir date stamp is 2026-03-01 (raw)", ((2026 - sd.FAT_EPOCH_YEAR) << 9) | (3 << 5) | 1)
+    utils.evaluateSubValueHex(crtDate, @"DIR_CrtDate is 2026-03-01 (raw)", expDate)
+    utils.evaluateSubBool(stampWithin(crtTime, expTime, 1), @"DIR_CrtTime is 08:00:00 (2-second units)", TRUE)
+    utils.evaluateSubValueHex(wrtDate, @"DIR_WrtDate is 2026-03-01 (raw)", expDate)
+    utils.evaluateSubBool(stampWithin(wrtTime, expTime, 1), @"DIR_WrtTime is 08:00:00 (2-second units)", TRUE)
+    utils.evaluateSubBool(bDot, @"the directory's first slot is its . entry, creation and write stamps 2026-03-01 08:00:00 (raw)", TRUE)
+    utils.evaluateSubBool(bDotDot, @"the directory's second slot is its .. entry, creation and write stamps 2026-03-01 08:00:00 (raw)", TRUE)
     utils.showSubTestResults()
-    sd.deleteFile(@dirStampName)
+    dropFile(@dirStampName, @dirStampEntry)
 
-PRI testDefaultDateAtMount() | year, month, day, hour, minute, second, handle, found, wrtDate, wrtTime, expDate, expTime
+PRI testDefaultDateAtMount() | handle, found, wrtDate, wrtTime, crtDate, crtTime, expDate, expTime
 ' The first mount of a session with no date applies the mount default, 2009-01-27 07:00:00,
-' counted from the mount: getDate() reads it a moment later, and a file created now carries
-' it in its directory entry, read straight from the card. Runs before any setDate().
+' counted from the mount: a file created now carries it as its creation and write stamps in its
+' directory entry, read straight from the card. Runs before any setDate().
 '
 ' If the mount passed the counter in place of the default's zero lag, the clock would start
-' that many seconds later (decades, clamped at 2107), and both reads would differ.
+' that many seconds later (decades, clamped at 2107), and the stamps would differ.
 '
-' @local year - getDate() year (and month, day, hour, minute, second)
 ' @local handle - The fixture's write handle
 ' @local found - The fixture's entry was found on the card
 ' @local wrtDate - Its write date field
 ' @local wrtTime - Its write time field
+' @local crtDate - Its creation date field
+' @local crtTime - Its creation time field
 ' @local expDate - The default as a FAT date field
 ' @local expTime - The default as a FAT time field
 
     utils.startTest(@"With no setDate() the clock starts at the mount default, 2009-01-27 07:00:00, and a new file carries it")
     utils.setCheckCountPerTest(4)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  after the first mount: getDate() ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    utils.evaluateSubBool(year == DEFAULT_YEAR AND month == DEFAULT_MONTH AND day == DEFAULT_DAY, @"getDate() reads 2009-01-27", true)
-    utils.evaluateSubBool(hour == DEFAULT_HOUR AND minute == 0 AND second <= DEFAULT_SLACK_SEC, @"getDate() reads 07:00:00 to 07:00:04", true)
-
-    expDate := (DEFAULT_YEAR - 1980) << 9 | DEFAULT_MONTH << 5 | DEFAULT_DAY
+    expDate := dateField(DEFAULT_YEAR, DEFAULT_MONTH, DEFAULT_DAY)
     expTime := DEFAULT_HOUR << TIME_HOUR_SHIFT
-    sd.deleteFile(@tsTestFile1)
     handle := sd.createFileNew(@tsTestFile1)
     noteCreate(@"create file", handle)
     if handle >= 0
         sd.writeHandle(handle, @tsContent, strsize(@tsContent))
         sd.closeFileHandle(handle)
     found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
+    crtDate := 0
+    crtTime := 0
+    if found
+        crtDate := utils.rd16(@entBuf, DE_CRT_DATE)
+        crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
     debug[utils.CH_DETAIL]("  entry date ", uhex_(wrtDate), " time ", uhex_(wrtTime), "; expected date ", uhex_(expDate), " time ", uhex_(expTime), " plus 0 to 2 ticks")
+    utils.evaluateSubBool(found AND crtDate == expDate, @"the new file's creation date is 2009-01-27", true)
+    utils.evaluateSubBool(found AND stampWithin(crtTime, expTime, DEFAULT_SLACK_SEC / 2), @"the new file's creation time is 07:00:00 to 07:00:04", true)
     utils.evaluateSubBool(found AND wrtDate == expDate, @"the new file's write date is 2009-01-27", true)
     utils.evaluateSubBool(found AND stampWithin(wrtTime, expTime, DEFAULT_SLACK_SEC / 2), @"the new file's write time is 07:00:00 to 07:00:04", true)
     utils.showSubTestResults()
+    dropFile(@tsTestFile1, @tsName1Entry)
 
-PRI runTest1_SetDateCreation() | wrtTime, wrtDate, expTime, expDate, found
+PRI testSetDateStamp() | wrtTime, wrtDate, expTime, expDate, found
 ' Verify setDate produces the correct WRITE (modification) date and time in the
 ' directory entry. The entry is read straight from the card, so what is checked is what
 ' the card holds. Only the write date and time are checked here.
 '
+' @local wrtTime - The entry's write time field
+' @local wrtDate - Its write date field
+' @local expTime - The time set, as a FAT time field
+' @local expDate - The date set, as a FAT date field
+' @local found - The entry was found on the card
 
     utils.startTest(@"setDate sets the correct write date and time")
     utils.setCheckCountPerTest(5)
@@ -516,21 +555,31 @@ PRI runTest1_SetDateCreation() | wrtTime, wrtDate, expTime, expDate, found
         utils.evaluateSubBool(false, @"wrtDate", true)
         utils.evaluateSubBool(false, @"wrtTime (2-second FAT granularity)", true)
     utils.showSubTestResults()
+    dropFile(@tsTestFile1, @tsName1Entry)
 
 
-PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate, found, bSteps
+PRI testModStampOnClose() | handle, wrtTime, wrtDate, expTime, expDate, found, bSteps, crtDate, crtTime
 ' Verify the modification timestamp is taken when the file is closed. The clock is set to one
 ' time before the file is created and to a later one before it is closed; the entry's write
-' date and time must hold the later one.
+' date and time must hold the later one, its creation date and time the earlier one, and the
+' rest of the entry what a create and a write leave: the archive attribute alone, DIR_NTRes 0,
+' the size written and a first cluster the volume has.
 '
+' @local handle - The file's handle
+' @local wrtTime - The entry's write time field
+' @local wrtDate - Its write date field
+' @local expTime - The time at close, as a FAT time field
+' @local expDate - The date set, as a FAT date field
+' @local found - The entry was found on the card
 ' @local bSteps - Both setDate() calls, the create, the write and the close succeeded
+' @local crtDate - The entry's creation date field
+' @local crtTime - Its creation time field
 
-    utils.startTest(@"Mod timestamp updated on close")
-    utils.setCheckCountPerTest(4)                                               ' steps + found + wrtDate + wrtTime
+    utils.startTest(@"The close takes the modification stamp: the write date and time are the clock at close, the creation stamp is the clock at create, and the attribute, size and first cluster are what the create and write left")
+    utils.setCheckCountPerTest(9)                                               ' steps + found + write date and time + creation date and time + attribute + size + cluster
 
     bSteps := sd.setDate(2026, 3, 15, 10, 0, 0) == sd.SUCCESS                   ' the clock at create
 
-    sd.deleteFile(@tsTestFile1)
     handle := sd.createFileNew(@tsTestFile1)
     bSteps := noteCreate(@"create file", handle) AND bSteps
     if handle >= 0
@@ -545,19 +594,40 @@ PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate,
     ' Read the entry's write date and time from the card. A scan that finds nothing leaves
     ' both at zero, which cannot match.
     found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
+    crtDate := 0
+    crtTime := 0
+    if found
+        crtDate := utils.rd16(@entBuf, DE_CRT_DATE)
+        crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
 
     utils.evaluateSubBool(found, @"entry found on card", true)
     utils.evaluateSubValueHex(wrtDate, @"wrtDate is the date at close", expDate)
     utils.evaluateSubBool(stampWithin(wrtTime, expTime, 1), @"wrtTime is the time at close (2-second FAT granularity)", true)
+    utils.evaluateSubValueHex(crtDate, @"DIR_CrtDate is the date at create", expDate)
+    utils.evaluateSubBool(stampWithin(crtTime, 10 << TIME_HOUR_SHIFT, 1), @"DIR_CrtTime is the time at create, 10:00:00, not the close's", true)
+    utils.evaluateSubBool(found AND entBuf[map.DE_ATTR] == map.ATTR_ARCHIVE AND entBuf[map.DE_NT_RES] == 0, @"the attribute is the archive bit alone and DIR_NTRes is 0", true)
+    utils.evaluateSubValue(map.entrySize(@entBuf), @"the size is the bytes written", strsize(@tsContent))
+    utils.evaluateSubBool(map.isDataCluster(map.entryCluster(@entBuf)), @"the first cluster is a cluster of the volume", true)
     utils.showSubTestResults()
+    dropFile(@tsTestFile1, @tsName1Entry)
 
 
-PRI runTest3_TimestampsAdvance() | bSteps, foundA, foundB, dateA, dateB, timeA, timeB, expDate, expTime, ticksApart
+PRI testStampsAdvance() | bSteps, foundA, foundB, dateA, dateB, timeA, timeB, expDate, expTime, ticksApart
 ' Verify timestamps advance over time by comparing two files created seconds apart. The
 ' first file carries the stamp setDate() set; the second is five seconds later. FAT holds
 ' seconds in 2-second units, so that is two or three units and, with the time the file
 ' operations take, never more than four.
 '
+' @local bSteps - The clock was set and both files were created, written and closed
+' @local foundA - File A's entry was found on the card
+' @local foundB - File B's entry was found on the card
+' @local dateA - File A's write date field
+' @local dateB - File B's write date field
+' @local timeA - File A's write time field
+' @local timeB - File B's write time field
+' @local expDate - The date set, as a FAT date field
+' @local expTime - The time set, as a FAT time field
+' @local ticksApart - File B's write time minus file A's, in 2-second units
 
     utils.startTest(@"Timestamps advance over time")
     utils.setCheckCountPerTest(3)
@@ -587,10 +657,124 @@ PRI runTest3_TimestampsAdvance() | bSteps, foundA, foundB, dateA, dateB, timeA, 
     utils.showSubTestResults()
 
     debug[utils.CH_DETAIL]("  A date ", uhex_(dateA), " time ", uhex_(timeA), "; B date ", uhex_(dateB), " time ", uhex_(timeB), "; ticks apart ", sdec_(ticksApart), "; expected date ", uhex_(expDate), " time ", uhex_(expTime))
+    dropFile(@tsTestFile1, @tsName1Entry)
+    dropFile(@tsTestFile2, @tsName2Entry)
 
+PRI testSyncAndCloseStamps() | handle, bSteps, found, bWrtSync, bCrtSync, bWrtAll, bWrtClose, bCrtClose, expDate
+' syncHandle(), sync() and closeFileHandle() each write the modification stamp of the moment they
+' run, and none of them changes the creation stamp. The clock is set to a new time before each
+' call, with data written since the last, and the entry is read raw after it.
+'
+' @local handle - The file's handle
+' @local bSteps - Every setDate(), the create, the writes, the sync calls and the close succeeded
+' @local found - The entry was found on the card
+' @local bWrtSync - After syncHandle() the write stamp is the date and time set before it
+' @local bCrtSync - After syncHandle() the creation stamp is still the create's
+' @local bWrtAll - After sync() the write stamp is the date and time set before it
+' @local bWrtClose - After the close the write stamp is the date and time set before it
+' @local bCrtClose - After the close the creation stamp is still the create's
+' @local expDate - The date set, as a FAT date field
+
+    utils.startTest(@"syncHandle(), sync() and the close each stamp the write date and time from the clock at the call, and none changes the creation stamp (raw entry)")
+    utils.setCheckCountPerTest(6)
+    expDate := dateField(2026, 3, 15)
+    bWrtSync := false
+    bCrtSync := false
+    bWrtAll := false
+    bSteps := sd.setDate(2026, 3, 15, 9, 0, 0) == sd.SUCCESS                    ' the clock at create
+    handle := sd.createFileNew(@tsTestFile3)
+    bSteps := noteCreate(@"create file", handle) AND bSteps
+    if handle >= 0
+        bSteps := sd.writeHandle(handle, @tsContent, strsize(@tsContent)) == strsize(@tsContent) AND bSteps
+        bSteps := sd.setDate(2026, 3, 15, 9, 20, 0) == sd.SUCCESS AND bSteps
+        bSteps := sd.syncHandle(handle) == sd.SUCCESS AND bSteps
+        found, _, _ := readEntryStamp(@tsName3Entry)
+        bWrtSync := stampIs(found, DE_WRT_DATE, DE_WRT_TIME, expDate, timeField(9, 20, 0))
+        bCrtSync := stampIs(found, DE_CRT_DATE, DE_CRT_TIME, expDate, timeField(9, 0, 0))
+        bSteps := sd.writeHandle(handle, @tsContent, strsize(@tsContent)) == strsize(@tsContent) AND bSteps
+        bSteps := sd.setDate(2026, 3, 15, 9, 40, 0) == sd.SUCCESS AND bSteps
+        bSteps := sd.sync() == sd.SUCCESS AND bSteps
+        found, _, _ := readEntryStamp(@tsName3Entry)
+        bWrtAll := stampIs(found, DE_WRT_DATE, DE_WRT_TIME, expDate, timeField(9, 40, 0))
+        bSteps := sd.writeHandle(handle, @tsContent, strsize(@tsContent)) == strsize(@tsContent) AND bSteps
+        bSteps := sd.setDate(2026, 3, 15, 10, 0, 0) == sd.SUCCESS AND bSteps
+        bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+    found, _, _ := readEntryStamp(@tsName3Entry)
+    bWrtClose := stampIs(found, DE_WRT_DATE, DE_WRT_TIME, expDate, timeField(10, 0, 0))
+    bCrtClose := stampIs(found, DE_CRT_DATE, DE_CRT_TIME, expDate, timeField(9, 0, 0))
+    utils.evaluateSubBool(bSteps, @"the clock set, the file created, written, synced and closed", true)
+    utils.evaluateSubBool(bWrtSync, @"after syncHandle() the write stamp is the clock then, 09:20:00", true)
+    utils.evaluateSubBool(bCrtSync, @"after syncHandle() the creation stamp is still the clock at create, 09:00:00", true)
+    utils.evaluateSubBool(bWrtAll, @"after sync() the write stamp is the clock then, 09:40:00", true)
+    utils.evaluateSubBool(bWrtClose, @"after the close the write stamp is the clock then, 10:00:00", true)
+    utils.evaluateSubBool(bCrtClose, @"after the close the creation stamp is still the clock at create, 09:00:00", true)
+    utils.showSubTestResults()
+    dropFile(@tsTestFile3, @tsName3Entry)
+
+PRI testReopenStamps() | handle, bSteps, found, bWrt, bCrt, expDate
+' A file re-opened for append and written is stamped at its close with the clock then, and keeps
+' the creation stamp of the create. The entry is read raw after the close.
+'
+' @local handle - The re-opened file's handle
+' @local bSteps - Every setDate(), the first create, the open, the write and the close succeeded
+' @local found - The entry was found on the card
+' @local bWrt - The write stamp is the date and time set before the close
+' @local bCrt - The creation stamp is the create's
+' @local expDate - The date set, as a FAT date field
+
+    utils.startTest(@"A file re-opened for append and written is stamped at its close with the clock then and keeps its creation stamp (raw entry)")
+    utils.setCheckCountPerTest(3)
+    expDate := dateField(2026, 3, 15)
+    bSteps := sd.setDate(2026, 3, 15, 12, 0, 0) == sd.SUCCESS                   ' the clock at create
+    bSteps := writeStamped(@tsTestFile3, @"create file") AND bSteps
+    bSteps := sd.setDate(2026, 3, 15, 12, 30, 0) == sd.SUCCESS AND bSteps       ' the clock at the re-open
+    handle := sd.openFileWrite(@tsTestFile3)
+    bSteps := (handle >= 0) AND bSteps
+    if handle >= 0
+        bSteps := sd.writeHandle(handle, @tsContent, strsize(@tsContent)) == strsize(@tsContent) AND bSteps
+        bSteps := sd.setDate(2026, 3, 15, 12, 50, 0) == sd.SUCCESS AND bSteps   ' the clock at close
+        bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+    found, _, _ := readEntryStamp(@tsName3Entry)
+    bWrt := stampIs(found, DE_WRT_DATE, DE_WRT_TIME, expDate, timeField(12, 50, 0))
+    bCrt := stampIs(found, DE_CRT_DATE, DE_CRT_TIME, expDate, timeField(12, 0, 0))
+    utils.evaluateSubBool(bSteps, @"the clock set, the file created and closed, then opened for append, written and closed", true)
+    utils.evaluateSubBool(bWrt, @"the write stamp is the clock at the second close, 12:50:00", true)
+    utils.evaluateSubBool(bCrt, @"the creation stamp is still the clock at the create, 12:00:00", true)
+    utils.showSubTestResults()
+    dropFile(@tsTestFile3, @tsName3Entry)
+
+PRI testOddSecondTruncates() | handle, bSteps, found, crtTime, wrtTime, expTime
+' A clock set to an odd second is stamped as the even second below it, in the creation time and
+' in the write time: FAT holds seconds in 2-second units. The create and the close follow the
+' setDate() at once, so no whole second passes and the stamp is exactly 13:20:56.
+'
+' @local handle - The file's handle
+' @local bSteps - The setDate(), the create and the close succeeded
+' @local found - The entry was found on the card
+' @local crtTime - The entry's creation time field
+' @local wrtTime - Its write time field
+' @local expTime - 13:20:56 as a FAT time field
+
+    utils.startTest(@"A clock set to an odd second is stamped as the even second below it: 13:20:57 is stamped 13:20:56 in the creation time and the write time (raw entry)")
+    utils.setCheckCountPerTest(3)
+    expTime := timeField(13, 20, 56)
+    bSteps := sd.setDate(2026, 3, 15, 13, 20, 57) == sd.SUCCESS
+    handle := sd.createFileNew(@tsTestFile3)
+    bSteps := noteCreate(@"create file", handle) AND bSteps
+    if handle >= 0
+        bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+    found, _, wrtTime := readEntryStamp(@tsName3Entry)
+    crtTime := 0
+    if found
+        crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
+    utils.evaluateSubBool(bSteps, @"the clock set, the file created and closed", true)
+    utils.evaluateSubValueHex(crtTime, @"DIR_CrtTime is 13:20:56", expTime)
+    utils.evaluateSubValueHex(wrtTime, @"DIR_WrtTime is 13:20:56", expTime)
+    utils.showSubTestResults()
+    dropFile(@tsTestFile3, @tsName3Entry)
 
 PRI writeStamped(pName, pStep) : bOk | handle, written
-' Make a file of tsContent: delete the name, create it, write the content and close it.
+' Make a file of tsContent: create the name, write the content and close it.
 '
 ' @param pName - The file's name
 ' @param pStep - The create's step name, printed when the create fails
@@ -598,41 +782,37 @@ PRI writeStamped(pName, pStep) : bOk | handle, written
 ' @local handle - The file's handle
 ' @local written - The write's count
 
-    sd.deleteFile(pName)
     handle := sd.createFileNew(pName)
     bOk := noteCreate(pStep, handle)
     if handle >= 0
         written := sd.writeHandle(handle, @tsContent, strsize(@tsContent))
         bOk := sd.closeFileHandle(handle) == sd.SUCCESS AND written == strsize(@tsContent) AND bOk
 
-PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, clockElapsed, realElapsed, stampDelta, handle, found, wrtDate, wrtTime
+PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, stampDelta, handle, found, wrtDate, wrtTime
 ' The worker is held, by the holder's CMD_TEST_HOLD, for one counter wrap plus at least 4 s
 ' (17 s at 320 MHz, against a 13.42 s wrap), after the clock has settled: the settle comes
 ' first, so that the chain check before settle cannot keep the clock through the hold, and the
 ' whole hold runs with no reading of the counter by the worker but the dispatch's and the
-' one after it. Afterwards the clock has moved on by this cog's own count of GETCT() slices,
-' within 2 s, and a file created right after the hold carries a stamp within 2 s of the count
-' too. Both are the worker's computation, from its own reading. A getDate() made by another cog
-' during such a hold is the next test.
+' one after it. Afterwards a file created right after the hold carries a stamp within 2 s of
+' this cog's own count of GETCT() slices since setDate(): the worker's computation, from its own
+' reading.
 '
 ' A worker whose reading after settle carried only the lower long's difference would see the
-' hold modulo one wrap: its stamps, and its getDate() answers, lose 13.42 s.
+' hold modulo one wrap: its stamps lose 13.42 s.
 '
 ' @local holdMs - The hold, in ms
 ' @local bSettled - The clock settled before the test began
 ' @local bHeld - The holder posted the hold and the worker took it
 ' @local holdResult - The hold's result, from the holder's getResult()
 ' @local commandMs - How long the hold held the worker, by this cog's count
-' @local clockElapsed - Seconds the clock moved on since setDate()
-' @local realElapsed - Seconds this cog counted since setDate()
 ' @local stampDelta - The new file's stamp minus the set time plus this cog's count, in seconds
 ' @local handle - The new file's handle
 ' @local found - The new file's entry was found on the card
 ' @local wrtDate - Its write date field
 ' @local wrtTime - Its write time field
 
-    utils.startTest(@"A hold of more than one counter wrap loses no clock time: the clock and a file stamped right after it are within 2 s of this cog's count")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@holdTitle)
+    utils.setCheckCountPerTest(5)
     holdMs := (($FFFF_FFFF +/ clkfreq) + 4) * MS_PER_SECOND
     bSettled := cp.waitSettled()
     cp.swStart()
@@ -640,140 +820,109 @@ PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, clockEl
     bHeld := cp.holdPost(holdMs)
     holdResult := cp.holdCollect(holdMs + HOLD_SLACK_MS)
     commandMs := cp.swPoll()
-    sd.deleteFile(@tsTestFile4)
     handle := sd.createFileNew(@tsTestFile4)
     if handle >= 0
         sd.closeFileHandle(handle)
     found, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
     stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + cp.swPoll() / MS_PER_SECOND)
-    sd.deleteFile(@tsTestFile4)
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    clockElapsed := clockElapsedSince(LONG_TEST_HOUR)
-    realElapsed := cp.swPoll() / MS_PER_SECOND
-    debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms; collected after ", udec_(commandMs), " ms; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; new file's stamp off by ", sdec_(stampDelta), " s")
+    dropFile(@tsTestFile4, @tsName4Entry)
+    debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms; collected after ", udec_(commandMs), " ms; new file's stamp off by ", sdec_(stampDelta), " s")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the hold", true)
     utils.evaluateSubBool(bHeld, @"the holder's hold was posted and taken by the worker", true)
     utils.evaluateSubBool(holdResult >= 0, @"the hold completed", true)
-    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
     utils.evaluateSubBool(commandMs >= holdMs, @"the hold held the worker for its length", true)
     utils.evaluateSubBool(found AND (ABS stampDelta) <= CLOCK_TOLERANCE_SEC, @"a file created right after the hold carries a stamp within 2 s of the counted time", true)
     utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+    putBackDate()                                       ' a mid-range date for anything after us
 
-PRI runTest9_LongCommandKeepsClock()
+PRI testLongScanKeepsClock() | scanMs, bSettled, status, freeCount, commandMs, passes, stampDelta, handle, found, wrtDate, wrtTime
 ' A real command that holds the worker for more than one counter wrap plus 3 s must cost the
 ' clock no time. The command is CMD_TEST_LONG_SCAN: the driver's own free-space scan of the
 ' whole FAT, repeated until the requested length has passed, so its length does not depend on
 ' the card's size and the test always runs. The clock settles first, as in the hold test: after
 ' settle the scan's card commands make no reading, so a reading that carried only the lower
-' long's difference would see the scan modulo a wrap and the clock would lose 13.42 s.
-
-    longScanKeepsClock(@"A FAT scan that holds the worker for more than one counter wrap loses no clock time", (($FFFF_FFFF +/ clkfreq) + 4) * MS_PER_SECOND)
-
-PRI longScanKeepsClock(pTitle, scanMs) | bSettled, status, refused, freeCount, commandMs, passes, clockElapsed, realElapsed, stampDelta, handle, found, wrtDate, wrtTime
-' After the clock has settled: setDate(), then a CMD_TEST_LONG_SCAN of scanMs posted as this
-' cog's own async request, which this cog counts in GETCT() slices until it completes. While it
-' is outstanding, this cog's setDate() is refused with E_ASYNC_BUSY at once and changes
-' nothing. The scan made at least one whole-FAT pass (debugLongScanPasses()), so the worker was
-' held by real card I/O. POST_COMMAND_WAIT_MS after the scan the clock has moved on by this cog's
-' count within 2 s, and a file created right after the scan carries a stamp within 2 s of that
-' count.
+' long's difference would see the scan modulo a wrap and the stamps would lose 13.42 s.
 '
-' @param pTitle - The test's title
-' @param scanMs - The scan's requested length, in ms
+' After the clock has settled: setDate(), then a CMD_TEST_LONG_SCAN of scanMs posted as this
+' cog's own async request, which this cog counts in GETCT() slices until it completes. The scan
+' made at least one whole-FAT pass (debugLongScanPasses()), so the worker was held by real card
+' I/O. A file created right after the scan carries a stamp within 2 s of this cog's count.
+'
+' @local scanMs - The scan's requested length, in ms
 ' @local bSettled - The clock settled before the test began
 ' @local status - startTestLongScan()'s result
-' @local refused - setDate()'s result while the scan is outstanding
 ' @local freeCount - The scan's result: the last scan's free count, or its error
 ' @local commandMs - How long the scan held the worker, by this cog's count
 ' @local passes - How many whole-FAT scans the command made
-' @local clockElapsed - Seconds the clock moved on since setDate()
-' @local realElapsed - Seconds this cog counted since setDate()
 ' @local stampDelta - The new file's stamp minus the set time plus this cog's count, in seconds
 ' @local handle - The new file's handle
 ' @local found - The new file's entry was found on the card
 ' @local wrtDate - Its write date field
 ' @local wrtTime - Its write time field
 
-    utils.startTest(pTitle)
-    utils.setCheckCountPerTest(8)
+    utils.startTest(@"A FAT scan that holds the worker for more than one counter wrap loses no stamp time: a file created right after it carries a stamp within 2 s of this cog's count")
+    utils.setCheckCountPerTest(6)
+    scanMs := (($FFFF_FFFF +/ clkfreq) + 4) * MS_PER_SECOND
     bSettled := cp.waitSettled()
     cp.swStart()
     sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
     status := sd.startTestLongScan(scanMs)
-    refused := sd.setDate(2031, 1, 1, 0, 0, 0)          ' this cog's own request is outstanding
     if status == sd.PENDING
         repeat until sd.isComplete() OR cp.swPoll() > scanMs + SCAN_SLACK_MS
     freeCount := sd.getResult()
     commandMs := cp.swPoll()
     passes := sd.debugLongScanPasses()
-    sd.deleteFile(@tsTestFile4)
     handle := sd.createFileNew(@tsTestFile4)
     if handle >= 0
         sd.closeFileHandle(handle)
     found, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
     stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + cp.swPoll() / MS_PER_SECOND)
-    sd.deleteFile(@tsTestFile4)
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    clockElapsed := clockElapsedSince(LONG_TEST_HOUR)
-    realElapsed := cp.swPoll() / MS_PER_SECOND
-    debug[utils.CH_DETAIL]("  scan of ", udec_(scanMs), " ms requested: ", udec_(passes), " whole-FAT scans in ", udec_(commandMs), " ms, result ", sdec_(freeCount), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; new file's stamp off by ", sdec_(stampDelta), " s")
+    dropFile(@tsTestFile4, @tsName4Entry)
+    debug[utils.CH_DETAIL]("  scan of ", udec_(scanMs), " ms requested: ", udec_(passes), " whole-FAT scans in ", udec_(commandMs), " ms, result ", sdec_(freeCount), "; new file's stamp off by ", sdec_(stampDelta), " s")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the scan", true)
-    utils.evaluateSubValue(status, @"startTestLongScan() queued", sd.PENDING)
-    utils.evaluateSubValue(refused, @"setDate() while this cog's scan is outstanding", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(status, @"STAGING: startTestLongScan() queued", sd.PENDING)
     utils.evaluateSubBool(freeCount >= 0, @"the scan completed", true)
     utils.evaluateSubBool(passes >= 1, @"the scan made at least one whole-FAT pass", true)
     utils.evaluateSubBool(commandMs >= scanMs, @"the scan held the worker for the requested length", true)
-    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
     utils.evaluateSubBool(found AND (ABS stampDelta) <= CLOCK_TOLERANCE_SEC, @"a file created right after the scan carries a stamp within 2 s of the counted time", true)
     utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+    putBackDate()                                       ' a mid-range date for anything after us
 
-PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamps, nStampBad, nBad, elapsed, expected, bFound, wrtDate, wrtTime, handle, bUp, wrapMs, bReached, bRun
+PRI testStaleAfterSettle() | bSettled, staleBefore, staleAfter, nStamps, nStampBad, elapsed, expected, bFound, wrtDate, wrtTime, handle, wrapMs, bReached
 ' The per-reading check after settle. The clock is settled and a date is set; the worker's raw
 ' upper long then reads 2 wraps behind (testTbStaleNow) until the real one changes at the next
-' rollover. For two wraps, the sampler reads getDate() every 500 ms and this cog makes a file
-' every 2 s: every reading and every stamp is within 2 s of this cog's count, and
-' debugClockStaleSeen() advances, because the worker found its raw upper long behind the
-' carried one and kept the carried value.
+' rollover. For two wraps this cog makes a file every 2 s: every stamp is within 2 s of this
+' cog's count, and debugClockStaleSeen() advances, because the worker found its raw upper long
+' behind the carried one and kept the carried value.
 '
 ' A worker that took the raw upper long after settle would stamp the files 2 wraps (26.8 s)
-' early until the raw value changed, and its getDate() answers would read as early: both are
-' the worker's own computation from the same reading.
+' early until the raw value changed.
 '
 ' @local bSettled - The clock was settled before the test began
-' @local baseSecs - The set time as seconds since 1980-01-01
 ' @local staleBefore - debugClockStaleSeen() before
 ' @local staleAfter - ... and after
 ' @local nStamps - Files made
 ' @local nStampBad - Stamps more than 2 s from the counted time
-' @local nBad - Sampler readings more than 2 s from the counted time
 ' @local elapsed - Seconds this cog counted since setDate()
 ' @local expected - A stamp's expected time of day, in seconds
 ' @local bFound - A file's entry was found on the card
 ' @local wrtDate - Its write date field
 ' @local wrtTime - Its write time field
 ' @local handle - The file's handle
-' @local bUp - The volume was mounted
 ' @local wrapMs - Two wraps, in ms
 ' @local bReached - The true upper long reached the simulated lag first
-' @local bRun - The sampler started its run
 
-    utils.startTest(@"After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: stamps and getDate() stay within 2 s for two wraps (simulated erratum E3)")
-    utils.setCheckCountPerTest(6)
-    bUp := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.startTest(@"After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: the stamps of files made every 2 s for two wraps stay within 2 s of this cog's count (simulated erratum E3)")
+    utils.setCheckCountPerTest(4)
     bSettled := cp.waitSettled()
     wrapMs := 2 * ((($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND)
-    baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
     bReached := cp.waitUpperAtLeast(2)                     ' the simulation's precondition (testTbStaleNow())
     cp.swStart()
     sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-    bRun := cp.samplerRunFrom(GETCT(), SAMPLE_PERIOD_MS)
     staleBefore := sd.debugClockStaleSeen()
     sd.testTbStaleNow(2)
     repeat until cp.swPoll() >= wrapMs
         cp.swWaitMs(2 * MS_PER_SECOND - (cp.swPoll() // (2 * MS_PER_SECOND)))
-        sd.deleteFile(@tsTestFile4)
         handle := sd.createFileNew(@tsTestFile4)
         if handle >= 0
             sd.closeFileHandle(handle)
@@ -784,19 +933,15 @@ PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamp
         if NOT bFound OR (ABS (stampSecs(wrtTime) - expected)) > CLOCK_TOLERANCE_SEC
             nStampBad++
             debug("  a stamp ", sdec_(stampSecs(wrtTime) - expected), " s from the counted time at ", udec_(elapsed), " s")
-    cp.samplerStopRun()
-    sd.deleteFile(@tsTestFile4)
+        dropFile(@tsTestFile4, @tsName4Entry)
     staleAfter := sd.debugClockStaleSeen()
-    nBad := cp.samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
-    debug[utils.CH_DETAIL]("  ", udec_(nStamps), " files, ", udec_(nStampBad), " stamps off by more than 2 s; ", udec_(cp.sampleCount()), " readings, ", sdec_(nBad), " off by more than 2 s; stale readings seen ", udec_(staleBefore), " -> ", udec_(staleAfter))
-    utils.evaluateSubBool(bUp AND bSettled AND bReached, @"STAGING: the session is mounted, the clock settled, and the upper long reached the simulated lag", true)
+    debug[utils.CH_DETAIL]("  ", udec_(nStamps), " files, ", udec_(nStampBad), " stamps off by more than 2 s; stale readings seen ", udec_(staleBefore), " -> ", udec_(staleAfter))
+    utils.evaluateSubBool(bSettled AND bReached, @"STAGING: the clock settled, and the upper long reached the simulated lag", true)
     utils.evaluateSubBool(nStamps >= 10, @"STAGING: a file was made every 2 s for two wraps", true)
-    utils.evaluateSubBool(staleAfter > staleBefore, @"the worker found its raw upper long behind the carried one (debugClockStaleSeen advanced)", true)
+    utils.evaluateSubBool(staleAfter > staleBefore, @"STAGING: the worker found its raw upper long behind the carried one (debugClockStaleSeen advanced)", true)
     utils.evaluateSubValue(nStampBad, @"stamps more than 2 s from the counted time", 0)
-    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time", 0)
-    utils.evaluateSubBool(bRun AND cp.sampleCount() >= nStamps, @"STAGING: the sampler started its run and read getDate() twice a second through it", true)
     utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+    putBackDate()                                       ' a mid-range date for anything after us
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPERS
@@ -810,81 +955,174 @@ PRI stampSecs(fatTime) : secs
 
     secs := timeUnits(fatTime) * 2
 
-PRI clockElapsedSince(startHour) : secs | year, month, day, hour, minute, second
-' Seconds the clock has moved on since startHour:00:00 the same day, from getDate().
+PRI dateField(year, month, day) : dateWord
+' A date as a FAT date field: year since 1980 in bits 15..9, month in bits 8..5, day in bits 4..0.
 '
-' @param startHour - The hour the clock was set to, on the hour
-' @returns secs - Seconds since then (even: getDate() reads 2-second units)
-' @local year - getDate() year (and month, day, hour, minute, second)
+' @param year - The year, 1980 to 2107
+' @param month - The month, 1 to 12
+' @param day - The day of the month
+' @returns dateWord - The FAT date field
 
-    year, month, day, hour, minute, second := sd.getDate()
-    secs := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - startHour * SECONDS_PER_HOUR
+    dateWord := (year - 1980) << 9 | month << 5 | day
 
-PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus, numFats
-' Find the root directory from the card itself: the MBR names the VBR, and the VBR's BPB
-' gives the number of FATs, the FAT size and the root's first cluster. Leaves rootSector 0
-' unless every read succeeded and the BPB gives at least one FAT, so no later raw read is
-' aimed at a sector this did not derive.
+PRI timeField(hour, minute, second) : timeWord
+' A time as a FAT time field: hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0.
 '
-' @returns status - SUCCESS, the failing raw read's code, or E_NOT_FAT32 for a BPB with no FAT
-' @local vbrSec - First sector of the volume
-' @local reservedSecs - Reserved sectors before the first FAT
-' @local secPerFat - Sectors in one FAT
-' @local rootClus - First cluster of the root directory
-' @local numFats - BPB_NumFATs
+' @param hour - The hour, 0 to 23
+' @param minute - The minute, 0 to 59
+' @param second - The second, 0 to 59; an odd second is truncated to the even one below it
+' @returns timeWord - The FAT time field
 
-    rootSector := 0
-    rootSecPerClus := 0
-    status := sd.readSectorRaw(0, @rawSector)
-    if status == sd.SUCCESS
-        vbrSec := utils.rd32(@rawSector, sd.MBR_PART_LBA_OFFSET)
-        status := sd.readSectorRaw(vbrSec, @rawSector)
-    if status == sd.SUCCESS
-        rootSecPerClus := rawSector[BPB_SEC_PER_CLUS]
-        reservedSecs := utils.rd16(@rawSector, BPB_RESERVED_SECS)
-        secPerFat := utils.rd32(@rawSector, BPB_SEC_PER_FAT32)
-        rootClus := utils.rd32(@rawSector, BPB_ROOT_CLUS)
-        numFats := rawSector[BPB_NUM_FATS]
-        if numFats == 0
-            status := sd.E_NOT_FAT32
-        else
-            rootSector := vbrSec + reservedSecs + numFats * secPerFat + (rootClus - sd.ROOT_CLUSTER) * rootSecPerClus
+    timeWord := hour << TIME_HOUR_SHIFT | minute << TIME_MINUTE_SHIFT | second >> 1
 
-PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | secIdx, entIdx, entOfs, bEnd
-' Read a file's write date and time from its directory entry, straight from the card. Scans
-' the first cluster of the root directory, which holds every entry this suite creates, and
-' stops at the directory's end marker.
+PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | status, sector, ofs
+' Read a file's or directory's entry from the root directory, straight from the card, through the
+' oracle: the one live entry of the name, found across the root's whole chain. The 32 bytes of
+' the entry are left in entBuf, zero when none was found.
 '
 ' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
-' @returns bFound - TRUE when a live entry has that name
+' @returns bFound - TRUE when exactly one live entry has that name and it was read
 ' @returns entryDate - The entry's write date field, 0 when not found
 ' @returns entryTime - The entry's write time field, 0 when not found
-' @local secIdx - Sector index within the root cluster
-' @local entIdx - Entry index within the sector
-' @local entOfs - Byte offset of that entry
-' @local bEnd - The scan is over
+' @local status - The oracle's status
+' @local sector - The entry's sector
+' @local ofs - The entry's offset in that sector
 
     bFound := false
     entryDate := 0
     entryTime := 0
-    bEnd := (rootSector == 0)
-    secIdx := 0
-    repeat until bEnd OR secIdx >= rootSecPerClus
-        if sd.readSectorRaw(rootSector + secIdx, @rawSector) <> sd.SUCCESS
-            quit
-        repeat entIdx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
-            entOfs := entIdx * sd.DIR_ENTRY_SIZE
-            if rawSector[entOfs] == 0
-                bEnd := true                            ' no entry follows
-                quit
-            if rawSector[entOfs] <> sd.DIR_ENTRY_DELETED AND utils.bytesEqual(@rawSector + entOfs, pName83, NAME83_LEN)
-                bFound := true
-                stampEntryOfs := entOfs
-                entryDate := utils.rd16(@rawSector, entOfs + DE_WRT_DATE)
-                entryTime := utils.rd16(@rawSector, entOfs + DE_WRT_TIME)
-                bEnd := true
-                quit
-        secIdx++
+    bytefill(@entBuf, 0, map.ENTRY_BYTES)
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        bFound := true
+        entryDate := utils.rd16(@entBuf, DE_WRT_DATE)
+        entryTime := utils.rd16(@entBuf, DE_WRT_TIME)
+    else
+        bytefill(@entBuf, 0, map.ENTRY_BYTES)
+        debug("  entry lookup returned ", sdec_(status))
+
+PRI stampIs(bFound, dateOfs, timeOfs, expDate, expTime) : bOk
+' Whether the entry readEntryStamp() last read holds, at two offsets, the expected date and a
+' time at most one 2-second unit past the expected one. False when no entry was found.
+'
+' @param bFound - readEntryStamp() found the entry
+' @param dateOfs - Offset of the date field in the entry
+' @param timeOfs - Offset of the time field in the entry
+' @param expDate - The expected date field
+' @param expTime - The expected time field
+' @returns bOk - TRUE when the date is expDate and the time is expTime or one unit later
+
+    bOk := false
+    if bFound
+        bOk := utils.rd16(@entBuf, dateOfs) == expDate
+        bOk := stampWithin(utils.rd16(@entBuf, timeOfs), expTime, 1) AND bOk
+
+PRI entryStampsAre(pEntry, expDate, expTime) : bOk
+' Whether a raw entry's creation and write stamps both hold the expected date and a time at most
+' one 2-second unit past the expected one.
+'
+' @param pEntry - Pointer to the 32-byte entry
+' @param expDate - The expected date field
+' @param expTime - The expected time field
+' @returns bOk - TRUE when both dates are expDate and both times are expTime or one unit later
+
+    bOk := utils.rd16(pEntry, DE_CRT_DATE) == expDate AND utils.rd16(pEntry, DE_WRT_DATE) == expDate
+    bOk := stampWithin(utils.rd16(pEntry, DE_CRT_TIME), expTime, 1) AND bOk
+    bOk := stampWithin(utils.rd16(pEntry, DE_WRT_TIME), expTime, 1) AND bOk
+
+PRI nameAbsent(pName83) : bAbsent | status, sector, ofs
+' Whether the root directory holds no live entry of a name, read raw through the oracle. A
+' directory that could not be read to its end, or one holding the name twice, is not absent.
+'
+' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
+' @returns bAbsent - TRUE when the oracle found no such entry
+' @local status - The oracle's status
+' @local sector - The entry's sector, unused
+' @local ofs - The entry's offset, unused
+
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+    bAbsent := status == sd.E_FILE_NOT_FOUND
+
+PRI suiteNamesInRoot() : nPresent
+' How many of the names this suite creates the root directory still holds, read raw.
+'
+' @returns nPresent - Names whose entry is not absent
+
+    nPresent := 0
+    ifnot nameAbsent(@efNameEntry)
+        nPresent++
+    ifnot nameAbsent(@dirStampEntry)
+        nPresent++
+    ifnot nameAbsent(@tsName1Entry)
+        nPresent++
+    ifnot nameAbsent(@tsName2Entry)
+        nPresent++
+    ifnot nameAbsent(@tsName3Entry)
+        nPresent++
+    ifnot nameAbsent(@tsName4Entry)
+        nPresent++
+
+PRI noteStartingPoint() : bOk | status, hint, fsiStatus, rootStatus
+' Take the volume's state the cleanup test must find again: after a sync(), FSInfo's free count
+' and the length of the root's chain, both read raw.
+'
+' @returns bOk - TRUE when sync() succeeded, FSInfo holds a known count, and the root's chain was read to its end
+' @local status - sync()'s status
+' @local hint - FSInfo's next-free hint, unused
+' @local fsiStatus - fsInfo()'s status
+' @local rootStatus - The root's chain walk's status
+
+    status := sd.sync()
+    freeStart, hint, fsiStatus := map.fsInfo()
+    rootStartLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
+    bOk := status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeStart <> FSI_UNKNOWN AND rootStatus == sd.SUCCESS
+
+PRI dropFile(pName, pName83) | status, bGone
+' Delete a file or directory this suite made, and count it in nCleanBad when the delete failed
+' (a name already absent is not a failure) or the entry is still in the root, read raw.
+'
+' @param pName - The name
+' @param pName83 - The name as a directory entry holds it
+' @local status - deleteFile()'s status
+' @local bGone - The oracle found no entry of the name
+
+    status := sd.deleteFile(pName)
+    bGone := nameAbsent(pName83)
+    if (status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND) OR NOT bGone
+        nCleanBad++
+        debug("  cleanup: deleteFile() of ", zstr_(pName), " returned ", sdec_(status), "; entry gone: ", sdec_(bGone))
+
+PRI putBackDate()
+' Set the clock to a mid-range date for whatever runs after, and count a refusal in nCleanBad.
+
+    if sd.setDate(2026, 3, 15, 14, 30, 0) <> sd.SUCCESS
+        nCleanBad++
+        debug("  cleanup: the setDate() put-back was refused")
+
+PRI testCleanup() | status, hint, fsiStatus, freeNow, rootStatus, rootLen
+' The suite leaves the volume as it found it: every cleanup delete and clock put-back succeeded,
+' none of the suite's names is in the root, the root's chain is no shorter, and FSInfo's free
+' count after a sync() is the starting one less the clusters the root gained. All read raw.
+'
+' @local status - sync()'s status
+' @local hint - FSInfo's next-free hint, unused
+' @local fsiStatus - fsInfo()'s status
+' @local freeNow - FSInfo's free count now
+' @local rootStatus - The root's chain walk's status
+' @local rootLen - Clusters in the root's chain now
+
+    utils.startTest(@"The suite's files and directory are gone and the volume is as found: no cleanup failed, none of its names is in the root, and FSInfo's free count is the starting one less the clusters the root gained")
+    utils.setCheckCountPerTest(4)
+    status := sd.sync()
+    freeNow, hint, fsiStatus := map.fsInfo()
+    rootLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
+    utils.evaluateSubValue(nCleanBad, @"cleanup deletes and clock put-backs that failed or left their entry", 0)
+    utils.evaluateSubValue(suiteNamesInRoot(), @"names this suite creates still in the root (raw)", 0)
+    utils.evaluateSubBool(rootStatus == sd.SUCCESS AND rootLen >= rootStartLen, @"the root's chain reads to its end and is no shorter than at the start (raw)", true)
+    utils.evaluateSubBool(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeNow == freeStart - (rootLen - rootStartLen), @"sync() succeeds and FSInfo's free count is the count at the start less the clusters the root gained (raw)", true)
+    utils.showSubTestResults()
 
 PRI timeUnits(fatTime) : units
 ' A FAT time field as a count of 2-second units since midnight.

@@ -3,14 +3,14 @@
 ''
 ''   File....... SD_RT_file_ops_tests.spin2
 ''   Purpose.... The delete, rename and move silo: what deleteFile(), rename() and moveFile() do
-''               to a directory entry, its long-name pieces, its chain and the free count, the
-''               name rules newDirectory(), createFileContiguous() and rename() share, each
-''               judged by what raw sector reads show on the card
+''               to a directory entry, its long-name pieces, its chain and the free count, and
+''               the name rules rename() holds, each judged by what raw sector reads show on
+''               the card
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 14 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -32,7 +32,14 @@
 ''     root (the first cluster of a directory too long for the table). Only the sectors the call
 ''     may write are allowed to differ, and each FAT's first sector must still read as before, cell
 ''     for cell, outside FAT[1] (the cell the driver's volume mark rewrites) and the cells the call
-''     may change.
+''     may change. The snapshot holds only those sectors: a stray write to any other sector of the
+''     FATs or the data region is outside it, and the run's clean-up counts FAT1's free cells raw
+''     against the count taken before FOPS was made, which finds a cluster left allocated or freed
+''     that the suite did not own;
+''   - a put-back after a call that should have refused (a rename that went through, the label's
+''     slot): the slot is written back raw and the caches invalidated, so a raw check of that slot
+''     afterwards passes whatever the call did. The call's status is the verdict there, and the
+''     raw checks cover only what else changed.
 ''
 '' THE FIXTURES. Every test makes its own, in subdirectories A and B of the suite's directory FOPS
 '' in the root, and removes them before the next test. A fixture is made through the driver (a
@@ -57,51 +64,61 @@
 '' trusts (half the volume's clusters, so every change keeps it in range) and FSI_PLANT_MARK in
 '' FSI_Reserved2, and mounts. At the end, in raw mode, FSInfo and FAT[0] and FAT[1] of both FATs go
 '' back as found (an FSInfo that already carried the mark is one an earlier run left: it goes back
-'' with FAT1's free cells counted raw and the hint unknown), and are read back.
+'' with FAT1's free cells counted raw and the hint unknown), and are read back, as found before the
+'' closing mount and unmount, which may rewrite FAT[1] and FSInfo after that read.
 ''
 '' THE GROUPS, in order:
 ''   1. the oracle's known answers and the card's own records;
 ''   2. deleteFile(): a file with a chain and a long name, an empty directory, the refusals
-''      (E_FILE_OPEN for a file or directory handle and a working directory, E_DIR_NOT_EMPTY,
-''      E_FILE_PROTECTED for read-only, hidden and system entries, E_INVALID_PARAM for the dot
-''      entries and a path ending in "./" or "../", E_FILE_NOT_FOUND for the volume label and for
-''      a name longer than 8.3), a stored name with a forbidden character, long-name sets across a
-''      sector and a cluster, wholly in the sector before a short entry first in its own, starting
-''      two sectors back, sets that are not the file's (another checksum, broken ordinals, one piece
-''      more than a name can have), directories of long-name pieces, the long-name step failing
-''      after the chain was freed, and an emptiness check whose read fails;
-''   3. rename(): in place with bytes 12 to 31 kept, the archive bit, the bytes another system
+''      (E_FILE_OPEN for a file or directory handle and a working directory, also one that holds
+''      a file, which is refused before the emptiness check, E_DIR_NOT_EMPTY, E_FILE_PROTECTED
+''      for read-only, hidden and system entries, E_INVALID_PARAM for the dot entries and a path
+''      ending in "./" or "../", E_FILE_NOT_FOUND for the volume label, for a name longer than
+''      8.3 and for a name planted after a $00 entry), a stored name with a forbidden character,
+''      long-name sets across a sector and a cluster, wholly in the sector before a short entry
+''      first in its own, starting two sectors back, sets that are not the file's (another
+''      checksum, broken ordinals, one piece more than a name can have), directories of long-name
+''      pieces, the long-name step failing after the chain was freed, and an emptiness check
+''      whose read fails;
+''   3. deleteFile() and rename() by a name relative to a working directory that is not the root;
+''   4. rename(): in place with bytes 12 to 31 kept, the archive bit, the bytes another system
 ''      owns, the last component of the new name, the refusals (not a file name, not found,
 ''      E_FILE_EXISTS, E_FILE_OPEN, E_FILE_PROTECTED), a directory with a file open in it, the
-''      long-name pieces and both failure orders, a name that starts with $E5, upper case, and a
-''      lookup in any case;
-''   4. moveFile(): between directories with a chain kept, by stored name bytes, into the root,
-''      into a full directory that grows, into the last slot on a full volume, the refusals (same
-''      directory, a directory as source, E_FILE_OPEN, no destination, a file as destination,
-''      E_DISK_FULL, E_DIR_FULL, a directory read that fails), and the long-name pieces;
-''   5. the names newDirectory(), createFileContiguous() and rename() refuse whole;
-''   6. createFileContiguous() into a directory with no free slot, which grows by one zeroed
-''      cluster for the entry.
+''      long-name pieces and both failure orders, a name that starts with $E5, upper case, a
+''      lookup in any case, and E_BAD_CHAIN for a path through a directory entry that names
+''      cluster 0 or the cluster past the volume's last (moveFile() too);
+''   5. moveFile(): between directories with a chain kept, by stored name bytes, into the root,
+''      into a full directory that grows and one whose later write fails, into the last slot on a
+''      full volume, the refusals (same directory, a directory, a hidden or system file or a
+''      read-only one as source, E_FILE_OPEN, no destination, a file as destination, E_DISK_FULL,
+''      E_DIR_FULL, a directory read that fails), and the long-name pieces;
+''   6. the names rename() refuses whole;
+''   7. rename() and moveFile() with no volume mounted: E_NOT_MOUNTED, nothing changed.
 ''
 '' HELD ELSEWHERE. A delete's chain rules (every chain shape, E_BAD_CHAIN before any write, a FAT
 '' read or write that fails, the next-free hint) are the FAT-maintenance silo's
 '' (SD_RT_fatchain_tests); what createFileNew() stores and refuses is the file-write silo's
-'' (SD_RT_file_write_tests); openFileRead() and its lookups are the file-read silo's
-'' (SD_RT_read_write_tests); a directory's growth by a create is the directory silo's
-'' (SD_RT_directory_tests). Tests this silo gave away wait, tagged with their destinations, in
-'' pending/file_ops_moved_pending.spin2.
+'' (SD_RT_file_write_tests), which also holds createFileContiguous()'s names and its directory's
+'' growth; openFileRead() and its lookups are the file-read silo's (SD_RT_read_write_tests); what
+'' newDirectory() stores and refuses, and a directory's growth by a create, are the directory
+'' silo's (SD_RT_directory_tests).
 ''
 '' THE WORKING DIRECTORY AFTER A MOVE. moveFile() enters the destination folder to look it up and
-'' must leave the caller's working directory where it was on every exit. The suite judges the exit
-'' that comes after the destination was entered, the same-directory refusal: from the root,
-'' moveFile() of a file of B to /FOPS/B returns E_FILE_EXISTS, and a changeDirectory() of that
-'' file's name, relative, must then return E_FILE_NOT_FOUND (the root holds no such name) rather
-'' than E_NOT_A_DIR (the name is a file of B, where a working directory left behind would find it).
-'' The driver's documentation does not state the clause.
+'' leaves the caller's working directory where it was on every exit. The suite judges it after the
+'' exits that can come once the path is walked: the move that succeeds, a source that is not
+'' there, a destination folder that is missing, a destination that is a file (E_NOT_A_DIR), a
+'' read-only source (E_FILE_PROTECTED), a file with a handle open (E_FILE_OPEN) and the
+'' same-directory refusal. The first six find the working directory the root by a relative
+'' changeDirectory() of FOPS, which only the root holds. The same-directory refusal is judged by a
+'' relative changeDirectory() of the name of a file of B, from the root: E_FILE_NOT_FOUND (the
+'' root holds no such name) rather than E_NOT_A_DIR (the name is a file of B, where a working
+'' directory left behind would find it).
 ''
-'' NOT TESTED. E_NOT_MOUNTED with no volume. A move or rename whose directory chain is cyclic. A
-'' hidden or system file as moveFile()'s source. The working directory after moveFile()'s other
-'' exits.
+'' NOT TESTED. deleteFile() with no volume (SD_RT_session_tests holds it, with the worker
+'' stopped). A move or rename whose directory chain is cyclic. A delete of a directory that an
+'' open handle holds and that is not empty. "../" and "./" given to a call in the root. A size-0
+'' entry that names a cluster. Pieces that are not the file's, in a rename or a move. A rename
+'' that crosses a sector boundary.
 ''
 '' FIXTURE HOOKS. setTestFailSector() fails a sector's read (sticky) or write (one-shot),
 '' setTestInvalidateCaches() makes the driver read the next sector from the card,
@@ -188,7 +205,6 @@ CON
      ' Directory entries (fatgen103 pp.22-25)
      E5_MARK         = map.NAME_DELETED                 ' $E5: byte 0 of a deleted entry
      KANJI_LEAD      = map.NAME_KANJI_E5                ' $05: byte 0 stored for a name whose first character is $E5
-     KANJI_BYTES     = 100                              ' bytes written to the file of the $E5 name
      ATTR_RO         = map.ATTR_READ_ONLY
      ATTR_HID        = map.ATTR_HIDDEN
      ATTR_SYS        = map.ATTR_SYSTEM
@@ -247,12 +263,11 @@ CON
      NAME_SLOT       = 12                               ' each 8.3 name: 11 bytes and a zero
      LFN_BYTES       = map.LFN_MAX_PIECES * ENTRY_BYTES
 
-' Raw sector access for the oracle, the test hooks the fixtures use, createFileContiguous() for
-' the name rules, and the worker-stack check every driver suite builds
+' Raw sector access for the oracle, the card's CID read (readCIDRaw) for the identity gate, the
+' test hooks the fixtures use, and the worker-stack check every driver suite builds
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
-#pragma exportdef SD_INCLUDE_DEFRAG
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
@@ -272,13 +287,12 @@ CON { suite declaration }
   ' included: each keeps its number on every card.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
   ' same checks on every such card: each test's own checks plus closeTest()'s clean-up check, a
-  ' name-rule test's three checks for each name it judges, and a loop's checks once per pass. A
+  ' name-rule test's check for each name it judges, and a loop's checks once per pass. A
   ' test added to or removed from the suite, or a check added to or removed from one of those
   ' tests, changes the run's count and fails the run until the number here is counted again.
-  ' The numbers are a count of this source, path by path, and the first transcript of a run on a
-  ' card that runs everything confirms or corrects them.
-  EXPECT_TESTS         = 65
-  EXPECT_FIXED_CHECKS  = 403
+  ' The numbers are a count of this source, path by path.
+  EXPECT_TESTS         = 69
+  EXPECT_FIXED_CHECKS  = 394
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Two assertions: the worker-cog test
@@ -292,19 +306,19 @@ DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
 ' its own declared check count when it runs:
-'    9  The volume label's name addresses nothing else (the root holds a label entry)
-'   13  A set of long-name entries across a sector boundary (two sectors in a cluster)
-'   15  A short entry first in its sector, its set wholly in the sector before (the same)
-'   16  A set of twenty pieces starting two sectors back (four sectors in a cluster)
-'   17  A set of twenty-one pieces (two sectors in a cluster)
-'   22  A long-name marking that fails (the same)
-'   23  An emptiness check whose second sector cannot be read (the same)
-'   40  A rename whose short-entry write fails (the same)
-'   41  A rename whose long-name marking fails (the same)
-'   57  A directory read failing in a move (the same)
+'   10  The volume label's name addresses nothing else (the root holds a label entry)
+'   15  A set of long-name entries across a sector boundary (two sectors in a cluster)
+'   17  A short entry first in its sector, its set wholly in the sector before (the same)
+'   18  A set of twenty pieces starting two sectors back (four sectors in a cluster)
+'   19  A set of twenty-one pieces (two sectors in a cluster)
+'   24  A long-name marking that fails (the same)
+'   25  An emptiness check whose second sector cannot be read (the same)
+'   42  A rename whose short-entry write fails (the same)
+'   43  A rename whose long-name marking fails (the same)
+'   62  A directory read failing in a move (the same)
                 ALIGNL
-cardDependentTests LONG 9 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_VOLUME, 15 + utils.NEEDS_VOLUME, 16 + utils.NEEDS_VOLUME, 17 + utils.NEEDS_VOLUME
-                    LONG 22 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 40 + utils.NEEDS_VOLUME, 41 + utils.NEEDS_VOLUME, 57 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 10 + utils.NEEDS_VOLUME, 15 + utils.NEEDS_VOLUME, 17 + utils.NEEDS_VOLUME, 18 + utils.NEEDS_VOLUME, 19 + utils.NEEDS_VOLUME
+                    LONG 24 + utils.NEEDS_VOLUME, 25 + utils.NEEDS_VOLUME, 42 + utils.NEEDS_VOLUME, 43 + utils.NEEDS_VOLUME, 62 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -350,6 +364,7 @@ DAT { the card and the state of the run }
     dataEnd         LONG    0                               ' the sector after the volume's last cluster
     plantCount      LONG    0                               ' the FSInfo count planted at the mount
     slotsPerClus    LONG    0
+    freeStart       LONG    -1                              ' FAT1's free cells counted raw before FOPS was made; -1 until counted
 
     ' The run
     bCapable        LONG    FALSE                           ' two FATs and a valid FSInfo sector
@@ -404,9 +419,9 @@ DAT { names }
     nmRo            BYTE    "FORO    TXT"
     nmHid           BYTE    "FOHID   TXT"
     nmSys           BYTE    "FOSYS   TXT"
-    nmCut           BYTE    "DATALOGGER0"                   ' what an old driver made of datalogger01.csv
+    nmCut           BYTE    "DATALOGGER0"                   ' datalogger01.csv cut to 11 stored bytes
     nmEight         BYTE    "ABCDEFGH   "
-    nmPlus          BYTE    "A+B     TXT"                   ' names an earlier driver let through
+    nmPlus          BYTE    "A+B     TXT"                   ' a stored name with a character a create refuses
     nmSemi          BYTE    "A;B     TXT"
     nmAcb           BYTE    "ACB     TXT"
     nmDotF          BYTE    "DOTF    TXT"
@@ -429,6 +444,7 @@ DAT { names }
     lnPair          BYTE    "A long name and its file", 0
     nmLfx           BYTE    "FOLFX   BIN"
     lnLfx           BYTE    "Marking fails after free", 0
+    nmAfter         BYTE    "FOAFTER TXT"                   ' planted after the $00 entry that ends a directory
 
     ' rename()
     nmR1            BYTE    "FOREN1  BIN"
@@ -465,15 +481,15 @@ DAT { names }
     nmKPlain        BYTE    "FOKPLAINTXT"
     nmKanji         BYTE    KANJI_LEAD, "ANJI   TXT"
     kanjiText       BYTE    $E5, "ANJI.TXT", 0
-    nmKanjiDir      BYTE    KANJI_LEAD, "KDIR      "
-    kanjiDirText    BYTE    $E5, "KDIR", 0
     nmKanjiGone     BYTE    E5_MARK, "ANJI   TXT"           ' a deleted entry's residue: the name's bytes with $E5 where $05 would be
     nmUp            BYTE    "FOUPPER TXT"
     nmNewName       BYTE    "NEWNAME EXT"
-    nmLowDir        BYTE    "LOWDIR     "
     nmCase1         BYTE    "FOCASE  TXT"
     nmCase2         BYTE    "FOCASE2 TXT"
     nmCase3         BYTE    "FOCASE3 TXT"
+    nmBadZero       BYTE    "FOBADZ     "                   ' a directory entry planted naming cluster 0
+    nmBadPast       BYTE    "FOBADP     "                   ' a directory entry planted naming the cluster past the volume's last
+    nmBadFile       BYTE    "FOBADF  TXT"
 
     ' moveFile()
     nmMv            BYTE    "FOMOVE  BIN"
@@ -491,11 +507,8 @@ DAT { names }
     lnMl            BYTE    "A long name that moves", 0
     nmDir2          BYTE    "FOMDIR     "
 
-    ' createFileContiguous()
-    nmCc            BYTE    "FOCC    TXT"
-
-    ' Names a create or rename must refuse whole. Each is NUL ended; a byte that cannot be typed
-    ' in a string is written as a number.
+    ' Names rename() must refuse whole. Each is NUL ended; a byte that cannot be typed in a
+    ' string is written as a number.
     nmNr            BYTE    "FONR    TXT"
     nrLongBase      BYTE    "123456789.TXT", 0              ' nine characters before the dot
     nrLongExt       BYTE    "ABC.TEXT", 0                   ' four after it
@@ -536,16 +549,16 @@ PUB go() | suiteCog
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
     ' Each listed test: its fixture() count plus closeTest()'s clean-up check
-    utils.declareListedChecks(9, 5, 5, 0, 0)                       ' the volume label's name: four checks
-    utils.declareListedChecks(13, 5, 5, 0, 0)                      ' a set across a sector boundary: four
-    utils.declareListedChecks(15, 5, 5, 0, 0)                      ' a short entry first in its sector: four
-    utils.declareListedChecks(16, 5, 5, 0, 0)                      ' a set of twenty pieces: four
-    utils.declareListedChecks(17, 5, 5, 0, 0)                      ' a set of twenty-one pieces: four
-    utils.declareListedChecks(22, 7, 7, 0, 0)                      ' a long-name marking that fails: six
-    utils.declareListedChecks(23, 4, 4, 0, 0)                      ' an emptiness check that cannot read: three
-    utils.declareListedChecks(40, 6, 6, 0, 0)                      ' a rename whose short-entry write fails: five
-    utils.declareListedChecks(41, 6, 6, 0, 0)                      ' a rename whose long-name marking fails: five
-    utils.declareListedChecks(57, 5, 5, 0, 0)                      ' a directory read failing in a move: four
+    utils.declareListedChecks(10, 5, 5, 0, 0)                      ' the volume label's name: four checks
+    utils.declareListedChecks(15, 5, 5, 0, 0)                      ' a set across a sector boundary: four
+    utils.declareListedChecks(17, 5, 5, 0, 0)                      ' a short entry first in its sector: four
+    utils.declareListedChecks(18, 5, 5, 0, 0)                      ' a set of twenty pieces: four
+    utils.declareListedChecks(19, 5, 5, 0, 0)                      ' a set of twenty-one pieces: four
+    utils.declareListedChecks(24, 7, 7, 0, 0)                      ' a long-name marking that fails: six
+    utils.declareListedChecks(25, 4, 4, 0, 0)                      ' an emptiness check that cannot read: three
+    utils.declareListedChecks(42, 6, 6, 0, 0)                      ' a rename whose short-entry write fails: five
+    utils.declareListedChecks(43, 6, 6, 0, 0)                      ' a rename whose long-name marking fails: five
+    utils.declareListedChecks(62, 5, 5, 0, 0)                      ' a directory read failing in a move: four
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -624,7 +637,7 @@ PRI runTests() | status
     renameGroup()
     moveGroup()
     nameGroup()
-    contigGroup()
+    notMountedGroup()
 
 PRI oracleReady() : bReady | mask, cardMask, status, vbr
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
@@ -691,7 +704,7 @@ PRI oracleReady() : bReady | mask, cardMask, status, vbr
 PRI prepare() : bOk | copyIdx, hint, clus, status
 ' In raw mode, before the suite's first write: read FSInfo and both FATs' first sectors, plant
 ' FAT[1] clean and FSInfo with a count the mount trusts, mount, remove what an earlier run left,
-' and make FOPS.
+' count FAT1's free cells raw, and make FOPS.
 '
 ' @returns bOk - TRUE when every step succeeded; also TRUE on a card that is not capable
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
@@ -730,6 +743,9 @@ PRI prepare() : bOk | copyIdx, hint, clus, status
     if bOk
         bOk := allAbsent()
     if bOk
+        freeStart := freeCells()
+        bOk := freeStart <> -1
+    if bOk
         bOk := sd.newDirectory(@txtFops) == sd.SUCCESS
     if bOk
         clus, status := map.dirClusterOf(map.ROOT_DIR, @nmFops)
@@ -737,15 +753,17 @@ PRI prepare() : bOk | copyIdx, hint, clus, status
         if bOk
             dirClus[DIR_FOPS] := clus
     bBase := bOk
-    bOk := utils.requireSetup(bOk, @"SETUP: in raw mode FSInfo and both FATs' first sectors are read and FAT[1] and FSInfo planted; mounted, what an earlier run left is removed, none of the suite's names is in the root, and FOPS is made (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: in raw mode FSInfo and both FATs' first sectors are read and FAT[1] and FSInfo planted; mounted, what an earlier run left is removed, none of the suite's names is in the root, FAT1's free cells are counted, and FOPS is made (raw)")
 
-PRI teardown() | bRemoved, bGone, bWrites, bFound, copyIdx, rawFree, status
+PRI teardown() | bRemoved, bGone, freeEnd, bWrites, bFound, copyIdx, rawFree, status
 ' Put the card back on every exit path: what the run left in FOPS and the root is removed through
-' the driver, then, in raw mode, FSInfo and FAT[0] and FAT[1] of both FATs are written back as
+' the driver, FAT1's free cells are counted raw and compared with the count taken before FOPS
+' was made, then, in raw mode, FSInfo and FAT[0] and FAT[1] of both FATs are written back as
 ' found and read back. Then the volume is mounted for the caller's unmount.
 '
 ' @local bRemoved - What the run left was removed
 ' @local bGone - None of the suite's names is in the root
+' @local freeEnd - FAT1's free cells after the removal, counted raw; -1 when the count failed
 ' @local bWrites - Every write-back landed
 ' @local bFound - FSInfo and FAT[0] and FAT[1] read back as found
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
@@ -769,6 +787,7 @@ PRI teardown() | bRemoved, bGone, bWrites, bFound, copyIdx, rawFree, status
     sd.changeDirectory(@"/")
     bRemoved := removeLeftovers()
     bGone := allAbsent()
+    freeEnd := freeCells()
     endSession()
     bWrites := bRawNow
     if bRecount
@@ -793,9 +812,10 @@ PRI teardown() | bRemoved, bGone, bWrites, bFound, copyIdx, rawFree, status
             bFound := readSec(fatSec[copyIdx], @ioBuf)
         if bFound
             bFound := ioBuf[0] == fat0Found[copyIdx] AND ioBuf[1] == fat1Found[copyIdx]
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     utils.evaluateSubBool(bRemoved, @"FOPS and the suite's root files were removed through the driver", TRUE)
     utils.evaluateSubBool(bGone, @"none of the suite's names is in the root (raw)", TRUE)
+    utils.evaluateSubBool(freeStart <> -1 AND freeEnd == freeStart, @"FAT1 holds as many free cells as before FOPS was made: no cluster leaked and none freed that was not the suite's (raw count)", TRUE)
     utils.evaluateSubBool(bWrites AND bFound, @"FSInfo, and FAT[0] and FAT[1] of both FATs, written back and read back as found (raw mode)", TRUE)
     utils.showSubTestResults()
     mountOnly()
@@ -1318,6 +1338,17 @@ PRI findLong(dirIdx, pLong) : status
 
     status, _, _ := map.findEntryLong(dirClus[dirIdx], pLong)
 
+PRI cwdIsRoot() : bRoot | status
+' Whether the calling cog's working directory is the root: a relative lookup of FOPS, which only
+' the root holds, succeeds. The working directory is the root again after.
+'
+' @returns bRoot - TRUE when the lookup succeeded
+' @local status - changeDirectory()'s status
+
+    status := sd.changeDirectory(@"FOPS")
+    bRoot := status == sd.SUCCESS
+    sd.changeDirectory(@"/")
+
 PRI makeFile(dirIdx, pName83, nBytes) : bOk | handle, pos, take, status
 ' Create a file through the driver and write nBytes of the run's nonce pattern to it, then find
 ' its entry raw (locate()).
@@ -1739,7 +1770,9 @@ PRI allowSlotAt(dirIdx, slot) | sector, ofs
     allow(sector)
 
 PRI putBack(idx) : bOk
-' Write a kept slot back raw: the undo of a call that changed it when it should not have.
+' Write a kept slot back raw, the driver's caches invalidated: the undo of a call that changed it
+' when it should not have. The raw check of that slot afterwards then passes whatever the call
+' did, so the call's status is the verdict; the snapshot still catches what else changed.
 '
 ' @param idx - The keep entry
 ' @returns bOk - TRUE when it was written
@@ -1747,6 +1780,7 @@ PRI putBack(idx) : bOk
     bOk := FALSE
     if keepValid[idx]
         bOk := map.writeSlots(keepSec[idx], keepOfs[idx], @keepEnt + idx * ENTRY_BYTES, 1) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
 
 PRI keepChain(firstClus, expected) : bOk | idx, status
 ' Keep a chain's clusters and their cells in FAT1 and FAT2, read raw; the chain must have exactly
@@ -1972,6 +2006,18 @@ PRI fsiNow() : count | hint, status
     count := -1
     if sd.sync() == sd.SUCCESS
         count, hint, status := map.fsInfo()
+        if status <> sd.SUCCESS
+            count := -1
+
+PRI freeCells() : count | status
+' sync(), then every cluster of the volume whose FAT1 cell is free, counted raw.
+'
+' @returns count - The free cells; -1 when sync() or a read failed
+' @local status - The count's status
+
+    count := -1
+    if sd.sync() == sd.SUCCESS
+        count, status := map.countFree(0, lastClus)
         if status <> sd.SUCCESS
             count := -1
 
@@ -2203,11 +2249,13 @@ PRI deleteGroup()
     delOpenFile()
     delNotEmpty()
     delOpenDir()
+    delOpenNotEmpty()
     delProtected()
     delLabel()
     delLongLookup()
     delStoredForbidden()
     delDots()
+    delAfterEnd()
     delSetAcrossSector()
     delSetAcrossCluster()
     delShortFirstInSector()
@@ -2224,7 +2272,8 @@ PRI workingDirGroup()
 ' deleteFile() and rename() by a name relative to the working directory, which is not the root.
 ' A delete takes its name from the current directory and a rename never moves an entry out of its
 ' directory, so each test enters a subdirectory and leaves a file of the same name in the root, a
-' decoy a call that looked in the wrong directory would take.
+' decoy a call that looked in the wrong directory would take. A test whose fixture fails removes
+' the root files it made, so the next test starts clean.
 
     utils.startTestGroup(@"deleteFile() and rename() in a working directory that is not the root")
     wdDeleteEmptyRoot()
@@ -2256,6 +2305,7 @@ PRI wdDeleteEmptyRoot() | bOk, status
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed, both FATs' sectors and FSInfo included (raw snapshot)", TRUE)
         closeTest()
+    dropRootFiles()
 
 PRI wdDeleteEmpty() | bOk, status
 ' An empty file in A, a file of the same name in the root, and A the working directory.
@@ -2291,6 +2341,7 @@ PRI wdDeleteEmpty() | bOk, status
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
+    dropRootFiles()
 
 PRI wdDeleteData() | bOk, status
 ' A file of one cluster in A, a file of the same name in the root, and A the working directory.
@@ -2329,6 +2380,7 @@ PRI wdDeleteData() | bOk, status
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
+    dropRootFiles()
 
 PRI wdRename() | bOk, status, sector, ofs
 ' An empty file in A, a file of the same name in the root, and A the working directory.
@@ -2368,6 +2420,7 @@ PRI wdRename() | bOk, status, sector, ofs
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
+    dropRootFiles()
 
 PRI delCore() | bOk, status
 ' A file of two clusters is given a two-piece long name raw (the pieces in slots 2 and 3, the short
@@ -2559,6 +2612,42 @@ PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd
         sd.closeDirectoryHandle(handle)
     dropSub(DIR_A)
 
+PRI delOpenNotEmpty() | bOk, cdIn, cdOut, refusedCwd, refusedFull, cleanCwd, cleanFull
+' A directory holding a file, deleted while it is the calling cog's working directory, then from
+' the root.
+'
+' @local bOk - The fixture is as planned
+' @local cdIn - changeDirectory() into it
+' @local cdOut - changeDirectory() back to the root
+' @local refusedCwd - deleteFile()'s status with it the working directory
+' @local refusedFull - Its status from the root
+' @local cleanCwd - Nothing changed across the first
+' @local cleanFull - Nor across the second
+
+    ifnot open(@"deleteFile() of a directory that holds a file and is the calling cog's working directory returns E_FILE_OPEN before the emptiness check; from the root the same delete returns E_DIR_NOT_EMPTY; the directory and its file are as they were (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmIn, ATTR_ARC, 0, 0)
+    if bOk
+        bOk := findIn(DIR_A, @nmIn) == sd.SUCCESS
+    if fixture(bOk, 5)
+        cdIn := sd.changeDirectory(@"/FOPS/A")
+        cleanCwd := snapStart(M_ALL, FALSE)
+        refusedCwd := sd.deleteFile(@"/FOPS/A")
+        cleanCwd := snapOk() AND cleanCwd
+        cdOut := sd.changeDirectory(@"/")
+        cleanFull := snapStart(M_ALL, FALSE)
+        refusedFull := sd.deleteFile(dirPath(DIR_A))
+        cleanFull := snapOk() AND cleanFull
+        utils.evaluateSubBool(cdIn == sd.SUCCESS AND cdOut == sd.SUCCESS, @"the working directory moved into the directory and back to the root", TRUE)
+        utils.evaluateSubValue(refusedCwd, @"deleteFile() of the working directory that holds a file", sd.E_FILE_OPEN)
+        utils.evaluateSubBool(cleanCwd, @"nothing changed across it (raw snapshot)", TRUE)
+        utils.evaluateSubValue(refusedFull, @"deleteFile() of the same directory from the root", sd.E_DIR_NOT_EMPTY)
+        utils.evaluateSubBool(cleanFull, @"nothing changed across it: the directory and its file are as they were (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+
 PRI delProtected() | bOk
 ' A read-only, a hidden and a system file planted in A, and directory B marked read-only raw,
 ' each deleted.
@@ -2592,7 +2681,7 @@ PRI delProtected() | bOk
 
 PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, moved
 ' The root's volume-label entry, addressed by its stored name through rename(), deleteFile() and
-' moveFile(). A call that changed it has the slot put back raw.
+' moveFile(). A call that changed it has the slot put back raw, the driver's caches invalidated.
 '
 ' @local status - A scan's status
 ' @local kind - A slot's KIND_*
@@ -2642,6 +2731,7 @@ PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, mov
         moved := sd.moveFile(@pathBuf, @"/FOPS")
         if renamed <> sd.E_FILE_NOT_FOUND OR deleted <> sd.E_FILE_NOT_FOUND OR moved <> sd.E_FILE_NOT_FOUND
             map.writeSlots(labelSec, labelOfs, @labelSave, 1)
+            sd.setTestInvalidateCaches()
         utils.evaluateSubValue(renamed, @"rename() of the label's name", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(deleted, @"deleteFile() of the label's name", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(moved, @"moveFile() of the label's name", sd.E_FILE_NOT_FOUND)
@@ -2649,8 +2739,8 @@ PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, mov
         closeTest()
 
 PRI delLongLookup() | bOk
-' DATALOGG.ER0 (the entry an old driver made of datalogger01.csv) and ABCDEFGH planted in A, and
-' each addressed by the longer name it begins like.
+' DATALOGG.ER0 (datalogger01.csv cut to 11 stored bytes) and ABCDEFGH planted in A, and each
+' addressed by the longer name it begins like.
 '
 ' @local bOk - The fixture is as planned
 
@@ -2675,14 +2765,14 @@ PRI delLongLookup() | bOk
     dropSub(DIR_A)
 
 PRI delStoredForbidden() | bOk, renamed, deleted
-' A+B.TXT and A;B.TXT planted in A: names an earlier driver let through, which a create refuses
-' now. The second is renamed by its name, the first deleted by its name.
+' A+B.TXT and A;B.TXT planted in A: stored names with a character a create refuses. The second
+' is renamed by its name, the first deleted by its name.
 '
 ' @local bOk - The fixture is as planned
 ' @local renamed - rename()'s status
 ' @local deleted - deleteFile()'s status
 
-    ifnot open(@"A file stored under a name with a forbidden character is still found by that name: rename() of A;B.TXT rewrites its name bytes in place, and deleteFile() of A+B.TXT marks its slot $E5 (raw)")
+    ifnot open(@"A file stored under a name with a forbidden character is found by that name: rename() of A;B.TXT rewrites its name bytes in place, and deleteFile() of A+B.TXT marks its slot $E5 (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -2728,7 +2818,7 @@ PRI delDots() | bOk
         bOk := sd.changeDirectory(@"/FOPS/A") == sd.SUCCESS
     if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 14)
+    if fixture(bOk, 15)
         utils.evaluateSubValue(sd.deleteFile(@".."), @"deleteFile(..)", sd.E_INVALID_PARAM)
         utils.evaluateSubValue(sd.deleteFile(@"."), @"deleteFile(.)", sd.E_INVALID_PARAM)
         utils.evaluateSubValue(sd.rename(@"..", @"DOTX"), @"rename(..)", sd.E_INVALID_PARAM)
@@ -2742,11 +2832,73 @@ PRI delDots() | bOk
         utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
         utils.evaluateSubValue(sd.rename(@"../B/DOTF.TXT", @"DOTG.TXT"), @"rename(../B/DOTF.TXT, DOTG.TXT): .. earlier in a path is navigation", sd.SUCCESS)
         utils.evaluateSubValue(findIn(DIR_B, @nmDotG), @"B holds DOTG.TXT (raw)", sd.SUCCESS)
+        keepSlotAt(2, DIR_B, 2)
         utils.evaluateSubValue(sd.deleteFile(@"../B/DOTG.TXT"), @"deleteFile(../B/DOTG.TXT)", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(2, E5_MARK), @"B's entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         closeTest()
     sd.changeDirectory(@"/")
     dropSub(DIR_A)
     dropSub(DIR_B)
+
+PRI delAfterEnd() | bOk, refused, cleanFile, status, bZeroed, sector, ofs
+' A file entry planted in slot 4 of A, after the $00 entry that ends the directory at slot 2,
+' deleted by name; then A deleted, which holds nothing a lookup can reach. The planted slot is
+' zeroed raw after the directory's delete, so no entry stays in the cluster it freed.
+'
+' @local bOk - The fixture is as planned
+' @local refused - The file's delete's status
+' @local cleanFile - Nothing changed across it
+' @local status - The directory's delete's status
+' @local bZeroed - The planted slot reads zero after the clean-up write
+' @local sector - The planted slot's sector
+' @local ofs - Its offset
+
+    ifnot open(@"deleteFile() of a name planted after a $00 entry returns E_FILE_NOT_FOUND and leaves the entry as planted; the directory then deletes as empty: its entry reads $E5, its cluster is free in both FATs and FSInfo's count one higher after sync() (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := plantShort(DIR_A, 4, @nmAfter, ATTR_ARC, 0, 0)
+    if bOk
+        bOk := findIn(DIR_A, @nmAfter) == sd.E_FILE_NOT_FOUND
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 4)
+    if bOk
+        bOk := locate(DIR_FOPS, @nmA)
+    if bOk
+        bOk := keepSlot(1, fSec, fOfs)
+    if bOk
+        bOk := keepChain(dirClus[DIR_A], 1)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 9)
+        refused := sd.deleteFile(pathInto(@pathBuf, DIR_A, @nmAfter))
+        cleanFile := snapOk()
+        utils.evaluateSubValue(refused, @"deleteFile() of the name planted after the $00 entry", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(slotIs(0, -1), @"the planted entry is byte for byte as planted (raw)", TRUE)
+        utils.evaluateSubBool(cleanFile, @"nothing changed across it (raw snapshot)", TRUE)
+        sector := keepSec[0]
+        ofs := keepOfs[0]
+        bOk := snapStart(M_FOPS | M_ROOT | M_B, TRUE)
+        status := sd.deleteFile(dirPath(DIR_A))
+        if status == sd.SUCCESS
+            dirClus[DIR_A] := 0
+        utils.evaluateSubValue(status, @"deleteFile() of the directory", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(1, E5_MARK), @"its entry in FOPS reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(chainFree(), @"its cluster reads free in FAT1 and FAT2, its reserved high bits kept (raw)", TRUE)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() (raw)", fsiBefore + 1)
+        allowSlot(1)
+        allowChain()
+        allow(fsiSec)
+        utils.evaluateSubBool(snapOk() AND bOk, @"no other sector changed, the second snapshot having been taken (raw snapshot)", TRUE)
+        bytefill(@entMove, 0, ENTRY_BYTES)
+        bZeroed := map.writeSlots(sector, ofs, @entMove, 1) == sd.SUCCESS
+        if bZeroed
+            bZeroed := map.readEntry(sector, ofs, @entBuf) == sd.SUCCESS
+        if bZeroed
+            bZeroed := utils.bytesEqual(@entBuf, @entMove, ENTRY_BYTES)
+        utils.evaluateSubBool(bZeroed, @"the planted slot, in the cluster the delete freed, is zeroed and reads zero (raw)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
 
 PRI delSetAcrossSector() | bOk, status
 ' Slots 2 to 14 of A deleted, a two-piece set in slots 15 (the last of the first sector) and 16
@@ -3021,24 +3173,37 @@ PRI delPairDir() | bOk, refused, clean, fileStatus, status
 ' @local fileStatus - The file's delete's status
 ' @local status - The last delete's status
 
-    ifnot open(@"A directory that holds a long-name set and its short entry is not empty; once the file is deleted it is")
+    ifnot open(@"A directory that holds a long-name set and its short entry is not empty; once the file is deleted it is: the file's entry and its two pieces read $E5, then the directory's entry does (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := plantNamed(DIR_A, 2, @lnPair, @nmPair, ATTR_ARC, -1, 0, 0)
     if bOk
+        bOk := keepSlotAt(0, DIR_A, 4)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
+        bOk := keepSlotAt(1, DIR_A, 2)
+    if bOk
+        bOk := keepSlotAt(2, DIR_A, 3)
+    if bOk
+        bOk := locate(DIR_FOPS, @nmA)
+    if bOk
+        bOk := keepSlot(3, fSec, fOfs)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 4)
+    if fixture(bOk, 7)
         refused := sd.deleteFile(dirPath(DIR_A))
         clean := snapOk()
         fileStatus := sd.deleteFile(pathInto(@pathBuf, DIR_A, @nmPair))
-        status := sd.deleteFile(dirPath(DIR_A))
-        if status == sd.SUCCESS
-            dirClus[DIR_A] := 0
         utils.evaluateSubValue(refused, @"deleteFile() of the directory", sd.E_DIR_NOT_EMPTY)
         utils.evaluateSubBool(clean, @"nothing changed across it (raw snapshot)", TRUE)
         utils.evaluateSubValue(fileStatus, @"deleteFile() of the file inside", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"the file's short entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(1, E5_MARK) AND slotIs(2, E5_MARK), @"both long-name pieces read $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        status := sd.deleteFile(dirPath(DIR_A))
+        if status == sd.SUCCESS
+            dirClus[DIR_A] := 0
         utils.evaluateSubValue(status, @"deleteFile() of the directory, now empty", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(3, E5_MARK), @"the directory's entry in FOPS reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         closeTest()
     dropSub(DIR_A)
 
@@ -3115,7 +3280,7 @@ PRI delEmptinessRead() | bOk, refused, clean, status
     dropSub(DIR_A)
 
 ' =================================================================================================
-' Group 3: rename()
+' Group 4: rename()
 ' =================================================================================================
 
 PRI renameGroup()
@@ -3140,6 +3305,7 @@ PRI renameGroup()
     kanjiFile()
     renUpperCase()
     renAnyCase()
+    renBadPath()
 
 PRI renCore() | bOk, status, sector, ofs
 ' A file with a one-cluster chain, renamed in place.
@@ -3356,12 +3522,14 @@ PRI renNotFileName() | bOk, idx, status, pName
         closeTest()
     dropSub(DIR_A)
 
-PRI renNotFound() | bOk
+PRI renNotFound() | bOk, moved, bRoot
 ' A holds one file; a name it does not hold is deleted, renamed and moved.
 '
 ' @local bOk - The fixture is as planned
+' @local moved - moveFile()'s status
+' @local bRoot - The working directory is the root after the move
 
-    ifnot open(@"deleteFile(), rename() and moveFile() of a name the directory does not hold return E_FILE_NOT_FOUND, and nothing on the card changes (raw)")
+    ifnot open(@"deleteFile(), rename() and moveFile() of a name the directory does not hold return E_FILE_NOT_FOUND, and nothing on the card changes, the working directory included (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -3370,10 +3538,13 @@ PRI renNotFound() | bOk
         bOk := plantShort(DIR_A, 2, @nmX, ATTR_ARC, 0, 0)
     if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 4)
+    if fixture(bOk, 5)
         utils.evaluateSubValue(sd.deleteFile(pathInto(@pathBuf, DIR_A, @nmNone)), @"deleteFile()", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(sd.rename(pathInto(@pathBuf, DIR_A, @nmNone), @"FOOTHER.TXT"), @"rename()", sd.E_FILE_NOT_FOUND)
-        utils.evaluateSubValue(sd.moveFile(pathInto(@pathBuf, DIR_A, @nmNone), dirPath(DIR_B)), @"moveFile()", sd.E_FILE_NOT_FOUND)
+        moved := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmNone), dirPath(DIR_B))
+        bRoot := cwdIsRoot()
+        utils.evaluateSubValue(moved, @"moveFile()", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(bRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
@@ -3509,27 +3680,43 @@ PRI renDirWithOpenFile() | bOk, handle, status, back
         sd.closeFileHandle(handle)
     dropSub(DIR_B)
 
-PRI renReadOnly() | bOk
-' A read-only file planted in A, renamed and moved into B; B marked read-only raw, renamed.
+PRI renReadOnly() | bOk, fileRenamed, fileMoved, fileRoot, fileClean, bMarked, dirRenamed, dirClean
+' A read-only file planted in A, renamed and moved into B, which is not read-only, so the source
+' alone is the cause of the refusals; then B marked read-only raw and renamed.
 '
 ' @local bOk - The fixture is as planned
+' @local fileRenamed - rename()'s status for the file
+' @local fileMoved - moveFile()'s status for the file
+' @local fileRoot - The working directory is the root after the move
+' @local fileClean - Nothing changed across the two
+' @local bMarked - B's entry was marked read-only raw and reads back so
+' @local dirRenamed - rename()'s status for B
+' @local dirClean - Nothing changed across it
 
-    ifnot open(@"rename() and moveFile() refuse a read-only entry with E_FILE_PROTECTED and change nothing")
+    ifnot open(@"rename() and moveFile() refuse a read-only file with E_FILE_PROTECTED into a directory that is not read-only, and rename() refuses a read-only directory; nothing changes (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := newSub(DIR_B)
     if bOk
         bOk := plantShort(DIR_A, 2, @nmRoF, ATTR_ARC | ATTR_RO, 0, 0)
-    if bOk
-        bOk := setAttrIn(DIR_FOPS, @nmB, ATTR_RO, 0)
-    if bOk
-        bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 4)
-        utils.evaluateSubValue(sd.rename(pathInto(@pathBuf, DIR_A, @nmRoF), @"FORONEW.TXT"), @"rename() of the read-only file", sd.E_FILE_PROTECTED)
-        utils.evaluateSubValue(sd.moveFile(pathInto(@pathBuf, DIR_A, @nmRoF), dirPath(DIR_B)), @"moveFile() of the read-only file into B", sd.E_FILE_PROTECTED)
-        utils.evaluateSubValue(sd.rename(dirPath(DIR_B), @"BX"), @"rename() of the read-only directory", sd.E_FILE_PROTECTED)
-        utils.evaluateSubBool(snapOk(), @"nothing on the card changed: the file's entry, B's entry and B are as they were (raw snapshot)", TRUE)
+    if fixture(bOk, 7)
+        fileClean := snapStart(M_ALL, FALSE)
+        fileRenamed := sd.rename(pathInto(@pathBuf, DIR_A, @nmRoF), @"FORONEW.TXT")
+        fileMoved := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmRoF), dirPath(DIR_B))
+        fileRoot := cwdIsRoot()
+        fileClean := snapOk() AND fileClean
+        bMarked := setAttrIn(DIR_FOPS, @nmB, ATTR_RO, 0)
+        dirClean := snapStart(M_ALL, FALSE)
+        dirRenamed := sd.rename(dirPath(DIR_B), @"BX")
+        dirClean := snapOk() AND dirClean
+        utils.evaluateSubValue(fileRenamed, @"rename() of the read-only file", sd.E_FILE_PROTECTED)
+        utils.evaluateSubValue(fileMoved, @"moveFile() of the read-only file into B", sd.E_FILE_PROTECTED)
+        utils.evaluateSubBool(fileRoot, @"the working directory is still the root", TRUE)
+        utils.evaluateSubBool(fileClean, @"nothing on the card changed: the file's entry and both directories are as they were (raw snapshot)", TRUE)
+        utils.evaluateSubBool(bMarked, @"B's entry in FOPS was marked read-only and reads back so (raw)", TRUE)
+        utils.evaluateSubValue(dirRenamed, @"rename() of the read-only directory", sd.E_FILE_PROTECTED)
+        utils.evaluateSubBool(dirClean, @"nothing on the card changed across it (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
     dropSub(DIR_B)
@@ -3627,24 +3814,23 @@ PRI renFailCase(pTitle, pLong, pName83, bShortFails) | bOk, status, failSec, pNe
         closeTest()
     dropSub(DIR_A)
 
-PRI renKanji() | bOk, renamed, deleted, made, status
-' A file planted in A, renamed to a name whose first character is $E5, then deleted by that name;
-' a directory of such a name made in A.
+PRI renKanji() | bOk, renamed, deleted
+' A file planted in A, renamed to a name whose first character is $E5, then deleted by that name.
 '
 ' @local bOk - The fixture is as planned
 ' @local renamed - rename()'s status
 ' @local deleted - deleteFile()'s status
-' @local made - newDirectory()'s status
-' @local status - The directory's lookup
 
-    ifnot open(@"rename() and newDirectory() of a name that starts with $E5 store $05 in DIR_Name[0], and deleteFile() of the renamed file marks its slot $E5 with bytes 1 to 31 as they were (raw)")
+    ifnot open(@"rename() to a name that starts with $E5 stores $05 in DIR_Name[0], and deleteFile() of the renamed file marks its slot $E5 with bytes 1 to 31 as they were; nothing else changes (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := plantShort(DIR_A, 2, @nmKPlain, ATTR_ARC, 0, 0)
     if bOk
         bOk := keepSlotAt(0, DIR_A, 2)
-    if fixture(bOk, 6)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 5)
         renamed := sd.rename(pathInto(@pathBuf, DIR_A, @nmKPlain), @kanjiText)
         utils.evaluateSubValue(renamed, @"rename() to the $E5 name", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(0, @nmKanji, ATTR_ARC), @"the slot holds $05 then ANJI   TXT, bytes 11 to 31 as they were (raw)", TRUE)
@@ -3652,91 +3838,66 @@ PRI renKanji() | bOk, renamed, deleted, made, status
         deleted := sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText))
         utils.evaluateSubValue(deleted, @"deleteFile() by the $E5 name", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(1, E5_MARK), @"the slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
-        made := sd.newDirectory(pathOf(@pathBuf, DIR_A, @kanjiDirText))
-        utils.evaluateSubValue(made, @"newDirectory() of the $E5 name", sd.SUCCESS)
-        status := findIn(DIR_A, @nmKanjiDir)
-        utils.evaluateSubValue(status, @"A holds one live entry stored as $05 then KDIR (raw)", sd.SUCCESS)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
 
-PRI kanjiFile() | bOk, handle, written, status, bStored
-' A deleted entry's residue planted in A, the $E5 name's bytes with $E5 first. A file of the $E5
-' name is then looked for, created, found, opened, deleted and looked for again.
+PRI kanjiFile() | bOk, status
+' A deleted entry's residue planted in A, the $E5 name's bytes with $E5 first, and after it a live
+' entry stored as $05 then ANJI   TXT. The file is deleted by the $E5 name and looked for again.
 '
 ' @local bOk - The fixture is as planned
-' @local handle - The created file's handle
-' @local written - writeHandle()'s count
-' @local status - A step's status
-' @local bStored - The new entry's 11 name bytes are $05 then ANJI   TXT
+' @local status - deleteFile()'s status
 
-    ifnot open(@"A file named with a leading $E5 is created, found, opened and deleted by that name: its entry stores $05, and a deleted entry's residue is not matched before the create or after the delete (raw)")
+    ifnot open(@"deleteFile() by a name with a leading $E5 finds the entry stored as $05 behind a deleted entry's residue and marks it $E5, bytes 1 to 31 as they were; the residue is not matched, and nothing else changes (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := plantShort(DIR_A, 2, @nmKanjiGone, ATTR_ARC, 0, 0)
-    if fixture(bOk, 10)
-        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name with only the residue present", sd.E_FILE_NOT_FOUND)
-        handle := sd.createFileNew(pathOf(@pathBuf, DIR_A, @kanjiText))
-        written := handle
-        status := handle
-        if handle >= 0
-            nonceBase += $0001_0000
-            utils.fillBufferWithNonce(@dataBuf, KANJI_BYTES, nonceBase)
-            written := sd.writeHandle(handle, @dataBuf, KANJI_BYTES)
-            status := sd.closeFileHandle(handle)
-        utils.evaluateSubValue(written, @"createFileNew() of the $E5 name, then writeHandle() of 100 bytes", KANJI_BYTES)
-        utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
-        bStored := locate(DIR_A, @nmKanji)
-        if bStored
-            bStored := utils.bytesEqual(@entBuf, @nmKanji, NAME_BYTES)
-            keepSlot(0, fSec, fOfs)
-        utils.evaluateSubBool(bStored, @"A holds a live entry whose 11 name bytes are $05 then ANJI   TXT (raw)", TRUE)
-        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name finds the new file", sd.SUCCESS)
-        utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"deleteFile() by the $E5 name", sd.SUCCESS)
-        utils.evaluateSubBool(slotIs(0, E5_MARK), @"the entry's slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
-        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name after the delete: the residue is not a match", sd.E_FILE_NOT_FOUND)
-        utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"a second deleteFile() of the $E5 name", sd.E_FILE_NOT_FOUND)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second entry would be planted after a failed first
+        bOk := plantShort(DIR_A, 3, @nmKanji, ATTR_ARC, 0, 0)
+    if bOk
+        bOk := findIn(DIR_A, @nmKanji) == sd.SUCCESS
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 3)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
+        bOk := keepSlotAt(1, DIR_A, 2)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 6)
+        status := sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText))
+        utils.evaluateSubValue(status, @"deleteFile() by the $E5 name", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"the live entry's slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(1, -1), @"the residue before it is byte for byte as planted (raw)", TRUE)
+        utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"a second deleteFile() of the $E5 name: the residue is not a match", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(findIn(DIR_A, @nmKanji), @"no live entry stored as $05 then ANJI   TXT (raw)", sd.E_FILE_NOT_FOUND)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
 
-PRI openStatus(pPath) : status | handle
-' openFileRead() of a path, the handle closed when there is one.
-'
-' @param pPath - The path
-' @returns status - SUCCESS when it opened and closed, else openFileRead()'s code
-' @local handle - The handle
-
-    handle := sd.openFileRead(pPath)
-    status := handle
-    if handle >= 0
-        status := sd.closeFileHandle(handle)
-
-PRI renUpperCase() | bOk, renamed, made, bDir
-' A file planted in A renamed to a lower-case name; a directory made in A with one.
+PRI renUpperCase() | bOk, renamed
+' A file planted in A renamed to a lower-case name.
 '
 ' @local bOk - The fixture is as planned
 ' @local renamed - rename()'s status
-' @local made - newDirectory()'s status
-' @local bDir - The directory's entry is stored upper case as a directory
 
-    ifnot open(@"rename() and newDirectory() store a legal name upper case")
+    ifnot open(@"rename() stores a legal name upper case, bytes 12 to 31 as they were, and changes nothing else (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := plantShort(DIR_A, 2, @nmUp, ATTR_ARC, 0, 0)
     if bOk
         bOk := keepSlotAt(0, DIR_A, 2)
-    if fixture(bOk, 4)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 3)
         renamed := sd.rename(pathInto(@pathBuf, DIR_A, @nmUp), @"newname.ext")
         utils.evaluateSubValue(renamed, @"rename() to newname.ext", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(0, @nmNewName, ATTR_ARC), @"the slot holds NEWNAME EXT (raw)", TRUE)
-        made := sd.newDirectory(pathOf(@pathBuf, DIR_A, @"lowdir"))
-        utils.evaluateSubValue(made, @"newDirectory() of lowdir", sd.SUCCESS)
-        bDir := locate(DIR_A, @nmLowDir)
-        if bDir
-            bDir := (BYTE[@entBuf][DE_ATTR] & ATTR_DIR) <> 0
-        utils.evaluateSubBool(bDir, @"A holds one live directory entry LOWDIR (raw)", TRUE)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
 
@@ -3750,7 +3911,7 @@ PRI renAnyCase() | bOk, renamed, moved, deleted, bWhere
 ' @local deleted - deleteFile()'s status
 ' @local bWhere - A holds none of the three names and B holds the moved one (raw)
 
-    ifnot open(@"rename(), moveFile() and deleteFile() find an entry by its name in any case")
+    ifnot open(@"rename(), moveFile() and deleteFile() find an entry by its name in any case: the renamed entry holds the new name, the moved entry is the source's byte for byte with the archive bit added, and the deleted entry reads $E5, bytes 1 to 31 as they were (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -3759,22 +3920,79 @@ PRI renAnyCase() | bOk, renamed, moved, deleted, bWhere
         bOk := plantShort(DIR_A, 2, @nmCase1, ATTR_ARC, 0, 0)
     if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second entry would be planted after a failed first
         bOk := plantShort(DIR_A, 3, @nmCase2, ATTR_ARC, 0, 0)
-    if fixture(bOk, 4)
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 2)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
+        bOk := keepSlotAt(1, DIR_A, 3)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 9)
         renamed := sd.rename(@"fops/a/focase.txt", @"FOCASE3.TXT")
+        utils.evaluateSubValue(renamed, @"rename() of fops/a/focase.txt", sd.SUCCESS)
+        utils.evaluateSubBool(slotNamed(0, @nmCase3, ATTR_ARC), @"the slot holds FOCASE3 TXT, bytes 12 to 31 as they were (raw)", TRUE)
+        keepSlotAt(2, DIR_A, 2)
         moved := sd.moveFile(@"Fops/A/FoCase2.Txt", dirPath(DIR_B))
+        utils.evaluateSubValue(moved, @"moveFile() of Fops/A/FoCase2.Txt", sd.SUCCESS)
+        utils.evaluateSubBool(movedInto(1, DIR_B, @nmCase2), @"B holds one live FOCASE2 TXT: the source entry byte for byte, the archive bit added (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(1, E5_MARK), @"the moved file's source slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         deleted := sd.deleteFile(@"FOPS/a/focase3.TXT")
+        utils.evaluateSubValue(deleted, @"deleteFile() of FOPS/a/focase3.TXT", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(2, E5_MARK), @"the renamed file's slot reads $E5, bytes 1 to 31 as they were after the rename (raw)", TRUE)
         bWhere := findIn(DIR_A, @nmCase1) == sd.E_FILE_NOT_FOUND AND findIn(DIR_A, @nmCase2) == sd.E_FILE_NOT_FOUND
         bWhere := bWhere AND findIn(DIR_A, @nmCase3) == sd.E_FILE_NOT_FOUND AND findIn(DIR_B, @nmCase2) == sd.SUCCESS
-        utils.evaluateSubValue(renamed, @"rename() of fops/a/focase.txt", sd.SUCCESS)
-        utils.evaluateSubValue(moved, @"moveFile() of Fops/A/FoCase2.Txt", sd.SUCCESS)
-        utils.evaluateSubValue(deleted, @"deleteFile() of FOPS/a/focase3.TXT", sd.SUCCESS)
         utils.evaluateSubBool(bWhere, @"A holds none of the three names, and B holds FOCASE2 TXT (raw)", TRUE)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
     dropSub(DIR_B)
 
+PRI renBadPath() | bOk, renZero, renPast, movZero, movPast, movDest, bRoot, bCleared
+' Two directory entries planted raw in A, one naming cluster 0 and one naming the cluster past the
+' volume's last, and a file beside them. A name below each is renamed, then moved to /, and the
+' file is moved to the first of them.
+'
+' @local bOk - The fixture is as planned
+' @local renZero - rename()'s status below the entry naming cluster 0
+' @local renPast - Below the entry naming the cluster past the volume
+' @local movZero - moveFile()'s status for a source below the first
+' @local movPast - For a source below the second
+' @local movDest - For a destination folder that is the first
+' @local bRoot - The working directory is the root after the calls
+' @local bCleared - The two planted directory entries are marked deleted
+
+    ifnot open(@"rename() and moveFile() by a path through an entry naming cluster 0 or the cluster past the volume's last return E_BAD_CHAIN, as does a moveFile() to such a folder; the working directory is kept and nothing on the card changes (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmBadZero, ATTR_DIR, 0, 0)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second entry would be planted after a failed first
+        bOk := plantShort(DIR_A, 3, @nmBadPast, ATTR_DIR, lastClus + 1, 0)
+    if bOk
+        bOk := plantShort(DIR_A, 4, @nmBadFile, ATTR_ARC, 0, 0)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 8)
+        renZero := sd.rename(pathText(@pathBuf2, pathInto(@pathBuf, DIR_A, @nmBadZero), @"ANY.TXT"), @"FOOTHER.TXT")
+        renPast := sd.rename(pathText(@pathBuf2, pathInto(@pathBuf, DIR_A, @nmBadPast), @"ANY.TXT"), @"FOOTHER.TXT")
+        movZero := sd.moveFile(pathText(@pathBuf2, pathInto(@pathBuf, DIR_A, @nmBadZero), @"ANY.TXT"), @"/")
+        movPast := sd.moveFile(pathText(@pathBuf2, pathInto(@pathBuf, DIR_A, @nmBadPast), @"ANY.TXT"), @"/")
+        movDest := sd.moveFile(pathInto(@pathBuf2, DIR_A, @nmBadFile), pathInto(@pathBuf, DIR_A, @nmBadZero))
+        bRoot := cwdIsRoot()
+        utils.evaluateSubValue(renZero, @"rename() below the entry that names cluster 0", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(renPast, @"rename() below the entry that names the cluster past the volume", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(movZero, @"moveFile() of a source below the entry that names cluster 0", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(movPast, @"moveFile() of a source below the entry that names the cluster past the volume", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(movDest, @"moveFile() of the file to the folder that names cluster 0", sd.E_BAD_CHAIN)
+        utils.evaluateSubBool(bRoot, @"the working directory is still the root", TRUE)
+        utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
+        bCleared := fillSlots(DIR_A, 2, 3, FALSE)
+        utils.evaluateSubBool(bCleared, @"the two planted directory entries are marked deleted, so the clean-up does not follow them (raw)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+
 ' =================================================================================================
-' Group 4: moveFile()
+' Group 5: moveFile()
 ' =================================================================================================
 
 PRI moveGroup()
@@ -3787,21 +4005,24 @@ PRI moveGroup()
     movSameDir()
     movIntoRoot()
     movDirSource()
+    movHidSys()
     movOpen()
     movDestErrors()
     movGrow()
+    movGrowFails()
     movLastSlot()
     movFull()
     movReadFails()
     movLongName()
 
-PRI movCore() | bOk, status
+PRI movCore() | bOk, status, bRoot
 ' A file of two clusters whose archive bit is cleared raw, moved from A into B.
 '
 ' @local bOk - The fixture is as planned
 ' @local status - moveFile()'s status
+' @local bRoot - The working directory is the root after the move
 
-    ifnot open(@"moveFile() of a file with a chain into another directory: the source entry byte for byte there, the archive bit added; the source slot $E5, bytes 1 to 31 kept; the chain and FSInfo's count unchanged; nothing else changed (raw)")
+    ifnot open(@"moveFile() of a file with a chain into another directory: the source entry byte for byte there, archive bit added; the source slot $E5, bytes 1 to 31 kept; the chain and FSInfo's count unchanged; the working directory kept; nothing else changed (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -3818,9 +4039,11 @@ PRI movCore() | bOk, status
         bOk := keepChain(fClus, 2)
     if bOk
         bOk := snapStart(M_ALL, TRUE)
-    if fixture(bOk, 7)
+    if fixture(bOk, 8)
         status := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMv), dirPath(DIR_B))
+        bRoot := cwdIsRoot()
         utils.evaluateSubValue(status, @"moveFile() from A into B", sd.SUCCESS)
+        utils.evaluateSubBool(bRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(slotIs(0, E5_MARK), @"the source slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(sectorRest(), @"every other slot of the source sector is as it was (raw)", TRUE)
         utils.evaluateSubBool(movedInto(0, DIR_B, @nmMv), @"B holds one live entry of the name: the source entry byte for byte, the archive bit added (raw)", TRUE)
@@ -3980,7 +4203,41 @@ PRI movDirSource() | bOk
     dropSub(DIR_A)
     dropSub(DIR_B)
 
-PRI movOpen() | bOk, handle, readRefused, writeRefused, readClean, writeClean, closes
+PRI movHidSys() | bOk, hidRefused, sysRefused
+' A hidden and a system file planted in A, each moved into B.
+'
+' @local bOk - The fixture is as planned
+' @local hidRefused - moveFile()'s status for the hidden file
+' @local sysRefused - For the system file
+
+    ifnot open(@"moveFile() of a hidden file and of a system file returns E_FILE_NOT_FOUND, and each is left where it is (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := newSub(DIR_B)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmHid, ATTR_ARC | ATTR_HID, 0, 0)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second entry would be planted after a failed first
+        bOk := plantShort(DIR_A, 3, @nmSys, ATTR_ARC | ATTR_SYS, 0, 0)
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 2)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
+        bOk := keepSlotAt(1, DIR_A, 3)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 5)
+        hidRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmHid), dirPath(DIR_B))
+        sysRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmSys), dirPath(DIR_B))
+        utils.evaluateSubValue(hidRefused, @"moveFile() of the hidden file into B", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(sysRefused, @"moveFile() of the system file into B", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(slotIs(0, -1) AND slotIs(1, -1), @"both entries are byte for byte as planted (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_B, @nmHid), @"B holds no live entry of the hidden file's name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+    dropSub(DIR_B)
+
+PRI movOpen() | bOk, handle, readRefused, writeRefused, readClean, writeClean, readRoot, writeRoot, closes
 ' A file moved into B while a read handle has it open, then while a write handle has it open.
 '
 ' @local bOk - The fixture is as planned
@@ -3989,9 +4246,11 @@ PRI movOpen() | bOk, handle, readRefused, writeRefused, readClean, writeClean, c
 ' @local writeRefused - With the write handle open
 ' @local readClean - Nothing changed across the first
 ' @local writeClean - Nor the second
+' @local readRoot - The working directory is the root after the first
+' @local writeRoot - After the second
 ' @local closes - Every close returned SUCCESS
 
-    ifnot open(@"moveFile() of a file a read handle or a write handle has open returns E_FILE_OPEN, and the file is left where it is (raw)")
+    ifnot open(@"moveFile() of a file a read handle or a write handle has open returns E_FILE_OPEN, and the file is left where it is, the working directory too (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -4002,21 +4261,25 @@ PRI movOpen() | bOk, handle, readRefused, writeRefused, readClean, writeClean, c
     if bOk
         handle := sd.openFileRead(pathInto(@pathBuf, DIR_A, @nmOp))
         bOk := handle >= 0
-    if fixture(bOk, 5)
+    if fixture(bOk, 7)
         readClean := snapStart(M_ALL, FALSE)
         readRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmOp), dirPath(DIR_B))
+        readRoot := cwdIsRoot()
         readClean := snapOk() AND readClean
         closes := sd.closeFileHandle(handle) == sd.SUCCESS
         handle := sd.openFileWrite(pathInto(@pathBuf, DIR_A, @nmOp))
         writeClean := snapStart(M_ALL, FALSE)
         writeRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmOp), dirPath(DIR_B))
+        writeRoot := cwdIsRoot()
         writeClean := snapOk() AND writeClean
         closes := closes AND handle >= 0
         if handle >= 0
             closes := sd.closeFileHandle(handle) == sd.SUCCESS AND closes
         utils.evaluateSubValue(readRefused, @"moveFile() with a read handle open", sd.E_FILE_OPEN)
+        utils.evaluateSubBool(readRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(readClean, @"nothing changed across it (raw snapshot)", TRUE)
         utils.evaluateSubValue(writeRefused, @"moveFile() with a write handle open", sd.E_FILE_OPEN)
+        utils.evaluateSubBool(writeRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(writeClean, @"nothing changed across it (raw snapshot)", TRUE)
         utils.evaluateSubBool(closes, @"both handles opened and closed", TRUE)
         closeTest()
@@ -4025,12 +4288,16 @@ PRI movOpen() | bOk, handle, readRefused, writeRefused, readClean, writeClean, c
     dropSub(DIR_A)
     dropSub(DIR_B)
 
-PRI movDestErrors() | bOk
+PRI movDestErrors() | bOk, missing, notDir, missingRoot, notDirRoot
 ' A file planted in A moved to a folder FOPS does not hold, and to another file of A.
 '
 ' @local bOk - The fixture is as planned
+' @local missing - moveFile()'s status to the missing folder
+' @local notDir - To the file
+' @local missingRoot - The working directory is the root after the first
+' @local notDirRoot - After the second
 
-    ifnot open(@"moveFile() to a destination folder that does not exist returns E_FILE_NOT_FOUND, and to a file returns E_NOT_A_DIR; the file is left where it is (raw)")
+    ifnot open(@"moveFile() to a destination folder that does not exist returns E_FILE_NOT_FOUND, and to a file returns E_NOT_A_DIR; the file is left where it is, the working directory too (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -4039,16 +4306,23 @@ PRI movDestErrors() | bOk
         bOk := plantShort(DIR_A, 3, @nmAFile, ATTR_ARC, 0, 0)
     if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 3)
-        utils.evaluateSubValue(sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMvE), @"FOPS/NODIR"), @"moveFile() to FOPS/NODIR", sd.E_FILE_NOT_FOUND)
-        utils.evaluateSubValue(sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMvE), pathInto(@pathBuf2, DIR_A, @nmAFile)), @"moveFile() to a file", sd.E_NOT_A_DIR)
+    if fixture(bOk, 5)
+        missing := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMvE), @"FOPS/NODIR")
+        missingRoot := cwdIsRoot()
+        notDir := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMvE), pathInto(@pathBuf2, DIR_A, @nmAFile))
+        notDirRoot := cwdIsRoot()
+        utils.evaluateSubValue(missing, @"moveFile() to FOPS/NODIR", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(missingRoot, @"the working directory is still the root", TRUE)
+        utils.evaluateSubValue(notDir, @"moveFile() to a file", sd.E_NOT_A_DIR)
+        utils.evaluateSubBool(notDirRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
 
 PRI growPrediction(dirAt) : clus | status
-' The cluster a directory's growth takes: the first one whose FAT1 cell is free after its last
-' cluster, else the first from cluster 2 (the scan wraps to the volume's first data cluster).
+' The cluster a directory's growth takes by the rule the driver documents (writeHandle(), WHICH
+' CLUSTER IS TAKEN): the first one whose FAT1 cell is free after its last cluster, else the first
+' from cluster 2 (the scan wraps to the volume's first data cluster).
 '
 ' @param dirAt - The directory's last cluster
 ' @returns clus - The cluster; 0 when the volume has none free
@@ -4111,6 +4385,59 @@ PRI movGrow() | bOk, status, predicted, length, lastCell, walkStatus, second, se
         allowCell(predicted)
         allow(fsiSec)
         utils.evaluateSubBool(snapOk(), @"no other sector changed: B's first cluster is as it was (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+    dropSub(DIR_B)
+
+PRI movGrowFails() | bOk, status, predicted, length, lastCell, walkStatus, second, secondStatus, zeroAt, zeroStatus
+' B's only cluster filled with fillers in every slot after its dot entries; a file planted in A
+' without the archive bit moved into B with the write of the source entry's sector refused once.
+' B has grown before that write, and the entry is not yet in it.
+'
+' @local bOk - The fixture is as planned
+' @local status - moveFile()'s status
+' @local predicted - The cluster B grows into
+' @local length - B's chain's length after
+' @local lastCell - Its end mark
+' @local walkStatus - The walk's status
+' @local second - B's second cluster
+' @local secondStatus - Its lookup's status
+' @local zeroAt - The first byte of the new cluster that is not 0, or -1
+' @local zeroStatus - That check's status
+
+    ifnot open(@"A moveFile() into a full directory whose later write fails returns the write's code and leaves B one zeroed cluster longer, linked in both FATs and holding no entry; the source stays as planted, and FSInfo's free count is one lower after sync() (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := newSub(DIR_B)
+    if bOk
+        bOk := fillSlots(DIR_B, 2, slotsPerClus - 1, TRUE)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmGrow, 0, 0, 0)
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 2)
+    predicted := 0
+    if bOk
+        predicted := growPrediction(dirClus[DIR_B])
+        bOk := predicted <> 0
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 6)
+        sd.setTestFailSector(keepSec[0], sd.TF_WRITE)
+        status := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmGrow), dirPath(DIR_B))
+        disarm()
+        utils.evaluateSubValue(status, @"moveFile() returns the refused write's code", sd.E_WRITE_REJECTED)
+        length, lastCell, walkStatus := map.chainWalk(dirClus[DIR_B], 0, map.CHECK_FAT2)
+        second, secondStatus := map.chainCluster(dirClus[DIR_B], 1)
+        utils.evaluateSubBool(walkStatus == sd.SUCCESS AND length == 2 AND secondStatus == sd.SUCCESS AND second == predicted, @"B's chain is two clusters, the second the first free one after the first, FAT2 equal to FAT1 (raw)", TRUE)
+        zeroAt, zeroStatus := map.clusterZeroFrom(predicted, 0)
+        utils.evaluateSubBool(zeroStatus == sd.SUCCESS AND zeroAt == -1, @"every byte of the new cluster is 0: B holds no entry of the name there (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(0, -1), @"the source entry is byte for byte as planted (raw)", TRUE)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() (raw)", fsiBefore - 1)
+        allowCell(dirClus[DIR_B])
+        allowCell(predicted)
+        allow(fsiSec)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed: B's first cluster and A are as they were (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
     dropSub(DIR_B)
@@ -4272,129 +4599,25 @@ PRI movLongName() | bOk, status
     dropSub(DIR_B)
 
 ' =================================================================================================
-' Group 5: names
+' Group 6: names
 ' =================================================================================================
 
 PRI nameGroup()
-' The names newDirectory(), createFileContiguous() and rename() refuse whole.
+' The names rename() refuses whole.
 
     utils.startTestGroup(@"Names are refused whole")
-    nameNotFileName()
     nameTooLong()
     nameForbidden()
     nameControl()
 
-' =================================================================================================
-' Group 6: createFileContiguous() in a directory with no free slot
-' =================================================================================================
-
-PRI contigGroup()
-' createFileContiguous(): the directory it creates in grows when it has no free slot.
-
-    utils.startTestGroup(@"createFileContiguous()")
-    ccGrow()
-
-PRI ccGrow() | bOk, handle, closeStatus, predicted, length, lastCell, walkStatus, second, secondStatus, zeroAt, zeroStatus, bEntry
-' B's only cluster filled with fillers in every slot after its dot entries; a one-cluster file
-' created in it by createFileContiguous() and closed empty, which gives its reservation back.
-'
-' @local bOk - The fixture is as planned
-' @local handle - createFileContiguous()'s handle
-' @local closeStatus - closeFileHandle()'s status
-' @local predicted - The cluster B grows into
-' @local length - B's chain's length after
-' @local lastCell - Its end mark
-' @local walkStatus - The walk's status
-' @local second - B's second cluster
-' @local secondStatus - Its lookup's status
-' @local zeroAt - The first byte of the new cluster after its first slot that is not 0, or -1
-' @local zeroStatus - That check's status
-' @local bEntry - The new entry is the first slot of the new cluster and names no cluster
-
-    ifnot open(@"createFileContiguous() in a directory with no free slot grows it by one zeroed cluster linked after its last in both FATs: the entry takes the new cluster's first slot, and FSInfo's free count is one lower after sync() (raw)")
-        return
-    bOk := newSub(DIR_B)
-    if bOk
-        bOk := fillSlots(DIR_B, 2, slotsPerClus - 1, TRUE)
-    predicted := 0
-    if bOk
-        predicted := growPrediction(dirClus[DIR_B])
-        bOk := predicted <> 0
-    if bOk
-        bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 7)
-        handle := sd.createFileContiguous(pathInto(@pathBuf, DIR_B, @nmCc), 1)
-        closeStatus := sd.SUCCESS
-        if handle >= 0
-            closeStatus := sd.closeFileHandle(handle)
-        utils.evaluateSubBool(handle >= 0, @"createFileContiguous() into the full B returns a handle", TRUE)
-        utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
-        length, lastCell, walkStatus := map.chainWalk(dirClus[DIR_B], 0, map.CHECK_FAT2)
-        second, secondStatus := map.chainCluster(dirClus[DIR_B], 1)
-        utils.evaluateSubBool(walkStatus == sd.SUCCESS AND length == 2 AND secondStatus == sd.SUCCESS AND second == predicted, @"B's chain is two clusters, the second the first free one after the first, FAT2 equal to FAT1 (raw)", TRUE)
-        bEntry := locate(DIR_B, @nmCc) AND fSec == map.clusterSector(predicted) AND fOfs == 0 AND fClus == 0
-        utils.evaluateSubBool(bEntry, @"the new cluster's first slot holds the file's entry, with size 0 and first cluster 0 (raw)", TRUE)
-        zeroAt, zeroStatus := map.clusterZeroFrom(predicted, ENTRY_BYTES)
-        utils.evaluateSubBool(zeroStatus == sd.SUCCESS AND zeroAt == -1, @"every other byte of the new cluster is 0 (raw)", TRUE)
-        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() (raw)", fsiBefore - 1)
-        allowCell(dirClus[DIR_B])
-        allowCell(predicted)
-        allow(fsiSec)
-        utils.evaluateSubBool(snapOk(), @"no other sector changed: B's first cluster is as it was (raw snapshot)", TRUE)
-        closeTest()
-    dropSub(DIR_B)
-
-PRI createsRefused(pPath, pDirLabel, pContigLabel) | status, handle
-' newDirectory() and createFileContiguous() of one path, each scored: E_INVALID_PARAM.
-'
-' @param pPath - The path
-' @param pDirLabel - What the newDirectory() sub-check says
-' @param pContigLabel - What the createFileContiguous() sub-check says
-' @local status - newDirectory()'s status
-' @local handle - createFileContiguous()'s handle
-
-    status := sd.newDirectory(pPath)
-    utils.evaluateSubValue(status, pDirLabel, sd.E_INVALID_PARAM)
-    handle := sd.createFileContiguous(pPath, clusBytes)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, pContigLabel, sd.E_INVALID_PARAM)
-
-PRI nameNotFileName() | bOk, idx, pName
-' From A as the working directory, newDirectory() and createFileContiguous() of each name that
-' is not a file name, and newDirectory() of an absolute path ending in "/".
-'
-' @local bOk - The fixture is as planned
-' @local idx - A name
-' @local pName - The name
-
-    ifnot open(@"newDirectory() and createFileContiguous() refuse a name that is not a file name and write nothing")
-        return
-    bOk := newSub(DIR_A)
-    if bOk
-        bOk := sd.changeDirectory(@"/FOPS/A") == sd.SUCCESS
-    if bOk
-        bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 12)
-        repeat idx from 0 to 4
-            pName := lookupz(idx : @"..", @".", @".HID", @"ABC/", @emptyName)
-            createsRefused(pName, @"newDirectory() refuses it", @"createFileContiguous() refuses it")
-        utils.evaluateSubValue(sd.newDirectory(@"/FOPS/A/ABC/"), @"newDirectory() refuses /FOPS/A/ABC/", sd.E_INVALID_PARAM)
-        sd.changeDirectory(@"/")
-        utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
-        closeTest()
-    sd.changeDirectory(@"/")
-    dropSub(DIR_A)
-
 PRI nameRule(pName) | status
-' One name no create or rename may accept, in A: newDirectory(), createFileContiguous() and
-' rename() of A's file to it, each E_INVALID_PARAM. A rename that went through has the slot put
-' back raw.
+' One name rename() may not accept, in A: rename() of A's file to it, E_INVALID_PARAM. A rename
+' that went through has the slot put back raw, so the status is the verdict and the raw checks
+' that follow cover only what else changed.
 '
 ' @param pName - The name
 ' @local status - rename()'s status
 
-    createsRefused(pathOf(@pathBuf2, DIR_A, pName), @"newDirectory() refuses it", @"createFileContiguous() refuses it")
     status := sd.rename(pathInto(@pathBuf, DIR_A, @nmNr), pName)
     if status == sd.SUCCESS
         putBack(0)
@@ -4404,7 +4627,7 @@ PRI nameStart(pTitle, nNames) : bGo | bOk
 ' Open a name-rule test: A with one file planted for rename(), kept, and the snapshot taken.
 '
 ' @param pTitle - The test's title
-' @param nNames - Names the test judges, three sub-checks each
+' @param nNames - Names the test judges, one sub-check each
 ' @returns bGo - TRUE when the test makes its calls
 ' @local bOk - The fixture is as planned
 
@@ -4419,7 +4642,7 @@ PRI nameStart(pTitle, nNames) : bGo | bOk
         bOk := keepSlotAt(0, DIR_A, 2)
     if bOk
         bOk := snapStart(M_ALL, FALSE)
-    bGo := fixture(bOk, 3 * nNames + 2)
+    bGo := fixture(bOk, nNames + 2)
 
 PRI nameEnd()
 ' Close a name-rule test: the file's entry byte for byte as planted, nothing else changed, and the
@@ -4432,7 +4655,7 @@ PRI nameEnd()
 PRI nameTooLong()
 ' Names longer than 8.3.
 
-    if nameStart(@"A name longer than 8.3 is refused whole by newDirectory(), createFileContiguous() and rename()", 7)
+    if nameStart(@"A name longer than 8.3 is refused whole by rename()", 7)
         nameRule(@nrLongBase)
         nameRule(@nrLongExt)
         nameRule(@nrTwoDots)
@@ -4446,7 +4669,7 @@ PRI nameTooLong()
 PRI nameForbidden()
 ' Names with a character fatgen103 forbids in DIR_Name.
 
-    if nameStart(@"A name with a character the specification forbids is refused whole by newDirectory(), createFileContiguous() and rename()", 15)
+    if nameStart(@"A name with a character the specification forbids is refused whole by rename()", 15)
         nameRule(@nrQuote)
         nameRule(@nrStar)
         nameRule(@nrPlus)
@@ -4468,12 +4691,67 @@ PRI nameForbidden()
 PRI nameControl()
 ' Names with a control byte, or a leading space.
 
-    if nameStart(@"A control byte or a leading space is refused whole by newDirectory(), createFileContiguous() and rename()", 3)
+    if nameStart(@"A control byte or a leading space is refused whole by rename()", 3)
         nameRule(@nrCtl01)
         nameRule(@nrCtl1F)
         nameRule(@nrLeadSpace)
         nameEnd()
     dropSub(DIR_A)
+
+' =================================================================================================
+' Group 7: no volume mounted
+' =================================================================================================
+
+PRI notMountedGroup()
+' rename() and moveFile() with the volume unmounted.
+
+    utils.startTestGroup(@"No volume mounted")
+    renMovNotMounted()
+
+PRI renMovNotMounted() | bOk, unmountStatus, renStatus, movStatus, bMounted
+' A file of one cluster in A, B beside it, and the volume unmounted. rename() of the file and
+' moveFile() of it into B each return E_NOT_MOUNTED. The volume is mounted again, and raw reads
+' show the file's entry, its chain and every sector the snapshot holds as before.
+'
+' @local bOk - The fixture is as planned
+' @local unmountStatus - unmount()'s status
+' @local renStatus - rename()'s status with no volume
+' @local movStatus - moveFile()'s status with no volume
+' @local bMounted - mount() and setDate() after the calls returned SUCCESS
+
+    ifnot open(@"With no volume mounted, rename() and moveFile() return E_NOT_MOUNTED and change nothing: the file's entry, its chain and every other sector held are as before once the volume is mounted again (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := newSub(DIR_B)
+    if bOk
+        bOk := makeFile(DIR_A, @nmR1, 600 <# clusBytes)
+    if bOk
+        bOk := keepSlot(0, fSec, fOfs)
+    if bOk
+        bOk := keepSector(fSec)
+    if bOk
+        bOk := keepChain(fClus, 1)
+    if bOk
+        bOk := snapStart(M_ALL, TRUE)
+    if fixture(bOk, 10)
+        unmountStatus := sd.unmount()
+        renStatus := sd.rename(pathInto(@pathBuf, DIR_A, @nmR1), @"FORENAM2.BIN")
+        movStatus := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmR1), dirPath(DIR_B))
+        bMounted := mountOnly()
+        utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+        utils.evaluateSubValue(renStatus, @"rename() with no volume mounted", sd.E_NOT_MOUNTED)
+        utils.evaluateSubValue(movStatus, @"moveFile() with no volume mounted", sd.E_NOT_MOUNTED)
+        utils.evaluateSubBool(bMounted, @"mount() and setDate() after the calls return SUCCESS", TRUE)
+        utils.evaluateSubBool(slotIs(0, -1), @"the file's entry is byte for byte as it was (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of its sector is as it was (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_A, @nmR2), @"A holds no entry of the rename's new name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(findIn(DIR_B, @nmR1), @"B holds no entry of the file's name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(chainSame(), @"the chain is unchanged in FAT1 and FAT2 (raw)", TRUE)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+    dropSub(DIR_B)
 
 con { license }
 

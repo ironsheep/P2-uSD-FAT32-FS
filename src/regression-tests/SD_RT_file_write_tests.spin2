@@ -9,13 +9,14 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 13 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' HOW A WRITE IS JUDGED. The API call makes the change. The raw-read oracle isp_rt_filemap then
 '' reads the card through raw sector reads alone, and every verdict is taken from what it reads:
-''   - the directory entry, field by field: exactly one live entry of the name in the root,
+''   - the directory entry, field by field: exactly one live entry of the name in the root (a
+''     count of every live entry of the name, not the first match),
 ''     the archive attribute and no other, DIR_FstClusHI/LO (0 for an empty file, otherwise a
 ''     data cluster of the volume) and DIR_FileSize. No stamp field is asserted;
 ''   - the chain in FAT1 and in FAT2: as many clusters as the size needs, the two FATs equal
@@ -31,8 +32,8 @@
 ''     file's bytes may change;
 ''   - FSInfo: its sector is not written by a close, a syncHandle() or a syncAllHandles(); the
 ''     free cells in the FAT window fall by the clusters taken, and after sync() FSInfo's free
-''     count falls by the same number and its next-free hint names a data cluster (or the one
-''     past the last, when the last was taken).
+''     count falls by the same number and its next-free hint names the cluster after the last
+''     one taken (cluster 2 after the volume's last).
 '' No driver read call is made: no file is read back through the driver.
 ''
 '' WHERE THE ALLOCATOR GOES NEXT is read from the raw FAT before each call: a new chain from
@@ -45,19 +46,27 @@
 '' THE IDLE FLUSH. IDLE_FLUSH_MS after the last command the worker writes every dirty handle's
 '' data and entry, and the FSInfo sector, by itself. A verdict about what one call wrote, or
 '' about what has not reached the card yet, means something only if that flush cannot have
-'' run. So the calls under test and the raw reads that judge them follow each other with no
-'' debug output between them, and the longest gap from one driver call's return to the start
-'' of the next is measured. Each raw read is itself a command and restarts the timer. A gap of
-'' IDLE_LIMIT_MS (a margin below the driver's IDLE_FLUSH_MS) or more is a failed setup, never
-'' a verdict.
+'' run. So the calls under test and the raw reads of what the flush could still change (the
+'' FSInfo sector, and the entry, the bytes and the chain cells of a handle left dirty) follow
+'' each other with no debug output between them: a test's title and sub-check lines are printed
+'' after those reads, and the reads of what a close or a refused call has already settled follow
+'' the printing. The longest gap from one driver call's return to the start of the next is
+'' measured. Each raw read is itself a command and restarts the timer. A gap of IDLE_LIMIT_MS (a
+'' margin below the driver's IDLE_FLUSH_MS) or more is a failed setup, never a verdict.
 ''
 '' THE GROUPS, in order:
 ''   1. the oracle's known answers (selfCheck()) and the card's own records (cardCheck()), then
 ''      the card's identity and geometry;
 ''   2. createFileNew() and closeFileHandle() with no write, and createFileNew() refused: a name
-''      the root holds, last components that are not file names, names longer than 8.3, the
-''      characters the specification forbids, a control byte and a leading space, and a path
-''      through a directory that does not exist;
+''      the root holds (in lower case too, and the name of a directory), last components that
+''      are not file names, names longer than 8.3, the characters the specification forbids, a
+''      control byte and a leading space, and a path through a directory that does not exist or
+''      through a file; createFileContiguous() refused the same names; and createFileContiguous()
+''      in a directory with no free slot, which grows by one zeroed cluster, and which is refused
+''      with E_DISK_FULL when no cluster can be taken and with E_DIR_FULL when the directory is at
+''      its size limit, nothing on the card changing; and createFileNew()
+''      in a directory holding an orphan long-name piece before a deleted slot, which takes that
+''      slot and leaves the piece as it was;
 ''   3. writes across sector boundaries: one call of 1, 511, 512, 1023, 1024 and 1025 bytes,
 ''      and a 513-byte file written as calls of 512 and 1;
 ''   4. small writes in one sector, and a call that starts mid-sector and crosses a boundary;
@@ -70,23 +79,27 @@
 ''      written, and a later write on the same handle appending; syncAllHandles() with no handle
 ''      open writes nothing;
 ''   8. openFileWrite() of a 100-byte file opens at its end: an append that starts mid-sector
-''      and crosses a sector boundary keeps the earlier bytes and the file's first cluster; and
-''      openFileWrite() of names the root does not hold as files, of names longer than 8.3 that
-''      begin like a file it holds, and of a subdirectory, refused;
+''      and crosses a sector boundary keeps the earlier bytes and the file's first cluster;
+''      openFileWrite() of an existing file by a lower-case name and by a "./" path; and
+''      openFileWrite() of names the root does not hold as files, of a path through a directory
+''      that does not exist, of names longer than 8.3 that begin like a file it holds, and of a
+''      subdirectory, refused;
 ''   9. openFileWrite() of an entry with one field planted raw: the read-only attribute, a first
-''      link the volume cannot have, a first cluster the volume does not have, a size and no
-''      first cluster, a size past the chain and a size above MAX_FILE_SIZE, each refused with
-''      nothing changed; a chain that cycles (a self-loop, a last cluster linking back to the
-''      first, a third cluster linking back to the second, a tail beyond the size that links to
-''      itself, and a chain that crosses FAT sectors and links back, whose refusal is bounded in
-''      card reads), a bad-cluster mark or a link past the volume in the tail, and a bad-cluster
-''      mark in a one-cluster file's cell, each refused with nothing changed; a tail that ends
-''      normally, followed by an append past the size; and a write that meets the
-''      bad-cluster mark at a cluster boundary;
+''      link the volume cannot have, a first cluster the volume does not have (also in an empty
+''      entry), a size and no first cluster, a size past the chain and a size above
+''      MAX_FILE_SIZE, each refused with nothing changed; a chain that cycles (a self-loop, a
+''      last cluster linking back to the first, a third cluster linking back to the second, a
+''      tail beyond the size that links to itself, and a chain that crosses FAT sectors and
+''      links back, whose refusal is bounded in card reads), a bad-cluster mark or a link past
+''      the volume in the tail, and a bad-cluster mark in a one-cluster file's cell, each
+''      refused with nothing changed; a tail that ends normally, followed by an append past the
+''      size; and a write that meets a link the volume cannot have (0, 1, a cluster past the
+''      volume, the bad-cluster mark) at a cluster boundary, with a partial count or with
+''      nothing accepted;
 ''  10. writeHandle() with a count of 0 and of -1, the write calls on a closed handle, and
 ''      writeHandle() of values that are not handles;
-''  11. the names a create stores: legal names upper case in their 11 bytes, and a first
-''      character of $E5 stored as $05;
+''  11. the names a create stores: legal names upper case in their 11 bytes, a first
+''      character of $E5 stored as $05, and a create through ".." earlier in the path;
 ''  12. openFileWrite() of an empty file: of one whose entry names cluster 0, refused a cluster
 ''      and then given one by its first write, and of one whose entry names another file's
 ''      cluster;
@@ -94,22 +107,23 @@
 ''      sector cannot be read, and of a file whose entry another system wrote: the archive bit
 ''      set, the fields a write does not own kept;
 ''  14. writes that cannot take a cluster: the first write of a created file, a write that runs
-''      out inside the call, and a write at the end of a full cluster followed by its retry;
+''      out inside the call, and a write at the end of a full cluster followed by its retry; and
+''      writes past the one cluster a createFileContiguous() file reserved, a call that crosses the
+''      end (a partial count) and a call at the end (nothing accepted), each E_NO_CONTIGUOUS_SPACE;
 ''  15. card failures: a write whose sector flush fails returns a partial count; a syncHandle()
-''      whose data flush or entry write fails leaves the entry as it was for a later one; a
-''      close whose flush or entry write fails keeps the handle for a retry;
+''      or a syncAllHandles() whose data flush fails, or a syncHandle() whose entry write or
+''      entry-sector read fails, leaves the entry as it was for a later one; a close whose
+''      flush, entry write or entry-sector read fails keeps the handle for a retry;
 ''  16. the MAX_FILE_SIZE cap: a write that would pass it, one that ends on it, and an open at
 ''      it; the reserved high 4 bits of the cells an allocation takes; the idle flush publishing
-''      a written file by itself, reporting a failure through lastFlushError(), and cut short by
-''      a command without reporting one;
-''  17. the handle pool: with no handle open every slot can be taken, a full pool refuses
-''      createFileNew() and openFileWrite() with E_TOO_MANY_FILES, and a closed handle whose
-''      slot another open now holds is still refused.
+''      a written file by itself, reporting a failure through lastFlushError() and again at the
+''      close, and cut short by a command without reporting one.
 ''
 '' A REFUSAL is judged the same way: the call's error, then nothing changed (the snapshot, the
 '' FAT window in both FATs, the FSInfo sector, and FSInfo's count and hint after a sync()).
 ''
-'' FIXTURE HOOKS. setTestMaxClusters() refuses every allocation, setTestFailWriteAfter() fails
+'' FIXTURE HOOKS. setTestMaxClusters() refuses every allocation, setTestMaxDirEntries() sets the
+'' size past which a directory is not grown, setTestFailWriteAfter() fails
 '' the nth sector write from now before it reaches the card, getTestWriteCallCount() counts the
 '' sector writes since, setTestFailSector() fails the reads of one sector, getTestErrorCount()
 '' counts the failures injected, clearTestErrors() disarms them, and setTestInvalidateCaches()
@@ -125,12 +139,13 @@
 '' formatted card and this suite's own files leave that. The cap group also needs capChainLen consecutive free clusters above FWCAP.BIN's
 '' first cluster (the one just above it is left free, the rest hold the planted run): 1,048,576 at
 '' 8 sectors per cluster, 131,072 at 64. Without them its three tests are recorded NOT RUN. The
-'' suite writes through the driver's
-'' file calls, except that some cases plant a field raw (an entry field, a FAT cell, or the
-'' reserved high bits of free cells) and put it back after the verdict, and FAT[1] is written
-'' back raw after the last unmount as the suite found it. Its files are FW*.BIN and the
-'' directory FWDIR in the root and the legal names of group 11, all deleted at the end; an
-'' earlier run's leftovers are deleted first.
+'' suite writes through the driver's file and directory calls (newDirectory() makes its two
+'' directories), except that some cases plant a field raw (an entry field, a FAT cell, the
+'' reserved high bits of free cells, or the slots of a directory) and put it back after the
+'' verdict, and FAT[1] is written back raw after the last unmount as the suite found it. Its
+'' files are FW*.BIN, the directories FWDIR, FWGROW and FWORPH in the root (FWGROW holds FWGROWF.BIN, FWORPH holds FWORPHN.BIN) and
+'' the legal names of group 11, all deleted at the end; an earlier run's leftovers are deleted
+'' first.
 ''
 '' =================================================================================================
 
@@ -217,8 +232,8 @@ CON
      ' Sub-checks: each write test's own four (the open, the bytes accepted, the close, FSInfo not
      ' written), then the common verdict on the file's entry, chain, bytes and surroundings
      OWN_CHECKS      = 4
-     COMMON_CHECKS   = 12
-     COMMON_CHECKS_EMPTY = 9                            ' an empty file has no chain, bytes or chain cells to judge
+     COMMON_CHECKS   = 13
+     COMMON_CHECKS_EMPTY = 10                           ' an empty file has no chain, bytes or chain cells to judge
 
      ' Clusters the suite's files and directory take at most, all held until the clean-up: about
      ' 75 at 512-byte clusters, where every file of more than 512 bytes takes two or more, and the
@@ -289,22 +304,25 @@ CON
      F_FCLOSE2       = 44
      F_AFAIL         = 45
      F_ABORT         = 46
-     F_POOLX         = 47                               ' the create a full pool refuses
-     F_DIR           = 48                               ' a subdirectory, made by newDirectory()
-     F_CYCLE         = 49                               ' the four-cluster fixture of the cycle inside a file's size
-     F_POOL0         = 50                               ' the pool's files: F_POOL0 .. F_POOL0 + POOL_FILES - 1
-     POOL_FILES      = sd.MAX_OPEN_FILES + 1            ' one closed before the pool is filled, then one per slot
-     FILE_COUNT      = F_POOL0 + POOL_FILES
+     F_DIR           = 47                               ' a subdirectory, made by newDirectory()
+     F_CYCLE         = 48                               ' the four-cluster fixture of the cycle inside a file's size
+     F_VIADD         = 49                               ' a file created through ".." earlier in its path
+     F_SYNCAF        = 50
+     F_SYNCRD        = 51
+     F_FCLOSE3       = 52
+     F_CONTIG        = 53                               ' a file made by createFileContiguous(), one cluster reserved
+     FILE_COUNT      = 54
 
      EXTRA_MAX       = 4                                ' clusters a test adds to the snapshot beside the window
 
-     ' A cycle the open must refuse in a few hops: the card reads its refusal may take (the root's
-     ' sectors up to the entry, then one FAT sector per hop across two FAT sectors, three hops),
-     ' and the card read at which a failure is armed, far past them: a walk that has lost its cycle
-     ' test reads a FAT sector for every hop and meets the failure there, long before the volume's
-     ' cluster count ends it
-     CYCLE_READ_LIMIT = 24
-     CYCLE_FAIL_AT   = 64
+     ' A cycle the open must refuse in a few hops: the card reads its refusal may take are the
+     ' root's sectors up to and including the entry's (counted from the entry's own sector, for
+     ' the fixture at hand) and CYCLE_FAT_READS more (one FAT sector per hop across two FAT
+     ' sectors, three hops, with room); the card read at which a failure is armed is
+     ' CYCLE_FAIL_MARGIN past that limit: a walk that has lost its cycle test reads a FAT sector
+     ' for every hop and meets the failure there, long before the volume's cluster count ends it
+     CYCLE_FAT_READS = 8
+     CYCLE_FAIL_MARGIN = 40
      CELL_SLOTS      = 4                                ' FAT sectors cellPlant() keeps: two cells' sectors in each FAT
      TAIL_MORE       = 100                              ' the bytes appended past a size that ends a cluster short of its chain's end
      PLANT_ATTR      = 0                                ' plant(): OR bits into DIR_Attr
@@ -312,6 +330,7 @@ CON
      PLANT_SIZE      = 2                                ' plant(): set DIR_FileSize
      PLANT_LINK      = 3                                ' plant(): set the first cluster's FAT1 cell, all 32 bits
      PLANT_LINK2     = 4                                ' plant(): set the low 28 bits of the first cluster's cell in FAT1 and FAT2
+     PLANT_EMPTY     = 5                                ' plant(): set DIR_FstClusHI/LO and make DIR_FileSize 0
 
      ' Entry fields a create zeroes and a write leaves alone (fatgen103 p.23)
      DE_CRT_TENTH    = 13                               ' DIR_CrtTimeTenth
@@ -356,6 +375,7 @@ CON
      FAIL_BYTES      = 100                              ' the bytes written before the failing sync, close or idle flush
      WRITE_DATA      = 1                                ' setTestFailWriteAfter(): the data sector's write, the first a sync makes
      WRITE_ENTRY     = 2                                ' the entry's sector, the second
+     READ_ENTRY      = -1                               ' not a write: every read of the entry's sector fails
 
      ' The reserved high 4 bits of the cells an allocation takes
      NIB_CELLS       = 3
@@ -379,24 +399,30 @@ CON
      BAD_NOT_NAME    = 0
      BAD_NOT_COUNT   = 6
      BAD_LONG        = BAD_NOT_NAME + BAD_NOT_COUNT
-     BAD_LONG_COUNT  = 3
+     BAD_LONG_COUNT  = 7
      BAD_CHAR        = BAD_LONG + BAD_LONG_COUNT
-     BAD_CHAR_COUNT  = 14                               ' $22 $2A $2B $2C $3A-$3F $5B-$5D $7C: $2F is the path separator
+     BAD_CHAR_LISTED = 14                               ' $22 $2A $2B $2C $3A-$3F $5B-$5D $7C: $2F is the path separator
+     BAD_CHAR_COUNT  = BAD_CHAR_LISTED + 1              ' and one of them in the extension
      BAD_CTL         = BAD_CHAR + BAD_CHAR_COUNT
      BAD_CTL_COUNT   = 3
      BAD_CHAR_POS    = 3                                ' where nmBadChar takes each forbidden character
-     POOL_DIGIT      = 6                                ' where nmPool and sfPool take the pool file's digit
-     LONG_OPEN_COUNT = 3                               ' openFileWrite() of a name longer than 8.3 that begins like FWEXIST.BIN
+     LONG_OPEN_COUNT = 3                                ' openFileWrite() of a name longer than 8.3 that begins like FWEXIST.BIN
+     NOPATH_COUNT    = 3                                ' createFileNew() of a path that names no directory: a missing one, a file and an empty file
+     OPEN_MISSING_COUNT = 4                             ' openFileWrite() of names that name no file: absent, .., .HID and a path through a missing directory
      BAD_HANDLE_COUNT = 4                               ' values writeHandle() is given that are not handles
+     CONTIG_SIZE     = 1                                ' the size createFileContiguous() is asked for: one cluster
 
      ' A mismatch's shape: every differing byte of the sector is the pattern shifted by one bit
      SHIFT_PERCENT   = 98
 
 ' Raw sector access for the oracle, the card registers for the card's identity, the test hooks
-' the fixtures use, and the worker-stack check every driver suite builds
+' the fixtures use, createFileContiguous() for its name rules and its directory growth, and the
+' worker-stack check every driver suite builds. No --flags set builds this suite, so these
+' exports stand whatever the build line names.
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_DEFRAG
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
@@ -421,34 +447,35 @@ CON { suite declaration }
   ' numbers are a count of this source, path by path, and the first transcript of a run on a
   ' card that runs everything confirms or corrects them.
   '
-  ' The count includes the create before any mount (the first test), the free-space test (the one
-  ' before the clean-up), and, after the closing unmount, the create after it and the create in
-  ' raw mode: 96 tests of the groups, plus these four. The free-space test adds its seven checks
-  ' to EXPECT_FIXED_CHECKS (1019 + 7).
-  EXPECT_TESTS         = 100
-  EXPECT_FIXED_CHECKS  = 1026
+  ' The count includes the five tests before any mount (createFileNew(), syncHandle(),
+  ' syncAllHandles(), createFileContiguous() and openFileWrite()), and, after the closing
+  ' unmount, the create after it, the create in raw mode, the FAT[1] write-back and the
+  ' unmount() and stop() test. The refused createFileContiguous() in a directory that cannot grow
+  ' counts 8 checks and the write past a contiguous reservation 6 + COMMON_CHECKS = 19.
+  EXPECT_TESTS         = 115
+  EXPECT_FIXED_CHECKS  = 1247
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
-  ' the tests that are not on the list. Nine assertions: the create before any mount, the
-  ' worker-cog test (evaluateSingleValue()), the oracle's self-check (evaluateSingleValueHex()),
-  ' the legal-names clean-up (evaluateSingleValue()), the cap test's clean-up (evaluateBool()),
-  ' the nibble test's clean-up (evaluateBool()), the create after the unmount and the create in
-  ' raw mode (evaluateSingleValue()) and the FAT[1] write-back (evaluateBool()). Every other
-  ' test scores through its sub-check record, and the suite makes no recordPass() or
-  ' recordFail() call.
-  EXPECT_ASSERTS       = 9
+  ' the tests that are not on the list. Thirteen assertions: the create, the syncHandle(), the
+  ' syncAllHandles(), the createFileContiguous() and the openFileWrite() before any mount, the worker-cog test (evaluateSingleValue()), the oracle's
+  ' self-check (evaluateSingleValueHex()), the legal-names clean-up (evaluateSingleValue()), the
+  ' cap test's clean-up (evaluateBool()), the nibble test's clean-up (evaluateBool()), the create
+  ' after the unmount and the create in raw mode (evaluateSingleValue()) and the FAT[1]
+  ' write-back (evaluateBool()). Every other test scores through its sub-check record, and the
+  ' suite makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 13
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
 ' its own declared check count when it runs:
-'   82  A write that would pass MAX_FILE_SIZE (the volume has room for the chain the cap needs,
+'  102  A write that would pass MAX_FILE_SIZE (the volume has room for the chain the cap needs,
 '       and every cluster of it is free in both FATs)
-'   83  A write that ends exactly at MAX_FILE_SIZE (the same)
-'   84  An open of a file of exactly MAX_FILE_SIZE (the same)
+'  103  A write that ends exactly at MAX_FILE_SIZE (the same)
+'  104  An open of a file of exactly MAX_FILE_SIZE (the same)
                 ALIGNL
-cardDependentTests LONG 82 + utils.NEEDS_VOLUME, 83 + utils.NEEDS_VOLUME, 84 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 102 + utils.NEEDS_VOLUME, 103 + utils.NEEDS_VOLUME, 104 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -525,6 +552,11 @@ DAT { the before-state of the test running, and its verdict }
     cellSecNum      LONG    -1[CELL_SLOTS]                  ' a held FAT sector's number, or -1 for a free slot
     cellSecImg      LONG    0[CELL_SLOTS * SECTOR_LONGS]    ' the held sectors as found
     tailBefore      LONG    0[SECTOR_LONGS]
+
+    ' FWDIR's first cluster, once the refusal group has made it, and the sector of filler slots (or
+    ' of zeros) the growth test writes into FWGROW's first cluster
+    fwDirClus       LONG    0
+    growBuf         LONG    0[SECTOR_LONGS]
 
     ' The cap test's last sector of the cluster as found, and the planted entry fields' test copy
     capBefore       LONG    0[SECTOR_LONGS]
@@ -656,16 +688,45 @@ DAT { names }
     sfAFail         BYTE    "FWAFAIL BIN"
     nmAbort         BYTE    "FWABORT.BIN", 0
     sfAbort         BYTE    "FWABORT BIN"
-    nmPoolX         BYTE    "FWPOOLX.BIN", 0
-    sfPoolX         BYTE    "FWPOOLX BIN"
     nmDir           BYTE    "FWDIR", 0
     sfDir           BYTE    "FWDIR      "
     nmCycle         BYTE    "FWCYCLE.BIN", 0
     sfCycle         BYTE    "FWCYCLE BIN"
-    nmPool          BYTE    "FWPOOL0.BIN", 0                ' poolName() writes the digit at POOL_DIGIT
-    sfPool          BYTE    "FWPOOL0 BIN"
+    nmViaDD         BYTE    "FWVIADD.BIN", 0
+    sfViaDD         BYTE    "FWVIADD BIN"
+    nmSyncAF        BYTE    "FWSYNAF.BIN", 0
+    sfSyncAF        BYTE    "FWSYNAF BIN"
+    nmSyncRd        BYTE    "FWSYNRD.BIN", 0
+    sfSyncRd        BYTE    "FWSYNRD BIN"
+    nmFClose3       BYTE    "FWFCLS3.BIN", 0
+    sfFClose3       BYTE    "FWFCLS3 BIN"
+    nmContig        BYTE    "FWCONTIG.BIN", 0
+    sfContig        BYTE    "FWCONTIGBIN"
     nmNoDir         BYTE    "FWNODIR/FWNODIR.BIN", 0         ' a path through a directory the root does not hold
+    nmFileDir       BYTE    "FWEXIST.BIN/FWX.BIN", 0         ' a path through a file of 100 bytes
+    nmEmptyDir      BYTE    "FWEMPTY.BIN/FWX.BIN", 0         ' a path through an empty file
+    nmViaDots       BYTE    "FWDIR/../FWVIADD.BIN", 0        ' FWVIADD.BIN in the root, reached through ".." out of FWDIR
+    nmDotSlash      BYTE    "./FWEXIST.BIN", 0               ' FWEXIST.BIN in the working directory
+    nmLowerExist    BYTE    "fwexist.bin", 0                 ' FWEXIST.BIN in lower case
     nmEmptyName     BYTE    0                               ' the empty name
+
+    ' The directory the growth test fills, the file createFileContiguous() makes in it, and the
+    ' name its filler slots hold
+    nmGrow          BYTE    "FWGROW", 0
+    sfGrow          BYTE    "FWGROW     "
+    nmGrowFile      BYTE    "FWGROW/FWGROWF.BIN", 0
+    sfGrowFile      BYTE    "FWGROWF BIN"
+    sfGrowFill      BYTE    "FWFILL  TXT"
+
+    ' The directory the orphan-piece test plants into, the file created in it, the deleted entry
+    ' planted in the slot after the piece, and the name whose checksum the orphan piece carries
+    nmOrph          BYTE    "FWORPH", 0
+    sfOrph          BYTE    "FWORPH     "
+    nmOrphFile      BYTE    "FWORPH/FWORPHN.BIN", 0
+    sfOrphNew       BYTE    "FWORPHN BIN"
+    sfOrphOld       BYTE    $E5, "WORPHO TXT"
+    sfOrphOther     BYTE    "OTHER   TXT"
+    lnOrphan        BYTE    "Orphan", 0
 
     ' Names longer than 8.3 that a name cut to fit would turn into a file the root holds, for
     ' openFileWrite()
@@ -677,6 +738,11 @@ DAT { names }
     nmBadLong       BYTE    "FWLONGNAM.BIN", 0              ' nine characters before the dot
     nmBadExt        BYTE    "FWBADEX.BINX", 0               ' four after it
     nmBadDots       BYTE    "FWBAD.X.BIN", 0                ' a second dot
+    nmBadNine       BYTE    "ABCDEFGHI", 0                  ' nine characters and no dot
+    nmBadLowLong    BYTE    "datalogger01.csv", 0           ' twelve before the dot, in lower case
+    nmBadTrail      BYTE    "NAME..", 0                     ' two trailing dots
+    nmBadAdjacent   BYTE    "A..B", 0                       ' two dots together
+    nmBadExtChar    BYTE    "AB.T*T", 0                     ' a forbidden character in the extension
     nmBadCtl01      BYTE    "FW", $01, "C.BIN", 0
     nmBadCtl1F      BYTE    "FW", $1F, "C.BIN", 0
     nmBadSpace      BYTE    " FWSP.BIN", 0                  ' a leading space
@@ -712,9 +778,9 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
-    utils.declareListedChecks(82, 14, 14, 0, 0)                    ' capCase(0): twelve checks and the two of the first write
-    utils.declareListedChecks(83, 14, 14, 0, 0)                    ' capCase(1): the same
-    utils.declareListedChecks(84, 12, 12, 0, 0)                    ' capCase(2): twelve checks, no first write
+    utils.declareListedChecks(102, 14, 14, 0, 0)                   ' capCase(0): twelve checks and the two of the first write
+    utils.declareListedChecks(103, 14, 14, 0, 0)                   ' capCase(1): the same
+    utils.declareListedChecks(104, 12, 12, 0, 0)                   ' capCase(2): twelve checks, no first write
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -790,6 +856,20 @@ PRI runTests() | status
     status := sd.createFileNew(@nmEmpty)
     utils.evaluateSingleValue(status, @"createFileNew()", sd.E_NOT_MOUNTED)
     closeIfOpen(status)
+    utils.startTest(@"syncHandle() before mount")
+    status := sd.syncHandle(0)
+    utils.evaluateSingleValue(status, @"syncHandle()", sd.E_NOT_MOUNTED)
+    utils.startTest(@"syncAllHandles() before mount")
+    status := sd.syncAllHandles()
+    utils.evaluateSingleValue(status, @"syncAllHandles()", sd.E_NOT_MOUNTED)
+    utils.startTest(@"createFileContiguous() before mount")
+    status := sd.createFileContiguous(@nmEmpty, CONTIG_SIZE)
+    utils.evaluateSingleValue(status, @"createFileContiguous()", sd.E_NOT_MOUNTED)
+    closeIfOpen(status)
+    utils.startTest(@"openFileWrite() before mount")
+    status := sd.openFileWrite(@nmEmpty)
+    utils.evaluateSingleValue(status, @"openFileWrite()", sd.E_NOT_MOUNTED)
+    closeIfOpen(status)
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
@@ -820,6 +900,7 @@ PRI runTests() | status
 
     createGroup()
     createRefusalGroup()
+    contigGroup()
     sectorGroup()
     smallWriteGroup()
     clusterGroup()
@@ -834,11 +915,6 @@ PRI runTests() | status
     noClusterGroup()
     cardFailureGroup()
     limitGroup()
-    poolGroup()
-    syncPublishGroup()
-    labelGroup()
-    maxNameGroup()
-    freeSpaceGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask, cardMask
@@ -1026,17 +1102,31 @@ PRI appendGroup()
     openMissingTest()
     openLongNameTest()
     openDirectoryTest()
+    openPathTest()
 
 PRI createRefusalGroup()
-' createFileNew() of a name it must refuse, and of a path that does not resolve.
+' createFileNew() of a name it must refuse, and of a path that does not resolve; the same names
+' refused by createFileContiguous(). FWDIR, the directory the refused paths run under, is made
+' first.
 
-    utils.startTestGroup(@"createFileNew() refusals")
+    utils.startTestGroup(@"createFileNew() and createFileContiguous() refusals")
+    ifnot dirFixtureReady()
+        return
     existsTest()
-    badNamesTest(@"createFileNew() refuses a last component that is not a file name (.., ., a leading dot, an empty last component, the empty name, /..) with E_INVALID_PARAM, and nothing on the card changes (raw)", BAD_NOT_NAME, BAD_NOT_COUNT)
-    badNamesTest(@"createFileNew() refuses a name longer than 8.3 (nine characters before the dot, four after it, a second dot) with E_INVALID_PARAM, never shortened to fit, and nothing on the card changes (raw)", BAD_LONG, BAD_LONG_COUNT)
-    badNamesTest(@"createFileNew() refuses a name with a character the specification forbids ($22 $2A $2B $2C $3A-$3F $5B-$5D $7C) with E_INVALID_PARAM, and nothing on the card changes (raw)", BAD_CHAR, BAD_CHAR_COUNT)
-    badNamesTest(@"createFileNew() refuses a name with a byte below $20 ($01, $1F) or a leading space with E_INVALID_PARAM, and nothing on the card changes (raw)", BAD_CTL, BAD_CTL_COUNT)
+    badNamesTest(@"createFileNew() and createFileContiguous() refuse a last component that is not a file name (., a leading dot, the empty name, and .., . or an empty last component under a directory) with E_INVALID_PARAM; nothing on the card changes (raw)", BAD_NOT_NAME, BAD_NOT_COUNT)
+    badNamesTest(@"createFileNew() and createFileContiguous() refuse a name past 8.3 (nine before the dot, four after it, a second dot, nine and no dot, twelve in lower case, two trailing dots, two dots together) with E_INVALID_PARAM; nothing on the card changes (raw)", BAD_LONG, BAD_LONG_COUNT)
+    badNamesTest(@"createFileNew() and createFileContiguous() refuse a name with a character the specification forbids ($22 $2A $2B $2C $3A-$3F $5B-$5D $7C, in the name and in the extension) with E_INVALID_PARAM, and nothing on the card changes (raw)", BAD_CHAR, BAD_CHAR_COUNT)
+    badNamesTest(@"createFileNew() and createFileContiguous() refuse a name with a byte below $20 ($01, $1F) or a leading space with E_INVALID_PARAM, and nothing on the card changes (raw)", BAD_CTL, BAD_CTL_COUNT)
     noPathTest()
+
+PRI contigGroup()
+' createFileContiguous() into a directory with no free slot, grown and refused, and the slot a
+' createFileNew() takes beside an orphan long-name piece.
+
+    utils.startTestGroup(@"Which slot a create takes, and a directory with no free slot")
+    growTest()
+    growRefusedTest()
+    orphanSlotTest()
 
 PRI handleCallGroup()
 ' writeHandle() counts that move nothing, the write calls on a closed handle, and values that
@@ -1046,275 +1136,6 @@ PRI handleCallGroup()
     countTest()
     closedTest()
     notHandleTest()
-
-PRI poolGroup()
-' The handle pool, filled from this one cog.
-
-    utils.startTestGroup(@"The handle pool")
-    poolTest()
-
-DAT { the sync and label groups }
-
-    lbText          BYTE    "12345678901", 0
-    lbName          BYTE    "12345678.901", 0           ' the same 11 bytes as an 8.3 name
-    lbContent       BYTE    "Volume test content data", 0
-    lbSyncFile      BYTE    "VLLEGCY.TXT", 0
-    lbSyncSfn       BYTE    "VLLEGCY TXT"
-    mnName          BYTE    "12345678.123", 0
-    mnSfn           BYTE    "12345678123"
-    mnContent       BYTE    "Max name file content", 0
-                    ALIGNL
-    lbCapVbr        LONG    0[128]                      ' what the label tests can write, as read before: the boot sector,
-    lbCapBk         LONG    0[128]                      ' the backup boot sector, and the root sectors of the label entry
-    lbCapRootA      LONG    0[128]                      ' and of the first free slot
-    lbCapRootB      LONG    0[128]
-    lbCapRootASec   LONG    -1
-    lbCapRootBSec   LONG    -1
-    lbBkSec         LONG    -1
-    bCapLabel       LONG    FALSE
-
-PRI syncPublishGroup() | handle, written, status, size, entSector, entOfs
-' sync() publishes an open write handle's size: the entry, read raw while the handle is still open,
-' holds the bytes written.
-'
-' @local handle - The handle
-' @local written - Bytes written
-' @local status - sync()'s status, then the oracle's lookup status
-' @local size - The entry's size on the card, raw
-' @local entSector - The entry's sector
-' @local entOfs - Its offset in that sector
-
-    utils.startTestGroup(@"sync() publishes an open handle's size")
-
-    sd.deleteFile(@lbSyncFile)
-    utils.startTest(@"sync() flushes handle write")
-    utils.setCheckCountPerTest(3)
-    handle := sd.createFileNew(@lbSyncFile)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", TRUE)
-    written := -1
-    status := -1
-    if handle >= 0
-        written := sd.writeHandle(handle, @lbContent, strsize(@lbContent))
-        status := sd.sync()
-    utils.evaluateSubValue(status, @"sync()", sd.SUCCESS)
-    size := -1
-    status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @lbSyncSfn)
-    if status == sd.SUCCESS AND map.readEntry(entSector, entOfs, @entBuf) == sd.SUCCESS
-        size := map.entrySize(@entBuf)
-    utils.evaluateSubValue(size, @"entry size on the card after the sync (raw)", written)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.showSubTestResults()
-    sd.deleteFile(@lbSyncFile)
-
-PRI labelGroup() | status, handle, bLabel
-' The label is not a name: with the label set to the 11 bytes 12345678901, the 8.3 name 12345678.901,
-' whose stored bytes are the same, is creatable. The label's sectors are put back raw afterwards.
-'
-' @local status - A call's status
-' @local handle - A handle
-' @local bLabel - The label's sectors were captured
-
-    utils.startTestGroup(@"A file named like the label")
-
-    bLabel := captureLabelSectors()
-    status := sd.setVolumeLabel(@lbText)
-    ifnot utils.requireSetup(bLabel AND status == sd.SUCCESS, @"SETUP: the label's sectors read, and the label set to 12345678901")
-        restoreLabelSectors()
-        return
-
-    utils.startTest(@"createFileNew() succeeds alongside the label")
-    utils.setCheckCountPerTest(3)
-    handle := sd.createFileNew(@lbName)
-    utils.evaluateSubBool(handle >= 0, @"create with the label's name", TRUE)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(sd.deleteFile(@lbName), @"delete the name again", sd.SUCCESS)
-    utils.evaluateSubBool(utils.bytesEqual(sd.volumeLabel(), @lbText, sd.SFN_TOTAL_LEN), @"label survived create and delete", TRUE)
-    utils.showSubTestResults()
-
-    restoreLabelSectors()
-
-PRI maxNameGroup() | handle, written, status, entSector, entOfs, bClosed
-' A file whose name uses every character an 8.3 name has: the name is stored as 12345678 and 123
-' with no dot, and the entry is read back from the root in that form.
-'
-' @local handle - The handle
-' @local written - Bytes written
-' @local status - The oracle's lookup status
-' @local entSector - The entry's sector
-' @local entOfs - Its offset in that sector
-' @local bClosed - The handle closed with SUCCESS
-
-    utils.startTestGroup(@"A file named with every character of an 8.3 name")
-
-    sd.deleteFile(@mnName)
-    utils.startTest(@"Max filename length (8.3): createFileNew() of 12345678.123 stores 12345678123 (raw)")
-    utils.setCheckCountPerTest(3)
-    handle := sd.createFileNew(@mnName)
-    utils.evaluateSubBool(handle >= 0, @"create 12345678.123", TRUE)
-    written := -1
-    bClosed := FALSE
-    if handle >= 0
-        written := sd.writeHandle(handle, @mnContent, strsize(@mnContent))
-        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
-    utils.evaluateSubBool(written == strsize(@mnContent) AND bClosed, @"the content written and the handle closed", TRUE)
-    status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @mnSfn)
-    utils.evaluateSubValue(status, @"the entry is stored as 12345678123 (raw)", sd.SUCCESS)
-    utils.showSubTestResults()
-    sd.deleteFile(@mnName)
-
-PRI captureLabelSectors() : bOk | status, sector, ofs, kind, bkRel, fsiRel, reserved
-' Read what the label tests can write: the boot sector, the backup boot sector the driver keeps,
-' and the root sectors of the label entry and of the first free slot.
-'
-' @returns bOk - TRUE when every read succeeded
-' @local status - A step's status
-' @local sector - A slot's sector
-' @local ofs - Its offset
-' @local kind - Its KIND_*
-' @local bkRel - BPB_BkBootSec
-' @local fsiRel - BPB_FSInfo
-' @local reserved - BPB_RsvdSecCnt
-
-    bOk := sd.readSectorRaw(map.vbrSector(), @lbCapVbr) == sd.SUCCESS
-    lbBkSec := -1
-    if bOk
-        reserved := utils.rd16(@lbCapVbr, $0E)
-        fsiRel := utils.rd16(@lbCapVbr, $30)
-        bkRel := utils.rd16(@lbCapVbr, $32)
-        if bkRel <> 0 AND bkRel +< reserved AND bkRel <> fsiRel
-            lbBkSec := map.vbrSector() + bkRel
-            bOk := sd.readSectorRaw(lbBkSec, @lbCapBk) == sd.SUCCESS
-    lbCapRootASec := -1
-    lbCapRootBSec := -1
-    status := map.dirOpen(map.ROOT_DIR)
-    repeat while bOk AND status == sd.SUCCESS
-        status := map.dirNext(@entBuf)
-        if status <> sd.SUCCESS
-            quit
-        kind := map.entryKind(@entBuf)
-        if lbCapRootBSec == -1 AND (map.dirPastEnd() OR kind == map.KIND_DELETED)
-            lbCapRootBSec := map.dirSlotSector()
-        if lbCapRootASec == -1 AND NOT map.dirPastEnd() AND kind == map.KIND_LABEL
-            lbCapRootASec := map.dirSlotSector()
-        if lbCapRootBSec <> -1 AND (lbCapRootASec <> -1 OR map.dirPastEnd())
-            quit
-    if bOk AND lbCapRootASec <> -1
-        bOk := sd.readSectorRaw(lbCapRootASec, @lbCapRootA) == sd.SUCCESS
-    if bOk AND lbCapRootBSec <> -1
-        bOk := sd.readSectorRaw(lbCapRootBSec, @lbCapRootB) == sd.SUCCESS
-    bCapLabel := bOk
-
-PRI restoreLabelSectors()
-' Put the label's sectors back raw, then remount so the driver reads them again.
-
-    ifnot bCapLabel
-        return
-    sd.unmount()
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-        sd.writeSectorRaw(map.vbrSector(), @lbCapVbr)
-        if lbBkSec <> -1
-            sd.writeSectorRaw(lbBkSec, @lbCapBk)
-        if lbCapRootASec <> -1
-            sd.writeSectorRaw(lbCapRootASec, @lbCapRootA)
-        if lbCapRootBSec <> -1
-            sd.writeSectorRaw(lbCapRootBSec, @lbCapRootB)
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bCapLabel := FALSE
-
-PRI freeSpaceGroup()
-' freeSpace() against the card: the count the driver maintains follows the clusters a write takes
-' and a delete gives back.
-
-    utils.startTestGroup(@"freeSpace() follows the clusters a write takes and a delete gives back")
-    freeSpaceFollowsWrites()
-
-PRI freeSpaceFollowsWrites() | spc, clusBytes, fileBytes, held, chunks, idx, handle, bWrote, bClosed, bDeleted, bRaw0, raw0, cached0, exact0, cached1, bRaw2, raw2, cached2
-' freeSpace() returns the count the driver maintains and freeSpaceExact() counts the FAT. Three
-' full-FAT passes in all: a raw count of FAT1's free cells (the oracle) with a freeSpaceExact()
-' that must equal it, so the maintained count starts known and exact, and one more raw count at
-' the end. Between them nothing scans: a file of nearly two clusters is written and closed, and
-' freeSpace() must have fallen by exactly the clusters the file holds (worked out from its size
-' and the cluster size); the file is deleted, and freeSpace() must be what it was; the final raw
-' count must equal it. So a maintained count that stopped following allocations or releases fails
-' its own line, and so does a scan that stopped counting the FAT. The file is a sector short of
-' two clusters, so its size does not sit on a cluster boundary. The file is FWEMPTY.BIN's name,
-' which the clean-up removes whatever this test leaves.
-'
-' @local spc - Sectors per cluster
-' @local clusBytes - Bytes per cluster
-' @local fileBytes - The file's size
-' @local held - Clusters that size needs
-' @local chunks - Sector writes that make the file
-' @local idx - Write counter
-' @local handle - The probe file's handle, or the refusal create returned
-' @local bWrote - The create succeeded and every write took the whole sector
-' @local bClosed - The close succeeded
-' @local bDeleted - The delete succeeded
-' @local bRaw0 - The first raw count was taken
-' @local raw0 - Raw free sectors, first count
-' @local cached0 - freeSpace() before the file
-' @local exact0 - freeSpaceExact() before the file
-' @local cached1 - freeSpace() with the file written
-' @local bRaw2 - The last raw count was taken
-' @local raw2 - Raw free sectors, last count
-' @local cached2 - freeSpace() after the delete
-
-    utils.startTest(@"freeSpace() and freeSpaceExact() agree with the raw count before, after a file is written, and after it is deleted")
-    utils.setCheckCountPerTest(7)
-
-    spc := sd.sectorsPerCluster()
-    clusBytes := sd.clusterBytes()
-    chunks := (2 * clusBytes) / sd.SECTOR_SIZE - 1
-    fileBytes := chunks * sd.SECTOR_SIZE
-    held := (fileBytes + clusBytes - 1) / clusBytes
-    sd.deleteFile(@nmEmpty)                             ' a file an aborted run left would make the create fail: its status is not the point, absence is
-
-    bRaw0, raw0 := countFreeSectorsRaw()                ' full-FAT pass 1
-    exact0 := sd.freeSpaceExact()                       ' full-FAT pass 2: the count is exact from here
-    cached0 := sd.freeSpace()
-
-    bWrote := FALSE
-    bClosed := FALSE
-    handle := sd.createFileNew(@nmEmpty)
-    if handle >= 0
-        bWrote := TRUE
-        utils.fillBufferWithValue(@wrBuf, sd.SECTOR_SIZE, "F")
-        repeat idx from 1 to chunks
-            bWrote := sd.writeHandle(handle, @wrBuf, sd.SECTOR_SIZE) == sd.SECTOR_SIZE AND bWrote
-        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
-    cached1 := sd.freeSpace()
-
-    bDeleted := sd.deleteFile(@nmEmpty) == sd.SUCCESS
-    cached2 := sd.freeSpace()
-    bRaw2, raw2 := countFreeSectorsRaw()                ' full-FAT pass 3
-
-    utils.noteValues5(@"  free sectors: raw before %u, freeSpaceExact() %u, freeSpace() before/written/deleted %u/%u/%u", raw0, exact0, cached0, cached1, cached2)
-    utils.noteValues3(@"  free sectors: raw after %u; the file holds %u clusters of %u sectors", raw2, held, spc)
-    utils.evaluateSubBool(bRaw0 AND bRaw2 AND bWrote AND bClosed AND bDeleted, @"precondition: both raw counts were taken and the file was created, written, closed and deleted", TRUE)
-    utils.evaluateSubValue(exact0, @"freeSpaceExact() before the writes is the raw count", raw0)
-    utils.evaluateSubValue(cached0, @"freeSpace() before the writes is the raw count", raw0)
-    utils.evaluateSubValue(cached0 - cached1, @"freeSpace() with the file written fell by exactly the clusters the file holds, in sectors", held * spc)
-    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is what it was before", cached0)
-    utils.evaluateSubValue(raw2, @"precondition: the delete gave back everything the file took (raw count as before)", raw0)
-    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is the final raw count", raw2)
-    utils.showSubTestResults()
-
-PRI countFreeSectorsRaw() : bCounted, freeSectors | freeClusters, status
-' Count the free cells of FAT1 raw with the oracle and turn them into sectors: the number
-' freeSpace() reports.
-'
-' @returns bCounted - TRUE when every FAT1 sector of the volume was read
-' @returns freeSectors - Free cells times sectors per cluster; 0 when bCounted is FALSE
-' @local freeClusters - Free cells found
-' @local status - The count's status
-
-    freeClusters, status := map.countFree(0, map.lastCluster())
-    bCounted := status == sd.SUCCESS
-    freeSectors := 0
-    if bCounted
-        freeSectors := freeClusters * map.secPerClus()
 
 PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError
 ' Delete every file the suite made, then check the volume as the run leaves it, scored once as
@@ -1734,9 +1555,32 @@ PRI appendCase(pTitle, fileIdx, base, more) | pName, pSfn, salt, bFixture, entSe
 ' Refusals: the call returns its error and the card does not change
 ' =================================================================================================
 
-PRI existsTest() | pName, pSfn, salt, bFixture, entSec, entOfs, clus, handle
+PRI dirFixtureReady() : bOk | dirStatus, status, entSec, entOfs
+' FWDIR, made by newDirectory() in the root, confirmed raw: its entry carries the directory
+' attribute and names a data cluster, which fwDirClus keeps. The refused paths run under it, and
+' it is deleted at the clean-up.
+'
+' @returns bOk - TRUE when the directory is on the card as a directory
+' @local dirStatus - newDirectory()'s status
+' @local status - The raw lookup's status
+' @local entSec - The directory's entry's sector
+' @local entOfs - Its offset
+
+    dirStatus := sd.newDirectory(@nmDir)
+    status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @sfDir)
+    if status == sd.SUCCESS
+        status := map.readEntry(entSec, entOfs, @entBuf)
+    bOk := dirStatus == sd.SUCCESS AND status == sd.SUCCESS AND (map.entryAttr(@entBuf) & map.ATTR_DIRECTORY) <> 0
+    fwDirClus := 0
+    if bOk
+        fwDirClus := map.entryCluster(@entBuf)
+        bOk := map.isDataCluster(fwDirClus)
+    bOk := utils.requireSetup(bOk, @"SETUP: FWDIR made by newDirectory(), its entry on the card with the directory attribute and a data cluster (raw)")
+
+PRI existsTest() | pName, pSfn, salt, bFixture, entSec, entOfs, clus, handle, lowerAnswer, dirAnswer
 ' createFileNew() of a name the root already holds, judged raw: the error, the file as it was,
-' and nothing else changed.
+' and nothing else changed. The same name in lower case, and the name of the directory FWDIR,
+' are names the root holds too.
 '
 ' @local pName - The file's name
 ' @local pSfn - Its 11-byte stored name
@@ -1746,52 +1590,75 @@ PRI existsTest() | pName, pSfn, salt, bFixture, entSec, entOfs, clus, handle
 ' @local entOfs - Its offset
 ' @local clus - Its first cluster
 ' @local handle - createFileNew()'s answer
+' @local lowerAnswer - Its answer for the name in lower case
+' @local dirAnswer - Its answer for the directory's name
 
     pName, pSfn := fileName(F_EXIST)
     salt := saltOf(F_EXIST)
     bFixture, entSec, entOfs, clus := makeFile(F_EXIST, EXIST_BYTES)
     ifnot utils.requireSetup(bFixture, @"SETUP: FWEXIST.BIN made with 100 bytes of this run's pattern and closed, its entry and bytes confirmed (raw)")
         return
+    extraClus[0] := fwDirClus
+    extraCount := 1
     ifnot prepareOrFail(0, entSec, clus)
         return
 
     callBegin()
     handle := sd.createFileNew(pName)
     callEnd()
+    callBegin()
+    lowerAnswer := sd.createFileNew(@nmLowerExist)
+    callEnd()
+    callBegin()
+    dirAnswer := sd.createFileNew(@nmDir)
+    callEnd()
     probeFsInfo()
     closeIfOpen(handle)
+    closeIfOpen(lowerAnswer)
+    closeIfOpen(dirAnswer)
     ifnot idleHeld()
         return
 
-    utils.startTest(@"createFileNew() of a name the directory holds returns E_FILE_EXISTS: the file keeps its one entry, its size, its first cluster and its bytes, and nothing else on the card changes (raw)")
-    utils.setCheckCountPerTest(2 + KEPT_CHECKS + REFUSAL_CHECKS)
+    utils.startTest(@"createFileNew() of a name the directory holds, in lower case too, or of the name of a directory, returns E_FILE_EXISTS: the file keeps its one entry, its size, its first cluster and its bytes, and nothing else on the card changes (raw)")
+    utils.setCheckCountPerTest(4 + KEPT_CHECKS + REFUSAL_CHECKS)
     utils.evaluateSubValue(handle, @"createFileNew() of the existing name", sd.E_FILE_EXISTS)
+    utils.evaluateSubValue(lowerAnswer, @"createFileNew() of the existing name in lower case", sd.E_FILE_EXISTS)
+    utils.evaluateSubValue(dirAnswer, @"createFileNew() of the name of the directory FWDIR", sd.E_FILE_EXISTS)
     utils.evaluateSubValue(liveCount(pSfn), @"live entries of the name in the root (raw)", 1)
     scoreKept(entSec, entOfs, clus, EXIST_BYTES, salt)
     refusalScore()
     utils.showSubTestResults()
 
-PRI badNamesTest(pTitle, firstIdx, nNames) | idx, handle, firstOther, firstOtherIdx, nRefused, nUndone
-' createFileNew() of each of nNames names badName() lists from firstIdx, judged raw: each
-' returns E_INVALID_PARAM and nothing on the card changes. A slot a wrongly accepted create
-' wrote is put back raw afterwards as the before-state holds it, so the card is left as found.
+PRI badNamesTest(pTitle, firstIdx, nNames) | idx, handle, firstOther, firstOtherIdx, firstOtherC, firstOtherCIdx, nRefused, nRefusedC, nUndone
+' createFileNew() and createFileContiguous() of each of nNames names badName() lists from
+' firstIdx, judged raw: each returns E_INVALID_PARAM and nothing on the card changes. A slot a
+' wrongly accepted create wrote is put back raw afterwards as the before-state holds it, so the
+' card is left as found.
 '
 ' @param pTitle - The test's title
 ' @param firstIdx - The first name of badName()
 ' @param nNames - How many
 ' @local idx - A name of badName()
-' @local handle - createFileNew()'s answer
-' @local firstOther - The first answer that was not E_INVALID_PARAM
+' @local handle - A create's answer
+' @local firstOther - The first createFileNew() answer that was not E_INVALID_PARAM
 ' @local firstOtherIdx - Its name's index in badName()
-' @local nRefused - Names refused with E_INVALID_PARAM
+' @local firstOtherC - The first createFileContiguous() answer that was not E_INVALID_PARAM
+' @local firstOtherCIdx - Its name's index in badName()
+' @local nRefused - Names createFileNew() refused with E_INVALID_PARAM
+' @local nRefusedC - Names createFileContiguous() refused with E_INVALID_PARAM
 ' @local nUndone - Slots restoreNewSlots() put back
 
+    extraClus[0] := fwDirClus
+    extraCount := 1
     ifnot prepareOrFail(0, -1, 0)
         return
 
     nRefused := 0
+    nRefusedC := 0
     firstOther := sd.E_INVALID_PARAM
     firstOtherIdx := -1
+    firstOtherC := sd.E_INVALID_PARAM
+    firstOtherCIdx := -1
     repeat idx from firstIdx to firstIdx + nNames - 1
         callBegin()
         handle := sd.createFileNew(badName(idx))
@@ -1806,67 +1673,493 @@ PRI badNamesTest(pTitle, firstIdx, nNames) | idx, handle, firstOther, firstOther
                 callBegin()
                 sd.closeFileHandle(handle)
                 callEnd()
+        callBegin()
+        handle := sd.createFileContiguous(badName(idx), CONTIG_SIZE)
+        callEnd()
+        if handle == sd.E_INVALID_PARAM
+            nRefusedC++
+        else
+            if firstOtherCIdx == -1
+                firstOtherC := handle
+                firstOtherCIdx := idx
+            if handle >= 0
+                callBegin()
+                sd.closeFileHandle(handle)
+                callEnd()
     probeFsInfo()
     ifnot idleHeld()
         restoreNewSlots()
         return
 
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(1 + REFUSAL_CHECKS)
-    utils.evaluateSubValue(nRefused, @"names refused with E_INVALID_PARAM, of those tried", nNames)
+    utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
+    utils.evaluateSubValue(nRefused, @"names createFileNew() refused with E_INVALID_PARAM, of those tried", nNames)
+    utils.evaluateSubValue(nRefusedC, @"names createFileContiguous() refused with E_INVALID_PARAM, of those tried", nNames)
     refusalScore()
     utils.showSubTestResults()
-    if nRefused <> nNames
+    if nRefused <> nNames OR nRefusedC <> nNames
         nUndone := restoreNewSlots()
-        utils.noteValues3(@"  name %d answered %d; slots put back %u", firstOtherIdx, firstOther, nUndone)
+        utils.noteValues3(@"  createFileNew() name %d answered %d; slots put back %u", firstOtherIdx, firstOther, nUndone)
+        utils.noteValues2(@"  createFileContiguous() name %d answered %d", firstOtherCIdx, firstOtherC)
 
-PRI noPathTest() | handle
-' createFileNew() of a path through a directory the root does not hold, judged raw: the call
-' returns E_FILE_NOT_FOUND and nothing on the card changes.
+PRI noPathTest() | idx, handle, pPath, nNotFound, bWrong, bFixture
+' createFileNew() of a path that names no directory, judged raw: through a directory the root
+' does not hold, through FWEXIST.BIN (a file of 100 bytes) and through FWEMPTY.BIN (a file of
+' size 0), each call returns E_FILE_NOT_FOUND and nothing on the card changes.
 '
+' @local idx - One of the three paths
 ' @local handle - createFileNew()'s answer
+' @local pPath - The path
+' @local nNotFound - Paths answered E_FILE_NOT_FOUND
+' @local bWrong - A create was accepted
+' @local bFixture - FWEXIST.BIN and FWEMPTY.BIN are each in the root once
 
+    bFixture := liveCount(@sfExist) == 1 AND liveCount(@sfEmpty) == 1
+    ifnot utils.requireSetup(bFixture, @"SETUP: FWEXIST.BIN and FWEMPTY.BIN are each in the root once (raw)")
+        return
+    extraClus[0] := fwDirClus
+    extraCount := 1
     ifnot prepareOrFail(0, -1, 0)
         return
-    callBegin()
-    handle := sd.createFileNew(@nmNoDir)
-    callEnd()
+    nNotFound := 0
+    bWrong := FALSE
+    repeat idx from 0 to NOPATH_COUNT - 1
+        case idx
+            0:
+                pPath := @nmNoDir
+            1:
+                pPath := @nmFileDir
+            other:
+                pPath := @nmEmptyDir
+        callBegin()
+        handle := sd.createFileNew(pPath)
+        callEnd()
+        if handle == sd.E_FILE_NOT_FOUND
+            nNotFound++
+        elseif handle >= 0
+            bWrong := TRUE
+            callBegin()
+            sd.closeFileHandle(handle)
+            callEnd()
     probeFsInfo()
-    closeIfOpen(handle)
     ifnot idleHeld()
         restoreNewSlots()
         return
 
-    utils.startTest(@"createFileNew() of a path through a directory that does not exist returns E_FILE_NOT_FOUND, and nothing on the card changes (raw)")
+    utils.startTest(@"createFileNew() of a path through a directory that does not exist, through a file of 100 bytes or through an empty file returns E_FILE_NOT_FOUND, and nothing on the card changes (raw)")
     utils.setCheckCountPerTest(1 + REFUSAL_CHECKS)
-    utils.evaluateSubValue(handle, @"createFileNew() of FWNODIR/FWNODIR.BIN", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(nNotFound, @"paths answered E_FILE_NOT_FOUND (FWNODIR/FWNODIR.BIN, FWEXIST.BIN/FWX.BIN, FWEMPTY.BIN/FWX.BIN), of 3", NOPATH_COUNT)
     refusalScore()
     utils.showSubTestResults()
-    if handle >= 0
+    if bWrong
         restoreNewSlots()
 
-PRI openMissingTest() | idx, pName, handle, notFound[3], dotAnswer
-' openFileWrite() of names that name no file in the root, judged raw: E_FILE_NOT_FOUND for a
-' name that is absent and for ".." and ".HID", which no root entry has; E_NOT_A_FILE for ".",
-' which names the root itself. Nothing on the card changes.
+PRI growTest() | bFixture, dirClus, predicted, handle, closeStatus, status, length, lastCell, second, secondStatus, bChain, bEntry, zeroAt, zeroStatus, u0, u1, n0, n1, st0, st1, nAllow, idx, snapStatus, snapCount, snapFirst, bSynced, freeNow, fsiStatus, bGone, growCells[2]
+' createFileContiguous() into a directory with no free slot, judged raw. FWGROW, one cluster, has
+' every slot after "." and ".." filled with a live entry; the cluster it grows into is the first
+' free one after its last, read from the raw FAT before the call. A one-cluster file is then
+' created in it and closed empty, which gives its reservation back. The directory is two
+' clusters, linked after its first in both FATs; the new entry is the first slot of the new
+' cluster, naming no cluster and size 0; every other byte of the new cluster is 0; exactly the
+' directory's last cell and the new cluster's cell changed in each FAT; no other sector changed
+' but the new cluster's; and after sync() FSInfo's free count is one lower. The directory and
+' what it holds are removed, scored in the same test.
 '
-' @local idx - One of the three absent names
+' @local bFixture - FWGROW is on the card as planned
+' @local dirClus - Its first cluster
+' @local predicted - The cluster it grows into
+' @local handle - createFileContiguous()'s answer
+' @local closeStatus - closeFileHandle()'s status
+' @local status - A step's status
+' @local length - The directory's chain's length after the call
+' @local lastCell - The cell that ends it
+' @local second - Its second cluster
+' @local secondStatus - That lookup's status
+' @local bChain - The chain is two clusters, the second the predicted one, equal in both FATs and ended
+' @local bEntry - The new cluster's first slot holds the file's entry, naming no cluster and size 0
+' @local zeroAt - The first byte of the new cluster after that slot that is not 0, or -1
+' @local zeroStatus - That check's status
+' @local u0 - FAT1 cells changed outside the two allowed
+' @local u1 - FAT2 cells changed outside them
+' @local n0 - FAT1 cells changed
+' @local n1 - FAT2 cells changed
+' @local st0 - FAT1 compare's status
+' @local st1 - FAT2 compare's status
+' @local nAllow - Sectors in allowList
+' @local idx - A sector of the new cluster
+' @local snapStatus - snapUnexpected()'s status
+' @local snapCount - Snapshot sectors changed outside the new cluster's
+' @local snapFirst - The first of them
+' @local bSynced - sync() returned SUCCESS
+' @local freeNow - FSInfo's free count after the sync
+' @local fsiStatus - fsInfo()'s status
+' @local bGone - The directory and its file are gone from the root
+' @local growCells - The two cells allowed to change: the directory's first cluster's and the new cluster's
+
+    bFixture, dirClus := growFixture()
+    ifnot utils.requireSetup(bFixture, @"SETUP: FWGROW made by newDirectory(), one cluster with every slot after . and .. holding a live filler entry, read back at the first and the last slot (raw)")
+        removeGrowDir()
+        return
+    ifnot prepareOrFail(1, -1, dirClus)
+        removeGrowDir()
+        return
+    predicted := predClus[0]
+    ifnot utils.requireSetup(predCount > 0 AND map.isDataCluster(predicted), @"SETUP: a free cluster after FWGROW's first, read from the raw FAT, for the directory to grow into")
+        removeGrowDir()
+        return
+
+    closeStatus := sd.E_INVALID_HANDLE
+    callBegin()
+    handle := sd.createFileContiguous(@nmGrowFile, CONTIG_SIZE)
+    callEnd()
+    if handle >= 0
+        callBegin()
+        closeStatus := sd.closeFileHandle(handle)
+        callEnd()
+
+    ' What the card holds now, read raw
+    callBegin()
+    length, lastCell, status := map.chainWalk(dirClus, 0, map.CHECK_FAT2)
+    second, secondStatus := map.chainCluster(dirClus, 1)
+    bChain := status == sd.SUCCESS AND length == 2 AND (lastCell & map.CELL_MASK) +>= map.CELL_EOC_MIN AND secondStatus == sd.SUCCESS AND second == predicted
+    bEntry := FALSE
+    if map.readEntry(map.clusterSector(predicted), 0, @entBuf) == sd.SUCCESS
+        bEntry := map.entryKind(@entBuf) == map.KIND_FILE AND map.entryNameIs(@entBuf, @sfGrowFile) AND map.entryCluster(@entBuf) == 0 AND map.entrySize(@entBuf) == 0
+    zeroAt, zeroStatus := map.clusterZeroFrom(predicted, ENTRY_BYTES)
+    growCells[0] := dirClus
+    growCells[1] := predicted
+    u0, n0, _, st0 := compareFat(0, @growCells, 2, 0, 0)
+    u1, n1, _, st1 := compareFat(1, @growCells, 2, 0, 0)
+    nAllow := 0
+    repeat idx from 0 to map.secPerClus() - 1
+        allowList[nAllow++] := map.clusterSector(predicted) + idx
+    map.snapRecheck(@snapTab)
+    snapStatus, snapCount, snapFirst := map.snapUnexpected(@snapTab, @allowList, nAllow)
+    callEnd()
+    ifnot idleHeld()
+        removeGrowDir()
+        return
+    bSynced := sd.sync() == sd.SUCCESS
+    freeNow, _, fsiStatus := map.fsInfo()
+
+    utils.startTest(@"createFileContiguous() in a directory with no free slot grows it by one zeroed cluster linked after its last in both FATs: the entry takes the new cluster's first slot, nothing else changes, FSInfo's free count is one lower after sync() (raw)")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubBool(handle >= 0, @"createFileContiguous() into the full directory returns a handle", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubBool(bChain, @"the directory's chain is two clusters, the second the first free one after the first, FAT2 equal to FAT1 and ended (raw)", TRUE)
+    utils.evaluateSubBool(bEntry, @"the new cluster's first slot holds the file's entry, with size 0 and first cluster 0 (raw)", TRUE)
+    utils.evaluateSubBool(zeroStatus == sd.SUCCESS AND zeroAt == -1, @"every other byte of the new cluster is 0 (raw)", TRUE)
+    utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed outside the directory's last cell and the new cluster's, in the FAT sectors compared (raw)", 0)
+    utils.evaluateSubBool(st0 == sd.SUCCESS AND st1 == sd.SUCCESS AND n0 == 2 AND n1 == 2, @"both of those cells changed in each FAT (raw)", TRUE)
+    utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapCount == 0, @"no sector changed but the new cluster's: the root, both boot records, the data window and the directory's first cluster (raw snapshot)", TRUE)
+    utils.evaluateSubBool(bSynced AND fsiStatus == sd.SUCCESS AND freeNow == fsiFreeBefore - 1, @"after sync(), FSInfo's free count is one lower: the directory's cluster, the file's reservation given back (raw)", TRUE)
+    bGone := removeGrowDir()
+    utils.evaluateSubBool(bGone, @"FWGROW and FWGROW/FWGROWF.BIN deleted, the filler slots zeroed first: the root holds no FWGROW (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI growRefusedTest() | bFixture, dirClus, diskAnswer, dirAnswer, length, lastCell, status, bChain, bGone
+' createFileContiguous() into a directory with no free slot that cannot grow, judged raw. FWGROW,
+' one cluster with every slot after "." and ".." filled with a live entry, is the directory of the
+' growth test. With every allocation refused (setTestMaxClusters()) the call returns E_DISK_FULL;
+' with the directory's size limit set below its growth (setTestMaxDirEntries()) it returns
+' E_DIR_FULL. Neither makes an entry or takes a cluster: the directory is still its one cluster,
+' ended in both FATs, and no sector, FAT cell or FSInfo field changed. The directory and what it
+' holds are removed, scored in the same test.
+'
+' @local bFixture - FWGROW is on the card as planned
+' @local dirClus - Its first cluster
+' @local diskAnswer - createFileContiguous()'s answer with every allocation refused
+' @local dirAnswer - Its answer with the directory at its size limit
+' @local length - The directory's chain's length after the calls
+' @local lastCell - The cell that ends it
+' @local status - The chain walk's status
+' @local bChain - The chain is still one cluster, ended in both FATs
+' @local bGone - The directory is gone from the root
+
+    bFixture, dirClus := growFixture()
+    ifnot utils.requireSetup(bFixture, @"SETUP: FWGROW made by newDirectory(), one cluster with every slot after . and .. holding a live filler entry, read back at the first and the last slot (raw)")
+        removeGrowDir()
+        return
+    ifnot prepareOrFail(0, -1, dirClus)
+        removeGrowDir()
+        return
+
+    sd.setTestMaxClusters(1)                        ' every allocation refused
+    callBegin()
+    diskAnswer := sd.createFileContiguous(@nmGrowFile, CONTIG_SIZE)
+    callEnd()
+    sd.setTestMaxClusters(0)
+    closeWrongHandle(diskAnswer)
+    sd.setTestMaxDirEntries(1)                      ' the directory may not hold more entries than it has
+    callBegin()
+    dirAnswer := sd.createFileContiguous(@nmGrowFile, CONTIG_SIZE)
+    callEnd()
+    sd.setTestMaxDirEntries(0)
+    closeWrongHandle(dirAnswer)
+
+    callBegin()
+    length, lastCell, status := map.chainWalk(dirClus, 0, map.CHECK_FAT2)
+    bChain := status == sd.SUCCESS AND length == 1 AND (lastCell & map.CELL_MASK) +>= map.CELL_EOC_MIN
+    callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        removeGrowDir()
+        return
+
+    utils.startTest(@"createFileContiguous() in a directory with no free slot returns E_DISK_FULL with no cluster to take and E_DIR_FULL at the directory's size limit; no entry, no cluster taken, the directory stays one cluster, nothing else changes (raw)")
+    utils.setCheckCountPerTest(3 + REFUSAL_CHECKS + 1)
+    utils.evaluateSubValue(diskAnswer, @"createFileContiguous() with every allocation refused", sd.E_DISK_FULL)
+    utils.evaluateSubValue(dirAnswer, @"createFileContiguous() with the directory's size limit below its growth", sd.E_DIR_FULL)
+    utils.evaluateSubBool(bChain, @"the directory's chain is still its one cluster, ended in both FATs (raw)", TRUE)
+    refusalScore()
+    bGone := removeGrowDir()
+    utils.evaluateSubBool(bGone, @"FWGROW and FWGROW/FWGROWF.BIN deleted, the filler slots zeroed first: the root holds no FWGROW (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI closeWrongHandle(handle)
+' Close a handle a refused create wrongly returned, so that the clean-up finds no file open.
+'
+' @param handle - A create's answer
+
+    if handle >= 0
+        callBegin()
+        sd.closeFileHandle(handle)
+        callEnd()
+
+PRI growFixture() : bOk, dirClus | status, dotClus, dotDotClus, length, first, sector
+' FWGROW, made by newDirectory() and confirmed raw as one cluster whose "." and ".." name itself
+' and the root and which holds nothing after them; every other slot of that cluster is then given
+' a live filler entry, raw, and the first and the last of them read back. A create into it finds
+' no free slot.
+'
+' @returns bOk - TRUE when the directory is on the card as planned
+' @returns dirClus - Its first cluster
+' @local status - A step's status
+' @local dotClus - "."'s cluster
+' @local dotDotClus - ".."'s cluster
+' @local length - Clusters in its chain
+' @local first - The first byte after the dot entries that is not zero, or -1
+' @local sector - Its first sector
+
+    bOk := FALSE
+    dirClus := 0
+    if sd.newDirectory(@nmGrow) <> sd.SUCCESS
+        return
+    dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfGrow)
+    if status <> sd.SUCCESS
+        return
+    dotClus, dotDotClus, status := map.dirDots(dirClus)
+    if status <> sd.SUCCESS OR dotClus <> dirClus OR dotDotClus <> 0
+        return
+    length, _, status := map.chainWalk(dirClus, 0, map.CHECK_FAT2)
+    if status <> sd.SUCCESS OR length <> 1
+        return
+    first, status := map.clusterZeroFrom(dirClus, 2 * ENTRY_BYTES)
+    if status <> sd.SUCCESS OR first <> -1
+        return
+    ifnot writeGrowSlots(dirClus, TRUE)
+        return
+    sector := map.clusterSector(dirClus)
+    bOk := map.readEntry(sector, 2 * ENTRY_BYTES, @entBuf) == sd.SUCCESS
+    if bOk
+        bOk := map.entryNameIs(@entBuf, @sfGrowFill)
+    if bOk
+        bOk := map.readEntry(sector + map.secPerClus() - 1, (map.SLOTS_PER_SECTOR - 1) * ENTRY_BYTES, @entBuf) == sd.SUCCESS
+    if bOk
+        bOk := map.entryNameIs(@entBuf, @sfGrowFill)
+
+PRI writeGrowSlots(dirClus, bLive) : bOk | sector, idx, slot
+' Write, raw, every slot after "." and ".." of a directory's first cluster: live filler entries, or
+' zeros. The driver is then made to read the cluster again.
+'
+' @param dirClus - The directory's first cluster
+' @param bLive - TRUE for filler entries, FALSE for zeros
+' @returns bOk - TRUE when every write succeeded
+' @local sector - The cluster's first sector
+' @local idx - A sector of the cluster
+' @local slot - A slot of the buffer
+
+    sector := map.clusterSector(dirClus)
+    longfill(@growBuf, 0, SECTOR_LONGS)
+    if bLive
+        repeat slot from 0 to map.SLOTS_PER_SECTOR - 1
+            map.buildShortEntry(@growBuf + slot * ENTRY_BYTES, @sfGrowFill, map.ATTR_ARCHIVE, 0, 0)
+    bOk := map.writeSlots(sector, 2 * ENTRY_BYTES, @growBuf, map.SLOTS_PER_SECTOR - 2) == sd.SUCCESS
+    repeat idx from 1 to map.secPerClus() - 1
+        if bOk
+            bOk := map.writeSlots(sector + idx, 0, @growBuf, map.SLOTS_PER_SECTOR) == sd.SUCCESS
+    sd.setTestInvalidateCaches()
+
+PRI removeGrowDir() : bGone | status, dirClus
+' Remove FWGROW and what the growth test put in it: FWGROW/FWGROWF.BIN is deleted, the filler
+' slots of FWGROW's first cluster are zeroed raw so that the delete finds the directory empty, and
+' FWGROW is deleted. A directory that is not there counts as removed.
+'
+' @returns bGone - TRUE when the root holds no FWGROW afterwards (raw)
+' @local status - A step's status
+' @local dirClus - FWGROW's first cluster
+
+    sd.deleteFile(@nmGrowFile)
+    dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfGrow)
+    if status == sd.SUCCESS
+        if map.isDataCluster(dirClus)
+            writeGrowSlots(dirClus, FALSE)
+        sd.deleteFile(@nmGrow)
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfGrow)
+    bGone := status == sd.E_FILE_NOT_FOUND
+
+PRI orphanSlotTest() | dirStatus, dirClus, status, sector, bPlanted, dotClus, dotDotClus, length, first, handle, closeStatus, bSlot, bSame, tailAt, tailStatus, bDots, u0, u1, st0, st1, snapStatus, snapCount, snapFirst, bGone
+' createFileNew() in a directory whose slot 2 holds an orphan long-name piece (the checksum of a
+' name the directory does not hold) and whose slot 3 holds a deleted entry, judged raw: the new
+' entry takes slot 3, the first free slot after the piece, under its own name with first cluster
+' 0 and size 0; the piece is byte for byte as planted; every slot after slot 3 is still 0; "." and
+' ".." are as they were; no FAT cell changes; no sector changes but the directory's first
+' cluster's first; FSInfo's sector is unchanged. The directory and what it holds are removed,
+' scored in the same test.
+'
+' @local dirStatus - newDirectory()'s status
+' @local dirClus - FWORPH's first cluster
+' @local status - A step's status
+' @local sector - Its first sector
+' @local bPlanted - The directory is on the card as planned and the two slots read back
+' @local dotClus - "."'s cluster
+' @local dotDotClus - ".."'s cluster
+' @local length - Clusters in its chain
+' @local first - The first byte after the dot entries that is not zero, or -1
+' @local handle - createFileNew()'s answer
+' @local closeStatus - closeFileHandle()'s status
+' @local bSlot - Slot 3 is the new file's entry, naming no cluster, size 0
+' @local bSame - Slot 2 is the orphan piece as planted
+' @local tailAt - The first byte after slot 3 that is not zero, or -1
+' @local tailStatus - That check's status
+' @local bDots - "." names the directory and ".." names the root
+' @local u0 - FAT1 cells changed
+' @local u1 - FAT2 cells changed
+' @local st0 - FAT1 compare's status
+' @local st1 - FAT2 compare's status
+' @local snapStatus - snapUnexpected()'s status
+' @local snapCount - Snapshot sectors changed outside the directory's first
+' @local snapFirst - The first of them
+' @local bGone - The directory and its file are gone from the root
+
+    dirStatus := sd.newDirectory(@nmOrph)
+    dirClus := 0
+    bPlanted := FALSE
+    if dirStatus == sd.SUCCESS
+        dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfOrph)
+        if status == sd.SUCCESS
+            dotClus, dotDotClus, status := map.dirDots(dirClus)
+        if status == sd.SUCCESS AND dotClus == dirClus AND dotDotClus == 0
+            length, _, status := map.chainWalk(dirClus, 0, map.CHECK_FAT2)
+        if status == sd.SUCCESS AND length == 1
+            first, status := map.clusterZeroFrom(dirClus, 2 * ENTRY_BYTES)
+        if status == sd.SUCCESS AND first == -1
+            sector := map.clusterSector(dirClus)
+            map.buildLfnSet(@growBuf, @lnOrphan, @sfOrphOther)
+            map.buildShortEntry(@growBuf + ENTRY_BYTES, @sfOrphOld, map.ATTR_ARCHIVE, 0, 0)
+            if map.writeSlots(sector, 2 * ENTRY_BYTES, @growBuf, 2) == sd.SUCCESS
+                sd.setTestInvalidateCaches()
+                bPlanted := map.readEntry(sector, 2 * ENTRY_BYTES, @entBuf) == sd.SUCCESS AND map.entryKind(@entBuf) == map.KIND_LFN
+                if bPlanted
+                    bPlanted := map.readEntry(sector, 3 * ENTRY_BYTES, @entBuf) == sd.SUCCESS AND map.entryKind(@entBuf) == map.KIND_DELETED
+    ifnot utils.requireSetup(bPlanted, @"SETUP: FWORPH made by newDirectory(), one cluster with only . and .., then an orphan long-name piece planted in slot 2 and a deleted entry in slot 3, read back (raw)")
+        removeOrphDir()
+        return
+    ifnot prepareOrFail(0, -1, dirClus)
+        removeOrphDir()
+        return
+
+    closeStatus := sd.E_INVALID_HANDLE
+    callBegin()
+    handle := sd.createFileNew(@nmOrphFile)
+    callEnd()
+    if handle >= 0
+        callBegin()
+        closeStatus := sd.closeFileHandle(handle)
+        callEnd()
+
+    ' What the card holds now, read raw
+    callBegin()
+    bSlot := FALSE
+    if map.readEntry(sector, 3 * ENTRY_BYTES, @entBuf) == sd.SUCCESS
+        bSlot := map.entryKind(@entBuf) == map.KIND_FILE AND map.entryNameIs(@entBuf, @sfOrphNew) AND map.entryAttr(@entBuf) == map.ATTR_ARCHIVE AND map.entryCluster(@entBuf) == 0 AND map.entrySize(@entBuf) == 0
+    bSame := FALSE
+    if map.readEntry(sector, 2 * ENTRY_BYTES, @entBuf) == sd.SUCCESS
+        bSame := utils.bytesEqual(@entBuf, @growBuf, ENTRY_BYTES)
+    tailAt, tailStatus := map.clusterZeroFrom(dirClus, 4 * ENTRY_BYTES)
+    dotClus, dotDotClus, status := map.dirDots(dirClus)
+    bDots := status == sd.SUCCESS AND dotClus == dirClus AND dotDotClus == 0
+    u0, _, _, st0 := compareFat(0, 0, 0, 0, 0)
+    u1, _, _, st1 := compareFat(1, 0, 0, 0, 0)
+    allowList[0] := sector
+    map.snapRecheck(@snapTab)
+    snapStatus, snapCount, snapFirst := map.snapUnexpected(@snapTab, @allowList, 1)
+    callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        removeOrphDir()
+        return
+
+    utils.startTest(@"createFileNew() beside an orphan long-name piece takes the deleted slot after it under its own name, size 0 and no cluster, leaving the piece as planted and every later slot zero; nothing else changes; the directory is then removed (raw)")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubBool(handle >= 0, @"createFileNew(FWORPH/FWORPHN.BIN) returns a handle", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubBool(bSlot, @"slot 3 is a live file entry FWORPHN.BIN with the archive bit alone, cluster 0 and size 0 (raw)", TRUE)
+    utils.evaluateSubBool(bSame, @"slot 2 is the orphan piece byte for byte as planted (raw)", TRUE)
+    utils.evaluateSubBool(tailStatus == sd.SUCCESS AND tailAt == -1, @"every byte of the cluster after slot 3 is still 0 (raw)", TRUE)
+    utils.evaluateSubBool(bDots, @"the directory's . and .. are as they were (raw)", TRUE)
+    utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed, in the FAT sectors compared (raw)", 0)
+    utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapCount == 0, @"no sector changed but the directory's first (raw snapshot)", TRUE)
+    scoreFsiProbe(@"FSInfo sector unchanged (raw)")
+    bGone := removeOrphDir()
+    utils.evaluateSubBool(bGone, @"FWORPH and FWORPH/FWORPHN.BIN deleted, the planted slots zeroed first: the root holds no FWORPH (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI removeOrphDir() : bGone | status, dirClus
+' Remove FWORPH and what the orphan-piece test put in it: FWORPH/FWORPHN.BIN is deleted, slots 2
+' and 3 of FWORPH's first cluster are zeroed raw so that the delete finds the directory empty, and
+' FWORPH is deleted. A directory that is not there counts as removed.
+'
+' @returns bGone - TRUE when the root holds no FWORPH afterwards (raw)
+' @local status - A step's status
+' @local dirClus - FWORPH's first cluster
+
+    sd.deleteFile(@nmOrphFile)
+    dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfOrph)
+    if status == sd.SUCCESS
+        if map.isDataCluster(dirClus)
+            longfill(@growBuf, 0, SECTOR_LONGS)
+            map.writeSlots(map.clusterSector(dirClus), 2 * ENTRY_BYTES, @growBuf, 2)
+            sd.setTestInvalidateCaches()
+        sd.deleteFile(@nmOrph)
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfOrph)
+    bGone := status == sd.E_FILE_NOT_FOUND
+
+PRI openMissingTest() | idx, pName, handle, notFound[OPEN_MISSING_COUNT], dotAnswer
+' openFileWrite() of names that name no file in the root, judged raw: E_FILE_NOT_FOUND for a
+' name that is absent, for ".." and ".HID", which no root entry has, and for a path through a
+' directory the root does not hold; E_NOT_A_FILE for ".", which names the root itself. Nothing
+' on the card changes.
+'
+' @local idx - One of the four absent names
 ' @local pName - It
 ' @local handle - openFileWrite()'s answer
-' @local notFound - The answers for the three absent names
+' @local notFound - The answers for the four absent names
 ' @local dotAnswer - The answer for "."
 
     ifnot prepareOrFail(0, -1, 0)
         return
 
-    repeat idx from 0 to 2
+    repeat idx from 0 to OPEN_MISSING_COUNT - 1
         case idx
             0:
                 pName, _ := fileName(F_NONE)
             1:
                 pName := @".."
-            other:
+            2:
                 pName := @".HID"
+            other:
+                pName := @nmNoDir
         callBegin()
         handle := sd.openFileWrite(pName)
         callEnd()
@@ -1886,11 +2179,12 @@ PRI openMissingTest() | idx, pName, handle, notFound[3], dotAnswer
     ifnot idleHeld()
         return
 
-    utils.startTest(@"openFileWrite() of a name the root does not hold, of .. and of .HID returns E_FILE_NOT_FOUND, and of . (the root itself) E_NOT_A_FILE; nothing on the card changes (raw)")
-    utils.setCheckCountPerTest(4 + REFUSAL_CHECKS)
+    utils.startTest(@"openFileWrite() of a name the root does not hold, of .. and of .HID, and of a path through a directory that does not exist returns E_FILE_NOT_FOUND, and of . (the root itself) E_NOT_A_FILE; nothing on the card changes (raw)")
+    utils.setCheckCountPerTest(5 + REFUSAL_CHECKS)
     utils.evaluateSubValue(notFound[0], @"openFileWrite() of FWNONE.BIN, absent from the root", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubValue(notFound[1], @"openFileWrite() of ..", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubValue(notFound[2], @"openFileWrite() of .HID", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(notFound[3], @"openFileWrite() of FWNODIR/FWNODIR.BIN", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubValue(dotAnswer, @"openFileWrite() of .", sd.E_NOT_A_FILE)
     refusalScore()
     utils.showSubTestResults()
@@ -1951,21 +2245,19 @@ PRI openLongNameTest() | status, entSec, entOfs, clus, idx, pName, handle, nNotF
     refusalScore()
     utils.showSubTestResults()
 
-PRI openDirectoryTest() | dirStatus, status, entSec, entOfs, handle
-' openFileWrite() of a subdirectory, made by newDirectory() as the fixture, judged raw: the call
-' returns E_NOT_A_FILE and nothing on the card changes. The directory is deleted at the clean-up.
+PRI openDirectoryTest() | status, entSec, entOfs, handle
+' openFileWrite() of the subdirectory FWDIR, judged raw: the call returns E_NOT_A_FILE and
+' nothing on the card changes. The directory is deleted at the clean-up.
 '
-' @local dirStatus - newDirectory()'s status
 ' @local status - The raw lookup's status
 ' @local entSec - The directory's entry's sector
 ' @local entOfs - Its offset
 ' @local handle - openFileWrite()'s answer
 
-    dirStatus := sd.newDirectory(@nmDir)
     status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @sfDir)
     if status == sd.SUCCESS
         status := map.readEntry(entSec, entOfs, @entBuf)
-    ifnot utils.requireSetup(dirStatus == sd.SUCCESS AND status == sd.SUCCESS AND (map.entryAttr(@entBuf) & map.ATTR_DIRECTORY) <> 0, @"SETUP: FWDIR made by newDirectory(), its entry on the card with the directory attribute (raw)")
+    ifnot utils.requireSetup(status == sd.SUCCESS AND (map.entryAttr(@entBuf) & map.ATTR_DIRECTORY) <> 0 AND map.entryCluster(@entBuf) == fwDirClus, @"SETUP: FWDIR is in the root with the directory attribute and the cluster the refusal group saw (raw)")
         return
     extraClus[0] := map.entryCluster(@entBuf)
     extraCount := 1
@@ -1984,6 +2276,87 @@ PRI openDirectoryTest() | dirStatus, status, entSec, entOfs, handle
     utils.setCheckCountPerTest(1 + REFUSAL_CHECKS)
     utils.evaluateSubValue(handle, @"openFileWrite() of FWDIR", sd.E_NOT_A_FILE)
     refusalScore()
+    utils.showSubTestResults()
+
+PRI openPathTest() | status, entSec, entOfs, clus, handleDot, handleLower, closeDot, closeLower, cpIdx, entDiff, u0, u1, st0, st1, snapStatus, snapCount, snapFirst
+' openFileWrite() of FWEXIST.BIN by the path ./FWEXIST.BIN and by its name in lower case, each
+' opened and closed with nothing written, judged raw: both open, both closes return SUCCESS, the
+' file keeps its size, its first cluster and its bytes, no FAT cell changes, no sector changes
+' but the entry's (and in it only the file's own slot), and the FSInfo sector is unchanged.
+'
+' @local status - A step's status
+' @local entSec - The file's entry's sector
+' @local entOfs - Its offset
+' @local clus - Its first cluster
+' @local handleDot - The open by ./FWEXIST.BIN
+' @local handleLower - The open by fwexist.bin
+' @local closeDot - The first close's status
+' @local closeLower - The second close's status
+' @local cpIdx - The entry sector's copy
+' @local entDiff - The first byte changed outside the entry's slot, -1 for none
+' @local u0 - FAT1 cells changed
+' @local u1 - FAT2 cells changed
+' @local st0 - FAT1 compare's status
+' @local st1 - FAT2 compare's status
+' @local snapStatus - snapUnexpected()'s status
+' @local snapCount - Snapshot sectors changed outside the entry's
+' @local snapFirst - The first of them
+
+    clus := 0
+    status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @sfExist)
+    if status == sd.SUCCESS
+        status := map.readEntry(entSec, entOfs, @entBuf)
+    if status == sd.SUCCESS AND map.entrySize(@entBuf) == EXIST_BYTES
+        clus := map.entryCluster(@entBuf)
+    ifnot utils.requireSetup(map.isDataCluster(clus), @"SETUP: FWEXIST.BIN is on the card with 100 bytes and a data cluster (raw)")
+        return
+    ifnot prepareOrFail(0, entSec, clus)
+        return
+
+    closeDot := sd.E_INVALID_HANDLE
+    closeLower := sd.E_INVALID_HANDLE
+    callBegin()
+    handleDot := sd.openFileWrite(@nmDotSlash)
+    callEnd()
+    if handleDot >= 0
+        callBegin()
+        closeDot := sd.closeFileHandle(handleDot)
+        callEnd()
+    callBegin()
+    handleLower := sd.openFileWrite(@nmLowerExist)
+    callEnd()
+    if handleLower >= 0
+        callBegin()
+        closeLower := sd.closeFileHandle(handleLower)
+        callEnd()
+    callBegin()
+    u0, _, _, st0 := compareFat(0, 0, 0, 0, 0)
+    u1, _, _, st1 := compareFat(1, 0, 0, 0, 0)
+    entDiff := ENT_NOT_HELD
+    cpIdx := copyIndexOf(entSec)
+    if cpIdx >= 0
+        entDiff, status := map.sectorSameExcept(entSec, @dirCopy + cpIdx * SECTOR_BYTES, entOfs, ENTRY_BYTES)
+        if status <> sd.SUCCESS
+            entDiff := ENT_READ_FAILED
+    allowList[0] := entSec
+    map.snapRecheck(@snapTab)
+    snapStatus, snapCount, snapFirst := map.snapUnexpected(@snapTab, @allowList, 1)
+    callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        return
+
+    utils.startTest(@"openFileWrite() of an existing file by a ./ path and by its name in lower case opens it: each close returns SUCCESS, the file keeps its size, its first cluster and its bytes, and nothing else on the card changes but its entry (raw)")
+    utils.setCheckCountPerTest(OWN_CHECKS + KEPT_CHECKS + 4)
+    utils.evaluateSubBool(handleDot >= 0, @"openFileWrite() of ./FWEXIST.BIN returns a handle", TRUE)
+    utils.evaluateSubValue(closeDot, @"closeFileHandle() of it", sd.SUCCESS)
+    utils.evaluateSubBool(handleLower >= 0, @"openFileWrite() of fwexist.bin returns a handle", TRUE)
+    utils.evaluateSubValue(closeLower, @"closeFileHandle() of it", sd.SUCCESS)
+    scoreKept(entSec, entOfs, clus, EXIST_BYTES, saltOf(F_EXIST))
+    utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed, in the FAT sectors compared (raw)", 0)
+    utils.evaluateSubValue(entDiff, @"the entry's sector: the first byte changed outside the entry's slot (raw)", -1)
+    utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapCount == 0, @"no sector changed but the entry's (raw snapshot)", TRUE)
+    scoreFsiProbe(@"FSInfo sector unchanged (raw)")
     utils.showSubTestResults()
 
 PRI syncAllIdleTest() | status
@@ -2281,9 +2654,10 @@ PRI plantGroup() | bFixture, size, status, nChain, beyond, otherSecClus
 ' leaves its FAT sector and links back, which the open must refuse within a bounded number of
 ' card reads. FWCYCLE.BIN, four clusters, takes a third cluster that links back to the second.
 ' Each case plants raw, runs openFileWrite(), judges the refusal raw, and puts what it
-' planted back. That every refusal took no handle is judged by the handle pool group, which
-' finds every slot free. Last, a write on FWPLNT1.BIN meets the bad-cluster mark planted in its
-' cluster's cell after the open, at the cluster's end.
+' planted back. FWPLNT1.BIN also takes the entry plants of an empty file: a first cluster the
+' volume does not have, with size 0. Last, a write on FWPLNT1.BIN meets a link the volume
+' cannot have (the bad-cluster mark, 0, 1, a cluster past the volume) planted in its cluster's
+' cell after the open, at the cluster's end.
 '
 ' @local bFixture - The fixtures are on the card as written, FWPLANT.BIN with a chain of two clusters
 ' @local size - FWPLANT.BIN's size: one cluster and one sector
@@ -2326,13 +2700,20 @@ PRI plantGroup() | bFixture, size, status, nChain, beyond, otherSecClus
     plantCase(@"openFileWrite() refuses an entry whose first cluster is 1", PLANT_CLUS, 1, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() refuses an entry whose first cluster is past the volume", PLANT_CLUS, beyond, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() refuses an entry whose first cluster is 2^31 and above", PLANT_CLUS, $8000_0002, sd.E_BAD_CHAIN)
+    plantCase(@"openFileWrite() refuses an empty entry whose first cluster is 1", PLANT_EMPTY, 1, sd.E_BAD_CHAIN)
+    plantCase(@"openFileWrite() refuses an empty entry whose first cluster is past the volume", PLANT_EMPTY, beyond, sd.E_BAD_CHAIN)
+    plantCase(@"openFileWrite() refuses an empty entry whose first cluster is 2^31 and above", PLANT_EMPTY, $8000_0002, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of an entry with a size and first cluster 0 returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_CLUS, 0, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of a one-cluster file whose cluster's cell holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_LINK, map.CELL_BAD, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of a one-cluster file whose cluster links to itself returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_LINK, plantClus[0], sd.E_BAD_CHAIN)
     otherSecClus := otherSectorCluster(plantClus[0])
     if utils.requireSetup(otherSecClus <> 0, @"SETUP: a free cluster whose cell is in another FAT sector than the fixture's cluster's found, raw")
         cellCase(@"openFileWrite() of a file whose chain leaves its FAT sector and links back to its first cluster returns E_BAD_CHAIN within a bounded number of card reads, and nothing on the card changes (raw)", plantClus[0], otherSecClus, otherSecClus, plantClus[0], 0, otherSecClus)
-    badMarkWriteTest()
+    badLinkWriteTest(@"writeHandle() stops at the bad-cluster mark: a write that fills a cluster whose cell holds the mark accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)", map.CELL_BAD, EXHAUST_ROOM)
+    badLinkWriteTest(@"writeHandle() stops at a link of 0: a write that fills a cluster whose cell holds 0 accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)", 0, EXHAUST_ROOM)
+    badLinkWriteTest(@"writeHandle() stops at a link of 1: a write that fills a cluster whose cell holds 1 accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)", 1, EXHAUST_ROOM)
+    badLinkWriteTest(@"writeHandle() stops at a link past the volume's last cluster: a write that fills a cluster whose cell names one accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)", beyond, EXHAUST_ROOM)
+    badLinkWriteTest(@"writeHandle() at the end of a full cluster whose cell holds the bad-cluster mark accepts nothing and returns E_BAD_CHAIN: handleError() and the close report it, and nothing past the cluster is written (raw)", map.CELL_BAD, 0)
     cycleInsideTest()
 
 PRI plantCase(pTitle, kind, value, expected) | handle, bRestored
@@ -2374,19 +2755,24 @@ PRI plantCase(pTitle, kind, value, expected) | handle, bRestored
     utils.evaluateSubBool(bRestored, @"the planted field put back as found (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus, u0, u1, st0, st1, nAllow, spc, idx, snapStatus, snapCount, snapFirst, entDiff, cpIdx, status, bRestored, bEntry, bBytes, bad
-' A write that meets the bad-cluster mark at a cluster boundary, judged raw. FWPLNT1.BIN, 100
-' bytes in one cluster, is opened for writing with that cluster's cell good, because the open
-' reads the cell and a mark there refuses the open; the FAT1 cell is then planted with the
-' bad-cluster mark. The before-state is taken with the mark planted, so the mark is planted,
-' the before-state taken, the cell put back for the open, and the mark planted again. The file
-' is filled in calls to 100 bytes short of the cluster's end, then a write of
-' 300 bytes fills the cluster and must step to the next one through the planted link. It
-' accepts the 100 bytes that fit, returns that partial count, and handleError() names
-' E_BAD_CHAIN; the close reports that first failure. Nothing past the cluster is written: no FAT
-' cell changes, and only the entry's sector and the cluster's sectors may. The cell is then put
-' back, and the file holds the cluster's bytes and its new size.
+PRI badLinkWriteTest(pTitle, linkValue, roomLeft) | cBytes, salt, handle, filled, partial, why, closeStatus, u0, u1, st0, st1, nAllow, spc, idx, snapStatus, snapCount, snapFirst, entDiff, cpIdx, status, bRestored, bEntry, bBytes, bad
+' A write that meets a link the volume cannot have at a cluster boundary, judged raw.
+' FWPLNT1.BIN, 100 bytes in one cluster, is opened for writing with that cluster's cell good,
+' because the open reads the cell and such a link there refuses the open; the FAT1 cell is then
+' planted with the link. The before-state is taken with the link planted, so the link is
+' planted, the before-state taken, the cell put back for the open, and the link planted again.
+' The file is filled in calls to roomLeft bytes short of the cluster's end, then a write of 300
+' bytes must step to the next cluster through the planted link. With roomLeft above 0 it
+' accepts the roomLeft bytes that fit, returns that partial count, and handleError() names
+' E_BAD_CHAIN; with roomLeft 0 the write starts at the cluster's end, accepts nothing, and
+' returns E_BAD_CHAIN itself. The close reports the first failure either way. Nothing past the
+' cluster is written: no FAT cell changes, and only the entry's sector and the cluster's
+' sectors may. The cell is then put back, and the file holds the cluster's bytes and its new
+' size.
 '
+' @param pTitle - The test's title
+' @param linkValue - The cell's planted value, all 32 bits
+' @param roomLeft - Bytes left in the cluster before the 300-byte write: EXHAUST_ROOM, or 0
 ' @local cBytes - Bytes in one cluster
 ' @local salt - The file's pattern salt
 ' @local handle - openFileWrite()'s handle
@@ -2414,7 +2800,7 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
 
     cBytes := map.clusterBytes()
     salt := saltOf(F_PLANT1)
-    ifnot utils.requireSetup(plant(PLANT_LINK, map.CELL_BAD), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell planted raw with the bad-cluster mark, and read back so")
+    ifnot utils.requireSetup(plant(PLANT_LINK, linkValue), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell planted raw with the link, and read back so")
         unplant()
         return
     extraClus[0] := plantClus[0]
@@ -2432,13 +2818,13 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
     callBegin()
     handle := sd.openFileWrite(@nmPlant1)
     callEnd()
-    ifnot utils.requireSetup(plant(PLANT_LINK, map.CELL_BAD), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell planted raw with the bad-cluster mark after the open, and read back so")
+    ifnot utils.requireSetup(plant(PLANT_LINK, linkValue), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell planted raw with the link after the open, and read back so")
         closeIfOpen(handle)
         unplant()
         return
     if handle >= 0
-        filled := writeCalls(handle, salt, FIELDS_BASE, cBytes - FIELDS_BASE - EXHAUST_ROOM, WR_BUF_BYTES, 0)
-        map.patternFill(@wrBuf, STEP_ASK, salt, cBytes - EXHAUST_ROOM)
+        filled := writeCalls(handle, salt, FIELDS_BASE, cBytes - FIELDS_BASE - roomLeft, WR_BUF_BYTES, 0)
+        map.patternFill(@wrBuf, STEP_ASK, salt, cBytes - roomLeft)
         callBegin()
         partial := sd.writeHandle(handle, @wrBuf, STEP_ASK)
         callEnd()
@@ -2478,11 +2864,14 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
     bad, status := map.verifyFilePattern(plantClus[0], 0, cBytes, salt)
     bBytes := status == sd.SUCCESS AND bad == -1
 
-    utils.startTest(@"writeHandle() stops at the bad-cluster mark: a write that fills a cluster whose cell holds the mark accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)")
+    utils.startTest(pTitle)
     utils.setCheckCountPerTest(12)
     utils.evaluateSubBool(handle >= 0, @"openFileWrite() returns a handle: one cluster, its cell good at the open", TRUE)
-    utils.evaluateSubValue(filled, @"bytes the fill to 100 short of the cluster's end accepted", cBytes - FIELDS_BASE - EXHAUST_ROOM)
-    utils.evaluateSubValue(partial, @"bytes the 300-byte write across the cluster's end accepted", EXHAUST_ROOM)
+    utils.evaluateSubValue(filled, @"bytes the fill up to the room left in the cluster accepted", cBytes - FIELDS_BASE - roomLeft)
+    if roomLeft > 0
+        utils.evaluateSubValue(partial, @"bytes the 300-byte write across the cluster's end accepted", roomLeft)
+    else
+        utils.evaluateSubValue(partial, @"writeHandle() of 300 bytes at the cluster's end: nothing accepted, the error returned", sd.E_BAD_CHAIN)
     utils.evaluateSubValue(why, @"handleError() after it", sd.E_BAD_CHAIN)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle() reports the first failure", sd.E_BAD_CHAIN)
     utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed, in the FAT sectors compared: no cluster taken (raw)", 0)
@@ -2619,7 +3008,7 @@ PRI unplantAll() : bOk
     bOk := cellUnplant()
     bOk := unplant() AND bOk
 
-PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | handle, bPlanted, bRestored, bBounded, reads, injected, idx
+PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | handle, bPlanted, bRestored, bBounded, reads, injected, idx, readLimit, failAt, rootIdx
 ' One refused open of the fixture plantName names, its chain planted raw: the cell of clusA is
 ' set to valueA in both FATs, that of clusB (when not 0) to valueB, and the entry's size (when
 ' not 0) to sizeValue. The before-state is taken with the plants in place and the fixture's
@@ -2628,10 +3017,12 @@ PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | han
 '
 ' When boundedClus is not 0 it is a cluster the walk of the open crosses to from another FAT
 ' sector, and the case also bounds the open's work: it joins the snapshot, the caches are
-' dropped, a read failure is armed at card read CYCLE_FAIL_AT, and the open must make at most
-' CYCLE_READ_LIMIT card reads and meet no failure. A walk that does not notice the cycle reads a
-' FAT sector at every hop, so it reaches the armed failure (and the open returns that read's
-' error, not E_BAD_CHAIN) long before the volume's cluster count ends it.
+' dropped, and the open must make at most readLimit card reads and meet no failure. The limit is
+' the position of the fixture's entry's sector among the root's sectors, counted from 1 (the
+' open reads the root up to it), plus CYCLE_FAT_READS; a read failure is armed CYCLE_FAIL_MARGIN
+' reads past it. A walk that does not notice the cycle reads a FAT sector at every hop, so it
+' reaches the armed failure (and the open returns that read's error, not E_BAD_CHAIN) long
+' before the volume's cluster count ends it.
 '
 ' @param pTitle - The test's title
 ' @param clusA - The cluster of the first planted cell
@@ -2647,8 +3038,19 @@ PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | han
 ' @local reads - Card reads the open made
 ' @local injected - Failures injected during it
 ' @local idx - A cluster of the fixture
+' @local readLimit - The most card reads a bounded open may make
+' @local failAt - The card read at which a failure is armed
+' @local rootIdx - The fixture's entry's sector's position among the root's sectors, from 0
 
     bBounded := boundedClus <> 0
+    readLimit := 0
+    failAt := 0
+    if bBounded
+        rootIdx := rootSectorIndex(plantEntSec)
+        ifnot utils.requireSetup(rootIdx >= 0, @"SETUP: the fixture's entry's sector is one of the root's sectors, found along the root's chain (raw)")
+            return
+        readLimit := rootIdx + 1 + CYCLE_FAT_READS
+        failAt := readLimit + CYCLE_FAIL_MARGIN
     bPlanted := cellPlant(clusA, valueA)
     if bPlanted AND clusB <> 0
         bPlanted := cellPlant(clusB, valueB)
@@ -2671,7 +3073,7 @@ PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | han
         callBegin()
         sd.setTestInvalidateCaches()
         callEnd()
-        sd.setTestFailReadAfter(CYCLE_FAIL_AT)
+        sd.setTestFailReadAfter(failAt)
     callBegin()
     handle := sd.openFileWrite(plantName)
     callEnd()
@@ -2688,12 +3090,34 @@ PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | han
     utils.setCheckCountPerTest(1 + REFUSAL_CHECKS + 1 + (bBounded ? 2 : 0))
     utils.evaluateSubValue(handle, @"openFileWrite() of the planted fixture", sd.E_BAD_CHAIN)
     if bBounded
-        utils.evaluateSubBool(reads <= CYCLE_READ_LIMIT, @"the open made at most CYCLE_READ_LIMIT card reads: the root's sectors and the first hops of the cycle", TRUE)
-        utils.evaluateSubValue(injected, @"no read failure fired: the walk ended before card read number CYCLE_FAIL_AT", 0)
+        utils.evaluateSubBool(reads <= readLimit, @"the open made at most the root's sectors up to the entry's plus CYCLE_FAT_READS card reads: the first hops of the cycle", TRUE)
+        utils.evaluateSubValue(injected, @"no read failure fired: the walk ended before the card read at which one was armed", 0)
     refusalScore()
     bRestored := unplantAll()
     utils.evaluateSubBool(bRestored, @"the planted cells and fields put back as found (raw)", TRUE)
     utils.showSubTestResults()
+
+PRI rootSectorIndex(sector) : idx | nClus, status, clusIdx, spc, base
+' The position of a sector among the root directory's sectors, counted from 0 along the root's
+' chain, read raw.
+'
+' @param sector - An absolute sector
+' @returns idx - Its position, or -1 when it is not a sector of the root or the chain could not be read
+' @local nClus - Clusters of the root listed in chainBuf
+' @local status - chainList()'s status
+' @local clusIdx - One of them
+' @local spc - Sectors per cluster
+' @local base - A cluster's first sector
+
+    idx := -1
+    spc := map.secPerClus()
+    nClus, status := map.chainList(map.rootCluster(), @chainBuf, CHAIN_MAX)
+    if status == sd.SUCCESS AND nClus > 0
+        repeat clusIdx from 0 to nClus - 1
+            base := map.clusterSector(chainBuf[clusIdx])
+            if sector +>= base AND sector +< base + spc
+                idx := clusIdx * spc + sector - base
+                return
 
 PRI tailAppendTest() | cBytes, altSalt, salt, handle, accepted, closeStatus, u0, u1, st0, st1, nAllow, snapStatus, snapCount, snapFirst, entDiff, cpIdx, status, bRestored, bSaved, bEntry, bFirst, bTail, bad, tailSector
 ' A reserved tail that ends normally is followed by an append past the size, judged raw.
@@ -2816,7 +3240,7 @@ PRI plant(kind, value) : bOk | sector, cellIdx, cell, status, copyIdx, lastCopy
 ' may be held together; a field planted again while held keeps the value first found. The
 ' driver is then made to read again what it holds of the planted sectors.
 '
-' @param kind - PLANT_ATTR ORs value into DIR_Attr; PLANT_CLUS sets DIR_FstClusHI/LO; PLANT_SIZE sets DIR_FileSize; PLANT_LINK sets the FAT1 cell, all 32 bits; PLANT_LINK2 sets the low 28 bits of the cell in FAT1 and FAT2, keeping each cell's high 4
+' @param kind - PLANT_ATTR ORs value into DIR_Attr; PLANT_CLUS sets DIR_FstClusHI/LO; PLANT_EMPTY sets DIR_FstClusHI/LO and makes DIR_FileSize 0; PLANT_SIZE sets DIR_FileSize; PLANT_LINK sets the FAT1 cell, all 32 bits; PLANT_LINK2 sets the low 28 bits of the cell in FAT1 and FAT2, keeping each cell's high 4
 ' @param value - The value
 ' @returns bOk - TRUE when the plant was written and reads back
 ' @local sector - The FAT sector of the first cluster's cell
@@ -2863,6 +3287,10 @@ PRI plant(kind, value) : bOk | sector, cellIdx, cell, status, copyIdx, lastCopy
         PLANT_CLUS:
             utils.wr16(@entBuf, map.DE_CLUS_HI, value >> 16)
             utils.wr16(@entBuf, map.DE_CLUS_LO, value & $FFFF)
+        PLANT_EMPTY:
+            utils.wr16(@entBuf, map.DE_CLUS_HI, value >> 16)
+            utils.wr16(@entBuf, map.DE_CLUS_LO, value & $FFFF)
+            utils.wr32(@entBuf, map.DE_FILE_SIZE, 0)
         other:
             utils.wr32(@entBuf, map.DE_FILE_SIZE, value)
     plantEntArmed := TRUE
@@ -2902,11 +3330,45 @@ PRI unplant() : bOk | status, copyIdx
 ' Names, empty files, boundaries, writes without a cluster, card failures and limits
 ' =================================================================================================
 
+PRI dotDotPathTest() | handle, closeStatus
+' createFileNew() of FWDIR/../FWVIADD.BIN, judged raw: ".." earlier in a path is ordinary
+' navigation, so the call returns a handle and the file is made in the root, an empty entry
+' under its name, with the archive bit alone, taking no cluster and changing nothing else.
+' FWDIR's own cluster is in the snapshot.
+'
+' @local handle - createFileNew()'s handle
+' @local closeStatus - closeFileHandle()'s status
+
+    extraClus[0] := fwDirClus
+    extraCount := 1
+    ifnot prepareOrFail(0, -1, 0)
+        return
+    closeStatus := sd.E_INVALID_HANDLE
+    callBegin()
+    handle := sd.createFileNew(@nmViaDots)
+    callEnd()
+    if handle >= 0
+        callBegin()
+        closeStatus := sd.closeFileHandle(handle)
+        callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        return
+
+    utils.startTest(@"createFileNew() of FWDIR/../FWVIADD.BIN, with .. earlier in the path, makes the file in the root: one empty entry with the archive bit alone, cluster 0 and size 0; no cluster taken, no FSInfo sector written, nothing else changed (raw)")
+    utils.setCheckCountPerTest(3 + COMMON_CHECKS_EMPTY)
+    utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreFsiProbe(@"FSInfo sector unchanged by the create and the close (raw)")
+    judgeAndScore(F_VIADD, 0, 0, 0, 0)
+    utils.showSubTestResults()
+
 PRI nameGroup()
-' The names a create stores.
+' The names a create stores, and a create through ".." earlier in its path.
 
     utils.startTestGroup(@"The names a create stores")
     legalNamesTest()
+    dotDotPathTest()
     createTrip(@"createFileNew() of a name whose first character is $E5 stores $05 in DIR_Name[0]: one live entry under the $05 form, written and closed like any other file (raw)", F_KANJI, KANJI_BYTES, CALL_ALIGNED, 0)
 
 PRI emptyOpenGroup()
@@ -2983,16 +3445,20 @@ PRI noClusterGroup()
     diskFullCreateTest()
     exhaustTest()
     stepTests()
+    contigPastTest()
 
 PRI cardFailureGroup()
 ' A sector write that fails inside a write call, and inside a close.
 
     utils.startTestGroup(@"A sector write that fails")
     partialTest()
-    syncFailTest(@"A syncHandle() whose data flush fails returns E_WRITE_REJECTED and leaves the entry as it was; the handle stays dirty, a later syncHandle() puts the bytes and the entry on the card, and the close reports the failed sync (raw)", F_SYNCFD, WRITE_DATA)
-    syncFailTest(@"A syncHandle() whose entry write fails returns E_WRITE_REJECTED and leaves the entry as it was; a later syncHandle() writes the entry it owes, with the bytes and the chain on the card (raw)", F_SYNCDR, WRITE_ENTRY)
+    syncFailTest(@"A syncHandle() whose data flush fails returns E_WRITE_REJECTED and leaves the entry as it was; the handle stays dirty, a later syncHandle() puts the bytes and the entry on the card, and the close reports the failed sync (raw)", F_SYNCFD, WRITE_DATA, FALSE)
+    syncFailTest(@"A syncHandle() whose entry write fails returns E_WRITE_REJECTED and leaves the entry as it was; a later syncHandle() writes the entry it owes, with the bytes and the chain on the card (raw)", F_SYNCDR, WRITE_ENTRY, FALSE)
+    syncFailTest(@"A syncAllHandles() whose data flush fails returns the first failure, E_WRITE_REJECTED, and leaves the entry as it was; the handle stays dirty, a later syncAllHandles() lands the bytes and the entry, and the close reports the failed sync (raw)", F_SYNCAF, WRITE_DATA, TRUE)
+    syncFailTest(@"A syncHandle() whose read of the entry's sector fails returns that read's error, E_CRC_ERROR, and leaves the entry as it was; the handle stays dirty, a later syncHandle() lands the bytes and the entry, and the close reports the failed sync (raw)", F_SYNCRD, READ_ENTRY, FALSE)
     failedCloseTest()
-    closeEntryFailTest()
+    closeEntryFailTest(@"A close whose entry write fails returns E_WRITE_REJECTED and keeps the handle open, with the entry not written; a second close after the fault clears returns SUCCESS, releases the handle, and puts the entry on the card over the bytes (raw)", F_FCLOSE2, FALSE)
+    closeEntryFailTest(@"A close whose read of the entry's sector fails returns that read's error, E_CRC_ERROR, and keeps the handle open, entry not written; a second close after the fault clears returns SUCCESS, releases the handle and puts the entry on the card (raw)", F_FCLOSE3, TRUE)
 
 PRI limitGroup()
 ' The MAX_FILE_SIZE cap, the reserved bits of the cells an allocation takes, and the idle flush.
@@ -3645,6 +4111,88 @@ PRI stepTests() | pName, pSfn, saltA, saltB, cBytes, writerA, writerB, accepted,
     judgeAndScore(F_STEPA, cBytes + STEP_ASK, clustersFor(cBytes + STEP_ASK), 1, 1)
     utils.showSubTestResults()
 
+PRI contigPastTest() | pName, pSfn, salt, cBytes, handle, accepted, status, entSec, entOfs, clus, length, bFixture, partial, whyPartial, refused, whyRefused, closeStatus
+' A write past the one cluster createFileContiguous() reserved. The file is created, written to
+' EXHAUST_ROOM bytes short of the end of its cluster and synced, and its entry and its one-cluster
+' chain are confirmed raw. A write of EXHAUST_ASK bytes then crosses the reservation's end: it
+' accepts the bytes that fit and returns that partial count, and handleError() reports
+' E_NO_CONTIGUOUS_SPACE. A write of one byte at the end returns E_NO_CONTIGUOUS_SPACE and accepts
+' nothing. The close reports the first of them. No cluster is taken: the file holds exactly the
+' reservation's bytes and nothing else on the card changed.
+'
+' @local pName - The file's name
+' @local pSfn - Its 11-byte stored name
+' @local salt - Its pattern salt
+' @local cBytes - Bytes in one cluster
+' @local handle - createFileContiguous()'s handle
+' @local accepted - Bytes the fixture's writes accepted
+' @local status - A step's status
+' @local entSec - The entry's sector
+' @local entOfs - Its offset
+' @local clus - The file's first cluster
+' @local length - Clusters in its chain
+' @local bFixture - The fixture is on the card as written
+' @local partial - The write that crosses the end: its answer
+' @local whyPartial - handleError() after it
+' @local refused - The write of one byte at the end: its answer
+' @local whyRefused - handleError() after it
+' @local closeStatus - closeFileHandle()'s status
+
+    pName, pSfn := fileName(F_CONTIG)
+    salt := saltOf(F_CONTIG)
+    cBytes := map.clusterBytes()
+    bFixture := FALSE
+    clus := 0
+    handle := sd.createFileContiguous(pName, CONTIG_SIZE)
+    if handle >= 0
+        accepted := writeCalls(handle, salt, 0, cBytes - EXHAUST_ROOM, WR_BUF_BYTES, 0)
+        status := sd.syncHandle(handle)
+        if accepted == cBytes - EXHAUST_ROOM AND status == sd.SUCCESS
+            status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, pSfn)
+            if status == sd.SUCCESS
+                if map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+                    clus := map.entryCluster(@entBuf)
+                    if map.isDataCluster(clus) AND map.entrySize(@entBuf) == cBytes - EXHAUST_ROOM
+                        length, _, status := map.chainWalk(clus, 0, map.CHECK_FAT2)
+                        bFixture := status == sd.SUCCESS AND length == 1
+    ifnot utils.requireSetup(bFixture, @"SETUP: FWCONTIG.BIN created by createFileContiguous() for one cluster, written to 100 bytes short of its end and synced with its handle open, its entry and its one-cluster chain confirmed (raw)")
+        closeIfOpen(handle)
+        return
+    ifnot prepareOrFail(0, entSec, clus)
+        closeIfOpen(handle)
+        return
+
+    map.patternFill(@wrBuf, EXHAUST_ASK, salt, cBytes - EXHAUST_ROOM)
+    callBegin()
+    partial := sd.writeHandle(handle, @wrBuf, EXHAUST_ASK)
+    callEnd()
+    callBegin()
+    whyPartial := sd.handleError(handle)
+    callEnd()
+    callBegin()
+    refused := sd.writeHandle(handle, @wrBuf, 1)
+    callEnd()
+    callBegin()
+    whyRefused := sd.handleError(handle)
+    callEnd()
+    callBegin()
+    closeStatus := sd.closeFileHandle(handle)
+    callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        return
+
+    utils.startTest(@"A write past a createFileContiguous() reservation returns the bytes that fit, handleError() E_NO_CONTIGUOUS_SPACE, and a write at its end returns E_NO_CONTIGUOUS_SPACE; no cluster is taken and the close reports it (raw)")
+    utils.setCheckCountPerTest(6 + COMMON_CHECKS)
+    utils.evaluateSubValue(partial, @"writeHandle() of 300 bytes with 100 left in the reserved cluster", EXHAUST_ROOM)
+    utils.evaluateSubValue(whyPartial, @"handleError() after it", sd.E_NO_CONTIGUOUS_SPACE)
+    utils.evaluateSubValue(refused, @"writeHandle() of one byte at the end of the reserved cluster", sd.E_NO_CONTIGUOUS_SPACE)
+    utils.evaluateSubValue(whyRefused, @"handleError() after it", sd.E_NO_CONTIGUOUS_SPACE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the refused write's error is reported", sd.E_NO_CONTIGUOUS_SPACE)
+    scoreFsiProbe(@"FSInfo sector unchanged by the close (raw)")
+    judgeAndScore(F_CONTIG, cBytes, 1, 0, 0)
+    utils.showSubTestResults()
+
 PRI partialTest() | pName, pSfn, salt, handle, status, entSec, entOfs, first, partial, injected, why, preSize, preClus, rest, closeStatus, after
 ' A write whose sector flush fails after it has counted bytes. The first write leaves 100 bytes
 ' of sector 0 in the handle's buffer; the second, of 512, fills that sector with 412 more and
@@ -3821,18 +4369,21 @@ PRI failedCloseTest() | pName, pSfn, salt, handle, status, entSec, entOfs, accep
     judgeAndScore(F_FCLOSE, FCLOSE_BYTES, clustersFor(FCLOSE_BYTES), clustersFor(FCLOSE_BYTES), clustersFor(FCLOSE_BYTES))
     utils.showSubTestResults()
 
-PRI syncFailTest(pTitle, fileIdx, failIndex) | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, syncStatus, injected, preSize, preClus, retryStatus, closeStatus
-' A syncHandle() whose sector write number failIndex fails: WRITE_DATA fails the flush of the
-' handle's dirty data sector, WRITE_ENTRY the entry's write after the data has landed. Either
-' way the sync returns the write's error and the entry is left as it was (raw: cluster 0, size
-' 0), and the handle owes what it could not write, so a later syncHandle() puts the bytes, the
-' chain and the entry on the card, judged at once with the handle still open. Either way the
-' close then returns that first failure although the later sync landed everything, and releases
-' the handle.
+PRI syncFailTest(pTitle, fileIdx, failIndex, bAll) | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, syncStatus, injected, preSize, preClus, retryStatus, closeStatus, expectErr, pSyncLabel, pRetryLabel
+' A syncHandle() (or, with bAll, a syncAllHandles()) that meets a card failure: WRITE_DATA fails
+' the flush of the handle's dirty data sector, WRITE_ENTRY the entry's write after the data has
+' landed, READ_ENTRY the read of the entry's sector after the data has landed (every read of it
+' fails, the driver's caches dropped first so that the read reaches the card). Either way the
+' sync returns the failure's error (the first failure, for syncAllHandles()) and the entry is
+' left as it was (raw: cluster 0, size 0), and the handle owes what it could not write, so a
+' later sync puts the bytes, the chain and the entry on the card, judged at once with the handle
+' still open. Either way the close then returns that first failure although the later sync
+' landed everything, and releases the handle.
 '
 ' @param pTitle - The test's title
 ' @param fileIdx - The file (fileName())
-' @param failIndex - WRITE_DATA or WRITE_ENTRY
+' @param failIndex - WRITE_DATA, WRITE_ENTRY or READ_ENTRY
+' @param bAll - TRUE to sync with syncAllHandles(), FALSE with syncHandle()
 ' @local pName - The file's name
 ' @local pSfn - Its 11-byte stored name
 ' @local salt - Its pattern salt
@@ -3842,16 +4393,28 @@ PRI syncFailTest(pTitle, fileIdx, failIndex) | pName, pSfn, salt, newClus, handl
 ' @local entSec - The entry's sector
 ' @local entOfs - Its offset
 ' @local accepted - Bytes writeHandle() accepted
-' @local syncStatus - The failing syncHandle()'s status
+' @local syncStatus - The failing sync's status
 ' @local injected - Failures injected during it
 ' @local preSize - DIR_FileSize after it
 ' @local preClus - DIR_FstClusHI/LO after it
-' @local retryStatus - The later syncHandle()'s status
+' @local retryStatus - The later sync's status
 ' @local closeStatus - closeFileHandle()'s status
+' @local expectErr - The error the failing sync and the close return
+' @local pSyncLabel - The failing sync's sub-check label
+' @local pRetryLabel - The later sync's sub-check label
 
     pName, pSfn := fileName(fileIdx)
     salt := saltOf(fileIdx)
     newClus := clustersFor(FAIL_BYTES)
+    expectErr := sd.E_WRITE_REJECTED
+    pSyncLabel := @"syncHandle() with the sector write failing"
+    pRetryLabel := @"the later syncHandle()"
+    if bAll
+        pSyncLabel := @"syncAllHandles() with the sector write failing"
+        pRetryLabel := @"the later syncAllHandles()"
+    if failIndex == READ_ENTRY
+        expectErr := sd.E_CRC_ERROR
+        pSyncLabel := @"syncHandle() with the read of the entry's sector failing"
     ifnot prepareOrFail(newClus, -1, 0)
         return
     accepted := 0
@@ -3869,11 +4432,22 @@ PRI syncFailTest(pTitle, fileIdx, failIndex) | pName, pSfn, salt, newClus, handl
         callEnd()
         accepted := writeCalls(handle, salt, 0, FAIL_BYTES, FAIL_BYTES, 0)
         sd.clearTestErrors()
-        sd.setTestFailWriteAfter(failIndex)
+        if failIndex == READ_ENTRY
+            callBegin()
+            sd.setTestInvalidateCaches()
+            callEnd()
+            sd.setTestFailSector(entSec, sd.TF_READ | sd.TF_STICKY)
+        else
+            sd.setTestFailWriteAfter(failIndex)
         callBegin()
-        syncStatus := sd.syncHandle(handle)
+        if bAll
+            syncStatus := sd.syncAllHandles()
+        else
+            syncStatus := sd.syncHandle(handle)
         callEnd()
         injected := sd.getTestErrorCount()
+        if failIndex == READ_ENTRY
+            sd.setTestFailSector(-1, sd.TF_OFF)
         sd.clearTestErrors()
         if status == sd.SUCCESS
             callBegin()
@@ -3882,7 +4456,10 @@ PRI syncFailTest(pTitle, fileIdx, failIndex) | pName, pSfn, salt, newClus, handl
                 preClus := map.entryCluster(@entBuf)
             callEnd()
         callBegin()
-        retryStatus := sd.syncHandle(handle)
+        if bAll
+            retryStatus := sd.syncAllHandles()
+        else
+            retryStatus := sd.syncHandle(handle)
         callEnd()
     probeFsInfo()
     ifnot idleHeld()
@@ -3893,23 +4470,31 @@ PRI syncFailTest(pTitle, fileIdx, failIndex) | pName, pSfn, salt, newClus, handl
     utils.setCheckCountPerTest(9 + COMMON_CHECKS)
     utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
     utils.evaluateSubValue(accepted, @"bytes writeHandle() accepted", FAIL_BYTES)
-    utils.evaluateSubValue(syncStatus, @"syncHandle() with the sector write failing", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(injected, @"injected failures", 1)
+    utils.evaluateSubValue(syncStatus, pSyncLabel, expectErr)
+    if failIndex == READ_ENTRY
+        utils.evaluateSubBool(injected > 0, @"the armed read failure fired", TRUE)
+    else
+        utils.evaluateSubValue(injected, @"injected failures", 1)
     utils.evaluateSubBool(preSize == 0 AND preClus == 0, @"after it, the entry still names cluster 0 and size 0 (raw)", TRUE)
-    utils.evaluateSubValue(retryStatus, @"the later syncHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(retryStatus, pRetryLabel, sd.SUCCESS)
     scoreFsiProbe(@"FSInfo sector unchanged by the syncs (raw)")
     judgeAndScore(fileIdx, FAIL_BYTES, newClus, newClus, newClus)
     closeStatus := sd.closeFileHandle(handle)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the failed sync's error is reported, though a later sync landed everything", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the failed sync's error is reported, though a later sync landed everything", expectErr)
     utils.evaluateSubValue(sd.handleError(handle), @"handleError() after the close: the handle is released", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
     reportShortWrite()
 
-PRI closeEntryFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, closeStatus, injected, kept, preSize, preClus, retryStatus, after
-' A close whose entry write fails, after the data sector has landed, keeps the handle open, so a
-' second close can write the entry once the fault has cleared. setTestFailWriteAfter(2) fails
-' the close's second sector write, the entry's, before it reaches the card.
+PRI closeEntryFailTest(pTitle, fileIdx, bRead) | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, closeStatus, injected, kept, preSize, preClus, retryStatus, after, expectErr
+' A close whose entry write fails (or, with bRead, whose read of the entry's sector fails), after
+' the data sector has landed, keeps the handle open, so a second close can write the entry once
+' the fault has cleared. setTestFailWriteAfter(2) fails the close's second sector write, the
+' entry's, before it reaches the card; with bRead every read of the entry's sector fails, the
+' driver's caches dropped first so that the read reaches the card.
 '
+' @param pTitle - The test's title
+' @param fileIdx - The file (fileName())
+' @param bRead - TRUE to fail the read of the entry's sector, FALSE to fail the entry's write
 ' @local pName - The file's name
 ' @local pSfn - Its 11-byte stored name
 ' @local salt - Its pattern salt
@@ -3926,10 +4511,14 @@ PRI closeEntryFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, e
 ' @local preClus - DIR_FstClusHI/LO after it
 ' @local retryStatus - The second close's status
 ' @local after - handleError() after the second close
+' @local expectErr - The error the failed close returns
 
-    pName, pSfn := fileName(F_FCLOSE2)
-    salt := saltOf(F_FCLOSE2)
+    pName, pSfn := fileName(fileIdx)
+    salt := saltOf(fileIdx)
     newClus := clustersFor(FAIL_BYTES)
+    expectErr := sd.E_WRITE_REJECTED
+    if bRead
+        expectErr := sd.E_CRC_ERROR
     ifnot prepareOrFail(newClus, -1, 0)
         return
     accepted := 0
@@ -3949,11 +4538,19 @@ PRI closeEntryFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, e
         callEnd()
         accepted := writeCalls(handle, salt, 0, FAIL_BYTES, FAIL_BYTES, 0)
         sd.clearTestErrors()
-        sd.setTestFailWriteAfter(WRITE_ENTRY)
+        if bRead
+            callBegin()
+            sd.setTestInvalidateCaches()
+            callEnd()
+            sd.setTestFailSector(entSec, sd.TF_READ | sd.TF_STICKY)
+        else
+            sd.setTestFailWriteAfter(WRITE_ENTRY)
         callBegin()
         closeStatus := sd.closeFileHandle(handle)
         callEnd()
         injected := sd.getTestErrorCount()
+        if bRead
+            sd.setTestFailSector(-1, sd.TF_OFF)
         sd.clearTestErrors()
         kept := sd.handleError(handle)
         if status == sd.SUCCESS
@@ -3971,18 +4568,21 @@ PRI closeEntryFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, e
         closeIfOpen(handle)
         return
 
-    utils.startTest(@"A close whose entry write fails returns E_WRITE_REJECTED and keeps the handle open, with the entry not written; a second close after the fault clears returns SUCCESS, releases the handle, and puts the entry on the card over the bytes (raw)")
+    utils.startTest(pTitle)
     utils.setCheckCountPerTest(9 + COMMON_CHECKS)
     utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
     utils.evaluateSubValue(accepted, @"bytes written before the close", FAIL_BYTES)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle() with the entry write failing", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(injected, @"injected failures", 1)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle() with the entry's write or read failing", expectErr)
+    if bRead
+        utils.evaluateSubBool(injected > 0, @"the armed read failure fired", TRUE)
+    else
+        utils.evaluateSubValue(injected, @"injected failures", 1)
     utils.evaluateSubValue(kept, @"handleError() after it: the handle still answers, with the last write's outcome", sd.SUCCESS)
     utils.evaluateSubBool(preSize == 0 AND preClus == 0, @"after it, the entry still names cluster 0 and size 0 (raw)", TRUE)
     utils.evaluateSubValue(retryStatus, @"the second closeFileHandle()", sd.SUCCESS)
     utils.evaluateSubValue(after, @"handleError() after it: released", sd.E_INVALID_HANDLE)
     scoreFsiProbe(@"FSInfo sector unchanged by the closes (raw)")
-    judgeAndScore(F_FCLOSE2, FAIL_BYTES, newClus, newClus, newClus)
+    judgeAndScore(fileIdx, FAIL_BYTES, newClus, newClus, newClus)
     utils.showSubTestResults()
 
 PRI capTests() | bFixture, entSec, entOfs, clus, pWhy, bFree, status, bSaved, bPlanted, caseIdx, bRestored
@@ -4323,6 +4923,7 @@ PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, hand
             callBegin()
             why := sd.handleError(handle)
             callEnd()
+        map.patternFill(@wrBuf, 1, salt, sd.MAX_FILE_SIZE)
         callBegin()
         atCap := sd.writeHandle(handle, @wrBuf, 1)
         callEnd()
@@ -4666,14 +5267,15 @@ PRI idleFlushTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs
     utils.showSubTestResults()
     reportShortWrite()
 
-PRI idleFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, idleBefore, flushError, injected, retryStatus
+PRI idleFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs, accepted, idleBefore, flushError, injected, retryStatus, closeStatus
 ' The idle flush meets a failing sector write: a create and a write of 100 bytes, then
 ' setTestFailWriteAfter(1) arms the next sector write, the idle flush's own write of the dirty
 ' data sector, and IDLE_WAIT_MS pass with no driver call. lastFlushError() then reports that
 ' failure, and the handle, left dirty, is synced by a later syncHandle(): the bytes, the chain
-' and the entry are on the card, judged at once with the handle still open. The wait is the one
-' gap the idle-gap bound does not cover, by design. lastFlushError() is cleared after it is read,
-' the failure being this test's own; the close after the verdict is clean-up.
+' and the entry are on the card, judged at once with the handle still open. The close after the
+' verdict returns the idle flush's failure, latched on the handle. The wait is the one gap the
+' idle-gap bound does not cover, by design. lastFlushError() is cleared after it is read, the
+' failure being this test's own.
 '
 ' @local pName - The file's name
 ' @local pSfn - Its 11-byte stored name
@@ -4688,6 +5290,7 @@ PRI idleFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs,
 ' @local flushError - lastFlushError() after the wait
 ' @local injected - Failures injected during it
 ' @local retryStatus - The later syncHandle()'s status
+' @local closeStatus - closeFileHandle()'s status
 
     pName, pSfn := fileName(F_AFAIL)
     salt := saltOf(F_AFAIL)
@@ -4699,6 +5302,7 @@ PRI idleFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs,
     flushError := sd.SUCCESS
     injected := -1
     retryStatus := sd.E_INVALID_HANDLE
+    closeStatus := sd.E_INVALID_HANDLE
     callBegin()
     handle := sd.createFileNew(pName)
     callEnd()
@@ -4725,18 +5329,19 @@ PRI idleFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, entOfs,
         return
 
     utils.startTest(@"An idle flush whose sector write fails is reported by lastFlushError() with that write's error, E_WRITE_REJECTED; the handle stays dirty, and a later syncHandle() puts the bytes, the chain and the entry on the card (raw)")
-    utils.setCheckCountPerTest(5 + COMMON_CHECKS)
+    utils.setCheckCountPerTest(6 + COMMON_CHECKS)
     utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
     utils.evaluateSubValue(accepted, @"bytes writeHandle() accepted", FAIL_BYTES)
     utils.evaluateSubValue(flushError, @"lastFlushError() after the idle period", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(injected, @"injected failures", 1)
     utils.evaluateSubValue(retryStatus, @"the later syncHandle()", sd.SUCCESS)
     judgeAndScore(F_AFAIL, FAIL_BYTES, newClus, newClus, newClus)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the idle flush's failure is reported, though a later sync landed everything", sd.E_WRITE_REJECTED)
     utils.showSubTestResults()
-    closeIfOpen(handle)
     reportShortWrite()
 
-PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting, zeroAnswer, status, fsiDiff, bCut, idleBefore, abortError, freeAfter, fsiStatus, laterError, closeStatus
+PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting, status, fsiDiff, bCut, idleBefore, abortError, freeAfter, fsiStatus, laterError, closeStatus
 ' An idle flush cut short by an arriving command is not a failure. A create and a write of 100
 ' bytes leave the handle dirty; the sector-write count is reset, and this cog, making no driver
 ' call, watches it (getTestWriteCallCount(), a read of the driver's counter that sends no
@@ -4755,7 +5360,6 @@ PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting,
 ' @local accepted - Bytes writeHandle() accepted
 ' @local started - When the watch began
 ' @local bWriting - The idle flush's first write was seen
-' @local zeroAnswer - The writeHandle() sent into the flush
 ' @local status - A step's status
 ' @local fsiDiff - The FSInfo sector's first changed byte at once after it, -1 for none
 ' @local bCut - The flush was cut short: FSInfo as found at once after the command
@@ -4775,7 +5379,6 @@ PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting,
     accepted := 0
     bWriting := FALSE
     bCut := FALSE
-    zeroAnswer := sd.E_INVALID_HANDLE
     abortError := sd.E_INVALID_HANDLE
     laterError := sd.E_INVALID_HANDLE
     freeAfter := -1
@@ -4791,7 +5394,7 @@ PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting,
         started := getms()
         repeat until bWriting OR getms() - started > IDLE_WAIT_MS
             bWriting := sd.getTestWriteCallCount() > 0
-        zeroAnswer := sd.writeHandle(handle, @wrBuf, 0)
+        sd.writeHandle(handle, @wrBuf, 0)           ' the command that arrives while the flush runs: its answer is not the point
         fsiDiff, status := map.sectorSameExcept(map.fsInfoSector(), @fsiBefore, 0, 0)
         bCut := bWriting AND status == sd.SUCCESS AND fsiDiff == -1
         abortError := sd.lastFlushError()
@@ -4804,7 +5407,6 @@ PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting,
         closeStatus := sd.closeFileHandle(handle)
         callEnd()
     ifnot utils.requireSetup(bCut, @"SETUP: the idle flush's first sector write was seen, and the command sent then cut the flush short before its FSInfo update (FSInfo read raw at once, as found)")
-        closeIfOpen(handle)
         return
     ifnot idleHeld()
         return
@@ -4820,170 +5422,6 @@ PRI idleAbortTest() | pName, salt, newClus, handle, accepted, started, bWriting,
     judgeAndScore(F_ABORT, FAIL_BYTES, newClus, newClus, newClus)
     utils.showSubTestResults()
     reportShortWrite()
-
-PRI poolTest() | status, exSec, exOfs, exClus, exSec2, exOfs2, stale, staleClosed, idx, pName, pSfn, nOpened, fullCreate, fullOpen, staleWrite, staleSync, staleClose, nClosed, nEmpty, bNoExtra, u0, u1, st0, st1, slotDiff, nAllow, snapStatus, snapCount, snapFirst, bSynced, freeFsi, hintFsi, handles[POOL_FILES], secs[POOL_FILES], ofss[POOL_FILES]
-' The handle pool, filled from this one cog with no other handle open, judged raw. A create is
-' made and closed, so its handle is stale; then MAX_OPEN_FILES creates must each take a slot,
-' which says no refusal earlier in the suite kept one; one of them now holds the stale handle's
-' slot. With the pool full, createFileNew() and openFileWrite() each return E_TOO_MANY_FILES and
-' write nothing, and writeHandle(), syncHandle() and closeFileHandle() of the stale handle each
-' return E_INVALID_HANDLE. Every handle is then closed. The pool's files are empty entries,
-' cluster 0 and size 0; the refused create's name is absent, FWEXIST.BIN is as it was, no FAT
-' cell changed, every other root slot is as it was, no other sector changed, and FSInfo is as
-' found. The pool's files are deleted at the clean-up.
-'
-' @local status - The raw lookup's status
-' @local exSec - FWEXIST.BIN's entry's sector
-' @local exOfs - Its offset
-' @local exClus - Its first cluster
-' @local exSec2 - A pool file's entry's sector
-' @local exOfs2 - Its offset
-' @local stale - The handle closed before the pool is filled
-' @local staleClosed - Its create and close both succeeded
-' @local idx - A pool slot, or a pool file
-' @local pName - A pool file's name
-' @local pSfn - Its stored name
-' @local nOpened - Creates that took a slot, of MAX_OPEN_FILES
-' @local fullCreate - createFileNew() with the pool full
-' @local fullOpen - openFileWrite() of FWEXIST.BIN with the pool full
-' @local staleWrite - writeHandle() of the stale handle
-' @local staleSync - syncHandle() of it
-' @local staleClose - closeFileHandle() of it
-' @local nClosed - Pool handles closed with SUCCESS
-' @local nEmpty - Pool files on the card as one empty entry each
-' @local bNoExtra - The refused create's name is absent from the root
-' @local u0 - FAT1 cells changed
-' @local u1 - FAT2 cells changed
-' @local st0 - FAT1 compare's status
-' @local st1 - FAT2 compare's status
-' @local slotDiff - otherSlotsKept()'s answer
-' @local nAllow - Sectors in allowList
-' @local snapStatus - snapUnexpected()'s status
-' @local snapCount - Snapshot sectors changed outside the pool's entry sectors
-' @local snapFirst - The first of them
-' @local bSynced - After sync(), FSInfo's count and hint are as found
-' @local freeFsi - FSInfo's free count after the sync
-' @local hintFsi - Its next-free hint
-' @local handles - The pool's handles
-' @local secs - Each pool file's entry's sector, -1 when it was not found
-' @local ofss - Its offset
-
-    exClus := 0
-    status, exSec, exOfs := map.findEntry83(map.ROOT_DIR, @sfExist)
-    if status == sd.SUCCESS
-        status := map.readEntry(exSec, exOfs, @entBuf)
-    if status == sd.SUCCESS AND map.entrySize(@entBuf) == EXIST_BYTES
-        exClus := map.entryCluster(@entBuf)
-    ifnot utils.requireSetup(map.isDataCluster(exClus), @"SETUP: FWEXIST.BIN is on the card with 100 bytes and a data cluster (raw)")
-        return
-    ifnot prepareOrFail(0, -1, exClus)
-        return
-
-    nOpened := 0
-    nClosed := 0
-    map.patternFill(@wrBuf, SECTOR_BYTES, saltOf(F_POOLX), 0)
-    pName, _ := poolName(0)
-    callBegin()
-    stale := sd.createFileNew(pName)
-    callEnd()
-    staleClosed := FALSE
-    if stale >= 0
-        callBegin()
-        staleClosed := sd.closeFileHandle(stale) == sd.SUCCESS
-        callEnd()
-    repeat idx from 0 to sd.MAX_OPEN_FILES - 1
-        pName, _ := poolName(idx + 1)
-        callBegin()
-        handles[idx] := sd.createFileNew(pName)
-        callEnd()
-        if handles[idx] >= 0
-            nOpened++
-    callBegin()
-    fullCreate := sd.createFileNew(@nmPoolX)
-    callEnd()
-    callBegin()
-    fullOpen := sd.openFileWrite(@nmExist)
-    callEnd()
-    callBegin()
-    staleWrite := sd.writeHandle(stale, @wrBuf, SECTOR_BYTES)
-    callEnd()
-    callBegin()
-    staleSync := sd.syncHandle(stale)
-    callEnd()
-    callBegin()
-    staleClose := sd.closeFileHandle(stale)
-    callEnd()
-    repeat idx from 0 to sd.MAX_OPEN_FILES - 1
-        if handles[idx] >= 0
-            callBegin()
-            if sd.closeFileHandle(handles[idx]) == sd.SUCCESS
-                nClosed++
-            callEnd()
-    closeIfOpen(fullCreate)
-    closeIfOpen(fullOpen)
-
-    ' What the card holds now, read raw
-    callBegin()
-    nEmpty := 0
-    repeat idx from 0 to POOL_FILES - 1
-        _, pSfn := poolName(idx)
-        secs[idx] := -1
-        status, exSec2, exOfs2 := map.findEntry83(map.ROOT_DIR, pSfn)
-        if status == sd.SUCCESS
-            secs[idx] := exSec2
-            ofss[idx] := exOfs2
-            if map.readEntry(exSec2, exOfs2, @entBuf) == sd.SUCCESS
-                if map.entryAttr(@entBuf) == map.ATTR_ARCHIVE AND map.entryCluster(@entBuf) == 0 AND map.entrySize(@entBuf) == 0
-                    nEmpty++
-    bNoExtra := liveCount(@sfPoolX) == 0
-    u0, _, _, st0 := compareFat(0, 0, 0, 0, 0)
-    u1, _, _, st1 := compareFat(1, 0, 0, 0, 0)
-    slotDiff := otherSlotsKept(@secs, @ofss, POOL_FILES)
-    nAllow := 0
-    repeat idx from 0 to POOL_FILES - 1
-        if secs[idx] <> -1 AND NOT inList(@allowList, nAllow, secs[idx])
-            allowList[nAllow++] := secs[idx]
-    map.snapRecheck(@snapTab)
-    snapStatus, snapCount, snapFirst := map.snapUnexpected(@snapTab, @allowList, nAllow)
-    callEnd()
-    probeFsInfo()
-    ifnot idleHeld()
-        return
-    bSynced := sd.sync() == sd.SUCCESS
-    freeFsi, hintFsi, status := map.fsInfo()
-    bSynced := bSynced AND status == sd.SUCCESS AND freeFsi == fsiFreeBefore AND hintFsi == fsiHintBefore
-
-    utils.startTest(@"With no handle open every slot can be taken; a full pool refuses createFileNew() and openFileWrite() with E_TOO_MANY_FILES, writing nothing; a closed handle whose slot another open holds is still E_INVALID_HANDLE to the write calls (raw)")
-    utils.setCheckCountPerTest(15 + KEPT_CHECKS)
-    utils.evaluateSubBool(staleClosed, @"a create and its close, the handle then stale", TRUE)
-    utils.evaluateSubValue(nOpened, @"creates that took a slot, of MAX_OPEN_FILES", sd.MAX_OPEN_FILES)
-    utils.evaluateSubValue(fullCreate, @"createFileNew() with the pool full", sd.E_TOO_MANY_FILES)
-    utils.evaluateSubValue(fullOpen, @"openFileWrite() of FWEXIST.BIN with the pool full", sd.E_TOO_MANY_FILES)
-    utils.evaluateSubValue(staleWrite, @"writeHandle() of the stale handle, its slot reused", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(staleSync, @"syncHandle() of it", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(staleClose, @"closeFileHandle() of it", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(nClosed, @"pool handles closed with SUCCESS", sd.MAX_OPEN_FILES)
-    utils.evaluateSubValue(nEmpty, @"pool files on the card as one empty entry each, the archive bit alone (raw)", POOL_FILES)
-    utils.evaluateSubBool(bNoExtra, @"the refused create's name is absent from the root (raw)", TRUE)
-    scoreKept(exSec, exOfs, exClus, EXIST_BYTES, saltOf(F_EXIST))
-    utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed, in the FAT sectors compared (raw)", 0)
-    utils.evaluateSubValue(slotDiff, @"the root sectors the creates wrote: the first other slot changed (raw), -1 for none", -1)
-    utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapCount == 0, @"no other sector changed: the root directory, both boot records, the data window and FWEXIST.BIN's cluster (raw snapshot)", TRUE)
-    scoreFsiProbe(@"FSInfo sector unchanged (raw)")
-    utils.evaluateSubBool(bSynced, @"after sync(), FSInfo's free count and next-free hint are as found (raw)", TRUE)
-    utils.showSubTestResults()
-
-PRI poolName(idx) : pName, pSfn
-' A pool file's name and its 11-byte stored form: FWPOOL0.BIN, FWPOOL1.BIN and on.
-'
-' @param idx - 0 to POOL_FILES - 1
-' @returns pName - The name
-' @returns pSfn - The 11 bytes its entry holds
-
-    BYTE[@nmPool][POOL_DIGIT] := "0" + idx
-    BYTE[@sfPool][POOL_DIGIT] := "0" + idx
-    pName := @nmPool
-    pSfn := @sfPool
 
 PRI legalName(idx) : pName, pSfn
 ' A legal name and its 11-byte stored form.
@@ -5406,7 +5844,7 @@ PRI windowFree() : freeCount, status | idx, count
             quit
         freeCount += count
 
-PRI judgeAndScore(fileIdx, size, chainLen, winDelta, fsiDelta) | pName, pSfn, salt, bData, status, length, lastCell, nChain, bad, freeAfter, idx, u0, u1, outside, nAllow, freeFsi, hintFsi, bSynced, bHint, fault, faultClus, bChainOk, bDataOk, fatUnexpected, fatFirstBad, winFall, entDiff, snapStatus, snapUnexpected, snapFirst
+PRI judgeAndScore(fileIdx, size, chainLen, winDelta, fsiDelta) | pName, pSfn, salt, bData, status, length, lastCell, nChain, bad, freeAfter, idx, u0, u1, outside, nAllow, freeFsi, hintFsi, hintWant, bSynced, bHint, fault, faultClus, bChainOk, bDataOk, fatUnexpected, fatFirstBad, winFall, entDiff, snapStatus, snapUnexpected, snapFirst
 ' The common verdict on a file after the call under test, every reading raw, scored as
 ' COMMON_CHECKS sub-checks (COMMON_CHECKS_EMPTY for an empty file) of the open test; then a
 ' sync() and FSInfo. One TRIP line follows, pass or fail.
@@ -5433,6 +5871,7 @@ PRI judgeAndScore(fileIdx, size, chainLen, winDelta, fsiDelta) | pName, pSfn, sa
 ' @local nAllow - Sectors in allowList
 ' @local freeFsi - FSInfo's free count after the sync
 ' @local hintFsi - FSInfo's next-free hint after it
+' @local hintWant - The hint the allocation rule predicts: the cluster after the chain's last
 ' @local bSynced - sync() returned SUCCESS
 ' @local bHint - The next-free hint is what the call should have left
 ' @local fault - chainFault()'s code
@@ -5518,6 +5957,7 @@ PRI judgeAndScore(fileIdx, size, chainLen, winDelta, fsiDelta) | pName, pSfn, sa
     snapStatus, snapUnexpected, snapFirst := map.snapUnexpected(@snapTab, @allowList, nAllow)
 
     utils.evaluateSubValue(jEntryStatus, @"one live entry of the name in the root: the raw lookup's status", sd.SUCCESS)
+    utils.evaluateSubValue(liveCount(pSfn), @"live entries of the name in the root, counted (raw)", 1)
     if jAttrWant == 0
         utils.evaluateSubValueHex(jAttr, @"DIR_Attr: the archive bit and no other (raw)", map.ATTR_ARCHIVE)
     else
@@ -5537,17 +5977,22 @@ PRI judgeAndScore(fileIdx, size, chainLen, winDelta, fsiDelta) | pName, pSfn, sa
     utils.evaluateSubValue(entDiff, @"the entry's sector: the first byte changed outside the entry's slot (raw)", -1)
     utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapUnexpected == 0, @"no other sector changed: the root directory, both boot records and the data window (raw snapshot)", TRUE)
 
-    ' A call that takes a cluster moves the next-free hint on: to the cluster after the one it
-    ' took last, a cluster of the volume (allocateCluster() sets the hint to the cluster after
-    ' the one allocated, and to the first data cluster when that was the volume's last). One
-    ' that takes none leaves it as found.
+    ' A call that takes a cluster moves the next-free hint on to the cluster after the one it took
+    ' last, and to cluster 2 when that was the volume's last (the driver's rule for which cluster
+    ' an allocation takes, writeHandle()'s doc). The last cluster taken is the chain's last. One
+    ' that takes none leaves the hint as found.
     bSynced := sd.sync() == sd.SUCCESS
     freeFsi, hintFsi, status := map.fsInfo()
     if fsiDelta == 0
         bHint := hintFsi == fsiHintBefore
     else
-        bHint := map.isDataCluster(hintFsi)
-    utils.evaluateSubBool(bSynced AND status == sd.SUCCESS AND freeFsi == fsiFreeBefore - fsiDelta AND bHint, @"after sync(), FSInfo's free count is lower by the clusters taken, and its next-free hint names a data cluster, or is as found when none was taken (raw)", TRUE)
+        bHint := FALSE
+        if nChain > 0
+            hintWant := chainBuf[nChain - 1] + 1
+            if hintWant +> map.lastCluster()
+                hintWant := map.FIRST_DATA_CLUSTER
+            bHint := hintFsi == hintWant
+    utils.evaluateSubBool(bSynced AND status == sd.SUCCESS AND freeFsi == fsiFreeBefore - fsiDelta AND bHint, @"after sync(), FSInfo's free count is lower by the clusters taken, and its next-free hint is the cluster after the last one taken (cluster 2 after the volume's last), or as found when none was taken (raw)", TRUE)
 
     debug[utils.CH_DETAIL]("  TRIP ", zstr_(pName), ": size ", udec_(size), ", first cluster ", sdec_(jClus), ", chain ", udec_(nChain), " of ", udec_(map.clusterBytes()), "-byte clusters, longest call gap ", udec_(maxIdle), " ms, sectors changed outside the allowed ", sdec_(snapUnexpected), " (first ", sdec_(snapFirst), "), FAT cells ", sdec_(fatUnexpected), " (first ", sdec_(fatFirstBad), "), entry sector ", sdec_(entDiff), ", FSInfo free ", udec_(fsiFreeBefore), " -> ", udec_(freeFsi))
 
@@ -5824,8 +6269,7 @@ PRI saltOf(fileIdx) : salt
     salt := fileIdx + 1
 
 PRI fileName(fileIdx) : pName, pSfn
-' A file's name and its 11-byte stored form. A pool file's name is written into one buffer
-' (poolName()), so it holds until the next pool name is asked for.
+' A file's name and its 11-byte stored form.
 '
 ' @param fileIdx - F_EMPTY .. FILE_COUNT - 1
 ' @returns pName - The name
@@ -5970,17 +6414,27 @@ PRI fileName(fileIdx) : pName, pSfn
         F_ABORT:
             pName := @nmAbort
             pSfn := @sfAbort
-        F_POOLX:
-            pName := @nmPoolX
-            pSfn := @sfPoolX
         F_DIR:
             pName := @nmDir
             pSfn := @sfDir
         F_CYCLE:
             pName := @nmCycle
             pSfn := @sfCycle
-        F_POOL0..F_POOL0 + POOL_FILES - 1:
-            pName, pSfn := poolName(fileIdx - F_POOL0)
+        F_VIADD:
+            pName := @nmViaDD
+            pSfn := @sfViaDD
+        F_SYNCAF:
+            pName := @nmSyncAF
+            pSfn := @sfSyncAF
+        F_SYNCRD:
+            pName := @nmSyncRd
+            pSfn := @sfSyncRd
+        F_FCLOSE3:
+            pName := @nmFClose3
+            pSfn := @sfFClose3
+        F_CONTIG:
+            pName := @nmContig
+            pSfn := @sfContig
         other:
             pName := @nmPlant
             pSfn := @sfPlant
@@ -5990,30 +6444,40 @@ PRI badName(idx) : pName
 ' so each holds until the next is asked for.
 '
 ' @param idx - BAD_NOT_NAME .. BAD_CTL + BAD_CTL_COUNT - 1
-' @returns pName - From BAD_NOT_NAME: "..", ".", a leading dot, an empty last component, the empty name, ".." after the root's "/"; from BAD_LONG: nine characters before the dot, four after it, a second dot; from BAD_CHAR: each character of badChars; from BAD_CTL: a $01 byte, a $1F byte, a leading space
+' @returns pName - From BAD_NOT_NAME: ".." under FWDIR, ".", a leading dot, an empty last component under FWDIR, the empty name, "." under FWDIR; from BAD_LONG: nine characters before the dot, four after it, a second dot, nine characters and no dot, twelve before the dot in lower case, two trailing dots, two dots together; from BAD_CHAR: each character of badChars, then one in the extension; from BAD_CTL: a $01 byte, a $1F byte, a leading space
 
     case idx
         BAD_NOT_NAME:
-            pName := @".."
+            pName := @"FWDIR/.."
         BAD_NOT_NAME + 1:
             pName := @"."
         BAD_NOT_NAME + 2:
             pName := @".HID"
         BAD_NOT_NAME + 3:
-            pName := @"ABC/"
+            pName := @"FWDIR/"
         BAD_NOT_NAME + 4:
             pName := @nmEmptyName
         BAD_NOT_NAME + 5:
-            pName := @"/.."
+            pName := @"FWDIR/."
         BAD_LONG:
             pName := @nmBadLong
         BAD_LONG + 1:
             pName := @nmBadExt
         BAD_LONG + 2:
             pName := @nmBadDots
-        BAD_CHAR..BAD_CHAR + BAD_CHAR_COUNT - 1:
+        BAD_LONG + 3:
+            pName := @nmBadNine
+        BAD_LONG + 4:
+            pName := @nmBadLowLong
+        BAD_LONG + 5:
+            pName := @nmBadTrail
+        BAD_LONG + 6:
+            pName := @nmBadAdjacent
+        BAD_CHAR..BAD_CHAR + BAD_CHAR_LISTED - 1:
             BYTE[@nmBadChar][BAD_CHAR_POS] := badChars[idx - BAD_CHAR]
             pName := @nmBadChar
+        BAD_CHAR + BAD_CHAR_LISTED:
+            pName := @nmBadExtChar
         BAD_CTL:
             pName := @nmBadCtl01
         BAD_CTL + 1:
@@ -6022,10 +6486,10 @@ PRI badName(idx) : pName
             pName := @nmBadSpace
 
 PRI removeAll() : bOk | idx, pName, pSfn
-' Delete every one of the suite's files, and the legal names group 11 creates; a name already
-' absent counts as removed.
+' Delete every one of the suite's files, the legal names group 11 creates and the growth and
+' orphan-piece tests' directories; a name already absent counts as removed.
 '
-' @returns bOk - TRUE when every delete removed its file or found it absent, and no legal name is left
+' @returns bOk - TRUE when every delete removed its file or found it absent, no legal name is left, and the growth test's and the orphan-piece test's directories are gone
 ' @local idx - A file
 ' @local pName - Its name
 ' @local pSfn - Its stored name
@@ -6037,11 +6501,15 @@ PRI removeAll() : bOk | idx, pName, pSfn
             bOk := FALSE
     if removeLegal() <> LEGAL_COUNT
         bOk := FALSE
+    ifnot removeGrowDir()
+        bOk := FALSE
+    ifnot removeOrphDir()
+        bOk := FALSE
 
 PRI allAbsent() : bAbsent | idx, pName, pSfn, status
 ' Whether none of the suite's names is in the root, by raw lookups.
 '
-' @returns bAbsent - TRUE when every lookup reads the name absent
+' @returns bAbsent - TRUE when every lookup reads the name absent, the growth test's directory included
 ' @local idx - A file
 ' @local pName - Its name
 ' @local pSfn - Its stored name
@@ -6053,6 +6521,12 @@ PRI allAbsent() : bAbsent | idx, pName, pSfn, status
         status, _, _ := map.findEntry83(map.ROOT_DIR, pSfn)
         if status <> sd.E_FILE_NOT_FOUND
             bAbsent := FALSE
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfGrow)
+    if status <> sd.E_FILE_NOT_FOUND
+        bAbsent := FALSE
+    status, _, _ := map.findEntry83(map.ROOT_DIR, @sfOrph)
+    if status <> sd.E_FILE_NOT_FOUND
+        bAbsent := FALSE
 
 PRI gone(status) : bGone
 ' Whether a delete left its name absent.

@@ -1,0 +1,748 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_idle_worker_tests.spin2
+''   Purpose.... This object tests the idle worker: the driver's worker cog while no call is made.
+''               With no calls it sleeps, waking about once a second for its housekeeping and at
+''               the idle flush's deadline; a call made to the sleeping worker wakes it at once,
+''               at any phase of its sleep and in the narrow window between its queue test and its
+''               wait; a COGATN sent to its cog only wakes it early; and a card busy wait's
+''               deadline, armed before the closing rollover of an idle cog group and tested after
+''               it, does not expire early. The fixture file the first and the last of these make
+''               is created, written and synced with the file calls, and the statuses of those
+''               calls are setup here: they are the file-write suite's clauses, not this one's.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 23 NOV 2026
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_idle_worker_tests.spin2 -t 480
+''
+'' WHAT THE DRIVER DOCUMENTS OF THE IDLE WORKER, AND WHICH TEST ASSERTS EACH CLAUSE
+''
+''   Documented clause                                                              Test
+''   -----------------------------------------------------------------------------  ------------
+''   With no calls the worker sleeps and wakes about once a second (IDLE_WAKE_MS);
+''   a worker that polled would count millions of wakes                             2
+''   While a flush is owed the worker wakes at the idle flush's deadline
+''   (IDLE_FLUSH_MS after a command)                                                2
+''   A call made to the sleeping worker wakes it: served within the latency bound,
+''   at every phase of the sleep                                                    3
+''   An append that lands after the worker's queue test and before its wait is
+''   not lost: the flag stays set, the wait returns at once                         4
+''   A COGATN sent to the worker's cog only wakes it early: one wake, the worker
+''   sleeps again, the next call is served                                          5
+''   A card deadline is a lower-long difference: a busy wait armed before the
+''   closing rollover of an idle cog group (a worker in cogs 4-7) and tested after
+''   it does not expire early                                                       6
+''   Until its clock has settled the worker wakes once to run through the counter's
+''   first rollover                                                                 SD_RT_clock_start_tests (the clock's start)
+''   The clock follows a clkfreq change at the idle worker's next timed wake       a clock clause: not asserted here
+''   A stopped cog's state ends within about a second of an idle worker             SD_RT_cogcwd_tests
+''   A cog waiting inside a call has its attention flag consumed                    a cog-attention clause: tier 3, not asserted here
+''
+'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The clock settles first (up to
+'' one wrap and 2 s: 15.4 s). The wake rate and the flush wake: the 0.5 s for the create's flush,
+'' the 10 s of silence, up to 1.5 s for a wake, the 1 s after the write: 13 s. The wake latency:
+'' 20 rounds of about 1.3 s: 26 s. The lost wake-up: 3 s. The attention: 3 s. The deadline test:
+'' up to one wrap to see a rollover with cogs 4-7 stopped, then up to one wrap to the closing
+'' rollover (30 s on average, 85 s with its two retries), and then the settle of the restarted
+'' session (7 s on average, up to 16 s): 99 s. The sum is 15.4 + 13 + 26 + 3 + 3 + 99 = 159.4 s,
+'' 160 s; three times is 480 s, which is the limit. A clock below 320 MHz stretches the waits
+'' that count wraps.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. This suite's printing cogs are the
+     ' observer (cog 0) and the suite (cog 1); its helpers print nothing and the driver's worker
+     ' (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, moved off the bus monitor's SCK lane.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
+#endif
+
+     US_PER_MS            = cp.US_PER_MS
+     MS_PER_SECOND        = cp.MS_PER_SECOND
+
+     ' Helper stacks: the sampler, which holds cog 3 through the deadline test, and the parked cog
+     H0_STACK_LONGS       = 256                 ' every helper's stack is this long
+     HELPER_STACKS        = 2
+
+     ' The deadline test: a worker in group 4-7, a busy wait held across the group's closing rollover
+     GROUP_HIGH_FIRST     = 4                   ' the first cog of the group that holds no suite cog
+     DEADLINE_HOLD_MS     = 600                 ' the busy wait reads busy this long, under the 1 s ceiling
+     DEADLINE_LEAD_MS     = 300                 ' ... and is armed when the rollover is this far away, so it falls mid-hold
+     DEADLINE_TRIES       = 3                   ' a run that did not reproduce the stale group, or missed its arming window, is made again this often
+
+     ' The sleeping worker's tests
+     SLEEP_QUIET_MS       = 10_000              ' the silence of the wake-rate test
+     WAKES_MIN            = 8                   ' wakes in it, at least (one a second, less the first partial second)
+     WAKES_MAX            = 13                  ' ... and at most (the straddle and the slack)
+     FLUSH_WAKE_MIN_MS    = 190                 ' after a write, the flush deadline's wake comes between these (the deadline, 200 ms, is counted from the worker's completion, a little before the write returned) ...
+     FLUSH_WAKE_MAX_MS    = 260                 ' ... after the write returned
+     LATENCY_ROUNDS       = 20                  ' wake-latency rounds
+     LATENCY_LIMIT_MS     = 20                  ' each round trip is under this (the debugger's lock can hold a dispatch's trace line)
+     GAP_HOLD_MS          = 50                  ' the lost-wake-up gap
+     GAP_WAIT_MS          = 1_500               ' the gap is armed within IDLE_WAKE_MS and this
+     ATTN_WAIT_MS         = 50                  ' the worker has answered a COGATN within this
+     ATTN_WAKES_MAX       = 2                   ' ... with at most this many wakes (the attention's, and a timed one that fell in the window)
+
+' Enable all features for testing
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cp    : "isp_rt_clockprobe"
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+
+DAT
+
+fixName         BYTE    "IDLEWRK.TXT", 0        ' the fixture file of the tests that need a handle to write to
+fixContent      BYTE    "Idle worker test data", 0
+cidBuf          BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
+cidBuf_guard    BYTE    0[16]
+                ALIGNL
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests, none of which depends on the card.
+  ' A test added to or removed from the suite, or a check added to or removed from one of them,
+  ' changes the run's count and fails the run until the number here is counted again.
+  ' The checks add up to 26, counted test by test (tests numbered as a run opens them): 2 the
+  ' wake rate and the flush wake 5, 3 the wake latency 4, 4 the lost wake-up 4, 5 the attention
+  ' 5, 6 the deadline across a group's close 6, 7 the closing unmount() and stop() 2:
+  ' 5+4+4+5+6+2 = 26. Test 1 is scored by its one evaluateSingleValue() (declareScores()).
+  EXPECT_TESTS         = 7
+  EXPECT_FIXED_CHECKS  = 26
+
+DAT { suite declaration }
+
+' No test of this suite depends on the card or the run: the list is empty.
+                ALIGNL
+cardDependentTests LONG 0
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { the helper cogs }
+
+' The helper stacks are laid out by prepWorkerStacks(): HELPER_STACKS stacks of H0_STACK_LONGS
+' longs, each followed by its guard long. The sampler's is the first, the parked cog's the second.
+    h0_stack        LONG    0[HELPER_STACKS * (H0_STACK_LONGS + 1)]
+
+    rnd_state       LONG    $2545_F491                      ' the wake-latency rounds' pseudo-random phases
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather than
+'' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD hardware.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+    utils.reportWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body still tells the observer the suite finished.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, with no driver running and for the
+' stop that ran, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone just before stop(). The cog is read immediately before stop(), and no expectation is taken
+' from a status under test. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+
+    cp.stopSampler()
+    suite_done := 1
+
+
+PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
+' The write gate, run once the worker runs and before the first write: read the card's CID raw,
+' refuse a card that must never be written, then state what the card table knows of the card.
+' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
+' written; a correctly read card the table does not know may be written.
+'
+' @returns bOk - TRUE when the card may be written
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has, lacks := cards.needsMasks(cardIdx)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
+
+PRI runTests() | status
+'' Main entry point -- runs the idle worker tests.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Idle Worker Tests")
+    debug("==============================================")
+    debug(" ")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+        debug("ERROR: Could not mount SD card - aborting idle worker tests!")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ifnot cardMayBeWritten()
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP: the idle worker sleeps
+    ' ----------------------------------
+    utils.startTestGroup(@"The idle worker sleeps")
+    testWorkerSleeps()
+    testWakeLatency()
+    testNoLostWakeup()
+    testAttentionOnlyWakesEarly()
+
+    ' ----------------------------------
+    ' TEST GROUP: a card deadline across the closing rollover of an idle cog group (real silicon)
+    ' ----------------------------------
+    utils.startTestGroup(@"Card deadlines are lower-long differences: a worker in cogs 4-7")
+    testDeadlineAcrossGroupClose()
+
+    debug(" ")
+    debug("* Idle Worker Tests Complete")
+
+
+' ═══════════════════════════════════════════════════════════════════════════
+' TEST METHODS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten, closeStatus, deleteStatus, staleStatus
+' The idle worker sleeps. After the clock has settled and the last call's flush has run, no
+' call is made for SLEEP_QUIET_MS: the worker wakes about once a second (WAKES_MIN to
+' WAKES_MAX wakes; the upper bound is also the detector for an attention flag set by anything
+' but an append). Then, just after a wake, a byte is written to an open handle: the next wake
+' comes FLUSH_WAKE_MIN_MS to FLUSH_WAKE_MAX_MS after the write returned (the idle flush's own
+' deadline), and within a second the count has advanced by at most 3.
+'
+' A worker that polled would count millions of wakes. One whose sleep ignored the flush
+' deadline would wake for the flush only at its next timed duty, about a second after the write.
+'
+' The file calls (create, write, close, delete) are the fixture of the flush deadline: their
+' statuses are setup, scored after the checks.
+'
+' @local bSettled - The clock was settled before the test began
+' @local handle - The open file's handle
+' @local w0 - Wakes at the start of the silence
+' @local w1 - ... and at its end
+' @local wakes - Wakes in the silence
+' @local tWrite - GETCT() when the write returned
+' @local wk0 - Wakes at that instant
+' @local wk1 - Wakes a second later
+' @local dtUs - Microseconds from the write's return to the next wake
+' @local wakes1s - Wakes in the second after the write
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local bWritten - The byte was accepted
+' @local closeStatus - closeFileHandle()'s status
+' @local deleteStatus - deleteFile()'s status for the fixture
+' @local staleStatus - deleteFile()'s status for a fixture an earlier run left
+
+    utils.startTest(@"The idle worker sleeps: about one wake a second with no calls, and the first wake after a write is the flush deadline's, 190 to 260 ms later")
+    utils.setCheckCountPerTest(5)
+    bSettled := cp.waitSettled()
+    staleStatus := sd.deleteFile(@fixName)
+    handle := sd.createFileNew(@fixName)
+    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 300)                ' the flush owed after the create has run
+    w0 := sd.debugWorkerWakes()
+    cp.waitSlicesMs(SLEEP_QUIET_MS)
+    w1 := sd.debugWorkerWakes()
+    wakes := w1 - w0
+    waitWakeAdvance(sd.IDLE_WAKE_MS + 500)              ' just after a wake: the next timed duty is about a second away
+    bWritten := (sd.writeHandle(handle, @fixContent, 1) == 1)
+    tWrite := GETCT()
+    wk0 := sd.debugWorkerWakes()
+    count := 0
+    tb := GETCT()
+    repeat until sd.debugWorkerWakes() <> wk0 OR count >= MS_PER_SECOND
+        if (GETCT() - tb) +>= clkfreq / 1000
+            tb += clkfreq / 1000
+            count++
+    dtUs := (GETCT() - tWrite) +/ (clkfreq / 1_000_000)
+    repeat while cp.msSince(tWrite) < MS_PER_SECOND
+    wk1 := sd.debugWorkerWakes()
+    wakes1s := wk1 - wk0
+    closeStatus := sd.closeFileHandle(handle)
+    deleteStatus := sd.deleteFile(@fixName)
+    debug[utils.CH_DETAIL]("  ", udec_(wakes), " wakes in ", udec_(SLEEP_QUIET_MS), " ms; after the write the next wake came ", udec_(dtUs), " us later, and ", udec_(wakes1s), " wakes in the second after it")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the silence", true)
+    utils.evaluateSubBool(wakes >= WAKES_MIN, @"the silence has at least 8 wakes", true)
+    utils.evaluateSubBool(wakes <= WAKES_MAX, @"the silence has at most 13 wakes", true)
+    utils.evaluateSubBool(dtUs +>= FLUSH_WAKE_MIN_MS * US_PER_MS AND dtUs +<= FLUSH_WAKE_MAX_MS * US_PER_MS, @"the first wake after the write is the flush deadline's, 190 to 260 ms later", true)
+    utils.evaluateSubBool(wakes1s <= 3, @"at most 3 wakes in the second after the write", true)
+    utils.showSubTestResults()
+    utils.requireSetup(staleStatus == sd.SUCCESS OR staleStatus == sd.E_FILE_NOT_FOUND, @"SETUP: remove a fixture file an earlier run left")
+    utils.requireSetup(handle >= 0, @"SETUP: create the fixture file")
+    utils.requireSetup(bWritten, @"SETUP: write a byte to the fixture file")
+    utils.requireSetup(closeStatus == sd.SUCCESS, @"SETUP: close the fixture file")
+    utils.requireSetup(deleteStatus == sd.SUCCESS, @"SETUP: delete the fixture file")
+
+PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status, result, t0
+' Wake latency. The clock has settled and the worker is synced and more than IDLE_FLUSH_MS
+' idle at the start of every round, so no straddle or flush deadline is pending and every wake is
+' a timed duty. LATENCY_ROUNDS times, at a pseudo-random phase of the worker's sleep (the round
+' waits for a wake to have just happened, then 0 to 900 ms more), a cheap call is made
+' (startTestHold(0), collected at once): each round trip is under LATENCY_LIMIT_MS, and the
+' longest is printed. The bound is 20 ms, not 2 ms, because the worker's dispatch writes a
+' debug line that can wait for the debugger's lock behind another cog's output; no other cog of
+' this suite prints during a round.
+'
+' An append without its wake would leave each call waiting for the worker's next timed wake,
+' 100 to 1000 ms after the call.
+'
+' @local bSettled - The clock was settled before the test began
+' @local roundNo - The round being made
+' @local tUs - A round trip, in microseconds
+' @local worstUs - The longest round trip
+' @local nOver - Rounds over the limit
+' @local delayMs - A round's delay after the wake
+' @local status - startTestHold()'s status
+' @local result - getResult()'s result
+' @local t0 - GETCT() before the call
+
+    utils.startTest(@"A call made to a sleeping worker is served within 20 ms: 20 rounds at random phases of its sleep")
+    utils.setCheckCountPerTest(4)
+    bSettled := cp.waitSettled()
+    repeat roundNo from 1 to LATENCY_ROUNDS
+        cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 100)            ' the flush the last call owed has run
+        waitWakeAdvance(sd.IDLE_WAKE_MS + 500)          ' a timed duty has just run
+        rnd_state := rnd_state * 1_103_515_245 + 12_345
+        delayMs := ((rnd_state >> 16) & $7FFF) // 901
+        cp.waitSlicesMs(delayMs)
+        t0 := GETCT()
+        status := sd.startTestHold(0)
+        result := sd.getResult()
+        tUs := (GETCT() - t0) +/ (clkfreq / 1_000_000)
+        if tUs +> worstUs
+            worstUs := tUs
+        if tUs +>= LATENCY_LIMIT_MS * US_PER_MS
+            nOver++
+        if status <> sd.PENDING OR result < 0
+            nOver++
+    debug[utils.CH_DETAIL]("  ", udec_(LATENCY_ROUNDS), " rounds; the longest round trip ", udec_(worstUs), " us; ", udec_(nOver), " over ", udec_(LATENCY_LIMIT_MS), " ms")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the rounds", true)
+    utils.evaluateSubValue(nOver, @"rounds over 20 ms (or refused)", 0)
+    utils.evaluateSubBool(worstUs > 0, @"the longest round trip was measured", true)
+    utils.evaluateSubBool(worstUs +< LATENCY_LIMIT_MS * US_PER_MS, @"the longest round trip is under 20 ms", true)
+    utils.showSubTestResults()
+
+PRI testNoLostWakeup() | bSettled, bArmed, tUs, status, result, t0
+' No lost wake-up. The clock is settled and the worker synced and idle. The gap hook pauses
+' the worker GAP_HOLD_MS between its queue test and its wait, on the next pass that has just run
+' its timed duties, so the wait after it has its full IDLE_WAKE_MS ahead of it. This cog waits for
+' TF_IDLE_GAP, then calls: the append lands inside the gap and its wake must not be lost. The
+' call returns within the gap and LATENCY_LIMIT_MS.
+'
+' An attention cleared just before the wait (a POLLATN() added there) loses the wake: the call
+' returns about IDLE_WAKE_MS - 50 ms later.
+'
+' @local bSettled - The clock was settled before the test began
+' @local bArmed - The gap was entered within GAP_WAIT_MS
+' @local tUs - The call's round trip, in microseconds
+' @local status - startTestHold()'s status
+' @local result - getResult()'s result
+' @local t0 - GETCT() before the call
+
+    utils.startTest(@"A call that lands between a sleeping worker's queue test and its wait is not lost: it returns within the gap and 20 ms")
+    utils.setCheckCountPerTest(4)
+    bSettled := cp.waitSettled()
+    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 100)                ' synced and idle: the flush the last call owed has run
+    sd.testIdleGapMs(GAP_HOLD_MS)
+    bArmed := waitFlag(sd.testFlagAddr(sd.TF_IDLE_GAP), sd.IDLE_WAKE_MS + GAP_WAIT_MS)
+    t0 := GETCT()
+    status := sd.startTestHold(0)
+    result := sd.getResult()
+    tUs := (GETCT() - t0) +/ (clkfreq / 1_000_000)
+    sd.testIdleGapMs(0)
+    debug[utils.CH_DETAIL]("  the gap was entered ", udec_(bArmed), "; the call made inside it returned after ", udec_(tUs), " us")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the gap", true)
+    utils.evaluateSubBool(bArmed, @"STAGING: the worker entered its idle gap", true)
+    utils.evaluateSubBool(status == sd.PENDING AND result >= 0, @"the call made inside the gap was accepted and answered", true)
+    utils.evaluateSubBool(tUs +< (GAP_HOLD_MS + LATENCY_LIMIT_MS) * US_PER_MS, @"it returned within the gap and 20 ms", true)
+    utils.showSubTestResults()
+
+PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, result
+' A COGATN sent to the worker's cog only wakes it early. The clock is settled and the worker
+' synced and idle, just after a timed duty, so its next timed wake is about a second away. A
+' COGATN to its cog, then ATTN_WAIT_MS of waiting: the worker has woken (the wake count has
+' advanced), has woken at most ATTN_WAKES_MAX times (it sleeps again; a worker that kept the
+' attention flag set would spin through millions), still runs, and serves the next call.
+'
+' A worker that took the attention for a request, or died on it, fails the last two; one that
+' ignored it fails the first.
+'
+' @local bSettled - The clock was settled before the test began
+' @local w0 - Wakes when the attention was sent
+' @local wakes - Wakes in ATTN_WAIT_MS after it
+' @local bRunning - The worker's cog still runs
+' @local status - startTestHold()'s status
+' @local result - getResult()'s result
+
+    utils.startTest(@"A COGATN sent to the idle worker's cog only wakes it early: it wakes, sleeps again, still runs, and serves the next call")
+    utils.setCheckCountPerTest(5)
+    bSettled := cp.waitSettled()
+    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 100)                ' synced and idle: the flush the last call owed has run
+    waitWakeAdvance(sd.IDLE_WAKE_MS + 500)              ' a timed duty has just run
+    w0 := sd.debugWorkerWakes()
+    COGATN(1 << utils.COG_WORKER)
+    cp.waitSlicesMs(ATTN_WAIT_MS)
+    wakes := sd.debugWorkerWakes() - w0
+    bRunning := cogchk(utils.COG_WORKER) <> 0
+    status := sd.startTestHold(0)
+    result := sd.getResult()
+    debug[utils.CH_DETAIL]("  ", udec_(wakes), " wakes in ", udec_(ATTN_WAIT_MS), " ms after the attention")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the attention", true)
+    utils.evaluateSubBool(wakes >= 1, @"the worker woke within 50 ms of the attention", true)
+    utils.evaluateSubBool(wakes <= ATTN_WAKES_MAX, @"it woke at most twice: it slept again", true)
+    utils.evaluateSubBool(bRunning, @"the worker's cog still runs", true)
+    utils.evaluateSubBool(status == sd.PENDING AND result >= 0, @"the next call was accepted and answered", true)
+    utils.showSubTestResults()
+
+PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUnsettled, workerCog, status, hi0, trueHi, handle, written, syncStatus, lead, holdClocks, bSpanned, bSettled, bUpAgain, bStopBad, bPrimeBad, bHoldBad, bCleanBad, bStopOk
+' A card deadline on real silicon, with erratum E3 not simulated. Cogs 0-3 are taken (the
+' observer, this suite, a parked cog and the sampler), so the worker starts in cog 4, alone in
+' group 4-7. That group has had no running cog through a rollover of the lower long (the test
+' waits for one with cogs 4-7 stopped), so the worker's upper long reads a wrap behind until the
+' group's next rollover with a cog executing, and then jumps forward one wrap in a single step.
+'
+' Once the session is mounted, the test waits until that closing rollover is about 300 ms away,
+' then arms setTestBusyHold(600) and writes and syncs one byte: the first write's busy wait reads
+' busy for 600 ms, the ceiling (1000 ms) running, so the deadline is armed before the rollover
+' and tested after it. The busy wait must not expire: the sync does not return E_TIMEOUT.
+'
+' A busy ceiling read with GETMS() sees the jump at the rollover, takes the 13 s for time that
+' did not pass and expires at once, and the sync returns E_TIMEOUT.
+'
+' The file calls are the fixture. Before the hold, the create, the one-byte write and the sync
+' that puts the file, its first byte and the session's mark on the card must succeed; under the
+' hold, the write must be accepted and the sync must return SUCCESS or E_TIMEOUT (the deadline's
+' own failure); the close and the delete must succeed; every stop() must return SUCCESS. Those
+' are setup, scored after the checks.
+'
+' @local attempt - The run being made
+' @local bParked - This cog's neighbour, cog 2, was free and now holds the parked cog
+' @local parkCog - The parked cog's id
+' @local bUp - The worker started and the volume mounted
+' @local bStale - The worker is in cogs 4-7 and its upper long at start was behind this cog's
+' @local bUnsettled - The group's closing rollover was still ahead when the hold was armed
+' @local workerCog - start()'s result
+' @local status - mount()'s result
+' @local hi0 - debugClockBase(): the worker's raw upper long at its start
+' @local trueHi - This cog's upper long
+' @local handle - The test file's handle
+' @local written - writeHandle()'s result
+' @local syncStatus - syncHandle()'s result
+' @local lead - testBusyHoldLead(): clocks from the hold's start to the rollover
+' @local holdClocks - The hold's length in clocks
+' @local bSpanned - The hold began before the rollover and ended after it
+' @local bSettled - The worker's clock reads settled (the closing rollover has passed)
+' @local bUpAgain - The session restarted on the usual cog at the end
+' @local bStopBad - Some stop() did not return SUCCESS
+' @local bPrimeBad - The create, write or sync before the hold failed
+' @local bHoldBad - The write under the hold was refused, or its sync returned a status other than SUCCESS or E_TIMEOUT
+' @local bCleanBad - A close or a delete of the fixture failed
+' @local bStopOk - A stop()'s status was SUCCESS
+'
+' A run is made again, up to DEADLINE_TRIES times, when its group was not stale, when the closing
+' rollover came before the hold could be armed, or when the hold did not span it.
+
+    utils.startTest(@"A card deadline armed before the closing rollover of an idle cog group and tested after it does not expire early (worker in cogs 4-7, erratum E3 on real silicon)")
+    utils.setCheckCountPerTest(6)
+    holdClocks := clkfreq / 1000 * DEADLINE_HOLD_MS
+    bStopBad := FALSE
+    bPrimeBad := FALSE
+    bHoldBad := FALSE
+    bCleanBad := FALSE
+    cp.startSampler(utils.COG_HELPER_BASE, utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))    ' holds cog 3, so the worker starts in cogs 4-7
+    bStopOk := (sd.stop() == sd.SUCCESS)
+    if NOT bStopOk
+        bStopBad := TRUE
+    parkCog := -1
+    bParked := utils.cogFreeForLaunch(utils.COG_WORKER, @"parked cog (the worker's usual cog)")
+    if bParked
+        parkCog := utils.launchedOn(utils.COG_WORKER, cogspin(utils.COG_WORKER, parkedMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS)))
+        bParked := (parkCog == utils.COG_WORKER)
+    repeat attempt from 1 to DEADLINE_TRIES
+        bUp := FALSE
+        bStale := FALSE
+        bUnsettled := FALSE
+        bSpanned := FALSE
+        lead := 0
+        written := 0
+        syncStatus := 0
+        bStopOk := (sd.stop() == sd.SUCCESS)
+        if NOT bStopOk
+            bStopBad := TRUE
+        waitRollover()                                  ' cogs 4-7 are stopped through a rollover: their group is a wrap behind
+        workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        bUp := (workerCog >= 0 AND status == sd.SUCCESS)
+        _, _, hi0, bSettled := sd.debugClockBase()
+        trueHi := cp.upperLong()
+        bStale := (workerCog >= GROUP_HIGH_FIRST AND trueHi <> hi0)
+        if NOT (bUp AND bStale) OR bSettled
+            next                                        ' not stale, or the closing rollover came during the start: again
+        handle := sd.createFileNew(@fixName)
+        written := sd.writeHandle(handle, @fixContent, 1)
+        syncStatus := sd.syncHandle(handle)             ' the file, its first byte and the session's mark are on the card
+        if handle < 0 OR written <> 1 OR syncStatus <> sd.SUCCESS
+            bPrimeBad := TRUE
+        repeat until (0 - GETCT()) +<= clkfreq / 1000 * DEADLINE_LEAD_MS
+        _, _, _, bSettled := sd.debugClockBase()
+        bUnsettled := NOT bSettled
+        if bUnsettled
+            sd.setTestBusyHold(DEADLINE_HOLD_MS)
+            written := sd.writeHandle(handle, @fixContent, 1)
+            syncStatus := sd.syncHandle(handle)
+            lead := sd.testBusyHoldLead()
+            bSpanned := (lead <> 0 AND lead +< holdClocks)
+            if written <> 1 OR (syncStatus <> sd.SUCCESS AND syncStatus <> sd.E_TIMEOUT)
+                bHoldBad := TRUE
+        sd.clearTestErrors()
+        if handle >= 0
+            if sd.closeFileHandle(handle) <> sd.SUCCESS
+                bCleanBad := TRUE
+            if sd.deleteFile(@fixName) <> sd.SUCCESS
+                bCleanBad := TRUE
+        if bUnsettled AND bSpanned
+            quit                                        ' the hold spanned the closing rollover: judged; otherwise the arming window was missed: again
+    debug[utils.CH_DETAIL]("  worker cog ", sdec_(workerCog), ", raw upper long at start ", udec_(hi0), " against ", udec_(trueHi), "; hold began ", udec_(lead), " clocks before the rollover (a hold is ", udec_(holdClocks), " clocks); write ", sdec_(written), ", sync ", sdec_(syncStatus))
+    sd.clearTestErrors()
+    bStopOk := (sd.stop() == sd.SUCCESS)
+    if NOT bStopOk
+        bStopBad := TRUE
+    if parkCog >= 0
+        cogstop(parkCog)
+    cp.stopSampler()
+    bUpAgain := startSession()                          ' the worker back on its usual cog ...
+    bSettled := cp.waitSettled()                           ' ... settled
+    utils.evaluateSubBool(bUpAgain AND bSettled, @"STAGING: the session is restarted on its usual cog and its clock settled", true)
+    utils.evaluateSubBool(bParked AND workerCog >= GROUP_HIGH_FIRST, @"STAGING: the worker started in cogs 4-7", true)
+    utils.evaluateSubBool(bStale, @"STAGING: the worker's upper long at start was behind the true one (the group missed a rollover)", true)
+    utils.evaluateSubBool(bUnsettled, @"STAGING: the group's closing rollover was still ahead when the hold was armed", true)
+    utils.evaluateSubBool(bSpanned, @"STAGING: the busy wait's hold began before the rollover and ended after it", true)
+    utils.evaluateSubBool(syncStatus <> sd.E_TIMEOUT, @"the busy wait's deadline did not expire across the rollover: the sync made under the hold did not return E_TIMEOUT", true)
+    utils.showSubTestResults()
+    utils.requireSetup(NOT bStopBad, @"SETUP: stop() returns SUCCESS between the runs")
+    utils.requireSetup(NOT bPrimeBad, @"SETUP: create, write and sync the fixture file before the hold")
+    utils.requireSetup(NOT bHoldBad, @"SETUP: the write under the hold is accepted and its sync returns SUCCESS or the deadline's E_TIMEOUT")
+    utils.requireSetup(NOT bCleanBad, @"SETUP: close and delete the fixture file")
+
+' ═══════════════════════════════════════════════════════════════════════════
+' HELPERS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI startSession() : bOk | workerCog, status
+' Start a driver session: start(), then mount(). The pins and cogs are the suite's.
+'
+' @returns bOk - TRUE when the worker started and the volume mounted
+' @local workerCog - start()'s result
+' @local status - mount()'s result
+
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bOk := (workerCog >= 0 AND status == sd.SUCCESS)
+
+PRI waitRollover() | prev, cur
+' Spin until this cog's GETCT() has rolled over, at most one counter wrap. The cogs of group 4-7
+' must be stopped, so the group has no running cog at the rollover this waits for. This cog's
+' stopwatch is polled throughout, so it stays exact across the wait.
+'
+' @local prev - The last reading
+' @local cur - This reading
+
+    prev := GETCT()
+    repeat
+        cp.swPoll()
+        cur := GETCT()
+        if cur +< prev
+            quit
+        prev := cur
+
+PRI parkedMain()
+' Runs on the parked cog: executes for ever, so cog 2 is taken and the worker starts in cogs 4-7.
+
+    repeat
+
+PRI waitWakeAdvance(limitMs) : bAdvanced | wakes0, tb, count, clkMs
+' Wait until the idle worker's wake count has advanced past its value now: a wake has just
+' happened. Counted in GETCT() slices, at most limitMs.
+'
+' @param limitMs - The longest wait, in ms
+' @returns bAdvanced - TRUE when a wake was seen
+' @local wakes0 - The wake count when the wait began
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    wakes0 := sd.debugWorkerWakes()
+    tb := GETCT()
+    repeat until sd.debugWorkerWakes() <> wakes0
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            if ++count >= limitMs
+                return FALSE
+    bAdvanced := TRUE
+
+PRI waitFlag(pFlag, limitMs) : bSet | tb, count, clkMs
+' Wait until the long at pFlag reads non-zero, counted in GETCT() slices, at most limitMs.
+'
+' @param pFlag - Hub address of the flag
+' @param limitMs - The longest wait, in ms
+' @returns bSet - TRUE when the flag was seen set
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat until LONG[pFlag]
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            if ++count >= limitMs
+                return FALSE
+    bSet := TRUE
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

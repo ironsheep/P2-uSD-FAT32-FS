@@ -2915,7 +2915,8 @@ PUB stop() : status | me, bAlive, data
 ''
 '' @returns status - SUCCESS (0), the negative error code from the final unmount,
 ''                   E_NOT_MOUNTED when the worker had been stopped some other way, or
-''                   E_ASYNC_BUSY when this cog's id still has a request in flight (see above)
+''                   E_ASYNC_BUSY when this cog's id still has a request in flight (see above), or
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 '' @local me - This cog's id
 '' @local bAlive - aliveHeld() as read before cog_id: a worker holds the alive lock
 '' @local data - CMD_STOP's data result: STOP_SERVED, STOP_DRAINED, or a code when it was not served
@@ -3115,9 +3116,13 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, and when a volume is already mounted on these
 ''                   pins; negative error code on failure (E_NO_CARD, E_CARD_WEDGED, E_NOT_FAT32,
-''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, ...), including start()'s
+''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, and the init's E_BAD_RESPONSE (a
+''                   reply to CMD0, CMD8 or CMD58 that cannot be used) and E_TIMEOUT (the card
+''                   never left idle, or answered no CMD58), ...), including start()'s
 ''                   E_NO_LOCK (-64), E_NO_COG (-65) and E_DRIVER_BUSY (-66) when the
-''                   worker is not running
+''                   worker is not running; E_ASYNC_BUSY when the calling cog's own async
+''                   operation is in flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW
+''                   when the worker's stack guard was found overwritten
 '' @local data - CMD_MOUNT's data result: MOUNT_WAS_MOUNTED when the volume was already mounted
 
 ' Check if already mounted
@@ -3256,8 +3261,12 @@ PUB unmount() : status
 ''
 '' @returns status - SUCCESS (0) on success, negative error code of the first step that
 ''                   failed, or else of the first earlier failure on an open handle.
-''                   The unmount always completes. E_NOT_MOUNTED (-20) when the worker is
-''                   not running. SUCCESS in RAW mode
+''                   The unmount always completes. E_BAD_FSINFO when the FSInfo sector has to
+''                   be written and a signature in it is wrong. E_NOT_MOUNTED (-20) when the
+''                   worker is not running. E_ASYNC_BUSY when the calling cog's own async
+''                   operation is in flight (a build with SD_INCLUDE_ASYNC): the unmount is
+''                   not run. E_STACK_OVERFLOW when the worker's stack guard was found
+''                   overwritten. SUCCESS in RAW mode
 
   status, _ := send_command(CMD_UNMOUNT, 0, 0, 0)
   DEBUG[CH_API]("  [unmount] Card unmounted")
@@ -3303,7 +3312,11 @@ PUB openFileRead(p_path) : handle | status
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
 ''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory,
-''                   E_FILE_TOO_LARGE, E_TOO_MANY_FILES, E_BAD_CHAIN, or a card-level code
+''                   E_FILE_TOO_LARGE, E_TOO_MANY_FILES, E_BAD_CHAIN, E_ASYNC_BUSY when the
+''                   calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back, or a card-level code
 ''                   when a directory sector could not be read). A directory entry on the path,
 ''                   other than "..", that names cluster 0 or a cluster the volume lacks is
 ''                   refused with E_BAD_CHAIN. Treat the value as opaque:
@@ -3361,9 +3374,13 @@ PUB openFileWrite(p_path) : handle | status
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory, E_FILE_PROTECTED for a
-''                   read-only file, E_FILE_ALREADY_OPEN, E_FILE_TOO_LARGE, E_TOO_MANY_FILES,
-''                   E_BAD_CHAIN, or a card-level code).
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory,
+''                   E_FILE_PROTECTED for a read-only file, E_FILE_ALREADY_OPEN,
+''                   E_FILE_TOO_LARGE, E_TOO_MANY_FILES, E_BAD_CHAIN, E_ASYNC_BUSY when the
+''                   calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back, or a card-level code).
 ''                   Treat the value as opaque: only its sign is meaningful
 '' @local status - The command's status
 
@@ -3426,7 +3443,8 @@ PUB createFileNew(p_path) : handle | status
 ''                   ".." that names cluster 0 or a cluster the volume lacks, E_ASYNC_BUSY when
 ''                   the calling cog's own async operation is in flight (a build with
 ''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
-''                   found overwritten after the command, or a card-level code from the
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back, or a card-level code from the
 ''                   directory read or write). Treat the value as opaque: only its sign is
 ''                   meaningful
 '' @local status - The command's status
@@ -3494,7 +3512,11 @@ PUB closeFileHandle(handle) : status
 ''                   the handle is released; the first earlier failure, with the handle
 ''                   released; or the close's own error (a card-level code of the sector
 ''                   write or directory read that failed), with the handle kept open;
-''                   E_WRONG_HANDLE_KIND or E_INVALID_HANDLE as above
+''                   E_WRONG_HANDLE_KIND or E_INVALID_HANDLE as above; E_NOT_MOUNTED with no
+''                   volume mounted; E_ASYNC_BUSY when the calling cog's own async operation is
+''                   in flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the
+''                   worker's stack guard was found overwritten; E_CARD_WEDGED when the card's
+''                   state was unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_CLOSE_H, handle, 0, 0)
   if status == SUCCESS
@@ -3548,7 +3570,13 @@ PUB readHandle(handle, p_buffer, count) : bytes_read | status
 '' @param p_buffer - Pointer to destination buffer
 '' @param count - Number of bytes to read, 0 or more
 '' @returns bytes_read - Bytes actually read; 0 at end of file or when count is 0; negative
-''                       on error (see handleError() when a positive count is short)
+''                       on error (see handleError() when a positive count is short): E_INVALID_PARAM
+''                       for a negative count, E_WRONG_HANDLE_KIND, E_INVALID_HANDLE, E_BAD_CHAIN,
+''                       E_NOT_MOUNTED with no volume mounted, E_ASYNC_BUSY when the calling cog's
+''                       own async operation is in flight (a build with SD_INCLUDE_ASYNC),
+''                       E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
+''                       E_CARD_WEDGED when the card's state was unknown and the recovery ladder
+''                       did not bring it back, or a card-level code
 '' @local status - The command's status
 
   status, bytes_read := send_command(CMD_READ_H, handle, p_buffer, count)
@@ -3631,7 +3659,15 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written | status
 '' @param p_buffer - Pointer to source data buffer
 '' @param count - Number of bytes to write, 0 or more
 '' @returns bytes_written - Number of bytes written, negative on error
-''                          (see handleError() when the count is short but not negative)
+''                          (see handleError() when the count is short but not negative):
+''                          E_INVALID_PARAM for a negative count, E_WRONG_HANDLE_KIND,
+''                          E_INVALID_HANDLE, E_FILE_TOO_LARGE at the size cap, E_BAD_CHAIN,
+''                          E_DISK_FULL, E_NO_CONTIGUOUS_SPACE for a write past a contiguous
+''                          reservation, E_NOT_MOUNTED with no volume mounted, E_ASYNC_BUSY when
+''                          the calling cog's own async operation is in flight (a build with
+''                          SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                          found overwritten, E_CARD_WEDGED when the card's state was unknown
+''                          and the recovery ladder did not bring it back, or a card-level code
 '' @local status - The command's status
 
   status, bytes_written := send_command(CMD_WRITE_H, handle, p_buffer, count)
@@ -3689,8 +3725,12 @@ PUB seekHandle(handle, position) : status
 ''                   (E_END_OF_FILE for a position above the size,
 ''                   E_BAD_CHAIN for a link the volume cannot have or a chain that ends before
 ''                   a position inside the size, E_WRONG_HANDLE_KIND for a directory handle,
-''                   E_INVALID_HANDLE, or a card-level code when a FAT or data sector could
-''                   not be read or a pending write could not be flushed)
+''                   E_INVALID_HANDLE, E_NOT_MOUNTED with no volume mounted, E_ASYNC_BUSY when
+''                   the calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back, or a card-level code when a FAT or
+''                   data sector could not be read or a pending write could not be flushed)
 
   status, _ := send_command(CMD_SEEK_H, handle, position, 0)
   if status <> SUCCESS
@@ -3710,7 +3750,10 @@ PUB tellHandle(handle) : position | status
 ''
 '' @param handle - Valid file handle
 '' @returns position - Current position (0-based, unsigned), or an error code from -1 to
-''                     -255 (E_WRONG_HANDLE_KIND, E_INVALID_HANDLE; see isHandleError())
+''                     -255 (E_WRONG_HANDLE_KIND, E_INVALID_HANDLE, E_NOT_MOUNTED with no
+''                     volume mounted, E_ASYNC_BUSY when the calling cog's own async operation
+''                     is in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the
+''                     worker's stack guard was found overwritten; see isHandleError())
 '' @local status - The command's status
 
   status, position := send_command(CMD_TELL_H, handle, 0, 0)
@@ -3728,7 +3771,10 @@ PUB eofHandle(handle) : is_eof | status, data
 '' A failed query reports TRUE, which is the safe direction: a loop reading until EOF
 '' stops rather than spinning on a card that is not answering. ERROR() says whether it
 '' was a real end of file. A directory handle is refused with E_WRONG_HANDLE_KIND, so it
-'' reports TRUE with that error.
+'' reports TRUE with that error. The other codes ERROR() then holds are E_INVALID_HANDLE,
+'' E_NOT_MOUNTED with no volume mounted, E_ASYNC_BUSY when the calling cog's own async
+'' operation is in flight (a build with SD_INCLUDE_ASYNC) and E_STACK_OVERFLOW when the
+'' worker's stack guard was found overwritten.
 ''
 '' @param handle - Valid file handle
 '' @returns is_eof - TRUE if at EOF or the query failed (see ERROR()), FALSE if not at EOF
@@ -3754,8 +3800,12 @@ PUB fileSizeHandle(handle) : size | status
 '' @param handle - Valid file handle
 '' @returns size - File size in bytes (unsigned), or an error code from -1 to -255
 ''                 (see isHandleError()). A closed, stale or never-issued handle returns
-''                 E_INVALID_HANDLE (-91); a directory handle returns E_WRONG_HANDLE_KIND (-93).
-''                 Either way ERROR() is set to the same code.
+''                 E_INVALID_HANDLE (-91); a directory handle returns E_WRONG_HANDLE_KIND (-93);
+''                 with no volume mounted it returns E_NOT_MOUNTED (-20); E_ASYNC_BUSY when the
+''                 calling cog's own async operation is in flight (a build with
+''                 SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack guard was
+''                 found overwritten.
+''                 In each case ERROR() is set to the same code.
 '' @local status - The command's status
 
   status, size := send_command(CMD_FILESIZE_H, handle, 0, 0)
@@ -3816,8 +3866,9 @@ PUB syncHandle(handle) : status
 ''                   that is not a live handle, E_NOT_MOUNTED with no worker running,
 ''                   E_ASYNC_BUSY (a build with SD_INCLUDE_ASYNC) when the calling cog's own
 ''                   async operation is in flight, E_STACK_OVERFLOW when the worker's stack
-''                   guard was found overwritten, or the card-level code of the sector write
-''                   or directory read that failed)
+''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back, or the card-level
+''                   code of the sector write or directory read that failed)
 
   status, _ := send_command(CMD_SYNC_H, handle, 0, 0)
   if status <> SUCCESS
@@ -3835,7 +3886,12 @@ PUB syncAllHandles() : status
 '' unmount() and the idle flush.
 ''
 '' @returns status - SUCCESS (0) if every write handle synced cleanly, otherwise the
-''                   negative error code of the first handle that failed
+''                   negative error code of the first handle that failed (a card-level code of
+''                   the sector write or directory read that failed), or E_NOT_MOUNTED with no
+''                   volume mounted, E_ASYNC_BUSY when the calling cog's own async operation is
+''                   in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the
+''                   worker's stack guard was found overwritten, or E_CARD_WEDGED when the
+''                   card's state was unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_SYNC_ALL, 0, 0, 0)
   if status <> SUCCESS
@@ -3861,8 +3917,12 @@ PUB sync() : status
 ''
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_NOT_MOUNTED with no volume mounted, E_BAD_FSINFO when the FSInfo
-''                   sector has to be written and a signature in it is wrong, or the code of
-''                   the first write or read that failed)
+''                   sector has to be written and a signature in it is wrong, E_ASYNC_BUSY when
+''                   the calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back, or the code of the first write or
+''                   read that failed)
 
   status, _ := send_command(CMD_SYNC, 0, 0, 0)
   if status <> SUCCESS
@@ -3887,9 +3947,14 @@ PUB openDirectory(p_path) : handle | status
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative directory handle on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_NOT_A_DIR for a file, E_TOO_MANY_FILES,
-''                   E_BAD_CHAIN, or a card-level code when a sector of a directory holding a
-''                   component of the path, or a FAT sector on that walk, could not be read).
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR for a file,
+''                   E_TOO_MANY_FILES, E_BAD_CHAIN, E_ASYNC_BUSY when the calling cog's own
+''                   async operation is in flight (a build with SD_INCLUDE_ASYNC),
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
+''                   E_CARD_WEDGED when the card's state was unknown and the recovery ladder
+''                   did not bring it back, or a card-level code when a sector of a
+''                   directory holding a component of the path, or a FAT sector on that walk,
+''                   could not be read).
 ''                   Treat the value as opaque: only its sign is meaningful. The directory
 ''                   opened is not read until the first readDirectoryHandle(), so a failure to
 ''                   read it is reported by that call
@@ -3939,7 +4004,13 @@ PUB readDirectoryHandle(handle) : p_entry | status
 '' returns 0 with E_FILE_NOT_FOUND and reads nothing. Close the handle and open the
 '' directory again to enumerate it from the start.
 ''
-'' A file handle returns 0 with E_WRONG_HANDLE_KIND in ERROR(), and is left as it was.
+'' A file handle returns 0 with E_WRONG_HANDLE_KIND in ERROR(), and is left as it was. A value
+'' that is not a live handle -- out of range, closed or stale -- returns 0 with E_INVALID_HANDLE
+'' in ERROR(). With no volume mounted the call returns 0 with E_NOT_MOUNTED in ERROR().
+'' ERROR() also holds E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+'' build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was found
+'' overwritten, and E_CARD_WEDGED when the card's state was unknown and the recovery ladder did
+'' not bring it back.
 ''
 '' @param handle - Directory handle from openDirectory()
 '' @returns p_entry - Pointer to the calling cog's own 32-byte copy of the entry on success,
@@ -3962,6 +4033,12 @@ PUB closeDirectoryHandle(handle) : status
 ''
 '' @param handle - Directory handle from openDirectory()
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_WRONG_HANDLE_KIND for a file handle, E_INVALID_HANDLE for a value that
+''                   is not a live handle, E_NOT_MOUNTED with no volume mounted, E_ASYNC_BUSY
+''                   when the calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten, E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back)
 
   status, _ := send_command(CMD_CLOSE_DIR_H, handle, 0, 0)
 
@@ -3983,7 +4060,12 @@ PUB readDirectory(entry) : pEntry | status
 ''
 '' @param entry - Entry index to read (0-based)
 '' @returns pEntry - Pointer to the calling cog's own 32-byte copy of the entry on success, 0
-''                   if entry doesn't exist or on error
+''                   if entry doesn't exist or on error (E_FILE_NOT_FOUND past the last entry;
+''                   E_NOT_MOUNTED with no volume mounted; E_ASYNC_BUSY when the calling cog's
+''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten;
+''                   E_CARD_WEDGED when the card's state was unknown and the recovery ladder did
+''                   not bring it back; see ERROR())
 '' @local status - The command's status
 
   pEntry := 0
@@ -4030,7 +4112,11 @@ PUB newDirectory(name_ptr) : status
 ''                   E_BAD_CHAIN for a cyclic or over-long chain of the parent or of a directory
 ''                   on the path, or a directory entry on the path other than ".." that names
 ''                   cluster 0 or a cluster the volume lacks,
-''                   E_IO_ERROR for a read-back mismatch, or a card-level code)
+''                   E_IO_ERROR for a read-back mismatch, E_ASYNC_BUSY when the calling cog's
+''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC),
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
+''                   E_CARD_WEDGED when the card's state was unknown and the recovery ladder
+''                   did not bring it back, or a card-level code)
 
   status, _ := send_command(CMD_NEWDIR, name_ptr, 0, 0)
 
@@ -4085,8 +4171,12 @@ PUB changeDirectory(name_ptr) : status
 ''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN as above, or a
-''                   card-level code)
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN as above,
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back, or a card-level
+''                   code)
 
   status, _ := send_command(CMD_CHDIR, name_ptr, 0, 0)
 
@@ -4150,9 +4240,14 @@ PUB deleteFile(name_ptr) : status
 ''
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_INVALID_PARAM, E_FILE_PROTECTED, E_FILE_OPEN, E_DIR_NOT_EMPTY,
-''                   E_BAD_CHAIN, or a card-level code such as E_CRC_ERROR or E_IO_ERROR
-''                   when a sector could not be read or written)
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_INVALID_PARAM, E_FILE_PROTECTED,
+''                   E_FILE_OPEN, E_DIR_NOT_EMPTY,
+''                   E_BAD_CHAIN, E_ASYNC_BUSY when the calling cog's own async operation is in
+''                   flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's
+''                   stack guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back, or a card-level
+''                   code such as E_CRC_ERROR or E_IO_ERROR when a sector could not be read or
+''                   written)
 ''
 '' *** E_BAD_CHAIN (-25) MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The whole
 '' cluster chain of the file or directory is walked, reading only, BEFORE anything is
@@ -4228,10 +4323,14 @@ PUB rename(old_name, new_name) : status
 '' @param old_name - Pointer to current filename string
 '' @param new_name - Pointer to new filename string (only its last component is used)
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN, E_INVALID_PARAM, E_FILE_EXISTS, a card-level code, or
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN,
+''                   E_INVALID_PARAM, E_FILE_EXISTS, a card-level code, or
 ''                   E_BAD_CHAIN when a directory's cluster chain is cyclic or over-long, or a
 ''                   directory entry on the path other than ".." names cluster 0 or a cluster
-''                   the volume lacks)
+''                   the volume lacks; E_ASYNC_BUSY when the calling cog's own async operation
+''                   is in flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the
+''                   worker's stack guard was found overwritten; E_CARD_WEDGED when the card's
+''                   state was unknown and the recovery ladder did not bring it back)
 
   status, _ := send_command(CMD_RENAME, old_name, new_name, 0)
 
@@ -4271,12 +4370,17 @@ PUB moveFile(name_ptr, dest_folder) : status
 '' @param name_ptr - Pointer to null-terminated filename to move
 '' @param dest_folder - Pointer to null-terminated destination folder name
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_INVALID_PARAM, E_NOT_A_DIR when dest_folder is not a directory,
-''                   E_FILE_OPEN, E_FILE_EXISTS, E_DIR_FULL when the destination has no free slot
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_INVALID_PARAM,
+''                   E_NOT_A_DIR when dest_folder is not a directory, E_FILE_OPEN,
+''                   E_FILE_EXISTS, E_DIR_FULL when the destination has no free slot
 ''                   and is at its size limit, E_DISK_FULL when a full destination needs a
 ''                   cluster and the volume has none, E_BAD_CHAIN for a cyclic or over-long
 ''                   directory chain or a directory entry on a path, other than "..", that names
-''                   cluster 0 or a cluster the volume lacks, or a card-level code)
+''                   cluster 0 or a cluster the volume lacks, E_ASYNC_BUSY when the calling
+''                   cog's own async operation is in flight (a build with SD_INCLUDE_ASYNC),
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
+''                   E_CARD_WEDGED when the card's state was unknown and the recovery ladder
+''                   did not bring it back, or a card-level code)
 
   status, _ := send_command(CMD_MOVEFILE, name_ptr, dest_folder, 0)
 
@@ -4312,11 +4416,15 @@ PUB freeSpace() : sectorCount | status, data
 '' always fits in 32 bits, but with 1 TB or more free it is 2^31 or more, which is negative as
 '' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
 '' result is handled. A failure is never a negative value: it is 0, with the reason in ERROR().
-'' A failure can come only from the fallback scan; the maintained count cannot fail.
+'' Reading the maintained count cannot fail, but the call can be refused before it is read, and
+'' the fallback scan can fail on the card.
 ''
 '' With no volume mounted -- no worker running, after unmount(), after a refused mount(), or in
 '' the raw mode initCardOnly() leaves -- there is nothing to count: it returns 0 and ERROR()
-'' reads E_NOT_MOUNTED.
+'' reads E_NOT_MOUNTED. ERROR() also reads E_ASYNC_BUSY when the calling cog's own async
+'' operation is in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's
+'' stack guard was found overwritten, and E_CARD_WEDGED when the card's state was unknown and
+'' the recovery ladder did not bring it back.
 ''
 '' @returns sectorCount - Number of free sectors on the card (unsigned): the driver's maintained
 ''                        count, or the FAT's when the driver holds none; 0 if that scan failed
@@ -4360,7 +4468,10 @@ PUB freeSpaceExact() : sectorCount | status, data
 ''
 '' With no volume mounted -- no worker running, after unmount(), after a refused mount(), or in
 '' the raw mode initCardOnly() leaves -- there is nothing to count: it returns 0 and ERROR()
-'' reads E_NOT_MOUNTED.
+'' reads E_NOT_MOUNTED. ERROR() also reads E_ASYNC_BUSY when the calling cog's own async
+'' operation is in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's
+'' stack guard was found overwritten, and E_CARD_WEDGED when the card's state was unknown and
+'' the recovery ladder did not bring it back.
 ''
 '' @returns sectorCount - Number of free sectors on the card (unsigned), or 0 if the scan failed
 ''                        or no volume is mounted (the reason in ERROR())
@@ -4420,13 +4531,17 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 '' A FAT stamp holds seconds in 2-second units, so getDate() and the stamps read back even
 '' seconds. The range is 1980-01-01 to 2107-12-31; the clock stops at the last instant a FAT
 '' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. Change clkfreq only while
-'' the driver is idle, then call unmount() and mount() at once: the driver cannot see the
+'' the driver is idle with nothing left to write (call sync() first, and let no write run
+'' after it), then call unmount() and mount() at once: the SPI clock is set from the system
+'' clock, so until mount() runs again the bus runs at the old setting's rate for the new
+'' clock, and a write flushed then would be sent at that rate. The driver cannot see the
 '' change itself, so the clock counts at the old rate until the worker notices it, which is at
 '' the next driver call, or with no call at the idle worker's next timed wake (about
 '' IDLE_WAKE_MS later, longer after a decrease). A lower clock leaves the clock slow by up to
 '' IDLE_WAKE_MS x (old rate / new rate - 1) (2.2 s for 320 to 100 MHz, 15 s for 320 to 20 MHz)
-'' and a higher clock fast by under a second. A command running across the change counts the
-'' rest of its length at the old rate.
+'' and a higher clock fast by under a second; the clock change's own switch (CLKSET passes
+'' through RCFAST for about 10 ms) is counted at the old rate as well, and adds to either bound.
+'' A command running across the change counts the rest of its length at the old rate.
 ''
 '' @param year - Year (1980-2107)
 '' @param month - Month (1-12)
@@ -4436,7 +4551,8 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 '' @param second - Second (0-59)
 '' @returns status - SUCCESS (0); E_INVALID_PARAM for a field out of range, which sets nothing;
 ''                   E_NOT_MOUNTED before start() (or after stop()), which sets nothing;
-''                   E_ASYNC_BUSY from a cog whose own async operation is outstanding
+''                   E_ASYNC_BUSY from a cog whose own async operation is outstanding;
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 '' @local ctRef - GETCT() at the call: the instant the date names
 
   if year < FAT_EPOCH_YEAR OR year > FAT_MAX_YEAR OR month < 1 OR month > 12 OR day < 1 OR day > daysInMonth(year, month) OR hour < 0 OR hour > 23 OR minute < 0 OR minute > 59 OR second < 0 OR second > 59
@@ -4502,7 +4618,13 @@ PUB fileFragments(p_path) : fragment_count | status
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns fragment_count - Fragment count (1 = contiguous), 0 if empty, or negative error code
-''                           (E_BAD_CHAIN for a damaged chain, as above)
+''                           (E_BAD_CHAIN for a damaged chain, as above; E_FILE_NOT_FOUND when the
+''                           path does not resolve; E_NOT_MOUNTED with no volume mounted;
+''                           E_ASYNC_BUSY when the calling cog's own async operation is in
+''                           flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the
+''                           worker's stack guard was found overwritten; E_CARD_WEDGED when the
+''                           card's state was unknown and the recovery ladder did not bring it
+''                           back)
 '' @local status - The command's status
 
   status, fragment_count := send_command(CMD_FILE_FRAGMENTS, p_path, 0, 0)
@@ -4566,7 +4688,18 @@ PUB createFileContiguous(p_path, file_size) : handle | status
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @param file_size - Expected file size in bytes, unsigned (determines cluster count)
-'' @returns handle - Non-negative file handle on success, or negative error code.
+'' @returns handle - Non-negative file handle on success, or negative error code
+''                   (E_NOT_MOUNTED, E_INVALID_PARAM for a path whose last component is not a
+''                   file name, E_FILE_EXISTS, E_TOO_MANY_FILES, E_FILE_TOO_LARGE for a size
+''                   above MAX_FILE_SIZE, E_DIR_FULL when the directory is full and at its size
+''                   limit, E_DISK_FULL when the full directory needs a cluster and the volume
+''                   has none, E_NO_CONTIGUOUS_SPACE when no run of free clusters is long
+''                   enough, E_FILE_NOT_FOUND for a path that does not resolve, E_BAD_CHAIN for
+''                   a damaged directory chain, E_ASYNC_BUSY when the calling cog's own async
+''                   operation is in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW
+''                   when the worker's stack guard was found overwritten, E_CARD_WEDGED when
+''                   the card's state was unknown and the recovery ladder did not bring it
+''                   back, or a card-level code).
 ''                   Treat the value as opaque: only its sign is meaningful
 '' @local status - The command's status
 
@@ -4584,9 +4717,14 @@ PUB compactFile(p_path) : status
 '' was: compaction moves its clusters and rewrites its directory entry.
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns status - SUCCESS, E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN_FOR_COMPACT, E_NO_CONTIGUOUS_SPACE,
+'' @returns status - SUCCESS, E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_FILE_PROTECTED,
+''                   E_FILE_OPEN_FOR_COMPACT, E_NO_CONTIGUOUS_SPACE,
 ''                   E_VERIFY_FAILED, E_IO_ERROR, E_BAD_CHAIN (the old chain could not be
-''                   walked or freed -- a structural fault, not a media one; run fsck)
+''                   walked or freed -- a structural fault, not a media one; run fsck),
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_COMPACT_FILE, p_path, 0, 0)
 
@@ -4720,7 +4858,9 @@ PUB getResult() : byteCount | me, status
 ''
 '' @returns byteCount - Bytes read/written, negative error code, E_NOT_MOUNTED if the worker
 ''                      stopped before it answered, or E_NO_ASYNC_OP if this cog has no async
-''                      operation outstanding
+''                      operation outstanding. A negative status is the operation's own, so
+''                      E_CARD_WEDGED when the card's state was unknown and the recovery
+''                      ladder did not bring it back
 '' @local me - This cog's id
 '' @local status - The operation's status
 
@@ -4758,7 +4898,9 @@ PUB cancelAsync() : status | me
 ''
 '' @returns status - SUCCESS, the operation's negative status (E_STACK_OVERFLOW on a worker
 ''                   stack-guard violation, E_NOT_MOUNTED if the worker stopped before it
-''                   answered), or E_NO_ASYNC_OP if this cog has no async operation outstanding
+''                   answered, E_CARD_WEDGED when the card's state was unknown and the recovery
+''                   ladder did not bring it back), or E_NO_ASYNC_OP if this cog has no async
+''                   operation outstanding
 '' @local me - This cog's id
 
   me := COGID()
@@ -4907,8 +5049,13 @@ PUB setVolumeLabel(p_label) : status
 '' @returns status - SUCCESS (0) on success; E_NOT_MOUNTED with no volume mounted; E_INVALID_PARAM
 ''                   for a forbidden character; E_DIR_FULL when the root is full and at its size
 ''                   limit; E_DISK_FULL when a full root needs a cluster to hold a label entry it
-''                   must create and the volume has none (a full root otherwise grows); otherwise
-''                   a negative error code on failure
+''                   must create and the volume has none (a full root otherwise grows);
+''                   E_BAD_CHAIN for a cyclic or over-long root chain; E_ASYNC_BUSY when the
+''                   calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack guard was found
+''                   overwritten; E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back; otherwise a negative error code on
+''                   failure
 
   status, _ := send_command(CMD_SET_VOL_LABEL, p_label, 0, 0)
 
@@ -5751,7 +5898,10 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 ''                   a pin set start() would refuse or, while the worker runs, for a
 ''                   pin set other than its own, E_NOT_MOUNTED (-20) while a
 ''                   filesystem is mounted, and start()'s E_NO_LOCK (-64), E_NO_COG (-65)
-''                   or E_DRIVER_BUSY (-66).
+''                   or E_DRIVER_BUSY (-66), and once the worker runs, E_ASYNC_BUSY when the
+''                   calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC) or E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten.
 ''                   SUCCESS without touching the card when already in RAW mode.
 ''                   *** E_INIT_FAILED (-21) IS NEVER RETURNED. *** It is the generic
 ''                   code that the specific causes replace; nothing produces it, so
@@ -5808,6 +5958,12 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 PUB cardSizeSectors() : sectorCount | status, data
 '' Get total sectors on card via worker cog.
 '' Must call initCardOnly() or mount() first.
+''
+'' When the query fails it returns 0 and ERROR() holds the reason: E_NOT_MOUNTED when the worker
+'' is not running, E_ASYNC_BUSY when the calling cog's own async operation is in flight (a build
+'' with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
+'' or E_CARD_WEDGED when the card's state was unknown and the recovery ladder did not bring it
+'' back.
 ''
 '' @returns sectorCount - Total number of 512-byte sectors on the card, or 0 if the
 ''                        query failed (see ERROR()), or 0 with ERROR() SUCCESS when the CSD
@@ -5917,7 +6073,13 @@ PUB readSectorRaw(sector, p_buffer) : status
 '' @param p_buffer - Pointer to 512-byte buffer to receive data
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
 ''                   E_INVALID_PARAM if sector is past the card's end;
-''                   E_NOT_MOUNTED if no worker is running
+''                   E_NOT_MOUNTED if no worker is running; E_TIMEOUT, E_BAD_RESPONSE,
+''                   E_CRC_ERROR or E_IO_ERROR from the card's read; E_CARD_WEDGED when the
+''                   card's state was unknown and the recovery ladder did not bring it back, or
+''                   when a read the card gave no usable answer to follows a write that ended
+''                   with the card busy past its timeout; E_ASYNC_BUSY when the calling cog's
+''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -5971,7 +6133,13 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
 ''                   E_METADATA_PROTECTED if a filesystem is mounted and sector is below
 ''                   its boot sector; E_INVALID_PARAM if sector is past the card's end;
-''                   E_NOT_MOUNTED if no worker is running
+''                   E_NOT_MOUNTED if no worker is running; E_TIMEOUT, E_WRITE_REJECTED,
+''                   E_CARD_BUSY or E_IO_ERROR from the card's write; E_CARD_WEDGED when the
+''                   card's state was unknown and the recovery ladder did not bring it back, or
+''                   when a write the card gave no usable answer to follows a write that ended
+''                   with the card busy past its timeout; E_ASYNC_BUSY when the calling cog's
+''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -6035,7 +6203,12 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
 '' @returns status - SUCCESS (0) if every sector was read and validated; otherwise the
-''                   negative error code -- see lastRawSectorCount() for how many validated
+''                   negative error code -- see lastRawSectorCount() for how many validated:
+''                   E_INVALID_PARAM, E_NOT_MOUNTED when the worker is not running,
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back, or a card-level code
 '' @local validated - Sectors validated per the worker, staged into last_raw_sector_count
 
   if count < 0                                                                  ' the caller's argument, not a disk event: refused before any command
@@ -6118,7 +6291,12 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
 '' @returns status - SUCCESS (0) if every sector was written; otherwise the negative error
-''                   code -- see lastRawSectorCount() for how many were actually programmed
+''                   code -- see lastRawSectorCount() for how many were actually programmed:
+''                   E_INVALID_PARAM, E_METADATA_PROTECTED, E_NOT_MOUNTED when the worker is not
+''                   running, E_ASYNC_BUSY when the calling cog's own async operation is in
+''                   flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's
+''                   stack guard was found overwritten, E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back, or a card-level code
 '' @local written - Sectors the card acknowledged, staged into last_raw_sector_count
 
   if count < 0                                                                  ' the caller's argument, not a disk event: refused before any command
@@ -6163,7 +6341,12 @@ PUB readVBRRaw(p_buf) : status
 '' nothing to the card and leaves p_buf as it was given.
 ''
 '' @param p_buf - Pointer to 512-byte buffer to receive VBR data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0) on success, negative error code on failure: E_NOT_MOUNTED with
+''                   no volume mounted, E_ASYNC_BUSY when the calling cog's own async operation
+''                   is in flight (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the
+''                   worker's stack guard was found overwritten, E_CARD_WEDGED when the card's
+''                   state was unknown and the recovery ladder did not bring it back, or a
+''                   card-level code
 
   if NOT (flags & F_MOUNTED)
     DEBUG[CH_SECTOR]("  [readVBRRaw] FAILED: Card not mounted")
@@ -6191,7 +6374,10 @@ PUB readCIDRaw(p_buf) : status
 '' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
 ''                   E_CRC_ERROR when the CRC was wrong on every attempt; E_BAD_RESPONSE when
 ''                   the card answered the command with an error R1; E_TIMEOUT when no R1 or
-''                   no data token arrived
+''                   no data token arrived; E_ASYNC_BUSY when the calling cog's own async
+''                   operation is in flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW
+''                   when the worker's stack guard was found overwritten; E_CARD_WEDGED when
+''                   the card's state was unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_READ_CID, p_buf, 0, 0)
   if status == SUCCESS
@@ -6211,7 +6397,11 @@ PUB readCSDRaw(p_buf) : status
 '' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
 ''                   E_CRC_ERROR when the CRC was wrong on every one of MAX_REG_CRC_ATTEMPTS
 ''                   attempts; E_BAD_RESPONSE when the card answered the command with an error
-''                   R1; E_TIMEOUT when no R1 or no data token arrived
+''                   R1; E_TIMEOUT when no R1 or no data token arrived; E_ASYNC_BUSY when the
+''                   calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack guard was found
+''                   overwritten; E_CARD_WEDGED when the card's state was unknown and the
+''                   recovery ladder did not bring it back
 
   status, _ := send_command(CMD_READ_CSD, p_buf, 0, 0)
   if status == SUCCESS
@@ -6232,7 +6422,11 @@ PUB readSCRRaw(p_buf) : status
 '' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
 ''                   E_BAD_RESPONSE when the card refused the CMD55 prefix or answered ACMD51
 ''                   with an error R1; E_CRC_ERROR when the CRC was wrong on every one of
-''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived;
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten; E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_READ_SCR, p_buf, 0, 0)
   if status == SUCCESS
@@ -6252,7 +6446,11 @@ PUB readSDStatusRaw(p_buf) : status
 '' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
 ''                   E_BAD_RESPONSE when the card refused the CMD55 prefix or answered ACMD13
 ''                   with an error R1; E_CRC_ERROR when the CRC was wrong on every one of
-''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived;
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten; E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_READ_SD_STATUS, p_buf, 0, 0)
   if status == SUCCESS
@@ -6368,6 +6566,10 @@ PUB attemptHighSpeed() : bHsActive | status, data
 ''                   failed switch or verify the card is put back in default speed mode.
 ''   another code  - the read that captures or verifies the baseline sector failed: its code
 ''   E_NOT_MOUNTED - no worker cog is running, so nothing could be asked
+''   E_ASYNC_BUSY  - the calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), so nothing could be asked
+''   E_STACK_OVERFLOW - the worker's stack guard was found overwritten
+''   E_CARD_WEDGED - the card's state was unknown and the recovery ladder did not bring it back
 ''
 '' @returns bHsActive - TRUE if high-speed mode is active, FALSE if not (see ERROR() for
 ''                  whether the card declined or could not be asked)
@@ -6416,7 +6618,10 @@ PUB checkHighSpeedCapability() : bCapable | status, data
 '' question could not be put to it; ERROR() says which. See attemptHighSpeed().
 ''
 '' With no worker cog running it returns FALSE and stores E_NOT_MOUNTED in ERROR(). When the
-'' card answered, ERROR() is SUCCESS whatever the answer.
+'' card answered, ERROR() is SUCCESS whatever the answer. The other codes it can hold are
+'' E_ASYNC_BUSY when the calling cog's own async operation is in flight (a build with
+'' SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was found overwritten, and
+'' E_CARD_WEDGED when the card's state was unknown and the recovery ladder did not bring it back.
 ''
 '' @returns bCapable - TRUE if high-speed function is supported, FALSE if not or unknown
 ''                    (see ERROR())
@@ -6447,7 +6652,11 @@ PUB readSwitchStatusRaw(p_buf) : status
 '' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
 ''                   E_BAD_RESPONSE when the card refused CMD6 with an error R1 (an SD 1.0x card
 ''                   does); E_CRC_ERROR when the CRC was wrong on every one of
-''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived;
+''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
+''                   build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten; E_CARD_WEDGED when the card's state was
+''                   unknown and the recovery ladder did not bring it back
 
   status, _ := send_command(CMD_READ_SWITCH_STATUS, p_buf, 0, 0)
   if status == SUCCESS
@@ -6474,7 +6683,10 @@ PUB setSPISpeed(freq) : actual_hz | status, data
 ''
 '' Setting a speed while the card is in high-speed mode takes the card out of it
 '' (isHighSpeedActive() then reads FALSE). With no worker cog running nothing is set: the call
-'' returns 0 and stores E_NOT_MOUNTED in ERROR().
+'' returns 0 and stores E_NOT_MOUNTED in ERROR(). It also returns 0 with E_ASYNC_BUSY when the
+'' calling cog's own async operation is in flight (a build with SD_INCLUDE_ASYNC), with
+'' E_STACK_OVERFLOW when the worker's stack guard was found overwritten, and with E_CARD_WEDGED
+'' when the card's state was unknown and the recovery ladder did not bring it back.
 ''
 '' @param freq - Target SPI frequency in Hz
 '' @returns actual_hz - Actual frequency achieved (at or below freq: rounded down to
@@ -8727,7 +8939,8 @@ PUB setTestInvalidateCaches() : status
 '' which SD_INCLUDE_DEBUG deliberately does NOT imply - see the header note.
 ''
 '' @returns status - SUCCESS (0); the reset itself cannot fail, so a negative value
-''                   is a dispatch failure (E_NOT_MOUNTED, E_ASYNC_BUSY, ...)
+''                   is a dispatch failure (E_NOT_MOUNTED with no worker running,
+''                   E_ASYNC_BUSY, ...)
 
   status, _ := send_command(CMD_TEST_INVAL_CACHES, 0, 0, 0)
 
@@ -9150,8 +9363,8 @@ PUB setTestForceRxExpiry(width, passFirst)
 ''
 '' The bytes the driver clocks around the one that expires are the card's own, so what the
 '' expiry costs depends on which transfer of that width it falls on, counted from the call that
-'' armed it: `passFirst` transfers of that width go through first. One-shot; clearTestErrors()
-'' disarms it.
+'' armed it: `passFirst` transfers of that width go through first. The firing adds one to
+'' getTestErrorCount(). One-shot; clearTestErrors() disarms it.
 ''
 '' @param width - 8 for the next byte transfer, 32 for the next 32-bit transfer, 0 to disarm
 '' @param passFirst - Transfers of that width that complete normally before the one that expires
@@ -9753,9 +9966,12 @@ PUB testFlagAddr(id) : pFlag
     other:              pFlag := 0
 
 PUB testFlagsClear()
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Clear every flag the driver sets (testFlagAddr()), the
-'' hook-expiry count, the service log, the answer counts, the lock log and the date-request
-'' count (debugDateWrapFixes()).
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Clear the six flags the driver sets and leaves set
+'' (testFlagAddr(): TF_CLOSE_SEEN, TF_SCAN_STARTED, TF_PUB_SEEN, TF_VARS_WRITTEN,
+'' TF_RETURN_CHECKED, TF_ORPHAN_PAUSED), the hook-expiry count, the service log, the answer
+'' counts, the lock log and the date-request count (debugDateWrapFixes()). TF_TAIL_ACTIVE,
+'' TF_IDLE_GAP and TF_IDLE_HELD are left as they are: the worker sets and clears each around
+'' the operation it reports, so each reads that operation's live state.
 
   test_close_seen := 0
   test_scan_started := 0
@@ -10236,7 +10452,8 @@ PUB debugEraseBlock(start_sector) : status
 
 PUB debugFreeLostCluster(cluster) : status
 '' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Return one LOST cluster to the free pool:
-'' zero its cell in FAT1 and in FAT2, and count it free.
+'' zero the low 28 bits of its cell in FAT1 and in FAT2, keeping the cell's reserved
+'' high 4 bits as found, and count it free.
 ''
 '' A lost cluster is allocated in the FAT while no directory entry's chain reaches
 '' it. The driver leaves one behind on purpose when a failure stops it part-way: a
@@ -10260,8 +10477,8 @@ PUB debugFreeLostCluster(cluster) : status
 '' @param cluster - The lost cluster to free
 '' @returns status - SUCCESS when both FAT copies hold the cell free, E_NOT_MOUNTED
 ''                   without a mounted filesystem, E_INVALID_PARAM when the cluster
-''                   lies outside this FAT or its cell already reads free, else the
-''                   failing read's or write's own code
+''                   is not a data cluster (below 2, or past the volume's last) or its
+''                   cell already reads free, else the failing read's or write's own code
 
   status, _ := send_command(CMD_DEBUG_FREE_LOST_CLUS, cluster, 0, 0)
 

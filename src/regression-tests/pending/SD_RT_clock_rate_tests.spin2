@@ -1,0 +1,960 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_clock_rate_tests.spin2
+''   Purpose.... This object tests the driver's clock across a change of the system clock
+''               (clkfreq): the clock follows the change at the next driver call (the caller's
+''               unmount() and mount() at once), or with no call at the idle worker's next timed
+''               wake, slow by at most the bound setDate() documents after a decrease and fast by
+''               under a second after an increase; and the follow switched off by its test hook,
+''               which leaves the clock at the old rate. Every change is between the build's clock
+''               and one other PLL clock from the same crystal, and each test that changes the clock
+''               sets the build's clock back before it scores. This suite writes no sector.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 23 NOV 2026
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_clock_rate_tests.spin2 -t 105
+''
+'' WHAT setDate() DOCUMENTS OF A CLOCK CHANGE, AND WHICH TEST ASSERTS EACH CLAUSE
+''
+''   Documented clause                                                              Test
+''   -----------------------------------------------------------------------------  ------------
+''   Change clkfreq only while the driver is idle, then call unmount() and mount()
+''   at once                                                                        3, 4, 5 (each
+''                                                                                  change is made
+''                                                                                  with no command
+''                                                                                  running, and
+''                                                                                  each test ends
+''                                                                                  with the pair)
+''   The clock counts at the old rate until the worker notices the change, at the
+''   next driver call                                                               3
+''   ... or, with no call, at the idle worker's next timed wake (about
+''   IDLE_WAKE_MS later, longer after a decrease)                                   5
+''   A lower clock leaves the clock slow by up to IDLE_WAKE_MS x (old / new - 1)   5
+''   A higher clock leaves it fast by under a second                                5
+''   A command running across the change counts the rest of its length at the
+''   old rate                                                                       not asserted:
+''                                                                                  the caller's
+''                                                                                  rule above runs
+''                                                                                  no command
+''                                                                                  across a change
+''   testRateFollowOff(): while set, the clock keeps its anchor and its old rate    4
+''
+'' THE CALLER'S OWN TIME. Every interval is judged against this cog's stopwatch (rtPoll()), which
+'' counts GETCT() clocks at the clkfreq in force and is folded just before each CLKSET, so it never
+'' reads the driver. CLKSET runs its switch on RCFAST, for about 10 ms (P2KB p2kbSpin2Clkset), at a
+'' rate between 20 and 30 MHz that nothing measures: the stopwatch counts the switch's clocks at the
+'' 20 MHz minimum, so it never counts the switch shorter than it ran. The driver counts those clocks
+'' at the old rate (they come before the worker notices the change), so its clock may lag the
+'' stopwatch by up to the switch as the stopwatch counted it, and every window below allows that
+'' much on the slow side and nothing more.
+''
+'' THE CLOCK MODE (P2KB p2kbSpin2VarClkmode, p2kbArchClockSystem). The other clock's mode is the
+'' compiled mode (clkmode_) with its multiplier alone changed: M + 1 = (compiled M + 1) x OTHER_HZ
+'' / clkfreq_, refused unless the quotient is exact and in 1 to 1024. Same crystal, same input
+'' divider, same post-divider, same crystal and source bits. Test 2 proves the derivation on the
+'' compiled mode itself before any CLKSET is made.
+''
+'' THE BUILD'S CLOCK IS SET BACK ON EVERY PATH. A test that changes the clock has no return between
+'' its first CLKSET and the CLKSET that sets the build's clock back; it reads what it measures, sets
+'' the clock back, then scores. The suite reads no sector at a clock the card was not mounted at:
+'' the unmount() of the caller's rule is the one call made there that may reach the card.
+'' runSuiteBody() sets the build's clock back once more, before the closing unmount() and stop(),
+'' should anything have left it changed, and test 6 asserts that the clock is back.
+''
+'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The mount, the identity gate and
+'' the reference read: 3 s. The clock-mode derivation: none. The change at once: 1 s at each clock
+'' and two unmount()-mount() pairs of about 1.5 s: 5 s. The follow switched off: 1 s, then 2 s at
+'' the other clock, then one pair: 4.5 s. The idle worker's follow: the settle (at most one wrap and
+'' 2 s: 15.4 s), two waits for a timed wake (at most 1 s each), the two follows (1.6 s after the
+'' decrease and 0.625 s after the increase) and one pair: 21.1 s. The last test and the closing
+'' unmount() and stop(): 1 s. The sum is 3 + 5 + 4.5 + 21.1 + 1 = 34.6 s, 35 s; three times is
+'' 105 s, the harness timeout above. A build clock below 320 MHz stretches the settle (one wrap is
+'' 21.47 s at 200 MHz).
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. This suite's printing cogs are the
+     ' observer (cog 0) and the suite (cog 1); it starts no helper, and the driver's worker
+     ' (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, moved off the bus monitor's SCK lane.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
+#endif
+
+     ' The other clock. Every change this suite makes is between the build's clock (clkfreq_) and
+     ' this one, a PLL clock from the same crystal at or below 320 MHz, the driver's formal
+     ' ceiling: 200 MHz, or 320 MHz for a build at 200 or 201 MHz, so the two always differ.
+     OTHER_HZ        = _CLKFREQ > 201_000_000 ? 200_000_000 : 320_000_000
+
+     ' The clock mode word, %0000_000E_DDDD_DDMM_MMMM_MMMM_PPPP_CCSS (P2KB p2kbSpin2VarClkmode):
+     '   E  bit 24       the PLL on
+     '   D  bits 23..18  XI divided by D + 1
+     '   M  bits 17..8   the VCO multiplied by M + 1
+     '   P  bits 7..4    %1111 is VCO / 1; any other value is VCO / ((P + 1) * 2)
+     '   CC bits 3..2    the crystal and its loading caps (%10: 15 pF, a crystal of 16 MHz or more)
+     '   SS bits 1..0    the clock source (%11: the PLL)
+     ' _CLKFREQ alone selects the crystal and the PLL and assumes a 20 MHz crystal (P2KB
+     ' p2kbSpin2SpecialConfigurationSymbols). With the crystal undivided (D = 0), for one, 320 MHz
+     ' is %1_000000_0000001111_1111_10_11 ($0100_0FFB, x16) and 200 MHz is the same word with M = 9
+     ' ($0100_09FB, x10). The suite reads the fields from clkmode_ and types no mode word.
+     PLL_ON_SHIFT    = 24
+     DIV_SHIFT       = 18
+     DIV_MASK        = $3F
+     MULT_SHIFT      = 8
+     MULT_MASK       = $3FF
+     POST_SHIFT      = 4
+     POST_MASK       = $F
+     POST_VCO_1      = %1111
+     CC_SHIFT        = 2
+     CC_MASK         = %11
+     SS_MASK         = %11
+     SS_PLL          = %11
+     XTAL_KHZ        = 20_000                   ' the board's crystal, the one _CLKFREQ alone assumes
+
+     ' setDate()'s doc gives the idle worker's timed wake as about IDLE_WAKE_MS after the last one,
+     ' and its bound for a lower clock, 2.2 s for 320 to 100 MHz, is IDLE_WAKE_MS x (320 / 100 - 1):
+     ' IDLE_WAKE_MS is 1 s. Entered from the doc, never read from the driver.
+     WAKE_MS         = 1_000
+     FAST_MAX_MS     = 1_000                    ' the doc: a higher clock leaves the clock fast by under a second
+     WAKE_SLACK_MS   = 50                       ' a follow this much after IDLE_WAKE_MS x old / new is still the next timed wake
+     RCFAST_MIN_MHZ  = 20                       ' RCFAST runs at 20 MHz at least (P2KB p2kbArchClockSystem): the rate the stopwatch counts CLKSET's switch at
+     READ_SLACK_US   = 1_000                    ' a pair of clock readings: each is the worker's reading at its service, and the stopwatch's count when the answer came back
+     CHANGE_GAP_MS   = 1_000                    ' the time at a clock before a change made at once
+     OFF_GAP_MS      = 2_000                    ' the time at the other clock with the follow off
+
+     ' The date the clock tests set: mid-morning, so no reading of a test crosses a day
+     SET_YEAR        = 2026
+     SET_MONTH       = 3
+     SET_DAY         = 15
+     SET_HOUR        = 10
+     SECONDS_PER_MINUTE = 60
+
+     US_PER_MS       = 1_000
+     US_PER_S        = 1_000_000
+     HZ_PER_KHZ      = 1_000                    ' the mode and bound arithmetic is in kHz, which keeps it in 32 bits
+     READINGS        = 4                        ' clock readings a test keeps
+     SECTOR_BYTES    = 512
+     SECTOR_LONGS    = SECTOR_BYTES / 4
+
+' Enable all features for testing
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cp    : "isp_rt_clockprobe"                 ' its settle wait only
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+
+DAT
+
+cidBuf          BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before the first clock change
+cidBuf_guard    BYTE    0[16]
+                ALIGNL
+sec0Ref         LONG    0[SECTOR_LONGS]         ' sector 0, read raw at the build's clock: the reference every later read of it is judged by
+sec0Ref_guard   BYTE    0[16]
+                ALIGNL
+secBuf          LONG    0[SECTOR_LONGS]         ' sector 0, read again at a changed clock and at the end
+secBuf_guard    BYTE    0[16]
+                ALIGNL
+
+' The clock mode of the other clock, derived from clkmode_ (deriveMode()); 0 when it cannot be
+other_mode      LONG    0
+
+' This cog's stopwatch (rtStart(), rtPoll(), rtChangeClock())
+rt_ct           LONG    0                       ' GETCT() up to which the clocks are counted
+rt_us           LONG    0                       ' microseconds since rtStart()
+rt_clk          LONG    0                       ' clocks since rtStart(), whatever their rate
+
+' The clock readings of the test running: debugClockState(), with the stopwatch when it came back
+rd_hz           LONG    0[READINGS]             ' the rate the clocks since the anchor are counted at
+rd_day          LONG    0[READINGS]             ' days since 1980-01-01
+rd_sod          LONG    0[READINGS]             ' seconds of that day
+rd_frac         LONG    0[READINGS]             ' clocks past that second, at rd_hz
+rd_us           LONG    0[READINGS]             ' the stopwatch's microseconds
+rd_clk          LONG    0[READINGS]             ' the stopwatch's clocks
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests, none of which depends on the card
+  ' or the build: every build runs the same checks. A test added to or removed from the suite, or
+  ' a check added to or removed from one of them, changes the run's count and fails the run until
+  ' the number here is counted again.
+  ' The checks add up to 42, counted test by test (tests numbered as a run opens them): 2 the
+  ' clock mode 6, 3 the change at once 12, 4 the follow switched off 8, 5 the idle worker's follow
+  ' 9, 6 the build's clock back 5, 7 the closing unmount() and stop() 2: 6+12+8+9+5+2 = 42.
+  ' Test 1 is scored by its one evaluateSingleValue() (declareScores()).
+  EXPECT_TESTS         = 7
+  EXPECT_FIXED_CHECKS  = 42
+
+DAT { suite declaration }
+
+' No test of this suite depends on the card or the run: the list is empty.
+                ALIGNL
+cardDependentTests LONG 0
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather than
+'' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD hardware.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body still tells the observer the suite finished.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. The build's clock is set back first, should anything have left it changed
+' (no path of runTests() does: every return in it comes before the first clock change). unmount()
+' returns SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when no worker
+' is running, so the body reads the worker's cog just before it and expects SUCCESS when a worker
+' runs and E_NOT_MOUNTED when none does. stop() halts the worker and returns the status of its own
+' final unmount, which is only a real unmount when a volume is still mounted; it is expected to
+' return SUCCESS, with no driver running and for the stop that ran, and E_NOT_MOUNTED only when the
+' worker ran before the closing unmount() and is gone just before stop(). The cog is read
+' immediately before stop(), and no expectation is taken from a status under test. Both results
+' are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before the closing stop()
+
+    runTests()
+    if restoreBuildClock()
+        utils.note(@"  the build's clock was set back after the tests: a path left the other clock set")
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+
+PRI cardMayBeUsed() : bOk | cardIdx, has, lacks
+' The identity gate, run once the worker runs and before the first clock change: read the card's
+' CID raw, refuse a card that must never be written, then state what the card table knows of the
+' card. This suite writes no sector, but each of its changes is followed by an unmount() and a
+' mount(), and an unmount() writes the volume's flags when its session found something; so a card
+' that must never be written is refused here, as in the suites that write. A CID that cannot be
+' read, or that fails its CRC-7, is refused as a card that must never be written; a correctly read
+' card the table does not know may be used.
+'
+' @returns bOk - TRUE when the card may be used
+' @local cardIdx - The read status, then the card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    cardIdx := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before the first clock change")
+        return false
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+        return false
+    cardIdx := cards.findCard(@cidBuf)
+    has, lacks := cards.needsMasks(cardIdx)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+    bOk := true
+
+PRI runTests() | status
+'' Main entry point -- runs the clock-rate tests. Every return here comes before the first
+'' clock change.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Clock Rate Tests")
+    debug("==============================================")
+    debug(" ")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+        debug("ERROR: Could not mount SD card - aborting clock rate tests!")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ifnot cardMayBeUsed()
+        return
+
+    bytefill(@sec0Ref, 0, SECTOR_BYTES)
+    utils.initGuard(@sec0Ref_guard)
+    status := sd.readSectorRaw(0, @sec0Ref)
+    utils.checkGuard(@sec0Ref_guard, @"sec0Ref guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read sector 0 raw at the build's clock")
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP: the clock mode of the other clock (no CLKSET)
+    ' ----------------------------------
+    utils.startTestGroup(@"The clock mode of the other clock")
+    ifnot testModeDerivation()
+        utils.note(@"  no clock mode for the other clock: the clock-change tests are not run")
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP: a change followed at once by the caller's unmount() and mount()
+    ' ----------------------------------
+    utils.startTestGroup(@"A clkfreq change, then unmount() and mount() at once")
+    testChangeAtOnce()
+    testFollowOff()
+
+    ' ----------------------------------
+    ' TEST GROUP: a change with no call
+    ' ----------------------------------
+    utils.startTestGroup(@"A clkfreq change with no call: the idle worker's timed wake")
+    testIdleWakeFollows()
+
+    ' ----------------------------------
+    ' TEST GROUP: the build's clock is back
+    ' ----------------------------------
+    utils.startTestGroup(@"The build's clock is back")
+    testClockBack()
+
+    debug(" ")
+    debug("* Clock Rate Tests Complete")
+
+
+' ═══════════════════════════════════════════════════════════════════════════
+' TEST METHODS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI testModeDerivation() : bOk | bPll, bPost, bCompiled, bBack, bOnlyMult, bOther
+' The clock mode of the other clock, before any CLKSET. The compiled mode selects the PLL from
+' the crystal (E = 1, CC <> %00, SS = %11) and takes the VCO undivided (P = %1111, which every
+' clock above 175 MHz needs, since the VCO runs at most 350 MHz); its fields give clkfreq_ from the
+' 20 MHz crystal exactly; the derivation gives clkmode_ back for clkfreq_ itself; and the mode it
+' gives for OTHER_HZ differs from clkmode_ in the multiplier alone, with fields that give OTHER_HZ
+' from the crystal exactly. The two field readings (pllKhz()) are computed from the crystal, not
+' from clkfreq_, so they check the derivation (deriveMode()) from outside it.
+'
+' @returns bOk - TRUE when every check holds: the clock-change tests may run
+' @local bPll - The compiled mode selects the PLL from the crystal
+' @local bPost - ... and takes the VCO undivided
+' @local bCompiled - Its fields give clkfreq_
+' @local bBack - deriveMode(clkfreq_) is clkmode_
+' @local bOnlyMult - The derived mode differs from clkmode_ in the multiplier alone
+' @local bOther - Its fields give OTHER_HZ
+
+    utils.startTest(@"The other clock's mode is the compiled one with only the multiplier changed, and both modes give their clocks from the 20 MHz crystal")
+    utils.setCheckCountPerTest(6)
+    bPll := (clkmode_ & SS_MASK) == SS_PLL AND ((clkmode_ >> PLL_ON_SHIFT) & 1) == 1 AND ((clkmode_ >> CC_SHIFT) & CC_MASK) <> 0
+    bPost := ((clkmode_ >> POST_SHIFT) & POST_MASK) == POST_VCO_1
+    bCompiled := pllKhz(clkmode_) * HZ_PER_KHZ == clkfreq_
+    bBack := deriveMode(clkfreq_) == clkmode_
+    other_mode := deriveMode(OTHER_HZ)
+    bOnlyMult := false
+    bOther := false
+    if other_mode <> 0
+        bOnlyMult := ((other_mode ^ clkmode_) & !(MULT_MASK << MULT_SHIFT)) == 0
+        bOther := pllKhz(other_mode) * HZ_PER_KHZ == OTHER_HZ
+    utils.noteValues4(@"  clock modes: compiled %x for %u Hz, derived %x for %u Hz", clkmode_, clkfreq_, other_mode, OTHER_HZ)
+    utils.evaluateSubBool(bPll, @"clkmode_ selects the PLL from the crystal (E = 1, CC <> %00, SS = %11)", true)
+    utils.evaluateSubBool(bPost, @"clkmode_ takes the VCO undivided (P = %1111)", true)
+    utils.evaluateSubBool(bCompiled, @"clkmode_'s fields give clkfreq_ from the 20 MHz crystal", true)
+    utils.evaluateSubBool(bBack, @"the derivation gives clkmode_ back for clkfreq_", true)
+    utils.evaluateSubBool(bOnlyMult, @"the mode derived for the other clock differs from clkmode_ in the multiplier alone", true)
+    utils.evaluateSubBool(bOther, @"the derived mode's fields give the other clock from the 20 MHz crystal", true)
+    utils.showSubTestResults()
+    bOk := bPll AND bPost AND bCompiled AND bBack AND bOnlyMult AND bOther
+
+PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2, mt2, rdStatus, bSame, t1, t2, e1, e2, year, month, day, hour, minute, second, gdUs, gs, bDate
+' The caller's rule: a change made while the driver is idle, then unmount() and mount() at once.
+' The clock is set at the build's clock and read (reading 0); after CHANGE_GAP_MS the other clock
+' is set, unmount() and mount() are called at once, and the clock is read again (reading 1); sector
+' 0 is read raw at the other clock and compared with the reference read at the build's clock;
+' after CHANGE_GAP_MS more the build's clock is set back, with unmount() and mount() at once, and
+' the clock is read (reading 2) and read through getDate(). The unmount() is the next driver call
+' after each change, at which the worker notices it, so the clock lags the stopwatch by no more than
+' the switches so far and never runs ahead of it: by reading 1, the first switch; by reading 2,
+' both. getDate() reads the time set plus the stopwatch's time since the setDate() call, within its
+' 2-second unit and the same lag. The CLKSET back is unconditional, and the checks are made after it.
+'
+' A clock that counted the interval at the other clock at the old rate would lag by 1 - new / old
+' of the mount() (hundreds of ms); one that counted the interval before the change at the new rate
+' would be off by old / new - 1 of CHANGE_GAP_MS.
+'
+' @local status - setDate()'s result
+' @local trans1 - Clocks of the CLKSET's switch to the other clock (and trans2, back)
+' @local hzOther - clkfreq just after the CLKSET to the other clock
+' @local hzBack - clkfreq just after the CLKSET back
+' @local um1 - unmount() at the other clock (and mt1, mount(); um2, mt2, at the build's)
+' @local rdStatus - readSectorRaw() at the other clock
+' @local bSame - Sector 0 read at the other clock equals the reference
+' @local t1 - The first switch, in microseconds, as the stopwatch counted it (and t2, the second)
+' @local e1 - The clock's time from reading 0 to 1 less the stopwatch's, in microseconds (and e2, 0 to 2)
+' @local year - getDate() year (and month, day, hour, minute, second)
+' @local gdUs - The stopwatch when getDate() came back
+' @local gs - getDate()'s seconds since SET_HOUR:00:00
+' @local bDate - getDate() reads the time the stopwatch gives
+
+    utils.startTest(@"A clkfreq change, then unmount() and mount() at once: the clock follows at that call, lagging the caller's time by no more than CLKSET's switch, to the other clock and back")
+    utils.setCheckCountPerTest(12)
+    rtStart()
+    status := sd.setDate(SET_YEAR, SET_MONTH, SET_DAY, SET_HOUR, 0, 0)
+    takeReading(0)
+    rtWaitMs(CHANGE_GAP_MS)
+
+    trans1 := rtChangeClock(other_mode, OTHER_HZ)
+    hzOther := clkfreq
+    um1 := sd.unmount()
+    mt1 := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    takeReading(1)
+    bytefill(@secBuf, 0, SECTOR_BYTES)
+    utils.initGuard(@secBuf_guard)
+    rdStatus := sd.readSectorRaw(0, @secBuf)
+    utils.checkGuard(@secBuf_guard, @"secBuf guard")
+    bSame := utils.bytesEqual(@secBuf, @sec0Ref, SECTOR_BYTES)
+    rtWaitMs(CHANGE_GAP_MS)
+
+    trans2 := rtChangeClock(clkmode_, clkfreq_)         ' the build's clock back, on every path
+    hzBack := clkfreq
+    um2 := sd.unmount()
+    mt2 := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    takeReading(2)
+    year, month, day, hour, minute, second := sd.getDate()
+    gdUs := rtPoll()
+
+    t1 := switchUs(trans1)
+    t2 := switchUs(trans2)
+    e1 := errorUs(0, 1)
+    e2 := errorUs(0, 2)
+    gs := minute * SECONDS_PER_MINUTE + second
+    bDate := false
+    if year == SET_YEAR AND month == SET_MONTH AND day == SET_DAY AND hour == SET_HOUR AND minute == 0  ' the test runs seconds, so the hour and minute are the ones set, and gs x 10^6 stays in 32 bits
+        bDate := gs * US_PER_S <= gdUs + READ_SLACK_US AND gs * US_PER_S >= gdUs - (t1 + t2 + READ_SLACK_US) - 2 * US_PER_S
+    utils.noteValues6(@"  at once: switches %u and %u clocks; the clock less the caller's time: %d us after the change, %d us after the change back; getDate() %u s at %u us", trans1, trans2, e1, e2, gs, gdUs)
+    utils.evaluateSubValue(status, @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(hzOther, @"clkfreq after CLKSET to the other clock", OTHER_HZ)
+    utils.evaluateSubValue(um1, @"unmount() at once at the other clock", sd.SUCCESS)
+    utils.evaluateSubValue(mt1, @"mount() at once at the other clock", sd.SUCCESS)
+    utils.evaluateSubBool(inWindow(e1, -(t1 + READ_SLACK_US), READ_SLACK_US), @"after the change the clock lags the caller's time by no more than the switch, and is not ahead", true)
+    utils.evaluateSubValue(rdStatus, @"readSectorRaw(0) at the other clock", sd.SUCCESS)
+    utils.evaluateSubBool(bSame, @"sector 0 at the other clock equals the read at the build's clock", true)
+    utils.evaluateSubValue(hzBack, @"clkfreq after CLKSET back to the build's clock", clkfreq_)
+    utils.evaluateSubValue(um2, @"unmount() at once at the build's clock", sd.SUCCESS)
+    utils.evaluateSubValue(mt2, @"mount() at once at the build's clock", sd.SUCCESS)
+    utils.evaluateSubBool(inWindow(e2, -(t1 + t2 + READ_SLACK_US), READ_SLACK_US), @"after the change back the clock lags the caller's time by no more than the two switches, and is not ahead", true)
+    utils.evaluateSubBool(bDate, @"getDate() reads the time set plus the caller's time since, within its 2 s unit and the two switches", true)
+    utils.showSubTestResults()
+
+PRI testFollowOff() | status, trans1, trans2, hzOther, hzBack, umStatus, mtStatus, clkUs, expUs, errUs, t1, bWrong
+' The negative control. With the follow switched off (testRateFollowOff()), whose doc says the
+' clock keeps its anchor and its old rate across a clkfreq change, so every later interval is
+' still divided by the rate in force before the change: the clock is set at the build's clock and
+' read (reading 0); after CHANGE_GAP_MS the other clock is set, and after OFF_GAP_MS at it the clock
+' is read (reading 1), a request, at which the worker would otherwise follow. Then the build's
+' clock is set back, the follow switched on again, and unmount() and mount() are called at once.
+' The reading's rate is still the build's clock; the clock's time from reading 0 to 1 is the
+' stopwatch's clocks between them divided by the build's clock; and against the stopwatch's time it
+' is wrong by more than testChangeAtOnce()'s window allows, by OFF_GAP_MS x (1 - other / build):
+' so it is the follow that keeps the clock right there. The CLKSET back is unconditional, and the
+' checks are made after it.
+'
+' @local status - setDate()'s result
+' @local trans1 - Clocks of the CLKSET's switch to the other clock (and trans2, back)
+' @local hzOther - clkfreq just after the CLKSET to the other clock
+' @local hzBack - clkfreq just after the CLKSET back
+' @local umStatus - unmount() at the build's clock (and mtStatus, mount())
+' @local clkUs - The clock's time from reading 0 to 1, in microseconds
+' @local expUs - The stopwatch's clocks between them at the build's clock, in microseconds
+' @local errUs - clkUs less the stopwatch's time between them
+' @local t1 - The switch, in microseconds, as the stopwatch counted it
+' @local bWrong - e is outside the window testChangeAtOnce() holds the followed clock to
+
+    utils.startTest(@"With the follow switched off (testRateFollowOff()) the clock keeps the old rate across a clkfreq change and reads wrong: the follow is what keeps it right")
+    utils.setCheckCountPerTest(8)
+    sd.testRateFollowOff(1)
+    rtStart()
+    status := sd.setDate(SET_YEAR, SET_MONTH, SET_DAY, SET_HOUR, 0, 0)
+    takeReading(0)
+    rtWaitMs(CHANGE_GAP_MS)
+
+    trans1 := rtChangeClock(other_mode, OTHER_HZ)
+    hzOther := clkfreq
+    rtWaitMs(OFF_GAP_MS)
+    takeReading(1)
+
+    trans2 := rtChangeClock(clkmode_, clkfreq_)         ' the build's clock back, on every path
+    hzBack := clkfreq
+    sd.testRateFollowOff(0)
+    umStatus := sd.unmount()
+    mtStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    t1 := switchUs(trans1)
+    clkUs := driverUs(0, 1)
+    expUs := (rd_clk[1] - rd_clk[0]) +/ (clkfreq_ / US_PER_S)
+    errUs := errorUs(0, 1)
+    bWrong := false
+    if errUs <> NEGX
+        bWrong := errUs < -(t1 + READ_SLACK_US) OR errUs > READ_SLACK_US
+    utils.noteValues5(@"  follow off: the clock read %d us; the caller counted %u us, which the build's rate makes %u us; rate %u Hz; switch back %u clocks", clkUs, rd_us[1] - rd_us[0], expUs, rd_hz[1], trans2)
+    utils.evaluateSubValue(status, @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(hzOther, @"clkfreq after CLKSET to the other clock", OTHER_HZ)
+    utils.evaluateSubValue(rd_hz[1], @"the clock's rate at the other clock is still the build's (debugClockState())", clkfreq_)
+    utils.evaluateSubBool(inWindow(clkUs - expUs, -READ_SLACK_US, READ_SLACK_US) AND clkUs <> NEGX, @"the clock's time is the caller's clocks divided by the build's clock", true)
+    utils.evaluateSubBool(bWrong, @"against the caller's time the clock is outside the window the followed clock is held to", true)
+    utils.evaluateSubValue(hzBack, @"clkfreq after CLKSET back to the build's clock", clkfreq_)
+    utils.evaluateSubValue(umStatus, @"unmount() at the build's clock", sd.SUCCESS)
+    utils.evaluateSubValue(mtStatus, @"mount() at the build's clock", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI testIdleWakeFollows() | status, bSettled, bSync1, bSync2, trans1, trans2, hz1, hz2, bound1, bound2, follow1, follow2, e1, e2, umStatus, mtStatus
+' A change with no call. On a settled clock, so that a change of the worker's own reading
+' (debugClockBase()) is a timed wake: just after a timed wake the clock is read (reading 0) and the
+' other clock is set at once, so the next timed wake is a full IDLE_WAKE_MS of old-rate clocks away,
+' the longest the clock can count at the old rate and the edge of setDate()'s bound. No call is
+' made: the anchor's rate is read with debugClockAnchor(), which makes no request, until it reads
+' the new clock, and the clock is read then (reading 1). The same again from the other clock back
+' to the build's (readings 2 and 3), then unmount() and mount() at once.
+'
+' Each follow comes within IDLE_WAKE_MS x old / new of its change (WAKE_SLACK_MS more), and the
+' clock's time across it less the stopwatch's is within setDate()'s bound for the direction: after
+' a decrease no more than IDLE_WAKE_MS x (old / new - 1) and the switch behind and not ahead; after
+' an increase under a second ahead and no more than the switch behind. In the default build the
+' first change is a decrease (320 to 200 MHz: 600 ms) and the second an increase (200 to 320 MHz,
+' at most 375 ms by the same reasoning); a build at 200 or 201 MHz makes them the other way round.
+' The CLKSET back is unconditional, and the checks are made after it.
+'
+' @local status - setDate()'s result
+' @local bSettled - The worker's clock read settled before the first wait for a timed wake
+' @local bSync1 - A timed wake was seen before the first change (and bSync2, before the second)
+' @local trans1 - Clocks of the first CLKSET's switch (and trans2, the second's)
+' @local hz1 - clkfreq just after the first CLKSET (and hz2, the second)
+' @local bound1 - The longest the first follow may take, in ms (and bound2, the second)
+' @local follow1 - ms from the first change to the anchor reading the new rate, -1 if it never did
+'                  within twice bound1 (and follow2, the second)
+' @local e1 - The clock's time from reading 0 to 1 less the stopwatch's, in us (and e2, 2 to 3)
+' @local umStatus - unmount() at the build's clock (and mtStatus, mount())
+
+    utils.startTest(@"A clkfreq change with no call: the idle worker follows at its next timed wake, slow by at most IDLE_WAKE_MS x (old / new - 1) after a decrease and fast by under a second after an increase")
+    utils.setCheckCountPerTest(9)
+    status := sd.setDate(SET_YEAR, SET_MONTH, SET_DAY, SET_HOUR, 0, 0)
+    bSettled := cp.waitSettled()
+    rtStart()                                           ' after the settle wait, which can be longer than the stopwatch's one counter wrap between polls
+    bound1 := followBoundMs(clkfreq_, OTHER_HZ)
+    bound2 := followBoundMs(OTHER_HZ, clkfreq_)
+
+    bSync1 := syncToTimedWake(2 * WAKE_MS)
+    takeReading(0)
+    trans1 := rtChangeClock(other_mode, OTHER_HZ)
+    hz1 := clkfreq
+    follow1 := waitFollow(OTHER_HZ, 2 * bound1)
+    takeReading(1)
+
+    bSync2 := syncToTimedWake(2 * WAKE_MS)
+    takeReading(2)
+    trans2 := rtChangeClock(clkmode_, clkfreq_)         ' the build's clock back, on every path
+    hz2 := clkfreq
+    follow2 := waitFollow(clkfreq_, 2 * bound2)
+    takeReading(3)
+    umStatus := sd.unmount()
+    mtStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    e1 := errorUs(0, 1)
+    e2 := errorUs(2, 3)
+    ifnot bSettled
+        utils.note(@"  the clock had not settled: a change of the worker's reading may have been its straddle, not a timed wake")
+    ifnot bSync1 AND bSync2
+        utils.noteValues2(@"  a timed wake was not seen before a change (first %d, second %d): the change came at another phase", bSync1, bSync2)
+    utils.noteValues6(@"  idle wake: followed %d ms (bound %u) and %d ms (bound %u) after the changes; the clock less the caller's time: %d us, then %d us", follow1, bound1, follow2, bound2, e1, e2)
+    utils.evaluateSubValue(status, @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(hz1, @"clkfreq after CLKSET to the other clock", OTHER_HZ)
+    utils.evaluateSubBool(follow1 >= 0 AND follow1 <= bound1, @"with no call the clock takes the other clock's rate within IDLE_WAKE_MS x old / new", true)
+    utils.evaluateSubBool(idleWindowOk(e1, clkfreq_, OTHER_HZ, switchUs(trans1)), @"across the change to the other clock the clock keeps setDate()'s bound for the direction", true)
+    utils.evaluateSubValue(hz2, @"clkfreq after CLKSET back to the build's clock", clkfreq_)
+    utils.evaluateSubBool(follow2 >= 0 AND follow2 <= bound2, @"with no call the clock takes the build's rate within IDLE_WAKE_MS x old / new", true)
+    utils.evaluateSubBool(idleWindowOk(e2, OTHER_HZ, clkfreq_, switchUs(trans2)), @"across the change back the clock keeps setDate()'s bound for the direction", true)
+    utils.evaluateSubValue(umStatus, @"unmount() at the build's clock", sd.SUCCESS)
+    utils.evaluateSubValue(mtStatus, @"mount() at the build's clock", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI testClockBack() | rdStatus, bSame
+' The last test: the build's clock is back. clkfreq and clkmode read the compiled values, the
+' driver serves a raw read of sector 0 that equals the reference read at the start, and the
+' driver's clock counts at the build's clock (debugClockState(), a request the worker serves).
+'
+' @local rdStatus - readSectorRaw()'s result
+' @local bSame - The read equals the reference
+
+    utils.startTest(@"The build's clock is back: clkfreq and clkmode read the compiled values, the clock counts at that rate, and sector 0 reads as it did")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(clkfreq, @"clkfreq", clkfreq_)
+    utils.evaluateSubValueHex(clkmode, @"clkmode", clkmode_)
+    bytefill(@secBuf, 0, SECTOR_BYTES)
+    utils.initGuard(@secBuf_guard)
+    rdStatus := sd.readSectorRaw(0, @secBuf)
+    utils.checkGuard(@secBuf_guard, @"secBuf guard")
+    bSame := utils.bytesEqual(@secBuf, @sec0Ref, SECTOR_BYTES)
+    utils.evaluateSubValue(rdStatus, @"readSectorRaw(0)", sd.SUCCESS)
+    utils.evaluateSubBool(bSame, @"sector 0 equals the read at the start", true)
+    rtStart()
+    takeReading(0)
+    utils.evaluateSubValue(rd_hz[0], @"the clock's rate (debugClockState())", clkfreq_)
+    utils.showSubTestResults()
+
+' ═══════════════════════════════════════════════════════════════════════════
+' HELPERS: THE CLOCK MODE
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI deriveMode(hz) : mode | m1, num, den
+' The clock mode for hz: clkmode_ with its multiplier alone changed, M + 1 = (compiled M + 1) x hz
+' / clkfreq_. In kHz, so the product stays in 32 bits (at most 1024 x 350 000). 0 when the quotient
+' is not exact, or is outside 1 to 1024.
+'
+' @param hz - The clock wanted, a whole number of kHz
+' @returns mode - Its clock mode, or 0
+' @local m1 - The compiled multiplier (M + 1), then the new one
+' @local num - (compiled M + 1) x hz in kHz
+' @local den - clkfreq_ in kHz
+
+    m1 := ((clkmode_ >> MULT_SHIFT) & MULT_MASK) + 1
+    num := m1 * (hz / HZ_PER_KHZ)
+    den := clkfreq_ / HZ_PER_KHZ
+    if num // den == 0
+        m1 := num / den
+        if m1 >= 1 AND m1 <= MULT_MASK + 1
+            mode := (clkmode_ & !(MULT_MASK << MULT_SHIFT)) | ((m1 - 1) << MULT_SHIFT)
+
+PRI pllKhz(mode) : khz | d1, m1, postField, post, num, den
+' The PLL output a clock mode gives from the 20 MHz crystal, in kHz: XTAL_KHZ / (D + 1) x (M + 1)
+' / post. 0 when it is not a whole number of kHz.
+'
+' @param mode - A clock mode
+' @returns khz - Its PLL output, or 0
+' @local d1 - The input divider (D + 1)
+' @local m1 - The multiplier (M + 1)
+' @local p - The post-divider field
+' @local post - The post-divider: 1 for %1111, else (P + 1) x 2
+' @local num - XTAL_KHZ x (M + 1)
+' @local den - (D + 1) x post
+
+    d1 := ((mode >> DIV_SHIFT) & DIV_MASK) + 1
+    m1 := ((mode >> MULT_SHIFT) & MULT_MASK) + 1
+    postField := (mode >> POST_SHIFT) & POST_MASK
+    post := (postField == POST_VCO_1) ? 1 : (postField + 1) * 2
+    num := XTAL_KHZ * m1
+    den := d1 * post
+    if num // den == 0
+        khz := num / den
+
+PRI restoreBuildClock() : bChanged
+' Set the build's clock back when clkfreq or clkmode is not the compiled one.
+'
+' @returns bChanged - TRUE when it had to
+
+    if clkfreq <> clkfreq_ OR clkmode <> clkmode_
+        clkset(clkmode_, clkfreq_)
+        bChanged := true
+
+' ═══════════════════════════════════════════════════════════════════════════
+' HELPERS: THE CALLER'S STOPWATCH AND THE CLOCK READINGS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI rtStart()
+' Start this cog's stopwatch at this instant.
+
+    rt_ct := GETCT()
+    rt_us := 0
+    rt_clk := 0
+
+PRI rtPoll() : us | cpu, sinceLast, wholeUs
+' Count the whole microseconds since the last poll into the stopwatch, at the clkfreq in force,
+' and return its total. Every clock this suite runs at is a whole number of MHz, so a microsecond
+' is a whole number of clocks; the remainder is carried. The difference is read unsigned, so a
+' poll may come up to one counter wrap after the last, and no wait here is longer.
+'
+' @returns us - Microseconds since rtStart()
+' @local cpu - Clocks in one microsecond
+' @local sinceLast - Clocks since the last count
+' @local wholeUs - Whole microseconds in them
+
+    cpu := clkfreq / US_PER_S
+    sinceLast := GETCT() - rt_ct
+    wholeUs := sinceLast +/ cpu
+    rt_ct += wholeUs * cpu
+    rt_clk += wholeUs * cpu
+    rt_us += wholeUs
+    us := rt_us
+
+PRI rtWaitMs(ms) | target
+' Wait ms milliseconds on the stopwatch.
+'
+' @param ms - The wait, in ms
+' @local target - The stopwatch reading the wait ends at
+
+    target := rtPoll() + ms * US_PER_MS
+    repeat while rtPoll() < target
+
+PRI rtChangeClock(mode, hz) : transClocks | t1
+' CLKSET to mode and hz, with the stopwatch kept across it: the clocks before it are counted at
+' the old rate, and the switch's clocks at RCFAST_MIN_MHZ, so the switch is never counted shorter
+' than it ran.
+'
+' @param mode - The clock mode
+' @param hz - Its frequency
+' @returns transClocks - The clocks from the last count to just after the CLKSET
+' @local t1 - GETCT() just after the CLKSET
+
+    rtPoll()
+    clkset(mode, hz)
+    t1 := GETCT()
+    transClocks := t1 - rt_ct
+    rt_us += transClocks +/ RCFAST_MIN_MHZ
+    rt_clk += transClocks
+    rt_ct := t1
+
+PRI switchUs(transClocks) : us
+' A switch as the stopwatch counted it, in microseconds, rounded up.
+'
+' @param transClocks - rtChangeClock()'s count of its clocks
+' @returns us - Those clocks at RCFAST_MIN_MHZ
+
+    us := transClocks +/ RCFAST_MIN_MHZ + 1
+
+PRI takeReading(idx) | hz, day, sod, fracClk
+' Read the driver's clock with debugClockState() (a request the worker serves), and keep it in
+' slot idx with the stopwatch's count when the answer came back.
+'
+' @param idx - The slot, 0 to READINGS - 1
+' @local hz - The rate the clocks since the anchor are counted at
+' @local day - Days since 1980-01-01
+' @local sod - Seconds of that day
+' @local fracClk - Clocks past that second, at hz
+
+    hz, day, sod, fracClk := sd.debugClockState()
+    rd_us[idx] := rtPoll()
+    rd_clk[idx] := rt_clk
+    rd_hz[idx] := hz
+    rd_day[idx] := day
+    rd_sod[idx] := sod
+    rd_frac[idx] := fracClk
+
+PRI driverUs(idxA, idxB) : us
+' The driver's clock from reading i to reading j, in microseconds. NEGX when either reading has no
+' rate (no date in the session, or a refused request) or the two fall on different days.
+'
+' @param idxA - The first reading's slot
+' @param idxB - The second's
+' @returns us - The clock's time between them
+
+    us := NEGX
+    if rd_hz[idxA] <> 0 AND rd_hz[idxB] <> 0
+        if rd_day[idxA] == rd_day[idxB]
+            us := (rd_sod[idxB] - rd_sod[idxA]) * US_PER_S + MULDIV64(rd_frac[idxB], US_PER_S, rd_hz[idxB]) - MULDIV64(rd_frac[idxA], US_PER_S, rd_hz[idxA])
+
+PRI errorUs(idxA, idxB) : us | driverTime
+' The driver's clock from reading i to reading j less the stopwatch's time between them, in
+' microseconds: negative when the clock is behind. NEGX when driverUs() is.
+'
+' @param idxA - The first reading's slot
+' @param idxB - The second's
+' @returns us - The difference
+' @local driverTime - driverUs(idxA, idxB)
+
+    driverTime := driverUs(idxA, idxB)
+    us := NEGX
+    if driverTime <> NEGX
+        us := driverTime - (rd_us[idxB] - rd_us[idxA])
+
+PRI inWindow(value, lo, hi) : bIn
+' TRUE when value is a measurement (not NEGX) from lo to hi.
+'
+' @param value - The value
+' @param lo - The lowest it may be
+' @param hi - The highest it may be
+' @returns bIn - TRUE when it is inside
+
+    bIn := value <> NEGX AND value >= lo AND value <= hi
+
+PRI idleWindowOk(errUs, oldHz, newHz, swUs) : bOk | slowUs
+' setDate()'s bound for a change from oldHz to newHz with no call, on the clock's time less the
+' stopwatch's (errUs, in microseconds). A decrease: no more than IDLE_WAKE_MS x (old / new - 1) and the
+' switch (swUs) behind, and not ahead. An increase: under FAST_MAX_MS ahead, and no more than the
+' switch behind. The arithmetic is in kHz, which keeps it in 32 bits.
+'
+' @param errUs - The clock's time less the stopwatch's, in us
+' @param oldHz - The clock before the change
+' @param newHz - The clock after it
+' @param swUs - The switch, as the stopwatch counted it
+' @returns bOk - TRUE when e keeps the bound
+' @local slowUs - The decrease's bound, in us
+
+    if errUs == NEGX
+        return false
+    if newHz < oldHz
+        slowUs := WAKE_MS * ((oldHz - newHz) / HZ_PER_KHZ) / (newHz / HZ_PER_KHZ) * US_PER_MS
+        bOk := errUs >= -(slowUs + swUs + READ_SLACK_US) AND errUs <= READ_SLACK_US
+    else
+        bOk := errUs >= -(swUs + READ_SLACK_US) AND errUs < FAST_MAX_MS * US_PER_MS
+
+PRI followBoundMs(oldHz, newHz) : ms
+' The longest a follow with no call may take after a change from oldHz to newHz: the idle worker's
+' next timed wake is IDLE_WAKE_MS of old-rate clocks after its last, IDLE_WAKE_MS x old / new of
+' time at the new clock, and WAKE_SLACK_MS more.
+'
+' @param oldHz - The clock before the change
+' @param newHz - The clock after it
+' @returns ms - The bound
+
+    ms := WAKE_MS * (oldHz / HZ_PER_KHZ) / (newHz / HZ_PER_KHZ) + WAKE_SLACK_MS
+
+PRI waitFollow(newHz, limitMs) : ms | t0, hz, day, sod, fracClk
+' Read the clock's anchor with debugClockAnchor(), which makes no request and so never makes the
+' worker follow, until its rate reads newHz: the worker has followed the change on its own. The
+' rate is the anchor field written last, so reading it alone is the documented way to see a
+' re-anchor. Timed on the stopwatch.
+'
+' @param newHz - The rate the follow writes
+' @param limitMs - The longest wait, in ms
+' @returns ms - Milliseconds from the call until the rate read newHz, or -1 when it did not within limitMs
+' @local t0 - The stopwatch at the call
+' @local hz - The anchor's rate (and day, sod, fracClk, its other fields, unused)
+
+    t0 := rtPoll()
+    repeat
+        hz, day, sod, fracClk := sd.debugClockAnchor()
+        if hz == newHz
+            return (rtPoll() - t0) / US_PER_MS
+        if rtPoll() - t0 > limitMs * US_PER_MS
+            return -1
+
+PRI syncToTimedWake(limitMs) : bSeen | lo0, lo, hi, hi0, bSettled, t0
+' Wait until the worker's own reading of the counter (debugClockBase(), plain reads, no request)
+' changes. With no request made and the clock settled, the idle worker reads the counter only at
+' its timed wake, so the change is that wake: the next one is IDLE_WAKE_MS of clocks away. Timed
+' on the stopwatch.
+'
+' @param limitMs - The longest wait, in ms
+' @returns bSeen - TRUE when the reading changed within limitMs
+' @local lo0 - The worker's reading when the wait began
+' @local lo - Its reading now (and hi, hi0, bSettled, the other fields, unused)
+' @local t0 - The stopwatch at the call
+
+    lo0, hi, hi0, bSettled := sd.debugClockBase()
+    t0 := rtPoll()
+    repeat
+        lo, hi, hi0, bSettled := sd.debugClockBase()
+        if lo <> lo0
+            return true
+        if rtPoll() - t0 > limitMs * US_PER_MS
+            return false
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

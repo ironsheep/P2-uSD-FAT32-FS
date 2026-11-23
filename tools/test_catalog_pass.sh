@@ -2099,7 +2099,7 @@ for fx in "3 ident_violet.log" "5 ident_violet.log" "0 ident_e2f_real.log" "0 id
     reset
     queue SD_card_identify "$fx"
     rr
-    expect_eq "run_regression: a gate that does not pass ($fx) ends it before the formatter" "$RC" 1
+    expect_eq "run_regression: a gate that does not pass ($fx) ends it before the formatter" "$RC" 20
     expect_eq "run_regression: a gate that does not pass ($fx): nothing was formatted" "$(calls)" "$IDN "
 done
 

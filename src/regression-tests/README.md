@@ -38,7 +38,8 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
 | **Stress Tests** | Concurrent reader/writer integrity, rapid open/close under contention | 4 |
 | **Timestamp Tests** | setDate/getDate round-trip, parameter validation bounds, live clock advance, the calendar carries and the clamp at 2107, the 64-bit anchor clock across holds and scans longer than a counter wrap, setDate's exact lag, getDate() served by the worker (behind a long command, refused while its own async is outstanding), a reading behind a concurrent setDate, and the write date and time stamped into a file's directory entry | 8 |
-| **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock's start under simulated erratum E3 (larger reading, settle rule, straddle) and the sleeping idle worker (wake rate, wake latency, no lost wake-up); on real silicon, getDate() from a cog newly started in an idle group and a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7). It reads no directory entry | - |
+| **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock alone: setDate() and getDate() and their refusals, the clock's start under simulated erratum E3 (larger reading, settle rule, straddle), date requests behind holds, and on real silicon getDate() from a cog newly started in an idle group. It reads no directory entry | - |
+| **Idle Worker Tests** (`SD_RT_idle_worker_tests`) | The sleeping idle worker: its wake rate and idle-flush wake, wake latency, no lost wake-up, a COGATN that only wakes it early, and a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7) | - |
 | **Smoke Tests** (`SD_RT_smoke_tests`) | What every build of the driver must do, whatever feature flags it carries: a three-sector file written and read back through the handle API and compared with the run's nonce pattern, a remount and a read of the last sector, a delete. With the raw tier in the build it also reads the file raw through its own FAT chain. It names no `SD_INCLUDE_*` flag; `run_regression.sh --flags <set>` builds it with the set's flag | - |
 | **High-Speed Integrity Tests** (`SD_RT_hs_integrity_tests`) | Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, a file across clusters, four files at once, async I/O and three cogs at once, each proven at the default rate by raw reads; a known answer opens and closes the window (`-D HSI_MUTATE` must print "instrument BROKEN"); NOT RUN on a card the card table does not know to switch to high speed | - |
 | **Write/Read/Seek Tests** (`SD_RT_write_read_seek_tests`, tier 2) | One handle with calls of more than one silo interleaved on it, judged by the handle's answers and by raw reads: a cross-boundary in-place overwrite follows the chain, `E_BAD_CHAIN` at planted links, an unsynced write survives a cross-sector seek | - |
@@ -252,17 +253,18 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2
 
-# Timestamp, clock start and async I/O tests
-./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 600
-./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 600
+# Timestamp, clock start, idle worker and async I/O tests
+./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 380
+./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 1062
+./run_test.sh ../src/regression-tests/SD_RT_idle_worker_tests.spin2 -t 480
 ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
 
 # Defrag tests
-./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
+./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 600
 
 # Format and fsck tests (WARNING: erase the card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 240
-./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 240
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 420
+./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 540
 ```
 
 **Note:** Format and fsck tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).

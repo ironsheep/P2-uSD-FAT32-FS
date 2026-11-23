@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 13 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -19,14 +19,15 @@
 ''     in both FATs before the call; that cluster ended in FAT1 and FAT2; its first sector
 ''     starting with "." naming itself and ".." naming the parent's first cluster (0 for the
 ''     root), each with the directory attribute alone and size 0; and every other byte of the
-''     cluster zero, in every sector (fatgen103 p.25);
+''     cluster zero, in every sector (fatgen103 p.25); the cluster is the one the allocator's
+''     rule gives, worked out from the raw FAT and FSInfo's next-free hint before the call;
 ''   - a working directory: the calling cog's working-directory sector (debugGetDirSec()) is the
 ''     first sector of the cluster the directory's entry in its parent names, read raw, and a
 ''     relative create made next lands in that directory and not in the one the call left;
 ''   - a directory that grows: its chain one cluster longer, FAT1 and FAT2 equal along it and
-''     ended by an end-of-chain mark; the cluster added read free in both FATs before the call
-''     and is zero in every sector outside the new entry's slot; and the entry in the slot the
-''     growth gives it;
+''     ended by an end-of-chain mark; the cluster added is the first free one after the
+''     directory's last, read free in both FATs before the call, and is zero in every sector
+''     outside the new entry's slot; and the entry in the slot the growth gives it;
 ''   - nothing else changed: the FAT sectors around the clusters a call can take, cell by cell
 ''     in both FATs (FAT[1], which the volume mark rewrites, aside); the parent's sector that
 ''     held its first free slot, byte for byte outside the new slot, and the entry in that slot,
@@ -50,49 +51,59 @@
 '' THE GROUPS, in order:
 ''   1. the oracle's known answers and the card's own records, then the card and its geometry;
 ''   2. newDirectory(): in the root, a lower-case name, in the working directory, a relative
-''      path, an absolute path, and into a deleted slot before the directory's end mark;
+''      path, an absolute path, into a deleted slot before the directory's end mark, and a name
+''      whose first character is $E5, stored as $05;
 ''   3. changeDirectory(): a subdirectory, a nested one, "..", "/", absolute and relative paths
 ''      of several components, "." alone and "./SUB", and "../.."; then the refusals, each
 ''      leaving the working directory where it was: ".." in the root, no such name, a name
 ''      longer than 8.3, a file, an empty file whose entry names cluster 0, a path through a
 ''      file, a path through an empty file, the volume label, a directory read that fails; a
 ''      directory entry other than ".." naming cluster 0, refused by changeDirectory() and by
-''      newDirectory() through it; and a path through an empty file refused by both with
+''      newDirectory() through it; a directory entry naming a cluster past the volume, refused
+''      by both; and a path through an empty file refused by both with
 ''      E_FILE_NOT_FOUND without marking the volume for repair (FAT[1] read raw after the
 ''      unmount, in a session of its own);
 ''   4. five directories nested, each level's dot entries, a create in the fifth level, and the
 ''      climb back with "..";
 ''   5. newDirectory() refusals: the name taken by a directory and by a file, names that are
 ''      not file names, a missing parent, a full volume, a full parent at its size limit and on
-''      a full volume, a cyclic parent chain, and a card failure at each step after the slot is
-''      found: the allocation's FAT1 write, the zeroing of the new cluster, the write and the
+''      a full volume, a cyclic parent chain and a cyclic directory on the path (both calls
+''      refused), and a card failure at each step after the slot is found: the allocation's FAT1
+''      write and its FAT2 mirror write, the zeroing of the new cluster, the write and the
 ''      read-back of its "." and "..", and the read and the write of the parent's entry sector;
 ''   6. newDirectory() zeroing a cluster written raw with this run's pattern; then a create into
 ''      a directory whose first sector is full, which takes the first slot of its second sector;
 ''   7. growth: a create into a directory's last slot, a create into a cluster's last slot that
 ''      is not the directory's last, a full directory grown on demand by createFileNew() and by
-''      newDirectory(), newDirectory() into its parent's last slot, a create into the last slot
-''      of a directory whose last cluster's link is 0, 1, the bad-cluster mark or past the
-''      volume, refused with nothing written, a newDirectory() whose
+''      newDirectory(), newDirectory() into its parent's last slot, the same into a parent at its
+''      size limit, where the refused growth is forgiven and the entry takes the last slot, a
+''      create into the last slot of a directory whose last cluster's link is 0, 1, the
+''      bad-cluster mark or past the volume, refused with nothing written, a newDirectory() whose
 ''      parent grew and which then failed (its own cluster refused, its entry's write refused),
 ''      each leaving the parent one zeroed cluster longer that the next create uses, a directory
 ''      made in a root whose first cluster has no free slot (its entry past that cluster, its
 ''      ".." 0, changeDirectory() into it and back out by ".."), a full volume, the size limit,
-''      and the allocation, the zeroing and the link of a growth failing, each undone and then
-''      retried;
-''   8. deleteFile() of the calling cog's working directory, refused before the emptiness check;
-''   9. newDirectory() and changeDirectory() with no volume mounted, and the working directory
+''      and the allocation, the zeroing and the link of a growth failing, each undone, the
+''      next-free hint put back, and then retried;
+''   8. newDirectory() and changeDirectory() with no volume mounted, and the working directory
 ''      the root after the next mount; then a directory past LBA 8,388,608 and a file's entry in
 ''      it, and the sectors 4 GiB lower, which must not change.
+'' The first test of the run is both calls before any worker has started.
 ''
 '' HELD ELSEWHERE. A working directory of another cog, or of a cog that has stopped, which
 '' deleteFile() and the next mount also govern, is the multi-cog suite SD_RT_cogcwd_tests' (tier
-'' 3). setVolumeLabel()'s growth of a full root is the volume silo's (SD_RT_volume_tests). What a
+'' 3). deleteFile() of a working directory is the file-operations silo's (SD_RT_file_ops_tests).
+'' setVolumeLabel()'s growth of a full root is the volume silo's (SD_RT_volume_tests). What a
 '' create writes into its file is the file-write silo's.
 ''
 '' NOT TESTED. newDirectory()'s E_IO_ERROR for a read-back that differs from what was written.
 '' No proven hook changes the bytes a read returns: setTestFailSector() and setTestFailReadAfter()
 '' fail a read, and setTestForceReadError() fails its CRC, so a read-back cannot be made to differ.
+'' Nor is a card failure at the read-back of the parent's entry sector, whose place among the
+'' call's card reads depends on what the driver's caches held, which no hook names.
+'' A directory chain longer than the most clusters a directory may have, without a cycle, is not
+'' tested either: it needs that many more clusters than a cyclic chain does, each holding a
+'' live entry, and the cyclic chain reaches the same hop limit.
 ''
 '' FIXTURE HOOKS. setTestMaxClusters() limits the allocator, setTestMaxDirEntries() lowers the
 '' directory size limit, setTestFailSector(), setTestFailWriteAfter() and setTestFailReadAfter()
@@ -106,8 +117,9 @@
 '' free, on a volume made by the driver's formatter: the declared test and check counts assume its
 '' short root, its default label and its sequential allocation, and a run on any other volume
 '' fails the declared count. The suite makes its directories through newDirectory(), fills some of them raw with
-'' empty-file entries of distinct names, plants a cluster number, a FAT link or a file entry and
-'' its cluster's cells raw and puts each back, and after the last unmount writes back raw FAT[1]
+'' empty-file entries numbered one after another, plants a cluster number, a FAT link or a file
+'' entry and its cluster's cells raw and puts each back, scoring each put-back by a raw read, and
+'' after the last unmount writes back raw FAT[1]
 '' and, when the past-4-GiB group planted one, FSInfo's next-free hint, each as it found them
 '' before its first write. Its directories and files are removed at the end; an earlier run's
 '' leftovers are removed first. The root-spanning test writes a filler entry raw into every free
@@ -275,26 +287,27 @@ CON
      D_NDCYCSUB      = 27
      D_ZCPAR         = 28
      D_ZCDIR         = 29
-     D_WDDIR         = 30
-     D_WDFULL        = 31
-     D_HIGHDIR       = 32
-     D_NDFAIL        = 33
-     D_NMDIR         = 34
-     D_ROOT2         = 35
-     D_NDRD          = 36
-     D_NDRDSUB       = 37
-     D_NDLAST        = 38
-     D_NDLASTSUB     = 39
-     D_NDREUSE       = 40
-     D_NDREUSESUB    = 41
-     D_NDPGA         = 42
-     D_NDPGASUB      = 43
-     D_NDPGB         = 44
-     D_NDPGBSUB      = 45
-     D_ZCNEW         = 46
-     D_ZCNEWROOT     = 47
-     D_PSBAD         = 48
-     DIR_COUNT       = 49
+     D_HIGHDIR       = 30
+     D_NDFAIL        = 31
+     D_NMDIR         = 32
+     D_ROOT2         = 33
+     D_NDRD          = 34
+     D_NDRDSUB       = 35
+     D_NDLAST        = 36
+     D_NDLASTSUB     = 37
+     D_NDREUSE       = 38
+     D_NDREUSESUB    = 39
+     D_NDPGA         = 40
+     D_NDPGASUB      = 41
+     D_NDPGB         = 42
+     D_NDPGBSUB      = 43
+     D_ZCNEW         = 44
+     D_ZCNEWROOT     = 45
+     D_PSBAD         = 46
+     D_NDFORG        = 47
+     D_NDFORGSUB     = 48
+     D_E5DIR         = 49
+     DIR_COUNT       = 50
      DATA_FILE_COUNT = 4                                ' the files dataFile() lists
 
 ' Raw sector access for the oracle, the card registers for the card's identity, the working-
@@ -327,21 +340,20 @@ CON { suite declaration }
   ' same checks on every card. A test added to or removed from the suite, or a check added to or
   ' removed from one of those tests, changes the run's count and fails the run until the number
   ' here is counted again from a transcript of a run on a card that runs everything.
-  ' These two numbers are counted from the source, path by path, and the first transcript of a
-  ' run on such a card confirms or corrects them.
+  ' These two numbers are counted from the source, path by path.
   '
-  ' The first test is the changeDirectory() before any mount; the 94 tests of the groups follow it.
-  EXPECT_TESTS         = 95
-  EXPECT_FIXED_CHECKS  = 657
+  ' The first test is the changeDirectory() and newDirectory() before any mount; the 96 tests of
+  ' the groups follow it.
+  EXPECT_TESTS         = 97
+  EXPECT_FIXED_CHECKS  = 703
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
-  ' the tests that are not on the list. Four assertions: the changeDirectory() before any mount
-  ' (evaluateSingleValue()), the worker-cog test (evaluateSingleValue()), the oracle's self-check
-  ' (evaluateSingleValueHex()) and the FAT[1] write-back (evaluateBool()). The hint write-back and
-  ' the sectors-4-GiB-below test also score by evaluateBool(), and both are on the list. Every
-  ' other test scores through its sub-check record, and the suite makes no recordPass() or
-  ' recordFail() call.
-  EXPECT_ASSERTS       = 4
+  ' the tests that are not on the list. Three assertions: the worker-cog test
+  ' (evaluateSingleValue()), the oracle's self-check (evaluateSingleValueHex()) and the FAT[1]
+  ' write-back (evaluateBool()). The hint write-back and the sectors-4-GiB-below test also score
+  ' by evaluateBool(), and both are on the list. Every other test scores through its sub-check
+  ' record, and the suite makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 3
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -351,12 +363,17 @@ DAT { suite declaration }
 ' on the list: the suite needs a volume made by the driver's formatter (a short root of one
 ' cluster, a default label, no free clusters scattered below the allocator), and a run on any
 ' other volume fails the declared count.
-'   53  A create into a directory whose first sector is full (a cluster of two sectors or more)
-'   90  A directory past LBA 8,388,608 (a free cluster above 4 GiB)
-'   91  The sectors 4 GiB below it are as before (a lower cluster outside the root's chain)
-'   94  FSInfo's next-free hint written back (the past-4-GiB group planted one)
+'   56  A create into a directory whose first sector is full (a cluster of two sectors or more)
+'   92  A directory past LBA 8,388,608 (a free cluster above 4 GiB)
+'   93  The sectors 4 GiB below it are as before (a lower cluster outside the root's chain)
+'   96  FSInfo's next-free hint written back (the past-4-GiB group planted one)
+' Three further limbs take a NOT RUN for what the volume holds, and are not on the list, so a run
+' that takes one fails the declared count: the root-spanning group (a root that cannot be filled
+' and cut back exactly: three tests), the partial-growth pair (more than HOLE_MAX free clusters
+' below the growth: two tests) and the volume-label test (no label entry, or a label whose name
+' text the driver's name rule refuses).
                 ALIGNL
-cardDependentTests LONG 53 + utils.NEEDS_VOLUME, 90 + utils.NEEDS_VOLUME, 91 + utils.NEEDS_VOLUME, 94 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 56 + utils.NEEDS_VOLUME, 92 + utils.NEEDS_VOLUME, 93 + utils.NEEDS_VOLUME, 96 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -506,11 +523,7 @@ DAT { names }
     dsZcpar         BYTE    "ZCPAR      "
     dpZcdir         BYTE    "/ZCPAR/ZCDIR", 0
     dsZcdir         BYTE    "ZCDIR      "
-    dpWddir         BYTE    "/WDDIR", 0
-    dsWddir         BYTE    "WDDIR      "
-    dpWdfull        BYTE    "/WDFULL", 0
-    dsWdfull        BYTE    "WDFULL     "
-    dpHighdir       BYTE    "/HIGHDIR", 0
+    dpHighdir      BYTE    "/HIGHDIR", 0
     dsHighdir       BYTE    "HIGHDIR    "
     dpNdfail        BYTE    "/RTDIR1/NDFAIL", 0
     dsNdfail        BYTE    "NDFAIL     "
@@ -538,6 +551,12 @@ DAT { names }
     dpZcnewRoot     BYTE    "/ZCNEW", 0
     dpPsbad         BYTE    "/PSBAD", 0
     dsPsbad         BYTE    "PSBAD      "
+    dpNdforg        BYTE    "/NDFORG", 0
+    dsNdforg        BYTE    "NDFORG     "
+    dpNdforgSub     BYTE    "/NDFORG/NEWSUB", 0
+    dpE5dir         BYTE    "/", $E5, "DIR", 0              ' a first character of $E5 ...
+    dsE5dir         BYTE    $05, "DIR       "              ' ... is stored as $05 (fatgen103 p.23)
+    nmE5dir         BYTE    $E5, "DIR", 0                  ' the same name, relative
 
     ' Files: the name, then the 11 stored bytes
     nmWit           BYTE    "CWDWIT.TXT", 0
@@ -567,8 +586,6 @@ DAT { names }
     nmGrow          BYTE    "GROW.TXT", 0
     sfGrow          BYTE    "GROW    TXT"
     nmCyca          BYTE    "CYCA.TXT", 0
-    nmWdfile        BYTE    "/WDFULL/WDFILE.TXT", 0
-    sfWdfile        BYTE    "WDFILE  TXT"
     nmHigh          BYTE    "HIGH.TXT", 0
     sfHigh          BYTE    "HIGH    TXT"
     nmSpan          BYTE    "SPAN.TXT", 0
@@ -620,10 +637,10 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
-    utils.declareListedChecks(53, 9, 9, 0, 0)                      ' spanCase(): CG_BASE_CHECKS (7) + growChecks(GROW_NONE) (1) + 1
-    utils.declareListedChecks(90, 6, 6, 0, 0)                      ' the past-4-GiB directory: six checks
-    utils.declareListedChecks(91, 0, 0, 1, 0)                      ' the sectors 4 GiB below: one evaluateBool()
-    utils.declareListedChecks(94, 0, 0, 1, 0)                      ' the hint write-back: one evaluateBool()
+    utils.declareListedChecks(56, 9, 9, 0, 0)                      ' spanCase(): CG_BASE_CHECKS (7) + growChecks(GROW_NONE) (1) + 1
+    utils.declareListedChecks(92, 6, 6, 0, 0)                      ' the past-4-GiB directory: six checks
+    utils.declareListedChecks(93, 0, 0, 1, 0)                      ' the sectors 4 GiB below: one evaluateBool()
+    utils.declareListedChecks(96, 0, 0, 1, 0)                      ' the hint write-back: one evaluateBool()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -688,19 +705,24 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns, bWorkerNow
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status
+PRI runTests() | status, second
 ' The groups, in the order the header lists them.
 '
-' @local status - mount()'s status, then readCIDRaw()'s
+' @local status - changeDirectory()'s status before the mount, then mount()'s, then readCIDRaw()'s
+' @local second - newDirectory()'s status before the mount
 
     debug(" ")
     debug("  SD Card Driver - Directory Tests")
 
     ' No worker has been started yet, so a command-sending call refuses with E_NOT_MOUNTED.
     utils.startTestGroup(@"Operations before mount should fail gracefully")
-    utils.startTest(@"changeDirectory() before mount returns error")
     status := sd.changeDirectory(@"TESTDIR")
-    utils.evaluateSingleValue(status, @"changeDirectory()", sd.E_NOT_MOUNTED)
+    second := sd.newDirectory(@"TESTDIR")
+    utils.startTest(@"changeDirectory() and newDirectory() before mount return E_NOT_MOUNTED")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"changeDirectory()", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(second, @"newDirectory()", sd.E_NOT_MOUNTED)
+    utils.showSubTestResults()
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
@@ -739,7 +761,6 @@ PRI runTests() | status
     zeroGroup()
     growthGroup()
     growthFailGroup()
-    workingDirDeleteGroup()
     notMountedGroup()
     past4GiBGroup()
     cleanup()
@@ -850,7 +871,8 @@ PRI fixturesReady() : bOk | status, freeCount, fsiStatus, rootStatus
 
 PRI newDirGroup()
 ' A new directory in the root, under a lower-case name, in the working directory, through a
-' relative and an absolute path, and into a deleted slot.
+' relative and an absolute path, into a deleted slot, and under a name whose first character is
+' $E5.
 
     utils.startTestGroup(@"newDirectory()")
     ndCase(@"newDirectory() in the root: one entry, attribute $10 alone, size 0, a cluster that read free, ended in both FATs, holding . (itself) and .. (0) and zero beyond; FSInfo lower by the clusters taken after sync(); nothing else changed (raw)", D_RTDIR1, @"RTDIR1", -1)
@@ -859,6 +881,7 @@ PRI newDirGroup()
     ndCase(@"newDirectory() of the relative path RTDIR2/SUBB from the root makes SUBB in RTDIR2 (raw)", D_SUBB, @"RTDIR2/SUBB", -1)
     ndCase(@"newDirectory() of an absolute path from another directory makes the directory where the path names, whatever the working directory (raw)", D_DEEPC, @"/RTDIR2/SUBB/DEEPC", D_RTDIR1)
     reuseCase()
+    ndCase(@"newDirectory() of a name whose first character is $E5 stores $05 in DIR_Name[0]: one live entry under the $05 form, made as newDirectory() makes any directory (raw)", D_E5DIR, @nmE5dir, -1)
 
 PRI ndCase(pTitle, idx, pArg, cwdIdx) | pSfn, parent, parentClus, dotDotWant, status, writes, growth, bEntered
 ' One newDirectory() that must succeed, judged by judgeNewDir() against the growth the parent's
@@ -959,16 +982,20 @@ PRI chdirGroup()
     cdCase(@"changeDirectory(./SUBB) is SUBB (raw)", D_RTDIR2, @"./SUBB", D_SUBB, D_RTDIR2)
     cdCase(@"changeDirectory(../..) from two levels down moves two levels up (raw)", D_DEEPC, @"../..", D_RTDIR2, D_DEEPC)
 
-PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
+PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted, bSlotBack, bCell0Back, bCell1Back
 ' The refusals: each returns its code and leaves the working directory where it was. The two
-' files are in RTDIR1: CDFILE.TXT, planted raw with a size of 1 and a cluster of its own taken
-' raw in both FATs, so its entry names a cluster, and CDZERO.TXT, made by a create and never
-' written, whose entry names cluster 0. The planted file is taken out raw again after its tests.
+' files are in RTDIR1: CDZERO.TXT, made by a create and never written, whose entry names cluster
+' 0, and CDFILE.TXT, planted raw after it with a size of 1 and a cluster of its own taken raw in
+' both FATs, so its entry names a cluster. The planted file is taken out raw again after its
+' tests, and the slot and each cell are read back as found.
 '
 ' @local handle - createFileNew()'s handle
 ' @local rtClus - RTDIR1's first cluster (raw)
 ' @local bOk - The fixture files are on the card as intended
 ' @local bPlanted - The sized file's plant began, and must be taken out
+' @local bSlotBack - The planted file's slot reads as found after the take-out
+' @local bCell0Back - Its cluster's FAT1 cell reads as found
+' @local bCell1Back - Its cluster's FAT2 cell reads as found
 
     utils.startTestGroup(@"changeDirectory() refusals")
     rtClus := dirClusOrRoot(D_RTDIR1)
@@ -977,12 +1004,14 @@ PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
     if rtClus > 0                                           ' its own if: Spin2's AND evaluates both sides, so the working directory would change when RTDIR1 is not on the card
         bOk := enterIdx(D_RTDIR1)
     if bOk
+        handle := sd.createFileNew(@nmCdzero)
+        closeIfOpen(handle)
+        bOk := handle >= 0 AND fileClusterIn(rtClus, @sfCdzero) == 0
+    if bOk
         bPlanted := TRUE
         bOk := plantSizedFile(rtClus)
     if bOk
-        handle := sd.createFileNew(@nmCdzero)
-        closeIfOpen(handle)
-        bOk := handle >= 0 AND fileClusterIn(rtClus, @sfCdfile) == cdClus AND fileClusterIn(rtClus, @sfCdzero) == 0
+        bOk := fileClusterIn(rtClus, @sfCdfile) == cdClus
     cdRefusal(@"changeDirectory(..) in the root returns E_FILE_NOT_FOUND: the root has no parent (raw)", -1, @"..", sd.E_FILE_NOT_FOUND)
     cdRefusal(@"changeDirectory() of a name with no entry returns E_FILE_NOT_FOUND (raw)", D_RTDIR1, @"NOEXIST", sd.E_FILE_NOT_FOUND)
     if utils.requireSetup(dirClusOrRoot(D_SUBDIR01) > 0, @"SETUP: SUBDIR01 is in RTDIR1 (raw)")
@@ -993,7 +1022,13 @@ PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
         cdRefusal(@"changeDirectory() of a path through a file returns E_FILE_NOT_FOUND: the path names no entry (raw)", -1, @"RTDIR1/CDFILE.TXT/X", sd.E_FILE_NOT_FOUND)
         cdRefusal(@"changeDirectory() of a path through an empty file, whose entry names cluster 0, returns E_FILE_NOT_FOUND: a file is no directory (raw)", -1, @"RTDIR1/CDZERO.TXT/X", sd.E_FILE_NOT_FOUND)
     if bPlanted
-        unplantSizedFile()
+        bSlotBack, bCell0Back, bCell1Back := unplantSizedFile()
+        utils.startTest(@"CLEAN-UP: CDFILE.TXT's planted entry and the two cells of its cluster are put back as found, and read back so (raw)")
+        utils.setCheckCountPerTest(3)
+        utils.evaluateSubBool(bSlotBack, @"the slot the entry was planted in holds its bytes as found (raw)", TRUE)
+        utils.evaluateSubBool(bCell0Back, @"the cluster's FAT1 cell is as found (raw)", TRUE)
+        utils.evaluateSubBool(bCell1Back, @"the cluster's FAT2 cell is as found (raw)", TRUE)
+        utils.showSubTestResults()
     labelCase()
     readFailCase()
     zeroClusterDirCase()
@@ -1039,15 +1074,25 @@ PRI plantSizedFile(dirClus) : bOk | status, hint
         bOk := map.writeSlots(cdSlotSec, cdSlotOfs, @entBuf, 1) == sd.SUCCESS
     sd.setTestInvalidateCaches()
 
-PRI unplantSizedFile()
-' Take plantSizedFile()'s file out raw: its slot as found, then each cell it set, as found.
+PRI unplantSizedFile() : bSlotBack, bCell0Back, bCell1Back
+' Take plantSizedFile()'s file out raw: its slot as found, then each cell it set, as found, and
+' read each back. What was not written counts as back.
+'
+' @returns bSlotBack - TRUE when the slot reads as found
+' @returns bCell0Back - TRUE when the FAT1 cell reads as found
+' @returns bCell1Back - TRUE when the FAT2 cell reads as found
 
+    bSlotBack := TRUE
+    bCell0Back := TRUE
+    bCell1Back := TRUE
     if cdSlotSec <> 0
-        map.writeSlots(cdSlotSec, cdSlotOfs, @cdSave, 1)
+        bSlotBack := putBackEntry(cdSlotSec, cdSlotOfs, @cdSave)
     if cdCellsSet & %01
         setCell(0, cdClus, cdCellSave[0], 0)
+        bCell0Back := cellIs(0, cdClus, cdCellSave[0])
     if cdCellsSet & %10
         setCell(1, cdClus, cdCellSave[1], 0)
+        bCell1Back := cellIs(1, cdClus, cdCellSave[1])
     sd.setTestInvalidateCaches()
     cdSlotSec := 0
     cdCellsSet := 0
@@ -1103,14 +1148,16 @@ PRI cdRefusal(pTitle, fromIdx, pArg, expected) | fromClus, status, bEntered
     scoreCwd(fromClus, 0)
     utils.showSubTestResults()
 
-PRI labelCase() | status, kind, bFound
+PRI labelCase() | status, kind, bFound, bAccepted
 ' changeDirectory() of the volume label's name, from the root. The label's 11 bytes are read raw
 ' from the root and turned into the name fileName() would give them; a root with no label entry
-' cannot run the test.
+' cannot run the test, and neither can one whose label's name text the name rule refuses, since
+' the refusal would then not show that the label is invisible.
 '
 ' @local status - The scan's status
 ' @local kind - A slot's KIND_*
 ' @local bFound - The root holds a label entry
+' @local bAccepted - The label's name text is a name the name rule takes
 
     bFound := FALSE
     status := map.dirOpen(map.ROOT_DIR)
@@ -1123,12 +1170,53 @@ PRI labelCase() | status, kind, bFound
             map.entryNameText(@entBuf, @labelText)
             bFound := strsize(@labelText) > 0
             quit
+    bAccepted := FALSE
     if bFound
         debug("  the root's label entry reads as the name ", zstr_(@labelText))
+        bAccepted := nameRuleAccepts(@labelText)
+    if bFound AND bAccepted
         cdRefusal(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)", -1, @labelText, sd.E_FILE_NOT_FOUND)
+    elseif bFound
+        utils.startTest(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)")
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"label_name_accepted", bAccepted)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the label's name text holds a character or a shape the name rule refuses, so a refusal would not show that the label is skipped")
     else
         utils.startTest(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)")
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"label_entry_found", bFound)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root holds no volume label entry")
+
+PRI nameRuleAccepts(pName) : bOk | idx, ch, dots, nameLen, extLen
+' Whether the driver's name rule takes a name text: one to eight characters, then at most one
+' "." and up to three more, none below $20 and none of $22 $2A $2B $2C $2F $3A-$3F $5B-$5D $7C,
+' and neither a space nor a "." first.
+'
+' @param pName - The null-terminated name text
+' @returns bOk - TRUE when every part of the rule holds
+' @local idx - A character of the text
+' @local ch - Its byte
+' @local dots - The "." characters seen
+' @local nameLen - Characters before the first "."
+' @local extLen - Characters after it
+
+    bOk := strsize(pName) > 0
+    if bOk
+        bOk := BYTE[pName] <> " " AND BYTE[pName] <> "."
+    dots := 0
+    nameLen := 0
+    extLen := 0
+    if strsize(pName) > 0                                   ' a loop from 0 to -1 would count down
+        repeat idx from 0 to strsize(pName) - 1
+            ch := BYTE[pName][idx]
+            if ch == "."
+                dots++
+            elseif ch < $20 OR ch == $22 OR ch == $2A OR ch == $2B OR ch == $2C OR ch == $2F OR (ch >= $3A AND ch <= $3F) OR (ch >= $5B AND ch <= $5D) OR ch == $7C
+                bOk := FALSE
+            elseif dots == 0
+                nameLen++
+            else
+                extLen++
+    if dots > 1 OR nameLen > 8 OR extLen > 3
+        bOk := FALSE
 
 PRI readFailCase() | fromClus, fromSec, status, bEntered
 ' changeDirectory() whose search cannot read the working directory's first sector returns the
@@ -1144,7 +1232,7 @@ PRI readFailCase() | fromClus, fromSec, status, bEntered
         bEntered := enterIdx(D_RTDIR1)
     ifnot utils.requireSetup(bEntered, @"SETUP: the working directory is RTDIR1 (raw)")
         return
-    fromSec :=map.clusterSector(fromClus)
+    fromSec := map.clusterSector(fromClus)
     sd.setTestInvalidateCaches()
     sd.setTestFailSector(fromSec, sd.TF_READ | sd.TF_STICKY)
     status := sd.changeDirectory(@"SUBDIR01")
@@ -1156,11 +1244,12 @@ PRI readFailCase() | fromClus, fromSec, status, bEntered
     scoreCwd(fromClus, 0)
     utils.showSubTestResults()
 
-PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, ndStatus, getter, bClean, bSaved
+PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, ndStatus, getter, bClean, bSaved, bBack
 ' A directory entry other than ".." whose first cluster is 0 is no way into the root. ZCDIR, made
 ' in ZCPAR, has its entry's cluster fields planted raw as 0; changeDirectory() into it and a
 ' newDirectory() through it are refused with E_BAD_CHAIN, the working directory stays ZCPAR, and
-' the root and ZCPAR are as before. The entry is put back raw afterwards, when it was read.
+' the root and ZCPAR are as before. The entry is put back raw afterwards, when it was read, and
+' read back as found.
 '
 ' @local bOk - A step succeeded
 ' @local parClus - ZCPAR's first cluster (raw)
@@ -1173,6 +1262,7 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
 ' @local getter - The working-directory sector after the calls
 ' @local bClean - The snapshot reads nothing changed
 ' @local bSaved - The entry as found is in zcSave
+' @local bBack - The entry reads back as found
 
     bSaved := FALSE
     bOk, parClus := makeDir(D_ZCPAR)
@@ -1204,24 +1294,29 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
         ndStatus := sd.newDirectory(@"ZCDIR/ZCNEW")
         allowReset()
         bClean := snapClean()
-        utils.startTest(@"A directory entry other than .. that names cluster 0 is refused with E_BAD_CHAIN by changeDirectory() and by a newDirectory() through it; the working directory stays, and the root and the parent are as before (raw)")
-        utils.setCheckCountPerTest(4)
+        bBack := FALSE
+        if bSaved                                           ' its own if: Spin2's AND evaluates both sides, so the entry would be written when it was never read
+            bBack := putBackEntry(sector, ofs, @zcSave)
+        bSaved := FALSE
+        utils.startTest(@"A directory entry other than .. that names cluster 0 is refused with E_BAD_CHAIN by changeDirectory() and by a newDirectory() through it; the working directory stays, the root and the parent are as before, and the entry is put back as found (raw)")
+        utils.setCheckCountPerTest(5)
         utils.evaluateSubValue(cdStatus, @"changeDirectory(ZCDIR)", sd.E_BAD_CHAIN)
         utils.evaluateSubValue(getter, @"the working directory: ZCPAR's first sector", map.clusterSector(parClus))
         utils.evaluateSubValue(ndStatus, @"newDirectory(ZCDIR/ZCNEW)", sd.E_BAD_CHAIN)
         utils.evaluateSubBool(bClean, @"no sector of the root or of ZCPAR changed (raw snapshot)", TRUE)
+        utils.evaluateSubBool(bBack, @"ZCDIR's entry holds its bytes as found (raw)", TRUE)
         utils.showSubTestResults()
     if bSaved
-        map.writeSlots(sector, ofs, @zcSave, 1)                ' the entry as found, whatever the test did
-        sd.setTestInvalidateCaches()
+        bBack := putBackEntry(sector, ofs, @zcSave)             ' the entry as found, whatever the test did
+        utils.requireSetup(bBack, @"SETUP: ZCDIR's entry put back as found, and read back so (raw)")
     sd.changeDirectory(@"/")
 
-PRI pastVolumeDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, getter, bClean, bSaved, bPlanted, bBack, againStatus
+PRI pastVolumeDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, ndStatus, getter, bClean, bSaved, bPlanted, bBack, againStatus
 ' A directory entry whose first cluster is past the volume's last is no directory. ZCDIR, made in
 ' ZCPAR by zeroClusterDirCase(), has its entry's cluster fields planted raw as the number after the
-' volume's last cluster; changeDirectory() into it is refused with E_BAD_CHAIN, the working
-' directory stays ZCPAR, and the root and ZCPAR are as before. The entry is put back raw, and
-' changeDirectory() then enters the directory.
+' volume's last cluster; changeDirectory() into it and a newDirectory() through it are refused
+' with E_BAD_CHAIN, the working directory stays ZCPAR, and the root and ZCPAR are as before. The
+' entry is put back raw, and changeDirectory() then enters the directory.
 '
 ' @local bOk - A step succeeded
 ' @local parClus - ZCPAR's first cluster (raw)
@@ -1230,7 +1325,8 @@ PRI pastVolumeDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, 
 ' @local sector - ZCDIR's entry's sector
 ' @local ofs - Its offset
 ' @local cdStatus - changeDirectory()'s status
-' @local getter - The working-directory sector after the call
+' @local ndStatus - newDirectory()'s status
+' @local getter - The working-directory sector after the calls
 ' @local bClean - The snapshot reads nothing changed
 ' @local bSaved - The entry as found is in zcSave
 ' @local bPlanted - The entry reads back as planted
@@ -1265,25 +1361,28 @@ PRI pastVolumeDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, 
             bOk := map.snapAddDirectory(@snapTab, parClus) == sd.SUCCESS
     if utils.requireSetup(bOk, @"SETUP: ZCDIR's entry in ZCPAR planted raw to name the cluster after the volume's last, the working directory ZCPAR, and the root and ZCPAR snapshotted (raw)")
         cdStatus := sd.changeDirectory(@"ZCDIR")
+        ndStatus := sd.newDirectory(@"ZCDIR/ZCNEW")
         getter := sd.debugGetDirSec()
         allowReset()
         bClean := snapClean()
-        utils.startTest(@"changeDirectory() refuses a directory whose entry names a cluster past the volume")
-        utils.setCheckCountPerTest(6)
+        utils.startTest(@"changeDirectory() and a newDirectory() through it refuse a directory whose entry names a cluster past the volume")
+        utils.setCheckCountPerTest(7)
         utils.evaluateSubBool(bPlanted, @"entry planted", TRUE)
         utils.evaluateSubValue(cdStatus, @"changeDirectory() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(ndStatus, @"newDirectory(ZCDIR/ZCNEW) refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
         utils.evaluateSubValue(getter, @"the working directory stays: ZCPAR's first sector", map.clusterSector(parClus))
         utils.evaluateSubBool(bClean, @"no sector of the root or of ZCPAR changed (raw snapshot)", TRUE)
-        bBack := bSaved AND map.writeSlots(sector, ofs, @zcSave, 1) == sd.SUCCESS
-        sd.setTestInvalidateCaches()
+        bBack := FALSE
+        if bSaved                                           ' its own if: Spin2's AND evaluates both sides, so the entry would be written when it was never read
+            bBack := putBackEntry(sector, ofs, @zcSave)
         bSaved := FALSE
         utils.evaluateSubBool(bBack AND fileClusterIn(parClus, @dsZcdir) == dirClus, @"entry restored", TRUE)
         againStatus := sd.changeDirectory(@"ZCDIR")
         utils.evaluateSubValue(againStatus, @"the restored directory can be entered again", sd.SUCCESS)
         utils.showSubTestResults()
     if bSaved
-        map.writeSlots(sector, ofs, @zcSave, 1)                ' the entry as found, whatever the test did
-        sd.setTestInvalidateCaches()
+        bBack := putBackEntry(sector, ofs, @zcSave)             ' the entry as found, whatever the test did
+        utils.requireSetup(bBack, @"SETUP: ZCDIR's entry put back as found, and read back so (raw)")
     sd.changeDirectory(@"/")
 
 PRI emptyFilePathCase() | bOk, bUnmounted, rtClus, cdStatus, ndStatus, getter, unmountStatus, rawStatus, bPlanted, mountStatus, flagsAtMount
@@ -1457,8 +1556,8 @@ PRI nestingGroup() | level, bChain, parentClus, clus, status, dotClus, dotDotClu
 PRI newDirRefusalGroup()
 ' Each refusal returns its code and writes nothing, or, for a card failure after the call took
 ' its cluster, nothing but that cluster, which the test then frees. The card failures follow
-' the call's steps in order: the allocation's FAT1 write, the zeroing, the "." and ".." write
-' and its read-back, then the parent's entry sector's read and write.
+' the call's steps in order: the allocation's FAT1 write and its FAT2 mirror write, the zeroing,
+' the "." and ".." write and its read-back, then the parent's entry sector's read and write.
 
     utils.startTestGroup(@"newDirectory() refusals")
     existsCase()
@@ -1468,6 +1567,7 @@ PRI newDirRefusalGroup()
     sizeLimitCases()
     cyclicParentCase()
     ownAllocFailCase()
+    ownMirrorFailCase()
     ownWriteFailCase()
     dotsWriteFailCase()
     dotsReadFailCase()
@@ -1613,20 +1713,25 @@ PRI sizeLimitCases() | bOk, clus, status, found
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI cyclicParentCase() | bOk, clusA, clusB, handle, status, bClean, bFsi, bPlant1, bPlant2
-' newDirectory() into a parent whose chain is cyclic. NDCYC is grown to two clusters, A and B,
-' every slot of both used, and B's cell is planted raw to link back to A in both FATs, so the
-' search can find neither a free slot nor the chain's end. Each planted cell is put back.
+PRI cyclicParentCase() | bOk, clusA, clusB, handle, status, cdStatus, ndPathStatus, getter, bClean, bFsi, bPlant1, bPlant2, bBack
+' newDirectory() into a parent whose chain is cyclic, and changeDirectory() and newDirectory()
+' through a cyclic directory on a path. NDCYC is grown to two clusters, A and B, every slot of
+' both used, and B's cell is planted raw to link back to A in both FATs, so the search can find
+' neither a free slot nor the chain's end. Each planted cell is put back, and read back as found.
 '
 ' @local bOk - A step succeeded
 ' @local clusA - NDCYC's first cluster
 ' @local clusB - Its second
 ' @local handle - The create that grows NDCYC
 ' @local status - A step's status
+' @local cdStatus - changeDirectory()'s status through NDCYC
+' @local ndPathStatus - newDirectory()'s status through NDCYC
+' @local getter - The working-directory sector after the calls
 ' @local bClean - The snapshot reads nothing changed
 ' @local bFsi - FSInfo's free count is as before
 ' @local bPlant1 - B's FAT1 cell is planted
 ' @local bPlant2 - B's FAT2 cell is planted
+' @local bBack - The planted cells read back as found
 
     bPlant1 := FALSE
     bPlant2 := FALSE
@@ -1662,21 +1767,26 @@ PRI cyclicParentCase() | bOk, clusA, clusB, handle, status, bClean, bFsi, bPlant
         bOk := status == sd.SUCCESS
     if utils.requireSetup(bOk, @"SETUP: NDCYC grown to two clusters, every slot used, the second linked back to the first in both FATs, and snapshotted (raw)")
         status := sd.newDirectory(@"NEWSUB")
+        cdStatus := sd.changeDirectory(@"/NDCYC/NOEXIST")
+        ndPathStatus := sd.newDirectory(@"/NDCYC/NOEXIST/NEWSUB")
+        getter := sd.debugGetDirSec()
         allowReset()
         bClean := snapClean()
         bFsi := fsiDropped(0, FALSE)
-        utils.startTest(@"newDirectory() into a parent whose chain is cyclic returns E_BAD_CHAIN and writes nothing (raw)")
-        utils.setCheckCountPerTest(3)
+        bBack := putBackCells(clusB, bPlant1, bPlant2)
+        utils.startTest(@"newDirectory() into a parent whose chain is cyclic, and changeDirectory() and newDirectory() through it on a path, return E_BAD_CHAIN and write nothing; the working directory stays, and the planted cell is put back as found (raw)")
+        utils.setCheckCountPerTest(7)
         utils.evaluateSubValue(status, @"newDirectory(NEWSUB)", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(cdStatus, @"changeDirectory(/NDCYC/NOEXIST)", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(ndPathStatus, @"newDirectory(/NDCYC/NOEXIST/NEWSUB)", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(getter, @"the working directory: NDCYC's first sector", map.clusterSector(clusA))
         utils.evaluateSubBool(bClean, @"no sector of the two clusters or of their FAT sectors changed (raw snapshot)", TRUE)
         utils.evaluateSubBool(bFsi, @"after sync(), FSInfo's free count is as before (raw)", TRUE)
+        utils.evaluateSubBool(bBack, @"B's cell is as found in FAT1 and FAT2 (raw)", TRUE)
         utils.showSubTestResults()
-    if bPlant1
-        setCell(0, clusB, LONG[@cycSave][0], 0)
-    if bPlant2
-        setCell(1, clusB, LONG[@cycSave][1], 0)
-    if bPlant1 OR bPlant2
-        sd.setTestInvalidateCaches()
+    else
+        bBack := putBackCells(clusB, bPlant1, bPlant2)
+        utils.requireSetup(bBack, @"SETUP: the planted cell put back as found in both FATs, and read back so (raw)")
     sd.changeDirectory(@"/")
 
 PRI leakFixture() : parClus | bEntered
@@ -1726,6 +1836,42 @@ PRI ownAllocFailCase() | parClus, newClus, status, found, injected
     utils.evaluateSubValue(found, @"the raw lookup of NDFAIL in the parent", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubBool(clusterReadsFree(newClus), @"the cluster it would have taken reads free in both FATs (raw)", TRUE)
     judgeRefusal(parClus, TRUE, TRUE)
+    utils.showSubTestResults()
+    sd.changeDirectory(@"/")
+
+PRI ownMirrorFailCase() | parClus, newClus, status, injected, cell1, cell2, status1, status2, bSplit
+' newDirectory() whose allocation of its own cluster the card refuses at the FAT2 mirror write
+' returns the write's code. That write is the call's second, after the FAT1 write that landed:
+' the cluster is left allocated in FAT1 and free in FAT2, owned by no chain, and no entry is
+' written in the parent. The cluster is freed afterwards.
+'
+' @local parClus - RTDIR1's first cluster
+' @local newClus - The cluster the call would take
+' @local status - newDirectory()'s status
+' @local injected - Injected failures that fired
+' @local cell1 - The cluster's FAT1 cell (raw)
+' @local cell2 - Its FAT2 cell (raw)
+' @local status1 - The FAT1 read's status
+' @local status2 - The FAT2 read's status
+' @local bSplit - FAT1 holds the cluster allocated and FAT2 holds it free
+
+    parClus := leakFixture()
+    if parClus == 0
+        return
+    newClus := predNewClus
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(2)
+    status := sd.newDirectory(@"NDFAIL")
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    cell1, status1 := map.fatCell(0, newClus)
+    cell2, status2 := map.fatCell(1, newClus)
+    bSplit := status1 == sd.SUCCESS AND status2 == sd.SUCCESS AND (cell1 & map.CELL_MASK) <> 0 AND (cell2 & map.CELL_MASK) == 0
+    utils.startTest(@"newDirectory() whose allocation of its own cluster the card refuses at the FAT2 mirror write returns E_WRITE_REJECTED, leaves the cluster allocated in FAT1 and free in FAT2, and writes no entry in the parent; nothing else changed (raw)")
+    utils.setCheckCountPerTest(LEAK_CHECKS + 2)
+    utils.evaluateSubValue(injected, @"injected write failures that fired", 1)
+    utils.evaluateSubBool(bSplit, @"the cluster it took reads allocated in FAT1 and free in FAT2 (raw)", TRUE)
+    judgeLeak(parClus, newClus, @dsNdfail, sd.E_WRITE_REJECTED, status)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -2017,6 +2163,7 @@ PRI growthGroup()
     demandCase()
     demandNewDirCases()
     lastSlotNewDirCase()
+    forgivenGrowthCase()
     lastSlotLinkCases()
     partialGrowthCases()
     rootSecondClusterCase()
@@ -2162,6 +2309,31 @@ PRI lastSlotNewDirCase() | bOk, clus, status
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
+PRI forgivenGrowthCase() | bOk, clus, status
+' newDirectory() into a parent whose first free slot is the last of its last cluster, at its size
+' limit (setTestMaxDirEntries(), one cluster's entries) on a volume with room: the growth is
+' refused for the size limit and forgiven, the call succeeds, the entry takes the last slot, the
+' parent's chain is as before, and the new directory takes the first free cluster at the
+' next-free hint, as a call that grew nothing does.
+'
+' @local bOk - The fixture is ready
+' @local clus - NDFORG's first cluster
+' @local status - newDirectory()'s status
+
+    bOk, clus := growthFixture(D_NDFORG, FILL_TO_LAST)
+    ifnot utils.requireSetup(bOk, @"SETUP: NDFORG made, filled raw up to its last slot, and entered (raw)")
+        return
+    if readyFor(clus, GROW_LAST)
+        wantLastClus := clus
+        sd.setTestMaxDirEntries(map.secPerClus() * map.SLOTS_PER_SECTOR)
+        status := sd.newDirectory(@"NEWSUB")
+        sd.setTestMaxDirEntries(0)
+        utils.startTest(@"newDirectory() into the last free slot of a parent at its size limit, whose growth is refused for the limit, succeeds: the entry takes that slot, the parent's chain is as before, and the new directory is made as any other (raw)")
+        utils.setCheckCountPerTest(ND_BASE_CHECKS + growChecks(GROW_NONE_LAST))
+        judgeNewDir(clus, @dsNewsub, clus, GROW_NONE_LAST, clustersTaken(GROW_NONE_LAST), status)
+        utils.showSubTestResults()
+    sd.changeDirectory(@"/")
+
 PRI lastSlotLinkCases() | bOk, clus
 ' A create into the last slot of a directory's last cluster is refused, with nothing written,
 ' when that cluster's link is not a cluster of the volume or an end mark. PSBAD is made and filled
@@ -2181,12 +2353,12 @@ PRI lastSlotLinkCases() | bOk, clus
     linkCase(@"A create into the last slot of a directory's last cluster whose link is past the volume's last cluster returns E_BAD_CHAIN and writes nothing (raw)", clus, map.lastCluster() + 1)
     sd.changeDirectory(@"/")
 
-PRI linkCase(pTitle, clus, value) | bOk, bPlant1, bPlant2, status, handle, found, bClean, bFsi
+PRI linkCase(pTitle, clus, value) | bOk, bPlant1, bPlant2, status, handle, found, bClean, bFsi, bBack
 ' One create into PSBAD's last slot with its cluster's cell planted to value in both FATs. The
 ' before-state is the cluster's sectors, the FAT sectors holding its cell and the cluster the
 ' allocator would take next, and FSInfo; the create must return E_BAD_CHAIN, no entry of its name
 ' may exist, nothing may have changed, and after sync() FSInfo's count and hint must be as found.
-' The cell is put back as found.
+' The cell is put back as found, and read back so.
 '
 ' @param pTitle - The test's title
 ' @param clus - PSBAD's first cluster
@@ -2199,6 +2371,7 @@ PRI linkCase(pTitle, clus, value) | bOk, bPlant1, bPlant2, status, handle, found
 ' @local found - The raw lookup of the new name
 ' @local bClean - The snapshot reads nothing changed
 ' @local bFsi - FSInfo's count and hint are as before
+' @local bBack - The planted cells read back as found
 
     bPlant2 := FALSE
     bPlant1 := setCell(0, clus, value, @cycSave)
@@ -2225,19 +2398,18 @@ PRI linkCase(pTitle, clus, value) | bOk, bPlant1, bPlant2, status, handle, found
         allowReset()
         bClean := snapClean()
         bFsi := fsiDropped(0, TRUE)
+        bBack := putBackCells(clus, bPlant1, bPlant2)
         utils.startTest(pTitle)
-        utils.setCheckCountPerTest(4)
+        utils.setCheckCountPerTest(5)
         utils.evaluateSubValue(handle, @"createFileNew() into the last slot", sd.E_BAD_CHAIN)
         utils.evaluateSubValue(found, @"the raw lookup of the new name in the directory", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubBool(bClean, @"no sector of the cluster or of its FAT sectors changed (raw snapshot)", TRUE)
         utils.evaluateSubBool(bFsi, @"after sync(), FSInfo's free count and next-free hint are as before (raw)", TRUE)
+        utils.evaluateSubBool(bBack, @"the cluster's cell is as found in FAT1 and FAT2 (raw)", TRUE)
         utils.showSubTestResults()
-    if bPlant1
-        setCell(0, clus, LONG[@cycSave][0], 0)
-    if bPlant2
-        setCell(1, clus, LONG[@cycSave][1], 0)
-    if bPlant1 OR bPlant2
-        sd.setTestInvalidateCaches()
+    else
+        bBack := putBackCells(clus, bPlant1, bPlant2)
+        utils.requireSetup(bBack, @"SETUP: the planted cell put back as found in both FATs, and read back so (raw)")
 
 PRI partialGrowthCases()
 ' A newDirectory() whose full parent grows and which then fails leaves the parent one empty,
@@ -2359,6 +2531,10 @@ PRI rootSecondClusterCase() | rootClus, firstSec, bOk, bFilled, bFull, status, c
 ' directory is then entered, and ".." from it returns to the root's first sector. The root is cut
 ' back afterwards on every path once the fill has begun, by cutRootBack().
 '
+' A root of CHAIN_MAX clusters or more, one whose first cluster holds more deleted slots than
+' ROOT_DEL_MAX, or one with a slot after its end mark that is not zero cannot be filled and put
+' back exactly, and the test does not run there; nothing has been written by then.
+'
 ' @local rootClus - The root's first cluster
 ' @local firstSec - Its first sector
 ' @local bOk - A step succeeded
@@ -2372,10 +2548,6 @@ PRI rootSecondClusterCase() | rootClus, firstSec, bOk, bFilled, bFull, status, c
 ' @local eSec - Its sector
 ' @local eOfs - Its offset
 ' @local pWhy - Why the card cannot run the test, or 0
-'
-' A root of CHAIN_MAX clusters or more, one whose first cluster holds more deleted slots than
-' ROOT_DEL_MAX, or one with a slot after its end mark that is not zero cannot be filled and put
-' back exactly, and the test does not run there; nothing has been written by then.
 
     rootClus := map.rootCluster()
     firstSec := map.clusterSector(rootClus)
@@ -2953,70 +3125,7 @@ PRI growFailCase(pTitle, pRetryTitle, idx, fill, kind) | bOk, clus, measured, ha
     sd.changeDirectory(@"/")
 
 ' =================================================================================================
-' Group 8: a working directory is not deleted
-' =================================================================================================
-
-PRI workingDirDeleteGroup() | bOk, clus, status, second, handle, getter, bClean, found
-' deleteFile() of the calling cog's working directory is refused with E_FILE_OPEN, before the
-' emptiness check: an empty working directory stays on the card, and a working directory that
-' holds a file is refused with E_FILE_OPEN, not E_DIR_NOT_EMPTY, until the cog leaves it.
-'
-' @local bOk - The fixture is ready
-' @local clus - The directory's first cluster
-' @local status - The delete's status
-' @local second - The delete from the root's status
-' @local handle - The file's create
-' @local getter - The working-directory sector after the delete
-' @local bClean - The snapshot reads nothing changed
-' @local found - A raw lookup's status
-
-    utils.startTestGroup(@"deleteFile() of a working directory")
-    bOk, clus := makeDir(D_WDDIR)
-    if bOk
-        bOk := enterIdx(D_WDDIR)
-    if bOk
-        map.snapInit(@snapTab, SNAP_CAP)
-        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS
-        if bOk                                              ' each add its own if: Spin2's AND evaluates both sides, so each would run after a failed add
-            bOk := map.snapAddCluster(@snapTab, clus) == sd.SUCCESS
-        if bOk
-            bOk := map.snapAddFat(@snapTab, clus, clus) == sd.SUCCESS
-    if utils.requireSetup(bOk, @"SETUP: WDDIR made and entered, and the root, WDDIR and its FAT sectors snapshotted (raw)")
-        status := sd.deleteFile(@dpWddir)
-        getter := sd.debugGetDirSec()
-        allowReset()
-        bClean := snapClean()
-        utils.startTest(@"deleteFile() of the calling cog's working directory, an empty one, returns E_FILE_OPEN and leaves it on the card as it was; the working directory stays (raw)")
-        utils.setCheckCountPerTest(4)
-        utils.evaluateSubValue(status, @"deleteFile(/WDDIR)", sd.E_FILE_OPEN)
-        utils.evaluateSubValue(dirClusOrRoot(D_WDDIR), @"WDDIR's entry in the root still names its cluster (raw)", clus)
-        utils.evaluateSubBool(bClean, @"no sector of the root, of WDDIR or of their FAT sectors changed (raw snapshot)", TRUE)
-        utils.evaluateSubValue(getter, @"the working directory: WDDIR's first sector", map.clusterSector(clus))
-        utils.showSubTestResults()
-    sd.changeDirectory(@"/")
-
-    bOk, clus := makeDir(D_WDFULL)
-    if bOk
-        handle := sd.createFileNew(@nmWdfile)
-        closeIfOpen(handle)
-        found, _, _ := map.findEntry83(clus, @sfWdfile)
-        bOk := handle >= 0 AND found == sd.SUCCESS
-        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed fixture
-            bOk := enterIdx(D_WDFULL)
-    if utils.requireSetup(bOk, @"SETUP: WDFULL made with WDFILE.TXT in it, and entered (raw)")
-        status := sd.deleteFile(@dpWdfull)
-        sd.changeDirectory(@"/")
-        second := sd.deleteFile(@dpWdfull)
-        utils.startTest(@"deleteFile() of the working directory refuses with E_FILE_OPEN before the emptiness check; once the cog has left it, the same delete returns E_DIR_NOT_EMPTY, and the directory stays (raw)")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(status, @"deleteFile(/WDFULL) from inside it", sd.E_FILE_OPEN)
-        utils.evaluateSubValue(second, @"deleteFile(/WDFULL) from the root", sd.E_DIR_NOT_EMPTY)
-        utils.evaluateSubValue(dirClusOrRoot(D_WDFULL), @"WDFULL's entry in the root still names its cluster (raw)", clus)
-        utils.showSubTestResults()
-    sd.changeDirectory(@"/")
-
-' =================================================================================================
-' Group 9: no volume, and past 4 GiB
+' Group 8: no volume, and past 4 GiB
 ' =================================================================================================
 
 PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, secondCd, bClean, bPlanted, mountStatus, found, status, bInRtdir1, getter
@@ -3081,8 +3190,7 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
     utils.showSubTestResults()
     if utils.requireSetup(bInRtdir1, @"SETUP: the working directory was RTDIR1 at the unmount (raw)")
         utils.startTest(@"After mount() again the calling cog's working directory is the root, though it was RTDIR1 at the unmount (raw)")
-        utils.setCheckCountPerTest(2)
-        utils.evaluateSubValue(mountStatus, @"mount() again", sd.SUCCESS)
+        utils.setCheckCountPerTest(1)
         utils.evaluateSubValue(getter, @"the working directory: the root's first sector", map.clusterSector(map.rootCluster()))
         utils.showSubTestResults()
 
@@ -3238,10 +3346,12 @@ PRI lowerWhy(lowerSec) : pWhy | lowerClus, len, status, idx
 ' The clean-up
 ' =================================================================================================
 
-PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLen, rStatus, wantFree
+PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLen, rStatus, wantFree, rawFree, rawStatus
 ' Remove every directory and file the suite made, then check the volume as the run leaves it,
 ' scored once as clean-up. A root that grew for an entry keeps the clusters it gained, so the
-' free count must be the one found at the start less the clusters the root's chain gained.
+' free count must be the one found at the start less the clusters the root's chain gained, and
+' the free cells of FAT1 counted raw must be FSInfo's count, which no raw write of the suite
+' moves.
 '
 ' @local bAbsent - None of the suite's names is in the root (raw)
 ' @local syncStatus - sync()'s status
@@ -3252,19 +3362,23 @@ PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLe
 ' @local rootLen - The root's clusters now
 ' @local rStatus - Its walk's status
 ' @local wantFree - The free count the clean-up must find
+' @local rawFree - The free cells of FAT1, counted raw
+' @local rawStatus - That count's status
 
     removeAll()
     bAbsent := allAbsent()
     syncStatus := sd.sync()
     freeCount, hint, status := map.fsInfo()
+    rawFree, rawStatus := map.countFree(0, map.lastCluster())
     rootLen, _, rStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
     wantFree := fsiStartFree - (rootLen - rootStartLen)
     flushError := sd.lastFlushError()
-    utils.startTest(@"CLEAN-UP: every directory and file the suite made is removed and gone from the root; after sync() FSInfo holds the free count found at the start, less any cluster the root gained, and a hint naming a data cluster; no background flush failed (raw)")
-    utils.setCheckCountPerTest(4)
+    utils.startTest(@"CLEAN-UP: all the suite made is gone from the root; after sync() FSInfo holds the starting free count less any cluster the root gained, equal to FAT1's free cells counted raw, and a hint naming a data cluster; no background flush failed (raw)")
+    utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bAbsent, @"none of the suite's names is in the root (raw)", TRUE)
     utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
     utils.evaluateSubBool(status == sd.SUCCESS AND rStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree AND map.isDataCluster(hint), @"FSInfo: the free count found at the start less the root's gained clusters, and a next-free hint naming a data cluster (raw)", TRUE)
+    utils.evaluateSubBool(rawStatus == sd.SUCCESS AND rawFree == freeCount, @"the free cells of FAT1 counted raw are FSInfo's free count (raw)", TRUE)
     utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
     utils.showSubTestResults()
     if freeCount <> fsiStartFree
@@ -3365,7 +3479,7 @@ PRI judgeNewDir(parentClus, pSfn, dotDotWant, growth, fsiDelta, callStatus) | eS
     utils.evaluateSubValue(eStatus, @"one live entry of the name in the parent: the raw lookup's status", sd.SUCCESS)
     utils.evaluateSubValueHex(attr, @"DIR_Attr: the directory attribute and no other (raw)", map.ATTR_DIRECTORY)
     utils.evaluateSubValue(size, @"DIR_FileSize (raw)", 0)
-    utils.evaluateSubBool(map.isDataCluster(clus) AND freeBefore(clus), @"DIR_FstClusHI/LO names a data cluster that read free in both FATs before the call (raw)", TRUE)
+    utils.evaluateSubBool(map.isDataCluster(clus) AND freeBefore(clus) AND clus == predClusFor(growth), @"DIR_FstClusHI/LO names the data cluster the allocator's rule gives, one that read free in both FATs before the call (raw)", TRUE)
     len, lastCell, status := map.chainWalk(clus, 1, map.CHECK_FAT2)
     utils.evaluateSubBool(status == sd.SUCCESS AND len == 1 AND (lastCell & map.CELL_MASK) +>= map.CELL_EOC_MIN, @"the new cluster ends its own chain, equal in FAT1 and FAT2 (raw)", TRUE)
     dotClus, dotDotClus, status := map.dirDots(clus)
@@ -3461,7 +3575,7 @@ PRI judgeGrowth(dirClus, growth, eStatus, eSec, eOfs) | len, lastCell, status, g
             grown := 0
     gGrown := grown
     utils.evaluateSubBool(bChain AND map.isDataCluster(grown), @"the directory's chain is one cluster longer, FAT1 and FAT2 equal along it, ended by an end-of-chain mark (raw)", TRUE)
-    utils.evaluateSubBool(map.isDataCluster(grown) AND freeBefore(grown), @"the cluster added read free in both FATs before the call (raw)", TRUE)
+    utils.evaluateSubBool(map.isDataCluster(grown) AND freeBefore(grown) AND grown == freeAfterLast, @"the cluster added is the first free one after the directory's last, and read free in both FATs before the call (raw)", TRUE)
     zeroAt := ENT_NOT_HELD
     if map.isDataCluster(grown)
         zeroAt, status := map.clusterZeroFrom(grown, (growth == GROW_DEMAND) ? ENTRY_BYTES : 0)
@@ -3605,10 +3719,11 @@ PRI judgePartial(dirClus, grown, leakClus, expected, callStatus) | found, len, l
 PRI judgeUndo(dirClus, pSfn, handle, injected, bCountLost) | found, len, status, nUnexp, firstBad, fStatus
 ' The verdict on a create whose growth failed: UNDO_CHECKS sub-checks of the open test, and
 ' LOST_CHECKS more when a FAT1 write failed. The card must be as before the call, but for the
-' sectors of the cluster the growth took, which the zeroing may have written. When a FAT1 write
-' failed the driver's free count is unknown (see judgeRefusal()): FSInfo reads $FFFF_FFFF after
-' sync(), and the free cells of FAT1 counted raw after freeSpaceExact() and a second sync().
-' Otherwise the count is exact and FSInfo's is as before.
+' sectors of the cluster the growth took, which the zeroing may have written, and the next-free
+' hint is where it was, as a refused growth puts it back. When a FAT1 write failed the driver's
+' free count is unknown (see judgeRefusal()): FSInfo reads $FFFF_FFFF after sync(), and the free
+' cells of FAT1 counted raw after freeSpaceExact() and a second sync(). Otherwise the count is
+' exact and FSInfo's is as before.
 '
 ' @param dirClus - The directory's first cluster
 ' @param pSfn - The file's stored name
@@ -3636,10 +3751,10 @@ PRI judgeUndo(dirClus, pSfn, handle, injected, bCountLost) | found, len, status,
     utils.evaluateSubBool(fStatus == sd.SUCCESS AND nUnexp == 0, @"every FAT cell is as before, the cluster the growth took free again, in FAT1 and FAT2 (raw)", TRUE)
     utils.evaluateSubBool(snapClean(), @"no sector changed but the cluster the growth took (raw snapshot)", TRUE)
     if bCountLost
-        utils.evaluateSubBool(fsiUnknown(FALSE), @"after sync(), FSInfo's free count is unknown, $FFFF_FFFF, because a FAT1 write failed (raw)", TRUE)
-        utils.evaluateSubBool(fsiReseeded(FALSE), @"after freeSpaceExact() and sync(), FSInfo's free count is the free cells of FAT1 counted raw (raw)", TRUE)
+        utils.evaluateSubBool(fsiUnknown(TRUE), @"after sync(), FSInfo's free count is unknown, $FFFF_FFFF, because a FAT1 write failed, and its next-free hint as before (raw)", TRUE)
+        utils.evaluateSubBool(fsiReseeded(TRUE), @"after freeSpaceExact() and sync(), FSInfo's free count is the free cells of FAT1 counted raw, and its next-free hint as before (raw)", TRUE)
     else
-        utils.evaluateSubBool(fsiDropped(0, FALSE), @"after sync(), FSInfo's free count is as before (raw)", TRUE)
+        utils.evaluateSubBool(fsiDropped(0, TRUE), @"after sync(), FSInfo's free count is as before, and its next-free hint too (raw)", TRUE)
 
 PRI growChecks(growth) : count
 ' The sub-checks judgeGrowth() scores for a kind of growth.
@@ -3654,6 +3769,18 @@ PRI growChecks(growth) : count
             count := 2
         other:
             count := 4
+
+PRI predClusFor(growth) : clus
+' The cluster the allocator's rule gives a newDirectory() for its own directory, from the
+' before-state: the first free one at the next-free hint when the parent grew nothing, and the
+' first free one after the cluster the growth took when it grew.
+'
+' @param growth - GROW_*
+' @returns clus - The cluster, 0 when the volume has none to give
+
+    clus := freeFromHint
+    if growth == GROW_LAST OR growth == GROW_DEMAND
+        clus := freeAfterGrown
 
 PRI clustersTaken(growth) : count
 ' The clusters a newDirectory() takes for a kind of growth: its own, and the one its parent gains.
@@ -4206,7 +4333,7 @@ PRI growthFixture(idx, fill) : bOk, clus
         bOk := enterIdx(idx)
 
 PRI fillCluster(clus, bFirst, bKeepLast) : bOk | spc, secIdx, ofs, sector, dotClus, dotDotClus, status
-' Fill a directory cluster raw with empty-file entries of distinct names. The first cluster of a
+' Fill a directory cluster raw with empty-file entries numbered one after another. The first cluster of a
 ' directory keeps its "." and ".."; bKeepLast leaves the cluster's last slot free. A raw write
 ' drops the driver's caches of the sector it writes. Nothing is written to the root, or to a first
 ' cluster that does not start with a "." naming itself.
@@ -4336,6 +4463,67 @@ PRI setCell(fatCopy, clus, value, pSave) : bOk | sector, status
             wrBuf[clus & (map.CELLS_PER_SECTOR - 1)] := value
         status := sd.writeSectorRaw(sector, @wrBuf)
         bOk := status == sd.SUCCESS
+
+PRI cellIs(fatCopy, clus, want) : bSame | cell, status
+' Whether a FAT cell reads raw, all 32 bits, as it should.
+'
+' @param fatCopy - 0 for FAT1, 1 for FAT2
+' @param clus - The cluster
+' @param want - The cell it must hold
+' @returns bSame - TRUE when the read succeeded and the cell is want
+' @local cell - The cell read
+' @local status - The read's status
+
+    cell, status := map.fatCell(fatCopy, clus)
+    bSame := status == sd.SUCCESS AND cell == want
+
+PRI entryIs(sector, ofs, pWant) : bSame | idx
+' Whether a directory slot reads raw as the 32 bytes at pWant.
+'
+' @param sector - The slot's absolute sector
+' @param ofs - Its offset
+' @param pWant - The 32 bytes it must hold
+' @returns bSame - TRUE when the read succeeded and every byte is as wanted
+' @local idx - A byte of the slot
+
+    bSame := map.readEntry(sector, ofs, @entBuf) == sd.SUCCESS
+    if bSame
+        repeat idx from 0 to ENTRY_BYTES - 1
+            if BYTE[@entBuf][idx] <> BYTE[pWant][idx]
+                return FALSE
+
+PRI putBackEntry(sector, ofs, pEntry) : bBack
+' Write a directory slot back raw, as found, and read it back.
+'
+' @param sector - The slot's absolute sector
+' @param ofs - Its offset
+' @param pEntry - The 32 bytes as found
+' @returns bBack - TRUE when the slot reads back as pEntry holds it
+
+    map.writeSlots(sector, ofs, pEntry, 1)
+    sd.setTestInvalidateCaches()
+    bBack := entryIs(sector, ofs, pEntry)
+
+PRI putBackCells(clus, bPlant1, bPlant2) : bBack
+' Write back, as found, the FAT cells of a cluster that setCell() planted and kept in cycSave,
+' and read each back.
+'
+' @param clus - The cluster
+' @param bPlant1 - Its FAT1 cell was planted
+' @param bPlant2 - Its FAT2 cell was planted
+' @returns bBack - TRUE when every planted cell reads back as found
+
+    bBack := TRUE
+    if bPlant1
+        setCell(0, clus, LONG[@cycSave][0], 0)
+        ifnot cellIs(0, clus, LONG[@cycSave][0])
+            bBack := FALSE
+    if bPlant2
+        setCell(1, clus, LONG[@cycSave][1], 0)
+        ifnot cellIs(1, clus, LONG[@cycSave][1])
+            bBack := FALSE
+    if bPlant1 OR bPlant2
+        sd.setTestInvalidateCaches()
 
 PRI holeScan(belowClus) : nHoles, status | clus
 ' The free clusters below a cluster, found in FAT1 raw and kept in holeClus. At most HOLE_MAX are
@@ -4574,10 +4762,6 @@ PRI dirInfo(idx) : pPath, pSfn, parent
             pPath, pSfn := @dpZcpar, @dsZcpar
         D_ZCDIR:
             pPath, pSfn, parent := @dpZcdir, @dsZcdir, D_ZCPAR
-        D_WDDIR:
-            pPath, pSfn := @dpWddir, @dsWddir
-        D_WDFULL:
-            pPath, pSfn := @dpWdfull, @dsWdfull
         D_HIGHDIR:
             pPath, pSfn := @dpHighdir, @dsHighdir
         D_NDFAIL:
@@ -4610,6 +4794,12 @@ PRI dirInfo(idx) : pPath, pSfn, parent
             pPath, pSfn := @dpZcnewRoot, @dsZcnew
         D_PSBAD:
             pPath, pSfn := @dpPsbad, @dsPsbad
+        D_NDFORG:
+            pPath, pSfn := @dpNdforg, @dsNdforg
+        D_NDFORGSUB:
+            pPath, pSfn, parent := @dpNdforgSub, @dsNewsub, D_NDFORG
+        D_E5DIR:
+            pPath, pSfn := @dpE5dir, @dsE5dir
         other:
             pPath, pSfn := @dpNmdir, @dsNmdir
 

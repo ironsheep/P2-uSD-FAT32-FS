@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 14 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -52,31 +52,37 @@
 ''   4. openDirectory() refusals: a name that is not there, a file, an entry naming cluster 0 or a
 ''      cluster past the volume, a label's name, and a directory sector that cannot be read;
 ''   5. what a listing serves: DHPLANT whole, by handle and by readDirectory(); fileName()'s buffer
-''      on one cog; a hidden entry listed once its bit is cleared; a create beside an orphan
-''      long-name piece;
+''      on one cog; a hidden entry listed once its bit is cleared; a directory holding an orphan
+''      long-name piece with a file created beside it;
 ''   6. the end and the chain: the end after a $00 entry and after the chain's last cluster, each
 ''      sticky and reading nothing; links of 0, 1, the bad-cluster mark and past the volume's last
 ''      cluster; a cluster linked to itself holding a live entry, listed to the hop cap;
 ''   7. a failed read retried: at the step to a later sector, at the step to the next cluster, and
-''      at the FAT read of the link, each keeping the handle's place;
+''      at the FAT read of the link, each keeping the handle's place; readDirectory(n) at the
+''      step to the next cluster when that sector cannot be read, and at a link the volume
+''      cannot have;
 ''   8. closeDirectoryHandle(), a closed and a never-issued handle, and the wrong kind of handle
 ''      both ways;
-''   9. deleteFile() of a directory a directory handle has open;
-''  10. at the end: every fixture removed, FSInfo's count back where it started less any cluster
+''   9. the entry slot fileName(), fileSize() and attributes() describe: set by openFileRead(),
+''      openFileWrite() and createFileNew(), left as it was by a failed call and by a close,
+''      cleared by unmount();
+''  10. no volume mounted: openDirectory() and readDirectory() return E_NOT_MOUNTED, and once the
+''      volume is mounted again the card is as it was and DHTDIR1 lists as the raw scan shows it;
+''  11. deleteFile() of a directory a directory handle has open, which is refused with
+''      E_FILE_OPEN;
+''  12. at the end: every fixture removed, FSInfo's count back where it started less any cluster
 ''      the root gained; FAT[1] written back as the suite found it.
 ''
 '' HELD ELSEWHERE. A pool of handles held at once (a full pool, a closed slot reused, two listings
 '' interleaved, a file and a directory handle together) is tier 3: those tests wait in
-'' pending/dirhandle_moved_pending.spin2 for SD_RT_multihandle_tests. The entry buffer fileName(),
-'' attributes() and fileSize() read is one for the whole driver; another cog's listing changing it
-'' is tier 3 (SD_RT_multicog_tests). What a create of a maximal 8.3 name stores is the file-write
-'' silo's, waiting in pending/tier1_from_directory_pending.spin2.
-''
-'' CLAUSES OF EARLIER GROUPS KEPT HERE. Two tests also assert clauses of earlier groups on the
-'' fixture they plant for a listing: which slot a create beside an orphan long-name piece takes,
-'' and that a lookup and an emptiness check stop at a $00 entry (openFileRead() and deleteFile()
-'' of a name planted after it, and the delete of the directory). No suite of those groups plants
-'' either fixture, so the assertions stay beside the listing they bracket.
+'' pending/dirhandle_moved_pending.bin for SD_RT_multihandle_tests. The entry slot of another cog
+'' is never changed by this cog's call: that is tier 3 (SD_RT_multicog_tests). What a create of a
+'' maximal 8.3 name stores is the file-write silo's, waiting in
+'' pending/tier1_from_directory_pending.bin. Which slot a create takes beside an orphan long-name
+'' piece is the file-write silo's (SD_RT_file_write_tests); openFileRead() of a name planted after
+'' a $00 entry is the read silo's (SD_RT_read_write_tests); deleteFile() of such a name, the
+'' emptiness check of a directory and the E_DIR_NOT_EMPTY refusal are the file-operations silo's
+'' (SD_RT_file_ops_tests).
 ''
 '' FIXTURE HOOKS. setTestFailSector() fails every read of one sector, setTestInvalidateCaches()
 '' makes the driver read the next sector from the card, getTestErrorCount() counts the failures
@@ -216,7 +222,7 @@ CON
      CLUS2_SIZE      = 9
      MAX_SIZE        = 21
      BIG_SIZE        = $8000_0001                       ' 2 GiB + 1: negative as a signed long
-     ROOT_INDEX_MAX  = 48                               ' the root entries readDirectory() is judged on: each index walks the root from its start, so the cost is quadratic in the entries indexed
+     ROOT_INDEX_MAX  = 48                               ' the most root entries the suite lists by readDirectory(): each index walks the root from its start, so the cost is quadratic in the entries indexed; a longer root fails the test
      PLANT_VISIBLE   = 14                              ' the entries DHPLANT lists with one sector per cluster; two more with two or more
 
      ' Plants made in a test, and put back by it
@@ -254,10 +260,9 @@ CON { suite declaration }
   ' which run the same checks on every card. A test added to or removed from the suite, or a check
   ' added to or removed from one of those tests, changes the run's count and fails the run until
   ' the number here is counted again from a transcript of a run on a card that runs everything.
-  ' These two numbers are counted from the source, path by path, and the first transcript of a
-  ' run on such a card confirms or corrects them.
-  EXPECT_TESTS         = 43
-  EXPECT_FIXED_CHECKS  = 226
+  ' These two numbers are counted from the source, path by path.
+  EXPECT_TESTS         = 47
+  EXPECT_FIXED_CHECKS  = 248
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Three assertions: the worker-cog test
@@ -290,6 +295,7 @@ DAT { buffers }
     ckWork          LONG    0[CK_WORK_LONGS]                ' the oracle self-check's scratch
     snapTab         LONG    0[SNAP_LONGS]                   ' the snapshot a test is judged by
     allowList       LONG    0[1]                            ' no sector may change: the list stays empty
+    markAllow       LONG    0[2]                            ' the volume-mark entries of the two FATs, the one change an unmount and a mount may make
     chainBuf        LONG    0[CHAIN_MAX]                    ' one directory's chain
     ioBuf           LONG    0[SECTOR_LONGS]                 ' one sector read raw
     planBuf         LONG    0[SECTOR_LONGS]                 ' a sector being planted
@@ -297,6 +303,7 @@ DAT { buffers }
     fillBuf         LONG    0[SECTOR_LONGS]                 ' a sector of deleted slots: every byte $E5
     rawEnt          LONG    0[ENTRY_LONGS]                  ' the raw scan's current entry
     slotBuf         LONG    0[ENTRY_LONGS]                  ' one slot being planted or read back
+    slotRaw         LONG    0[3 * ENTRY_LONGS]              ' the raw entries the slot test judges the driver's copy by
     lfnBuf          LONG    0[2 * ENTRY_LONGS]              ' long-name pieces being planted
     cycleImg        LONG    0[3 * ENTRY_LONGS]              ' the three entries a lap of the cycle serves
     keptSec         LONG    0[PLANT_MAX]                    ' the sectors a test overwrote ...
@@ -345,6 +352,7 @@ DAT { names, as the driver is given them and as an entry stores them }
     sfDh3           BYTE    "DH3     TXT"
     sfSub           BYTE    "DHSUB1     "
     sfSubFile       BYTE    "DHSUB   TXT"
+    sfSlotNew       BYTE    "DHSLOT  TXT"
     sfEmpty         BYTE    "DHTEMPTY   "
     sfPlant         BYTE    "DHPLANT    "
     sfEnd           BYTE    "DHENDDIR   "
@@ -383,7 +391,6 @@ DAT { names, as the driver is given them and as an entry stores them }
     sfCycle         BYTE    "CYCLIVE TXT"
     sfForeign       BYTE    "FOREIGN TXT"
     sfAftered       BYTE    "AFTERED TXT"
-    sfResNew        BYTE    "RESNEW  TXT"
     sfResOld        BYTE    $E5, "ESOLD  TXT"
 
 PUB go() | suiteCog
@@ -492,6 +499,8 @@ PRI runTests() | status, bClean
             endGroup()
             retryGroup()
             kindGroup()
+            slotGroup()
+            notMountedGroup()
             deleteGroup()
     cleanup()
 
@@ -1215,7 +1224,7 @@ PRI plantListTest() | handle, bListed, reads0, badCalls, idx, pEntry, reads1, cl
 PRI indexListTest() | bCd, bPlant, bTdir, bRoot
 ' readDirectory() by index in three working directories.
 
-    utils.startTest(@"readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT and DHTDIR1 whole, in the root to ROOT_INDEX_MAX entries (raw)")
+    utils.startTest(@"readDirectory(n) in a working directory returns the n-th entry its raw scan shows, by readDirectoryHandle()'s rules, and past the last 0 with E_FILE_NOT_FOUND: DHPLANT and DHTDIR1 whole, and the root, of at most ROOT_INDEX_MAX entries (raw)")
     utils.setCheckCountPerTest(5)
     ifnot snapFits(2 * CHAIN_MAX)
         return
@@ -1237,7 +1246,7 @@ PRI indexListTest() | bCd, bPlant, bTdir, bRoot
     utils.evaluateSubBool(bCd, @"changeDirectory() into each and back to the root (fixture)", TRUE)
     utils.evaluateSubBool(bPlant, @"readDirectory() in DHPLANT is the raw scan's, entry by entry, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubBool(bTdir, @"readDirectory() in DHTDIR1 likewise (raw)", TRUE)
-    utils.evaluateSubBool(bRoot, @"readDirectory() in the root likewise, its end judged when it lists no more than ROOT_INDEX_MAX entries (raw)", TRUE)
+    utils.evaluateSubBool(bRoot, @"readDirectory() in the root likewise, which lists no more than ROOT_INDEX_MAX entries (raw)", TRUE)
     scoreSnap()
     utils.showSubTestResults()
 
@@ -1330,24 +1339,21 @@ PRI hiddenClearedTest() | bPlanted, handle, bOpened, bListed, closeStatus, bInde
     utils.evaluateSubBool(bBack, @"the hidden bit put back and read back, and the listing skips HIDE.TXT again (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSlot, bSame, bListed, bCount, bIndexed, bGone, bCleared, status
-' A create beside an orphan long-name piece, then both listings. Which slot the create takes and
-' the piece left as it was are the create's clauses; they stay here with the listing they are
-' judged beside, because no other suite plants an orphan piece before a deleted slot. The
-' directory is deleted, and the planted slots are then zeroed and read back raw, so no broken
-' long-name set stays on the card in the directory or in the cluster it freed; a directory the
-' delete left in place is deleted again after that.
+PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, bListed, bCount, bIndexed, bGone, bCleared, status
+' A directory holding an orphan long-name piece before a deleted slot, with a file created
+' beside them, then both listings. The create is the fixture of the listing: where the new entry
+' lands is not asserted here. The directory is deleted, and the planted slots are then zeroed and
+' read back raw, so no broken long-name set stays on the card in the directory or in the cluster
+' it freed; a directory the delete left in place is deleted again after that.
 '
 ' @local clus - DHRESDIR's cluster
 ' @local sector - Its first sector, 0 until the plant was written
-' @local bSlot - The new entry took the deleted slot under its own name
-' @local bSame - The orphan piece is as planted
 ' @local bCount - The raw scan lists three entries
 ' @local bGone - The delete removed DHRESDIR from the root
 ' @local bCleared - The planted slots read zero raw and the root holds no DHRESDIR
 
-    utils.startTest(@"A create beside an orphan long-name piece takes the deleted slot after it under its own name, leaving the piece as planted; both listing calls then return the raw scan's ., .. and RESNEW.TXT only (raw)")
-    utils.setCheckCountPerTest(8)
+    utils.startTest(@"A directory holding an orphan long-name piece and a file created beside it lists as the raw scan shows it: both listing calls return ., .. and RESNEW.TXT only, the orphan piece skipped (raw)")
+    utils.setCheckCountPerTest(5)
     bMade := sd.newDirectory(@"/DHRESDIR") == sd.SUCCESS
     clus := 0
     sector := 0
@@ -1365,19 +1371,12 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSl
     handle := sd.E_INVALID_HANDLE
     if bPlanted
         handle := sd.createFileNew(@"/DHRESDIR/RESNEW.TXT")
-    closeStatus := sd.E_INVALID_HANDLE
     if handle >= 0
-        closeStatus := sd.closeFileHandle(handle)
-    bSlot := FALSE
-    bSame := FALSE
+        sd.closeFileHandle(handle)
     bListed := FALSE
     bCount := FALSE
     bIndexed := FALSE
     if bPlanted
-        if map.readEntry(sector, 3 * ENTRY_BYTES, @slotBuf) == sd.SUCCESS
-            bSlot := map.entryKind(@slotBuf) == map.KIND_FILE AND map.entryNameIs(@slotBuf, @sfResNew)
-        if map.readEntry(sector, 2 * ENTRY_BYTES, @slotBuf) == sd.SUCCESS
-            bSame := utils.bytesEqual(@slotBuf, @lfnBuf, ENTRY_BYTES)
         bCount := countVisible(clus) == 3
         handle := sd.openDirectory(@"/DHRESDIR")
         if handle >= 0
@@ -1394,13 +1393,10 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSl
     if sector <> 0                                          ' the plant was written, or tried: nothing of it stays
         bCleared := clearSlots(sector, 2 * ENTRY_BYTES, 2)
     ifnot bGone
-        sd.deleteFile(@"/DHRESDIR")                         ' the directory is judged above; here it is only removed
+        sd.deleteFile(@"/DHRESDIR")                         ' a second removal of the fixture; its outcome is scored with the planted slots below
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfRes)
     bCleared := bCleared AND status == sd.E_FILE_NOT_FOUND
     utils.evaluateSubBool(bPlanted, @"DHRESDIR made and confirmed; an orphan piece at slot 2 and a deleted entry at slot 3 planted (raw)", TRUE)
-    utils.evaluateSubValue(closeStatus, @"createFileNew(/DHRESDIR/RESNEW.TXT) and closeFileHandle()", sd.SUCCESS)
-    utils.evaluateSubBool(bSlot, @"slot 3 is a live file entry RESNEW  TXT (raw)", TRUE)
-    utils.evaluateSubBool(bSame, @"slot 2 is the orphan piece byte for byte as planted (raw)", TRUE)
     utils.evaluateSubBool(bCount, @"the raw scan lists ., .. and RESNEW.TXT only (raw)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's (raw)", TRUE)
     utils.evaluateSubBool(bIndexed, @"readDirectory() is the raw scan's (raw)", TRUE)
@@ -1423,13 +1419,12 @@ PRI endGroup()
     chainCase(@"readDirectoryHandle() of a directory whose FAT link names the cluster past the volume's last serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", lastClus + 1)
     cycleTest()
 
-PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, openStatus, delStatus, bIndexed, bKept, dirStatus, status, bGone, bCleared
+PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bIndexed, bKept, status, bGone, bCleared
 ' Entries planted after the end marker in a directory made for it: one in slot 4, and one in the
-' marker sector's last slot, where a handle that ignored its ended state would read. The lookups
-' of the planted name and the delete of the directory are the read and delete groups' clauses;
-' they stay here, beside the listing they bracket, because no other suite plants an entry after
-' a $00 entry. After the delete the two planted slots are zeroed and read back raw, so no entry
-' stays in the cluster the delete freed; a directory the delete left in place is deleted again.
+' marker sector's last slot, where a handle that ignored its ended state would read. Both
+' listing calls must end at the $00. The directory is then deleted, as the fixture's removal, and
+' the two planted slots are zeroed and read back raw, so no entry stays in the cluster the delete
+' freed; a directory the delete left in place is deleted again.
 '
 ' @local clus - DHENDDIR's cluster
 ' @local sector - Its first sector
@@ -1440,8 +1435,8 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
 ' @local bGone - The delete removed DHENDDIR from the root
 ' @local bCleared - The planted slots read zero raw and the root holds no DHENDDIR
 
-    utils.startTest(@"A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)")
-    utils.setCheckCountPerTest(10)
+    utils.startTest(@"A live entry after a $00 entry is never listed: both listing calls end at the $00, the end sticky and reading nothing, and the planted entry is as planted afterwards (raw)")
+    utils.setCheckCountPerTest(8)
     bMade := sd.newDirectory(@"/DHENDDIR") == sd.SUCCESS
     bPlanted := FALSE
     clus := 0
@@ -1479,15 +1474,11 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
         if sd.changeDirectory(@"/DHENDDIR") == sd.SUCCESS
             bIndexed := listIndexed(clus, 0)
         sd.changeDirectory(@"/")
-    openStatus := sd.openFileRead(@"/DHENDDIR/AFTERED.TXT")
-    if openStatus >= 0
-        sd.closeFileHandle(openStatus)
-    delStatus := sd.deleteFile(@"/DHENDDIR/AFTERED.TXT")
     bKept := FALSE
     if bPlanted
         if map.readEntry(sector, 4 * ENTRY_BYTES, @ioBuf) == sd.SUCCESS
             bKept := utils.bytesEqual(@ioBuf, @slotBuf, ENTRY_BYTES)
-    dirStatus := sd.deleteFile(@"/DHENDDIR")
+    sd.deleteFile(@"/DHENDDIR")
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfEnd)
     bGone := status == sd.E_FILE_NOT_FOUND
     bCleared := TRUE
@@ -1495,7 +1486,7 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
         bCleared := clearSlots(sector, 4 * ENTRY_BYTES, 1)
         bCleared := clearSlots(sector, (SLOTS - 1) * ENTRY_BYTES, 1) AND bCleared
     ifnot bGone
-        sd.deleteFile(@"/DHENDDIR")                         ' the directory is judged below; here it is only removed
+        sd.deleteFile(@"/DHENDDIR")                         ' a second removal of the fixture; its outcome is scored with the planted slots below
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfEnd)
     bCleared := bCleared AND status == sd.E_FILE_NOT_FOUND
     utils.evaluateSubBool(bPlanted, @"DHENDDIR made and confirmed; AFTERED.TXT at slot 4 and AFTER15.TXT at slot 15 planted after the $00 at slot 2; the raw scan lists the dot entries only (raw)", TRUE)
@@ -1504,27 +1495,25 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     utils.evaluateSubValue(reads1 - reads0, @"card reads made by the three calls", 0)
     utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
     utils.evaluateSubBool(bIndexed, @"readDirectory() is the raw scan's (raw)", TRUE)
-    utils.evaluateSubValue(openStatus, @"openFileRead(/DHENDDIR/AFTERED.TXT)", sd.E_FILE_NOT_FOUND)
-    utils.evaluateSubValue(delStatus, @"deleteFile(/DHENDDIR/AFTERED.TXT)", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubBool(bKept, @"the planted entry is as planted (raw)", TRUE)
-    utils.evaluateSubBool(dirStatus == sd.SUCCESS AND bGone AND bCleared, @"deleteFile(/DHENDDIR) SUCCESS: the root holds no DHENDDIR, and the two planted entries read zero (raw)", TRUE)
+    utils.evaluateSubBool(bGone AND bCleared, @"DHENDDIR removed: the root holds no DHENDDIR, and the two planted entries read zero (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack, cell, status
+PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack, status
 ' DHTEMPTY's one cluster holds no $00 entry: deleted slots, and a live LASTEND.TXT in the last
 ' slot of its last sector, the slot a handle that ignored its ended state would read again. So
-' the listing ends at the chain's end, with live entries planted in the two sectors after the
-' cluster, inside the next cluster, which is free in both FATs: they are where a handle that
-' stepped on past the end would read.
+' the listing ends at the chain's end, with live entries planted in two sectors of a cluster
+' that is free in both FATs: the cluster after DHTEMPTY's when that is free, where a handle that
+' stepped on past the end would read, and otherwise the first free cluster the search finds.
 '
-' @local nextClus - The cluster after DHTEMPTY's
+' @local nextClus - The cluster the foreign entries are planted in
 ' @local foreignSec - Its first sector
 ' @local bFree - It is a data cluster free in both FATs
 ' @local reads0 - getTestReadCallCount() before the calls after the end
 ' @local badCalls - Calls after the end that served an entry or reported anything but the end
 ' @local reads1 - getTestReadCallCount() after them
 
-    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)")
+    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries in a free cluster never served (raw plant)")
     utils.setCheckCountPerTest(7)
     if spc < 2
         utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", spc)
@@ -1533,30 +1522,22 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     ifnot snapFits(CHAIN_MAX)
         return
     nextClus := emptyClus + 1
-    bFree := map.isDataCluster(nextClus)
-    cell := 0
-    if bFree
-        cell, status := map.fatCell(0, nextClus)
-        bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
-    if bFree
-        cell, status := map.fatCell(1, nextClus)
-        bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
+    bFree := freeInBothFats(nextClus)
     ifnot bFree
-        utils.notePremiseFor(utils.NEEDS_VOLUME, @"next_cluster", nextClus)
-        utils.notePremiseFor(utils.NEEDS_VOLUME, @"next_cluster_is_data", map.isDataCluster(nextClus))
-        utils.notePremiseFor(utils.NEEDS_VOLUME, @"next_cluster_cell", cell & map.CELL_MASK)           ' the cell last read: 0 when the cluster is no data cluster
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the cluster after DHTEMPTY's is not free: the sectors past the chain belong to another file")
-        return
-    foreignSec := map.clusterSector(nextClus)
+        nextClus, status := map.findFreeCluster(2, lastClus, TRUE)
+        bFree := status == sd.SUCCESS
+        utils.noteValue(@"  the cluster after DHTEMPTY's is not free: FOREIGN.TXT planted in cluster %d instead", nextClus)
     bPlanted := FALSE
-    if plantEmpty(EMPTY_TAIL)
-        if keep(foreignSec)
-            if keep(foreignSec + 1)                         ' its own if: Spin2's AND evaluates both sides, so the second sector would be kept after a failed first
-                bytefill(@planBuf, 0, SECTOR_BYTES)
-                plantShort(0, @sfForeign, map.ATTR_ARCHIVE, 0, 0)
-                if writeGuarded(foreignSec, @planBuf) == sd.SUCCESS
-                    bPlanted := writeGuarded(foreignSec + 1, @planBuf) == sd.SUCCESS
-                sd.setTestInvalidateCaches()
+    if bFree
+        foreignSec := map.clusterSector(nextClus)
+        if plantEmpty(EMPTY_TAIL)
+            if keep(foreignSec)
+                if keep(foreignSec + 1)                     ' its own if: Spin2's AND evaluates both sides, so the second sector would be kept after a failed first
+                    bytefill(@planBuf, 0, SECTOR_BYTES)
+                    plantShort(0, @sfForeign, map.ATTR_ARCHIVE, 0, 0)
+                    if writeGuarded(foreignSec, @planBuf) == sd.SUCCESS
+                        bPlanted := writeGuarded(foreignSec + 1, @planBuf) == sd.SUCCESS
+                    sd.setTestInvalidateCaches()
     if bPlanted
         bPlanted := countVisible(emptyClus) == 3                ' ".", ".." and LASTEND.TXT, ended by the chain
     snapForCluster(emptyClus)
@@ -1579,7 +1560,7 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     closeStatus := closeIfOpen(handle)
     scoreSnapInto()
     bBack := putBack()
-    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots and LASTEND.TXT in its last slot, FOREIGN.TXT planted in the two sectors past it; the raw scan lists three entries (raw plant)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots and LASTEND.TXT in its last slot, FOREIGN.TXT planted in two sectors of a free cluster; the raw scan lists three entries (raw plant)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the dot entries and LASTEND.TXT, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(badCalls, @"three more calls that served an entry or reported anything but E_FILE_NOT_FOUND", 0)
     utils.evaluateSubValue(reads1 - reads0, @"card reads made by the three calls", 0)
@@ -1742,6 +1723,22 @@ PRI plantEmpty(form) : bOk | sector, first, status, secIdx
     sd.setTestInvalidateCaches()
     bOk := status == sd.SUCCESS
 
+PRI freeInBothFats(clus) : bFree | cell, status
+' Whether a cluster is a data cluster whose cell reads free in both FATs, read raw.
+'
+' @param clus - The cluster
+' @returns bFree - TRUE when it is
+' @local cell - A cell read
+' @local status - The read's status
+
+    bFree := map.isDataCluster(clus)
+    if bFree
+        cell, status := map.fatCell(0, clus)
+        bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
+    if bFree
+        cell, status := map.fatCell(1, clus)
+        bFree := status == sd.SUCCESS AND (cell & map.CELL_MASK) == 0
+
 PRI plantCell(fatCopy, clus, value) : bOk | sector, cell, status
 ' Plant the low 28 bits of a cluster's cell in one FAT, keeping the sector as first read for the
 ' put-back, and read it back.
@@ -1769,12 +1766,15 @@ PRI plantCell(fatCopy, clus, value) : bOk | sector, cell, status
 ' =================================================================================================
 
 PRI retryGroup()
-' A read that fails part way through DHPLANT's listing, at each kind of step.
+' A read that fails part way through DHPLANT's listing, at each kind of step, and the same
+' failures met by readDirectory(n), which walks the directory afresh on every call.
 
     utils.startTestGroup(@"A failed read keeps the handle's place")
     retryCase(@"readDirectoryHandle() whose step to a cluster's next sector cannot read it returns 0 with E_CRC_ERROR twice; once it reads, the listing serves that sector's first entry and goes on to its end as the raw scan shows; nothing changes (raw)", RETRY_SECTOR)
     retryCase(@"readDirectoryHandle() whose step to the next cluster cannot read its first sector returns 0 with E_CRC_ERROR twice; once it reads, the listing serves that cluster's first entry and goes on as the raw scan shows; nothing changes (raw)", RETRY_CLUSTER)
     retryCase(@"readDirectoryHandle() whose step to the next cluster cannot read the link's FAT sector returns 0 with E_CRC_ERROR twice; once it reads, the listing serves the next cluster's first entry and goes on as the raw scan shows (raw)", RETRY_FAT)
+    indexFailTest()
+    indexChainTest()
 
 PRI retryCase(pTitle, where) | failSec, stopSec, before, handle, bBefore, idx, errBefore, first, firstWhy, second, secondWhy, errAfter, bRest, closeStatus
 ' DHPLANT listed up to the step, the step made to fail, then retried.
@@ -1854,6 +1854,98 @@ PRI retryCase(pTitle, where) | failSec, stopSec, before, handle, bBefore, idx, e
     utils.evaluateSubBool(bRest, @"disarmed, the listing goes on from the step: the raw scan's next entry, the rest, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
     scoreSnap()
+    utils.showSubTestResults()
+
+PRI indexFailTest() | stopSec, before, bCd, bBefore, idx, errBefore, answer, answerWhy, errAfter, bAfter, backStatus
+' DHPLANT as the working directory, its second cluster's first sector made unreadable, then
+' readable again. readDirectory(n) walks the directory afresh on each call, so the index of the
+' first entry that sector holds meets the failure and every index before it does not.
+'
+' @local stopSec - The second cluster's first sector, whose read is failed
+' @local before - Entries the raw scan lists before it
+' @local bCd - changeDirectory() into DHPLANT succeeded
+' @local bBefore - The entries before the sector are the raw scan's
+' @local errBefore - getTestErrorCount() before the armed call
+' @local answer - The armed call's answer
+' @local answerWhy - ERROR() after it
+' @local errAfter - getTestErrorCount() after it
+' @local bAfter - Disarmed, the whole listing by index is the raw scan's
+' @local backStatus - changeDirectory(/)'s status
+
+    utils.startTest(@"readDirectory(n) whose walk meets an unreadable sector returns 0 with E_CRC_ERROR for the first index that sector holds, and the indexes before it are the raw scan's; disarmed, the listing by index is the raw scan's to its end; nothing changes (raw)")
+    utils.setCheckCountPerTest(6)
+    ifnot snapFits(CHAIN_MAX)
+        return
+    stopSec := map.clusterSector(plant2Clus)
+    before := visibleBefore(plantClus, stopSec)
+    snapFor(plantClus, -1)
+    bCd := sd.changeDirectory(@"/DHPLANT") == sd.SUCCESS
+    bBefore := FALSE
+    answer := 1
+    answerWhy := sd.SUCCESS
+    errBefore := 0
+    errAfter := 0
+    bAfter := FALSE
+    if bCd
+        if before > 0 AND map.dirOpen(plantClus) == sd.SUCCESS
+            bBefore := TRUE
+            repeat idx from 0 to before - 1
+                if rawNext() <> sd.SUCCESS
+                    bBefore := FALSE
+                    quit
+                ifnot entryMatches(sd.readDirectory(idx))
+                    bBefore := FALSE
+                    quit
+            sd.setTestFailSector(stopSec, sd.TF_READ | sd.TF_STICKY)
+            sd.setTestInvalidateCaches()
+            errBefore := sd.getTestErrorCount()
+            answer := sd.readDirectory(before)
+            answerWhy := sd.ERROR()
+            errAfter := sd.getTestErrorCount()
+            sd.setTestFailSector(-1, sd.TF_OFF)
+            sd.clearTestErrors()
+            bAfter := listIndexed(plantClus, 0)
+    backStatus := sd.changeDirectory(@"/")
+    utils.evaluateSubBool(bCd AND backStatus == sd.SUCCESS, @"changeDirectory() into DHPLANT and back to the root (fixture)", TRUE)
+    utils.evaluateSubBool(bBefore, @"the entries before the unreadable sector are the raw scan's (raw)", TRUE)
+    utils.evaluateSubValue((answer == 0) ? answerWhy : 1, @"readDirectory() of the first index past them: 0 with E_CRC_ERROR", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met", TRUE)
+    utils.evaluateSubBool(bAfter, @"disarmed, readDirectory() is the raw scan's, entry by entry, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI indexChainTest() | bCd, bPlanted, bIndexed, bBack, backStatus
+' DHTEMPTY as the working directory, its one cluster ending in deleted slots only and its FAT1
+' cell planted with a link of 0, so readDirectory(n) past the dot entries must leave the
+' cluster through that link. The raw scan of it ends with E_BAD_CHAIN at the link.
+'
+' @local bCd - changeDirectory() into DHTEMPTY succeeded
+' @local bPlanted - The cluster filled and the link planted
+' @local bIndexed - readDirectory() is the raw scan's, the end included
+' @local bBack - Every planted sector put back and read back
+' @local backStatus - changeDirectory(/)'s status
+
+    utils.startTest(@"readDirectory(n) in a directory whose FAT link is 0 returns the two dot entries as the raw scan shows them, then 0 with E_BAD_CHAIN for the index past them; nothing changes (raw plant)")
+    utils.setCheckCountPerTest(5)
+    ifnot snapFits(CHAIN_MAX)
+        return
+    bCd := sd.changeDirectory(@"/DHTEMPTY") == sd.SUCCESS
+    bPlanted := FALSE
+    if plantEmpty(EMPTY_DELETED)
+        bPlanted := plantCell(0, emptyClus, 0)
+    snapForCluster(emptyClus)
+    bIndexed := FALSE
+    if bPlanted
+        if bCd
+            bIndexed := listIndexed(emptyClus, 0)
+    scoreSnapInto()
+    bBack := putBack()
+    backStatus := sd.changeDirectory(@"/")
+    utils.evaluateSubBool(bCd AND backStatus == sd.SUCCESS, @"changeDirectory() into DHTEMPTY and back to the root (fixture)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots, and the link planted in FAT1 (raw plant)", TRUE)
+    utils.evaluateSubBool(bIndexed, @"readDirectory() is the raw scan's: the two dot entries, then 0 with E_BAD_CHAIN at the link (raw)", TRUE)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bBack, @"every planted sector put back and read back (raw)", TRUE)
     utils.showSubTestResults()
 
 ' =================================================================================================
@@ -1949,9 +2041,9 @@ PRI fileHandleKindTest() | handle, pEntry, why, dirClose, told, got, pData, bSam
 
     utils.startTest(@"readDirectoryHandle() of a file handle returns 0 with ERROR() E_WRONG_HANDLE_KIND, and closeDirectoryHandle() of it E_WRONG_HANDLE_KIND; the file handle stays open at position 0 and reads the file's 600 bytes as the card holds them; nothing changes (raw)")
     utils.setCheckCountPerTest(7)
-    ifnot snapFits(CHAIN_MAX + 2)
+    ifnot snapFits(CHAIN_MAX + 2)                           ' DHTDIR1's chain, and DH2.TXT's, which two clusters at most hold
         return
-    snapFor(tdirClus, -1)
+    snapFor(tdirClus, dh2Clus)                              ' DH2.TXT's chain is a snapChain() like a directory's
     handle := sd.openFileRead(@"/DHTDIR1/DH2.TXT")
     pEntry := sd.readDirectoryHandle(handle)
     why := sd.ERROR()
@@ -1978,7 +2070,178 @@ PRI fileHandleKindTest() | handle, pEntry, why, dirClose, told, got, pData, bSam
     utils.showSubTestResults()
 
 ' =================================================================================================
-' Group 9: deleteFile() of a directory a directory handle has open
+' Group 9: the entry fileName(), fileSize() and attributes() describe
+' =================================================================================================
+
+PRI slotGroup()
+' The calling cog's entry slot, which a successful open or create sets, a failed call and a close
+' leave as it is, and unmount() clears.
+
+    utils.startTestGroup(@"The entry fileName(), fileSize() and attributes() describe")
+    slotTest()
+
+PRI slotTest() | bRaw, h1, bReadSlot, failed, bKeptFail, close1, bKeptClose, h2, bWriteSlot, close2, h3, bNewSlot, close3, bClosed, deleteStatus, status, bRemoved, unmountStatus, bCleared, mountStatus
+' The slot after each call that sets it, judged against the raw entry of the file the call named.
+' The session is unmounted and mounted again at the end: the unmount is the call that clears the
+' slot. The created file is removed again.
+'
+' @local bRaw - DH2.TXT's and DH1.TXT's entries read raw
+' @local h1 - openFileRead(DH2.TXT)'s handle
+' @local bReadSlot - The slot is DH2.TXT's entry after it
+' @local failed - openFileRead() of a name the directory does not hold
+' @local bKeptFail - The slot is still DH2.TXT's after it
+' @local close1 - The read handle's close
+' @local bKeptClose - The slot is still DH2.TXT's after the close
+' @local h2 - openFileWrite(DH1.TXT)'s handle
+' @local bWriteSlot - The slot is DH1.TXT's entry after it
+' @local close2 - Its close
+' @local h3 - createFileNew(DHSLOT.TXT)'s handle
+' @local bNewSlot - The new entry read raw is the slot
+' @local close3 - Its close
+' @local bClosed - All three closes returned SUCCESS
+' @local deleteStatus - deleteFile()'s status for the created file
+' @local status - The raw lookup's status
+' @local bRemoved - The created file is deleted and the directory holds no entry of it (raw)
+' @local unmountStatus - unmount()'s status
+' @local bCleared - The name is empty and the size and the attributes are 0
+' @local mountStatus - mount()'s status
+
+    utils.startTest(@"fileName(), fileSize() and attributes() describe the raw entry of the calling cog's last successful openFileRead(), openFileWrite() or createFileNew(); a failed open and a close keep it; unmount() clears it to an empty name, size 0 and attributes 0 (raw)")
+    utils.setCheckCountPerTest(12)
+    bRaw := readRaw(tdirClus, @sfDh2, 0)
+    if bRaw                                                 ' its own if: Spin2's AND evaluates both sides, so the second lookup would run after a failed first
+        bRaw := readRaw(tdirClus, @sfDh1, 1)
+    h1 := sd.openFileRead(@"/DHTDIR1/DH2.TXT")
+    bReadSlot := FALSE
+    if h1 >= 0
+        bReadSlot := slotIs(@slotRaw)
+    failed := sd.openFileRead(@"/DHTDIR1/NOSLOT.TXT")
+    if failed >= 0
+        sd.closeFileHandle(failed)
+    bKeptFail := slotIs(@slotRaw)
+    close1 := sd.E_INVALID_HANDLE
+    if h1 >= 0
+        close1 := sd.closeFileHandle(h1)
+    bKeptClose := slotIs(@slotRaw)
+    h2 := sd.openFileWrite(@"/DHTDIR1/DH1.TXT")
+    bWriteSlot := FALSE
+    close2 := sd.E_INVALID_HANDLE
+    if h2 >= 0
+        bWriteSlot := slotIs(@slotRaw + ENTRY_BYTES)
+        close2 := sd.closeFileHandle(h2)
+    h3 := sd.createFileNew(@"/DHTDIR1/DHSLOT.TXT")
+    bNewSlot := FALSE
+    close3 := sd.E_INVALID_HANDLE
+    if h3 >= 0
+        sd.sync()
+        if readRaw(tdirClus, @sfSlotNew, 2)
+            bNewSlot := slotIs(@slotRaw + 2 * ENTRY_BYTES)
+        close3 := sd.closeFileHandle(h3)
+    bClosed := close1 == sd.SUCCESS AND close2 == sd.SUCCESS AND close3 == sd.SUCCESS
+    deleteStatus := sd.deleteFile(@"/DHTDIR1/DHSLOT.TXT")
+    status, _, _ := map.findEntry83(tdirClus, @sfSlotNew)
+    bRemoved := deleteStatus == sd.SUCCESS AND status == sd.E_FILE_NOT_FOUND
+    unmountStatus := sd.unmount()
+    bCleared := strsize(sd.fileName()) == 0 AND sd.fileSize() == 0 AND sd.attributes() == 0
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubBool(bRaw, @"DH2.TXT's and DH1.TXT's entries read raw", TRUE)
+    utils.evaluateSubBool(bReadSlot, @"openFileRead(DH2.TXT): the slot is DH2.TXT's name, size and attributes (raw)", TRUE)
+    utils.evaluateSubValue(failed, @"openFileRead() of a name the directory does not hold", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubBool(bKeptFail, @"the slot is still DH2.TXT's (raw)", TRUE)
+    utils.evaluateSubBool(bKeptClose, @"after the read handle's close the slot is still DH2.TXT's (raw)", TRUE)
+    utils.evaluateSubBool(bWriteSlot, @"openFileWrite(DH1.TXT): the slot is DH1.TXT's name, size and attributes (raw)", TRUE)
+    utils.evaluateSubBool(bNewSlot, @"createFileNew(DHSLOT.TXT): the slot is the new entry's name, size and attributes as the card holds it (raw)", TRUE)
+    utils.evaluateSubBool(bClosed, @"the three handles closed with SUCCESS", TRUE)
+    utils.evaluateSubBool(bRemoved, @"DHSLOT.TXT deleted, and DHTDIR1 holds no entry of it (raw)", TRUE)
+    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(bCleared, @"after the unmount fileName() is empty and fileSize() and attributes() are 0", TRUE)
+    utils.evaluateSubValue(mountStatus, @"mount() again (fixture)", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI readRaw(dirClus, pSfn, slot) : bOk | status, sector, ofs
+' Read one directory entry raw into the slot test's buffer.
+'
+' @param dirClus - The directory's first cluster
+' @param pSfn - The entry's 11 stored bytes
+' @param slot - 0 to 2, the buffer's entry to fill
+' @returns bOk - TRUE when exactly one entry of the name was found and read
+' @local status - A step's status
+' @local sector - The entry's sector
+' @local ofs - Its offset
+
+    status, sector, ofs := map.findEntry83(dirClus, pSfn)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @slotRaw + slot * ENTRY_BYTES)
+    bOk := status == sd.SUCCESS
+
+PRI slotIs(pRaw) : bIs | pName, attr, size
+' Whether fileName(), attributes() and fileSize() describe a raw entry: the text the oracle
+' builds from its 11 stored bytes, its attribute byte and its size.
+'
+' @param pRaw - The raw entry's 32 bytes
+' @returns bIs - TRUE when all three agree; a difference is printed
+' @local pName - fileName()
+' @local attr - attributes()
+' @local size - fileSize()
+
+    map.entryNameText(pRaw, @nameText)
+    pName := sd.fileName()
+    attr := sd.attributes()
+    size := sd.fileSize()
+    bIs := strcomp(pName, @nameText) AND attr == map.entryAttr(pRaw) AND size == map.entrySize(pRaw)
+    ifnot bIs
+        utils.noteValues6(@"  slot: %s attr %b size %x; the raw entry shows %s attr %b size %x", pName, attr, size, @nameText, map.entryAttr(pRaw), map.entrySize(pRaw))
+
+' =================================================================================================
+' Group 10: no volume mounted
+' =================================================================================================
+
+PRI notMountedGroup()
+' openDirectory() and readDirectory() with the volume unmounted, then the volume mounted again.
+
+    utils.startTestGroup(@"No volume mounted")
+    notMountedTest()
+
+PRI notMountedTest() | unmountStatus, openStatus, indexEntry, indexWhy, mountStatus, handle, bListed, closeStatus
+' DHTDIR1's directory sectors and the sectors around them are snapshotted, the volume is unmounted,
+' and openDirectory() and readDirectory() are called. The volume is mounted again, the snapshot is
+' read again, with the change the volume mark makes allowed, and DHTDIR1 is listed.
+'
+' @local unmountStatus - unmount()'s status
+' @local openStatus - openDirectory()'s answer with no volume
+' @local indexEntry - readDirectory()'s answer with no volume
+' @local indexWhy - ERROR() after it
+' @local mountStatus - mount()'s status
+' @local handle - openDirectory()'s answer once mounted again
+' @local bListed - The listing matched the raw scan
+' @local closeStatus - closeDirectoryHandle()'s status
+
+    utils.startTest(@"With no volume mounted, openDirectory() returns E_NOT_MOUNTED and readDirectory() returns 0 with ERROR() E_NOT_MOUNTED; mounted again, nothing else on the card changed and DHTDIR1 lists as the raw scan shows it (raw)")
+    utils.setCheckCountPerTest(7)
+    ifnot snapFits(CHAIN_MAX)
+        return
+    snapFor(tdirClus, -1)
+    unmountStatus := sd.unmount()
+    openStatus := sd.openDirectory(@"/DHTDIR1")
+    indexEntry := sd.readDirectory(0)
+    indexWhy := sd.ERROR()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(openStatus, @"openDirectory(/DHTDIR1) with no volume mounted", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue((indexEntry == 0) ? indexWhy : 1, @"readDirectory(0) with no volume mounted: 0 with ERROR()", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(mountStatus, @"mount() again", sd.SUCCESS)
+    utils.evaluateSubValue(snapCheckMarked(), @"sectors changed on the card but the volume mark: none (raw snapshot)", 0)
+    handle := sd.openDirectory(@"/DHTDIR1")
+    bListed := FALSE
+    if handle >= 0
+        bListed := listDir(handle, tdirClus)
+    closeStatus := closeIfOpen(handle)
+    utils.evaluateSubBool(bListed, @"openDirectory(/DHTDIR1) once mounted lists the directory as the raw scan shows it (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+' =================================================================================================
+' Group 11: deleteFile() of a directory a directory handle has open
 ' =================================================================================================
 
 PRI deleteGroup()
@@ -1987,17 +2250,17 @@ PRI deleteGroup()
     utils.startTestGroup(@"deleteFile() of a directory a directory handle has open")
     openDeleteTest()
 
-PRI openDeleteTest() | handle, openRefused, bListed, closeStatus, fullRefused, fileStatus, handle2, emptyRefused, close2, deleted, status, bGone
+PRI openDeleteTest() | handle, openRefused, bListed, closeStatus, handle2, bEmpty, emptyRefused, close2
 ' DHSUB1, which holds a file, with a handle open on it; then emptied, with a handle open again.
+' The directory's removal and the file's are the fixture's: they are not asserted here, and the
+' clean-up finds any entry they left.
 '
 ' @local openRefused - deleteFile() with the handle open
-' @local fullRefused - deleteFile() after the close
-' @local fileStatus - deleteFile() of the file in it
+' @local bEmpty - The raw scan of DHSUB1 lists its two dot entries only, once its file is deleted
 ' @local emptyRefused - deleteFile() of it emptied, with a handle open again
-' @local deleted - deleteFile() once that handle is closed
 
-    utils.startTest(@"deleteFile() of a directory a handle has open returns E_FILE_OPEN before the emptiness check: refused while open with a file in it, nothing changing; closed, E_DIR_NOT_EMPTY; emptied and open again, E_FILE_OPEN; closed, deleted (raw)")
-    utils.setCheckCountPerTest(12)
+    utils.startTest(@"deleteFile() of a directory a directory handle has open returns E_FILE_OPEN: with a file in it, nothing changing and the handle listing on; emptied and opened again, E_FILE_OPEN again (raw)")
+    utils.setCheckCountPerTest(9)
     ifnot snapFits(2 * CHAIN_MAX)
         return
     snapFor(tdirClus, subClus)
@@ -2008,26 +2271,21 @@ PRI openDeleteTest() | handle, openRefused, bListed, closeStatus, fullRefused, f
     if handle >= 0
         bListed := listDir(handle, subClus)
     closeStatus := closeIfOpen(handle)
-    fullRefused := sd.deleteFile(@"/DHTDIR1/DHSUB1")
-    fileStatus := sd.deleteFile(@"/DHTDIR1/DHSUB1/DHSUB.TXT")
+    sd.deleteFile(@"/DHTDIR1/DHSUB1/DHSUB.TXT")
+    bEmpty := countVisible(subClus) == 2
     handle2 := sd.openDirectory(@"/DHTDIR1/DHSUB1")
     emptyRefused := sd.deleteFile(@"/DHTDIR1/DHSUB1")
     close2 := closeIfOpen(handle2)
-    deleted := sd.deleteFile(@"/DHTDIR1/DHSUB1")
-    status, _, _ := map.findEntry83(tdirClus, @sfSub)
-    bGone := status == sd.E_FILE_NOT_FOUND
+    sd.deleteFile(@"/DHTDIR1/DHSUB1")
     utils.evaluateSubBool(handle >= 0, @"openDirectory(/DHTDIR1/DHSUB1) returns a handle", TRUE)
     utils.evaluateSubValue(openRefused, @"deleteFile(/DHTDIR1/DHSUB1) with the handle open", sd.E_FILE_OPEN)
     scoreHeldSnap()
     utils.evaluateSubBool(bListed, @"the handle lists DHSUB1 as the raw scan shows it (raw)", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
-    utils.evaluateSubValue(fullRefused, @"deleteFile(/DHTDIR1/DHSUB1) closed, holding a file", sd.E_DIR_NOT_EMPTY)
-    utils.evaluateSubValue(fileStatus, @"deleteFile(/DHTDIR1/DHSUB1/DHSUB.TXT) (fixture)", sd.SUCCESS)
+    utils.evaluateSubBool(bEmpty, @"DHSUB1's raw scan lists its two dot entries only", TRUE)
     utils.evaluateSubBool(handle2 >= 0, @"openDirectory() of it, emptied, returns a handle", TRUE)
     utils.evaluateSubValue(emptyRefused, @"deleteFile(/DHTDIR1/DHSUB1) emptied, with the handle open", sd.E_FILE_OPEN)
     utils.evaluateSubValue(close2, @"closeDirectoryHandle()", sd.SUCCESS)
-    utils.evaluateSubValue(deleted, @"deleteFile(/DHTDIR1/DHSUB1) once closed", sd.SUCCESS)
-    utils.evaluateSubBool(bGone, @"DHTDIR1 holds no DHSUB1 (raw)", TRUE)
     utils.showSubTestResults()
 
 ' =================================================================================================
@@ -2087,6 +2345,7 @@ PRI removeTree()
     sd.deleteFile(@"/DHTDIR1/DH1.TXT")
     sd.deleteFile(@"/DHTDIR1/DH2.TXT")
     sd.deleteFile(@"/DHTDIR1/DH3.TXT")
+    sd.deleteFile(@"/DHTDIR1/DHSLOT.TXT")
     sd.deleteFile(@"/DHTDIR1")
     sd.deleteFile(@"/DHTEMPTY")
     sd.deleteFile(@"/DHPLANT")
@@ -2253,12 +2512,12 @@ PRI listRest(handle) : bOk | status, served, want, pEntry, why
 PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
 ' Judge readDirectory(0), readDirectory(1) ... in the working directory against the raw scan of
 ' it, then the index past the last. Each index walks the directory from its first entry, so with
-' a bound only the first maxEntries indexes are judged, and the end only when the raw scan ends
-' within them; a directory longer than that is printed.
+' a bound the directory may list at most maxEntries entries: a longer one is printed and fails,
+' since its end would go unjudged.
 '
 ' @param dirClus - The working directory's first cluster
-' @param maxEntries - The most indexes judged; 0 for every one
-' @returns bOk - TRUE when every entry judged and, when reached, the end agree
+' @param maxEntries - The most entries the directory may list; 0 for no bound
+' @returns bOk - TRUE when every entry and the end agree, and the directory lists no more than maxEntries
 ' @local status - The raw scan's answer
 ' @local idx - The index
 ' @local want - The code past the last must carry
@@ -2275,8 +2534,8 @@ PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
         if status <> sd.SUCCESS
             quit
         if maxEntries > 0 AND idx == maxEntries
-            utils.noteValue(@"  readDirectory() judged on the first %u entries; the directory lists more", idx)
-            return TRUE
+            utils.noteValue(@"  the directory lists more than %u entries: its end is not judged, and the test fails", idx)
+            return FALSE
         ifnot entryMatches(sd.readDirectory(idx))
             utils.noteValue(@"  readDirectory(%u) differs from the raw scan", idx)
             return
@@ -2420,10 +2679,10 @@ PRI snapBase() : status | fsiSec
         status := map.snapAddDirectory(@snapTab, map.ROOT_DIR)
 
 PRI snapFor(firstClus, secondClus) | status
-' The snapshot a test's calls are judged by: snapBase(), then up to two directories' chains with
-' the FAT sectors of their cells.
+' The snapshot a test's calls are judged by: snapBase(), then up to two chains, a directory's or a
+' file's, with the FAT sectors of their cells.
 '
-' @param firstClus - A directory's first cluster, or -1
+' @param firstClus - A directory's or a file's first cluster, or -1
 ' @param secondClus - Another, or -1
 ' @local status - A step's status
 
@@ -2484,6 +2743,28 @@ PRI snapCheck() : nUnexpected | nChanged, status, first
     nChanged, status := map.snapRecheck(@snapTab)
     if status == sd.SUCCESS
         status, nUnexpected, first := map.snapUnexpected(@snapTab, @allowList, 0)
+    if nUnexpected <> 0
+        utils.noteValues3(@"  snapshot: %u sector(s) changed, the first %d (status %d)", nUnexpected, first, status)
+
+PRI snapCheckMarked() : nUnexpected | nChanged, nAllow, status, first
+' Read the snapshot again after an unmount and a mount: the sectors that changed, with FAT[1] in
+' each FAT's first sector allowed to differ (the volume mark) and nothing else.
+'
+' @returns nUnexpected - Sectors that differ and are not allowed; map.SNAP_COUNT_UNKNOWN when the snapshot was not taken or could not be read
+' @local nChanged - The recheck's count
+' @local nAllow - Entries of markAllow
+' @local status - A step's status
+' @local first - The first sector that differs
+
+    nUnexpected := map.SNAP_COUNT_UNKNOWN
+    ifnot bSnapReady
+        return
+    nChanged, status := map.snapRecheck(@snapTab)
+    nAllow := map.addVolumeMarkSectors(@markAllow, 0, 2)
+    if status == sd.SUCCESS AND nAllow > 0
+        status, nUnexpected, first := map.snapUnexpected(@snapTab, @markAllow, nAllow)
+    else
+        nUnexpected := map.SNAP_COUNT_UNKNOWN
     if nUnexpected <> 0
         utils.noteValues3(@"  snapshot: %u sector(s) changed, the first %d (status %d)", nUnexpected, first, status)
 
