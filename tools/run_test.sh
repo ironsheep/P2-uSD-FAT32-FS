@@ -50,7 +50,8 @@
 #     terminal, and that flag alone makes the run a silence stop, whatever status the terminal
 #     exits with. The one exception: a log that carries the terminal's own end-marker detection line
 #     is a run that finished; the flag is withdrawn and the run is judged as if it had not been
-#     written. That wording is pnut-term-ts v1.1.2's: [SYSTEM] End marker "END_SESSION" detected -
+#     written. A withdrawal stands only when its WITHDRAWN line was appended to the log; if the
+#     append fails, the run stays a silence stop. That wording is pnut-term-ts v1.1.2's: [SYSTEM] End marker "END_SESSION" detected -
 #     initiating shutdown. The decision is rv_silence_decide in lib_verdict.sh.
 #
 # Lines this script appends to the copied log, each at the start of a line with no timestamp:
