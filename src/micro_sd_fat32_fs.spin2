@@ -3606,6 +3606,20 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written | status
 '' handleError() reporting it); nothing is allocated and nothing is written past it. The card
 '' is fine and the volume is not: run fsck.
 ''
+'' WHICH CLUSTER IS TAKEN. A chain that grows takes the first free cluster after its last
+'' cluster. A handle from createFileContiguous() does not grow: a write past its reserved
+'' clusters returns E_NO_CONTIGUOUS_SPACE and takes none. A new chain's first cluster (a file's, or a new directory's in newDirectory()) is
+'' the first free cluster at or after the volume's next-free hint (FSInfo's), or from cluster 2
+'' when the hint names no cluster of the volume. Either scan wraps to cluster 2 after the
+'' volume's last cluster, and ends with E_DISK_FULL only when it has come back to where it
+'' began. The cell is written in both FATs, its reserved high 4 bits kept as found, and after an
+'' allocation that is not undone the hint names the cluster after the one taken (cluster 2
+'' after the volume's last). A directory that grows in newDirectory(), createFileNew(),
+'' createFileContiguous(), moveFile() or setVolumeLabel() follows the same rule: its new
+'' cluster is the first free one after its last. createFileContiguous() takes the file's own
+'' clusters differently: the first run of free clusters long enough, scanning from cluster 2
+'' without wrapping.
+''
 '' A count of 0 returns 0. A NEGATIVE COUNT returns E_INVALID_PARAM, writes nothing and
 '' leaves the position and the size unchanged; a later closeFileHandle() does not report it.
 ''
@@ -3874,8 +3888,11 @@ PUB openDirectory(p_path) : handle | status
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative directory handle on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_NOT_A_DIR for a file, E_TOO_MANY_FILES,
-''                   E_BAD_CHAIN, or a card-level code when a directory sector could not be
-''                   read). Treat the value as opaque: only its sign is meaningful
+''                   E_BAD_CHAIN, or a card-level code when a sector of a directory holding a
+''                   component of the path, or a FAT sector on that walk, could not be read).
+''                   Treat the value as opaque: only its sign is meaningful. The directory
+''                   opened is not read until the first readDirectoryHandle(), so a failure to
+''                   read it is reported by that call
 '' @local status - The command's status
 
   status, handle := send_command(CMD_OPEN_DIR, p_path, 0, 0)
@@ -4122,6 +4139,15 @@ PUB deleteFile(name_ptr) : status
 '' clusters or as cross-linked. A directory has size 0 in its entry and does own its chain: it
 '' is always walked and freed as described below.
 ''
+'' A file whose entry has a size but names first cluster 0 is damaged the other way: it names
+'' no chain. It is marked deleted and nothing is freed, and, unless a protection or open-handle
+'' refusal above applies, the delete returns SUCCESS.
+'' openFileWrite() refuses the same entry with E_BAD_CHAIN, because a write would need the
+'' chain; a delete does not, so the damaged entry can be removed.
+''
+'' A freed cluster's cell is zeroed in both FATs: its low 28 bits go to 0, and its reserved high
+'' 4 bits are kept as found.
+''
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_INVALID_PARAM, E_FILE_PROTECTED, E_FILE_OPEN, E_DIR_NOT_EMPTY,
@@ -4130,7 +4156,7 @@ PUB deleteFile(name_ptr) : status
 ''
 '' *** E_BAD_CHAIN (-25) MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The whole
 '' cluster chain of the file or directory is walked, reading only, BEFORE anything is
-'' written: a first cluster the volume does not have, a link that is not a cluster of the
+'' written: a first cluster other than 0 that the volume does not have, a link that is not a cluster of the
 '' volume (a free cell, the reserved value 1, the bad-cluster mark, a number past the last
 '' cluster), or a link back to a cluster the chain has already visited (a cycle, found
 '' before the walk has followed three links for each distinct cluster the chain reaches)
