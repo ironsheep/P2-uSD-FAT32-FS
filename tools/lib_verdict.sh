@@ -648,14 +648,20 @@ rv_unjudged_phrase() {
 # ---------------------------------------------------------------------------------------
 # THE CLOCK (run_test.sh, run_regression.sh)
 # ---------------------------------------------------------------------------------------
-# A build picks its clock with -D SD_TEST_CLK_<MHz> (run_regression.sh --clock passes it); no symbol
-# is 320 MHz. The framework compares the clock the program runs at with RT_CLKFREQ, at the start
-# and again at the end, but both come from the same -D symbols, so a binary built without the
-# symbol the runner meant to pass runs at 320 MHz and reads green to itself. Only the runner knows
-# what it asked for, so run_test.sh records it in the log after the run, beside the binary's md5,
-# with the whole -D set the binary was built with:
+# A build picks its clock with -D SD_TEST_CLK_<MHz> (run_regression.sh --clock passes it); a suite
+# given no symbol is 320 MHz. The framework compares the clock the program runs at with RT_CLKFREQ,
+# at the start and again at the end, but both come from the same -D symbols, so a binary built
+# without the symbol the runner meant to pass runs at 320 MHz and reads green to itself. Only the
+# runner knows what it asked for, so run_test.sh records it in the log after the run, beside the
+# binary's md5, with the whole -D set the binary was built with:
 #     [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbol>,<symbol>,...
-# (rv_requested_clock_hz gives the Hz from the -D words, rv_record_build_clock appends the line).
+# (rv_requested_clock_hz gives the Hz, rv_record_build_clock appends the line). With a clock symbol,
+# the Hz is the one the symbol names. With none, the runner asked for nothing, and the Hz is the
+# clock the compiler built the program for, read from its listing (rv_listing_clock_hz): the
+# identify builds at 300 MHz, the formatter at 270 MHz, a suite at 320 MHz. A suite whose own chain
+# defaulted to another clock would be recorded at that clock and pass here, because RT_CLKFREQ
+# follows the same chain; that its default is 320 MHz is held by the chain in each suite's CON, not
+# by this record.
 # THE BUILD LINE IS READ FROM THE LOG ITSELF, anchored at the start of a line, and the last one
 # counts (rv_build_record): run_test.sh appends it with no timestamp after everything the program
 # printed, so a program that prints the same words prints them behind a timestamp and a cog's
@@ -747,11 +753,19 @@ rv_clock_text() {
     return 0
 }
 
-# rv_requested_clock_hz <words> -- prints the clock, in Hz, that the -D words a build is given ask
-# for: the MHz of the one SD_TEST_CLK_<MHz> among them, or 320000000 when there is none. Two clock
-# symbols print nothing, as the framework refuses to compile them. A symbol of a clock the
-# framework's chain does not hold (SD_TEST_CLK_280) still prints the clock it names: such a build
-# runs at 320 MHz, and the clock rules then fail the run instead of passing it at the wrong clock.
+# rv_requested_clock_hz <words> [<listing>] -- prints the clock, in Hz, the BUILD line records: the
+# one a clock symbol asked for, or with none, the one the build's listing says it was built for.
+# - With one SD_TEST_CLK_<MHz> among the -D words, it is the MHz that symbol names. A symbol of a
+#   clock the framework's chain does not hold (SD_TEST_CLK_280) still prints the clock it names: such
+#   a build runs at 320 MHz, and the clock rules then fail the run instead of passing it at the wrong
+#   clock. A program given a symbol it ignores is recorded at the symbol's clock too, so a framework
+#   program fails the same way; a utility, which prints no framework clock lines, is not judged.
+# - Two clock symbols print nothing, as the framework refuses to compile them.
+# - With no clock symbol and a <listing>, it is the clock in the compiler's listing of the build
+#   (rv_listing_clock_hz), which is what the program was built for. A listing that is missing or
+#   names no clock prints nothing, and the clock rules then fail the run as clock not recorded,
+#   rather than record a clock nobody read.
+# - With no clock symbol and no <listing> argument, it is 320000000, a suite's clock with no symbol.
 rv_requested_clock_hz() {
     local w mhz="" n=0
     for w in $1; do
@@ -760,8 +774,40 @@ rv_requested_clock_hz() {
         esac
     done
     [[ $n -gt 1 ]] && return 0
-    [[ "$mhz" =~ ^[0-9]+$ ]] || mhz=320
+    if [[ ! "$mhz" =~ ^[0-9]+$ ]]; then
+        if [[ $# -ge 2 ]]; then
+            rv_listing_clock_hz "$2"
+            return 0
+        fi
+        mhz=320
+    fi
     printf '%s' "$((mhz * 1000000))"
+}
+
+# rv_listing_clock_hz <listing> -- prints the Hz of the clock a pnut-ts listing (pnut-ts -l writes
+# <name>.lst beside the source) says the program was built for, from its one line
+#     CLKFREQ: 300_000_000
+# with the digit groups' underscores dropped. The compiler pads the value to a fixed width, so a
+# clock under 100 MHz reads "CLKFREQ:  20_000_000", with two spaces. The compiler has resolved every
+# #ifdef, #define and expression by then, so this is the build's clock, however the source chose it.
+# Prints nothing for a listing that cannot be read, that holds no such line, or that holds more than
+# one.
+rv_listing_clock_hz() {
+    [[ -r "$1" ]] || return 0
+    LC_ALL=C awk '
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line ~ /^CLKFREQ:[ \t]+[0-9][0-9_]*[ \t]*$/) {
+            v = line
+            sub(/^CLKFREQ:[ \t]+/, "", v)
+            sub(/[ \t]+$/, "", v)
+            gsub(/_/, "", v)
+            n++
+        }
+    }
+    END { if (n == 1 && v ~ /^[0-9]+$/) printf "%s", v }' "$1" 2>/dev/null
+    return 0
 }
 
 # rv_record_build_clock <log> <Hz> [<define words>] -- appends the clock the run was built for, and

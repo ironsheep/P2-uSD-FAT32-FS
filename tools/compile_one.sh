@@ -58,6 +58,7 @@
 #   anything else (diagnostic-tests/*, ...)
 #                            run_test.sh: cwd = that directory,
 #                            -d -I <src> -I <src/UTILS> -I <src/DEMO> -I <src/regression-tests>
+#                            (run_test.sh also passes -l, for the listing; it leaves the binary the same)
 #   The pnut-ts object cache is $PROJECT_ROOT/.pnut-cache, as everywhere else.
 #
 # THE FORMATTER'S BENCH BUILD

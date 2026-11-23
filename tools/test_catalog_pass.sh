@@ -73,7 +73,7 @@ cp "$REAL_ROOT/tools/lib_baton.sh" "$T/lib_baton.sh" || { echo "cannot copy lib_
 cp "$REAL_ROOT/tools/run_test.sh" "$T/run_test_real.sh" || { echo "cannot copy run_test.sh"; exit 1; }   # the real one, for the build-pin cases
 chmod +x "$T/catalog_pass.sh" "$T/sheet_md5_table.sh" "$T/run_test_real.sh"
 cp "$REAL_ROOT/.claude/baton-flip.conf" "$P/.claude/baton-flip.conf"   # the one scope declaration, never a copy of its value
-printf '*.bin\nlogs/\n.pnut-cache/\n' > "$P/.gitignore"
+printf '*.bin\n*.lst\nlogs/\n.pnut-cache/\n' > "$P/.gitignore"
 for k in src/UTILS/SD_card_identify src/UTILS/SD_format_card src/regression-tests/SD_RT_crc_validation_tests \
          src/regression-tests/SD_RT_register_tests src/regression-tests/SD_RT_multiblock_tests \
          src/regression-tests/SD_RT_raw_sector_tests src/regression-tests/SD_RT_mount_tests \
@@ -159,13 +159,20 @@ printf '#!/bin/sh\nif [ -n "${FAKE_TS:-}" ] && [ "$*" = "-u +%%y%%m%%d-%%H%%M%%S
 chmod +x "$W/bin/date"
 
 # stub pnut-ts: --version, or a compile whose last argument is the .spin2: writes the .bin beside it, named by the program.
-# STUB_ARGS_LOG=<file> records its arguments, one per line.
+# Given -l, it also writes the listing <name>.lst with its clock line, "CLKFREQ: 320_000_000", or with STUB_NO_LISTING=1
+# writes none. STUB_ARGS_LOG=<file> records its arguments, one per line.
 cat > "$W/bin/pnut-ts" <<'EOF'
 #!/bin/sh
 [ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.12}"; exit 0; }
 [ -z "${STUB_ARGS_LOG:-}" ] || printf '%s\n' "$@" >> "$STUB_ARGS_LOG"
-for last; do :; done
-case "$last" in *.spin2) printf 'STUBBIN %s\n' "$(basename "$last" .spin2)" > "${last%.spin2}.bin" ;; esac
+listing=0
+for a; do [ "$a" = "-l" ] && listing=1; last="$a"; done
+case "$last" in *.spin2)
+    printf 'STUBBIN %s\n' "$(basename "$last" .spin2)" > "${last%.spin2}.bin"
+    if [ "$listing" = 1 ] && [ -z "${STUB_NO_LISTING:-}" ]; then
+        printf 'Spin2_v49\n\nCLKMODE:   $010013FB\nCLKFREQ: 320_000_000\nXINFREQ:  20_000_000\n' > "${last%.spin2}.lst"
+    fi ;;
+esac
 exit 0
 EOF
 # stub pnut-term-ts: --version, or a download that is only logged
@@ -1631,6 +1638,16 @@ expect_eq "run_test.sh --build-only exits 0" "$RC" 0
 expect_has "run_test.sh --build-only prints the binary's path and md5" "$OUTTXT" "BUILD-ONLY: $P/diagnostic-tests/SD_card_census.bin md5=$WANT_MD5"
 expect_lacks "run_test.sh --build-only downloads nothing" "$OUTTXT" "Running test"
 expect_eq "run_test.sh --build-only never starts the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+expect_has "run_test.sh reads the build's clock from the compiler's listing" "$OUTTXT" "Clock:   320000000 Hz"
+# a build that leaves no listing has no clock to record: refused with exit 1 before anything is downloaded
+OUTTXT="$(STUB_NO_LISTING=1 "$T/run_test_real.sh" "$CSRC" --build-only 2>&1)"; RC=$?
+expect_eq "a build with no listing is refused with exit 1, --build-only included" "$RC" 1
+expect_has "the refusal says no build clock was read" "$OUTTXT" "REFUSED: no build clock"
+expect_lacks "a build with no clock prints no BUILD-ONLY line" "$OUTTXT" "BUILD-ONLY:"
+OUTTXT="$(STUB_NO_LISTING=1 "$T/run_test_real.sh" "$CSRC" 2>&1)"; RC=$?
+expect_eq "a run with no listing is refused with exit 1" "$RC" 1
+expect_lacks "a run with no clock never starts" "$OUTTXT" "Running test"
+expect_eq "a run with no clock never starts the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
 OUTTXT="$("$T/run_test_real.sh" "$CSRC" --expect-md5 00000000000000000000000000000000 2>&1)"; RC=$?
 expect_eq "run_test.sh --expect-md5 mismatch exits 2 (the binary never reached the P2)" "$RC" 2
 expect_has "the mismatch is a REFUSED line naming both hashes" "$OUTTXT" "REFUSED: built binary md5 $WANT_MD5 is not the expected 00000000000000000000000000000000"

@@ -7,6 +7,10 @@
 # --expect-md5 <hex>  refuses (exit 2, nothing downloaded) when the binary this script builds has another md5.
 # --build-only        compiles with the normal command, prints "BUILD-ONLY: <path> md5=<hex>", downloads nothing.
 #
+# The compile writes the listing <name>.lst beside the source (pnut-ts -l), replacing any listing of
+# that program already there, and the build's clock is read from it. A build whose clock cannot be
+# read is refused with exit 1 before anything is downloaded, --build-only included.
+#
 # Examples:
 #   ./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
 #   ./run_test.sh ../TestCard/SD_RT_testcard_validation.spin2 -t 120
@@ -18,7 +22,7 @@
 # Exit codes (defined once, with their reasons, in lib_verdict.sh):
 #   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker. A
 #        terminal that exits 0 over a log with no END_SESSION is exit 2, not a pass.
-#   1  - Compilation failed
+#   1  - Compilation failed, or the build's clock could not be read (nothing was downloaded)
 #   2  - The run never reached its end: no log for this run carries END_SESSION (the console names
 #        which: no log at all, a download that never completed, or a program that started and did
 #        not finish). Also: --expect-md5 refused the binary before the download.
@@ -63,7 +67,8 @@
 #       after the watchdog's signal exits 0), unless the flag is withdrawn (below). The flag does not
 #       say the signal arrived; the terminal's own "[SYSTEM] Received SIGTERM signal" line in the
 #       log does.
-#   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>
+#   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>   (the clock a clock symbol asked for,
+#       or with none, the clock the compiler's listing says the program was built for)
 #   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
 #   [SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: <why>   (only when the flag was set over a run the log shows finished)
 #   [SYSTEM] SANITIZED BY run_test.sh: <n> non-text control byte(s) -- and the five [SYSTEM] lines
@@ -145,12 +150,13 @@ usage() {
     echo "               compare the binary's md5 with <hex> (32 hex digits); a difference prints"
     echo "               a REFUSED line and exits 2 (the binary never reached the P2)."
     echo "  --build-only - Compile with the normal command, print the binary's path and md5 as"
-    echo "               'BUILD-ONLY: <path> md5=<hex>', and exit 0 (1 when the compile failed)."
+    echo "               'BUILD-ONLY: <path> md5=<hex>', and exit 0 (1 when the compile failed"
+    echo "               or its clock could not be read)."
     echo "               Nothing is downloaded. With --expect-md5 the comparison is made too."
     echo ""
     echo "Exit codes:"
     echo "  0  - Passed: END_SESSION reached, log read, no failure marker in it"
-    echo "  1  - Compilation failed"
+    echo "  1  - Compilation failed, or the build's clock could not be read"
     echo "  2  - The run never reached its end: no log for this run carries END_SESSION"
     echo "       (no log, a download that never completed, or a partial run), or --expect-md5"
     echo "       refused the binary"
@@ -426,11 +432,17 @@ else
     CACHE_ARGS=(--cache --cache-dir "$CACHE_DIR")
     echo "  Cache:    on, unverified ($CACHE_VERIFY_WHY)"
 fi
-COMPILE_CMD="pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I $SRC_PATH -I $UTILS_PATH -I $DEMO_PATH -I $REGTEST_PATH $BASENAME.spin2"
+# -l writes the listing <name>.lst beside the source, whose CLKFREQ: line is the clock the compiler
+# built the program for (the BUILD line's clock when no clock symbol is given). Measured with
+# pnut-ts v1.55.12, -l leaves the binary byte-for-byte the same, with and without the cache. Any
+# listing an earlier build left is removed first, so the one read is this build's.
+COMPILE_CMD="pnut-ts -d -l $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I $SRC_PATH -I $UTILS_PATH -I $DEMO_PATH -I $REGTEST_PATH $BASENAME.spin2"
 echo "  Command: $COMPILE_CMD"
+LST_FILE="$BASENAME.lst"
+rm -f "$LST_FILE"
 
 # shellcheck disable=SC2086
-if ! pnut-ts -d ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I "$REGTEST_PATH" "$BASENAME.spin2"; then
+if ! pnut-ts -d -l ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I "$REGTEST_PATH" "$BASENAME.spin2"; then
     echo -e "${RED}=== Compilation FAILED ===${NC}"
     exit 1
 fi
@@ -442,6 +454,13 @@ if [[ ! -f "$BIN_FILE" ]]; then
 fi
 
 echo -e "${GREEN}=== Compilation successful ===${NC}"
+
+# The clock the BUILD line records (rv_requested_clock_hz), read from this build's listing straight
+# after the compile. Like the shared .bin until its private copy below, the listing can still be
+# replaced or removed by another build of the same source in that moment; a removed listing records
+# no clock, and the run fails as clock not recorded.
+ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"
+BUILD_CLOCK_HZ="$(rv_requested_clock_hz "$ALL_DEFINE_FLAGS" "$LST_FILE")"
 
 # --- Build pin: the md5 of the binary this script just built ---
 #
@@ -471,6 +490,19 @@ if ! cp "$BIN_FILE" "$PRIV_BIN"; then
 fi
 BIN_MD5="$(_file_md5 "$PRIV_BIN")"
 echo "  Binary md5: $BIN_MD5"
+if [[ -z "$BUILD_CLOCK_HZ" ]]; then
+    # No clock means the run would be judged "clock not recorded" after it had used the board, so it
+    # is refused here, before anything reaches the P2, and --build-only reports the build unusable.
+    echo -e "${RED}=== REFUSED: no build clock -- two clock symbols, or no single CLKFREQ: line in $LST_FILE -- nothing was downloaded ===${NC}"
+    exit $RV_EXIT_COMPILE
+fi
+echo "  Clock:   $BUILD_CLOCK_HZ Hz"
+# A clock symbol the program ignores (a utility that fixes its own clock) is recorded at the symbol's
+# clock; the listing says what the binary was built for, so a disagreement is said here.
+LISTING_CLOCK_HZ="$(rv_listing_clock_hz "$LST_FILE")"
+if [[ -n "$LISTING_CLOCK_HZ" && "$LISTING_CLOCK_HZ" != "$BUILD_CLOCK_HZ" ]]; then
+    echo -e "${YELLOW}  Note:    the clock symbol asks for $BUILD_CLOCK_HZ Hz, and the listing says the program was built for $LISTING_CLOCK_HZ Hz${NC}"
+fi
 if [[ -n "$EXPECT_MD5" && "$BIN_MD5" != "$EXPECT_MD5" ]]; then
     echo -e "${RED}=== REFUSED: built binary md5 $BIN_MD5 is not the expected $EXPECT_MD5 -- nothing was downloaded ===${NC}"
     exit $RV_EXIT_NO_DOWNLOAD
@@ -670,9 +702,9 @@ if [[ -n "$LOG_FILE" ]]; then
     echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}" >> "$LOG_FILE"
     echo "[SYSTEM] run_test.sh TERMINAL exit=${RAW_PNUT_EXIT_CODE} silence_flag=${RAW_SILENCE_FLAG}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
-    # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock).
-    ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"
-    rv_record_build_clock "$LOG_FILE" "$(rv_requested_clock_hz "$ALL_DEFINE_FLAGS")" "$ALL_DEFINE_FLAGS"
+    # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock). The
+    # clock is BUILD_CLOCK_HZ, read after the compile.
+    rv_record_build_clock "$LOG_FILE" "$BUILD_CLOCK_HZ" "$ALL_DEFINE_FLAGS"
     if [[ "$SILENCE_STOPPED" == true ]]; then
         rv_record_silence "$LOG_FILE" "${SILENCE_SILENT:-0}" "${SILENCE_LIMIT:-0}"
     fi

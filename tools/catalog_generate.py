@@ -3174,8 +3174,8 @@ def read_benchmark(path, internal=False):
     if build_hz != sysclk:
         raise FigureRefused("%s: the build asked for %d Hz and the card line says sysclk=%d" % (name, build_hz, sysclk))
     # A published figure is the plain build given exactly the one clock symbol of the clock it ran at. With no symbol
-    # run_test.sh records the chain's 320 MHz while the benchmark runs its own 300 MHz default, so a build line without the
-    # symbol does not say which clock the binary was built for.
+    # run_test.sh records the clock from the compiler's listing (the benchmark's own 300 MHz default), which says what
+    # the binary was built for but not that the build was the one the figure names, so the symbol is still required.
     given = [d for d in defines.split(",") if d]
     want = "SD_TEST_CLK_%d" % (sysclk // 1_000_000)
     if given != [want]:

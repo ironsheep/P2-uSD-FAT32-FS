@@ -31,7 +31,8 @@
 #               status= (green | red | stale | none | unavailable) what the sweep must conclude;
 #               stamp=absent reads a stamp that does not exist.
 #   kind=clockhz  the build record, as a unit: words= (the -D words run_test.sh hands the compile)
-#               go through rv_requested_clock_hz, giving hz= (empty for none); the line
+#               go through rv_requested_clock_hz, with listing= (a compiler listing beside the case;
+#               no key passes no listing) as the build's listing, giving hz= (empty for none); the line
 #               rv_record_build_clock then appends to a scratch log is build_line= ("none" when it
 #               writes none); and rv_build_record reads back clock_hz= and defines= from it.
 #
@@ -377,9 +378,13 @@ check_one() (
             # The build record as a unit: the -D words to the Hz, the Hz and the words to the BUILD
             # line run_test.sh appends, and that line read back from a log by rv_build_record.
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
-            local words hz scratch built
+            local words hz scratch built lstname
             words="$(get_key "$exp" words)" || words=""
-            hz="$(rv_requested_clock_hz "$words")"
+            if lstname="$(get_key "$exp" listing)"; then
+                hz="$(rv_requested_clock_hz "$words" "$(dirname "$exp")/$lstname")"
+            else
+                hz="$(rv_requested_clock_hz "$words")"
+            fi
             want hz "$hz"
             scratch="$WORK/$name.build.log"
             printf 'Cog0  * a line the program printed\n' > "$scratch"
