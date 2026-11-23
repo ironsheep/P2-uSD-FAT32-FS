@@ -2257,8 +2257,9 @@ DAT  ' ---- Singleton Control ----
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
         test_force_spi_ceiling_fail             BYTE    0                        ' Flag: make probeSpiCeiling RUN on any card and reject every sample, so the exhausted-ladder exit is reachable (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
-        test_force_register_r1                  LONG    -1                       ' Substitute R1 for a register read's command, so E_TIMEOUT and E_BAD_RESPONSE are reachable from a healthy card (-1 = disarmed)
+        test_force_register_r1                  LONG    -1                       ' Forged R1 a register read takes in place of the card's: non-zero reports its status, $00 goes on to the data token (-1 = disarmed)
         test_force_register_r1_count            LONG    0                        ' How many more register-read attempts to substitute on
+        test_force_register_r1_now              LONG    -1                       ' The forged R1 the register read in progress takes, set at its R1 (-1 = none)
         test_force_register_crc                 LONG    -1                       ' Exact value the received register CRC is replaced with, so a $0000/$FFFF placeholder is reachable (-1 = disarmed)
         test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
         test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
@@ -8558,17 +8559,27 @@ PUB setTestForceRegisterCrcError(count)
 '' and the substituted value is never a $0000/$FFFF placeholder - so it is not
 '' swallowed by the non-computing-card tolerance.
 ''
+'' An attempt that setTestForceRegisterR1() gives a non-zero substitute is not corrupted and
+'' spends none of this count: its outcome is the substitute's.
+''
 '' @param count - Number of register CRCs to corrupt (0 disarms)
 
   test_force_register_crc_error := (count > 0) ? count : 0
 
 PUB setTestForceRegisterR1(r1Value, count)
 '' Substitute the R1 a register read (CSD CMD9, CID CMD10, CMD6, SCR ACMD51, SD Status
-'' ACMD13) sees for the next `count` attempts. The substitute replaces the byte the card
-'' answered with, straight after the R1 wait ends and before it is judged:
+'' ACMD13) reports for the next `count` attempts:
 ''   - an R1 with bit 7 set reads as no answer and the attempt reports E_TIMEOUT;
 ''   - any other non-zero R1 (for example $04, illegal command) reports E_BAD_RESPONSE;
-''   - $00 lets the attempt go on to the data token.
+''   - $00 lets the attempt go on to the data token whatever the card answered.
+'' A non-zero substitute replaces the attempt's OUTCOME: the card's own transaction runs to
+'' its end on the wire (its data block and CRC are read as it sent them), and the forged
+'' status is reported in place of the result. A card that answers an error R1 sends no data
+'' block, so this leaves the card where that error would have left it, and the next read
+'' starts in step. The buffer may hold the card's register bytes after a forced failure, as
+'' it may after any failed read; the status is what a caller acts on. On an attempt given a
+'' non-zero substitute, the register CRC hooks (setTestForceRegisterCrcError(),
+'' setTestForceRegisterCrcValue()) do not act and spend no count.
 '' Each attempt consumes one count, and the application command's CMD55 prefix is not
 '' counted, so on ACMD51 and ACMD13 the substitution lands on the ACMD's own R1. A register
 '' read makes up to MAX_REG_CRC_ATTEMPTS attempts only on a CRC mismatch; a timeout or a bad
@@ -8584,8 +8595,9 @@ PUB setTestForceRegisterR1(r1Value, count)
 
 PUB setTestForceRegisterCrcValue(crcValue)
 '' Replace the CRC the card sent after a register block with the exact value `crcValue`, on every
-'' register read until disarmed. Where setTestForceRegisterCrcError() always substitutes a
-'' value that is not a placeholder, this reaches the placeholder rule itself: $0000 and
+'' register read until disarmed, except an attempt that setTestForceRegisterR1() gives a non-zero
+'' substitute, whose outcome is the substitute's. Where setTestForceRegisterCrcError() always
+'' substitutes a value that is not a placeholder, this reaches the placeholder rule itself: $0000 and
 '' $FFFF are what a card that does not compute register CRCs sends, and are accepted without
 '' a comparison. Any other value is compared with the CRC-16 of the data and fails as
 '' E_CRC_ERROR unless it happens to match.
@@ -8856,6 +8868,7 @@ PUB clearTestErrors()
   test_force_register_crc_error := 0
   test_force_register_r1 := -1
   test_force_register_r1_count := 0
+  test_force_register_r1_now := -1
   test_force_register_crc := -1
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
@@ -25823,12 +25836,23 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
       quit
 
 #ifdef SD_INCLUDE_TEST_HOOKS
-  ' TEST HOOK: substitute the R1 this attempt saw, so the two failure arms below are
-  ' reachable from a healthy card.
+  ' TEST HOOK: substitute the R1 this attempt reports, so the E_TIMEOUT and E_BAD_RESPONSE
+  ' outcomes are reachable from a healthy card (setTestForceRegisterR1()).
+  '
+  ' *** A NON-ZERO SUBSTITUTE REPLACES THE OUTCOME, NOT THE BYTE. *** The card has already
+  ' answered the command, and after a $00 R1 it sends its data block. A real card that answers
+  ' an error R1 sends no block, so the card must end this read where that error would leave
+  ' it: with its block taken and the next command in step. The transaction therefore runs to
+  ' its end as the card answered it, the CRC hooks stand aside for it, and the forged status
+  ' replaces the outcome after the block (below). A $00 substitute lets the attempt go on to
+  ' the data token whatever the card answered.
+  test_force_register_r1_now := -1
   if test_force_register_r1_count > 0
-    resp := test_force_register_r1
+    test_force_register_r1_now := test_force_register_r1
     test_force_register_r1_count--
     test_error_count++
+    if test_force_register_r1_now == $00
+      resp := $00
 #endif
 
   if resp <> $00
@@ -25858,22 +25882,34 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
       recv_crc := sp_transfer_8($FF) << 8
       recv_crc |= sp_transfer_8($FF)
 #ifdef SD_INCLUDE_TEST_HOOKS
-      ' TEST HOOK: corrupt the CRC the card sent. Substituted value is never a
-      ' $0000/$FFFF placeholder, so it is not absorbed by the tolerance that
-      ' exists for cards which do not compute register CRCs.
-      if test_force_register_crc_error > 0
-        recv_crc ^= $5A5A
-        if recv_crc == $0000 OR recv_crc == $FFFF
-          recv_crc := $1234
-        test_force_register_crc_error--
-        test_error_count++
-      ' TEST HOOK: replace the received CRC with an exact value, on every attempt until disarmed.
-      if test_force_register_crc >= 0
-        recv_crc := test_force_register_crc & $FFFF
-        test_error_count++
+      ' The CRC hooks below act only on an attempt whose outcome the CRC decides. An attempt
+      ' given a non-zero R1 substitute reports that substitute's status whatever its CRC, so
+      ' they neither touch it nor spend a count on it.
+      if test_force_register_r1_now <= 0
+        ' TEST HOOK: corrupt the CRC the card sent. Substituted value is never a
+        ' $0000/$FFFF placeholder, so it is not absorbed by the tolerance that
+        ' exists for cards which do not compute register CRCs.
+        if test_force_register_crc_error > 0
+          recv_crc ^= $5A5A
+          if recv_crc == $0000 OR recv_crc == $FFFF
+            recv_crc := $1234
+          test_force_register_crc_error--
+          test_error_count++
+        ' TEST HOOK: replace the received CRC with an exact value, on every attempt until disarmed.
+        if test_force_register_crc >= 0
+          recv_crc := test_force_register_crc & $FFFF
+          test_error_count++
 #endif
 
       status := checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num)
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: the forged R1's outcome, after the card's data block and CRC have been read
+  ' (above) and before the card is deselected. Bit 7 set reads as no answer; any other
+  ' non-zero value is an error R1.
+  if test_force_register_r1_now > 0
+    status := (test_force_register_r1_now & $80) ? E_TIMEOUT : E_BAD_RESPONSE
+#endif
 
   pinh(cs)                                              '  CS HIGH = deselected
 
