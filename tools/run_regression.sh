@@ -193,10 +193,13 @@
 # FIRST suite of a run, before the preflight and before the baseline reformat, it runs the read-only
 # SD_card_identify through run_test.sh and judges the transcript with card_gate.py --step1 (a whole
 # identify, the CID read, no never-format card, no near miss of one, no unread or stuck CID).
-# The one gate covers every build of the invocation, --flags included. If the identify fails or the
-# gate refuses, nothing is written, no suite runs, one line names why and the transcript, and the run
-# exits 20. Every reformat, and every restore replay, runs its own gate again and must find the card
-# the sweep began with (card_gate.py --same-as). --compile-only and --help touch no card and run none.
+# The one gate covers every build of the invocation, --flags included, while the card in the socket is
+# not swapped: nothing gates between suites. If the card gate did not pass (the gate refused the card, or
+# the card could not be identified), nothing is written, no suite runs, one line names why and the
+# transcript, and the run exits 20. Every reformat, and every restore replay, runs its own gate again and
+# must find the card the sweep began with (card_gate.py --same-as). A suite build that has no gate of its
+# own on the target (the smoke suite without the register tier) is run only through this script, because
+# tools/run_test.sh has no gate. --compile-only and --help touch no card and run none.
 # --no-preflight skips the preflight identify and fsck, never the gate. There is no skip flag.
 #
 # CARD IS SCRATCH (regression runner only)
@@ -226,10 +229,12 @@
 #   0 - Every selected suite passed
 #   1 - One or more tests failed, an INFRA failure persisted, a reformat failed,
 #       or the closing audit failed
-#  20 - The card gate refused the card in the socket (tools/catalog_pass.sh's EX_REFUSED):
-#       at the start or before --reformat-only's format, nothing ran; before a restore
-#       mid-sweep, the sweep ended there. A gate refusal before a reformat mid-sweep is a
-#       failed reformat (1)
+#  20 - The card gate did not pass: the card was refused, or the card could not be identified
+#       (the identify timed out, left no log, or ended with a run_test.sh exit other than 0)
+#       (tools/catalog_pass.sh's EX_REFUSED): at the start, before the baseline reformat or
+#       before --reformat-only's format, nothing ran; before a restore mid-sweep, the sweep
+#       ended there. A gate that does not pass before a reformat mid-sweep is a failed
+#       reformat (1)
 #
 
 set -e
@@ -521,7 +526,8 @@ while [[ $# -gt 0 ]]; do
             echo "                     mount's negotiation mode at HS_ALWAYS under that symbol."
             echo "  --no-preflight     Skip card-identify + sweep-start fsck (audit + reclaim). Never skips"
             echo "                     the card gate: every hardware run first identifies the card (read-only)"
-            echo "                     and card_gate.py judges it; a refused card runs nothing (exit 20)."
+            echo "                     and card_gate.py judges it; a gate that did not pass (the card refused, or"
+            echo "                     not identifiable) runs nothing (exit 20)."
             echo "  --log <file>       Tee output to <file> (pollable during a background run)"
             echo "  --stack-report     MEASUREMENT BUILD: compile every suite with"
             echo "                     -D SD_INCLUDE_STACK_REPORT (enlarged worker stack +"
@@ -908,7 +914,8 @@ _in_list() {   # _in_list <needle> <haystack...>
     return 1
 }
 
-# Reformat the card to a clean FAT32 baseline. Returns non-zero on failure, and every caller then ends the sweep.
+# Reformat the card to a clean FAT32 baseline. Returns 20 when the card gate before it did not pass, and 1 for any other
+# failure (a formatter refusal included); every caller then ends the sweep, and --reformat-only and the baseline pass the 20 on.
 # Every reformat is preceded by its own identify and card gate (_card_gate: a whole identify, the CID permitted, and
 # the card the sweep began with), and the formatter is its bench build for the card that gate named: -D
 # FORMAT_EXPECT_CID and the card's serial number (FORMAT_CARD_DEFS). That build reads the CID again before its first
@@ -1315,6 +1322,7 @@ _card_gate() {
     echo -e "${RED}============================================================${NC}"
     echo "  $verdict"
     [[ -n "$log" ]] && echo -e "  ${CYAN}Log: $log${NC}"
+    echo "  The card gate did not pass: the card was refused, or the card could not be identified."
     echo "  Nothing was written. Only a card whose CID was read, checks out and is no never-format"
     echo "  card (or near miss of one) may be swept."
     echo ""
@@ -1373,6 +1381,9 @@ _replay_restores() {   # _replay_restores <suite log> <suite>
         python3 -I "$SCRIPT_DIR/restore_replay.py" empty "$RESTORE_PLAN"
         echo -e "${RED}RESTORE REFUSED: the card in the socket is not one this run may write. Sectors owed by $suite were NOT written back.${NC}"
         echo -e "${RED}The sweep is ended.${NC}"
+        # The per-suite summary is never reached from here, so name what had already failed.
+        [[ ${#FAILED_SUITES[@]} -gt 0 ]] && echo -e "${RED}Suites that had failed before this: ${FAILED_SUITES[*]}${NC}"
+        [[ ${#INFRA_SUITES[@]} -gt 0 ]] && echo -e "${RED}Suites with an infrastructure failure before this: ${INFRA_SUITES[*]}${NC}"
         exit 20
     fi
 
@@ -1465,13 +1476,15 @@ SUITES+=(
 )
 
 # Tier 0, the test hooks the file and directory silos use as fixtures. They act on a mounted
-# volume, so they run after the mount silo and before every suite that uses a hook. 285 s: the
-# oracle's self-check, a raw fill and wipe of one directory cluster, free-cluster scans from
-# cluster 2, and two erases with a read of every sector of the erase block (the former 240 s), plus
-# the clock, idle-worker, busy-hold and pre-mount hook groups, estimated at 19 s typical and 43 s
-# worst case (an unsettled clock and a two-pass FAT scan)
+# volume, so they run after the mount silo and before every suite that uses a hook. 600 s, the
+# bench's cap on one call: the oracle's self-check, a raw fill and wipe of one directory cluster,
+# free-cluster scans from cluster 2, and two erases with a read of every sector of the erase block
+# (240 s budgeted before), plus the clock, idle-worker, busy-hold, pre-mount and stager groups,
+# the residue controls and a raw FAT1 count before the scan: about 286 s typical and 344 s worst
+# case (an unsettled clock, a two-pass FAT scan, and every hook control at its stall expiry),
+# estimated, not yet measured; 600 s is 2.1 times the typical and 1.7 times the worst
 SUITES+=(
-    "SD_RT_test_hooks_tests.spin2:285"
+    "SD_RT_test_hooks_tests.spin2:600"
 )
 
 # Layer 4: Error handling and recovery
@@ -1506,14 +1519,21 @@ SUITES+=(
 
 # Layer 5: Basic file I/O
 SUITES+=(
-    # The delete, rename and move silo, estimated, not yet measured. No whole-FAT scan: about 55
-    # tests, each one or two CRC snapshots (a sync(), FSInfo, the FATs' first and last sectors and
-    # up to four directories' sectors, taken and read again: at 64 sectors per cluster about 530 raw
-    # reads) and a directory or two made and removed, about 45,000 sector transfers in all, 60 to
-    # 120 s; about twice that at 128 sectors per cluster. A run that finds its own FSInfo plant left
-    # by an aborted run adds one raw count of FAT1 at the end, ~15 s on the 8 GB card. 480 s is
-    # twice the worst estimate.
-    "SD_RT_file_ops_tests.spin2:480"
+    # The delete, rename and move silo, estimated, not yet measured. 600 s, the bench's cap on one
+    # call. About 55 tests, each one or two CRC snapshots (a sync(), FSInfo, the FATs' first and
+    # last sectors and up to four directories' sectors, taken and read again: at 64 sectors per
+    # cluster about 530 raw reads) and a directory or two made and removed, about 45,000 sector
+    # transfers in all, 60 to 120 s; about twice that at 128 sectors per cluster. Besides that the
+    # suite counts the free cells of FAT1 raw (one read per FAT sector and a short loop per cell,
+    # isp_rt_filemap countFree()) twice, once before its fixtures and once after the clean-up, and
+    # a third time when the run finds its own FSInfo plant left by an aborted run: two or three
+    # passes. On a 64 GB card at 32 KB clusters (64 sectors per cluster, the layout the project's
+    # formatter gives that card, src/UTILS/isp_format_utility.spin2, and the baseline the runner
+    # reformats to before a sweep) the suite is estimated at about 177 to 200 s, so 600 s is three
+    # times that worst case. The worst case of all is a 64 GB card formatted elsewhere at 4 KB
+    # clusters: each pass reads 131,072 FAT sectors at about 1 ms, so two or three passes with the
+    # rest of the suite come to about 380 to 578 s, which 600 s still covers.
+    "SD_RT_file_ops_tests.spin2:600"
     # The file-write silo runs before the file-read silo, whose reads are judged against data the
     # write calls put on the card. 540 s, estimated and not yet measured. At 64 sectors per
     # cluster: about 75 tests of 300 to 900 raw sector reads each (a snapshot taken and read
@@ -1536,17 +1556,17 @@ SUITES+=(
     # that arm runs with --timeout-scale 2, which multiplies this roster timeout. The suite prints
     # each cap open's elapsed time ("CAP case").
     "SD_RT_file_write_tests.spin2:540"
+    # The idle-worker suite, estimated, not yet measured. At 320 MHz: a settle of 15.4 s, the wake rate and the idle-flush
+    # wake 13 s, 20 latency rounds 26 s, the lost wake-up 3 s, the COGATN wake 3 s, and the card-deadline test (3 tries of
+    # two waits of up to one wrap, 80.5 s, plus the restart's settle 18.4 s) 99 s: 160 s; three times is 480 s. It follows
+    # file_write, whose calls it uses as fixtures.
+    "SD_RT_idle_worker_tests.spin2:480"
     # The file-read silo, estimated, not yet measured. No whole-FAT scan. About 45 CRC snapshots,
     # each a sync() and FSInfo, the FATs' first sectors, the root and up to a three-cluster file
     # read twice: at 64 sectors per cluster about 400 raw reads each, at 128 about 800, so 18,000
     # to 36,000 raw reads, 20 to 40 s. The fixtures (up to 128 KB + 1 written once), the raw
     # comparison of every read, the oracle's self-check and the clean-up's directory scans: 20 s.
     # About 60 s at 128 sectors per cluster; 180 s is three times that.
-    # The idle-worker suite, estimated, not yet measured. At 320 MHz: a settle of 15.4 s, the wake rate and the idle-flush
-    # wake 13 s, 20 latency rounds 26 s, the lost wake-up 3 s, the COGATN wake 3 s, and the card-deadline test (3 tries of
-    # two waits of up to one wrap, 80.5 s, plus the restart's settle 18.4 s) 99 s: 160 s; three times is 480 s. It follows
-    # file_write, whose calls it uses as fixtures.
-    "SD_RT_idle_worker_tests.spin2:480"
     "SD_RT_read_write_tests.spin2:180"
     # The FAT-maintenance silo, estimated, not yet measured. No whole-FAT scan (one raw count only
     # when an earlier run's FSInfo plant is found). About 25 mount cycles at up to 1.5 s each: 40 s.
@@ -1631,7 +1651,8 @@ SUITES+=(
     # hold 13.42 + 1.5 = 14.9 s (75 s at its 5 tries), record test 10.5 s: 113 s with one wrap-phase try, 173 s with five.
     # Simulated starts: idle 22 s, across a 16 s scan 35 s, across a 16 s hold 25 s, the larger-reading test 2 settles 37 s,
     # straddle 15 s. Stale-group getDate() 3 x 13.42 = 40 s + settle 15.4 s = 56 s. setDate() refused behind a 1 s hold: 1 s.
-    # Sum 50 + 113 + 22 + 35 + 25 + 37 + 15 + 56 + 1 = 354 s; three times is 1,062 s. The suite passes the same 1,062 s to its own
+    # Sum, as the suite's header gives it (the 1 s refused setDate() counted with the holds, 113 + 1 = 114):
+    # 50 + 114 + 22 + 35 + 25 + 37 + 15 + 56 = 354 s; three times is 1,062 s. The suite passes the same 1,062 s to its own
     # observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
     "SD_RT_clock_start_tests.spin2:1062"
     "SD_RT_stress_tests.spin2:120"
@@ -1647,9 +1668,10 @@ SUITES+=(
 )
 
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
-# --include-format. Format: 420 s, from 76 s measured on the 64 GB card for the suite's three
-# whole-card formats, plus three more whole-card formats and the wider poison pass (about 140 s
-# expected), times 3. fsck: 540 s, about 95 s expected and a worst
+# --include-format. Format: 420 s. 76 s was measured on the 64 GB card for the suite's three
+# whole-card formats (about 25 s each); the suite now makes three more, so six at that rate are
+# 152 s, before the wider poison pass, which is not measured. 420 s is 2.8 times the 152 s.
+# fsck: 540 s, about 95 s expected and a worst
 # case of about 332 s with every full audit or fsck pass at its 20 s limit (the suite has grown
 # past the 232 s its earlier arithmetic gave, which is in SD_RT_fsck_tests.spin2 beside
 # AUDIT_LIMIT_MS); 540 is that worst case with 60% margin. The timeouts are multiplied by
@@ -2630,7 +2652,10 @@ fi
 # to a --from resume: suites self-establish their own fixtures, so a clean card
 # is the correct starting state. Use --no-reformat to preserve card contents.
 if [[ "$REFORMAT" == true ]]; then
-    if ! _reformat_card "baseline (clean FAT32)"; then
+    baseline_rc=0
+    _reformat_card "baseline (clean FAT32)" || baseline_rc=$?
+    if [[ $baseline_rc -ne 0 ]]; then
+        [[ $baseline_rc -eq 20 ]] && exit 20
         exit 1
     fi
     CARD_IS_FRESH=true

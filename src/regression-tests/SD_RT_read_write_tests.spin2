@@ -44,7 +44,8 @@
 ''      count, one call across two sector boundaries, sector-sized calls that each start where
 ''      the last ended, and 300-byte calls across every sector and cluster boundary of a file of
 ''      two clusters and one byte; eofHandle() before, at and after the end;
-''   4. how a name is matched on open: a name whose first byte is $E5, stored with $05 first, and
+''   4. how a name is matched on open: a name whose first byte is $E5, stored with $05 first, the
+''      same entry planted as a deleted entry's residue, which the open does not match, and
 ''      a name created in lower case, stored in upper case, opened in upper and in mixed case;
 ''   5. an empty file;
 ''   6. openFileRead() refused: a name the root does not hold, names that are not 8.3 names, an
@@ -244,22 +245,22 @@ CON { suite declaration }
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: the open before any mount (1), the worker's cog (2),
   ' the oracle's self-check (3), the two latch sessions (4, 5), seven reads of written files (6
-  ' to 12), two by name (13, 14), the empty file (15), four refusals (16 to 19), eight on
-  ' planted entries (20 to 27), six on planted links (28 to 33), two on card read failures (34,
-  ' 35), six on paths (36 to 41), three on handles (42 to 44), the clean-up (45), the
-  ' end-of-session open (46), the FAT[1] write-back (47) and the closing test (48).
-  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 305. A test is marked
+  ' to 12), three by name (13 to 15), the empty file (16), four refusals (17 to 20), eight on
+  ' planted entries (21 to 28), six on planted links (29 to 34), two on card read failures (35,
+  ' 36), six on paths (37 to 42), three on handles (43 to 45), the clean-up (46), the
+  ' end-of-session open (47), the FAT[1] write-back (48) and the closing test (49).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 309. A test is marked
   ' NOT RUN for a snapshot that does not fit (snapFits(): a root or directory longer than the
   ' formatter's fresh one makes about thirty tests NOT RUN) or an FSInfo count unknown at the
   ' start (the setup refuses it). The procedure controls each, so none is accepted: an unprepared
   ' card, or one whose root or directories are longer, fails the run's declared count. No card
   ' capability marks a test NOT RUN. No build arm changes either number. The numbers are a count
-  ' of the source: per group, latch sessions 18, reads of written files 59, by name 13, the empty
+  ' of the source: per group, latch sessions 18, reads of written files 59, by name 17, the empty
   ' file 9, refusals 15, planted entries 38, planted links 70, read failures 21, paths 32,
   ' handles 22, the clean-up 4, and the two checks each of the end-of-session open and the
   ' closing test.
-  EXPECT_TESTS         = 48
-  EXPECT_FIXED_CHECKS  = 305
+  EXPECT_TESTS         = 49
+  EXPECT_FIXED_CHECKS  = 309
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list (none is). Four assertions: the open before any mount
@@ -533,7 +534,35 @@ PRI nameOpenGroup()
 
     utils.startTestGroup(@"Opening a file by its name")
     kanjiOpenTest()
+    kanjiResidueTest()
     lowerOpenTest()
+
+PRI kanjiResidueTest() | bPlanted, answer, bBack
+' The $E5 file's entry planted as a deleted entry's residue: its first byte $E5, its other 31
+' bytes as stored, which is what a delete leaves. An open by the $E5 name must not match it, and
+' finds nothing.
+'
+' @local bPlanted - The first byte planted to $E5 and read back
+' @local answer - openFileRead()'s answer
+' @local bBack - The entry put back
+
+    ifnot plantReady()
+        return
+    utils.startTest(@"openFileRead() of a name whose first byte is $E5, with only a deleted entry's residue of it on the card (first byte $E5, ANJI   TXT after it), returns E_FILE_NOT_FOUND: the residue is not a match, and nothing on the card changes (raw plant)")
+    utils.setCheckCountPerTest(4)
+    ifnot snapFits(F_KANJI, -1, 0, 0)
+        return
+    bPlanted := plant(fxEntSec[F_KANJI], fxEntOfs[F_KANJI], PL_FIRST, NAME_DELETED)
+    snapFor(F_KANJI, -1, 0, 0)
+    answer := sd.openFileRead(@nmKanji)
+    closeIfOpen(answer)
+    scoreSnapInto()
+    bBack := unplant()
+    utils.evaluateSubBool(bPlanted, @"the entry's first byte planted to $E5 and read back (raw)", TRUE)
+    utils.evaluateSubValue(answer, @"openFileRead() by the $E5 name", sd.E_FILE_NOT_FOUND)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
+    utils.showSubTestResults()
 
 PRI kanjiOpenTest() | bStored, bOpened, bSame, closeStatus
 ' A name whose first byte is $E5.
@@ -1923,14 +1952,18 @@ PRI writeHandleTest() | handle, count, endAnswer, why, negAnswer, bEof, eofError
 ' @local negAnswer - readHandle() of -1 bytes
 ' @local bEof - eofHandle()'s answer
 ' @local eofError - ERROR() after it
+' @local closeStatus - closeFileHandle()'s status
 
-    utils.startTest(@"readHandle() of a write handle is accepted: after a write of 10 bytes it returns 0 at the end with handleError() SUCCESS, -1 returns E_INVALID_PARAM, eofHandle() is TRUE with ERROR() SUCCESS, and the close returns SUCCESS")
-    utils.setCheckCountPerTest(6)
     handle := sd.createFileNew(@nmWrite)
     bytefill(@wrBuf, WRITE_FILL, SMALL_BYTES)
     count := sd.writeHandle(handle, @wrBuf, SMALL_BYTES)
-    if handle < 0 OR count <> SMALL_BYTES
+    ifnot utils.requireSetup(handle >= 0 AND count == SMALL_BYTES, @"SETUP: RDWRITE.BIN created and 10 bytes written to it, so its write handle stands at the end of 10 bytes")
         utils.noteValues2(@"  write-handle fixture: createFileNew() %d, writeHandle() %d", handle, count)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+        return
+    utils.startTest(@"readHandle() of a write handle is accepted: after a write of 10 bytes it returns 0 at the end with handleError() SUCCESS, -1 returns E_INVALID_PARAM, eofHandle() is TRUE with ERROR() SUCCESS, and the close returns SUCCESS")
+    utils.setCheckCountPerTest(6)
     endAnswer := sd.readHandle(handle, @rdArea, SMALL_BYTES)
     why := sd.handleError(handle)
     negAnswer := sd.readHandle(handle, @rdArea, -1)

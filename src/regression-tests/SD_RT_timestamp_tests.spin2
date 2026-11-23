@@ -11,9 +11,9 @@
 ''               the even second below it, the stamps of two files made seconds apart, and the
 ''               stamps of files made after commands that hold the worker for more than a counter
 ''               wrap (a hold, a FAT scan, and the per-reading check after settle). The clock
-''               itself (getDate, setDate and the date requests behind long commands, the calendar,
-''               the clock's start under simulated erratum E3 and the sleeping idle worker) is
-''               in SD_RT_clock_start_tests
+''               itself (getDate, setDate and the date requests behind long commands, the calendar
+''               and the clock's start under simulated erratum E3) is in SD_RT_clock_start_tests;
+''               the sleeping idle worker is in SD_RT_idle_worker_tests
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -121,6 +121,11 @@ CON
      DEFAULT_HOUR         = 7
      DEFAULT_SLACK_SEC    = 4                    ' the clock may have run this long since a mount applied the default
 
+     ' The odd-second test's stamp is exactly the even second below only while the setDate(), the
+     ' create and the close all fall inside the one second after the set time
+     ODD_SECOND_WINDOW_MS = 900                  ' the longest the three may take, by this cog's counter
+     ODD_SECOND_TRIES     = 2                    ' attempts made before the test is NOT RUN
+
      ' The holds and the scans
      HOLD_SLACK_MS        = 5_000                ' a hold is collected within its length and this
      SCAN_SLACK_MS        = 120_000              ' a scan request ends within its length and this (one more full scan of a large card)
@@ -177,29 +182,42 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included. EXPECT_FIXED_CHECKS is the sub-checks of the tests not
-  ' in cardDependentTests: the mount default (4), the create stamp (4), the new directory (8),
-  ' the setDate stamp (5), the stamp at close (9), the advance over time (3), the sync and close
-  ' stamps (6), the re-open (3), the odd second (3), the stale-upper-long test (4), the hold past
-  ' a wrap (5), the long scan (6), the cleanup test (4) and the closing test (2). A build with
-  ' -D RT_USER_BUILD has no worker queue block to read, so the hold test is NOT RUN there and its
-  ' 5 checks are not in the total.
+  ' in cardDependentTests: the create stamp (4), the new directory (8), the setDate stamp (5),
+  ' the stamp at close (9), the advance over time (3), the sync and close stamps (6), the re-open
+  ' (3), the stale-upper-long test (4), the hold past a wrap (5), the long scan (6), the cleanup
+  ' test (4) and the closing test (2): 59. The mount default (4) and the odd second (3) are
+  ' listed, so their 7 checks are not in the total. A build with -D RT_USER_BUILD has no worker
+  ' queue block to read, so the hold test is NOT RUN there and its 5 checks are not in the
+  ' total: 54.
   EXPECT_TESTS         = 15
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 61
+  EXPECT_FIXED_CHECKS  = 54
 #else
-  EXPECT_FIXED_CHECKS  = 66
+  EXPECT_FIXED_CHECKS  = 59
 #endif
 
 DAT { suite declaration }
 
-' The tests that may be NOT RUN, by number. None depends on the card; the build can (utils.NEEDS_BUILD):
-'   12  The hold past a counter wrap (NOT RUN in a --user-build build, which has no worker queue block)
+' The tests that may be NOT RUN, by number. None depends on the card; the run and the build can:
+'    2  The mount default (4 checks; NOT RUN, for a moment the run did not reach (utils.NEEDS_TIMING),
+'       when this cog's count puts the create and close DEFAULT_SLACK_SEC or more after the mount)
+'   10  The odd second (3 checks; NOT RUN, for a moment the run did not reach (utils.NEEDS_TIMING),
+'       when the setDate(), the create and the close took ODD_SECOND_WINDOW_MS or more in both tries)
+'   12  The hold past a counter wrap (NOT RUN in a --user-build build, which has no worker queue block;
+'       utils.NEEDS_BUILD)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 12 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 2 + utils.NEEDS_TIMING, 10 + utils.NEEDS_TIMING, 12 + utils.NEEDS_BUILD, 0
 #else
-cardDependentTests LONG 0
+cardDependentTests LONG 2 + utils.NEEDS_TIMING, 10 + utils.NEEDS_TIMING, 0
 #endif
+
+DAT { suite declaration }
+
+' The clock of the mount, taken just before sd.mount(): the mount default's stamps are judged
+' against the time since it
+                ALIGNL
+mountCt         LONG    0
 
 CON { suite cog }
 
@@ -242,6 +260,8 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    utils.declareListedChecks(2, 4, 4, 0, 0)            ' the mount default: 4 sub-checks
+    utils.declareListedChecks(10, 3, 3, 0, 0)           ' the odd second: 3 sub-checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -319,6 +339,7 @@ PRI runTests() | status
     debug(" ")
 
     ' Mount the filesystem
+    mountCt := GETCT()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting timestamp tests!")
@@ -380,8 +401,8 @@ PRI runTests() | status
     testLongScanKeepsClock()
 
     ' The date requests behind holds, the getDate() refused during an async hold, the whole-date
-    ' record, the clock's start under simulated erratum E3 and the sleeping idle worker are in
-    ' SD_RT_clock_start_tests.
+    ' record and the clock's start under simulated erratum E3 are in SD_RT_clock_start_tests;
+    ' the sleeping idle worker is in SD_RT_idle_worker_tests.
 
     ' ----------------------------------
     ' TEST GROUP: cleanup
@@ -479,13 +500,19 @@ PRI testNewDirectoryStamp() | status, bFound, wrtDate, wrtTime, crtDate, crtTime
     utils.showSubTestResults()
     dropFile(@dirStampName, @dirStampEntry)
 
-PRI testDefaultDateAtMount() | handle, found, wrtDate, wrtTime, crtDate, crtTime, expDate, expTime
+PRI testDefaultDateAtMount() | handle, found, wrtDate, wrtTime, crtDate, crtTime, expDate, expTime, windowMs
 ' The first mount of a session with no date applies the mount default, 2009-01-27 07:00:00,
 ' counted from the mount: a file created now carries it as its creation and write stamps in its
 ' directory entry, read straight from the card. Runs before any setDate().
 '
 ' If the mount passed the counter in place of the default's zero lag, the clock would start
 ' that many seconds later (decades, clamped at 2107), and the stamps would differ.
+'
+' The stamps are judged to within DEFAULT_SLACK_SEC of the default, so they hold only while the
+' create and the close come that soon after the mount. This cog's own count, from just before
+' the mount to just after the close, measures that window. When it is DEFAULT_SLACK_SEC or more
+' the test is NOT RUN, for a moment the run did not reach, with the window as its premise; the
+' bound is never widened.
 '
 ' @local handle - The fixture's write handle
 ' @local found - The fixture's entry was found on the card
@@ -495,9 +522,9 @@ PRI testDefaultDateAtMount() | handle, found, wrtDate, wrtTime, crtDate, crtTime
 ' @local crtTime - Its creation time field
 ' @local expDate - The default as a FAT date field
 ' @local expTime - The default as a FAT time field
+' @local windowMs - This cog's count from just before the mount to just after the close, in ms
 
     utils.startTest(@"With no setDate() the clock starts at the mount default, 2009-01-27 07:00:00, and a new file carries it")
-    utils.setCheckCountPerTest(4)
     expDate := dateField(DEFAULT_YEAR, DEFAULT_MONTH, DEFAULT_DAY)
     expTime := DEFAULT_HOUR << TIME_HOUR_SHIFT
     handle := sd.createFileNew(@tsTestFile1)
@@ -505,6 +532,14 @@ PRI testDefaultDateAtMount() | handle, found, wrtDate, wrtTime, crtDate, crtTime
     if handle >= 0
         sd.writeHandle(handle, @tsContent, strsize(@tsContent))
         sd.closeFileHandle(handle)
+    windowMs := cp.msSince(mountCt)
+    if windowMs >= DEFAULT_SLACK_SEC * MS_PER_SECOND
+        debug("  the close came ", udec_(windowMs), " ms after the mount")
+        utils.notePremiseFor(utils.NEEDS_TIMING, @"mount_to_close_ms", windowMs)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"the create and close came 4 s or more after the mount, later than the default's stamps are judged to")
+        dropFile(@tsTestFile1, @tsName1Entry)
+        return
+    utils.setCheckCountPerTest(4)
     found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
     crtDate := 0
     crtTime := 0
@@ -743,10 +778,14 @@ PRI testReopenStamps() | handle, bSteps, found, bWrt, bCrt, expDate
     utils.showSubTestResults()
     dropFile(@tsTestFile3, @tsName3Entry)
 
-PRI testOddSecondTruncates() | handle, bSteps, found, crtTime, wrtTime, expTime
+PRI testOddSecondTruncates() | handle, bSteps, found, crtTime, wrtTime, expTime, attempt, tSet, windowMs, bFit
 ' A clock set to an odd second is stamped as the even second below it, in the creation time and
-' in the write time: FAT holds seconds in 2-second units. The create and the close follow the
-' setDate() at once, so no whole second passes and the stamp is exactly 13:20:56.
+' in the write time: FAT holds seconds in 2-second units. The stamp is exactly 13:20:56 only while
+' the setDate(), the create and the close all fall inside the one second after the set time, so
+' this cog's own count measures that window, from just before the setDate() to just after the
+' close. A window of ODD_SECOND_WINDOW_MS or more is made again, up to ODD_SECOND_TRIES times,
+' and the test is NOT RUN, for a moment the run did not reach, when none fits. The assertion is
+' never widened: a driver that rounds the second up stamps 13:20:58.
 '
 ' @local handle - The file's handle
 ' @local bSteps - The setDate(), the create and the close succeeded
@@ -754,15 +793,32 @@ PRI testOddSecondTruncates() | handle, bSteps, found, crtTime, wrtTime, expTime
 ' @local crtTime - The entry's creation time field
 ' @local wrtTime - Its write time field
 ' @local expTime - 13:20:56 as a FAT time field
+' @local attempt - The attempt being made
+' @local tSet - GETCT() just before the setDate()
+' @local windowMs - This cog's count of the setDate(), create and close, in ms
+' @local bFit - The window of the attempt was under ODD_SECOND_WINDOW_MS
 
     utils.startTest(@"A clock set to an odd second is stamped as the even second below it: 13:20:57 is stamped 13:20:56 in the creation time and the write time (raw entry)")
-    utils.setCheckCountPerTest(3)
     expTime := timeField(13, 20, 56)
-    bSteps := sd.setDate(2026, 3, 15, 13, 20, 57) == sd.SUCCESS
-    handle := sd.createFileNew(@tsTestFile3)
-    bSteps := noteCreate(@"create file", handle) AND bSteps
-    if handle >= 0
-        bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+    bFit := false
+    repeat attempt from 1 to ODD_SECOND_TRIES
+        tSet := GETCT()
+        bSteps := sd.setDate(2026, 3, 15, 13, 20, 57) == sd.SUCCESS
+        handle := sd.createFileNew(@tsTestFile3)
+        bSteps := noteCreate(@"create file", handle) AND bSteps
+        if handle >= 0
+            bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+        windowMs := cp.msSince(tSet)
+        bFit := windowMs < ODD_SECOND_WINDOW_MS
+        if bFit
+            quit
+        debug("  attempt ", udec_(attempt), ": the setDate(), create and close took ", udec_(windowMs), " ms")
+        dropFile(@tsTestFile3, @tsName3Entry)
+    if NOT bFit
+        utils.notePremiseFor(utils.NEEDS_TIMING, @"odd_second_window_ms", windowMs)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"the setDate(), create and close took 900 ms or more in both tries, so the second may have turned")
+        return
+    utils.setCheckCountPerTest(3)
     found, _, wrtTime := readEntryStamp(@tsName3Entry)
     crtTime := 0
     if found

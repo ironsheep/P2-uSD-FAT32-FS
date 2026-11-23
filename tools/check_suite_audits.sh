@@ -356,13 +356,21 @@ EOF
 }
 
 mode_sheet() {
-    local sheet="$1" toks tok files f base stem text listed
+    local sheet="$1" toks tok files f base stem text listed smoke_steps
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
     text=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet")
+    # The smoke suite has a build (no register tier) with no gate on the target, and tools/run_test.sh has none: the
+    # card gate is tools/run_regression.sh's. A step whose command gives run_test.sh the smoke suite is refused.
+    smoke_steps=$(printf '%s\n' "$text" | grep -n -E 'run_test\.sh[[:space:]]+[^[:space:]|]*SD_RT_smoke_tests' || true)
+    if [ -n "$smoke_steps" ]; then
+        echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke, or --flags <set>), which holds the card gate:" >&2
+        printf '%s\n' "$smoke_steps" | sed 's/^/  sheet line /' >&2
+        exit 1
+    fi
     files=""
     toks=$(printf '%s\n' "$text" | grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' | sort -u)
     while IFS= read -r tok; do

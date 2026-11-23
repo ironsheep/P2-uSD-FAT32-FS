@@ -230,6 +230,15 @@ expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
 expect_has   "sheet: one suite named once however often the sheet says it, plus the framework" "$OUT" "names 2 suite"
 expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
 
+# the smoke suite runs only through run_regression.sh: a build without the register tier has no
+# target-side card gate, so a sheet step that runs it through run_test.sh alone is refused
+printf 'step 1: `./run_test.sh ../src/regression-tests/SD_RT_smoke_tests.spin2 -t 120`\n' > "$W/sheet_smoke_direct.md"
+run_gate "$P1" --sheet "$W/sheet_smoke_direct.md"
+expect_eq    "sheet: smoke through run_test.sh alone is refused" "$RC" "1"
+printf 'step 1: `./run_regression.sh --only SD_RT_smoke_tests`\n' > "$W/sheet_smoke_runner.md"
+run_gate "$P1" --sheet "$W/sheet_smoke_runner.md"
+expect_lacks "sheet: smoke through run_regression.sh is not refused for it" "$OUT" "run_test.sh"
+
 # only the visit being sent is judged: a finished or withdrawn block below it is not
 printf 'run SD_RT_aaa_tests.spin2\n\n# DONE — an earlier crossing\nrun SD_RT_fff_tests.spin2\n' > "$W/sheet_done.md"
 run_gate "$P1" --sheet "$W/sheet_done.md"

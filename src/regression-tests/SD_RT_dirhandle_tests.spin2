@@ -73,12 +73,17 @@
 ''  12. at the end: every fixture removed, FSInfo's count back where it started less any cluster
 ''      the root gained; FAT[1] written back as the suite found it.
 ''
-'' HELD ELSEWHERE. A pool of handles held at once (a full pool, a closed slot reused, two listings
-'' interleaved, a file and a directory handle together) is tier 3: those tests wait in
-'' pending/dirhandle_moved_pending.bin for SD_RT_multihandle_tests. The entry slot of another cog
-'' is never changed by this cog's call: that is tier 3 (SD_RT_multicog_tests). What a create of a
-'' maximal 8.3 name stores is the file-write silo's, waiting in
-'' pending/tier1_from_directory_pending.bin. Which slot a create takes beside an orphan long-name
+'' HELD ELSEWHERE. A pool of handles held at once is tier 3, in SD_RT_multihandle_tests: a pool
+'' full of directory handles, where one close makes room for one open ("closeDirectoryHandle
+'' releases handle slot"), directory and file handles sharing one pool ("Dir handle shares pool
+'' with file handles"), two directory handles open at once ("Multiple directory handles
+'' simultaneously") and a file and a directory handle together ("File and dir handles coexist").
+'' The entry slot of another cog is never changed by this cog's call: that is tier 3, in
+'' SD_RT_multicog_tests ("Each cog's listing returns only its own directory's entries"). What a
+'' create of a maximal 8.3 name stores is the file-write silo's (SD_RT_file_write_tests: the test
+'' that stores a legal name upper case, 8.3 at its longest among the names). The slot
+'' createFileContiguous() sets is read through fileName() by no suite; this suite judges the slot
+'' the other five calls that set it leave. Which slot a create takes beside an orphan long-name
 '' piece is the file-write silo's (SD_RT_file_write_tests); openFileRead() of a name planted after
 '' a $00 entry is the read silo's (SD_RT_read_write_tests); deleteFile() of such a name, the
 '' emptiness check of a directory and the E_DIR_NOT_EMPTY refusal are the file-operations silo's
@@ -101,7 +106,8 @@
 '' counts assume its short root, which every snapshot fits, and a run on any other volume fails
 '' the declared count. Each snapshot must fit SNAP_CAP rows; a test whose snapshot would not fit,
 '' on a card whose root is longer, is NOT RUN with that reason, and so are the cases that need two
-'' or more sectors per cluster on a card of one. The suite's directories are DH* in the root,
+'' or more sectors per cluster on a card of one, and the by-index listing on a root of more than
+'' ROOT_INDEX_MAX entries. The suite's directories are DH* in the root,
 '' removed at the start and at the end.
 ''
 '' =================================================================================================
@@ -222,7 +228,7 @@ CON
      CLUS2_SIZE      = 9
      MAX_SIZE        = 21
      BIG_SIZE        = $8000_0001                       ' 2 GiB + 1: negative as a signed long
-     ROOT_INDEX_MAX  = 48                               ' the most root entries the suite lists by readDirectory(): each index walks the root from its start, so the cost is quadratic in the entries indexed; a longer root fails the test
+     ROOT_INDEX_MAX  = 48                               ' the most root entries the suite lists by readDirectory(): each index walks the root from its start, so the cost is quadratic in the entries indexed; a longer root marks the test NOT RUN
      PLANT_VISIBLE   = 14                              ' the entries DHPLANT lists with one sector per cluster; two more with two or more
 
      ' Plants made in a test, and put back by it
@@ -1221,12 +1227,26 @@ PRI plantListTest() | handle, bListed, reads0, badCalls, idx, pEntry, reads1, cl
     scoreSnap()
     utils.showSubTestResults()
 
-PRI indexListTest() | bCd, bPlant, bTdir, bRoot
-' readDirectory() by index in three working directories.
+PRI indexListTest() | rootEntries, bCd, bPlant, bTdir, bRoot
+' readDirectory() by index in three working directories. A root that lists more than
+' ROOT_INDEX_MAX entries is NOT RUN: each index walks the root from its start, so its end
+' could not be judged in a bounded time.
+'
+' @local rootEntries - The entries the raw scan says the root lists
+' @local bCd - Every changeDirectory() succeeded
+' @local bPlant - DHPLANT's indexed listing is the raw scan's
+' @local bTdir - DHTDIR1's is
+' @local bRoot - The root's is
 
     utils.startTest(@"readDirectory(n) in a working directory returns the n-th entry its raw scan shows, by readDirectoryHandle()'s rules, and past the last 0 with E_FILE_NOT_FOUND: DHPLANT and DHTDIR1 whole, and the root, of at most ROOT_INDEX_MAX entries (raw)")
     utils.setCheckCountPerTest(5)
     ifnot snapFits(2 * CHAIN_MAX)
+        return
+    rootEntries := countVisible(rootClus)
+    if rootEntries > ROOT_INDEX_MAX
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_entries", rootEntries)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_index_max", ROOT_INDEX_MAX)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root lists more entries than ROOT_INDEX_MAX: readDirectory(n) walks it from its start for every index, so its end could not be judged in a bounded time")
         return
     snapFor(plantClus, tdirClus)
     bCd := TRUE
@@ -1499,21 +1519,21 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     utils.evaluateSubBool(bGone AND bCleared, @"DHENDDIR removed: the root holds no DHENDDIR, and the two planted entries read zero (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack, status
+PRI chainEndTest() | nextClus, foreignSec, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack
 ' DHTEMPTY's one cluster holds no $00 entry: deleted slots, and a live LASTEND.TXT in the last
 ' slot of its last sector, the slot a handle that ignored its ended state would read again. So
-' the listing ends at the chain's end, with live entries planted in two sectors of a cluster
-' that is free in both FATs: the cluster after DHTEMPTY's when that is free, where a handle that
-' stepped on past the end would read, and otherwise the first free cluster the search finds.
+' the listing ends at the chain's end, with live entries planted in the first two sectors of the
+' cluster after DHTEMPTY's, which is free in both FATs: they are where a handle that stepped on
+' physically past the end would read. On a volume where that cluster is in use the test is NOT
+' RUN, since entries planted elsewhere would not be where such a handle reads.
 '
-' @local nextClus - The cluster the foreign entries are planted in
+' @local nextClus - The cluster after DHTEMPTY's
 ' @local foreignSec - Its first sector
-' @local bFree - It is a data cluster free in both FATs
 ' @local reads0 - getTestReadCallCount() before the calls after the end
 ' @local badCalls - Calls after the end that served an entry or reported anything but the end
 ' @local reads1 - getTestReadCallCount() after them
 
-    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries in a free cluster never served (raw plant)")
+    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)")
     utils.setCheckCountPerTest(7)
     if spc < 2
         utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", spc)
@@ -1522,22 +1542,21 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     ifnot snapFits(CHAIN_MAX)
         return
     nextClus := emptyClus + 1
-    bFree := freeInBothFats(nextClus)
-    ifnot bFree
-        nextClus, status := map.findFreeCluster(2, lastClus, TRUE)
-        bFree := status == sd.SUCCESS
-        utils.noteValue(@"  the cluster after DHTEMPTY's is not free: FOREIGN.TXT planted in cluster %d instead", nextClus)
+    ifnot freeInBothFats(nextClus)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"next_cluster", nextClus)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"next_cluster_is_data", map.isDataCluster(nextClus))
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the cluster after DHTEMPTY's is not free in both FATs: entries planted elsewhere are not where a handle that stepped past the chain's end would read")
+        return
+    foreignSec := map.clusterSector(nextClus)
     bPlanted := FALSE
-    if bFree
-        foreignSec := map.clusterSector(nextClus)
-        if plantEmpty(EMPTY_TAIL)
-            if keep(foreignSec)
-                if keep(foreignSec + 1)                     ' its own if: Spin2's AND evaluates both sides, so the second sector would be kept after a failed first
-                    bytefill(@planBuf, 0, SECTOR_BYTES)
-                    plantShort(0, @sfForeign, map.ATTR_ARCHIVE, 0, 0)
-                    if writeGuarded(foreignSec, @planBuf) == sd.SUCCESS
-                        bPlanted := writeGuarded(foreignSec + 1, @planBuf) == sd.SUCCESS
-                    sd.setTestInvalidateCaches()
+    if plantEmpty(EMPTY_TAIL)
+        if keep(foreignSec)
+            if keep(foreignSec + 1)                         ' its own if: Spin2's AND evaluates both sides, so the second sector would be kept after a failed first
+                bytefill(@planBuf, 0, SECTOR_BYTES)
+                plantShort(0, @sfForeign, map.ATTR_ARCHIVE, 0, 0)
+                if writeGuarded(foreignSec, @planBuf) == sd.SUCCESS
+                    bPlanted := writeGuarded(foreignSec + 1, @planBuf) == sd.SUCCESS
+                sd.setTestInvalidateCaches()
     if bPlanted
         bPlanted := countVisible(emptyClus) == 3                ' ".", ".." and LASTEND.TXT, ended by the chain
     snapForCluster(emptyClus)
@@ -1560,7 +1579,7 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     closeStatus := closeIfOpen(handle)
     scoreSnapInto()
     bBack := putBack()
-    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots and LASTEND.TXT in its last slot, FOREIGN.TXT planted in two sectors of a free cluster; the raw scan lists three entries (raw plant)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots and LASTEND.TXT in its last slot, FOREIGN.TXT planted in two sectors of the free cluster after it; the raw scan lists three entries (raw plant)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the dot entries and LASTEND.TXT, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(badCalls, @"three more calls that served an entry or reported anything but E_FILE_NOT_FOUND", 0)
     utils.evaluateSubValue(reads1 - reads0, @"card reads made by the three calls", 0)

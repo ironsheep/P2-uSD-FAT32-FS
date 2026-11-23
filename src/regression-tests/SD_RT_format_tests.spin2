@@ -12,7 +12,9 @@
 '' =================================================================================================
 ''
 ''  This test formats the SD card and verifies the FAT32 structure is correct for
-''  cross-OS compatibility (Windows, macOS, Linux). Every check reads the card raw.
+''  cross-OS compatibility (Windows, macOS, Linux). Every verification check reads the card raw,
+''  except the mount checks (the driver mounts the volume and reads its label) and the checks of
+''  a return value, a worker's state or a cog's state.
 ''
 ''  REQUIREMENTS:
 ''    - An SD card whose contents may be erased (all data will be erased!)
@@ -21,8 +23,16 @@
 ''
 ''  WARNING: This test ERASES ALL DATA on the card!
 ''
-''  BUILD: this suite has no RT_USER_BUILD or RT_FLAGS_FROM_BUILD arm; it compiles the same in
-''  every build variant.
+''  BUILD: this suite has no RT_USER_BUILD or RT_FLAGS_FROM_BUILD arm. The one flag that changes
+''  the tests is -D RT_WATCH: the write watch holds cog 6, so the test that parks every free cog
+''  (test 73) is NOT RUN and the declared fixed checks are 7 fewer. A clock symbol
+''  (-D SD_TEST_CLK_<MHz>) changes the system clock and SD_PINS_EXTERNAL the pins; neither
+''  changes a test or a declared count.
+''
+''  THE CARD'S END STATE: every exit after the first write (a failed poison write, a failed
+''  first format, a setup that stops the checks, a failed or timed-out asynchronous restore)
+''  runs the closing whole-card format and mounts the volume it made, scored, so a red run does
+''  not leave the card without a volume.
 ''
 ''  NOT TESTED (clauses of the formatter's documentation this suite does not assert):
 ''    - the order of the format's writes, but for three facts: sector 0 is zeroed first, the backup
@@ -68,13 +78,15 @@ CON
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
-    ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog itself, cog 6
-    ' is unassigned, and the driver's worker (cog 2) is never in the mask. Cog map:
-    ' isp_rt_utilities COG_*. The asynchronous format (fmt.startFormat()) is the one place a
-    ' cog is launched for the suite: the utility starts it with NEWCOG while the suite's worker
-    ' is stopped, so it takes cog 2 and its own worker cog 3; both have stopped by the time
-    ' isDone() reads TRUE, and neither prints (its progress lines come through the utility's
-    ' FIFO and the suite cog prints them).
+    ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog through the
+    ' framework, and the driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities
+    ' COG_*. Two things launch other cogs while the suite's worker is stopped. The asynchronous
+    ' format (fmt.startFormat()) starts the format cog with NEWCOG, which takes cog 2, and its own
+    ' worker cog 3; both have stopped by the time isDone() reads TRUE, and neither prints (its
+    ' progress lines come through the utility's FIFO and the suite cog prints them).
+    ' noCogTest() parks up to six PASM cogs (cogs 2 to 7) with a bare coginit and stops each
+    ' before the card is read; cog 7 is free for it because the bus monitor is declared idle. In
+    ' a build with -D RT_WATCH cog 6 is the write watch's, so that test is NOT RUN.
     DEBUG_COGS      = %0000_0011
 
     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
@@ -287,10 +299,11 @@ CON
     MIN_CLUSTER_RESERVED         = 36                        ' the reserved sectors that volume gets
     SMALL_SEC_PER_CLUS           = 8                         ' both small volumes are under 8 GB
 
-    ' Sub-checks of labelChecks(), noLabelChecks() and mountChecks()
+    ' Sub-checks of labelChecks(), noLabelChecks(), mountChecks() and mountLabelChecks()
     LABEL_CHECKS             = 10
     NO_LABEL_CHECKS          = 6
     MOUNT_CHECKS             = 2
+    MOUNT_LABEL_CHECKS       = 3                         ' mountLabelChecks(): the mount, the label the driver reads, the unmount
 
     ' Sub-checks of a formatVolume() test that makes the whole-card volume: the call's result, the
     ' stop() status, then wholeCardChecks()
@@ -302,11 +315,14 @@ CON
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
 #define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_ALL
 #define SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
@@ -344,6 +360,9 @@ VAR
     LONG    bSnapshotTaken                      ' every snapshot slot was read
     LONG    parkedCogs[PARK_MAX]                ' the cogs the no-cog-free test parked, in the order they started
     LONG    serialWholeCard                     ' the MBR's disk signature after the first whole-card format
+    LONG    bFirstWrite                         ' the run reached its first write: the card's volume is the suite's to put back
+    LONG    bRestoreRan                         ' the closing whole-card format group has run
+    LONG    cardSectorsRun                      ' the card's sector count, measured before the first write
     LONG    bigBuf[BATCH_SECTORS * SECTOR_LONGS]    ' pre-flight poison and the whole-FAT read-back, 64 sectors at a time
     BYTE    bigBuf_guard[16]
     BYTE    cidBuf[CID_BYTES]                   ' the card's CID, read raw before anything is written
@@ -368,40 +387,65 @@ labelEntryTail  BYTE    $00, $00, $00, $00, $21, $00, $21, $00, $00, $00
 
 CON { suite declaration }
 
-  ' What the suite declares to utils.declareSuite() in go(), the same in every build. EXPECT_TESTS
-  ' is every test the suite opens on a card that passes the pre-flight gates (a card that may be
-  ' written, of MIN_CARD_SECTORS or more). The suite marks no test NOT RUN and no check count changes
-  ' with the card, so it lists no card-dependent test and EXPECT_FIXED_CHECKS is the sub-checks of
-  ' every test. The numbers are a count of the source path by path. A test added
-  ' or removed, or a check added to or removed from one, changes the run's count and fails the run
-  ' until the number here is counted again.
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens on a card that passes the pre-flight gates (a card that may be written, of
+  ' MIN_CARD_SECTORS or more), a NOT RUN one included. The suite marks no test NOT RUN for the
+  ' card and no check count changes with the card. A build with -D RT_WATCH marks test 73 NOT RUN (the write watch holds cog 6,
+  ' which the cog-parking test needs), so only that build lists a card-dependent test, and its
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every other test. The numbers are a count of the
+  ' source path by path. A test added or removed, or a check added to or removed from one,
+  ' changes the run's count and fails the run until the number here is counted again.
   '
-  ' The 81 tests: 1 the whole-card format; 2 to 8 the MBR; 9 to 22 the boot sector; 23 to 25 the
+  ' The 82 tests: 1 the whole-card format; 2 to 8 the MBR; 9 to 22 the boot sector; 23 to 25 the
   ' backup boot records; 26 to 29 FSInfo; 30 to 36 the FATs; 37 to 39 the root; 40 to 42 the
   ' sectors outside the volume's structures; 43 to 47 the boot sector and FSInfo fields
   ' (geometryTest() opens test 47 here and test 52 below); 48 to 53 the volume of a chosen size;
   ' 54 to 62 the label group; 63 to 65 formatWithLabel(); 66 and 67 formatVolume() of the whole
   ' card; 68 to 70 startFormatWithLabel(); 71 to 76 the formats that are refused or fail; 77 to 80
-  ' the asynchronous startFormat(); 81 the closing test.
+  ' the asynchronous startFormat(); 81 the volume it made mounts; 82 the closing test.
   '
   ' The fixed checks, by test (the others score with a single result and run none): 1 format 2; 4 CHS 3;
   ' 11 reserved sectors 3; 36 both FATs 2; 37 default label LABEL_CHECKS 10; 39 root cluster 2; 42
   ' unwritten sectors 3; 43 boot sector start 2; 44 geometry hints 7; 45 FSInfo 4; 46 serial 5; 47
   ' geometry 4; 48 refused volume 3; 49 boundary 8; 50 mount MOUNT_CHECKS 2; 51 small volume 9; 52
-  ' geometry 4; 53 mount 2; 54 format 2; 55 label LABEL_CHECKS 10; 56 mount 2; 57 refused label 3; 58
-  ' format 2; 59 no label NO_LABEL_CHECKS 6; 60 format 2; 61 no label 6; 62 refused label 3; 63
-  ' format 2; 64 formatWithLabel() layout 5 + LABEL_CHECKS = 15; 65 mount 2; 66 and 67
-  ' WHOLE_CARD_VOLUME_CHECKS 17 each; 68 startFormatWithLabel() 10; 69 layout 15; 70 refused 5; 71
-  ' volume with no data area 3; 72 silent card 3; 73 no cog free 7; 74 write rejected 6; 75 read-back
-  ' failing 6; 76 stopCog() 7; 77 startFormat() 5; 79 label LABEL_CHECKS 10; 80 serial 4; 81 closing 2.
-  ' Together 247.
-  EXPECT_TESTS         = 81
-  EXPECT_FIXED_CHECKS  = 247
+  ' geometry 4; 53 mount 2; 54 format 2; 55 label LABEL_CHECKS 10; 56 mount and label MOUNT_LABEL_CHECKS 3;
+  ' 57 refused label 3; 58 format 2; 59 no label NO_LABEL_CHECKS 6; 60 format 2; 61 no label 6; 62
+  ' refused label 3; 63 format 2; 64 formatWithLabel() layout 5 + LABEL_CHECKS = 15; 65 mount 2; 66
+  ' and 67 WHOLE_CARD_VOLUME_CHECKS 17 each; 68 startFormatWithLabel() 10; 69 layout 15; 70
+  ' refused 5; 71 volume with no data area 3; 72 silent card 3; 73 no cog free 7 (NOT RUN under
+  ' RT_WATCH); 74 write rejected 6; 75 read-back failing 6; 76 stopCog() 7; 77 startFormat() 5; 79
+  ' label LABEL_CHECKS 10; 80 serial 4; 81 mount 2; 82 closing 2.
+  ' Together 250, and 243 with test 73 NOT RUN.
+  EXPECT_TESTS         = 82
+#ifdef RT_WATCH
+  EXPECT_FIXED_CHECKS  = 243
+#else
+  EXPECT_FIXED_CHECKS  = 250
+#endif
 
-  ' What the suite declares to utils.declareScores() in go(): the other 36 of the 81 tests, each of
+  ' What the suite declares to utils.declareScores() in go(): the other 36 of the 82 tests, each of
   ' which scores one evaluate*() call (the suite makes no recordPass() or recordFail() call). Counted
-  ' from the source: 81 tests, less the 45 above that score by sub-checks.
+  ' from the source: 82 tests, less the 46 above that score by sub-checks (45 in a build with
+  ' RT_WATCH, where test 73 is listed: it scores no single result either way).
   SCORES_ASSERTS       = 36
+
+DAT { suite declaration }
+
+#ifdef RT_WATCH
+' The tests whose run depends on the build, by number. Test 73 parks every free cog with a bare
+' coginit, and the write watch holds cog 6, so it is NOT RUN for the build (utils.NEEDS_BUILD,
+' through utils.skipTestForBuild() naming RT_WATCH_ABSENT, a symbol no build defines: the test
+' needs a build without RT_WATCH). The list exists only in the build that has the watch, where
+' the test never runs, so no run of it is declared (utils.declareListedChecks()); in any other
+' build it is a fixed test of 7 checks:
+'   73   startFormat() with every cog busy
+                ALIGNL
+cardDependentTests LONG 73 + utils.NEEDS_BUILD, 0
+#else
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
+#endif
 
 CON { suite cog }
 
@@ -489,7 +533,7 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
-    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, 0)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -517,6 +561,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - The worker's cog was running just before stop()
 
     runTests()
+    ' Every exit after the first write puts a volume back: a run that stopped before its closing
+    ' group (a failed poison write, a failed first format, a setup that ended the checks) runs
+    ' that group here, which formats the whole card and mounts the volume it made.
+    if bFirstWrite
+        ifnot bRestoreRan
+            runWholeCardRestoreGroup(cardSectorsRun)
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
@@ -546,6 +596,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
 '' WARNING: This test ERASES ALL DATA on the card!
 '' Tests FAT32 formatting and cross-OS compatibility verification
 
+    bFirstWrite := FALSE
+    bRestoreRan := FALSE
     debug(zstr_(@fBannerRule))
     debug(zstr_(@fBannerTitle))
     debug(zstr_(@fBannerSub))
@@ -606,6 +658,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     ' so a sector the format left alone cannot pass for one it wrote: an earlier format's copy of
     ' the same volume is gone. So are the sectors the format zeroes outside its structures and
     ' some it never writes.
+    bFirstWrite := TRUE
+    cardSectorsRun := cardSectors
     volumeSectors := cardSectors - PARTITION_START
     expSpc, expFatSectors, expReserved := expectedLayout(volumeSectors)
     debug(zstr_(@fExpectedLayout), " ", udec_(expSpc), ", sectors per FAT ", udec_(expFatSectors), ", reserved ", udec_(expReserved))
@@ -894,7 +948,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     ' ========================================
     ' THE BOOT SECTOR AND FSINFO FIELDS NO GROUP ABOVE READS
     ' ========================================
-    runBootFieldsGroup()
+    runBootFieldsGroup(cardSectors)
 
     ' ========================================
     ' A VOLUME OF A CHOSEN SIZE
@@ -1158,14 +1212,16 @@ PRI readVerifySector(lba, pBuf, pGuard) : bOk
     bOk := (sd.readSectorRaw(lba, pBuf) == sd.SUCCESS)
     utils.checkGuard(pGuard, @"sector buffer guard")
 
-PRI runBootFieldsGroup() | clusters, reserved, bRead
+PRI runBootFieldsGroup(cardSectors) | clusters, bRead
 ' One test group over the whole-card format: the boot sector and FSInfo fields the formatter
 ' writes that the groups above do not read, each compared with the value the formatter's
 ' documented layout gives. The boot sector is read into buf and the FSInfo into buf2; the volume
-' serial is then read from the MBR and the backup boot sector and kept in serialWholeCard.
+' serial is then read from the MBR and the backup boot sector and kept in serialWholeCard. The
+' free count and the cluster size are derived from the card's size and the layout
+' expectedLayout() gives, not from the boot sector the format wrote.
 '
-' @local clusters - Data clusters the boot sector implies
-' @local reserved - Reserved sectors from the boot sector
+' @param cardSectors - The card's sector count measured before the first format
+' @local clusters - Data clusters the layout gives the whole-card volume
 ' @local bRead - TRUE when both sectors were read
 
     utils.startTestGroup(@"Boot Sector And FSInfo Fields The Formatter Writes")
@@ -1194,12 +1250,9 @@ PRI runBootFieldsGroup() | clusters, reserved, bRead
     utils.evaluateSubValue(firstDifference(@buf + BPB_FS_TYPE_OFFSET, @"FAT32   ", 8), @"BS_FilSysType: first byte differing from FAT32 and three spaces (-1 = none)", -1)
     utils.showSubTestResults()
 
-    ' The free count is every cluster but the root directory's; the clusters are counted from the
-    ' boot sector the way a reader derives them
-    reserved := WORD[@buf + BPB_RESERVED_OFFSET]
-    clusters := 0
-    if buf[BPB_SEC_PER_CLUS_OFFSET] <> 0
-        clusters := (totalSectors - reserved - NUM_FATS * sectorsPerFat) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+    ' The free count is every cluster but the root directory's; the clusters are those the
+    ' documented layout of the card's volume holds
+    clusters := ((cardSectors - PARTITION_START) - expReserved - NUM_FATS * expFatSectors) +/ expSpc
     utils.startTest(@"FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas")
     utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(LONG[@buf2 + FSI_FREE_COUNT_OFFSET], @"FSI_Free_Count", clusters - 1)
@@ -1222,7 +1275,7 @@ PRI runBootFieldsGroup() | clusters, reserved, bRead
     utils.evaluateSubValueHex(LONG[@bkVbrSave + BPB_VOL_ID_OFFSET], @"BS_VolID of the backup boot sector, against the MBR's disk signature", serialWholeCard)
     utils.showSubTestResults()
 
-    geometryTest(@"The whole-card volume's sectors per cluster follow the formatter's table, and its FAT has a cell for every cluster", tableSecPerClus(totalSectors))
+    geometryTest(@"The whole-card volume's sectors per cluster follow the formatter's table, and its FAT has a cell for every cluster", tableSecPerClus(cardSectors - PARTITION_START))
 
 PRI geometryTest(pTitle, expectedSecPerClus) | bRead, secPerClus, fatSectors, reserved, total, clusters
 ' One test: the volume's cluster size is the one expected, its FATs are large enough to hold a
@@ -1280,6 +1333,25 @@ PRI mountChecks() | status, bRaw
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"mount() of the volume the formatter made", sd.SUCCESS)
+    bRaw := sd.unmount() == sd.SUCCESS
+    bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bRaw
+    utils.evaluateSubBool(bRaw, @"unmount() returns SUCCESS and the card is in RAW mode again", true)
+
+PRI mountLabelChecks(pExpectedLabel) | status, bLabel, bRaw
+' MOUNT_LABEL_CHECKS sub-checks on the volume the last format made: mount() takes it, the label
+' volumeLabel() returns is the 11 bytes the formatter wrote (compared byte for byte, so a first
+' byte of $E5 counts), and the unmount returns SUCCESS with the card back in RAW mode. Entered in
+' RAW mode; left in RAW mode.
+'
+' @param pExpectedLabel - Pointer to the 11 bytes of the label as the boot sectors hold it
+' @local status - mount()'s return
+' @local bLabel - volumeLabel() returns the expected 11 bytes
+' @local bRaw - The unmount returned SUCCESS and the card is in RAW mode again
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bLabel := utils.bytesEqual(sd.volumeLabel(), pExpectedLabel, NAME_BYTES)
+    utils.evaluateSubValue(status, @"mount() of the volume the formatter made", sd.SUCCESS)
+    utils.evaluateSubBool(bLabel, @"volumeLabel() returns the label the formatter wrote (11 bytes)", true)
     bRaw := sd.unmount() == sd.SUCCESS
     bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bRaw
     utils.evaluateSubBool(bRaw, @"unmount() returns SUCCESS and the card is in RAW mode again", true)
@@ -1647,7 +1719,7 @@ PRI silentCardTest() | result, bStopped
 ' @local bStopped - The worker's cog is stopped after stop()
 
     sd.stop()
-    utils.startTest(@"format() of a card that answers nothing returns false, leaves the worker stopped after stop() and writes nothing")
+    utils.startTest(@"format() of a card that answers nothing returns false and leaves the worker's cog stopped after stop()")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
     sd.setTestForceNoAnswer(TRUE)
@@ -1659,13 +1731,14 @@ PRI silentCardTest() | result, bStopped
     utils.evaluateSubBool(bStopped, @"the worker's cog is stopped after stop()", true)
     ifnot restoreInitCard()
         return
-    utils.evaluateSubBool(snapshotUnchanged(), @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+    utils.evaluateSubBool(snapshotUnchanged(), @"hook integrity: the 16 sampled sectors are unchanged (a silent card is sent no command, so this fails only if the hook did not hold)", true)
     utils.showSubTestResults()
 
 PRI noCogTest() | nParked, idx, parkId, bAllBusy, bStarted, bDone, bResult, status, bFreed
 ' startFormat() with every cog running: the format cog cannot be launched, so it returns FALSE,
 ' isDone() reads TRUE and getResult() FALSE at once, stopCog() returns SUCCESS, and nothing is
-' written. The cogs this test parks are stopped before the card is read.
+' written by the format cog, which has no cog to start on. The cogs this test parks are stopped
+' before the card is read.
 '
 ' @local nParked - Cogs parked
 ' @local idx - A parked cog's place in parkedCogs[], then a cog's number
@@ -1676,9 +1749,16 @@ PRI noCogTest() | nParked, idx, parkId, bAllBusy, bStarted, bDone, bResult, stat
 ' @local bResult - getResult() straight after it
 ' @local status - stopCog()'s return
 ' @local bFreed - Every parked cog is stopped
+'
+' In a build with -D RT_WATCH the write watch holds cog 6 and the test is NOT RUN, so it neither
+' stops nor displaces the watch cog.
 
+#ifdef RT_WATCH
+    utils.skipTestForBuild(@"startFormat() with every cog busy returns false, isDone() reads TRUE and getResult() FALSE, and stopCog() returns SUCCESS", @"RT_WATCH_ABSENT", @"the build has the write watch on cog 6, so the cogs cannot all be parked")
+    return
+#endif
     sd.stop()
-    utils.startTest(@"startFormat() with every cog busy returns false, isDone() reads TRUE and getResult() FALSE, stopCog() returns SUCCESS, and nothing is written")
+    utils.startTest(@"startFormat() with every cog busy returns false, isDone() reads TRUE and getResult() FALSE, and stopCog() returns SUCCESS")
     utils.setCheckCountPerTest(7)
     nParked := 0
     repeat PARK_MAX
@@ -1708,7 +1788,7 @@ PRI noCogTest() | nParked, idx, parkId, bAllBusy, bStarted, bDone, bResult, stat
     utils.evaluateSubBool(bFreed, @"every cog this test parked is stopped", true)
     ifnot restoreInitCard()
         return
-    utils.evaluateSubBool(snapshotUnchanged(), @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+    utils.evaluateSubBool(snapshotUnchanged(), @"hook integrity: the 16 sampled sectors are unchanged (with no cog free the format has none to write from, so this fails only if the parking did not hold)", true)
     utils.showSubTestResults()
 
 PRI writeFailsTest() | result, nErrors, oldId, bBootKept
@@ -1883,7 +1963,13 @@ PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, bR
 ' format's progress lines come through the utility's FIFO, which fails the format when it is full
 ' and nobody takes a line for a few seconds, so the suite drains it while it polls. The default
 ' label on the card (the startFormatWithLabel() group left P2-ASYNC there) is what shows the
-' format was made, and its volume serial differs from the first format's.
+' format was made, and its volume serial differs from the first format's. The volume is then
+' mounted and unmounted.
+'
+' This is the one closing group, and runSuiteBody() runs it when an earlier exit skipped it. An
+' asynchronous format that did not start, did not finish in time or did not succeed is followed
+' by a whole-card format through the synchronous call (closeWithSynchronousFormat()), so the
+' card holds a volume whichever way the first attempt ended.
 '
 ' @param cardSectors - The card's sector count measured before the first format
 ' @local result - Return value of a call
@@ -1894,6 +1980,8 @@ PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, bR
 ' @local started - getms() at the launch
 ' @local serialNow - The MBR's disk signature after this format
 
+    bRestoreRan := TRUE
+    partitionStart := PARTITION_START                   ' the formatter's documented start, whether or not an earlier group read the MBR
     utils.startTestGroup(@"Whole-Card Format Restored, Through The Asynchronous API")
 
     sd.stop()
@@ -1911,6 +1999,8 @@ PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, bR
     utils.evaluateSubBool(bResult, @"getResult() after isDone() reads TRUE", true)
     utils.evaluateSubValue(fmt.stopCog(), @"stopCog() after the format cog has finished returns SUCCESS", sd.SUCCESS)    ' stops the format cog only if it has not finished; stops its worker
     utils.showSubTestResults()
+    if bStarted == 0 OR bDone == 0 OR bResult == 0
+        closeWithSynchronousFormat()
     ifnot restoreInitCard()
         return
 
@@ -1936,6 +2026,27 @@ PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, bR
     utils.evaluateSubBool(serialNow <> serialWholeCard, @"the MBR's disk signature differs from the first whole-card format's", true)
     utils.evaluateSubValueHex(LONG[@buf + BPB_VOL_ID_OFFSET], @"BS_VolID of the boot sector, against the MBR's disk signature", serialNow)
     utils.evaluateSubValueHex(LONG[@bkVbrSave + BPB_VOL_ID_OFFSET], @"BS_VolID of the backup boot sector, against the MBR's disk signature", serialNow)
+    utils.showSubTestResults()
+
+    ' The volume the format cog made, the whole card, is the one the card is left holding
+    utils.startTest(@"The whole-card volume the asynchronous format made mounts and unmounts")
+    utils.setCheckCountPerTest(MOUNT_CHECKS)
+    mountChecks()
+    utils.showSubTestResults()
+
+PRI closeWithSynchronousFormat() | bFormatted
+' A whole-card format through the synchronous call, scored, for an asynchronous format that did not
+' start, did not finish in time or did not succeed (the cog is stopped by then, and so is its
+' worker), so the card is not left without a volume. The caller brings the raw worker back.
+'
+' @local bFormatted - format()'s return
+
+    sd.stop()
+    utils.startTest(@"CLEAN-UP: the whole card is formatted by the synchronous call, because the asynchronous format did not complete")
+    utils.setCheckCountPerTest(2)
+    bFormatted := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubBool(bFormatted, @"format() returns true", true)
+    utils.evaluateSubValue(fmt.stop(), @"stop() returns SUCCESS", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI runLabelGroup() | result, bUntouched
@@ -1985,9 +2096,9 @@ PRI runLabelGroup() | result, bUntouched
     labelChecks(@expectedLabel, NAME_FIRST_05)
     utils.showSubTestResults()
 
-    utils.startTest(@"The $E5 label volume mounts and unmounts")
-    utils.setCheckCountPerTest(MOUNT_CHECKS)
-    mountChecks()
+    utils.startTest(@"The $E5 label volume mounts and unmounts, and volumeLabel() returns the label the formatter wrote, with its $E5 first byte")
+    utils.setCheckCountPerTest(MOUNT_LABEL_CHECKS)
+    mountLabelChecks(@expectedLabel)
     utils.showSubTestResults()
 
     ' Case 2: sectors a refused format must not touch, as the first case left them. The refusal

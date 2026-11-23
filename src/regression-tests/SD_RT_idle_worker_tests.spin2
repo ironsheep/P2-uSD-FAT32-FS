@@ -43,6 +43,7 @@
 ''   The clock follows a clkfreq change at the idle worker's next timed wake       a clock clause: not asserted here
 ''   A stopped cog's state ends within about a second of an idle worker             SD_RT_cogcwd_tests
 ''   A cog waiting inside a call has its attention flag consumed                    a cog-attention clause: tier 3, not asserted here
+''   Under contention from several cogs no call stalls for a wake period            a contention clause: tier 3 (the multicog batch), not asserted here
 ''
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The clock settles first (up to
 '' one wrap and 2 s: 15.4 s). The wake rate and the flush wake: the 0.5 s for the create's flush,
@@ -120,7 +121,7 @@ CON
      ' The sleeping worker's tests
      SLEEP_QUIET_MS       = 10_000              ' the silence of the wake-rate test
      WAKES_MIN            = 8                   ' wakes in it, at least (one a second, less the first partial second)
-     WAKES_MAX            = 13                  ' ... and at most (the straddle and the slack)
+     WAKES_MAX            = 13                  ' ... and at most (the slack)
      FLUSH_WAKE_MIN_MS    = 190                 ' after a write, the flush deadline's wake comes between these (the deadline, 200 ms, is counted from the worker's completion, a little before the write returned) ...
      FLUSH_WAKE_MAX_MS    = 260                 ' ... after the write returned
      LATENCY_ROUNDS       = 20                  ' wake-latency rounds
@@ -128,7 +129,7 @@ CON
      GAP_HOLD_MS          = 50                  ' the lost-wake-up gap
      GAP_WAIT_MS          = 1_500               ' the gap is armed within IDLE_WAKE_MS and this
      ATTN_WAIT_MS         = 50                  ' the worker has answered a COGATN within this
-     ATTN_WAKES_MAX       = 2                   ' ... with at most this many wakes (the attention's, and a timed one that fell in the window)
+     ATTN_WAKES_MAX       = 2                   ' ... with at most this many wakes (the attention's, and the slack of the window)
 
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
@@ -158,12 +159,12 @@ CON { suite declaration }
   ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests, none of which depends on the card.
   ' A test added to or removed from the suite, or a check added to or removed from one of them,
   ' changes the run's count and fails the run until the number here is counted again.
-  ' The checks add up to 26, counted test by test (tests numbered as a run opens them): 2 the
-  ' wake rate and the flush wake 5, 3 the wake latency 4, 4 the lost wake-up 4, 5 the attention
+  ' The checks add up to 24, counted test by test (tests numbered as a run opens them): 2 the
+  ' wake rate and the flush wake 5, 3 the wake latency 2, 4 the lost wake-up 4, 5 the attention
   ' 5, 6 the deadline across a group's close 6, 7 the closing unmount() and stop() 2:
-  ' 5+4+4+5+6+2 = 26. Test 1 is scored by its one evaluateSingleValue() (declareScores()).
+  ' 5+2+4+5+6+2 = 24. Test 1 is scored by its one evaluateSingleValue() (declareScores()).
   EXPECT_TESTS         = 7
-  EXPECT_FIXED_CHECKS  = 26
+  EXPECT_FIXED_CHECKS  = 24
 
 DAT { suite declaration }
 
@@ -321,7 +322,7 @@ PRI runTests() | status
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten, closeStatus, deleteStatus, staleStatus
+PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten, closeStatus, deleteStatus, staleStatus, bPhased
 ' The idle worker sleeps. After the clock has settled and the last call's flush has run, no
 ' call is made for SLEEP_QUIET_MS: the worker wakes about once a second (WAKES_MIN to
 ' WAKES_MAX wakes; the upper bound is also the detector for an attention flag set by anything
@@ -333,7 +334,8 @@ PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs
 ' deadline would wake for the flush only at its next timed duty, about a second after the write.
 '
 ' The file calls (create, write, close, delete) are the fixture of the flush deadline: their
-' statuses are setup, scored after the checks.
+' statuses are setup, scored after the checks. So is the wake the write is timed from: a write
+' made at an unknown phase of the sleep has no 190 to 260 ms window to judge.
 '
 ' @local bSettled - The clock was settled before the test began
 ' @local handle - The open file's handle
@@ -351,6 +353,7 @@ PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs
 ' @local closeStatus - closeFileHandle()'s status
 ' @local deleteStatus - deleteFile()'s status for the fixture
 ' @local staleStatus - deleteFile()'s status for a fixture an earlier run left
+' @local bPhased - A wake was seen just before the write
 
     utils.startTest(@"The idle worker sleeps: about one wake a second with no calls, and the first wake after a write is the flush deadline's, 190 to 260 ms later")
     utils.setCheckCountPerTest(5)
@@ -362,7 +365,7 @@ PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs
     cp.waitSlicesMs(SLEEP_QUIET_MS)
     w1 := sd.debugWorkerWakes()
     wakes := w1 - w0
-    waitWakeAdvance(sd.IDLE_WAKE_MS + 500)              ' just after a wake: the next timed duty is about a second away
+    bPhased := waitWakeAdvance(sd.IDLE_WAKE_MS + 500)   ' just after a wake: the next timed duty is about a second away
     bWritten := (sd.writeHandle(handle, @fixContent, 1) == 1)
     tWrite := GETCT()
     wk0 := sd.debugWorkerWakes()
@@ -387,11 +390,12 @@ PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs
     utils.showSubTestResults()
     utils.requireSetup(staleStatus == sd.SUCCESS OR staleStatus == sd.E_FILE_NOT_FOUND, @"SETUP: remove a fixture file an earlier run left")
     utils.requireSetup(handle >= 0, @"SETUP: create the fixture file")
+    utils.requireSetup(bPhased, @"SETUP: a wake of the idle worker was seen just before the write")
     utils.requireSetup(bWritten, @"SETUP: write a byte to the fixture file")
     utils.requireSetup(closeStatus == sd.SUCCESS, @"SETUP: close the fixture file")
     utils.requireSetup(deleteStatus == sd.SUCCESS, @"SETUP: delete the fixture file")
 
-PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status, result, t0
+PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status, result, t0, nLost
 ' Wake latency. The clock has settled and the worker is synced and more than IDLE_FLUSH_MS
 ' idle at the start of every round, so no straddle or flush deadline is pending and every wake is
 ' a timed duty. LATENCY_ROUNDS times, at a pseudo-random phase of the worker's sleep (the round
@@ -399,7 +403,8 @@ PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status,
 ' (startTestHold(0), collected at once): each round trip is under LATENCY_LIMIT_MS, and the
 ' longest is printed. The bound is 20 ms, not 2 ms, because the worker's dispatch writes a
 ' debug line that can wait for the debugger's lock behind another cog's output; no other cog of
-' this suite prints during a round.
+' this suite prints during a round. A round whose wake was not seen has an arbitrary phase: the
+' rounds that lost it are counted and scored as setup, after the check.
 '
 ' An append without its wake would leave each call waiting for the worker's next timed wake,
 ' 100 to 1000 ms after the call.
@@ -413,13 +418,15 @@ PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status,
 ' @local status - startTestHold()'s status
 ' @local result - getResult()'s result
 ' @local t0 - GETCT() before the call
+' @local nLost - Rounds whose wake was not seen
 
     utils.startTest(@"A call made to a sleeping worker is served within 20 ms: 20 rounds at random phases of its sleep")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(2)
     bSettled := cp.waitSettled()
     repeat roundNo from 1 to LATENCY_ROUNDS
         cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 100)            ' the flush the last call owed has run
-        waitWakeAdvance(sd.IDLE_WAKE_MS + 500)          ' a timed duty has just run
+        ifnot waitWakeAdvance(sd.IDLE_WAKE_MS + 500)    ' a timed duty has just run
+            nLost++
         rnd_state := rnd_state * 1_103_515_245 + 12_345
         delayMs := ((rnd_state >> 16) & $7FFF) // 901
         cp.waitSlicesMs(delayMs)
@@ -436,9 +443,8 @@ PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status,
     debug[utils.CH_DETAIL]("  ", udec_(LATENCY_ROUNDS), " rounds; the longest round trip ", udec_(worstUs), " us; ", udec_(nOver), " over ", udec_(LATENCY_LIMIT_MS), " ms")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the rounds", true)
     utils.evaluateSubValue(nOver, @"rounds over 20 ms (or refused)", 0)
-    utils.evaluateSubBool(worstUs > 0, @"the longest round trip was measured", true)
-    utils.evaluateSubBool(worstUs +< LATENCY_LIMIT_MS * US_PER_MS, @"the longest round trip is under 20 ms", true)
     utils.showSubTestResults()
+    utils.requireSetup(nLost == 0, @"SETUP: a wake of the idle worker was seen before every round's call")
 
 PRI testNoLostWakeup() | bSettled, bArmed, tUs, status, result, t0
 ' No lost wake-up. The clock is settled and the worker synced and idle. The gap hook pauses
@@ -475,7 +481,7 @@ PRI testNoLostWakeup() | bSettled, bArmed, tUs, status, result, t0
     utils.evaluateSubBool(tUs +< (GAP_HOLD_MS + LATENCY_LIMIT_MS) * US_PER_MS, @"it returned within the gap and 20 ms", true)
     utils.showSubTestResults()
 
-PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, result
+PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, result, bPhased, tPhase, windowMs
 ' A COGATN sent to the worker's cog only wakes it early. The clock is settled and the worker
 ' synced and idle, just after a timed duty, so its next timed wake is about a second away. A
 ' COGATN to its cog, then ATTN_WAIT_MS of waiting: the worker has woken (the wake count has
@@ -485,32 +491,43 @@ PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, resul
 ' A worker that took the attention for a request, or died on it, fails the last two; one that
 ' ignored it fails the first.
 '
+' The first check holds only for a wake the attention caused: a wake seen just before the
+' attention puts the next timed wake about IDLE_WAKE_MS ahead, and the check requires the wait
+' to end less than half of that after the wake seen, so no timed wake fell in it. A wake that
+' was not seen is setup, scored after the checks.
+'
 ' @local bSettled - The clock was settled before the test began
 ' @local w0 - Wakes when the attention was sent
 ' @local wakes - Wakes in ATTN_WAIT_MS after it
 ' @local bRunning - The worker's cog still runs
 ' @local status - startTestHold()'s status
 ' @local result - getResult()'s result
+' @local bPhased - A wake was seen just before the attention
+' @local tPhase - GETCT() when that wake was seen
+' @local windowMs - Milliseconds from that wake to the end of the wait after the attention
 
     utils.startTest(@"A COGATN sent to the idle worker's cog only wakes it early: it wakes, sleeps again, still runs, and serves the next call")
     utils.setCheckCountPerTest(5)
     bSettled := cp.waitSettled()
     cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 100)                ' synced and idle: the flush the last call owed has run
-    waitWakeAdvance(sd.IDLE_WAKE_MS + 500)              ' a timed duty has just run
+    bPhased := waitWakeAdvance(sd.IDLE_WAKE_MS + 500)   ' a timed duty has just run
+    tPhase := GETCT()
     w0 := sd.debugWorkerWakes()
     COGATN(1 << utils.COG_WORKER)
     cp.waitSlicesMs(ATTN_WAIT_MS)
     wakes := sd.debugWorkerWakes() - w0
+    windowMs := cp.msSince(tPhase)
     bRunning := cogchk(utils.COG_WORKER) <> 0
     status := sd.startTestHold(0)
     result := sd.getResult()
     debug[utils.CH_DETAIL]("  ", udec_(wakes), " wakes in ", udec_(ATTN_WAIT_MS), " ms after the attention")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the attention", true)
-    utils.evaluateSubBool(wakes >= 1, @"the worker woke within 50 ms of the attention", true)
+    utils.evaluateSubBool(wakes >= 1 AND bPhased AND windowMs < sd.IDLE_WAKE_MS / 2, @"the worker woke within 50 ms of the attention, long before the next timed wake was due", true)
     utils.evaluateSubBool(wakes <= ATTN_WAKES_MAX, @"it woke at most twice: it slept again", true)
     utils.evaluateSubBool(bRunning, @"the worker's cog still runs", true)
     utils.evaluateSubBool(status == sd.PENDING AND result >= 0, @"the next call was accepted and answered", true)
     utils.showSubTestResults()
+    utils.requireSetup(bPhased, @"SETUP: a wake of the idle worker was seen just before the attention")
 
 PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUnsettled, workerCog, status, hi0, trueHi, handle, written, syncStatus, lead, holdClocks, bSpanned, bSettled, bUpAgain, bStopBad, bPrimeBad, bHoldBad, bCleanBad, bStopOk
 ' A card deadline on real silicon, with erratum E3 not simulated. Cogs 0-3 are taken (the
@@ -659,15 +676,13 @@ PRI startSession() : bOk | workerCog, status
 
 PRI waitRollover() | prev, cur
 ' Spin until this cog's GETCT() has rolled over, at most one counter wrap. The cogs of group 4-7
-' must be stopped, so the group has no running cog at the rollover this waits for. This cog's
-' stopwatch is polled throughout, so it stays exact across the wait.
+' must be stopped, so the group has no running cog at the rollover this waits for.
 '
 ' @local prev - The last reading
 ' @local cur - This reading
 
     prev := GETCT()
     repeat
-        cp.swPoll()
         cur := GETCT()
         if cur +< prev
             quit

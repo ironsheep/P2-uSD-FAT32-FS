@@ -26,6 +26,13 @@ leaves this list only by one of those two outcomes.
 | 10 | SD_RT_crc_validation_tests.spin2, test 25 | On a card the table does not record as checking whose unforced probe ends CMD59_REJECT or NO_RESTORE, the whole test is NOT RUN, its fatal-bit and setter limbs included, because a NOT RUN covers a whole test. | Split the limbs that need the real CMD59(0) into their own test. |
 | 11 | micro_sd_fat32_fs.spin2, setTestForceCtrlR1() | A refused or unanswered CMD59(0) at step 5 sends no control frame, so an index-2 arming survives into the next mount; nothing reaches that arm (it needs setTestForceR1(CMD59, r1, 2)). | A test of the arm, or a hook disarm at the end of the probe. |
 
+## From the tier-1 batch (2026-11-23, at 41adf63)
+
+| # | File | Gap | Suggested test |
+|---|---|---|---|
+| 12 | SD_RT_multicog_tests.spin2 (tier 3) | clock_start's old test 29(ii), five cogs contending for the worker while it is idle, left the clock silo because it is a tier-3 test, and no suite holds it now. | Five caller cogs each making a short call against the idle worker in a tight loop; every call answered, none lost, and the worker's wake count consistent. |
+| 13 | SD_RT_multihandle_tests.spin2 (tier 3) | file_write's `poolTest()` left the silo (it uses the handle pool), and its raw "nothing created" proof went with it. | The handle-pool exhaustion test with a raw scan proving the refused create wrote no entry. |
+
 ## Bench readings (not desk gaps)
 
 - RT_apparatus_busmon check 8.2 assumes nothing holds P58 or P59 at the driven level on the bench socket. Visit 1's

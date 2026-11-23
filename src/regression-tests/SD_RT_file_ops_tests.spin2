@@ -71,7 +71,8 @@
 ''   1. the oracle's known answers and the card's own records;
 ''   2. deleteFile(): a file with a chain and a long name, an empty directory, the refusals
 ''      (E_FILE_OPEN for a file or directory handle and a working directory, also one that holds
-''      a file, which is refused before the emptiness check, E_DIR_NOT_EMPTY, E_FILE_PROTECTED
+''      a file, which is refused before the emptiness check; a refusal leaves the working
+''      directory where it was; E_DIR_NOT_EMPTY, E_FILE_PROTECTED
 ''      for read-only, hidden and system entries, E_INVALID_PARAM for the dot entries and a path
 ''      ending in "./" or "../", E_FILE_NOT_FOUND for the volume label, for a name longer than
 ''      8.3 and for a name planted after a $00 entry), a stored name with a forbidden character,
@@ -107,8 +108,10 @@
 '' leaves the caller's working directory where it was on every exit. The suite judges it after the
 '' exits that can come once the path is walked: the move that succeeds, a source that is not
 '' there, a destination folder that is missing, a destination that is a file (E_NOT_A_DIR), a
-'' read-only source (E_FILE_PROTECTED), a file with a handle open (E_FILE_OPEN) and the
-'' same-directory refusal. The first six find the working directory the root by a relative
+'' read-only source (E_FILE_PROTECTED), a file with a handle open (E_FILE_OPEN), a hidden or a
+'' system source (E_FILE_NOT_FOUND), a path or destination folder through an entry that names
+'' cluster 0 or the cluster past the volume (E_BAD_CHAIN, rename() too) and the same-directory
+'' refusal. All but the last find the working directory the root by a relative
 '' changeDirectory() of FOPS, which only the root holds. The same-directory refusal is judged by a
 '' relative changeDirectory() of the name of a file of B, from the root: E_FILE_NOT_FOUND (the
 '' root holds no such name) rather than E_NOT_A_DIR (the name is a file of B, where a working
@@ -292,7 +295,7 @@ CON { suite declaration }
   ' tests, changes the run's count and fails the run until the number here is counted again.
   ' The numbers are a count of this source, path by path.
   EXPECT_TESTS         = 69
-  EXPECT_FIXED_CHECKS  = 394
+  EXPECT_FIXED_CHECKS  = 405
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Two assertions: the worker-cog test
@@ -1602,6 +1605,19 @@ PRI keepSlotAt(idx, dirIdx, slot) : bOk | sector, ofs
     if sector <> -1
         bOk := keepSlot(idx, sector, ofs)
 
+PRI keepSectorOfSlot(dirIdx, slot) : bOk | sector
+' keepSector() of the sector that holds a directory's slot, by the slot's index.
+'
+' @param dirIdx - The directory
+' @param slot - The slot's index
+' @returns bOk - TRUE when the sector was read
+' @local sector - Its sector
+
+    sector, _ := slotWhere(dirIdx, slot)
+    bOk := FALSE
+    if sector <> -1
+        bOk := keepSector(sector)
+
 PRI clearKeeps() | idx
 ' Forget every kept slot and the kept sector.
 '
@@ -2268,6 +2284,10 @@ PRI deleteGroup()
     delLfnFails()
     delEmptinessRead()
 
+' =================================================================================================
+' Group 3: deleteFile() and rename() in a working directory that is not the root
+' =================================================================================================
+
 PRI workingDirGroup()
 ' deleteFile() and rename() by a name relative to the working directory, which is not the root.
 ' A delete takes its name from the current directory and a rename never moves an entry out of its
@@ -2566,9 +2586,9 @@ PRI delNotEmpty() | bOk, status
         closeTest()
     dropSub(DIR_A)
 
-PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd, closeStatus, cdIn, cdOut, handle
+PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd, closeStatus, cdIn, cdOut, handle, bStays, removed
 ' An empty directory, deleted while openDirectory() has it open, then while it is the calling
-' cog's working directory, then once neither holds.
+' cog's working directory (which the refusal leaves where it was), then once neither holds.
 '
 ' @local bOk - The fixture is as planned
 ' @local status - The last delete's status
@@ -2580,15 +2600,17 @@ PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd
 ' @local cdIn - changeDirectory() into it
 ' @local cdOut - changeDirectory() back to the root
 ' @local handle - The directory handle
+' @local bStays - A relative create after the second refusal landed in the directory
+' @local removed - The relative delete of that file
 
-    ifnot open(@"deleteFile() of an empty directory that openDirectory() has open, or that is the calling cog's working directory, returns E_FILE_OPEN, and nothing on the card changes; then it is deleted (raw)")
+    ifnot open(@"deleteFile() of an empty directory that openDirectory() has open, or that is the calling cog's working directory, returns E_FILE_OPEN, nothing on the card changes and the working directory stays; then it is deleted (raw)")
         return
     bOk := newSub(DIR_A)
     handle := -1
     if bOk
         handle := sd.openDirectory(dirPath(DIR_A))
         bOk := handle >= 0
-    if fixture(bOk, 6)
+    if fixture(bOk, 7)
         cleanHandle := snapStart(M_ALL, FALSE)
         refusedHandle := sd.deleteFile(dirPath(DIR_A))
         cleanHandle := snapOk() AND cleanHandle
@@ -2597,6 +2619,8 @@ PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd
         cleanCwd := snapStart(M_ALL, FALSE)
         refusedCwd := sd.deleteFile(@"/FOPS/A")
         cleanCwd := snapOk() AND cleanCwd
+        bStays := wdTakesCreate()
+        removed := sd.deleteFile(@"FOROOT.TXT")
         cdOut := sd.changeDirectory(@"/")
         status := sd.deleteFile(dirPath(DIR_A))
         if status == sd.SUCCESS
@@ -2605,6 +2629,7 @@ PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd
         utils.evaluateSubBool(cleanHandle, @"nothing changed across it (raw snapshot)", TRUE)
         utils.evaluateSubValue(refusedCwd, @"deleteFile() of the calling cog's working directory", sd.E_FILE_OPEN)
         utils.evaluateSubBool(cleanCwd, @"nothing changed across it (raw snapshot)", TRUE)
+        utils.evaluateSubBool(bStays AND removed == sd.SUCCESS, @"the working directory stayed: a relative create after the refusal made its entry in the directory and not in the root (raw), and a relative delete removed it", TRUE)
         utils.evaluateSubBool(closeStatus == sd.SUCCESS AND cdIn == sd.SUCCESS AND cdOut == sd.SUCCESS, @"the handle closed, and the working directory moved in and back out", TRUE)
         utils.evaluateSubValue(status, @"deleteFile() once neither holds it", sd.SUCCESS)
         closeTest()
@@ -2612,9 +2637,11 @@ PRI delOpenDir() | bOk, status, refusedHandle, refusedCwd, cleanHandle, cleanCwd
         sd.closeDirectoryHandle(handle)
     dropSub(DIR_A)
 
-PRI delOpenNotEmpty() | bOk, cdIn, cdOut, refusedCwd, refusedFull, cleanCwd, cleanFull
-' A directory holding a file, deleted while it is the calling cog's working directory, then from
-' the root.
+PRI delOpenNotEmpty() | bOk, cdIn, cdOut, refusedCwd, refusedFull, cleanCwd, cleanFull, bStays
+' A directory holding a file, deleted while it is the calling cog's working directory (which the
+' refusal leaves where it was), then from the root. The create that proves the working directory
+' comes after the first snapshot and before the second, so the second is taken with that file in
+' the directory.
 '
 ' @local bOk - The fixture is as planned
 ' @local cdIn - changeDirectory() into it
@@ -2623,19 +2650,21 @@ PRI delOpenNotEmpty() | bOk, cdIn, cdOut, refusedCwd, refusedFull, cleanCwd, cle
 ' @local refusedFull - Its status from the root
 ' @local cleanCwd - Nothing changed across the first
 ' @local cleanFull - Nor across the second
+' @local bStays - A relative create after the first refusal landed in the directory
 
-    ifnot open(@"deleteFile() of a directory that holds a file and is the calling cog's working directory returns E_FILE_OPEN before the emptiness check; from the root the same delete returns E_DIR_NOT_EMPTY; the directory and its file are as they were (raw)")
+    ifnot open(@"deleteFile() of a directory that holds a file and is the working directory returns E_FILE_OPEN before the emptiness check and the working directory stays; from the root the same delete returns E_DIR_NOT_EMPTY (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
         bOk := plantShort(DIR_A, 2, @nmIn, ATTR_ARC, 0, 0)
     if bOk
         bOk := findIn(DIR_A, @nmIn) == sd.SUCCESS
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         cdIn := sd.changeDirectory(@"/FOPS/A")
         cleanCwd := snapStart(M_ALL, FALSE)
         refusedCwd := sd.deleteFile(@"/FOPS/A")
         cleanCwd := snapOk() AND cleanCwd
+        bStays := wdTakesCreate()
         cdOut := sd.changeDirectory(@"/")
         cleanFull := snapStart(M_ALL, FALSE)
         refusedFull := sd.deleteFile(dirPath(DIR_A))
@@ -2643,10 +2672,29 @@ PRI delOpenNotEmpty() | bOk, cdIn, cdOut, refusedCwd, refusedFull, cleanCwd, cle
         utils.evaluateSubBool(cdIn == sd.SUCCESS AND cdOut == sd.SUCCESS, @"the working directory moved into the directory and back to the root", TRUE)
         utils.evaluateSubValue(refusedCwd, @"deleteFile() of the working directory that holds a file", sd.E_FILE_OPEN)
         utils.evaluateSubBool(cleanCwd, @"nothing changed across it (raw snapshot)", TRUE)
+        utils.evaluateSubBool(bStays, @"the working directory stayed: a relative create after the refusal made its entry in the directory and not in the root (raw)", TRUE)
         utils.evaluateSubValue(refusedFull, @"deleteFile() of the same directory from the root", sd.E_DIR_NOT_EMPTY)
-        utils.evaluateSubBool(cleanFull, @"nothing changed across it: the directory and its file are as they were (raw snapshot)", TRUE)
+        utils.evaluateSubBool(cleanFull, @"nothing changed across it: the directory and its files are as they were (raw snapshot)", TRUE)
         closeTest()
     dropSub(DIR_A)
+
+PRI wdTakesCreate() : bLanded | handle
+' A relative create of the suite's first root file name, made while the calling cog's working
+' directory should be A. The create is judged raw: the entry is in A and the root holds none of
+' that name. The root file is one the clean-up removes, so a create that landed in the root is
+' not left behind. The file stays in A for the caller to delete or to leave to the clean-up.
+'
+' @returns bLanded - TRUE when the create and its close succeeded and the entry is in A only
+' @local handle - The new file's handle
+
+    handle := sd.createFileNew(@"FOROOT.TXT")
+    bLanded := handle >= 0
+    if bLanded
+        bLanded := sd.closeFileHandle(handle) == sd.SUCCESS
+    if bLanded
+        bLanded := findIn(DIR_A, @rootNames) == sd.SUCCESS
+    if bLanded
+        bLanded := findIn(DIR_ROOT, @rootNames) == sd.E_FILE_NOT_FOUND
 
 PRI delProtected() | bOk
 ' A read-only, a hidden and a system file planted in A, and directory B marked read-only raw,
@@ -3829,8 +3877,10 @@ PRI renKanji() | bOk, renamed, deleted
     if bOk
         bOk := keepSlotAt(0, DIR_A, 2)
     if bOk
+        bOk := keepSectorOfSlot(DIR_A, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         renamed := sd.rename(pathInto(@pathBuf, DIR_A, @nmKPlain), @kanjiText)
         utils.evaluateSubValue(renamed, @"rename() to the $E5 name", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(0, @nmKanji, ATTR_ARC), @"the slot holds $05 then ANJI   TXT, bytes 11 to 31 as they were (raw)", TRUE)
@@ -3838,6 +3888,7 @@ PRI renKanji() | bOk, renamed, deleted
         deleted := sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText))
         utils.evaluateSubValue(deleted, @"deleteFile() by the $E5 name", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(1, E5_MARK), @"the slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -3864,14 +3915,17 @@ PRI kanjiFile() | bOk, status
     if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
         bOk := keepSlotAt(1, DIR_A, 2)
     if bOk
+        bOk := keepSectorOfSlot(DIR_A, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 6)
+    if fixture(bOk, 7)
         status := sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText))
         utils.evaluateSubValue(status, @"deleteFile() by the $E5 name", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(0, E5_MARK), @"the live entry's slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(slotIs(1, -1), @"the residue before it is byte for byte as planted (raw)", TRUE)
         utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"a second deleteFile() of the $E5 name: the residue is not a match", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(findIn(DIR_A, @nmKanji), @"no live entry stored as $05 then ANJI   TXT (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -3891,11 +3945,14 @@ PRI renUpperCase() | bOk, renamed
     if bOk
         bOk := keepSlotAt(0, DIR_A, 2)
     if bOk
+        bOk := keepSectorOfSlot(DIR_A, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 3)
+    if fixture(bOk, 4)
         renamed := sd.rename(pathInto(@pathBuf, DIR_A, @nmUp), @"newname.ext")
         utils.evaluateSubValue(renamed, @"rename() to newname.ext", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(0, @nmNewName, ATTR_ARC), @"the slot holds NEWNAME EXT (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -3911,7 +3968,7 @@ PRI renAnyCase() | bOk, renamed, moved, deleted, bWhere
 ' @local deleted - deleteFile()'s status
 ' @local bWhere - A holds none of the three names and B holds the moved one (raw)
 
-    ifnot open(@"rename(), moveFile() and deleteFile() find an entry by its name in any case: the renamed entry holds the new name, the moved entry is the source's byte for byte with the archive bit added, and the deleted entry reads $E5, bytes 1 to 31 as they were (raw)")
+    ifnot open(@"rename(), moveFile() and deleteFile() find an entry by its name in any case: the renamed entry holds the new name, the moved entry is the source's with the archive bit added, and the deleted entry reads $E5 (raw, bytes 1 to 31 as they were)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -3925,8 +3982,10 @@ PRI renAnyCase() | bOk, renamed, moved, deleted, bWhere
     if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second slot would be kept after a failed first
         bOk := keepSlotAt(1, DIR_A, 3)
     if bOk
+        bOk := keepSectorOfSlot(DIR_A, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 9)
+    if fixture(bOk, 10)
         renamed := sd.rename(@"fops/a/focase.txt", @"FOCASE3.TXT")
         utils.evaluateSubValue(renamed, @"rename() of fops/a/focase.txt", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(0, @nmCase3, ATTR_ARC), @"the slot holds FOCASE3 TXT, bytes 12 to 31 as they were (raw)", TRUE)
@@ -3941,6 +4000,7 @@ PRI renAnyCase() | bOk, renamed, moved, deleted, bWhere
         bWhere := findIn(DIR_A, @nmCase1) == sd.E_FILE_NOT_FOUND AND findIn(DIR_A, @nmCase2) == sd.E_FILE_NOT_FOUND
         bWhere := bWhere AND findIn(DIR_A, @nmCase3) == sd.E_FILE_NOT_FOUND AND findIn(DIR_B, @nmCase2) == sd.SUCCESS
         utils.evaluateSubBool(bWhere, @"A holds none of the three names, and B holds FOCASE2 TXT (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of A's sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -4076,15 +4136,18 @@ PRI movStoredName() | bOk, status
     if bOk
         bOk := keepSlot(0, fSec, fOfs)
     if bOk
+        bOk := keepSector(fSec)
+    if bOk
         bOk := keepChain(fClus, 1)
     if bOk
         bOk := snapStart(M_ALL, TRUE)
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         status := sd.moveFile(pathOf(@pathBuf, DIR_A, @"A+B.BIN"), dirPath(DIR_B))
         utils.evaluateSubValue(status, @"moveFile() of A+B.BIN into B", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(0, E5_MARK), @"the source slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(movedInto(0, DIR_B, @nmPlusBin), @"B holds one live A+B     BIN: the source entry byte for byte, the archive bit added (raw)", TRUE)
         utils.evaluateSubBool(chainSame(), @"the chain is unchanged in FAT1 and FAT2 (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the source sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -4171,12 +4234,15 @@ PRI movIntoRoot() | bOk, status
     if bOk
         bOk := keepSlotAt(0, DIR_B, 2)
     if bOk
+        bOk := keepSectorOfSlot(DIR_B, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 4)
+    if fixture(bOk, 5)
         status := sd.moveFile(pathInto(@pathBuf, DIR_B, @rootNames + NAME_SLOT), @"/")
         utils.evaluateSubValue(status, @"moveFile() of FOPS/B/FOMVS.TXT to /", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(0, E5_MARK), @"the source slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(movedInto(0, DIR_ROOT, @rootNames + NAME_SLOT), @"the root holds one live FOMVS   TXT: the source entry byte for byte, the archive bit added (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the source sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()
@@ -4203,14 +4269,15 @@ PRI movDirSource() | bOk
     dropSub(DIR_A)
     dropSub(DIR_B)
 
-PRI movHidSys() | bOk, hidRefused, sysRefused
+PRI movHidSys() | bOk, hidRefused, sysRefused, bRoot
 ' A hidden and a system file planted in A, each moved into B.
 '
 ' @local bOk - The fixture is as planned
 ' @local hidRefused - moveFile()'s status for the hidden file
 ' @local sysRefused - For the system file
+' @local bRoot - The working directory is the root after the calls
 
-    ifnot open(@"moveFile() of a hidden file and of a system file returns E_FILE_NOT_FOUND, and each is left where it is (raw)")
+    ifnot open(@"moveFile() of a hidden file and of a system file returns E_FILE_NOT_FOUND, and each is left where it is, the working directory too (raw)")
         return
     bOk := newSub(DIR_A)
     if bOk
@@ -4225,11 +4292,13 @@ PRI movHidSys() | bOk, hidRefused, sysRefused
         bOk := keepSlotAt(1, DIR_A, 3)
     if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         hidRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmHid), dirPath(DIR_B))
         sysRefused := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmSys), dirPath(DIR_B))
+        bRoot := cwdIsRoot()
         utils.evaluateSubValue(hidRefused, @"moveFile() of the hidden file into B", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubValue(sysRefused, @"moveFile() of the system file into B", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(bRoot, @"the working directory is still the root", TRUE)
         utils.evaluateSubBool(slotIs(0, -1) AND slotIs(1, -1), @"both entries are byte for byte as planted (raw)", TRUE)
         utils.evaluateSubValue(findIn(DIR_B, @nmHid), @"B holds no live entry of the hidden file's name (raw)", sd.E_FILE_NOT_FOUND)
         utils.evaluateSubBool(snapOk(), @"nothing on the card changed (raw snapshot)", TRUE)
@@ -4469,8 +4538,12 @@ PRI movLastSlot() | bOk, status, lastSec, lastOfs, length, lastCell, walkStatus
         lastSec, lastOfs := slotWhere(DIR_B, slotsPerClus - 1)
         bOk := lastSec <> -1
     if bOk
+        bOk := keepSlot(1, lastSec, lastOfs)
+    if bOk
+        bOk := keepSector(lastSec)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         sd.setTestMaxClusters(sd.ROOT_CLUSTER)
         status := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmLast), dirPath(DIR_B))
         sd.setTestMaxClusters(0)
@@ -4479,6 +4552,7 @@ PRI movLastSlot() | bOk, status, lastSec, lastOfs, length, lastCell, walkStatus
         length, lastCell, walkStatus := map.chainWalk(dirClus[DIR_B], 0, map.CHECK_FAT2)
         utils.evaluateSubBool(walkStatus == sd.SUCCESS AND length == 1, @"B's chain is still its one cluster in both FATs (raw)", TRUE)
         utils.evaluateSubBool(slotIs(0, E5_MARK), @"the source slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of B's last sector is as it was (raw)", TRUE)
         allowSlot(0)
         allow(lastSec)
         utils.evaluateSubBool(snapOk(), @"no other sector changed, FSInfo included (raw snapshot)", TRUE)
@@ -4585,13 +4659,16 @@ PRI movLongName() | bOk, status
     if bOk
         bOk := keepSlotAt(2, DIR_A, 4)
     if bOk
+        bOk := keepSectorOfSlot(DIR_A, 2)
+    if bOk
         bOk := snapStart(M_ALL, FALSE)
-    if fixture(bOk, 5)
+    if fixture(bOk, 6)
         status := sd.moveFile(pathInto(@pathBuf, DIR_A, @nmMl), dirPath(DIR_B))
         utils.evaluateSubValue(status, @"moveFile() into B", sd.SUCCESS)
         utils.evaluateSubBool(slotIs(2, E5_MARK), @"the source short entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(slotIs(0, E5_MARK) AND slotIs(1, E5_MARK), @"both pieces read $E5, bytes 1 to 31 as they were (raw)", TRUE)
         utils.evaluateSubBool(movedInto(2, DIR_B, @nmMl), @"B holds the short entry alone, byte for byte with the archive bit added (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the source sector is as it was (raw)", TRUE)
         allowSlot(0)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
         closeTest()

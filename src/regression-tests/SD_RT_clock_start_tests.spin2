@@ -143,7 +143,8 @@ CON
 
      ' The stale-group reader: a cog in group 4-7, which holds no suite cog
      GROUP_HIGH_FIRST     = 4                   ' the first cog of the group
-     READER_TRIES         = 3                  ' a run that did not reproduce the stale group is made again this often
+     STRADDLE_SHIFT       = 10                 ' the settling reading is within clkfreq >> this clocks (about 1 ms) after the rollover
+     READER_TRIES         = 3                 ' a run that did not reproduce the stale group is made again this often
      STALE_WRAPS          = 3                   ' the lag the simulated starts stage on both readings
 
      SAMPLE_PERIOD_MS     = 500                 ' the period of the sampling tests
@@ -204,7 +205,7 @@ CON { suite declaration }
   ' each, 24 the larger reading 6, 25 the straddle 4, 26 getDate() from a stale group 6, 27 the
   ' closing unmount() and stop() 2: 5+7+2+17+4+5+6+3+2+6+8+6+1+8+21+6+6+27+6+4+6+2 = 158.
   ' Test 2 is scored by its one evaluateSingleValue() (declareScores()).
-  ' With the stack check, 18 and 19 are listed and their 7 + 6 checks leave the total: 145.
+  ' In every build but the user build, 18 and 19 are listed and their 7 + 6 checks leave the total: 145.
   ' In the user build, 15 to 19 are listed (8 + 7 + 7 + 7 + 6 = 35 checks): 123.
   EXPECT_TESTS         = 27
 #ifdef RT_USER_BUILD
@@ -798,7 +799,7 @@ PRI isDefaultExactly(year, month, day, hour, minute, second) : bOk
 
     bOk := (year == DEFAULT_YEAR AND month == DEFAULT_MONTH AND day == DEFAULT_DAY AND hour == DEFAULT_HOUR AND minute == 0 AND second == 0)
 
-PRI testGetDateRefusedWhileAsync() | status, err, year, month, day, hour, minute, second, bZero, holdResult, yearAfter
+PRI testGetDateRefusedWhileAsync() | status, err, year, month, day, hour, minute, second, bZero, holdResult, yearAfter, baseStatus
 ' A cog whose own async operation is outstanding is refused by getDate(), as by every blocking
 ' call: this cog posts startTestHold(ASYNC_HOLD_MS) as its own async request, then calls
 ' getDate(), which returns 0 in all six values with ERROR() E_ASYNC_BUSY. Once the hold is
@@ -813,10 +814,11 @@ PRI testGetDateRefusedWhileAsync() | status, err, year, month, day, hour, minute
 ' @local bZero - All six values were 0
 ' @local holdResult - The hold's result, from getResult()
 ' @local yearAfter - getDate()'s year once the hold was collected
+' @local baseStatus - The baseline setDate()'s result
 
     utils.startTest(@"getDate() from a cog with its own async operation outstanding is refused: all six values 0 and ERROR() E_ASYNC_BUSY")
     utils.setCheckCountPerTest(5)
-    sd.setDate(2026, 3, 15, 14, 30, 0)
+    baseStatus := sd.setDate(2026, 3, 15, 14, 30, 0)
     status := sd.startTestHold(ASYNC_HOLD_MS)
     year, month, day, hour, minute, second := sd.getDate()
     err := sd.ERROR()
@@ -831,8 +833,9 @@ PRI testGetDateRefusedWhileAsync() | status, err, year, month, day, hour, minute
     utils.evaluateSubBool(holdResult >= 0, @"the hold completed and was collected", true)
     utils.evaluateSubValue(yearAfter, @"getDate()'s year once the hold is collected", 2026)
     utils.showSubTestResults()
+    utils.requireSetup(baseStatus == sd.SUCCESS, @"SETUP: setDate() sets the baseline 2026-03-15 14:30:00")
 
-PRI testSetDateRefusedWhileAsync() | status, refused, err, holdResult, setAgain, year, month, day, hour, minute, second
+PRI testSetDateRefusedWhileAsync() | status, refused, err, holdResult, setAgain, year, month, day, hour, minute, second, baseStatus
 ' A cog whose own async operation is outstanding is refused by setDate(), as by every blocking
 ' call: the clock is set to 2026-03-15 14:30, this cog posts startTestHold(ASYNC_HOLD_MS) as its
 ' own async request, then calls setDate() for 2031-01-01, which returns E_ASYNC_BUSY with ERROR()
@@ -848,10 +851,11 @@ PRI testSetDateRefusedWhileAsync() | status, refused, err, holdResult, setAgain,
 ' @local holdResult - The hold's result, from getResult()
 ' @local setAgain - setDate()'s result once the hold was collected
 ' @local year - getDate() year (and month, day, hour, minute, second) once it was collected
+' @local baseStatus - The baseline setDate()'s result
 
     utils.startTest(@"setDate() from a cog with its own async operation outstanding is refused with E_ASYNC_BUSY, sets nothing, and is served again once the operation is collected")
     utils.setCheckCountPerTest(6)
-    sd.setDate(2026, 3, 15, 14, 30, 0)
+    baseStatus := sd.setDate(2026, 3, 15, 14, 30, 0)
     status := sd.startTestHold(ASYNC_HOLD_MS)
     refused := sd.setDate(2031, 1, 1, 0, 0, 0)
     err := sd.ERROR()
@@ -865,6 +869,7 @@ PRI testSetDateRefusedWhileAsync() | status, refused, err, holdResult, setAgain,
     utils.evaluateSubBool(year == 2026 AND month == 3 AND day == 15 AND hour == 14 AND minute == 30, @"getDate() once the hold is collected still reads 2026-03-15 14:30: the refused date was not applied", true)
     utils.evaluateSubValue(setAgain, @"setDate() once the hold is collected", sd.SUCCESS)
     utils.showSubTestResults()
+    utils.requireSetup(baseStatus == sd.SUCCESS, @"SETUP: setDate() sets the baseline 2026-03-15 14:30:00")
 
 PRI testGetDateBehindLongCommand() | holdMs, bSettled, bHeld, bTaken, bDone, holdStartMs, holdEndMs, holdResult, baseSecs, offSecs, t0
 ' getDate() is a request the worker serves. With the clock settled and set, the holder's
@@ -1442,11 +1447,11 @@ PRI testStraddle() | bUp, bSettled, shift, settleLo, bReached
     bUp := startSession()
     bSettled := cp.waitSettled()
     shift, settleLo := sd.debugClockSettle()
-    debug[utils.CH_DETAIL]("  settled ", udec_(bSettled), ", shift ", udec_(shift), ", the settling reading's lower long ", udec_(settleLo), " (a slice is ", udec_(clkfreq >> sd.WAIT_SLICE_SHIFT), " clocks)")
+    debug[utils.CH_DETAIL]("  settled ", udec_(bSettled), ", shift ", udec_(shift), ", the settling reading's lower long ", udec_(settleLo), " (the bound is ", udec_(clkfreq >> STRADDLE_SHIFT), " clocks)")
     utils.evaluateSubBool(bReached AND bUp, @"STAGING: the upper long reached the simulated lag, and the session started and mounted", true)
     utils.evaluateSubBool(bSettled, @"the clock settled within one wrap and 2 s", true)
     utils.evaluateSubValue(shift, @"the settle shift, in wraps", 0)
-    utils.evaluateSubBool(settleLo +< (clkfreq >> sd.WAIT_SLICE_SHIFT), @"the settling reading's lower long is below one wait slice", true)
+    utils.evaluateSubBool(settleLo +< (clkfreq >> STRADDLE_SHIFT), @"the settling reading's lower long is below one wait slice, 1/1024 s (about 1 ms)", true)
     utils.showSubTestResults()
 
 PRI testGetDateFromStaleGroup() | attempt, bSettled, bFree, bLaunched, bStale, bAnswered, rdCog, trueHi, baseSecs, ms, offSecs, t0
@@ -1505,6 +1510,8 @@ PRI testGetDateFromStaleGroup() | attempt, bSettled, bFree, bLaunched, bStale, b
         bAnswered := (rd_done <> 0)
         bStale := bAnswered AND (rd_hi <> trueHi)
         waitCogStoppedMs(GROUP_HIGH_FIRST, HELPER_WAIT_MS)
+        if cogchk(GROUP_HIGH_FIRST)                     ' a reader whose getDate() never returned is stopped here, so no later attempt or closing call meets it
+            cogstop(GROUP_HIGH_FIRST)
         if bStale OR NOT (bFree AND bLaunched)
             quit
     offSecs := rd_secs - (baseSecs + ms / MS_PER_SECOND)

@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 2023
-''   Updated.... 23 SEP 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 
@@ -3092,6 +3092,17 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' way. mount()'s init runs the same rungs before it reports a card that answers no CMD0, so a
 '' card the ladder can bring back mounts.
 ''
+'' IN EVERY METHOD'S @returns BELOW, "E_CARD_WEDGED when the card's state was unknown and the
+'' recovery ladder did not bring it back" NAMES BOTH CAUSES ABOVE: the ladder that failed, and
+'' the status of a call that reached the card turned into E_CARD_WEDGED, in place of E_TIMEOUT
+'' or E_BAD_RESPONSE, by the busy-timeout history. unmount() can return the second.
+''
+'' IN EVERY METHOD'S @returns BELOW, "E_ASYNC_BUSY when the calling cog's own async operation is
+'' in flight" NAMES EVERY CAUSE OF IT: that operation (a build with SD_INCLUDE_ASYNC), a request
+'' this cog's id still carries that was not collected, and a cog id reused by a new program
+'' while a request the old program left is still in flight (see changeDirectory()). The call
+'' is not run in any of them.
+''
 '' WHAT TO DO: CALL AGAIN -- every later call that may talk to the card runs the recovery ladder
 '' again, and unmount() then mount() or initCardOnly() initialises the card again with the ladder
 '' in its init. IF IT PERSISTS, POWER CYCLE THE CARD (not reseat it). Then treat the volume as
@@ -3266,7 +3277,10 @@ PUB unmount() : status
 ''                   worker is not running. E_ASYNC_BUSY when the calling cog's own async
 ''                   operation is in flight (a build with SD_INCLUDE_ASYNC): the unmount is
 ''                   not run. E_STACK_OVERFLOW when the worker's stack guard was found
-''                   overwritten. SUCCESS in RAW mode
+''                   overwritten. E_CARD_WEDGED when a step's E_TIMEOUT or E_BAD_RESPONSE came
+''                   from a card that gave no usable answer while the busy-timeout history
+''                   stood (the unmount itself is never refused for the card's state).
+''                   SUCCESS in RAW mode
 
   status, _ := send_command(CMD_UNMOUNT, 0, 0, 0)
   DEBUG[CH_API]("  [unmount] Card unmounted")
@@ -3367,6 +3381,11 @@ PUB openFileWrite(p_path) : handle | status
 '' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
 '' directory: nothing is opened and nothing is read or written.
 ''
+'' The name is matched as a stored 8.3 name is, in upper case, so a lower-case name opens the
+'' file stored in upper case, and a "./" path names the current directory. A name no entry
+'' holds returns E_FILE_NOT_FOUND: among them "..", which the root does not hold, and a name
+'' with a leading dot. "." names the directory itself, which is not a file: E_NOT_A_FILE.
+''
 '' A file whose directory entry has the read-only attribute is refused with E_FILE_PROTECTED
 '' (-48), and nothing is opened or changed: the FAT specification says writes to such a
 '' file should fail. openFileRead() still opens it; deleteFile(), rename() and moveFile() refuse
@@ -3394,7 +3413,9 @@ PUB openFileWrite(p_path) : handle | status
 
 PUB createFileNew(p_path) : handle | status
 '' Create new file for writing - creates and opens for writing.
-'' Returns error if file exists.
+'' Returns E_FILE_EXISTS, and changes nothing, when the directory already holds the name, in
+'' any case (names are matched in upper case, as they are stored), whether it is a file or a
+'' directory.
 '' Use closeFileHandle() when done to flush data and finalize size.
 ''
 '' A path whose last component is not a file name returns E_INVALID_PARAM (-94) and creates
@@ -3409,6 +3430,13 @@ PUB createFileNew(p_path) : handle | status
 '' The new entry is written with DIR_NTRes 0 (and every byte of it not named here zero): the
 '' name, the archive attribute, the creation and modification time and date, first cluster 0
 '' and size 0.
+''
+'' THE SLOT THE ENTRY TAKES is the first slot of the directory, scanning from its start, whose
+'' first byte is $E5 (a deleted entry) or $00 (the end of the entries), whatever the slot's
+'' attribute byte says. A slot that holds a live long-name piece (a first byte that is neither,
+'' as a sequence number is) is never taken: the entry goes to the first such free slot after it,
+'' and the piece is left byte for byte as it was. A long-name piece that was deleted ($E5) is a
+'' deleted entry and is taken.
 ''
 '' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
 '' directory: nothing is created and nothing is written.
@@ -3542,6 +3570,11 @@ PUB readHandle(handle, p_buffer, count) : bytes_read | status
 '' CHAIN, and the three look identical here. Call handleError(handle) after any short count to
 '' tell them apart; it reports SUCCESS for a clean end of file.
 ''
+'' THE BUFFER IS WRITTEN ONLY UP TO THE COUNT RETURNED. A read that returns n bytes (a short
+'' count included) has written bytes 0 to n-1 of p_buffer and nothing after them: the bytes
+'' past the count are as the caller left them. A read that returns 0 or a negative code
+'' writes none.
+''
 '' *** E_BAD_CHAIN (-25) FROM A READ MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The
 '' read stops with it (as the return when no byte moved, or in handleError() after a partial
 '' count) at a link the volume cannot have (a free cell, the reserved value 1, the bad-cluster
@@ -3640,9 +3673,18 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written | status
 '' the first free cluster at or after the volume's next-free hint (FSInfo's), or from cluster 2
 '' when the hint names no cluster of the volume. Either scan wraps to cluster 2 after the
 '' volume's last cluster, and ends with E_DISK_FULL only when it has come back to where it
-'' began. The cell is written in both FATs, its reserved high 4 bits kept as found, and after an
-'' allocation that is not undone the hint names the cluster after the one taken (cluster 2
-'' after the volume's last). A directory that grows in newDirectory(), createFileNew(),
+'' began. The cell is written in both FATs, its reserved high 4 bits kept as found.
+'' THE HINT MOVES ONLY WHEN THE ALLOCATION ITSELF SUCCEEDS IN FULL: the new cell written in
+'' both FATs and, for a cluster linked after another, that link written in both FATs. It then
+'' names the cluster after the one taken (cluster 2 after the volume's last). An allocation
+'' that fails leaves the hint as it was: E_DISK_FULL, a FAT sector that could not be read, and
+'' a write that failed, including one that fails after the new cell reached FAT1 (that cluster
+'' stays marked in use and no chain reaches it: a leaked cluster, left for fsck, and the hint
+'' still does not name the cluster after it). A directory growth that is refused puts the hint
+'' back to what it was before the call, even when its cluster was allocated and then undone
+'' or left lost. A failure after a successful allocation (a later data or entry write) does
+'' not move the hint back. The hint is the driver's own value; the card's FSInfo sector
+'' receives it at sync() and unmount(). A directory that grows in newDirectory(), createFileNew(),
 '' createFileContiguous(), moveFile() or setVolumeLabel() follows the same rule: its new
 '' cluster is the first free one after its last. createFileContiguous() takes the file's own
 '' clusters differently: the first run of free clusters long enough, scanning from cluster 2
@@ -3863,7 +3905,7 @@ PUB syncHandle(handle) : status
 '' @param handle - Valid file handle
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_WRONG_HANDLE_KIND for a directory handle, E_INVALID_HANDLE for a value
-''                   that is not a live handle, E_NOT_MOUNTED with no worker running,
+''                   that is not a live handle, E_NOT_MOUNTED with no volume mounted,
 ''                   E_ASYNC_BUSY (a build with SD_INCLUDE_ASYNC) when the calling cog's own
 ''                   async operation is in flight, E_STACK_OVERFLOW when the worker's stack
 ''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
@@ -4061,6 +4103,8 @@ PUB readDirectory(entry) : pEntry | status
 '' @param entry - Entry index to read (0-based)
 '' @returns pEntry - Pointer to the calling cog's own 32-byte copy of the entry on success, 0
 ''                   if entry doesn't exist or on error (E_FILE_NOT_FOUND past the last entry;
+''                   E_BAD_CHAIN when the walk meets a link the volume cannot have; the failing
+''                   read's own code when a directory sector cannot be read;
 ''                   E_NOT_MOUNTED with no volume mounted; E_ASYNC_BUSY when the calling cog's
 ''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
 ''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten;
@@ -4530,13 +4574,14 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 ''
 '' A FAT stamp holds seconds in 2-second units, so getDate() and the stamps read back even
 '' seconds. The range is 1980-01-01 to 2107-12-31; the clock stops at the last instant a FAT
-'' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. Change clkfreq only while
-'' the driver is idle with nothing left to write (call sync() first, and let no write run
-'' after it), then call unmount() and mount() at once: the SPI clock is set from the system
-'' clock, so until mount() runs again the bus runs at the old setting's rate for the new
-'' clock, and a write flushed then would be sent at that rate. The driver cannot see the
-'' change itself, so the clock counts at the old rate until the worker notices it, which is at
-'' the next driver call, or with no call at the idle worker's next timed wake (about
+'' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. To change clkfreq, call
+'' unmount() first, change clkfreq with no driver call in between, then call mount(). The SPI
+'' clock is set from the system clock when mount() starts the card, so until then the bus
+'' would run at the old setting's rate for the new clock; unmount() writes the volume's state
+'' (FAT[1], and FSInfo if its count changed), so it must run before the change, at the rate the
+'' card was set up for. The driver cannot see the change itself, so the clock counts at the
+'' old rate until the worker notices it, which is at the next driver call (that mount()), or
+'' with no call at the idle worker's next timed wake (about
 '' IDLE_WAKE_MS later, longer after a decrease). A lower clock leaves the clock slow by up to
 '' IDLE_WAKE_MS x (old rate / new rate - 1) (2.2 s for 320 to 100 MHz, 15 s for 320 to 20 MHz)
 '' and a higher clock fast by under a second; the clock change's own switch (CLKSET passes
@@ -4624,7 +4669,8 @@ PUB fileFragments(p_path) : fragment_count | status
 ''                           flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the
 ''                           worker's stack guard was found overwritten; E_CARD_WEDGED when the
 ''                           card's state was unknown and the recovery ladder did not bring it
-''                           back)
+''                           back; or the card-level code of the directory sector or FAT sector
+''                           read that failed)
 '' @local status - The command's status
 
   status, fragment_count := send_command(CMD_FILE_FRAGMENTS, p_path, 0, 0)
@@ -4724,7 +4770,9 @@ PUB compactFile(p_path) : status
 ''                   E_ASYNC_BUSY when the calling cog's own async operation is in flight (a
 ''                   build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack
 ''                   guard was found overwritten, E_CARD_WEDGED when the card's state was
-''                   unknown and the recovery ladder did not bring it back
+''                   unknown and the recovery ladder did not bring it back, or the card-level
+''                   code (E_CRC_ERROR, E_TIMEOUT and the rest) of the directory read, fragment
+''                   count, chain walk or directory-entry read or write that failed
 
   status, _ := send_command(CMD_COMPACT_FILE, p_path, 0, 0)
 
@@ -5962,8 +6010,8 @@ PUB cardSizeSectors() : sectorCount | status, data
 '' When the query fails it returns 0 and ERROR() holds the reason: E_NOT_MOUNTED when the worker
 '' is not running, E_ASYNC_BUSY when the calling cog's own async operation is in flight (a build
 '' with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was found overwritten,
-'' or E_CARD_WEDGED when the card's state was unknown and the recovery ladder did not bring it
-'' back.
+'' E_CARD_WEDGED when the card's state was unknown and the recovery ladder did not bring it
+'' back, or the card-level code of the CSD read that failed (E_TIMEOUT, E_CRC_ERROR and the rest).
 ''
 '' @returns sectorCount - Total number of 512-byte sectors on the card, or 0 if the
 ''                        query failed (see ERROR()), or 0 with ERROR() SUCCESS when the CSD
@@ -6075,9 +6123,8 @@ PUB readSectorRaw(sector, p_buffer) : status
 ''                   E_INVALID_PARAM if sector is past the card's end;
 ''                   E_NOT_MOUNTED if no worker is running; E_TIMEOUT, E_BAD_RESPONSE,
 ''                   E_CRC_ERROR or E_IO_ERROR from the card's read; E_CARD_WEDGED when the
-''                   card's state was unknown and the recovery ladder did not bring it back, or
-''                   when a read the card gave no usable answer to follows a write that ended
-''                   with the card busy past its timeout; E_ASYNC_BUSY when the calling cog's
+''                   card's state was unknown and the recovery ladder did not bring it back;
+''                   E_ASYNC_BUSY when the calling cog's
 ''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
 ''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 
@@ -6135,9 +6182,8 @@ PUB writeSectorRaw(sector, p_buffer) : status
 ''                   its boot sector; E_INVALID_PARAM if sector is past the card's end;
 ''                   E_NOT_MOUNTED if no worker is running; E_TIMEOUT, E_WRITE_REJECTED,
 ''                   E_CARD_BUSY or E_IO_ERROR from the card's write; E_CARD_WEDGED when the
-''                   card's state was unknown and the recovery ladder did not bring it back, or
-''                   when a write the card gave no usable answer to follows a write that ended
-''                   with the card busy past its timeout; E_ASYNC_BUSY when the calling cog's
+''                   card's state was unknown and the recovery ladder did not bring it back;
+''                   E_ASYNC_BUSY when the calling cog's
 ''                   own async operation is in flight (a build with SD_INCLUDE_ASYNC);
 ''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten
 
@@ -8421,7 +8467,9 @@ PUB setTestFailSector(sector, mode)
 ''
 '' A one-shot TF_BOTH arming is spent by the first transfer of that LBA in either direction
 '' that reaches the card (a read that misses its cache, or a write): whichever comes first
-'' fails, and the other direction is then no longer armed.
+'' fails, and the other direction is then no longer armed. A one-shot TF_READ or TF_WRITE
+'' arming is spent only by a transfer in its own direction: a write of the LBA leaves a
+'' TF_READ arming in place, and a read leaves a TF_WRITE arming.
 ''
 '' An injected failure is indistinguishable to the caller from a genuine one. TF_READ fires
 '' on a card flagged CW_NO_DATA_CRC too: the targeted failure overrides the skipped validation.
@@ -9708,18 +9756,27 @@ PUB testIdleHoldMs(ms)
 PUB testIdleGapMs(ms)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, the idle worker pauses ms in its idle pass after its
 '' queue test and before its wait, with TF_IDLE_GAP set: the window in which an append's wake
-'' must not be lost. It arms only on a pass that has just run the timed duties, with no flush
-'' owed and the clock settled, so the wait after the gap has its full IDLE_WAKE_MS ahead of it.
-'' The setter does not wake the worker: the gap comes within IDLE_WAKE_MS of it.
+'' must not be lost. The hook is taken only by an idle pass that has run the timed duties this
+'' pass, owes no flush and has its clock settled; a pass that does not meet all three leaves the
+'' hook armed for a later one, so the wait after the gap has its full IDLE_WAKE_MS ahead of it.
+'' The pause starts by clearing the hook (it never repeats), sets TF_IDLE_GAP for its whole length
+'' and clears it after. An append made inside the pause is queued and is served after it. The
+'' setter does not wake the worker: the gap comes at the first qualifying pass, which a worker
+'' that is sleeping reaches within IDLE_WAKE_MS of the call at the latest.
 ''
-'' @param ms - Pause in milliseconds (at most TEST_IDLE_HOLD_MAX_MS); 0 turns the hook off
+'' @param ms - Pause in milliseconds (at most TEST_IDLE_HOLD_MAX_MS; a longer value is held to it);
+''             0 turns the hook off
 
   test_idle_gap_ms := ms <# TEST_IDLE_HOLD_MAX_MS
 
 PUB testTbStaleStart(wraps)
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The next worker start simulates erratum E3 on the worker:
-'' its first upper long, and every later one until its raw upper long really changes, reads
-'' that many wraps behind.
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The next worker start (once: the hook is cleared when that
+'' worker takes it) simulates erratum E3 on the worker: the worker's own upper long at its start,
+'' and every one of its later readings of the counter until the raw upper long really changes
+'' (differs from the one at start), reads wraps behind; the first reading that differs is read
+'' true, and the simulation ends there. start()'s own reading is not changed (see
+'' testStartStale()), and the worker's session start takes the larger of the two as it does
+'' without the hook.
 ''
 '' PRECONDITION: the true upper long is at least wraps when the worker starts (at 320 MHz, at
 '' least wraps x 13.4 s after reset). The simulation subtracts wraps from the true upper long and
@@ -9744,8 +9801,11 @@ PUB testTbStaleNow(wraps)
   test_tb_stale_now := wraps
 
 PUB testStartStale(wraps)
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The next start() passes an upper long that many wraps
-'' behind, as a starting cog in its own erratum E3 window would.
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The next start() that reaches its launch (once: the hook
+'' is cleared there, whether or not the launch then succeeds) subtracts wraps from the upper
+'' long of the 64-bit counter reading it passes to the worker, as a starting cog in its own
+'' erratum E3 window would. Its lower long is unchanged. The worker's own reading is not
+'' changed (see testTbStaleStart()), and the worker starts its clock from the larger of the two.
 ''
 '' PRECONDITION: the true upper long is at least wraps when start() takes its reading, for the
 '' reason given in testTbStaleStart(). The caller waits for it; the driver does not check it.
@@ -9755,9 +9815,12 @@ PUB testStartStale(wraps)
   test_start_stale := wraps
 
 PUB testClkWritePauseMs(ms)
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, clockSet() pauses ms inside its write of the clock,
-'' with the date written and the anchor not. A request queued meanwhile, getDate() among them,
-'' waits for the whole write, as it waits for any command.
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, the next clockSet() (the worker's write of the clock,
+'' which setDate() and a mount that gives the session the default date both run) pauses ms inside
+'' that write: after it has written the day and the second of the day and cleared the fraction, and
+'' before it writes the anchor or marks the clock running. The hook is cleared when the pause starts.
+'' A request queued meanwhile, getDate() among them, waits for the whole write, as it waits for any
+'' command. A negative or zero ms pauses for nothing.
 ''
 '' @param ms - Pause in milliseconds; 0 turns the hook off
 
@@ -9794,9 +9857,14 @@ PUB testRateFollowOff(bOff)
   test_rate_follow_off := bOff
 
 PUB testAgeStopBeforeWrap(cog, clocks)
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, that cog's next setDate() stops publishing its
-'' request's age when the elapsed count since its call is within clocks of a counter wrap, so
-'' the worker reads an age whose last sample came just before the wrap.
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, a setDate() by that cog stops publishing its
+'' request's age. The cog's wait for the answer samples the clocks elapsed since its call (a
+'' 32-bit count) once per wait slice, about a millisecond; at the first sample that lies within
+'' clocks of the count's next wrap (the count is at least 2^32 - clocks), that sample and every
+'' later one of that wait go unpublished, and the age the worker reads stays the last one
+'' published, whose sample came before. The hook is then disarmed (the cog is reset to NO_COG);
+'' clocks stays as set. A setDate() whose wait ends before any sample comes that close
+'' leaves the hook armed for the next setDate() of that cog.
 ''
 '' @param cog - The cog, or NO_COG to turn the hook off
 '' @param clocks - How close to the wrap the publishing stops, in clocks
@@ -10478,7 +10546,11 @@ PUB debugFreeLostCluster(cluster) : status
 '' @returns status - SUCCESS when both FAT copies hold the cell free, E_NOT_MOUNTED
 ''                   without a mounted filesystem, E_INVALID_PARAM when the cluster
 ''                   is not a data cluster (below 2, or past the volume's last) or its
-''                   cell already reads free, else the failing read's or write's own code
+''                   cell already reads free, E_ASYNC_BUSY when the calling cog's own async
+''                   operation is in flight, E_STACK_OVERFLOW when the worker's stack guard
+''                   was found overwritten, E_CARD_WEDGED when the card's state was unknown
+''                   and the recovery ladder did not bring it back, else the failing read's
+''                   or write's own code
 
   status, _ := send_command(CMD_DEBUG_FREE_LOST_CLUS, cluster, 0, 0)
 

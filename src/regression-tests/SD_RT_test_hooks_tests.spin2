@@ -61,14 +61,15 @@
 ''      1 expires the second transfer), disarmed by width 0, and cleared by
 ''      clearTestErrors() when it would fire at once;
 ''  13. setTestFailSector() on a read through the driver's CRC counters, sticky and one-shot, and
-''      what clearTestErrors() leaves armed: four arming calls the other suites use (a sticky
-''      failing sector, a failing write count, forced read and write errors) and nine hooks
-''      that act on the card's side of a transfer are armed, cleared, and a plain read and
-''      write then succeed with nothing injected and no recovery ladder run, with each of the
-''      nine also armed alone, so a hook the clear missed is named; debugForceCMD13Response()
-''      has its own test after a positive control, which a card whose CMD13 is unreliable does
-''      not run. setTestBusyHold() is probed in group 16, and setTestForceSpiCeilingFail() and
-''      setTestForceProbeCrcMismatch() in group 17;
+''      what clearTestErrors() leaves armed: each of four arming calls the other suites use (a
+''      sticky failing sector, a failing write count, forced read and write errors) and of nine
+''      hooks that act on the card's side of a transfer is first shown to act, armed alone and
+''      not cleared; then all are armed together, cleared, and a plain read and write succeed
+''      with nothing injected and no recovery ladder run, with each of the nine also armed
+''      alone and cleared, so a hook the clear missed is named; debugForceCMD13Response() has
+''      its own test, which shows what it reports against what the card sent and which a card
+''      whose CMD13 is unreliable does not run. setTestBusyHold() is probed in group 16, and
+''      setTestForceSpiCeilingFail() and setTestForceProbeCrcMismatch() in group 17;
 ''  14. (after the clean-up) the clock: debugDateToDay() against day numbers worked out by
 ''      hand, testFlagAddr() and testFlagsClear(), debugClockState() and debugLastDateLag()
 ''      against the date set and the clocks counted around the call, debugClockBase() and
@@ -82,7 +83,11 @@
 ''  17. the driver unmounted: debugEraseBlock(), debugFreeLostCluster() and two getters answer
 ''      what is documented; then setTestForceProbeCrcMismatch() and
 ''      setTestForceSpiCeilingFail() armed before a mount, with the effect shown, and cleared
-''      before a mount, with none.
+''      before a mount, with none;
+''  18. the idle-gap, clock-write, wrap-age and stale-start hooks, which stage a window in the
+''      worker or in a caller's wait: testIdleGapMs(), testClkWritePauseMs(),
+''      testAgeStopBeforeWrap() (a wait of one counter wrap, builds with SD_INCLUDE_ASYNC) and
+''      testTbStaleStart() with testStartStale() across a restart of the worker.
 ''
 '' THE CMD13 CAPTURE OFFSET. The CMD13 after a read stores what it receives in an 8-byte
 '' capture, and takes STATUS from the byte after R1 there; when R1 is the capture's last
@@ -119,19 +124,31 @@
 '' hand (1980-01-01 is 0, 1980-02-29 is 59, 2000-02-29 is 7364, 2100-03-01 is 43889, and
 '' 2107-12-31 is MAX_FAT_DAY, 46750) and to a walk of every day of 2024 and 2100. The flag
 '' addresses are held to be distinct nonzero longs, and testFlagsClear() to zero the six flags
-'' it resets (TF_CLOSE_SEEN .. TF_ORPHAN_PAUSED); TF_TAIL_ACTIVE, TF_IDLE_GAP and
-'' TF_IDLE_HELD are windows the driver opens and closes itself, which the call leaves alone, so
-'' they are read at rest and never written. (The hook's documentation says it clears every
-'' flag testFlagAddr() names; the three windows are the exception.) debugClockBase() and debugClockState() are held to this cog's own getct()
-'' brackets: the worker's reading taken for a request lies between the cog's counts before and
-'' after the call, and two readings are as far apart as the cog counted. The date set is held to
-'' its day number worked out by hand and its time of day to the clocks counted since setDate().
-'' The settling reading's lower long has no stated range, so it is held only to have been
-'' recorded (not its reset value, 0); the settle shift is held to 0 for a worker no
-'' simulation has touched. A count that only a simulated fault or a counter wrap moves
-'' (debugDateWrapFixes(), debugClockStaleSeen()) is shown at rest and, for the second, moved by
-'' testTbStaleNow(); the first moving on a wrapped wait is proven where that wait is staged
-'' (SD_RT_clock_start_tests.spin2, testSetDateWrapPhase()).
+'' it resets (TF_CLOSE_SEEN .. TF_ORPHAN_PAUSED), and the answer count, the service log and the
+'' lock log, each shown nonzero after a driver call and zero after it; TF_TAIL_ACTIVE,
+'' TF_IDLE_GAP and TF_IDLE_HELD are windows the driver opens and closes itself, which the call
+'' leaves alone, so they are read at rest and never written. The hook-expiry count moves only
+'' when a hook's flag wait runs out (2 s), which a passing run never does, so its reset is not
+'' shown here, and debugDateWrapFixes() is read at rest only (it moves on a wait of a whole
+'' counter wrap: group 18). debugClockBase() and debugClockState() are held to this cog's own
+'' getct() brackets: the worker's reading taken for a request lies between the cog's counts
+'' before and after the call, and two readings are as far apart as the cog counted; the base
+'' is read as two plain reads that agree, because its four fields are separate reads that the
+'' worker's own reading can fall between. The date set is held to its day number worked out by
+'' hand and its time of day to the clocks counted since setDate(). debugLastDateLag() is held
+'' to a nonzero wait no longer than the clocks this cog counted around the call, with no whole
+'' wrap; the wrapped wait is proven in group 18 and in SD_RT_clock_start_tests.spin2,
+'' testSetDateWrapPhase(). The settling reading's lower long has no stated range, so it is held
+'' only to have been recorded (not its reset value, 0). The settle shift is held to 0 for a
+'' worker no simulation has touched, which holds for a cog layout outside the erratum E3
+'' window (testLongScan()'s documentation): a layout inside it could leave whole wraps behind
+'' on a correct driver, and the check would read that as a failure. debugClockStaleSeen() is
+'' shown at rest and moved by testTbStaleNow(); that simulation lasts until the counter's next
+'' rollover, up to one wrap, and cannot be ended earlier (testTbStaleNow(0) only disarms one
+'' not yet taken). tbRead() applies it to the raw upper long alone and the worker's carried
+'' value restores it after settle, so the clock the later tests judge is exact; those tests
+'' (the idle worker's wakes, hold and scans, and the busy hold) judge times counted on this
+'' cog's counter and the free count, none of them the stale count.
 ''
 '' THE IDLE-WORKER HOOKS (group 15). debugWorkerWakes() is held to the idle worker's documented
 '' longest sleep (IDLE_WAKE_MS, 1 s): a silence of 3 s holds at least 2 wakes and nowhere near
@@ -139,12 +156,16 @@
 '' startTestHold() is held to the time this cog counts between the post and the answer, to the
 '' refusal of this cog's other calls until it is collected (E_ASYNC_BUSY), and to a hold of
 '' 0 ms answering at once. startTestLongScan(0) must make exactly one pass of the whole FAT, so
-'' debugLongScanPasses() reads 1 and the card reads counted are at least the FAT's sector count
-'' from the boot record; a scan of one pass and a quarter makes exactly 2. A pass takes as long
-'' as the card's FAT is long (seconds on a large card), so the second scan is made only when
-'' the first took no more than SCAN_PASS_MAX_MS. These tests need SD_INCLUDE_ASYNC: this suite
-'' exports it, and a build that takes its flags from the build line without it has them
-'' NOT RUN for the build.
+'' debugLongScanPasses() reads 1; the caches are dropped before it, so the card reads counted
+'' are at least the FAT's sector count from the boot record and under twice that; the free
+'' count it returns is held to the count of free cells of FAT1 read raw through the oracle. A
+'' scan asked for one pass and a quarter and 50 ms makes exactly 2, with at least two FATs'
+'' sectors less one read (the last sector of the first pass is still cached) and under three
+'' FATs' sectors, and returns the same free count. A pass takes as long as the card's FAT is
+'' long (seconds on a large card), so the second scan is made only when the first took no less
+'' than SCAN_PASS_MIN_MS (below it the fixed 50 ms would allow a third pass) and no more than
+'' SCAN_PASS_MAX_MS. These tests need SD_INCLUDE_ASYNC: this suite exports it, and a build that
+'' takes its flags from the build line without it has them NOT RUN for the build.
 ''
 '' THE BUSY HOLD (group 16). The write's busy wait is held for the time named, counted from its
 '' first poll: the write returns no sooner than that, still succeeds and lands, the hold is
@@ -158,15 +179,63 @@
 '' injection the sector-0 probe counts; setTestForceSpiCeilingFail() by CW_SPI_UNVALIDATED, which
 '' the exhausted ladder leaves on the card. Each is armed alone before a mount (the positive
 '' controls), then both are armed, cleared, and mounted: no injection is counted and the warning
-'' is not set. They run after the clean-up and the free-count check, with the driver unmounted
-'' and mounted again, because the unmounts that follow the injected failures leave FAT[1]
-'' marked and the mount after one may take the free count as unknown, so no group after them
-'' may depend on FSInfo.
+'' is not set. The probe's mount is its own test and runs on every card; the ceiling's and the
+'' cleared pair's follow it and are NOT RUN for a card that already had CW_SPI_UNVALIDATED when
+'' the suite mounted, because the ceiling hook's mark could not then be told from the card's own.
+'' They run after the clean-up and the free-count check, with the driver unmounted and mounted
+'' again, because the unmounts that follow the injected failures leave FAT[1] marked and the
+'' mount after one may take the free count as unknown, so no group after them may depend on
+'' FSInfo.
+''
+'' THE WINDOW HOOKS (group 18). Each is judged by what this cog counts or reads from outside the
+'' driver. testIdleGapMs() opens TF_IDLE_GAP, polled as a plain read of its address: the window
+'' opens within IDLE_WAKE_MS and 200 ms of the arming, lasts the time named (bounded below by the
+'' span between the last poll that read 0 and the first that read 0 again, above by the span
+'' between the first and last polls that read 1), opens once, and is not opened after a
+'' disarming by 0. testClkWritePauseMs() holds setDate() for the time named, counted on this
+'' cog; during the pause a helper cog reads the clock's day and second of the day (plain reads
+'' of the worker's state) as the new date while this cog is still inside setDate(), and its own
+'' getDate() returns only after the pause, as the new date; it pauses once and 0 disarms it. The
+'' clock's anchor is not readable without a request, so that it is not yet written is not shown.
+'' testAgeStopBeforeWrap() is shown on a setDate() that waits one whole counter wrap and a
+'' little over, behind a hold a helper cog posts: this cog stops publishing its wait's age
+'' 100 ms before the wrap, so the worker reads an age whose last sample, with its top bit set,
+'' came before the wrap while its own reading came after it, and counts the wrap the age does not
+'' show: debugDateWrapFixes() reads 1 and debugLastDateLag() one whole wrap and the clocks past it,
+'' as this cog counted them. A wait without the hook counts the wrap in the age and leaves
+'' debugDateWrapFixes() at 0, so the count of 1 is the hook's. It needs SD_INCLUDE_ASYNC for the
+'' hold, and takes one counter wrap and half a second (13.9 s at 320 MHz). testTbStaleStart()
+'' and testStartStale() are shown across one restart of the worker with both armed: start()'s
+'' reading 1 wrap behind and the worker's own 2 wraps behind, so the worker's raw upper long at
+'' its start (debugClockBase(), hi0) reads 2 below this cog's upper long, which names the first
+'' hook, and its upper long reads 1 below, the larger of the two readings, which names the
+'' second; a restart with nothing armed then reads this cog's upper long in both, which shows
+'' that each hook was spent. This cog's upper long is the true one (a cog of group 0 to 3). A
+'' lower-long rollover during the restart moves what is read, so the restart is made again, once,
+'' when this cog's upper long changed across it, and NOT RUN for the timing when it changes again.
+''
+'' WHAT clearTestErrors() RESETS, AND WHERE EACH RESET IS SHOWN. Shown here: the failing sector,
+'' the write and read counters and the failing write and read counts (group 5, 6), the cluster
+'' limit (group 7), the directory size limit (group 8), the receive expiry (group 12), the forced
+'' read and write errors, the stalled burst, the short clock, the busy timeout, the silent card,
+'' the forced R1, the forced data response, the card made unknown, the R1 lead and the preselect
+'' byte (group 13), the CMD13 report (group 13), the busy hold (group 16) and the two hooks
+'' armed before a mount (group 17). Each of those is shown to act armed alone before it is shown
+'' cleared, or names the test that shows it (the failing sector and the failing write count: the
+'' tests of groups 4 and 5). A card whose read CRC is not checked (CW_NO_DATA_CRC) shows no effect
+'' of the forced read error, as the hook documents. Armed by no test of this suite, so their reset
+'' is shown by the suites that use them (crc_validation, error_injection, multiblock, register and
+'' speed): the data response skip, the command-CRC and control R1 forgeries, the register CRC and
+'' R1 forgeries and the register CRC value, the high-speed mismatch, the write-stop reply, the
+'' CMD23 demotion, the CMD25 stop variants, the forced write sector, the bad FAT link, the cyclic
+'' chain, the free-chain FAT sector, the init ladder on any answer and the skipped card check. The
+'' tier-0 oracles getTestCmd12StopCount(), debugGetStatusChecksSkipped(),
+'' debugGetLastBusyMs() and debugGetLastBusyTimedOut() and the speed getters belong to those suites
+'' as well.
 ''
 '' NOT TESTED HERE, with where each clause is proven or why it is left:
 ''   - setTestFailSector() TF_READ on a multi-block (CMD18) read, where the named sector is the
-''     absolute one: SD_RT_multiblock_tests.spin2, mismatchThenStopFails() (the
-''     setTestFailSector(failLba, TF_READ) call, line 3558).
+''     absolute one: SD_RT_multiblock_tests.spin2, mismatchThenStopFails().
 ''   - setTestFailSector() TF_READ on a card flagged CW_NO_DATA_CRC (the arming overrides the
 ''     skipped validation): every TF_READ test of this suite is such a read, so on a card the
 ''     table marks CW_NO_DATA_CRC they are the proof, and on any other card the clause is not
@@ -197,7 +266,9 @@
 '' sends, and what it proves is that the card erased exactly that range and nothing around it.
 '' The value an erased byte reads as is the card's choice, named by the SCR's
 '' DATA_STAT_AFTER_ERASE (Physical Layer 9.10, 4.3.5). An erase that went past the range is seen
-'' only within PAD_SECTORS (8) sectors either side of it.
+'' only within PAD_SECTORS (8) sectors either side of it; the clusters of the whole block after the
+'' pads are required free too (as far as the data area goes), so an erase that ran further still
+'' lands in free clusters and harms no file, though it is not seen.
 ''
 '' THE CARD. Any FAT32 card with two FATs and a few megabytes free. The suite makes HKDIR and
 '' HKFULL in the root and removes them at the end; a run cut short leaves them, and the next run
@@ -341,7 +412,9 @@ CON
      READS_COUNTED   = 2                                ' raw reads made before it
 
      ' The card-facing hooks the residue test arms, one at a time and all together, and the checks it
-     ' makes: six after the clear with every hook armed (the effects of the clear on the counts and the
+     ' makes: thirteen showing that each arm acts before it is cleared (the nine hooks, the forced
+     ' read error, the forced write error, the sticky failing sector and the failing write count),
+     ' six after the clear with every hook armed (the effects of the clear on the counts and the
      ' transfers, and no recovery ladder run), then four for each hook alone (a plain read and a
      ' plain write succeed, no injection fires, no ladder runs). HOOK_CMD13 has a test of its own,
      ' because a card whose CMD13 is unreliable sends none after a transfer, so the hook cannot show
@@ -357,7 +430,7 @@ CON
      HOOK_PRESELECT  = 8                                ' setTestForcePreselect() on CMD17
      HOOK_CMD13      = 9                                ' debugForceCMD13Response(), in its own test
      HOOK_COUNT      = 9
-     RESIDUE_CHECKS  = 6 + 4 * HOOK_COUNT
+     RESIDUE_CHECKS  = 13 + 6 + 4 * HOOK_COUNT
      R1_FORGED       = $04                              ' illegal command, the R1 the forged CMD17 and CMD13 answers carry
      LEAD_FORGED     = $FE                              ' a leading byte with bit 7 set: no R1, off the grid
      PRESELECT_FORGED = $55                             ' a preselect byte that is neither $FF nor a busy
@@ -378,10 +451,11 @@ CON
      MOUNT_DEFAULT_SOD = 7 * 3_600                      ' the mount default's time of day: 07:00:00
      SECONDS_PER_HOUR = 3_600
 
-     ' The flags testFlagAddr() names: ids 0 .. 8, the first six reset by testFlagsClear(), the
-     ' last three windows the driver opens and closes itself
-     FLAG_IDS        = 9
-     FLAG_RESET_LAST = 5                                ' TF_ORPHAN_PAUSED, the last flag testFlagsClear() resets
+     ' The flags testFlagAddr() names: the driver's ids run from 0 (TF_CLOSE_SEEN) to TF_IDLE_HELD
+     ' with none missing, the first six reset by testFlagsClear(), the last three windows the
+     ' driver opens and closes itself
+     FLAG_IDS        = sd.TF_IDLE_HELD + 1
+     FLAG_RESET_LAST = sd.TF_ORPHAN_PAUSED              ' the last flag testFlagsClear() resets
      FLAG_UNKNOWN_ID = 99
 
      ' The clock and idle-worker tests
@@ -393,7 +467,28 @@ CON
      HOLD_SLACK_MS   = 200                              ' the answer comes within this after the hold
      SCAN_LIMIT_MS   = 180_000                          ' a scan of one pass ends within this: one pass of a very large card
      SCAN_PASS_MAX_MS = 4_000                           ' the second scan is made only when one pass took no longer
+     SCAN_PASS_MIN_MS = 100                             ' ... and no shorter: the request's 50 ms fixed share must stay under the second pass's own length
+     SCAN_EXTRA_MS   = 50                               ' what the second scan asks beyond a quarter more than one pass
      MS_PER_SECOND   = 1_000
+     BASE_READ_TRIES = 4                                ' debugClockBase() read in pairs until two agree, at most this many pairs
+
+     ' What a FAT32 volume and the specification fix, written here and not taken from the driver
+     EOC_MIN         = $0FFF_FFF8                       ' fatgen103: a cell at or above this ends a chain
+     ENTRIES_PER_SECTOR = 16                            ' 512-byte sector over 32-byte entries (fatgen103 p.22)
+
+     ' The window hooks (group 18)
+     GAP_HOLD_MS     = 300                              ' testIdleGapMs(): the window's length, under TEST_IDLE_HOLD_MAX_MS
+     GAP_POLL_SLACK  = 10_000                           ' clocks a poll loop's own turn may add to a measured span, 31 us at 320 MHz
+     CLK_PAUSE_MS    = 400                              ' testClkWritePauseMs()
+     CLK_PROBE_MS    = 150                              ' the helper reads the clock this long after the call to setDate()
+     DAY_2031_07_04  = 18812                            ' 2030-06-15 is 18428, a year later is 365 more, then 19 days to July 4
+     SOD_083015      = 8 * 3_600 + 30 * 60 + 15         ' 08:30:15
+     AGE_AFTER_WRAP_MS = 500                            ' testAgeStopBeforeWrap(): the hold ends this long after the wait's wrap
+     AGE_WINDOW_DIV  = 10                               ' ... and the age is last published a tenth of a second before it
+     AGE_SLACK_MS    = 50                               ' the worker's lag and this cog's count of the call agree within this
+     STALE_START_WRAPS = 1                              ' start()'s reading behind
+     STALE_WORKER_WRAPS = 2                             ' the worker's own reading behind, and the upper long needed before the restart
+     RESTART_TRIES   = 2                                ' a restart made again once when a rollover fell inside it
      BUSY_HOLD_MS    = 400                              ' setTestBusyHold(), under the write ceiling (1 s)
      FAR_SECTOR      = $0FFF_FF00                       ' past the end of any card in the catalog (128 GB): an erase is refused before it is sent
 
@@ -438,10 +533,12 @@ CON { suite declaration }
   ' (27 to 34), setTestMaxDirEntries() (35 to 39), debugFreeLostCluster() (40 to 44),
   ' debugEraseBlock() (45 to 47), the CMD13 capture offset (48 to 50), the receive expiry (51 to
   ' 53), the read failure's counters and the clearing of the hooks (54 to 57: a sticky TF_READ
-  ' arming's counters, a one-shot one's retry, what clearTestErrors() leaves armed, and the CMD13
-  ' hook's own probe), the clean-up (58, 59), the clock (60 to 64), the idle worker (65 to 68),
-  ' the busy hold (69, 70), the driver unmounted and the hooks armed before a mount (71, 72), the
-  ' FAT[1] write-back (73) and the closing test (74).
+  ' arming's counters, a one-shot one's retry, what clearTestErrors() leaves armed after each
+  ' hook is shown to act, and the CMD13 hook's own probe), the clean-up (58, 59), the clock (60
+  ' to 64), the idle worker (65 to 68), the busy hold (69, 70), the driver unmounted and the hooks
+  ' armed before a mount (71 to 73), the window hooks (74 to 77: the idle gap, the clock write
+  ' pause, the wrap age and the stale starts), the FAT[1] write-back (78) and the closing test
+  ' (79).
   '
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, counted group by
   ' group (tests 3 to 5: 6 + 5 + 5 = 16):
@@ -449,25 +546,29 @@ CON { suite declaration }
   '   13 to 18  11 + 9 + 6 + 6 + 6 + 6       = 44
   '   19 to 23  14 + 6 + 6 + 9 + 6           = 41
   '   24 to 26  7 + 3 + 6                    = 16
-  '   27 to 34  4 + 5 + 2 + 5 + 2 + 3 + 6 + 4 = 31
+  '   27 to 34  4 + 5 + 2 + 5 + 2 + 6 + 6 + 4 = 34
   '   35 to 37  6 + 6 + 4                    = 16
   '   40 to 44  3 + 6 + 2 + 4 + 7            = 22
   '   51 to 53  6 + 4 + 9                    = 19
-  '   54 to 56  4 + 3 + (6 + 4 * 9 = 42)     = 49
-  '   60 to 65  14 + 9 + 12 + 7 + 3 + 3      = 48
+  '   54 to 56  4 + 3 + (6 + 4 * 9 + 13 = 55) = 62
+  '   60 to 65  14 + 15 + 12 + 7 + 3 + 3     = 54
   '   69, 70    9 + 2                        = 11
-  '   71        4
-  '   74        2
-  ' and 16 + 35 + 44 + 41 + 16 + 31 + 16 + 22 + 19 + 49 + 48 + 11 + 4 + 2 = 354. A test that
-  ' follows an earlier one and cannot run when that one failed is not listed: it scores one
-  ' failing check naming what is missing (requirePrior()), so the failure is counted where it
-  ' happened. A build without SD_INCLUDE_ASYNC changes no number: the three tests that need it
-  ' are listed. The numbers are a count of the source. EXPECT_ASSERTS and EXPECT_BARE are the
-  ' single scores of those tests, to utils.declareScores(): four assertions, in the worker's cog test (1), the oracle's self-check
-  ' (2), the clean-up removal (58) and the FAT[1] write-back (73); the suite makes no bare
-  ' recordPass() or recordFail() call.
-  EXPECT_TESTS         = 74
-  EXPECT_FIXED_CHECKS  = 354
+  '   71, 72    4 + 2                        = 6
+  '   74, 75    6 + 11                       = 17
+  '   79        2
+  ' and 16 + 35 + 44 + 41 + 16 + 34 + 16 + 22 + 19 + 62 + 54 + 11 + 6 + 17 + 2 = 395. Test 56's
+  ' 55 are 6 after the clear with every hook armed, 4 for each of the nine hooks alone and cleared,
+  ' and 13 showing that each of the thirteen arms acts (the nine hooks, the forced read and
+  ' write errors, and the two arms whose own tests are the control). A test that follows an earlier
+  ' one and cannot run when that one failed is not listed: it scores one failing check naming
+  ' what is missing (requirePrior()), so the failure is counted where it happened. A build without
+  ' SD_INCLUDE_ASYNC changes no number: the four tests that need it (66, 67, 68, 76) are listed.
+  ' The numbers are a count of the source. EXPECT_ASSERTS and EXPECT_BARE are the single scores of
+  ' those tests, to utils.declareScores(): four assertions, in the worker's cog test (1), the
+  ' oracle's self-check (2), the clean-up removal (58) and the FAT[1] write-back (78); the suite
+  ' makes no bare recordPass() or recordFail() call.
+  EXPECT_TESTS         = 79
+  EXPECT_FIXED_CHECKS  = 395
   EXPECT_ASSERTS       = 4
   EXPECT_BARE          = 0
 
@@ -479,18 +580,22 @@ DAT { suite declaration }
 '   38  A create into HKFULL's last slot grows it into a third cluster (a cluster to fill raw and
 '       a free one after it; 4 checks): volume
 '   39  The boundary of the directory size limit (the same, a third cluster to fill; 8 checks): volume
-'   45 to 47  debugEraseBlock() (an erase range and its neighbours inside free clusters near the
-'             top of the volume; 5, 2 and 5 checks): volume
+'   45 to 47  debugEraseBlock() (an erase range, its neighbours and the block after them inside free
+'             clusters near the top of the volume; 5, 2 and 5 checks): volume
 '   48 to 50  The CMD13 capture offset (a card whose CMD13 was found reliable at mount, with R1 below
-'             the capture's last byte, at the same place on two reads; 5, 6 and 5 checks): card-state
-'   57  The CMD13 hook's probe (a card whose CMD13 was found reliable at mount; 5 checks): card-state
+'             the capture's last byte, at the same place on two reads; 5, 6 and 6 checks): card-state
+'   57  The CMD13 hook's probe (a card whose CMD13 was found reliable at mount; 8 checks): card-state
 '   59  FSInfo's free count after the clean-up (a count known before the suite made anything; 2): volume
-'   66, 67  startTestHold() and startTestLongScan() (a build with SD_INCLUDE_ASYNC; 8 and 5 checks): build
-'   68  The scan of more than one pass (a build with SD_INCLUDE_ASYNC; a first pass that took no more than
-'       SCAN_PASS_MAX_MS; 5 checks): build, or volume
-'   72  The hooks armed before a mount (a card with CW_SPI_UNVALIDATED clear at the suite's mount; 7 checks): card-state
+'   66, 67  startTestHold() and startTestLongScan() (a build with SD_INCLUDE_ASYNC; 8 and 6 checks): build
+'   68  The scan of more than one pass (a build with SD_INCLUDE_ASYNC; a first pass that took no less than
+'       SCAN_PASS_MIN_MS and no more than SCAN_PASS_MAX_MS; 6 checks): build, or volume
+'   73  The ceiling hook and the cleared pair before a mount (a card with CW_SPI_UNVALIDATED clear at the
+'       suite's mount; 5 checks): card-state
+'   76  The wrap age (a build with SD_INCLUDE_ASYNC for the hold; 6 checks): build
+'   77  The stale starts (a counter's upper long that holds still across a restart of the worker, in
+'       one of two tries; 6 checks): timing
                 ALIGNL
-cardDependentTests LONG 38 + utils.NEEDS_VOLUME, 39 + utils.NEEDS_VOLUME, 45 + utils.NEEDS_VOLUME, 46 + utils.NEEDS_VOLUME, 47 + utils.NEEDS_VOLUME, 48 + utils.NEEDS_CARD_STATE, 49 + utils.NEEDS_CARD_STATE, 50 + utils.NEEDS_CARD_STATE, 57 + utils.NEEDS_CARD_STATE, 59 + utils.NEEDS_VOLUME, 66 + utils.NEEDS_BUILD, 67 + utils.NEEDS_BUILD, 68 + utils.NEEDS_BUILD + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 72 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 38 + utils.NEEDS_VOLUME, 39 + utils.NEEDS_VOLUME, 45 + utils.NEEDS_VOLUME, 46 + utils.NEEDS_VOLUME, 47 + utils.NEEDS_VOLUME, 48 + utils.NEEDS_CARD_STATE, 49 + utils.NEEDS_CARD_STATE, 50 + utils.NEEDS_CARD_STATE, 57 + utils.NEEDS_CARD_STATE, 59 + utils.NEEDS_VOLUME, 66 + utils.NEEDS_BUILD, 67 + utils.NEEDS_BUILD, 68 + utils.NEEDS_BUILD + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 73 + utils.NEEDS_CARD_STATE, 76 + utils.NEEDS_BUILD, 77 + utils.NEEDS_TIMING, 0
 
 DAT { suite cog }
 
@@ -508,6 +613,24 @@ DAT { helper cog }
     helperDirSec    LONG    0                               ' debugGetDirSec() as the helper read it in HKDIR
     helperBack      LONG    0                               ' the helper's changeDirectory(/) status
 
+    ' The clock-write pause test's helper (group 18): it reads the clock during setDate()'s pause
+    clkGo           LONG    0                               ' set by the suite just before its setDate()
+    clkSuiteDone    LONG    0                               ' set by the suite when its setDate() has returned
+    clkSeenDone     LONG    0                               ' clkSuiteDone as the helper read it with the anchor
+    clkAnchorDay    LONG    0                               ' debugClockAnchor()'s day, read during the pause
+    clkAnchorSod    LONG    0                               ' ... and its second of the day
+    clkAnswerCt     LONG    0                               ' the helper's count when its getDate() returned
+    clkYear         LONG    0                               ' that getDate()'s date
+    clkMonth        LONG    0
+    clkDay          LONG    0
+    clkHour         LONG    0
+    clkMinute       LONG    0
+
+    ' The wrap age test's holder (group 18): it posts the hold the suite's setDate() waits behind
+    ageHoldMs       LONG    0                               ' the hold's length, set by the suite before the holder starts
+    ageHoldStatus   LONG    0                               ' startTestHold()'s status
+    ageHoldResult   LONG    -1                              ' getResult() of the hold, -1 until collected
+
 DAT { buffers }
 
     ckWork          LONG    0[CK_WORK_LONGS]                ' the oracle self-check's scratch
@@ -524,6 +647,8 @@ DAT { buffers }
     cidBuf_guard    BYTE    0[16]
     preCap         BYTE    0[8]                            ' getLastCMD13PreCapture() writes 7
     cmd13Cap        BYTE    0[CMD13_CAP_BYTES]              ' getLastCMD13Capture() writes 8
+    serviceBuf      LONG    0[sd.SERVICE_LOG_LEN]           ' debugServiceLog() writes up to this many cog ids
+    lockBuf         LONG    0[sd.LOCK_LOG_LEN * 4]          ' debugLockLog() writes up to this many entries of four longs
 
 DAT { names }
 
@@ -548,6 +673,8 @@ DAT { names }
     sfnHkg          BYTE    "HKG     BIN"
     hklName         BYTE    "HKL.BIN", 0
     sfnHkl          BYTE    "HKL     BIN"
+    hkmName         BYTE    "HKM.BIN", 0
+    sfnHkm          BYTE    "HKM     BIN"
     hkpName         BYTE    "HKP.BIN", 0
     sfnHkp          BYTE    "HKP     BIN"
     hkqName         BYTE    "HKQ.BIN", 0
@@ -572,7 +699,15 @@ DAT { names }
 
 DAT { titles used twice }
 
-' The three CMD13 capture tests are opened by the test and, on a card that cannot run them, by the NOT RUN
+' A test opened by its body and, when it cannot run, by its NOT RUN path takes one title from here, so
+' the two cannot differ. The erase tests, the hold and the two scans:
+titleErase1     BYTE    "debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names", 0
+titleErase2     BYTE    "Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)", 0
+titleErase3     BYTE    "After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased", 0
+titleHold       BYTE    "startTestHold() queues an async hold: this cog's other calls are refused until it is collected, the answer comes after the hold's length and within the slack, and a hold of 0 ms is answered at once", 0
+titleScanOnce   BYTE    "startTestLongScan(0) makes exactly one pass of the whole FAT: debugLongScanPasses() reads 1, the card reads counted are the FAT's sectors and fewer than twice that, and the free count is the raw count of FAT1's free cells", 0
+titleScanTwice  BYTE    "A scan asked for a quarter more than one pass and 50 ms makes exactly two: debugLongScanPasses() reads 2, the card reads counted are about two FATs' sectors, and the free count is the raw count again", 0
+titleAgeStop    BYTE    "testAgeStopBeforeWrap() makes the worker count a wrap the stopped age does not show: setDate() behind a hold of one wrap and a little over reads debugDateWrapFixes() 1 and debugLastDateLag() one wrap and the clocks this cog counted", 0
 titleCmd13Last  BYTE    "With the CMD13 capture offset at 8 minus R1's unarmed position, a raw read's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the read succeeds", 0
 titleCmd13Past  BYTE    "With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the read succeeds, and the next read is unarmed", 0
 titleCmd13Clamp BYTE    "The offset is held to 0..8: 100 puts R1 past the capture as 8 does, and 0 and a negative value disarm the hook, so the next read's R1 is where the unarmed read found it", 0
@@ -589,7 +724,9 @@ DAT { state shared between the groups }
     bForeign        LONG    FALSE                           ' removeFixtures() found a root HKDIR or HKFULL holding an entry this suite did not make, and left it alone
     bScanned        LONG    FALSE                           ' the one-pass scan completed and left a count
     scanPassMs      LONG    0                               ' how long that pass took, by this cog's count
-    scanFreeCount   LONG    0                               ' the free count it returned
+    scanRawFree     LONG    -1                              ' FAT1's free cells counted raw through the oracle before the scans, -1 when not read
+    bStickyBothHeld LONG    FALSE                           ' the sticky TF_BOTH test showed a write refused and a read failed
+    bWriteAfterHeld LONG    FALSE                           ' the setTestFailWriteAfter(1) test showed the single write refused
 
     ' The lost cluster's FAT sector in each FAT, and the high bits its cell held before the plant
     lostFatSec      LONG    0[2]
@@ -612,13 +749,15 @@ PUB go() | suiteCog
     utils.declareListedChecks(47, 5, 5, 0, 0)              ' the second erase and its probe
     utils.declareListedChecks(48, 5, 5, 0, 0)              ' the CMD13 capture offset with R1 last
     utils.declareListedChecks(49, 6, 6, 0, 0)              ' and one byte further
-    utils.declareListedChecks(50, 5, 5, 0, 0)              ' the offset held to 0..8
-    utils.declareListedChecks(57, 5, 5, 0, 0)              ' the CMD13 hook's positive control and its probe
+    utils.declareListedChecks(50, 6, 6, 0, 0)              ' the offset held to 0..8
+    utils.declareListedChecks(57, 8, 8, 0, 0)              ' the CMD13 hook's positive control and its probe
     utils.declareListedChecks(59, 2, 2, 0, 0)              ' FSInfo's free count after the clean-up
     utils.declareListedChecks(66, 8, 8, 0, 0)              ' startTestHold()
-    utils.declareListedChecks(67, 5, 5, 0, 0)              ' startTestLongScan(0): one pass
-    utils.declareListedChecks(68, 5, 5, 0, 0)              ' and a scan of two passes
-    utils.declareListedChecks(72, 7, 7, 0, 0)              ' the hooks armed before a mount
+    utils.declareListedChecks(67, 6, 6, 0, 0)              ' startTestLongScan(0): one pass
+    utils.declareListedChecks(68, 6, 6, 0, 0)              ' and a scan of two passes
+    utils.declareListedChecks(73, 5, 5, 0, 0)              ' the ceiling hook, and both hooks cleared, before a mount
+    utils.declareListedChecks(76, 6, 6, 0, 0)              ' the wrap age
+    utils.declareListedChecks(77, 6, 6, 0, 0)              ' the stale starts
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -730,6 +869,7 @@ PRI runTests() | status, cardIdx
     idleWorkerGroup()
     busyHoldGroup()
     beforeMountGroup()
+    windowHookGroup()
 
 PRI oracleReady() : bReady | mask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
@@ -1263,6 +1403,7 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
         utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH)
         status := sd.writeSectorRaw(scratchSec, @ioBuf)
         status2 := sd.readSectorRaw(scratchSec, @refBuf)
+        bStickyBothHeld := status == sd.E_WRITE_REJECTED AND status2 == sd.E_CRC_ERROR
         utils.evaluateSubValue(status, @"write of the armed sector", sd.E_WRITE_REJECTED)
         utils.evaluateSubValue(status2, @"read of the armed sector", sd.E_CRC_ERROR)
         utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired: the write, and every attempt of the read", 1 + sd.MAX_READ_CRC_RETRIES)
@@ -1436,6 +1577,7 @@ PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, count
     status2 := sd.writeSectorRaw(scratchSec, @ioBuf)
     countEnd := sd.getTestWriteCallCount()
     sd.setTestFailWriteAfter(0)
+    bWriteAfterHeld := status2 == sd.E_WRITE_REJECTED
     utils.evaluateSubValue(status, @"writeSectorsRaw() of both scratch sectors", sd.SUCCESS)
     utils.evaluateSubValue(count1, @"count after it", 0)
     utils.evaluateSubValue(status2, @"the single-block write after it", sd.E_WRITE_REJECTED)
@@ -1599,18 +1741,20 @@ PRI failReadAfterGroup() | status, status2, status3, errBefore, count0, countEnd
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, fourthFree, written, clus, writes, written2, writes2, bFirst, bNext, bHkf
+PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, fourthFree, fifthFree, written, clus, writes, written2, writes2, bFirst, bNext, bHkf
 ' setTestMaxClusters(), on 1-byte files made in HKDIR: each file's first write allocates its
 ' first cluster. The allocator takes the lowest free cluster below the limit, wrapping to
 ' cluster 2 when it starts above it, so with the limit one past the lowest free cluster that
 ' cluster is the only one it can take. After an allocation lands, the next one starts after it.
-' The limit only lowers the bound: one above the volume's last cluster changes nothing.
+' The limit only lowers the bound: a limit above the volume's last cluster changes nothing, one
+' just above it (the last cluster plus 2) and one far above it alike.
 '
 ' @local status - A call's status
 ' @local firstFree - The volume's lowest free cluster (FAT1, raw)
 ' @local nextFree - The next one above it
 ' @local thirdFree - The next one above that
 ' @local fourthFree - The next one above that, found after the third was taken
+' @local fifthFree - The next one above that, found after the fourth was taken
 ' @local bHkf - The allocation under the cleared limit took the third free cluster
 ' @local written - writeHandle()'s answer
 ' @local clus - The file's first cluster from its entry (raw)
@@ -1643,8 +1787,8 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, fourthFree, wri
     bFirst := written == 1 AND clus == firstFree
     utils.evaluateSubValue(written, @"1-byte write of HKA.BIN", 1)
     utils.evaluateSubValue(clus, @"HKA.BIN's first cluster", firstFree)
-    utils.evaluateSubValueHex(cellLow(0, firstFree), @"FAT1 cell", sd.FAT32_EOC_MARK)
-    utils.evaluateSubValueHex(cellLow(1, firstFree), @"FAT2 cell", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(isEoc(cellLow(0, firstFree)), @"FAT1 cell ends the chain", TRUE)
+    utils.evaluateSubBool(isEoc(cellLow(1, firstFree)), @"FAT2 cell ends the chain", TRUE)
     utils.showSubTestResults()
 
     utils.startTest(@"With that limit still set, the next allocation is refused with E_DISK_FULL, makes no card write, and leaves the next free cluster free (raw)")
@@ -1697,9 +1841,9 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, fourthFree, wri
         utils.evaluateSubValue(clus, @"HKF.BIN's first cluster", thirdFree)
         utils.showSubTestResults()
 
-    utils.startTest(@"A limit far above the volume changes nothing: under setTestMaxClusters($7FFF_FFFF) the allocation takes the lowest free cluster, a data cluster of the volume")
+    utils.startTest(@"A limit above the volume changes nothing: under setTestMaxClusters($7FFF_FFFF), and then under the volume's last cluster plus 2, the allocation takes the lowest free cluster above the last one taken, a data cluster of the volume")
     if requirePrior(bHkf, @"the allocation under the cleared limit did not take the third free cluster, so where the next one starts is not known")
-        utils.setCheckCountPerTest(3)
+        utils.setCheckCountPerTest(6)
         sd.sync()
         fourthFree, status := map.findFreeCluster(thirdFree + 1, map.lastCluster(), FALSE)
         if status <> sd.SUCCESS
@@ -1709,6 +1853,18 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, fourthFree, wri
         sd.setTestMaxClusters(0)
         utils.evaluateSubValue(written, @"1-byte write of HKG.BIN", 1)
         utils.evaluateSubValue(clus, @"HKG.BIN's first cluster: the lowest free one above HKF.BIN's (FAT1, raw)", fourthFree)
+        utils.evaluateSubBool(map.isDataCluster(clus), @"it is a data cluster of the volume", TRUE)
+        sd.sync()
+        fifthFree := -1
+        if fourthFree > 0
+            fifthFree, status := map.findFreeCluster(fourthFree + 1, map.lastCluster(), FALSE)
+            if status <> sd.SUCCESS
+                fifthFree := -1                 ' none above HKG.BIN's: the cluster check below fails, naming it
+        sd.setTestMaxClusters(map.lastCluster() + 2)
+        written, clus := writeNewFile(@hkmName, @sfnHkm)
+        sd.setTestMaxClusters(0)
+        utils.evaluateSubValue(written, @"1-byte write of HKM.BIN under a limit just above the volume", 1)
+        utils.evaluateSubValue(clus, @"HKM.BIN's first cluster: the lowest free one above HKG.BIN's (FAT1, raw)", fifthFree)
         utils.evaluateSubBool(map.isDataCluster(clus), @"it is a data cluster of the volume", TRUE)
         utils.showSubTestResults()
 
@@ -1752,7 +1908,7 @@ PRI maxClustersExtension() | handle, spc, sectorIdx, firstClus, written, writes,
             bFilled := sd.syncHandle(handle) == sd.SUCCESS
         if bFilled
             firstClus := entryClusterIn(hkDirClus, @sfnHkx)
-            bFilled := map.isDataCluster(firstClus) AND cellLow(0, firstClus) == sd.FAT32_EOC_MARK AND cellLow(1, firstClus) == sd.FAT32_EOC_MARK
+            bFilled := map.isDataCluster(firstClus) AND isEoc(cellLow(0, firstClus)) AND isEoc(cellLow(1, firstClus))
     ifnot utils.requireSetup(bFilled, @"SETUP: HKX.BIN holds exactly one cluster of bytes, synced, and its cluster ends its chain in both FATs (raw)")
         closeIfOpen(handle)
         return
@@ -1769,13 +1925,13 @@ PRI maxClustersExtension() | handle, spc, sectorIdx, firstClus, written, writes,
     written2 := sd.writeHandle(handle, @ioBuf, 1)
     writes2 := sd.getTestWriteCallCount()
     sd.setTestMaxClusters(0)
-    bRefused := written == sd.E_DISK_FULL AND writes == 0 AND written2 == sd.E_DISK_FULL AND writes2 == 0 AND cellLow(0, firstClus) == sd.FAT32_EOC_MARK AND cellLow(1, firstClus) == sd.FAT32_EOC_MARK
+    bRefused := written == sd.E_DISK_FULL AND writes == 0 AND written2 == sd.E_DISK_FULL AND writes2 == 0 AND isEoc(cellLow(0, firstClus)) AND isEoc(cellLow(1, firstClus))
     utils.evaluateSubValue(written, @"extending write under setTestMaxClusters(ROOT_CLUSTER)", sd.E_DISK_FULL)
     utils.evaluateSubValue(writes, @"card writes during it", 0)
     utils.evaluateSubValue(written2, @"extending write under setTestMaxClusters(1)", sd.E_DISK_FULL)
     utils.evaluateSubValue(writes2, @"card writes during it", 0)
-    utils.evaluateSubValueHex(cellLow(0, firstClus), @"FAT1 cell of HKX.BIN's cluster: still end of chain", sd.FAT32_EOC_MARK)
-    utils.evaluateSubValueHex(cellLow(1, firstClus), @"FAT2 cell of HKX.BIN's cluster: still end of chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(isEoc(cellLow(0, firstClus)), @"FAT1 cell of HKX.BIN's cluster: still end of chain", TRUE)
+    utils.evaluateSubBool(isEoc(cellLow(1, firstClus)), @"FAT2 cell of HKX.BIN's cluster: still end of chain", TRUE)
     utils.showSubTestResults()
 
     utils.startTest(@"With the limit lifted, the write that was refused extends the chain by one cluster, linked from HKX.BIN's first in both FATs (raw)")
@@ -1847,15 +2003,15 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fo
 
     utils.startTest(@"With the limit at one cluster's entries, a create takes HKFULL's last slot without growing it, and the next create is refused with E_DIR_FULL (raw)")
     utils.setCheckCountPerTest(6)
-    sd.setTestMaxDirEntries(spc * sd.DIR_ENTRIES_PER_SECTOR)
+    sd.setTestMaxDirEntries(spc * ENTRIES_PER_SECTOR)
     handle := sd.createFileNew(@hkLastName)
     closeIfOpen(handle)
     utils.evaluateSubBool(handle >= 0, @"createFileNew(HKLAST.TXT)", TRUE)
     bLastTaken := slotNamed(dirSec + spc - 1, LAST_SLOT_OFS, @sfnHkLast)
     utils.evaluateSubBool(bLastTaken, @"its entry is the cluster's last slot (raw)", TRUE)
     cell := cellLow(0, dirClus)
-    bLastTaken := bLastTaken AND cell +>= sd.FAT32_EOC_MIN AND cell +<= CELL_MASK
-    utils.evaluateSubBool(cell +>= sd.FAT32_EOC_MIN AND cell +<= CELL_MASK, @"HKFULL's chain still ends at its first cluster (FAT1, raw)", TRUE)
+    bLastTaken := bLastTaken AND isEoc(cell)
+    utils.evaluateSubBool(isEoc(cell), @"HKFULL's chain still ends at its first cluster (FAT1, raw)", TRUE)
     utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the cluster a growth would take", 0)
     utils.evaluateSubValueHex(cellLow(1, growClus), @"FAT2 cell of the cluster a growth would take", 0)
     handle := sd.createFileNew(@hkNextName)
@@ -1889,7 +2045,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fo
             utils.evaluateSubBool(slotNamed(dirSec + spc - 1, LAST_SLOT_OFS, @sfnHkNext), @"its entry is the first cluster's last slot (raw)", TRUE)
             utils.evaluateSubValueHex(cellLow(0, dirClus), @"FAT1 cell of HKFULL's first cluster", growClus)
             utils.evaluateSubValueHex(cellLow(1, dirClus), @"FAT2 cell of HKFULL's first cluster", growClus)
-            utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the new cluster: end of chain", sd.FAT32_EOC_MARK)
+            utils.evaluateSubBool(isEoc(cellLow(0, growClus)), @"FAT1 cell of the new cluster: end of chain", TRUE)
             utils.evaluateSubBool(zeroStatus == sd.SUCCESS AND first == -1, @"the new cluster, whose first and last sectors held this run's pattern before the create, is zeroed (raw)", TRUE)
             utils.showSubTestResults()
 
@@ -1898,7 +2054,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fo
     utils.startTest(@"A directory already larger than the limit stays as it is: with the limit at one cluster's entries, a create into HKFULL's second cluster succeeds, lands there, and leaves the chain as it was")
     if requirePrior(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
         utils.setCheckCountPerTest(4)
-        sd.setTestMaxDirEntries(spc * sd.DIR_ENTRIES_PER_SECTOR)
+        sd.setTestMaxDirEntries(spc * ENTRIES_PER_SECTOR)
         handle := sd.createFileNew(@hkLastName)
         closeIfOpen(handle)
         sd.setTestMaxDirEntries(0)
@@ -1908,7 +2064,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fo
             bLanded := entSec +>= map.clusterSector(growClus) AND entSec +< map.clusterSector(growClus) + spc
         utils.evaluateSubBool(handle >= 0, @"createFileNew(HKLAST.TXT)", TRUE)
         utils.evaluateSubBool(bLanded, @"its entry is in HKFULL's second cluster (raw)", TRUE)
-        utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the second cluster: still end of chain", sd.FAT32_EOC_MARK)
+        utils.evaluateSubBool(isEoc(cellLow(0, growClus)), @"FAT1 cell of the second cluster: still end of chain", TRUE)
         utils.evaluateSubValue(sd.deleteFile(@hkLastName), @"deleteFile(HKLAST.TXT) puts the slot back", sd.SUCCESS)
         utils.showSubTestResults()
         sd.setTestInvalidateCaches()                        ' the raw fill below must not meet a tag this test left on the second cluster
@@ -1935,7 +2091,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, fo
         if requirePrior(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
             if notRunUnlessFor(bRoom, utils.NEEDS_VOLUME, @"cluster_free_after_the_second", @"no cluster is free after HKFULL's second cluster")
                 utils.setCheckCountPerTest(4)
-                sd.setTestMaxDirEntries(spc * sd.DIR_ENTRIES_PER_SECTOR)
+                sd.setTestMaxDirEntries(spc * ENTRIES_PER_SECTOR)
                 sd.clearTestErrors()
                 handle := sd.createFileNew(@hkMoreName)
                 closeIfOpen(handle)
@@ -1990,13 +2146,13 @@ PRI maxDirEntriesBoundary(thirdClus, fourthClus, spc) | handle, handle2, writes,
 ' @local bGrownEnd - The create at exactly the size grew the directory
 
     utils.setCheckCountPerTest(8)
-    sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR - 1)
+    sd.setTestMaxDirEntries(4 * spc * ENTRIES_PER_SECTOR - 1)
     handle := sd.createFileNew(@hkLastName)
     closeIfOpen(handle)
-    bKept := handle >= 0 AND slotNamed(map.clusterSector(thirdClus) + spc - 1, LAST_SLOT_OFS, @sfnHkLast) AND cellLow(0, thirdClus) +>= sd.FAT32_EOC_MIN
+    bKept := handle >= 0 AND slotNamed(map.clusterSector(thirdClus) + spc - 1, LAST_SLOT_OFS, @sfnHkLast) AND isEoc(cellLow(0, thirdClus))
     utils.evaluateSubBool(handle >= 0, @"createFileNew(HKLAST.TXT) one entry below the size a growth would reach", TRUE)
     utils.evaluateSubBool(slotNamed(map.clusterSector(thirdClus) + spc - 1, LAST_SLOT_OFS, @sfnHkLast), @"its entry is the third cluster's last slot (raw)", TRUE)
-    utils.evaluateSubBool(cellLow(0, thirdClus) +>= sd.FAT32_EOC_MIN, @"HKFULL's chain still ends at its third cluster (FAT1, raw)", TRUE)
+    utils.evaluateSubBool(isEoc(cellLow(0, thirdClus)), @"HKFULL's chain still ends at its third cluster (FAT1, raw)", TRUE)
     sd.setTestFailWriteAfter(0)
     subStatus := sd.newDirectory(@hkSubName)
     writes := sd.getTestWriteCallCount()
@@ -2009,7 +2165,7 @@ PRI maxDirEntriesBoundary(thirdClus, fourthClus, spc) | handle, handle2, writes,
     bGrownEnd := FALSE
     if bKept                                                ' two ifs: Spin2's AND evaluates both sides, and the delete must not run unless the entry was kept
         if sd.deleteFile(@hkLastName) == sd.SUCCESS
-            sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR)
+            sd.setTestMaxDirEntries(4 * spc * ENTRIES_PER_SECTOR)
             handle2 := sd.createFileNew(@hkLastName)
             closeIfOpen(handle2)
             bGrownEnd := handle2 >= 0 AND cellLow(0, thirdClus) == fourthClus AND cellLow(1, thirdClus) == fourthClus
@@ -2076,7 +2232,7 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
     if bOk
         bOk := sd.deleteFile(@hklName) == sd.SUCCESS
     if bOk
-        bOk := cellLow(0, lost) == sd.FAT32_EOC_MARK AND cellLow(1, lost) == sd.FAT32_EOC_MARK
+        bOk := isEoc(cellLow(0, lost)) AND isEoc(cellLow(1, lost))
     if bOk
         bOk := plantNibble(lost)
     if bOk
@@ -2211,15 +2367,15 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     ifnot utils.requireSetup(blockStart <> BLOCK_READ_FAILED, @"SETUP: the FAT sectors the erase range is chosen from read raw")
         return
     if blockStart == BLOCK_NONE
-        utils.startTest(@"debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names")
+        utils.startTest(@titleErase1)
         utils.notePremiseFor(utils.NEEDS_VOLUME, @"erase_range_start", blockStart)
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
-        utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range, its neighbours and the block after them lie inside free clusters near the top of the volume")
+        utils.startTest(@titleErase2)
         utils.notePremiseFor(utils.NEEDS_VOLUME, @"erase_range_start", blockStart)
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
-        utils.startTest(@"After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased")
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range, its neighbours and the block after them lie inside free clusters near the top of the volume")
+        utils.startTest(@titleErase3)
         utils.notePremiseFor(utils.NEEDS_VOLUME, @"erase_range_start", blockStart)
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range and its neighbours lie inside free clusters near the top of the volume")
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"no erase range, its neighbours and the block after them lie inside free clusters near the top of the volume")
         return
 
     seedSec := blockStart + eraseSectors / 2
@@ -2234,11 +2390,11 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     ifnot utils.requireSetup(bOk, @"SETUP: the range's first and last sectors, two in each quarter of it and its middle one, and the sectors around the range, hold this run's pattern (raw)")
         return
 
-    utils.startTest(@"debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names")
+    utils.startTest(@titleErase1)
     utils.setCheckCountPerTest(5)
     bErased := eraseAndProbe(blockStart, seedSec, erasedByte)
 
-    utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
+    utils.startTest(@titleErase2)
     if requirePrior(bErased, @"the erase did not return SUCCESS")
         utils.setCheckCountPerTest(2)
         nBad := 0
@@ -2258,7 +2414,7 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     ifnot utils.requireSetup(seedSector(seedSec, POS_ERASE_2), @"SETUP: the seeded sector seeded again (raw)")
         return
 
-    utils.startTest(@"After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased")
+    utils.startTest(@titleErase3)
     utils.setCheckCountPerTest(5)
     eraseAndProbe(blockStart, seedSec, erasedByte)
 
@@ -2300,7 +2456,7 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte) : bErased | status, r2, bIdle
     utils.evaluateSubBool(bValue, @"every byte is the erased value the SCR names", TRUE)
     utils.showSubTestResults()
 
-PRI cmd13OffsetGroup() | status, status2, status3, nBase, nStable, nArmed, nAfter, bBase, bLeadIdle, bNoR1, nClamp, nZero, nNegative, bAllIdle
+PRI cmd13OffsetGroup() | status, status2, status3, statusThree, nBase, nStable, nArmed, nAfter, nThree, bBase, bLeadIdle, bNoR1, nClamp, nZero, nNegative, bAllIdle
 ' setTestCmd13CaptureOffset() on the CMD13 that a raw read of the root's first sector sends.
 ' Two unarmed reads first find where R1 falls in the capture on this card; the position is taken
 ' as fixed when they agree and it is below 8 (an offset of 0 disarms the hook). The offset that
@@ -2315,6 +2471,8 @@ PRI cmd13OffsetGroup() | status, status2, status3, nBase, nStable, nArmed, nAfte
 ' @local nStable - The same from a second unarmed read
 ' @local nArmed - Bytes captured through R1 by an armed read
 ' @local nAfter - Bytes captured through R1 by the read after the arming was spent
+' @local statusThree - The status of a read armed with 3
+' @local nThree - Bytes captured through R1 by that read
 ' @local bBase - The unarmed read and its CMD13 are clean, with R1 inside the capture
 ' @local bLeadIdle - Every captured byte before the last is $FF
 ' @local bNoR1 - Every captured byte is $FF: no R1 is in the capture
@@ -2379,12 +2537,15 @@ PRI cmd13OffsetGroup() | status, status2, status3, nBase, nStable, nArmed, nAfte
 
     ' setTestCmd13CaptureOffset()'s documentation: held to 0..8, and 0 disarms
     utils.startTest(@titleCmd13Clamp)
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
     bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
     sd.setTestCmd13CaptureOffset(100)
     status := sd.readSectorRaw(rootSec, @ioBuf)
     nClamp := sd.getLastCMD13Capture(@cmd13Cap)
     bAllIdle := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES, IDLE_BYTE)
+    sd.setTestCmd13CaptureOffset(3)                         ' an arming of 3 acts: the read after it, alone, captures 3 bytes further through R1
+    statusThree := sd.readSectorRaw(rootSec, @ioBuf)
+    nThree := sd.getLastCMD13Capture(@cmd13Cap)
     sd.setTestCmd13CaptureOffset(3)
     sd.setTestCmd13CaptureOffset(0)
     status2 := sd.readSectorRaw(rootSec, @ioBuf)
@@ -2396,6 +2557,7 @@ PRI cmd13OffsetGroup() | status, status2, status3, nBase, nStable, nArmed, nAfte
     utils.evaluateSubValue(status, @"the raw read with the offset set to 100", sd.SUCCESS)
     utils.evaluateSubValue(nClamp, @"bytes captured through R1: the offset was held to 8", CMD13_CAP_BYTES)
     utils.evaluateSubBool(bAllIdle, @"all eight captured bytes are $FF: R1 is past the capture, as at an offset of 8", TRUE)
+    utils.evaluateSubValue((statusThree == sd.SUCCESS) ? nThree : statusThree, @"bytes captured through R1 with the offset set to 3: R1's position and 3, held to 8", (nBase + 3) <# CMD13_CAP_BYTES)
     utils.evaluateSubValue((status2 == sd.SUCCESS) ? nZero : status2, @"bytes captured through R1 after an arming of 3 was replaced by 0", nBase)
     utils.evaluateSubValue((status3 == sd.SUCCESS) ? nNegative : status3, @"bytes captured through R1 after an arming of 3 was replaced by -5", nBase)
     utils.showSubTestResults()
@@ -2576,13 +2738,31 @@ PRI readFailAndClearGroup() | status, mismatchBefore, retryBefore, ladderBefore,
     utils.showSubTestResults()
 
     ' Four arms the suite's other tests use (a sticky failing sector, a failing write count, forced read
-    ' and write errors) and the nine hooks that act on the card's side of a transfer. A forced read error
-    ' needs the data CRC check to show, which a CW_NO_DATA_CRC card skips, so on such a card that arm is
-    ' not seen. Each of the nine is armed alone as well, so a hook the clear left armed is named by its
-    ' probe. setTestMaxClusters() is not armed: no raw read or write can see it, and group 7 shows
-    ' clearTestErrors() dropping it where an allocation can.
-    utils.startTest(@"clearTestErrors() leaves no residue from the four arms the file suites use or from nine hooks that fail, delay or forge a transfer: a read and a write after it succeed, nothing is injected, and no recovery ladder runs")
+    ' and write errors) and the nine hooks that act on the card's side of a transfer. A "no residue"
+    ' reading means something only for an arm that is shown to act, so each of the thirteen is first
+    ' armed alone, not cleared, and a read and a write of the scratch sector show its effect (the
+    ' first thirteen checks): a hook's read and write after it, a status that is not SUCCESS, bytes
+    ' that are not the sector's, an injection counted, a recovery ladder run, a CRC mismatch or a
+    ' write re-send counted. The sticky failing sector and the failing write count are shown by the
+    ' tests of groups 4 and 5 (the checks name them and fail when those tests did not hold), and the
+    ' forced read and write errors by documented answers: a card that checks read CRC fails the
+    ' read E_CRC_ERROR on every attempt, one flagged CW_NO_DATA_CRC reads as if nothing were armed;
+    ' the write counts its one corrupted attempt and lands. Then all are armed together, cleared,
+    ' and a plain read and write succeed; then each of the nine is armed alone and cleared, so a hook
+    ' the clear left armed is named by its probe. setTestMaxClusters() is not armed: no raw read or
+    ' write can see it, and group 7 shows clearTestErrors() dropping it where an allocation can.
+    ifnot utils.requireSetup(seedSector(scratchSec, POS_LANDED), @"SETUP: the scratch sector seeded with this run's pattern, which each hook's read is judged against (raw)")
+        return
+    utils.startTest(@"clearTestErrors() leaves no residue from the four arms the file suites use or from nine hooks that fail, delay or forge a transfer, each shown to act first: a read and a write after it succeed, nothing is injected, and no recovery ladder runs")
     utils.setCheckCountPerTest(RESIDUE_CHECKS)
+    repeat hook from 0 to HOOK_COUNT - 1
+        utils.evaluateSubBool(hookControl(hook), @"armed alone and not cleared, the hook shows an effect on a read and a write of the scratch sector (the line above names it)", TRUE)
+    utils.evaluateSubBool(forcedReadErrorControl(), @"setTestForceReadError(5) armed alone fails a read of a CRC-checking card on every attempt, and reads as unarmed on a card whose read CRC is not checked", TRUE)
+    utils.evaluateSubBool(forcedWriteErrorControl(), @"setTestForceWriteError(1) armed alone counts its one corrupted attempt and the write lands", TRUE)
+    utils.evaluateSubBool(bStickyBothHeld, @"the sticky TF_BOTH arm shows its effect: the sticky TF_BOTH test above refused the write and failed the read", TRUE)
+    utils.evaluateSubBool(bWriteAfterHeld, @"the setTestFailWriteAfter(1) arm shows its effect: the multi-block test above refused the single write", TRUE)
+    sd.clearTestErrors()
+    sd.readSectorRaw(scratchSec, @refBuf)                   ' the last arm's effect may have left the card in doubt: this read takes the recovery the ladder owes, so it is not counted against the arms below
     _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
     sd.setTestFailSector(scratchSec, sd.TF_BOTH | sd.TF_STICKY)
     sd.setTestFailWriteAfter(1)
@@ -2607,12 +2787,15 @@ PRI readFailAndClearGroup() | status, mismatchBefore, retryBefore, ladderBefore,
 
     cmd13HookResidue()
 
-PRI cmd13HookResidue() | fired, ladderBefore, ladderAfter, readStatus, writeStatus, errCount
-' debugForceCMD13Response() armed for one CMD13 fires on the CMD13 a raw read sends (the positive
-' control, shown by the injection count), and armed again and cleared leaves nothing behind: a plain
-' read and a plain write succeed, nothing is injected and no recovery ladder runs. A card whose CMD13
-' was found unreliable at mount sends none after a transfer, so the hook cannot show on it and the
-' test is NOT RUN for the card's state.
+PRI cmd13HookResidue() | fired, ladderBefore, ladderAfter, readStatus, writeStatus, errCount, unarmedR2, armedR2, nWire, wireR1
+' debugForceCMD13Response() armed for one CMD13 reports the forged R1 and STATUS for the CMD13 a raw
+' read sends while the card's own R1 on the wire is untouched (the positive control): an unarmed read
+' just before reports R2 $0000, the armed read's capture still holds the card's own clean R1 as
+' its last byte through R1, and getLastCMD13() reads the forged value, so the report is what the
+' hook put there and not what the card sent; the injection count says it fired once. Armed again
+' and cleared it leaves nothing behind: a plain read and a plain write succeed, nothing is injected
+' and no recovery ladder runs. A card whose CMD13 was found unreliable at mount sends none after a
+' transfer, so the hook cannot show on it and the test is NOT RUN for the card's state.
 '
 ' @local fired - Injections the armed hook fired on a raw read
 ' @local ladderBefore - The recovery ladder's run count before the hook was armed again
@@ -2620,17 +2803,29 @@ PRI cmd13HookResidue() | fired, ladderBefore, ladderAfter, readStatus, writeStat
 ' @local readStatus - The plain read's status
 ' @local writeStatus - The plain write's status
 ' @local errCount - getTestErrorCount() after both
+' @local unarmedR2 - getLastCMD13() after an unarmed read made just before
+' @local armedR2 - getLastCMD13() after the armed read
+' @local nWire - Bytes the armed read's capture holds through R1
+' @local wireR1 - The card's own R1 byte in it, -1 when the capture holds none
 
-    utils.startTest(@"debugForceCMD13Response() fires on the CMD13 after a raw read, and once cleared leaves no residue: a read and a write succeed, nothing is injected, and no recovery ladder runs")
+    utils.startTest(@"debugForceCMD13Response() reports its forged R1 and STATUS for the CMD13 after a raw read while the card's own R1 is clean, and once cleared leaves no residue: a read and a write succeed, nothing is injected, and no recovery ladder runs")
     if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this card's CMD13 was found unreliable at mount, so a read sends none and the hook cannot show")
         return
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(8)
     sd.clearTestErrors()
+    sd.readSectorRaw(scratchSec, @refBuf)                   ' unarmed: takes any recovery owing, and its CMD13 is the baseline
+    unarmedR2 := sd.getLastCMD13()
     armCardHook(HOOK_CMD13)
     sd.readSectorRaw(scratchSec, @refBuf)                   ' the CMD13 after it takes the forged answer
     fired := sd.getTestErrorCount()
+    armedR2 := sd.getLastCMD13()
+    nWire := sd.getLastCMD13Capture(@cmd13Cap)
+    wireR1 := -1
+    if nWire >= 1
+        if nWire <= CMD13_CAP_BYTES
+            wireR1 := cmd13Cap[nWire - 1]
     sd.clearTestErrors()
     sd.readSectorRaw(scratchSec, @refBuf)                   ' whatever the forged answer set in motion has run its course before the count below
     _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
@@ -2643,6 +2838,9 @@ PRI cmd13HookResidue() | fired, ladderBefore, ladderAfter, readStatus, writeStat
     errCount := sd.getTestErrorCount()
     _, _, _, _, ladderAfter, _, _ := sd.getCardRecovery()
     sd.clearTestErrors()
+    utils.evaluateSubValueHex(unarmedR2, @"R1 and STATUS an unarmed read's CMD13 reports, just before: clean", R2_CLEAN)
+    utils.evaluateSubValueHex(wireR1, @"the card's own R1 byte in the armed read's capture: clean", $00)
+    utils.evaluateSubValueHex(armedR2, @"R1 and STATUS the armed read's CMD13 reports: the forged R1 with STATUS $00, not what the card sent", R1_FORGED << 8)
     utils.evaluateSubValue(fired, @"injections fired by the armed hook on a raw read's CMD13", 1)
     utils.evaluateSubValue(readStatus, @"a plain read after the arming was cleared", sd.SUCCESS)
     utils.evaluateSubValue(writeStatus, @"a plain write after it", sd.SUCCESS)
@@ -2708,12 +2906,106 @@ PRI hookName(hook) : pName
         other:
             pName := @"debugForceCMD13Response()"
 
+PRI hookControl(hook) : bEffect | settleStatus, readStatus, writeStatus, errCount, ladderBefore, ladderAfter, mismatchBefore, retryBefore, mismatches, retries, bIntact
+' The positive control of one hook of the residue test: the hook armed alone and not cleared, then a
+' read and a write of the scratch sector, which holds this run's pattern. The hook acted when any
+' of what no armed hook can leave alone changed: a status that is not SUCCESS, a read that is not
+' the pattern (a short clock leaves the last half byte of a read behind on a card that does not
+' check the read's CRC), an injection counted, a recovery ladder run (a card made unknown, a
+' silent card, a stalled burst), a read CRC mismatch counted, or a write re-sent. A hook that does
+' nothing leaves all of them as they were. A plain read before the arming takes the recovery an
+' earlier control's effect may have left owing, so that is not counted against this hook; if that
+' read fails, nothing is concluded and the control fails.
+'
+' @param hook - HOOK_STALL to HOOK_PRESELECT
+' @returns bEffect - TRUE when the settling read succeeded and the hook's effect showed
+' @local settleStatus - The plain read made before the arming
+' @local readStatus - The read after the arming
+' @local writeStatus - The write after it
+' @local errCount - getTestErrorCount() after both
+' @local ladderBefore - The ladder's run count before the arming
+' @local ladderAfter - The same after the read and the write
+' @local mismatchBefore - getCRCMismatchCount() before the arming
+' @local retryBefore - getWriteCRCRetryCount() before it
+' @local mismatches - Read CRC mismatches the read and the write counted
+' @local retries - Write re-sends they counted
+' @local bIntact - The read returned the sector's pattern
+
+    sd.clearTestErrors()
+    settleStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    mismatchBefore := sd.getCRCMismatchCount()
+    retryBefore := sd.getWriteCRCRetryCount()
+    _, _, _, _, ladderBefore, _, _ := sd.getCardRecovery()
+    armCardHook(hook)
+    bytefill(@refBuf, $A5, SECTOR_BYTES)
+    readStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    bIntact := FALSE
+    if readStatus == sd.SUCCESS
+        bIntact := utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_LANDED)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    writeStatus := sd.writeSectorRaw(scratchSec, @ioBuf)
+    errCount := sd.getTestErrorCount()
+    _, _, _, _, ladderAfter, _, _ := sd.getCardRecovery()
+    mismatches := sd.getCRCMismatchCount() - mismatchBefore
+    retries := sd.getWriteCRCRetryCount() - retryBefore
+    sd.clearTestErrors()
+    utils.noteValues7(@"  [control] %s armed alone: settling read %d, read %d (pattern %d), write %d, injections %u, ladder runs %d", hookName(hook), settleStatus, readStatus, bIntact, writeStatus, errCount, ladderAfter - ladderBefore)
+    bEffect := settleStatus == sd.SUCCESS AND (readStatus <> sd.SUCCESS OR NOT bIntact OR writeStatus <> sd.SUCCESS OR errCount > 0 OR ladderAfter <> ladderBefore OR mismatches > 0 OR retries > 0)
+
+PRI forcedReadErrorControl() : bOk | settleStatus, readStatus, errCount, bChecked
+' The positive control of setTestForceReadError(5), armed alone: on a card whose read CRC is checked
+' the read fails E_CRC_ERROR on each of its MAX_READ_CRC_RETRIES attempts, each counted once; on a
+' card flagged CW_NO_DATA_CRC the hook documents no effect, so the read succeeds and nothing is
+' counted. The count left over is cleared.
+'
+' @returns bOk - TRUE when the card answered as the hook documents for its kind
+' @local settleStatus - A plain read made first, which takes any recovery owing
+' @local readStatus - The read after the arming
+' @local errCount - getTestErrorCount() after it
+' @local bChecked - The card's read CRC is checked
+
+    sd.clearTestErrors()
+    settleStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    bChecked := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
+    sd.setTestForceReadError(5)
+    readStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.noteValues4(@"  [control] setTestForceReadError(5) armed alone: settling read %d, read %d, injections %u, read CRC checked %d", settleStatus, readStatus, errCount, bChecked)
+    if bChecked
+        bOk := settleStatus == sd.SUCCESS AND readStatus == sd.E_CRC_ERROR AND errCount == sd.MAX_READ_CRC_RETRIES
+    else
+        bOk := settleStatus == sd.SUCCESS AND readStatus == sd.SUCCESS AND errCount == 0
+
+PRI forcedWriteErrorControl() : bOk | settleStatus, writeStatus, errCount
+' The positive control of setTestForceWriteError(1), armed alone: its documentation counts one
+' injection per corrupted attempt, and a write whose first attempt is corrupted lands on the
+' re-send (a card that checks the write's CRC) or is stored as sent (a card that does not), so the
+' write succeeds with one injection counted whichever kind of card it is.
+'
+' @returns bOk - TRUE when the write succeeded and one injection was counted
+' @local settleStatus - A plain read made first, which takes any recovery owing
+' @local writeStatus - The write after the arming
+' @local errCount - getTestErrorCount() after it
+
+    sd.clearTestErrors()
+    settleStatus := sd.readSectorRaw(scratchSec, @refBuf)
+    sd.setTestForceWriteError(1)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    writeStatus := sd.writeSectorRaw(scratchSec, @ioBuf)
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.noteValues3(@"  [control] setTestForceWriteError(1) armed alone: settling read %d, write %d, injections %u", settleStatus, writeStatus, errCount)
+    bOk := settleStatus == sd.SUCCESS AND writeStatus == sd.SUCCESS AND errCount == 1
+
 PRI residueProbe(hook) | ladderBefore, ladderAfter, readStatus, writeStatus, errCount
 ' Four checks: one hook armed alone and cleared, then a plain read and a plain write of the scratch
 ' sector. Both succeed, nothing is injected, and no recovery ladder runs: a hook the clear left
 ' armed would fail or delay one of them (a stalled or short burst, a silent card, a refused or
 ' forged command, a CRC-error data response, a busy wait that runs out, a status that reports an
-' error), put the card in doubt, or count an injection. The probe clears again after its checks:
+' error), put the card in doubt, or count an injection. The hook has been shown to act by
+' hookControl() before the probe, so the absence of its effect after the clear is the clear's.
+' The probe clears again after its checks:
 ' when the first clear worked that leaves the next probe a clean start, and when it missed the hook
 ' this probe's checks have already failed and the line before them names it.
 '
@@ -2859,12 +3151,20 @@ PRI monthLength(year, month) : days
         other:
             days := 31
 
-PRI flagTest() | id, peer, pFlag, nZero, nMisaligned, nDuplicate, nOwnNot1, nCross, nLeft
+PRI flagTest() | id, peer, pFlag, nZero, nMisaligned, nDuplicate, nOwnNot1, nCross, nLeft, nAnswersBefore, nServiceBefore, nLockBefore, nAnswersAfter, nServiceAfter, nLockAfter
 ' testFlagAddr() names nine longs, nonzero, aligned and distinct, and 0 for an id it does not know;
 ' a value written through one latching flag's address reads back through that address and shows in
-' no other flag; testFlagsClear() zeroes the six latching flags it resets. The three window flags
-' (TF_TAIL_ACTIVE, TF_IDLE_GAP, TF_IDLE_HELD) are the driver's own and are read, never written.
+' no other flag; testFlagsClear() zeroes the six latching flags it resets, and the answer count, the
+' service log and the lock log, each of which a driver call (debugClockState()) makes nonzero first.
+' The three window flags (TF_TAIL_ACTIVE, TF_IDLE_GAP, TF_IDLE_HELD) are the driver's own and are
+' read, never written. debugDateWrapFixes() is read at rest.
 '
+' @local nAnswersBefore - The worker's answers over all eight cogs after a driver call, before the clear
+' @local nServiceBefore - The service log's entries then
+' @local nLockBefore - The lock log's entries then
+' @local nAnswersAfter - The answers after testFlagsClear()
+' @local nServiceAfter - The service log's entries after it
+' @local nLockAfter - The lock log's entries after it
 ' @local id - The flag's id
 ' @local peer - A second flag's id
 ' @local pFlag - The flag's address
@@ -2875,8 +3175,8 @@ PRI flagTest() | id, peer, pFlag, nZero, nMisaligned, nDuplicate, nOwnNot1, nCro
 ' @local nCross - Flags other than the planted one that read nonzero while it was planted
 ' @local nLeft - Planted flags still nonzero after testFlagsClear()
 
-    utils.startTest(@"testFlagAddr() names nine distinct nonzero longs and 0 for an unknown id; a flag set through its address shows in no other; testFlagsClear() resets the six latching flags; debugDateWrapFixes() is 0 after it")
-    utils.setCheckCountPerTest(9)
+    utils.startTest(@"testFlagAddr() names nine distinct nonzero longs, 0 for an unknown id; a flag set through its address shows in no other; testFlagsClear() resets the six flags, the answer count, the service log and the lock log; debugDateWrapFixes() reads 0 at rest")
+    utils.setCheckCountPerTest(15)
     sd.testFlagsClear()
     nZero := 0
     nMisaligned := 0
@@ -2903,11 +3203,18 @@ PRI flagTest() | id, peer, pFlag, nZero, nMisaligned, nDuplicate, nOwnNot1, nCro
         long[sd.testFlagAddr(id)] := 0
     repeat id from 0 to FLAG_RESET_LAST
         long[sd.testFlagAddr(id)] := 1
+    sd.debugClockState()                                    ' a request the worker answers: its counts and logs move
+    nAnswersBefore := answersAllCogs()
+    nServiceBefore := sd.debugServiceLog(@serviceBuf)
+    nLockBefore := sd.debugLockLog(@lockBuf)
     sd.testFlagsClear()
     nLeft := 0
     repeat id from 0 to FLAG_RESET_LAST
         if long[sd.testFlagAddr(id)] <> 0
             nLeft++
+    nAnswersAfter := answersAllCogs()
+    nServiceAfter := sd.debugServiceLog(@serviceBuf)
+    nLockAfter := sd.debugLockLog(@lockBuf)
     utils.evaluateSubValue(nZero, @"ids with address 0", 0)
     utils.evaluateSubValue(nMisaligned, @"addresses that are not long aligned", 0)
     utils.evaluateSubValue(nDuplicate, @"pairs of ids with one address", 0)
@@ -2916,8 +3223,23 @@ PRI flagTest() | id, peer, pFlag, nZero, nMisaligned, nDuplicate, nOwnNot1, nCro
     utils.evaluateSubValue(nOwnNot1, @"latching flags that did not read 1 through their own address", 0)
     utils.evaluateSubValue(nCross, @"flags that read nonzero while another was set (the three windows included)", 0)
     utils.evaluateSubValue(nLeft, @"flags still set after testFlagsClear()", 0)
-    utils.evaluateSubValue(sd.debugDateWrapFixes(), @"debugDateWrapFixes() after testFlagsClear()", 0)
+    utils.evaluateSubValue(sd.debugDateWrapFixes(), @"debugDateWrapFixes() at rest, after testFlagsClear()", 0)
+    utils.evaluateSubBool(nAnswersBefore > 0, @"answers the worker counted after a driver call, before the clear: some", TRUE)
+    utils.evaluateSubBool(nServiceBefore > 0, @"service log entries after a driver call, before the clear: some", TRUE)
+    utils.evaluateSubBool(nLockBefore > 0, @"lock log entries after a driver call, before the clear: some", TRUE)
+    utils.evaluateSubValue(nAnswersAfter, @"answers counted after testFlagsClear()", 0)
+    utils.evaluateSubValue(nServiceAfter, @"service log entries after testFlagsClear()", 0)
+    utils.evaluateSubValue(nLockAfter, @"lock log entries after testFlagsClear()", 0)
     utils.showSubTestResults()
+
+PRI answersAllCogs() : total | cogIdx
+' The worker's answers counted since testFlagsClear(), summed over cogs 0 to 7.
+'
+' @returns total - The sum
+' @local cogIdx - The cog
+
+    repeat cogIdx from 0 to 7
+        total += sd.debugAnswerCount(cogIdx)
 
 PRI clockBaseTest() | settleWaitMs, startMs, bSettled, tbLo1, tbHi1, hi0, tbLo2, tbHi2, shift, settleLo, ctA, ctB, ctC, ctD, hiDiff, loDiff
 ' debugClockBase() and debugClockSettle() against this cog's own counter. The clock settles within
@@ -2956,13 +3278,13 @@ PRI clockBaseTest() | settleWaitMs, startMs, bSettled, tbLo1, tbHi1, hi0, tbLo2,
         waitms(20)
     ctA := getct()
     sd.debugClockState()
-    tbLo1, tbHi1, hi0, _ := sd.debugClockBase()
+    tbLo1, tbHi1, hi0, _ := stableBase()
     ctB := getct()
     shift, settleLo := sd.debugClockSettle()
     waitms(BASE_GAP_MS)
     ctC := getct()
     sd.debugClockState()
-    tbLo2, tbHi2, _, _ := sd.debugClockBase()
+    tbLo2, tbHi2, _, _ := stableBase()
     ctD := getct()
     hiDiff := tbHi2 - tbHi1
     if tbLo2 +< tbLo1
@@ -2978,14 +3300,34 @@ PRI clockBaseTest() | settleWaitMs, startMs, bSettled, tbLo1, tbHi1, hi0, tbLo2,
     utils.evaluateSubBool(loDiff +>= (ctC - ctB) AND loDiff +<= (ctD - ctA), @"the readings are as far apart as this cog counted between them", TRUE)
     utils.showSubTestResults()
 
+PRI stableBase() : tbLo, tbHi, hi0, bSettled | lo2, hi2, tries
+' debugClockBase() read until two reads in a row give the same lower and upper long. Its four
+' fields are four separate reads, and the worker's own reading of the counter can fall between
+' them and leave a lower long of one reading beside the upper long of another; two calls that
+' agree were made between two such readings.
+'
+' @returns tbLo - The worker's last reading of the counter, lower long
+' @returns tbHi - ... and upper long
+' @returns hi0 - The worker's raw upper long at its start
+' @returns bSettled - TRUE once the worker has taken its first honest reading
+' @local lo2 - The second call's lower long
+' @local hi2 - ... and upper long
+' @local tries - Pairs of calls made
+
+    repeat tries from 1 to BASE_READ_TRIES
+        tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+        lo2, hi2, _, _ := sd.debugClockBase()
+        if lo2 == tbLo AND hi2 == tbHi
+            quit
+
 PRI clockStateTest() | hz0, day0, sod0, frac0, c0, c1, c2, c3, status, lagWraps, lagCt, hz, day, sod, fracClk, elapsed
 ' debugClockState() in a session that has no date yet gives the mount default and a rate of 0.
 ' After setDate(2030, 6, 15, 12, 0, 0) it gives that day (worked out by hand), the rate clkfreq,
 ' and a time of day as far past noon as this cog counted since the call: no sooner than the
 ' counts between setDate() returning and the request being made, no later than the counts
 ' between the call to setDate() and the request returning. debugLastDateLag() is the setDate()'s
-' own wait, no more than the counts around it, in no whole wrap; no request was held back, so
-' debugDateWrapFixes() has counted none.
+' own wait, above 0 and no more than the counts around it, in no whole wrap; no request was held
+' back, so debugDateWrapFixes() has counted none.
 '
 ' @local hz0 - debugClockState() before a date was set: the rate (and day0, sod0, frac0)
 ' @local c0 - This cog's count before setDate()
@@ -3017,7 +3359,7 @@ PRI clockStateTest() | hz0, day0, sod0, frac0, c0, c1, c2, c3, status, lagWraps,
     utils.evaluateSubValue(frac0, @"the clocks past that second before a date is set", 0)
     utils.evaluateSubValue(status, @"setDate(2030, 6, 15, 12, 0, 0)", sd.SUCCESS)
     utils.evaluateSubValue(lagWraps, @"debugLastDateLag(): whole wraps of the call's wait", 0)
-    utils.evaluateSubBool(lagCt +<= (c1 - c0), @"debugLastDateLag(): the clocks of the call's wait are no more than this cog counted around the call", TRUE)
+    utils.evaluateSubBool(lagCt +> 0 AND lagCt +<= (c1 - c0), @"debugLastDateLag(): the clocks of the call's wait are above 0 and no more than this cog counted around the call", TRUE)
     utils.evaluateSubValue(sd.debugDateWrapFixes(), @"debugDateWrapFixes() after a setDate() that waited no wrap", 0)
     utils.evaluateSubValue(hz, @"the rate after setDate()", clkfreq)
     utils.evaluateSubValue(day, @"the day after setDate(): 2030-06-15", DAY_2030_06_15)
@@ -3031,7 +3373,10 @@ PRI staleSeenTest() | before, mid, quiet, staged, loA, hiA, loB, hiB, hiDiff
 ' makes the raw upper long read one wrap behind (the true upper long is at least 1 once the clock has
 ' settled, the hook's precondition), so the count advances, and the carried value keeps the worker's
 ' upper long exact: it differs from the last reading's by the lower long's carry and no more. The
-' simulation lasts to the counter's next rollover; it changes nothing the later tests judge.
+' simulation lasts to the counter's next rollover (up to one wrap) and cannot be ended earlier; it
+' is applied to the raw upper long alone and the carried value corrects it, so the later tests, which
+' judge times counted on this cog's counter, the free count and the card, never read the stale value
+' (see THE CLOCK HOOKS).
 '
 ' @local before - The count before anything
 ' @local mid - The count after a request that staged nothing
@@ -3049,11 +3394,11 @@ PRI staleSeenTest() | before, mid, quiet, staged, loA, hiA, loB, hiB, hiDiff
     sd.debugClockState()
     mid := sd.debugClockStaleSeen()
     quiet := mid - before
-    loA, hiA, _, _ := sd.debugClockBase()
+    loA, hiA, _, _ := stableBase()
     sd.testTbStaleNow(1)
     sd.debugClockState()
     staged := sd.debugClockStaleSeen() - mid
-    loB, hiB, _, _ := sd.debugClockBase()
+    loB, hiB, _, _ := stableBase()
     hiDiff := hiB - hiA
     if loB +< loA
         hiDiff--
@@ -3127,7 +3472,7 @@ PRI holdTest() | status, bDone, busyStatus, holdResult, ctA, ctB, afterStatus, s
 ' @local msClocks - Clocks in a millisecond
 
 #ifdef TH_ASYNC
-    utils.startTest(@"startTestHold() queues an async hold: this cog's other calls are refused until it is collected, the answer comes after the hold's length and within the slack, and a hold of 0 ms is answered at once")
+    utils.startTest(@titleHold)
     utils.setCheckCountPerTest(8)
     msClocks := clkfreq / 1000
     ctA := getct()
@@ -3151,16 +3496,18 @@ PRI holdTest() | status, bDone, busyStatus, holdResult, ctA, ctB, afterStatus, s
     utils.evaluateSubBool(status0 == sd.PENDING AND res0 >= 0 AND (ct0B - ct0A) +<= HOLD_SLACK_MS * msClocks, @"startTestHold(0): queued, collected, and answered within the slack", TRUE)
     utils.showSubTestResults()
 #else
-    utils.skipTestForBuild(@"startTestHold() queues an async hold: this cog's other calls are refused until it is collected, the answer comes after the hold's length and within the slack, and a hold of 0 ms is answered at once", @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the hold with")
+    utils.skipTestForBuild(@titleHold, @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the hold with")
 #endif
 
-PRI scanOnceTest() | status, bDone, freeCount, passes, reads, sectorsFat, startMs, passMs
+PRI scanOnceTest() | status, bDone, freeCount, passes, reads, sectorsFat, startMs, passMs, rawStatus
 ' startTestLongScan(0) makes exactly one pass of the whole FAT (the scan repeats until its length has
-' passed, and 0 has passed after the first), so debugLongScanPasses() reads 1; each FAT sector is a
-' card read, so the card reads counted are at least the FAT's sectors from the boot record, less one
-' for a sector already cached; its free count is a count of the volume's clusters. The pass's length
-' and count are kept for the scan of two. A pass takes as long as the FAT is long, seconds on a large
-' card. Builds without SD_INCLUDE_ASYNC mark the test NOT RUN.
+' passed, and 0 has passed after the first), so debugLongScanPasses() reads 1. The caches are dropped
+' first, so each FAT sector is a card read: the card reads counted are at least the FAT's sectors from
+' the boot record and fewer than twice that. Its free count is held to the count of free cells of
+' FAT1 read raw through the oracle after a sync(), made before the scan (the raw reads are counted
+' before the read count starts). The pass's length and the raw count are kept for the scan of two.
+' A pass takes as long as the FAT is long, seconds on a large card. Builds without SD_INCLUDE_ASYNC
+' mark the test NOT RUN.
 '
 ' @local status - startTestLongScan()'s status
 ' @local bDone - The scan completed within SCAN_LIMIT_MS
@@ -3170,13 +3517,18 @@ PRI scanOnceTest() | status, bDone, freeCount, passes, reads, sectorsFat, startM
 ' @local sectorsFat - The FAT's sectors that hold the volume's cells, from the boot record (raw)
 ' @local startMs - When the scan was posted
 ' @local passMs - How long it took by this cog's count
+' @local rawStatus - The raw count's status
 
 #ifdef TH_ASYNC
-    utils.startTest(@"startTestLongScan(0) makes exactly one pass of the whole FAT: debugLongScanPasses() reads 1, the card reads counted are at least the FAT's sectors, and the free count is a count of the volume's clusters")
-    utils.setCheckCountPerTest(5)
+    utils.startTest(@titleScanOnce)
+    utils.setCheckCountPerTest(6)
     bScanned := FALSE
     sectorsFat := (map.clusterCount() + 2 + CELLS_PER_SECTOR - 1) / CELLS_PER_SECTOR
     sd.sync()
+    scanRawFree, rawStatus := map.countFree(map.FIRST_DATA_CLUSTER, map.lastCluster())
+    if rawStatus <> sd.SUCCESS
+        scanRawFree := -1                                   ' the free-count check below fails, naming it
+    sd.setTestInvalidateCaches()                            ' every FAT sector of the scan is a card read
     sd.setTestFailReadAfter(0)                              ' disarmed, and the card-read count starts from 0
     startMs := getms()
     status := sd.startTestLongScan(0)
@@ -3189,25 +3541,29 @@ PRI scanOnceTest() | status, bDone, freeCount, passes, reads, sectorsFat, startM
     reads := sd.getTestReadCallCount()
     sd.clearTestErrors()
     scanPassMs := passMs
-    scanFreeCount := freeCount
-    bScanned := status == sd.PENDING AND bDone AND freeCount >= 0 AND passes == 1
-    debug("  one pass: ", udec_(passMs), " ms, ", udec_(reads), " card reads (", udec_(sectorsFat), " FAT sectors), free count ", sdec_(freeCount))
+    bScanned := status == sd.PENDING AND bDone AND freeCount == scanRawFree AND passes == 1
+    debug("  one pass: ", udec_(passMs), " ms, ", udec_(reads), " card reads (", udec_(sectorsFat), " FAT sectors), free count ", sdec_(freeCount), ", raw count ", sdec_(scanRawFree))
     utils.evaluateSubValue(status, @"startTestLongScan(0)", sd.PENDING)
     utils.evaluateSubBool(bDone, @"the scan completed within the limit", TRUE)
-    utils.evaluateSubBool(freeCount >= 0 AND freeCount +<= map.clusterCount(), @"its free count is a count of the volume's clusters", TRUE)
+    utils.evaluateSubValue(freeCount, @"its free count: the free cells of FAT1 counted raw (the oracle's, made before the scan)", scanRawFree)
     utils.evaluateSubValue(passes, @"debugLongScanPasses() after a scan of 0 ms", 1)
-    utils.evaluateSubBool(reads >= sectorsFat - 1, @"card reads counted: at least the FAT's sectors, less one cached", TRUE)
+    utils.evaluateSubBool(reads >= sectorsFat, @"card reads counted: at least the FAT's sectors from the boot record (the caches were dropped)", TRUE)
+    utils.evaluateSubBool(reads < 2 * sectorsFat, @"card reads counted: fewer than twice that, so a second pass that reported one is not hidden", TRUE)
     utils.showSubTestResults()
 #else
-    utils.skipTestForBuild(@"startTestLongScan(0) makes exactly one pass of the whole FAT: debugLongScanPasses() reads 1, the card reads counted are at least the FAT's sectors, and the free count is a count of the volume's clusters", @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the scan with")
+    utils.skipTestForBuild(@titleScanOnce, @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the scan with")
 #endif
 
 PRI scanTwiceTest() | status, bDone, freeCount, passes, reads, sectorsFat, startMs, wantMs
-' A scan asked for a quarter longer than one pass (by this cog's count of the first) makes exactly two:
-' the first ends short of the request and the second beyond it. It repeats the first's free count (no
-' write happened between them) and reads at least two FATs' sectors. It is made only when the first
-' pass took no more than SCAN_PASS_MAX_MS, so the run is held two passes at most; a slower card marks it
-' NOT RUN for the volume. Builds without SD_INCLUDE_ASYNC mark it NOT RUN for the build.
+' A scan asked for a quarter longer than one pass (by this cog's count of the first) and SCAN_EXTRA_MS
+' makes exactly two: the first ends short of the request and the second beyond it, which holds while
+' a pass takes at least SCAN_PASS_MIN_MS (the request is 1.25 passes and 50 ms, two passes are 2, so
+' a pass of 67 ms or more reaches it, and a first pass that runs a quarter and 50 ms over the measured
+' one still ends it at two). It returns the raw count of free cells again (no write happened since
+' it was counted) and reads at least two FATs' sectors less one and fewer than three FATs' sectors.
+' It is made only when the first pass took no less than SCAN_PASS_MIN_MS and no more than
+' SCAN_PASS_MAX_MS, so the run is held two passes at most; a card outside that range marks it NOT
+' RUN for the volume. Builds without SD_INCLUDE_ASYNC mark it NOT RUN for the build.
 '
 ' @local status - startTestLongScan()'s status
 ' @local bDone - The scan completed within SCAN_LIMIT_MS
@@ -3219,15 +3575,16 @@ PRI scanTwiceTest() | status, bDone, freeCount, passes, reads, sectorsFat, start
 ' @local wantMs - The length asked for
 
 #ifdef TH_ASYNC
-    utils.startTest(@"A scan asked for a quarter longer than one pass makes exactly two: debugLongScanPasses() reads 2, the card reads counted are at least two FATs' sectors, and the free count is the first scan's")
-    if requirePrior(bScanned, @"the scan of 0 ms did not complete with one pass and a free count, so a pass's length and count are not known")
-        if scanPassMs +> SCAN_PASS_MAX_MS
+    utils.startTest(@titleScanTwice)
+    if requirePrior(bScanned, @"the scan of 0 ms did not complete with one pass and the raw free count, so a pass's length and count are not known")
+        if scanPassMs +> SCAN_PASS_MAX_MS OR scanPassMs +< SCAN_PASS_MIN_MS
             utils.notePremiseFor(utils.NEEDS_VOLUME, @"scan_pass_ms", scanPassMs)
-            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"one pass of the FAT takes longer than SCAN_PASS_MAX_MS on this card, so a scan of two passes would hold the run too long")
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"one pass of the FAT takes longer than SCAN_PASS_MAX_MS on this card, so a scan of two passes would hold the run too long, or shorter than SCAN_PASS_MIN_MS, so a request of a quarter and 50 ms more than one pass could take a third")
         else
-            utils.setCheckCountPerTest(5)
+            utils.setCheckCountPerTest(6)
             sectorsFat := (map.clusterCount() + 2 + CELLS_PER_SECTOR - 1) / CELLS_PER_SECTOR
-            wantMs := scanPassMs + scanPassMs / 4 + 1
+            wantMs := scanPassMs + scanPassMs / 4 + SCAN_EXTRA_MS
+            sd.setTestInvalidateCaches()
             sd.setTestFailReadAfter(0)
             startMs := getms()
             status := sd.startTestLongScan(wantMs)
@@ -3242,11 +3599,12 @@ PRI scanTwiceTest() | status, bDone, freeCount, passes, reads, sectorsFat, start
             utils.evaluateSubValue(status, @"startTestLongScan() of a quarter more than one pass", sd.PENDING)
             utils.evaluateSubBool(bDone, @"the scan completed within the limit", TRUE)
             utils.evaluateSubValue(passes, @"debugLongScanPasses()", 2)
-            utils.evaluateSubBool(reads >= 2 * sectorsFat - 2, @"card reads counted: at least two FATs' sectors, less one cached each", TRUE)
-            utils.evaluateSubValue(freeCount, @"the free count: the first scan's, nothing was written between", scanFreeCount)
+            utils.evaluateSubBool(reads >= 2 * sectorsFat - 1, @"card reads counted: at least two FATs' sectors, less the one the first pass left cached", TRUE)
+            utils.evaluateSubBool(reads < 3 * sectorsFat, @"card reads counted: fewer than three FATs' sectors, so a third pass that reported two is not hidden", TRUE)
+            utils.evaluateSubValue(freeCount, @"the free count: the raw count of FAT1's free cells again, nothing was written between", scanRawFree)
             utils.showSubTestResults()
 #else
-    utils.skipTestForBuild(@"A scan asked for a quarter longer than one pass makes exactly two: debugLongScanPasses() reads 2, the card reads counted are at least two FATs' sectors, and the free count is the first scan's", @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the scan with")
+    utils.skipTestForBuild(@titleScanTwice, @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the scan with")
 #endif
 
 PRI busyHoldGroup()
@@ -3343,10 +3701,12 @@ PRI beforeMountGroup() | bSpiClean, warnBase, eraseStatus, freeStatus, mountA, c
 ' E_NOT_MOUNTED (the erase's start is past the end of any card in the catalog and the cluster is past
 ' the volume's last, so neither could touch the card were it to run), and debugGetDataSec() and
 ' debugGetTotalClusters() read 0. Then setTestForceProbeCrcMismatch() is armed alone before a mount (the
-' sector-0 probe counts its one injection), setTestForceSpiCeilingFail() alone before another (the
-' mount leaves CW_SPI_UNVALIDATED), and both are armed, cleared, and mounted: nothing is counted and
-' the warning is clear. The suite ends mounted. A card that already had CW_SPI_UNVALIDATED when the
-' suite mounted cannot show the second hook, and the test is NOT RUN for the card's state.
+' sector-0 probe counts its one injection, on every card), setTestForceSpiCeilingFail() alone before
+' another (the mount leaves CW_SPI_UNVALIDATED), and both are armed, cleared, and mounted: nothing is
+' counted and the warning is clear. The suite ends this group mounted, except on a card that already
+' had CW_SPI_UNVALIDATED when the suite mounted: it cannot show the second hook, so the test that holds
+' the ceiling hook and the cleared pair is NOT RUN for the card's state, and the driver is left
+' unmounted (the next group mounts it).
 '
 ' @local bSpiClean - CW_SPI_UNVALIDATED was clear when the suite began this group
 ' @local warnBase - The warning bits as they stood then
@@ -3377,18 +3737,24 @@ PRI beforeMountGroup() | bSpiClean, warnBase, eraseStatus, freeStatus, mountA, c
     utils.evaluateSubValue(sd.debugGetTotalClusters(), @"debugGetTotalClusters()", 0)
     utils.showSubTestResults()
 
-    utils.startTest(@"setTestForceProbeCrcMismatch() armed before a mount is counted once in that mount, setTestForceSpiCeilingFail() leaves CW_SPI_UNVALIDATED on its mount, and both armed and cleared before a mount do neither")
-    if NOT bSpiClean
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"spi_unvalidated_at_mount", warnBase)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"CW_SPI_UNVALIDATED was already set when the suite mounted, so the ceiling hook's mark cannot be told from the card's own")
-        return
-    utils.setCheckCountPerTest(7)
+    utils.startTest(@"setTestForceProbeCrcMismatch() armed before a mount is counted once in that mount")
+    utils.setCheckCountPerTest(2)
     sd.clearTestErrors()
     sd.setTestForceProbeCrcMismatch(TRUE)
     mountA := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     countA := sd.getTestErrorCount()
     sd.unmount()
     sd.clearTestErrors()
+    utils.evaluateSubValue(mountA, @"mount() with the probe hook armed", sd.SUCCESS)
+    utils.evaluateSubValue(countA, @"injections counted across it: the probe's one", 1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"setTestForceSpiCeilingFail() leaves CW_SPI_UNVALIDATED on its mount, and both hooks armed and cleared before a mount do neither")
+    if NOT bSpiClean
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"spi_unvalidated_at_mount", warnBase)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"CW_SPI_UNVALIDATED was already set when the suite mounted, so the ceiling hook's mark cannot be told from the card's own")
+        return
+    utils.setCheckCountPerTest(5)
     sd.setTestForceSpiCeilingFail(TRUE)
     mountB := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     warnB := sd.cardWarnings() & sd.CW_SPI_UNVALIDATED
@@ -3400,14 +3766,411 @@ PRI beforeMountGroup() | bSpiClean, warnBase, eraseStatus, freeStatus, mountA, c
     mountC := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     countC := sd.getTestErrorCount()
     warnC := sd.cardWarnings() & sd.CW_SPI_UNVALIDATED
-    utils.evaluateSubValue(mountA, @"mount() with the probe hook armed", sd.SUCCESS)
-    utils.evaluateSubValue(countA, @"injections counted across it: the probe's one", 1)
     utils.evaluateSubValue(mountB, @"mount() with the ceiling hook armed", sd.SUCCESS)
     utils.evaluateSubBool(warnB <> 0, @"CW_SPI_UNVALIDATED after it: the ladder was rejected at every rung", TRUE)
     utils.evaluateSubValue(mountC, @"mount() with both hooks armed and cleared", sd.SUCCESS)
     utils.evaluateSubValue(countC, @"injections counted across it", 0)
     utils.evaluateSubBool(warnC == 0, @"CW_SPI_UNVALIDATED after it: clear", TRUE)
     utils.showSubTestResults()
+
+PRI windowHookGroup() | status
+' The hooks that stage a window in the worker or in a caller's wait (see THE WINDOW HOOKS in the
+' header), run with the driver mounted: a mount of a mounted volume changes nothing, and the one
+' after a group that left the driver unmounted starts the volume again. The restart of the worker
+' comes last, because it leaves the clock unsettled.
+'
+' @local status - mount()'s status
+
+    utils.startTestGroup(@"The idle-gap, clock-write, wrap-age and stale-start hooks")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the volume mounted for the window hooks")
+        return
+    sd.clearTestErrors()
+    idleGapTest()
+    clkWritePauseTest()
+    ageStopTest()
+    staleStartTest()
+
+PRI idleGapTest() | bSettled, bRest, pGap, msClocks, gapClocks, limitClocks, tArm, tA, tZeroBefore, tOneFirst, tOneLast, tZeroAfter, bSeen, bClosed, bAgain, bDisarmedSeen
+' testIdleGapMs() opens TF_IDLE_GAP, which this cog polls as a plain read of the flag's address.
+' The window opens on the worker's next timed pass, within IDLE_WAKE_MS and HOLD_SLACK_MS of the
+' arming (the hook arms only on a settled clock with no flush owed, so the worker is first left
+' alone for longer than its flush delay). What this cog counts bounds the window's length from both
+' sides: it lasted at least as long as from the last poll that read 0 to the first that read 0
+' again (less one poll), and at most as long as from the first poll that read 1 to the last (plus
+' the slack). The hook is spent by the window, and a hook armed and then replaced by 0 opens none;
+' the first window is the positive control of both.
+'
+' @local bSettled - The worker's clock has settled
+' @local bRest - The flag reads 0 before the arming
+' @local pGap - TF_IDLE_GAP's address
+' @local msClocks - Clocks in a millisecond
+' @local gapClocks - The window's length in clocks
+' @local limitClocks - How long a wait for a window is: IDLE_WAKE_MS and HOLD_SLACK_MS
+' @local tArm - This cog's count at the arming
+' @local tA - This cog's count at a poll
+' @local tZeroBefore - The count at the last poll that read 0 before the window
+' @local tOneFirst - ... at the first that read 1
+' @local tOneLast - ... at the last that read 1
+' @local tZeroAfter - ... at the first that read 0 after it
+' @local bSeen - The window opened within the limit
+' @local bClosed - It closed within the limit
+' @local bAgain - A second window opened within the limit after the first
+' @local bDisarmedSeen - A window opened after the arming was replaced by 0
+
+    _, _, _, bSettled := sd.debugClockBase()
+    ifnot utils.requireSetup(bSettled, @"SETUP: the worker's clock has settled, which testIdleGapMs() needs to arm")
+        return
+    utils.startTest(@"testIdleGapMs() opens TF_IDLE_GAP once, within IDLE_WAKE_MS of its arming, for the time named by this cog's count of the flag, and arming it then replacing it by 0 opens none")
+    utils.setCheckCountPerTest(6)
+    msClocks := clkfreq / 1000
+    gapClocks := GAP_HOLD_MS * msClocks
+    limitClocks := (sd.IDLE_WAKE_MS + HOLD_SLACK_MS) * msClocks
+    pGap := sd.testFlagAddr(sd.TF_IDLE_GAP)
+    sd.sync()
+    waitms(500)                                             ' the worker's flush deadline has passed: it owes nothing, and sleeps to its timed wake
+    bRest := LONG[pGap] == 0
+    sd.testIdleGapMs(GAP_HOLD_MS)
+    tArm := getct()
+    tZeroBefore := tArm
+    tOneFirst := tArm
+    bSeen := FALSE
+    repeat
+        tA := getct()
+        if LONG[pGap] <> 0
+            bSeen := TRUE
+            tOneFirst := tA
+            quit
+        tZeroBefore := tA
+        if (tA - tArm) +>= limitClocks
+            quit
+    tOneLast := tOneFirst
+    tZeroAfter := tOneFirst
+    bClosed := FALSE
+    if bSeen
+        repeat
+            tA := getct()
+            if LONG[pGap] == 0
+                bClosed := TRUE
+                tZeroAfter := tA
+                quit
+            tOneLast := tA
+            if (tA - tOneFirst) +>= limitClocks
+                quit
+    bAgain := TRUE
+    if bClosed
+        bAgain := windowOpens(pGap, limitClocks)
+    sd.testIdleGapMs(GAP_HOLD_MS)
+    sd.testIdleGapMs(0)
+    bDisarmedSeen := windowOpens(pGap, limitClocks)
+    debug("  idle gap: opened ", udec_((tOneFirst - tArm) / msClocks), " ms after the arming; lasted ", udec_((tOneLast - tOneFirst) / msClocks), " to ", udec_((tZeroAfter - tZeroBefore) / msClocks), " ms; again ", sdec_(bAgain), ", after 0 ", sdec_(bDisarmedSeen))
+    utils.evaluateSubBool(bRest, @"TF_IDLE_GAP reads 0 before the arming", TRUE)
+    utils.evaluateSubBool(bSeen, @"the window opened within IDLE_WAKE_MS and the slack of the arming", TRUE)
+    utils.evaluateSubBool(bSeen AND bClosed AND ((tZeroAfter - tZeroBefore) + GAP_POLL_SLACK) +>= gapClocks, @"it lasted the time named: from the last poll that read 0 to the first that read 0 again is no less than the gap", TRUE)
+    utils.evaluateSubBool(bSeen AND bClosed AND (tOneLast - tOneFirst) +<= (gapClocks + HOLD_SLACK_MS * msClocks), @"and no more than the gap and the slack: from the first poll that read 1 to the last", TRUE)
+    utils.evaluateSubBool(NOT bAgain AND bClosed, @"the hook is spent: no second window opened within IDLE_WAKE_MS and the slack", TRUE)
+    utils.evaluateSubBool(NOT bDisarmedSeen, @"an arming replaced by 0 opened no window within IDLE_WAKE_MS and the slack", TRUE)
+    utils.showSubTestResults()
+
+PRI windowOpens(pFlag, limitClocks) : bOpened | tStart, tA
+' Poll a flag, as a plain read of its address, for limitClocks of this cog's count.
+'
+' @param pFlag - The flag long's address
+' @param limitClocks - How long to poll
+' @returns bOpened - TRUE when it read nonzero in that time
+' @local tStart - The count when the polling began
+' @local tA - The count at a poll
+
+    bOpened := FALSE
+    tStart := getct()
+    repeat
+        tA := getct()
+        if LONG[pFlag] <> 0
+            bOpened := TRUE
+            quit
+        if (tA - tStart) +>= limitClocks
+            quit
+
+PRI clkWritePauseTest() | msClocks, pauseClocks, status0, status1, status2, status3, t0, t1, t2, t3, t4, t5, tCall, tRet, startMs, bLaunched
+' testClkWritePauseMs() holds setDate() inside the worker's write of the clock for the time named,
+' counted on this cog; a setDate() made first, unarmed, returns in less time (its control). While
+' it is held a helper cog, started before the call, reads the clock's day and second of the day
+' (debugClockAnchor(): plain reads of the worker's state, no request) as the new date and finds this
+' cog still inside setDate(): the date is written inside the pause. The helper then asks getDate(),
+' a request queued behind the held write, which answers no sooner than the pause after this cog's
+' call and with the new date. The pause is spent by the one write, and an arming replaced by 0
+' pauses none. The anchor's own fields have no getter, so that the anchor is not yet written is not
+' shown.
+'
+' @local msClocks - Clocks in a millisecond
+' @local pauseClocks - The pause in clocks
+' @local status0 - setDate()'s status before the arming
+' @local status1 - ... with the pause armed
+' @local status2 - ... the call after it
+' @local status3 - ... after an arming replaced by 0
+' @local t0 - This cog's count at the call before the arming, t1 at its return
+' @local t2 - ... at the call after the pause was spent, t3 at its return
+' @local t4 - ... at the call after the arming was replaced, t5 at its return
+' @local tCall - ... at the armed call
+' @local tRet - ... at its return
+' @local startMs - When a wait on the helper began
+' @local bLaunched - The helper was started and ready
+
+    utils.startTest(@"testClkWritePauseMs() holds setDate() inside its write of the clock for the time named, with the new date already written (read by a helper cog), and a getDate() queued meanwhile answers after the pause with the new date; once; 0 disarms it")
+    utils.setCheckCountPerTest(11)
+    msClocks := clkfreq / 1000
+    pauseClocks := CLK_PAUSE_MS * msClocks
+    t0 := getct()
+    status0 := sd.setDate(2030, 6, 15, 12, 0, 0)
+    t1 := getct()
+    helperStage := 0
+    clkGo := 0
+    clkSuiteDone := 0
+    clkSeenDone := -1
+    clkAnchorDay := 0
+    clkAnchorSod := 0
+    clkAnswerCt := 0
+    clkYear := 0
+    clkMonth := 0
+    clkDay := 0
+    clkHour := 0
+    clkMinute := 0
+    bLaunched := FALSE
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"clock-write pause helper")
+        cogspin(utils.COG_HELPER_BASE, clkPauseHelper(), utils.workerStack(@helperStack, 0, HELPER_LONGS))
+        startMs := getms()
+        repeat until helperStage >= 1 OR getms() - startMs > HELPER_WAIT_MS
+        bLaunched := helperStage >= 1
+    sd.testClkWritePauseMs(CLK_PAUSE_MS)
+    tCall := getct()
+    clkGo := 1
+    status1 := sd.setDate(2031, 7, 4, 8, 30, 15)
+    tRet := getct()
+    clkSuiteDone := 1
+    if bLaunched
+        startMs := getms()
+        repeat until helperStage >= 2 OR getms() - startMs > HELPER_WAIT_MS
+        if helperStage < 2
+            utils.noteLeftRunning(utils.COG_HELPER_BASE)
+    t2 := getct()
+    status2 := sd.setDate(2031, 7, 4, 8, 30, 15)
+    t3 := getct()
+    sd.testClkWritePauseMs(CLK_PAUSE_MS)
+    sd.testClkWritePauseMs(0)
+    t4 := getct()
+    status3 := sd.setDate(2031, 7, 4, 8, 30, 15)
+    t5 := getct()
+    debug("  clock-write pause: setDate() took ", udec_((t1 - t0) / msClocks), " ms unarmed, ", udec_((tRet - tCall) / msClocks), " ms armed; the helper read day ", udec_(clkAnchorDay), " second ", udec_(clkAnchorSod), ", and its getDate() answered ", udec_((clkAnswerCt - tCall) / msClocks), " ms after the call")
+    utils.evaluateSubBool(status0 == sd.SUCCESS AND (t1 - t0) +< pauseClocks, @"setDate() before the arming succeeds and returns in less than the pause (the control for the timing checks)", TRUE)
+    utils.evaluateSubValue(status1, @"setDate() with the pause armed", sd.SUCCESS)
+    utils.evaluateSubBool((tRet - tCall) +>= pauseClocks, @"it returned no sooner than the pause by this cog's count", TRUE)
+    utils.evaluateSubBool((tRet - tCall) +<= (CLK_PAUSE_MS + HOLD_SLACK_MS) * msClocks, @"and within the slack of it", TRUE)
+    utils.evaluateSubBool(bLaunched AND clkSeenDone == 0, @"STAGING: the helper read the clock while this cog was still inside setDate()", TRUE)
+    utils.evaluateSubValue(clkAnchorDay, @"the clock's day, read by the helper during the pause: the new date's (2031-07-04)", DAY_2031_07_04)
+    utils.evaluateSubValue(clkAnchorSod, @"the clock's second of the day then: the new date's (08:30:15)", SOD_083015)
+    utils.evaluateSubBool((clkAnswerCt - tCall) +>= pauseClocks, @"the helper's getDate(), queued during the pause, answered no sooner than the pause after this cog's call", TRUE)
+    utils.evaluateSubBool(clkYear == 2031 AND clkMonth == 7 AND clkDay == 4 AND clkHour == 8 AND clkMinute == 30, @"and with the new date: 2031-07-04, 08:30", TRUE)
+    utils.evaluateSubBool(status2 == sd.SUCCESS AND (t3 - t2) +< pauseClocks, @"the setDate() after it returns in less than the pause: the pause was spent", TRUE)
+    utils.evaluateSubBool(status3 == sd.SUCCESS AND (t5 - t4) +< pauseClocks, @"a pause armed and then replaced by 0 holds no setDate()", TRUE)
+    utils.showSubTestResults()
+
+PRI clkPauseHelper() | startMs
+' Runs on the helper cog: signal it is ready, wait for the suite's go, then CLK_PROBE_MS into the
+' suite's setDate() read the clock's day and second of the day (plain reads, no request) and note
+' whether the suite had returned from setDate(); then ask getDate(), which queues behind the held
+' write, and note this cog's count when it answers.
+'
+' @local startMs - When the wait for the go started
+
+    helperStage := 1
+    startMs := getms()
+    repeat until clkGo <> 0 OR getms() - startMs > HELPER_WAIT_MS
+    waitms(CLK_PROBE_MS)
+    _, clkAnchorDay, clkAnchorSod, _ := sd.debugClockAnchor()
+    clkSeenDone := clkSuiteDone
+    clkYear, clkMonth, clkDay, clkHour, clkMinute, _ := sd.getDate()
+    clkAnswerCt := getct()
+    helperStage := 2
+
+PRI ageStopTest() | msClocks, wrapMs, ctA, ctB, msA, msB, status, fixes, lagWraps, lagCt, startMs, bLaunched
+' testAgeStopBeforeWrap() is shown on a setDate() that waits one whole counter wrap and AGE_AFTER_WRAP_MS
+' more, behind a hold a helper cog posts (the hold is the wrap in whole milliseconds, rounded up,
+' and the extra). This cog stops publishing the wait's age a tenth of a second before the elapsed
+' count wraps, so the worker reads an age whose last sample, with its top bit set, came before the
+' wrap while its own reading came after it, and counts the wrap that the age does not show:
+' debugDateWrapFixes() reads exactly 1 (the age of a wait without the hook shows the wrap, and
+' leaves it at 0), debugLastDateLag() one whole wrap, and its clocks past it are what this cog
+' counted around the call. This cog's count of milliseconds (getms()) shows the wait was at least
+' a whole wrap. Builds without SD_INCLUDE_ASYNC mark the test NOT RUN.
+'
+' @local msClocks - Clocks in a millisecond
+' @local wrapMs - One counter wrap in whole milliseconds, rounded up
+' @local ctA - This cog's count at the call, ctB at its return
+' @local msA - ... in milliseconds at the call, msB at its return
+' @local status - setDate()'s status
+' @local fixes - debugDateWrapFixes()
+' @local lagWraps - debugLastDateLag(): whole wraps
+' @local lagCt - ... and the clocks past them
+' @local startMs - When a wait on the holder began
+' @local bLaunched - The holder posted its hold
+
+#ifdef TH_ASYNC
+    utils.startTest(@titleAgeStop)
+    utils.setCheckCountPerTest(6)
+    msClocks := clkfreq / 1000
+    wrapMs := ($FFFF_FFFF +/ msClocks) + 1
+    ageHoldMs := wrapMs + AGE_AFTER_WRAP_MS
+    ageHoldStatus := -1
+    ageHoldResult := -1
+    helperStage := 0
+    sd.testFlagsClear()                                     ' the date-request count starts at 0
+    bLaunched := FALSE
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wrap-age hold helper")
+        cogspin(utils.COG_HELPER_BASE, holdHelper(), utils.workerStack(@helperStack, 0, HELPER_LONGS))
+        startMs := getms()
+        repeat until helperStage >= 1 OR getms() - startMs > HELPER_WAIT_MS
+        bLaunched := helperStage >= 1
+    sd.testAgeStopBeforeWrap(cogid(), clkfreq / AGE_WINDOW_DIV)
+    msA := getms()
+    ctA := getct()
+    status := sd.setDate(2030, 6, 15, 12, 0, 0)             ' queued behind the hold: it is answered when the hold ends
+    ctB := getct()
+    msB := getms()
+    fixes := sd.debugDateWrapFixes()
+    lagWraps, lagCt := sd.debugLastDateLag()
+    sd.testAgeStopBeforeWrap(sd.NO_COG, 0)
+    if bLaunched
+        startMs := getms()
+        repeat until helperStage >= 2 OR getms() - startMs > HELPER_WAIT_MS
+        if helperStage < 2
+            utils.noteLeftRunning(utils.COG_HELPER_BASE)
+    debug("  wrap age: the hold ", udec_(ageHoldMs), " ms, the call waited ", udec_(msB - msA), " ms by this cog's count; wrap fixes ", udec_(fixes), "; the worker's lag ", udec_(lagWraps), " wrap and ", udec_(lagCt), " clocks, this cog counted ", udec_(ctB - ctA), " clocks")
+    utils.evaluateSubValue(status, @"setDate() behind the hold", sd.SUCCESS)
+    utils.evaluateSubBool((msB - msA) +>= wrapMs, @"this cog's count of milliseconds: the call waited a whole counter wrap or more", TRUE)
+    utils.evaluateSubValue(fixes, @"debugDateWrapFixes(): the wrap the stopped age does not show was counted once", 1)
+    utils.evaluateSubValue(lagWraps, @"debugLastDateLag(): whole wraps in the wait", 1)
+    utils.evaluateSubBool(lagCt +<= (ctB - ctA) AND ((ctB - ctA) - lagCt) +<= AGE_SLACK_MS * msClocks, @"and the clocks past the wrap are what this cog counted around the call, within the slack", TRUE)
+    utils.evaluateSubBool(bLaunched AND ageHoldStatus == sd.PENDING AND ageHoldResult >= 0, @"the helper posted the hold (PENDING) and collected it", TRUE)
+    utils.showSubTestResults()
+#else
+    utils.skipTestForBuild(@titleAgeStop, @"SD_INCLUDE_ASYNC", @"the build has no async calls to post the hold with")
+#endif
+
+#ifdef TH_ASYNC
+PRI holdHelper()
+' Runs on the helper cog: post the hold the suite's setDate() waits behind, signal it is posted (the
+' queue holds the hold first, so the suite's call follows it), and collect it when it has run.
+
+    ageHoldStatus := sd.startTestHold(ageHoldMs)
+    helperStage := 1
+    ageHoldResult := sd.getResult()
+    helperStage := 2
+#endif
+
+PRI staleStartTest() | bReached, attempt, bQuietA, bQuietB, mountA, uBeforeA, uAfterA, hi0A, tbHiA, mountB, uBeforeB, uAfterB, hi0B, tbHiB
+' testTbStaleStart() and testStartStale() across one restart of the worker with both armed:
+' start()'s reading is STALE_START_WRAPS behind and the worker's own STALE_WORKER_WRAPS behind. This
+' cog's upper long, U, is the true one (a cog of group 0 to 3), read before the mount and after it
+' and required to be the same, so no rollover fell inside it (the restart is made once more when
+' one did, and the test is NOT RUN for the timing when it falls inside the second too). The worker's
+' raw upper long at its start (debugClockBase(), hi0) is U less 2, which only the worker's hook can
+' make it, and the upper long it takes for the clock (tbHi) is U less 1, the larger of start()'s
+' reading and its own, which only start()'s hook can make it (without it the larger is U). A restart
+' with nothing armed then reads U in both, which shows both hooks were spent.
+'
+' @local bReached - This cog's upper long has reached STALE_WORKER_WRAPS
+' @local attempt - The restart being made
+' @local bQuietA - The armed restart saw no rollover
+' @local bQuietB - The unarmed restart saw none
+' @local mountA - mount()'s status after the armed restart, B for the unarmed one
+' @local uBeforeA - This cog's upper long before the mount, uAfterA after it (B for the unarmed restart)
+' @local hi0A - The worker's raw upper long at its start, as the armed restart left it
+' @local tbHiA - The upper long the worker's clock carries then
+' @local hi0B - The same after the unarmed restart
+' @local tbHiB - ... and the carried upper long
+
+    bReached := waitUpperAtLeast(STALE_WORKER_WRAPS)
+    ifnot utils.requireSetup(bReached, @"SETUP: this cog's upper long has reached 2, the lag the stale-start hooks simulate")
+        return
+    utils.startTest(@"testTbStaleStart() and testStartStale() armed for one restart of the worker put the worker's raw upper long at its start 2 below this cog's and the clock's upper long 1 below, and a restart after it reads this cog's in both")
+    utils.setCheckCountPerTest(6)
+    bQuietA := FALSE
+    repeat attempt from 1 to RESTART_TRIES
+        mountA, uBeforeA, uAfterA, hi0A, tbHiA := restartWorker(TRUE)
+        if uBeforeA == uAfterA
+            bQuietA := TRUE
+            quit
+    bQuietB := FALSE
+    repeat attempt from 1 to RESTART_TRIES
+        mountB, uBeforeB, uAfterB, hi0B, tbHiB := restartWorker(FALSE)
+        if uBeforeB == uAfterB
+            bQuietB := TRUE
+            quit
+    debug("  restart armed: upper long ", udec_(uBeforeA), " then ", udec_(uAfterA), ", hi0 ", udec_(hi0A), ", clock ", udec_(tbHiA), "; unarmed: ", udec_(uBeforeB), " then ", udec_(uAfterB), ", hi0 ", udec_(hi0B), ", clock ", udec_(tbHiB))
+    if NOT (bQuietA AND bQuietB)
+        utils.notePremiseFor(utils.NEEDS_TIMING, @"upper_long_moved_armed", uAfterA - uBeforeA)
+        utils.notePremiseFor(utils.NEEDS_TIMING, @"upper_long_moved_unarmed", uAfterB - uBeforeB)
+        utils.recordNotRunFor(utils.NEEDS_TIMING, @"a rollover of the counter's lower long fell inside the restart in both tries, so the upper longs the restart reads cannot be told from this cog's")
+        return
+    utils.evaluateSubValue(mountA, @"mount() after the restart with both hooks armed", sd.SUCCESS)
+    utils.evaluateSubValue(hi0A, @"the worker's raw upper long at its start: this cog's less 2 (testTbStaleStart)", uBeforeA - STALE_WORKER_WRAPS)
+    utils.evaluateSubValue(tbHiA, @"the upper long the worker's clock carries: this cog's less 1, start()'s reading, the larger (testStartStale)", uBeforeA - STALE_START_WRAPS)
+    utils.evaluateSubValue(mountB, @"mount() after the restart with nothing armed", sd.SUCCESS)
+    utils.evaluateSubValue(hi0B, @"the worker's raw upper long at its start: this cog's (the hooks were spent)", uBeforeB)
+    utils.evaluateSubValue(tbHiB, @"the upper long the worker's clock carries: this cog's", uBeforeB)
+    utils.showSubTestResults()
+
+PRI restartWorker(bArmed) : mountStatus, uBefore, uAfter, hi0, tbHi
+' End the driver's session and start another, with the two stale-start hooks armed or not: the
+' worker's own start reads its counter, so it takes them. This cog's upper long is read before
+' the mount and after the worker's time base is read.
+'
+' @param bArmed - TRUE to arm testStartStale() and testTbStaleStart() first
+' @returns mountStatus - mount()'s status, which starts the worker
+' @returns uBefore - This cog's upper long before the mount
+' @returns uAfter - ... and after the base was read
+' @returns hi0 - The worker's raw upper long at its start
+' @returns tbHi - The upper long its clock carries
+
+    sd.unmount()
+    sd.stop()
+    sd.clearTestErrors()
+    if bArmed
+        sd.testStartStale(STALE_START_WRAPS)
+        sd.testTbStaleStart(STALE_WORKER_WRAPS)
+    uBefore := upperLong()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    _, tbHi, hi0, _ := stableBase()
+    uAfter := upperLong()
+
+PRI upperLong() : hi
+' This cog's upper long of the 64-bit counter. A cog of group 0 to 3 always shares its group with
+' a running cog (the observer and the suite), so there it is the true one.
+'
+' @returns hi - The counter's upper 32 bits
+
+    org
+        getct   hi      wc
+    end
+
+PRI waitUpperAtLeast(wraps) : bReached | count, limitMs
+' Wait, if need be, until this cog's upper long is at least wraps, the precondition of the stale-start
+' hooks (they subtract that many wraps from the true upper long). It reaches it that many counter
+' wraps after reset, so the wait is bounded by wraps plus one wraps' time. Refused on a cog of
+' group 4 to 7, whose upper long need not be the true one.
+'
+' @param wraps - The lag about to be simulated
+' @returns bReached - TRUE when the upper long is at least wraps
+' @local count - Waits of 20 ms made
+' @local limitMs - The longest wait: wraps plus one counter wraps, in ms
+
+    if cogid() > 3
+        return FALSE
+    limitMs := (wraps + 1) * ((($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND)
+    repeat while upperLong() +< wraps AND count * 20 < limitMs
+        waitms(20)
+        count++
+    bReached := NOT (upperLong() +< wraps)
 
 ' =================================================================================================
 ' Helpers
@@ -3486,6 +4249,7 @@ PRI removeFixtures() : bOk | dirClus, status
         bOk := gone(sd.deleteFile(@hkfName)) AND bOk
         bOk := gone(sd.deleteFile(@hkgName)) AND bOk
         bOk := gone(sd.deleteFile(@hklName)) AND bOk
+        bOk := gone(sd.deleteFile(@hkmName)) AND bOk
         bOk := gone(sd.deleteFile(@hkpName)) AND bOk
         bOk := gone(sd.deleteFile(@hkqName)) AND bOk
         bOk := gone(sd.deleteFile(@hkrName)) AND bOk
@@ -3547,7 +4311,7 @@ PRI isOwnName(pEntry) : bOwn
 
     bOwn := utils.bytesEqual(pEntry, @sfnHkFill, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkLast, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkNext, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkMore, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkSub, sd.SFN_TOTAL_LEN)
     bOwn := bOwn OR utils.bytesEqual(pEntry, @sfnHka, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkb, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkc, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkd, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHke, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkf, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkg, sd.SFN_TOTAL_LEN)
-    bOwn := bOwn OR utils.bytesEqual(pEntry, @sfnHkl, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkp, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkq, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkr, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkt, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkw, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkx, sd.SFN_TOTAL_LEN)
+    bOwn := bOwn OR utils.bytesEqual(pEntry, @sfnHkl, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkm, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkp, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkq, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkr, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkt, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkw, sd.SFN_TOTAL_LEN) OR utils.bytesEqual(pEntry, @sfnHkx, sd.SFN_TOTAL_LEN)
 
 PRI gone(status) : bGone
 ' Whether a delete left its name absent.
@@ -3634,6 +4398,16 @@ PRI cellLow(fatCopy, clus) : value | cell, status
 
     cell, status := map.fatCell(fatCopy, clus)
     value := (status == sd.SUCCESS) ? cell & CELL_MASK : -1
+
+PRI isEoc(value) : bEoc
+' Whether a FAT cell's 28 bits end a chain: fatgen103 gives every value from EOC_MIN up as an
+' end mark, so a cell the driver wrote as one mark and read as another still ends it. A cell that
+' could not be read (-1) is none.
+'
+' @param value - A cell's low 28 bits, or -1
+' @returns bEoc - TRUE when the value lies from EOC_MIN to the 28-bit mask
+
+    bEoc := value +>= EOC_MIN AND value +<= CELL_MASK
 
 PRI growthCluster(clus) : found, status
 ' The cluster an allocation that follows clus takes: the first free one above it in FAT1, or,
@@ -3810,7 +4584,7 @@ PRI nibbleReadsBack(clus) : bBack | copyIdx, cell, status
         cell, status := map.fatCell(copyIdx, clus)
         if status <> sd.SUCCESS
             bBack := FALSE
-        elseif (cell & NIBBLE_MASK) <> LOST_NIBBLE OR (cell & CELL_MASK) <> sd.FAT32_EOC_MARK
+        elseif (cell & NIBBLE_MASK) <> LOST_NIBBLE OR NOT isEoc(cell & CELL_MASK)
             bBack := FALSE
 
 PRI finishLost(clus) : bDone | copyIdx, cellOfs
@@ -3880,8 +4654,10 @@ PRI neighbourSector(blockStart, eraseSectors, idx) : sector
 PRI chooseEraseBlock(eraseSectors) : start | dataStart, dataEnd, spc, firstClus, lastClus, nFree, status, diffIdx, tries
 ' Choose the erase range: eraseSectors sectors starting at a multiple of eraseSectors, with
 ' PAD_SECTORS sectors on each side, all in clusters whose cells read free in FAT1 and whose FAT
-' sectors are the same in FAT2. Candidates are tried from the highest that fits in the data
-' area downward, ERASE_CANDIDATES of them. Reads only.
+' sectors are the same in FAT2, and with the whole block that follows the range free too (as
+' far as the data area goes), so an erase that ran past the pads would still land in free
+' clusters. Candidates are tried from the highest that fits in the data area downward,
+' ERASE_CANDIDATES of them. Reads only.
 '
 ' @param eraseSectors - The range's length in sectors
 ' @returns start - The range's first sector; BLOCK_NONE or BLOCK_READ_FAILED
@@ -3903,7 +4679,7 @@ PRI chooseEraseBlock(eraseSectors) : start | dataStart, dataEnd, spc, firstClus,
         if start - PAD_SECTORS < dataStart
             quit
         firstClus := (start - PAD_SECTORS - dataStart) / spc + map.FIRST_DATA_CLUSTER
-        lastClus := (start + eraseSectors + PAD_SECTORS - 1 - dataStart) / spc + map.FIRST_DATA_CLUSTER
+        lastClus := ((((start + eraseSectors + PAD_SECTORS) #> (start + 2 * eraseSectors)) <# dataEnd) - 1 - dataStart) / spc + map.FIRST_DATA_CLUSTER
         nFree, status := map.countFree(firstClus, lastClus)
         if status <> sd.SUCCESS
             return BLOCK_READ_FAILED

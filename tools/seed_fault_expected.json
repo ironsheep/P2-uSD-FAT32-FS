@@ -148,11 +148,11 @@
       "edit": "the handle's buffer is kept on a seek back into the sector the old position had finished, instead of being read from the card again",
       "target": "if h_buf_sector[handle] <> h_sector[handle] OR bFinishedSector OR",
       "replacement": "if h_buf_sector[handle] <> h_sector[handle] OR",
-      "note": "On a read handle whose copy matches the card the bytes are the same either way, so the boundary-state test's seek back to 100 survives the edit. The catching test makes that sector unreadable after the read that finished it: the correct driver reads it again and the next read returns E_CRC_ERROR; under the edit the read is served from the handle's copy and returns 64 bytes, and the close returns SUCCESS.",
+      "note": "On a read handle whose copy matches the card the bytes are the same either way, so the boundary-state test's seek back to 100 survives the edit. The catching test makes that sector unreadable after the read that finished it: the correct driver reads it again and the next read returns E_CRC_ERROR; under the edit the read is served from the handle's copy and returns 64 bytes, so the read's check fails, and the close, with no failed read to report, returns SUCCESS where the test requires E_CRC_ERROR.",
       "suites": {
         "SD_RT_seek_tests": {
           "must_fail": [
-            "After a read that ended on a sector boundary, seekHandle() back into the sector it finished drops the handle's copy: with that sector unreadable, the next read returns E_CRC_ERROR; disarmed, the card's bytes (raw)"
+            "After a read that ended on a sector boundary, seekHandle() back into the sector it finished drops the handle's copy: with that sector unreadable, the next read returns E_CRC_ERROR; disarmed, the card's bytes; the close reports E_CRC_ERROR (raw)"
           ]
         }
       }
@@ -360,7 +360,7 @@
           "must_fail": [
             "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)",
             "A live entry after a $00 entry is never listed: both listing calls end at the $00, the end sticky and reading nothing, and the planted entry is as planted afterwards (raw)",
-            "readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries in a free cluster never served (raw plant)"
+            "readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)"
           ]
         }
       }
@@ -496,8 +496,8 @@
       "suites": {
         "SD_RT_file_ops_tests": {
           "must_fail": [
-            "deleteFile() of an empty directory that openDirectory() has open, or that is the calling cog's working directory, returns E_FILE_OPEN, and nothing on the card changes; then it is deleted (raw)",
-            "deleteFile() of a directory that holds a file and is the calling cog's working directory returns E_FILE_OPEN before the emptiness check; from the root the same delete returns E_DIR_NOT_EMPTY; the directory and its file are as they were (raw)"
+            "deleteFile() of an empty directory that openDirectory() has open, or that is the calling cog's working directory, returns E_FILE_OPEN, nothing on the card changes and the working directory stays; then it is deleted (raw)",
+            "deleteFile() of a directory that holds a file and is the working directory returns E_FILE_OPEN before the emptiness check and the working directory stays; from the root the same delete returns E_DIR_NOT_EMPTY (raw)"
           ]
         }
       }
@@ -1775,7 +1775,7 @@
       "suites": {
         "SD_RT_directory_tests": {
           "must_fail": [
-            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry",
+            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry; FSInfo reads as before, after sync() and byte for byte after the unmount",
             "A create into a full directory on a volume with room grows it on demand: the entry takes the first slot of a new zeroed cluster that was free, linked after the last in both FATs; FSInfo one lower after sync() (raw)"
           ]
         }
@@ -1789,7 +1789,7 @@
       "replacement": "status, clstr := growDirectory()\n      if status == E_DISK_FULL\n        status := E_DIR_FULL",
       "suites": {
         "SD_RT_directory_tests": {
-          "must_fail": ["A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry"]
+          "must_fail": ["A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry; FSInfo reads as before, after sync() and byte for byte after the unmount"]
         }
       }
     },
@@ -3482,17 +3482,17 @@
       "edit": "a growth that fails leaves the next-free hint where the growth moved it",
       "target": "fsi_nxt_free := hint_before",
       "replacement": "hint_before := hint_before",
-      "note": "The refused-create tests of SD_RT_directory_tests judge the hint (judgeRefusal with bHintKept TRUE), but they catch the edit only when the moved hint (the directory's last cluster + 1) differs from the hint FSInfo held, which the card and the fixture decide; hence also_expected. The two FAT-maintenance tests make it certain: each plants the hint at cluster 2, which is never the cluster after the full directory's, so under the edit the moved hint differs from what FSInfo holds and sync() writes the sector, which must read byte for byte as planted. GAP (2026-11-23): those two fatchain tests were removed from SD_RT_fatchain_tests, which held the certain kill; the directory suite's growth-failure tests judge the same hint as found but run on whatever hint the card holds, so no test is known to catch this deterministically.",
+      "note": "Before each refused growth the directory suite makes and deletes a decoy directory (moveHintOff), so the hint the card holds is the decoy's cluster + 1, never the full directory's last cluster + 1, on every card; a setup check proves the two differ. Under the edit the refused growth leaves the hint at last cluster + 1, which differs from the hint before the call, and each listed test's hint comparison (fsiDropped, fsiUnknown or fsiReseeded with bHintKept TRUE: hintNow == fsiHintBefore) fails.",
       "suites": {
-        "SD_RT_fatchain_tests": {
-          "survivor_check": []
-        },
         "SD_RT_directory_tests": {
-          "also_expected": [
-            "newDirectory() on a full volume returns E_DISK_FULL and writes nothing, its parent's last slot left free (raw)",
+          "must_fail": [
+            "A create whose directory extend cannot zero the new cluster is refused, and the extend undone",
+            "A create whose directory extend cannot mirror the chain link is refused, and the extend undone",
+            "A create into a full directory whose growth cannot write its allocation is refused with the write's code, and the directory is as before (raw)",
+            "A create into a full directory whose new cluster cannot be zeroed is refused with the write's code, and the growth undone (raw)",
+            "A create into a full directory whose link to the new cluster cannot be mirrored in FAT2 is refused with the write's code, and the growth undone (raw)",
             "newDirectory() into a parent with no free slot on a full volume returns E_DISK_FULL, which the parent's growth needs, and writes nothing (raw)",
-            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry",
-            "A create into a full directory whose new cluster cannot be zeroed is refused with the write's code, and the growth undone (raw)"
+            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry; FSInfo reads as before, after sync() and byte for byte after the unmount"
           ]
         }
       }
@@ -3503,17 +3503,17 @@
       "edit": "the hint is saved after the growth moved it, so a refused growth puts back the moved value",
       "target": "hint_before := fsi_nxt_free",
       "replacement": "hint_before := last_clus + 1",
-      "note": "The same directory tests and the same card dependence as grow-directory-keeps-moved-hint. The FAT-maintenance tests plant the hint at cluster 2, so the hint the edit puts back (the directory's last cluster + 1) is never the planted one and sync() writes FSInfo. GAP (2026-11-23): those fatchain tests were removed, so the certain kill is gone; see grow-directory-keeps-moved-hint.",
+      "note": "The same decoy as grow-directory-keeps-moved-hint: the hint before each refused growth is the decoy's cluster + 1. Under the edit the save records last cluster + 1, so the restore puts back that value, which differs from the hint before the call, and the same hint comparisons fail.",
       "suites": {
-        "SD_RT_fatchain_tests": {
-          "survivor_check": []
-        },
         "SD_RT_directory_tests": {
-          "also_expected": [
-            "newDirectory() on a full volume returns E_DISK_FULL and writes nothing, its parent's last slot left free (raw)",
+          "must_fail": [
+            "A create whose directory extend cannot zero the new cluster is refused, and the extend undone",
+            "A create whose directory extend cannot mirror the chain link is refused, and the extend undone",
+            "A create into a full directory whose growth cannot write its allocation is refused with the write's code, and the directory is as before (raw)",
+            "A create into a full directory whose new cluster cannot be zeroed is refused with the write's code, and the growth undone (raw)",
+            "A create into a full directory whose link to the new cluster cannot be mirrored in FAT2 is refused with the write's code, and the growth undone (raw)",
             "newDirectory() into a parent with no free slot on a full volume returns E_DISK_FULL, which the parent's growth needs, and writes nothing (raw)",
-            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry",
-            "A create into a full directory whose new cluster cannot be zeroed is refused with the write's code, and the growth undone (raw)"
+            "A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry; FSInfo reads as before, after sync() and byte for byte after the unmount"
           ]
         }
       }

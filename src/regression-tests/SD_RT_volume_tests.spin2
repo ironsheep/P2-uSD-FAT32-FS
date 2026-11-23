@@ -85,14 +85,18 @@
 ''      volume marked not clean at the unmount; the root cut back after;
 ''   7. FAT[1]'s bits: volumeFlagsAtMount() reporting each planted bit, and a read-only session
 ''      leaving FAT[1] as found; a volume marked not clean stays marked through a written session
-''      and FAT2's first sector is FAT1's after it; a read failure clears the hard-error bit at
+''      and FAT2's FAT[1] state bits read as marked after it; a read failure clears the hard-error bit at
 ''      the unmount and the next mount reports it; the mark lands before the write it precedes,
 ''      even a refused one; a latched error rides the session's first mark; a negative sector
 ''      count passed to the raw calls leaves no hard-error mark at the unmount.
 ''
 '' HELD ELSEWHERE. syncAllHandles() and the idle flush publishing a written handle are the
-'' file-write silo's (SD_RT_file_write_tests), and so is an FSInfo count a session's own FAT
-'' changes take out of range. The refusal and the count of a negative sector count passed to the
+'' file-write silo's (SD_RT_file_write_tests). An FSInfo count a session's own FAT changes take
+'' out of range is the FAT-maintenance silo's (SD_RT_fatchain_tests), and a count above the
+'' volume's clusters at the mount is the mount-interaction silo's (SD_RT_mount_interaction_tests).
+'' A file created and deleted under the label's stored name, with the label entry left untouched,
+'' is the file-write silo's; the label rewritten while a file entry holds those 11 bytes is this
+'' suite's. The refusal and the count of a negative sector count passed to the
 '' raw calls are the multiblock silo's (SD_RT_multiblock_tests). The mount's own reading of the
 '' geometry, and the geometry getters after unmount(), are the mount silo's (SD_RT_mount_tests).
 ''
@@ -268,22 +272,22 @@ CON { suite declaration }
   ' eight FAT[1] tests (61 to 68), two clean-up tests (69, 70), the closing test (71) and the
   ' calls with no worker after stop() (72).
   ' EXPECT_FIXED_CHECKS is the sub-checks of every test but the free-count re-seed's, which is
-  ' listed (2 checks), by group: the normalizer tests and the unmounted volume 8 + 5 (calls with
-  ' no worker) + 6 = 19; the FSInfo tests 134 (the unclean-count test 14, the three adoption
+  ' listed (2 checks), by group: the normalizer tests and the unmounted volume 8 + 6 (calls with
+  ' no worker) + 6 = 20; the FSInfo tests 134 (the unclean-count test 14, the three adoption
   ' tests 6 + 5 + 6, the equal-count test 7, the failed-scan test 5, the untrusted-count test 16,
   ' the every-call-counts test 6, the failed-write test 6, the no-change tests 5 + 3, the raw-write
   ' sessions' four tests 8 + 6 + 4 + 7, the trail-signature test 6, the exact-count test 3, the two
   ' backup-FSInfo cases 7 + 7, the given-back test 7); the label tests 121 (7 + 4 + 7 + 7 + 7 + 7 + 8 + 8 + 11 + 6 + 8 + 6
   ' + 9 + 4 + 7 + 11 + 4); the six failing-step tests 42; the root-growth group 59 (7 + 4 + 4 + 11
-  ' + 8 + 6 + 6 + 8 + 5); the FAT[1] tests 53 (8 + 11 + 5 + 6 + 3 * 5 + 8); the two clean-up tests
-  ' 8; the closing test 2; the calls with no worker after stop() 5. That is 19 + 134 + 121 + 42
-  ' + 59 + 53 + 8 + 2 + 5 = 443. The NOT RUN stubs here (no FSInfo sector, no backup boot sector, no
+  ' + 8 + 6 + 6 + 8 + 5); the FAT[1] tests 52 (7 + 11 + 5 + 6 + 3 * 5 + 8); the two clean-up tests
+  ' 8; the closing test 2; the calls with no worker after stop() 6. That is 20 + 134 + 121 + 42
+  ' + 59 + 52 + 8 + 2 + 6 = 444. The NOT RUN stubs here (no FSInfo sector, no backup boot sector, no
   ' BS_BootSig $29 label field, a root the fixture cannot fill and give back) all describe the
   ' volume's content, which the formatter writes and the procedure controls, so the run accepts
   ' none but the re-seed's (see cardDependentTests): an unprepared card fails the run loudly. No
   ' cluster-size stub is in this suite. No build arm changes either number.
   EXPECT_TESTS         = 72
-  EXPECT_FIXED_CHECKS  = 443
+  EXPECT_FIXED_CHECKS  = 444
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Three assertions: the unmounted normalizer's
@@ -459,7 +463,7 @@ DAT { names and labels }
     forbiddenList   BYTE    $22, $2A, $2B, $2C, $2E, $2F, $3A, $3B, $3C, $3D, $3E, $3F, $5B, $5C, $5D, $7C
     fillName        BYTE    "VLF00000TMP"                   ' the stored name of the next filler entry
     sameNameText    BYTE    "12345678901", 0                ' a label whose 11 bytes are also a file's stored name (12345678.901)
-    expBuf         BYTE    0[16]
+    expBuf          BYTE    0[16]
     dstBuf          BYTE    0[16]
     curLabel        BYTE    0[12]                           ' the label the label tests last set, as volumeLabel() returns it
     prevLabel       BYTE    0[12]
@@ -720,26 +724,31 @@ PRI normalizeGroup() | errBefore
     utils.startTest(@"normalizeVolumeLabel() is pure: called before any mount, with no worker running, it answered every call above and left ERROR() as it was, refusals included")
     utils.evaluateSingleValue(sd.ERROR(), @"ERROR() after the tables", errBefore)
 
-PRI noWorkerTest(pTitle) | exactSectors, exactError, setStatus, syncStatus, pNow
+PRI noWorkerTest(pTitle) | errPrior, exactSectors, exactError, setStatus, syncStatus, pNow
 ' With no worker running (before the first mount, and after stop()): freeSpaceExact() returns 0
-' with ERROR() reading E_NOT_MOUNTED, setVolumeLabel() and sync() are refused with E_NOT_MOUNTED
-' and send the card nothing, and volumeLabel() points at an empty string. freeSpaceExact() is
-' called first, so ERROR() is read before any other refused call could have set it.
+' with ERROR() reading E_NOT_MOUNTED, setVolumeLabel() and sync() are refused with E_NOT_MOUNTED,
+' and volumeLabel() points at an empty string. Only the returned codes are judged. ERROR() is
+' read before the first call and must not already read E_NOT_MOUNTED, so the refusal is what sets
+' it (the suite cog's slot reads SUCCESS before any command). freeSpaceExact() is called first, so ERROR() is read before any
+' other refused call could have set it.
 '
 ' @param pTitle - The test's title
+' @local errPrior - ERROR() before the calls
 ' @local exactSectors - freeSpaceExact()'s answer
 ' @local exactError - ERROR() after it
 ' @local setStatus - setVolumeLabel()'s status
 ' @local syncStatus - sync()'s status
 ' @local pNow - volumeLabel()'s pointer
 
+    errPrior := sd.ERROR()
     exactSectors := sd.freeSpaceExact()
     exactError := sd.ERROR()
     setStatus := sd.setVolumeLabel(@"NOWORKER")
     syncStatus := sd.sync()
     pNow := sd.volumeLabel()
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(errPrior <> sd.E_NOT_MOUNTED, @"ERROR() before the calls does not already read E_NOT_MOUNTED", TRUE)
     utils.evaluateSubValue(exactSectors, @"freeSpaceExact() (0 sectors)", 0)
     utils.evaluateSubValue(exactError, @"ERROR() after freeSpaceExact()", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(setStatus, @"setVolumeLabel()", sd.E_NOT_MOUNTED)
@@ -1467,8 +1476,9 @@ PRI partialScanTest() | bSetup, freeAnswer, errAnswer, uStatus, bSame
 
 PRI failedWriteTest() | bPlanted, bSetup, failStatus, rawAfter, rawStatus, freeAnswer, uStatus, bBack
 ' A FAT1 write that fails makes the driver's count unknown, because the write may have landed, so
-' the next freeSpace() counts the FAT. A free cluster is planted lost in raw mode and FSInfo
-' planted with a count one cluster above the FAT's free cells, which the mount trusts. In the
+' the next freeSpace() counts the FAT. A free cluster is planted lost in raw mode, so FAT1 holds
+' one free cell fewer than the capture counted, and FSInfo is planted with a count two clusters
+' above the FAT's free cells (the capture's count plus one), which the mount trusts. In the
 ' session the write of FAT1's sector of that cluster is refused once as debugFreeLostCluster()
 ' frees it: the call returns E_WRITE_REJECTED and the cell still reads allocated. freeSpace() then
 ' returns FAT1's free cells as they now stand, counted raw in the session, not the count the
@@ -1501,7 +1511,7 @@ PRI failedWriteTest() | bPlanted, bSetup, failStatus, rawAfter, rawStatus, freeA
     bBack := bRawNow AND NOT bLostPlanted
     utils.startTest(@"A failed FAT1 write makes the free count unknown: the next freeSpace() counts the FAT")
     utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bPlanted AND bSetup, @"a free cluster planted lost, FAT[1] planted clean, FSInfo planted valid with a count one cluster above FAT1's free cells, mounted", TRUE)
+    utils.evaluateSubBool(bPlanted AND bSetup, @"a free cluster planted lost, FAT[1] planted clean, FSInfo planted valid with a count two clusters above FAT1's free cells, mounted", TRUE)
     utils.evaluateSubValue(failStatus, @"debugFreeLostCluster() with the write of the cluster's FAT1 sector refused", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(rawAfter, @"FAT1's free cells counted raw after it: the capture's, less the cluster planted lost, which still reads allocated", rawFree - 1)
     utils.evaluateSubValue(freeAnswer, @"freeSpace() after the failed write: FAT1's free cells counted raw, times sectors per cluster", rawAfter * spc)
@@ -1556,7 +1566,7 @@ PRI freeFollowsFreeTest() | bPlanted, bSetup, beforeAnswer, bFreed, afterAnswer,
     utils.evaluateSubBool(statusOne == sd.SUCCESS AND statusTwo == sd.SUCCESS AND cellOne == lostCell[0] AND cellTwo == lostCell[1], @"the freed cluster's cell reads as found in both FATs (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI noChangeTest()| bSetup, readStatus, syncStatus, flushError, uStatus, bSame, cellOne, cellTwo, bCells
+PRI noChangeTest() | bSetup, readStatus, syncStatus, flushError, uStatus, bSame, cellOne, cellTwo, bCells
 ' A clean volume, FSInfo valid with count PLANT_COUNT and a hint past every volume: the count is
 ' trusted and the hint left as read. Nothing is allocated or freed, so nothing differs from what
 ' the card holds and no FSInfo is written by sync(), by the idle flush or by the unmount; a write
@@ -2963,7 +2973,10 @@ PRI secondClusterCase(grownClus) | bMount, bLabel, bPre, start, status, rewriteW
 ' A remount finds the label entry in the cluster the root grew by, its second or later, and a call
 ' rewrites that entry in place, growing nothing. The sector writes of that call, which succeeds,
 ' are the writes a call makes without growing the root; when lastSlotCase() could not measure them
-' they are taken from here, and the growth's own writes follow.
+' they are taken from here, and the growth's own writes follow. That subtraction holds only
+' because the growth call (growCase()) and this call are each the first write of their session,
+' so each count includes the same volume-mark write: growCase() follows refusals that write
+' nothing, and this call follows a fresh remount.
 '
 ' @param grownClus - The cluster the root grew by
 ' @local bMount - The remount succeeded
@@ -3598,11 +3611,10 @@ PRI scratchSector() : lba | status, mbrStatus, bootStatus, bootLba, fatLba, twin
     if status <> 0
         lba := status
 
-PRI notCleanCase() | bPlant, mStatus, flags, writeStatus, uStatus, cellOne, cellTwo, bCells, bSame
+PRI notCleanCase() | bPlant, mStatus, flags, writeStatus, uStatus, cellOne, cellTwo, bCells
 ' A volume FAT[1] marks not clean reports VF_NOT_CLEAN, and a session whose one write is a raw write
-' leaves it marked through a clean unmount. FAT2's FAT[1] is planted with a reserved low bit
-' differing from FAT1's: the session's FAT[1] writes copy FAT1's first sector into FAT2, so after
-' the unmount FAT2's first sector reads as FAT1's, byte for byte.
+' leaves it marked through a clean unmount, in both FATs. The unmount documents the state bits of
+' FAT[1] in both FATs, so FAT2's cell is judged by those two bits.
 '
 ' @local bPlant - The plant landed
 ' @local mStatus - mount()'s status
@@ -3612,9 +3624,8 @@ PRI notCleanCase() | bPlant, mStatus, flags, writeStatus, uStatus, cellOne, cell
 ' @local cellOne - FAT1's FAT[1] after it
 ' @local cellTwo - FAT2's
 ' @local bCells - Both read
-' @local bSame - FAT2's first sector is FAT1's
 
-    bPlant := plantFat1(dirtyCell[0], dirtyCell[0] ^ 1)
+    bPlant := plantFat1(dirtyCell[0], dirtyCell[1])
     mStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     flags := sd.volumeFlagsAtMount()
     writeStatus := sd.E_INVALID_PARAM
@@ -3622,17 +3633,15 @@ PRI notCleanCase() | bPlant, mStatus, flags, writeStatus, uStatus, cellOne, cell
         writeStatus := sd.writeSectorRaw(vbrSec, @wrBuf)
     uStatus := endSession()
     cellOne, cellTwo, bCells := fat1Now()
-    bSame := readSec(fatSec[0], @ioBuf) AND readSame(fatSec[1], @ioBuf, 0, 0)
-    utils.startTest(@"A volume FAT[1] marks not clean reports VF_NOT_CLEAN at mount and stays marked through a session whose raw write marks it and a clean unmount; FAT2's first sector is then FAT1's, byte for byte (raw)")
-    utils.setCheckCountPerTest(8)
-    utils.evaluateSubBool(bPlant, @"FAT[1] planted with the clean-shutdown bit 0, FAT2's with a reserved low bit differing (raw)", TRUE)
+    utils.startTest(@"A volume FAT[1] marks not clean reports VF_NOT_CLEAN at mount and stays marked through a session whose raw write marks it and a clean unmount, in both FATs (raw)")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(bPlant, @"FAT[1] planted with the clean-shutdown bit 0 in both FATs (raw)", TRUE)
     utils.evaluateSubValue(mStatus, @"mount()", sd.SUCCESS)
     utils.evaluateSubValueHex(flags, @"volumeFlagsAtMount()", sd.VF_NOT_CLEAN)
     utils.evaluateSubValue(writeStatus, @"a raw write of the boot sector as it is", sd.SUCCESS)
     utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
     utils.evaluateSubBool(bCells AND cellOne == dirtyCell[0], @"FAT1's FAT[1] still not clean, every other bit as planted (raw)", TRUE)
-    utils.evaluateSubValueHex(cellTwo, @"FAT2's FAT[1]: FAT1's (raw)", dirtyCell[0])
-    utils.evaluateSubBool(bSame, @"FAT2's first sector byte for byte FAT1's (raw)", TRUE)
+    utils.evaluateSubBool(bCells AND ((cellTwo & (sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)) == (dirtyCell[0] & (sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR))), @"FAT2's FAT[1] still has the clean-shutdown bit 0 and the hard-error bit 1 (raw)", TRUE)
     utils.showSubTestResults()
 
 PRI readFailCase() | bPlant, mStatus, readStatus, errNow, flagsNow, errAfter, cellOne, cellTwo, bCells, bMounted, uStatus, rawFlags, mStatus2, flags2
@@ -3681,7 +3690,7 @@ PRI readFailCase() | bPlant, mStatus, readStatus, errNow, flagsNow, errAfter, ce
     utils.evaluateSubValue(errAfter, @"ERROR() after volumeFlagsAtMount()", sd.E_CRC_ERROR)
     utils.evaluateSubBool(bMounted, @"while mounted FAT[1] of both FATs as planted: the failure is latched, not written (raw)", TRUE)
     utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubBool(bCells AND cellOne == errorCell[0] AND cellTwo == errorCell[0], @"after it FAT[1] of both FATs (FAT2's a copy of FAT1's) has the hard-error bit clear and the clean-shutdown bit set (raw)", TRUE)
+    utils.evaluateSubBool(bCells AND cellOne == errorCell[0] AND ((cellTwo & (sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)) == (errorCell[0] & (sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR))), @"after it FAT[1] of both FATs has the hard-error bit clear and the clean-shutdown bit set (FAT1's cell as found, FAT2's by those two bits) (raw)", TRUE)
     utils.evaluateSubValue(rawFlags, @"volumeFlagsAtMount() in raw mode", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(mStatus2, @"the next mount()", sd.SUCCESS)
     utils.evaluateSubValueHex(flags2, @"its volumeFlagsAtMount()", sd.VF_DISK_ERROR)
