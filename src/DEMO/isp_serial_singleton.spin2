@@ -5,14 +5,22 @@
 ''   Author..... Eric Smith, Chip Gracey, and Jon McPhalen
 ''               (singleton adaptation by Stephen M. Moraco from older file jm_serial.spin2)
 ''   E-mail..... stephen@ironsheep.biz
-''   Started....
-''   Updated.... 21 May 2021  by Stephen M. Moraco
+''   Updated.... 22 Nov 2026  by Stephen M. Moraco
 ''
 '' =========================================================================================
 
 { Description:
    Same features as original P1 FDS with minor enhancements/changes.
    VAR content moved to DAT so we could share this singleton object across all objects in demo.
+   The DAT state is shared only between declarations the compiler folds into one object image,
+   which every plain declaration (no CON overrides) is.
+   Call start(), startx() or startDebugShared() before any other method: before a start the
+   pin numbers are 0 and the byte mask is 0, so tx() writes to pin 0 and can wait on it
+   forever, and rxcheck() can return 0 as if a byte had been received.
+   Only format() and the fstr*() calls take the hardware lock. Every formatter (dec(), hex(),
+   padstr() and the rest, and format()'s own fields) builds its text in isp_mem_strings's
+   shared scratch buffers, so output from more than one cog at once must all go through
+   format() or fstr*(), never a mix with the unlocked calls.
 
    Note: The dec(), bin(), and hex() methods will no longer require the digits parameter as
          in older versions of FullDuplexSerial. Use fwdec(), fwbin(), and fwhex() for code that
@@ -38,7 +46,7 @@ CON { debug control }
 CON { serial configuration }
 
     DATA_BITS = 8
-    STOP_BITS = 2
+    STOP_BITS = 1                                                  ' 8N1; 2 sends a second stop bit as one more TX bit after the data bits (8N2)
 
     ' (following ignored for now)
     #0, PARITY_NONE, PARITY_EVEN, PARITY_ODD
@@ -101,7 +109,8 @@ PUB start(baudrate) : serialized
 PUB startDebugShared(baudrate) : serialized
 '' Start serial coms using pins already configured by the debug system.
 '' Only initializes data variables and lock - does NOT reconfigure pins.
-'' Use when sharing pin 62/63 with debug output on the programming port.
+'' Use when sharing pin 62/63 with debug output on the programming port. The TX pin keeps the
+'' debug system's 8-bit word, so it sends 8N1 whatever STOP_BITS says.
 ''
 '' @param baudrate - baud rate for serial communication (must match debug baud rate)
 '' @returns serialized - TRUE when format() output is serialized by a hardware lock, FALSE when no lock was free
@@ -116,7 +125,7 @@ PUB startDebugShared(baudrate) : serialized
 
   byteExtraBits := 0
   if (STOP_BITS == 2)
-    byteExtraBits |= $100
+    byteExtraBits |= 1 << DATA_BITS                              ' the bit after the data bits: the second stop bit
 
   serialized := takeLock()
 
@@ -124,15 +133,25 @@ PUB startDebugShared(baudrate) : serialized
 PUB startx(rxpin, txpin, baudrate, txPullup) : serialized | bitperiod, txbitmode, rxbitmode, databits
 '' Start simple serial coms on rxpin and txpin at baud
 ''
+'' The pins, the baud rate and the framing are shared by every user of this object. A start
+'' while another is outstanding configures the pins again and replaces the shared pins and baud
+'' rate for every user: a byte another cog is sending is cut short, and pins named by an
+'' earlier start are left in their smart-pin modes. Start once, from one cog, before any
+'' other cog uses the object; two cogs starting at the same moment can each claim a lock.
+''
+'' The bit period, clkfreq / baudrate, must lie between 3 and 65535 clocks: the fastest rate is
+'' clkfreq / 3, and at 320 MHz the slowest is about 4,900 baud. A rate outside that is not
+'' refused, and does not send at the rate asked for.
+''
 '' @param rxpin - receive pin number
 '' @param txpin - transmit pin number
-'' @param baudrate - baud rate for serial communication
+'' @param baudrate - baud rate for serial communication (not 0)
 '' @param txPullup - drive option for tx pin (PU_NONE, PU_1K5, PU_3K3, PU_15K)
 '' @returns serialized - TRUE when format() output is serialized by a hardware lock, FALSE when no lock was free
 ' @local bitperiod - calculated bit period
-' @local txbitmode - smart pin TX bit mode (data bits only; the extra stop bit is added by tx())
+' @local txbitmode - smart pin TX bit mode: the TX word, with the second stop bit as its ninth bit for 8N2
 ' @local rxbitmode - smart pin RX bit mode (data bits only)
-' @local databits - number of TX data bits (includes extra stop bit for 8N2)
+' @local databits - number of TX word bits (the data bits, plus one for a second stop bit)
 
   longmove(@rxp, @rxpin, 3)  ' also save baudrate incase driver is asked
   bitperiod := clkfreq / baudrate
@@ -147,8 +166,8 @@ PUB startx(rxpin, txpin, baudrate, txPullup) : serialized | bitperiod, txbitmode
   if (STOP_BITS == 2)
     databits += 1
 
-  txbitmode := (DATA_BITS - 1) + (bitperiod << 16)                 ' 8N1 for TX
-  rxbitmode := (DATA_BITS - 1) + (bitperiod << 16)                 ' 8N1 for RX
+  txbitmode := (databits - 1) + (bitperiod << 16)                  ' word size N-1: tx() sets the bit after the data bits, the second stop bit, for two stop bits
+  rxbitmode := (DATA_BITS - 1) + (bitperiod << 16)                 ' data bits only: the receiver needs one stop bit
 
   ' setup constants for tx() to use
     byteMask := $FF
@@ -157,7 +176,7 @@ PUB startx(rxpin, txpin, baudrate, txPullup) : serialized | bitperiod, txbitmode
 
     byteExtraBits := 0
     if (STOP_BITS == 2)
-      byteExtraBits |= $100
+      byteExtraBits |= 1 << DATA_BITS                            ' the bit after the data bits: the second stop bit
 
   pinf(txp)
   wrpin(txp, P_ASYNC_TX | P_OE | txPullup)
@@ -175,7 +194,9 @@ PUB startx(rxpin, txpin, baudrate, txPullup) : serialized | bitperiod, txbitmode
 PUB stop()
 '' End one start(), startx() or startDebugShared().
 '' This object is shared by every object that declares it, so the hardware lock is returned only
-'' when every start has been matched by a stop(). Pins are left as the start left them.
+'' when every start has been matched by a stop(). Pins are left as the start left them, still
+'' in their smart-pin modes, and stop() touches no pin; a caller that is done with them clears
+'' them (pinclear()), after txflush(), or the pinclear() cuts the last byte short.
 '' A stop() with no start outstanding does nothing.
 ''
 '' *** DO NOT CALL THE STOP THAT ENDS THE LAST START WHILE ANOTHER COG MAY BE INSIDE format() OR
@@ -221,19 +242,29 @@ PUB rxcheck() : rxbyte | check
     rxbyte := rdpin(rxp) >> 24
     rxbyte &= byteMask  ' handle 7bit data (e.g., 7N1 vs. 8N1)
 
-PUB rxtime(ms) : chr | mstix, startTime
-'' Wait ms milliseconds for a byte to be received
+PUB rxtime(ms) : chr | mstix, msTick, elapsed
+'' Wait ms milliseconds for a byte to be received. The wait ends after ms + 1 whole milliseconds
+'' have been counted; a negative ms returns -1 at once.
 ''
-'' @param ms - maximum time to wait in milliseconds
+'' @param ms - maximum time to wait in milliseconds (0 or more)
 '' @returns chr - received byte ($00..$FF), or -1 if no byte received
 ' @local mstix - clock ticks per millisecond
-' @local startTime - start time
+' @local msTick - the system counter at the start of the millisecond now being counted
+' @local elapsed - whole milliseconds waited
+'
+' The wait is counted one millisecond at a time against an unsigned tick difference, so it
+' holds for any ms of 0 or more, past the 32-bit counter's wrap included.
 
   mstix := clkfreq / 1000
-
-  startTime := getct()
+  elapsed := 0
+  msTick := getct()
   repeat
-  until ((chr := rxcheck()) >= 0) or (((getct() - startTime) / mstix) > ms)
+    if (chr := rxcheck()) >= 0
+      return
+    if (getct() - msTick) +>= mstix
+      msTick += mstix
+      elapsed++
+  until elapsed > ms
 
 
 PUB rx() : rxbyte
@@ -248,11 +279,12 @@ PUB rx() : rxbyte
 
 PUB rxline(p_dest, maxLen) : len | chr
 '' Receive characters into buffer until CR (tight loop for high baud rates)
-'' Handles backspace editing. Ignores LF. Null-terminates buffer.
+'' Handles backspace editing. Ignores LF. Null-terminates buffer. Characters past maxLen - 1
+'' are read and dropped.
 ''
 '' @param p_dest - pointer to receive buffer
-'' @param maxLen - buffer size (including null terminator)
-'' @returns len - number of characters received (not including null)
+'' @param maxLen - buffer size (including null terminator); at least 1
+'' @returns len - number of characters stored (not including null)
 
   len := 0
 
@@ -276,7 +308,9 @@ PUB rxline(p_dest, maxLen) : len | chr
 
 
 PUB tx(chr)
-'' Emit byte
+'' Emit byte. Returns once the byte has moved from the pin's buffer into its shifter, while it
+'' is still being sent, so the next byte can follow it without a gap; txflush() waits for it
+'' to finish.
 ''
 '' @param chr - byte to transmit
 
@@ -284,7 +318,7 @@ PUB tx(chr)
   chr |= byteExtraBits
 
   wypin(txp, chr)
-  txflush()
+  repeat until pinr(txp)                                         ' IN rises when the byte moves into the shifter
 
 
 PUB txn(chr, chrCt)
@@ -297,14 +331,20 @@ PUB txn(chr, chrCt)
     tx(chr)
 
 
-PUB txflush() | check
-'' Wait until last byte has finished
+PUB txflush() | pin
+'' Wait until the last byte has finished: its last stop bit has left the pin.
 ''
-' @local check - pin state check
+' @local pin - the TX pin, copied to a local for the inline code
+'
+' The async TX smart pin returns its busy flag into C on RQPIN, and C = 0 once the
+' transmission has completed; IN, which tx() waits on, rises earlier, when the word moves into
+' the shifter. RQPIN reads without acknowledging, so IN is left as it was.
 
-  repeat
-    check := pinr(txp)
-  while (check == 0)
+  pin := txp
+  org
+.busy   rqpin   pr0, pin    wc
+  if_c  jmp     #.busy
+  end
 
 
 PUB str(p_str)
@@ -351,9 +391,10 @@ CON { formatted strings }
       \q          double quote
       \b          backspace
       \t          tab (horizontal)
-      \n          new line (vertical tab)
+      \n          new line (line feed, LF)
       \r          carriage return
-      \nnn        arbitrary ASCII value (nnn is decimal)
+      \ddd        arbitrary ASCII value: decimal digits straight after the backslash (\65 is "A");
+                  a value above 255 prints nothing
 
     Formatted arguments
 
@@ -365,7 +406,9 @@ CON { formatted strings }
       %[w[.p]]q   print argument as quarternary
       %[w[.p]]b   print argument as binary
       %[w]s       print argument as string
-      %[w]c       print argument as character (
+      %[w]c       print argument as character
+
+                  -- a format that ends straight after a "\" or inside a %w.p field stops there
 
                   -- w is field width
                      * positive w causes right alignment in field
@@ -481,7 +524,6 @@ PUB format(p_str, p_args) | idx, chr, asc, fld, digits, lockId
 ' @local fld - field width
 ' @local digits - precision digits
 ' @local lockId - the serialization lock as it stood at entry, taken once: sLock can change under a stop() on another cog, and the lock taken here must be the lock released here
-debug("FMT: [", zstr_(p_str), "]")
 
   lockId := sLock                                              ' read sLock once; every lock call below uses this copy
   if lockId <> -1
@@ -496,7 +538,9 @@ debug("FMT: [", zstr_(p_str), "]")
 
     elseif (chr == "\")
       chr := byte[p_str++]
-      if (chr == "\")
+      if (chr == 0)                                              ' the format ends after the "\": stop at its terminator
+        quit
+      elseif (chr == "\")
         tx("\")
       elseif (chr == "%")
         tx("%")
@@ -511,15 +555,20 @@ debug("FMT: [", zstr_(p_str), "]")
       elseif (chr == "r")
         tx(CR)
       elseif ((chr >= "0") and (chr <= "9"))
-        --p_str
-        p_str, asc, _ := get_nargs(p_str)
-        if ((asc >= 0) and (asc <= 255))
+        asc := 0                                                 ' decimal digits only, so a "." after them is printed
+        repeat while ((chr >= "0") and (chr <= "9"))
+          asc := ((asc * 10) + (chr - "0")) <# 256               ' held at 256 once past 255, so no digit count wraps it
+          chr := byte[p_str++]
+        --p_str                                                  ' back up to the character after the digits
+        if (asc <= 255)
           tx(asc)
 
     elseif (chr == "%")
       p_str, fld, digits := get_nargs(p_str)
       chr := byte[p_str++]
-      if (chr == "f")
+      if (chr == 0)                                              ' the format ends inside the field: stop at its terminator
+        quit
+      elseif (chr == "f")
         str(mstr.fmt_number(long[p_args][idx++], 99, digits, fld, " "))
       elseif (chr == "d")
         str(mstr.fmt_number(long[p_args][idx++], 10, digits, fld, " "))
@@ -543,8 +592,6 @@ debug("FMT: [", zstr_(p_str), "]")
 
   if lockId <> -1
     lockrel(lockId)
-
-  debug("FMT: done")
 
 PUB fmt_number(number, radix, digits, width, padchar)
 '' Emit number converted using radix, in a padded field
