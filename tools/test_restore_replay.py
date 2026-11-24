@@ -308,6 +308,12 @@ class Verify(unittest.TestCase):
     def test_all_matched(self):
         self.assertEqual(RR.judge(self.GOOD, [5, 6]), (True, []))
 
+    def test_grouped_digits_as_udec_prints_them(self):
+        text = ("RESTORE-WRITE lba=8_192 status=0\nRESTORE-VERIFY lba=8_192 MATCH\n"
+                "RESTORE-WRITE lba=1_048_576 status=0\nRESTORE-VERIFY lba=1_048_576 MATCH\n"
+                "RESTORE-DONE planned=2 written=2 matched=2\n")
+        self.assertEqual(RR.judge(text, [8192, 1048576]), (True, []))
+
     def test_mismatch_write_failure_and_missing_done_are_named(self):
         text = ("RESTORE-WRITE lba=5 status=-4\nRESTORE-VERIFY lba=5 MISMATCH\n"
                 "RESTORE-WRITE lba=6 status=0\nRESTORE-VERIFY lba=6 MATCH\n")

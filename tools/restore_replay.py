@@ -80,9 +80,16 @@ _EVENT = re.compile(
     r"|RESTORED lba=(\d+)")
 _CARD = re.compile(r"RESTORE-CARD cid=([0-9A-F]{32})")
 _CARD_ANY = re.compile(r"RESTORE-CARD")
-_WRITE = re.compile(r"RESTORE-WRITE lba=(\d+) status=(-?\d+)")
-_VERIFY = re.compile(r"RESTORE-VERIFY lba=(\d+) (MATCH|MISMATCH|READ-FAILED)")
-_DONE = re.compile(r"RESTORE-DONE planned=(\d+) written=(\d+) matched=(\d+)")
+# The vehicle prints its numbers with the debugger's udec_() and sdec_(), which group digits with
+# underscores (8192 prints as 8_192), so the vehicle's patterns take the grouped form and _num()
+# drops the underscores.
+_WRITE = re.compile(r"RESTORE-WRITE lba=(\d[\d_]*) status=(-?\d[\d_]*)")
+_VERIFY = re.compile(r"RESTORE-VERIFY lba=(\d[\d_]*) (MATCH|MISMATCH|READ-FAILED)")
+_DONE = re.compile(r"RESTORE-DONE planned=(\d[\d_]*) written=(\d[\d_]*) matched=(\d[\d_]*)")
+
+
+def _num(text):
+    return int(text.replace("_", ""))
 _REFUSED = re.compile(r"RESTORE-REFUSED reason=([a-z-]+)")
 
 
@@ -198,8 +205,8 @@ def plan_text(owed_list, cid=bytes(CID_BYTES)):
 def judge(text, lbas):
     """(ok, [problems]) for the write-back vehicle's transcript against the lbas it was given."""
     text = clean(text)
-    written = {int(m.group(1)): int(m.group(2)) for m in _WRITE.finditer(text)}
-    verdict = {int(m.group(1)): m.group(2) for m in _VERIFY.finditer(text)}
+    written = {_num(m.group(1)): _num(m.group(2)) for m in _WRITE.finditer(text)}
+    verdict = {_num(m.group(1)): m.group(2) for m in _VERIFY.finditer(text)}
     problems = []
     for reason in _REFUSED.findall(text):
         problems.append("the vehicle refused the card (reason=%s): nothing was written" % reason)
@@ -211,7 +218,7 @@ def judge(text, lbas):
     done = _DONE.findall(text)
     if not done:
         problems.append("no RESTORE-DONE line: the vehicle did not finish")
-    elif int(done[-1][0]) != len(lbas) or int(done[-1][2]) != len(lbas):
+    elif _num(done[-1][0]) != len(lbas) or _num(done[-1][2]) != len(lbas):
         problems.append("RESTORE-DONE planned=%s written=%s matched=%s, expected %d of each" %
                         (done[-1][0], done[-1][1], done[-1][2], len(lbas)))
     return (not problems), problems
