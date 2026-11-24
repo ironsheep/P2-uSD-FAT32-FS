@@ -33,6 +33,13 @@ CID_A = bytes([0x12, 0x34, 0x56, 0x41, 0x53, 0x54, 0x43, 0x00, 0x20, 0x00, 0x00,
 CID_B = bytes([0x9F, 0x54, 0x49, 0x30, 0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x01, 0xB9, 0xD5, 0x01, 0x59, 0x93])
 
 
+# The headless terminal's banner and its end-marker detection line, copied from a real log (tools/logs/SD_card_identify_*)
+BANNER = ('=== Headless Mode Session Started at 2026-11-23T23:06:17.481 ===\nPNut-Term-TS: v1.1.2\n'
+          'Mode: Headless (no GUI)\nEnd Markers: "END_SESSION", "DEBUG_END_SESSION"\nTimeout: 120 seconds\n'
+          '=====================================\n\n')
+END_LINE = '[2026-11-23T23:06:20.463] [SYSTEM] End marker "END_SESSION" detected - initiating shutdown\n'
+
+
 def sector(seed):
     return bytes((seed * 7 + i) & 0xFF for i in range(512))
 
@@ -116,10 +123,58 @@ class OwedParsing(unittest.TestCase):
         text = "\n".join(restore_lines(50, a, offs=(0, 64, 128)) + restore_lines(50, b))
         self.assertEqual(RR.owed(text), ([(50, b)], []))
 
+    def test_a_reprint_that_lost_its_offset_zero_line_is_not_merged_into_the_set_before(self):
+        a, b = sector(40), sector(41)
+        text = "\n".join(restore_lines(600, a) + restore_lines(600, b, offs=RR.OFFSETS[1:]))
+        self.assertEqual(RR.owed(text), ([], [(600, [64, 128, 192, 256, 320, 384, 448])]))
+
+    def test_a_set_whose_first_line_is_not_offset_zero_is_incomplete(self):
+        text = "\n".join(restore_lines(610, sector(42), offs=RR.OFFSETS[1:]))
+        self.assertEqual(RR.owed(text), ([], [(610, [64, 128, 192, 256, 320, 384, 448])]))
+        text = "\n".join(restore_lines(610, sector(42)) + ["RESTORED lba=610"] + restore_lines(610, sector(43), offs=(64, 128)))
+        self.assertEqual(RR.owed(text), ([], [(610, [64, 128])]))
+
+    def test_a_line_out_of_turn_or_repeated_spoils_its_set(self):
+        data = sector(44)
+        lines = restore_lines(620, data)
+        skipped = lines[:3] + lines[4:]                               # off=192 lost
+        self.assertEqual(RR.owed("\n".join(skipped)), ([], [(620, [256, 320, 384, 448])]))
+        repeated = lines[:3] + [lines[2]] + lines[3:]                 # off=128 twice
+        self.assertEqual(RR.owed("\n".join(repeated)), ([], [(620, [128, 192, 256, 320, 384, 448])]))
+        after_full = lines + [lines[7]]                               # a ninth line
+        self.assertEqual(RR.owed("\n".join(after_full)), ([], [(620, [448])]))
+
+    def test_a_line_split_by_a_timestamp_or_hit_by_a_nul_is_incomplete(self):
+        data = sector(45)
+        lines = restore_lines(630, data)
+        split = lines[:3] + [lines[3][:40] + "\n[2026-11-24T10:00:00.001] Cog1  " + lines[3][40:]] + lines[4:]
+        owed, incomplete = RR.owed("\n".join(split))
+        self.assertEqual(owed, [])
+        self.assertEqual(incomplete[0][0], 630)
+        nul = lines[:3] + [lines[3][:40] + "~" + lines[3][41:]] + lines[4:]       # run_test.sh maps a NUL to "~"
+        owed, incomplete = RR.owed("\n".join(nul))
+        self.assertEqual(owed, [])
+        self.assertEqual(incomplete[0][0], 630)
+
+    def test_a_line_with_too_many_hex_digits_is_not_read_as_its_prefix(self):
+        data = sector(46)
+        lines = restore_lines(640, data)
+        for extra in ("A", "AB"):                                     # 129 and 130 digits
+            long_line = lines[:2] + [lines[2] + extra] + lines[3:]
+            owed, incomplete = RR.owed("\n".join(long_line))
+            self.assertEqual(owed, [], extra)
+            self.assertEqual(incomplete[0][0], 640, extra)
+        owed, incomplete = RR.owed("\n".join(long_line))
+        self.assertEqual(owed, [])
+        self.assertEqual(incomplete[0][0], 640)
+
+    def test_restore_shaped_text_that_is_not_a_record_is_ignored(self):
+        self.assertEqual(RR.owed("begins RESTORE lba=1234 off=64 bytes=40414243"), ([], []))
+
     def test_glued_lines_and_colour_codes(self):
         data = sector(12)
         lines = restore_lines(60, data)
-        text = "\x1b[32m" + "".join(l + "Cog1 " for l in lines[:4]) + "\x1b[0m\n" + "\n".join(lines[4:])
+        text = "\x1b[32m" + "".join(l + "[2026-11-24T10:00:00.001] Cog1  " for l in lines[:4]) + "\x1b[0m\n" + "\n".join(lines[4:])
         self.assertEqual(RR.owed(text), ([(60, data)], []))
 
     def test_restored_is_not_mistaken_for_a_restore_line(self):
@@ -231,7 +286,7 @@ class CardLine(unittest.TestCase):
             self.assertIn("    %d  " % code, RR.__doc__)
 
     def test_card_line_is_found_glued_and_coloured(self):
-        text = "\x1b[32mCog1 START" + card_line().replace("Cog1  ", "") + "Cog1 next line\x1b[0m\n"
+        text = "\x1b[32mCog1 START" + card_line().replace("Cog1  ", "") + "[2026-11-24T10:00:00.001] Cog1  next line\x1b[0m\n"
         good, malformed = RR.card_lines(text)
         self.assertEqual([cid for _, cid in good], [CID_A])
         self.assertEqual(malformed, 0)
@@ -263,6 +318,25 @@ class CardLine(unittest.TestCase):
         self.assertIn(CID_A.hex().upper(), out)
         self.assertIn(CID_B.hex().upper(), out)
         self.assertFalse(planned)
+
+    def test_a_card_line_with_too_many_hex_digits_is_refused(self):
+        for extra in ("A", "AB"):                                     # 33 and 34 digits
+            code, out, planned = self.owed_with_plan([card_line() + extra] + restore_lines(70, sector(28)))
+            self.assertEqual(code, RR.EXIT_NO_CARD, extra)
+            self.assertFalse(planned)
+
+    def test_a_plan_that_cannot_be_written_is_exit_2_and_leaves_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "s.log")
+            with open(log, "w") as fh:
+                fh.write("\n".join([card_line()] + restore_lines(70, sector(29))))
+            plan = os.path.join(d, "no_such_dir", "plan.spin2")
+            proc = subprocess.run([sys.executable, "-I", TOOL, "owed", log, "--plan", plan], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, RR.EXIT_UNREADABLE)
+            self.assertIn("cannot write", proc.stdout)
+            proc = subprocess.run([sys.executable, "-I", TOOL, "empty", plan], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, RR.EXIT_UNREADABLE)
+            self.assertEqual(os.listdir(d), ["s.log"])
 
     def test_the_same_card_line_twice_is_one_card(self):
         code, out, planned = self.owed_with_plan([card_line(), card_line()] + restore_lines(70, sector(25)))
@@ -301,22 +375,46 @@ class CardLine(unittest.TestCase):
 
 
 class Verify(unittest.TestCase):
-    GOOD = ("RESTORE-WRITE lba=5 status=0\nRESTORE-VERIFY lba=5 MATCH\n"
+    GOOD = (BANNER + "RESTORE-WRITE lba=5 status=0\nRESTORE-VERIFY lba=5 MATCH\n"
             "RESTORE-WRITE lba=6 status=0\nRESTORE-VERIFY lba=6 MATCH\n"
-            "RESTORE-DONE planned=2 written=2 matched=2\n")
+            "RESTORE-DONE planned=2 written=2 matched=2\n  stop() status 0\n" + END_LINE)
+
+    def test_a_log_without_a_clean_stop_or_end_session_is_named(self):
+        done = self.GOOD.split("  stop()")[0]
+        ok, problems = RR.judge(done, [5, 6])
+        self.assertFalse(ok)
+        self.assertTrue(any("END_SESSION" in p for p in problems), problems)
+        self.assertTrue(any("stop() status" in p for p in problems), problems)
+        ok, problems = RR.judge(done + "  stop() status -4\n" + END_LINE, [5, 6])
+        self.assertFalse(ok)
+        self.assertTrue(any("not 0" in p for p in problems), problems)
+
+    def test_the_banner_alone_is_not_an_end_session(self):
+        text = self.GOOD.replace(END_LINE, "")
+        self.assertIn('End Markers: "END_SESSION"', text)
+        ok, problems = RR.judge(text, [5, 6])
+        self.assertFalse(ok)
+        self.assertTrue(any("END_SESSION" in p for p in problems), problems)
 
     def test_all_matched(self):
         self.assertEqual(RR.judge(self.GOOD, [5, 6]), (True, []))
 
     def test_grouped_digits_as_udec_prints_them(self):
-        text = ("RESTORE-WRITE lba=8_192 status=0\nRESTORE-VERIFY lba=8_192 MATCH\n"
+        text = (BANNER + "RESTORE-WRITE lba=8_192 status=0\nRESTORE-VERIFY lba=8_192 MATCH\n"
                 "RESTORE-WRITE lba=1_048_576 status=0\nRESTORE-VERIFY lba=1_048_576 MATCH\n"
-                "RESTORE-DONE planned=2 written=2 matched=2\n")
+                "RESTORE-DONE planned=2 written=2 matched=2\n  stop() status 0\n" + END_LINE)
         self.assertEqual(RR.judge(text, [8192, 1048576]), (True, []))
 
+    def test_a_read_back_that_came_before_its_write_is_named(self):
+        text = ("RESTORE-VERIFY lba=5 MATCH\nRESTORE-WRITE lba=5 status=0\n"
+                "RESTORE-DONE planned=1 written=1 matched=1\n")
+        ok, problems = RR.judge(text, [5])
+        self.assertFalse(ok)
+        self.assertTrue(any("before the write" in p for p in problems), problems)
+
     def test_mismatch_write_failure_and_missing_done_are_named(self):
-        text = ("RESTORE-WRITE lba=5 status=-4\nRESTORE-VERIFY lba=5 MISMATCH\n"
-                "RESTORE-WRITE lba=6 status=0\nRESTORE-VERIFY lba=6 MATCH\n")
+        text = (BANNER + "RESTORE-WRITE lba=5 status=-4\nRESTORE-VERIFY lba=5 MISMATCH\n"
+                "RESTORE-WRITE lba=6 status=0\nRESTORE-VERIFY lba=6 MATCH\n  stop() status 0\n" + END_LINE)
         ok, problems = RR.judge(text, [5, 6])
         self.assertFalse(ok)
         self.assertEqual(len(problems), 3)
@@ -344,12 +442,11 @@ class VehicleRefusal(unittest.TestCase):
 
     @staticmethod
     def refusal_log(reason):
-        return ("[2026-11-20T10:00:00.100] Cog0  \n"
+        return (BANNER + "[2026-11-20T10:00:00.100] Cog0  \n"
                 "[2026-11-20T10:00:00.101] Cog0  === SD SECTOR RESTORE ===\n"
                 "[2026-11-20T10:00:00.400] Cog0  RESTORE-REFUSED reason=%s\n"
                 "[2026-11-20T10:00:00.500] Cog0    stop() status 0\n"
-                "[2026-11-20T10:00:01.000] Cog0  \n"
-                "[2026-11-20T10:00:01.001] Cog0  END_SESSION\n" % reason)
+                "[2026-11-20T10:00:01.000] Cog0  \n" % reason + END_LINE)
 
     def test_the_vehicle_prints_each_refusal_line_this_test_builds(self):
         with open(VEHICLE, encoding="utf-8") as fh:
@@ -358,6 +455,15 @@ class VehicleRefusal(unittest.TestCase):
             self.assertIn('debug("RESTORE-REFUSED reason=%s")' % reason, src)
         self.assertIn("cards.neverFormat(@seatedCid)", src)
         self.assertIn("plan_cid", src)
+        # every other literal judge() reads, as the vehicle prints it (udec_() and sdec_() group digits)
+        for literal in ('debug("RESTORE-WRITE lba=", udec_(lba), " status=", sdec_(status))',
+                        'debug("RESTORE-VERIFY lba=", udec_(lba), " READ-FAILED")',
+                        'debug("RESTORE-VERIFY lba=", udec_(lba), " MATCH")',
+                        'debug("RESTORE-VERIFY lba=", udec_(lba), " MISMATCH")',
+                        'debug("RESTORE-DONE planned=", udec_(plan_count), " written=", udec_(written), " matched=", udec_(matched))',
+                        'debug("  stop() status ", sdec_(status))',
+                        'debug("END_SESSION")'):
+            self.assertIn(literal, src)
 
     def test_a_refusal_transcript_fails_verify_and_names_the_reason(self):
         for reason in RR.REFUSAL_REASONS:

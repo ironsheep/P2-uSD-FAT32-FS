@@ -31,6 +31,13 @@
 #   5   ran to completion and did NOT pass: a failure marker is in the log, or the log could
 #       not be read. A run that is both this and a terminal anomaly returns 5, and the
 #       console says the terminal also exited non-zero.
+#   6   REFUSED (--download-only): the seal or the binary is not the one pinned -- the seal's
+#       manifest is not the sheet's md5, is dirty, records no single-driver gate, is of another
+#       source or the tree's seal scope is not clean, holds no row for the binary, or the binary
+#       is not its row's md5 or --expect-md5. Nothing was downloaded. It is decided by files,
+#       not by the link, so it is never a transient: no runner retries it, and a sweep scores it
+#       a failure with the REFUSED line, which run_test.sh writes to a log of its own
+#       (<program>_<time>.log in tools/logs/, named on its "Log file:" line)
 #   64  usage or installation error: bad arguments, not run from tools/, or this file
 #       missing. Nothing was compiled or downloaded.
 #
@@ -44,6 +51,7 @@ RV_EXIT_NO_DOWNLOAD=2
 RV_EXIT_TIMEOUT=3
 RV_EXIT_TERMINAL_ANOMALY=4
 RV_EXIT_NOT_PASSED=5
+RV_EXIT_REFUSED=6
 RV_EXIT_USAGE=64
 
 # *** EVERY NUMBER PARSED OUT OF A P2 LOG IS UNDERSCORE-GROUPED. ***
@@ -810,21 +818,29 @@ rv_listing_clock_hz() {
     return 0
 }
 
+# rv_define_symbols <define words> -- prints every symbol the words pass with -D, in their order, comma
+# separated (nothing for none). A word after -D that is not a symbol is left out. It is the defines=
+# of the BUILD line below, and run_test.sh --build-only prints it for a seal's manifest row.
+rv_define_symbols() {
+    local w prev="" defs=""
+    for w in ${1:-}; do
+        if [[ "$prev" == "-D" && "$w" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            defs="${defs}${defs:+,}$w"
+        fi
+        prev="$w"
+    done
+    printf '%s' "$defs"
+}
+
 # rv_record_build_clock <log> <Hz> [<define words>] -- appends the clock the run was built for, and
-# every symbol the define words pass with -D, to its log, where rv_build_record reads them:
+# every symbol the define words pass with -D (rv_define_symbols), to its log, where rv_build_record
+# reads them:
 #     [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbol>,<symbol>,...
-# (defines= is empty for a build given no -D). A word after -D that is not a symbol is left out.
+# (defines= is empty for a build given no -D).
 # Nothing is written for an empty Hz, and the clock rules then fail the run as clock not recorded.
 rv_record_build_clock() {
-    local w prev="" defs=""
     if [[ -n "$1" && -f "$1" && "$2" =~ ^[0-9]+$ ]]; then
-        for w in ${3:-}; do
-            if [[ "$prev" == "-D" && "$w" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-                defs="${defs}${defs:+,}$w"
-            fi
-            prev="$w"
-        done
-        echo "[SYSTEM] run_test.sh BUILD clock_hz=$2 defines=$defs" >> "$1"
+        echo "[SYSTEM] run_test.sh BUILD clock_hz=$2 defines=$(rv_define_symbols "${3:-}")" >> "$1"
     fi
     return 0
 }
@@ -1248,17 +1264,22 @@ rv_silence_decide() {
 # shutdown') while the banner label has been stable.
 #
 # rv_completion <log> -- sets RV_RAN_TO_COMPLETION, RV_TOTALS_SEEN (a WHOLE totals line; true |
-# false), RV_LOG_PRESENT (a log file for this run exists) and RV_DOWNLOADED (the terminal reports
-# the download complete; true | false). Read from the cleaned text, with the banner line removed
-# first, so a split END_SESSION still counts.
+# false), RV_LOG_PRESENT (a log file for this run exists), RV_DOWNLOADED (the terminal reports
+# the download complete; true | false) and RV_REFUSED (the log is run_test.sh's record of a sealed
+# download it refused; rv_rt_exit then gives exit 6). Read from the cleaned text, with the banner
+# line removed first, so a split END_SESSION still counts.
 rv_completion() {
     local log="$1" flags f_download f_end f_whole
     RV_RAN_TO_COMPLETION=false
     RV_TOTALS_SEEN=false
     RV_LOG_PRESENT=false
     RV_DOWNLOADED=false
+    RV_REFUSED=false
     if [[ -n "$log" && -f "$log" ]]; then
         RV_LOG_PRESENT=true
+        # The log run_test.sh writes when the seal refuses a download (exit 6): its own REFUSED line opens a line of the
+        # file, where no terminal transcript line can (those carry a timestamp first).
+        LC_ALL=C grep -aq '^\[SYSTEM\] run_test\.sh REFUSED: ' "$log" 2>/dev/null && RV_REFUSED=true
         _rv_clean "$log"
         # One pass: the download line, END_SESSION once the banner's own naming of it ("End Markers:
         # "END_SESSION", "DEBUG_END_SESSION"") is taken out of the line, and a whole totals line,
@@ -1306,7 +1327,7 @@ rv_exit2_cause() {
 # rv_rt_exit <pnut-term-ts exit>
 # The exit code run_test.sh returns once the compile succeeded, from the terminal's status and
 # what rv_scan_markers and rv_completion found. Sets RV_EXIT, and RV_EXIT2_CAUSE (empty unless
-# the code is 2).
+# the code is 2). A log that is run_test.sh's record of a refused sealed download (RV_REFUSED) is 6.
 #
 # *** 2 MEANS "THE RUN NEVER REACHED ITS END". *** It is never asserted from an unknown terminal
 # status alone: only when no log for this run carries END_SESSION. That holds whatever the
@@ -1339,6 +1360,10 @@ rv_rt_exit() {
             fi
             ;;
     esac
+    # A refusal's own log is exit 6 whatever else it holds: nothing was downloaded, and it is never a no-show to retry.
+    if [[ "${RV_REFUSED:-false}" == true ]]; then
+        RV_EXIT=$RV_EXIT_REFUSED
+    fi
     if [[ "$RV_EXIT" -eq $RV_EXIT_NO_DOWNLOAD ]]; then
         RV_EXIT2_CAUSE="$(_rv_exit2_cause_of "$RV_LOG_PRESENT" "$RV_DOWNLOADED")"
     fi
@@ -1438,7 +1463,9 @@ rv_binary_md5() {
 #            never retried
 #   fail  -- it executed and reported failures, timed out or crashed, produced no parseable
 #            totals line (no-summary), its framework flagged inconsistent bookkeeping
-#            (count-mismatch), run_test.sh found failure markers (exit 5), or it hung
+#            (count-mismatch), run_test.sh found failure markers (exit 5), or it hung; also a
+#            sealed binary refused before the download (exit 6: its REFUSED line is the reason)
+#            and a suite that did not compile (exit 1)
 #   ok    -- executed, zero failures, totals parsed, counts consistent
 # SILENCE IS NEVER SUCCESS: a suite that fails mount, bails, and prints only END_SESSION
 # scores fail/no-summary, never ok 0/0.
@@ -1485,6 +1512,17 @@ rr_score_suite() {
     RV_NOT_RUN_COUNT=0
     RV_NOT_RUN_TESTS=""
     RV_NOT_RUN_MORE=0
+
+    # run_test.sh exit 6: the sealed binary was refused before the download. Not a transient and
+    # not infra: the row is a failure whose reason is the REFUSED line run_test.sh logged.
+    if [[ "$run_exit" -eq 6 ]]; then
+        SUITE_STATE="fail"
+        SUITE_REASON="refused before the download (run_test.sh exit 6, never retried)"
+        if [[ -n "$log" && -r "$log" ]]; then
+            SUITE_REASON="${SUITE_REASON}: $(LC_ALL=C grep -a -m1 'REFUSED' "$log" 2>/dev/null | sed 's/^\[SYSTEM\] run_test\.sh //')"
+        fi
+        return 0
+    fi
 
     if [[ -n "$log" ]]; then
         # pnut-term-ts timestamps can split summary lines mid-word.
@@ -1587,6 +1625,8 @@ rr_score_suite() {
         SUITE_STATE="fail"
         if [[ "$run_exit" -eq 5 && "$SUITE_FAIL" -eq 0 ]]; then
             SUITE_REASON="run_test.sh found failure markers (exit 5)"
+        elif [[ "$run_exit" -eq 1 ]]; then
+            SUITE_REASON="the suite did not compile (run_test.sh exit 1)"
         fi
     fi
 
@@ -1843,6 +1883,9 @@ rv_compare_expect() {
 #   suites in the whole roster, and the option that narrowed this run ("--layer L0", "--only seek")
 #   APPARATUS_STATE and APPARATUS_NOTE (may be unset) -- whether a green apparatus run is recorded
 #   for the framework revision this sweep ran on (rv_apparatus_status)
+#   CLOSING_AUDIT_NOTE (may be unset or empty: a closing audit was run, and was clean) -- what the
+#   card health line says of the card's end state when the closing reading was the audit after the
+#   last suite, not an audit run after it
 # and the colour variables, which may be empty.
 #
 # NOT RUN NEVER DECIDES THE VERDICT AND IS NEVER LEFT OUT OF IT. Every suite that marked a test
@@ -1908,8 +1951,8 @@ rr_final_verdict() {
     fi
 
     if [[ "$PREFLIGHT_FSCK_FAIL" == true ]]; then
-        echo -e "  ${YELLOW}Note: the sweep-start card check did not come back clean — fsck failed,${NC}"
-        echo -e "  ${YELLOW}could not fully repair, or the read-only audit found issues. Pre-existing,${NC}"
+        echo -e "  ${YELLOW}Note: the sweep-start card check did not come back clean — the read-only audit${NC}"
+        echo -e "  ${YELLOW}of the incoming card (--no-reformat) found issues or did not complete. Pre-existing,${NC}"
         echo -e "  ${YELLOW}informational.${NC}"
     fi
 
@@ -1995,7 +2038,7 @@ rr_final_verdict() {
         echo -e "  ${GREEN}Result: ALL $TOTAL_SUITES SUITES PASSED${_s}${NC}"
     fi
     if [[ "$PREFLIGHT" == true && "$CLOSING_AUDIT_FAIL" == false ]]; then
-        echo -e "  ${GREEN}Card health: closing audit clean.${NC}"
+        echo -e "  ${GREEN}Card health: ${CLOSING_AUDIT_NOTE:-closing audit clean}.${NC}"
     fi
     echo ""
     return 0

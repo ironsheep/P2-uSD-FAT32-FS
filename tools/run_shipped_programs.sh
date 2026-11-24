@@ -11,7 +11,8 @@
 # Usage:
 #   ./run_shipped_programs.sh --list
 #   ./run_shipped_programs.sh --build-only [<program>...]
-#   ./run_shipped_programs.sh --card-is-scratch [--external] [<program>...]         (needs the bench)
+#   ./run_shipped_programs.sh --seal <dir> [--external] [<program>...]              (container, no hardware)
+#   ./run_shipped_programs.sh --card-is-scratch [--external] [--manifest <file> --manifest-md5 <hex>] [<program>...]   (bench)
 #   ./run_shipped_programs.sh --judge <program> <logfile>                           (no hardware)
 #   ./run_shipped_programs.sh --self-test                                           (no hardware)
 #
@@ -35,14 +36,17 @@
 # capture records the shell's raw serial text; the first bench run settles that.
 #
 # THE CARD IS WRITTEN. The examples create and delete files, and the benchmark writes raw sectors from sector
-# 200,000 up and a file PERFTEST.BIN, so a bench run requires --card-is-scratch. The directory-walk example
+# 200,000 up (inside the data area of a large card: whatever is stored there is overwritten) and a file
+# PERFTEST.BIN, so a bench run requires --card-is-scratch. The directory-walk example
 # deletes the leftovers of an earlier run, so it can run again on the same card.
 #
 # PROVING THE JUDGE. --self-test runs every fixture in fixtures/shipped/ (*.expect: program, log, verdict, and an
 # optional append= line added to the log, drop= lines removed from it, and why_has= text the reasons must hold),
 # then breaks every passing fixture on purpose and requires each break to fail: with its END_SESSION lines removed,
-# with a failure line appended, and, for each required marker in turn, with that marker's lines removed. A judge that
-# cannot fail certifies nothing.
+# with a failure line appended, with each forbidden text appended in turn, for each required marker in turn with that
+# marker's lines removed, for each marker that needs N > 1 with its lines cut to N - 1, for each marker written =N
+# with one line doubled, and, for the benchmark, with its verified byte count and its timings read as zero. A judge
+# that cannot fail certifies nothing.
 #
 # THE CARD GATE. Every program but the characterizer (which only reads the card's registers) writes the card, and a
 # bench run is gated for all of them. Before the first program, and again before each one after it, the card in the
@@ -55,6 +59,24 @@
 # card_gate.py programs in a temporary tools/ tree (--self-test-gate is the mode it runs there: the gate twice, no
 # program): every case above except a missing python3, which is held by reading. The main loop's NOT RUN records
 # and its exit 20 after a refusal are also held by reading, not by a stub.
+#
+# SEALED BINARIES (tools/lib_seal.sh). The bench compiles nothing: the container seals the binaries and the bench
+# downloads them.
+#   --seal <dir>       (container) builds each selected program with its -D set (and --external when given) through
+#                      run_test.sh --build-only, uncached, and the card gate's SD_card_identify, into the seal <dir>;
+#                      a build the seal holds is not built again. Exit 0 every build sealed, 1 a build failed or the
+#                      tree changed while sealing, 2 a tree that cannot be sealed (uncommitted source or tools/, a seal
+#                      opened at another commit). --seal is a mode, like --list, --build-only, --judge and --self-test:
+#                      two different modes are a usage error.
+#   --manifest <file> --manifest-md5 <hex>
+#                      (bench) every run_test.sh launch, the card gate's identify included, is run_test.sh
+#                      --download-only of the row for that source and -D set, with the row's md5 as --expect-md5 and the
+#                      manifest's as --manifest-md5. Before the first identify the seal must pass lib_seal.sh's bench
+#                      check (its md5 the one given, dirty=0, the single-driver gate, the tree's seal-scope commit with
+#                      that scope clean) and hold every selected program and the identify, each binary its row's md5;
+#                      otherwise nothing runs (exit 2). The self-test runs the card gate from a seal in its stub tree:
+#                      the identify is downloaded from its row with the row's md5 and the manifest's, and a seal of
+#                      another md5, or of other source, is refused before any identify.
 #
 # Exit: 0 every selected program passed (or, for --self-test, every fixture held, every break failed and every gate
 #       case held); 1 a program failed or was not run, or a fixture did not hold; 2 usage; 20 the card gate refused the
@@ -108,11 +130,11 @@ _sp_spec() {
             SP_REQ=(
                 "1|SD Card Performance Benchmark v2\.0"
                 "1|CATALOG-CARD: tool=performance_benchmark"
-                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=raw_read "
-                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=raw_write "
-                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=file_write "
-                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=file_read "
-                "1|verify: [0-9_]+ bytes match"
+                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=raw_read bytes=[0-9]+ avg_us=[1-9]"
+                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=raw_write bytes=[0-9]+ avg_us=[1-9]"
+                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=file_write bytes=[0-9]+ avg_us=[1-9]"
+                "1|CATALOG-ROW: instr=throughput run=[0-9]+ op=file_read bytes=[0-9]+ avg_us=[1-9]"
+                "1|verify: [0-9_]*[1-9][0-9_]* bytes match"
                 "1|Unmount time: [0-9_]+ ms"
                 "1|Benchmark Complete"
             )
@@ -279,7 +301,8 @@ _sp_get() {   # _sp_get <file> <key> -- prints every value of the key, one per l
 
 _sp_self_test() {
     local work exp name prog logname verdict want_has line failures=0 checked=0 proven=0 broken=0
-    local judged scratch pat entry
+    local judged scratch pat entry need exact hit
+    local -a hits sedargs
     work="$(mktemp -d "${TMPDIR:-/tmp}/run_shipped_programs.XXXXXX")" || { echo "cannot make a scratch directory" >&2; return 2; }
     SELFTEST_WORK="$work"
     trap 'rm -rf "$SELFTEST_WORK"' EXIT
@@ -362,6 +385,73 @@ _sp_self_test() {
                 proven=$((proven + 1))
             fi
         done
+        # Each forbidden text, appended on a line of its own, must fail the log by name.
+        _sp_spec "$prog"
+        for pat in "${SP_FORBID[@]}"; do
+            broken=$((broken + 1))
+            scratch="$work/$name.broken.$broken"
+            cp "$judged" "$scratch"
+            printf '%s\n' "[2026-11-20T00:00:00.000] Cog0  $pat" >> "$scratch"
+            sp_judge "$prog" "$scratch"
+            if [[ "$SP_PASS" == true || "$SP_WHY" != *"forbidden text [$pat]"* ]]; then
+                echo "FAIL $name: with the forbidden text [$pat] appended the judge said [${SP_WHY:-pass}]"; failures=$((failures + 1))
+            else
+                proven=$((proven + 1))
+            fi
+            _sp_spec "$prog"
+        done
+        # Each count threshold: a marker wanted N > 1 times, cut to N - 1 lines; a marker wanted exactly N, one line doubled.
+        _sp_spec "$prog"
+        for entry in "${SP_REQ[@]}"; do
+            need="${entry%%|*}"
+            pat="${entry#*|}"
+            exact=false
+            if [[ "$need" == =* ]]; then exact=true; need="${need#=}"; fi
+            [[ "$exact" == false && "$need" -le 1 ]] && continue
+            hits=()
+            while IFS= read -r hit_line; do hits+=("$hit_line"); done < <(LC_ALL=C grep -anE -- "$pat" "$judged" | cut -d: -f1)
+            sedargs=()
+            if [[ "$exact" == true ]]; then
+                [[ ${#hits[@]} -gt 0 ]] && sedargs+=(-e "${hits[0]}p")
+            else
+                for ((hit = need - 1; hit < ${#hits[@]}; hit++)); do sedargs+=(-e "${hits[hit]}d"); done
+            fi
+            broken=$((broken + 1))
+            scratch="$work/$name.broken.$broken"
+            if [[ ${#sedargs[@]} -eq 0 ]]; then
+                echo "FAIL $name: the fixture holds too few lines of [$pat] to break its count of ${need}"; failures=$((failures + 1))
+            else
+                sed "${sedargs[@]}" "$judged" > "$scratch"
+                sp_judge "$prog" "$scratch"
+                if [[ "$SP_PASS" == true || "$SP_WHY" != *"[$pat] appears"* ]]; then
+                    echo "FAIL $name: with the count of [$pat] broken (wanted ${need}, exact=${exact}) the judge said [${SP_WHY:-pass}]"; failures=$((failures + 1))
+                else
+                    proven=$((proven + 1))
+                fi
+            fi
+            _sp_spec "$prog"
+        done
+        # A figure that reads zero: the benchmark's verified byte count and its timings.
+        if [[ "$prog" == benchmark ]]; then
+            broken=$((broken + 1))
+            scratch="$work/$name.broken.$broken"
+            sed -E 's/verify: [0-9_]+ bytes match/verify: 0 bytes match/' "$judged" > "$scratch"
+            sp_judge "$prog" "$scratch"
+            if [[ "$SP_PASS" == true || "$SP_WHY" != *"[verify: "* ]]; then
+                echo "FAIL $name: with every verified byte count 0 the judge said [${SP_WHY:-pass}]"; failures=$((failures + 1))
+            else
+                proven=$((proven + 1))
+            fi
+            broken=$((broken + 1))
+            scratch="$work/$name.broken.$broken"
+            sed -E 's/avg_us=[0-9]+/avg_us=0/' "$judged" > "$scratch"
+            sp_judge "$prog" "$scratch"
+            if [[ "$SP_PASS" == true || "$SP_WHY" != *"[CATALOG-ROW: "* ]]; then
+                echo "FAIL $name: with every timing 0 the judge said [${SP_WHY:-pass}]"; failures=$((failures + 1))
+            else
+                proven=$((proven + 1))
+            fi
+        fi
     done
     # The card gate, against stubs in a temporary tools/ tree.
     _sp_gate_self_test "$work/gate-tree"
@@ -377,10 +467,58 @@ _sp_record() {   # _sp_record <program> <PASS|FAIL|NOT RUN|BUILT> <detail>
     RESULT_LINES+=("$(printf '%-24s %-8s %s' "$1" "$2" "$3")")
 }
 
+# _sp_launch <source> <build words> <run words...>: one run_test.sh launch of the source built with the build words
+# (-D words, --external), run with the run words. With --manifest it is the download of the source's sealed binary
+# for that -D set, with the row's md5; a source with no row is exit 64, with its reason on stderr.
+_sp_launch() {
+    local src="$1" words="$2" rel
+    shift 2
+    if [[ -z "$SEAL_MANIFEST" ]]; then
+        # shellcheck disable=SC2086  # the build words are flag words
+        "$SCRIPT_DIR/run_test.sh" "$src" "$@" $words
+        return $?
+    fi
+    rel="$(seal_src_rel "$PROJECT_ROOT" "$src")" || { echo "run_shipped_programs: $src is not under $PROJECT_ROOT" >&2; return 64; }
+    if ! seal_find_words "$SEAL_MANIFEST" "$rel" "$words"; then
+        echo "run_shipped_programs: $SEAL_MANIFEST has no usable row for $rel ($SEAL_WHY)" >&2
+        return 64
+    fi
+    "$SCRIPT_DIR/run_test.sh" --download-only "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$SEAL_MANIFEST_MD5" "$@"
+}
+
+# _sp_sealed <source> <build words>: with --manifest, 0 when the seal holds the row and the binary is its md5
+_sp_sealed() {
+    local rel
+    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="not under $PROJECT_ROOT"; return 1; }
+    seal_find_words "$SEAL_MANIFEST" "$rel" "$2" || return 1
+    [[ "$(_seal_md5 "$SEAL_BIN")" == "$SEAL_MD5" ]] || { SEAL_WHY="$SEAL_BIN does not have its row's md5"; return 1; }
+    return 0
+}
+
+# _sp_seal_one <name> <source> <build words>: seals the build and records it. seal_add runs in this shell (its output to
+# a scratch file, not a subshell), so its SEAL_WHY reaches the record.
+_sp_seal_one() {
+    local outf
+    outf="$(mktemp "${TMPDIR:-/tmp}/sp_seal.XXXXXX")" || { _sp_record "$1" FAIL "not sealed: no scratch file"; return 1; }
+    # shellcheck disable=SC2086  # the build words
+    if seal_add "$SEAL_DIR" "$PROJECT_ROOT" "$SCRIPT_DIR/run_test.sh" "$2" - $3 > "$outf"; then
+        _sp_record "$1" BUILT "$(sed 's/^ *//' "$outf" | head -1)"
+        rm -f "$outf"
+        return 0
+    fi
+    rm -f "$outf"
+    _sp_record "$1" FAIL "not sealed: $SEAL_WHY"
+    return 1
+}
+
 _sp_build_one() {   # _sp_build_one <program>
     local out rc
     _sp_spec "$1"
-    out="$("$SCRIPT_DIR/run_test.sh" "../$SP_PATH" --build-only $SP_DEFS 2>&1)"
+    if [[ -n "$SEAL_DIR" ]]; then
+        _sp_seal_one "$1" "$PROJECT_ROOT/$SP_PATH" "$SP_DEFS $EXTERNAL_FLAG"
+        return $?
+    fi
+    out="$("$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$SP_PATH" --build-only $SP_DEFS 2>&1)"
     rc=$?
     if [[ $rc -eq 0 ]]; then
         _sp_record "$1" BUILT "$(printf '%s\n' "$out" | grep -a 'BUILD-ONLY:' | sed 's/.*md5=/md5=/')"
@@ -396,7 +534,7 @@ _sp_bench_one() {   # _sp_bench_one <program> <external flag>
     base="$(basename "$SP_PATH" .spin2)"
     pre="$(ls "$LOG_DIR/${base}_"*.log 2>/dev/null | sort)"
     echo "  running ${prog} (timeout ${SP_TIMEOUT} s) ..."
-    "$SCRIPT_DIR/run_test.sh" "../$SP_PATH" -t "$SP_TIMEOUT" $ext $SP_DEFS >/dev/null 2>&1
+    _sp_launch "$PROJECT_ROOT/$SP_PATH" "$ext $SP_DEFS" -t "$SP_TIMEOUT" >/dev/null 2>&1
     rc=$?
     post="$(ls "$LOG_DIR/${base}_"*.log 2>/dev/null | sort)"
     log="$(comm -13 <(printf '%s\n' "$pre") <(printf '%s\n' "$post") | grep -v '^$' | tail -1)"
@@ -425,7 +563,7 @@ _sp_card_gate() {
     local ext="$1" console log exit_code verdict rc same
     GATE_VERDICT=""
     console=$(mktemp "${TMPDIR:-/tmp}/sp_card_gate.XXXXXX") || { GATE_VERDICT="card gate: CANNOT JUDGE (cannot create a scratch file)"; return 20; }
-    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/SD_card_identify.spin2" -t 120 $ext > "$console" 2>&1
+    _sp_launch "$PROJECT_ROOT/src/UTILS/SD_card_identify.spin2" "$ext" -t 120 > "$console" 2>&1
     exit_code=$?
     log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
     rm -f "$console"
@@ -466,10 +604,11 @@ _sp_card_gate() {
 # GATE_CHECKS and GATE_FAILS.
 GATE_CHECKS=0
 GATE_FAILS=0
-_sp_gate_case() {   # _sp_gate_case <name> <want rc> <must say> -- runs the copied script's --self-test-gate under the env set by the caller
+_sp_gate_case() {   # _sp_gate_case <name> <want rc> <must say> [<option>...] -- runs the copied script's --self-test-gate under the env set by the caller
     local name="$1" want="$2" say="$3" out rc
-    rm -f "$GATE_TREE/n" "$GATE_TREE/calls"
-    out=$(cd "$GATE_TREE/tools" && bash ./run_shipped_programs.sh --self-test-gate 2>&1)
+    shift 3
+    rm -f "$GATE_TREE/n" "$GATE_TREE/calls" "$GATE_TREE/args"
+    out=$(cd "$GATE_TREE/tools" && bash ./run_shipped_programs.sh --self-test-gate "$@" 2>&1)
     rc=$?
     GATE_CHECKS=$((GATE_CHECKS + 1))
     if [[ $rc -ne $want ]]; then
@@ -491,6 +630,7 @@ _sp_gate_self_test() {
     cp "$SCRIPT_DIR/run_shipped_programs.sh" "$SCRIPT_DIR/lib_verdict.sh" "$tree/tools/" || { echo "FAIL gate: cannot copy the script"; GATE_FAILS=$((GATE_FAILS + 1)); return; }
     cat > "$tree/tools/run_test.sh" <<'STUB_RUN_TEST'
 #!/bin/bash
+echo "$*" >> "$STUB_DIR/args"
 n=$(cat "$STUB_DIR/n" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$STUB_DIR/n"
@@ -534,13 +674,63 @@ STUB_CARD_GATE
     STUB_STEP1_RC=3 _sp_gate_case "card_gate.py exit 3" 20 "stub PERMITTED, exit 3"
     STUB_SAME_RC=1 _sp_gate_case "a changed card on the second check" 20 "not the one this run began with"
     STUB_SAME_RC=2 _sp_gate_case "an unjudgeable second check" 20 "not the one this run began with"
+    _sp_gate_sealed_cases "$tree"
     unset STUB_DIR
+}
+
+# _sp_gate_sealed_cases <tree>: the card gate run from a seal (--manifest). The stub tree becomes a git repository with
+# the scope's declaration and an identify source, and a seal holding the identify's row: the gate must download that
+# row's binary with the row's md5 (the stub records its arguments), and a seal of other source must be refused before
+# any identify. Each is paired with the other, so neither can pass by refusing or accepting everything.
+_sp_md5() { if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -c1-32; else md5 -q "$1"; fi; }
+_sp_gate_sealed_cases() {
+    local tree="$1" md5 mmd5 head scope seal="$1/tools/logs/seal/t"
+    gitt() { git -C "$tree" -c user.email=selftest@example.invalid -c user.name=selftest "$@"; }
+    if ! mkdir -p "$tree/.claude" "$seal/0001" \
+        || ! cp "$PROJECT_ROOT/.claude/baton-flip.conf" "$tree/.claude/" \
+        || ! cp "$SCRIPT_DIR/lib_seal.sh" "$SCRIPT_DIR/lib_scope.sh" "$tree/tools/"; then
+        echo "FAIL gate: cannot set up the sealed cases"; GATE_FAILS=$((GATE_FAILS + 1)); return
+    fi
+    echo "' placeholder" > "$tree/src/UTILS/SD_card_identify.spin2"
+    printf 'logs/\nn\ncalls\nargs\nidentify_*.log\n' > "$tree/.gitignore"
+    gitt init -q . && gitt add -A && gitt commit -q -m tree || { echo "FAIL gate: cannot make the stub repository"; GATE_FAILS=$((GATE_FAILS + 1)); return; }
+    . "$SCRIPT_DIR/lib_scope.sh" && seal_scope_load "$tree" 2>/dev/null
+    head="$(gitt rev-parse HEAD)"
+    scope="$(gitt log -1 --format=%H -- "${SEAL_PATHS[@]}")"
+    echo "sealed identify" > "$seal/0001/SD_card_identify.bin"
+    md5="$(_sp_md5 "$seal/0001/SD_card_identify.bin")"
+    printf '# seal head=%s scope=%s pnut=v1.55.12 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n0001/SD_card_identify.bin\t%s\t300000000\t-\tsrc/UTILS/SD_card_identify.spin2\t-\n' \
+        "$head" "$scope" "$md5" > "$seal/manifest.tsv"
+    mmd5="$(_sp_md5 "$seal/manifest.tsv")"
+    _sp_gate_case "a sealed identify passes both checks" 0 "Card gate: stub PERMITTED" --manifest "$seal/manifest.tsv" --manifest-md5 "$mmd5"
+    GATE_CHECKS=$((GATE_CHECKS + 1))
+    if [[ "$(grep -c -x -- "--download-only $seal/0001/SD_card_identify.bin --expect-md5 $md5 --manifest-md5 $mmd5 -t 120" "$tree/args" 2>/dev/null)" == 2 ]]; then
+        echo "ok   gate each sealed identify is a download of its row with the row's md5 and the manifest's"
+    else
+        echo "FAIL gate a sealed identify was not downloaded from its row: $(tr '\n' '|' < "$tree/args" 2>/dev/null)"; GATE_FAILS=$((GATE_FAILS + 1))
+    fi
+    _sp_gate_case "a seal whose md5 is not the sheet's is refused before any identify" 2 "the seal cannot be run here" --manifest "$seal/manifest.tsv" --manifest-md5 ffffffffffffffffffffffffffffffff
+    GATE_CHECKS=$((GATE_CHECKS + 1))
+    if [[ -e "$tree/args" ]]; then
+        echo "FAIL gate a seal of another md5 still started run_test.sh"; GATE_FAILS=$((GATE_FAILS + 1))
+    else
+        echo "ok   gate a seal of another md5 starts nothing"
+    fi
+    sed "s/scope=[0-9a-f]*/scope=$(printf '%040d' 3)/" "$seal/manifest.tsv" > "$seal/other.tsv"
+    _sp_gate_case "a seal of other source is refused before any identify" 2 "the seal cannot be run here" --manifest "$seal/other.tsv" --manifest-md5 "$(_sp_md5 "$seal/other.tsv")"
+    GATE_CHECKS=$((GATE_CHECKS + 1))
+    if [[ -e "$tree/args" ]]; then
+        echo "FAIL gate a refused seal still started run_test.sh"; GATE_FAILS=$((GATE_FAILS + 1))
+    else
+        echo "ok   gate a refused seal starts nothing"
+    fi
 }
 
 _sp_usage() {
     echo "Usage: $0 --list"
     echo "       $0 --build-only [<program>...]"
-    echo "       $0 --card-is-scratch [--external] [<program>...]    (needs the bench; the card is written)"
+    echo "       $0 --seal <dir> [--external] [<program>...]        (container: seal the binaries a bench run downloads)"
+    echo "       $0 --card-is-scratch [--external] [--manifest <file> --manifest-md5 <hex>] [<program>...]    (needs the bench; the card is written)"
     echo "       $0 --judge <program> <logfile>                      (no hardware)"
     echo "       $0 --self-test                                      (no hardware)"
     echo "Programs: $ALL_PROGRAMS"
@@ -555,18 +745,43 @@ EXTERNAL_FLAG=""
 SELECTED=()
 JUDGE_PROG=""
 JUDGE_LOG=""
+SEAL_DIR=""        # --seal: the seal the builds go into
+SEAL_MANIFEST=""   # --manifest: the seal a bench run downloads from
+SEAL_MANIFEST_MD5="" # --manifest-md5: the md5 the sheet gives that manifest
+MODE_FLAG=""       # the mode option given; a second, different one is a usage error
+
+_sp_mode() {   # _sp_mode <mode> <option>: sets MODE, refusing two different mode options
+    if [[ -n "$MODE_FLAG" && "$MODE_FLAG" != "$2" ]]; then
+        echo "Error: $MODE_FLAG and $2 are two modes; give one" >&2
+        _sp_usage
+        exit 2
+    fi
+    MODE="$1"; MODE_FLAG="$2"
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --list)            MODE=list; shift ;;
-        --build-only)      MODE=build; shift ;;
-        --self-test)       MODE=selftest; shift ;;
-        --self-test-gate)  MODE=gatecheck; shift ;;
+        --list)            _sp_mode list "$1"; shift ;;
+        --build-only)      _sp_mode build "$1"; shift ;;
+        --seal)
+            if [[ -z "${2-}" || "$2" == -* ]]; then echo "Error: --seal needs the seal directory" >&2; _sp_usage; exit 2; fi
+            _sp_mode build "$1"; SEAL_DIR="$2"; shift 2
+            ;;
+        --manifest)
+            if [[ -z "${2-}" || "$2" == -* ]]; then echo "Error: --manifest needs the seal's manifest.tsv" >&2; _sp_usage; exit 2; fi
+            SEAL_MANIFEST="$2"; shift 2
+            ;;
+        --manifest-md5)
+            if [[ ! "${2-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "Error: --manifest-md5 needs the manifest's md5, 32 hex digits" >&2; _sp_usage; exit 2; fi
+            SEAL_MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"; shift 2
+            ;;
+        --self-test)       _sp_mode selftest "$1"; shift ;;
+        --self-test-gate)  _sp_mode gatecheck "$1"; shift ;;
         --card-is-scratch) SCRATCH_OK=true; shift ;;
         --external)        EXTERNAL_FLAG="--external"; shift ;;
         --judge)
             if [[ -z "${2-}" || -z "${3-}" ]]; then echo "Error: --judge needs a program and a log file" >&2; _sp_usage; exit 2; fi
-            MODE=judge; JUDGE_PROG="$2"; JUDGE_LOG="$3"; shift 3
+            _sp_mode judge "$1"; JUDGE_PROG="$2"; JUDGE_LOG="$3"; shift 3
             ;;
         -h|--help)         _sp_usage; exit 0 ;;
         -*)                echo "Error: unknown option: $1" >&2; _sp_usage; exit 2 ;;
@@ -578,6 +793,40 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ ${#SELECTED[@]} -eq 0 ]] && SELECTED=($ALL_PROGRAMS)
+
+# The sealed binaries (SEALED BINARIES in the header).
+if [[ -n "$SEAL_MANIFEST" && ( "$MODE" != run && "$MODE" != gatecheck ) ]]; then
+    echo "Error: --manifest is for a bench run" >&2
+    exit 2
+fi
+if [[ -n "$SEAL_MANIFEST" && -z "$SEAL_MANIFEST_MD5" ]]; then
+    echo "Error: --manifest needs --manifest-md5 <hex>, the sheet's md5 of the manifest" >&2
+    exit 2
+fi
+if [[ -n "$SEAL_MANIFEST_MD5" && -z "$SEAL_MANIFEST" ]]; then
+    echo "Error: --manifest-md5 pins a --manifest, and none is given" >&2
+    exit 2
+fi
+if [[ -n "$SEAL_DIR" || -n "$SEAL_MANIFEST" ]]; then
+    if ! . "$SCRIPT_DIR/lib_seal.sh"; then
+        echo "Error: cannot source $SCRIPT_DIR/lib_seal.sh" >&2
+        exit 2
+    fi
+fi
+if [[ -n "$SEAL_DIR" ]]; then
+    mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)"
+    if ! seal_open "$SEAL_DIR" "$PROJECT_ROOT"; then
+        echo "Error: REFUSING TO SEAL -- $SEAL_WHY" >&2
+        exit 2
+    fi
+fi
+if [[ -n "$SEAL_MANIFEST" ]]; then
+    [[ -f "$SEAL_MANIFEST" ]] && SEAL_MANIFEST="$(cd "$(dirname "$SEAL_MANIFEST")" && pwd)/$(basename "$SEAL_MANIFEST")"
+    if ! seal_bench_check "$SEAL_MANIFEST" "$PROJECT_ROOT" "$SEAL_MANIFEST_MD5"; then
+        echo "Error: REFUSING -- the seal cannot be run here: $SEAL_WHY" >&2
+        exit 2
+    fi
+fi
 
 case "$MODE" in
     list)
@@ -616,6 +865,14 @@ case "$MODE" in
     build)
         bad=0
         for p in "${SELECTED[@]}"; do _sp_build_one "$p" || bad=1; done
+        if [[ -n "$SEAL_DIR" ]]; then
+            # The card gate's identify, which a bench run downloads before every program.
+            _sp_seal_one "card gate identify" "$PROJECT_ROOT/src/UTILS/SD_card_identify.spin2" "$EXTERNAL_FLAG" || bad=1
+            if ! seal_close "$SEAL_DIR" "$PROJECT_ROOT"; then
+                _sp_record "the seal" FAIL "refused at the close: $SEAL_WHY"
+                bad=1
+            fi
+        fi
         printf '%s\n' "${RESULT_LINES[@]}"
         exit $bad
         ;;
@@ -626,6 +883,24 @@ if [[ "$SCRATCH_OK" != true ]]; then
     echo "Error: a bench run writes the card (the examples make and delete files, the benchmark writes raw sectors from 200,000 up);" >&2
     echo "       pass --card-is-scratch to say the card in the socket may be written." >&2
     exit 2
+fi
+# With --manifest, every binary the run downloads is sealed, or nothing runs.
+if [[ -n "$SEAL_MANIFEST" ]]; then
+    sealed_missing=0
+    if ! _sp_sealed "$PROJECT_ROOT/src/UTILS/SD_card_identify.spin2" "$EXTERNAL_FLAG"; then
+        echo "Error: no sealed binary for the card gate's identify ($SEAL_WHY)" >&2; sealed_missing=1
+    fi
+    for p in "${SELECTED[@]}"; do
+        _sp_spec "$p"
+        if ! _sp_sealed "$PROJECT_ROOT/$SP_PATH" "$EXTERNAL_FLAG $SP_DEFS"; then
+            echo "Error: no sealed binary for $p ($SEAL_WHY)" >&2; sealed_missing=1
+        fi
+    done
+    if [[ $sealed_missing -ne 0 ]]; then
+        echo "       seal them in the container: ./run_shipped_programs.sh --seal <dir> with the same programs and --external; nothing was run" >&2
+        exit 2
+    fi
+    echo "Sealed binaries: every program and the identify are in $SEAL_MANIFEST; nothing is compiled"
 fi
 # The card gate runs before every program: the first identify must be PERMITTED, and every later one must also name the
 # card the first one named. A refusal ends the run (exit 20); the programs after it are recorded NOT RUN.

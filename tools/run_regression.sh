@@ -9,18 +9,23 @@
 # UNATTENDED, in a single invocation — no chunking, no manual resume.
 #
 # Options:
-#   --from <name>      Resume from a specific suite (substring match on basename).
-#                      Compiles only that suite and remaining, then runs from there.
+#   --from <name>      Resume from a specific suite (substring match on basename): the suites
+#                      before it are not run (nor compiled by --compile-only, nor sealed by --seal).
 #   --include-format   Include the format and fsck tests (WARNING: erases SD card!)
-#   --compile-only     Only compile all tests, do not run on hardware
+#   --compile-only     Only compile all tests, do not run on hardware (a gate: see COMPILE PHASES)
+#   --manifest <file> --manifest-md5 <hex>
+#                      Download the sealed binaries of <file>, whose md5 the sheet gives, and compile
+#                      nothing but the restore vehicle (see SEALED BINARIES)
+#   --seal <dir> [--seal-card <8 hex>]...
+#                      Container side: build every binary this invocation would download into the seal
+#                      <dir> and touch no hardware (see SEALED BINARIES)
 #   --no-reformat      Do NOT reformat the card during the run (see below)
 #   --no-audit-each    Skip the read-only audit after each suite (on by default)
 #   --reformat-only    Reformat the card and exit (recovery after a failed run)
 #   --stop-on-failure  Halt at the first failing suite (forensic runs — see below)
-#   --no-preflight     Skip the card-identify / sweep-start-fsck preflight
+#   --no-preflight     Skip the preflight card identify, the incoming audit and the closing audit
 #   --log <file>       Tee all output to <file> (poll it while a background run works)
 #   --layer <L>        Run only the suites in layer L0..L4 of the ladder (comma list allowed)
-#   --diagnostic       Diagnostic build: memory watch + the stress suite's ATN probe arm
 #   --user-build       The build a user ships: no SD_INCLUDE_STACK_CHECK (see BUILD ARMS)
 #   --flags <set>      One feature-flag build of the smoke suite (see BUILD ARMS)
 #   --max-open-files <1|8>  The handle pool at 1 or 8 slots instead of 6 (see BUILD ARMS)
@@ -83,9 +88,54 @@
 #                          three lit, the L0 suites overrun the 16 KB table of debug() strings
 #                          (the build fails with "DEBUG data is too long").
 #
-# --user-build, --max-open-files and --debug-channels combine; each narrows the roster. An arm
-# refuses --run-only, because the binaries beside the sources would then be taken for the default
-# build's. Phase 1c (the shipped consumers) is the full gate's, so an arm skips it.
+# --user-build, --max-open-files and --debug-channels combine; each narrows the roster. Phase 1c
+# (the shipped consumers) is the full gate's, so an arm skips it.
+#
+# COMPILE PHASES
+# --------------
+# --compile-only runs phases 1 (every suite of the roster), 1b (the support vehicles), 1b2 (the
+# singleton-diamond check) and 1c (the shipped consumers) and exits; it is part of the build gate.
+# A hardware run does not run them: the gate runs them at the commit the bench runs, the seal builds
+# every binary a visit downloads, and run_test.sh compiles each program at its own launch when the
+# run is not --manifest. A compile that fails at a launch is that suite's failure (run_test.sh exit
+# 1), or a failed reformat, and is reported where it happens. A hardware run that compiles clears
+# the object cache once at its start (not on a --from resume), so its builds are made from nothing.
+#
+# SEALED BINARIES
+# ---------------
+# The container builds every binary a bench visit runs at the seal (tools/lib_seal.sh states the
+# manifest), and the bench downloads them. The bench compiles one program: the restore replay's
+# sector write-back vehicle, uncached, and only after a suite ended owing sectors, because what it
+# writes is read from that suite's log and cannot be built before the suite has run (--manifest, below).
+#   --seal <dir>       Builds, through run_test.sh --build-only, every binary this same invocation
+#                      would download: each suite of the roster with its -D set, the identify (card
+#                      gate and preflight), the audit, and the formatter's bench build for each card
+#                      named by --seal-card (8 hex digits, the PSN; repeatable), with --external and
+#                      --format-spc as given. It appends their rows to <dir>/manifest.tsv (a build
+#                      the manifest holds is not built again, once its binary is found at the row's
+#                      md5), touches no hardware and exits 0, or 1 when a build fails or the tree
+#                      changed while sealing. A new seal first runs check_single_driver.sh and records
+#                      gate=single-driver in its header. With --reformat-only it seals the identify and
+#                      the formatters alone. It refuses (1) a tree whose seal scope (the source scope
+#                      and tools/, less tools/logs/) holds uncommitted, staged or untracked changes
+#                      (SEAL_ALLOW_DIRTY=1 seals one anyway, as dirty=1: a desk seal no bench reader
+#                      runs), and a manifest opened at another commit or compiler.
+#   --manifest <file> --manifest-md5 <hex>
+#                      Every run_test.sh launch of the run is run_test.sh --download-only of the row
+#                      for that source and -D set, with the row's md5 as --expect-md5 and the
+#                      manifest's as --manifest-md5. Refused (1) before the card is touched: a
+#                      manifest that is not the md5 given, is dirty, records no single-driver gate, was
+#                      sealed at another seal-scope commit than the tree's, or a tree whose seal scope
+#                      is not clean (lib_seal.sh seal_bench_check); a run some of whose suites,
+#                      identify or audit have no row, or whose sealed binary is not its row's md5. The
+#                      formatter's row is found for the card the gate names; a card with none fails
+#                      its reformat, and the sweep ends. A refused download (run_test.sh exit 6) is a
+#                      failure with its REFUSED line, never retried.
+#                      ONE PROGRAM IS STILL BUILT ON THE BENCH: the sector write-back vehicle of the
+#                      restore replay (below), because the sectors it writes are read from the log of
+#                      the suite that owed them, after that suite ran. It is built with the cache off
+#                      (USE_CACHE=0 CACHE_VERIFY=0), and only by a pnut-ts that reports the seal's
+#                      compiler; another refuses the replay.
 #
 # HANG SIGNATURES
 # ---------------
@@ -176,15 +226,27 @@
 # PREFLIGHT / CLOSING AUDIT
 # -------------------------
 # Before anything writes to the card, a hardware run identifies the card
-# (SD_card_identify: capacity, geometry, SN, warnings) and runs SD_FAT32_fsck
-# (check AND repair) on its INCOMING state, so the transcript is self-labeling
-# and lost cluster chains leaked by the previous run are reclaimed — once, at
-# sweep start, never mid-sweep. The reported Repairs count is the per-run leak
-# metric. A sweep-start fsck failure is NOT fatal — the card may have been left
-# dirty by an earlier aborted run, and the baseline reformat is about to fix it.
-# A card-identify failure IS fatal: no card, no run. After the last suite a
-# read-only SD_FAT32_audit runs; that CLOSING audit must pass — it is the run's
-# proof that the sweep leaves the card healthy.
+# (SD_card_identify: capacity, geometry, SN, warnings), so the transcript is
+# self-labeling. A card-identify failure IS fatal: no card, no run. Under
+# --no-reformat, which keeps the card's contents, a read-only SD_FAT32_audit then
+# reads the INCOMING state; its findings are informational. With the reformat
+# (the default) the incoming card is not checked: the baseline format that follows
+# rewrites everything a check would read. What that loses is informational only: a
+# card left by an aborted run, or by a tool run outside this runner, is wiped unread
+# (a run's own audits judge what a run of this runner leaves; a card-writing suite is
+# run through this runner so that its leftovers are judged).
+#
+# The CLOSING audit is the run's proof that the sweep leaves the card healthy, and
+# it must pass. Its reading is the last reading of the card: when the audit after
+# the last suite (--audit-each, the default) is the last thing that touched the
+# card, that audit is the closing audit, and it is not run twice. When the card was
+# formatted after the last suite (which happens only after a suite that failed or
+# hung) and nothing ran since, no audit is run only when the format suite ran and
+# passed in this same sweep: that suite then certified the formatter whose fresh
+# volume the card is (the reformat confirmed FORMAT SUCCESSFUL). Otherwise
+# (--no-audit-each, a last suite whose audit did not run, or a final reformat with no
+# passing format suite in the sweep) the read-only SD_FAT32_audit runs after the
+# last suite.
 #
 # CARD GATE (host side, every run that talks to the card)
 # -------------------------------------------------------
@@ -200,8 +262,8 @@
 # transcript, and the run exits 20. Every reformat, and every restore replay, runs its own gate again and
 # must find the card the sweep began with (card_gate.py --same-as). A suite build that has no gate of its
 # own on the target (the smoke suite without the register tier) is run only through this script, because
-# tools/run_test.sh has no gate. --compile-only and --help touch no card and run none.
-# --no-preflight skips the preflight identify and fsck, never the gate. There is no skip flag.
+# tools/run_test.sh has no gate. --compile-only, --seal and --help touch no card and run none.
+# --no-preflight skips the preflight identify and audits, never the gate. There is no skip flag.
 #
 # CARD IS SCRATCH (regression runner only)
 # ----------------------------------------
@@ -214,7 +276,7 @@
 # GUARD: this destructive behavior lives in THIS script only. Single-suite
 # tools/run_test.sh never reformats — it is used here purely as the launcher
 # for the format vehicle (src/UTILS/SD_format_card.spin2), unmodified.
-# --compile-only never touches hardware, so it never reformats.
+# --compile-only and --seal never touch hardware, so they never reformat.
 #
 # Reformats are the backstop, not the routine: suites are expected to
 # self-establish and self-clean their own fixtures.
@@ -227,9 +289,10 @@
 # a failing destructive suite, because the run has to keep going.
 #
 # Exit codes:
-#   0 - Every selected suite passed
+#   0 - Every selected suite passed (--seal: every build sealed)
 #   1 - One or more tests failed, an INFRA failure persisted, a reformat failed,
-#       or the closing audit failed
+#       or the closing audit failed; --seal: a build failed or the tree cannot be
+#       sealed; --manifest: the manifest was refused before the card was touched
 #  20 - The card gate did not pass: the card was refused, or the card could not be identified
 #       (the identify timed out, left no log, or ended with a run_test.sh exit other than 0)
 #       (tools/catalog_pass.sh's EX_REFUSED): at the start, before the baseline reformat or
@@ -275,7 +338,12 @@ LOG_DIR="$SCRIPT_DIR/logs"
 # --- Parse Arguments ---
 INCLUDE_FORMAT=false
 COMPILE_ONLY=false
-RUN_ONLY=false
+# --manifest: the sealed binaries' manifest the run downloads from; --seal: the seal directory the run builds into,
+# with the PSNs of the cards whose formatter it seals (SEALED BINARIES in the header).
+MANIFEST=""
+MANIFEST_MD5=""         # --manifest-md5: the md5 the sheet gives the manifest
+SEAL_DIR=""
+SEAL_CARDS=()
 FROM_SUITE=""
 EXTERNAL_PINS=false
 REFORMAT=true
@@ -305,7 +373,6 @@ PREFLIGHT=true
 TEE_LOG=""
 STACK_REPORT=false
 MEM_WATCH=false
-ATN_PROBE=false
 LAYER_SEL=""
 # Sectors per cluster for every reformat of the run; empty keeps the format utility's own
 # choice from the volume size. Set by --format-spc, which refuses anything but a power of 2
@@ -352,7 +419,42 @@ while [[ $# -gt 0 ]]; do
             ;;
         --include-format)  INCLUDE_FORMAT=true; shift ;;
         --compile-only)    COMPILE_ONLY=true; shift ;;
-        --run-only)        RUN_ONLY=true; shift ;;
+        --run-only)
+            echo -e "${RED}Error: --run-only is withdrawn: a hardware run compiles nothing up front (run_test.sh builds each program at its launch), and --manifest <file> runs sealed binaries${NC}"
+            exit 1
+            ;;
+        --manifest)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --manifest requires the seal's manifest.tsv${NC}"
+                exit 1
+            fi
+            MANIFEST="$2"
+            shift 2
+            ;;
+        --manifest-md5)
+            if [[ ! "${2:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then
+                echo -e "${RED}Error: --manifest-md5 requires the manifest's md5, 32 hex digits (the sheet's)${NC}"
+                exit 1
+            fi
+            MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
+            shift 2
+            ;;
+        --seal)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --seal requires the seal directory${NC}"
+                exit 1
+            fi
+            SEAL_DIR="$2"
+            shift 2
+            ;;
+        --seal-card)
+            if [[ ! "${2:-}" =~ ^[0-9A-Fa-f]{8}$ ]]; then
+                echo -e "${RED}Error: --seal-card requires a card's PSN as 8 hex digits (0000_0F14 is 00000F14); got '${2:-}'${NC}"
+                exit 1
+            fi
+            SEAL_CARDS+=("$(printf '%s' "$2" | tr 'a-f' 'A-F')")
+            shift 2
+            ;;
         --external)        EXTERNAL_PINS=true; shift ;;
         --no-reformat)     REFORMAT=false; shift ;;
         --clean-each)      CLEAN_EACH=true; shift ;;
@@ -364,7 +466,6 @@ while [[ $# -gt 0 ]]; do
         --no-preflight)    PREFLIGHT=false; shift ;;
         --stack-report)    STACK_REPORT=true; shift ;;
         --mem-watch)       MEM_WATCH=true; shift ;;
-        --diagnostic)      MEM_WATCH=true; ATN_PROBE=true; shift ;;
         --layer)
             if [[ -z "$2" || "$2" == -* ]]; then
                 echo -e "${RED}Error: --layer requires L0, L1, L2, L3 or L4 (comma list allowed, e.g. L0,L1)${NC}"
@@ -440,10 +541,11 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
+            echo "Usage: $0 [--from <name>] [--include-format] [--compile-only]"
+            echo "          [--manifest <file> | --seal <dir> [--seal-card <8 hex>]...]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
-            echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3|L4[,...]]"
+            echo "          [--mem-watch] [--layer L0|L1|L2|L3|L4[,...]]"
             echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
             echo "          [--timeout-scale <n>] [--user-build] [--flags <set>] [--max-open-files 1|8]"
             echo "          [--debug-channels <name>[,<name>]]"
@@ -451,8 +553,17 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --from <name>      Resume from suite matching <name> (substring match)"
             echo "  --include-format   Include the format and fsck tests (WARNING: erases SD card!)"
-            echo "  --compile-only     Only compile, do not run on hardware"
-            echo "  --run-only         Only recompile stale .bin files (source or driver newer)"
+            echo "  --compile-only     Only compile, do not run on hardware (a gate; a hardware run compiles"
+            echo "                     nothing up front)"
+            echo "  --manifest <file>  Download the sealed binaries of <file> (a seal's manifest.tsv) and"
+            echo "                     compile nothing but the restore replay's write-back vehicle. Needs"
+            echo "                     --manifest-md5 <hex>, the sheet's md5 of it. Every suite, identify and"
+            echo "                     audit the run needs must have a row, the seal must be of this tree's"
+            echo "                     seal-scope commit with that scope clean: refused (1) otherwise."
+            echo "  --seal <dir>       Container side: build every binary this invocation would download"
+            echo "                     into the seal <dir> (manifest.tsv) and touch no hardware."
+            echo "  --seal-card <8 hex>  With --seal: the PSN of a card whose formatter (its bench build)"
+            echo "                     is sealed; repeatable."
             echo "  --external         Compile with -D SD_PINS_EXTERNAL (use external SD header)"
             echo "                     Default (no flag): P2 Edge onboard SD slot."
             echo "  --no-reformat      Do not reformat the card during the run"
@@ -476,7 +587,7 @@ while [[ $# -gt 0 ]]; do
             echo "                     default layout, so a run with it is an arm, not a certification."
             echo "  --timeout-scale <n>  Multiply every per-suite timeout of the roster by n (a whole"
             echo "                     number, 1 or more); printed in the run header. The reformat,"
-            echo "                     identify, audit and fsck vehicles keep their own timeouts."
+            echo "                     identify and audit vehicles keep their own timeouts."
             echo "                     Above 1 the suites are built with -D RT_SUITE_TIMEOUT_SCALED, which"
             echo "                     lifts the suite cog's own observer budget (SUITE_TIMEOUT_MS in"
             echo "                     isp_rt_utilities, 900 s) to 24 hours."
@@ -517,7 +628,7 @@ while [[ $# -gt 0 ]]; do
             echo "                     --layer or --only chose others."
             echo "  --clock <MHz>      BUILD ARM: the suites' system clock, one of 200 201 250 251 300 301 320 340 (any"
             echo "                     other value exits 64). Passes -D SD_TEST_CLK_<MHz>; 320, the default, passes"
-            echo "                     nothing. Combines with every other knob. The format, identify, audit and fsck"
+            echo "                     nothing. Combines with every other knob. The format, identify and audit"
             echo "                     vehicles keep their own clocks. Below 320 the suites' roster timeouts, and the"
             echo "                     observer's budget, are stretched by 320 / <MHz> rounded up (200: x2) through the"
             echo "                     --timeout-scale mechanism; printed in the header."
@@ -525,7 +636,8 @@ while [[ $# -gt 0 ]]; do
             echo "                     driver takes it to imply SPEED and REGISTERS. Combines with the other knobs but"
             echo "                     --flags (which is the named flag alone). The driver starts and resets every"
             echo "                     mount's negotiation mode at HS_ALWAYS under that symbol."
-            echo "  --no-preflight     Skip card-identify + sweep-start fsck (audit + reclaim). Never skips"
+            echo "  --no-preflight     Skip the card identify, the incoming audit (--no-reformat) and the"
+            echo "                     closing audit. Never skips"
             echo "                     the card gate: every hardware run first identifies the card (read-only)"
             echo "                     and card_gate.py judges it; a gate that did not pass (the card refused, or"
             echo "                     not identifiable) runs nothing (exit 20)."
@@ -539,12 +651,6 @@ while [[ $# -gt 0 ]]; do
             echo "                     -D RT_MEM_WATCH. The observer on cog 0 copies hub at the"
             echo "                     start and prints every byte that changes afterwards"
             echo "                     (\"* MEM WATCH\" lines; see isp_rt_utilities.spin2)."
-            echo "  --diagnostic       DIAGNOSTIC SWEEP: --mem-watch, plus -D ST_ARM_ATN_PROBE so"
-            echo "                     the stress suite samples each caller cog's ATN flag at"
-            echo "                     entry, before its first driver call and after its last"
-            echo "                     (\"[atn probe]\" lines). Other suites ignore that symbol."
-            echo "                     A different build from a certifying sweep: use it to"
-            echo "                     attribute hangs, never to certify."
             echo "  --layer <L>        Run only the suites in the given layer(s) of the ladder,"
             echo "                     in the usual order. Comma list allowed: --layer L0,L1"
             echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
@@ -586,14 +692,15 @@ while [[ $# -gt 0 ]]; do
             echo "  $0 --include-format             # Full regression + format suite"
             echo "  $0 --from volume                # Resume from SD_RT_volume_tests"
             echo "  $0 --compile-only               # Compile check only (never touches the card)"
-            echo "  $0 --run-only                   # Run only (after prior compile)"
+            echo "  $0 --only defrag --seal logs/seal/x --seal-card 00000F14   # container: seal a run's binaries"
+            echo "  $0 --only defrag --manifest logs/seal/x/manifest.tsv       # bench: run them, compiling nothing"
             echo "  $0 --external                   # Full regression on external SD header"
             echo "  $0 --no-reformat                # Preserve card contents across the run"
             echo "  $0 --reformat-only              # Restore a card left dirty by a failed run"
             echo "  $0 --stop-on-failure            # Forensic run: halt + preserve evidence"
             echo "  $0 --log ../DOCs/sweep.txt      # Full sweep, transcript teed to a file"
             echo "  $0 --stack-report               # Measurement sweep: collect stack watermarks"
-            echo "  $0 --diagnostic --layer L3      # Diagnostic build, multi-cog suites only"
+            echo "  $0 --mem-watch --layer L3       # Memory-watch build, multi-cog suites only"
             exit 0
             ;;
         *) echo -e "${RED}Error: Unknown option: $1${NC}"; exit 1 ;;
@@ -625,7 +732,7 @@ fi
 
 # Measurement-build flag pass-through (--stack-report → run_test.sh) and direct
 # pnut-ts define for the compile phases that invoke pnut-ts themselves. Suites
-# only — the support vehicles (format/identify/audit/fsck) don't use the test
+# only — the support vehicles (format/identify/audit) don't use the test
 # framework and stay on the release stack size.
 STACK_FLAG=""
 STACK_DEFINE_FLAG=""
@@ -646,7 +753,7 @@ fi
 # The roster's timeouts are set for 320 MHz. A --clock below that runs the suites' waits longer by
 # 320 / MHz (a counter wrap is 2^32 / clock), so the suites' timeouts, and with them the observer's
 # budget, are stretched by that ratio rounded up, through the same scale --timeout-scale sets. The
-# reformat, identify, audit and fsck vehicles keep their own clocks and their own timeouts
+# reformat, identify and audit vehicles keep their own clocks and their own timeouts
 # (TIMEOUT_SCALE alone). 340 MHz rounds up to 1: nothing changes.
 CLOCK_TIMEOUT_SCALE=1
 if [[ -n "$CLOCK_MHZ" && "$CLOCK_MHZ" -lt 320 ]]; then
@@ -656,12 +763,6 @@ SUITE_TIMEOUT_SCALE=$(( TIMEOUT_SCALE * CLOCK_TIMEOUT_SCALE ))
 if [[ "$SUITE_TIMEOUT_SCALE" -gt 1 ]]; then
     STACK_FLAG="$STACK_FLAG -D RT_SUITE_TIMEOUT_SCALED"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_SUITE_TIMEOUT_SCALED"
-fi
-# --diagnostic adds the stress suite's ATN probe arm the same way. The symbol is defined for
-# every suite because the flag is per sweep, not per suite; only SD_RT_stress_tests reads it.
-if [[ "$ATN_PROBE" == "true" ]]; then
-    STACK_FLAG="$STACK_FLAG -D ST_ARM_ATN_PROBE"
-    STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D ST_ARM_ATN_PROBE"
 fi
 
 # --- Build arms (see BUILD ARMS in the header) ----------------------------------------
@@ -798,7 +899,7 @@ if [[ -n "$CLOCK_MHZ" && "$CLOCK_MHZ" != 320 ]]; then
     # every other knob, --flags included: the clock changes no flag. The support vehicles keep their clocks.
     ARM_ACTIVE=true
     _arm_define "SD_TEST_CLK_${CLOCK_MHZ}"
-    ARM_NOTES+=("system clock: ${CLOCK_MHZ} MHz (-D SD_TEST_CLK_${CLOCK_MHZ}); the format, identify, audit and fsck vehicles keep their own clocks")
+    ARM_NOTES+=("system clock: ${CLOCK_MHZ} MHz (-D SD_TEST_CLK_${CLOCK_MHZ}); the format, identify and audit vehicles keep their own clocks")
 fi
 
 if [[ "$HS_ALWAYS" == true ]]; then
@@ -814,10 +915,100 @@ if [[ "$HS_ALWAYS" == true ]]; then
     ARM_NOTES+=("high speed always: every mount starts in HS_ALWAYS (-D SD_TEST_HS_ALWAYS, which the driver takes to imply SPEED and REGISTERS); the driver starts and resets each mount's negotiation mode at HS_ALWAYS")
 fi
 
-if [[ "$ARM_ACTIVE" == true && "$RUN_ONLY" == true ]]; then
-    echo -e "${RED}Error: a build arm cannot be combined with --run-only: it would take the arm's binaries beside the sources for the default build's${NC}"
+# --- Sealed binaries (SEALED BINARIES in the header) ----------------------------------------
+if [[ -n "$MANIFEST" && -n "$SEAL_DIR" ]]; then
+    echo -e "${RED}Error: --manifest runs a seal and --seal builds one; give one${NC}"
     exit 1
 fi
+if [[ "$COMPILE_ONLY" == true && ( -n "$MANIFEST" || -n "$SEAL_DIR" ) ]]; then
+    echo -e "${RED}Error: --compile-only is the gate's compile, and touches no seal; it does not combine with --manifest or --seal${NC}"
+    exit 1
+fi
+if [[ ${#SEAL_CARDS[@]} -gt 0 && -z "$SEAL_DIR" ]]; then
+    echo -e "${RED}Error: --seal-card names a formatter to seal, and needs --seal${NC}"
+    exit 1
+fi
+if [[ -n "$MANIFEST" || -n "$SEAL_DIR" ]]; then
+    if ! . "$SCRIPT_DIR/lib_seal.sh"; then
+        echo -e "${RED}Error: cannot source $SCRIPT_DIR/lib_seal.sh${NC}"
+        exit 1
+    fi
+fi
+if [[ -n "$MANIFEST_MD5" && -z "$MANIFEST" ]]; then
+    echo -e "${RED}Error: --manifest-md5 pins a --manifest, and none is given${NC}"
+    exit 1
+fi
+if [[ -n "$MANIFEST" ]]; then
+    if [[ -z "$MANIFEST_MD5" ]]; then
+        echo -e "${RED}Error: --manifest needs --manifest-md5 <hex>, the sheet's md5 of the manifest: an unpinned seal says nothing about what ran${NC}"
+        exit 1
+    fi
+    # Absolute, so every launch reads the same file whatever directory it starts in.
+    if [[ -f "$MANIFEST" ]]; then
+        MANIFEST="$(cd "$(dirname "$MANIFEST")" && pwd)/$(basename "$MANIFEST")"
+    fi
+    if ! seal_bench_check "$MANIFEST" "$PROJECT_ROOT" "$MANIFEST_MD5"; then
+        echo -e "${RED}REFUSING TO RUN -- the seal cannot be run here: ${SEAL_WHY}${NC}"
+        exit 1
+    fi
+fi
+if [[ -n "$SEAL_DIR" ]]; then
+    mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)"
+    if ! seal_open "$SEAL_DIR" "$PROJECT_ROOT"; then
+        echo -e "${RED}REFUSING TO SEAL -- ${SEAL_WHY}${NC}"
+        exit 1
+    fi
+    SEAL_FAILED=()
+fi
+
+# _rt <source> <build words> <run words...> -- one run_test.sh launch: the source built with the build words (run_test.sh's
+# own --external, --stack-report and -D words), run with the run words (-t, --silence). With --manifest it is the
+# download of the source's sealed binary for that -D set, pinned to the row's md5 and the manifest's; a source with no
+# row is exit 64, and its reason is on stderr (the check before the card makes that unreachable in a sweep).
+_rt() {
+    local src="$1" words="$2" rel
+    shift 2
+    if [[ -z "$MANIFEST" ]]; then
+        # shellcheck disable=SC2086  # the build words are flag words
+        "$SCRIPT_DIR/run_test.sh" "$src" $words "$@"
+        return $?
+    fi
+    rel="$(seal_src_rel "$PROJECT_ROOT" "$src")" || { echo "run_regression: $src is not under $PROJECT_ROOT" >&2; return 64; }
+    if ! seal_find_words "$MANIFEST" "$rel" "$words"; then
+        echo "run_regression: $MANIFEST has no usable row for $rel ($words) ($SEAL_WHY)" >&2
+        return 64
+    fi
+    "$SCRIPT_DIR/run_test.sh" --download-only "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$MANIFEST_MD5" "$@"
+}
+
+# _refused_why <log> -- the reason run_test.sh gave for refusing a sealed download (exit 6), from the log it wrote.
+_refused_why() {
+    local why=""
+    [[ -n "${1:-}" && -f "$1" ]] && why="$(grep -a -m1 'run_test.sh REFUSED:' "$1" 2>/dev/null | sed 's/^.*run_test\.sh REFUSED: *//')"
+    echo "${why:-no REFUSED line was read}"
+}
+
+# _seal_one <source> <build words> -- with --seal, the source's build for those words into the seal; a failed build is
+# recorded in SEAL_FAILED and printed.
+_seal_one() {
+    if ! seal_add "$SEAL_DIR" "$PROJECT_ROOT" "$SCRIPT_DIR/run_test.sh" "$1" - $2; then
+        echo -e "  ${RED}NOT SEALED${NC}  ${SEAL_WHY}"
+        SEAL_FAILED+=("$1${2:+ $2}")
+    fi
+}
+
+# _sealed_has <source> <build words> -- with --manifest, true when the manifest holds that build's row and the binary on
+# disk has the row's md5 (checked before the card is touched, so a launch is never refused part-way through a sweep).
+_sealed_has() {
+    local rel
+    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="not under $PROJECT_ROOT"; return 1; }
+    seal_find_words "$MANIFEST" "$rel" "$2" || return 1
+    if [[ "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]]; then
+        SEAL_WHY="$SEAL_BIN does not have its row's md5 $SEAL_MD5"
+        return 1
+    fi
+    return 0
+}
 
 # --- Card-as-scratch (reformat) machinery -------------------------------------
 # DESTRUCTIVE. Regression runner only — see the header block. Nothing here is
@@ -827,20 +1018,17 @@ FORMAT_VEHICLE_BASE="SD_format_card"
 FORMAT_VEHICLE="$PROJECT_ROOT/src/UTILS/${FORMAT_VEHICLE_BASE}.spin2"
 # The formatter writes both FATs, whose size grows as the cluster size shrinks (a 64 GB card
 # at 4 KB clusters carries eight times the FAT it carries at 32 KB), so --timeout-scale
-# stretches it with the audit and fsck below.
+# stretches it with the audit below.
 REFORMAT_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
 
-# Preflight / closing vehicles (all live in src/UTILS). Identify and the
-# closing audit are read-only; the sweep-start fsck REPAIRS (reclaims lost
-# cluster chains) — see _run_fsck.
+# Preflight / closing vehicles (both live in src/UTILS), both read-only: the identify and the
+# audit (the incoming audit under --no-reformat, the audit after each suite, the closing audit).
 IDENTIFY_VEHICLE_BASE="SD_card_identify"
 IDENTIFY_TIMEOUT=60
 AUDIT_VEHICLE_BASE="SD_FAT32_audit"
-FSCK_VEHICLE_BASE="SD_FAT32_fsck"
-# The audit and fsck walk the whole FAT, whose size grows as the cluster size shrinks, so
-# --timeout-scale stretches them with the suites.
+# The audit walks the whole FAT, whose size grows as the cluster size shrinks, so
+# --timeout-scale stretches it with the suites.
 AUDIT_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
-FSCK_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
 
 # Suites that need a freshly-formatted card going IN. fatchain is here for
 # FAT-LAYOUT DETERMINISM: its tests build and verify specific cluster-chain
@@ -874,7 +1062,9 @@ REFORMAT_AFTER=(
 #   fatchain     — writes sector images raw inside the volume
 #   defrag       — writes FAT1, FAT2 and directory sectors raw, fills each compaction's free destination
 #                  run with a poison pattern raw, and writes FAT[1] back after the last unmount
-#   multihandle  — writes FSInfo, FAT1 and FAT2 raw and erases an erase block
+#   multihandle  — writes FAT[1] back in both FATs raw after the last unmount (restoreFat1())
+#   session      — ends sessions with the worker stopped and no unmount, and writes FAT[1] back in
+#                  both FATs raw after the last unmount (restoreFat1())
 #   guard_limb   — zeroes a directory entry's cluster fields raw, writes the VBR and the floor sector
 #                  before it back raw with their own bytes, puts back the boot sector, its backup and
 #                  the gap and mirror sectors when a refusal failed, and writes FAT[1] of both FATs and
@@ -906,6 +1096,7 @@ PLANTS_DAMAGE=(
     "SD_RT_fatchain_tests"
     "SD_RT_defrag_tests"
     "SD_RT_multihandle_tests"
+    "SD_RT_session_tests"
     "SD_RT_guard_limb_tests"
     "SD_RT_seek_tests"
     "SD_RT_coherence_tests"
@@ -954,12 +1145,15 @@ _reformat_card() {
         echo -e "  ${RED}REFORMAT REFUSED — $why: the card gate named no serial number, so the formatter's bench build has no card. Nothing was written.${NC}"
         return 1
     fi
+    if [[ -n "$MANIFEST" ]] && ! _sealed_has "$FORMAT_VEHICLE" "$EXTERNAL_FLAG $FORMAT_SPC_FLAG $FORMAT_CARD_DEFS"; then
+        echo -e "  ${RED}REFORMAT REFUSED — $why: $MANIFEST holds no formatter sealed for card ${CARD_GATE_PSN} (seal it with --seal-card ${CARD_GATE_PSN}). Nothing was written.${NC}"
+        return 1
+    fi
     printf "  ${CYAN}[reformat]${NC} %-36s " "$why"
     start=$(date +%s)
     console=$(mktemp "${TMPDIR:-/tmp}/reformat.XXXXXX") || { printf "${RED}FAILED${NC}\n  cannot create a scratch file\n"; return 1; }
     set +e
-    # shellcheck disable=SC2086  # each flag list is words
-    "$SCRIPT_DIR/run_test.sh" "$FORMAT_VEHICLE" -t "$REFORMAT_TIMEOUT" $EXTERNAL_FLAG $FORMAT_SPC_FLAG $FORMAT_CARD_DEFS > "$console" 2>&1
+    _rt "$FORMAT_VEHICLE" "$EXTERNAL_FLAG $FORMAT_SPC_FLAG $FORMAT_CARD_DEFS" -t "$REFORMAT_TIMEOUT" > "$console" 2>&1
     exit_code=$?
     set -e
     end=$(date +%s)
@@ -1031,6 +1225,9 @@ _reformat_card() {
     echo -e "${RED}  CARD REFORMAT FAILED — $why${NC}"
     echo -e "${RED}============================================================${NC}"
     echo -e "  run_test.sh exit code: $exit_code"
+    if [[ $exit_code -eq 6 ]]; then
+        echo -e "  ${RED}The seal refused the formatter before the download, so nothing was written: $(_refused_why "$log")${NC}"
+    fi
     if [[ -n "$log" ]]; then
         echo -e "  ${CYAN}Log: $log${NC}"
     else
@@ -1045,11 +1242,10 @@ _reformat_card() {
 # _clean_log and _latest_log come from lib_verdict.sh.
 
 # --- Preflight / closing vehicles ----------------------------------------------
-# Identify and the closing audit are read-only; the sweep-start fsck REPAIRS
-# (reclaims lost chains). All are run through the unmodified run_test.sh.
+# Identify and the audit are read-only. Both are run through the unmodified run_test.sh (_rt).
 #
-# Each vehicle judges its OWN log (FORMAT SUCCESSFUL, the L-lines, the audit and fsck
-# summaries), so a run counts as having happened on run_test.sh exit 0 or 5 -- see
+# Each vehicle judges its OWN log (FORMAT SUCCESSFUL, the L-lines, the audit's
+# summary), so a run counts as having happened on run_test.sh exit 0 or 5 -- see
 # rv_vehicle_completed. 5 is what run_test.sh returns when a vehicle's log carries the words
 # its prose scan matches, which is exactly what an audit that found damage prints; refusing it
 # here would turn "the audit found 2 errors" into "the audit did not run".
@@ -1061,8 +1257,7 @@ _identify_card() {
     local exit_code log line l1 result
     printf "  ${CYAN}[card]${NC}      %-36s " "identify"
     set +e
-    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/${IDENTIFY_VEHICLE_BASE}.spin2" \
-        -t "$IDENTIFY_TIMEOUT" $EXTERNAL_FLAG > /dev/null 2>&1
+    _rt "$PROJECT_ROOT/src/UTILS/${IDENTIFY_VEHICLE_BASE}.spin2" "$EXTERNAL_FLAG" -t "$IDENTIFY_TIMEOUT" > /dev/null 2>&1
     exit_code=$?
     set -e
 
@@ -1084,7 +1279,9 @@ _identify_card() {
         echo -e "${RED}  CARD IDENTIFY FAILED — is a card seated in the socket?${NC}"
         echo -e "${RED}============================================================${NC}"
         echo -e "  run_test.sh exit code: $exit_code"
-        if [[ -n "$log" && -z "$l1" ]]; then
+        if [[ $exit_code -eq 6 ]]; then
+            echo -e "  ${RED}not the card: the seal refused the identify before the download: $(_refused_why "$log")${NC}"
+        elif [[ -n "$log" && -z "$l1" ]]; then
             echo -e "  no L1 line in the log: the card did not answer (${result:-no IDENTIFY-RESULT line})"
         fi
         [[ -n "$log" ]] && echo -e "  ${CYAN}Log: $log${NC}"
@@ -1118,14 +1315,19 @@ _run_audit() {   # _run_audit <label>
     printf "  ${CYAN}[audit]${NC}     %-36s " "$why"
     start=$(date +%s)
     set +e
-    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/${AUDIT_VEHICLE_BASE}.spin2" \
-        -t "$AUDIT_TIMEOUT" $EXTERNAL_FLAG > /dev/null 2>&1
+    _rt "$PROJECT_ROOT/src/UTILS/${AUDIT_VEHICLE_BASE}.spin2" "$EXTERNAL_FLAG" -t "$AUDIT_TIMEOUT" > /dev/null 2>&1
     exit_code=$?
     set -e
     end=$(date +%s)
     elapsed=$((end - start))
 
     AUDIT_LOG=$(_latest_log "$AUDIT_VEHICLE_BASE")
+    if [[ $exit_code -eq 6 ]]; then
+        printf "${RED}REFUSED BY THE SEAL${NC} [%3ds]\n" "$elapsed"
+        AUDIT_OUTCOME="did not run: the seal refused the audit before the download (run_test.sh exit 6): $(_refused_why "$AUDIT_LOG")"
+        echo "              ${AUDIT_OUTCOME#did not run: }"
+        return 1
+    fi
     if ! rv_vehicle_completed "$exit_code" || [[ -z "$AUDIT_LOG" ]]; then
         printf "${RED}DID NOT RUN${NC} [%3ds]\n" "$elapsed"
         AUDIT_OUTCOME="did not run (run_test.sh exit $exit_code)"
@@ -1193,69 +1395,6 @@ _run_audit() {   # _run_audit <label>
     return 0
 }
 
-# Run the FAT32 fsck (check AND repair) — the sweep-start reclamation step.
-# Same four-pass engine as the audit, but repairs are APPLIED: lost cluster
-# chains left by a prior run are reclaimed here, once, before suite 1 — never
-# mid-sweep. The Repairs count is the per-run leak
-# metric: error_injection T13 leaks ~2 clusters by design; markedly more than
-# that is a signal worth reading the fsck log over.
-# Sets FSCK_ERRORS / FSCK_REPAIRS / FSCK_LOG. Returns non-zero if fsck did not
-# complete, was unparseable, or left errors it could not repair.
-_run_fsck() {   # _run_fsck <label>
-    local why="$1"
-    local exit_code clean summary start end elapsed
-    FSCK_ERRORS=""
-    FSCK_REPAIRS=""
-    FSCK_LOG=""
-
-    printf "  ${CYAN}[fsck]${NC}      %-36s " "$why"
-    start=$(date +%s)
-    set +e
-    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/${FSCK_VEHICLE_BASE}.spin2" \
-        -t "$FSCK_TIMEOUT" $EXTERNAL_FLAG > /dev/null 2>&1
-    exit_code=$?
-    set -e
-    end=$(date +%s)
-    elapsed=$((end - start))
-
-    FSCK_LOG=$(_latest_log "$FSCK_VEHICLE_BASE")
-    if ! rv_vehicle_completed "$exit_code" || [[ -z "$FSCK_LOG" ]]; then
-        printf "${RED}DID NOT RUN${NC} [%3ds]\n" "$elapsed"
-        return 1
-    fi
-
-    clean=$(_clean_log "$FSCK_LOG")
-    if ! echo "$clean" | grep -qa "FSCK COMPLETE"; then
-        printf "${RED}INCOMPLETE${NC} [%3ds]\n" "$elapsed"
-        return 1
-    fi
-
-    # Repair mode summarizes as "Errors: N  Repairs: N", or "Errors: N  Repairs needed: N" when
-    # the run withheld its repairs and wrote nothing. Never default to 0 —
-    # an unparseable summary is not a clean card.
-    summary=$(echo "$clean" | grep -aE "Errors: *[0-9]+" | tail -1)
-    if [[ -n "$summary" ]]; then
-        FSCK_ERRORS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Errors: *([0-9_]+).*/\1/')")
-        FSCK_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs( needed)?: *([0-9_]+).*/\2/')")
-    fi
-    if ! [[ "$FSCK_ERRORS" =~ ^[0-9]+$ && "$FSCK_REPAIRS" =~ ^[0-9]+$ ]]; then
-        printf "${RED}UNPARSEABLE${NC} [%3ds]\n" "$elapsed"
-        return 1
-    fi
-
-    if [[ $FSCK_ERRORS -gt 0 ]]; then
-        printf "${RED}%d errors, %d repairs${NC} [%3ds]\n" "$FSCK_ERRORS" "$FSCK_REPAIRS" "$elapsed"
-        echo -e "              ${CYAN}fsck log: ${FSCK_LOG}${NC}"
-        return 1
-    fi
-    if [[ $FSCK_REPAIRS -gt 0 ]]; then
-        printf "${YELLOW}clean after %d repairs (reclaimed lost chains)${NC} [%3ds]\n" "$FSCK_REPAIRS" "$elapsed"
-    else
-        printf "${GREEN}clean, nothing to reclaim${NC} [%3ds]\n" "$elapsed"
-    fi
-    return 0
-}
-
 # --- Card gate -------------------------------------------------------------------
 # Before anything of a hardware run writes (a reformat, a suite, a repair), the card in the
 # socket is identified by its raw CID and judged by card_gate.py with neverFormat()'s rule
@@ -1295,13 +1434,16 @@ _card_gate() {
     FORMAT_CARD_DEFS=""
     console=$(mktemp "${TMPDIR:-/tmp}/card_gate.XXXXXX") || { printf "${RED}REFUSED${NC}\n  cannot create a scratch file\n"; return 1; }
     set +e
-    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$CARD_GATE_VEHICLE" -t "$CARD_GATE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
+    _rt "$PROJECT_ROOT/$CARD_GATE_VEHICLE" "$EXTERNAL_FLAG" -t "$CARD_GATE_TIMEOUT" > "$console" 2>&1
     exit_code=$?
     set -e
     log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
     rm -f "$console"
     set +e
-    if [[ -z "$log" || ! -f "$log" ]]; then
+    if [[ $exit_code -eq 6 ]]; then
+        verdict="card gate: CANNOT JUDGE (not the card: the seal refused the identity program before the download, run_test.sh exit 6: $(_refused_why "$log"))"
+        rc=2
+    elif [[ -z "$log" || ! -f "$log" ]]; then
         verdict="card gate: CANNOT JUDGE (the identity program left no log)"
         rc=2
     elif [[ $exit_code -ne 0 ]]; then
@@ -1368,10 +1510,13 @@ RESTORE_TIMEOUT=180
 declare -a RESTORE_FAILURES=()      # "<suite>: <what was not given back>" for the sweep verdict
 declare -a RESTORE_DONE=()          # "<suite>: lba <n>, ..." for every sector written back and read back equal
 _replay_restores() {   # _replay_restores <suite log> <suite>
-    local log="$1" suite="$2" listing rc lbas console vlog vrc vout
+    local log="$1" suite="$2" listing rc lbas console vlog vrc vout prc pout
     [[ -n "$log" && -f "$log" ]] || return 0
+    # What is owed is read first, with no plan written: the plan is a tracked file in the seal scope, so it is written
+    # only after the replay's card gate (a sealed download, which a modified scope file refuses) and the compiler check,
+    # straight before the vehicle that includes it, and emptied as soon as the vehicle has run.
     set +e
-    listing=$(python3 -I "$SCRIPT_DIR/restore_replay.py" owed "$log" --plan "$RESTORE_PLAN")
+    listing=$(python3 -I "$SCRIPT_DIR/restore_replay.py" owed "$log")
     rc=$?
     set -e
     if [[ $rc -eq 0 ]]; then
@@ -1397,7 +1542,6 @@ _replay_restores() {   # _replay_restores <suite log> <suite>
     fi
 
     if ! _card_gate; then
-        python3 -I "$SCRIPT_DIR/restore_replay.py" empty "$RESTORE_PLAN"
         echo -e "${RED}RESTORE REFUSED: the card in the socket is not one this run may write. Sectors owed by $suite were NOT written back.${NC}"
         echo -e "${RED}The sweep is ended.${NC}"
         # The per-suite summary is never reached from here, so name what had already failed.
@@ -1407,10 +1551,35 @@ _replay_restores() {   # _replay_restores <suite log> <suite>
     fi
 
     lbas=$(echo "$listing" | sed -n 's/^OWED lba=\([0-9]*\).*/\1/p' | tr '\n' ',' | sed 's/,$//')
+    # Under --manifest the vehicle is the one program built on the bench, so the compiler that builds it must be the one
+    # that built the seal (SEALED BINARIES in the header).
+    if [[ -n "$MANIFEST" ]]; then
+        bench_pnut="$(pnut-ts --version 2>&1 | grep -m1 -oE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+        if [[ "$bench_pnut" != "$SEAL_PNUT" ]]; then
+            echo -e "  ${RED}RESTORE REFUSED: the bench's pnut-ts is ${bench_pnut:-unreadable}, and the seal was built by $SEAL_PNUT: the write-back vehicle is not built. Sectors owed by $suite were NOT written back.${NC}"
+            RESTORE_FAILURES+=("$suite: lba ${lbas} not restored (the bench compiler ${bench_pnut:-unreadable} is not the seal's $SEAL_PNUT)")
+            return 1
+        fi
+    fi
+    # The plan, from the same log: it must say what the listing said (exit 10, sectors owed from one card).
+    set +e
+    pout=$(python3 -I "$SCRIPT_DIR/restore_replay.py" owed "$log" --plan "$RESTORE_PLAN")
+    prc=$?
+    set -e
+    if [[ $prc -ne 10 ]]; then
+        python3 -I "$SCRIPT_DIR/restore_replay.py" empty "$RESTORE_PLAN"
+        echo "$pout" | sed 's/^/  /'
+        echo -e "  ${RED}RESTORE REFUSED: the plan could not be written (restore_replay.py owed --plan exit $prc). Sectors owed by $suite were NOT written back.${NC}"
+        RESTORE_FAILURES+=("$suite: lba ${lbas} not restored (the plan could not be written)")
+        return 1
+    fi
     console=$(mktemp "${TMPDIR:-/tmp}/restore_replay.XXXXXX")
     printf "  ${CYAN}[restore]${NC}   %-36s " "writing back lba ${lbas}"
     set +e
-    USE_CACHE=0 "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$RESTORE_VEHICLE" -t "$RESTORE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
+    # Built here, from the plan just written, under --manifest too: the sectors it writes back are this suite's log's
+    # (SEALED BINARIES in the header). The cache is off (USE_CACHE=0, and CACHE_VERIFY=0 so no version rule turns a
+    # cache-verify build on), so no cache entry can reach it.
+    USE_CACHE=0 CACHE_VERIFY=0 "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$RESTORE_VEHICLE" -t "$RESTORE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
     vrc=$?
     set -e
     vlog=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
@@ -1426,9 +1595,12 @@ _replay_restores() {   # _replay_restores <suite log> <suite>
     vout=$(python3 -I "$SCRIPT_DIR/restore_replay.py" verify "$vlog" --lbas "$lbas")
     rc=$?
     set -e
-    if [[ $rc -ne 0 ]]; then
+    if [[ $rc -ne 0 || $vrc -ne 0 ]]; then
         printf "${RED}FAILED${NC}\n"
         echo "$vout" | sed 's/^/  /'
+        if [[ $vrc -ne 0 ]]; then
+            echo -e "  ${RED}run_test.sh exit $vrc for the write-back vehicle${NC}"
+        fi
         echo -e "  ${RED}Sectors NOT restored and verified. Vehicle log: $vlog${NC}"
         RESTORE_FAILURES+=("$suite: lba ${lbas} not restored and verified; $vlog")
         return 1
@@ -1439,9 +1611,56 @@ _replay_restores() {   # _replay_restores <suite log> <suite>
     return 0
 }
 
+# _seal_vehicles -- with --seal: the identify (the card gate's and the preflight's), the audit when the run audits, and
+# the formatter's bench build for each --seal-card card when the run formats, each with the run's own vehicle words.
+_seal_vehicles() {
+    local psn
+    echo "  vehicles:"
+    _seal_one "$PROJECT_ROOT/$CARD_GATE_VEHICLE" "$EXTERNAL_FLAG"
+    if [[ "$REFORMAT_ONLY" != true ]] && [[ "$PREFLIGHT" == true || "$AUDIT_EACH" == true ]]; then
+        _seal_one "$PROJECT_ROOT/src/UTILS/${AUDIT_VEHICLE_BASE}.spin2" "$EXTERNAL_FLAG"
+    fi
+    if [[ "$REFORMAT" == true || "$REFORMAT_ONLY" == true ]]; then
+        if [[ ${#SEAL_CARDS[@]} -eq 0 ]]; then
+            echo -e "  ${RED}NOT SEALED${NC}  the formatter: the run formats the card, and no --seal-card names one"
+            SEAL_FAILED+=("$FORMAT_VEHICLE (no --seal-card)")
+        fi
+        for psn in ${SEAL_CARDS[@]+"${SEAL_CARDS[@]}"}; do
+            _seal_one "$FORMAT_VEHICLE" "$EXTERNAL_FLAG $FORMAT_SPC_FLAG $(_format_card_defs "$psn")"
+        done
+    fi
+}
+
+# _seal_end -- with --seal: the closing line, and the exit.
+_seal_end() {
+    echo ""
+    if [[ ${#SEAL_FAILED[@]} -gt 0 ]]; then
+        echo -e "${RED}--seal: ${#SEAL_FAILED[@]} build(s) not sealed:${NC}"
+        for _f in "${SEAL_FAILED[@]}"; do echo "  - $_f"; done
+        exit 1
+    fi
+    if ! seal_close "$SEAL_DIR" "$PROJECT_ROOT"; then
+        echo -e "${RED}--seal: REFUSED at the close -- $SEAL_WHY${NC}"
+        exit 1
+    fi
+    echo -e "${GREEN}--seal: every binary this invocation downloads is in $SEAL_DIR/manifest.tsv; nothing touched the hardware${NC}"
+    exit 0
+}
+
 if [[ "$REFORMAT_ONLY" == true ]]; then
     if [[ "$COMPILE_ONLY" == true ]]; then
         echo -e "${RED}Error: --reformat-only and --compile-only are mutually exclusive${NC}"
+        exit 1
+    fi
+    if [[ -n "$SEAL_DIR" ]]; then
+        echo ""
+        echo -e "${BOLD}  Sealing the reformat's binaries into $SEAL_DIR${NC}"
+        _seal_vehicles
+        _seal_end
+    fi
+    # The gate's identify must be sealed before the card is touched; the formatter's row is found for the card it names.
+    if [[ -n "$MANIFEST" ]] && ! _sealed_has "$PROJECT_ROOT/$CARD_GATE_VEHICLE" "$EXTERNAL_FLAG"; then
+        echo -e "${RED}REFUSING TO RUN -- $MANIFEST has no sealed identify for the card gate ($SEAL_WHY); the card was not touched${NC}"
         exit 1
     fi
     mkdir -p "$LOG_DIR"
@@ -1670,8 +1889,10 @@ SUITES+=(
 # Layer 8: Inter-cog
 SUITES+=(
     "SD_RT_fifo_tests.spin2:120"
-    "SD_RT_multicog_tests.spin2:120"
-    "SD_RT_cogcwd_tests.spin2:120"
+    # The four tier-3 suites below make two free-space scans each (about 10-14 s apiece on the 64 GB card) and run
+    # their cogs until both have met mid work; a ceiling, not yet measured. A hang still ends at the silence budget.
+    "SD_RT_multicog_tests.spin2:300"
+    "SD_RT_cogcwd_tests.spin2:300"
     # The stamp suite, estimated, not re-measured since the date-request tests moved to the clock-start suite; the roster's
     # timeouts are for 320 MHz (one counter wrap 2^32 / 320 MHz = 13.42 s, a hold or scan of "one wrap and 4 s" is 17 s) and a
     # --clock below it stretches them. The file tests and the 5 s advance: 15 s. The per-reading check: the settle and the 2-wrap
@@ -1689,9 +1910,9 @@ SUITES+=(
     # 50 + 114 + 22 + 35 + 25 + 37 + 15 + 56 = 354 s; three times is 1,062 s. The suite passes the same 1,062 s to its own
     # observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
     "SD_RT_clock_start_tests.spin2:1062"
-    "SD_RT_stress_tests.spin2:120"
-    "SD_RT_async_tests.spin2:120"
-    "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, 24 tests that stop and restart the worker
+    "SD_RT_stress_tests.spin2:300"                # the main cog keeps working until the worker finishes, each phase bounded by its 30 s budget
+    "SD_RT_async_tests.spin2:300"
+    "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return, 25 tests that stop and restart the worker
     # The high-speed integrity suite, estimated, not yet measured: at most 3 min with the reformat and the
     # audit around it at the slowest clock it runs at (200 MHz; DOCs/Analysis/HS-INTEGRITY-AND-PADMAP-DESIGN-2026-11-20.md
     # section 7), so 540 s is three times that. Built with the flags it names itself (SPEED, REGISTERS, RAW, ASYNC,
@@ -2156,13 +2377,21 @@ echo "  Format+fsck: $([[ "$INCLUDE_FORMAT" == true ]] && echo "INCLUDED (destru
 echo "  SD pins:     $([[ "$EXTERNAL_PINS" == true ]] && echo "EXTERNAL header (base pin 16)" || echo "P2 Edge onboard slot")"
 if [[ "$COMPILE_ONLY" == true ]]; then
     echo "  Card:        untouched (compile only)"
+elif [[ -n "$SEAL_DIR" ]]; then
+    echo "  Card:        untouched (--seal builds the binaries the run below would download)"
 elif [[ "$REFORMAT" == true ]]; then
     echo "  Card:        SCRATCH — baseline reformat + reformat around destructive suites"
 else
     echo "  Card:        preserved (--no-reformat) — suites must self-establish"
 fi
 if [[ "$COMPILE_ONLY" != true ]]; then
-    echo "  Preflight:   $([[ "$PREFLIGHT" == true ]] && echo "card identify + sweep-start fsck (reclaim) / closing audit" || echo "skipped (--no-preflight)")"
+    if [[ "$PREFLIGHT" != true ]]; then
+        echo "  Preflight:   skipped (--no-preflight)"
+    elif [[ "$REFORMAT" == true ]]; then
+        echo "  Preflight:   card identify / closing audit (the last suite's audit when nothing touched the card after it)"
+    else
+        echo "  Preflight:   card identify + incoming audit (read-only) / closing audit (the last suite's audit when nothing touched the card after it)"
+    fi
     echo "  On failure:  $([[ "$STOP_ON_FAILURE" == true ]] && echo "STOP (preserve on-card evidence)" || echo "record and CONTINUE to the end")"
 fi
 if [[ -n "$TEE_LOG" ]]; then
@@ -2170,10 +2399,13 @@ if [[ -n "$TEE_LOG" ]]; then
 fi
 if [[ "$COMPILE_ONLY" == true ]]; then
     echo "  Mode: COMPILE ONLY"
-elif [[ "$RUN_ONLY" == true ]]; then
-    echo "  Mode: RUN ONLY (using existing .bin files)"
+elif [[ -n "$SEAL_DIR" ]]; then
+    echo "  Mode: SEAL (build what this run downloads into $SEAL_DIR; no hardware)"
+elif [[ -n "$MANIFEST" ]]; then
+    echo "  Mode: DOWNLOAD ONLY (sealed binaries, $MANIFEST: head ${SEAL_HEAD:0:7}, pnut-ts $SEAL_PNUT, made $SEAL_MADE)"
+    echo "               nothing is compiled but a restore replay's write-back vehicle"
 else
-    echo "  Mode: COMPILE + RUN"
+    echo "  Mode: COMPILE + RUN (run_test.sh builds each program at its launch)"
 fi
 if [[ "$STACK_REPORT" == true ]]; then
     echo "  Build:       STACK MEASUREMENT (-D SD_INCLUDE_STACK_REPORT, enlarged worker stack)"
@@ -2181,15 +2413,11 @@ fi
 if [[ "$MEM_WATCH" == true ]]; then
     echo "  Build:       MEMORY WATCH (-D RT_MEM_WATCH, cog 0 reports every hub byte that changes)"
 fi
-if [[ "$ATN_PROBE" == true ]]; then
-    echo "  Build:       ATN PROBE (-D ST_ARM_ATN_PROBE, the stress suite samples each caller cog's ATN flag)"
-    echo "               --diagnostic: a diagnostic build, not the certified one -- attributes, never certifies"
-fi
 if [[ -n "$FORMAT_SPC" ]]; then
     echo "  Format:      ${FORMAT_SPC} sectors per cluster on every reformat (-D FORMAT_SPC_${FORMAT_SPC}) -- not the default layout, NOT certifying"
 fi
 if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
-    echo "  Timeouts:    every per-suite timeout of the roster, and the audit and fsck, x ${TIMEOUT_SCALE} (--timeout-scale)"
+    echo "  Timeouts:    every per-suite timeout of the roster, the reformat and the audit, x ${TIMEOUT_SCALE} (--timeout-scale)"
 else
     echo "  Timeouts:    per-suite timeouts as listed in the roster (x1)"
 fi
@@ -2203,12 +2431,14 @@ fi
 if [[ "$COMPILE_ONLY" != true ]]; then
     CEIL_SECS=0
     CEIL_PARTS=""
+    # The closing audit is counted though it runs only when the card's last state was not audited
+    # already (PREFLIGHT / CLOSING AUDIT in the header): a last suite that never executed leaves it to run.
     if [[ "$PREFLIGHT" == true ]]; then
         CEIL_SECS=$(( CEIL_SECS + IDENTIFY_TIMEOUT + AUDIT_TIMEOUT ))
         CEIL_PARTS="identify, closing audit"
-        if [[ "$REFORMAT" == true ]]; then
-            CEIL_SECS=$(( CEIL_SECS + FSCK_TIMEOUT + AUDIT_TIMEOUT ))
-            CEIL_PARTS="$CEIL_PARTS, sweep-start fsck and audit"
+        if [[ "$REFORMAT" != true ]]; then
+            CEIL_SECS=$(( CEIL_SECS + AUDIT_TIMEOUT ))
+            CEIL_PARTS="$CEIL_PARTS, incoming audit"
         fi
     fi
     CEIL_SUITES=0
@@ -2234,7 +2464,7 @@ if [[ "$COMPILE_ONLY" != true ]]; then
     done
     CEIL_SECS=$(( CEIL_SECS + CEIL_REFORMATS * REFORMAT_TIMEOUT + CEIL_AUDITS * AUDIT_TIMEOUT ))
     echo "  Ceiling:     $(( CEIL_SECS / 3600 )) h $(( CEIL_SECS % 3600 / 60 )) min (${CEIL_SECS} s): ${CEIL_SUITES} suite(s) at their timeouts, ${CEIL_REFORMATS} reformat(s) and ${CEIL_AUDITS} audit(s) around them${CEIL_PARTS:+, plus $CEIL_PARTS}"
-    echo "               every limit waited out; compile, download and retries are not in it"
+    echo "               every limit waited out; $([[ -n "$MANIFEST" ]] && echo "download" || echo "compile, download") and retries are not in it"
 fi
 if [[ -n "$ONLY_SEL" ]]; then
     echo "  Suites:      ${ONLY_SEL} only (${TOTAL_SUITES} suites, roster order) -- a subset, NOT certifying"
@@ -2243,6 +2473,22 @@ if [[ -n "$LAYER_SEL" ]]; then
     echo "  Layers:      ${LAYER_SEL} only (${TOTAL_SUITES} suites) -- a subset, NOT certifying"
 fi
 echo ""
+
+# --- --seal: build every binary this run would download, then exit (SEALED BINARIES in the header) ---------------
+if [[ -n "$SEAL_DIR" ]]; then
+    echo -e "${CYAN}--- Sealing into $SEAL_DIR ---${NC}"
+    _seal_vehicles
+    echo "  suites:"
+    for i in "${!SUITES[@]}"; do
+        [[ $i -lt $START_INDEX ]] && continue
+        FILE="${SUITES[$i]%%:*}"
+        _seal_one "$REGTEST_DIR/$FILE" "$EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE")"
+    done
+    _seal_end
+fi
+
+# --- The compile phases: --compile-only alone (COMPILE PHASES in the header) ---------------------------------------
+if [[ "$COMPILE_ONLY" == true ]]; then
 
 # --- Compute include paths once ---
 _relpath() {
@@ -2254,126 +2500,8 @@ DEMO_PATH="$(_relpath "$PROJECT_ROOT/src/DEMO" "$REGTEST_DIR")"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
 # --- Phase 1: Compile tests (from START_INDEX onward) ---
-
-# THE STALENESS SCOPE IS COMPUTED, NOT LISTED.
-#
-# This used to read DRIVER_SRC="$PROJECT_ROOT/src/micro_sd_fat32_fs.spin2" and compare
-# each .bin against that ONE file. A suite pulls in far more than the driver, and the
-# omission had teeth: `isp_rt_utilities.spin2` is the test FRAMEWORK, included by every
-# suite, and it was invisible here -- so `--run-only` after a framework edit would
-# happily re-run 29 stale binaries and report them as a result. A hand-maintained scope
-# certifies only the history that built it; the moment a second shared file appeared,
-# the check was wrong and nothing said so.
-#
-# So derive the scope from the include path itself. A suite can `OBJ` anything reachable
-# on the four directories run_test.sh compiles with -- src/, src/UTILS/, src/DEMO/ and
-# the regression-test directory -- and the ONLY files there that are never a dependency
-# of another suite are the suites themselves, which the project's own naming convention
-# already identifies (SD_RT_<feature>_tests.spin2).
-# A suite's own source is already covered by the -nt test below. Everything else on that
-# path is shared, so it goes in.
-#
-# Deliberately CONSERVATIVE in one direction only. Touching src/DEMO/SD_demo_shell.spin2
-# invalidates every binary even though no suite includes it -- that costs a rebuild.
-# The opposite error costs a RUN: a green sweep of code that is not the code on disk,
-# which is indistinguishable from a real pass. Over-compiling is visible and cheap;
-# under-compiling is silent and expensive.
-_SHARED_SRCS=()
-while IFS= read -r _f; do
-    _SHARED_SRCS+=("$_f")
-done < <(find "$PROJECT_ROOT/src" "$PROJECT_ROOT/src/UTILS" "$PROJECT_ROOT/src/DEMO" \
-              "$REGTEST_DIR" -maxdepth 1 -name '*.spin2' ! -name 'SD_RT_*_tests.spin2' \
-         2>/dev/null | sort)
-
-NEWEST_SHARED_SRC=""
-for _f in "${_SHARED_SRCS[@]}"; do
-    if [[ -z "$NEWEST_SHARED_SRC" || "$_f" -nt "$NEWEST_SHARED_SRC" ]]; then
-        NEWEST_SHARED_SRC="$_f"
-    fi
-done
-
-# A scope that silently computes to nothing would make every .bin look fresh forever --
-# the exact failure this rewrite exists to remove, reintroduced as an empty set. Refuse.
-if [[ -z "$NEWEST_SHARED_SRC" ]]; then
-    echo -e "${RED}REFUSING TO RUN -- shared-source scope resolved to zero files.${NC}" >&2
-    echo "  Searched: $PROJECT_ROOT/src, /src/UTILS, /src/DEMO, $REGTEST_DIR" >&2
-    echo "  Staleness cannot be judged, so every stale .bin would be re-run as fresh." >&2
-    exit 1
-fi
-
-# Determine if a .bin needs recompiling: missing, older than its own source, or older
-# than the newest shared source on the include path.
-_needs_compile() {
-    local spin_file="$1"
-    local bin_file="${spin_file%.spin2}.bin"
-    [[ ! -f "$bin_file" ]] && return 0
-    [[ "$spin_file" -nt "$bin_file" ]] && return 0
-    [[ "$NEWEST_SHARED_SRC" -nt "$bin_file" ]] && return 0
-    return 1
-}
-
-if [[ "$RUN_ONLY" == true ]]; then
-    echo -e "${CYAN}--- Phase 1: Compile (--run-only, stale bins only) ---${NC}"
-    echo ""
-
-    COMPILE_PASS=0
-    COMPILE_FAIL=0
-    COMPILE_SKIP=0
-    COMPILE_FAILED_FILES=()
-
-    cd "$REGTEST_DIR"
-
-    # Cache toggle: set USE_CACHE=0 to disable. Default: enabled.
-    if [[ "$USE_CACHE" == "0" ]]; then
-        CACHE_FLAGS=""
-    else
-        CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
-    fi
-
-    for i in "${!SUITES[@]}"; do
-        if [[ $i -lt $START_INDEX ]]; then
-            continue
-        fi
-        entry="${SUITES[$i]}"
-        FILE="${entry%%:*}"
-        BASENAME="${FILE%.spin2}"
-
-        if _needs_compile "$FILE"; then
-            if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1; then
-                SIZE=$(wc -c < "${BASENAME}.bin" | tr -d ' ')
-                echo -e "  ${GREEN}OK${NC}: $FILE (${SIZE} bytes) [recompiled]"
-                COMPILE_PASS=$((COMPILE_PASS + 1))
-            else
-                echo -e "  ${RED}FAIL${NC}: $FILE"
-                pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1 | grep -i error || true
-                COMPILE_FAIL=$((COMPILE_FAIL + 1))
-                COMPILE_FAILED_FILES+=("$FILE")
-            fi
-        else
-            COMPILE_SKIP=$((COMPILE_SKIP + 1))
-        fi
-    done
-
-    cd "$SCRIPT_DIR"
-
-    echo ""
-    if [[ $COMPILE_PASS -gt 0 || $COMPILE_FAIL -gt 0 ]]; then
-        echo -e "  Compiled: ${GREEN}${COMPILE_PASS} pass${NC}, ${RED}${COMPILE_FAIL} fail${NC}, ${COMPILE_SKIP} up-to-date"
-    else
-        echo -e "  All ${COMPILE_SKIP} .bin files up-to-date"
-    fi
-    echo ""
-
-    if [[ $COMPILE_FAIL -gt 0 ]]; then
-        echo -e "${RED}Compile failures:${NC}"
-        for f in "${COMPILE_FAILED_FILES[@]}"; do
-            echo "  - $f"
-        done
-        echo ""
-        echo -e "${RED}Fix compile errors before running tests.${NC}"
-        exit 1
-    fi
-else
+# Every suite of the roster, with its -D set, into the .bin beside its source. Nothing compiled
+# here is downloaded.
     echo -e "${CYAN}--- Phase 1: Compiling test suites ---${NC}"
     echo ""
 
@@ -2384,23 +2512,17 @@ else
     cd "$REGTEST_DIR"
 
     # Cache toggle: set USE_CACHE=0 to disable pnut-ts object cache. Default: enabled.
-    # When enabled on a run that flashes, clear cache once at start (skip on --from resume),
-    # so the binaries that reach hardware are built from nothing.
     # A --compile-only run keeps the cache: the cached build was verified byte-identical to
     # a clean one on the installed compiler (pnut-ts --cache-verify over every suite), the
     # defect that once made a cache hit drop a child's DEBUG data is fixed there, and
-    # nothing compiled in this mode is downloaded. Flashing runs still start clean.
+    # nothing compiled in this mode is downloaded. A hardware run that compiles clears it
+    # (below, after these phases).
     if [[ "$USE_CACHE" == "0" ]]; then
         CACHE_FLAGS=""
         echo "  Cache DISABLED (override: USE_CACHE=0)"
     else
         CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
-        if [[ "$COMPILE_ONLY" == true ]]; then
-            echo "  Cache kept (--compile-only; $CACHE_DIR)"
-        elif [[ -z "$FROM_SUITE" && -d "$CACHE_DIR" ]]; then
-            rm -rf "$CACHE_DIR"
-            echo "  Cache cleared (rm -rf $CACHE_DIR)"
-        fi
+        echo "  Cache kept (--compile-only; $CACHE_DIR)"
     fi
 
     for i in "${!SUITES[@]}"; do
@@ -2446,20 +2568,17 @@ else
         echo -e "${RED}Fix compile errors before running tests.${NC}"
         exit 1
     fi
-fi
 
 # --- Phase 1b: Compile the support vehicles ---
-# Built here so a broken vehicle fails the run up front, not halfway through on
-# hardware. run_test.sh recompiles each at launch time anyway.
+# Built here so a broken vehicle fails the gate, not a bench run halfway through.
 #   reformat vehicle  — SD_format_card   (needed unless --no-reformat)
-#   preflight vehicles— SD_card_identify + SD_FAT32_audit + SD_FAT32_fsck
+#   preflight vehicles— SD_card_identify + SD_FAT32_audit
 #                       (unless --no-preflight)
 VEHICLES=()
 [[ "$REFORMAT"  == true ]] && VEHICLES+=("${FORMAT_VEHICLE_BASE}:reformat vehicle")
 if [[ "$PREFLIGHT" == true ]]; then
     VEHICLES+=("${IDENTIFY_VEHICLE_BASE}:preflight: card identify")
-    VEHICLES+=("${AUDIT_VEHICLE_BASE}:preflight/closing: FAT32 audit")
-    VEHICLES+=("${FSCK_VEHICLE_BASE}:preflight: sweep-start fsck")
+    VEHICLES+=("${AUDIT_VEHICLE_BASE}:per-suite/closing: FAT32 audit")
 fi
 
 if [[ ${#VEHICLES[@]} -gt 0 ]]; then
@@ -2471,9 +2590,7 @@ if [[ ${#VEHICLES[@]} -gt 0 ]]; then
     for vehicle in "${VEHICLES[@]}"; do
         V_BASE="${vehicle%%:*}"
         V_ROLE="${vehicle#*:}"
-        if [[ "$RUN_ONLY" == true ]] && ! _needs_compile "${V_BASE}.spin2"; then
-            echo -e "  ${GREEN}OK${NC}: ${V_BASE}.spin2 (${V_ROLE}, up-to-date)"
-        elif pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" >/dev/null 2>&1; then
+        if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" >/dev/null 2>&1; then
             V_SIZE=$(wc -c < "${V_BASE}.bin" | tr -d ' ')
             echo -e "  ${GREEN}OK${NC}: ${V_BASE}.spin2 (${V_SIZE} bytes) [${V_ROLE}]"
         else
@@ -2486,7 +2603,7 @@ if [[ ${#VEHICLES[@]} -gt 0 ]]; then
                 echo -e "${RED}a clean card. Fix it, or rerun with --no-reformat.${NC}"
             else
                 echo -e "${RED}A preflight vehicle does not compile. Fix it, or rerun with${NC}"
-                echo -e "${RED}--no-preflight to skip card identify + fsck/audit.${NC}"
+                echo -e "${RED}--no-preflight to skip card identify + audit.${NC}"
             fi
             exit 1
         fi
@@ -2556,9 +2673,6 @@ _sweep_consumer_dir() {
     for spin_file in *.spin2; do
         [[ -f "$spin_file" ]] || continue
         base="${spin_file%.spin2}"
-        if [[ "$RUN_ONLY" == true ]] && ! _needs_compile "$spin_file"; then
-            continue
-        fi
         if pnut-ts $dbg $CACHE_FLAGS $includes "$spin_file" >/dev/null 2>&1; then
             CONSUMER_PASS=$((CONSUMER_PASS + 1))
         else
@@ -2600,17 +2714,53 @@ if [[ "$ARM_ACTIVE" != true ]]; then
 fi
 echo ""
 
-if [[ "$COMPILE_ONLY" == true ]]; then
-    if [[ $COMPILE_PASS -gt 0 ]]; then
-        echo -e "${GREEN}All ${COMPILE_PASS} test suites compiled successfully.${NC}"
-    else
-        echo -e "${GREEN}All test suites up-to-date.${NC}"
+if [[ $COMPILE_PASS -gt 0 ]]; then
+    echo -e "${GREEN}All ${COMPILE_PASS} test suites compiled successfully.${NC}"
+else
+    echo -e "${YELLOW}No test suite was selected, so none was compiled.${NC}"
+fi
+if [[ -n "$FLAGS_SET" && ${#ARM_OWED[@]} -gt 0 ]]; then
+    echo -e "${RED}--flags ${FLAGS_SET}: ${#ARM_OWED[@]} feature suite(s) owed, not built (listed in the banner): exit 1${NC}"
+    exit 1
+fi
+exit 0
+fi   # the compile phases, --compile-only
+
+# --- A hardware run: what it needs before the card is touched ------------------------------------------------------
+# A run that compiles (no --manifest) clears the object cache once, so its builds are made from nothing (not on a
+# --from resume, whose earlier suites' builds are the cache's). A --manifest run builds nothing to clear it for.
+CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
+if [[ -z "$MANIFEST" && "${USE_CACHE:-1}" != "0" && -z "$FROM_SUITE" && -d "$CACHE_DIR" ]]; then
+    rm -rf "$CACHE_DIR"
+    echo "  Cache cleared (rm -rf $CACHE_DIR): this run's builds are made from nothing"
+    echo ""
+fi
+# A --manifest run holds a row, of the binary its md5 names, for every suite and vehicle it will download, or it is
+# refused here; only the formatter's row waits for the card the gate names (_reformat_card).
+if [[ -n "$MANIFEST" ]]; then
+    SEAL_MISSING=()
+    _sealed_has "$PROJECT_ROOT/$CARD_GATE_VEHICLE" "$EXTERNAL_FLAG" || SEAL_MISSING+=("$CARD_GATE_VEHICLE: $SEAL_WHY")
+    if [[ "$PREFLIGHT" == true || "$AUDIT_EACH" == true ]]; then
+        _sealed_has "$PROJECT_ROOT/src/UTILS/${AUDIT_VEHICLE_BASE}.spin2" "$EXTERNAL_FLAG" \
+            || SEAL_MISSING+=("src/UTILS/${AUDIT_VEHICLE_BASE}.spin2: $SEAL_WHY")
     fi
-    if [[ -n "$FLAGS_SET" && ${#ARM_OWED[@]} -gt 0 ]]; then
-        echo -e "${RED}--flags ${FLAGS_SET}: ${#ARM_OWED[@]} feature suite(s) owed, not built (listed in the banner): exit 1${NC}"
+    for i in "${!SUITES[@]}"; do
+        [[ $i -lt $START_INDEX ]] && continue
+        FILE="${SUITES[$i]%%:*}"
+        _words="$EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE")"
+        if ! _sealed_has "$REGTEST_DIR/$FILE" "$_words"; then
+            _syms="$(seal_symbols "$_words")"
+            SEAL_MISSING+=("src/regression-tests/$FILE${_syms:+ -D ${_syms//,/ -D }}: $SEAL_WHY")
+        fi
+    done
+    if [[ ${#SEAL_MISSING[@]} -gt 0 ]]; then
+        echo -e "${RED}REFUSING TO RUN -- $MANIFEST cannot supply ${#SEAL_MISSING[@]} binary(ies) this run downloads; the card was not touched:${NC}"
+        for _m in "${SEAL_MISSING[@]}"; do echo "  - $_m"; done
+        echo "  Seal this invocation in the container: ./run_regression.sh <the same options> --seal <dir> --seal-card <PSN>"
         exit 1
     fi
-    exit 0
+    echo -e "  ${GREEN}Sealed binaries: every suite and vehicle of this run is in the manifest, each with its row's md5${NC}"
+    echo ""
 fi
 
 # --- Phase 2: Run tests on hardware (from START_INDEX onward) ---
@@ -2653,16 +2803,18 @@ declare -a TERMINAL_ANOMALIES=()
 REFORMAT_FAILED=false
 CARD_LEFT_DIRTY=false
 CARD_IS_FRESH=false        # true = nothing has touched the card since the last format
-PREFLIGHT_FSCK_FAIL=false
+CARD_AUDITED=false         # true = the last audit read the card as it is now (AUDIT_PASSED says how it found it)
+AUDIT_PASSED=false
+PREFLIGHT_FSCK_FAIL=false  # the incoming check was not clean (lib_verdict.sh reads it by this name)
 CLOSING_AUDIT_FAIL=false
+CLOSING_AUDIT_NOTE=""      # what the verdict says of the card's end state, when it is not a closing audit run here
+FORMAT_SUITE_PASSED=false  # true once SD_RT_format_tests ran and passed in this sweep
 
-# --- Preflight: identify the card, fsck its INCOMING state --------------------
-# Runs BEFORE the baseline reformat, while the card still holds whatever the last
-# run left. The fsck REPAIRS: lost cluster chains leaked by the previous run are
-# reclaimed here, once, at sweep start (never
-# mid-sweep), and the reported Repairs count is the per-run leak metric.
-# Identify is fatal (no card, no run); a dirty or failed fsck is informational —
-# the baseline reformat below establishes a known state regardless.
+# --- Preflight: identify the card; under --no-reformat, audit its INCOMING state ----
+# Identify is fatal (no card, no run). With the baseline reformat (the default) the
+# incoming card is not checked: the format rewrites everything a check would read.
+# Under --no-reformat the card keeps its contents, so a read-only audit reads them;
+# what it finds is informational.
 if ! _card_gate; then
     exit 20
 fi
@@ -2670,15 +2822,7 @@ if [[ "$PREFLIGHT" == true ]]; then
     if ! _identify_card; then
         exit 1
     fi
-    if [[ "$REFORMAT" == true ]]; then
-        if ! _run_fsck "sweep-start (audit + reclaim)"; then
-            PREFLIGHT_FSCK_FAIL=true
-            echo -e "              ${YELLOW}sweep-start fsck failed or could not fully repair —${NC}"
-            echo -e "              ${YELLOW}informational; the baseline reformat below establishes a known state.${NC}"
-        fi
-    else
-        # --no-reformat preserves card contents. Fsck repairs are WRITES, so
-        # the incoming check stays read-only on this path.
+    if [[ "$REFORMAT" != true ]]; then
         if ! _run_audit "incoming (read-only)"; then
             PREFLIGHT_FSCK_FAIL=true
             echo -e "              ${YELLOW}incoming card not clean — informational only (--no-reformat:${NC}"
@@ -2754,6 +2898,7 @@ for i in "${!SUITES[@]}"; do
     fi
 
     CARD_IS_FRESH=false
+    CARD_AUDITED=false
     START_TIME=$(date +%s)
 
     # Snapshot this suite's existing logs BEFORE the run. The parse below must read a
@@ -2772,7 +2917,7 @@ for i in "${!SUITES[@]}"; do
     FIRST_ATTEMPT_LOG=""
     FIRST_ATTEMPT_CAUSE=""
     set +e
-    ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE") > /dev/null 2>&1
+    _rt "$REGTEST_DIR/$FILE" "$EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE")" -t "$TIMEOUT" > /dev/null 2>&1
     RUN_EXIT=$?
     # Only a genuine no-show is worth a retry. Exit 4 or 5 means it ran; re-running it would
     # spend a minute of hardware time re-proving something already in the log.
@@ -2788,7 +2933,7 @@ for i in "${!SUITES[@]}"; do
         FIRST_ATTEMPT_CAUSE="$(rv_exit2_cause "$FIRST_ATTEMPT_LOG")"
         if [[ "$FIRST_ATTEMPT_CAUSE" != "partial-run" ]]; then
             RETRIED=true
-            ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE") > /dev/null 2>&1
+            _rt "$REGTEST_DIR/$FILE" "$EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE")" -t "$TIMEOUT" > /dev/null 2>&1
             RUN_EXIT=$?
         fi
     fi
@@ -2909,7 +3054,9 @@ for i in "${!SUITES[@]}"; do
     # The card as this suite left it, before anything reformats it. A suite that passed every
     # test but left a damaged card has failed: the audit's findings are charged to it.
     if [[ "$AUDIT_EACH" == true && "$SUITE_STATE" != "infra" ]]; then
+        AUDIT_PASSED=true
         if ! _run_audit "after $BASENAME (read-only)"; then
+            AUDIT_PASSED=false
             SUITE_STATE="fail"
             if [[ -n "$AUDIT_OUTCOME" ]]; then
                 AUDIT_REASON="card audit ${AUDIT_OUTCOME}, no summary; ${AUDIT_LOG:-no log}"
@@ -2919,6 +3066,17 @@ for i in "${!SUITES[@]}"; do
             SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }$AUDIT_REASON"
             AUDIT_FAILED_SUITES+=("$BASENAME")
         fi
+        # A reading of the card as it is now, clean or not, when the audit produced a summary; one that did not
+        # run, or stopped short, read nothing.
+        if [[ -z "$AUDIT_OUTCOME" ]]; then
+            CARD_AUDITED=true
+            CARD_AUDITED_BY="$BASENAME"
+        fi
+    fi
+
+    # A format suite that passed in this sweep certified the formatter whose volume a final reformat leaves.
+    if [[ "$BASENAME" == "SD_RT_format_tests" && "$SUITE_STATE" == "ok" ]]; then
+        FORMAT_SUITE_PASSED=true
     fi
 
     # Store results
@@ -2986,6 +3144,7 @@ for i in "${!SUITES[@]}"; do
         fi
         PLANTED_REFORMATS+=("$BASENAME (${PLANTED_WHY})")
         CARD_IS_FRESH=true
+        CARD_AUDITED=false
     elif [[ "$PLANTED_HANG" == true ]]; then
         echo -e "  ${YELLOW}$BASENAME ended in ${PLANTED_WHY} with the damage it plants still on the card — NOT reformatted (--no-reformat); later suites run on it${NC}"
     fi
@@ -3003,15 +3162,30 @@ for i in "${!SUITES[@]}"; do
             break
         fi
         CARD_IS_FRESH=true
+        CARD_AUDITED=false
     fi
 done
 
 # --- Closing audit: prove the sweep leaves the card healthy -------------------
 # Skipped when a reformat failed (card state unknown, audit would be meaningless)
 # or when --stop-on-failure deliberately preserved a damaged card for inspection.
+# The card's last reading is the closing one (PREFLIGHT / CLOSING AUDIT in the header): the
+# audit after the last suite, when nothing touched the card after it, is not run again; a card
+# the reformat after the last suite left as a fresh volume is not audited when the format suite
+# passed in this sweep (that reformat follows only a failed suite, so such a sweep's verdict is
+# already a failure and prints no card-health line); otherwise it is.
 if [[ "$PREFLIGHT" == true && "$REFORMAT_FAILED" == false && "$CARD_LEFT_DIRTY" == false ]]; then
     echo ""
-    if ! _run_audit "closing (read-only)"; then
+    if [[ "$CARD_IS_FRESH" == true && "$FORMAT_SUITE_PASSED" == true ]]; then
+        printf "  ${CYAN}[audit]${NC}     %-36s %s\n" "closing" "not run: the card is the fresh volume the last reformat wrote, and the format suite passed in this sweep"
+    elif [[ "$CARD_AUDITED" == true ]]; then
+        printf "  ${CYAN}[audit]${NC}     %-36s %s\n" "closing" "the audit after ${CARD_AUDITED_BY} (${AUDIT_LOG}); nothing touched the card after it"
+        if [[ "$AUDIT_PASSED" == true ]]; then
+            CLOSING_AUDIT_NOTE="the audit after ${CARD_AUDITED_BY}, the last reading of the card, is clean"
+        else
+            CLOSING_AUDIT_FAIL=true
+        fi
+    elif ! _run_audit "closing (read-only)"; then
         CLOSING_AUDIT_FAIL=true
     fi
 fi

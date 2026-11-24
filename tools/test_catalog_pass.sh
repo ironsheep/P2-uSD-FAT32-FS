@@ -22,7 +22,18 @@
 # table, a dirty judging tool and a wrong pnut-ts refuse the visit; the folder moves when the visit ends (a full visit
 # ending 0, 10 or 11 supersedes <PSN>/) and refused visits are kept apart; --census-only has a folder of its own; the
 # md5 table is written by the runner's own mode; the
-# real run_test.sh builds, pins the md5, quotes its cache directory and takes only a log this run made.
+# real run_test.sh builds, pins the md5, quotes its cache directory and takes only a log this run made, and with
+# --download-only downloads a sealed binary with nothing compiled, refusing (exit 6, nothing downloaded, a log holding
+# the REFUSED line) one that is not --expect-md5 or its manifest row, a manifest that is not --manifest-md5, a dirty
+# seal, a tree whose seal scope holds an uncommitted edit or an untracked tool, and a stale seal; a download with no
+# --expect-md5 or no --manifest-md5 is a usage error. With --manifest and its --manifest-md5 the visit runs from a seal:
+# its pre-flight is the seal's rows, every step a download pinned to its row and the manifest's md5, and a seal that
+# lacks a program, holds another card's formatter, holds a binary that is not its row's md5, was sealed from other
+# source or by another compiler refuses the visit before anything runs; a manifest changed during the visit stops it,
+# a sealed binary refused at its step (exit 6) stops it as BINARY-REFUSED and is not retried, and the dry plan prints
+# the download commands and whether the seal passes the bench check. --seal records the single-driver gate and refuses
+# a tree that fails it, a compiler that is not the pin, and --dry-run or a second mode; lib_seal.sh is pinned with the
+# judging code.
 # The write gate: an identify that meets step 1's whole standard runs straight before every write (each format attempt,
 # each suite, the load arm, the capacity check, every reformat), and every way it can fail (no answer, any exit but 0,
 # another card, the never-format card, a transcript that is not whole) stops or blocks before the write. The formatter is
@@ -56,7 +67,7 @@ P="$W/proj"
 T="$P/tools"
 STUB="$W/stub"
 mkdir -p "$T" "$P/.claude" "$P/DOCs/cards" "$W/bin" "$STUB/q" "$STUB/default" "$STUB/fixtures"
-for f in catalog_pass.sh catalog_generate.py card_gate.py catalog_expect.json lib_verdict.sh lib_scope.sh run_regression.sh sheet_md5_table.sh; do
+for f in catalog_pass.sh catalog_generate.py card_gate.py catalog_expect.json lib_verdict.sh lib_scope.sh lib_seal.sh run_regression.sh sheet_md5_table.sh; do
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "cannot copy $f"; exit 1; }
 done
 # the card gate reads the never-format table from the project's own tree
@@ -85,6 +96,11 @@ done
 
 # No compile_one.sh is made: the runner must not call it (it needs bash 4). A call would fail the build and every case.
 
+# stub check_single_driver.sh: the gate lib_seal.sh's seal_open runs before it writes a seal's header. It passes, unless
+# STUB_SINGLE_DRIVER_FAIL=1, when it fails as the real one does on a second driver.
+printf '#!/bin/sh\n[ "${STUB_SINGLE_DRIVER_FAIL:-}" != 1 ] || { echo "stub: two drivers"; exit 1; }\necho "single driver: ok (stub)"\n' > "$T/check_single_driver.sh"
+chmod +x "$T/check_single_driver.sh"
+
 # stub run_test.sh: the binary's content names the program and its defines, so an md5 is stable and per-program.
 #   --build-only   writes the binary, prints "BUILD-ONLY: <path> md5=<hex>", exits 0 (not counted as a run)
 #   --expect-md5   compares the binary it builds with the hash, and exits 2 with a REFUSED line, before the "download",
@@ -92,25 +108,42 @@ done
 # Otherwise it pops the scripted outcome for the program it is asked to run. The transcript it hands back gets a CLOCK
 # line when the fixture has none (STUB_NOCLOCK=<programs> leaves them out) and a line of its own that makes it unique
 # (STUB_NOUNIQUE=<programs> leaves that out, so two steps can hand back the same bytes).
+#   --download-only <bin>  a sealed binary: nothing is built; the program and its defines are read from the binary's own
+#                  "BIN <program> <defines>" bytes (a stub build's), the md5 is the file's, and the call is logged with
+#                  --download-only after the expected md5, then run as any other
 cat > "$T/run_test.sh" <<'EOF'
 #!/bin/bash
 SD="$(cd "$(dirname "$0")" && pwd)"
 md5s() { if command -v md5sum >/dev/null 2>&1; then md5sum | cut -c1-32; else md5 -q; fi; }
-src="$1"; shift
-base="$(basename "$src" .spin2)"
-defs=""; bo=0; want=""
+dl=""
+if [ "$1" = "--download-only" ]; then dl="$2"; src="$2"; shift 2; else src="$1"; shift; fi
+base="$(basename "$(basename "$src" .spin2)" .bin)"
+defs=""; bo=0; want=""; mwant=""
 while [ $# -gt 0 ]; do
-    case "$1" in -t) shift 2 ;; -D) defs="$defs $2"; shift 2 ;; --build-only) bo=1; shift ;; --expect-md5) want="$2"; shift 2 ;; *) shift ;; esac
+    case "$1" in -t) shift 2 ;; -D) defs="$defs $2"; shift 2 ;; --build-only) bo=1; shift ;; --expect-md5) want="$2"; shift 2 ;; --manifest-md5) mwant="$2"; shift 2 ;; *) shift ;; esac
 done
+if [ -n "$dl" ]; then
+    # as the real one: a download needs both md5s (64 without), and a manifest or binary that is not the md5 it is
+    # given is REFUSED (exit 6) with nothing downloaded and the step counted
+    { [ -n "$want" ] && [ "$want" != none ] && [ -n "$mwant" ]; } || { echo "stub: --download-only requires --expect-md5 and --manifest-md5"; exit 64; }
+    if [ "$(md5s < "$(dirname "$(dirname "$dl")")/manifest.tsv")" != "$mwant" ]; then
+        printf '\033[0;31m=== REFUSED: the manifest is not md5 %s -- nothing was downloaded ===\033[0m\n' "$mwant"
+        exit 6
+    fi
+    defs="$(sed -n 's/^BIN [^ ]*//p' "$dl" | head -1)"
+    have="$(md5s < "$dl")"
+else
 drift=""
 [ "$bo" -eq 1 ] || { [ "${STUB_DRIFT:-}" != "$base" ] || drift=" drifted"; }
 printf 'BIN %s%s%s\n' "$base" "$defs" "$drift" > "${src%.spin2}.bin"
 have="$(md5s < "${src%.spin2}.bin")"
+fi
 if [ "$bo" -eq 1 ]; then
     # STUB_BO_HOOK_AT=<program> STUB_BO_HOOK=<command>: the command runs at that program's pre-flight build
     [ "${STUB_BO_HOOK_AT:-}" != "$base" ] || eval "$STUB_BO_HOOK"
     [ "${STUB_BO_FAIL:-}" != "$base" ] || { echo "stub: compile failed"; exit 1; }
     [ "${STUB_BO_LIE:-}" != "$base" ] || have="ffffffffffffffffffffffffffffffff"
+    echo "BUILD-CLOCK: clock_hz=320000000 defines=$(printf '%s' "$defs" | sed 's/^ //; s/ /,/g')"
     echo "BUILD-ONLY: ${src%.spin2}.bin md5=$have"
     exit 0
 fi
@@ -118,8 +151,12 @@ n=$(cat "$STUB/count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB/c
 # STUB_HOOK_AT=<n> STUB_HOOK=<command>: the command runs at the n-th run (an edit made to the tree during a visit)
 [ "${STUB_HOOK_AT:-}" != "$n" ] || eval "$STUB_HOOK"
 echo "$base$defs" >> "$STUB/calls.txt"
-echo "$base$defs --expect-md5 ${want:-NONE}" >> "$STUB/args.txt"
+echo "$base$defs --expect-md5 ${want:-NONE}${dl:+ --download-only}" >> "$STUB/args.txt"
 if [ -n "$want" ] && [ "$want" != "$have" ]; then
+    if [ -n "$dl" ]; then
+        printf '\033[0;31m=== REFUSED: sealed binary md5 %s is not the expected %s -- nothing was downloaded ===\033[0m\n' "$have" "$want"
+        exit 6
+    fi
     printf '\033[0;31m=== REFUSED: built binary md5 %s is not the expected %s -- nothing was downloaded ===\033[0m\n' "$have" "$want"
     exit 2
 fi
@@ -793,8 +830,8 @@ expect_eq "every transcript was kept (20 and run.log)" "$(ls "$D"/*.log | wc -l 
 expect_has "build.txt records the source sha" "$(cat "$D/build.txt")" "source_sha="
 expect_has "build.txt pins catalog_pass.sh by hash and state" "$(cat "$D/build.txt")" "pin: catalog_pass.sh hash="
 expect_has "build.txt pins card_gate.py as clean" "$(cat "$D/build.txt")" "state=clean"
-expect_eq "build.txt pins twelve files" "$(grep -c '^pin: ' "$D/build.txt")" 12
-for f in lib_scope.sh lib_baton.sh run_regression.sh sheet_md5_table.sh isp_rt_cards.spin2; do
+expect_eq "build.txt pins thirteen files" "$(grep -c '^pin: ' "$D/build.txt")" 13
+for f in lib_scope.sh lib_baton.sh lib_seal.sh run_regression.sh sheet_md5_table.sh isp_rt_cards.spin2; do
     expect_has "build.txt pins $f" "$(cat "$D/build.txt")" "pin: $f hash="
 done
 expect_has "build.txt records the scope declaration by its hash" "$(cat "$D/build.txt")" "pin-info: baton-flip.conf hash=$(git -C "$P" hash-object "$P/.claude/baton-flip.conf")"
@@ -1629,6 +1666,143 @@ expect_eq "a format step whose build is not this visit's own pre-flight build st
 expect_has "the formatter's drift is a binary md5 mismatch" "$(canary 00000F14)" "BINARY-MD5-MISMATCH"
 expect_eq "the visit stopped at the refused format" "$(calls)" "$IDN $FMT "
 
+# --- --manifest: the visit's binaries are a seal's, and nothing is compiled -------------------------------------------------
+# mkseal <PSN>: a seal (tools/lib_seal.sh) of the visit's eleven programs, the formatter's for that PSN, each binary the
+# bytes the stub's own build of it writes (so the ten table binaries are the table's md5), its header this tree's.
+SEALM="$W/seal/manifest.tsv"
+. "$T/lib_scope.sh" && seal_scope_load "$P" 2>/dev/null
+# mrun <manifest> <args...>: a visit from that seal, pinned to the manifest's md5 as a sheet line pins it
+mrun() { local m="$1"; shift; run --manifest "$m" --manifest-md5 "$(md5s < "$m")" "$@"; }
+mkseal() {
+    local n=0 spec src defs d base syms x
+    rm -rf "$W/seal"; mkdir -p "$W/seal"
+    printf '# seal head=%s scope=%s pnut=v1.55.12 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n' \
+        "$(gitc rev-parse HEAD)" "$(gitc log -1 --format=%H -- "${SEAL_PATHS[@]}")" > "$SEALM"
+    for spec in "src/UTILS/SD_card_identify|" "src/UTILS/SD_format_card|$(fmt_defs "$1")" \
+                "src/regression-tests/SD_RT_crc_validation_tests|" "src/regression-tests/SD_RT_register_tests|" \
+                "src/regression-tests/SD_RT_multiblock_tests|" "src/regression-tests/SD_RT_raw_sector_tests|" \
+                "src/regression-tests/SD_RT_mount_tests|" "src/regression-tests/SD_RT_error_injection_tests|" \
+                "diagnostic-tests/SD_card_census|CENSUS_ONESHOT SD_DBG_HSPEED" "diagnostic-tests/SD_hs_load_arm|" \
+                "diagnostic-tests/SD_capacity_check|"; do
+        src="${spec%%|*}"; defs="${spec#*|}"; base="$(basename "$src")"
+        n=$((n + 1)); d="$(printf '%04d' "$n")"; mkdir -p "$W/seal/$d"
+        printf 'BIN %s%s\n' "$base" "$(for x in $defs; do printf ' %s' "$x"; done)" > "$W/seal/$d/$base.bin"
+        syms="$(printf '%s' "$defs" | tr ' ' ',')"
+        printf '%s/%s.bin\t%s\t320000000\t%s\t%s.spin2\t-\n' "$d" "$base" "$(md5s < "$W/seal/$d/$base.bin")" "${syms:--}" "$src" >> "$SEALM"
+    done
+}
+reset
+mkseal 00000F14
+mrun "$SEALM" '$00000F14'
+D="$T/logs/catalog/00000F14"
+expect_eq "--manifest: a seal of every program runs the whole seating" "$RC" 0
+expect_eq "--manifest: the steps are the happy path's, in order" "$(calls)" "$HAPPY"
+expect_eq "--manifest: every step is a download" "$(grep -c -- '--download-only$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
+expect_has "--manifest: the pre-flight is the seal's row, not a build" "$(cat "$D/build-census.txt")" "SEALED: $W/seal/0009/SD_card_census.bin"
+expect_lacks "--manifest: no pre-flight build was made" "$(cat "$D"/build-*.txt)" "BUILD-ONLY:"
+expect_has "--manifest: every format step is pinned to the seal's formatter for this card" \
+    "$(grep '^SD_format_card' "$STUB/args.txt" | sort -u)" "--expect-md5 $(md5s < "$W/seal/0002/SD_format_card.bin") --download-only"
+expect_has "--manifest: md5.tsv names the formatter as the seal's row" "$(grep '^format' "$D/md5.tsv")" "the seal's row for this card"
+expect_has "--manifest: build.txt records the seal" "$(cat "$D/build.txt")" "seal_manifest=$SEALM md5=$(md5s < "$SEALM")"
+expect_has "--manifest: build.txt says the md5 table is not used" "$(cat "$D/build.txt")" "md5_table_source_sha=not used (--manifest"
+expect_lacks "--manifest: the md5 table is not pinned" "$(cat "$D/build.txt")" "pin: catalog_md5_expected.md"
+expect_has "--manifest: md5.tsv's expected md5s are the seal's rows" "$(grep '^census' "$D/md5.tsv")" "the seal's row"
+DRY="$("$T/catalog_pass.sh" --dry-run --manifest "$SEALM" --manifest-md5 "$(md5s < "$SEALM")" '$00000F14' 2>&1)"
+expect_has "--manifest: the dry plan says every step is a download" "$DRY" "every step is run_test.sh --download-only"
+expect_has "--manifest: the dry plan's census line is the download of its sealed row" "$DRY" \
+    "run_test.sh --download-only $W/seal/0009/SD_card_census.bin --expect-md5 $(md5s < "$W/seal/0009/SD_card_census.bin") --manifest-md5 $(md5s < "$SEALM")"
+expect_lacks "--manifest: the dry plan names no compile" "$DRY" "SD_card_census.spin2 -t"
+expect_has "--manifest: the dry plan says the seal passes the bench check" "$DRY" "the seal: passes the bench check"
+DRY="$("$T/catalog_pass.sh" --dry-run --manifest "$SEALM" --manifest-md5 ffffffffffffffffffffffffffffffff '$00000F14' 2>&1)"
+expect_has "--manifest: a dry plan of a seal of another md5 says a real run refuses it" "$DRY" "the seal: a real run would REFUSE it"
+OUTTXT="$("$T/catalog_pass.sh" --dry-run --manifest "$SEALM" '$00000F14' 2>&1)"; RC=$?
+expect_eq "--manifest without --manifest-md5 is a usage error" "$RC" 64
+# the manifest is pinned for the visit: one that changes after the pins stops the visit before the next step
+reset
+mkseal 00000F14
+STUB_HOOK_AT=2 STUB_HOOK="echo '# edited' >> '$SEALM'" mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a manifest changed during the visit stops it (infrastructure)" "$RC" 30
+expect_has "--manifest: that stop names the manifest" "$(canary 00000F14)" "JUDGING-CODE-CHANGED: manifest.tsv"
+# a sealed binary whose md5 is not its row's when the step comes: run_test.sh refuses it (exit 6), never retried
+reset
+mkseal 00000F14
+STUB_HOOK_AT=2 STUB_HOOK="echo moved >> '$W/seal/0003/SD_RT_crc_validation_tests.bin'" mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a sealed binary refused at its step stops the visit (infrastructure)" "$RC" 30
+expect_has "--manifest: the refusal is a BINARY-REFUSED canary with run_test.sh's line" "$(canary 00000F14)" "BINARY-REFUSED: === REFUSED: sealed binary md5"
+expect_eq "--manifest: the refused step is not retried" "$(grep -c "^$CRC --expect-md5" "$STUB/args.txt")" 1
+# the seal is the one owner of the md5s: a sealed binary the table does not hold, with no table at all, is the visit's
+reset
+mkseal 00000F14
+printf 'BIN SD_RT_register_tests sealed elsewhere\n' > "$W/seal/0004/SD_RT_register_tests.bin"
+REGMD5="$(md5s < "$W/seal/0004/SD_RT_register_tests.bin")"
+awk -v m="$REGMD5" 'BEGIN { FS = OFS = "\t" } $1 == "0004/SD_RT_register_tests.bin" { $2 = m } { print }' "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
+mrun "$SEALM" --md5-table "$W/no-such-table.md" '$00000F14'
+expect_eq "--manifest: no md5 table and a binary the table does not hold, and the visit runs" "$RC" 0
+expect_has "--manifest: the register step is pinned to its sealed row, not the table" "$(grep '^SD_RT_register_tests' "$STUB/args.txt")" "--expect-md5 $REGMD5 --download-only"
+# and without --manifest the table is still required
+reset
+run --md5-table "$W/no-such-table.md" '$00000F14'
+expect_eq "an unsealed visit with no md5 table is refused" "$RC" 20
+reset
+mkseal 00000F14
+grep -v SD_card_census "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a seal lacking a program refuses the visit" "$RC" 20
+expect_has "--manifest: the refusal names the program" "$OUTTXT" "census(no sealed binary in the manifest"
+expect_eq "--manifest: a refused seal ran nothing" "$(calls)" ""
+reset
+mkseal 000001F4
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a seal whose formatter is another card's refuses the visit" "$RC" 20
+expect_has "--manifest: that refusal names the formatter" "$OUTTXT" "format(no sealed binary in the manifest"
+expect_eq "--manifest: nothing ran for another card's seal" "$(calls)" ""
+reset
+mkseal 00000F14
+echo "changed" >> "$W/seal/0004/SD_RT_register_tests.bin"
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a sealed binary that is not its row's md5 refuses the visit" "$RC" 20
+expect_has "--manifest: that refusal names it" "$OUTTXT" "register(the sealed binary"
+reset
+mkseal 00000F14
+sed "s/scope=[0-9a-f]*/scope=$(printf '%040d' 5)/" "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a seal of other source refuses the visit" "$RC" 20
+expect_has "--manifest: that refusal says the seal cannot run here" "$OUTTXT" "the seal cannot be run here"
+reset
+mkseal 00000F14
+sed 's/ pnut=v1.55.12 / pnut=v1.55.11 /' "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a seal built by another compiler refuses the visit" "$RC" 20
+expect_has "--manifest: that refusal names the compiler" "$OUTTXT" "the seal was built by pnut-ts v1.55.11"
+rm -rf "$W/seal"
+run --write-md5-table --manifest "$SEALM"
+expect_eq "--write-md5-table with --manifest is a usage error" "$RC" 64
+# --seal: the container's own seal of a visit, and that seal run as the visit's binaries
+reset
+rm -rf "$W/seal2"
+run --seal "$W/seal2" '$00000F14'
+expect_eq "--seal seals the visit's binaries" "$RC" 0
+expect_eq "--seal writes a row for each of the eleven programs" "$(grep -vc '^#' "$W/seal2/manifest.tsv")" 11
+expect_has "--seal seals the formatter for the visit's PSN" "$(grep 'SD_format_card' "$W/seal2/manifest.tsv")" "$(fmt_defs 00000F14 | tr ' ' ',')"
+expect_eq "--seal runs nothing on the card" "$(calls)" ""
+mrun "$W/seal2/manifest.tsv" '$00000F14'
+expect_eq "a visit from --seal's own seal runs the whole seating" "$RC" 0
+expect_eq "a visit from --seal's own seal runs the happy path's steps" "$(calls)" "$HAPPY"
+expect_has "--seal's header records the single-driver gate" "$(head -1 "$W/seal2/manifest.tsv")" " gate=single-driver "
+rm -rf "$W/seal2"
+STUB_SINGLE_DRIVER_FAIL=1 run --seal "$W/seal2" '$00000F14'
+expect_eq "--seal on a tree that fails the single-driver gate is refused" "$RC" 20
+expect_eq "a tree that fails the single-driver gate gets no seal" "$([ -e "$W/seal2/manifest.tsv" ] && echo sealed || echo none)" none
+rm -rf "$W/seal2"
+run --seal "$W/seal2" --dry-run '$00000F14'
+expect_eq "--seal with --dry-run is a usage error" "$RC" 64
+run --seal "$W/seal2" --list-binaries
+expect_eq "--seal with a second mode is a usage error" "$RC" 64
+PNUT_STUB_VERSION="PNut-TS: v1.55.11" run --seal "$W/seal2" '$00000F14'
+expect_eq "--seal by a compiler that is not the catalog's pin is refused" "$RC" 20
+expect_has "that refusal names the compiler" "$OUTTXT" "pnut-ts must report v1.55.12 to seal"
+rm -rf "$W/seal2"
+
 # --- the real run_test.sh: --build-only, --expect-md5, a quoted cache directory, a log this run made ----------------------
 reset
 CSRC="$P/diagnostic-tests/SD_card_census.spin2"
@@ -1668,6 +1842,67 @@ expect_eq "the private copy keeps the program's basename" "$(basename "$TERM_BIN
 expect_eq "the private copy is removed when the run ends" "$([ -e "$TERM_BIN" ] || [ -d "$(dirname "$TERM_BIN")" ] && echo left || echo gone)" gone
 OUTTXT="$("$T/run_test_real.sh" "$CSRC" --expect-md5 xyz 2>&1)"; RC=$?
 expect_eq "a malformed --expect-md5 is a usage error" "$RC" 64
+
+# --download-only: a sealed binary (tools/lib_seal.sh) is downloaded with nothing compiled, held to --expect-md5 and to
+# its manifest row, whose clock is the one recorded
+cp "$REAL_ROOT/tools/lib_seal.sh" "$T/lib_seal.sh"
+SEALD="$P/tools/logs/seal/t"
+mkdir -p "$SEALD/0001"
+"$T/run_test_real.sh" "$CSRC" --build-only > /dev/null 2>&1
+cp "$P/diagnostic-tests/SD_card_census.bin" "$SEALD/0001/SD_card_census.bin"
+SMD5="$(md5s < "$SEALD/0001/SD_card_census.bin")"
+printf '# seal head=%s scope=%s pnut=v1.55.12 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n0001/SD_card_census.bin\t%s\t300000000\tCENSUS_ONESHOT\tdiagnostic-tests/SD_card_census.spin2\t-\n' \
+    "$(gitc rev-parse HEAD)" "$(gitc log -1 --format=%H -- "${SEAL_PATHS[@]}")" "$SMD5" > "$SEALD/manifest.tsv"
+SMM="$(md5s < "$SEALD/manifest.tsv")"
+rm -f "$STUB/term_calls.txt" "$W/pnut_dl.txt"
+OUTTXT="$(STUB_ARGS_LOG="$W/pnut_dl.txt" "$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 "$SMM" -t 30 2>&1)"
+expect_has "--download-only reaches the terminal" "$(cat "$STUB/term_calls.txt" 2>/dev/null)" "--headless"
+expect_eq "--download-only gives the terminal a private copy of the sealed binary" \
+    "$(sed -n 's/^term --headless -r \([^ ]*\) .*/\1/p' "$STUB/term_calls.txt" 2>/dev/null | tail -1 | sed 's|.*/run_test\.[^/]*/||')" "SD_card_census.bin"
+expect_eq "--download-only never starts the compiler" "$([ -s "$W/pnut_dl.txt" ] && echo compiled || echo none)" none
+expect_has "--download-only records the manifest row's clock" "$OUTTXT" "Clock:   300000000 Hz (the manifest row's"
+rm -f "$STUB/term_calls.txt"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 00000000000000000000000000000000 --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "--download-only with another --expect-md5 is refused (exit 6)" "$RC" 6
+expect_has "the refusal names both hashes" "$OUTTXT" "REFUSED: sealed binary md5 $SMD5 is not the expected 00000000000000000000000000000000"
+expect_eq "a refused sealed binary never reaches the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+RLOG="$(printf '%s\n' "$OUTTXT" | tr -d '\033' | sed -n 's/^.*Log file: //p' | sed 's/\[[0-9;]*m$//' | tail -1)"
+expect_has "a refusal leaves a log holding its REFUSED line" "$(cat "$RLOG" 2>/dev/null)" "[SYSTEM] run_test.sh REFUSED: sealed binary md5 $SMD5"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 ffffffffffffffffffffffffffffffff 2>&1)"; RC=$?
+expect_eq "a manifest that is not the md5 given is refused (exit 6)" "$RC" 6
+expect_eq "a manifest of another md5 never reaches the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+echo "changed" >> "$SEALD/0001/SD_card_census.bin"
+SMD5B="$(md5s < "$SEALD/0001/SD_card_census.bin")"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5B" --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "a sealed binary that is not its manifest row's is refused (exit 6), whatever --expect-md5 says" "$RC" 6
+expect_has "that refusal names the row's hash" "$OUTTXT" "is not its manifest row's $SMD5"
+expect_eq "a binary that is not its row's never reaches the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+cp "$P/diagnostic-tests/SD_card_census.bin" "$SEALD/0001/SD_card_census.bin"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "--download-only with no --expect-md5 is a usage error" "$RC" 64
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" 2>&1)"; RC=$?
+expect_eq "--download-only with no --manifest-md5 is a usage error" "$RC" 64
+# a tree whose seal scope is not clean, or has moved on since the seal, refuses every sealed download (exit 6)
+echo "' an edit not committed" >> "$P/diagnostic-tests/SD_card_census.spin2"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "a sealed download on a tree with an uncommitted source edit is refused (exit 6)" "$RC" 6
+expect_has "that refusal names the dirty scope" "$OUTTXT" "diagnostic-tests/SD_card_census.spin2"
+expect_eq "a dirty tree's sealed download never reaches the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+gitc checkout -q -- diagnostic-tests/SD_card_census.spin2
+echo "# an untracked tool" > "$T/stray_tool.sh"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "a sealed download with an untracked file in tools/ is refused (exit 6)" "$RC" 6
+rm -f "$T/stray_tool.sh"
+echo "' a later commit" >> "$P/src/UTILS/SD_card_identify.spin2"
+gitc commit -q -am "stale the seal" >/dev/null 2>&1
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 "$SMM" 2>&1)"; RC=$?
+expect_eq "a seal made before the scope's last commit is stale: refused (exit 6)" "$RC" 6
+expect_eq "a stale seal's download never reaches the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+gitc reset -q HEAD~1 && gitc checkout -q -- src/UTILS/SD_card_identify.spin2   # the commit undone, HEAD the table's again
+sed -i.bak 's/dirty=0/dirty=1/' "$SEALD/manifest.tsv"
+OUTTXT="$("$T/run_test_real.sh" --download-only "$SEALD/0001/SD_card_census.bin" --expect-md5 "$SMD5" --manifest-md5 "$(md5s < "$SEALD/manifest.tsv")" 2>&1)"; RC=$?
+expect_eq "a dirty seal is refused (exit 6)" "$RC" 6
+rm -rf "$SEALD"
 
 # a log that was already in the directory before the run is never this run's transcript
 mkdir -p "$P/diagnostic-tests/logs"
@@ -1803,7 +2038,7 @@ run '$000001F4'
 expect_has "the capacity claim is held to the census's sector count" "$(canary 000001F4)" "step 6b: the capacity check's claim 7777777 differs from the census's driver sector count"
 
 # --- the judging code: what runs is what was pinned --------------------------------------------------------------------
-for tool in lib_scope.sh lib_baton.sh run_regression.sh sheet_md5_table.sh catalog_md5_expected.md; do
+for tool in lib_scope.sh lib_baton.sh lib_seal.sh run_regression.sh sheet_md5_table.sh catalog_md5_expected.md; do
     reset
     tools_edit "$tool"
     run '$00000F14'
@@ -1826,6 +2061,11 @@ git -C "$P" checkout -q -- tools/lib_baton.sh
 expect_eq "a file run_test.sh sources, edited during the visit, stops it with 30" "$RC" 30
 expect_has "the change is named" "$(canary 00000F14)" "JUDGING-CODE-CHANGED: lib_baton.sh"
 expect_eq "the step after the edit never ran" "$(calls)" "$IDN $FMT $IDN "
+reset
+STUB_HOOK_AT=3 STUB_HOOK='echo "# edited" >> "$SD/lib_seal.sh"' run '$00000F14'
+git -C "$P" checkout -q -- tools/lib_seal.sh
+expect_eq "lib_seal.sh, which run_test.sh sources for a download, edited during the visit, stops it with 30" "$RC" 30
+expect_has "that change is named" "$(canary 00000F14)" "JUDGING-CODE-CHANGED: lib_seal.sh"
 reset
 idq 1 "0 ident_violet.log"
 queue SD_card_identify "0 ident_other.log"       # the gate of 3a finds another card, after the tree's card gate was made to permit anything

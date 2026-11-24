@@ -15,6 +15,8 @@
 #                               missing, has no SOURCE_SHA_SCOPE, or has an empty value;
 #                               SOURCE_SCOPE is empty and a reason is on stderr. A caller must
 #                               treat that as "provenance unknown", never as "nothing moved".
+#   seal_scope_load <repo-root>  -> SEAL_PATHS: the source scope plus tools/ (less tools/logs/), as
+#                               pathspecs: what a sealed binary is held to (below)
 
 SCOPE_CONF_REL=".claude/baton-flip.conf"
 
@@ -45,5 +47,22 @@ scope_load() {
             SOURCE_SCOPE_JOINED="$SOURCE_SCOPE_JOINED + $p"
         fi
     done
+    return 0
+}
+
+# seal_scope_load <repo-root> -> 0: SEAL_PATHS is an array of git pathspecs, the paths a sealed binary
+# (tools/lib_seal.sh) depends on: the source scope above, and tools/, which holds the build command,
+# the judging code and the seeded-fault definitions. tools/logs/ is excluded: it holds run logs, seals
+# and seeded-fault trees, all generated. The other generated files in tools/ (*.bin, *.lst,
+# __pycache__/) are gitignored, so git never lists them. Non-zero when the source scope cannot be
+# read (scope_load's reason is on stderr), with SEAL_PATHS empty. SEAL_GENERATED is that excluded
+# directory, and SEAL_SEED_TREES the place under it where seeded-fault trees are built (the one
+# generated place a sealed row's source may be).
+SEAL_GENERATED="tools/logs/"
+SEAL_SEED_TREES="${SEAL_GENERATED}seed/"
+seal_scope_load() {
+    SEAL_PATHS=()
+    scope_load "$1" || return 1
+    SEAL_PATHS=("${SOURCE_SCOPE[@]}" "tools/" ":(exclude)${SEAL_GENERATED}")
     return 0
 }

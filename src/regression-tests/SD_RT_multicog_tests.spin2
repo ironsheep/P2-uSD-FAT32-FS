@@ -3,39 +3,26 @@
 ''
 ''   File....... SD_RT_multicog_tests.spin2
 ''   Purpose.... This object exercises multi-cog safety: singleton pattern, concurrent access,
+''               concurrent writers, per-cog results and errors, one file shared between cogs,
 ''               and the first-come, first-served arrival queue of the SD card driver
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 28 OCT 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
+''
+'' FAULT INJECTION. One group arms a sticky read failure on one file's data sector, so that one cog's
+'' reads fail while another cog's calls succeed (the per-cog error group). The failure latches the
+'' volume's I/O-failed flag, and the unmount that ends the session then clears the hard-error bit of
+'' FAT[1] in both FATs, which only a repair sets back. The suite saves FAT[1] of both FATs before its
+'' first write and puts it back raw after the last unmount (isp_rt_filemap), and scores the write-back.
+''
+'' THE WRITE GATE. Every build of this suite carries the card registers (REGISTERS, below), reads the
+'' card's CID raw before its first write and refuses a card that must never be written.
 
 CON
-' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH PATHS. ***
-' Both default OFF -- an ordinary build carries zero bytes from either. Build with
-' `-D <SYMBOL>` (tools/run_test.sh appends `-D $2` to the compile line) to exercise one.
-'
-'   MC_ARM_WORKER_TIMEOUT (edge) -- reuses the existing "Per-Cog Error Storage" group's
-'     single worker (worker_error_slot_test). After that worker's normal sd.readHandle()
-'     call returns, it parks in a waitms() poll on edge_release_flag instead of finishing,
-'     so waitForWorkers()'s 30s budget (WORKER_TIMEOUT_POLLS x 10ms) genuinely expires.
-'     Look for "waitForWorkers TIMEOUT" and "WORKER 0 cog c still in a driver call" in
-'     the log. This arm exercises the REPORTING and no-cogstop REAP paths. The suite still
-'     reaches END_SESSION. The reap records the cog with utils.noteLeftRunning() and the arm
-'     scores its timeout as passes, so the run has scored no failure for the record to follow:
-'     the arm ends with exactly one failure, the "*  COGS LEFT RUNNING:" line for the reaped
-'     cog (edge_release_flag lets it end well before the totals), and the totals read
-'     "31 Tests - Pass: 31, Fail: 1".
-'
-'   MC_ARM_STACK_OVERRUN (error) -- adds one new group that launches a dedicated worker
-'     (the LAST slot, NUM_WORKER_COGS-1) which overruns its own 128-long stack by exactly
-'     one long, its guard, then returns normally. reportWorkerStacks() (isp_rt_utilities.spin2)
-'     is what scores it: look for "* WORKER STACK 2: ... guard=BROKEN" and the ONE test it
-'     fails for a broken guard, "worker cog stayed inside its stack" (the watermark check is
-'     its elseif, so it is not reached). See worker_stack_overrun_test() for why the overrun
-'     is exact.
 
 ' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
 #ifdef SD_TEST_CLK_200
@@ -56,12 +43,15 @@ CON
      _CLKFREQ        = 320_000_000
 #endif
 
+     ' Multi-cog test configuration
+     NUM_WORKER_COGS = 3             ' Number of concurrent test workers: one per helper cog, from COG_HELPER_BASE up
+
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
-     ' cogs are the observer (cog 0), the suite (cog 1) and its three test cogs (3, 4 and 5,
-     ' launched at COG_HELPER_BASE + idx); the driver's worker (cog 2) is never in the mask.
-     ' Cog map: isp_rt_utilities COG_*.
-     DEBUG_COGS      = %0011_1011
+     ' cogs are the observer (cog 0), the suite (cog 1) and its NUM_WORKER_COGS test cogs, launched at
+     ' COG_HELPER_BASE + idx; the driver's worker (cog 2) is never in the mask, and the arrival-queue
+     ' group's callers print nothing. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = (1 << utils.COG_OBSERVER) | (1 << utils.COG_SUITE) | (((1 << NUM_WORKER_COGS) - 1) << utils.COG_HELPER_BASE)
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
      ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
@@ -87,8 +77,6 @@ CON
      SD_MISO = mon.SD_MISO
      SD_SCK  = mon.SD_SCK
 #endif
-     ' Multi-cog test configuration
-     NUM_WORKER_COGS = 3             ' Number of concurrent test workers: one per helper cog, 3-5
 
      ' Hang-proofing budget: bounded wait gives up, records, and reaps instead
      ' of hanging the harness (see waitForWorkers)
@@ -100,21 +88,43 @@ CON
      ENUM_WORKERS    = 2             ' Workers in the concurrent enumeration group: one per directory
      ENUM_FILES      = 3             ' Files in each enumerated directory
      ENUM_ENTRIES    = ENUM_FILES + 2 ' Entries a listing of one of them returns: its files, "." and ".."
+     ENUM_HOLD_MS    = 200           ' Longest the first enumeration worker holds a listed entry for the other's open
      STOP_RACE_CALLS = 20            ' Calls the stop() group's worker makes before stop() is called
      STOP_RACE_WAIT_MS = 3000        ' Longest the stop() group waits for those calls
+     FAULT_ROUNDS    = 5             ' Failing reads the faulting cog makes in the error-isolation group
+     FAULT_HEALTHY_ROUNDS = 20       ' Healthy reads the other cog makes beside them
+     WRITE_CHUNKS    = 32            ' Writes each concurrent writer makes of WORKER_BUF_LEN bytes
+     WORKER_BUF_LEN  = 64            ' Bytes of one worker's slice of worker_buffers
+     WRITE_BYTES     = WRITE_CHUNKS * WORKER_BUF_LEN ' A concurrent writer's file: four sectors
+     WORKER_BUF_STRIDE = WORKER_BUF_LEN + utils.GUARD_SIZE ' One slice and its own guard zone
+     XC_SEED         = $4000         ' The pattern position the cross-cog file's first byte takes
+     XC_FIRST_BYTES  = 100           ' What the writer's first write puts in the cross-cog file
+     XC_MORE_BYTES   = 50            ' What its unsynced second write adds
 
-     ' Worker status codes
+     ' Worker status codes. STATUS_FAIL is outside the driver's error band, so a printed status is never mistaken for a driver code.
      STATUS_IDLE      = 0
      STATUS_RUNNING   = 1
      STATUS_PASS      = 2
-     STATUS_FAIL      = -1
+     STATUS_FAIL      = $7EEE_0001
+
+     ' What a worker group runs (launchWorkers())
+     WK_SINGLETON       = 1                     ' start() on the running driver, from every cog at once
+     WK_READ            = 2                     ' open, read and close one shared file
+     WK_STRESS          = 3                     ' ITERATIONS rapid open, read and close cycles
+     WK_RESULTS         = 4                     ' per-cog sizes, positions and counts under contention
+     WK_ENUM            = 5                     ' concurrent directory listings
+     WK_MOUNT_RACE      = 6                     ' mount() on a mounted volume while another cog's handle is open
+     WK_STOP_RACE       = 7                     ' calls in a loop while another cog stops the driver
+     WK_ERROR_SLOT      = 8                     ' per-cog error() slots, both directions
+     WK_FAULT           = 9                     ' one cog's reads fail while another cog's succeed
+     WK_WRITE           = 10                    ' concurrent writers, each its own file and pattern
 
      ' The arrival-queue group's callers: five helper cogs, each running the one driver call the
      ' suite posts in its slot (actor()). With the suite they are the six callers the cog
      ' budget leaves (cog 0 observes, one cog is the worker), on cogs 3 to 7; cog 7 is the bus
      ' monitor's reserved id, and the monitor is declared idle and never armed here.
      ACTOR_COUNT        = 5
-     ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
+     ACTOR_FIRST_COG    = utils.COG_HELPER_BASE ' caller idx runs on cog ACTOR_FIRST_COG + idx
      ACTOR_STACK_LONGS  = 256
 
      ' What a caller does (act_cmd)
@@ -125,18 +135,27 @@ CON
      ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
      ACT_TELL_TWICE     = 5                     ' the same twice, the second as soon as the first is answered (aux: its result)
      ACT_STOP           = 6                     ' stop()
-     ACT_HAMMER         = 7                     ' tellHandle(BAD_HANDLE) until E_NOT_MOUNTED, at most p0 ms (aux: unexpected results)
+     ACT_HAMMER         = 7                     ' tellHandle(BAD_HANDLE) until E_NOT_MOUNTED, at most p0 ms (aux: unexpected results; calls: how many it made)
+     ACT_OPEN_READ      = 8                     ' openFileRead(p0)
+     ACT_OPEN_WRITE     = 9                     ' openFileWrite(p0)
+     ACT_SIZE           = 10                    ' fileSizeHandle(p0)
+     ACT_READ_BYTES     = 11                    ' readHandle(p0, p1, p2)
+     ACT_CLOSE          = 12                    ' closeFileHandle(p0)
+     ACT_DELETE         = 13                    ' deleteFile(p0)
 
      NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
-     BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
+     BAD_HANDLE         = $FF                   ' a token for slot 255, past the handle table (MAX_OPEN_FILES is below 256), so tellHandle() of it is refused by the worker with no card I/O
      ANY                = -100                  ' matches any number or any cog in a lock-log search
 
      ' Bounds and holds, in ms
      WAIT_CALL_MS       = 3_000                 ' a call that must return
      WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
-     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition: at least IDLE_WAKE_MS + 500, so a gate on the idle orphan check's pause (T33) is reached
+     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition: at least IDLE_WAKE_MS + 500, so a gate on the idle orphan check's pause is reached
+     WAIT_STALE_MS      = 5_000                 ' longest a worker the last group gave up on is waited for before its slots are reused
      IDLE_HELD_WAIT_MS  = 100                   ' the sleeping worker takes the idle hold within this
      QUEUE_HOLD_MS      = 300                   ' a hold the callers queue behind
+     STOP_GAP_MS        = 2_000                 ' the pause inside the second stop(): far longer than any stop()
+     WAIT_STOP_GAP_MS   = 5_000                 ' what the test waits for that stop() to return
      HAMMER_MS          = 5_000                 ' longest a hammering caller runs
      WRAP_ROUNDS        = 10                    ' FIFO rounds of six appends: the ring of eight wraps many times
 
@@ -147,18 +166,15 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Bus health counters AND the last R1, so a failing open says what the bus was doing.
-' Without these built, a failure such as test 8's (-3, -7, then a card that will not initialise)
-' carries no evidence about the bus at all. DEBUG is the observe-only
-' tier (it implies HEALTH and changes no behaviour); it is named rather than HEALTH alone
-' because getCmdLastR1() -- the one reading that classifies a -3 -- is DEBUG-tier, and so are
-' the receive-stall ordinals the WORKER line prints. Printed only on a failure path
-' (reportBusHealth), so a healthy run prints nothing extra.
+' The observe-only getters this suite reads: the arrival queue, a cog's slot, the lock pair
+' (debugQueueState(), debugQueueEntries(), debugCogSlotState(), debugPairState()), and the last R1
+' (getCmdLastR1()), which a failing call's bus-health line prints. DEBUG implies HEALTH and changes
+' no behaviour.
 #pragma exportdef SD_INCLUDE_DEBUG
 
-' The card-read counter (getTestReadCallCount()), which the two-cog mount test uses to tell one
-' mount from two, and the request-protocol hooks and logs of the arrival-queue group. Fault
-' injection is never armed in this suite.
+' The card-read counter (getTestReadCallCount()), which the mount test uses to tell one mount from
+' two, the request-protocol hooks and logs of the arrival-queue group, and the one sticky read
+' failure of the error-isolation group.
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 
 ' The arrival-queue group's holds (startTestHold()) are async requests.
@@ -167,9 +183,14 @@ CON
 ' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
 #pragma exportdef SD_INCLUDE_REGISTERS
 
+' Raw sector access: isp_rt_filemap reads the card's files raw, finds where a file's sectors are
+' and writes FAT[1] back, and the driver it declares is this suite's, so the tier is named here.
+#pragma exportdef SD_INCLUDE_RAW
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: finds where a file's sectors are, reads them raw, and puts FAT[1] back
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
@@ -180,6 +201,8 @@ testfile1       BYTE    "MCOG1.TXT", 0
 testfile2       BYTE    "MCOG2.TXT", 0
 testfile3       BYTE    "MCOG3.TXT", 0
 testContent     BYTE    "Multi-cog test content 12345", 0
+rootPath        BYTE    "/", 0
+missingFile     BYTE    "NOFILE.TXT", 0                 ' a name no directory holds: opening it is refused E_FILE_NOT_FOUND
 
 ' Per-cog results group: worker i has its own file, of its own length, so every handle, size,
 ' position and count it is given is its own and no other worker's
@@ -203,8 +226,53 @@ enumB3          BYTE    "B3.TXT", 0
 enum_name       BYTE    0[ENUM_WORKERS * 16]
 enum_path       BYTE    0[ENUM_WORKERS * 32]
 
-' Fill bytes for the fixture files of both groups
+' How many opens each enumeration worker has completed, and how many of the first worker's holds
+' ended because the other worker's open completed
+enum_opens      LONG    0[ENUM_WORKERS]
+enum_holds      LONG    0[2]                    ' ... in the first and in the second half of its listings
+
+' Fill bytes for the fixture files of the groups
 fillContent     BYTE    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 0
+
+' Error-isolation group: the file whose data sector fails (and its 11 name bytes as a directory
+' entry holds them), the sector, the handle the faulting cog reads through, and the readings of
+' both cogs' loops
+failFile        BYTE    "MCFAIL.TXT", 0
+failName83      BYTE    "MCFAIL  TXT", 0
+fault_handle    LONG    0
+fault_t0        LONG    0[2]
+fault_t1        LONG    0[2]
+
+' Per-cog error() slot group: what each cog read from its own slot, and the group's phase
+err_phase       LONG    0
+mount_gate      LONG    0                       ' set by the suite once its handle is open: the second cog's mount() waits for it
+err_w1          LONG    0
+err_w2          LONG    0
+err_w3          LONG    0
+
+' Concurrent writers group: each writer's file, by name and as a directory entry holds it, and the
+' span of its write loop
+writeFile0      BYTE    "MCWR0.TXT", 0
+writeFile1      BYTE    "MCWR1.TXT", 0
+writeFile2      BYTE    "MCWR2.TXT", 0
+writeName0      BYTE    "MCWR0   TXT", 0
+writeName1      BYTE    "MCWR1   TXT", 0
+writeName2      BYTE    "MCWR2   TXT", 0
+worker_t0       LONG    0[NUM_WORKER_COGS]      ' GETCT() when the worker's loop began
+worker_t1       LONG    0[NUM_WORKER_COGS]      ' ... and when it ended
+
+' The file one cog writes while another reads it
+xcFile          BYTE    "MCXC.TXT", 0
+xc_wbuf         BYTE    0[XC_FIRST_BYTES + XC_MORE_BYTES]
+xc_wbuf_guard   BYTE    0[utils.GUARD_SIZE]
+xc_rbuf         BYTE    0[XC_FIRST_BYTES + XC_MORE_BYTES]
+xc_rbuf_guard   BYTE    0[utils.GUARD_SIZE]
+
+' A file read raw: its directory entry, and one sector of it
+entBuf          BYTE    0[32]
+entBuf_guard    BYTE    0[utils.GUARD_SIZE]
+rawWorkBuf      BYTE    0[sd.SECTOR_SIZE]
+rawWorkBuf_guard BYTE   0[utils.GUARD_SIZE]
 
 ' First failure each worker recorded in the newer groups: what it checked and what it got
 worker_fail_op      LONG    0[NUM_WORKER_COGS]
@@ -218,9 +286,8 @@ worker_last_status LONG 0
 ' see utils.prepWorkerStacks). Launch at utils.workerStack(@worker_stacks, idx, STACK_SIZE).
 worker_stacks   LONG    0[NUM_WORKER_COGS * (STACK_SIZE + 1)]
 
-' Read buffers for worker cogs (separate from stacks!)
-worker_buffers  BYTE    0[NUM_WORKER_COGS * 64]   ' 64 bytes per worker
-worker_buffers_guard BYTE 0[16]
+' Buffers for worker cogs (separate from stacks!): one slice per worker, each with its own guard zone
+worker_buffers  BYTE    0[NUM_WORKER_COGS * WORKER_BUF_STRIDE]
 
 ' The card's CID, read raw before anything is written
 cidBuf          BYTE    0[cards.CID_BYTES]
@@ -232,18 +299,34 @@ worker_status   LONG    0[NUM_WORKER_COGS]    ' Current status
 worker_cogid    LONG    0[NUM_WORKER_COGS]    ' Cog ID returned from start()
 worker_result   LONG    0[NUM_WORKER_COGS]    ' Test result (bytes read, etc.)
 worker_errors   LONG    0[NUM_WORKER_COGS]    ' Error count
+worker_handle   LONG    0[NUM_WORKER_COGS]    ' The handle the worker holds open, once it has opened it
 
 ' Synchronization
 sync_barrier    LONG    0                     ' Barrier for synchronized start
-test_phase      LONG    0                     ' Current test phase
+group_size      LONG    0                     ' Workers the running group launched
 
-' Cog IDs of launched workers
+' Cog IDs of launched workers, and the cogs a wait gave up on (still running), as a mask
 launched_cogs   LONG    0[NUM_WORKER_COGS]
+left_mask       LONG    0
+launch_gen      LONG    0[NUM_WORKER_COGS]      ' advanced for every slot by each launchWorkers(): the generation a worker launched now belongs to
+worker_my_gen   LONG    0[NUM_WORKER_COGS]      ' the generation each slot's running worker took when it started
+
+' Deletes of files the tests made that failed (removeFile()); the card's free sectors and the root
+' directory's cluster chain length when the run began; entries the cleanup found in the enumeration
+' directories that the suite had not put there
+housekeeping_failures LONG 0
+free_at_start   LONG    0
+root_chain_start LONG   0
+scrub_removed   LONG    0
+scrub_path      BYTE    0[48]
+scrub_name      BYTE    0[16]
 
 ' The arrival-queue group's callers: one slot each
 act_cog         LONG    -1[ACTOR_COUNT]         ' the cog the caller runs on, or -1
 act_cmd         LONG    0[ACTOR_COUNT]          ' the action posted; the caller clears it when it takes it
 act_p0          LONG    0[ACTOR_COUNT]
+act_p1          LONG    0[ACTOR_COUNT]
+act_p2          LONG    0[ACTOR_COUNT]
 act_gate_addr   LONG    0[ACTOR_COUNT]          ' when not 0: the caller waits until LONG[addr] == act_gate_val first
 act_gate_val    LONG    0[ACTOR_COUNT]
 act_gate_late   LONG    0[ACTOR_COUNT]          ' 1 when that wait ran out
@@ -251,6 +334,7 @@ act_seq         LONG    0[ACTOR_COUNT]          ' actions completed
 act_posted      LONG    -1[ACTOR_COUNT]         ' act_seq when the last action was posted: pending while equal
 act_result      LONG    0[ACTOR_COUNT]
 act_aux         LONG    0[ACTOR_COUNT]
+act_calls       LONG    0[ACTOR_COUNT]          ' calls a hammering caller has made
 act_t0          LONG    0[ACTOR_COUNT]          ' GETCT() just before the call
 act_t1          LONG    0[ACTOR_COUNT]          ' GETCT() just after it returned
 act_pair_lq     LONG    0[ACTOR_COUNT]          ' debugPairState()'s queue lock just after the call returned
@@ -266,75 +350,45 @@ svc_log         LONG    0[sd.SERVICE_LOG_LEN]
 q_entries       LONG    0[8]
 lock_base       LONG    0                       ' free hardware locks with no session open
 
-#ifdef MC_ARM_WORKER_TIMEOUT
-' EDGE ARM flag: main cog sets this only AFTER waitForWorkers() has returned and scored
-' the timeout, so the parked worker cog (see worker_error_slot_test) exits its poll loop
-' on its own -- never cogstop'd, so a stopped cog cannot be what ends its call.
-edge_release_flag LONG 0
-#endif
-
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: three start() calls, the mount and the worker's cog
-  ' (1 to 5), the singleton group (6 to 8), the concurrent reads (9, 10), the stress test (11,
-  ' 12), the per-cog results (13) and the enumeration (14), the error slots (15, 16), the
-  ' two-cog mount (17), stop() under load (18), eleven arrival-queue tests (19 to 29), the
-  ' clean-up unmount (30) and the closing test (31). The -D MC_ARM_STACK_OVERRUN error arm
-  ' adds the two tests of its group after test 16, which moves the numbers after it by
-  ' ARM_SHIFT, and the failing test reportWorkerStacks() opens for the overrun it makes.
-  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: 4, 6, 4, 3,
-  ' 6, 6, 6, 2, 5, 4, 9, 4, 4, 5, 5, 6, 3 and the closing test's 2. A build with -D
-  ' RT_USER_BUILD has no worker queue block, so the two-cog mount and five arrival-queue tests are
-  ' NOT RUN there and are listed; the -D MC_ARM_WORKER_TIMEOUT arm adds two checks to test 16 and
-  ' ends with one failure beyond these tests, the recorded cog's "COGS LEFT RUNNING" line (31
-  ' Tests - Pass: 31, Fail: 1), which the declaration does not count. The
-  ' numbers are a count of the source, to be confirmed by the first transcript of a run.
-#ifdef MC_ARM_STACK_OVERRUN
-  EXPECT_TESTS         = 34
-  ARM_SHIFT            = 2
-#else
-  EXPECT_TESTS         = 31
-  ARM_SHIFT            = 0
-#endif
+  ' suite opens, a NOT RUN one included. The tests are the three start() and worker-cog tests
+  ' (1 to 3), start() from other cogs (4 to 6), the concurrent reads (7), the stress test (8),
+  ' the per-cog results (9) and their handles (10), the enumeration (11), the error slots (12 to 14),
+  ' the concurrent writers (15), the cross-cog file (16, 17), the two-cog mount (18), stop() under
+  ' load (19), ten arrival-queue tests (20 to 29), the cleanup (30), the FAT[1] write-back (31) and
+  ' the closing test (32). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' cardDependentTests: test 2 has 2, tests 6 to 30 in order 2, 2, 5, 6, 1, 4, 6, 6, 7, 7, 8, 6, 6, 6,
+  ' 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the single-score tests 1, 3, 4, 5 and
+  ' 31 have none). A build with -D RT_USER_BUILD has no worker queue block, so four arrival-queue tests
+  ' (21 to 24: 8, 5, 10 and 6 checks) are NOT RUN there and are listed. The numbers are a count of the
+  ' source.
+  EXPECT_TESTS         = 32
 #ifdef RT_USER_BUILD
-  FIXED_STANDARD       = 54
+  EXPECT_FIXED_CHECKS  = 110
 #else
-  FIXED_STANDARD       = 84
+  EXPECT_FIXED_CHECKS  = 139
 #endif
-#ifdef MC_ARM_WORKER_TIMEOUT
-  FIXED_ARM            = 2
-#else
-  FIXED_ARM            = 0
-#endif
-  EXPECT_FIXED_CHECKS  = FIXED_STANDARD + FIXED_ARM
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
-  ' tests that always run, counted from the source. Tests 1 to 5 score one each (the three
-  ' start() calls, the mount and the worker's cog: 5), tests 6 to 11 one each (the launched
-  ' count of three groups and the three worker-result checks: 6), the error() test one, and
-  ' the clean-up unmount one: 13. The -D MC_ARM_STACK_OVERRUN arm adds the two tests of its group,
-  ' one score each. No listed test scores a single (they score by sub-checks), and the suite
-  ' makes no recordPass() or recordFail() call.
-#ifdef MC_ARM_STACK_OVERRUN
-  SCORES_ASSERTS       = 15
-#else
-  SCORES_ASSERTS       = 13
-#endif
+  ' tests that always run, counted from the source. The first start(), the worker's cog, the other
+  ' cogs' start() ids and its success score one each (4), and the FAT[1] write-back one: 5. No other
+  ' test scores a single; the suite makes no recordPass() or recordFail() call.
+  SCORES_ASSERTS       = 5
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the build, by number. None depends on the card; the build can
 ' mark them NOT RUN, each for the build (utils.NEEDS_BUILD, through recordNotRunForBuild() naming
 ' SD_INCLUDE_STACK_CHECK). The list exists only in a build with -D RT_USER_BUILD, which has no
-' worker queue block and where the six never run, so no run of them is declared
+' worker queue block and where the four never run, so no run of them is declared
 ' (utils.declareListedChecks()); in any other build they are fixed tests:
-'   17  Two cogs mounting at once
-'   20 to 24  The arrival-queue tests that read the queue block (FIFO order, the ring, a cog that
-'             asks again, stop() with cogs queued, the answer order)
+'   21 to 24  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
+'             stop() with cogs queued, the answer order)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG (17 + ARM_SHIFT) + utils.NEEDS_BUILD, (20 + ARM_SHIFT) + utils.NEEDS_BUILD, (21 + ARM_SHIFT) + utils.NEEDS_BUILD, (22 + ARM_SHIFT) + utils.NEEDS_BUILD, (23 + ARM_SHIFT) + utils.NEEDS_BUILD, (24 + ARM_SHIFT) + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -388,27 +442,38 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
-' tells the observer the suite finished instead of leaving it to time out.
+' tells the observer the suite finished instead of leaving it to time out. FAT[1] is written
+' back after the last unmount, in raw mode, so no later driver write of FAT[1] follows it: the
+' failed-read group leaves the volume marked with a hard error, and the unmount keeps it so.
 '
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
-' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
-' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
-' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
-' and no expectation comes from stop()'s own status. Both results are scored.
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. The
+' cleanup test that ends runTests() asserts the worker still runs on its mapped cog, so a worker that
+' stopped on its own is not taken for the expectation. stop() halts the worker and returns the status of its own
+' final unmount, which is only a real unmount when a volume is still mounted; it is expected to
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone by the call. The cog is read again just before stop(), and no expectation comes from stop()'s
+' own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before stop()
+' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -442,8 +507,35 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     utils.noteCard(cards.cardName(cardIdx), has, lacks)
     bOk := true
 
-PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa
-'' Main entry point -- runs multi-cog concurrent access tests.
+PRI runTests()
+'' Main entry point -- runs the groups, then removes what an early return left. The deletes are best
+'' effort and unscored (a run that reached the cleanup test finds nothing; with no volume mounted they
+'' are refused and ignored).
+
+    runTestGroups()
+    sweepQuietly()
+
+PRI sweepQuietly() | dirIdx, fileIdx, pDir
+'' Delete every file and directory the suite can leave, refusals ignored.
+
+    sd.deleteFile(@testfile1)
+    sd.deleteFile(@resFile0)
+    sd.deleteFile(@resFile1)
+    sd.deleteFile(@resFile2)
+    sd.deleteFile(@failFile)
+    sd.deleteFile(@writeFile0)
+    sd.deleteFile(@writeFile1)
+    sd.deleteFile(@writeFile2)
+    sd.deleteFile(@xcFile)
+    repeat dirIdx from 0 to ENUM_WORKERS - 1
+        pDir := lookupz(dirIdx : @enumDirA, @enumDirB)
+        repeat fileIdx from 0 to ENUM_FILES - 1
+            buildPath(@enum_path, pDir, enumFileName(dirIdx, fileIdx))
+            sd.deleteFile(@enum_path)
+        sd.deleteFile(pDir)
+
+PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa, wkCog, wkBefore, freeAtEnd, bCleaned
+'' The test groups, in order. An early return leaves its fixtures to runTests().
 
     debug(" ")
     debug("==============================================")
@@ -451,7 +543,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     debug("==============================================")
     debug(" ")
     debug("  Testing singleton pattern, concurrent access,")
-    utils.noteValue(@"  and the driver's arrival queue with %u worker cogs", NUM_WORKER_COGS)
+    utils.noteValues2(@"  and the driver's arrival queue with %u worker cogs and %u queue callers", NUM_WORKER_COGS, ACTOR_COUNT)
 
     ' Initialize worker status
     repeat idx from 0 to NUM_WORKER_COGS - 1
@@ -470,88 +562,85 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     firstCogId := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateRange(firstCogId, @"start() cog ID", 0, 7)
 
-    utils.startTest(@"Second start() returns SAME cog ID (singleton)")
+    utils.startTest(@"Second start() returns the running worker's cog (singleton), and leaves SUCCESS in error()")
+    utils.setCheckCountPerTest(2)
+    sd.tellHandle(BAD_HANDLE)                           ' error() holds a failure the start() must replace
     result := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSingleValue(result, @"second start()", firstCogId)
-
-    utils.startTest(@"Third start() returns SAME cog ID (singleton)")
-    result := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSingleValue(result, @"third start()", firstCogId)
+    utils.evaluateSubValue(result, @"second start() (the worker's mapped cog)", utils.COG_WORKER)
+    utils.evaluateSubValue(sd.error(), @"error() after the second start()", sd.SUCCESS)
+    utils.showSubTestResults()
 
     ' Mount the filesystem for subsequent tests
-    utils.startTest(@"mount() succeeds")
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSingleValue(result, @"mount()", sd.SUCCESS)
-
-    if result < 0
+    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting multi-cog tests!")
         return
 
-    ' The worker was launched by the first start() above; the singleton tests show every
-    ' later start() returns the same id.
+    ' The worker was launched by the first start() above
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(firstCogId, @"worker cog", utils.COG_WORKER)
+
+    ' Every worker test reads or writes files, so the card is gated first, and FAT[1] is kept before
+    ' the session's first write so the cleanup can put it back as found.
+    ifnot cardMayBeWritten()
+        return
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the cleanup can put it back as found")
+        return
+
+    ' Files an interrupted earlier run left behind are not this run's to account for, so they go before
+    ' the starting count is taken.
+    ifnot utils.requireSetup(cleanupTestFiles(), @"SETUP: files and directories an earlier run left are removed")
+        return
+    scrub_removed := 0                                  ' what the pre-clean removed is an earlier run's, not this run's
+    free_at_start := sd.freeSpaceExact()
+    ifnot utils.requireSetup(free_at_start +> 0, @"SETUP: freeSpaceExact() at the start returns a count")
+        return
+    root_chain_start := rootChainLength()
+    ifnot utils.requireSetup(root_chain_start > 0, @"SETUP: the root directory's cluster chain measured by raw reads")
+        return
 
     ' Create the worker-cog fixture. Gated: every worker test reads this file,
     ' so a failed seed is one named, scored setup failure -- ungated, it would
     ' fan into every worker assertion, and ALSO turn the stress-completion test
     ' vacuous (workers complete fine while 100% of their operations fail against
     ' the missing file).
-    ifnot cardMayBeWritten()
-        return
-
     ifnot utils.requireSetup(createTestFiles(), @"SETUP: create worker fixture MCOG1.TXT")
         cleanupTestFiles()
         sd.unmount()
         return
 
     ' ----------------------------------
-    ' TEST GROUP: Multi-Cog Singleton Verification
+    ' TEST GROUP: Other Cogs Call start()
     ' ----------------------------------
-    utils.startTestGroup(@"Multi-Cog Singleton - All cogs see same driver")
-
-    utils.startTest(@"Launch worker cogs to call start()")
-    test_phase := 1   ' Singleton test phase
-    sync_barrier := 0
-    utils.initGuard(@worker_buffers_guard)
-
-    ' Launch worker cogs, worker idx on cog COG_HELPER_BASE + idx. A refused launch leaves
-    ' launched_cogs[idx] at -1, so stopWorkerCogs() never stops a cog this suite did not start.
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_RUNNING
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
-            launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_singleton_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
-        else
-            worker_status[idx] := STATUS_FAIL
-
-    ' Release workers
-    sync_barrier := 1
-    ' Each launched_cogs[idx] holds its mapped helper cog once COGCHK shows it running, or -1
-    ' when the launch was refused
-    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
-
-    ' Wait for all workers to complete
-    waitForWorkers()
-    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
-
-    ' Verify all workers got the same cog ID
+    ' Once start() has returned on one cog, start() from other cogs finds the running worker and returns
+    ' its cog: no second worker is launched and no lock is taken. (Two cogs calling start() on a stopped
+    ' driver at the same moment is outside the contract: start() is to be called from one cog.)
+    utils.startTestGroup(@"Multi-Cog Singleton - start() from other cogs finds the running worker")
+    wkBefore := workerCog()
+    freeBefore := freeLockCount()
     utils.startTest(@"All workers see same cog ID (singleton)")
-    allSame := true
+    launchGroup(WK_SINGLETON, NUM_WORKER_COGS)
+    freeAfter := freeLockCount()
+    wkCog := workerCog()
+    allSame := wkCog >= 0 AND wkCog == firstCogId
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_cogid[idx] <> firstCogId
             allSame := false
-            utils.noteValues3(@"  Worker %u got cog ID %d (expected %u)", idx, worker_cogid[idx], firstCogId)
-    utils.evaluateBool(allSame, @"All workers see same cog ID", true)
+            utils.noteValues3(@"  Worker %u got cog ID %d (the first start() returned %d)", idx, worker_cogid[idx], firstCogId)
+    utils.evaluateBool(allSame, @"All workers see the cog the first start() returned", true)
 
     utils.startTest(@"All workers report success")
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] <> STATUS_PASS
             totalErrors++
-            utils.noteValues2(@"  Worker %u status: %d", idx, worker_status[idx])
-    utils.evaluateSingleValue(totalErrors, @"Worker failures", 0)
+            utils.noteValues2(@"  Worker %u status: %d (its error() after start() is in worker_result)", idx, worker_status[idx])
+    utils.evaluateSingleValue(totalErrors, @"Worker failures (a valid cog id and error() SUCCESS after start())", 0)
 
-    ' Stop worker cogs
+    utils.startTest(@"start() from other cogs launches no second worker and takes no lock")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(freeBefore - freeAfter, @"hardware locks the three start() calls took (free count before minus after)", 0)
+    utils.evaluateSubBool(wkBefore == utils.COG_WORKER AND wkCog == wkBefore, @"the one worker is still the published worker, on its mapped cog", true)
+    utils.showSubTestResults()
     stopWorkerCogs()
 
     ' ----------------------------------
@@ -559,37 +648,13 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' ----------------------------------
     utils.startTestGroup(@"Concurrent Read Operations")
 
-    utils.startTest(@"Launch workers for concurrent file reads")
-    test_phase := 2   ' Concurrent read phase
-    sync_barrier := 0
-    utils.initGuard(@worker_buffers_guard)
-
-    ' Reset worker status
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_RUNNING
-        worker_result[idx] := 0
-        worker_errors[idx] := 0
-
-    ' Launch worker cogs
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
-            launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_read_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
-        else
-            worker_status[idx] := STATUS_FAIL
-
-    ' Release workers
-    sync_barrier := 1
-    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
-
-    ' Wait for all workers to complete
-    waitForWorkers()
-    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
-
-    ' What this check asserts: every worker's open/read/close sequence completes (no
-    ' deadlock, no crash) and every worker reads the whole file back with the content
-    ' that was written. Simultaneous opens of one file are the supported case, so a
-    ' failed or hung worker is a failure, never tolerated.
+    ' What this test asserts: every worker's open/read/close sequence completes (no
+    ' deadlock, no crash), every worker reads the whole file back with the content
+    ' that was written, and the workers' calls overlapped in time. Simultaneous opens of
+    ' one file are the supported case, so a failed or hung worker is a failure, never tolerated.
     utils.startTest(@"Concurrent operations completed (the arrival queue serves every cog)")
+    utils.setCheckCountPerTest(2)
+    launchGroup(WK_READ, NUM_WORKER_COGS)
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_PASS
@@ -598,49 +663,24 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
             ' worker_result carries the DRIVER ERROR when the open failed, and the BYTE
             ' COUNT when the open succeeded but the read came up short. Negative therefore
             ' reads as an error code, non-negative as bytes -- one field, unambiguous by sign.
-            utils.noteValues2(@"  Worker %u: STATUS_FAIL (this is -1 the TEST constant, NOT E_TIMEOUT -- they collide), worker_result=%d (negative = driver error, else bytes read)", idx, worker_result[idx])
+            utils.noteValues2(@"  Worker %u: not STATUS_PASS, worker_result=%d (negative = driver error, else bytes read)", idx, worker_result[idx])
             totalErrors++
-    utils.evaluateSingleValue(totalErrors, @"Failed workers", 0)
-
-    ' Stop worker cogs
+    utils.evaluateSubValue(totalErrors, @"Failed workers", 0)
+    utils.evaluateSubBool(workersOverlapped(NUM_WORKER_COGS), @"STAGING: the workers' open, read and close spans overlapped in time", true)
+    utils.showSubTestResults()
     stopWorkerCogs()
 
     ' ----------------------------------
-    ' TEST GROUP: Stress Test - Rapid Sequential Access
+    ' TEST GROUP: Stress Test - Rapid Concurrent Access
     ' ----------------------------------
-    utils.startTestGroup(@"Stress Test - Rapid Sequential Access")
+    utils.startTestGroup(@"Stress Test - Rapid Concurrent Open/Read/Close")
 
-    utils.startTest(@"Launch workers for stress test")
-    test_phase := 3   ' Stress test phase
-    sync_barrier := 0
-    utils.initGuard(@worker_buffers_guard)
-
-    ' Reset worker status
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_RUNNING
-        worker_result[idx] := 0
-        worker_errors[idx] := 0
-
-    ' Launch worker cogs
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
-            launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_stress_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
-        else
-            worker_status[idx] := STATUS_FAIL
-
-    ' Release workers
-    sync_barrier := 1
-    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
-
-    ' Wait for all workers to complete
-    waitForWorkers()
-    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
-
-    ' What this check asserts: under load every worker completes all ITERATIONS cycles
-    ' and every open, read and content compare in them succeeds. Simultaneous opens of
+    ' What this test asserts: under load every worker completes all ITERATIONS cycles
+    ' and every open, read, content compare and close in them succeeds. Simultaneous opens of
     ' one file are the supported case, so a failed iteration is a failure.
     utils.startTest(@"Stress test completed (no crashes, the queue serves every cog under load)")
-    utils.setCheckCountPerTest(1 + NUM_WORKER_COGS)
+    utils.setCheckCountPerTest(2 + NUM_WORKER_COGS)
+    launchGroup(WK_STRESS, NUM_WORKER_COGS)
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
         debug[utils.CH_DETAIL]("  Worker ", udec_(idx), ": ", udec_(worker_result[idx]), " iterations, ", udec_(worker_errors[idx]), " errors")
@@ -651,9 +691,8 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' loop on time. Each worker's failed-operation count must therefore be zero as well.
     repeat idx from 0 to NUM_WORKER_COGS - 1
         utils.evaluateSubValue(worker_errors[idx], @"worker error count", 0)
+    utils.evaluateSubBool(workersOverlapped(NUM_WORKER_COGS), @"STAGING: the workers' loops overlapped in time", true)
     utils.showSubTestResults()
-
-    ' Stop worker cogs
     stopWorkerCogs()
 
     ' ----------------------------------
@@ -663,7 +702,8 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' worker has its own file of its own length, opens it, and for RESULT_ITERATIONS rounds asks
     ' its size, seeks to a position no other worker uses, asks the position back, and reads the
     ' whole file; every answer is checked against that worker's own values. A result handed to
-    ' the wrong cog is a wrong value here, never an equal one.
+    ' the wrong cog is a wrong value here, never an equal one. Every worker holds its handle open
+    ' until all of them have opened theirs, so the handles are held at once.
     '
     ' WHAT THIS GUARDS, AND WHAT IT DOES NOT SHOW. It is a regression guard only, and it does
     ' not discriminate: it checks that each cog's values are its own while several cogs call
@@ -678,12 +718,17 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
         utils.startTest(@"Each cog's size, position and count are its own under contention")
         utils.setCheckCountPerTest(2)
         utils.setCheckRecordCount(NUM_WORKER_COGS)
-        launchGroup(5, NUM_WORKER_COGS)
+        launchGroup(WK_RESULTS, NUM_WORKER_COGS)
         repeat idx from 0 to NUM_WORKER_COGS - 1
             showWorkerFailure(idx)
             utils.evaluateSubValue(worker_status[idx], @"worker finished its rounds (status, 2 = STATUS_PASS)", STATUS_PASS)
             utils.evaluateSubValue(worker_errors[idx], @"answers that were not the worker's own", 0)
             utils.endCheckRecord()
+        utils.showSubTestResults()
+
+        utils.startTest(@"Handles held open at once by different cogs are distinct")
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubBool(handlesDistinct(), @"every worker's handle is valid and no two are alike", true)
         utils.showSubTestResults()
         stopWorkerCogs()
 
@@ -693,14 +738,17 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' Two cogs each list a different directory ENUM_PASSES times while opening each file they
     ' are handed. Every entry a cog receives -- the 32 bytes behind the pointer, fileName(),
     ' attributes(), fileSize() -- must be an entry of its own directory, with that file's own
-    ' size; every listing must return exactly that directory's entries and end cleanly. The
-    ' other cog's listings and opens run between them the whole time.
+    ' size; every listing must return exactly that directory's entries and end cleanly. The first
+    ' cog holds each entry it is handed until the other cog's next open has completed, so the other
+    ' cog's open falls between the first cog's listing call and its reads of fileName(), fileSize()
+    ' and attributes(): a driver that kept one entry for all cogs would hand the first cog the
+    ' other's.
     utils.startTestGroup(@"Concurrent Directory Enumeration")
     if utils.requireSetup(createEnumTree(), @"SETUP: create MCDIRA and MCDIRB with their files")
         utils.startTest(@"Each cog's listing returns only its own directory's entries")
         utils.setCheckCountPerTest(2)
         utils.setCheckRecordCount(ENUM_WORKERS)
-        launchGroup(6, ENUM_WORKERS)
+        launchGroup(WK_ENUM, ENUM_WORKERS)
         repeat idx from 0 to ENUM_WORKERS - 1
             showWorkerFailure(idx)
             utils.evaluateSubValue(worker_status[idx], @"worker finished its listings (status, 2 = STATUS_PASS)", STATUS_PASS)
@@ -713,149 +761,54 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' TEST GROUP: Per-Cog Error Storage
     ' ----------------------------------
     utils.startTestGroup(@"Per-Cog Error Storage")
-
-    utils.startTest(@"error() returns value for calling cog")
-    ' This tests that error() uses COGID() correctly: the last driver call this cog made
-    ' was the successful close of the fixture read-back, so its own slot holds SUCCESS
-    result := sd.error()
-    utils.evaluateSingleValue(result, @"suite cog error()", sd.SUCCESS)
-
-    ' Two cogs must not observe each other's error slots. This matters more under
-    ' write-on-exit than it did before: every operation now WRITES the slot on
-    ' success as well as failure, so a shared slot would let one cog's success
-    ' erase another cog's error (or vice versa) on every single call.
-    utils.startTest(@"One cog's failure does not disturb another cog's slot")
-#ifdef MC_ARM_WORKER_TIMEOUT
-    utils.setCheckCountPerTest(5)     ' the usual 3 plus the 2 EDGE ARM sub-checks below
-#else
-    utils.setCheckCountPerTest(3)
-#endif
-
-    ' Main cog: land a known-good operation so its own slot holds SUCCESS
-    sd.deleteFile(@testfile3)
-    result := sd.newDirectory(@testfile3)
-    if result == sd.SUCCESS
-        sd.deleteFile(@testfile3)
-    utils.evaluateSubValue(sd.error(), @"main cog starts at SUCCESS", sd.SUCCESS)
-
-    ' Worker cog: deliberately fail, and report what ITS slot holds.
-    ' Only worker 0 runs here, so park the rest -- waitForWorkers() polls them all.
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_IDLE
-    worker_result[0] := 0
-    worker_status[0] := STATUS_RUNNING
-    sync_barrier := 0
-#ifdef MC_ARM_WORKER_TIMEOUT
-    edge_release_flag := 0
-#endif
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog test worker")
-        launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, worker_error_slot_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
-    else
-        worker_status[0] := STATUS_FAIL
-    sync_barrier := 1
-    waitForWorkers()
-
-    utils.evaluateSubValue(worker_result[0], @"worker cog sees its own error", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(sd.error(), @"main cog slot still SUCCESS", sd.SUCCESS)
-#ifdef MC_ARM_WORKER_TIMEOUT
-    ' EDGE ARM scoring. *** ASSERTS STATUS_FAIL, NOT STATUS_RUNNING. *** waitForWorkers()'s
-    ' own timeout branch (see its comment above) already flips a still-RUNNING worker to
-    ' STATUS_FAIL and clears its roster entry BEFORE this line runs -- that branch is the
-    ' phase-1 change this arm exists to exercise, and it is unconditional, so by the time
-    ' waitForWorkers() returns here the worker's status can only read STATUS_FAIL. What
-    ' proves the no-cogstop reap fired is launched_cogs[0] == -1 (cleared, not cogstop'd)
-    ' while the physical cog is still alive and parked on edge_release_flag below.
-    utils.evaluateSubValue(worker_status[0], @"EDGE ARM: timed-out worker scored FAIL by the reap, not left RUNNING", STATUS_FAIL)
-    utils.evaluateSubValue(launched_cogs[0], @"EDGE ARM: roster entry cleared -- no cogstop reached this cog", -1)
-    ' Let the parked worker cog exit its poll loop now that the timeout has been scored.
-    edge_release_flag := 1
-#endif
-    utils.showSubTestResults()
-    stopWorkerCogs()
-
-#ifdef MC_ARM_STACK_OVERRUN
-    ' ----------------------------------
-    ' TEST GROUP: Stack Overrun (error arm, test-only)
-    ' ----------------------------------
-    ' ERROR ARM: proves the per-worker guard (isp_rt_utilities.reportWorkerStacks, called
-    ' once at the very end of go()) catches and SCORES a worker that overruns its own
-    ' stack, and that nothing else in the suite's memory is disturbed by it. Look for
-    ' "* WORKER STACK 2: ... guard=BROKEN" in the log, plus the one test
-    ' reportWorkerStacks() fails for it ("worker cog stayed inside its stack"). The overrun
-    ' is exactly the guard long; see worker_stack_overrun_test() for why it is not a
-    ' recursion any more.
-    '
-    ' "No other suite memory is touched" is checked the same way every OTHER group in
-    ' this file already checks it: the utils.checkGuard(@worker_buffers_guard, ...) call
-    ' below (same idiom as lines checking the same guard after the Singleton/Concurrent
-    ' Read/Stress groups above), plus reportWorkerStacks()'s OWN guard read for workers 0
-    ' and 1 at the end of go() -- their guards must still read "intact" since this arm's
-    ' overrun is exactly worker 2's own guard long and nothing else.
-    utils.startTestGroup(@"Stack Overrun (error arm, test-only)")
-
-    utils.startTest(@"Launch worker for deliberate stack overrun")
-    test_phase := 4
-    sync_barrier := 0
-    utils.initGuard(@worker_buffers_guard)
-    worker_status[NUM_WORKER_COGS - 1] := STATUS_RUNNING
-    worker_result[NUM_WORKER_COGS - 1] := 0
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1, @"multicog stack-overrun worker")
-        launched_cogs[NUM_WORKER_COGS - 1] := utils.launchedOn(utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1, cogspin(utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1, worker_stack_overrun_test(NUM_WORKER_COGS - 1), utils.workerStack(@worker_stacks, NUM_WORKER_COGS - 1, STACK_SIZE)))
-    else
-        worker_status[NUM_WORKER_COGS - 1] := STATUS_FAIL
-    sync_barrier := 1
-    utils.evaluateSingleValue(launched_cogs[NUM_WORKER_COGS - 1], @"overrun worker launched on its mapped cog", utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1)
-
-    waitForWorkers()
-    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard (unaffected by stack-overrun arm)")
-
-    utils.startTest(@"Overrun worker returned normally (the guard, not this status, scores the failure)")
-    utils.evaluateSingleValue(worker_status[NUM_WORKER_COGS - 1], @"worker finished", STATUS_PASS)
-
-    stopWorkerCogs()
-#endif
+    runErrorSlotTests()
+    runFaultIsolationTest()
 
     ' ----------------------------------
-    ' TEST GROUP: Two Cogs Mount At Once
+    ' TEST GROUP: Concurrent Writers
     ' ----------------------------------
-    ' A worker calls mount() while this cog's mount() is running on the driver's worker, so
-    ' both found the volume unmounted. The worker cog must mount once: the second mount finds
-    ' the volume mounted on the worker and changes nothing, so a handle this cog opened after
-    ' its own mount stays valid, and the card is read exactly as many times as one cog's
-    ' mount, open, read and close read it. A second full mount would read the boot records
-    ' again and reset the handle table under the open handle.
-    utils.startTestGroup(@"Two Cogs Mount At Once")
+    utils.startTestGroup(@"Concurrent Writers")
+    runWritersTest()
+
+    ' ----------------------------------
+    ' TEST GROUP: One File Shared Between Cogs
+    ' ----------------------------------
+    utils.startTestGroup(@"One File Shared Between Cogs")
+    ifnot runSharedFileTests()
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP: A Second Cog Mounts
+    ' ----------------------------------
+    ' A worker calls mount() while this cog's handle is open: the volume is mounted, so the second mount
+    ' changes nothing. The handle this cog opened after its own mount stays valid, and the card is read
+    ' exactly as many times as one cog's mount, open, read and close read it. A second full mount would
+    ' read the boot records again and reset the handle table under the open handle.
+    utils.startTestGroup(@"A Second Cog Mounts")
     singleReads := mountReadCount()
-    if noQueue(@"Two cogs mounting at once mount the volume once, and the first cog's handle stays valid")
-        singleReads := 0                                    ' NOT RUN: the helper cog reads the worker's queue block
-    elseif utils.requireSetup(singleReads > 0, @"SETUP: one cog's unmount, mount, open, read and close, its card reads counted")
-        utils.startTest(@"Two cogs mounting at once mount the volume once, and the first cog's handle stays valid")
+    if utils.requireSetup(singleReads > 0, @"SETUP: one cog's unmount, mount, open, read and close, its card reads counted")
+        utils.startTest(@"A second cog's mount() while the first cog's handle is open mounts nothing and keeps the handle valid")
         utils.setCheckCountPerTest(6)
         sd.unmount()
         sd.clearTestErrors()                                ' the card-read count starts at 0
-        repeat idx from 0 to NUM_WORKER_COGS - 1
-            worker_status[idx] := STATUS_IDLE
+        launchWorkers(WK_MOUNT_RACE, 1)
         worker_result[0] := -99
-        worker_errors[0] := 0
-        worker_status[0] := STATUS_RUNNING
-        sync_barrier := 0
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog mount-race worker")
-            launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, worker_mount_race(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
-        else
-            worker_status[0] := STATUS_FAIL
+        mount_gate := 0
         sync_barrier := 1
         result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         handle := sd.openFileRead(@testfile1)
+        mount_gate := 1                                     ' the handle is open: the worker's mount() may go
         waitForWorkers()
-        utils.evaluateSubValue(worker_errors[0], @"STAGING: the worker's mount() began while this cog's was on the worker (0 = it did)", 0)
+        checkWorkerGuards()
+        utils.evaluateSubValue(worker_errors[0], @"STAGING: the worker's mount() began after this cog's open had returned (0 = it did)", 0)
         utils.evaluateSubValue(result, @"this cog's mount()", sd.SUCCESS)
         utils.evaluateSubValue(worker_result[0], @"the worker's mount()", sd.SUCCESS)
-        bytefill(@worker_buffers, 0, 64)
-        got := (handle >= 0) ? sd.readHandle(handle, @worker_buffers, strsize(@testContent)) : handle
-        utils.evaluateSubBool(got == strsize(@testContent) and strcomp(@worker_buffers, @testContent), @"the handle opened after this cog's mount reads the file", true)
+        bytefill(workerBuf(0), 0, WORKER_BUF_LEN)
+        got := (handle >= 0) ? sd.readHandle(handle, workerBuf(0), strsize(@testContent)) : handle
+        utils.evaluateSubBool(got == strsize(@testContent) and strcomp(workerBuf(0), @testContent), @"the handle opened before the other cog's mount reads the file after it", true)
         utils.evaluateSubValue((handle >= 0) ? sd.closeFileHandle(handle) : handle, @"closeFileHandle of that handle", sd.SUCCESS)
         got := sd.getTestReadCallCount()
-        debug[utils.CH_DETAIL]("  card reads: one cog's sequence ", udec_(singleReads), ", the same sequence with a second mount racing it ", udec_(got))
+        debug[utils.CH_DETAIL]("  card reads: one cog's sequence ", udec_(singleReads), ", the same sequence with a second mount ", udec_(got))
         utils.evaluateSubValue(got, @"card reads equal one cog's mount, open, read and close (one mount)", singleReads)
         utils.showSubTestResults()
         stopWorkerCogs()
@@ -874,17 +827,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     utils.setCheckCountPerTest(6)
     stop_released := 0
     worker_last_status := 0
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_IDLE
-    worker_result[0] := 0
-    worker_errors[0] := 0
-    worker_fail_op[0] := 0
-    worker_status[0] := STATUS_RUNNING
-    sync_barrier := 0
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog stop-race worker")
-        launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, worker_stop_race_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
-    else
-        worker_status[0] := STATUS_FAIL
+    launchWorkers(WK_STOP_RACE, 1)
     sync_barrier := 1
     deadline := GETMS() + STOP_RACE_WAIT_MS
     repeat until worker_result[0] >= STOP_RACE_CALLS or worker_status[0] <> STATUS_RUNNING or GETMS() - deadline > 0
@@ -895,6 +838,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     pairLq, pairLa, _, _ := sd.debugPairState()
     stop_released := 1
     waitForWorkers()
+    checkWorkerGuards()
     utils.evaluateSubValue(result, @"stop() (its final unmount)", sd.SUCCESS)
     utils.evaluateSubValue(worker_status[0], @"worker's calls all returned (status, 2 = STATUS_PASS)", STATUS_PASS)
     utils.evaluateSubValue(worker_last_status, @"worker's call after stop() (fileSizeHandle status)", sd.E_NOT_MOUNTED)
@@ -905,8 +849,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     stopWorkerCogs()
 
     ' The cleanup below needs the volume again
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: mount again after stop()")
+    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after stop()")
         return
 
     ' ----------------------------------
@@ -921,12 +864,15 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' ----------------------------------
     utils.startTestGroup(@"Cleanup")
 
-    ' Clean up test files
-    cleanupTestFiles()
-
-    utils.startTest(@"unmount() succeeds")
-    result := sd.unmount()
-    utils.evaluateSingleValue(result, @"unmount()", sd.SUCCESS)
+    ' Clean up test files; the card is then as the run found it
+    utils.startTest(@"The run's files are removed, the card's free sectors are as found, and the worker still runs")
+    utils.setCheckCountPerTest(3)
+    bCleaned := cleanupTestFiles()
+    freeAtEnd := sd.freeSpaceExact()
+    utils.evaluateSubBool(bCleaned AND housekeeping_failures == 0 AND scrub_removed == 0, @"every file and directory the run made is deleted, no delete of a test failed, and nothing the run did not make was in its directories", true)
+    utils.evaluateSubValue(freeAtEnd + (rootChainLength() - root_chain_start) * sd.sectorsPerCluster(), @"free sectors after the cleanup, plus the root directory's growth in sectors, equal those before the first fixture", free_at_start)
+    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0 AND workerCog() == utils.COG_WORKER, @"the driver's worker is still running on its mapped cog (the closing test unmounts)", true)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' Summary
@@ -937,93 +883,581 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
+' THE ERROR SLOTS: one cog's error() is its own
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI runErrorSlotTests() | m1, m2, m3, bStaged1, bStaged2, holdStatus
+' Two tests of error()'s per-cog slot. First, this cog alone: a refused call, a succeeding call and
+' a refused call, each read back at once, so a slot that kept a stale value or never changed fails.
+' Second, with another cog: the worker's slot and this cog's slot are given different values, in
+' both orders, and each is read after the other cog's call, so a shared slot (which would read the
+' other cog's value) fails whichever cog called last.
+'
+' @local m1 - This cog's error() while the worker's slot holds a failure
+' @local m2 - This cog's error() after its own refused call
+' @local m3 - This cog's error() after the worker's succeeding call
+' @local bStaged1 - The worker reached its first phase in time
+' @local bStaged2 - The worker reached its last phase in time
+
+    utils.startTest(@"error() holds the calling cog's own last result: refused, succeeded, refused, each read back")
+    utils.setCheckCountPerTest(6)
+    sd.tellHandle(BAD_HANDLE)
+    utils.evaluateSubValue(sd.error(), @"error() after a refused call", sd.E_INVALID_HANDLE)
+    sd.changeDirectory(@rootPath)
+    utils.evaluateSubValue(sd.error(), @"error() after a succeeding call", sd.SUCCESS)
+    sd.tellHandle(BAD_HANDLE)
+    utils.evaluateSubValue(sd.error(), @"error() after a second refused call", sd.E_INVALID_HANDLE)
+
+    ' The same alternation with an async operation between the calls: a start over a refused call's
+    ' failure leaves SUCCESS, the collect leaves SUCCESS, and the next refused call leaves its failure
+    holdStatus := sd.startTestHold(0)
+    utils.evaluateSubBool(holdStatus == sd.PENDING AND sd.error() == sd.SUCCESS, @"error() after an async start (it replaced the refused call's failure)", true)
+    if holdStatus == sd.PENDING
+        sd.getResult()
+    utils.evaluateSubValue(sd.error(), @"error() after the async collect", sd.SUCCESS)
+    sd.tellHandle(BAD_HANDLE)
+    utils.evaluateSubValue(sd.error(), @"error() after a refused call following the async operation", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+    ' Two cogs must not observe each other's error slots. Every operation WRITES the slot on
+    ' success as well as failure, so a shared slot would let one cog's success erase another cog's
+    ' error (or vice versa) on every single call.
+    utils.startTest(@"One cog's call does not disturb another cog's error() slot, in either order")
+    utils.setCheckCountPerTest(6)
+    err_phase := 0
+    err_w1 := NO_RESULT
+    err_w2 := NO_RESULT
+    err_w3 := NO_RESULT
+    m1 := NO_RESULT
+    m2 := NO_RESULT
+    m3 := NO_RESULT
+    sd.changeDirectory(@rootPath)                       ' this cog's slot holds SUCCESS
+    launchWorkers(WK_ERROR_SLOT, 1)
+    sync_barrier := 1
+    bStaged1 := waitPhase(1, WAIT_CALL_MS)              ' the worker's slot holds its failure
+    m1 := sd.error()                                    ' this cog's slot is still SUCCESS
+    ifnot bStaged1
+        m1 := NO_RESULT                                 ' the worker never got there: the reading proves nothing and fails by name
+    sd.openFileRead(@missingFile)                       ' this cog's own failure, a different code from the worker's
+    m2 := sd.error()
+    err_phase := 2                                      ' the worker now reads its slot, then makes a succeeding call
+    bStaged2 := waitPhase(3, WAIT_CALL_MS)
+    m3 := sd.error()                                    ' this cog's slot still holds its failure
+    ifnot bStaged2
+        m3 := NO_RESULT
+    err_phase := 4                                      ' releases a worker that did not get this far
+    waitForWorkers()
+    checkWorkerGuards()
+    utils.evaluateSubValue(err_w1, @"the worker's error() after its own refused call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(m1, @"this cog's error() while the worker's slot holds a failure", sd.SUCCESS)
+    utils.evaluateSubValue(m2, @"this cog's error() after its own refused call (E_FILE_NOT_FOUND)", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(err_w2, @"the worker's error() after this cog's refused call: still its own E_INVALID_HANDLE, not this cog's E_FILE_NOT_FOUND", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(err_w3, @"the worker's error() after its own succeeding call", sd.SUCCESS)
+    utils.evaluateSubValue(m3, @"this cog's error() after the worker's succeeding call: still its own E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+    stopWorkerCogs()
+
+PRI runFaultIsolationTest() | failSector, injected, handleErr, closeStatus, suiteErr, bOverlap
+' One cog's reads fail while another cog's calls succeed. A sticky read failure is armed on the data
+' sector of MCFAIL.TXT, found by raw reads. The faulting cog reads that file FAULT_ROUNDS times, and
+' the healthy cog reads MCOG1.TXT FAULT_HEALTHY_ROUNDS times beside it; each round of each is judged
+' with the cog's own error() read at once. This cog's slot, last written by a refused call of its own
+' (E_INVALID_HANDLE, a code neither worker's slot holds), is read when they have finished: a slot
+' shared between cogs would show another cog's value. The handle
+' that met the failures reports the first of them at close. The volume flags the failures latch are
+' put back by the write-back at the end of the run.
+'
+' @local failSector - The sector holding MCFAIL.TXT's first byte
+' @local injected - Injected failures that fired
+' @local handleErr - handleError() of the faulting cog's handle
+' @local closeStatus - closeFileHandle() of it
+' @local suiteErr - This cog's error() after the group
+' @local bOverlap - The two loops overlapped in time
+
+    ifnot utils.requireSetup(writeFixture(@failFile, "F", strsize(@testContent)), @"SETUP: create MCFAIL.TXT")
+        return
+    failSector, _ := map.sectorOfOffset(@failName83, 0)
+    ifnot utils.requireSetup(failSector >= 0, @"SETUP: MCFAIL.TXT's data sector found by raw reads")
+        return
+    fault_handle := sd.openFileRead(@failFile)
+    ifnot utils.requireSetup(fault_handle >= 0, @"SETUP: open MCFAIL.TXT for the faulting cog")
+        return
+
+    utils.startTest(@"One cog's reads fail under a sticky fault while another cog's calls succeed")
+    utils.setCheckCountPerTest(7)
+    sd.clearTestErrors()
+    sd.setTestFailSector(failSector, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()                        ' deterministic miss -- armed reads fire only on a miss
+    sd.tellHandle(BAD_HANDLE)                           ' this cog's last call is refused E_INVALID_HANDLE: neither worker's slot (SUCCESS, E_CRC_ERROR) holds that
+    launchGroup(WK_FAULT, 2)
+    suiteErr := sd.error()
+    injected := sd.getTestErrorCount()
+    handleErr := sd.handleError(fault_handle)
+    sd.clearTestErrors()
+    closeStatus := sd.closeFileHandle(fault_handle)
+    bOverlap := ((fault_t0[0] - fault_t1[1]) < 0) AND ((fault_t0[1] - fault_t1[0]) < 0) AND fault_t1[0] <> 0 AND fault_t1[1] <> 0
+    utils.evaluateSubBool(injected > 0, @"STAGING: the injected read failure fired", true)
+    utils.evaluateSubBool(bOverlap, @"STAGING: the faulting cog's rounds and the healthy cog's rounds overlapped in time", true)
+    showWorkerFailure(0)
+    utils.evaluateSubBool(worker_status[0] == STATUS_PASS AND worker_errors[0] == 0, @"every read of the faulting cog returned E_CRC_ERROR with error() E_CRC_ERROR", true)
+    showWorkerFailure(1)
+    utils.evaluateSubBool(worker_status[1] == STATUS_PASS AND worker_errors[1] == 0, @"every read of the healthy cog returned the file's bytes with error() SUCCESS", true)
+    utils.evaluateSubValue(suiteErr, @"this cog's error() after the group: still its own E_INVALID_HANDLE", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(handleErr, @"handleError() of the faulting cog's handle, read by this cog", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle() reports the first failure the handle saw", handleErr)
+    utils.showSubTestResults()
+    stopWorkerCogs()
+
+PRI waitPhase(value, ms) : bOk | t0
+' Wait until err_phase reaches value, at most ms.
+'
+' @param value - The phase to wait for
+' @param ms - The bound
+' @returns bOk - TRUE when it did
+' @local t0 - GETCT() at the start
+
+    t0 := getct()
+    repeat until err_phase >= value
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+' ═══════════════════════════════════════════════════════════════════════════
+' CONCURRENT WRITERS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI runWritersTest() | idx, bOverlap, jdx, bRaw0, bRaw1, bRaw2
+' NUM_WORKER_COGS cogs each create a file of their own and write WRITE_BYTES into it (WRITE_CHUNKS
+' writes), every chunk a position of the cog's own pattern, and overwrite their source buffer as soon
+' as each write returns. The write loops share an instant (proved by each cog's GETCT() span). The
+' files, closed, are then read raw through their own FAT chains, not through the driver's reads, and
+' each holds its writer's pattern and no other's.
+'
+' @local idx - Writer
+' @local bOverlap - Every pair of write loops overlapped
+' @local jdx - Another writer
+' @local bRaw0 - File 0 holds writer 0's pattern on the card
+' @local bRaw1 - File 1
+' @local bRaw2 - File 2
+
+    utils.startTest(@"Three cogs write distinct files at once: each file on the card holds its own writer's pattern")
+    utils.setCheckCountPerTest(7)
+    utils.initGuard(@entBuf_guard)
+    utils.initGuard(@rawWorkBuf_guard)
+    launchGroup(WK_WRITE, NUM_WORKER_COGS)
+    bOverlap := true
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        if worker_t1[idx] == 0
+            bOverlap := false
+        repeat jdx from 0 to NUM_WORKER_COGS - 1
+            if idx <> jdx and (worker_t0[idx] - worker_t1[jdx]) >= 0
+                bOverlap := false
+    showWorkerFailure(0)
+    utils.evaluateSubBool(worker_status[0] == STATUS_PASS AND worker_errors[0] == 0, @"writer 0 finished its writes (status, error count)", true)
+    showWorkerFailure(1)
+    utils.evaluateSubBool(worker_status[1] == STATUS_PASS AND worker_errors[1] == 0, @"writer 1 finished its writes (status, error count)", true)
+    showWorkerFailure(2)
+    utils.evaluateSubBool(worker_status[2] == STATUS_PASS AND worker_errors[2] == 0, @"writer 2 finished its writes (status, error count)", true)
+    utils.evaluateSubBool(bOverlap, @"STAGING: the three write loops share an instant (GETCT() spans overlap)", true)
+    bRaw0 := rawPatternMatches(@writeName0, WRITE_BYTES, writeSeed(0))
+    bRaw1 := rawPatternMatches(@writeName1, WRITE_BYTES, writeSeed(1))
+    bRaw2 := rawPatternMatches(@writeName2, WRITE_BYTES, writeSeed(2))
+    utils.evaluateSubBool(bRaw0, @"file 0 on the card, read raw through its own chain, is writer 0's pattern", true)
+    utils.evaluateSubBool(bRaw1, @"file 1 on the card, read raw through its own chain, is writer 1's pattern", true)
+    utils.evaluateSubBool(bRaw2, @"file 2 on the card, read raw through its own chain, is writer 2's pattern", true)
+    utils.checkGuard(@entBuf_guard, @"entBuf guard")
+    utils.checkGuard(@rawWorkBuf_guard, @"rawWorkBuf guard")
+    utils.showSubTestResults()
+    stopWorkerCogs()
+    removeFile(@writeFile0)
+    removeFile(@writeFile1)
+    removeFile(@writeFile2)
+
+PRI writeSeed(writerIdx) : seed
+' The pattern position writer writerIdx's file begins at: far enough from the others' that no sector's
+' pattern repeats another file's.
+'
+' @param writerIdx - 0 to NUM_WORKER_COGS - 1
+' @returns seed - Its first position
+
+    seed := (writerIdx + 1) * $2000
+
+PRI rawPatternMatches(pName83, nBytes, seed) : bMatch | status, sector, ofs, firstClus, sectorIdx, got
+' Read a root file's bytes raw, through the file's own FAT chain (isp_rt_filemap), and compare each
+' sector with the run's nonce pattern from seed. The driver's own reads are not used, so this says
+' what the card holds.
+'
+' @param pName83 - The 11 stored name bytes
+' @param nBytes - The file's size, a whole number of sectors
+' @param seed - The pattern position the file begins at
+' @returns bMatch - TRUE when the entry is found with that size and every sector matches
+' @local status - A step's status
+' @local sector - The entry's sector
+' @local ofs - The entry's offset in it
+' @local firstClus - The file's first cluster
+' @local sectorIdx - The sector being compared
+' @local got - Bytes the raw read returned
+
+    bMatch := false
+    if map.loadVolume() == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+        if status == sd.SUCCESS
+            status := map.readEntry(sector, ofs, @entBuf)
+        if status == sd.SUCCESS AND map.entrySize(@entBuf) == nBytes
+            firstClus := map.entryCluster(@entBuf)
+            bMatch := true
+            repeat sectorIdx from 0 to nBytes / sd.SECTOR_SIZE - 1
+                bytefill(@rawWorkBuf, 0, sd.SECTOR_SIZE)
+                got, status := map.readFileBytes(firstClus, sectorIdx * sd.SECTOR_SIZE, @rawWorkBuf, sd.SECTOR_SIZE)
+                if got <> sd.SECTOR_SIZE                ' its own if: OR would verify the buffer after a short read and print a spurious note
+                    bMatch := false
+                    quit
+                ifnot utils.verifyBufferNonce(@rawWorkBuf, sd.SECTOR_SIZE, seed + sectorIdx * sd.SECTOR_SIZE)
+                    bMatch := false
+                    quit
+
+' ═══════════════════════════════════════════════════════════════════════════
+' ONE FILE SHARED BETWEEN COGS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI runSharedFileTests() : bOk
+' Two tests of one file used by more than one cog: a reader on another cog sees what the writer has
+' published and nothing else, and while one cog holds the file open for writing no other cog may
+' open it for writing or delete it. Each starts and ends with a mounted volume and every caller stopped.
+'
+' @returns bOk - FALSE when a mount between the tests failed (a scored setup failure)
+
+    runReaderSeesPublished()
+    ifnot endQueueTest()
+        return false
+    runWriterIsExclusive()
+    bOk := endQueueTest()
+
+PRI runReaderSeesPublished() | hW, hR, written1, written2, bSetup, sizeBefore, readBefore, syncStatus, sizeSynced, readSynced, bSyncedBytes, sizeUnsynced, readAtEnd, closeW, sizeClosed, readClosed, bClosedBytes, closeR, deleteStatus
+' This cog writes MCXC.TXT; a helper cog opened it for reading at once. A reader sees the size and the bytes the writer has
+' published (syncHandle(), the close) and nothing else: before the first sync its size is 0 and a read
+' returns nothing; after the sync it holds the first XC_FIRST_BYTES bytes of the writer's pattern; a
+' second write left unsynced does not show; the close publishes it and the reader's next read returns
+' it. The pattern is the run's nonce pattern from XC_SEED, so a stale file's bytes cannot pass.
+'
+' @local hW - The writer's handle
+' @local hR - The reader's handle, opened on the helper cog
+' @local written1 - The first write's count
+' @local written2 - The unsynced write's count
+' @local bSetup - The file was created, written, and the helper opened it
+' @local sizeBefore - The reader's size before any sync
+' @local readBefore - Its read then
+' @local syncStatus - syncHandle()'s status
+' @local sizeSynced - The reader's size after it
+' @local readSynced - Its read of the published bytes
+' @local bSyncedBytes - Those bytes are the pattern
+' @local sizeUnsynced - The reader's size after an unsynced write
+' @local readAtEnd - Its read at the end of what is published
+' @local closeW - The writer's close
+' @local sizeClosed - The reader's size after it
+' @local readClosed - Its read of the rest
+' @local bClosedBytes - Those bytes are the pattern
+' @local closeR - The reader's close
+' @local deleteStatus - The file's delete
+
+    utils.initGuard(@xc_wbuf_guard)
+    utils.initGuard(@xc_rbuf_guard)
+    sd.deleteFile(@xcFile)
+    startActors(1)
+    utils.fillBufferWithNonce(@xc_wbuf, XC_FIRST_BYTES + XC_MORE_BYTES, XC_SEED)
+    hW := sd.createFileNew(@xcFile)
+    written1 := (hW >= 0) ? sd.writeHandle(hW, @xc_wbuf, XC_FIRST_BYTES) : hW
+    hR := callCog(0, ACT_OPEN_READ, @xcFile, 0, 0)
+    bSetup := hW >= 0 AND written1 == XC_FIRST_BYTES AND hR >= 0 AND hR <> NO_RESULT
+    sizeBefore := callCog(0, ACT_SIZE, hR, 0, 0)
+    readBefore := callCog(0, ACT_READ_BYTES, hR, @xc_rbuf, XC_FIRST_BYTES)
+    syncStatus := sd.syncHandle(hW)
+    sizeSynced := callCog(0, ACT_SIZE, hR, 0, 0)
+    bytefill(@xc_rbuf, 0, XC_FIRST_BYTES + XC_MORE_BYTES)
+    readSynced := callCog(0, ACT_READ_BYTES, hR, @xc_rbuf, XC_FIRST_BYTES)
+    bSyncedBytes := false
+    if readSynced == XC_FIRST_BYTES                     ' its own if: AND would verify the buffer after a failed read and print a spurious note
+        bSyncedBytes := utils.verifyBufferNonce(@xc_rbuf, XC_FIRST_BYTES, XC_SEED)
+    written2 := sd.writeHandle(hW, @xc_wbuf + XC_FIRST_BYTES, XC_MORE_BYTES)
+    sizeUnsynced := callCog(0, ACT_SIZE, hR, 0, 0)
+    readAtEnd := callCog(0, ACT_READ_BYTES, hR, @xc_rbuf, XC_MORE_BYTES)
+    closeW := sd.closeFileHandle(hW)
+    sizeClosed := callCog(0, ACT_SIZE, hR, 0, 0)
+    bytefill(@xc_rbuf, 0, XC_FIRST_BYTES + XC_MORE_BYTES)
+    readClosed := callCog(0, ACT_READ_BYTES, hR, @xc_rbuf, XC_MORE_BYTES)
+    bClosedBytes := false
+    if readClosed == XC_MORE_BYTES
+        bClosedBytes := utils.verifyBufferNonce(@xc_rbuf, XC_MORE_BYTES, XC_SEED + XC_FIRST_BYTES)
+    closeR := callCog(0, ACT_CLOSE, hR, 0, 0)
+    deleteStatus := sd.deleteFile(@xcFile)
+    utils.startTest(@"A reader on another cog sees what the writer has published, and nothing else")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(bSetup, @"STAGING: the writer created and wrote the file, and the other cog opened it", true)
+    utils.evaluateSubBool(sizeBefore == 0 AND readBefore == 0, @"before any sync the reader's size is 0 and its read returns nothing", true)
+    utils.evaluateSubBool(syncStatus == sd.SUCCESS AND sizeSynced == XC_FIRST_BYTES, @"after syncHandle() the reader's size is the bytes the writer published", true)
+    utils.evaluateSubBool(bSyncedBytes, @"the reader's bytes are the writer's pattern", true)
+    utils.evaluateSubBool(written2 == XC_MORE_BYTES AND sizeUnsynced == XC_FIRST_BYTES AND readAtEnd == 0, @"a second write left unsynced does not show: the size stays and a read at the end returns nothing", true)
+    utils.evaluateSubBool(closeW == sd.SUCCESS AND sizeClosed == XC_FIRST_BYTES + XC_MORE_BYTES, @"after the writer's close the reader's size includes the second write", true)
+    utils.evaluateSubBool(bClosedBytes, @"the reader's next bytes are the writer's pattern", true)
+    utils.evaluateSubBool(closeR == sd.SUCCESS AND deleteStatus == sd.SUCCESS, @"the reader's close and the file's delete succeed", true)
+    utils.checkGuard(@xc_wbuf_guard, @"xc_wbuf guard")
+    utils.checkGuard(@xc_rbuf_guard, @"xc_rbuf guard")
+    utils.showSubTestResults()
+
+PRI runWriterIsExclusive() | hW, written, bSetup, sizeOther, secondWriter, deleteOther, closeW, sizeClosed, thirdWriter, closeThird, deleteStatus
+' This cog holds MCXC.TXT open for writing. A handle is a token any cog may use: another cog's
+' fileSizeHandle() of the writer's handle sees the bytes written. While the writer is open, another
+' cog's openFileWrite() of the file returns E_FILE_ALREADY_OPEN and its deleteFile() returns
+' E_FILE_OPEN. Once the writer has closed, another cog's use of the closed handle returns
+' E_INVALID_HANDLE, and that cog may open the file for writing.
+'
+' @local hW - The writer's handle
+' @local written - Its write's count
+' @local bSetup - The file was created and written
+' @local sizeOther - Another cog's fileSizeHandle() of the writer's handle
+' @local secondWriter - Another cog's openFileWrite()
+' @local deleteOther - Another cog's deleteFile()
+' @local closeW - The writer's close
+' @local sizeClosed - Another cog's fileSizeHandle() of the closed handle
+' @local thirdWriter - Another cog's openFileWrite() after the close
+' @local closeThird - Its close
+' @local deleteStatus - The file's delete
+
+    sd.deleteFile(@xcFile)
+    startActors(1)
+    utils.initGuard(@xc_wbuf_guard)
+    utils.fillBufferWithNonce(@xc_wbuf, XC_FIRST_BYTES, XC_SEED)
+    hW := sd.createFileNew(@xcFile)
+    written := (hW >= 0) ? sd.writeHandle(hW, @xc_wbuf, XC_FIRST_BYTES) : hW
+    bSetup := hW >= 0 AND written == XC_FIRST_BYTES
+    sizeOther := callCog(0, ACT_SIZE, hW, 0, 0)
+    secondWriter := callCog(0, ACT_OPEN_WRITE, @xcFile, 0, 0)
+    deleteOther := callCog(0, ACT_DELETE, @xcFile, 0, 0)
+    closeW := sd.closeFileHandle(hW)
+    sizeClosed := callCog(0, ACT_SIZE, hW, 0, 0)
+    thirdWriter := callCog(0, ACT_OPEN_WRITE, @xcFile, 0, 0)
+    closeThird := (thirdWriter >= 0 AND thirdWriter <> NO_RESULT) ? callCog(0, ACT_CLOSE, thirdWriter, 0, 0) : thirdWriter
+    deleteStatus := sd.deleteFile(@xcFile)
+    utils.startTest(@"While one cog holds a file open for writing, another cog's second writer and delete are refused")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(bSetup, @"STAGING: the writer created and wrote the file", true)
+    utils.evaluateSubValue(sizeOther, @"another cog's fileSizeHandle() of the writer's handle sees the bytes written", XC_FIRST_BYTES)
+    utils.evaluateSubValue(secondWriter, @"another cog's openFileWrite() of the file", sd.E_FILE_ALREADY_OPEN)
+    utils.evaluateSubValue(deleteOther, @"another cog's deleteFile() of the file", sd.E_FILE_OPEN)
+    utils.evaluateSubBool(closeW == sd.SUCCESS AND sizeClosed == sd.E_INVALID_HANDLE, @"after the writer's close another cog's use of the closed handle is refused E_INVALID_HANDLE", true)
+    utils.evaluateSubBool(thirdWriter >= 0 AND thirdWriter <> NO_RESULT AND closeThird == sd.SUCCESS AND deleteStatus == sd.SUCCESS, @"after the close another cog opens the file for writing and closes it, and the file deletes", true)
+    utils.checkGuard(@xc_wbuf_guard, @"xc_wbuf guard")
+    utils.showSubTestResults()
+
+PRI callCog(idx, cmd, p0, p1, p2) : callResult
+' Post an action to caller idx with its arguments and wait for its answer, at most WAIT_CALL_MS.
+'
+' @param idx - The caller
+' @param cmd - The action
+' @param p0 - Its first argument
+' @param p1 - Its second
+' @param p2 - Its third
+' @returns callResult - What the call returned, or NO_RESULT when it did not return in time
+
+    act_p1[idx] := p1
+    act_p2[idx] := p2
+    postGated(idx, cmd, p0, 0, 0)
+    if waitDone(idx, WAIT_CALL_MS)
+        callResult := act_result[idx]
+    else
+        callResult := NO_RESULT
+
+' ═══════════════════════════════════════════════════════════════════════════
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI worker_singleton_test(worker_id) | cogResult
-    ' Worker cog: Test that start() returns the singleton cog ID
+PRI worker_singleton_test(worker_id) | cogResult, errAfter
+    ' Worker cog: Test that start() returns the singleton cog ID and leaves SUCCESS in this cog's error()
+    ' slot. Every worker calls it at the same moment, on the running driver.
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
     ' @local cogResult - Cog ID returned by sd.start()
 
     ' Wait for barrier
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
-    ' Call start() - should return same cog ID as main cog got
     cogResult := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    worker_cogid[worker_id] := cogResult
+    put(worker_id, @worker_cogid[worker_id], cogResult)
+    errAfter := sd.error()
+    put(worker_id, @worker_result[worker_id], errAfter)
 
-    if cogResult >= 0 and cogResult <= 7
-        worker_status[worker_id] := STATUS_PASS
+    if cogResult >= 0 and cogResult <= 7 and errAfter == sd.SUCCESS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
 
     ' Worker cog terminates here
 
-PRI worker_read_test(worker_id) | handle, bytesRead
+PRI worker_read_test(worker_id) | handle, bytesRead, closeStatus, errAfter
     ' Worker cog: Perform file read operations
     ' Each worker opens/reads/closes via handle API.
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
     ' @local handle - File handle from openFileRead()
     ' @local bytesRead - Number of bytes successfully read
+    ' @local closeStatus - closeFileHandle()'s status
 
     ' Wait for barrier
+    enter(worker_id)
     repeat until sync_barrier <> 0
+    put(worker_id, @worker_t0[worker_id], getct())
 
     ' Open file for reading via handle
     handle := sd.openFileRead(@testfile1)
     if handle < 0
-        ' RECORD WHY. When all three workers failed here, the transcript
-        ' could not say why: this path set STATUS_FAIL and returned without ever reading
-        ' sd.error(), so the driver's reason was discarded at the point of failure. The
-        ' resulting "status=-1" was then misread as E_TIMEOUT, because STATUS_FAIL and
-        ' E_TIMEOUT collide at -1. worker_result carries the real code now.
-        worker_result[worker_id] := sd.error()
-        utils.noteValues3(@"  Worker %u: openFileRead FAILED, handle=%d error=%d", worker_id, handle, worker_result[worker_id])
+        ' worker_result carries the driver's reason, which a bare STATUS_FAIL would lose
+        errAfter := sd.error()
+        put(worker_id, @worker_result[worker_id], errAfter)
+        utils.noteValues3(@"  Worker %u: openFileRead FAILED, handle=%d error=%d", worker_id, handle, errAfter)
         reportBusHealth(@"read worker")
-        worker_errors[worker_id]++
-        worker_status[worker_id] := STATUS_FAIL
+        countError(worker_id)
+        put(worker_id, @worker_t1[worker_id], getct())
+        publishStatus(worker_id, STATUS_FAIL)
         return
 
     bytesRead := readFileToBuffer(worker_id, handle)
-    worker_result[worker_id] := bytesRead
+    put(worker_id, @worker_result[worker_id], bytesRead)
 
-    sd.closeFileHandle(handle)
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> sd.SUCCESS
+        noteWorkerFailure(worker_id, @"closeFileHandle", closeStatus)
+    put(worker_id, @worker_t1[worker_id], getct())
 
     if bytesRead > 0 and worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
 
-PRI worker_error_slot_test(worker_id)
-    ' Worker cog: fail one operation and report what THIS cog's error slot holds.
-    ' The main cog checks its own slot is untouched, proving per-cog isolation
-    ' under write-on-exit semantics.
+PRI worker_error_slot_test(worker_id) | readStatus
+    ' Worker cog: the per-cog error() slot, in both directions. It makes a refused call and reads its
+    ' own slot, tells this cog (err_phase 1) and waits for it to make a refused call of its own
+    ' (err_phase 2), reads its slot again (its own failure, whatever the other cog's call left),
+    ' makes a succeeding call and reads the slot a third time, and tells this cog (err_phase 3).
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
+    ' @local readStatus - The refused call's return
 
     ' Wait for barrier
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
-    sd.readHandle(99, @worker_buffers[worker_id * 64], 10)   ' invalid handle
-    worker_result[worker_id] := sd.error()
+    readStatus := sd.readHandle(99, workerBuf(worker_id), 10)   ' invalid handle
+    put(worker_id, @err_w1, sd.error())
+    put(worker_id, @err_phase, 1)
+    repeat until err_phase >= 2
+    put(worker_id, @err_w2, sd.error())
+    sd.changeDirectory(@rootPath)
+    put(worker_id, @err_w3, sd.error())
+    put(worker_id, @err_phase, 3)
+    if readStatus == sd.E_INVALID_HANDLE
+        publishStatus(worker_id, STATUS_PASS)
+    else
+        publishStatus(worker_id, STATUS_FAIL)
 
-#ifdef MC_ARM_WORKER_TIMEOUT
-    ' EDGE ARM: the normal driver call above has already returned and worker_result is
-    ' already filled -- everything the main cog checks for the ORDINARY 3 sub-tests is
-    ' correct at this point. From here we deliberately do NOT set worker_status: we park,
-    ' touching no pin, no lock, and making no further driver call, until the main cog sets
-    ' edge_release_flag (which it does only AFTER waitForWorkers() has already timed out
-    ' and scored this worker). This is what makes waitForWorkers() genuinely exhaust its
-    ' 30s budget (WORKER_TIMEOUT_POLLS x 10ms) and take the "still in a driver call" reap
-    ' path -- see the CON block at the top of this file for the log lines to look for.
-    repeat until edge_release_flag <> 0
-#else
-    worker_status[worker_id] := STATUS_PASS
-#endif
+PRI worker_fault_test(worker_id) | pBuf, roundNo, got, handle, expectedLen, bFaulting, roundMax
+    ' Worker cog: the error-isolation group. Worker 0 reads fault_handle (its file's data sector fails,
+    ' sticky) FAULT_ROUNDS times: each read must return E_CRC_ERROR and leave E_CRC_ERROR in this cog's
+    ' error() slot. Worker 1 reads MCOG1.TXT FAULT_HEALTHY_ROUNDS times beside it: each read must return
+    ' the whole content and leave SUCCESS in its own slot. Each records the span of its loop.
+    '
+    ' @param worker_id - 0 for the faulting cog, 1 for the healthy one
+    ' @local pBuf - This worker's slice of worker_buffers
+    ' @local roundNo - The round
+    ' @local got - A call's return
+    ' @local handle - The handle read through
+    ' @local expectedLen - The healthy file's length
+    ' @local bFaulting - This is the faulting cog
+    ' @local roundMax - Rounds this worker makes
 
-PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
+    enter(worker_id)
+    repeat until sync_barrier <> 0
+
+    pBuf := workerBuf(worker_id)
+    expectedLen := strsize(@testContent)
+    bFaulting := worker_id == 0
+    if bFaulting
+        handle := fault_handle
+        roundMax := FAULT_ROUNDS
+    else
+        handle := sd.openFileRead(@testfile1)
+        roundMax := FAULT_HEALTHY_ROUNDS
+        if handle < 0
+            noteWorkerFailure(worker_id, @"openFileRead of the healthy file", handle)
+            publishStatus(worker_id, STATUS_FAIL)
+            return
+    put(worker_id, @fault_t0[worker_id], getct())
+    repeat roundNo from 1 to roundMax
+        if (got := sd.seekHandle(handle, 0)) <> sd.SUCCESS
+            noteWorkerFailure(worker_id, @"seekHandle to 0", got)
+        bytefill(pBuf, 0, WORKER_BUF_LEN)
+        got := sd.readHandle(handle, pBuf, expectedLen)
+        if bFaulting
+            if got <> sd.E_CRC_ERROR
+                noteWorkerFailure(worker_id, @"readHandle of the failing sector", got)
+            elseif (got := sd.error()) <> sd.E_CRC_ERROR
+                noteWorkerFailure(worker_id, @"error() after the failing read", got)
+        else
+            if got <> expectedLen
+                noteWorkerFailure(worker_id, @"readHandle count", got)
+            elseifnot strcomp(pBuf, @testContent)
+                noteWorkerFailure(worker_id, @"readHandle bytes (first byte shown)", BYTE[pBuf])
+            elseif (got := sd.error()) <> sd.SUCCESS
+                noteWorkerFailure(worker_id, @"error() after a successful read", got)
+        put(worker_id, @worker_result[worker_id], roundNo)
+    put(worker_id, @fault_t1[worker_id], getct())
+    ifnot bFaulting
+        if (got := sd.closeFileHandle(handle)) <> sd.SUCCESS
+            noteWorkerFailure(worker_id, @"closeFileHandle of the healthy file", got)
+    if worker_errors[worker_id] == 0
+        publishStatus(worker_id, STATUS_PASS)
+    else
+        publishStatus(worker_id, STATUS_FAIL)
+
+PRI worker_write_test(worker_id) | pBuf, seed, chunk, got, handle
+    ' Worker cog: create a file of its own and write WRITE_CHUNKS chunks of its own pattern into it.
+    ' The pattern is the run's nonce pattern from this worker's seed, chunk k at position seed + 64 * k.
+    ' The source buffer is overwritten with a fill byte as soon as each write returns, so a driver that
+    ' read the buffer after returning would write the fill. The span of the loop is recorded.
+    '
+    ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
+    ' @local pBuf - This worker's slice of worker_buffers
+    ' @local seed - The pattern position its file begins at
+    ' @local chunk - The chunk
+    ' @local got - A call's return
+    ' @local handle - Its file's handle
+
+    enter(worker_id)
+    repeat until sync_barrier <> 0
+
+    pBuf := workerBuf(worker_id)
+    seed := writeSeed(worker_id)
+    handle := sd.createFileNew(lookupz(worker_id : @writeFile0, @writeFile1, @writeFile2))
+    if handle < 0
+        noteWorkerFailure(worker_id, @"createFileNew of its own file", handle)
+        publishStatus(worker_id, STATUS_FAIL)
+        return
+    put(worker_id, @worker_t0[worker_id], getct())
+    repeat chunk from 0 to WRITE_CHUNKS - 1
+        utils.fillBufferWithNonce(pBuf, WORKER_BUF_LEN, seed + chunk * WORKER_BUF_LEN)
+        if (got := sd.writeHandle(handle, pBuf, WORKER_BUF_LEN)) <> WORKER_BUF_LEN
+            noteWorkerFailure(worker_id, @"writeHandle count", got)
+        bytefill(pBuf, $EE, WORKER_BUF_LEN)
+        put(worker_id, @worker_result[worker_id], chunk + 1)
+    put(worker_id, @worker_t1[worker_id], getct())
+    if (got := sd.closeFileHandle(handle)) <> sd.SUCCESS
+        noteWorkerFailure(worker_id, @"closeFileHandle of its own file", got)
+    if worker_errors[worker_id] == 0
+        publishStatus(worker_id, STATUS_PASS)
+    else
+        publishStatus(worker_id, STATUS_FAIL)
+
+PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen, pBuf, closeStatus
     ' Worker cog: Rapid open/read/close cycles
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
@@ -1031,10 +1465,15 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
     ' @local handle - File handle from openFileRead()
     ' @local bytesRead - Number of bytes returned by readHandle()
     ' @local expectedLen - Expected file content length from strsize()
+    ' @local pBuf - This worker's slice of worker_buffers
+    ' @local closeStatus - closeFileHandle()'s status
 
     ' Wait for barrier
+    enter(worker_id)
     repeat until sync_barrier <> 0
+    put(worker_id, @worker_t0[worker_id], getct())
 
+    pBuf := workerBuf(worker_id)
     expectedLen := strsize(@testContent)
 
     repeat iter from 1 to ITERATIONS
@@ -1046,37 +1485,43 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
             if worker_errors[worker_id] == 0
                 utils.noteValues4(@"  Stress worker %u iter %u: openFileRead FAILED, handle=%d error=%d", worker_id, iter, handle, sd.error())
                 reportBusHealth(@"stress worker")
-            worker_errors[worker_id]++
+            countError(worker_id)
         else
             ' Read into worker's dedicated buffer (NOT stack!), cleared first so a read that
             ' returns nothing cannot leave an earlier iteration's bytes to compare
-            bytefill(@worker_buffers[worker_id * 64], 0, 64)
-            bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], expectedLen)
+            bytefill(pBuf, 0, WORKER_BUF_LEN)
+            bytesRead := sd.readHandle(handle, pBuf, expectedLen)
             if bytesRead <> expectedLen
                 if worker_errors[worker_id] == 0
                     utils.noteValues5(@"  Stress worker %u iter %u: readHandle returned %d of %u error=%d", worker_id, iter, bytesRead, expectedLen, sd.error())
                     reportBusHealth(@"stress worker")
-                worker_errors[worker_id]++
-            elseifnot strcomp(@worker_buffers[worker_id * 64], @testContent)
+                countError(worker_id)
+            elseifnot strcomp(pBuf, @testContent)
                 if worker_errors[worker_id] == 0
                     utils.noteValues2(@"  Stress worker %u iter %u: bytes read differ from the content written", worker_id, iter)
-                worker_errors[worker_id]++
+                countError(worker_id)
 
             ' Close file
-            sd.closeFileHandle(handle)
+            closeStatus := sd.closeFileHandle(handle)
+            if closeStatus <> sd.SUCCESS
+                if worker_errors[worker_id] == 0
+                    utils.noteValues3(@"  Stress worker %u iter %u: closeFileHandle returned %d", worker_id, iter, closeStatus)
+                countError(worker_id)
 
-        worker_result[worker_id] := iter
+        put(worker_id, @worker_result[worker_id], iter)
 
+    put(worker_id, @worker_t1[worker_id], getct())
     if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
 
 PRI worker_result_test(worker_id) | handle, iter, expectedLen, pos, got, pBuf
     ' Worker cog: RESULT_ITERATIONS rounds on this worker's own file. Every answer is compared
     ' with this worker's own value: its file's length, a position only this worker seeks to,
     ' and the bytes read back, which begin with this worker's digit. The handle is checked by
-    ' the same answers: a handle that names another worker's file has another length.
+    ' the same answers: a handle that names another worker's file has another length. The handle
+    ' is published once it is open, and the rounds begin when every worker's is.
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
     ' @local handle - This worker's handle on its own file
@@ -1084,18 +1529,22 @@ PRI worker_result_test(worker_id) | handle, iter, expectedLen, pos, got, pBuf
     ' @local expectedLen - Length of this worker's file
     ' @local pos - The position this worker seeks to: its own index plus one
     ' @local got - The answer under test
-    ' @local pBuf - This worker's 64-byte slice of worker_buffers
+    ' @local pBuf - This worker's slice of worker_buffers
 
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
     expectedLen := resultFileLength(worker_id)
     pos := worker_id + 1
-    pBuf := @worker_buffers[worker_id * 64]
+    pBuf := workerBuf(worker_id)
     handle := sd.openFileRead(lookupz(worker_id : @resFile0, @resFile1, @resFile2))
     if handle < 0
         noteWorkerFailure(worker_id, @"openFileRead of its own file", handle)
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
         return
+    put(worker_id, @worker_handle[worker_id], handle)
+    ifnot waitHandlesPublished()
+        noteWorkerFailure(worker_id, @"the other workers' handles never appeared (workers whose handle is open)", group_size)
 
     repeat iter from 1 to RESULT_ITERATIONS
         if (got := sd.fileSizeHandle(handle)) <> expectedLen
@@ -1106,27 +1555,46 @@ PRI worker_result_test(worker_id) | handle, iter, expectedLen, pos, got, pBuf
             noteWorkerFailure(worker_id, @"tellHandle", got)
         if (got := sd.seekHandle(handle, 0)) <> sd.SUCCESS
             noteWorkerFailure(worker_id, @"seekHandle to 0", got)
-        bytefill(pBuf, 0, 64)
-        if (got := sd.readHandle(handle, pBuf, 64)) <> expectedLen
+        bytefill(pBuf, 0, WORKER_BUF_LEN)
+        if (got := sd.readHandle(handle, pBuf, WORKER_BUF_LEN)) <> expectedLen
             noteWorkerFailure(worker_id, @"readHandle count", got)
         elseif BYTE[pBuf] <> "0" + worker_id or BYTE[pBuf][expectedLen - 1] <> "x" or BYTE[pBuf][expectedLen] <> 0
             noteWorkerFailure(worker_id, @"readHandle bytes (first byte shown)", BYTE[pBuf])
-        worker_result[worker_id] := iter
+        put(worker_id, @worker_result[worker_id], iter)
 
     if (got := sd.closeFileHandle(handle)) <> sd.SUCCESS
         noteWorkerFailure(worker_id, @"closeFileHandle", got)
     if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
 
-PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fileIdx, pName, pPath, pDir, fh, listStatus
+PRI waitHandlesPublished() : bOk | t0, idx
+    ' Wait, at most WAIT_CALL_MS, until every worker of the running group has published an open handle.
+    '
+    ' @returns bOk - TRUE when they all had
+    ' @local t0 - GETCT() at the start
+    ' @local idx - Worker
+
+    t0 := getct()
+    repeat
+        bOk := true
+        repeat idx from 0 to group_size - 1
+            if worker_handle[idx] == NO_RESULT
+                bOk := false
+        if bOk
+            return
+        if (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
+            return false
+
+PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fileIdx, pName, pPath, pDir, fh, listStatus, got
     ' Worker cog: ENUM_PASSES listings of this worker's own directory, opening every file it
     ' is handed. Each entry is checked as it arrives: the attribute byte behind the pointer is
     ' the one attributes() reports, the name is "." or ".." (a directory) or one of this
     ' directory's files, with that file's size, and the open of that file by its path
     ' succeeds and leaves fileName() naming it. Each listing returns ENUM_ENTRIES entries
-    ' and ends with E_FILE_NOT_FOUND.
+    ' and ends with E_FILE_NOT_FOUND. Worker 0 holds each entry, after the listing call and before it
+    ' reads fileName(), until the other worker's next open has completed.
     '
     ' @param worker_id - Worker cog identifier (0 to ENUM_WORKERS-1)
     ' @local pass - Listing number
@@ -1141,13 +1609,20 @@ PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fil
     ' @local pDir - This worker's directory
     ' @local fh - Handle of the opened file
     ' @local listStatus - ERROR() after the listing's last call
+    ' @local got - A call's return
 
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
     pDir := lookupz(worker_id : @enumDirA, @enumDirB)
     pName := @enum_name[worker_id * 16]
     pPath := @enum_path[worker_id * 32]
-    repeat pass from 1 to ENUM_PASSES
+    pass := 0
+    repeat
+        pass++
+        ' Worker 1 goes on listing, past its own ENUM_PASSES, until worker 0 has finished its holds
+        if pass > ENUM_PASSES and (worker_id == 0 or worker_status[0] <> STATUS_RUNNING)
+            quit
         dirHandle := sd.openDirectory(pDir)
         if dirHandle < 0
             noteWorkerFailure(worker_id, @"openDirectory of its own directory", dirHandle)
@@ -1159,6 +1634,8 @@ PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fil
                 listStatus := sd.error()
                 quit
             seen++
+            if worker_id == 0
+                holdForOtherOpen(worker_id, pass)
             bytemove(pName, sd.fileName(), 13)
             attr := sd.attributes()
             size := sd.fileSize()
@@ -1176,48 +1653,70 @@ PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fil
             else
                 buildPath(pPath, pDir, pName)
                 fh := sd.openFileRead(pPath)
+                put(worker_id, @enum_opens[worker_id], enum_opens[worker_id] + 1)
                 if fh < 0
                     noteWorkerFailure(worker_id, @"openFileRead of a listed file", fh)
                 else
                     ifnot strcomp(sd.fileName(), pName)
                         noteWorkerFailure(worker_id, @"fileName() after the open is not the file opened (entry number)", seen)
-                    sd.closeFileHandle(fh)
+                    if (got := sd.closeFileHandle(fh)) <> sd.SUCCESS
+                        noteWorkerFailure(worker_id, @"closeFileHandle of a listed file", got)
         if listStatus <> sd.E_FILE_NOT_FOUND
             noteWorkerFailure(worker_id, @"listing did not end with E_FILE_NOT_FOUND", listStatus)
         if seen <> ENUM_ENTRIES
             noteWorkerFailure(worker_id, @"entries in one listing", seen)
-        sd.closeDirectoryHandle(dirHandle)
-        worker_result[worker_id] := pass
+        if (got := sd.closeDirectoryHandle(dirHandle)) <> sd.SUCCESS
+            noteWorkerFailure(worker_id, @"closeDirectoryHandle", got)
+        put(worker_id, @worker_result[worker_id], pass)
 
+    if worker_id == 0 and (enum_holds[0] == 0 or enum_holds[1] == 0)
+        noteWorkerFailure(worker_id, @"STAGING: no hold ended by the other cog's open completing in one half of the listings (holds in the first half)", enum_holds[0])
     if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
+        publishStatus(worker_id, STATUS_FAIL)
 
-PRI worker_mount_race(worker_id) | deadline, pQueue, bSeen
-    ' Worker cog: wait until the suite cog's mount() is on the driver's worker (the worker is
-    ' serving the suite cog's CMD_MOUNT, and the volume is not mounted until that command
-    ' ends), then call mount() itself. worker_errors counts 1 when that moment was never seen,
-    ' so the staging is judged.
+PRI holdForOtherOpen(worker_id, pass) | otherIdx, snap, t0
+    ' Hold the entry this worker was just handed until the other worker's next open has completed, at
+    ' most ENUM_HOLD_MS, or until the other worker has finished: the other cog's open then falls between
+    ' this cog's listing call and its reads of the entry. enum_holds counts the holds the other cog's
+    ' open ended.
+    '
+    ' @param worker_id - The holding worker
+    ' @local otherIdx - The other worker
+    ' @local snap - The other worker's open count when the hold began
+    ' @local t0 - GETCT() when the hold began
+
+    otherIdx := 1 - worker_id
+    snap := enum_opens[otherIdx]
+    t0 := getct()
+    repeat while enum_opens[otherIdx] == snap and worker_status[otherIdx] == STATUS_RUNNING
+        if (getct() - t0) >= clkfreq / 1000 * ENUM_HOLD_MS
+            return
+    if enum_opens[otherIdx] <> snap
+        put(worker_id, @enum_holds[(pass > ENUM_PASSES / 2) ? 1 : 0], enum_holds[(pass > ENUM_PASSES / 2) ? 1 : 0] + 1)
+
+PRI worker_mount_race(worker_id) | deadline, mountStatus
+    ' Worker cog: wait until the suite cog says its openFileRead() has returned (mount_gate, set by the
+    ' suite after its handle is open), then call mount() itself, on a volume that is mounted with that
+    ' handle open. worker_errors counts 1 when the gate never opened, so the staging is judged; the
+    ' order is fixed by state, not by polling for a command in service.
     '
     ' @param worker_id - Worker cog identifier (always 0 for this group)
     ' @local deadline - GETMS() value after which the wait gives up
-    ' @local pQueue - Address of the worker's queue block (workerQueue()): serving_cog at
-    '                 long 2, serving_cmd at long 3
-    ' @local bSeen - TRUE once the suite cog's CMD_MOUNT was seen in service
 
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
-    pQueue := queueBlock()
     deadline := GETMS() + 2000
-    repeat until bSeen or GETMS() - deadline > 0
-        bSeen := LONG[pQueue][3] == sd.CMD_MOUNT and LONG[pQueue][2] == utils.COG_SUITE
-    ifnot bSeen
-        worker_errors[worker_id] := 1
-    worker_result[worker_id] := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    worker_status[worker_id] := STATUS_PASS
+    repeat until mount_gate <> 0 or GETMS() - deadline > 0
+    if mount_gate == 0
+        put(worker_id, @worker_errors[worker_id], 1)
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    put(worker_id, @worker_result[worker_id], mountStatus)
+    publishStatus(worker_id, STATUS_PASS)
 
-PRI worker_stop_race_test(worker_id) | status
+PRI worker_stop_race_test(worker_id) | status, bRefused
     ' Worker cog: call the driver in a loop until the suite cog says stop() has returned, then
     ' make one more call and keep its status. Any call will do; fileSizeHandle(-1) needs no
     ' handle and touches no card: E_INVALID_HANDLE while a volume is mounted, E_NOT_MOUNTED
@@ -1226,52 +1725,137 @@ PRI worker_stop_race_test(worker_id) | status
     ' @param worker_id - Worker cog identifier (always 0 for this group)
     ' @local status - The last call's status
 
+    enter(worker_id)
     repeat until sync_barrier <> 0
 
     repeat until stop_released <> 0
         status := sd.fileSizeHandle(-1)
         if status <> sd.E_INVALID_HANDLE and status <> sd.E_NOT_MOUNTED
             noteWorkerFailure(worker_id, @"fileSizeHandle(-1) in the loop", status)
-        worker_result[worker_id]++
-    worker_last_status := sd.fileSizeHandle(-1)
+        elseif status == sd.E_NOT_MOUNTED
+            bRefused := true                            ' calls queued after the stop are refused...
+        elseif bRefused
+            noteWorkerFailure(worker_id, @"a call answered after the driver had refused one (E_NOT_MOUNTED)", status)   ' ...and none is answered after a refusal
+        put(worker_id, @worker_result[worker_id], worker_result[worker_id] + 1)
+    put(worker_id, @worker_last_status, sd.fileSizeHandle(-1))
     if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
+        publishStatus(worker_id, STATUS_PASS)
     else
-        worker_status[worker_id] := STATUS_FAIL
-
-#ifdef MC_ARM_STACK_OVERRUN
-PRI worker_stack_overrun_test(worker_id) | pGuard
-    ' Worker cog: overrun its own stack by EXACTLY ONE LONG -- the guard long that follows
-    ' it -- then return normally. The guard violation is scored by reportWorkerStacks() in
-    ' go(), not here, so this worker reports STATUS_PASS: the point being tested is that the
-    ' GUARD catches what this worker's own status word does not.
-    '
-    ' *** WHY AN EXACT WRITE AND NOT A RECURSION. *** Recursing 17 deep on an assumed frame
-    ' size (a LOWER BOUND of 8 longs/call) would end 7 longs past the guard at that bound; at
-    ' any larger true frame it runs on through worker_buffers, its guard and launched_cogs,
-    ' into the suite's own state. Measured: the observer goes silent and no guard line ever
-    ' prints, so the arm corrupts the instrument meant to score it. The guard detects
-    ' one changed long as surely as a hundred, so the overrun is the one long it watches.
-    ' Nothing outside this worker's own stride is touched.
-    '
-    ' @param worker_id - Worker cog identifier (always NUM_WORKER_COGS-1 for this arm)
-    ' @local pGuard - Address of this worker's guard long: the long right after its stack
-
-    ' Wait for barrier
-    repeat until sync_barrier <> 0
-
-    ' Worked out here and not through utils.workerStack(), which is for the launching cog's launch
-    ' and would leave a stack base handed out for no launch.
-    pGuard := @worker_stacks + (worker_id * (STACK_SIZE + 1) + STACK_SIZE) * 4
-    LONG[pGuard] := !LONG[pGuard]                                               ' the first long past the stack, and only that one
-    worker_result[worker_id] := pGuard
-    worker_status[worker_id] := STATUS_PASS
-#endif
+        publishStatus(worker_id, STATUS_FAIL)
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
+
+PRI workerBuf(idx) : pBuf
+    ' The start of worker idx's slice of worker_buffers: WORKER_BUF_LEN bytes, then a guard zone of
+    ' its own.
+    '
+    ' @param idx - Worker cog identifier (0 to NUM_WORKER_COGS-1)
+    ' @returns pBuf - The slice
+
+    pBuf := @worker_buffers + idx * WORKER_BUF_STRIDE
+
+PRI workerGuard(idx) : pGuard
+    ' The guard zone that follows worker idx's slice.
+    '
+    ' @param idx - Worker cog identifier
+    ' @returns pGuard - The zone
+
+    pGuard := workerBuf(idx) + WORKER_BUF_LEN
+
+PRI launchWorkers(kind, count) | idx
+    ' Reset every worker's slots, then launch workers 0 to count-1 on their mapped helper cogs running
+    ' what kind names, behind cogFreeForLaunch(). Workers from count on are parked. A worker the last
+    ' group gave up on is waited for first (bounded), so what it writes lands before the slots are reset.
+    ' A refused launch leaves launched_cogs[idx] at -1, so stopWorkerCogs() never stops a cog this suite
+    ' did not start, and sets the worker's status to STATUS_FAIL, so the group's verdicts fail by name.
+    ' The workers wait at sync_barrier; the caller releases them.
+    '
+    ' @param kind - WK_SINGLETON, WK_READ, WK_STRESS, WK_RESULTS, WK_ENUM, WK_MOUNT_RACE, WK_STOP_RACE, WK_ERROR_SLOT, WK_FAULT or WK_WRITE
+    ' @param count - Workers to launch
+    ' @local idx - Worker index
+
+    settleLeftRunning()
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        launch_gen[idx]++                               ' every worker of an earlier launch is out of date from here on
+    sync_barrier := 0
+    group_size := count
+    longfill(@enum_opens, 0, ENUM_WORKERS)
+    longfill(@enum_holds, 0, 2)
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        worker_status[idx] := STATUS_IDLE
+        worker_result[idx] := 0
+        worker_errors[idx] := 0
+        worker_fail_op[idx] := 0
+        worker_fail_value[idx] := 0
+        worker_handle[idx] := NO_RESULT
+        worker_t0[idx] := 0
+        worker_t1[idx] := 0
+        utils.initGuard(workerGuard(idx))
+    longfill(@fault_t0, 0, 2)
+    longfill(@fault_t1, 0, 2)
+    repeat idx from 0 to count - 1
+        worker_status[idx] := STATUS_RUNNING
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
+            case kind
+                WK_SINGLETON:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_singleton_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_READ:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_read_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_STRESS:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_stress_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_RESULTS:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_result_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_ENUM:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_enum_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_MOUNT_RACE:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_mount_race(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_STOP_RACE:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_stop_race_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_ERROR_SLOT:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_error_slot_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_FAULT:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_fault_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+                WK_WRITE:
+                    launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_write_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
+        else
+            worker_status[idx] := STATUS_FAIL
+
+PRI launchGroup(kind, count)
+    ' launchWorkers(), then release the workers together, wait for them, and check every worker's
+    ' buffer guard.
+    '
+    ' @param kind - What the group runs (launchWorkers())
+    ' @param count - Workers to launch
+
+    launchWorkers(kind, count)
+    sync_barrier := 1
+    waitForWorkers()
+    checkWorkerGuards()
+
+PRI checkWorkerGuards() | idx
+    ' Check the guard zone after each worker's slice. A guard failure fails the test open now.
+
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        utils.checkGuard(workerGuard(idx), @"worker_buffers slice guard")
+
+PRI settleLeftRunning() | idx, cog
+    ' A worker a wait gave up on is still running and may still write its status, results and errors.
+    ' It is waited for, bounded, before the next group resets them, so what it writes lands in the group
+    ' it belongs to. A worker still running after the bound is left; its launch generation is then
+    ' out of date, so it writes nothing into the slots, and a launch onto its cog is refused.
+    '
+    ' @local idx - Worker index
+    ' @local cog - Its cog
+
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        cog := utils.COG_HELPER_BASE + idx
+        if left_mask & (1 << cog)
+            if waitCogStopped(cog, WAIT_STALE_MS)
+                left_mask &= !(1 << cog)
+            ' else it still runs: the generation launchWorkers() advances keeps its writes out of the slots, and a launch onto its cog is refused
 
 PRI waitForWorkers() | idx, allDone
     ' Wait for all worker cogs to complete.
@@ -1296,41 +1880,29 @@ PRI waitForWorkers() | idx, allDone
 
         waitms(10)
 
-    debug("  *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***")
+    debug("  *** waitForWorkers TIMEOUT (30s): worker cog(s) still waiting for a driver answer ***")
 
     ' *** WHY THE REAP DOES NOT STOP ANYTHING. ***
-    ' A worker still inside a driver call is never fed to cogstop. Its result would be lost
-    ' with it, and that result is what this suite exists to read. Stopping it would also
-    ' leave behind what the driver cannot give back for it: the handles it opened stay
-    ' open until the next unmount, and a command of several steps (a write and then its
-    ' close) stops part-way. It is left to finish on its own, which it always does,
-    ' because every wait under the driver's worker is bounded.
-    ' This suite simply stops waiting for it and reports what it left behind.
-    utils.noteValues6(@"  ROSTER AT TIMEOUT: %d %d %d (-1 = already reaped; status %d %d %d)", launched_cogs[0], launched_cogs[1], launched_cogs[2], worker_status[0], worker_status[1], worker_status[2])
+    ' A worker that did not report may be waiting for a driver answer, and is never fed to
+    ' cogstop. Its result would be lost with it, and that result is what this suite exists to read.
+    ' Stopping it would also leave its request to run with the buffer pointers it posted, and the
+    ' handles it opened stay open until the next unmount; a command of several steps (a write and
+    ' then its close) stops part-way. It is left to finish on its own, and the next group waits for it
+    ' to end before it reuses the slots. This suite stops waiting for it and reports what it left behind.
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        utils.noteValues3(@"  ROSTER AT TIMEOUT: worker %u cog %d status %d (-1 = already reaped)", idx, launched_cogs[idx], worker_status[idx])
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_RUNNING
             worker_status[idx] := STATUS_FAIL
-            utils.noteValues2(@"  WORKER %u cog %d still in a driver call -- left running", idx, launched_cogs[idx])
+            utils.noteValues2(@"  WORKER %u cog %d did not report -- left running", idx, launched_cogs[idx])
             ' A later launch onto this cog is refused as a consequence of this timeout, not
             ' scored again as a new finding.
             utils.noteLeftRunning(launched_cogs[idx])
+            left_mask |= 1 << (utils.COG_HELPER_BASE + idx)
             ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs()
             ' below from ever reaching a cogstop() on it too.
             launched_cogs[idx] := -1
-
-
-PRI launchedWorkerCount() : launchedCount | idx
-    ' Count the workers whose launch started a cog on their mapped helper cog.
-    '
-    ' @returns launchedCount - Workers 0 to NUM_WORKER_COGS-1 whose launched_cogs entry is
-    '                          COG_HELPER_BASE + idx; a refused launch leaves -1
-    ' @local idx - Worker index
-
-    launchedCount := 0
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        if launched_cogs[idx] == utils.COG_HELPER_BASE + idx
-            launchedCount++
 
 
 PRI stopWorkerCogs() | idx
@@ -1346,50 +1918,99 @@ PRI stopWorkerCogs() | idx
             launched_cogs[idx] := -1
 
 
-PRI launchGroup(kind, count) | idx
-    ' Launch workers 0 to count-1 on their mapped helper cogs for the per-cog results group
-    ' (kind 5) or the concurrent enumeration group (kind 6), release them together, and wait
-    ' for them. Workers from count on are parked.
+PRI workersOverlapped(count) : bOk | idx, jdx
+    ' Whether the spans the first count workers recorded (worker_t0 to worker_t1) all share an instant:
+    ' every worker began before every other had ended. Signed differences, so the counter's wrap is handled.
     '
-    ' @param kind - 5 for worker_result_test(), 6 for worker_enum_test()
-    ' @param count - Workers to launch
-    ' @local idx - Worker index
+    ' @param count - Workers to compare
+    ' @returns bOk - TRUE when every pair of spans overlaps and every worker recorded its end
+    ' @local idx - A worker
+    ' @local jdx - Another
 
-    test_phase := kind
-    sync_barrier := 0
-    utils.initGuard(@worker_buffers_guard)
-    repeat idx from 0 to NUM_WORKER_COGS - 1
-        worker_status[idx] := STATUS_IDLE
-        worker_result[idx] := 0
-        worker_errors[idx] := 0
-        worker_fail_op[idx] := 0
-        worker_fail_value[idx] := 0
+    bOk := true
     repeat idx from 0 to count - 1
-        worker_status[idx] := STATUS_RUNNING
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
-            if kind == 5
-                launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_result_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
-            else
-                launched_cogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, worker_enum_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)))
-        else
-            worker_status[idx] := STATUS_FAIL
-    sync_barrier := 1
-    waitForWorkers()
-    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
+        if worker_t1[idx] == 0
+            bOk := false
+        repeat jdx from 0 to count - 1
+            if idx <> jdx and (worker_t0[idx] - worker_t1[jdx]) >= 0
+                bOk := false
 
+PRI handlesDistinct() : bOk | idx, jdx
+    ' Whether the handles the first group_size workers published are all valid and no two are alike.
+    '
+    ' @returns bOk - TRUE when they are
+    ' @local idx - A worker
+    ' @local jdx - Another
+
+    bOk := true
+    repeat idx from 0 to group_size - 1
+        if worker_handle[idx] == NO_RESULT or worker_handle[idx] < 0
+            bOk := false
+        if idx < group_size - 1                         ' from idx + 1 to group_size - 1 counts DOWN when idx is the last
+            repeat jdx from idx + 1 to group_size - 1
+                if worker_handle[idx] == worker_handle[jdx]
+                    bOk := false
+
+PRI enter(worker_id)
+    ' A worker's first statement: take the launch generation it was started in. launchWorkers() advances
+    ' every slot's generation before it launches, so a worker of an earlier launch that is still running
+    ' (one a wait gave up on) holds an old generation and is no longer live.
+    '
+    ' @param worker_id - Worker cog identifier
+
+    worker_my_gen[worker_id] := launch_gen[worker_id]
+
+PRI live(worker_id) : bLive
+    ' Whether the worker running as worker_id belongs to the current launch of its slot.
+    '
+    ' @param worker_id - Worker cog identifier
+    ' @returns bLive - TRUE when its generation is the slot's current one
+
+    bLive := worker_my_gen[worker_id] == launch_gen[worker_id]
+
+PRI put(worker_id, pLong, value)
+    ' A worker's write to a shared long, made only while the worker is live (its launch is the slot's
+    ' current one): a worker of an earlier launch that finishes late writes nothing into a later group's
+    ' slots.
+    '
+    ' @param worker_id - Worker cog identifier
+    ' @param pLong - The long to write
+    ' @param value - What to write
+
+    if live(worker_id)
+        LONG[pLong] := value
+
+PRI countError(worker_id)
+    ' Count one wrong answer a worker was given (without its detail), while the worker is live.
+    '
+    ' @param worker_id - Worker cog identifier
+
+    if live(worker_id)
+        worker_errors[worker_id]++
+
+PRI publishStatus(worker_id, value)
+    ' Publish a worker's final status while the worker is live (see put()).
+    '
+    ' @param worker_id - Worker cog identifier
+    ' @param value - STATUS_PASS or STATUS_FAIL
+
+    if live(worker_id)
+        worker_status[worker_id] := value
 
 PRI noteWorkerFailure(worker_id, pOpName, gotValue)
     ' Count one wrong answer a worker was given, and keep the first one for the suite cog to
-    ' print. Writes shared memory only.
+    ' print. Writes shared memory only, and nothing for a worker that is not live (see put()).
     '
     ' @param worker_id - Worker cog identifier
     ' @param pOpName - Pointer to what was checked
     ' @param gotValue - What it returned
 
+    ifnot live(worker_id)
+        return
     if worker_errors[worker_id] == 0
         worker_fail_op[worker_id] := pOpName
         worker_fail_value[worker_id] := gotValue
-    worker_errors[worker_id]++
+    countError(worker_id)
 
 
 PRI showWorkerFailure(worker_id)
@@ -1474,7 +2095,7 @@ PRI writeFixture(pPath, firstByte, length) : bOk | handle, written, closed
     '
     ' @param pPath - Path of the file, from the root
     ' @param firstByte - Its first byte
-    ' @param length - Its length, 1 to 64
+    ' @param length - Its length, 1 to WORKER_BUF_LEN
     ' @returns bOk - TRUE when the file was created, written in full and closed
     ' @local handle - createFileNew() handle
     ' @local written - Bytes written
@@ -1486,9 +2107,9 @@ PRI writeFixture(pPath, firstByte, length) : bOk | handle, written, closed
     if handle < 0
         utils.noteValues2(@"    FAILED to create %s: %d", pPath, handle)
         return
-    BYTE[@worker_buffers] := firstByte
-    bytemove(@worker_buffers + 1, @fillContent, length - 1)
-    written := sd.writeHandle(handle, @worker_buffers, length)
+    BYTE[workerBuf(0)] := firstByte
+    bytemove(workerBuf(0) + 1, @fillContent, length - 1)
+    written := sd.writeHandle(handle, workerBuf(0), length)
     closed := sd.closeFileHandle(handle)
     bOk := written == length and closed == sd.SUCCESS
     ifnot bOk
@@ -1531,47 +2152,134 @@ PRI createEnumTree() : bOk | dirIdx, fileIdx, pDir
                     bOk := false
 
 
-PRI cleanupEnumTree() | dirIdx, fileIdx, pDir
+PRI cleanupEnumTree() : bOk | dirIdx, fileIdx, pDir
     ' Delete the enumeration directories and their files, where they exist.
     '
+    ' @returns bOk - TRUE when every delete succeeded or found nothing to delete
     ' @local dirIdx - 0 for MCDIRA, 1 for MCDIRB
     ' @local fileIdx - File index
     ' @local pDir - Directory name
 
+    bOk := true
     repeat dirIdx from 0 to ENUM_WORKERS - 1
         pDir := lookupz(dirIdx : @enumDirA, @enumDirB)
         repeat fileIdx from 0 to ENUM_FILES - 1
             buildPath(@enum_path, pDir, enumFileName(dirIdx, fileIdx))
-            sd.deleteFile(@enum_path)
-        sd.deleteFile(pDir)
+            bOk := deleteIfThere(@enum_path) AND bOk
+        scrubDirectory(pDir)                            ' what the list above did not name, so the directory's own delete is not refused
+        bOk := deleteIfThere(pDir) AND bOk
+
+PRI rootChainLength() : length | status
+    ' The number of clusters in the root directory's chain, read raw (isp_rt_filemap): a directory only
+    ' grows, so the free sectors a run gives back differ by what the root took.
+    '
+    ' @returns length - Clusters in the chain, or -1 when the raw reads could not tell
+    ' @local status - The reads' status
+
+    length := -1
+    if map.loadVolume() == sd.SUCCESS
+        length, _, status := map.chainWalk(map.rootCluster(), 0, 0)
+        if status <> sd.SUCCESS
+            length := -1
+
+PRI scrubDirectory(pDirPath) : nRemoved | dirHandle, pEntry, idx, nameLen, bFound, status
+    ' Remove every entry of a directory this suite makes, by name, so a leftover of an earlier run
+    ' does not leave the directory refusing its own delete. An entry is found by listing, copied, the
+    ' listing closed, and deleted by path. Bounded, so a delete that does not take cannot loop forever.
+    '
+    ' @param pDirPath - The directory's path from the root
+    ' @returns nRemoved - Entries it deleted
+    ' @local dirHandle - The listing's handle
+    ' @local pEntry - The entry pointer readDirectoryHandle() returned
+    ' @local idx - Rounds made
+    ' @local nameLen - The entry's name length
+    ' @local bFound - An entry other than "." and ".." was found
+    ' @local status - deleteFile()'s
+
+    repeat idx from 1 to 32
+        bFound := false
+        dirHandle := sd.openDirectory(pDirPath)
+        if dirHandle < 0
+            quit
+        repeat 64
+            pEntry := sd.readDirectoryHandle(dirHandle)
+            if pEntry == 0
+                quit
+            if strcomp(sd.fileName(), @".") or strcomp(sd.fileName(), @"..")
+                next
+            nameLen := strsize(sd.fileName()) <# 15
+            bytemove(@scrub_name, sd.fileName(), nameLen)
+            BYTE[@scrub_name][nameLen] := 0
+            bFound := true
+            quit
+        sd.closeDirectoryHandle(dirHandle)
+        ifnot bFound
+            quit
+        bytemove(@scrub_path, pDirPath, strsize(pDirPath))
+        BYTE[@scrub_path][strsize(pDirPath)] := "/"
+        bytemove(@scrub_path + strsize(pDirPath) + 1, @scrub_name, nameLen + 1)
+        status := sd.deleteFile(@scrub_path)
+        if status <> sd.SUCCESS
+            utils.noteValues2(@"  cleanup: deleteFile(%s) of a stray entry returned %d", @scrub_path, status)
+            quit
+        nRemoved++
+        scrub_removed++
+        utils.noteValue(@"  cleanup: removed a stray entry %s", @scrub_path)
 
 
-PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead
+PRI deleteIfThere(pPath) : bOk | status
+    ' Delete one file or directory. A name that is not there is fine; any other refusal is printed.
+    '
+    ' @param pPath - Its path
+    ' @returns bOk - TRUE when it was deleted or was not there
+    ' @local status - deleteFile()'s
+
+    status := sd.deleteFile(pPath)
+    bOk := status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND
+    ifnot bOk
+        utils.noteValues2(@"  cleanup: deleteFile(%s) returned %d", pPath, status)
+
+PRI removeFile(pPath) | status
+    ' Delete a file a test made, and count the delete when it failed for any reason but the file not
+    ' being there (the cleanup test judges the count).
+    '
+    ' @param pPath - The file's path
+    ' @local status - deleteFile()'s
+
+    status := sd.deleteFile(pPath)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        housekeeping_failures++
+        utils.noteValues2(@"  deleteFile(%s) returned %d", pPath, status)
+
+
+PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead, pBuf
     ' Read file into worker's dedicated buffer (NOT the stack!)
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
     ' @param handle - Open file handle to read from
     ' @returns bytesRead - Number of bytes actually read into buffer
     ' @local fileSize - Total file size reported by fileSizeHandle()
-    ' @local toRead - Length of the fixture content written to the file (fits the 64-byte worker buffer)
+    ' @local toRead - Length of the fixture content written to the file (fits the worker's slice)
+    ' @local pBuf - The worker's slice
 
+    pBuf := workerBuf(worker_id)
     toRead := strsize(@testContent)
     fileSize := sd.fileSizeHandle(handle)
     if fileSize <> toRead
         utils.noteValues3(@"  Worker %u: fileSizeHandle returned %d, expected %u", worker_id, fileSize, toRead)
-        worker_errors[worker_id]++
+        countError(worker_id)
 
     ' Clear the slice first: a read that returns nothing must not leave an earlier read's bytes to compare
-    bytefill(@worker_buffers[worker_id * 64], 0, 64)
-    bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], toRead)
+    bytefill(pBuf, 0, WORKER_BUF_LEN)
+    bytesRead := sd.readHandle(handle, pBuf, toRead)
 
     if bytesRead <> toRead
         utils.noteValues4(@"  Worker %u: readHandle returned %d of %u error=%d", worker_id, bytesRead, toRead, sd.error())
         reportBusHealth(@"read worker")
-        worker_errors[worker_id]++
-    elseifnot strcomp(@worker_buffers[worker_id * 64], @testContent)
+        countError(worker_id)
+    elseifnot strcomp(pBuf, @testContent)
         utils.noteValue(@"  Worker %u: bytes read differ from the content written", worker_id)
-        worker_errors[worker_id]++
+        countError(worker_id)
 
 
 PRI freeLockCount() : count | lk, idx, BYTE taken[16]
@@ -1596,7 +2304,7 @@ PRI freeLockCount() : count | lk, idx, BYTE taken[16]
 PRI mountReadCount() : reads | handle, got
     ' One cog alone: unmount, then mount, open MCOG1.TXT, read it and close it, and count the
     ' card reads that took. The two-cog mount test repeats the same sequence with a second
-    ' mount racing the first.
+    ' mount in it.
     '
     ' @returns reads - Card reads of the sequence (getTestReadCallCount()), or -1 when a step failed
     ' @local handle - The open's handle
@@ -1608,7 +2316,7 @@ PRI mountReadCount() : reads | handle, got
     if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
         handle := sd.openFileRead(@testfile1)
         if handle >= 0
-            got := sd.readHandle(handle, @worker_buffers, strsize(@testContent))
+            got := sd.readHandle(handle, workerBuf(0), strsize(@testContent))
             if sd.closeFileHandle(handle) == sd.SUCCESS and got == strsize(@testContent)
                 reads := sd.getTestReadCallCount()
 
@@ -1616,18 +2324,14 @@ PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
     ' Create the one fixture the worker cogs actually consume, then READ IT BACK on
     ' this cog alone before any worker starts.
     '
-    ' Only MCOG1.TXT is ever READ: every worker deliberately hammers the same
-    ' file (single-file contention is what the stress test measures). MCOG2.TXT
-    ' was created here for years and never touched by anyone; MCOG3.TXT's only
-    ' use is as a scratch NAME whose test deletes it before creating a directory
-    ' over it. Neither is a fixture, so neither is created -- the cleanup still
-    ' deletes all three names to clear residue from older runs.
+    ' Only MCOG1.TXT is ever READ by the worker groups: every worker deliberately hammers the same
+    ' file (single-file contention is what the stress test exercises). MCOG2.TXT and MCOG3.TXT are
+    ' names the cleanup deletes; neither is created.
     '
-    ' WHY THE READ-BACK. The first card I/O after this fixture's create/write/close is
-    ' the first worker-test open. A single-cog read-back here separates two
-    ' hypotheses for a failure there: if THIS read fails, no concurrency is involved; if
-    ' it passes and the worker test still fails, the fault needs concurrent callers.
-    ' Either way, a fixture the suite never verified is not a precondition.
+    ' A single-cog read-back here separates two hypotheses for a failure in the first worker test:
+    ' if THIS read fails, no concurrency is involved; if it passes and the worker test still
+    ' fails, the fault needs concurrent callers. Either way, a fixture the suite never verified is
+    ' not a precondition.
     '
     ' @returns bOk - TRUE only when the file was created, fully written, closed, and
     '                read back intact on this cog
@@ -1641,8 +2345,6 @@ PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
 
     bOk := false
     sd.deleteFile(@testfile1)
-    sd.deleteFile(@testfile2)
-    sd.deleteFile(@testfile3)
 
     contentLen := strsize(@testContent)
     handle := sd.createFileNew(@testfile1)
@@ -1662,10 +2364,10 @@ PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
                 utils.noteValues2(@"    READ-BACK (suite cog alone) FAILED: openFileRead=%d error=%d", handle, sd.error())
                 reportBusHealth(@"fixture read-back")
             else
-                bytefill(@worker_buffers, 0, 64)
-                got := sd.readHandle(handle, @worker_buffers, contentLen)
+                bytefill(workerBuf(0), 0, WORKER_BUF_LEN)
+                got := sd.readHandle(handle, workerBuf(0), contentLen)
                 closed := sd.closeFileHandle(handle)
-                bOk := (got == contentLen) and strcomp(@worker_buffers, @testContent) and closed >= 0
+                bOk := (got == contentLen) and strcomp(workerBuf(0), @testContent) and closed >= 0
                 utils.noteValues4(@"    READ-BACK (suite cog alone): read=%d of %u content=%s close=%d", got, contentLen, bOk ? @"match" : @"MISMATCH or short", closed)
                 ifnot bOk
                     reportBusHealth(@"fixture read-back")
@@ -1684,7 +2386,7 @@ PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num, lastR1,
 
     result_code, r1_resp, data_resp, sector_num := sd.getWriteDiag()
     ' The R1 the last command acted on. A -3 (E_BAD_RESPONSE) is a refused R1, and no counter
-    ' records it: a stress failure can carry -3 with every counter at 0.
+    ' records it: a failure can carry -3 with every counter at 0.
     ' A $0F / $F0 here is a clean $00 read four bits out of step -- the misframed-bus signature
     ' the short-clock test produces on purpose.
     lastR1, lastOp := sd.getCmdLastR1()
@@ -1693,16 +2395,24 @@ PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num, lastR1,
     utils.noteValues6(@"    BUS HEALTH, MOST RECENT ON BUS: lastWrite=%d r1=%b dataResp=%b sector=%u writeRefused=%u busyTimedOut=%u", result_code, r1_resp, data_resp, sector_num, sd.debugGetWriteRefusedCount(), sd.debugGetLastBusyTimedOut())
 
 
-PRI cleanupTestFiles()
-    ' Remove test files
+PRI cleanupTestFiles() : bOk
+    ' Remove every file and directory the suite can leave: a name that is not there is fine, any other
+    ' refusal is printed and fails the result.
+    '
+    ' @returns bOk - TRUE when every delete succeeded or found nothing to delete
 
-    sd.deleteFile(@testfile1)
-    sd.deleteFile(@testfile2)
-    sd.deleteFile(@testfile3)
-    sd.deleteFile(@resFile0)
-    sd.deleteFile(@resFile1)
-    sd.deleteFile(@resFile2)
-    cleanupEnumTree()
+    bOk := deleteIfThere(@testfile1)
+    bOk := deleteIfThere(@testfile2) AND bOk
+    bOk := deleteIfThere(@testfile3) AND bOk
+    bOk := deleteIfThere(@resFile0) AND bOk
+    bOk := deleteIfThere(@resFile1) AND bOk
+    bOk := deleteIfThere(@resFile2) AND bOk
+    bOk := deleteIfThere(@failFile) AND bOk
+    bOk := deleteIfThere(@writeFile0) AND bOk
+    bOk := deleteIfThere(@writeFile1) AND bOk
+    bOk := deleteIfThere(@writeFile2) AND bOk
+    bOk := deleteIfThere(@xcFile) AND bOk
+    bOk := cleanupEnumTree() AND bOk
     debug[utils.CH_TRACE]("  Test files cleaned up")
 
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -1720,45 +2430,41 @@ PRI runQueueTests() : bOk
     lock_base := freeLockCount()                        ' no session open: the driver holds no lock
     ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount for the arrival-queue group")
         return false
-    t42_TwoLocksOnly()
+    runTwoLocksOnly()
     ifnot endQueueTest()
         return false
-    ifnot noQueue(@"Cogs are served in the order they queued: five callers released in descending id order are served so")
-        t01_FifoOrder()
-    ifnot endQueueTest()
-        return false
-    ifnot noQueue(@"The ring keeps every entry: ten FIFO rounds wrap it, and six callers queued at once are served in order")
-        t17_RingKeepsEntries()
+    ifnot noQueue(@"The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order")
+        runRingKeepsEntries()
     ifnot endQueueTest()
         return false
     ifnot noQueue(@"A cog that asks again on its answer joins the back of the queue")
-        t10_RequestJoinsBack()
+        runRequestJoinsBack()
     ifnot endQueueTest()
         return false
     ifnot noQueue(@"stop() with cogs queued before and after it: those before are served, those after drained")
-        t04_StopWithOthersQueued()
+        runStopWithOthersQueued()
     ifnot endQueueTest()
         return false
     ifnot noQueue(@"An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status")
-        t04b_AnswerOrder()
+        runAnswerOrder()
     ifnot endQueueTest()
         return false
-    t09_StopRace()
+    runStopRace()
     ifnot endQueueTest()
         return false
-    t13_TwoStops()
+    runTwoStops()
     ifnot endQueueTest()
         return false
-    t13b_StopReadGap()
+    runStopReadGap()
     ifnot endQueueTest()
         return false
-    t21_ClosedRecheck()
+    runClosedRecheck()
     ifnot endQueueTest()
         return false
-    t33_OrphanCheckTail()
+    runOrphanCheckTail()
     bOk := endQueueTest()
 
-PRI t42_TwoLocksOnly() | c0, mountResult, c1, unmountResult, c2, stopResult, c3
+PRI runTwoLocksOnly() | c0, mountResult, c1, unmountResult, c2, stopResult, c3
 ' A session allocates exactly two hardware locks and leaves none behind: the free count is two
 ' lower while a session is open, mounted or not, and back after stop(). Fails if a session
 ' takes a third lock, or leaves one allocated.
@@ -1781,56 +2487,73 @@ PRI t42_TwoLocksOnly() | c0, mountResult, c1, unmountResult, c2, stopResult, c3
     utils.evaluateSubValue(c3, @"free locks after stop()", c0)
     utils.showSubTestResults()
 
-PRI t01_FifoOrder() | bAnswered, bOrder
-' The suite holds the worker; five callers are released one at a time, each once the tail
-' shows the previous append, in descending cog order (7 down to 3). The service log reads the
-' hold, then 7, 6, 5, 4, 3. Fails if the worker serves from the tail (the log reads 3 up to 7),
-' or scans the slots in id order (the same).
+PRI runRingKeepsEntries() | pass, bAnswered, bOrder, bStaged, bWrapAnswered, bWrapOrdered, bWrapStaged, pq, tail, idx, entryCount, bEntries, bAll, bServed, bHeld, bAppended, holdStatus, holdResult
+' Ten rounds of the FIFO test, each with the worker held by the suite's own async hold: callers
+' 4 down to 0 (cogs 7 down to 3) each make a call, one at a time, each once the tail shows the
+' previous append; the ring holds all five entries in arrival order while the worker is held, and
+' the service log reads the suite, then cogs 7, 6, 5, 4, 3. Ten rounds wrap the ring of eight many
+' times. Then, with the worker held idle (testIdleHoldMs, which wakes the sleeping worker into the
+' hold; the test waits for TF_IDLE_HELD before its first append), all six callers queue at once: the
+' ring holds the six entries in arrival order, and they are served in that order. Fails if the
+' worker serves from the tail or scans the slots in id order (the log reads 3 up to 7), or if the
+' ring index is masked with & 3: the fifth append lands on the first's place, entries are lost,
+' and a caller is never served or is served out of order.
+'
+' @local pass - The round
+' @local bAnswered - A round's callers were all answered E_INVALID_HANDLE
+' @local bOrder - A round's service log read the suite, then cogs 7 to 3
+' @local bStaged - A round's entries were queued together behind the hold, in arrival order
+' @local bWrapAnswered - Every round was answered
+' @local bWrapOrdered - Every round was served in order
+' @local bWrapStaged - Every round queued its entries together
+' @local pq - The worker's arrival-queue block
+' @local tail - The tail expected after the next append
+' @local idx - Caller
+' @local entryCount - Entries in the ring
+' @local bEntries - The ring held the six entries in arrival order
+' @local bAll - Every caller was answered
+' @local bServed - The six were served in arrival order
+' @local bHeld - The worker was held in its idle loop
+' @local bAppended - The hold was accepted and collected and every append reached the tail
+' @local holdStatus - startTestHold()'s status
+' @local holdResult - The hold's getResult()
 
     startActors(ACTOR_COUNT)
-    bAnswered, bOrder := fifoRound()
-    utils.startTest(@"Cogs are served in the order they queued: five callers released in descending id order are served so")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubBool(bAnswered, @"every caller's call was answered (E_INVALID_HANDLE)", true)
-    utils.evaluateSubBool(bOrder, @"the service log reads the hold, then cogs 7, 6, 5, 4, 3", true)
-    utils.showSubTestResults()
-    showServiceLogUnless(bOrder)
-
-PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entryCount, bEntries, bAll, bServed, bHeld
-' The ring of eight places keeps every entry. Ten rounds of the FIFO test (six appends each)
-' wrap it many times, each round served in order. Then, with the worker held idle
-' (testIdleHoldMs, which wakes the sleeping worker into the hold; the test waits for
-' TF_IDLE_HELD before its first append), all six callers queue at once: the ring holds the six
-' entries in arrival order, and they are served in that order. Fails if the ring index is masked with & 3: the
-' fifth append lands on the first's place, entries are lost, and a caller is never served or
-' is served out of order.
-
-    startActors(ACTOR_COUNT)
-    bWrap := true
+    bWrapAnswered := true
+    bWrapOrdered := true
+    bWrapStaged := true
     repeat pass from 1 to WRAP_ROUNDS
-        bAnswered, bOrder := fifoRound()
-        ifnot bAnswered and bOrder
-            bWrap := false
+        bAnswered, bOrder, bStaged := fifoRound()
+        ifnot bAnswered
+            bWrapAnswered := false
+        ifnot bOrder
+            bWrapOrdered := false
+        ifnot bStaged
+            bWrapStaged := false
+        if NOT bAnswered OR NOT bOrder OR NOT bStaged
             quit
+    if NOT bWrapOrdered
+        showServiceLogUnless(false)
 
     sd.testFlagsClear()
     pq := queueBlock()
     sd.testIdleHoldMs(300)                              ' wakes the sleeping worker; it takes the hold at its next pass, before its queue test
     bHeld := waitLong(sd.testFlagAddr(sd.TF_IDLE_HELD), 1, IDLE_HELD_WAIT_MS)       ' the worker is held in its idle loop: every append from here is queued, not served
     tail := LONG[pq][1]
-    sd.startTestHold(0)
+    holdStatus := sd.startTestHold(0)
     tail := (tail + 1) & 7
-    waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    bAppended := waitLong(pq + 4, tail, WAIT_QUEUE_MS)
     repeat idx from ACTOR_COUNT - 1 to 0
         post(idx, ACT_TELL, 0)
         tail := (tail + 1) & 7
-        waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+        bAppended := bAppended AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
     entryCount := sd.debugQueueEntries(@q_entries)
     bEntries := (entryCount == ACTOR_COUNT + 1) and q_entries[0] == cogid()
     repeat idx from 0 to ACTOR_COUNT - 1
         if q_entries[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
             bEntries := false
-    collectBounded(WAIT_CALL_MS)
+    holdResult := collectBounded(WAIT_CALL_MS)
+    bAppended := bAppended AND (holdStatus == sd.PENDING) AND (holdResult == sd.SUCCESS)
     bAll := true
     repeat idx from 0 to ACTOR_COUNT - 1
         ifnot waitDone(idx, WAIT_CALL_MS)
@@ -1842,17 +2565,20 @@ PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entr
     repeat idx from 0 to ACTOR_COUNT - 1
         if svc_log[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
             bServed := false
-    utils.startTest(@"The ring keeps every entry: ten FIFO rounds wrap it, and six callers queued at once are served in order")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubBool(bWrap, @"ten rounds of six appends, each answered and served in order", true)
+    utils.startTest(@"The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(bWrapAnswered, @"ten rounds of five callers: every call answered (E_INVALID_HANDLE)", true)
+    utils.evaluateSubBool(bWrapOrdered, @"ten rounds: the service log reads the suite, then cogs 7, 6, 5, 4, 3", true)
+    utils.evaluateSubBool(bWrapStaged, @"STAGING: in each round the five entries were queued together behind the hold, in arrival order", true)
     utils.evaluateSubBool(bHeld, @"STAGING: the worker is held in its idle loop", true)
+    utils.evaluateSubBool(bAppended, @"STAGING: the suite's hold was accepted and collected, and each of the six appends reached the tail", true)
     utils.evaluateSubBool(bEntries, @"six entries queued during the idle hold, in arrival order", true)
     utils.evaluateSubBool(bAll, @"every caller's call was answered (E_INVALID_HANDLE)", true)
     utils.evaluateSubBool(bServed, @"the six served in arrival order", true)
     utils.showSubTestResults()
     showServiceLogUnless(bServed)
 
-PRI t10_RequestJoinsBack() | logLength, bOrder
+PRI runRequestJoinsBack() | logLength, bOrder, bStaged
 ' A, B and C are queued behind H0's hold; A posts again as soon as its first call is answered.
 ' B and C each queue a 100 ms hold of their own, so A's second post always lands while B is
 ' being served, with C still queued. A's second request joins the back of the queue: the
@@ -1862,14 +2588,14 @@ PRI t10_RequestJoinsBack() | logLength, bOrder
     startActors(4)                                      ' 0: H0, 1: A, 2: B, 3: C
     sd.testFlagsClear()
     post(0, ACT_HOLD, QUEUE_HOLD_MS)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_TELL_TWICE, 0)
-    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitQueued(act_cog[1], WAIT_QUEUE_MS)
     post(2, ACT_HOLD, 100)
-    waitQueued(act_cog[2], WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitQueued(act_cog[2], WAIT_QUEUE_MS)
     post(3, ACT_HOLD, 100)
-    waitQueued(act_cog[3], WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitQueued(act_cog[3], WAIT_QUEUE_MS)
     waitDone(1, WAIT_CALL_MS)
     post(2, ACT_COLLECT, 0)
     post(3, ACT_COLLECT, 0)
@@ -1881,7 +2607,8 @@ PRI t10_RequestJoinsBack() | logLength, bOrder
     bOrder := logLength == 5 and svc_log[0] == act_cog[0] and svc_log[1] == act_cog[1] and svc_log[2] == act_cog[2]
     bOrder := bOrder and svc_log[3] == act_cog[3] and svc_log[4] == act_cog[1]
     utils.startTest(@"A cog that asks again on its answer joins the back of the queue")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service and A, B and C each queued behind it", true)
     utils.evaluateSubValue(act_result[1], @"A's first call", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(act_aux[1], @"A's second call", sd.E_INVALID_HANDLE)
     utils.evaluateSubBool(act_result[2] == sd.SUCCESS and act_result[3] == sd.SUCCESS, @"STAGING: B's and C's own holds were collected", true)
@@ -1889,7 +2616,7 @@ PRI t10_RequestJoinsBack() | logLength, bOrder
     utils.showSubTestResults()
     showServiceLogUnless(bOrder)
 
-PRI t04_StopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength, bLog
+PRI runStopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength, bLog, bStaged
 ' During H0's hold: A, then B, then the suite's stop(), then C, each appended once the tail
 ' shows the previous append. A and B are served, stop() returns SUCCESS, the worker drains C
 ' with E_NOT_MOUNTED (debugAnswerCount(C) advances by exactly 1), the service log reads H0,
@@ -1902,15 +2629,15 @@ PRI t04_StopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength
     sd.testFlagsClear()
     pq := queueBlock()
     post(0, ACT_HOLD, QUEUE_HOLD_MS)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     tail := LONG[pq][1]
     post(1, ACT_TELL, 0)
     tail := (tail + 1) & 7
-    waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
     post(2, ACT_TELL, 0)
     tail := (tail + 1) & 7
-    waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
     postGated(3, ACT_TELL, 0, pq + 4, (tail + 1) & 7)  ' C appends once the suite's stop() has
     stopResult := sd.stop()
     count := freeLockCount()
@@ -1923,7 +2650,8 @@ PRI t04_StopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength
     post(0, ACT_COLLECT, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"stop() with cogs queued before and after it: those before are served, those after drained")
-    utils.setCheckCountPerTest(9)
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service, and A's and B's appends each reached the tail", true)
     utils.evaluateSubValue(act_result[1], @"A, queued before the stop", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(act_result[2], @"B, queued before the stop", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
@@ -1936,11 +2664,13 @@ PRI t04_StopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength
     utils.showSubTestResults()
     showServiceLogUnless(bLog)
 
-PRI t04b_AnswerOrder() | pq, tail, first, stopResult
+PRI runAnswerOrder() | pq, tail, first, stopResult, tStop, bGap, bStaged
 ' Every answer pauses 5 ms between its data write and its counter write (testPublishGapMs).
 ' C made one call first (E_INVALID_HANDLE), then is drained behind the suite's stop(): it must
 ' read E_NOT_MOUNTED. Fails if the answer writes cog_done before cog_status: C sees its
-' counter answered during the gap and reads its previous status.
+' counter answered during the gap and reads its previous status. The hook is shown to have fired
+' by the clock: C's answer and the stopper's are made one after the other on the worker, each held
+' for the gap, so stop() returns at least the gap after C read its answer.
 
     startActors(2)                                      ' 0: H0, 1: C
     pq := queueBlock()
@@ -1950,33 +2680,38 @@ PRI t04b_AnswerOrder() | pq, tail, first, stopResult
     sd.testFlagsClear()
     sd.testPublishGapMs(5)
     post(0, ACT_HOLD, QUEUE_HOLD_MS)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     tail := LONG[pq][1]
     postGated(1, ACT_TELL, 0, pq + 4, (tail + 1) & 7)  ' C appends once the suite's stop() has
     stopResult := sd.stop()
+    tStop := getct()
     waitDone(1, WAIT_CALL_MS)
     sd.testPublishGapMs(0)
+    bGap := (tStop - act_t1[1]) >= clkfreq / 1000 * 4
     post(0, ACT_COLLECT, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(6)
     utils.evaluateSubValue(first, @"STAGING: C's previous call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service when the stop() was queued", true)
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
     utils.evaluateSubValue(act_gate_late[1], @"STAGING: C appended after the stop() (1 = its wait ran out)", 0)
+    utils.evaluateSubBool(bGap, @"STAGING: the 5 ms publish gap was taken (stop() returned at least 4 ms after C read its answer)", true)
     utils.evaluateSubValue(act_result[1], @"C, drained", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
-PRI t09_StopRace() | idx, stopResult, count, lq, la, bAll
-' Five callers call the driver in a tight loop while the suite calls stop(). stop() returns
-' SUCCESS with the pair returned and the count restored at its return; every caller sees
-' only E_INVALID_HANDLE before the stop and E_NOT_MOUNTED after it, and finishes within 5 s.
-' Fails on a hang, a lock leaked, or a call answered with anything else.
+PRI runStopRace() | idx, stopResult, count, lq, la, bAll, bCalling
+' Five callers call the driver in a tight loop while the suite calls stop(), which waits until
+' every caller has made calls. stop() returns SUCCESS with the pair returned and the count
+' restored at its return; every caller sees only E_INVALID_HANDLE before the stop and
+' E_NOT_MOUNTED after it, and finishes within 5 s. Fails on a hang, a lock leaked, or a call
+' answered with anything else.
 
     startActors(ACTOR_COUNT)
     repeat idx from 0 to ACTOR_COUNT - 1
         post(idx, ACT_HAMMER, HAMMER_MS)
-    pauseMs(20)
+    bCalling := waitCalls(5, WAIT_QUEUE_MS)
     stopResult := sd.stop()
     count := freeLockCount()
     lq, la, _, _ := sd.debugPairState()
@@ -1987,24 +2722,30 @@ PRI t09_StopRace() | idx, stopResult, count, lq, la, bAll
         elseif act_result[idx] <> sd.E_NOT_MOUNTED or act_aux[idx] <> 0
             bAll := false
     utils.startTest(@"stop() while five cogs call the driver: each finishes, and stop() returns the pair")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bCalling, @"STAGING: every caller had made calls to the driver when stop() was called", true)
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
     utils.evaluateSubValue(count, @"free locks at stop()'s return", lock_base)
     utils.evaluateSubBool(lq == -1 and la == -1, @"both lock variables -1 at stop()'s return", true)
     utils.evaluateSubBool(bAll, @"every caller ended on E_NOT_MOUNTED within 5 s, with no other answer", true)
     utils.showSubTestResults()
 
-PRI t13_TwoStops()
+PRI runTwoStops() | bOverlap
 ' Two cogs call stop() at once. Both return SUCCESS, the pair is returned by the time each
-' returns, and the count is restored.
+' returns, and the count is restored. Each call began before the other returned (the clock
+' stamps overlap).
+'
+' @local bOverlap - The two stop() calls overlapped
 
     startActors(2)
     post(0, ACT_STOP, 0)
     post(1, ACT_STOP, 0)
     waitDone(0, WAIT_CALL_MS)
     waitDone(1, WAIT_CALL_MS)
+    bOverlap := ((act_t0[1] - act_t1[0]) < 0) AND ((act_t0[0] - act_t1[1]) < 0)
     utils.startTest(@"Two cogs stop the driver at once: both return SUCCESS with the pair returned")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(bOverlap, @"STAGING: each stop() call began before the other returned", true)
     utils.evaluateSubValue(act_result[0], @"the first cog's stop()", sd.SUCCESS)
     utils.evaluateSubValue(act_result[1], @"the second cog's stop()", sd.SUCCESS)
     utils.evaluateSubValue(act_pair_lq[0], @"queue_lock at the first's return", -1)
@@ -2012,33 +2753,33 @@ PRI t13_TwoStops()
     utils.evaluateSubValue(freeLockCount(), @"free locks after both", lock_base)
     utils.showSubTestResults()
 
-PRI t13b_StopReadGap() | ms, dS1
-' S2's stop() pauses 300 ms between its liveness read and its cog_id read (testStopReadGap);
+PRI runStopReadGap() | ms, bS2Pending
+' S2's stop() pauses 2 s between its liveness read and its cog_id read (testStopReadGap);
 ' S1's whole stop() completes inside that gap. S2 read "held" and then cog_id -1, so its stop()
 ' returns SUCCESS. Fails if stop() reads cog_id before liveness: S2 reads cog_id still set and
 ' then the alive lock free, takes the session for a worker stopped some other way, and returns
-' E_NOT_MOUNTED. The gap ends no earlier than 300 ms after S2's call began, so S1's return must
-' fall within that span for the test to mean anything; a slower S1 is a scored failure.
+' E_NOT_MOUNTED. The ordering is judged by state, not by a time bar: the moment S1's stop() returns,
+' S2's is read as still pending. The gap is far longer than any stop(), so S1 is the first to return.
 
     startActors(2)                                      ' 0: S1, 1: S2
-    sd.testStopReadGap(act_cog[1], 300)
+    sd.testStopReadGap(act_cog[1], STOP_GAP_MS)
     post(1, ACT_STOP, 0)
     pauseMs(5)                                          ' S2 is inside its gap
     post(0, ACT_STOP, 0)
     waitDone(0, WAIT_CALL_MS)
-    waitDone(1, WAIT_CALL_MS)
+    bS2Pending := act_seq[1] == act_posted[1]           ' S1 has returned: S2's stop() has not
+    waitDone(1, WAIT_STOP_GAP_MS)
     ms := (act_t1[1] - act_t0[1]) / (clkfreq / 1000)
-    dS1 := act_t1[0] - act_t0[1]                        ' S1's return, in clock ticks after S2's call began
     utils.startTest(@"A stop() that read liveness before another cog's stop() finished still returns SUCCESS")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubValue(act_result[0], @"S1's stop()", sd.SUCCESS)
-    utils.evaluateSubBool(ms >= 300, @"STAGING: S2's stop() lasted its 300 ms gap", true)
-    utils.evaluateSubBool((dS1 > 0) and (dS1 < (clkfreq / 1000) * 300), @"STAGING: S1's stop() finished before S2's 300 ms gap ended", true)
+    utils.evaluateSubBool(ms >= STOP_GAP_MS, @"STAGING: S2's stop() lasted its gap", true)
+    utils.evaluateSubBool(bS2Pending, @"STAGING: S1's stop() returned while S2's was still inside its gap (S2's call pending)", true)
     utils.evaluateSubValue(act_result[1], @"S2's stop()", sd.SUCCESS)
     utils.evaluateSubValue(freeLockCount(), @"free locks after both", lock_base)
     utils.showSubTestResults()
 
-PRI t21_ClosedRecheck() | actorCog, lq, tailBefore, stopResult, tailAfter, iTry
+PRI runClosedRecheck() | actorCog, lq, tailBefore, stopResult, tailAfter, iTry
 ' A's append is gated after its lock-number read and before its LOCKTRY until CMD_STOP has
 ' released the queue lock after its close (testAppendGate on TF_CLOSE_SEEN); CMD_STOP then
 ' pauses 60 ms (testStopPauseAfterCloseMs). A resumes in the pause, takes the lock, must find
@@ -2070,7 +2811,7 @@ PRI t21_ClosedRecheck() | actorCog, lq, tailBefore, stopResult, tailAfter, iTry
     utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out", 0)
     utils.showSubTestResults()
 
-PRI t33_OrphanCheckTail() | actorCog, answers
+PRI runOrphanCheckTail() | actorCog, answers
 ' The idle orphan check pauses 20 ms before its LOCKTRY with TF_ORPHAN_PAUSED set
 ' (testOrphanPauseMs); a caller posts as soon as it sees the flag, so its append lands inside
 ' the pause. The check reads the tail only under the lock, sees the entry, and answers
@@ -2095,29 +2836,37 @@ PRI t33_OrphanCheckTail() | actorCog, answers
     utils.evaluateSubValue(answers, @"answers the worker published for the caller", 1)
     utils.showSubTestResults()
 
-PRI fifoRound() : bAnswered, bOrder | idx, tail, pq, entryCount
+PRI fifoRound() : bAnswered, bOrder, bStaged | idx, tail, pq, entryCount
 ' One FIFO round: the suite holds the worker (an async hold of its own); callers 4 down to 0
 ' (cogs 7 down to 3) each make a call, one at a time, each once the tail shows the previous
-' append; the suite collects its hold.
+' append; the ring is read with all five queued and the worker still serving the hold; the suite
+' collects its hold.
 '
 ' @returns bAnswered - TRUE when every caller's call was answered E_INVALID_HANDLE
 ' @returns bOrder - TRUE when the service log reads the suite, then cogs 7, 6, 5, 4, 3
+' @returns bStaged - TRUE when the hold was in service, every append reached the tail, and the ring then
+'                    held the five callers in arrival order (the served hold is not in the ring)
 ' @local idx - Caller
 ' @local tail - The tail expected after the next append
 ' @local pq - The worker's arrival-queue block
-' @local entryCount - Service-log entries
+' @local entryCount - Ring or service-log entries
 
     sd.testFlagsClear()
     pq := queueBlock()
     if sd.startTestHold(QUEUE_HOLD_MS) <> sd.PENDING
-        return false, false
-    waitServing(cogid(), sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+        return false, false, false
+    bStaged := waitServing(cogid(), sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     tail := LONG[pq][1]
     repeat idx from ACTOR_COUNT - 1 to 0
         post(idx, ACT_TELL, 0)
         tail := (tail + 1) & 7
-        waitLong(pq + 4, tail, WAIT_QUEUE_MS)
-    collectBounded(WAIT_CALL_MS)
+        bStaged := bStaged AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    entryCount := sd.debugQueueEntries(@q_entries)
+    bStaged := bStaged AND (entryCount == ACTOR_COUNT)
+    repeat idx from 0 to ACTOR_COUNT - 1
+        if q_entries[idx] <> act_cog[ACTOR_COUNT - 1 - idx]
+            bStaged := false
+    bStaged := bStaged AND (collectBounded(WAIT_CALL_MS) == sd.SUCCESS)    ' the suite's own hold ends SUCCESS
     bAnswered := true
     repeat idx from 0 to ACTOR_COUNT - 1
         ifnot waitDone(idx, WAIT_CALL_MS)
@@ -2201,6 +2950,7 @@ PRI actorCall(idx, cmd) : callResult | t0, r2
             t0 := getct()
             repeat
                 r2 := sd.tellHandle(BAD_HANDLE)
+                act_calls[idx]++
                 if r2 == sd.E_NOT_MOUNTED
                     quit
                 if r2 <> sd.E_INVALID_HANDLE
@@ -2208,6 +2958,12 @@ PRI actorCall(idx, cmd) : callResult | t0, r2
                 if (getct() - t0) >= clkfreq / 1000 * act_p0[idx]
                     quit
             callResult := r2
+        ACT_OPEN_READ:      callResult := sd.openFileRead(act_p0[idx])
+        ACT_OPEN_WRITE:     callResult := sd.openFileWrite(act_p0[idx])
+        ACT_SIZE:           callResult := sd.fileSizeHandle(act_p0[idx])
+        ACT_READ_BYTES:     callResult := sd.readHandle(act_p0[idx], act_p1[idx], act_p2[idx])
+        ACT_CLOSE:          callResult := sd.closeFileHandle(act_p0[idx])
+        ACT_DELETE:         callResult := sd.deleteFile(act_p0[idx])
         other:              callResult := NO_RESULT
 
 PRI startActor(idx, cog) : bOk
@@ -2217,6 +2973,7 @@ PRI startActor(idx, cog) : bOk
     act_cmd[idx] := ACT_NONE
     act_posted[idx] := -1
     act_seq[idx] := 0
+    act_calls[idx] := 0
     act_result[idx] := NO_RESULT
     ifnot utils.cogFreeForLaunch(cog, @"arrival-queue test caller")
         return false
@@ -2252,6 +3009,26 @@ PRI postGated(idx, cmd, p0, gateAddr, gateVal)
     act_result[idx] := NO_RESULT
     act_posted[idx] := act_seq[idx]
     act_cmd[idx] := cmd
+
+PRI waitCalls(minCalls, ms) : bOk | t0, idx
+' Wait until every caller has made at least minCalls hammering calls, at most ms.
+'
+' @param minCalls - Calls each must have made
+' @param ms - The bound
+' @returns bOk - TRUE when they all had
+' @local t0 - GETCT() at the start
+' @local idx - Caller
+
+    t0 := getct()
+    repeat
+        bOk := true
+        repeat idx from 0 to ACTOR_COUNT - 1
+            if act_calls[idx] < minCalls
+                bOk := false
+        if bOk
+            return
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
 
 PRI waitDone(idx, ms) : bDone | t0, elapsed
 ' Wait until caller idx has finished its last action, at most ms, counted one millisecond at a

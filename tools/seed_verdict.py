@@ -10,7 +10,8 @@ MUTATION is a name in seed_fault_expected.json; LOG is the run_test.sh log of on
 against that mutant's tree. The suite is read from the log's download line unless --suite
 names it. --run-exit is run_test.sh's own exit status when the caller has it (lib_verdict.sh
 defines them): 1 (compile failed), 2 (download failed), 3 (timeout) and 64 (usage error) mean
-the suite did not complete. 0, 4 (completed, the terminal exited non-zero) and 5 (completed with
+the suite did not complete; 6 (the seal refused the binary) means it never ran, and no line of the
+log is read as a result. 0, 4 (completed, the terminal exited non-zero) and 5 (completed with
 failure markers -- every caught mutant) mean it ran, and the log decides.
 
 For every title in the mutation's must_fail list for that suite, one verdict:
@@ -105,6 +106,8 @@ def suite_died(lines, facts, run_exit):
     """The reason the suite did not run to its end, or None."""
     if lines is None:
         return "no log"
+    if run_exit == 6:
+        return "run_test.sh exited 6: the seal refused the binary before the download"
     if run_exit in (1, 2, 3, 64):
         return "run_test.sh exited %d" % run_exit
     if not any(line.strip() for line in lines):
@@ -172,6 +175,8 @@ def report(mutation_name, manifest, lines, suite_arg, run_exit, out):
     must = list(groups.get("must_fail", []))
     also = set(groups.get("also_expected", []))
     died = suite_died(lines, facts, run_exit)
+    if run_exit == 6:
+        tests = []          # nothing was downloaded: no line of the log is this run's result
     results = classify(must, tests, died)
 
     out("mutation %s against %s" % (mutation_name, suite))
@@ -280,6 +285,10 @@ def selftest():
     status, text = run(synth_log([("A", "FAIL")]), run_exit=64)
     expect("run_test.sh exit 64 (usage error) is SUITE-DIED for the unseen titles",
            re.search(r"SUITE-DIED\s+B", text) is not None)
+
+    status, text = run(synth_log([("A", "FAIL"), ("B", "FAIL"), ("C", "FAIL")]), run_exit=6)
+    expect("run_test.sh exit 6 (the seal refused the binary) is never KILLED, and says why",
+           status != 0 and "VERDICT: KILLED" not in text and "seal refused" in text)
 
     status, text = run(synth_log([("A", "FAIL"), ("B", "FAIL"), ("C", "FAIL"), ("X", "FAIL"), ("Y", "FAIL"), ("Z", "pass")]))
     expect("other failing titles are listed, also_expected marked",

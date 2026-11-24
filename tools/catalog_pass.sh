@@ -8,6 +8,8 @@
 #   ./catalog_pass.sh --census-only [options] <PSN>   step 1's identity confirmation, then the census only; no writes
 #   ./catalog_pass.sh --list-binaries        print the tools-relative path of every binary the visit builds
 #   ./catalog_pass.sh --write-md5-table [FILE]   (container) build every binary and write the expected-md5 table
+#   ./catalog_pass.sh --manifest FILE --manifest-md5 HEX [options] <PSN>   steps 1-7 from sealed binaries, none compiled
+#   ./catalog_pass.sh --seal DIR <PSN>       (container) seal the visit's eleven binaries, the formatter for <PSN>
 #
 #   <PSN> is the card's product serial number, with or without '$', '_' or 0x: $0000_0F14, 00000F14, f14.
 #
@@ -29,6 +31,12 @@
 #   --allow-dirty        build from a tree whose source scope or judging code has uncommitted changes (recorded as a
 #                        CANARY)
 #   --md5-table FILE     the expected-md5 table (default tools/catalog_md5_expected.md)
+#   --manifest FILE      the visit's binaries are the seal's (tools/lib_seal.sh; seal them in the container with
+#                        --seal, or ./seal_build.sh, which seals a sheet's catalog_pass.sh lines): see BUILD PINNING
+#   --seal DIR           (container) build the visit's eleven programs through run_test.sh --build-only, uncached, the
+#                        formatter's bench build for <PSN>, into the seal DIR (a build it holds is not built again); exit 0
+#                        every build sealed, 1 a build failed, 20 a tree that cannot be sealed (uncommitted source or
+#                        tools/, a seal opened at another commit). Touches no hardware
 #
 # THE STEPS (plan section 4) and what each reads from the card
 #   1   cold identify            read-only. The runner aborts here, before anything writes, unless the transcript is a
@@ -75,10 +83,11 @@
 #   identify that is a gate, and at the identify after a hang whether a write follows it or not, when that identify is
 #   a whole answer from the card of step 1 or a READ-FAILED one: in a --census-only visit, or one whose writes are
 #   already blocked, a marker file changed before such an R<n> also ends the visit 20 (its folder goes to _refused/).
-#   Between a gate and the write it clears runs only that step's own run_test.sh call, which builds the program, checks
-#   its md5 and downloads it. The marker files are hashed once more straight before that call, so a marker added after
-#   the gate also refuses the card (20) before that write. The one window left is inside that call: run_test.sh's own
-#   compile and md5 check, before its download.
+#   Between a gate and the write it clears runs only that step's own run_test.sh call, which builds the program (under
+#   --manifest: reads its sealed row and copies the sealed binary, nothing compiled), checks its md5 and downloads it.
+#   The marker files are hashed once more straight before that call, so a marker added after the gate also refuses the
+#   card (20) before that write. The one window left is inside that call: run_test.sh's own compile (or seal check) and
+#   md5 check, before its download.
 #   An identify takes about 5 s (plan section 4), so a green seating carries seven more than one per reformat (3a-3e, 5,
 #   6), about 35 s on its 12-15 minutes; a counterfeit the same (3a-3e, 6, 6b). Each red or hung step adds one more (its
 #   reformat), and a format retry one.
@@ -91,6 +100,9 @@
 #                        on; if it answers but a read failed (READ-FAILED), the reformat waits on a write gate of its
 #                        own, and where no reformat follows the card's remaining steps are skipped and recorded (10).
 #                        If it is not an answer, the card's remaining steps are skipped and recorded
+#   6                    the seal refused the binary before the download (run_test.sh's REFUSED line is in the
+#                        BINARY-REFUSED CANARY, its log kept as <id>-<name>.refused.log): nothing reached the card, and
+#                        it is never retried. An infrastructure fault: the visit STOPS
 #   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is the
 #                        binary not reaching the P2, --expect-md5 refusing a binary before the download, OR a program
 #                        that started and did not reach END_SESSION (run_test.sh's partial-run), which may have
@@ -176,8 +188,8 @@
 #       the card gate permitted. After each, nothing more is written.
 #       A refusal made before step 1 whose folder cannot be moved to _refused/ leaves it at _work-...: its records say
 #       20, and the visit exits 20
-#   30  infrastructure fault (run_test.sh exit 1, 2, 64 or any code lib_verdict.sh does not define, a binary's md5
-#       moved, a judging file that changed during the visit, a checker that failed where its facts decide the next
+#   30  infrastructure fault (run_test.sh exit 1, 2, 6, 64 or any code lib_verdict.sh does not define, a binary's md5
+#       moved, a judging file or the manifest that changed during the visit, a checker that failed where its facts decide the next
 #       step, a transcript that is another step's, one with no CLOCK line, one that names another card, one that must
 #       name the card and does not, or a write gate's or R<n>'s identify that the card gate refuses or cannot judge;
 #       a failed read there is not this, it is READ-FAILED, the card's side): the visit stops. Also: a visit
@@ -199,9 +211,23 @@
 #   step passes that md5. The ten table binaries matching the container's table show this toolchain builds the same
 #   bytes. Under --allow-dirty an edit that only the formatter compiles is not caught by that comparison: nothing from the
 #   container is compared with it, and the DIRTY-SOURCE canary is its record.
+#   WITH --manifest NOTHING IS COMPILED. The pre-flight builds are replaced by the seal's rows: each program's row (its
+#   source and -D set; the formatter's is the one for this visit's PSN) gives its binary and md5, the binary on disk must
+#   be that md5, and a program with no row refuses the visit (20) before step 1. The seal's manifest is the one owner of
+#   those md5s: each step's expected md5 is its row's (the formatter's, this PSN's row), and the md5 table is neither
+#   read, required nor pinned (build.txt says so on its md5_table_source_sha line). The table is kept for the unsealed
+#   path: a visit without --manifest compares its own builds with it, and --write-md5-table writes it. --manifest needs
+#   --manifest-md5 <hex>, the md5 the sheet gives the manifest. The seal must pass lib_seal.sh's bench check
+#   (seal_bench_check: the manifest that md5, a seal header with dirty=0 and gate=single-driver, made at the tree's
+#   seal-scope commit with that scope clean), and its compiler, not the bench's (which is not used), must be v1.55.12.
+#   Every step is run_test.sh --download-only of its sealed binary with that md5 as --expect-md5 and the manifest's as
+#   --manifest-md5; the manifest is pinned with the judging files, so one that changes during the visit stops it (30)
+#   before the next step. build.txt records the manifest (path, md5, head). A --dry-run with --manifest prints those
+#   download commands and whether the seal passes the bench check. --seal refuses a compiler that is not v1.55.12 (the
+#   bench would refuse its seal), and is not combined with --dry-run. Without --manifest the visit builds as above.
 # THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, the expectation table, the card
-# table (src/regression-tests/isp_rt_cards.spin2), lib_verdict.sh, lib_scope.sh, lib_baton.sh, run_test.sh,
-# run_regression.sh (the roster's timeouts), sheet_md5_table.sh and the md5 table are each recorded in build.txt with their
+# table (src/regression-tests/isp_rt_cards.spin2), lib_verdict.sh, lib_scope.sh, lib_baton.sh, lib_seal.sh, run_test.sh,
+# run_regression.sh (the roster's timeouts), sheet_md5_table.sh and the md5 table (not under --manifest) are each recorded in build.txt with their
 # git hash-object and their state (clean, modified, untracked, outside-repo). Any that is not clean refuses the visit
 # without --allow-dirty (recorded as a CANARY), and a table whose header says dirty=1, or says nothing of it, is refused.
 # .claude/baton-flip.conf, which declares the source scope and is not tracked, is recorded by its hash. The active
@@ -213,9 +239,9 @@
 # (MARKER-FILE-CHANGED, exit 20). So a marker added during the visit refuses the card before the next write, unless it
 # is added inside that write's own run_test.sh call, between its compile and its download (THE WRITE GATE).
 # THE VISIT RUNS WHAT IT PINNED. card_gate.py, catalog_generate.py, the expectation table, the card table and the md5
-# table are copied into the work folder's pinned/ (as a tools/ and src/ tree) and every check after the pins runs those
+# table (without --manifest) are copied into the work folder's pinned/ (as a tools/ and src/ tree) and every check after the pins runs those
 # copies, whose hashes must equal the pins: the md5 each step expects is read from the pinned table, so an edit to the
-# tree's table during the pre-flight builds changes nothing. run_test.sh, lib_verdict.sh and lib_baton.sh run from the tree (run_test.sh needs its
+# tree's table during the pre-flight builds changes nothing. run_test.sh, lib_verdict.sh, lib_baton.sh and lib_seal.sh run from the tree (run_test.sh needs its
 # place), so their hashes are taken again before every step and a change stops the visit before that step. This script
 # is read whole before it runs (its body is one function, called on its last line), so an edit to the file cannot
 # change a visit that is running.
@@ -255,6 +281,7 @@ ROOT="$(cd "$TOOLS/.." && pwd)"
 # The verdict logic (run_test.sh's exit codes live there) and the source-SHA scope, read once, here.
 . "$TOOLS/lib_verdict.sh" || { echo "catalog_pass.sh: cannot source lib_verdict.sh" >&2; exit 64; }
 . "$TOOLS/lib_scope.sh" || { echo "catalog_pass.sh: cannot source lib_scope.sh" >&2; exit 64; }
+. "$TOOLS/lib_seal.sh" || { echo "catalog_pass.sh: cannot source lib_seal.sh" >&2; exit 64; }
 
 # The whole body is this one function, called on the file's last line: bash has read all of it before any of it runs.
 main() {
@@ -285,9 +312,12 @@ HS_LOAD_TIMEOUT="${CATALOG_HS_LOAD_TIMEOUT:-300}"
 CAPACITY_TIMEOUT="${CATALOG_CAPACITY_TIMEOUT:-600}"
 
 DRY_RUN=0; CENSUS_ONLY=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=run; PSN_ARG=""; MD5_OUT=""
+SEAL_MANIFEST=""      # --manifest: the seal the visit downloads from
+SEAL_DIR=""           # --seal: the seal the container builds the visit's binaries into
+MANIFEST_MD5=""       # --manifest-md5: the md5 the sheet gives the manifest (required with --manifest)
 
 usage() {
-    sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
     exit 64
 }
 
@@ -299,8 +329,14 @@ while [ $# -gt 0 ]; do
         --confirm-conditional) CONFIRM_COND=1; shift ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --md5-table) [ $# -ge 2 ] || usage; MD5_TABLE="$2"; shift 2 ;;
-        --list-binaries) MODE=list; shift ;;
-        --write-md5-table) MODE=writetable; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MD5_OUT="$2"; shift; fi; shift ;;
+        --manifest) [ $# -ge 2 ] || usage; SEAL_MANIFEST="$2"; shift 2 ;;
+        --manifest-md5)
+            [ $# -ge 2 ] || usage
+            [[ "$2" =~ ^[0-9a-fA-F]{32}$ ]] || { echo "catalog_pass.sh: --manifest-md5 needs 32 hex digits" >&2; usage; }
+            MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"; shift 2 ;;
+        --seal) [ $# -ge 2 ] || usage; [ "$MODE" = run ] || usage; MODE=seal; SEAL_DIR="$2"; shift 2 ;;
+        --list-binaries) [ "$MODE" = run ] || usage; MODE=list; shift ;;
+        --write-md5-table) [ "$MODE" = run ] || usage; MODE=writetable; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MD5_OUT="$2"; shift; fi; shift ;;
         -h|--help) usage ;;
         -*) echo "catalog_pass.sh: unknown option $1" >&2; usage ;;
         *) [ -z "$PSN_ARG" ] || usage; PSN_ARG="$1"; shift ;;
@@ -443,8 +479,8 @@ pin_file() {
 
 judging_files() {   # one path per line: the files whose content decides what is written and what a transcript means
     printf '%s\n' "$TOOLS/catalog_pass.sh" "$TOOLS/card_gate.py" "$TOOLS/catalog_generate.py" "$EXPECT" "$CARDS_TABLE" \
-        "$TOOLS/lib_verdict.sh" "$TOOLS/lib_scope.sh" "$TOOLS/lib_baton.sh" "$TOOLS/run_test.sh" "$TOOLS/run_regression.sh" \
-        "$TOOLS/sheet_md5_table.sh"
+        "$TOOLS/lib_verdict.sh" "$TOOLS/lib_scope.sh" "$TOOLS/lib_baton.sh" "$TOOLS/lib_seal.sh" "$TOOLS/run_test.sh" \
+        "$TOOLS/run_regression.sh" "$TOOLS/sheet_md5_table.sh"
     [ "${1:-0}" -ne 1 ] || printf '%s\n' "$MD5_TABLE"
 }
 
@@ -728,6 +764,49 @@ built_md5() {   # built_md5 <key>: the md5 build_all recorded for the program, e
     eval "echo \"\${BUILT_$1:-}\""
 }
 
+# With --manifest the pre-flight builds are the seal's rows (BUILD PINNING): seal_all reads each program's row (its source
+# and -D set) and holds the binary on disk to the row's md5. It sets BUILD_FAIL (empty when every program has a good
+# row), BUILT_<key> (the row's md5) and SEALED_<key> (the binary's path), and writes build-<key>.txt saying so.
+seal_all() {   # seal_all <log dir> <keys>
+    local k src syms d
+    BUILD_FAIL=""
+    for k in $2; do
+        src="$(prog_src "$k")"
+        syms=""
+        for d in $(prog_defs "$k"); do syms="$syms${syms:+,}$d"; done
+        if ! seal_find "$SEAL_MANIFEST" "$src" "$syms"; then
+            BUILD_FAIL="$BUILD_FAIL $k(no sealed binary in the manifest: $SEAL_WHY)"
+            continue
+        fi
+        if [ "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]; then
+            BUILD_FAIL="$BUILD_FAIL $k(the sealed binary $SEAL_BIN is not its row's md5 $SEAL_MD5)"
+            continue
+        fi
+        echo "SEALED: $SEAL_BIN md5=$SEAL_MD5 clock_hz=$SEAL_CLOCK (row $SEAL_FILE of $SEAL_MANIFEST)" > "$1/build-$k.txt"
+        eval "BUILT_$k=\$SEAL_MD5"
+        eval "SEALED_$k=\$SEAL_BIN"
+    done
+}
+sealed_bin() {   # sealed_bin <key>: the sealed binary seal_all found for the program
+    eval "echo \"\${SEALED_$1:-}\""
+}
+
+if [ -n "$SEAL_MANIFEST" ] && [ -z "$MANIFEST_MD5" ]; then
+    echo "catalog_pass.sh: --manifest needs --manifest-md5 <hex>, the sheet's md5 of the manifest" >&2
+    usage
+fi
+if [ -n "$MANIFEST_MD5" ] && [ -z "$SEAL_MANIFEST" ]; then
+    echo "catalog_pass.sh: --manifest-md5 pins a --manifest, and none is given" >&2
+    usage
+fi
+if [ "$MODE" = seal ] && [ "$DRY_RUN" -eq 1 ]; then
+    echo "catalog_pass.sh: --seal builds the seal; --dry-run plans a visit; give one" >&2
+    usage
+fi
+if [ "$MODE" = writetable ] && [ -n "$SEAL_MANIFEST" ]; then
+    echo "catalog_pass.sh: --write-md5-table builds the table; --manifest is for a visit" >&2
+    usage
+fi
 if [ "$MODE" = writetable ]; then
     ver="$(pnut_version)"
     [ "$ver" = "$PINNED_PNUT" ] || { echo "REFUSED: pnut-ts must report v$PINNED_PNUT, found '${ver:-nothing}'" >&2; exit $EX_REFUSED; }
@@ -773,6 +852,27 @@ if [ "$MODE" = writetable ]; then
     exit 0
 fi
 
+# --seal: the container seals every program a --manifest visit of this PSN downloads (BUILD PINNING).
+if [ "$MODE" = seal ]; then
+    [ -z "$SEAL_MANIFEST" ] || { echo "catalog_pass.sh: --seal builds a seal; --manifest runs one" >&2; usage; }
+    # The bench refuses a seal built by another compiler than the catalog's pin, so the seal does first.
+    ver="$(pnut_version)"
+    [ "$ver" = "$PINNED_PNUT" ] || { echo "REFUSED: pnut-ts must report v$PINNED_PNUT to seal a catalog visit, found '${ver:-nothing}'" >&2; exit $EX_REFUSED; }
+    mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)" || { echo "REFUSED: cannot make $SEAL_DIR" >&2; exit $EX_REFUSED; }
+    seal_open "$SEAL_DIR" "$ROOT" || { echo "REFUSED: $SEAL_WHY" >&2; exit $EX_REFUSED; }
+    sealed_bad=0
+    for k in $BUILD_KEYS; do
+        dargs=""
+        for d in $(prog_defs "$k"); do dargs="$dargs -D $d"; done
+        # shellcheck disable=SC2086
+        seal_add "$SEAL_DIR" "$ROOT" "$TOOLS/run_test.sh" "$ROOT/$(prog_src "$k")" - $dargs || { echo "  NOT SEALED $k: $SEAL_WHY"; sealed_bad=1; }
+    done
+    [ "$sealed_bad" -eq 0 ] || { echo "catalog_pass.sh --seal: some binary is not sealed (above)"; exit 1; }
+    seal_close "$SEAL_DIR" "$ROOT" || { echo "catalog_pass.sh --seal: REFUSED at the close -- $SEAL_WHY"; exit 1; }
+    echo "catalog_pass.sh --seal: the visit of \$$PSN is sealed in $SEAL_DIR/manifest.tsv"
+    exit 0
+fi
+
 # ---------------------------------------------------------------------------------------------
 # The card: expectation and refusals (before anything runs, in a dry run too)
 # ---------------------------------------------------------------------------------------------
@@ -780,6 +880,25 @@ load_expect_vars "$EXPECT"
 expect_refusals
 
 SUITE_LIST="3a:crc_validation:$T_CRC 3b:register:$T_REG 3c:multiblock:$T_MB 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT"
+
+# plan_cmd <key> <timeout>: the run_test.sh command a step runs: a compile of the program with its -D set, or under
+# --manifest the download of its sealed row (named by the seal, when the manifest can be read).
+plan_cmd() {
+    local d out syms
+    if [ -n "$SEAL_MANIFEST" ]; then
+        syms=""
+        for d in $(prog_defs "$1"); do syms="$syms${syms:+,}$d"; done
+        if [ -r "$SEAL_MANIFEST" ] && seal_find "$SEAL_MANIFEST" "$(prog_src "$1")" "$syms"; then
+            echo "./run_test.sh --download-only ${SEAL_BIN#"$TOOLS"/} --expect-md5 $SEAL_MD5 --manifest-md5 $MANIFEST_MD5 -t $2"
+        else
+            echo "./run_test.sh --download-only <no row in the seal for $(prog_src "$1")> -t $2"
+        fi
+        return 0
+    fi
+    out="./run_test.sh $(prog_src "$1") -t $2"
+    for d in $(prog_defs "$1"); do out="$out -D $d"; done
+    echo "$out"
+}
 
 print_plan() {
     local s id key tmo gate
@@ -798,9 +917,14 @@ print_plan() {
     else
         echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs; promoted to $PSN/ when it ends (0, 10 or 11) after the pins, the identity and the card gate passed (an older $PSN/ is then moved to _superseded/); a refused or stopped visit goes to _refused/"
     fi
-    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py $(basename "$EXPECT") isp_rt_cards.spin2 lib_verdict.sh lib_scope.sh lib_baton.sh run_test.sh run_regression.sh sheet_md5_table.sh and the md5 table; the checkers and tables run from the visit's pinned/ copies"
-    echo "  gates before step 1: pnut-ts must report v$PINNED_PNUT; source SHA recorded; every binary built once by run_test.sh --build-only and its md5 compared with"
-    echo "    $(basename "$MD5_TABLE") (expected table: $([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse")); every step passes --expect-md5 to run_test.sh"
+    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py $(basename "$EXPECT") isp_rt_cards.spin2 lib_verdict.sh lib_scope.sh lib_baton.sh lib_seal.sh run_test.sh run_regression.sh sheet_md5_table.sh$([ -z "$SEAL_MANIFEST" ] && echo " and the md5 table"); the checkers and tables run from the visit's pinned/ copies"
+    if [ -n "$SEAL_MANIFEST" ]; then
+        echo "  gates before step 1: the seal $SEAL_MANIFEST must be the tree's and its compiler v$PINNED_PNUT; source SHA recorded; every binary is its sealed row (the formatter's for \$$PSN), nothing compiled;"
+        echo "    the expected md5s are the seal's rows ($(basename "$MD5_TABLE") is not read); every step is run_test.sh --download-only with --expect-md5"
+    else
+        echo "  gates before step 1: pnut-ts must report v$PINNED_PNUT; source SHA recorded; every binary built once by run_test.sh --build-only and its md5 compared with"
+        echo "    $(basename "$MD5_TABLE") (expected table: $([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse")); every step passes --expect-md5 to run_test.sh"
+    fi
     source_state
     echo "  source SHA now: $SRC_SHA  ($SRC_NOTE)$([ -n "$SRC_DIRTY" ] && echo " -- UNCOMMITTED changes: a real run refuses without --allow-dirty")"
     echo "  binaries:"
@@ -808,65 +932,89 @@ print_plan() {
         echo "    $key: $(prog_src "$key")$(for d in $(prog_defs "$key"); do printf ' -D %s' "$d"; done)"
     done
     echo "  steps:"
-    echo "    1   cold identify        ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        read-only; ABORT, nothing written, unless the transcript is a whole identify (every read status 0), its CID's bytes 9-12 and its printed SN are $PSN, and card_gate.py permits the CID; a failed read ends the visit $EX_WEDGED, any other fault $EX_REFUSED"
+    echo "    1   cold identify        $(plan_cmd identify "$IDENTIFY_TIMEOUT")        read-only; ABORT, nothing written, unless the transcript is a whole identify (every read status 0), its CID's bytes 9-12 and its printed SN are $PSN, and card_gate.py permits the CID; a failed read ends the visit $EX_WEDGED, any other fault $EX_REFUSED"
     if [ "$E_COND" = 1 ] && [ "$CONFIRM_COND" -ne 1 ]; then
         echo "    2-7 NOT RUN: conditional card; step 1 only unless --confirm-conditional (the visit ends $EX_PARTIAL)"
         echo "DRY RUN: nothing was executed"
         return
     fi
     if [ "$CENSUS_ONLY" -eq 1 ]; then
-        echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz; a timeout is followed by a read-only identify, never by a reformat"
+        echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz; a timeout is followed by a read-only identify, never by a reformat"
         echo "    2, 3a-3e, 5, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
         echo "DRY RUN: nothing was executed"
         return
     fi
-    echo "  write gate: before every step that writes, a read-only identify (./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT) must be a whole answer from the card of step 1 that card_gate.py permits; one whose read failed (READ-FAILED) skips the card's remaining steps (exit $EX_WEDGED)"
-    echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT$(for d in $(prog_defs format); do printf ' -D %s' "$d"; done)   writes; step 1 is its gate (a retry gets its own); a FORMAT-REFUSED line is never retried but for bad-crc or degenerate of a CID that is not step 1's, a misread (a card-table word for step 1's own CID is a GATE-DISAGREEMENT, exit $EX_REFUSED)"
+    echo "  write gate: before every step that writes, a read-only identify ($(plan_cmd identify "$IDENTIFY_TIMEOUT")) must be a whole answer from the card of step 1 that card_gate.py permits; one whose read failed (READ-FAILED) skips the card's remaining steps (exit $EX_WEDGED)"
+    echo "    2   format               $(plan_cmd format "$REFORMAT_TIMEOUT")   writes; step 1 is its gate (a retry gets its own); a FORMAT-REFUSED line is never retried but for bad-crc or degenerate of a CID that is not step 1's, a misread (a card-table word for step 1's own CID is a GATE-DISAGREEMENT, exit $EX_REFUSED)"
     for s in $SUITE_LIST; do
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
-        echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate ./run_test.sh $(prog_src "$key") -t $tmo"
+        echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate $(plan_cmd "$key" "$tmo")"
     done
-    echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz"
+    echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz"
     if [ "$E_NOCMD6" = 1 ]; then
         echo "    5   SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
     else
-        echo "    5   high-speed load arm  $gate ./run_test.sh $(prog_src hs_load) -t $HS_LOAD_TIMEOUT   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
+        echo "    5   high-speed load arm  $gate $(plan_cmd hs_load "$HS_LOAD_TIMEOUT")   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
     fi
-    echo "    6   error_injection      $gate ./run_test.sh $(prog_src error_injection) -t $T_EI$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
+    echo "    6   error_injection      $gate $(plan_cmd error_injection "$T_EI")$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
     if [ "$E_FAKE" = 1 ]; then
-        echo "    6b  capacity check       $gate ./run_test.sh $(prog_src capacity) -t $CAPACITY_TIMEOUT   counterfeit; writes; a reformat ALWAYS follows, before step 7"
+        echo "    6b  capacity check       $gate $(plan_cmd capacity "$CAPACITY_TIMEOUT")   counterfeit; writes; a reformat ALWAYS follows, before step 7"
     else
         echo "    6b  SKIPPED: not a counterfeit"
     fi
-    echo "    7   closing identify     ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        compared with step 1; recovery 'runs 0' expected"
-    echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat (./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT) before the next writing step;"
-    echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits (behind a gate of its own if a read failed), else skip the rest; exit 1/2/64 or any other code -> the visit stops (exit $EX_INFRA)"
+    echo "    7   closing identify     $(plan_cmd identify "$IDENTIFY_TIMEOUT")        compared with step 1; recovery 'runs 0' expected"
+    echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat ($(plan_cmd format "$REFORMAT_TIMEOUT")) before the next writing step;"
+    echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits (behind a gate of its own if a read failed), else skip the rest; exit 1/2/6/64 or any other code -> the visit stops (exit $EX_INFRA)"
     echo "    a step skipped by failure ends the visit with exit $EX_BLOCKED, a card that does not answer with exit $EX_WEDGED"
     echo "DRY RUN: nothing was executed"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
     print_plan
+    if [ -n "$SEAL_MANIFEST" ]; then
+        # A plan of a sealed visit says whether its seal would be run, before anyone counts on it.
+        if seal_bench_check "$SEAL_MANIFEST" "$ROOT" "$MANIFEST_MD5"; then
+            echo "  the seal: passes the bench check ($SEAL_MANIFEST, head ${SEAL_HEAD:0:7}, pnut-ts $SEAL_PNUT)"
+        else
+            echo "  the seal: a real run would REFUSE it: $SEAL_WHY"
+        fi
+    fi
     exit 0
 fi
 
 # ---------------------------------------------------------------------------------------------
 # Real run: pins first
 # ---------------------------------------------------------------------------------------------
-ver="$(pnut_version)"
-[ "$ver" = "$PINNED_PNUT" ] || refuse "pnut-ts must report v$PINNED_PNUT, found '${ver:-nothing}'"
+if [ -n "$SEAL_MANIFEST" ]; then
+    # Nothing is compiled: the compiler that matters is the one that built the seal.
+    [ -f "$SEAL_MANIFEST" ] && SEAL_MANIFEST="$(cd "$(dirname "$SEAL_MANIFEST")" && pwd)/$(basename "$SEAL_MANIFEST")"
+    seal_bench_check "$SEAL_MANIFEST" "$ROOT" "$MANIFEST_MD5" || refuse "the seal cannot be run here: $SEAL_WHY"
+    ver="${SEAL_PNUT#v}"
+    [ "$ver" = "$PINNED_PNUT" ] || refuse "the seal was built by pnut-ts $SEAL_PNUT; the catalog pins v$PINNED_PNUT"
+else
+    ver="$(pnut_version)"
+    [ "$ver" = "$PINNED_PNUT" ] || refuse "pnut-ts must report v$PINNED_PNUT, found '${ver:-nothing}'"
+fi
 command -v pnut-term-ts >/dev/null 2>&1 || refuse "pnut-term-ts is not on PATH"
 source_state
 if [ -n "$SRC_DIRTY" ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
     refuse "the source scope has uncommitted changes, so no SHA names this build (--allow-dirty overrides): $(printf '%s' "$SRC_DIRTY" | head -1)"
 fi
 [ "$SRC_SHA" != unknown ] || refuse "the source SHA is unknown: provenance cannot be recorded ($SRC_NOTE)"
-[ -f "$MD5_TABLE" ] || refuse "the expected-md5 table $MD5_TABLE is absent: build it in the container with ./catalog_pass.sh --write-md5-table"
-table_sha="$(md5_table_sha)"
-[ "$table_sha" = "$SRC_SHA" ] || refuse "the md5 table was written for source $table_sha, this tree is $SRC_SHA"
-[ "$(md5_table_dirty)" = 0 ] || refuse "the md5 table $(basename "$MD5_TABLE") was written from a tree with uncommitted changes (its header says dirty=$(md5_table_dirty), not dirty=0): write it again from a clean tree"
+# The md5 table is the expected md5s of an unsealed visit; a --manifest visit's are its seal's rows, the one owner of
+# them (BUILD PINNING), and the table is neither read nor pinned.
+if [ -z "$SEAL_MANIFEST" ]; then
+    [ -f "$MD5_TABLE" ] || refuse "the expected-md5 table $MD5_TABLE is absent: build it in the container with ./catalog_pass.sh --write-md5-table"
+    table_sha="$(md5_table_sha)"
+    [ "$table_sha" = "$SRC_SHA" ] || refuse "the md5 table was written for source $table_sha, this tree is $SRC_SHA"
+    [ "$(md5_table_dirty)" = 0 ] || refuse "the md5 table $(basename "$MD5_TABLE") was written from a tree with uncommitted changes (its header says dirty=$(md5_table_dirty), not dirty=0): write it again from a clean tree"
+    TABLE_PINNED=1
+else
+    table_sha="not used (--manifest: the expected md5s are the seal's rows)"
+    TABLE_PINNED=0
+fi
 # The judging code: the tools that decide what is written to the card and what a transcript means.
-pin_tools 1
+pin_tools "$TABLE_PINNED"
 if [ -n "$TOOLS_DIRTY" ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
     refuse "the judging code is not committed and clean, so no commit names what judged this visit (--allow-dirty overrides): $TOOLS_DIRTY"
 fi
@@ -893,8 +1041,11 @@ say "  pnut-ts v$ver  source $SRC_SHA ($SRC_NOTE)"
     echo "catalog_expect_path=$EXPECT$([ -n "${CATALOG_EXPECT:-}" ] && echo ' (set by CATALOG_EXPECT)')"
     echo "catalog_cards_dir=$CARDS_DIR$([ -n "${CATALOG_CARDS_DIR:-}" ] && echo ' (set by CATALOG_CARDS_DIR)')"
     echo "format_card_defs=$(format_card_defs)"
+    if [ -n "$SEAL_MANIFEST" ]; then
+        echo "seal_manifest=$SEAL_MANIFEST md5=$(_seal_md5 "$SEAL_MANIFEST") head=$SEAL_HEAD scope=$SEAL_SCOPE pnut=$SEAL_PNUT made=$SEAL_MADE"
+    fi
 } > "$OUT/build.txt"
-[ -z "$SRC_DIRTY" ] || record_canary 0 "DIRTY-SOURCE: built from a tree with uncommitted changes in the source scope"
+[ -z "$SRC_DIRTY" ] || record_canary 0 "DIRTY-SOURCE: the visit was made on a tree with uncommitted changes in the source scope$([ -z "$SEAL_MANIFEST" ] && echo ", and built from it")"
 [ -z "$TOOLS_DIRTY" ] || record_canary 0 "DIRTY-TOOLS: the judging code is not clean and committed: $TOOLS_DIRTY"
 [ -z "${CATALOG_EXPECT:-}" ] || record_canary 0 "OVERRIDE: CATALOG_EXPECT replaces the expectation table with $EXPECT"
 [ -z "${CATALOG_CARDS_DIR:-}" ] || record_canary 0 "OVERRIDE: CATALOG_CARDS_DIR replaces the card-state directory with $CARDS_DIR"
@@ -914,10 +1065,12 @@ pin_copy "$TOOLS/catalog_generate.py" "$PIN_DIR/tools/catalog_generate.py" || re
 pin_copy "$TOOLS/card_gate.py" "$PIN_DIR/tools/card_gate.py" || refuse "the pinned copy of card_gate.py is not the file that was pinned"
 pin_copy "$EXPECT" "$PIN_DIR/tools/catalog_expect.json" || refuse "the pinned copy of $(basename "$EXPECT") is not the file that was pinned"
 pin_copy "$CARDS_TABLE" "$PIN_DIR/src/regression-tests/isp_rt_cards.spin2" || refuse "the pinned copy of isp_rt_cards.spin2 is not the file that was pinned"
-pin_copy "$MD5_TABLE" "$PIN_DIR/tools/catalog_md5_expected.md" || refuse "the pinned copy of $(basename "$MD5_TABLE") is not the file that was pinned"
-# the md5s every step expects are read from the pinned table, after it is held again to what was checked before the pins
-MD5_TABLE="$PIN_DIR/tools/catalog_md5_expected.md"
-[ "$(md5_table_sha)" = "$table_sha" ] && [ "$(md5_table_dirty)" = 0 ] || refuse "the pinned md5 table is not the one whose source SHA and dirty=0 were checked"
+if [ "$TABLE_PINNED" -eq 1 ]; then
+    pin_copy "$MD5_TABLE" "$PIN_DIR/tools/catalog_md5_expected.md" || refuse "the pinned copy of $(basename "$MD5_TABLE") is not the file that was pinned"
+    # the md5s every step expects are read from the pinned table, after it is held again to what was checked before the pins
+    MD5_TABLE="$PIN_DIR/tools/catalog_md5_expected.md"
+    [ "$(md5_table_sha)" = "$table_sha" ] && [ "$(md5_table_dirty)" = 0 ] || refuse "the pinned md5 table is not the one whose source SHA and dirty=0 were checked"
+fi
 GEN="$PIN_DIR/tools/catalog_generate.py"
 GATE="$PIN_DIR/tools/card_gate.py"
 EXPECT_RUN="$PIN_DIR/tools/catalog_expect.json"
@@ -926,15 +1079,27 @@ CARDS_TABLE="$PIN_DIR/src/regression-tests/isp_rt_cards.spin2"
 load_expect_vars "$EXPECT_RUN"
 expect_refusals
 
-build_all "$OUT" "$BUILD_KEYS"
-[ -z "$BUILD_FAIL" ] || refuse "build failed:$BUILD_FAIL"
+if [ -n "$SEAL_MANIFEST" ]; then
+    seal_all "$OUT" "$BUILD_KEYS"
+    [ -z "$BUILD_FAIL" ] || refuse "the seal cannot supply the visit:$BUILD_FAIL"
+else
+    build_all "$OUT" "$BUILD_KEYS"
+    [ -z "$BUILD_FAIL" ] || refuse "build failed:$BUILD_FAIL"
+fi
 printf 'key\tbinary\tmd5\texpected\n' > "$OUT/md5.tsv"
 MD5_BAD=""
 for k in $TABLE_KEYS; do
-    b="$(prog_bin "$k")"; have="$(built_md5 "$k")"; want="$(md5_table_get "$b")"
-    eval "WANT_$k=\$want"
-    printf '%s\t%s\t%s\t%s\n' "$k" "$b" "$have" "${want:-none}" >> "$OUT/md5.tsv"
-    [ "$have" = "$want" ] || MD5_BAD="$MD5_BAD $k(${have} vs ${want:-no entry})"
+    if [ "$TABLE_PINNED" -eq 1 ]; then
+        b="$(prog_bin "$k")"; have="$(built_md5 "$k")"; want="$(md5_table_get "$b")"
+        eval "WANT_$k=\$want"
+        printf '%s\t%s\t%s\t%s\n' "$k" "$b" "$have" "${want:-none}" >> "$OUT/md5.tsv"
+        [ "$have" = "$want" ] || MD5_BAD="$MD5_BAD $k(${have} vs ${want:-no entry})"
+    else
+        # the seal's row is the expected md5: seal_all held the binary on disk to it
+        want="$(built_md5 "$k")"
+        eval "WANT_$k=\$want"
+        printf '%s\t%s\t%s\t%s\n' "$k" "$(sealed_bin "$k")" "$want" "the seal's row" >> "$OUT/md5.tsv"
+    fi
 done
 [ -z "$MD5_BAD" ] || refuse "binary md5 differs from the expected table:$MD5_BAD"
 # The formatter's bench build is this card's own: every format step is pinned to the md5 of this pre-flight build, from
@@ -942,8 +1107,13 @@ done
 # binaries above, equal to the container's table, show the toolchain here builds the same bytes.
 WANT_format="$(built_md5 format)"
 [ -n "$WANT_format" ] || refuse "the formatter's bench build printed no md5"
-printf '%s\t%s\t%s\t%s\n' format "$(prog_bin format)" "$WANT_format" "this visit's build ($(format_card_defs))" >> "$OUT/md5.tsv"
-say "  every binary built once by run_test.sh --build-only; md5s match the table, the formatter's is this card's own build (each step passes --expect-md5)"
+if [ -n "$SEAL_MANIFEST" ]; then
+    printf '%s\t%s\t%s\t%s\n' format "$(sealed_bin format)" "$WANT_format" "the seal's row for this card ($(format_card_defs))" >> "$OUT/md5.tsv"
+    say "  every binary is the seal's ($SEAL_MANIFEST, head ${SEAL_HEAD:0:7}); nothing is compiled; each step's expected md5 is its sealed row's, the formatter's this card's (each step is run_test.sh --download-only with --expect-md5)"
+else
+    printf '%s\t%s\t%s\t%s\n' format "$(prog_bin format)" "$WANT_format" "this visit's build ($(format_card_defs))" >> "$OUT/md5.tsv"
+    say "  every binary built once by run_test.sh --build-only; md5s match the table, the formatter's is this card's own build (each step passes --expect-md5)"
+fi
 
 # ---------------------------------------------------------------------------------------------
 # Running one step
@@ -971,14 +1141,18 @@ skip_step() {   # skip_step <id> <name> <reason> <canary 0|1>
     fi
 }
 
-# The files the tree runs for every step (run_test.sh and what it sources) must still be the ones pinned.
+# The files the tree runs for every step (run_test.sh and what it sources) must still be the ones pinned, and under
+# --manifest the manifest must still be the md5 the sheet gives (run_test.sh reads its rows again at every step).
 live_pins_unchanged() {   # live_pins_unchanged <id>: 0 when they are; else a CANARY and INFRA
     local f want got changed=""
-    for f in "$TOOLS/run_test.sh" "$TOOLS/lib_verdict.sh" "$TOOLS/lib_baton.sh"; do
+    for f in "$TOOLS/run_test.sh" "$TOOLS/lib_verdict.sh" "$TOOLS/lib_baton.sh" "$TOOLS/lib_seal.sh"; do
         want="$(pinned_hash "$f")"
         got="$(git -C "$ROOT" hash-object "$f" 2>/dev/null)"
         [ -n "$want" ] && [ "$got" = "$want" ] || changed="$changed $(basename "$f")"
     done
+    if [ -n "$SEAL_MANIFEST" ] && [ "$(_seal_md5 "$SEAL_MANIFEST")" != "$MANIFEST_MD5" ]; then
+        changed="$changed $(basename "$SEAL_MANIFEST")"
+    fi
     [ -n "$changed" ] || return 0
     record_canary "$1" "JUDGING-CODE-CHANGED:$changed changed since the visit pinned it: step $1 is not run and the visit stops"
     INFRA=1
@@ -1110,14 +1284,30 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
                 finish $EX_REFUSED "REFUSED: a never-format marker file changed during the visit ($out); step $id was not run and nothing more was written"
             fi ;;
     esac
-    say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
-    # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
-    # table's: the binary that reaches the card is the one the table names.
-    # shellcheck disable=SC2086
-    "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs --expect-md5 "${want:-none}" > "$console" 2>&1
-    STEP_EXIT=$?
+    if [ -n "$SEAL_MANIFEST" ]; then
+        # The sealed binary, downloaded with nothing compiled; run_test.sh refuses it (exit 6, nothing downloaded) when
+        # the seal fails its bench check, or the binary is not its row's md5 or not the md5 this visit expects.
+        say "  [step $id] $name: run_test.sh --download-only $(sealed_bin "$key") --expect-md5 ${want:-none} --manifest-md5 $MANIFEST_MD5 -t $tmo"
+        "$TOOLS/run_test.sh" --download-only "$(sealed_bin "$key")" --expect-md5 "${want:-none}" --manifest-md5 "$MANIFEST_MD5" -t "$tmo" > "$console" 2>&1
+        STEP_EXIT=$?
+    else
+        say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
+        # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
+        # table's: the binary that reaches the card is the one the table names.
+        # shellcheck disable=SC2086
+        "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs --expect-md5 "${want:-none}" > "$console" 2>&1
+        STEP_EXIT=$?
+    fi
     STEP_SECS=$(( $(date +%s) - t0 ))
     logpath="$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')"
+    if [ "$STEP_EXIT" -eq "$RV_EXIT_REFUSED" ]; then
+        # The seal refused the binary: nothing reached the card. Its log is the REFUSED record, kept beside the step's
+        # console, and never read as a transcript.
+        [ -n "$logpath" ] && [ -f "$logpath" ] && cp "$logpath" "$OUT/$id-$name.refused.log"
+        record_canary "$id" "BINARY-REFUSED: $(grep -a 'REFUSED:' "$console" | tail -1 | strip_ansi | sed 's/^ *//')"
+        INFRA=1
+        logpath=""
+    fi
     if [ -n "$logpath" ] && [ -f "$logpath" ]; then
         cp "$logpath" "$OUT/$id-$name.log" && STEP_LOG="$OUT/$id-$name.log"
     fi
@@ -1155,6 +1345,8 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
     elif [ "$INFRA" -eq 0 ]; then
         identity_against_cold "$id" "$key"
     fi
+    # An unsealed step's own build that is not the expected md5 (exit 2). A sealed binary refused is exit 6, recorded
+    # above as BINARY-REFUSED.
     if [ "$STEP_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && grep -aq 'REFUSED: built binary md5' "$console" 2>/dev/null; then
         record_canary "$id" "BINARY-MD5-MISMATCH: run_test.sh refused its own build of $(prog_bin "$key") before the download: $(grep -a 'REFUSED: built binary md5' "$console" | tail -1 | strip_ansi)"
         INFRA=1
@@ -1163,10 +1355,10 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
 
 # Exit codes that are the harness failing, never the card's answer: compile failed (1), exit 2 (the binary never
 # reached the P2, --expect-md5 refused it, or the program started and did not reach END_SESSION, when it may have
-# written), run_test.sh's usage error (64).
+# written), the seal refusing a binary (6: nothing downloaded), run_test.sh's usage error (64).
 step_is_infra() {
     case "$STEP_EXIT" in
-        "$RV_EXIT_COMPILE"|"$RV_EXIT_NO_DOWNLOAD"|"$RV_EXIT_USAGE") return 0 ;;
+        "$RV_EXIT_COMPILE"|"$RV_EXIT_NO_DOWNLOAD"|"$RV_EXIT_REFUSED"|"$RV_EXIT_USAGE") return 0 ;;
     esac
     return 1
 }
@@ -1174,6 +1366,7 @@ infra_text() {   # what an infrastructure exit means, with run_test.sh's own cau
     local cause
     case "$STEP_EXIT" in
         "$RV_EXIT_COMPILE") echo "run_test.sh exit 1: the compile failed" ;;
+        "$RV_EXIT_REFUSED") echo "run_test.sh exit 6: the seal refused the binary before the download ($(grep -a 'REFUSED:' "$STEP_CONSOLE" 2>/dev/null | tail -1 | strip_ansi | sed 's/^ *//'))" ;;
         "$RV_EXIT_USAGE") echo "run_test.sh exit 64: a usage error" ;;
         "$RV_EXIT_NO_DOWNLOAD")
             cause="$(grep -a 'EXIT 2 CAUSE:' "$STEP_CONSOLE" 2>/dev/null | tail -1 | strip_ansi | sed 's/^ *//')"

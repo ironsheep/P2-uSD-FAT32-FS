@@ -2,9 +2,9 @@
 '' =================================================================================================
 ''
 ''   File....... SD_pad_map.spin2
-''   Purpose.... The write-streamer pad map and the read phase sweep, every rung one system clock
-''               reaches, judged twice at every point: by the card's own CRC-16 check, and by a
-''               CRC-checked byte-by-byte read of what the card stored
+''   Purpose.... The write-streamer pad map and the read phase sweep, at a fixed set of rungs one
+''               system clock reaches, judged twice at every point: by the card's own CRC-16
+''               check, and by a CRC-checked byte-by-byte read of what the card stored
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -16,16 +16,19 @@
 '' WHAT IT MEASURES. The driver writes a sector with the streamer, started a WAITX pad after the
 '' SCK counter starts. Which pads store a sector intact depends on the half-period (hp), and the
 '' driver chooses the pad from a rule fitted to the rungs measured so far (effectiveTxAlignDelay()).
-'' This program walks the pad, with that rule lifted, over every rung the build's system clock
-'' reaches: the default rate, every rung setSPISpeed() reaches below it down to the identification
-'' rate, and hp 4 inside verified high-speed mode. At each rung it reports the shape of the losing
-'' pads (a periodic tooth, a band, none, or every pad), the tooth's residue against the rule's
-'' model (-6 mod hp), the pad the rule chooses, and that pad's margin. It also sweeps the read
-'' offset at each rung and reports the passing band and the shipped offset's margin.
+'' This program walks the pad, with that rule lifted, over a fixed set of rungs of the build's
+'' system clock: the default rate; every half-period above the default's up to 16; hp 20 and 32;
+'' hp 64, hp 160 and the identification rate, each at two windows of pads; and hp 4 inside
+'' verified high-speed mode. The half-periods between those are not mapped. At each rung it
+'' reports the shape of the losing pads (a periodic tooth, a band, none, or every pad), the
+'' tooth's residue against the rule's model (-6 mod hp), the pad the rule chooses, and that pad's
+'' margin. It also sweeps the read offset at each rung and reports the passing band and the
+'' shipped offset's margin.
 ''
 '' ONE POINT: RUNG R, PAD P. Two passes write three blocks each to the work sectors: one CMD24 block
 '' of seeded pattern, then a two-block CMD25 of seeded pattern and of $AA/$55 under a four-byte
-'' header. Every pass writes content no other pass writes.
+'' header. A pass writes content that differs from the pass before it, which is what STALE needs;
+'' the seeds repeat after 256 passes.
 ''   OFF pass  The card's CRC checking is off (CMD59), so it stores whatever arrives. Each block is
 ''             read back by the byte path (debugReadSectorSlow(): no streamer, the card's CRC-16
 ''             checked; it counts only when the CRC match count rose by exactly one and the mismatch
@@ -53,7 +56,10 @@
 '' Both streamer burst sites (CMD24 and CMD25) and the streamer read stay under test.
 ''
 '' KNOWN ANSWERS. The verdict is "instrument ok" or "instrument BROKEN: <first reason> (<n>
-'' reason(s))", each reason then on its own line. No known answer rests on a reading under test.
+'' reason(s))", each reason then on its own line. "instrument ok" is followed by a parenthesis
+'' when no rung was mapped, when no rung was claimed (every rung NO-CLAIM from unjudged points) or
+'' when no high-speed rung was mapped (a card that declines high speed): the instrument is sound,
+'' and that part of the map is absent. No known answer rests on a reading under test.
 ''   A  Desk vectors, entered by hand in DAT, no card: an exact block, a one-bit late copy, an early
 ''      copy, a smeared copy (each byte exp | exp >> 1), the previous point's block and a block with
 ''      one byte flipped each classify as worked out at the desk; five pad-verdict arrays (a tooth
@@ -93,16 +99,24 @@
 ''   CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>
 ''   BOARD: ...                       the board is named by the run sheet, not by this program
 ''   CARD: mid=$xx pnm=<name> psn=$xxxxxxxx
+''   SHIPPED: tx_pad=<n> tx_pad_effective=<n> align_delay=<n> crc_checking=<0|1>
+''   REGION: lba=<n> sectors=<n> (guard, eight work sectors, guard)
+''   PADMAP-REFUSED: <reason> -- nothing is mapped and no verdict is printed
 ''   PADMAP-KA-A: ...                 each desk vector and its class
 ''   PADMAP-R: shape=<s> status=<n> token=$xx injected=<n> unchanged=<0|1> verdict=<ok|FAIL>
 ''   PADMAP: clk hp mode pass pad site j2 j1 retries        one line per block per pass
 ''   PADMAP-RUNG: clk hp mode shape period residue recurrences model pad_eff pad_expect margin
 ''                margin_class unjudged verdict site_check confirm marginal
+''                (a rung that was abandoned prints "PADMAP-RUNG: clk hp mode aborted: ..." instead)
+''   PADMAP-BAND: hp mode band lo_edge hi_edge       after a PADMAP-RUNG whose shape is BAND
 ''   RXMAP-RUNG: clk hp mode cells band edges shipped margin margin_class streamer_disagree rot
 ''   PADMAP-CONFIRM: clk hp mode bad
 ''   PADMAP-HS: ...                   the negotiation, and whether a high-speed claim is made
+''   PADMAP-IDENTITY: <where>: expected hp mode hz, found hp hs hz     the rung moved: BROKEN
 ''   FINDING: ...                     a result about the driver's rule, not the instrument
+''   PADMAP-SUMMARY: rungs points unjudged findings broken
 ''   instrument ok | instrument BROKEN: <reason> (<n> reason(s)), then BROKEN-REASON lines
+''   PADMAP-TRUNCATED: ...            only when a machine line was cut at the line buffer's end
 ''
 '' =================================================================================================
 
@@ -229,7 +243,7 @@ CON
 
     TOKEN_MASK      = $1F                       ' a data-response token's five low bits: 0, status, 1
 
-    LINE_LEN        = 240
+    LINE_LEN        = 256                       ' the longest PADMAP-RUNG line is under 245 characters
     BROKEN_MAX      = 8
 
     ' Known answer A: the shape vectors are pads 2 .. 30
@@ -335,6 +349,8 @@ DAT
     totalPoints     LONG    0
     totalUnjudged   LONG    0
     rungsMapped     LONG    0
+    rungsClaimed    LONG    0                               ' mapped rungs with no unjudged point
+    hsMapped        LONG    0                               ' mapped rungs in high-speed mode
 
     ' The last shape analysis (analyzeShape())
     shShape         LONG    0
@@ -553,6 +569,10 @@ PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, 
     rxSweep(hp, mode, expHz)
     bConfirm := confirmRung(hp, mode)
     rungsMapped++
+    if rungUnjudged == 0
+        rungsClaimed++
+    if mode == MODE_HS
+        hsMapped++
 
     args[0] := clkfreq
     args[1] := hp
@@ -586,7 +606,7 @@ PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, 
     if rungUnjudged == 0 AND margin >= 0 AND margin < SAFE_MARGIN
         finding3(@"FINDING: at hp %d (%s) the production pad's margin is %d", hp, modeText(mode), margin)
 
-PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetry0, dresp24, dresp25, bJudged, bPointUnjudged, pBlk, pExpect, bMediaOk, status
+PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetry0, dresp24, dresp25, bJudged, bPointUnjudged, pBlk, pExpect, bMediaOk, bNeedsOff, status
 ' One point: the OFF pass and the ON pass at the pad padList[idx], both judges, their agreement, and
 ' the rung's identity afterwards.
 '
@@ -661,7 +681,8 @@ PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetr
     repeat blk from 0 to POINT_BLOCKS - 1
         bJudged := oracleRead(workLba(blk), @readBuf)
         bMediaOk := true
-        if NOT bJudged OR j1Code[blk] == J1_ERR
+        bNeedsOff := NOT (j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG)       ' a refused or unsent block is compared with the OFF pass's copy
+        if NOT bJudged OR j1Code[blk] == J1_ERR OR (bNeedsOff AND j2Code[blk] == J2_UNJUDGED)
             bPointUnjudged := true
         else
             if j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG
@@ -675,15 +696,17 @@ PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetr
             ' where the byte path found the OFF pass CORRECT. A refused block's "unchanged" limb
             ' is the media check above. A block accepted after a re-send and found CORRECT is
             ' MARGINAL at this pad: a result, not an instrument fault.
-            if j2Code[blk] <> J2_UNJUDGED AND j2Code[blk] <> J2_WFAIL AND j1Code[blk] <> J1_NOSEND
-                if (j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG) <> (j2Code[blk] == J2_CORRECT)
+            if j1Code[blk] <> J1_NOSEND
+                if j2Code[blk] == J2_UNJUDGED OR j2Code[blk] == J2_WFAIL
+                    bPointUnjudged := true                                      ' the OFF pass gave the byte path nothing to cross-check
+                elseif (j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG) <> (j2Code[blk] == J2_CORRECT)
                     setBroken(@"the judges disagree: a block the card accepted is one the byte path did not find CORRECT, or the other way round")
                 elseif j1Code[blk] == J1_MARG
                     rungMarginal++
         if bJudged
             bytemove(@prevCopy + blk * SECTOR_BYTES, @readBuf, SECTOR_BYTES)
         prevValid[blk] := bJudged ? 1 : 0
-        emitPoint(hp, mode, @"ON", padList[idx], blk, bJudged ? (bMediaOk ? @"AS-ANSWERED" : @"NOT-AS-ANSWERED") : @"UNJUDGED", j1Text(j1Code[blk]), (blk == 0) ? dRetry : 0)
+        emitPoint(hp, mode, @"ON", padList[idx], blk, (bJudged AND j1Code[blk] <> J1_ERR AND NOT (bNeedsOff AND j2Code[blk] == J2_UNJUDGED)) ? (bMediaOk ? @"AS-ANSWERED" : @"NOT-AS-ANSWERED") : @"UNJUDGED", j1Text(j1Code[blk]), (blk == 0) ? dRetry : 0)
 
     if bPointUnjudged
         rungUnjudged++
@@ -1120,7 +1143,7 @@ PRI fillPass()
 
 PRI fillToggle(pBuf, seed) | idx
 ' $AA/$55, every bit toggling, the worst case for a smear, under the seeded pattern's first four
-' bytes, so no two passes write the same block.
+' bytes, so a pass writes a block different from the pass before it.
 
     utils.fillBufferWithSeededPattern(pBuf, 4, seed)
     repeat idx from 4 to SECTOR_BYTES - 1
@@ -1215,7 +1238,14 @@ PRI emitVerdict() | idx
 
     emit5(@"PADMAP-SUMMARY: rungs=%d points=%d unjudged=%d findings=%d broken=%d", rungsMapped, totalPoints, totalUnjudged, findings, brokenCount)
     if brokenCount == 0
-        emit0(@"instrument ok")
+        if rungsMapped == 0
+            emit0(@"instrument ok (no rung was mapped)")
+        elseif rungsClaimed == 0
+            emit0(@"instrument ok (no rung was claimed: every rung is NO-CLAIM)")
+        elseif hsMapped == 0
+            emit0(@"instrument ok (no high-speed rung was mapped)")
+        else
+            emit0(@"instrument ok")
     else
         emit2(@"instrument BROKEN: %s (%d reason(s))", brokenWhy[0], brokenCount)
         repeat idx from 0 to (brokenCount <# BROKEN_MAX) - 1

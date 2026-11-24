@@ -3,12 +3,12 @@
 ''
 ''   File....... SD_RT_session_tests.spin2
 ''   Purpose.... The driver session: start(), stop(), the recovery of a worker stopped some other
-''               way, the return of the session's two hardware locks, and the worker's stack
+''               way, and the return of the session's two hardware locks
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 23 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -39,6 +39,16 @@
 '' THE LOCK COUNT. The suite counts the free hardware locks before anything has started
 '' (lock_boot). Every test that ends a session compares the count at that point with it: a
 '' session that ended with a lock still allocated reads short.
+''
+'' THE STAGING WAITS. A test stages its situation with bounded waits (a caller queued, a call
+'' being served, a slot answered). Each wait that runs out is counted (stage_misses), and every
+'' test that stages this way scores the count as a check of its own, so a post that never reached
+'' the queue is a failed staging and not a pass.
+''
+'' THE CARD. The suite saves FAT[1] of both FATs before its first write and writes it back after
+'' the last unmount, in raw mode: the driver marks the volume in use at the session's first write
+'' and the worker of the suite is stopped by COGSTOP with no unmount in several tests, so the
+'' suite leaves the card's volume flags as it found them.
 ''
 '' =================================================================================================
 
@@ -193,6 +203,7 @@ log_count       LONG    0
 q_entries      LONG    0[8]
 
 lock_boot       LONG    0                       ' free hardware locks before any session
+stage_misses    LONG    0                       ' staging waits that ran out in the open test; endTest() clears it
 never_set       LONG    0                       ' a flag no one sets
 release_flag    LONG    0                       ' a flag the suite sets
 held_locks      LONG    0[16]
@@ -208,21 +219,22 @@ CON { suite declaration }
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: two on the lock pair of a start() and a stop() (1 and 2),
   ' nine on a stop() and the cogs around it (3 to 11), eleven on a worker stopped some other way
-  ' (12 to 22), the bounded waits (23) and the closing test (24). EXPECT_FIXED_CHECKS is the
-  ' sub-checks of the tests not in cardDependentTests, by test number:
-  '   1 (5), 2 (7), 3 (6), 4 (6), 5 (6), 6 (6), 7 (5), 8 (5), 9 (5), 10 (6), 11 (5),
-  '   12 (12), 13 (5), 14 (6), 15 (3), 16 (10), 17 (4), 18 (5), 19 (3), 20 (11), 21 (4),
-  '   22 (4), 23 (12), 24 (2)
-  ' The checks of every test add up to 143. In a build with -D RT_USER_BUILD the tests that read
-  ' the worker queue block are NOT RUN, and the fixed checks are 143, less the 11 of the two
-  ' listed tests (7 and 10), less the 64 of the other tests it lists (4, 5, 8, 12 to 17, 19 and
-  ' 21: 6 + 6 + 5 + 12 + 5 + 6 + 3 + 10 + 4 + 3 + 4) = 68. Every other build has 143 less the 11 of
-  ' the two listed tests = 132.
-  EXPECT_TESTS         = 24
+  ' (12 to 22), the bounded waits (23), the FAT[1] write-back (24) and the closing test (25).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, by test number
+  ' (test 24 is one assertion and has none):
+  '   1 (5), 2 (7), 3 (6), 4 (7), 5 (7), 6 (7), 7 (6), 8 (6), 9 (5), 10 (6), 11 (5),
+  '   12 (13), 13 (6), 14 (7), 15 (4), 16 (12), 17 (5), 18 (5), 19 (4), 20 (11), 21 (5),
+  '   22 (4), 23 (12), 25 (2)
+  ' The checks of every test add up to 157. In a build with -D RT_USER_BUILD the tests that read
+  ' the worker queue block are NOT RUN, and the fixed checks are 157, less the 12 of the two
+  ' listed tests (7 and 10), less the 76 of the other tests it lists (4, 5, 8, 12 to 17, 19 and
+  ' 21: 7 + 7 + 6 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5) = 69. Every other build has 157 less the 12 of
+  ' the two listed tests = 145.
+  EXPECT_TESTS         = 25
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 68
+  EXPECT_FIXED_CHECKS  = 69
 #else
-  EXPECT_FIXED_CHECKS  = 132
+  EXPECT_FIXED_CHECKS  = 145
 #endif
 
 DAT { suite declaration }
@@ -234,7 +246,8 @@ DAT { suite declaration }
 '   10  An appender holding a number another owner now has (NOT RUN, timing, when the old
 '       queue-lock number was not issued to the suite again)
 ' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN
-' for the build (test 7 then carries the build, as it is never reached):
+' for the build (noQueue() opens each and marks it NOT RUN before it stages anything; test 7
+' carries the build there, where it would otherwise carry timing):
 '   4, 5, 7, 8, 12 to 17, 19, 21  The tests that read the queue block
                 ALIGNL
 #ifdef RT_USER_BUILD
@@ -269,9 +282,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareScores(0, 0)                           ' from a source count: every test scores through its sub-checks
+    utils.declareScores(1, 0)                           ' from a source count: the FAT[1] write-back is one assertion; every other test scores through its sub-checks
 #ifndef RT_USER_BUILD
-    utils.declareListedChecks(7, 5, 5, 0, 0)            ' a stopper resuming inside a new start(): 5 sub-checks (in the user build the test is never reached)
+    utils.declareListedChecks(7, 6, 6, 0, 0)            ' a stopper resuming inside a new start(): 6 sub-checks (the user build marks the test NOT RUN for the build, which needs no declaration)
 #endif
     utils.declareListedChecks(10, 6, 6, 0, 0)           ' an appender holding a number another owner now has: 6 sub-checks
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
@@ -290,12 +303,14 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
 ' The fixtures the suite wrote are deleted here, scored, while the worker runs, and before the
-' closing unmount().
+' closing unmount(). FAT[1] is written back after that unmount, in raw mode, so no later driver
+' write of FAT[1] follows it: the first write of every session marks the volume in use, and the
+' tests that stop the worker by COGSTOP end sessions with no unmount.
 '
 ' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
 ' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
@@ -304,6 +319,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' a status under test.
 '
 ' @local status - unmount()'s, then stop()'s status
+' @local bRestored - map.restoreFat1()'s answer
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
@@ -312,6 +328,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     if bWorkerRuns AND fixtures_made
         removeFixtures()
     status := sd.unmount()                            ' ends any session runTests() left mounted, early return included
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -340,6 +362,9 @@ PRI runTests() | status
         return
 
     ifnot utils.requireSetup(workerCog() == utils.COG_WORKER, @"SETUP: the driver's worker runs on its mapped cog")
+        return
+
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the clean-up can put it back as found")
         return
 
     fixtures_made := 1
@@ -586,7 +611,8 @@ PRI pairReturnedOnce() | lq, la
     stopPairBehindHold()
     readLockLog()
     utils.startTest(@"Two stoppers return the pair once: one RP_RET for each number")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(act_result[1], @"S1's stop() (served)", sd.SUCCESS)
     utils.evaluateSubValue(act_result[2], @"S2's stop() (drained)", sd.SUCCESS)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, lq, ANY), @"RP_RET entries for the queue lock", 1)
@@ -637,7 +663,8 @@ PRI drainedStopper() | lq, t0, bChecked
     waitDone(0, WAIT_CALL_MS)
     readLockLog()
     utils.startTest(@"A drained stopper returns SUCCESS, and only once the pair has been returned")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(act_result[2], @"S2's stop() (drained)", sd.SUCCESS)
     utils.evaluateSubValue(act_pair_lq[2], @"queue_lock at S2's return", -1)
     utils.evaluateSubBool(bChecked, @"S2's returnPair() logged its re-check before S1 was released", true)
@@ -647,24 +674,33 @@ PRI drainedStopper() | lq, t0, bChecked
     utils.showSubTestResults()
     showLockLogUnless(bChecked and logCount(sd.LK_RP_RET, lq, ANY) == 1)
 
-PRI refusedStopper() | status
+PRI refusedStopper() | status, tStopEnd
 ' CMD_STOP pauses 50 ms after its close, with the queue lock released
 ' (testStopPauseAfterCloseMs). S2's stop() is made in that pause: its append reads the queue
 ' closed and refuses it with no LOCKTRY, and its finishStopped() waits for cog_id -1 and for
 ' the pair. Fails if the refused path skips finishStopped(): S2 returns inside the pause with
 ' the pair still allocated (queue_lock 0 or more at its return).
+'
+' S2's stop() is held until the close is seen, and is proved to fall inside the pause by its
+' start time: it began at least 40 ms before the served stop() returned. A stop() made after
+' the pause would find the session ended, take another path, and pass every other check.
+'
+' @local status - the served stop()'s status
+' @local tStopEnd - GETCT() when the served stop() returned
 
     startActor(0, ACTOR_FIRST_COG)
     sd.testFlagsClear()
     sd.testStopPauseAfterCloseMs(50)
     postGated(0, ACT_STOP, 0, 0, 0, sd.testFlagAddr(sd.TF_CLOSE_SEEN), 1)
     status := sd.stop()
+    tStopEnd := getct()
     waitDone(0, WAIT_CALL_MS)
     readLockLog()
     utils.startTest(@"A stop() refused by the closed queue returns SUCCESS once the pair is returned")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     utils.evaluateSubValue(status, @"the served stop()", sd.SUCCESS)
     utils.evaluateSubValue(act_gate_late[0], @"STAGING: S2's stop() was made at the close (1 = the wait ran out)", 0)
+    utils.evaluateSubBool((tStopEnd - act_t0[0]) >= clkfreq / 1000 * 40, @"STAGING: S2's stop() began at least 40 ms before the served stop() returned, inside the 50 ms pause", true)
     utils.evaluateSubValue(logCount(sd.LK_AP_TRY_OK, ANY, act_cog[0]) + logCount(sd.LK_AP_TRY_FAIL, ANY, act_cog[0]), @"LOCKTRY attempts by S2's append (refused before any)", 0)
     utils.evaluateSubValue(act_result[0], @"S2's stop()", sd.SUCCESS)
     utils.evaluateSubValue(act_pair_lq[0], @"queue_lock at S2's return", -1)
@@ -715,7 +751,8 @@ PRI stopperResumesInNewStart() | startedCog, iNew1, iNew2, newLq, newLa, lqOld, 
         utils.recordNotRunFor(utils.NEEDS_TIMING, @"start() did not issue the returned lock numbers again")
         return
     chk := (newLa >= 0) ? lockchk(newLa) : 0
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(iFail >= 0, @"S2 logged RP_CHECK_FAIL", true)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, ANY, act_cog[2]), @"RP_RET entries by S2", 0)
     utils.evaluateSubBool(startedCog >= 0, @"start() launched and published a worker", true)
@@ -755,7 +792,8 @@ PRI varsBeforeSession() | startedCog, wkCog, iFail, chk, la
     readLockLog()
     iFail := logFind(sd.LK_RP_CHECK_FAIL, ANY, act_cog[2], 0)
     utils.startTest(@"A stopper that read the old session before start() wrote new lock numbers fails its re-check")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(iFail >= 0, @"S2 logged RP_CHECK_FAIL", true)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, ANY, act_cog[2]), @"RP_RET entries by S2", 0)
     utils.evaluateSubBool(startedCog >= 0, @"start() launched and published a worker", true)
@@ -914,7 +952,8 @@ PRI workerStoppedByCogstop() | tKill, h1, t1, c1, w1, h2, t2, c2, w2, tell, s1, 
     mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     tell2 := sd.tellHandle(BAD_HANDLE)
     utils.startTest(@"A worker stopped by COGSTOP: waiters return, a post is refused, stop() reclaims, and mount() works")
-    utils.setCheckCountPerTest(12)
+    utils.setCheckCountPerTest(13)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(stageMount, @"STAGING: the mount() that starts the second worker", sd.SUCCESS)
     utils.evaluateSubBool(killed >= 0, @"STAGING: the second worker was published, and COGSTOP stopped it", true)
     utils.evaluateSubValue(killedRuns, @"STAGING: the second worker's cog after COGSTOP (0 = stopped)", 0)
@@ -949,7 +988,8 @@ PRI deathDuringStop() | status, count, lq, la, killed
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"A worker stopped while a stop() waits: that stop() returns E_NOT_MOUNTED with the pair returned")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(killed >= 0, @"STAGING: the worker was stopped with the stop() queued", true)
     utils.evaluateSubValue(status, @"stop()", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(count, @"free locks at stop()'s return", lock_boot)
@@ -982,7 +1022,8 @@ PRI restartInPlace() | wkCog, tKill, bA, bB, mountResult, tell, status
     waitDone(0, WAIT_CALL_MS)
     status := sd.stop()
     utils.startTest(@"A COGINIT over the running worker: the waiters return, and mount() reclaims and works")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(bA, @"queued A returns E_NOT_MOUNTED within 10 ms", true)
     utils.evaluateSubBool(bB, @"waiting B returns E_NOT_MOUNTED within 10 ms", true)
     utils.evaluateSubValue(mountResult, @"mount()", sd.SUCCESS)
@@ -1009,13 +1050,14 @@ PRI idReused() | wkCog, tKill, bA, bB
         cogstop(spin_cog)
         spin_cog := -1
     utils.startTest(@"A worker stopped and its id reused at once: the waiters still return")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(spin_cog == wkCog or not (bA and bB), @"STAGING: a spinner ran on the stopped worker's id", true)
     utils.evaluateSubBool(bA, @"queued A returns E_NOT_MOUNTED within 10 ms", true)
     utils.evaluateSubBool(bB, @"waiting B returns E_NOT_MOUNTED within 10 ms", true)
     utils.showSubTestResults()
 
-PRI reclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, asyncCogC, status, pq, serveCog, serveCmd, lq, la, mountResult, bB, rC, loadStatus, findStatus
+PRI reclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, asyncCogC, status, pq, serveCog, serveCmd, lq, la, mountResult, bB, rC, staleStatus, loadStatus, findStatus
 ' The idle orphan check is off. C's async read is answered and left uncollected. The suite's
 ' own hold is being served, A's blocking deleteFile("T24.TXT") is queued behind it with A's
 ' liveness test skipped for 400 ms (testWaitPause), and B's async read is queued behind A.
@@ -1073,12 +1115,14 @@ PRI reclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, asyncC
     waitDone(2, WAIT_CALL_MS)
     rC := act_result[2]
     sd.testOrphanCheckOff(0)
+    staleStatus := sd.tellHandle(openHandle)            ' a handle of the session that died, asked of the session mount() started
     loadStatus := map.loadVolume()
     findStatus := loadStatus
     if loadStatus == sd.SUCCESS
         findStatus, _, _ := map.findEntry83(map.ROOT_DIR, @t24Sfn)
     utils.startTest(@"The recovery of a stopped worker answers every slot in flight and clears the serving fields")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(12)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(status, @"phase 1: stop() on the stopped worker", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(serveCog, @"phase 1: serving_cog at stop()'s return", sd.NO_COG)
     utils.evaluateSubValue(serveCmd, @"phase 1: serving_cmd at stop()'s return", sd.CMD_NONE)
@@ -1087,6 +1131,7 @@ PRI reclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, asyncC
     utils.evaluateSubValue(mountResult, @"phase 2: mount()", sd.SUCCESS)
     utils.evaluateSubBool(bB, @"phase 2: B's getResult() returns E_NOT_MOUNTED within 2 ms", true)
     utils.evaluateSubValue(rC, @"phase 2: C's getResult() (its answered read's count)", READ_BYTES)
+    utils.evaluateSubValue(staleStatus, @"phase 2: the file handle held across the death, asked of the new session", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(loadStatus, @"STAGING: the oracle loads the volume", sd.SUCCESS)
     utils.evaluateSubValue(findStatus, @"T24.TXT's directory entry on the card, read raw (A's delete never ran)", sd.SUCCESS)
     utils.showSubTestResults()
@@ -1120,7 +1165,8 @@ PRI answerBeforeLaunch() | waiterCog, sessOld, mountResult, sample
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"start() answers a stopped worker's waiters before it launches the next worker")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(mountResult, @"mount()", sd.SUCCESS)
     utils.evaluateSubBool(sample >= 0, @"STAGING: W's slot was sampled inside start()'s pause", true)
     utils.evaluateSubValue(sample, @"W's slot in flight during the pause (0 = answered)", 0)
@@ -1178,7 +1224,8 @@ PRI stopRefusedAsyncBusy() | stoppedCog, closed, wkCog
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"stop() from a cog whose id still has a stopped program's request in flight returns E_ASYNC_BUSY")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubValue(act_result[1], @"stop() from the new program on V's id", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(wkCog >= 0 and closed == 0, @"the session stays open", true)
     utils.evaluateSubValue(act_result[0], @"the holder's getResult()", sd.SUCCESS)
@@ -1250,10 +1297,11 @@ PRI guardedWait() | guardedCog, tKill, bOk, callResult, dt, rs
     sd.testWaitDeltaZero(sd.NO_COG)
     rs := sd.getResult()
     utils.startTest(@"A wait asked for a 0-clock slice is clamped, so it still sees a stopped worker within 10 ms")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
     utils.evaluateSubBool(bOk, @"W returned without an attention", true)
     utils.evaluateSubValue(callResult, @"W's call", sd.E_NOT_MOUNTED)
-    utils.evaluateSubBool(bOk and dt < clkfreq / 100, @"W returned within 10 ms of the COGSTOP", true)
+    utils.evaluateSubBool(bOk and dt >= 0 and dt < clkfreq / 100, @"W returned within 10 ms after the COGSTOP", true)
     utils.evaluateSubValue(rs, @"the suite's own getResult()", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
@@ -1405,18 +1453,20 @@ PRI stopPairBehindHold()
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
 
-PRI answeredWithin(idx, tFrom, expected, ms) : bOk
-' TRUE when caller idx's call returned the expected value within ms of tFrom. Waits for it at
-' most WAIT_QUEUE_MS.
+PRI answeredWithin(idx, tFrom, expected, ms) : bOk | dt
+' TRUE when caller idx's call returned the expected value within ms after tFrom: an answer
+' stamped before tFrom is not within the bound. Waits for it at most WAIT_QUEUE_MS.
 '
 ' @param idx - Caller
 ' @param tFrom - GETCT() the bound counts from
 ' @param expected - The value the call must return
 ' @param ms - The bound
+' @local dt - Clocks from tFrom to the call's return
 
     ifnot waitDone(idx, WAIT_QUEUE_MS)
         return false
-    bOk := act_result[idx] == expected and (act_t1[idx] - tFrom) < clkfreq / 1000 * ms
+    dt := act_t1[idx] - tFrom
+    bOk := act_result[idx] == expected and dt >= 0 and dt < clkfreq / 1000 * ms
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' THE CALLERS
@@ -1648,6 +1698,7 @@ PRI endTest() : bOk | idx
 ' @returns bOk - FALSE when the mount failed (a scored setup failure)
 ' @local idx - Caller
 
+    stage_misses := 0
     hooksOff()
     repeat idx from 0 to ACTOR_COUNT - 1
         endActor(idx)
@@ -1736,11 +1787,13 @@ PRI inRing(cog) : bIn | entryCount, idx
             return true
 
 PRI waitQueued(cog, ms) : bOk | t0
-' Wait until cog has an entry in the arrival queue, at most ms.
+' Wait until cog has an entry in the arrival queue, at most ms. A wait that runs out is counted
+' in stage_misses, which the open test scores.
 
     t0 := getct()
     repeat until inRing(cog)
         if (getct() - t0) >= clkfreq / 1000 * ms
+            stage_misses++
             return false
     bOk := true
 
@@ -1773,17 +1826,20 @@ PRI noQueue(pTitle) : bSkipped
 #endif
 
 PRI waitServing(cog, cmd, ms) : bOk | t0, pq
-' Wait until the worker is serving cog's command cmd, at most ms.
+' Wait until the worker is serving cog's command cmd, at most ms. A wait that runs out is counted
+' in stage_misses, which the open test scores.
 
     pq := queueBlock()
     t0 := getct()
     repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
         if (getct() - t0) >= clkfreq / 1000 * ms
+            stage_misses++
             return false
     bOk := true
 
 PRI waitAnswered(cog, ms) : bOk | t0, bInFlight
-' Wait until cog's slot is answered (not in flight), at most ms.
+' Wait until cog's slot is answered (not in flight), at most ms. A wait that runs out is counted
+' in stage_misses, which the open test scores.
 
     t0 := getct()
     repeat
@@ -1791,6 +1847,7 @@ PRI waitAnswered(cog, ms) : bOk | t0, bInFlight
         if not bInFlight
             return true
         if (getct() - t0) >= clkfreq / 1000 * ms
+            stage_misses++
             return false
 
 PRI readLockLog()

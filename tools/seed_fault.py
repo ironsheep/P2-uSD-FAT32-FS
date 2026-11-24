@@ -157,10 +157,15 @@ def make_tree(root, data, name):
     if os.path.exists(destination):
         raise Refused("%s exists; remove it yourself to rebuild" % destination)
     os.makedirs(destination)
-    ignore = shutil.ignore_patterns(*SKIPPED)
-    for sub in COPIED:
-        shutil.copytree(os.path.join(root, sub), os.path.join(destination, sub), ignore=ignore)
-    apply_mutation(target_file(destination, data, mutation), mutation)
+    try:
+        ignore = shutil.ignore_patterns(*SKIPPED)
+        for sub in COPIED:
+            shutil.copytree(os.path.join(root, sub), os.path.join(destination, sub), ignore=ignore)
+        apply_mutation(target_file(destination, data, mutation), mutation)
+    except Exception:
+        # a tree whose edit did not land is the live driver under a mutation's name: none is left
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
     return destination
 
 
@@ -192,6 +197,10 @@ def make_batch_tree(root, data, tree_name, names):
     except Refused as exc:
         shutil.rmtree(destination, ignore_errors=True)
         raise Refused("batch %s: %s (the edits overlap; no tree is left)" % (tree_name, exc))
+    except Exception:
+        # any other failure (a copy, a write) leaves no tree either: a part-made tree is not the batch's
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
     return destination
 
 
@@ -322,6 +331,34 @@ def selftest():
         expect("no temporary file is left beside the copy",
                not os.path.exists(os.path.join(tree, driver_rel + ".seed-tmp")))
         expect("an existing tree is not overwritten", refused("once"))
+
+        # A failure after the copy (the edit's write, here an OSError) leaves no tree: a tree whose edit did not land
+        # would be the live driver under the mutation's name.
+        live_apply = globals()["apply_mutation"]
+
+        def broken_apply(path, mutation):
+            raise OSError("the edit could not be written (selftest)")
+
+        def fails_clean(make):
+            globals()["apply_mutation"] = broken_apply
+            try:
+                make()
+            except OSError:
+                return True
+            except Refused:
+                return False
+            finally:
+                globals()["apply_mutation"] = live_apply
+            return False
+
+        expect("a mutation's tree whose edit fails after the copy is removed",
+               fails_clean(lambda: make_tree(mini, data, "in-utility"))
+               and not os.path.exists(os.path.join(mini, SEED_BASE, "in-utility")))
+        data["mutations"].append(spec("second-line", "alpha", "ALPHA2"))
+        expect("a batch tree whose edit fails after the copy is removed",
+               fails_clean(lambda: make_batch_tree(mini, data, "batch-demo-9", ["in-utility", "second-line"]))
+               and not os.path.exists(os.path.join(mini, SEED_BASE, "batch-demo-9")))
+        data["mutations"].pop()
 
         expect("a target absent from the mutation's own file is refused even if the driver has it",
                refused("utility-absent"))

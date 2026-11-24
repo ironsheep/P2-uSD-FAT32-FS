@@ -47,6 +47,20 @@
 # The smoke rule: a judged sheet line holding both run_test.sh and SD_RT_smoke_tests, anywhere on the line, is
 # refused, in a survey block or out of one; the smoke suite runs only through run_regression.sh.
 #
+# SEALED LINES. The bench compiles nothing (tools/lib_seal.sh), so --sheet refuses (exit 1) every bench runner line of
+# the visit that does not run from a seal the sheet pins. A bench line of run_test.sh must be --download-only <binary>
+# with --manifest-md5; one of run_regression.sh, run_apparatus.sh, seed_campaign.sh, catalog_pass.sh or
+# run_shipped_programs.sh must carry --manifest <file> and --manifest-md5; and the --manifest-md5 must be the md5 the
+# sheet's own preflight table gives that manifest, in a row "| `<manifest, from tools/>` | `<md5>` |" (run_test.sh's
+# manifest is <seal>/manifest.tsv beside its binary's directory). The container and no-hardware forms are not bench
+# lines: run_test.sh --build-only; run_regression.sh --compile-only, --help, --seal; run_apparatus.sh --list,
+# --build-only, --seal; seed_campaign.sh --summary, --selftest, --dry-run, --prebuild; catalog_pass.sh --dry-run,
+# --list-binaries, --write-md5-table, --seal; run_shipped_programs.sh --list, --judge, --self-test, --build-only, --seal.
+# Any other run_<name>.sh invocation has no sealed path and is refused. The one program the bench still builds, the
+# restore write-back vehicle, is run_regression.sh's own and never a sheet line. An invocation is found as below (the
+# runner's name as a path, after bash or sh, at the start of a line, or followed by an option); prose naming a runner is
+# not one.
+#
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
 # It is a comment to the row parser, so a file is listed, as NEVER, before any audit of it exists. A
@@ -376,8 +390,68 @@ EOF
     N_CLEAN=$c; N_PARTIAL=$p; N_NEVER=$n
 }
 
+# sealed_rule_awk: reads the visit's text on stdin and prints one line for each bench runner invocation that does not run
+# from a seal the sheet pins (SEALED LINES in the header); nothing when every one does. An invocation is found as the
+# --sheet survey reading finds one: the runner's name written as a path (./ or tools/), after bash or sh, at the start of
+# a line, or followed by an option; its words run to the end of the line or the first backtick, &&, ; or |.
+sealed_rule_awk() {
+    awk '
+        function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        function has(w,   j) { for (j = 1; j <= nt; j++) if (tk[j] == w) return 1; return 0 }
+        function after(w,   j) { for (j = 1; j < nt; j++) if (tk[j] == w) return tk[j + 1]; return "" }
+        function dirof(p) { sub(/\/[^\/]*$/, "", p); return p }
+        { lines[++nl] = $0 }
+        # the preflight table pin rows: | `<path>` | `<32 hex>` |
+        match($0, /^\| `[^`]+` \| `[0-9a-f]+` \|/) {
+            r = substr($0, RSTART, RLENGTH); split(r, cell, "`"); if (length(cell[4]) == 32) pin[cell[2]] = cell[4]
+        }
+        END {
+            for (i = 1; i <= nl; i++) {
+                line = lines[i]; rest = line
+                while (match(rest, /(run_[A-Za-z0-9_]+|seed_campaign|catalog_pass)\.sh/)) {
+                    name = substr(rest, RSTART, RLENGTH)
+                    before = substr(line, 1, length(line) - length(rest) + RSTART - 1)
+                    seg = substr(rest, RSTART + RLENGTH)
+                    rest = seg
+                    cut = length(seg) + 1
+                    p = index(seg, "`");  if (p > 0 && p < cut) cut = p
+                    p = index(seg, "&&"); if (p > 0 && p < cut) cut = p
+                    p = index(seg, ";");  if (p > 0 && p < cut) cut = p
+                    p = index(seg, "|");  if (p > 0 && p < cut) cut = p
+                    seg = trimsp(substr(seg, 1, cut - 1))
+                    nt = split(seg, tk, /[ \t]+/)
+                    isinv = 0
+                    if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
+                    for (j = 1; j <= nt; j++) if (tk[j] ~ /^--?[A-Za-z]/) isinv = 1
+                    if (!isinv) continue
+                    # the container-side and no-hardware forms
+                    if (name == "run_test.sh" && has("--build-only")) continue
+                    if (name == "run_regression.sh" && (has("--compile-only") || has("--help") || has("-h") || has("--seal"))) continue
+                    if (name == "run_apparatus.sh" && (has("--list") || has("--build-only") || has("--compile-only") || has("--seal"))) continue
+                    if (name == "seed_campaign.sh" && (has("--summary") || has("--selftest") || has("--dry-run") || has("--prebuild"))) continue
+                    if (name == "catalog_pass.sh" && (has("--dry-run") || has("--list-binaries") || has("--write-md5-table") || has("--seal"))) continue
+                    if (name == "run_shipped_programs.sh" && (has("--list") || has("--judge") || has("--self-test") || has("--build-only") || has("--seal"))) continue
+                    known = (name == "run_test.sh" || name == "run_regression.sh" || name == "run_apparatus.sh" || name == "seed_campaign.sh" || name == "catalog_pass.sh" || name == "run_shipped_programs.sh")
+                    if (!known) { print name ": no sealed path: it compiles on the bench: " line; continue }
+                    md = after("--manifest-md5")
+                    if (name == "run_test.sh") {
+                        bin = after("--download-only")
+                        if (bin == "") { print "run_test.sh without --download-only compiles on the bench: " line; continue }
+                        man = dirof(dirof(bin)) "/manifest.tsv"
+                    } else {
+                        man = after("--manifest")
+                        if (man == "") { print name " without --manifest compiles on the bench: " line; continue }
+                    }
+                    if (length(md) != 32 || md !~ /^[0-9a-f]+$/) { print name " without --manifest-md5 <32 hex>: " line; continue }
+                    if (!(man in pin)) { print name ": the sheet has no preflight row | `" man "` | `<md5>` | for its manifest: " line; continue }
+                    if (pin[man] != md) { print name ": --manifest-md5 " md " is not the preflight row of " man " (" pin[man] "): " line; continue }
+                }
+            }
+        }'
+}
+
 mode_sheet() {
-    local sheet="$1" toks tok files f base stem text listed smoke_steps
+    local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed
     local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
@@ -403,6 +477,14 @@ mode_sheet() {
     if [ -n "$smoke_steps" ]; then
         echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke), which holds the card gate. A --flags <set> line also runs it, and this gate judges such a line as the whole roster:" >&2
         printf '%s\n' "$smoke_steps" | sed 's/^/  sheet line /' >&2
+        exit 1
+    fi
+    # The sealed rule: the bench compiles nothing, so every bench runner line runs from a seal (SEALED LINES in the
+    # header), and its --manifest-md5 is the md5 the sheet's own preflight table gives that manifest.
+    unsealed=$(printf '%s\n' "$text" | sealed_rule_awk)
+    if [ -n "$unsealed" ]; then
+        echo "check_suite_audits: the sheet holds bench runner lines that do not run from a seal the sheet pins:" >&2
+        printf '%s\n' "$unsealed" | sed 's/^/  /' >&2
         exit 1
     fi
     # A survey block ("^#+ .*SURVEY RUN" heading, to the next heading of the same or a higher level) holds suites run

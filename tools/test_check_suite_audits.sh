@@ -83,8 +83,29 @@ row() {
 # run_gate <dir> [args...]: prints the output, sets RC
 run_gate() {
     local d="$1"; shift
+    # A --sheet case written to test what the gate judges (suites, surveys, --only lists) is run with its bench runner
+    # lines sealed, as every sendable sheet's are: seal_sheet rewrites the file in place. The sealed rule's own cases
+    # set SEAL_AS_WRITTEN=1 and run the sheet as written.
+    if [ "${1:-}" = --sheet ] && [ -z "${SEAL_AS_WRITTEN:-}" ] && [ -f "${2:-}" ]; then
+        seal_sheet "$2"
+    fi
     OUT=$( cd "$d" && ./tools/check_suite_audits.sh "$@" 2>&1 )
     RC=$?
+}
+
+# seal_sheet <sheet>: the sheet with every runner written as a path (./ or tools/) running from one seal the sheet pins:
+# a pin row first, and --manifest/--manifest-md5 (run_test.sh: --download-only of a sealed binary) after each runner's
+# name. Done once per file.
+SEAL_PIN=0123456789abcdef0123456789abcdef
+seal_sheet() {
+    grep -q "^| \`logs/seal/t/manifest.tsv\` |" "$1" && return 0
+    {
+        printf '| `logs/seal/t/manifest.tsv` | `%s` |\n' "$SEAL_PIN"
+        sed -E \
+            -e "s#((\\./|tools/)(run_regression|run_apparatus|seed_campaign|catalog_pass|run_shipped_programs)\\.sh)#\\1 --manifest logs/seal/t/manifest.tsv --manifest-md5 $SEAL_PIN#g" \
+            -e "s#((\\./|tools/)run_test\\.sh)#\\1 --download-only logs/seal/t/0001/x.bin --expect-md5 $SEAL_PIN --manifest-md5 $SEAL_PIN#g" \
+            "$1"
+    } > "$1.sealed" && mv "$1.sealed" "$1"
 }
 
 # the stub roster: only the SUITES array is read; the comment and the tail must be ignored
@@ -234,6 +255,39 @@ expect_line  "sheet: a sheet naming a suite is judged on the framework too" "$OU
 
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
+
+# the sealed rule: every bench runner line runs from a seal whose md5 is the sheet's own preflight row. Each refusal is
+# paired with the accepted sheet that differs from it by the one fault.
+PINROW="| \`logs/seal/t/manifest.tsv\` | \`$SEAL_PIN\` |"
+SEALED_RT="./run_test.sh --download-only logs/seal/t/0001/SD_RT_aaa_tests.bin --expect-md5 $SEAL_PIN --manifest-md5 $SEAL_PIN -t 60"
+SEALED_RR="./run_regression.sh --only aaa --manifest logs/seal/t/manifest.tsv --manifest-md5 $SEAL_PIN"
+printf '%s\nstep 1: `%s`\nstep 2: `%s`\n' "$PINROW" "$SEALED_RT" "$SEALED_RR" > "$W/sheet_sealed.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_sealed.md"
+expect_eq    "sealed: a sheet whose runner lines run from its pinned seal passes" "$RC" "0"
+printf '%s\nstep 1: `./run_regression.sh --only aaa`\n' "$PINROW" > "$W/sheet_unsealed_rr.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_unsealed_rr.md"
+expect_eq    "sealed: a run_regression.sh line with no --manifest is refused" "$RC" "1"
+expect_has   "sealed: and says it compiles on the bench" "$OUT" "run_regression.sh without --manifest compiles on the bench"
+printf '%s\nstep 1: `./run_test.sh ../src/regression-tests/SD_RT_aaa_tests.spin2 -t 60`\n' "$PINROW" > "$W/sheet_unsealed_rt.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_unsealed_rt.md"
+expect_eq    "sealed: a run_test.sh compile step is refused" "$RC" "1"
+expect_has   "sealed: and says so" "$OUT" "run_test.sh without --download-only compiles on the bench"
+printf '%s\nstep 1: `%s`\n' "$PINROW" "${SEALED_RR/$SEAL_PIN/ffffffffffffffffffffffffffffffff}" > "$W/sheet_sealed_wrong.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_sealed_wrong.md"
+expect_eq    "sealed: a --manifest-md5 that is not the sheet's row is refused" "$RC" "1"
+expect_has   "sealed: and names the row" "$OUT" "is not the preflight row of logs/seal/t/manifest.tsv"
+printf 'step 1: `%s`\n' "$SEALED_RR" > "$W/sheet_sealed_nopin.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_sealed_nopin.md"
+expect_eq    "sealed: a manifest the sheet has no preflight row for is refused" "$RC" "1"
+expect_has   "sealed: and says the row is missing" "$OUT" "the sheet has no preflight row"
+printf '%s\nstep 1: `./run_spi_sweep.sh ../src/regression-tests/SD_RT_aaa_tests.spin2`\n' "$PINROW" > "$W/sheet_sweep.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_sweep.md"
+expect_eq    "sealed: a runner with no sealed path is refused" "$RC" "1"
+expect_has   "sealed: and named" "$OUT" "run_spi_sweep.sh: no sealed path"
+printf 'step 1: `./run_regression.sh --compile-only`\nstep 2: `./seed_campaign.sh --summary`\nstep 3: `./run_apparatus.sh --list`\nnote: `run_regression.sh` exits 20 on a refused card\n' > "$W/sheet_sealed_container.md"
+SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_sealed_container.md"
+expect_lacks "sealed: container and no-hardware forms, and prose, are not bench lines" "$OUT" "do not run from a seal"
+run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_has   "sheet: one suite named once however often the sheet says it, plus the framework" "$OUT" "names 2 suite"
 expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
 
@@ -319,7 +373,7 @@ printf 'step 1: ./run_regression.sh --only <word>\n' > "$W/sheet_only_bad.md"
 run_gate "$P1" --sheet "$W/sheet_only_bad.md"
 expect_eq    "only: a list that is not a name refuses the sheet" "$RC" "1"
 expect_has   "only: and says which line" "$OUT" "[<word>] is not a suite name"
-expect_has   "only: with the line" "$OUT" "step 1: ./run_regression.sh --only <word>"
+expect_has   "only: with the line" "$OUT" "step 1: ./run_regression.sh --manifest logs/seal/t/manifest.tsv --manifest-md5 $SEAL_PIN --only <word>"
 printf 'step 1: ./run_regression.sh --only\n' > "$W/sheet_only_none.md"
 run_gate "$P1" --sheet "$W/sheet_only_none.md"
 expect_eq    "only: --only with no list refuses the sheet" "$RC" "1"

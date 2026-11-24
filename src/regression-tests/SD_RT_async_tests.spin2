@@ -8,9 +8,26 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
+''
+'' THE WRITE GATE. tools/run_regression.sh reads the card's identity with a read-only identify and
+'' refuses a card that must never be written (tools/card_gate.py) before it runs any suite, again
+'' before each reformat and each restore replay, and nowhere between suites. A build that carries
+'' the register tier (REGISTERS, which ALL and SD_TEST_HS_ALWAYS carry) also reads the CID raw
+'' itself and refuses such a card before its first write. A build without it has no readCIDRaw()
+'' and no target gate: tools/run_test.sh has no identify and no gate, so such a build is run only
+'' through tools/run_regression.sh (the "async" flag set builds it so), never through
+'' tools/run_test.sh directly.
+''
+'' FAT[1]. The two injected read failures latch the volume's I/O-failed flag, and the unmount that
+'' ends the session then clears the hard-error bit of FAT[1] in both FATs, which only a repair sets
+'' back. A build with the raw tier and the register tier saves FAT[1] of both FATs before the first
+'' write and puts it back raw after the last unmount (isp_rt_filemap), and scores the write-back; the
+'' raw write asks the card gate, which needs the register tier. A build that cannot do that does not
+'' leave the card changed: the two tests that arm the failures (10 and 11 of the first fourteen, tests
+'' 11 and 12 of the run) are NOT RUN for the build, and a line says which tier is missing.
 
 CON
 
@@ -35,9 +52,9 @@ CON
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
-     ' cogs are the observer (cog 0), the suite (cog 1) and its one helper cog (3, launched at
-     ' COG_HELPER_BASE); the driver's worker (cog 2) is never in the mask. Cog map:
-     ' isp_rt_utilities COG_*.
+     ' cogs are the observer (cog 0) and the suite (cog 1); the helper cog (3, launched at
+     ' COG_HELPER_BASE) is in the mask but prints nothing, as the per-cog group's callers on cogs 3 to 6
+     ' do, and the driver's worker (cog 2) is never in it. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_1011
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
@@ -70,8 +87,7 @@ CON
 
      ' Hang-proofing budget: bounded wait gives up and lets the caller's named
      ' checks record the failure (see waitHelperDone). Shorter than the 30s
-     ' worker budget elsewhere -- the helper does ONE blocking read, not a
-     ' multi-iteration workload.
+     ' worker budget elsewhere -- the helper makes at most a dozen driver calls.
      HELPER_TIMEOUT_POLLS = 500      ' x 10ms polls = 5s helper-completion budget
 
      ' Worker status codes
@@ -83,7 +99,7 @@ CON
      ' The per-cog async group's callers: helper cogs, each running the one driver call the
      ' suite posts in its slot (actor()), on cogs 3 to 6. They never print.
      ACTOR_COUNT        = 4
-     ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
+     ACTOR_FIRST_COG    = utils.COG_HELPER_BASE ' caller idx runs on cog ACTOR_FIRST_COG + idx
      ACTOR_STACK_LONGS  = 256
 
      ' What a caller does (act_cmd)
@@ -96,9 +112,21 @@ CON
      ACT_READ           = 6                     ' readHandle(p0, p1, p2)
      ACT_COLLECT_LATER  = 7                     ' wait p0 ms, then getResult()
      ACT_REFUSALS       = 8                     ' the refused-calls sequence (actorRefusals())
+     ACT_IS_COMPLETE    = 9                     ' isComplete(): 1 or 0
 
      NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
-     BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
+     BAD_HANDLE         = $FF                   ' a token for slot 255, past the handle table (MAX_OPEN_FILES is below 256), so tellHandle() of it is refused by the worker with no card I/O
+
+     ' What the interleave and foreign-cog tests' helper reads: counts of its own, none the owner's
+     HELPER_READ_BYTES  = 11                    ' the interleave helper's blocking read
+     FOREIGN_READ_BYTES = 8                     ' the foreign helper's own async read
+
+     ' What the one helper cog runs (launchHelper())
+     HK_INTERLEAVE      = 1                     ' a blocking read of its own while the owner's async result is uncollected
+     HK_FOREIGN         = 2                     ' reaches for an operation that is not its own
+     HK_SAMECOG         = 3                     ' the owner's own blocking calls during its async operation
+     HK_ORPHAN          = 4                     ' starts an async read and is stopped without collecting it
+     HK_REUSED          = 5                     ' started on the id of an orphaned helper
 
      ' Bounds and holds, in ms
      WAIT_CALL_MS       = 3_000                 ' a call that must return
@@ -107,11 +135,11 @@ CON
      LONG_HOLD_MS       = 2_000                 ' a hold the test cuts short
 
      ' The owners and refusals tests' files
-     OWNER_FILES        = 3                     ' T8: one file per async owner
+     OWNER_FILES        = 3                     ' one file per async owner
      OWNER_BASE_LEN     = 11                    ' owner i's file is OWNER_BASE_LEN + 12 * i bytes of OWNER_FILL + i
      OWNER_FILL         = $61
-     REFUSE_BYTES       = 8192                  ' T27: the async read's count, sixteen sectors so its service lasts
-     REFUSE_SEED        = $37                   ' T27: the position in this run's nonce pattern (isp_rt_utilities fillBufferWithNonce()) of the file's first byte
+     REFUSE_BYTES       = 8192                  ' the refusals test's async read count, sixteen sectors so its service lasts
+     REFUSE_SEED        = $37                   ' the position in this run's nonce pattern (isp_rt_utilities fillBufferWithNonce()) of the file's first byte
 
 ' Enable all features including async
 #ifndef RT_FLAGS_FROM_BUILD
@@ -144,9 +172,39 @@ CON
 #endif
 #endif
 
+' The raw tier: the raw-read oracle (isp_rt_filemap) finds a file's sectors and measures the root
+' directory, and needs the driver's raw sector calls. The default build has it through ALL; a build
+' from the build line has it when the line names RAW or ALL.
+#ifndef RT_FLAGS_FROM_BUILD
+#define RT_HAVE_RAW
+#endif
+#ifdef SD_INCLUDE_RAW
+#ifndef RT_HAVE_RAW
+#define RT_HAVE_RAW
+#endif
+#endif
+#ifdef SD_INCLUDE_ALL
+#ifndef RT_HAVE_RAW
+#define RT_HAVE_RAW
+#endif
+#endif
+
+' FAT[1] can be put back by raw write only with the raw tier AND where the card gate can read the CID
+' (the raw write asks the gate, and a build without the register tier has none, so it refuses). The
+' two tests that arm a read failure run only where it can: elsewhere they are NOT RUN for the build,
+' so no build leaves the card's volume flags changed.
+#ifdef RT_HAVE_RAW
+#ifdef RT_CID_GATE
+#define RT_FAT1_RESTORE
+#endif
+#endif
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+#ifdef RT_HAVE_RAW
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: finds where a file's sectors are, measures the root directory, and puts FAT[1] back
+#endif
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 #ifdef RT_CID_GATE
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
@@ -181,15 +239,15 @@ cidBuf_guard    BYTE    0[16]
                 ALIGNL
 #endif
 
-' T27: the three refused calls' results in each phase (queued, served, uncollected), whether
-' the served phase was seen, and where the refused calls read into
+' The refusals test's three refused calls' results in each phase (queued, served, uncollected),
+' whether the served phase was seen, and where the refused calls read into
 refuse_res      LONG    0[9]
 refuse_served   LONG    0
 refuse_scratch  BYTE    0[512]
 refuse_buf      BYTE    0[REFUSE_BYTES]
 refuse_buf_guard BYTE   0[utils.GUARD_SIZE]
 
-' T8: one file and one read buffer per owner
+' The owners test's files: one file and one read buffer per owner
 ownerFile0      BYTE    "AOWN0.TXT", 0
 ownerFile1      BYTE    "AOWN1.TXT", 0
 ownerFile2      BYTE    "AOWN2.TXT", 0
@@ -198,22 +256,22 @@ owner_buf       BYTE    0[OWNER_FILES * 64]
 owner_buf_guard BYTE    0[utils.GUARD_SIZE]
                 ALIGNL
 
-' Test files
+' Test files: the seed every test reads, a scratch file the write tests make and delete, and a
+' two-sector file for the partial-count test. The 11-byte names are as a directory entry holds them.
 asyncTestFile   BYTE    "ASYNC1.TXT", 0
+asyncName83     BYTE    "ASYNC1  TXT", 0
 asyncContent    BYTE    "Async test data 1234567890ABCDEF", 0
-bigTestFile     BYTE    "ASYNC2.BIN", 0          ' 2-sector file for the partial-count witness
+writeTestFile   BYTE    "ASYNCW.TXT", 0
+bigTestFile     BYTE    "ASYNC2.BIN", 0
+bigName83       BYTE    "ASYNC2  BIN", 0
 
 ' Buffers for async operations
 asyncBuf        BYTE    0[BUF_SIZE]
 asyncBuf_guard  BYTE    0[utils.GUARD_SIZE]
 blockBuf        BYTE    0[BUF_SIZE]
 blockBuf_guard  BYTE    0[utils.GUARD_SIZE]
-bigBuf          BYTE    0[1024]                  ' spans two sectors for the partial-count witness
+bigBuf          BYTE    0[1024]                  ' spans two sectors for the partial-count test
 bigBuf_guard    BYTE    0[utils.GUARD_SIZE]
-
-' Throwaway receivers for debugGetReadSectorDiag(); only the sector is wanted
-diagLastSector  LONG    0
-diagScratch     LONG    0[7]
 
 ' Helper cog resources
 ' STACK_SIZE usable longs + 1 guard long (stride STACK_SIZE + 1; see
@@ -224,19 +282,45 @@ helper_result   LONG    0
 helper_cogid    LONG    -1
 sync_barrier    LONG    0
 
-' What a NON-OWNING cog got back when it reached for someone else's async operation
-foreign_complete LONG   0
-foreign_result   LONG    0
-foreign_cancel   LONG    0
+' Closes and deletes the tests made that did not succeed; the cleanup test judges the count
+housekeeping_failures LONG 0
 
-' What the OWNING cog's own blocking calls got back while its async op was in flight
+' The card's free sectors, and the root directory's cluster chain length, when the run began
+free_at_start  LONG    0
+root_chain_start LONG  0
+
+' The generation of the helper cog now launched: a helper that outlived its test publishes nothing
+helper_gen      LONG    0
+
+' What a NON-OWNING cog got back when it reached for someone else's async operation, and what
+' its own async read got
+foreign_handle   LONG   0
+foreign_complete LONG   0
+foreign_result   LONG   0
+foreign_cancel   LONG   0
+foreign_error    LONG   0
+foreign_start    LONG   0
+foreign_own      LONG   0
+
+' What the OWNING cog's own calls got back while its async op was in flight
 samecog_start   LONG    0
 samecog_read    LONG    0
+samecog_error   LONG    0
 samecog_close   LONG    0
+samecog_unmount LONG    0
+samecog_tell    LONG    0
+samecog_size    LONG    0
+samecog_eof     LONG    0
+samecog_eof_error LONG  0
+samecog_wstart  LONG    0
 samecog_collect LONG    0
+samecog_final   LONG    0
 
-' Test 14: what the orphaning helper's start returned, and what a cog restarted on its id got
+' The orphaning helper's start, whether its operation was answered before it was stopped, and
+' what a cog restarted on its id got
 orphan_start    LONG    0
+orphan_answered LONG    0
+orphan_cog      LONG    -1
 reused_collect  LONG    0
 reused_read     LONG    0
 
@@ -248,35 +332,58 @@ CON { suite declaration }
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
   ' same checks on every card. A test added to or removed from the suite, or a check added to or
   ' removed from one of those tests, changes the run's count and fails the run until the number
-  ' here is counted again. The numbers are a count of this source, confirmed by the first
-  ' transcript of a run on a card that runs everything. The user build (-D RT_USER_BUILD) has no
-  ' worker queue block to read, so the five tests of the per-cog async group that read it (16 to
-  ' 19 and 22) are NOT RUN in it and are listed there, and the fixed checks are the other tests'.
-  EXPECT_TESTS         = 23
-#ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 71
+  ' here is counted again. The numbers are a count of this source. The tests are the worker's cog
+  ' (1), the fourteen tests of the first three groups (2 to 15), the seven of the per-cog async
+  ' group (16 to 22), the cleanup test (23), the FAT[1] write-back (24, only in a build that can write
+  ' it back) and the closing test. The fixed checks of the first fourteen are 8, 5, 6, 12, 8, 6, 11,
+  ' 13, 7, 9, 10, 2, 10 and 15, of the seven 10, 18, 7, 5, 4, 4 and 5, of the cleanup test 4 and of
+  ' the closing test 2. Two kinds of build leave tests out. The user build (-D RT_USER_BUILD) has no
+  ' worker queue block to read, so the five tests of the per-cog async group that read it (16 to 19
+  ' and 22) are NOT RUN in it. A build that cannot put FAT[1] back (no raw tier, or no register tier for
+  ' the raw write's card gate) does not arm the two read failures: tests 11 and 12 (19 checks) are NOT
+  ' RUN for the build. Both are listed where they apply, and the fixed checks are the other tests'.
+#ifdef RT_FAT1_RESTORE
+  EXPECT_TESTS         = 25
+  SCORES_ASSERTS       = 2                      ' test 1's evaluateSingleValue() and the write-back's evaluateBool(); every other test scores through its sub-checks
+  FIXED_NOT_RUN        = 0
 #else
-  EXPECT_FIXED_CHECKS  = 105
+  EXPECT_TESTS         = 24
+  SCORES_ASSERTS       = 1                      ' test 1's evaluateSingleValue()
+  FIXED_NOT_RUN        = 19                     ' tests 11 and 12
 #endif
+#ifdef RT_USER_BUILD
+  FIXED_BASE           = 136
+#else
+  FIXED_BASE           = 181
+#endif
+  EXPECT_FIXED_CHECKS  = FIXED_BASE - FIXED_NOT_RUN
 
 DAT { suite declaration }
 
-#ifdef RT_USER_BUILD
-' The tests whose run depends on the build, by number. Each is marked NOT RUN for the build
-' (utils.NEEDS_BUILD, through recordNotRunForBuild() naming SD_INCLUDE_STACK_CHECK). The list exists
-' only in the build that lacks it, where the five never run, so no run of them is declared
+' The tests whose run depends on the build, by number, ascending, zero-ended. Each is marked NOT RUN
+' for the build (utils.NEEDS_BUILD, through recordNotRunForBuild()). The list exists only in a build
+' that leaves tests out, where they never run, so no run of them is declared
 ' (utils.declareListedChecks()); in any other build they are fixed tests with these counts:
-'   16  A cog's request is queued at most once (8 checks)
-'   17  An async owner is refused at once in every phase (12 checks)
-'   18  Calls refused while an async read is outstanding leave its result (6 checks)
-'   19  Several cogs each with an async read outstanding (5 checks)
-'   22  isComplete() once the worker has stopped (3 checks)
+'   11  An injected read failure surfaces through getResult (9 checks; needs the FAT[1] write-back)
+'   12  A partial count at the second sector (10 checks; the same)
+'   16  A cog's request is queued at most once (10 checks; needs the worker's queue block)
+'   17  An async owner is refused at once in every phase (18 checks; the same)
+'   18  Calls refused while an async read is outstanding leave its result (7 checks; the same)
+'   19  Several cogs each with an async read outstanding (5 checks; the same)
+'   22  isComplete() once the worker has stopped (5 checks; the same)
                 ALIGNL
+#ifdef RT_USER_BUILD
+#ifdef RT_FAT1_RESTORE
 cardDependentTests LONG 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 18 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 0
 #else
-' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
-                ALIGNL
+cardDependentTests LONG 11 + utils.NEEDS_BUILD, 12 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 18 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 0
+#endif
+#else
+#ifdef RT_FAT1_RESTORE
 cardDependentTests LONG 0
+#else
+cardDependentTests LONG 11 + utils.NEEDS_BUILD, 12 + utils.NEEDS_BUILD, 0
+#endif
 #endif
 
 CON { suite cog }
@@ -311,7 +418,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -328,7 +435,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -336,19 +443,33 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
-' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
-' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
-' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
-' and no expectation comes from stop()'s own status. Both results are scored.
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. The
+' cleanup test that ends runTests() asserts SUCCESS from its own unmount, which a worker that
+' stopped on its own would not return. stop() halts the worker and returns the status of its own
+' final unmount, which is only a real unmount when a volume is still mounted; it is expected to
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone by the call. The cog is read again just before stop(), and no expectation comes from stop()'s
+' own status. Both results are scored.
+'
+' FAT[1] is written back after the last unmount, in raw mode, so no later driver write of it follows:
+' the failed-read tests leave the volume marked with a hard error, and the unmount keeps it so.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before stop()
+' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+#ifdef RT_FAT1_RESTORE
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+#endif
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -384,8 +505,21 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     bOk := true
 #endif
 
-PRI runTests() | status
-'' Main entry point -- runs non-blocking file I/O tests.
+PRI runTests()
+'' Main entry point -- runs non-blocking file I/O tests, then removes the files an early return left.
+'' The deletes are best effort and unscored: on a run that reached the cleanup test they find nothing.
+
+    runTestGroups()
+    sd.deleteFile(@asyncTestFile)
+    sd.deleteFile(@writeTestFile)
+    sd.deleteFile(@bigTestFile)
+    sd.deleteFile(@ownerFile0)
+    sd.deleteFile(@ownerFile1)
+    sd.deleteFile(@ownerFile2)
+    sd.deleteFile(@refuseFile)
+
+PRI runTestGroups() | status, bOwnSlotsOk, rootGrowth
+'' The test groups, in order. An early return leaves its fixtures to runTests().
 
     debug(" ")
     debug("==============================================")
@@ -405,14 +539,34 @@ PRI runTests() | status
     ifnot cardMayBeWritten()
         return
 #else
-    utils.note(@"  IN-SUITE WRITE GATE NOT BUILT: this build has no readCIDRaw(); the runner's identity gate stands in for it")
+    utils.note(@"  WRITE GATE: this build has no readCIDRaw() and no target gate; only tools/run_regression.sh gates the card (a run through tools/run_test.sh alone has none)")
 #endif
+
+#ifdef RT_FAT1_RESTORE
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the cleanup can put it back as found")
+        return
+#endif
+
+    ' Files an earlier run left are removed before the card's free sectors and the root directory's
+    ' length are taken, so the cleanup test can show the run left the card as it found it.
+    sd.deleteFile(@asyncTestFile)
+    sd.deleteFile(@writeTestFile)
+    sd.deleteFile(@bigTestFile)
+    sd.deleteFile(@ownerFile0)
+    sd.deleteFile(@ownerFile1)
+    sd.deleteFile(@ownerFile2)
+    sd.deleteFile(@refuseFile)
+    free_at_start := sd.freeSpaceExact()
+    ifnot utils.requireSetup(free_at_start +> 0, @"SETUP: freeSpaceExact() at the start returns a count")
+        return
+    root_chain_start := rootChainLength()
+    ifnot utils.requireSetup(root_chain_start >= 0, @"SETUP: the root directory's cluster chain measured by raw reads")
+        return
 
     ' Create test file with known content. Gated: every test below depends on
     ' this seed, so a failure is one named, scored setup failure -- not a dozen
     ' obscure downstream ones.
-    ifnot utils.requireSetup(createTestFile(), @"SETUP: create async test file")
-        sd.deleteFile(@asyncTestFile)
+    ifnot utils.requireSetup(createContentFile(@asyncTestFile), @"SETUP: create async test file")
         return
 
     ' ----------------------------------
@@ -420,654 +574,764 @@ PRI runTests() | status
     ' ----------------------------------
     utils.startTestGroup(@"Async Read Operations")
     runTest1_AsyncReadMatch()
+    ifnot sessionReady()
+        return
     runTest2_AsyncWriteVerify()
 
     ' ----------------------------------
     ' TEST GROUP: Async Lifecycle
     ' ----------------------------------
     utils.startTestGroup(@"Async Lifecycle")
+    ifnot sessionReady()
+        return
     runTest3_IsCompleteTransition()
+    ifnot sessionReady()
+        return
     runTest4_CancelFreesSlot()
 
     ' ----------------------------------
     ' TEST GROUP: Multi-Cog Async
     ' ----------------------------------
     utils.startTestGroup(@"Multi-Cog Async Interleave")
+    ifnot sessionReady()
+        return
     runTest5_AsyncInterleave()
 
     ' ----------------------------------
     ' TEST GROUP: Error Cases
     ' ----------------------------------
     utils.startTestGroup(@"Async Error Cases")
+    ifnot sessionReady()
+        return
     runTest6_DoubleStartBusy()
+    ifnot sessionReady()
+        return
     runTest7_ForeignCogRejected()
+    ifnot sessionReady()
+        return
     runTest8_SameCogAsyncBusy()
 
     ' ----------------------------------
     ' TEST GROUP: Async Failure Paths
     ' ----------------------------------
-    ' Error propagation through the async path is correct in code (worker maps
-    ' a negative op result into the answer's status; getResult returns it and
-    ' set_error()s it for the collecting cog) but NOTHING witnessed it before this
-    ' group -- the error cases above cover only E_ASYNC_BUSY and foreign-cog refusals.
+    ' A failure of the operation itself comes back through the answer: the worker maps a
+    ' negative result into the answer's status, getResult() returns it and records it for the
+    ' collecting cog. The error cases above cover only E_ASYNC_BUSY and foreign-cog refusals.
     utils.startTestGroup(@"Async Failure Paths")
+    ifnot sessionReady()
+        return
     runTest9_CollectTimeInvalid()
-    runTest10_InjectedReadFailure()
-    runTest11_PartialCount()
+    ifnot sessionReady()
+        return
+    ifnot noRestore(@"Injected read failure surfaces through getResult, as the blocking read returns it")
+        runTest10_InjectedReadFailure()
+    ifnot sessionReady()
+        return
+    ifnot noRestore(@"Partial count at second sector, reason in handleError, as the blocking read returns it")
+        runTest11_PartialCount()
+    ifnot sessionReady()
+        return
     runTest12_AsyncWriteAppend()
+    ifnot sessionReady()
+        return
     runTest13_ErrorAfterStart()
 
     ' ----------------------------------
     ' TEST GROUP: An Owner That Stops
     ' ----------------------------------
     utils.startTestGroup(@"An Owner That Stops")
+    ifnot sessionReady()
+        return
     runTest14_StoppedOwnerEndsOp()
 
     ' ----------------------------------
     ' TEST GROUP: Every Cog's Own Async Slot
     ' ----------------------------------
     utils.startTestGroup(@"Every Cog's Own Async Slot")
-    ifnot runOwnSlotTests()
+    bOwnSlotsOk := runOwnSlotTests()
+    removeFile(@ownerFile0)
+    removeFile(@ownerFile1)
+    removeFile(@ownerFile2)
+    removeFile(@refuseFile)
+    ifnot bOwnSlotsOk
         return
 
-    sd.deleteFile(@asyncTestFile)
+    ' ----------------------------------
+    ' TEST GROUP: Cleanup
+    ' ----------------------------------
+    utils.startTestGroup(@"Cleanup")
+    utils.startTest(@"The seed file is removed, every close and delete the tests made succeeded, the card's free sectors are as found, and the volume unmounts")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(sd.deleteFile(@asyncTestFile), @"deleteFile() of the seed file", sd.SUCCESS)
+    utils.evaluateSubValue(housekeeping_failures, @"closes and deletes the tests made that did not succeed", 0)
+    rootGrowth := rootChainLength() - root_chain_start
+    utils.evaluateSubValue(sd.freeSpaceExact() + rootGrowth * sd.sectorsPerCluster(), @"free sectors, plus the root directory's growth in sectors, equal those before the first fixture", free_at_start)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.showSubTestResults()
 
     debug(" ")
-    debug("* Async I/O Tests Complete")
+    debug("* Async I/O Tests: every group ran (the verdict is in the totals)")
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI runTest1_AsyncReadMatch() | handle, status, bytesAsync, bytesBlock, contentLen, matched
-' Verify async read produces identical data to blocking read of the same file.
-'
+PRI runTest1_AsyncReadMatch() | handle, bytesAsync, bytesBlock, contentLen
+' An async read returns what a blocking read of the same file returns, and the file's own bytes:
+' the count is the content length, the bytes are asyncContent, and no byte past the count is written.
 
-    utils.startTest(@"Async read matches blocking read")
-    utils.setCheckCountPerTest(4)
+    utils.startTest(@"Async read matches blocking read, and the file's own bytes")
+    utils.setCheckCountPerTest(8)
 
     contentLen := strsize(@asyncContent)
     utils.initGuard(@asyncBuf_guard)
     utils.initGuard(@blockBuf_guard)
+    bytesBlock := -1
+    bytesAsync := -1
 
     ' First: blocking read into blockBuf
-    bytefill(@blockBuf, 0, BUF_SIZE)
+    bytefill(@blockBuf, $A5, BUF_SIZE)
     handle := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(handle >= 0, @"open for blocking read", true)
     if handle >= 0
         bytesBlock := sd.readHandle(handle, @blockBuf, contentLen)
-        sd.closeFileHandle(handle)
-    else
-        bytesBlock := -1
+        closeH(handle)
 
     ' Second: async read into asyncBuf
-    bytefill(@asyncBuf, 0, BUF_SIZE)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
     handle := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(handle >= 0, @"open for async read", true)
     if handle >= 0
-        status := sd.startReadHandle(handle, @asyncBuf, contentLen)
-        if status == sd.PENDING
+        if sd.startReadHandle(handle, @asyncBuf, contentLen) == sd.PENDING
             bytesAsync := sd.getResult()
-        else
-            bytesAsync := status
-        sd.closeFileHandle(handle)
-    else
-        bytesAsync := -1
+        closeH(handle)
 
-    ' Compare results
+    utils.evaluateSubValue(bytesBlock, @"blocking read count is the content length", contentLen)
     utils.evaluateSubValue(bytesAsync, @"async bytes == blocking bytes", bytesBlock)
-
-    ' Compare buffer contents
-    if bytesAsync > 0 and bytesBlock > 0
-        matched := true
-        repeat contentLen
-            if asyncBuf[contentLen - 1] <> blockBuf[contentLen - 1]
-                matched := false
-                quit
-            contentLen--
-        utils.evaluateSubBool(matched, @"buffer contents match", true)
-    else
-        utils.evaluateSubBool(false, @"buffer contents match", true)
+    utils.evaluateSubValue(bytesAsync, @"async read count is the content length", contentLen)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @blockBuf, contentLen), @"buffer contents match the blocking read's", true)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"the async read's bytes are the file's content", true)
+    utils.evaluateSubBool(utils.verifyBufferValue(@asyncBuf + contentLen, BUF_SIZE - contentLen, $A5), @"no byte past the count was written", true)
     utils.showSubTestResults()
 
     utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
     utils.checkGuard(@blockBuf_guard, @"blockBuf guard")
 
 
-PRI runTest2_AsyncWriteVerify() | hWrite, hRead, status, bytesWritten, bytesRead, contentLen, matched, idx
-' Verify async write persists correct data by reading it back with a blocking read.
-'
+PRI runTest2_AsyncWriteVerify() | hWrite, hRead, status, bytesWritten, bytesRead, contentLen
+' An async write persists the right data: a scratch file of its own is created, written
+' asynchronously, read back with a blocking read, and deleted, so the shared seed is not touched.
 
     utils.startTest(@"Async write verified by blocking read")
-    utils.setCheckCountPerTest(4)
-
-    contentLen := strsize(@asyncContent)
-    utils.initGuard(@asyncBuf_guard)
-
-    ' Delete and recreate with async write
-    sd.deleteFile(@asyncTestFile)
-    hWrite := sd.createFileNew(@asyncTestFile)
-    utils.evaluateSubBool(hWrite >= 0, @"create for async write", true)
-    if hWrite >= 0
-        debug("  DBG: calling startWriteHandle(", sdec_(hWrite), ", @buf, ", udec_(contentLen), ")")
-        status := sd.startWriteHandle(hWrite, @asyncContent, contentLen)
-        debug("  DBG: startWriteHandle returned status=", sdec_(status))
-        if status == sd.PENDING
-            bytesWritten := sd.getResult()
-            debug("  DBG: getResult returned=", sdec_(bytesWritten))
-        else
-            bytesWritten := status
-            debug("  DBG: startWriteHandle not PENDING, bytesWritten=", sdec_(bytesWritten))
-        sd.closeFileHandle(hWrite)
-    else
-        bytesWritten := -1
-
-    utils.evaluateSubValue(bytesWritten, @"async wrote all bytes", contentLen)
-
-    ' Blocking read to verify
-    bytefill(@asyncBuf, 0, BUF_SIZE)
-    hRead := sd.openFileRead(@asyncTestFile)
-    utils.evaluateSubBool(hRead >= 0, @"open for verify read", true)
-    if hRead >= 0
-        bytesRead := sd.readHandle(hRead, @asyncBuf, contentLen)
-        sd.closeFileHandle(hRead)
-
-        matched := true
-        repeat idx from 0 to contentLen - 1
-            if asyncBuf[idx] <> BYTE[@asyncContent][idx]
-                matched := false
-                quit
-        utils.evaluateSubBool(matched, @"read-back data matches", true)
-    else
-        utils.evaluateSubBool(false, @"read-back data matches", true)
-    utils.showSubTestResults()
-
-    utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
-
-
-PRI runTest3_IsCompleteTransition() | handle, status, wasFalse, contentLen
-' Verify isComplete() transitions from FALSE to TRUE during an async read operation.
-'
-
-    utils.startTest(@"isComplete transitions FALSE to TRUE")
-    utils.setCheckCountPerTest(3)
-
-    contentLen := strsize(@asyncContent)
-    wasFalse := false                                   ' read after the ifs -- must hold on every path
-
-    handle := sd.openFileRead(@asyncTestFile)
-    utils.evaluateSubBool(handle >= 0, @"open file", true)
-    if handle >= 0
-        status := sd.startReadHandle(handle, @asyncBuf, contentLen)
-        utils.evaluateSubValue(status, @"startReadHandle returns PENDING", sd.PENDING)
-
-        ' The poll below is entered ONLY with an operation in flight. By driver
-        ' semantics isComplete() is FALSE forever when nothing is pending
-        ' (driver do_is_complete), so polling after a failed start would hang
-        ' this suite, not fail it.
-        if status == sd.PENDING
-            ' Record if we ever see FALSE before completion
-            wasFalse := not sd.isComplete()
-
-            ' Wait for completion -- an in-flight op always completes
-            repeat until sd.isComplete()
-
-            ' For fast SD cards, isComplete may already be TRUE on first check.
-            ' Either we saw FALSE (transition observed) or TRUE immediately (fast card).
-            ' Both are valid - the key invariant is that getResult succeeds.
-            sd.getResult()
-
-            ' isComplete followed by getResult must succeed (no hang)
-            utils.evaluateSubBool(true, @"isComplete+getResult completed", true)
-        else
-            utils.evaluateSubBool(false, @"isComplete+getResult completed", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"startReadHandle returns PENDING", true)
-        utils.evaluateSubBool(false, @"isComplete+getResult completed", true)
-    utils.showSubTestResults()
-
-    if wasFalse
-        debug("  (saw FALSE before TRUE - transition observed)")
-    else
-        debug("  (isComplete was TRUE immediately - fast card)")
-
-
-PRI runTest4_CancelFreesSlot() | handle, status, bytesRead, contentLen, position
-' Verify cancelAsync()'s documented semantics: the operation runs to COMPLETION
-' (only the result is discarded), so the position MOVES -- and this cog's slot is
-' free for its next blocking call. The recovery seek must stay AFTER the
-' position assertion; seeking first would mask the movement.
-'
-
-    utils.startTest(@"cancelAsync completes op, moves position, frees the cog's slot")
     utils.setCheckCountPerTest(5)
 
     contentLen := strsize(@asyncContent)
     utils.initGuard(@asyncBuf_guard)
+    bytesWritten := -1
+    bytesRead := -1
+
+    sd.deleteFile(@writeTestFile)                       ' a leftover of an earlier run, if any
+    hWrite := sd.createFileNew(@writeTestFile)
+    utils.evaluateSubBool(hWrite >= 0, @"create for async write", true)
+    if hWrite >= 0
+        status := sd.startWriteHandle(hWrite, @asyncContent, contentLen)
+        if status == sd.PENDING
+            bytesWritten := sd.getResult()
+        else
+            bytesWritten := status
+        closeH(hWrite)
+    utils.evaluateSubValue(bytesWritten, @"async wrote all bytes", contentLen)
+
+    ' Blocking read to verify
+    bytefill(@asyncBuf, 0, BUF_SIZE)
+    hRead := sd.openFileRead(@writeTestFile)
+    utils.evaluateSubBool(hRead >= 0, @"open for verify read", true)
+    if hRead >= 0
+        bytesRead := sd.readHandle(hRead, @asyncBuf, contentLen)
+        closeH(hRead)
+    utils.evaluateSubBool(bytesRead == contentLen AND utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"read-back count and data match", true)
+    utils.evaluateSubValue(sd.deleteFile(@writeTestFile), @"deleteFile() of the scratch file", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
+
+
+PRI runTest3_IsCompleteTransition() | handle, status, t0, bDone, bAfter, count, contentLen
+' isComplete() reads TRUE once the async read is answered, getResult() then returns the count and
+' the bytes, and isComplete() reads FALSE once the result is collected (nothing is outstanding).
+' The wait for completion is bounded, so a lost completion fails by name. A read this short can
+' finish before the first poll, so the FALSE side of the transition is asserted where an operation is
+' held behind another cog's hold (the per-cog group's tests), not here.
+
+    utils.startTest(@"isComplete() reads TRUE once the read is answered, and FALSE once it is collected")
+    utils.setCheckCountPerTest(6)
+
+    contentLen := strsize(@asyncContent)
+    count := NO_RESULT
+    bDone := false
+    bAfter := true
+    status := NO_RESULT
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
 
     handle := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(handle >= 0, @"open file", true)
     if handle >= 0
-        ' Start async read then immediately cancel
         status := sd.startReadHandle(handle, @asyncBuf, contentLen)
-        utils.evaluateSubValue(status, @"startReadHandle PENDING", sd.PENDING)
+        if status == sd.PENDING
+            t0 := getct()
+            repeat until sd.isComplete() or (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
+            bDone := sd.isComplete()
+            if bDone
+                count := sd.getResult()
+                bAfter := sd.isComplete()
+        closeH(handle)
+    utils.evaluateSubValue(status, @"startReadHandle returns PENDING", sd.PENDING)
+    utils.evaluateSubBool(bDone, @"isComplete() reads TRUE within the bound", true)
+    utils.evaluateSubValue(count, @"getResult() returns the count", contentLen)
+    utils.evaluateSubBool(bAfter, @"isComplete() reads FALSE once the result is collected", false)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"the bytes read are the file's content", true)
+    utils.showSubTestResults()
 
-        status := sd.cancelAsync()
-        utils.evaluateSubValue(status, @"cancelAsync SUCCESS", 0)
+
+PRI runTest4_CancelFreesSlot() | handle, hWrite, hRead, status, bytesRead, contentLen, position, cancelStatus, cancelError, bWriteLanded
+' cancelAsync()'s documented semantics: the operation runs to COMPLETION (only the result is
+' discarded), so the position MOVES by the bytes it moved, those bytes are in the buffer, a cancelled
+' write's data lands, and this cog's slot is free for its next blocking call. The read starts at
+' position 5 for 7 bytes, so the position (12) and the cancelled count (7) cannot be mistaken for
+' each other. The recovery seek stays AFTER the position assertion; seeking first would mask the movement.
+
+    utils.startTest(@"cancelAsync completes the op, moves the position, lands the data and frees the cog's slot")
+    utils.setCheckCountPerTest(12)
+
+    contentLen := strsize(@asyncContent)
+    utils.initGuard(@asyncBuf_guard)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    status := NO_RESULT
+    cancelStatus := NO_RESULT
+    cancelError := NO_RESULT
+    position := NO_RESULT
+    bytesRead := NO_RESULT
+
+    handle := sd.openFileRead(@asyncTestFile)
+    utils.evaluateSubBool(handle >= 0, @"open file", true)
+    if handle >= 0
+        utils.evaluateSubValue(sd.seekHandle(handle, 5), @"seekHandle to 5", sd.SUCCESS)
+        status := sd.startReadHandle(handle, @asyncBuf, 7)
+        cancelStatus := sd.cancelAsync()
+        cancelError := sd.error()
 
         ' tellHandle is itself a blocking command, so a correct answer here also
         ' proves this cog's slot was freed (it would answer E_ASYNC_BUSY otherwise).
         position := sd.tellHandle(handle)
-        utils.evaluateSubValue(position, @"position moved to contentLen", contentLen)
 
-        ' Explicit recovery from the moved position, then read back the data
+        ' Explicit recovery from the moved position, then read the whole file back
         sd.seekHandle(handle, 0)
-        bytefill(@asyncBuf, 0, BUF_SIZE)
-        bytesRead := sd.readHandle(handle, @asyncBuf, contentLen)
-        utils.evaluateSubValue(bytesRead, @"blocking read after cancel", contentLen)
-
-        sd.closeFileHandle(handle)
+        bytefill(@blockBuf, 0, BUF_SIZE)
+        bytesRead := sd.readHandle(handle, @blockBuf, contentLen)
+        closeH(handle)
     else
-        utils.evaluateSubBool(false, @"startReadHandle PENDING", true)
-        utils.evaluateSubBool(false, @"cancelAsync SUCCESS", true)
-        utils.evaluateSubBool(false, @"position moved to contentLen", true)
-        utils.evaluateSubBool(false, @"blocking read after cancel", true)
+        utils.evaluateSubBool(false, @"seekHandle to 5", true)
+    utils.evaluateSubValue(status, @"startReadHandle PENDING", sd.PENDING)
+    utils.evaluateSubValue(cancelStatus, @"cancelAsync SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(cancelError, @"error() after the cancel", sd.SUCCESS)
+    utils.evaluateSubValue(position, @"position moved by the cancelled count (5 + 7)", 12)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent + 5, 7), @"the cancelled read's bytes landed in the buffer", true)
+    utils.evaluateSubBool(bytesRead == contentLen AND utils.bytesEqual(@blockBuf, @asyncContent, contentLen), @"blocking read after cancel returns the whole file", true)
+
+    ' A cancelled write's data lands
+    bWriteLanded := false
+    status := NO_RESULT
+    cancelStatus := NO_RESULT
+    sd.deleteFile(@writeTestFile)
+    hWrite := sd.createFileNew(@writeTestFile)
+    utils.evaluateSubBool(hWrite >= 0, @"create for the cancelled write", true)
+    if hWrite >= 0
+        status := sd.startWriteHandle(hWrite, @asyncContent, contentLen)
+        cancelStatus := sd.cancelAsync()
+        closeH(hWrite)
+        bytefill(@blockBuf, 0, BUF_SIZE)
+        hRead := sd.openFileRead(@writeTestFile)
+        if hRead >= 0
+            bWriteLanded := sd.readHandle(hRead, @blockBuf, contentLen) == contentLen AND utils.bytesEqual(@blockBuf, @asyncContent, contentLen)
+            closeH(hRead)
+    utils.evaluateSubValue(status, @"startWriteHandle PENDING", sd.PENDING)
+    utils.evaluateSubValue(cancelStatus, @"cancelAsync of the write SUCCESS", sd.SUCCESS)
+    utils.evaluateSubBool(bWriteLanded, @"the cancelled write's data landed on the card", true)
+    removeFile(@writeTestFile)
     utils.showSubTestResults()
 
     utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
 
 
-PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen, helperFirst
-' Verify an async read on the main cog never blocks another cog: the helper's blocking read
-' completes while the main cog's async result is still uncollected, and both reads are right.
+PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen, bAnswered, bHelperDone, bUncollected, bHelperBytes, bLaunched
+' An async read on the main cog never blocks another cog: the owner's read is answered and left
+' uncollected, the helper then makes a blocking read of its own (a count of its own, from the start of the file, so
+' a result handed to the wrong cog is a wrong value) and completes, the owner's operation is still
+' uncollected when it does, and the owner then collects its own count and bytes.
 '
-' @local helperFirst - The helper's outcome, read before the main cog collects its result
+' @local bAnswered - The owner's read was answered, and isComplete() reads TRUE, before the helper is released
+' @local bHelperDone - The helper reported within its bound
+' @local bUncollected - The owner's operation was still outstanding when the helper had finished
+' @local bHelperBytes - The helper's count and bytes are its own
+' @local bLaunched - The helper was started
 
     utils.startTest(@"Async + blocking interleave from 2nd cog")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(8)
 
     contentLen := strsize(@asyncContent)
     utils.initGuard(@asyncBuf_guard)
+    utils.initGuard(@blockBuf_guard)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    bytefill(@blockBuf, $A5, BUF_SIZE)
+    status := NO_RESULT
+    bytesMain := NO_RESULT
+    bAnswered := false
+    bHelperDone := false
+    bUncollected := false
+    helper_status := STATUS_RUNNING
+    helper_result := NO_RESULT
+    sync_barrier := 0
+    helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches the reap
 
     ' Open two handles - one for main cog async, one for helper cog blocking
     hMain := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(hMain >= 0, @"open handle for main cog", true)
-
     hHelper := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(hHelper >= 0, @"open handle for helper cog", true)
 
     if hMain >= 0 and hHelper >= 0
-        ' Launch helper cog - it will wait on barrier, then do blocking read
-        helper_status := STATUS_RUNNING
-        helper_result := 0
-        sync_barrier := 0
-        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_blocking_read(hHelper), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
-        if helper_cogid == -1
-            ' No cog free: a named failure, not a hang -- the wait below would
-            ' spin forever on a status no cog will ever set.
-            utils.evaluateSubBool(false, @"helper reads while main's result is uncollected", true)
-            utils.evaluateSubBool(false, @"both cogs read OK", true)
-        else
-            ' Start async read on main cog; its result stays uncollected below
+        bLaunched := launchHelper(HK_INTERLEAVE, hHelper)
+        if bLaunched
+            ' Start async read on main cog; it is answered and its result stays uncollected below
             status := sd.startReadHandle(hMain, @asyncBuf, contentLen)
+            bAnswered := waitAnswered(cogid(), WAIT_QUEUE_MS)
+            bAnswered := bAnswered AND sd.isComplete()
 
             ' Release helper: its blocking read is served in its turn, not held by ours
             sync_barrier := 1
-            waitHelperDone()
-            helperFirst := helper_status
-            utils.evaluateSubValue(helperFirst, @"helper reads while main's result is uncollected", STATUS_PASS)
+            bHelperDone := waitHelperDone()
+            bUncollected := debugAsyncOutstanding(cogid())
 
             ' Only now collect our own async op
             bytesMain := sd.getResult()
+            reapHelper()
+    closeH(hMain)
+    closeH(hHelper)
 
-            ' Both operations should succeed
-            utils.evaluateSubBool(bytesMain == contentLen and helper_status == STATUS_PASS, @"both cogs read OK", true)
-
-            cogstop(helper_cogid)
-            helper_cogid := -1
-
-        sd.closeFileHandle(hMain)
-        sd.closeFileHandle(hHelper)
-    else
-        utils.evaluateSubBool(false, @"helper reads while main's result is uncollected", true)
-        utils.evaluateSubBool(false, @"both cogs read OK", true)
-        if hMain >= 0
-            sd.closeFileHandle(hMain)
-        if hHelper >= 0
-            sd.closeFileHandle(hHelper)
+    bHelperBytes := helper_result == HELPER_READ_BYTES AND utils.bytesEqual(@blockBuf, @asyncContent, HELPER_READ_BYTES) AND utils.verifyBufferValue(@blockBuf + HELPER_READ_BYTES, BUF_SIZE - HELPER_READ_BYTES, $A5)
+    utils.evaluateSubValue(status, @"main cog's startReadHandle returns PENDING", sd.PENDING)
+    utils.evaluateSubBool(bAnswered, @"STAGING: the owner's read was answered, uncollected, before the helper was released", true)
+    utils.evaluateSubBool(bHelperDone AND helper_status == STATUS_PASS, @"helper reads while main's result is uncollected", true)
+    utils.evaluateSubBool(bHelperBytes, @"the helper's count and bytes are its own (11 bytes, none past them)", true)
+    utils.evaluateSubBool(bUncollected, @"the owner's operation was still uncollected when the helper's read had completed", true)
+    utils.evaluateSubBool(bytesMain == contentLen AND utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"the owner collects its own count and bytes", true)
     utils.showSubTestResults()
 
     utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
+    utils.checkGuard(@blockBuf_guard, @"blockBuf guard")
 
 
-PRI runTest6_DoubleStartBusy() | handle, status1, status2, contentLen
-' Verify a second startReadHandle() without getResult() returns E_ASYNC_BUSY.
-'
+PRI runTest6_DoubleStartBusy() | handle, status1, status2, status3, collected, contentLen
+' A second startReadHandle() without getResult() returns E_ASYNC_BUSY, so does a start of the other
+' kind (startWriteHandle()), and the first operation is not disturbed: its count and bytes arrive.
 
     utils.startTest(@"Double start returns E_ASYNC_BUSY")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(6)
 
     contentLen := strsize(@asyncContent)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    status1 := NO_RESULT
+    status2 := NO_RESULT
+    status3 := NO_RESULT
+    collected := NO_RESULT
 
     handle := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(handle >= 0, @"open file", true)
     if handle >= 0
         ' First start - should succeed
         status1 := sd.startReadHandle(handle, @asyncBuf, contentLen)
-        utils.evaluateSubValue(status1, @"first start PENDING", sd.PENDING)
 
-        ' Second start without getResult - should fail with E_ASYNC_BUSY
+        ' Second start without getResult - should fail with E_ASYNC_BUSY, as should a write start
         status2 := sd.startReadHandle(handle, @asyncBuf, contentLen)
-        utils.evaluateSubValue(status2, @"second start E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+        status3 := sd.startWriteHandle(handle, @asyncContent, contentLen)
 
-        ' Clean up: complete the first operation
-        sd.getResult()
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"first start PENDING", true)
-        utils.evaluateSubBool(false, @"second start E_ASYNC_BUSY", true)
+        ' Complete the first operation: the refusals left it alone
+        collected := sd.getResult()
+        closeH(handle)
+    utils.evaluateSubValue(status1, @"first start PENDING", sd.PENDING)
+    utils.evaluateSubValue(status2, @"second start E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(status3, @"startWriteHandle while a read is outstanding E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(collected, @"the first operation's count survived the refusals", contentLen)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"the first operation's bytes arrived", true)
     utils.showSubTestResults()
 
 
-PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
+PRI runTest7_ForeignCogRejected() | handle, hForeign, status, bytesMain, contentLen, bStaged, bLaunched
 ' Verify an async operation belongs to the cog that started it.
 '
-' A cog that did not start the operation must not be able to take its result. Each cog
-' reads only its own slot, so a foreign collect or cancel finds no operation of its own,
-' and the owner's own collect still returns the real count.
+' A cog that did not start the operation must not be able to take its result. Each cog reads
+' only its own slot, so a foreign collect or cancel finds no operation of its own (and its error()
+' says so), the owner's operation is answered first so a FALSE isComplete() from the other cog
+' can only mean "not yours", the other cog's own async read is accepted and returns its own bytes,
+' and the owner's own collect still returns the real count and bytes.
 '
 ' @local handle - Read handle owned by the main cog
+' @local hForeign - Read handle the helper cog uses for its own async read
 ' @local status - Start status
 ' @local bytesMain - Bytes the owning cog eventually collects
 ' @local contentLen - Length of the known test content
+' @local bStaged - The owner's operation was answered, and isComplete() read TRUE, before the helper was released
+' @local bLaunched - The helper was started
 
-    utils.startTest(@"A second cog cannot collect or cancel another cog's async op")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"A second cog cannot collect or cancel another cog's async op, and is not blocked by it")
+    utils.setCheckCountPerTest(11)
 
     contentLen := strsize(@asyncContent)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    bytefill(@blockBuf, $A5, BUF_SIZE)
+    status := NO_RESULT
+    bytesMain := NO_RESULT
+    bStaged := false
+    helper_status := STATUS_RUNNING
+    sync_barrier := 0
+    foreign_complete := NO_RESULT
+    foreign_result := NO_RESULT
+    foreign_cancel := NO_RESULT
+    foreign_error := NO_RESULT
+    foreign_start := NO_RESULT
+    foreign_own := NO_RESULT
+    helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches the reap
 
     handle := sd.openFileRead(@asyncTestFile)
-    utils.evaluateSubBool(handle >= 0, @"open file", true)
-    if handle >= 0
-        helper_status := STATUS_RUNNING
-        sync_barrier := 0
-        foreign_complete := -99
-        foreign_result := 0
-        foreign_cancel := 0
-        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
-        if helper_cogid == -1
-            ' No cog free: named failures, not a hang -- the wait below would
-            ' spin forever on a status no cog will ever set.
-            utils.evaluateSubBool(false, @"owning cog starts the operation", true)
-            utils.evaluateSubBool(false, @"foreign isComplete reports FALSE", true)
-            utils.evaluateSubBool(false, @"foreign getResult refused", true)
-            utils.evaluateSubBool(false, @"foreign cancelAsync refused", true)
-            utils.evaluateSubBool(false, @"owning cog still collects its own result", true)
-        else
+    hForeign := sd.openFileRead(@asyncTestFile)
+    utils.evaluateSubBool(handle >= 0 and hForeign >= 0, @"open the owner's file and the other cog's", true)
+    if handle >= 0 and hForeign >= 0
+        foreign_handle := hForeign
+        bLaunched := launchHelper(HK_FOREIGN, 0)
+        if bLaunched
             status := sd.startReadHandle(handle, @asyncBuf, contentLen)
-            utils.evaluateSubValue(status, @"owning cog starts the operation", sd.PENDING)
-#ifdef RT_PROBE_ASYNC_OWNER
-            probeAsyncOwner(@"after the owner's start")
-#endif
 
-            ' Turn the helper loose while the operation is in flight and OURS.
+            ' The operation is the owner's and is complete before the helper is released, so a foreign
+            ' isComplete() of FALSE below cannot mean "not done yet"
+            bStaged := waitAnswered(cogid(), WAIT_QUEUE_MS)
+            bStaged := bStaged AND sd.isComplete()
             sync_barrier := 1
             waitHelperDone()
-#ifdef RT_PROBE_ASYNC_OWNER
-            probeAsyncOwner(@"after the helper's three foreign calls")
-#endif
-
-            ' A cog with no operation of its own has none that is complete.
-            utils.evaluateSubValue(foreign_complete, @"foreign isComplete reports FALSE", 0)
-            utils.evaluateSubValue(foreign_result, @"foreign getResult refused", sd.E_NO_ASYNC_OP)
-            utils.evaluateSubValue(foreign_cancel, @"foreign cancelAsync refused", sd.E_NO_ASYNC_OP)
 
             ' The decisive check: the operation is still ours, so our own collection
             ' returns the real data. Had the helper's collect gone through, this call would
             ' refuse with E_NO_ASYNC_OP.
             bytesMain := sd.getResult()
-#ifdef RT_PROBE_ASYNC_OWNER
-            probeAsyncOwner(@"after the owner's getResult")
-#endif
-            utils.evaluateSubValue(bytesMain, @"owning cog still collects its own result", contentLen)
+            reapHelper()
+    closeH(handle)
+    closeH(hForeign)
 
-            cogstop(helper_cogid)
-            helper_cogid := -1
-
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"owning cog starts the operation", true)
-        utils.evaluateSubBool(false, @"foreign isComplete reports FALSE", true)
-        utils.evaluateSubBool(false, @"foreign getResult refused", true)
-        utils.evaluateSubBool(false, @"foreign cancelAsync refused", true)
-        utils.evaluateSubBool(false, @"owning cog still collects its own result", true)
+    utils.evaluateSubValue(status, @"owning cog starts the operation", sd.PENDING)
+    utils.evaluateSubBool(bStaged, @"STAGING: the owner's operation was answered, and isComplete() TRUE, before the helper was released", true)
+    utils.evaluateSubValue(foreign_complete, @"foreign isComplete reports FALSE", 0)
+    utils.evaluateSubValue(foreign_result, @"foreign getResult refused", sd.E_NO_ASYNC_OP)
+    utils.evaluateSubValue(foreign_cancel, @"foreign cancelAsync refused", sd.E_NO_ASYNC_OP)
+    utils.evaluateSubValue(foreign_error, @"foreign error() after the refusals", sd.E_NO_ASYNC_OP)
+    utils.evaluateSubValue(foreign_start, @"the other cog's own startReadHandle is not refused", sd.PENDING)
+    utils.evaluateSubBool(foreign_own == FOREIGN_READ_BYTES AND utils.bytesEqual(@blockBuf, @asyncContent, FOREIGN_READ_BYTES), @"the other cog's own count and bytes", true)
+    utils.evaluateSubValue(bytesMain, @"owning cog still collects its own count", contentLen)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent, contentLen), @"owning cog's bytes are the file's", true)
     utils.showSubTestResults()
 
 
-#ifdef RT_PROBE_ASYNC_OWNER
-PRI probeAsyncOwner(pWhere) | bInFlight, bAsync, cmd
-' Print the asking cog's own slot: whether its request is in flight, whether it has an
-' async operation outstanding, and the slot's command.
-'
-' @param pWhere - Where in the test the reading is taken
-' @local bInFlight - TRUE while the cog's request is queued or running
-' @local bAsync - TRUE while the cog has an async operation outstanding
-' @local cmd - The slot's command
-
-    bInFlight, bAsync, cmd := sd.debugCogSlotState(cogid())
-    debug("  [probeAsync] ", zstr_(pWhere), ": inFlight=", sdec_(bInFlight), " async=", sdec_(bAsync), " cmd=", udec_(cmd), " asking cog=", udec_(cogid()))
-
-#endif
-PRI runTest8_SameCogAsyncBusy() | handle, contentLen
-' The owning cog's own blocking calls during its in-flight async op must answer
-' E_ASYNC_BUSY promptly: a cog with a request outstanding cannot queue another, and
-' before v1.7.0's send_command same-cog guard every such call deadlocked silently forever.
-' The scenario runs in a helper cog so a regression stays BOUNDED: the main
+PRI runTest8_SameCogAsyncBusy() | handle, contentLen, bLaunched
+' The owning cog's own calls during its in-flight async op must answer E_ASYNC_BUSY promptly: a
+' cog with a request outstanding cannot queue another. Each refusal leaves the operation alone:
+' error() reads E_ASYNC_BUSY after one, the busy read wrote nothing, and getResult() still collects
+' the full count. The scenario runs in a helper cog so a regression stays BOUNDED: the main
 ' cog's 5s waitHelperDone turns a helper deadlock into named check failures
 ' instead of a silently hung suite.
 '
-' S8 note: the collect-time worker stack-guard escalation (getResult/cancelAsync
-' override to E_STACK_OVERFLOW) is asserted STRUCTURALLY -- the guard-intact
-' accessor check below plus code review. Deliberately corrupting the worker
-' stack to provoke E_STACK_OVERFLOW is not regression-safe (nothing the worker
-' reports afterward can be trusted, including its ability to keep running), so
-' no test does it.
-'
 ' @local handle - Read handle the helper cog uses for both async and blocking calls
 ' @local contentLen - Length of the known test content
+' @local bLaunched - The helper was started
 
     utils.startTest(@"Same-cog blocking calls during own async return E_ASYNC_BUSY")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(13)
 
     contentLen := strsize(@asyncContent)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    bytefill(@blockBuf, $A5, BUF_SIZE)
+    helper_status := STATUS_RUNNING
+    sync_barrier := 0
+    samecog_start := NO_RESULT
+    samecog_read := NO_RESULT
+    samecog_error := NO_RESULT
+    samecog_close := NO_RESULT
+    samecog_unmount := NO_RESULT
+    samecog_tell := NO_RESULT
+    samecog_size := NO_RESULT
+    samecog_eof := NO_RESULT
+    samecog_eof_error := NO_RESULT
+    samecog_wstart := NO_RESULT
+    samecog_collect := NO_RESULT
+    samecog_final := NO_RESULT
+    helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches the reap
 
     handle := sd.openFileRead(@asyncTestFile)
     utils.evaluateSubBool(handle >= 0, @"open file", true)
     if handle >= 0
-        helper_status := STATUS_RUNNING
-        sync_barrier := 0
-        samecog_start := -99
-        samecog_read := -99
-        samecog_close := -99
-        samecog_collect := -99
-        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
-        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
-        if helper_cogid == -1
-            ' No cog free: named failures, not a hang
-            utils.evaluateSubBool(false, @"own async started PENDING", true)
-            utils.evaluateSubBool(false, @"readHandle answered E_ASYNC_BUSY (no hang)", true)
-            utils.evaluateSubBool(false, @"closeFileHandle answered E_ASYNC_BUSY (no hang)", true)
-            utils.evaluateSubBool(false, @"getResult still collects the op", true)
-            utils.evaluateSubBool(false, @"worker stack guard intact (S8 structural)", true)
-        else
+        bLaunched := launchHelper(HK_SAMECOG, handle)
+        if bLaunched
             sync_barrier := 1
             waitHelperDone()
-#ifdef RT_PROBE_ASYNC_OWNER
-            probeAsyncOwner(@"after the same-cog helper finished")
-#endif
+            reapHelper()
+        ' On the success path the helper already closed the handle; a repeat close here would
+        ' touch a recycled slot, so it is skipped. A helper that never started left it open.
+        if NOT bLaunched
+            closeH(handle)
 
-            utils.evaluateSubValue(samecog_start, @"own async started PENDING", sd.PENDING)
-            utils.evaluateSubValue(samecog_read, @"readHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
-            utils.evaluateSubValue(samecog_close, @"closeFileHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
-            utils.evaluateSubValue(samecog_collect, @"getResult still collects the op", contentLen)
-            utils.evaluateSubBool(sd.checkStackGuard(), @"worker stack guard intact (S8 structural)", true)
-
-            cogstop(helper_cogid)
-            helper_cogid := -1
-        ' On the success path the helper already closed the handle; a repeat
-        ' close here would touch a recycled slot, so it is skipped.
-    else
-        utils.evaluateSubBool(false, @"own async started PENDING", true)
-        utils.evaluateSubBool(false, @"readHandle answered E_ASYNC_BUSY (no hang)", true)
-        utils.evaluateSubBool(false, @"closeFileHandle answered E_ASYNC_BUSY (no hang)", true)
-        utils.evaluateSubBool(false, @"getResult still collects the op", true)
-        utils.evaluateSubBool(false, @"worker stack guard intact (S8 structural)", true)
+    utils.evaluateSubValue(samecog_start, @"own async started PENDING", sd.PENDING)
+    utils.evaluateSubValue(samecog_read, @"readHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(samecog_error, @"error() after the busy read", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(samecog_close, @"closeFileHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(samecog_unmount, @"unmount answered E_ASYNC_BUSY and was not run", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(samecog_tell, @"tellHandle answered E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+    utils.evaluateSubValue(samecog_size, @"fileSizeHandle answered E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(samecog_eof == 1 AND samecog_eof_error == sd.E_ASYNC_BUSY, @"eofHandle reads TRUE with error() E_ASYNC_BUSY", true)
+    utils.evaluateSubValue(samecog_wstart, @"startWriteHandle answered E_ASYNC_BUSY", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(utils.verifyBufferValue(@blockBuf, BUF_SIZE, $A5), @"the busy read wrote nothing", true)
+    utils.evaluateSubValue(samecog_collect, @"getResult still collects the op", contentLen)
+    utils.evaluateSubValue(samecog_final, @"the helper's final close", sd.SUCCESS)
     utils.showSubTestResults()
 
+    utils.checkGuard(@blockBuf_guard, @"blockBuf guard")
 
-PRI runTest9_CollectTimeInvalid() | status, asyncResult
+
+PRI runTest9_CollectTimeInvalid() | status, asyncResult, cancelStatus, cancelNone, secondStart, secondResult
 ' Start-time validation is deliberately nil -- an invalid handle is accepted
-' at start and the error surfaces at COLLECT time. Assert that contract
-' explicitly at both ends.
+' at start and the error surfaces at COLLECT time. Assert that contract at both ends: getResult()
+' returns the code and records it, a second collect finds nothing, and cancelAsync() of a failed
+' operation returns the operation's own status.
+'
+' @local secondResult - A second getResult() with nothing outstanding
+' @local secondStart - A second start on an invalid handle
+' @local cancelStatus - cancelAsync() of that failed operation
+' @local cancelNone - cancelAsync() with nothing outstanding
 
     utils.startTest(@"Invalid handle surfaces at collect, not start")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(7)
     status := sd.startReadHandle(-1, @asyncBuf, 16)
     utils.evaluateSubValue(status, @"start accepts (validation deferred)", sd.PENDING)
     asyncResult := sd.getResult()
     utils.evaluateSubValue(asyncResult, @"getResult returns E_INVALID_HANDLE", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.error(), @"error() reports it for this cog", sd.E_INVALID_HANDLE)
+    secondResult := sd.getResult()
+    utils.evaluateSubValue(secondResult, @"a second getResult() finds no operation", sd.E_NO_ASYNC_OP)
+    secondStart := sd.startReadHandle(-1, @asyncBuf, 16)
+    utils.evaluateSubValue(secondStart, @"a second start accepts", sd.PENDING)
+    cancelStatus := sd.cancelAsync()
+    utils.evaluateSubValue(cancelStatus, @"cancelAsync returns the failed operation's own status", sd.E_INVALID_HANDLE)
+    cancelNone := sd.cancelAsync()
+    utils.evaluateSubValue(cancelNone, @"cancelAsync with nothing outstanding", sd.E_NO_ASYNC_OP)
     utils.showSubTestResults()
 
-PRI runTest10_InjectedReadFailure() | dataSector, handle, status, asyncResult, bytesRead, contentLen
-' An armed read failure must come back through getResult() as the negative
-' code, land in this cog's error() slot, and clear on retry once disarmed.
+PRI runTest10_InjectedReadFailure() | dataSector, handle, status, asyncResult, asyncError, blockResult, blockError, bytesRead, contentLen, bSeek, injected
+' An armed read failure must come back through getResult() as the negative code, land in this
+' cog's error() slot, equal what the blocking readHandle() returns under the same arm, and clear
+' on retry once disarmed. The sector is found by raw reads before anything is armed.
 
-    utils.startTest(@"Injected read failure surfaces through getResult")
-    utils.setCheckCountPerTest(4)
     contentLen := strsize(@asyncContent)
-    dataSector := discoverFileSector(@asyncTestFile, 0)
+    dataSector := discoverFileSector(@asyncName83, 0)
+    ifnot utils.requireSetup(dataSector >= 0, @"SETUP: the seed file's data sector found by raw reads")
+        return
     handle := sd.openFileRead(@asyncTestFile)
+    ifnot utils.requireSetup(handle >= 0, @"SETUP: open the seed file for the injected read failure")
+        return
+
+    utils.startTest(@"Injected read failure surfaces through getResult, as the blocking read returns it")
+    utils.setCheckCountPerTest(9)
     ' STICKY: the read path runs the real CRC retry loop; a one-shot arm
     ' would fail once and let the retry succeed
+    sd.clearTestErrors()
     sd.setTestFailSector(dataSector, sd.TF_READ | sd.TF_STICKY)
     sd.setTestInvalidateCaches()                          ' deterministic miss -- armed reads fire only on a miss
     status := sd.startReadHandle(handle, @asyncBuf, contentLen)
     utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
     ' No isComplete() poll: getResult() blocks until completion itself, and on
     ' a failed start it returns promptly (E_NO_ASYNC_OP) where a poll would
-    ' hang the suite forever (see test 3's gate)
+    ' hang the suite
     asyncResult := sd.getResult()
-    ' *** THE ASSERTION IS THE PROOF. *** do_read_h must not coerce every data-sector
-    ' read failure to E_IO_ERROR when nothing moved. It propagates the code readSector
-    ' actually returned, and a TF_READ
-    ' injection returns E_CRC_ERROR -- so asserting E_CRC_ERROR here is what
-    ' demonstrates the real code survives the whole async path (worker read ->
-    ' setHandleError -> h_error -> bytes_read -> the answer's data -> getResult), five
-    ' frames. Asserting E_IO_ERROR would pass only while the flatten existed.
+    asyncError := sd.error()
+    injected := sd.getTestErrorCount()
+    ' The assertion is the code the read actually returned: a TF_READ injection returns E_CRC_ERROR,
+    ' so E_CRC_ERROR here shows the real code survives the whole async path (worker read ->
+    ' h_error -> the answer's data -> getResult). A flattened E_IO_ERROR would not match.
     utils.evaluateSubValue(asyncResult, @"getResult reports the read's own code", sd.E_CRC_ERROR)
-    utils.evaluateSubValue(sd.error(), @"error() reports the same code", asyncResult)
+    utils.evaluateSubValue(asyncError, @"error() reports the same code", asyncResult)
+    utils.evaluateSubBool(injected > 0, @"the injection fired", true)
+
+    ' The same arm through the blocking call
+    bSeek := sd.seekHandle(handle, 0) == sd.SUCCESS
+    sd.setTestInvalidateCaches()
+    blockResult := sd.readHandle(handle, @blockBuf, contentLen)
+    blockError := sd.error()
+    utils.evaluateSubBool(bSeek, @"seekHandle back to 0 succeeded", true)
+    utils.evaluateSubValue(blockResult, @"the blocking readHandle returns the same code", asyncResult)
+    utils.evaluateSubValue(blockError, @"the blocking read's error() is the same", asyncError)
+
     sd.clearTestErrors()
+    sd.seekHandle(handle, 0)
     bytesRead := sd.readHandle(handle, @asyncBuf, contentLen)
     utils.evaluateSubValue(bytesRead, @"disarmed retry reads clean", contentLen)
-    sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.closeFileHandle(handle), @"closeFileHandle reports the first failure the handle saw", asyncResult)
     utils.showSubTestResults()
 
-PRI runTest11_PartialCount() | secondSector, handle, status, asyncResult, handleErr
+PRI runTest11_PartialCount() | secondSector, handle, status, asyncResult, asyncError, handleErr, blockResult, blockError, blockHandleErr, bSeek, bBuilt, closeStatus
 ' Blocking-API parity: a failure after bytes have moved returns the PARTIAL
-' COUNT with ERROR()==SUCCESS, and handleError(handle) holds the reason.
+' COUNT with ERROR()==SUCCESS, and handleError(handle) holds the reason; the blocking read of the
+' same arm returns the same count, error() and reason. The two-sector file is built and its second
+' sector found by raw reads before anything is armed, so a failed build arms nothing.
 
-    utils.startTest(@"Partial count at second sector, reason in handleError")
-    utils.setCheckCountPerTest(4)
-    ' Build a 16-sector file (16 x 512 = 8192 bytes) -- GATED: on a failed build nothing
-    ' gets armed (a sticky arm from a bad probe would poison an unrelated
-    ' sector), four named failures instead
+    utils.startTest(@"Partial count at second sector, reason in handleError, as the blocking read returns it")
+    utils.setCheckCountPerTest(10)
+    closeStatus := NO_RESULT
+    bBuilt := false
+    handle := -1
+    secondSector := -1
+    status := NO_RESULT
+    asyncResult := NO_RESULT
+    asyncError := NO_RESULT
+    handleErr := NO_RESULT
+    blockResult := NO_RESULT
+    blockError := NO_RESULT
+    blockHandleErr := NO_RESULT
+    bSeek := false
+
+    ' A two-sector file: 16 writes of BUF_SIZE bytes is 1024 bytes
     sd.deleteFile(@bigTestFile)
     handle := sd.createFileNew(@bigTestFile)
     if handle >= 0
         bytefill(@asyncBuf, $5A, BUF_SIZE)
+        bBuilt := true
         repeat 16
-            sd.writeHandle(handle, @asyncBuf, BUF_SIZE)
-        sd.closeFileHandle(handle)
-        secondSector := discoverFileSector(@bigTestFile, 512)
+            if sd.writeHandle(handle, @asyncBuf, BUF_SIZE) <> BUF_SIZE
+                bBuilt := false
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bBuilt := false
+        secondSector := discoverFileSector(@bigName83, 512)
         handle := sd.openFileRead(@bigTestFile)
+        bBuilt := bBuilt AND secondSector >= 0 AND handle >= 0
+    utils.evaluateSubBool(bBuilt, @"STAGING: the file built and its second sector found by raw reads", true)
+    if bBuilt
+        sd.clearTestErrors()
         sd.setTestFailSector(secondSector, sd.TF_READ | sd.TF_STICKY)
         sd.setTestInvalidateCaches()
         utils.initGuard(@bigBuf_guard)
         status := sd.startReadHandle(handle, @bigBuf, 1024)
-        utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
         asyncResult := sd.getResult()                        ' blocks until complete (see test 10 note)
-        utils.evaluateSubValue(asyncResult, @"short count 512", 512)
-        utils.evaluateSubValue(sd.error(), @"ERROR() SUCCESS on a partial (parity)", 0)
+        asyncError := sd.error()
         handleErr := sd.handleError(handle)
-        utils.evaluateSubBool(handleErr < 0, @"handleError holds the reason", true)
+
+        ' The same arm through the blocking call, from the start of the file
+        bSeek := sd.seekHandle(handle, 0) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+        blockResult := sd.readHandle(handle, @bigBuf, 1024)
+        blockError := sd.error()
+        blockHandleErr := sd.handleError(handle)
         utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
         sd.clearTestErrors()
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"start PENDING", true)
-        utils.evaluateSubBool(false, @"short count 512", true)
-        utils.evaluateSubBool(false, @"ERROR() SUCCESS on a partial (parity)", true)
-        utils.evaluateSubBool(false, @"handleError holds the reason", true)
-    sd.deleteFile(@bigTestFile)
+        closeStatus := sd.closeFileHandle(handle)            ' a handle that met a failure reports it at close
+    elseif handle >= 0
+        closeH(handle)
+    utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
+    utils.evaluateSubValue(asyncResult, @"short count 512", 512)
+    utils.evaluateSubValue(asyncError, @"ERROR() SUCCESS on a partial (parity)", sd.SUCCESS)
+    utils.evaluateSubValue(handleErr, @"handleError holds the reason", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(bSeek, @"seekHandle back to 0 succeeded", true)
+    utils.evaluateSubValue(blockResult, @"the blocking readHandle returns the same count", asyncResult)
+    utils.evaluateSubValue(blockError, @"the blocking read's error() is the same", asyncError)
+    utils.evaluateSubValue(blockHandleErr, @"the blocking read's handleError is the same", handleErr)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle reports the first failure the handle saw", sd.E_CRC_ERROR)
+    removeFile(@bigTestFile)
     utils.showSubTestResults()
 
-PRI runTest12_AsyncWriteAppend() | handle, status, bytesWritten, bytesRead, contentLen, matched, idx
-' Second startWriteHandle exercise suite-wide: append asynchronously, then
-' verify BOTH halves of the file with a blocking read-back.
+PRI runTest12_AsyncWriteAppend() | handle, status, bytesWritten, bytesRead, contentLen, bMatched
+' What an async write to a file reopened for append holds that the async write test (test 2) does not:
+' where the write lands. Test 2 holds the start, the count and the bytes of an async write to a new
+' file; this test holds only that a handle from openFileWrite() sits at the end of the existing content
+' and that the async write lands there, after the first copy and not over it. A file of one copy is
+' made with blocking calls, reopened, appended to asynchronously, and both halves verified with a
+' blocking read-back. A scratch file of its own is used and deleted.
 
-    utils.startTest(@"Async append verified by blocking read-back")
-    utils.setCheckCountPerTest(3)
     contentLen := strsize(@asyncContent)
-    createTestFile()                                    ' fresh single-copy content
-    handle := sd.openFileWrite(@asyncTestFile)          ' position lands at EOF
+    ifnot utils.requireSetup(createContentFile(@writeTestFile), @"SETUP: create the scratch file the async append extends")
+        return
+    utils.startTest(@"Async append lands after the existing content, verified by blocking read-back")
+    utils.setCheckCountPerTest(2)
+    status := NO_RESULT
+    bytesWritten := NO_RESULT
+    bMatched := false
+    handle := sd.openFileWrite(@writeTestFile)
+    utils.evaluateSubValue((handle >= 0) ? sd.tellHandle(handle) : handle, @"openFileWrite() positions at the end of the existing content", contentLen)
     if handle >= 0
         status := sd.startWriteHandle(handle, @asyncContent, contentLen)
-        utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
-        bytesWritten := (status == sd.PENDING) ? sd.getResult() : -1
-        utils.evaluateSubValue(bytesWritten, @"async append full count", contentLen)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"start PENDING", true)
-        utils.evaluateSubBool(false, @"async append full count", true)
-    handle := sd.openFileRead(@asyncTestFile)
-    matched := false
+        bytesWritten := (status == sd.PENDING) ? sd.getResult() : status
+        closeH(handle)
+    handle := sd.openFileRead(@writeTestFile)
     if handle >= 0
+        bytefill(@bigBuf, 0, 1024)
         bytesRead := sd.readHandle(handle, @bigBuf, contentLen * 2)
-        matched := (bytesRead == contentLen * 2)
-        repeat idx from 0 to contentLen - 1
-            if bigBuf[idx] <> BYTE[@asyncContent][idx] OR bigBuf[contentLen + idx] <> BYTE[@asyncContent][idx]
-                matched := false
-                quit
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(matched, @"both halves verified", true)
+        bMatched := (bytesWritten == contentLen) AND (bytesRead == contentLen * 2) AND utils.bytesEqual(@bigBuf, @asyncContent, contentLen) AND utils.bytesEqual(@bigBuf + contentLen, @asyncContent, contentLen)
+        closeH(handle)
+    utils.evaluateSubBool(bMatched, @"the async append's count is the length, and both halves are the content, in order", true)
+    removeFile(@writeTestFile)
     utils.showSubTestResults()
-    createTestFile()                                    ' restore the single-copy seed
 
-PRI runTest13_ErrorAfterStart() | handle, status, asyncResult, contentLen
-' The documented start-vs-collect contract: a successful START records
-' SUCCESS in error(); the operation's own outcome is recorded at collect.
+PRI runTest13_ErrorAfterStart() | hRead, hWrite, status, asyncResult, contentLen, bHandles, bClosed
+' The documented start-vs-collect contract: a successful START records SUCCESS in error(); the
+' operation's own outcome is recorded at collect. Each leg first leaves a known failure in this
+' cog's error slot (a call refused with E_INVALID_HANDLE), so a start that never touched the slot
+' would leave the failure and fail. One leg for startReadHandle(), one for startWriteHandle().
 
-    utils.startTest(@"error() is SUCCESS immediately after a good start")
-    utils.setCheckCountPerTest(3)
+    utils.startTest(@"error() is SUCCESS immediately after a good start, read and write")
+    utils.setCheckCountPerTest(10)
     contentLen := strsize(@asyncContent)
-    handle := sd.openFileRead(@asyncTestFile)
-    status := sd.startReadHandle(handle, @asyncBuf, contentLen)
-    utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
-    utils.evaluateSubValue(sd.error(), @"error() SUCCESS after start", 0)
-    asyncResult := sd.getResult()
-    utils.evaluateSubValue(asyncResult, @"collect returns the count", contentLen)
-    sd.closeFileHandle(handle)
+    sd.deleteFile(@writeTestFile)
+    hRead := sd.openFileRead(@asyncTestFile)
+    hWrite := sd.createFileNew(@writeTestFile)
+    bHandles := hRead >= 0 AND hWrite >= 0
+    utils.evaluateSubBool(bHandles, @"open the read handle and create the scratch file", true)
+
+    sd.tellHandle(BAD_HANDLE)
+    utils.evaluateSubValue(sd.error(), @"STAGING: the slot holds a failure before the read start", sd.E_INVALID_HANDLE)
+    status := NO_RESULT
+    asyncResult := NO_RESULT
+    if bHandles
+        status := sd.startReadHandle(hRead, @asyncBuf, contentLen)
+    utils.evaluateSubValue(status, @"startReadHandle PENDING", sd.PENDING)
+    utils.evaluateSubValue(sd.error(), @"error() SUCCESS after the read start", sd.SUCCESS)
+    if status == sd.PENDING
+        asyncResult := sd.getResult()
+    utils.evaluateSubValue(asyncResult, @"read collect returns the count", contentLen)
+
+    sd.tellHandle(BAD_HANDLE)
+    utils.evaluateSubValue(sd.error(), @"STAGING: the slot holds a failure before the write start", sd.E_INVALID_HANDLE)
+    status := NO_RESULT
+    asyncResult := NO_RESULT
+    if bHandles
+        status := sd.startWriteHandle(hWrite, @asyncContent, contentLen)
+    utils.evaluateSubValue(status, @"startWriteHandle PENDING", sd.PENDING)
+    utils.evaluateSubValue(sd.error(), @"error() SUCCESS after the write start", sd.SUCCESS)
+    if status == sd.PENDING
+        asyncResult := sd.getResult()
+    utils.evaluateSubValue(asyncResult, @"write collect returns the count", contentLen)
+
+    bClosed := true
+    if hRead >= 0
+        bClosed := sd.closeFileHandle(hRead) == sd.SUCCESS
+    if hWrite >= 0
+        bClosed := (sd.closeFileHandle(hWrite) == sd.SUCCESS) AND bClosed
+    utils.evaluateSubBool(bClosed AND sd.deleteFile(@writeTestFile) == sd.SUCCESS, @"both handles close and the scratch file deletes", true)
     utils.showSubTestResults()
 
-PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, contentLen
+PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, contentLen, bUncollected, orphanCog, bInFlight, bAsync, staleStart, staleResult
 ' An async operation whose owner stops uncollected ends with its owner (the state the driver
 ' keeps for a caller cog ends when that cog stops). A helper starts an async read, the worker
 ' finishes it, and the helper is stopped without collecting. Then:
@@ -1086,29 +1350,33 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
 ' @local bytesMain - A getResult() count
 ' @local contentLen - Length of the known test content
 
-    utils.startTest(@"An async operation whose owner stops uncollected ends with it, through stop() and a new mount")
-    utils.setCheckCountPerTest(10)
     contentLen := strsize(@asyncContent)
     hOrphan := sd.openFileRead(@asyncTestFile)
     hReuse := sd.openFileRead(@asyncTestFile)
     hMain := sd.openFileRead(@asyncTestFile)
+    ifnot utils.requireSetup(hOrphan >= 0 AND hReuse >= 0 AND hMain >= 0, @"SETUP: three read handles for the stopped-owner test")
+        closeH(hOrphan)
+        closeH(hReuse)
+        closeH(hMain)
+        return
+
+    utils.startTest(@"An async operation whose owner stops uncollected ends with it, through stop() and a new mount")
+    utils.setCheckCountPerTest(15)
 
     ' The first orphan, then a helper on the same id
     status := orphanAsyncOp(hOrphan)
     utils.evaluateSubValue(orphan_start, @"stopped helper had started its async read", sd.PENDING)
+    utils.evaluateSubBool(orphan_answered, @"STAGING: the stopped helper's read was answered before the helper was stopped", true)
     utils.evaluateSubBool(status, @"stopped helper's slot reads idle within about a second (IDLE_WAKE_MS)", true)
-    reused_collect := -99
-    reused_read := -99
+    reused_collect := NO_RESULT
+    reused_read := NO_RESULT
     helper_status := STATUS_RUNNING
     sync_barrier := 0
     helper_cogid := -1
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-        helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_reused_id(hReuse), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
-    if helper_cogid <> -1
+    if launchHelper(HK_REUSED, hReuse)
         sync_barrier := 1
         waitHelperDone()
-        cogstop(helper_cogid)
-        helper_cogid := -1
+        reapHelper()
     utils.evaluateSubValue(reused_collect, @"helper on the same id is not the owner (getResult)", sd.E_NO_ASYNC_OP)
     utils.evaluateSubValue(reused_read, @"helper on the same id reads (blocking readHandle count)", contentLen)
 
@@ -1119,25 +1387,69 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
     utils.evaluateSubValue(bytesMain, @"this cog collects its own count", contentLen)
 
     ' A second orphan, then stop(), mount() and a new async read
+    ' The helper is stopped and its slot read at once, and stop() follows with no wait for the idle sweep.
+    ' stop() returns SUCCESS (it waits for no other cog's uncollected result), and after the new mount the
+    ' stopped helper's slot is idle.
     sd.seekHandle(hOrphan, 0)
-    orphanAsyncOp(hOrphan)
-    utils.evaluateSubValue(sd.stop(), @"stop() with an orphaned operation (its final unmount)", sd.SUCCESS)
+    bUncollected := orphanUncollected(hOrphan)
+    orphanCog := orphan_cog
+    utils.evaluateSubBool(bUncollected, @"STAGING: the stopped helper's slot read as async outstanding just before stop() was called", true)
+    utils.evaluateSubValue(sd.stop(), @"stop() after a helper was stopped with its operation uncollected (its final unmount)", sd.SUCCESS)
     utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount() after that stop()", sd.SUCCESS)
+    bInFlight, bAsync, _ := sd.debugCogSlotState(orphanCog)
+    utils.evaluateSubBool(NOT bInFlight AND NOT bAsync, @"after the new mount the stopped helper's slot reads idle (no request in flight, no async operation)", true)
+
+    ' A handle from before the unmount is stale: the start is accepted (the worker checks the handle),
+    ' and the collect returns E_INVALID_HANDLE
+    staleStart := sd.startReadHandle(hReuse, @asyncBuf, contentLen)
+    staleResult := (staleStart == sd.PENDING) ? sd.getResult() : staleStart
+    utils.evaluateSubValue(staleStart, @"a start on a handle made stale by the unmount and mount is accepted", sd.PENDING)
+    utils.evaluateSubValue(staleResult, @"...and its collect is refused E_INVALID_HANDLE", sd.E_INVALID_HANDLE)
     hMain := sd.openFileRead(@asyncTestFile)
     status := sd.startReadHandle(hMain, @asyncBuf, contentLen)
     utils.evaluateSubValue(status, @"start after stop() and mount()", sd.PENDING)
     bytesMain := (status == sd.PENDING) ? sd.getResult() : status
     utils.evaluateSubValue(bytesMain, @"collect after stop() and mount()", contentLen)
-    if hMain >= 0
-        sd.closeFileHandle(hMain)
+    closeH(hMain)
     utils.showSubTestResults()
+
+PRI orphanUncollected(handle) : bAsync | bInFlight, cmd
+' Have a helper start an async read through handle and report, stop the helper without collecting
+' it, and read the stopped helper's slot at once: bAsync is whether its operation is still
+' outstanding (in flight, or answered and not collected), with no wait for the idle sweep that would
+' release it. The helper's cog is kept in orphan_cog. A helper that never reported its start may be
+' inside a driver call: it is recorded with noteLeftRunning() and not stopped.
+'
+' @param handle - Read handle for the helper's operation
+' @returns bAsync - TRUE when the stopped helper's operation was still outstanding
+' @local bInFlight - The helper's slot: request queued or running (unused)
+' @local cmd - The helper's slot's command (unused)
+
+    orphan_start := NO_RESULT
+    orphan_cog := -1
+    helper_status := STATUS_RUNNING
+    sync_barrier := 0
+    helper_cogid := -1
+    bAsync := false
+    if launchHelper(HK_ORPHAN, handle)
+        sync_barrier := 1
+        waitHelperDone()
+        orphan_cog := helper_cogid
+        if helper_status == STATUS_RUNNING
+            utils.noteLeftRunning(helper_cogid)
+        else
+            cogstop(helper_cogid)
+            bInFlight, bAsync, cmd := sd.debugCogSlotState(orphan_cog)
+        helper_cogid := -1
 
 PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
 ' Have a helper start an async read through handle, wait for the worker to finish it, and
-' stop the helper without collecting. orphan_start records what the start returned. Then
-' wait at most IDLE_WAKE_MS + 200 ms for the driver to release the stopped helper's slot: the
-' idle worker sweeps in its timed duties, at most IDLE_WAKE_MS after the last time it ran, and
-' no call is made meanwhile to wake it into the dispatch sweep.
+' stop the helper without collecting. orphan_start records what the start returned and
+' orphan_answered whether the read was answered before the stop. Then wait at most
+' IDLE_WAKE_MS + 200 ms for the driver to release the stopped helper's slot: the idle worker
+' sweeps in its timed duties, at most IDLE_WAKE_MS after the last time it ran, and no call is made
+' meanwhile to wake it into the dispatch sweep. A helper that never reported its start may be inside
+' a driver call: it is recorded with noteLeftRunning() and not stopped.
 '
 ' @param handle - Read handle for the helper's operation
 ' @returns bIdle - TRUE when the stopped helper's slot read idle (no request in flight, no
@@ -1147,20 +1459,24 @@ PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
 ' @local bAsync - The helper's slot: async operation outstanding
 ' @local cmd - The helper's slot's command (unused)
 
-    orphan_start := -99
+    orphan_start := NO_RESULT
+    orphan_answered := false
     helper_status := STATUS_RUNNING
     sync_barrier := 0
     helper_cogid := -1
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-        helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_orphan_start(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
-    if helper_cogid <> -1
+    if launchHelper(HK_ORPHAN, handle)
         sync_barrier := 1
         waitHelperDone()
+        if helper_status == STATUS_RUNNING
+            utils.noteLeftRunning(helper_cogid)
+            helper_cogid := -1
+            return
         deadline := GETMS() + 2000
         repeat                                                              ' the helper's slot not in flight: the read has finished, uncollected
             bInFlight, bAsync, cmd := sd.debugCogSlotState(helper_cogid)
             if not bInFlight or GETMS() - deadline > 0
                 quit
+        orphan_answered := not bInFlight
         cogstop(helper_cogid)
         deadline := GETMS() + sd.IDLE_WAKE_MS + 200
         repeat                                                              ' the idle worker releases a stopped cog's state within about IDLE_WAKE_MS
@@ -1170,142 +1486,302 @@ PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
                 quit
         helper_cogid := -1
 
-PRI discoverFileSector(pName, fileOffset) : sector | handle
-' Find the LBA of the data sector holding a given offset of a file.
-' No accessor reports where a file's data lives, so this measures it: read
-' that offset on a healthy card, then ask the read diagnostic which sector
-' the read just touched. The cache invalidate makes the probe a genuine card
-' access rather than a cache hit -- same guarantee as error_injection's
-' remount idiom without the 400 kHz re-init; the fresh handle covers the
-' per-handle buffer.
+PRI discoverFileSector(pName83, fileOffset) : sector | status
+' Find the LBA of the data sector holding a given offset of a root file, by raw reads of the
+' boot records, the root directory and the FAT (isp_rt_filemap), independent of the driver's own
+' diagnostics. Nothing is read through the driver's file layer.
 '
-' @param pName - Pointer to filename
+' @param pName83 - The 11 name bytes as a directory entry holds them
 ' @param fileOffset - Byte offset within the file
-' @returns sector - LBA of the sector containing that offset
+' @returns sector - LBA of the sector containing that offset, or -1 when the raw reads could not find it
+' @local status - The raw lookup's status
 
-    sd.setTestInvalidateCaches()
-    handle := sd.openFileRead(pName)
-    if fileOffset > 0
-        sd.seekHandle(handle, fileOffset)
-    sd.readHandle(handle, @blockBuf, BUF_SIZE)
-    sd.debugGetReadSectorDiag(@diagLastSector, @diagScratch[0], @diagScratch[1], @diagScratch[2], @diagScratch[3], @diagScratch[4], @diagScratch[5], @diagScratch[6])
-    sector := diagLastSector
-    sd.closeFileHandle(handle)
+    sector := -1
+#ifdef RT_HAVE_RAW
+    sector, status := map.sectorOfOffset(pName83, fileOffset)
+    if status <> sd.SUCCESS
+        sector := -1
+#endif
 
-PRI waitHelperDone()
-' Bounded wait for the helper cog to report. A helper that never reports
-' (launch raced, driver hang) makes this return after ~5s instead of hanging
-' the suite; the caller's checks against helper_status / the foreign_* slots
-' then fail by name, and the caller's unconditional cogstop reaps the cog.
+PRI rootChainLength() : length | status
+' The number of clusters in the root directory's chain, read raw (isp_rt_filemap): a directory only
+' grows, so the free sectors a run gives back differ by what the root took. A build without the raw
+' tier cannot measure it and answers 0, so its free-space comparison has no adjustment.
+'
+' @returns length - Clusters in the chain, 0 without the raw tier, or -1 when the raw reads could not tell
+' @local status - The reads' status
+
+    length := 0
+#ifdef RT_HAVE_RAW
+    length := -1
+    if map.loadVolume() == sd.SUCCESS
+        length, _, status := map.chainWalk(map.rootCluster(), 0, 0)
+        if status <> sd.SUCCESS
+            length := -1
+#endif
+
+PRI noRestore(pTitle) : bSkipped
+' Open the test and mark it NOT RUN for the build when the build cannot put FAT[1] back after the
+' read failure the test arms (RT_FAT1_RESTORE): a run of it would leave the volume's hard-error bit
+' cleared on the card. The note names the tier that is missing. In a build that can, nothing happens
+' and the test goes on to run.
+'
+' @param pTitle - The title the test opens itself with
+' @returns bSkipped - TRUE when the test was opened and marked NOT RUN
+
+    bSkipped := false
+#ifndef RT_FAT1_RESTORE
+    utils.startTest(pTitle)
+#ifndef RT_HAVE_RAW
+    utils.recordNotRunForBuild(@"SD_INCLUDE_RAW", @"the build has no raw tier, so FAT[1] could not be put back after the read failure this test arms")
+#else
+    utils.recordNotRunForBuild(@"SD_INCLUDE_REGISTERS", @"the build has no register tier, so the raw write that puts FAT[1] back is refused by the card gate; the read failure this test arms would leave the card's hard-error bit cleared")
+#endif
+    bSkipped := true
+#endif
+
+PRI createContentFile(pName) : bOk | handle, contentLen
+' Create (or recreate) a file holding one copy of the test content.
+'
+' @param pName - The file's name
+' @returns bOk - TRUE only when the file was created, fully written, and closed
+'
+' Every test in this suite reads or rewrites a file made this way, so the caller gates on
+' the result -- an unreported seed failure here would fan into every one of them.
+
+    bOk := false
+    sd.deleteFile(pName)
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        contentLen := strsize(@asyncContent)
+        bOk := (sd.writeHandle(handle, @asyncContent, contentLen) == contentLen)
+        if sd.closeFileHandle(handle) < 0
+            bOk := false
+    ifnot bOk
+        utils.noteValue(@"  FAILED to create %s", pName)
+
+PRI closeH(handle) | status
+' Close a handle the test is finished with, and count the close when it did not succeed (the
+' cleanup test judges the count). A negative handle is nothing to close.
+'
+' @param handle - A handle, or the negative status of an open that failed
+' @local status - closeFileHandle()'s
+
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+        if status <> sd.SUCCESS
+            housekeeping_failures++
+            utils.noteValues2(@"  closeFileHandle(%d) returned %d", handle, status)
+
+PRI removeFile(pName) | status
+' Delete a file a test made, and count the delete when it failed for any reason but the file not
+' being there (the cleanup test judges the count).
+'
+' @param pName - The file's name
+' @local status - deleteFile()'s
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        housekeeping_failures++
+        utils.noteValues2(@"  deleteFile(%s) returned %d", pName, status)
+
+PRI sessionReady() : bOk | bInFlight, bAsync, cmd
+' The precondition of every test after the first: this cog has no request in flight and no async
+' operation outstanding, so a test that left one behind is named here and the tests after it are
+' skipped, not failed one by one.
+'
+' @returns bOk - TRUE when this cog's slot is idle
+' @local bInFlight - The slot's request is queued or running
+' @local bAsync - An async operation is outstanding
+' @local cmd - The slot's command (unused)
+
+    bInFlight, bAsync, cmd := sd.debugCogSlotState(cogid())
+    bOk := utils.requireSetup(NOT bInFlight AND NOT bAsync, @"SETUP: this cog has no request in flight and no async operation outstanding")
+
+PRI debugAsyncOutstanding(cog) : bAsync | bInFlight, cmd
+' TRUE while cog has an async operation outstanding (in flight, or answered and not collected).
+'
+' @param cog - The cog id
+' @returns bAsync - The slot's async flag
+' @local bInFlight - The slot's request is queued or running (unused)
+' @local cmd - The slot's command (unused)
+
+    bInFlight, bAsync, cmd := sd.debugCogSlotState(cog)
+
+PRI launchHelper(kind, handle) : bLaunched
+' Start the one helper cog on COG_HELPER_BASE behind cogFreeForLaunch(), running what kind names,
+' and keep its id in helper_cogid (-1 when the launch was refused: the refusal is scored by the
+' framework, and no cog is started).
+'
+' @param kind - HK_INTERLEAVE, HK_FOREIGN, HK_SAMECOG, HK_ORPHAN or HK_REUSED
+' @param handle - The read handle the helper uses (not used by HK_FOREIGN)
+' @returns bLaunched - TRUE when the helper is running
+
+    helper_cogid := -1
+    helper_gen++                                        ' a helper of an earlier launch that is still running publishes nothing from here on
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+        case kind
+            HK_INTERLEAVE:
+                helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_blocking_read(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
+            HK_FOREIGN:
+                helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
+            HK_SAMECOG:
+                helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
+            HK_ORPHAN:
+                helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_orphan_start(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
+            HK_REUSED:
+                helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_reused_id(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
+    bLaunched := helper_cogid <> -1
+
+PRI waitHelperDone() : bDone
+' Bounded wait for the helper cog to report. A helper that never reports (launch raced, driver
+' hang) makes this return FALSE after ~5s instead of hanging the suite; the caller's checks
+' against helper_status / the foreign_* slots then fail by name, and reapHelper() leaves a cog
+' that may be inside a driver call running.
+'
+' @returns bDone - TRUE when the helper reported
 
     repeat HELPER_TIMEOUT_POLLS
         if helper_status <> STATUS_RUNNING
-            return
+            return true
         waitms(10)
     debug("  *** waitHelperDone TIMEOUT (5s): helper cog never reported ***")
+    bDone := false
+
+PRI reapHelper()
+' End the helper a test launched. A helper that reported is not in a driver call and is stopped.
+' One that did not report may be waiting inside a driver call: stopping it would leave its request
+' to run with its buffer pointers and free its slot under it, so it is recorded with
+' noteLeftRunning() and left to finish on its own.
+
+    if helper_cogid >= 0
+        if helper_status == STATUS_RUNNING
+            utils.noteLeftRunning(helper_cogid)
+        else
+            cogstop(helper_cogid)
+        helper_cogid := -1
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI helper_foreign_collect()
-' Helper cog entry point: reach for an async operation this cog did not start.
-' Records what each call handed back; all three must refuse.
+PRI helper_foreign_collect() | myGen, rComplete, rResult, rCancel, rError, rStart, rOwn
+' Helper cog entry point: reach for an async operation this cog did not start, then make an async
+' read of its own. Records what each call handed back; the first three must refuse and the own
+' read must be accepted and complete. The readings are published only while this launch is the
+' current one (helper_gen), so a helper that outlived its test writes nothing into a later test's slots.
 '
 
+    myGen := helper_gen
     repeat until sync_barrier <> 0
 
-    foreign_complete := sd.isComplete() ? 1 : 0
-    foreign_result := sd.getResult()
-    foreign_cancel := sd.cancelAsync()
-    helper_status := STATUS_PASS
+    rComplete := sd.isComplete() ? 1 : 0
+    rResult := sd.getResult()
+    rCancel := sd.cancelAsync()
+    rError := sd.error()
+    rStart := sd.startReadHandle(foreign_handle, @blockBuf, FOREIGN_READ_BYTES)
+    rOwn := sd.getResult()
+    if helper_gen == myGen
+        foreign_complete := rComplete
+        foreign_result := rResult
+        foreign_cancel := rCancel
+        foreign_error := rError
+        foreign_start := rStart
+        foreign_own := rOwn
+        helper_status := STATUS_PASS
 
-PRI helper_samecog_busy(handle) | contentLen
+PRI helper_samecog_busy(handle) | contentLen, myGen, r[12]
 ' Helper cog entry point: start an async read, then -- while it is in flight or
 ' uncollected -- call blocking APIs from THIS SAME COG. Each must answer
 ' E_ASYNC_BUSY promptly (this cog's own request is outstanding), and getResult
-' afterward must still collect the undisturbed operation.
+' afterward must still collect the undisturbed operation. The readings are published only while
+' this launch is the current one (helper_gen).
 '
 ' @param handle - open read handle used for the async op and the blocking calls
 '
 
+    myGen := helper_gen
     repeat until sync_barrier <> 0
 
     contentLen := strsize(@asyncContent)
-    samecog_start := sd.startReadHandle(handle, @asyncBuf, contentLen)
-    samecog_read := sd.readHandle(handle, @blockBuf, contentLen)       ' must answer, never hang
-    samecog_close := sd.closeFileHandle(handle)                        ' must answer, never hang
-    samecog_collect := sd.getResult()                                  ' guard must not disturb the op
-    sd.closeFileHandle(handle)                                         ' real close now succeeds
-    helper_status := STATUS_PASS
+    r[0] := sd.startReadHandle(handle, @asyncBuf, contentLen)
+    r[1] := sd.readHandle(handle, @blockBuf, contentLen)       ' must answer, never hang
+    r[2] := sd.error()
+    r[3] := sd.closeFileHandle(handle)                         ' must answer, never hang
+    r[4] := sd.unmount()                                       ' refused: the volume stays mounted
+    r[5] := sd.tellHandle(handle)
+    r[6] := sd.fileSizeHandle(handle)
+    r[7] := sd.eofHandle(handle) ? 1 : 0
+    r[8] := sd.error()
+    r[9] := sd.startWriteHandle(handle, @asyncContent, contentLen)
+    r[10] := sd.getResult()                                    ' the busy answers must not disturb the op
+    r[11] := sd.closeFileHandle(handle)                        ' real close now succeeds
+    if helper_gen == myGen
+        samecog_start := r[0]
+        samecog_read := r[1]
+        samecog_error := r[2]
+        samecog_close := r[3]
+        samecog_unmount := r[4]
+        samecog_tell := r[5]
+        samecog_size := r[6]
+        samecog_eof := r[7]
+        samecog_eof_error := r[8]
+        samecog_wstart := r[9]
+        samecog_collect := r[10]
+        samecog_final := r[11]
+        helper_status := STATUS_PASS
 
-PRI helper_orphan_start(handle)
+PRI helper_orphan_start(handle) | myGen, rStart
 ' Helper cog entry point: start an async read, report, and wait to be stopped without
-' collecting it.
+' collecting it. Published only while this launch is the current one (helper_gen).
 '
 ' @param handle - open read handle for the operation
 
+    myGen := helper_gen
     repeat until sync_barrier <> 0
 
-    orphan_start := sd.startReadHandle(handle, @asyncBuf, strsize(@asyncContent))
-    helper_status := STATUS_PASS
+    rStart := sd.startReadHandle(handle, @asyncBuf, strsize(@asyncContent))
+    if helper_gen == myGen
+        orphan_start := rStart
+        helper_status := STATUS_PASS
     repeat                                                              ' stopped here by the main cog, uncollected
 
-PRI helper_reused_id(handle)
+PRI helper_reused_id(handle) | myGen, rCollect, rRead
 ' Helper cog entry point, started on the id of a helper stopped with an operation
-' uncollected: ask for that operation's result, then make a blocking read.
+' uncollected: ask for that operation's result, then make a blocking read. Published only while
+' this launch is the current one (helper_gen).
 '
 ' @param handle - open read handle for the blocking read
 
+    myGen := helper_gen
     repeat until sync_barrier <> 0
 
-    reused_collect := sd.getResult()
-    reused_read := sd.readHandle(handle, @blockBuf, strsize(@asyncContent))
-    helper_status := STATUS_PASS
+    rCollect := sd.getResult()
+    rRead := sd.readHandle(handle, @blockBuf, strsize(@asyncContent))
+    if helper_gen == myGen
+        reused_collect := rCollect
+        reused_read := rRead
+        helper_status := STATUS_PASS
 
-PRI helper_blocking_read(handle) | bytesRead, contentLen
-' Helper cog entry point: wait for barrier, then do a blocking read.
+PRI helper_blocking_read(handle) | bytesRead, myGen
+' Helper cog entry point: wait for barrier, then do a blocking read of HELPER_READ_BYTES (a count
+' of its own, not the owner's) from the start of the file.
 ' The main cog has an async read outstanding and uncollected; this cog's read is
 ' served in its turn, without waiting for the main cog's getResult().
 '
 ' @param handle - open read handle to use
 '
 
+    myGen := helper_gen
     repeat until sync_barrier <> 0
 
-    contentLen := strsize(@asyncContent)
-    bytesRead := sd.readHandle(handle, @blockBuf, contentLen)
-
-    if bytesRead == contentLen
-        helper_status := STATUS_PASS
-    else
-        helper_status := STATUS_FAIL
-    helper_result := bytesRead
-
-
-' ═══════════════════════════════════════════════════════════════════════════
-' HELPER METHODS
-' ═══════════════════════════════════════════════════════════════════════════
-
-PRI createTestFile() : bOk | handle, contentLen
-' Create (or recreate) the test file with known content for async tests.
-'
-' @returns bOk - TRUE only when the file was created, fully written, and closed
-'
-' Every test in this suite reads or rewrites this file, so the caller gates on
-' the result -- an unreported seed failure here would fan into every one of them.
-
-    bOk := false
-    sd.deleteFile(@asyncTestFile)
-    handle := sd.createFileNew(@asyncTestFile)
-    if handle >= 0
-        contentLen := strsize(@asyncContent)
-        bOk := (sd.writeHandle(handle, @asyncContent, contentLen) == contentLen)
-        if sd.closeFileHandle(handle) < 0
-            bOk := false
-        debug("  Created test file: ", zstr_(@asyncTestFile))
-    ifnot bOk
-        debug("  FAILED to create test file!")
+    bytesRead := sd.readHandle(handle, @blockBuf, HELPER_READ_BYTES)
+    if helper_gen == myGen                                      ' published only while this launch is the current one
+        helper_result := bytesRead
+        if bytesRead == HELPER_READ_BYTES
+            helper_status := STATUS_PASS
+        else
+            helper_status := STATUS_FAIL
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' EVERY COG'S OWN ASYNC SLOT
@@ -1314,47 +1790,45 @@ PRI createTestFile() : bOk | handle, contentLen
 PRI runOwnSlotTests() : bOk
 ' The per-cog async tests. Each starts and ends with a mounted volume and every caller stopped
 ' (endOwnSlotTest()). A caller that must wait inside the driver while the suite looks is a
-' helper cog, so every wait the suite makes is bounded by its own clock.
+' helper cog, so every wait the suite makes is bounded by its own clock. The caller removes the
+' files the tests made, whatever this returns.
 '
 ' @returns bOk - FALSE when a setup step failed (a scored setup failure)
 
     ifnot utils.requireSetup(writeOwnerFiles(), @"SETUP: create AOWN0.TXT .. AOWN2.TXT and AREF.BIN")
         return false
     ifnot noQueue(@"A cog's request is queued at most once: its second start and a blocking call are refused at once")
-        t02_AtMostOnce()
+        runAtMostOnce()
     ifnot endOwnSlotTest()
         return false
     ifnot noQueue(@"An async owner is refused at once while its operation is queued, served or uncollected; other cogs are not")
-        t03_BusyInEveryPhase()
+        runBusyInEveryPhase()
     ifnot endOwnSlotTest()
         return false
     ifnot noQueue(@"Calls refused while an async read is outstanding leave its result: getResult() returns the full count")
-        t27_RefusalsKeepResult()
+        runRefusalsKeepResult()
     ifnot endOwnSlotTest()
         return false
     ifnot noQueue(@"Several cogs each with an async read outstanding: each collects its own count and bytes, and another cog is served")
-        t08_SeveralOwners()
+        runSeveralOwners()
     ifnot endOwnSlotTest()
         return false
-    t05_UncollectedResult()
+    runUncollectedResult()
     ifnot endOwnSlotTest()
         return false
-    t14_StopWithOwnAsync()
+    runStopWithOwnAsync()
     ifnot endOwnSlotTest()
         return false
     ifnot noQueue(@"isComplete() reads TRUE within 2 ms once the worker has stopped, and getResult() returns E_NOT_MOUNTED")
-        t16_IsCompleteDeadWorker()
+        runIsCompleteDeadWorker()
     bOk := endOwnSlotTest()
-    sd.deleteFile(@ownerFile0)
-    sd.deleteFile(@ownerFile1)
-    sd.deleteFile(@ownerFile2)
-    sd.deleteFile(@refuseFile)
 
-PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNow, third, fast3, got, logLength, idx, served
-' A's async read is queued behind H0's hold. Its second startReadHandle() and a readHandle()
-' are each refused E_ASYNC_BUSY in under 1 ms; the queue holds A once, and the service log
-' shows A served once. Fails if postRequest() skips its own-slot busy checks: the second start
-' queues A again (two entries), and the readHandle() waits to be served.
+PRI runAtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNow, third, fast3, got, logLength, idx, served, bStaged, queuedComplete, bFlight
+' A's async read is queued behind H0's hold. Its isComplete() reads FALSE while it is queued, its
+' second startReadHandle() and a readHandle() are each refused E_ASYNC_BUSY in under 1 ms; the
+' queue holds A once, and the service log shows A served once. Fails if postRequest() skips its
+' own-slot busy checks: the second start queues A again (two entries), and the readHandle() waits
+' to be served.
 
     len := strsize(@asyncContent)
     openHandle := sd.openFileRead(@asyncTestFile)
@@ -1362,11 +1836,17 @@ PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNo
     actorCog := act_cog[1]
     sd.testFlagsClear()
     post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
-    waitDone(1, WAIT_CALL_MS)
+    bStaged := bStaged AND waitDone(1, WAIT_CALL_MS)
     first := act_result[1]
+    bStaged := bStaged AND waitQueued(actorCog, WAIT_QUEUE_MS)
+    post(1, ACT_IS_COMPLETE, 0, 0, 0)
+    bStaged := bStaged AND waitDone(1, WAIT_CALL_MS)
+    queuedComplete := act_result[1]
+    bFlight, _, _ := sd.debugCogSlotState(actorCog)
+    bStaged := bStaged AND bFlight                      ' still queued after the isComplete() call
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
     waitDone(1, WAIT_CALL_MS)
     second := act_result[1]
@@ -1385,11 +1865,12 @@ PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNo
     repeat idx from 0 to sd.SERVICE_LOG_LEN - 1
         if idx < logLength and svc_log[idx] == actorCog
             served++
-    if openHandle >= 0
-        sd.closeFileHandle(openHandle)
+    closeH(openHandle)
     utils.startTest(@"A cog's request is queued at most once: its second start and a blocking call are refused at once")
-    utils.setCheckCountPerTest(8)
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service and A's read queued behind it, still queued after isComplete()", true)
     utils.evaluateSubValue(first, @"A's startReadHandle()", sd.PENDING)
+    utils.evaluateSubValue(queuedComplete, @"A's isComplete() while its read is queued", 0)
     utils.evaluateSubValue(second, @"A's second startReadHandle()", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(fast2, @"refused in under 1 ms", true)
     utils.evaluateSubValue(inRingNow, @"A's entries in the queue", 1)
@@ -1399,12 +1880,14 @@ PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNo
     utils.evaluateSubValue(served, @"times the service log shows A", 1)
     utils.showSubTestResults()
 
-PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU, seekStatus
+PRI runBusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU, seekStatus, bQ, bS, bU, cq, cs, cu
 ' The owner of an async operation is refused E_ASYNC_BUSY promptly in each phase -- queued
 ' (behind H0's hold), in service (A's own hold) and answered but uncollected -- while another
-' cog's blocking call completes. The uncollected phase is read after the suite's own call has
-' woken the worker into its dispatch sweep (a dispatch runs the sweep before it takes its
-' entry, so exactly one sweep runs between A's answer and A's refusals). Fails if postRequest() skips its own-slot busy checks: the owner is
+' cog's blocking call completes, and its isComplete() reads FALSE while queued and in service and
+' TRUE once answered. Each phase is staged by the driver's own queue state and judged. The
+' uncollected phase is read after the suite's own call has woken the worker into its dispatch sweep
+' (a dispatch runs the sweep before it takes its entry, so at least one sweep runs between A's answer
+' and A's refusals). Fails if postRequest() skips its own-slot busy checks: the owner is
 ' accepted. Fails if the sweep clears cog_async of a running cog: in the uncollected phase
 ' the owner's call is accepted.
 
@@ -1414,11 +1897,14 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     actorCog := act_cog[1]
     ' queued
     post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bQ := waitDone(0, WAIT_CALL_MS)
+    bQ := bQ AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    bQ := bQ AND waitDone(1, WAIT_CALL_MS)
+    bQ := bQ AND waitQueued(actorCog, WAIT_QUEUE_MS)
+    post(1, ACT_IS_COMPLETE, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
-    waitQueued(actorCog, WAIT_QUEUE_MS)
+    cq := act_result[1]
     post(1, ACT_TELL, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     rq := act_result[1]
@@ -1431,8 +1917,11 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     waitDone(0, WAIT_CALL_MS)
     ' in service: A's own hold
     post(1, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    bS := waitDone(1, WAIT_CALL_MS)
+    bS := bS AND waitServing(actorCog, sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_IS_COMPLETE, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
-    waitServing(actorCog, sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    cs := act_result[1]
     post(1, ACT_TELL, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     rs := act_result[1]
@@ -1444,9 +1933,12 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     ' goes back to the start and this read has the whole file to return again
     seekStatus := sd.seekHandle(openHandle, 0)
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    bU := waitDone(1, WAIT_CALL_MS)
+    bU := bU AND waitAnswered(actorCog, WAIT_QUEUE_MS)
+    su := sd.tellHandle(BAD_HANDLE)                     ' a worker command: its dispatch runs the sweep before its pop, so at least one sweep has run between A's answer and A's refusals
+    post(1, ACT_IS_COMPLETE, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
-    waitAnswered(actorCog, WAIT_QUEUE_MS)
-    su := sd.tellHandle(BAD_HANDLE)                     ' a worker command: its dispatch runs the sweep before its pop, so exactly one sweep has run between A's answer and A's refusals
+    cu := act_result[1]
     post(1, ACT_TELL, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     ru := act_result[1]
@@ -1454,28 +1946,33 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     post(1, ACT_COLLECT, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     gotU := act_result[1]
-    if openHandle >= 0
-        sd.closeFileHandle(openHandle)
+    closeH(openHandle)
     utils.startTest(@"An async owner is refused at once while its operation is queued, served or uncollected; other cogs are not")
-    utils.setCheckCountPerTest(12)
+    utils.setCheckCountPerTest(18)
     utils.evaluateSubValue(seekStatus, @"setup: the handle goes back to the start for the uncollected read", sd.SUCCESS)
+    utils.evaluateSubBool(bQ, @"STAGING queued: H0's hold was in service and A's read queued behind it", true)
+    utils.evaluateSubValue(cq, @"queued: the owner's isComplete()", 0)
     utils.evaluateSubValue(rq, @"queued: the owner's call", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(fq, @"queued: refused in under 1 ms", true)
     utils.evaluateSubValue(sq, @"queued: another cog's call", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(gotQ, @"queued: the owner's getResult()", len)
+    utils.evaluateSubBool(bS, @"STAGING in service: A's own hold was in service", true)
+    utils.evaluateSubValue(cs, @"in service: the owner's isComplete()", 0)
     utils.evaluateSubValue(rs, @"in service: the owner's call", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(fs, @"in service: refused in under 1 ms", true)
     utils.evaluateSubValue(ss, @"in service: another cog's call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubBool(bU, @"STAGING uncollected: A's read was answered and not collected", true)
+    utils.evaluateSubValue(cu, @"uncollected: the owner's isComplete()", 1)
     utils.evaluateSubValue(ru, @"uncollected: the owner's call", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(fu, @"uncollected: refused in under 1 ms", true)
     utils.evaluateSubValue(su, @"uncollected: another cog's call", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(gotU, @"uncollected: the owner's getResult()", len)
     utils.showSubTestResults()
 
-PRI t27_RefusalsKeepResult() | openHandle, bAllBusy, idx
+PRI runRefusalsKeepResult() | openHandle, bAllBusy, idx, bStaged
 ' A's async read of REFUSE_BYTES (sixteen sectors). While it is queued behind H0's hold, while
 ' it is in service and once it is answered and uncollected, readHandle(), fileSizeHandle() and
-' readSectorsRaw() from A are each refused E_ASYNC_BUSY; getResult() then returns the full
+' readSectorsRaw() (tellHandle() in a build without RAW) from A are each refused E_ASYNC_BUSY; getResult() then returns the full
 ' count and the buffer holds the file's bytes. The uncollected phase is read after the actor
 ' has waited IDLE_WAKE_MS + 200 ms, so at least one idle sweep has run. Fails if a refusal writes cog_result: getResult() returns
 ' E_ASYNC_BUSY. Fails if the sweep clears cog_async of a running cog: the uncollected refusals
@@ -1488,32 +1985,32 @@ PRI t27_RefusalsKeepResult() | openHandle, bAllBusy, idx
     refuse_served := 0
     startActors(2)                                      ' 0: H0, 1: A
     post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_REFUSALS, openHandle, @refuse_buf, REFUSE_BYTES)
-    waitDone(1, WAIT_CALL_MS)
+    bStaged := bStaged AND waitDone(1, WAIT_CALL_MS)
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
-    if openHandle >= 0
-        sd.closeFileHandle(openHandle)
+    closeH(openHandle)
     bAllBusy := true
     repeat idx from 0 to 8
         if refuse_res[idx] <> sd.E_ASYNC_BUSY
             bAllBusy := false
     utils.startTest(@"Calls refused while an async read is outstanding leave its result: getResult() returns the full count")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service when A's read was posted, and A's refusal sequence finished", true)
     utils.evaluateSubValue(act_result[1], @"A's startReadHandle()", sd.PENDING)
     utils.evaluateSubBool(refuse_served, @"STAGING: the refused calls were made while the read was being served", true)
-    utils.evaluateSubBool(bAllBusy, @"readHandle(), fileSizeHandle() and readSectorsRaw() refused E_ASYNC_BUSY in each phase", true)
+    utils.evaluateSubBool(bAllBusy, @"readHandle(), fileSizeHandle() and the third call (readSectorsRaw(), or tellHandle() without RAW) refused E_ASYNC_BUSY in each phase", true)
     utils.evaluateSubValue(act_aux[1], @"A's getResult()", REFUSE_BYTES)
     utils.evaluateSubBool(utils.verifyBufferNonce(@refuse_buf, REFUSE_BYTES, REFUSE_SEED), @"the read's bytes are the file's", true)
     utils.evaluateSubBool(utils.checkGuard(@refuse_buf_guard, @"refuse_buf guard"), @"the read stayed inside its buffer", true)
     utils.showSubTestResults()
 
-PRI t08_SeveralOwners() | idx, h0, h1, h2, len, pBuf, bStarted, bCounts, bBytes, s0, s1, s2
+PRI runSeveralOwners() | idx, h0, h1, h2, len, pBuf, bStarted, bCounts, bBytes, s0, s1, s2, bHeld
 ' Three cogs each have an async read outstanding at once, queued behind H0's hold, each of its
-' own file (its own length and byte), while a fourth cog's blocking calls are served among
-' them. Each owner collects its own count and its own bytes, and the fourth cog's calls are
+' own file (its own length and byte), while a fourth cog's blocking calls are queued behind
+' the three reads and served after them. Each owner collects its own count and bytes, and the fourth cog's calls are
 ' never refused. Fails if a result is crossed between slots, or a cog's call is refused
 ' E_ASYNC_BUSY because another cog has an operation outstanding.
 
@@ -1524,16 +2021,17 @@ PRI t08_SeveralOwners() | idx, h0, h1, h2, len, pBuf, bStarted, bCounts, bBytes,
     utils.initGuard(@owner_buf_guard)
     startActors(4)                                      ' 0: H0, 1..3: the owners
     post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStarted := waitDone(0, WAIT_CALL_MS)
+    bStarted := bStarted AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_READ_ASYNC, h0, @owner_buf[0 * 64], 60)
     post(2, ACT_READ_ASYNC, h1, @owner_buf[1 * 64], 60)
     post(3, ACT_READ_ASYNC, h2, @owner_buf[2 * 64], 60)
-    bStarted := true
     repeat idx from 1 to 3
-        waitDone(idx, WAIT_CALL_MS)
+        bStarted := bStarted AND waitDone(idx, WAIT_CALL_MS)
         if act_result[idx] <> sd.PENDING
             bStarted := false
+    bHeld := LONG[queueBlock()][2] == act_cog[0] and LONG[queueBlock()][3] == sd.CMD_TEST_HOLD
+    bStarted := bStarted AND bHeld                      ' the hold was still in service: the three reads are queued behind it
     s0 := sd.tellHandle(BAD_HANDLE)
     s1 := sd.tellHandle(BAD_HANDLE)
     s2 := sd.tellHandle(BAD_HANDLE)
@@ -1552,19 +2050,19 @@ PRI t08_SeveralOwners() | idx, h0, h1, h2, len, pBuf, bStarted, bCounts, bBytes,
             bBytes := false
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
-    sd.closeFileHandle(h0)
-    sd.closeFileHandle(h1)
-    sd.closeFileHandle(h2)
+    closeH(h0)
+    closeH(h1)
+    closeH(h2)
     utils.startTest(@"Several cogs each with an async read outstanding: each collects its own count and bytes, and another cog is served")
     utils.setCheckCountPerTest(5)
-    utils.evaluateSubBool(bStarted, @"STAGING: the three owners' startReadHandle() each returned PENDING", true)
+    utils.evaluateSubBool(bStarted, @"STAGING: the hold was in service and the three owners' startReadHandle() each returned PENDING behind it", true)
     utils.evaluateSubBool(bCounts, @"each owner's getResult() is its own file's length", true)
     utils.evaluateSubBool(bBytes, @"each owner's buffer holds its own file's bytes, and nothing past them", true)
     utils.evaluateSubBool(s0 == sd.E_INVALID_HANDLE and s1 == sd.E_INVALID_HANDLE and s2 == sd.E_INVALID_HANDLE, @"the fourth cog's three calls were served (E_INVALID_HANDLE)", true)
     utils.evaluateSubBool(utils.checkGuard(@owner_buf_guard, @"owner_buf guard"), @"the reads stayed inside their buffers", true)
     utils.showSubTestResults()
 
-PRI t05_UncollectedResult() | openHandle, len, t0, stopResult, ms
+PRI runUncollectedResult() | openHandle, len, t0, stopResult, ms, bStaged
 ' L's async read is answered and left uncollected; L collects it only 2 s later. The suite's
 ' stop() does not wait for it: it returns within 1 s, and L's later getResult() still returns
 ' the count. Fails if stop() waits for an uncollected result: it returns only after L
@@ -1574,21 +2072,22 @@ PRI t05_UncollectedResult() | openHandle, len, t0, stopResult, ms
     openHandle := sd.openFileRead(@asyncTestFile)
     startActors(1)
     post(0, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
-    waitDone(0, WAIT_CALL_MS)
-    waitAnswered(act_cog[0], WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitAnswered(act_cog[0], WAIT_QUEUE_MS)
     post(0, ACT_COLLECT_LATER, 2_000, 0, 0)
     t0 := getct()
     stopResult := sd.stop()
     ms := (getct() - t0) / (clkfreq / 1000)
     waitDone(0, WAIT_CALL_MS + 2_000)
     utils.startTest(@"stop() does not wait for another cog's uncollected async result, which stays collectable")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bStaged, @"STAGING: L's read was answered and uncollected when stop() was called", true)
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
     utils.evaluateSubBool(ms < 1_000, @"stop() returned within 1 s", true)
     utils.evaluateSubValue(act_result[0], @"L's getResult() after the stop", len)
     utils.showSubTestResults()
 
-PRI t14_StopWithOwnAsync() | openHandle, len, readResult, stopResult, afterStopResult
+PRI runStopWithOwnAsync() | openHandle, len, readResult, stopResult, afterStopResult
 ' The suite's own async read is outstanding when it calls stop(): stop() cancels it first
 ' (waits for it and discards the result), so the bytes it read are in the buffer, stop()
 ' returns SUCCESS, and getResult() then has nothing to collect.
@@ -1607,18 +2106,19 @@ PRI t14_StopWithOwnAsync() | openHandle, len, readResult, stopResult, afterStopR
     utils.evaluateSubValue(afterStopResult, @"getResult() after stop()", sd.E_NO_ASYNC_OP)
     utils.showSubTestResults()
 
-PRI t16_IsCompleteDeadWorker() | openHandle, readResult, t0, bDone, dt, resultAfterKill
+PRI runIsCompleteDeadWorker() | openHandle, readResult, t0, bDone, dt, resultAfterKill, bStaged, bBefore
 ' The suite's async read is queued behind H0's hold when the worker is stopped by COGSTOP.
-' isComplete() reads TRUE within 2 ms, and getResult() returns E_NOT_MOUNTED. Fails if
-' isComplete() ignores liveness: it stays FALSE.
+' isComplete() reads FALSE while the read is queued, then TRUE within 2 ms of the stop, and
+' getResult() returns E_NOT_MOUNTED. Fails if isComplete() ignores liveness: it stays FALSE.
 
     openHandle := sd.openFileRead(@asyncTestFile)
     startActors(1)
     post(0, ACT_HOLD, LONG_HOLD_MS, 0, 0)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     readResult := sd.startReadHandle(openHandle, @asyncBuf, 16)
-    waitQueued(cogid(), WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitQueued(cogid(), WAIT_QUEUE_MS)
+    bBefore := sd.isComplete()
     killWorker()
     t0 := getct()
     repeat
@@ -1630,8 +2130,10 @@ PRI t16_IsCompleteDeadWorker() | openHandle, readResult, t0, bDone, dt, resultAf
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     utils.startTest(@"isComplete() reads TRUE within 2 ms once the worker has stopped, and getResult() returns E_NOT_MOUNTED")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service and the read queued behind it when the worker was stopped", true)
     utils.evaluateSubValue(readResult, @"startReadHandle()", sd.PENDING)
+    utils.evaluateSubBool(bBefore, @"isComplete() reads FALSE while the read is queued behind the hold", false)
     utils.evaluateSubBool(bDone and dt < clkfreq / 500, @"isComplete() TRUE within 2 ms of the COGSTOP", true)
     utils.evaluateSubValue(resultAfterKill, @"getResult()", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
@@ -1705,7 +2207,11 @@ PRI refuseThree(handle, base)
 
     refuse_res[base] := sd.readHandle(handle, @refuse_scratch, 4)
     refuse_res[base + 1] := sd.fileSizeHandle(handle)
+#ifdef RT_HAVE_RAW
     refuse_res[base + 2] := sd.readSectorsRaw(0, 1, @refuse_scratch)
+#else
+    refuse_res[base + 2] := sd.tellHandle(handle)       ' no raw tier in this build: another call of the owner's, also refused
+#endif
 
 ' ---- The per-cog async group's callers ----
 
@@ -1742,6 +2248,7 @@ PRI actorCall(idx, cmd) : callResult
             pauseMs(act_p0[idx])
             callResult := sd.getResult()
         ACT_REFUSALS:       callResult := actorRefusals(idx)
+        ACT_IS_COMPLETE:    callResult := sd.isComplete() ? 1 : 0
         other:              callResult := NO_RESULT
 
 PRI startActors(callerCount) : bOk | idx, cog
@@ -1804,7 +2311,10 @@ PRI endOwnSlotTest() : bOk | idx, cog, wkCog
                 act_posted[idx] := act_seq[idx]
                 act_cmd[idx] := ACT_QUIT
                 ifnot waitCogStopped(cog, 100)
-                    cogstop(cog)
+                    if workerRuns()
+                        utils.noteLeftRunning(cog)      ' the worker runs: the caller may be waiting for its answer, and is not stopped
+                    else
+                        cogstop(cog)                    ' no worker, so nothing of its is left to run
             act_cog[idx] := -1
     stopLeftoverCallers()
     sd.testFlagsClear()
@@ -1819,14 +2329,25 @@ PRI stopLeftoverCallers() | cog, wkCog
     wkCog := workerCog()
     repeat cog from ACTOR_FIRST_COG to ACTOR_FIRST_COG + ACTOR_COUNT - 1
         if cog <> wkCog and cogchk(cog)
-            cogstop(cog)
             utils.requireSetup(false, @"A caller cog was still running when its async-slot test ended")
-            utils.noteValue(@"   cog %u was left running and has been stopped", cog)
+            if workerRuns()
+                utils.noteLeftRunning(cog)              ' the worker runs: the caller may be waiting for its answer, and is not stopped
+                utils.noteValue(@"   cog %u was left running", cog)
+            else
+                cogstop(cog)
+                utils.noteValue(@"   cog %u was left running and has been stopped", cog)
 
 PRI workerCog() : wkCog
 ' The published worker's cog, or -1.
 
     _, _, _, wkCog := sd.debugQueueState()
+
+PRI workerRuns() : bRuns | wkCog
+' Whether the published worker's cog is still running: the driver's cog id stays set after the
+' worker is stopped with COGSTOP, so the id alone does not say.
+
+    wkCog := workerCog()
+    bRuns := (wkCog >= 0) AND cogchk(wkCog)
 
 PRI killWorker() : wkCog
 ' Stop the published worker with COGSTOP, so every wait on it answers itself.

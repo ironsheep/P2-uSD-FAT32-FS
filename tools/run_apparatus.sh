@@ -8,7 +8,7 @@
 # ./run_test.sh, one after another, in byte order of the .expect file names (so X.control runs
 # before X; one list, made once under LC_ALL=C), and the command is echoed before it runs. A shell
 # glob follows the locale's collation, which may differ between hosts; byte order is the same on
-# every host. The key, build and run checks walk the byte-order list, and so does the roster
+# every host. The key, build, sealed-binary (--manifest) and run checks walk the byte-order list, and so does the roster
 # check's second half; its first half walks APPARATUS_ROSTER's own fixed order. Only the MISSING
 # message and the BUILD message for a tested symbol no arm builds walk the probe sources by
 # glob, and their order may differ between hosts. --only keeps the run order. An arm whose
@@ -72,12 +72,24 @@
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
 # sector, and puts the cells and the sector back.
 #
-# Usage:  ./run_apparatus.sh [--list | --build-only] [--only NAME]... [--external] [--usb-dump]
+# Usage:  ./run_apparatus.sh [--list | --build-only | --seal DIR | --manifest FILE --manifest-md5 HEX] [--only NAME]... [--external] [--usb-dump]
 #   --list          print the command for every run and run nothing (no hardware is touched)
 #   --build-only    build every run it would make, each source with its -D set, by run_test.sh's own
 #                   --build-only (the one compile command, so nothing here can drift from it), and
 #                   run and download nothing (no hardware is touched). Each command is echoed first.
 #                   --compile-only is the same flag under its earlier name
+#   --seal DIR      (container) as --build-only, and each build is sealed into DIR/manifest.tsv
+#                   (tools/lib_seal.sh): built uncached through run_test.sh --build-only, a build the
+#                   manifest holds not built again. Refused (exit 2) on a tree whose source or tools/
+#                   hold uncommitted changes, or a manifest opened at another commit or compiler
+#   --manifest FILE --manifest-md5 HEX
+#                   (bench) run every arm from its sealed binary: run_test.sh --download-only with the
+#                   row's md5 and the manifest's, and nothing is compiled. Before anything runs, the seal
+#                   must pass lib_seal.sh's bench check (its md5 the one given, dirty=0, the single-driver
+#                   gate, the tree's seal-scope commit with that scope clean in the working tree, so the
+#                   framework digest a green run records is the framework the arms were built from) and
+#                   hold every arm's row (the arm's source and its -D set, SD_PINS_EXTERNAL with
+#                   --external), each binary its row's md5; otherwise nothing runs (exit 2)
 #   --only          run only the .expect named NAME (its file name without .expect); repeatable. A
 #                   NAME no .expect has is refused (exit 2) before anything runs
 #   --external      pass --external to run_test.sh (the external SD header)
@@ -90,7 +102,8 @@
 #       disagreement, a missing .expect or (--build-only) a build that did not compile; 2 cannot
 #       run (not in tools/, no lib_verdict.sh, no .expect files, bad usage, an --only NAME no
 #       .expect has, an arm whose nonce_differs_from names no arm or an arm that does not come
-#       before it in the byte order).
+#       before it in the byte order, a --seal tree that cannot be sealed, a --manifest that is not
+#       the tree's or lacks an arm). --seal exits as --build-only does.
 #
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
@@ -222,6 +235,9 @@ COMPILE_ONLY=false
 EXTERNAL=false
 USB_DUMP=false
 ONLY=()
+SEAL_DIR=""         # --seal: the seal the builds go into
+SEAL_MANIFEST=""    # --manifest: the seal the runs download from
+SEAL_MANIFEST_MD5="" # --manifest-md5: the md5 the sheet gives that manifest
 
 # THE ROSTER: every arm of the apparatus, by its .expect name, one per line.
 APPARATUS_ROSTER='
@@ -389,6 +405,15 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --list)         LIST_ONLY=true; shift ;;
         --build-only|--compile-only) COMPILE_ONLY=true; shift ;;
+        --seal)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then echo "run_apparatus: --seal needs the seal directory" >&2; exit 2; fi
+            COMPILE_ONLY=true; SEAL_DIR="$2"; shift 2 ;;
+        --manifest)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then echo "run_apparatus: --manifest needs the seal's manifest.tsv" >&2; exit 2; fi
+            SEAL_MANIFEST="$2"; shift 2 ;;
+        --manifest-md5)
+            if [[ ! "${2:-}" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "run_apparatus: --manifest-md5 needs the manifest's md5, 32 hex digits" >&2; exit 2; fi
+            SEAL_MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"; shift 2 ;;
         --only)
             if [[ -z "${2:-}" ]]; then echo "run_apparatus: --only needs a name" >&2; exit 2; fi
             ONLY+=("$2"); shift 2 ;;
@@ -402,21 +427,82 @@ if [[ "$LIST_ONLY" == true && "$COMPILE_ONLY" == true ]]; then
     echo "run_apparatus: --list and --build-only are exclusive" >&2
     exit 2
 fi
+if [[ -n "$SEAL_MANIFEST" && "$COMPILE_ONLY" == true ]]; then
+    echo "run_apparatus: --manifest runs sealed binaries, and --build-only and --seal build; give one" >&2
+    exit 2
+fi
+if [[ -n "$SEAL_MANIFEST" && -z "$SEAL_MANIFEST_MD5" ]]; then
+    echo "run_apparatus: --manifest needs --manifest-md5 <hex>, the sheet's md5 of the manifest" >&2
+    exit 2
+fi
+if [[ -n "$SEAL_MANIFEST_MD5" && -z "$SEAL_MANIFEST" ]]; then
+    echo "run_apparatus: --manifest-md5 pins a --manifest, and none is given" >&2
+    exit 2
+fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# The sealed binaries (tools/lib_seal.sh): a --seal build goes into the seal, a --manifest run downloads from it.
+if [[ -n "$SEAL_DIR" || -n "$SEAL_MANIFEST" ]]; then
+    if ! . "$SCRIPT_DIR/lib_seal.sh"; then
+        echo "run_apparatus: REFUSING -- cannot source $SCRIPT_DIR/lib_seal.sh" >&2
+        exit 2
+    fi
+fi
+if [[ -n "$SEAL_DIR" ]]; then
+    mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)"
+    if ! seal_open "$SEAL_DIR" "$PROJECT_ROOT"; then
+        echo "run_apparatus: REFUSING TO SEAL -- $SEAL_WHY" >&2
+        exit 2
+    fi
+fi
+if [[ -n "$SEAL_MANIFEST" ]]; then
+    [[ -f "$SEAL_MANIFEST" ]] && SEAL_MANIFEST="$(cd "$(dirname "$SEAL_MANIFEST")" && pwd)/$(basename "$SEAL_MANIFEST")"
+    if ! seal_bench_check "$SEAL_MANIFEST" "$PROJECT_ROOT" "$SEAL_MANIFEST_MD5"; then
+        echo "run_apparatus: REFUSING -- the seal cannot be run here: $SEAL_WHY" >&2
+        exit 2
+    fi
+fi
+
+# app_sealed <source, relative to tools/> <defines> -- with --manifest, the arm's sealed binary into lib_seal.sh's
+# SEAL_ variables: the row of that source and -D set (SD_PINS_EXTERNAL too with --external), its binary the row's md5.
+# 1 with SEAL_WHY when there is none.
+app_sealed() {
+    local rel d words=""
+    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="$1 is not under $PROJECT_ROOT"; return 1; }
+    for d in $2; do
+        words="$words -D $d"
+    done
+    [[ "$EXTERNAL" == true ]] && words="$words --external"
+    seal_find_words "$SEAL_MANIFEST" "$rel" "$words" || return 1
+    if [[ "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]]; then
+        SEAL_WHY="$SEAL_BIN does not have its row's md5"
+        return 1
+    fi
+    return 0
+}
 
 # compile_build <source, relative to tools/> <defines> -- echoes the command, then builds the source
 # with run_test.sh --build-only: the compile command, the include paths and the cache choice are
 # run_test.sh's own, and nothing is downloaded. Returns 0 when it exits 0, 1 otherwise; prints the
 # build's output only on a failure, and on success the one BUILD-ONLY line (path and md5).
 compile_build() {
-    local d out rc
+    local d out rc words=""
     local -a bcmd=(./run_test.sh "$1" --build-only)
     for d in $2; do
         bcmd+=(-D "$d")
+        words="$words -D $d"
     done
-    [[ "$EXTERNAL" == true ]] && bcmd+=(--external)
+    [[ "$EXTERNAL" == true ]] && bcmd+=(--external) && words="$words --external"
     echo "+ ${bcmd[*]}"
+    if [[ -n "$SEAL_DIR" ]]; then
+        # The same build, through lib_seal.sh's seal_add, which runs this run_test.sh --build-only uncached.
+        if seal_add "$SEAL_DIR" "$PROJECT_ROOT" "$SCRIPT_DIR/run_test.sh" "$1" - $words; then
+            return 0
+        fi
+        echo "    NOT SEALED: $SEAL_WHY"
+        return 1
+    fi
     out="$("${bcmd[@]}" </dev/null 2>&1)"
     rc=$?
     if [[ $rc -ne 0 ]]; then
@@ -638,6 +724,27 @@ for src in "$APP_REL"/RT_apparatus_*.spin2; do
     done
 done
 
+# --manifest: every arm this run makes has its sealed binary, or nothing runs.
+if [[ -n "$SEAL_MANIFEST" ]]; then
+    sealed_missing=0
+    for name in "${APP_ARMS[@]}"; do
+        wanted "$name" || continue
+        exp="$APP_REL/$name.expect"
+        source_rel="$(rv_expect_get "$exp" source)" || source_rel=""
+        defines="$(rv_expect_get "$exp" defines)" || defines=""
+        [[ -n "$source_rel" && -f "$APP_REL/$source_rel" ]] || continue     # reported where the arm is run
+        if ! app_sealed "$APP_REL/$source_rel" "$defines"; then
+            echo "SEALED   $name: no sealed binary in $SEAL_MANIFEST ($SEAL_WHY)"
+            sealed_missing=$((sealed_missing + 1))
+        fi
+    done
+    if [[ $sealed_missing -gt 0 ]]; then
+        echo "run_apparatus: REFUSING -- $sealed_missing arm(s) have no sealed binary; seal them with ./run_apparatus.sh --seal <dir>; nothing ran" >&2
+        exit 2
+    fi
+    echo "run_apparatus: every arm's binary is sealed in $SEAL_MANIFEST (head ${SEAL_HEAD:0:7}, pnut-ts $SEAL_PNUT); nothing is compiled"
+fi
+
 for name in "${APP_ARMS[@]}"; do
     exp="$APP_REL/$name.expect"
     wanted "$name" || continue
@@ -651,15 +758,27 @@ for name in "${APP_ARMS[@]}"; do
     timeout="$(rv_expect_get "$exp" timeout)" || timeout=60
     silence="$(rv_expect_get "$exp" silence)" || silence=""
 
-    cmd=(./run_test.sh "$APP_REL/$source_rel" -t "$timeout")
+    if [[ -n "$SEAL_MANIFEST" ]]; then
+        # The arm's sealed binary (the check above found every arm's row before the first ran).
+        if ! app_sealed "$APP_REL/$source_rel" "$defines"; then
+            echo "MISMATCH $name: no sealed binary ($SEAL_WHY)"
+            FAILED=$((FAILED + 1))
+            continue
+        fi
+        cmd=(./run_test.sh --download-only "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$SEAL_MANIFEST_MD5" -t "$timeout")
+    else
+        cmd=(./run_test.sh "$APP_REL/$source_rel" -t "$timeout")
+    fi
     if [[ -n "$silence" ]]; then
         cmd+=(--silence "$silence")
     fi
-    for d in $defines; do
-        cmd+=(-D "$d")
-    done
-    if [[ "$EXTERNAL" == true ]]; then
-        cmd+=(--external)
+    if [[ -z "$SEAL_MANIFEST" ]]; then
+        for d in $defines; do
+            cmd+=(-D "$d")
+        done
+        if [[ "$EXTERNAL" == true ]]; then
+            cmd+=(--external)
+        fi
     fi
     if [[ "$USB_DUMP" == true ]]; then
         cmd+=(-u)
@@ -721,7 +840,11 @@ for name in "${APP_ARMS[@]}"; do
 done
 
 if [[ "$COMPILE_ONLY" == true ]]; then
-    echo "run_apparatus: --build-only: $TOTAL build(s), $COMPILED compiled, $FAILED failed; nothing downloaded"
+    if [[ -n "$SEAL_DIR" ]] && ! seal_close "$SEAL_DIR" "$PROJECT_ROOT"; then
+        echo "run_apparatus: --seal REFUSED at the close -- $SEAL_WHY"
+        FAILED=$((FAILED + 1))
+    fi
+    echo "run_apparatus: --build-only: $TOTAL build(s), $COMPILED compiled, $FAILED failed; nothing downloaded${SEAL_DIR:+; sealed into $SEAL_DIR/manifest.tsv}"
     [[ $FAILED -eq 0 && $COMPILED -eq $TOTAL ]] && exit 0
     exit 1
 fi

@@ -176,12 +176,12 @@ reports "nonce no log" "$W/differs.log" "$W/no_log.expect" 'arm_no_log ran and l
 nonce_log "$W/missing.log" ''
 reports "nonce missing" "$W/missing.log" "$E" 'a PER-RUN NONCE line is missing (this run [], arm_first [$1A2B_3C4D])'
 
-# arm order, wired: no loop walks the .expect files by a glob, the four loops that walk the arms
-# (roster, keys, build, run) walk the one list, and the order refusal exits 2.
+# arm order, wired: no loop walks the .expect files by a glob, the five loops that walk the arms
+# (roster, keys, build, the sealed-binary preflight, run) walk the one list, and the order refusal exits 2.
 globs=$(grep -cE 'for .* in .*\*\.expect' "$HERE/run_apparatus.sh")
 expect_eq "arm order wired: no for loop walks a *.expect glob" "$globs" "0"
 loops=$(grep -c 'for name in "${APP_ARMS\[@\]}"' "$HERE/run_apparatus.sh")
-expect_eq "arm order wired: four loops walk the arm list" "$loops" "4"
+expect_eq "arm order wired: five loops walk the arm list" "$loops" "5"
 refusal=$(grep -A3 'if ! order_msg="$(app_check_arm_order "$APP_REL")"' "$HERE/run_apparatus.sh" | grep -c 'exit 2')
 expect_eq "arm order wired: the order refusal exits 2" "$refusal" "1"
 

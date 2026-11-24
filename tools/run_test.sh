@@ -3,18 +3,43 @@
 # run_test.sh - Compile, download, run, and monitor P2 test files
 #
 # Usage: ./run_test.sh <test-file> [-t timeout] [--expect-md5 <hex>] [--build-only]
+#        ./run_test.sh --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u]
 #
 # --expect-md5 <hex>  refuses (exit 2, nothing downloaded) when the binary this script builds has another md5.
-# --build-only        compiles with the normal command, prints "BUILD-ONLY: <path> md5=<hex>", downloads nothing.
+# --build-only        compiles with the normal command, prints "BUILD-CLOCK: clock_hz=<Hz> defines=<symbols>" (the
+#                     clock and the comma list of -D symbols the BUILD line would record) and then
+#                     "BUILD-ONLY: <path> md5=<hex>", and downloads nothing.
 #
 # The compile writes the listing <name>.lst beside the source (pnut-ts -l), replacing any listing of
 # that program already there, and the build's clock is read from it. A build whose clock cannot be
 # read is refused with exit 1 before anything is downloaded, --build-only included.
 #
+# DOWNLOAD ONLY. --download-only, which must be the first argument, runs a binary the container built at the seal
+# (tools/lib_seal.sh) and compiles nothing: pnut-ts is never started. The binary must sit in a seal directory, as
+# <seal>/<NNNN>/<program>.bin with <seal>/manifest.tsv beside its directory, and the manifest must hold its row. The
+# row gives what a compile would have given: the clock for the BUILD line (read at the seal by this script's own
+# --build-only, from the build's listing or its clock symbol), the -D symbols for the BUILD line's defines=, and the
+# source for the BINARY line's src=. Before anything is downloaded the seal is held to the sheet and the tree by the
+# one bench check every reader runs (lib_seal.sh seal_bench_check): the manifest's md5 is --manifest-md5 (the sheet's),
+# its header is clean (dirty=0) and records the single-driver gate, it was sealed from the seal scope's last commit in
+# this tree, and the seal scope (the source scope and tools/, less tools/logs/) is clean in the working tree. Refused:
+#   exit 64  a malformed invocation, before anything is read: --expect-md5 or --manifest-md5 not given (an unpinned
+#            download proves nothing about what ran); a build option given (-D, --external, --stack-report,
+#            --cache-verify, --build-only: nothing is built, and the build is the manifest's); --download-only
+#            anywhere but first; no such file; a file that is not a .bin
+#   exit 6   the seal refuses: the bench check fails, the manifest holds no well-formed row for the binary, or the
+#            binary's md5 is not the row's or not --expect-md5. A REFUSED line says which, on the console and in a log
+#            of its own, tools/logs/<program>_<time>.log, named on a "Log file:" line. Nothing is downloaded, and no
+#            runner retries it (lib_verdict.sh)
+# The run itself -- the monitor, the silence budget, the baton beat, the verdict and every line appended below -- is
+# the same as after a compile. pnut-term-ts runs in the binary's directory, so its headless logs are written there.
+# The note a compile prints when a clock symbol and the build's listing disagree is printed at the seal instead.
+#
 # Examples:
 #   ./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
 #   ./run_test.sh ../TestCard/SD_RT_testcard_validation.spin2 -t 120
 #   ./run_test.sh ../TestCard/SD_Test_Suite.spin2
+#   ./run_test.sh --download-only logs/seal/<HEAD>/0007/SD_RT_mount_tests.bin --expect-md5 <hex> --manifest-md5 <hex> -t 600
 #
 # The script must be run from the tools/ directory.
 # It automatically includes ../src for the SD card driver.
@@ -25,12 +50,13 @@
 #   1  - Compilation failed, or the build's clock could not be read (nothing was downloaded)
 #   2  - The run never reached its end: no log for this run carries END_SESSION (the console names
 #        which: no log at all, a download that never completed, or a program that started and did
-#        not finish). Also: --expect-md5 refused the binary before the download.
+#        not finish). Also: --expect-md5 refused the binary this script built, before the download.
 #   3  - Timeout expired (END_SESSION not found in time). A silence stop (see below) is the same
 #        outcome reached sooner: the run was not going to finish, so it is reported as a timeout,
 #        and its hang signature is kind S.
 #   4  - Ran to completion with no failure marker, but pnut-term-ts exited non-zero
 #   5  - Ran to completion and did NOT pass: failure markers in the log, or the log unreadable
+#   6  - --download-only: the seal refused the binary (DOWNLOAD ONLY above); nothing was downloaded
 #   64 - Usage or installation error (nothing was compiled or downloaded)
 #
 # Tests the framework marked NOT RUN (the card lacks what they need) change no exit code; the
@@ -59,7 +85,8 @@
 #     initiating shutdown. The decision is rv_silence_decide in lib_verdict.sh.
 #
 # Lines this script appends to the copied log, each at the start of a line with no timestamp:
-#   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source>
+#   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source>   (src= relative to the project root; under
+#       --download-only the manifest row's src, which for a seeded-fault tree names the source in tools/logs/seed/<tree>/)
 #   [SYSTEM] run_test.sh TERMINAL exit=<raw code> silence_flag=<content, "empty" or "absent">
 #       pnut-term-ts's exit status and the silence flag file's first line, both read before either
 #       is remapped. A measurement only: it changes no verdict. A non-empty flag is what makes the
@@ -68,7 +95,8 @@
 #       say the signal arrived; the terminal's own "[SYSTEM] Received SIGTERM signal" line in the
 #       log does.
 #   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>   (the clock a clock symbol asked for,
-#       or with none, the clock the compiler's listing says the program was built for)
+#       or with none, the clock the compiler's listing says the program was built for; under
+#       --download-only, both as the binary's manifest row records them from the seal's build)
 #   [SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s   (only when the watchdog ended the run)
 #   [SYSTEM] run_test.sh SILENCE FLAG WITHDRAWN: <why>   (only when the flag was set over a run the log shows finished)
 #   [SYSTEM] SANITIZED BY run_test.sh: <n> non-text control byte(s) -- and the five [SYSTEM] lines
@@ -120,6 +148,7 @@ fi
 
 usage() {
     echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report] [--expect-md5 <hex>] [--build-only]"
+    echo "       $0 --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u]"
     echo ""
     echo "Examples:"
     echo "  $0 ../src/regression-tests/SD_RT_mount_tests.spin2"
@@ -149,20 +178,29 @@ usage() {
     echo "  --expect-md5 <hex> - After this script's own compile and BEFORE anything is downloaded,"
     echo "               compare the binary's md5 with <hex> (32 hex digits); a difference prints"
     echo "               a REFUSED line and exits 2 (the binary never reached the P2)."
-    echo "  --build-only - Compile with the normal command, print the binary's path and md5 as"
-    echo "               'BUILD-ONLY: <path> md5=<hex>', and exit 0 (1 when the compile failed"
-    echo "               or its clock could not be read)."
+    echo "  --build-only - Compile with the normal command, print 'BUILD-CLOCK: clock_hz=<Hz> defines=<symbols>'"
+    echo "               and the binary's path and md5 as 'BUILD-ONLY: <path> md5=<hex>', and exit 0 (1 when"
+    echo "               the compile failed or its clock could not be read)."
     echo "               Nothing is downloaded. With --expect-md5 the comparison is made too."
+    echo "  --download-only <sealed .bin> - First argument only. Download and run a binary the seal built"
+    echo "               (tools/lib_seal.sh): nothing is compiled. --expect-md5 and --manifest-md5 are"
+    echo "               required (exit 64 without them); a build option (-D, --external, --stack-report,"
+    echo "               --cache-verify, --build-only) is refused (64). The clock, -D symbols and source the"
+    echo "               log records come from the binary's row in <seal>/manifest.tsv. A seal that is not"
+    echo "               the sheet's (--manifest-md5), not this tree's or not clean, a binary with no row, and"
+    echo "               a binary that is not its row's md5 or --expect-md5 are refused with exit 6."
+    echo "  --manifest-md5 <hex> - With --download-only: the md5 the sheet gives the seal's manifest."
     echo ""
     echo "Exit codes:"
     echo "  0  - Passed: END_SESSION reached, log read, no failure marker in it"
     echo "  1  - Compilation failed, or the build's clock could not be read"
     echo "  2  - The run never reached its end: no log for this run carries END_SESSION"
     echo "       (no log, a download that never completed, or a partial run), or --expect-md5"
-    echo "       refused the binary"
+    echo "       refused the binary this script built"
     echo "  3  - Timeout (END_SESSION not found), or the silence watchdog stopped the run"
     echo "  4  - Ran to completion, no failure marker, but pnut-term-ts exited non-zero"
     echo "  5  - Ran to completion and did NOT pass (failure markers, or log unreadable)"
+    echo "  6  - --download-only: the seal refused the binary; nothing was downloaded"
     echo "  64 - Usage error"
     echo ""
     echo "A hang is classified from the log and the verdict is printed and appended to the log:"
@@ -180,8 +218,25 @@ if [[ $# -lt 1 ]]; then
     usage
 fi
 
-TEST_FILE="$1"
-shift
+# --download-only takes the place of the test file, so it is read only as the first argument: one word cannot be a
+# source in one position and a mode in another.
+DOWNLOAD_ONLY=0
+SEALED_BIN=""
+if [[ "$1" == "--download-only" ]]; then
+    if [[ -z "${2:-}" || "$2" == -* ]]; then
+        echo -e "${RED}Error: --download-only requires the sealed binary (<seal>/<NNNN>/<program>.bin)${NC}"
+        usage
+    fi
+    DOWNLOAD_ONLY=1
+    SEALED_BIN="$2"
+    TEST_FILE=""
+    shift 2
+else
+    TEST_FILE="$1"
+    shift
+fi
+# The first build option given, which --download-only refuses: it builds nothing, and its build is the manifest's.
+BUILD_OPTION_GIVEN=""
 
 TIMEOUT_SECS="60"
 SILENCE_SECS="120"
@@ -194,6 +249,7 @@ STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 EXTRA_TERM_FLAGS=""
 EXPECT_MD5=""
+MANIFEST_MD5=""     # --manifest-md5: the md5 the sheet gives the seal's manifest (--download-only)
 BUILD_ONLY=0
 
 while [[ $# -gt 0 ]]; do
@@ -216,14 +272,17 @@ while [[ $# -gt 0 ]]; do
             ;;
         --external)
             PIN_DEFINE_FLAG="-D SD_PINS_EXTERNAL"
+            BUILD_OPTION_GIVEN="${BUILD_OPTION_GIVEN:-$1}"
             shift
             ;;
         --cache-verify)
             CACHE_VERIFY=1
+            BUILD_OPTION_GIVEN="${BUILD_OPTION_GIVEN:-$1}"
             shift
             ;;
         --stack-report)
             STACK_DEFINE_FLAG="-D SD_INCLUDE_STACK_REPORT"
+            BUILD_OPTION_GIVEN="${BUILD_OPTION_GIVEN:-$1}"
             shift
             ;;
         --expect-md5)
@@ -234,9 +293,22 @@ while [[ $# -gt 0 ]]; do
             EXPECT_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
             shift 2
             ;;
+        --manifest-md5)
+            if [[ -z "${2:-}" || ! "$2" =~ ^[0-9a-fA-F]{32}$ ]]; then
+                echo -e "${RED}Error: --manifest-md5 requires 32 hex digits${NC}"
+                usage
+            fi
+            MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
+            shift 2
+            ;;
         --build-only)
             BUILD_ONLY=1
+            BUILD_OPTION_GIVEN="${BUILD_OPTION_GIVEN:-$1}"
             shift
+            ;;
+        --download-only)
+            echo -e "${RED}Error: --download-only must be the first argument: it takes the place of the test file${NC}"
+            usage
             ;;
         -D|--define)
             # Pass an arbitrary -D through to pnut-ts. Used by the
@@ -246,6 +318,7 @@ while [[ $# -gt 0 ]]; do
                 echo -e "${RED}Error: $1 requires a symbol${NC}"; usage
             fi
             EXTRA_DEFINE_FLAGS="${EXTRA_DEFINE_FLAGS} -D $2"
+            BUILD_OPTION_GIVEN="${BUILD_OPTION_GIVEN:-$1 $2}"
             shift 2
             ;;
         -u|--usb-dump)
@@ -277,26 +350,98 @@ done
 
 # --- Validate Arguments ---
 
-# Resolve to absolute path
-if [[ "$TEST_FILE" == /* ]]; then
-    ABS_TEST_FILE="$TEST_FILE"
+if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
+    # A sealed binary: everything a compile would have told the log comes from its manifest row, which is held to the
+    # binary by its md5 below. Every refusal here is before anything is copied, hashed or downloaded.
+    if [[ -n "$BUILD_OPTION_GIVEN" ]]; then
+        echo -e "${RED}Error: --download-only builds nothing, so '$BUILD_OPTION_GIVEN' cannot apply: the binary's build is its manifest row${NC}"
+        usage
+    fi
+    if [[ -z "$EXPECT_MD5" ]]; then
+        echo -e "${RED}Error: --download-only requires --expect-md5 <hex>: a download whose md5 is not pinned says nothing about what ran${NC}"
+        usage
+    fi
+    if [[ -z "$MANIFEST_MD5" ]]; then
+        echo -e "${RED}Error: --download-only requires --manifest-md5 <hex>: the sheet's md5 of the seal's manifest, which pins every row${NC}"
+        usage
+    fi
+    if [[ "$SEALED_BIN" == /* ]]; then
+        ABS_BIN="$SEALED_BIN"
+    else
+        ABS_BIN="$(cd "$(dirname "$SEALED_BIN")" 2>/dev/null && pwd)/$(basename "$SEALED_BIN")"
+    fi
+    if [[ ! -e "$ABS_BIN" ]]; then
+        echo -e "${RED}Error: --download-only: no such file: $SEALED_BIN${NC}"
+        exit $RV_EXIT_USAGE
+    fi
+    if [[ ! -f "$ABS_BIN" || "$ABS_BIN" != *.bin ]]; then
+        echo -e "${RED}Error: --download-only: not a .bin file: $SEALED_BIN${NC}"
+        exit $RV_EXIT_USAGE
+    fi
+    if ! . "$SCRIPT_DIR/lib_seal.sh"; then
+        echo -e "${RED}Error: cannot source $SCRIPT_DIR/lib_seal.sh -- a sealed binary cannot be read without it${NC}"
+        exit $RV_EXIT_USAGE
+    fi
+    BIN_DIR="$(dirname "$ABS_BIN")"
+    BASENAME="$(basename "$ABS_BIN" .bin)"
+    SEAL_MANIFEST="$(dirname "$BIN_DIR")/manifest.tsv"
+    # _dl_refuse <why>: the seal refuses this binary. The REFUSED line goes to the console and to a log of its own, so
+    # a runner that discards the console still holds it; exit 6, which no runner retries (lib_verdict.sh).
+    _dl_refuse() {
+        local rlog
+        echo -e "${RED}=== REFUSED: $1 -- nothing was downloaded ===${NC}"
+        mkdir -p "$SCRIPT_DIR/logs"
+        rlog="$SCRIPT_DIR/logs/${BASENAME}_$(date +%y%m%d-%H%M%S).log"
+        {
+            echo "[SYSTEM] run_test.sh REFUSED: $1 -- nothing was downloaded"
+            echo "[SYSTEM] run_test.sh REFUSED binary=$ABS_BIN manifest=$SEAL_MANIFEST expect_md5=$EXPECT_MD5 manifest_md5=$MANIFEST_MD5"
+        } > "$rlog" 2>/dev/null && echo -e "${CYAN}Log file: $rlog${NC}"
+        exit $RV_EXIT_REFUSED
+    }
+    if ! seal_bench_check "$SEAL_MANIFEST" "$PROJECT_ROOT" "$MANIFEST_MD5"; then
+        _dl_refuse "the seal cannot be run here: $SEAL_WHY"
+    fi
+    if ! seal_row_of_file "$SEAL_MANIFEST" "$(basename "$BIN_DIR")/$(basename "$ABS_BIN")"; then
+        _dl_refuse "$SEAL_MANIFEST holds no usable row for $(basename "$BIN_DIR")/$(basename "$ABS_BIN") ($SEAL_WHY)"
+    fi
+    TEST_DIR="$BIN_DIR"
+    BASENAME="$(basename "$ABS_BIN" .bin)"
+    BIN_FILE="$(basename "$ABS_BIN")"
+    BUILD_CLOCK_HZ="$SEAL_CLOCK"
+    BIN_SRC="$SEAL_SRC"
+    ALL_DEFINE_FLAGS=""
+    for _sym in ${SEAL_DEFINES//,/ }; do
+        ALL_DEFINE_FLAGS="$ALL_DEFINE_FLAGS -D $_sym"
+    done
+    # For the banner below: what the row says the binary was built with.
+    case ",$SEAL_DEFINES," in *,SD_PINS_EXTERNAL,*) PIN_DEFINE_FLAG="-D SD_PINS_EXTERNAL" ;; esac
+    case ",$SEAL_DEFINES," in *,SD_INCLUDE_STACK_REPORT,*) STACK_DEFINE_FLAG="-D SD_INCLUDE_STACK_REPORT" ;; esac
 else
-    ABS_TEST_FILE="$(cd "$(dirname "$TEST_FILE")" 2>/dev/null && pwd)/$(basename "$TEST_FILE")"
-fi
+    if [[ -n "$MANIFEST_MD5" ]]; then
+        echo -e "${RED}Error: --manifest-md5 pins a seal, and is read only with --download-only${NC}"
+        usage
+    fi
+    # Resolve to absolute path
+    if [[ "$TEST_FILE" == /* ]]; then
+        ABS_TEST_FILE="$TEST_FILE"
+    else
+        ABS_TEST_FILE="$(cd "$(dirname "$TEST_FILE")" 2>/dev/null && pwd)/$(basename "$TEST_FILE")"
+    fi
 
-if [[ ! -f "$ABS_TEST_FILE" ]]; then
-    echo -e "${RED}Error: Test file does not exist: $TEST_FILE${NC}"
-    exit $RV_EXIT_USAGE
-fi
+    if [[ ! -f "$ABS_TEST_FILE" ]]; then
+        echo -e "${RED}Error: Test file does not exist: $TEST_FILE${NC}"
+        exit $RV_EXIT_USAGE
+    fi
 
-if [[ ! "$ABS_TEST_FILE" == *.spin2 ]]; then
-    echo -e "${RED}Error: Test file must be a .spin2 file${NC}"
-    exit $RV_EXIT_USAGE
-fi
+    if [[ ! "$ABS_TEST_FILE" == *.spin2 ]]; then
+        echo -e "${RED}Error: Test file must be a .spin2 file${NC}"
+        exit $RV_EXIT_USAGE
+    fi
 
-# Extract directory and basename
-TEST_DIR="$(dirname "$ABS_TEST_FILE")"
-BASENAME="$(basename "$ABS_TEST_FILE" .spin2)"
+    # Extract directory and basename
+    TEST_DIR="$(dirname "$ABS_TEST_FILE")"
+    BASENAME="$(basename "$ABS_TEST_FILE" .spin2)"
+fi
 
 # Validate timeout is numeric
 if ! [[ "$TIMEOUT_SECS" =~ ^[0-9]+$ ]]; then
@@ -305,7 +450,12 @@ if ! [[ "$TIMEOUT_SECS" =~ ^[0-9]+$ ]]; then
 fi
 
 echo -e "${CYAN}Test: $BASENAME${NC}"
-echo -e "${CYAN}From: $TEST_DIR${NC}"
+if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
+    echo -e "${CYAN}From: sealed binary $ABS_BIN (nothing is compiled)${NC}"
+    echo -e "${CYAN}Seal: $SEAL_MANIFEST (head ${SEAL_HEAD:0:7}, pnut-ts $SEAL_PNUT, made $SEAL_MADE); source $SEAL_SRC${SEAL_DEFINES:+, -D ${SEAL_DEFINES//,/ -D }}${NC}"
+else
+    echo -e "${CYAN}From: $TEST_DIR${NC}"
+fi
 echo -e "${CYAN}Timeout: ${TIMEOUT_SECS}s${NC}"
 if [[ -n "$PIN_DEFINE_FLAG" ]]; then
     echo -e "${CYAN}SD pins: EXTERNAL header (base pin 16)${NC}"
@@ -322,11 +472,12 @@ echo ""
 LOG_DIR="$SCRIPT_DIR/logs"
 mkdir -p "$LOG_DIR"
 
-# --- Compilation ---
-
-echo -e "${GREEN}=== Compiling $BASENAME.spin2 ===${NC}"
+# --- Compilation (none under --download-only, whose binary, clock and defines are set above) ---
 
 cd "$TEST_DIR"
+
+if [[ "$DOWNLOAD_ONLY" -eq 0 ]]; then
+echo -e "${GREEN}=== Compiling $BASENAME.spin2 ===${NC}"
 
 # Include paths: src/ for driver, src/UTILS/ for utilities, src/regression-tests/ for test utilities
 # pnut-ts requires relative paths (does not support absolute -I paths)
@@ -461,12 +612,15 @@ echo -e "${GREEN}=== Compilation successful ===${NC}"
 # no clock, and the run fails as clock not recorded.
 ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"
 BUILD_CLOCK_HZ="$(rv_requested_clock_hz "$ALL_DEFINE_FLAGS" "$LST_FILE")"
+fi   # the compilation
 
-# --- Build pin: the md5 of the binary this script just built ---
+# --- Build pin: the md5 of the binary this script just built, or of the sealed binary ---
 #
 # THIS IS THE BINARY THAT IS DOWNLOADED, so it is the one an expected md5 must name. A caller that
 # built the program some other way (other include paths, another driver of the compiler) holds a
-# hash of a different file. The comparison is made BEFORE anything reaches the P2.
+# hash of a different file. The comparison is made BEFORE anything reaches the P2. A sealed binary
+# is held to its manifest row's md5 as well, so the clock and defines the row gives are that
+# binary's.
 # md5 -q is macOS, md5sum is Linux; both give the same 32 hex digits.
 _file_md5() {
     if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -c1-32; else md5 -q "$1"; fi
@@ -496,18 +650,30 @@ if [[ -z "$BUILD_CLOCK_HZ" ]]; then
     echo -e "${RED}=== REFUSED: no build clock -- two clock symbols, or no single CLKFREQ: line in $LST_FILE -- nothing was downloaded ===${NC}"
     exit $RV_EXIT_COMPILE
 fi
-echo "  Clock:   $BUILD_CLOCK_HZ Hz"
-# A clock symbol the program ignores (a utility that fixes its own clock) is recorded at the symbol's
-# clock; the listing says what the binary was built for, so a disagreement is said here.
-LISTING_CLOCK_HZ="$(rv_listing_clock_hz "$LST_FILE")"
-if [[ -n "$LISTING_CLOCK_HZ" && "$LISTING_CLOCK_HZ" != "$BUILD_CLOCK_HZ" ]]; then
-    echo -e "${YELLOW}  Note:    the clock symbol asks for $BUILD_CLOCK_HZ Hz, and the listing says the program was built for $LISTING_CLOCK_HZ Hz${NC}"
+if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
+    echo "  Clock:   $BUILD_CLOCK_HZ Hz (the manifest row's, read at the seal's build)"
+else
+    echo "  Clock:   $BUILD_CLOCK_HZ Hz"
+    # A clock symbol the program ignores (a utility that fixes its own clock) is recorded at the symbol's
+    # clock; the listing says what the binary was built for, so a disagreement is said here.
+    LISTING_CLOCK_HZ="$(rv_listing_clock_hz "$LST_FILE")"
+    if [[ -n "$LISTING_CLOCK_HZ" && "$LISTING_CLOCK_HZ" != "$BUILD_CLOCK_HZ" ]]; then
+        echo -e "${YELLOW}  Note:    the clock symbol asks for $BUILD_CLOCK_HZ Hz, and the listing says the program was built for $LISTING_CLOCK_HZ Hz${NC}"
+    fi
+fi
+if [[ "$DOWNLOAD_ONLY" -eq 1 && "$BIN_MD5" != "$SEAL_MD5" ]]; then
+    _dl_refuse "sealed binary md5 $BIN_MD5 is not its manifest row's $SEAL_MD5"
 fi
 if [[ -n "$EXPECT_MD5" && "$BIN_MD5" != "$EXPECT_MD5" ]]; then
+    if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
+        _dl_refuse "sealed binary md5 $BIN_MD5 is not the expected $EXPECT_MD5"
+    fi
     echo -e "${RED}=== REFUSED: built binary md5 $BIN_MD5 is not the expected $EXPECT_MD5 -- nothing was downloaded ===${NC}"
     exit $RV_EXIT_NO_DOWNLOAD
 fi
 if [[ "$BUILD_ONLY" -eq 1 ]]; then
+    # The clock and the -D symbols the BUILD line would record, for a seal's manifest row (tools/lib_seal.sh).
+    echo "BUILD-CLOCK: clock_hz=$BUILD_CLOCK_HZ defines=$(rv_define_symbols "$ALL_DEFINE_FLAGS")"
     echo "BUILD-ONLY: $TEST_DIR/$BIN_FILE md5=$BIN_MD5"
     exit 0
 fi
@@ -696,14 +862,16 @@ fi
 if [[ -n "$LOG_FILE" ]]; then
     # src= is the source the binary was built from, relative to the project root (absolute when it
     # lies outside the tree): the host reads it to tell an apparatus probe's binary from a suite's
-    # (rv_binary_is_probe in lib_verdict.sh).
-    BIN_SRC="$ABS_TEST_FILE"
-    [[ "$BIN_SRC" == "$PROJECT_ROOT/"* ]] && BIN_SRC="${BIN_SRC#"$PROJECT_ROOT/"}"
+    # (rv_binary_is_probe in lib_verdict.sh). A sealed binary's is its manifest row's, set above.
+    if [[ "$DOWNLOAD_ONLY" -eq 0 ]]; then
+        BIN_SRC="$ABS_TEST_FILE"
+        [[ "$BIN_SRC" == "$PROJECT_ROOT/"* ]] && BIN_SRC="${BIN_SRC#"$PROJECT_ROOT/"}"
+    fi
     echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}" >> "$LOG_FILE"
     echo "[SYSTEM] run_test.sh TERMINAL exit=${RAW_PNUT_EXIT_CODE} silence_flag=${RAW_SILENCE_FLAG}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
     # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock). The
-    # clock is BUILD_CLOCK_HZ, read after the compile.
+    # clock is BUILD_CLOCK_HZ, read after the compile, or for a sealed binary, from its manifest row.
     rv_record_build_clock "$LOG_FILE" "$BUILD_CLOCK_HZ" "$ALL_DEFINE_FLAGS"
     if [[ "$SILENCE_STOPPED" == true ]]; then
         rv_record_silence "$LOG_FILE" "${SILENCE_SILENT:-0}" "${SILENCE_LIMIT:-0}"

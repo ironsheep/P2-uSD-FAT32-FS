@@ -3,15 +3,24 @@
 ''
 ''   File....... SD_RT_cogcwd_tests.spin2
 ''   Purpose.... This object exercises per-cog CWD isolation: each cog's working directory is its
-''               own, no other cog's call moves it (a caller stopped inside a command included),
-''               and a stopped cog's working directory is released
+''               own, no other cog's call moves it (a cog stopped inside a command, a mount while
+''               mounted and an unmount and mount included), a stopped cog's working directory is
+''               released and a cog's listings, renames and moves resolve in its own directory
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
+''
+'' THE WRITE GATE. tools/run_regression.sh reads the card's identity with a read-only identify and
+'' refuses a card that must never be written (tools/card_gate.py) before it runs any suite, again
+'' before each reformat and each restore replay, and nowhere between suites. A build that carries
+'' the register tier (REGISTERS, which ALL and SD_TEST_HS_ALWAYS carry) also reads the CID raw
+'' itself and refuses such a card before its first write. A build without it has no readCIDRaw()
+'' and no target gate: tools/run_test.sh has no identify and no gate, so such a build is run only
+'' through tools/run_regression.sh, never through tools/run_test.sh directly.
 
 CON
 
@@ -67,14 +76,16 @@ CON
 #endif
      ' Multi-cog test configuration
      NUM_WORKER_COGS = 1             ' Only 1 worker needed (main + worker = 2 cogs)
-     STACK_SIZE      = 160           ' Stack size per worker cog (longs): its deepest call chain ends in the note formatter, plus 32 longs of headroom
+     STACK_SIZE      = 160           ' Stack size per worker cog (longs): its deepest driver call chain plus 32 longs of headroom; the worker prints nothing
 
      ' Hang-proofing budgets: bounded waits give up, record, and reap instead
      ' of hanging the harness (see waitBarrier2 / waitForWorkers)
      WORKER_TIMEOUT_POLLS  = 3000    ' x 10ms polls = 30s generous worker-completion budget
      BARRIER_TIMEOUT_POLLS = 3000    ' x 1ms polls = 3s mid-test barrier budget
-     STAGE_TIMEOUT_MS      = 2000    ' longest test 6 waits to see the helper's change of directory reach the card
-     IDLE_SETTLE_MS        = 400     ' longer than the driver's 200 ms idle flush: the bus is quiet when test 6 starts watching it
+     STAGE_TIMEOUT_MS      = 2000    ' longest a test waits for the worker to reach a staged point
+     IDLE_SETTLE_MS        = 400     ' longer than the driver's 200 ms idle flush: the bus is quiet when the stopped-caller test starts watching it
+     MID_WAIT_MS           = 5_000   ' longest either cog waits, inside its work, for the other's flag
+     STALE_WAIT_MS         = 5_000  ' longest a worker the last test gave up on is waited for before the next launch
 
      ' Worker status codes
      STATUS_IDLE      = 0
@@ -82,10 +93,11 @@ CON
      STATUS_PASS      = 2
      STATUS_FAIL      = -1
 
-     ' The stopped-caller group's callers: helper cogs, each running the one driver call the
-     ' suite posts in its slot (actor()), on cogs 3 and 4. They never print.
-     ACTOR_COUNT        = 2
-     ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
+     ' The multi-cog groups' callers: helper cogs, each running the one driver call the
+     ' suite posts in its slot (actor()), on cogs 3 to 7 (cog 7 is the bus monitor's reserved id; the
+     ' monitor is declared idle and never armed here). They never print.
+     ACTOR_COUNT        = 5
+     ACTOR_FIRST_COG    = utils.COG_HELPER_BASE ' caller idx runs on cog ACTOR_FIRST_COG + idx
      ACTOR_STACK_LONGS  = 256
 
      ' What a caller does (act_cmd)
@@ -95,13 +107,17 @@ CON
      ACT_COLLECT        = 3                     ' getResult()
      ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
      ACT_DELETE         = 5                     ' deleteFile(p0)
-     ACT_CHDIR          = 6                     ' changeDirectory(p0), then stay running
+     ACT_CHDIR          = 6                     ' changeDirectory("/"), then changeDirectory(p0), then stay running
+     ACT_DIRSEC         = 7                     ' debugGetDirSec(): this cog's working-directory sector
 
-     NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
-     BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
+     NO_RESULT          = $7EEE_0000            ' a caller's or worker's result before its call returned: no call returns it
+     BAD_HANDLE         = $FF                   ' a token for slot 255, past the handle table (MAX_OPEN_FILES is below 256), so tellHandle() of it is refused by the worker with no card I/O
      WAIT_CALL_MS       = 3_000                 ' a call that must return
      WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
      CALLER_HOLD_MS     = 300                   ' a hold a caller is queued behind
+
+     ' The change-of-directory steps the worker takes while the suite probes (workerSteps())
+     STEP_COUNT         = 5
 
 ' Enable all features for testing
 #ifndef RT_FLAGS_FROM_BUILD
@@ -115,6 +131,10 @@ CON
 
 ' The stopped-caller group's hooks, holds and answer counts.
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+
+' Raw sector access: isp_rt_filemap measures how many clusters the root directory's chain holds at the
+' start and end of the run, and the driver it declares is this suite's, so the tier is named here.
+#pragma exportdef SD_INCLUDE_RAW
 
 ' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
 ' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
@@ -135,6 +155,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: how long the root directory's cluster chain is
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 #ifdef RT_CID_GATE
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
@@ -146,26 +167,61 @@ DAT
 dirName1        BYTE    "CWDTEST1", 0
 dirName2        BYTE    "CWDTEST2", 0
 rootPath        BYTE    "/", 0
+dotPath         BYTE    ".", 0
+dotDotPath      BYTE    "..", 0
+emptyPath       BYTE    0
+absDir2         BYTE    "/CWDTEST2", 0
+noSuchDir       BYTE    "NOSUCH", 0
+movedName       BYTE    "MOVED", 0
+movedPath       BYTE    "CWDTEST2/MOVED", 0
 
 ' Seed filenames
 fileNameA       BYTE    "FILE_A.TXT", 0
 fileNameB       BYTE    "FILE_B.TXT", 0
+fileA2Name      BYTE    "FILEA2.TXT", 0
+relFileA        BYTE    "CWDTEST1/FILE_A.TXT", 0
+relFileB        BYTE    "CWDTEST2/FILE_B.TXT", 0
 
 ' Test content for seed files
 contentA        BYTE    "AAAA", 0
 contentB        BYTE    "BBBB", 0
 
-' Files created during test 3
+' Files created by the create-in-own-directory test
 cogFile0        BYTE    "COG0.TXT", 0
 cogFile1        BYTE    "COG1.TXT", 0
 contentCog0     BYTE    "FROM_COG0", 0
 contentCog1     BYTE    "FROM_COG1", 0
 
-' Verification file for test 4
-verifyFile      BYTE    "VERIFY.TXT", 0
+' The load test's files: each cog's own marker file and temporary file, by name and by absolute path
+verMFile        BYTE    "VERM.TXT", 0
+verWFile        BYTE    "VERW.TXT", 0
+tmpMFile        BYTE    "TMPM.TXT", 0
+tmpWFile        BYTE    "TMPW.TXT", 0
 verifyContent   BYTE    "OK", 0
+absVerM         BYTE    "/CWDTEST1/VERM.TXT", 0
+absVerW         BYTE    "/CWDTEST2/VERW.TXT", 0
+absTmpM         BYTE    "/CWDTEST1/TMPM.TXT", 0
+absTmpW         BYTE    "/CWDTEST2/TMPW.TXT", 0
+crossVerM       BYTE    "/CWDTEST2/VERM.TXT", 0
+crossVerW       BYTE    "/CWDTEST1/VERW.TXT", 0
 
-' Test 6: a directory five levels down, so a change into it reads several directory sectors
+' Every file and directory the suite can leave on the card, by absolute path, files first
+absFileA        BYTE    "/CWDTEST1/FILE_A.TXT", 0
+absFileA2       BYTE    "/CWDTEST1/FILEA2.TXT", 0
+absCog0         BYTE    "/CWDTEST1/COG0.TXT", 0
+absFileB        BYTE    "/CWDTEST2/FILE_B.TXT", 0
+absCog1         BYTE    "/CWDTEST2/COG1.TXT", 0
+absMovedFileB   BYTE    "/CWDTEST2/MOVED/FILE_B.TXT", 0
+absMoved        BYTE    "/CWDTEST2/MOVED", 0
+absSubA         BYTE    "/CWDTEST1/SUBA", 0
+absSubB         BYTE    "/CWDTEST2/SUBB", 0
+crossSubA       BYTE    "/CWDTEST2/SUBA", 0
+crossSubB       BYTE    "/CWDTEST1/SUBB", 0
+subAName        BYTE    "SUBA", 0
+subBName        BYTE    "SUBB", 0
+absDir1         BYTE    "/CWDTEST1", 0
+
+' The stopped-caller test: a directory five levels down, so a change into it reads several directory sectors
 ' and is still running on the worker when its caller is stopped
 deepDir0        BYTE    "CWDDEEP", 0
 deepDir1        BYTE    "CWDDEEP/L1", 0
@@ -173,12 +229,49 @@ deepDir2        BYTE    "CWDDEEP/L1/L2", 0
 deepDir3        BYTE    "CWDDEEP/L1/L2/L3", 0
 deepDir4        BYTE    "CWDDEEP/L1/L2/L3/L4", 0
 deepPath        BYTE    "/CWDDEEP/L1/L2/L3/L4", 0
-absFileA        BYTE    "/CWDTEST1/FILE_A.TXT", 0
 
-' The worker's working-directory sector as it read it (tests 7 and 8)
+' The worker's working-directory sector as it read it (the remount and consumers tests, the stopped-cwd tests)
 worker_dir_sec  LONG    0
-' Set by the worker when it waits at the first barrier, after its change to the root (test 6)
+' Set by the worker after its change to the root, before it waits at the first barrier
 worker_ready    LONG    0
+' The span of the worker's work in the tests that claim the two cogs ran at the same time
+worker_t0       LONG    0
+worker_t1       LONG    0
+' The mid-work handshake of those tests: each cog sets its flag once it is inside its work and then waits,
+' bounded, for the other's, so both are inside their work at the same moment whatever the speeds
+mid_worker      LONG    0
+mid_main        LONG    0
+worker_met_main LONG    FALSE                   ' the worker saw main's flag before its wait ended
+
+' What the worker read and opened (the two-cog tests and the remount test)
+worker_read_count LONG  0
+worker_open_a   LONG    0
+worker_open_b   LONG    0
+worker_open_c   LONG    0
+worker_sec_a    LONG    0
+worker_sec_b    LONG    0
+
+' The merged test's steps: main lets step k run by setting step_go to k + 1; the worker sets step_done to k + 1
+' when it has taken it, with that step's status and the working-directory sector it read after it
+step_go         LONG    0
+step_done       LONG    0
+step_status     LONG    0[STEP_COUNT]
+step_sec        LONG    0[STEP_COUNT]
+step_ok         LONG    0[STEP_COUNT]
+
+' The consumers test: what each cog listed, renamed or moved, and when its sequence began and ended
+cons_w_list1      LONG    0
+cons_w_move       LONG    0
+cons_w_list2      LONG    0
+cons_w_sec        LONG    0
+cons_w_mk         LONG    0
+cons_w_idx        LONG    0
+cons_w_t0         LONG    0
+cons_w_t1         LONG    0
+
+' The many-cogs test's readings: each actor's sector after its own change, after the main cog's
+' moves, and the sector the main cog read on entering the same directory
+many_sec        LONG    0[ACTOR_COUNT * 3]
 
 ' Worker cog stacks: STACK_SIZE usable longs + 1 guard long each (stride STACK_SIZE + 1;
 ' see utils.prepWorkerStacks).
@@ -202,8 +295,9 @@ worker_fail_status  LONG    0[NUM_WORKER_COGS]
 sync_barrier    LONG    0             ' Barrier for synchronized start
 sync_barrier2   LONG    0             ' Second barrier for multi-phase sync
 
-' Cog IDs of launched workers
+' Cog IDs of launched workers, and the cog a wait gave up on (still running), or -1
 launched_cogs   LONG    0[NUM_WORKER_COGS]
+stale_cog       LONG    -1
 
 ' Main cog read buffer
 main_buf        BYTE    0[64]
@@ -212,7 +306,7 @@ main_buf_guard  BYTE    0[utils.GUARD_SIZE]
 ' Current test phase -- tells worker which test to run
 test_phase      LONG    0
 
-' The stopped-caller group's callers: one slot each
+' The multi-cog groups' callers: one slot each
 act_cog         LONG    -1[ACTOR_COUNT]         ' the cog the caller runs on, or -1
 act_cmd         LONG    0[ACTOR_COUNT]          ' the action posted; the caller clears it when it takes it
 act_p0          LONG    0[ACTOR_COUNT]
@@ -239,6 +333,14 @@ t6File          BYTE    "T6.TXT", 0
 heldPath        BYTE    "/CWDHELD", 0
                 ALIGNL
 
+' Closes and deletes the tests made that did not succeed, and the card's free sectors when the run began
+housekeeping_failures LONG 0
+free_at_start   LONG    0
+root_chain_start LONG   0                       ' clusters in the root directory's chain when the run began
+scrub_removed   LONG    0                       ' entries the cleanup found in the suite's directories that it had not listed
+scrub_path      BYTE    0[48]
+scrub_name      BYTE    0[16]
+
 
 CON { suite declaration }
 
@@ -247,15 +349,17 @@ CON { suite declaration }
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
   ' same checks on every card. A test added to or removed from the suite, or a check added to or
   ' removed from one of those tests, changes the run's count and fails the run until the number
-  ' here is counted again. The numbers are a count of this source, confirmed by the first
-  ' transcript of a run on a card that runs everything. The user build (-D RT_USER_BUILD) has no
-  ' worker queue block to read, so tests 7 and 9 are NOT RUN in it and are listed there, and the
-  ' fixed checks are the other tests'.
-  EXPECT_TESTS         = 13
+  ' here is counted again. The numbers are a count of this source. The tests are the worker's cog (1), the
+  ' two-cog tests (2 to 6), the stopped-cog tests (7 and 8), the stopped-caller tests (9 to 11), the
+  ' held-directory test (12), the many-cogs test (13), the consumers test (14), the cleanup test
+  ' (15) and the closing test (16), with 8, 8, 11, 6, 7, 3, 3, 3, 3, 5, 5, 4, 9, 4 and 2 checks.
+  ' The user build (-D RT_USER_BUILD) has no worker queue block to read, so tests 7 and 9 are NOT RUN
+  ' in it and are listed there, and the fixed checks are the other tests'.
+  EXPECT_TESTS         = 16
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 37
+  EXPECT_FIXED_CHECKS  = 75
 #else
-  EXPECT_FIXED_CHECKS  = 43
+  EXPECT_FIXED_CHECKS  = 81
 #endif
 
 DAT { suite declaration }
@@ -332,11 +436,13 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
-' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
-' the worker and returns the status of its own final unmount, which is only a real unmount when a
-' volume is still mounted; it is expected to return SUCCESS, and E_NOT_MOUNTED only when the worker
-' ran before the closing unmount() and is gone by the call. The cog is read again just before stop(),
-' and no expectation comes from stop()'s own status. Both results are scored.
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. The
+' cleanup test that ends runTests() asserts SUCCESS from its own unmount, which a worker that
+' stopped on its own would not return. stop() halts the worker and returns the status of its own
+' final unmount, which is only a real unmount when a volume is still mounted; it is expected to
+' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
+' gone by the call. The cog is read again just before stop(), and no expectation comes from stop()'s
+' own status. Both results are scored.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
@@ -391,7 +497,7 @@ PRI runTests() | status
 
     ' Initialize worker status
     worker_status[0] := STATUS_IDLE
-    worker_result[0] := 0
+    worker_result[0] := NO_RESULT
     worker_errors[0] := 0
     launched_cogs[0] := -1
 
@@ -421,8 +527,20 @@ PRI runTests() | status
     ifnot cardMayBeWritten()
         return
 #else
-    utils.note(@"  IN-SUITE WRITE GATE NOT BUILT: this build has no readCIDRaw(); the runner's identity gate stands in for it")
+    utils.note(@"  WRITE GATE: this build has no readCIDRaw() and no target gate; only tools/run_regression.sh gates the card (a run through tools/run_test.sh alone has none)")
 #endif
+
+    ' Leftovers of an earlier run go first, and the card's free count is taken once they are gone, so the
+    ' cleanup test can show the run left the card as it found it.
+    ifnot utils.requireSetup(cleanupTestDirectories(), @"SETUP: files and directories an earlier run left are removed")
+        return
+    scrub_removed := 0                                  ' what the pre-clean removed is an earlier run's, not this run's
+    free_at_start := sd.freeSpaceExact()
+    ifnot utils.requireSetup(free_at_start +> 0, @"SETUP: freeSpaceExact() at the start returns a count")
+        return
+    root_chain_start := rootChainLength()
+    ifnot utils.requireSetup(root_chain_start > 0, @"SETUP: the root directory's cluster chain measured by raw reads")
+        return
 
     ' Create test directories and seed files. Gated: every CWD test depends on
     ' both directory trees existing, so a failed seed is one named, scored
@@ -435,24 +553,24 @@ PRI runTests() | status
     ' TEST GROUP 1: Basic CWD Independence
     ' ----------------------------------
     utils.startTestGroup(@"Basic CWD Independence")
-    runTest1_TwoCogsDifferentDirs()
-    runTest2_CdNoAffectOtherCog()
-    runTest3_BothCogsCreateFiles()
+    runTestTwoCogsDifferentDirs()
+    runTestOtherCogsMovesLeaveMine()
+    runTestBothCogsCreateFiles()
 
     ' ----------------------------------
     ' TEST GROUP 2: CWD Persistence Under Load
     ' ----------------------------------
     utils.startTestGroup(@"CWD Persistence Under Load")
-    runTest4_CwdSurvivesRepeatOps()
-    runTest5_CwdIsolationOnReset()
+    runTestCwdHoldsUnderLoad()
+    runTestRootAtMount()
 
     ' ----------------------------------
     ' TEST GROUP 3: A Cog That Stops
     ' ----------------------------------
     utils.startTestGroup(@"A Cog That Stops")
     ifnot noQueue(@"A caller stopped inside a command moves no other cog's directory")
-        runTest6_StoppedCallerCwd()
-    runTest7_StoppedCwdReleased()
+        runTestStoppedCallerCwd()
+    runTestStoppedCwdReleased()
 
     ' ----------------------------------
     ' TEST GROUP 4: A Stopped Caller's Request
@@ -469,64 +587,95 @@ PRI runTests() | status
         return
 
     ' ----------------------------------
-    ' Cleanup and summary
+    ' TEST GROUP 6: Six Cogs At Once
     ' ----------------------------------
-    cleanupTestDirectories()
+    utils.startTestGroup(@"Six Cogs, Each In Its Own Directory")
+    ifnot runManyCogsTest()
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP 7: What A Cog's Directory Is Used For
+    ' ----------------------------------
+    utils.startTestGroup(@"Listings, Renames And Moves Resolve In The Caller's Directory")
+    runTestConsumers()
+
+    ' ----------------------------------
+    ' TEST GROUP 8: Cleanup
+    ' ----------------------------------
+    utils.startTestGroup(@"Cleanup")
+    runTestCleanup()
 
     debug(" ")
-    utils.note(@"* Per-Cog CWD Isolation Tests Complete")
+    utils.note(@"* Per-Cog CWD Isolation Tests: every group ran (the verdict is in the totals)")
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI runTest1_TwoCogsDifferentDirs() | handle, bytesRead
-    ' Test 1: Two cogs in different directories see different files
+PRI runTestTwoCogsDifferentDirs() | handle, handle2, bytesRead, bStaged, bMainRead, mainSec, mainT0, mainT1, bMet
+    ' Two cogs in different directories see different files. The main cog is in CWDTEST1 BEFORE the
+    ' worker starts, so the worker's change to the root comes after it and a driver in which that
+    ' change reset every cog would fail the main cog's open. The worker's change to CWDTEST2 is read
+    ' back as a different working-directory sector before either cog opens a file.
+    '
+    ' @local handle - The main cog's open of FILE_A.TXT
+    ' @local handle2 - The main cog's open of FILE_B.TXT, which this directory must not hold
+    ' @local bStaged - The main cog was in CWDTEST1, the worker had changed to the root, and the worker then sat in a different directory
+    ' @local bMainRead - The main cog read AAAA, in full
+    ' @local bMet - The main cog saw the worker's mid-work flag
+    ' @local mainSec - The main cog's working-directory sector
     utils.startTest(@"Two cogs in different dirs see different files")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(8)
     utils.initGuard(@worker_buf_guard)
     utils.initGuard(@main_buf_guard)
+    bMainRead := false
 
-    ' The main cog starts at root; the worker's first step puts its own working directory at root
-    sd.changeDirectory(@rootPath)
+    bStaged := enterDirectory(@dirName1)
+    mainSec := sd.debugGetDirSec()
 
-    ' Launch worker -- it will wait for barrier, then cd to CWDTEST2 and read FILE_B.TXT
+    ' Launch worker -- it will change to the root, wait for the barrier, then cd to CWDTEST2 and read FILE_B.TXT
     test_phase := 1
     sync_barrier := 0
     sync_barrier2 := 0
     resetWorker()
     launchWorker0()
-
-    ' Main cog: cd to CWDTEST1
-    sd.changeDirectory(@dirName1)
+    bStaged := bStaged AND waitWorkerReady()
 
     ' Release barrier -- worker will cd to CWDTEST2
     sync_barrier := 1
 
     ' Wait for worker to finish cd (barrier2)
-    waitBarrier2()
+    bStaged := bStaged AND waitBarrier2()
+    bStaged := bStaged AND workerSecDiffers(mainSec) AND (sd.debugGetDirSec() == mainSec)
 
-    ' Main cog: open and read FILE_A.TXT
+    ' Main cog: open and read FILE_A.TXT, and find FILE_B.TXT not here
+    mainT0 := getct()
+    bytefill(@main_buf, 0, 64)
     handle := sd.openFileRead(@fileNameA)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main open FILE_A (openFileRead status, 0 = opened)", 0)
-
+    bMet := mainMeetsWorker()
+    utils.evaluateSubValue(openStatus(handle), @"main open FILE_A (openFileRead status, 0 = opened)", 0)
     if handle >= 0
-        bytefill(@main_buf, 0, 64)
         bytesRead := sd.readHandle(handle, @main_buf, 4)
-        utils.evaluateSubBool(buffersMatch(@main_buf, @contentA, 4), @"main read AAAA", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"main read AAAA", true)
+        bMainRead := bytesRead == 4 AND utils.bytesEqual(@main_buf, @contentA, 4)
+        closeH(handle)
+    utils.evaluateSubBool(bMainRead, @"main read AAAA (count and bytes)", true)
+    handle2 := sd.openFileRead(@fileNameB)
+    utils.evaluateSubValue(handle2, @"main does NOT see FILE_B (openFileRead status, E_FILE_NOT_FOUND expected)", sd.E_FILE_NOT_FOUND)
+    closeH(handle2)
+    mainT1 := getct()
 
     ' Wait for worker to complete
     waitForWorkers()
+    utils.evaluateSubBool(bStaged AND workerSpansOverlap(mainT0, mainT1, bMet), @"STAGING: main in CWDTEST1 before the worker started, the worker's root change returned, the worker in another directory, and the two cogs' work overlapped in time", true)
     utils.checkGuard(@worker_buf_guard, @"worker_buf guard")
     utils.checkGuard(@main_buf_guard, @"main_buf guard")
 
     ' Check worker results
-    utils.evaluateSubValue(worker_result[0] < 0 ? worker_result[0] : 0, @"worker open FILE_B (openFileRead status, 0 = opened)", 0)
-    utils.evaluateSubBool(buffersMatch(@worker_buf, @contentB, 4), @"worker read BBBB", true)
+    utils.evaluateSubValue(openStatus(worker_result[0]), @"worker open FILE_B (openFileRead status, 0 = opened)", 0)
+    utils.evaluateSubBool(worker_read_count == 4 AND utils.bytesEqual(@worker_buf, @contentB, 4), @"worker read BBBB (count and bytes)", true)
+    utils.evaluateSubValue(worker_status[0], @"worker finished (worker status, 2 = STATUS_PASS)", STATUS_PASS)
+    utils.evaluateSubValue(worker_errors[0], @"worker error count", 0)
     showWorkerFailure()
 
     utils.showSubTestResults()
@@ -534,46 +683,99 @@ PRI runTest1_TwoCogsDifferentDirs() | handle, bytesRead
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest2_CdNoAffectOtherCog() | handle
-    ' Test 2: One cog's changeDirectory does not affect another cog's CWD
-    utils.startTest(@"One cog's cd does not affect another cog's CWD")
-    utils.setCheckCountPerTest(2)
-
-    ' Main cog: cd to CWDTEST1
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
-
-    ' Launch worker that will cd to CWDTEST2
-    test_phase := 2
-    sync_barrier := 0
-    resetWorker()
-    launchWorker0()
-    sync_barrier := 1
-
-    ' Wait for worker to complete its cd
-    waitForWorkers()
-
-    ' Main cog should still be in CWDTEST1
-    handle := sd.openFileRead(@fileNameA)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main still sees FILE_A (openFileRead status, 0 = opened)", 0)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    utils.evaluateSubValue(worker_status[0], @"worker cd completed (worker status, 2 = STATUS_PASS)", STATUS_PASS)
-    showWorkerFailure()
-
-    utils.showSubTestResults()
-    stopWorkerCogs()
-    sd.changeDirectory(@rootPath)
-
-
-PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
-    ' Test 3: Both cogs create files in their own CWD
-    utils.startTest(@"Both cogs create files in their own CWD")
+PRI runTestOtherCogsMovesLeaveMine() | rootSec, mainSec, secTwo, stepNo, bStaged, bDone, bMainOk, bStep
+    ' Another cog's directory changes leave this cog's working directory alone. Main sits in CWDTEST1 and
+    ' the worker, held at a gate between its steps, goes to CWDTEST2 by name, to "..", to "/", to
+    ' "/CWDTEST2" by absolute path and makes one refused change (a name no directory has). After each step
+    ' the main cog makes the two-sided probe -- FILE_A.TXT opens and FILE_B.TXT is not found -- and reads
+    ' its own working-directory sector, while the worker's own sector, as it read it after the step, says
+    ' where the step left the worker: a refused change leaves it where it was. Main is in CWDTEST1 before
+    ' the worker's preamble changes to the root, so a driver in which a change to "/" reset every cog fails
+    ' at the first probe.
+    '
+    ' @local rootSec - The root's working-directory sector, as this cog reads it
+    ' @local mainSec - This cog's working-directory sector in CWDTEST1
+    ' @local secTwo - The sector the worker read in CWDTEST2
+    ' @local stepNo - The step being taken
+    ' @local bStaged - Main was in CWDTEST1 and the worker's root change had returned
+    ' @local bDone - The worker took the step in time
+    ' @local bMainOk - The probe passed and this cog's sector is unchanged
+    ' @local bStep - The worker's status and sector are what the step should leave
+    utils.startTest(@"Another cog's directory changes leave this cog's working directory")
     utils.setCheckCountPerTest(8)
 
-    ' The main cog starts at root; the worker's first step puts its own working directory at root
+    bStaged := (sd.changeDirectory(@rootPath) == sd.SUCCESS)
+    rootSec := sd.debugGetDirSec()
+    bStaged := bStaged AND (sd.changeDirectory(@dirName1) == sd.SUCCESS)
+    mainSec := sd.debugGetDirSec()
+
+    test_phase := 2
+    sync_barrier := 0
+    sync_barrier2 := 0
+    step_go := 0
+    step_done := 0
+    longfill(@step_status, NO_RESULT, STEP_COUNT)
+    longfill(@step_sec, NO_RESULT, STEP_COUNT)
+    longfill(@step_ok, 0, STEP_COUNT)
+    resetWorker()
+    launchWorker0()
+    bStaged := bStaged AND waitWorkerReady()
+    sync_barrier := 1                                   ' the worker is past its preamble: main is still in CWDTEST1
+
+    repeat stepNo from 0 to STEP_COUNT - 1
+        step_go := stepNo + 1
+        bDone := waitStepDone(stepNo)
+        bMainOk := mainProbe() AND (sd.debugGetDirSec() == mainSec)
+        case stepNo
+            0:
+                secTwo := step_sec[0]
+                bStep := step_status[0] == sd.SUCCESS AND secTwo <> rootSec AND secTwo <> mainSec
+            1:
+                bStep := step_status[1] == sd.SUCCESS AND step_sec[1] == rootSec
+            2:
+                bStep := step_status[2] == sd.SUCCESS AND step_sec[2] == secTwo
+            3:
+                bStep := step_status[3] == sd.E_FILE_NOT_FOUND AND step_sec[3] == secTwo
+            4:
+                bStep := step_status[4] == sd.SUCCESS AND step_sec[4] == rootSec
+        step_ok[stepNo] := bDone AND bMainOk AND bStep
+    step_go := STEP_COUNT                              ' a worker still at its gate goes on
+
+    utils.evaluateSubBool(bStaged, @"STAGING: main in CWDTEST1 before the worker started and the worker's root change returned", true)
+    utils.evaluateSubBool(step_ok[0], @"worker to CWDTEST2 by name: its own sector is another directory's, and main sees FILE_A and not FILE_B", true)
+    utils.evaluateSubBool(step_ok[1], @"worker to '..': its sector is the root's, and main still sees FILE_A and not FILE_B", true)
+    utils.evaluateSubBool(step_ok[2], @"worker to '/CWDTEST2' by absolute path: its sector is CWDTEST2's again, and main still sees FILE_A and not FILE_B", true)
+    utils.evaluateSubBool(step_ok[3], @"worker's refused change (no such directory): E_FILE_NOT_FOUND and its sector unchanged, and main still sees FILE_A and not FILE_B", true)
+    utils.evaluateSubBool(step_ok[4], @"worker to '/': its sector is the root's, and main still sees FILE_A and not FILE_B", true)
+
+    waitForWorkers()
+    utils.evaluateSubValue(worker_status[0], @"worker finished its steps (worker status, 2 = STATUS_PASS)", STATUS_PASS)
+    utils.evaluateSubValue(worker_errors[0], @"worker error count", 0)
+    showWorkerFailure()
+
+    utils.showSubTestResults()
+    stopWorkerCogs()
     sd.changeDirectory(@rootPath)
+
+
+PRI runTestBothCogsCreateFiles() | handle, bytesRead, bStaged, bMainWrote, mainSec, bContentOk, mainT0, mainT1, bMet
+    ' Both cogs create files in their own working directory, and each file is in that directory and in
+    ' no other, the root included. The main cog is in CWDTEST1 before the worker starts.
+    '
+    ' @local handle - A file open
+    ' @local bytesRead - A read's count
+    ' @local bStaged - Main in CWDTEST1, the worker's root change returned, the worker in another directory
+    ' @local bMainWrote - Main created COG0.TXT, wrote it in full and closed it
+    ' @local mainSec - The main cog's working-directory sector
+    ' @local bContentOk - The content a verification read returned
+    ' @local bMet - The main cog saw the worker's mid-work flag
+    utils.startTest(@"Both cogs create files in their own CWD")
+    utils.setCheckCountPerTest(11)
+    utils.initGuard(@main_buf_guard)
+    bMainWrote := false
+
+    bStaged := enterDirectory(@dirName1)
+    mainSec := sd.debugGetDirSec()
 
     ' Launch worker -- will cd to CWDTEST2 and create COG1.TXT
     test_phase := 3
@@ -581,90 +783,114 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     sync_barrier2 := 0
     resetWorker()
     launchWorker0()
-
-    ' Main cog: cd to CWDTEST1
-    sd.changeDirectory(@dirName1)
+    bStaged := bStaged AND waitWorkerReady()
 
     ' Release barrier
     sync_barrier := 1
 
     ' Wait for worker to finish its cd
-    waitBarrier2()
+    bStaged := bStaged AND waitBarrier2()
+    bStaged := bStaged AND workerSecDiffers(mainSec)
 
     ' Main cog: create COG0.TXT
+    mainT0 := getct()
     handle := sd.createFileNew(@cogFile0)
+    bMet := mainMeetsWorker()
     if handle >= 0
-        sd.writeHandle(handle, @contentCog0, strsize(@contentCog0))
-        sd.closeFileHandle(handle)
+        bMainWrote := (sd.writeHandle(handle, @contentCog0, strsize(@contentCog0)) == strsize(@contentCog0))
+        bMainWrote := (sd.closeFileHandle(handle) == sd.SUCCESS) AND bMainWrote
+    mainT1 := getct()
 
     ' Wait for worker to finish creating its file
     waitForWorkers()
     stopWorkerCogs()
 
+    utils.evaluateSubBool(bStaged AND workerSpansOverlap(mainT0, mainT1, bMet), @"STAGING: main in CWDTEST1 before the worker started, the worker's root change returned, the worker in another directory, and the two cogs' work overlapped in time", true)
+    utils.evaluateSubBool(bMainWrote, @"main created COG0 in full (create, write count, close)", true)
+
     ' Verification phase (main cog only, sequential)
     ' Check CWDTEST1 has COG0.TXT but not COG1.TXT
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
+    enterDirectory(@dirName1)
 
     handle := sd.openFileRead(@cogFile0)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"COG0 in CWDTEST1 (openFileRead status, 0 = opened)", 0)
+    utils.evaluateSubValue(openStatus(handle), @"COG0 in CWDTEST1 (openFileRead status, 0 = opened)", 0)
+    bContentOk := false
     if handle >= 0
         bytefill(@main_buf, 0, 64)
         bytesRead := sd.readHandle(handle, @main_buf, strsize(@contentCog0))
-        utils.evaluateSubBool(buffersMatch(@main_buf, @contentCog0, strsize(@contentCog0)), @"COG0 content", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"COG0 content", true)
+        bContentOk := bytesRead == strsize(@contentCog0) AND utils.bytesEqual(@main_buf, @contentCog0, strsize(@contentCog0))
+        closeH(handle)
+    utils.evaluateSubBool(bContentOk, @"COG0 content (count and bytes)", true)
 
     ' COG1.TXT was created by the worker in CWDTEST2, so this directory has no such entry
     handle := sd.openFileRead(@cogFile1)
     utils.evaluateSubValue(handle, @"COG1 NOT in CWDTEST1 (openFileRead status, E_FILE_NOT_FOUND expected)", sd.E_FILE_NOT_FOUND)
-    if handle >= 0
-        sd.closeFileHandle(handle)
+    closeH(handle)
 
     ' Check CWDTEST2 has COG1.TXT but not COG0.TXT
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName2)
+    enterDirectory(@dirName2)
 
     handle := sd.openFileRead(@cogFile1)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"COG1 in CWDTEST2 (openFileRead status, 0 = opened)", 0)
+    utils.evaluateSubValue(openStatus(handle), @"COG1 in CWDTEST2 (openFileRead status, 0 = opened)", 0)
+    bContentOk := false
     if handle >= 0
         bytefill(@main_buf, 0, 64)
         bytesRead := sd.readHandle(handle, @main_buf, strsize(@contentCog1))
-        utils.evaluateSubBool(buffersMatch(@main_buf, @contentCog1, strsize(@contentCog1)), @"COG1 content", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateSubBool(false, @"COG1 content", true)
+        bContentOk := bytesRead == strsize(@contentCog1) AND utils.bytesEqual(@main_buf, @contentCog1, strsize(@contentCog1))
+        closeH(handle)
+    utils.evaluateSubBool(bContentOk, @"COG1 content (count and bytes)", true)
 
     ' COG0.TXT was created by the main cog in CWDTEST1, so this directory has no such entry
     handle := sd.openFileRead(@cogFile0)
     utils.evaluateSubValue(handle, @"COG0 NOT in CWDTEST2 (openFileRead status, E_FILE_NOT_FOUND expected)", sd.E_FILE_NOT_FOUND)
-    if handle >= 0
-        sd.closeFileHandle(handle)
+    closeH(handle)
+
+    ' Neither file is in the root, where a create that ignored the directory would have put it
+    sd.changeDirectory(@rootPath)
+    handle := sd.openFileRead(@cogFile0)
+    bContentOk := handle == sd.E_FILE_NOT_FOUND
+    closeH(handle)
+    handle := sd.openFileRead(@cogFile1)
+    bContentOk := (handle == sd.E_FILE_NOT_FOUND) AND bContentOk
+    closeH(handle)
+    utils.evaluateSubBool(bContentOk, @"neither COG0 nor COG1 is in the root", true)
 
     ' The worker's own verdict on its create-in-CWD sequence; the error count
     ' guards against a future worker path that fails without setting status
     utils.evaluateSubValue(worker_status[0], @"worker created COG1 in its CWD (worker status, 2 = STATUS_PASS)", STATUS_PASS)
     utils.evaluateSubValue(worker_errors[0], @"worker error count", 0)
     showWorkerFailure()
+    utils.checkGuard(@main_buf_guard, @"main_buf guard")
 
     utils.showSubTestResults()
 
     ' Clean up created files
-    sd.deleteFile(@cogFile1)
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
-    sd.deleteFile(@cogFile0)
+    removeFile(@absCog1)
+    removeFile(@absCog0)
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest4_CwdSurvivesRepeatOps() | handle, iter, mainErrors
-    ' Test 4: CWD survives repeated file operations
-    utils.startTest(@"CWD survives repeated file operations")
-    utils.setCheckCountPerTest(4)
+PRI runTestCwdHoldsUnderLoad() | handle, iter, mainErrors, bStaged, mainSec, bAbsent, mainT0, mainT1, bMet
+    ' Each cog's working directory holds while both cogs create and delete files. Both cogs make ten
+    ' create, write, close and delete cycles of a file of their own, and after each create the main cog opens
+    ' the file by its absolute path, so a drift of the working directory even for one cycle is seen. Each cog
+    ' then leaves a marker file of its own name in its own directory; each marker is found there, by a walk
+    ' from the root, and in no other directory. The cycles' own calls are counted: a failure there means the
+    ' load's premise broke.
+    '
+    ' @local handle - A file open
+    ' @local iter - The cycle
+    ' @local mainErrors - Operations of the main cog that did not return what they should
+    ' @local bStaged - Main in CWDTEST1, the worker's root change returned, the worker in another directory
+    ' @local mainSec - The main cog's working-directory sector
+    ' @local bAbsent - Each marker file is absent from the other cog's directory
+    ' @local bMet - The main cog saw the worker's mid-work flag
+    utils.startTest(@"Each cog's working directory holds while both cogs create and delete files")
+    utils.setCheckCountPerTest(6)
     mainErrors := 0
 
-    sd.changeDirectory(@rootPath)
+    bStaged := enterDirectory(@dirName1)
+    mainSec := sd.debugGetDirSec()
 
     ' Launch worker -- will cd to CWDTEST2 and do 10 create/delete cycles
     test_phase := 4
@@ -672,106 +898,170 @@ PRI runTest4_CwdSurvivesRepeatOps() | handle, iter, mainErrors
     sync_barrier2 := 0
     resetWorker()
     launchWorker0()
-
-    ' Main cog: cd to CWDTEST1
-    sd.changeDirectory(@dirName1)
+    bStaged := bStaged AND waitWorkerReady()
 
     ' Release barrier
     sync_barrier := 1
 
     ' Wait for worker cd
-    waitBarrier2()
+    bStaged := bStaged AND waitBarrier2()
+    bStaged := bStaged AND workerSecDiffers(mainSec)
 
-    ' Main cog: 10 iterations of create/write/close/delete
-    ' Every create, write, close and delete is counted: a loop in which each operation
+    ' Main cog: 10 iterations of create/write/close/(find by absolute path)/delete
+    ' Every create, write, close, find and delete is counted: a loop in which each operation
     ' fails would otherwise score the same as one in which each succeeds.
+    bMet := false
+    mainT0 := getct()
     repeat iter from 0 to 9
-        handle := sd.createFileNew(@"TMPM.TXT")
+        handle := sd.createFileNew(@tmpMFile)
         mainErrors += noteMainFailure(@"createFileNew TMPM.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+        if iter == 0
+            bMet := mainMeetsWorker()
         if handle >= 0
             mainErrors += noteMainFailure(@"writeHandle TMPM.TXT", sd.writeHandle(handle, @verifyContent, strsize(@verifyContent)), strsize(@verifyContent))
             mainErrors += noteMainFailure(@"closeFileHandle TMPM.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
-            mainErrors += noteMainFailure(@"deleteFile TMPM.TXT", sd.deleteFile(@"TMPM.TXT"), sd.SUCCESS)
+            handle := sd.openFileRead(@absTmpM)
+            mainErrors += noteMainFailure(@"openFileRead /CWDTEST1/TMPM.TXT (the file landed in CWDTEST1)", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+            closeH(handle)
+            mainErrors += noteMainFailure(@"deleteFile TMPM.TXT", sd.deleteFile(@tmpMFile), sd.SUCCESS)
 
-    ' Verify main cog is still in CWDTEST1
-    handle := sd.createFileNew(@verifyFile)
-    mainErrors += noteMainFailure(@"createFileNew VERIFY.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+    ' Main's marker file
+    handle := sd.createFileNew(@verMFile)
+    mainErrors += noteMainFailure(@"createFileNew VERM.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
     if handle >= 0
-        mainErrors += noteMainFailure(@"writeHandle VERIFY.TXT", sd.writeHandle(handle, @verifyContent, strsize(@verifyContent)), strsize(@verifyContent))
-        mainErrors += noteMainFailure(@"closeFileHandle VERIFY.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
+        mainErrors += noteMainFailure(@"writeHandle VERM.TXT", sd.writeHandle(handle, @verifyContent, strsize(@verifyContent)), strsize(@verifyContent))
+        mainErrors += noteMainFailure(@"closeFileHandle VERM.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
+    mainT1 := getct()
 
-    ' Check that VERIFY.TXT is in CWDTEST1
+    ' Check that VERM.TXT is in CWDTEST1: walk to it from the root, so the open does not depend on the
+    ' working directory this cog is meant to still be in
     mainErrors += noteMainFailure(@"changeDirectory root", sd.changeDirectory(@rootPath), sd.SUCCESS)
     mainErrors += noteMainFailure(@"changeDirectory CWDTEST1", sd.changeDirectory(@dirName1), sd.SUCCESS)
-    handle := sd.openFileRead(@verifyFile)
+    handle := sd.openFileRead(@verMFile)
     ' Assert the VALUE, not a property of it: a valid handle
     ' collapses to 0, a failed open keeps its error code, so the log names WHICH error.
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main CWD intact (openFileRead status, 0 = opened)", 0)
-    if handle >= 0
-        mainErrors += noteMainFailure(@"closeFileHandle VERIFY.TXT (read)", sd.closeFileHandle(handle), sd.SUCCESS)
-    mainErrors += noteMainFailure(@"deleteFile VERIFY.TXT", sd.deleteFile(@verifyFile), sd.SUCCESS)
+    utils.evaluateSubValue(openStatus(handle), @"main's marker file is in CWDTEST1, found by a walk from the root (openFileRead status, 0 = opened)", 0)
+    closeH(handle)
 
     ' Wait for worker to complete
     waitForWorkers()
     utils.evaluateSubValue(worker_status[0], @"worker CWD intact (worker status, 2 = STATUS_PASS)", STATUS_PASS)
     if worker_status[0] <> STATUS_PASS
-        debug("  worker: openFileRead(VERIFY.TXT) in CWDTEST2 returned ", sdec_(worker_result[0]))
+        debug("  worker: openFileRead(VERW.TXT) in CWDTEST2 returned ", sdec_(worker_result[0]))
     showWorkerFailure()
     utils.evaluateSubValue(mainErrors, @"main cog failed operations", 0)
     utils.evaluateSubValue(worker_errors[0], @"worker cog failed operations", 0)
+    utils.evaluateSubBool(bStaged AND workerSpansOverlap(mainT0, mainT1, bMet), @"STAGING: main in CWDTEST1 before the worker started, the worker's root change returned, the worker in another directory, and the two cogs' load overlapped in time", true)
+
+    ' Each marker is in its own directory and in no other
+    handle := sd.openFileRead(@crossVerM)
+    bAbsent := handle == sd.E_FILE_NOT_FOUND
+    closeH(handle)
+    handle := sd.openFileRead(@crossVerW)
+    bAbsent := (handle == sd.E_FILE_NOT_FOUND) AND bAbsent
+    closeH(handle)
+    utils.evaluateSubBool(bAbsent, @"VERM.TXT is not in CWDTEST2 and VERW.TXT is not in CWDTEST1 (absolute paths)", true)
     utils.showSubTestResults()
     stopWorkerCogs()
+    removeFile(@absVerM)
+    removeFile(@absVerW)
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest5_CwdIsolationOnReset() | handle
-    ' Test 5: CWD isolation when one cog resets to root
-    utils.startTest(@"CWD isolation when worker resets to root")
-    utils.setCheckCountPerTest(2)
+PRI runTestRootAtMount() | rootSec, mainSec, secTwo, bStaged, bMountedOk, bMainStays, bWorkerStays, bRemountOk, bMainRoot, bWorkerRoot, handle, handle2
+    ' Every cog is at the root after an unmount and mount, and a mount while mounted changes nothing. Main
+    ' sits in CWDTEST1 and the worker, which keeps running, in CWDTEST2. A mount() of the mounted volume
+    ' leaves both where they were. An unmount() and mount() then puts both at the root: the worker, without
+    ' changing directory itself, no longer finds FILE_B.TXT by its bare name and finds it as
+    ' CWDTEST2/FILE_B.TXT; main finds FILE_A.TXT only as CWDTEST1/FILE_A.TXT.
+    '
+    ' @local rootSec - The root's working-directory sector
+    ' @local mainSec - Main's working-directory sector in CWDTEST1
+    ' @local secTwo - The worker's working-directory sector in CWDTEST2
+    ' @local bStaged - Main in CWDTEST1, the worker's root change returned, then the worker in CWDTEST2
+    ' @local bMountedOk - mount() of the mounted volume returned SUCCESS
+    ' @local bMainStays - Main's sector and view are unchanged by it
+    ' @local bWorkerStays - The worker's sector and view are unchanged by it
+    ' @local bRemountOk - unmount() and mount() returned SUCCESS
+    ' @local bMainRoot - Main is at the root afterwards
+    ' @local bWorkerRoot - The worker is at the root afterwards
+    ' @local handle - A file open
+    ' @local handle2 - A file open
+    utils.startTest(@"Every cog is at the root after an unmount and mount, and a mount while mounted changes nothing")
+    utils.setCheckCountPerTest(7)
+    bMainStays := false
+    bWorkerStays := false
+    bRemountOk := false
+    bMainRoot := false
+    bWorkerRoot := false
 
-    ' Main cog: cd to CWDTEST1
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
+    bStaged := (sd.changeDirectory(@rootPath) == sd.SUCCESS)
+    rootSec := sd.debugGetDirSec()
+    bStaged := bStaged AND (sd.changeDirectory(@dirName1) == sd.SUCCESS)
+    mainSec := sd.debugGetDirSec()
 
-    ' Launch worker that will cd to CWDTEST2, then cd to root
     test_phase := 5
     sync_barrier := 0
     sync_barrier2 := 0
+    worker_open_a := NO_RESULT
+    worker_open_b := NO_RESULT
+    worker_open_c := NO_RESULT
+    worker_sec_a := NO_RESULT
+    worker_sec_b := NO_RESULT
     resetWorker()
     launchWorker0()
+    bStaged := bStaged AND waitWorkerReady()
     sync_barrier := 1
+    bStaged := bStaged AND waitBarrier2At(1)
+    secTwo := worker_dir_sec
+    bStaged := bStaged AND workerSecDiffers(mainSec) AND (secTwo <> rootSec)
 
-    ' Wait for worker cd to CWDTEST2
-    waitBarrier2()
-
-    ' Release second barrier so worker resets to root
-    sync_barrier := 2
-
-    ' Wait for worker to complete
-    waitForWorkers()
-
-    ' Main cog should still be in CWDTEST1
+    ' A mount of the mounted volume
+    bMountedOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     handle := sd.openFileRead(@fileNameA)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main CWD unaffected (openFileRead status, 0 = opened)", 0)
-    if handle >= 0
-        sd.closeFileHandle(handle)
+    bMainStays := (handle >= 0) AND (sd.debugGetDirSec() == mainSec)
+    closeH(handle)
+    sync_barrier := 2
+    bWorkerStays := waitBarrier2At(2) AND (openStatus(worker_open_a) == 0) AND (worker_sec_a == secTwo)
 
-    utils.evaluateSubValue(worker_status[0], @"worker completed (worker status, 2 = STATUS_PASS)", STATUS_PASS)
+    ' An unmount and mount: the worker waits at its gate, with no handle open
+    bRemountOk := (sd.unmount() == sd.SUCCESS)
+    bRemountOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bRemountOk
+    sync_barrier := 3
+    waitForWorkers()
+    handle := sd.openFileRead(@fileNameA)
+    handle2 := sd.openFileRead(@relFileA)
+    bMainRoot := (sd.debugGetDirSec() == rootSec) AND (handle == sd.E_FILE_NOT_FOUND) AND (handle2 >= 0)
+    closeH(handle)
+    closeH(handle2)
+    bWorkerRoot := (worker_sec_b == rootSec) AND (worker_open_b == sd.E_FILE_NOT_FOUND) AND (openStatus(worker_open_c) == 0)
+
+    utils.evaluateSubBool(bStaged, @"STAGING: main in CWDTEST1, the worker's root change returned, then the worker in CWDTEST2", true)
+    utils.evaluateSubBool(bMountedOk AND bMainStays, @"mount() of the mounted volume returns SUCCESS and main stays in CWDTEST1", true)
+    utils.evaluateSubBool(bWorkerStays, @"...and the running worker stays in CWDTEST2 (its sector, its bare-name open of FILE_B)", true)
+    utils.evaluateSubBool(bRemountOk, @"unmount() and mount() return SUCCESS", true)
+    utils.evaluateSubBool(bMainRoot, @"after them main is at the root: its sector, FILE_A not found by bare name, found as CWDTEST1/FILE_A.TXT", true)
+    utils.evaluateSubBool(bWorkerRoot, @"...and the worker is at the root: its sector, FILE_B not found by bare name, found as CWDTEST2/FILE_B.TXT", true)
+    utils.evaluateSubBool(worker_status[0] == STATUS_PASS AND worker_errors[0] == 0, @"worker finished without a failed call (status 2 = STATUS_PASS, error count 0)", true)
     showWorkerFailure()
     utils.showSubTestResults()
     stopWorkerCogs()
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest6_StoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, bytesRead, victim
-    ' Test 6: a cog stopped while the worker runs its change of directory.
+PRI runTestStoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, bytesRead, victim
+    ' A cog stopped while the worker runs its change of directory.
     '
     ' The helper changes into a directory five levels down and is stopped while the worker is
     ' still reading the card for it. The main cog's next call queues behind the stopped
     ' helper's command, which still runs. What must hold:
     '   - the main cog's call runs as its own command and returns its own result: it opens
-    '     /CWDTEST1/FILE_A.TXT by an absolute path and reads AAAA from it;
-    '   - the main cog's working directory is still the root: the stopped helper's change of
+    '     FILE_A.TXT by its BARE NAME from its own directory, CWDTEST1, and reads AAAA from it. A
+    '     bare name is resolved against the working directory the command runs under, so a command
+    '     run under the stopped helper's stale directory (the deep one) would not find it. The
+    '     helper's slot is reset to the root before main's command is taken, so the root, where
+    '     main is not, is what such a command would also have failed to find;
+    '   - the main cog's working directory is still CWDTEST1: the stopped helper's change of
     '     directory moves only the helper's own.
     ' THE STAGING IS JUDGED AFTER THE STOP, as a precondition. The helper is stopped once its
     ' change of directory is on the worker and the card is being read for it; then, read at
@@ -781,7 +1071,7 @@ PRI runTest6_StoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, by
     ' before its caller stopped. The staging is sampled by polling, so a command the worker
     ' starts and finishes between two samples is missed, and the setup step then fails.
     '
-    ' @local rootSec - The main cog's working-directory sector at the root
+    ' @local rootSec - The main cog's working-directory sector in CWDTEST1
     ' @local pQueue - Address of the worker's queue block (workerQueue()): serving_cog at
     '                 long 2, serving_cmd at long 3
     ' @local deadline - GETMS() value after which a staging wait gives up
@@ -792,21 +1082,20 @@ PRI runTest6_StoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, by
 
     utils.initGuard(@main_buf_guard)
 
-    sd.changeDirectory(@rootPath)
-    rootSec := sd.debugGetDirSec()
+    ifnot utils.requireSetup(enterDirectory(@dirName1), @"SETUP: main cog changed into CWDTEST1")
+        return
+    rootSec := sd.debugGetDirSec()                      ' this cog's sector in CWDTEST1
     sd.sync()                                           ' nothing left for the idle flush to write
     pQueue := queueBlock()
 
     test_phase := 6
     sync_barrier := 0
-    worker_ready := 0
     resetWorker()
     launchWorker0()
 
     ' Wait until the helper has changed to the root and waits at the barrier, then let the
     ' worker's idle flush come and go, so the next card access is the helper's own command
-    deadline := GETMS() + STAGE_TIMEOUT_MS
-    repeat until worker_ready <> 0 or GETMS() - deadline > 0
+    waitWorkerReady()
     waitms(IDLE_SETTLE_MS)
 
     bStaged := false
@@ -836,20 +1125,21 @@ PRI runTest6_StoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, by
 
     ' The main cog's own call, made while the stopped helper's command may still be running
     bytefill(@main_buf, 0, 64)
-    handle := sd.openFileRead(@absFileA)
-    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main cog's open ran as its own command (openFileRead status, 0 = opened)", 0)
+    handle := sd.openFileRead(@fileNameA)
+    utils.evaluateSubValue(openStatus(handle), @"main cog's bare-name open ran as its own command in CWDTEST1 (openFileRead status, 0 = opened)", 0)
+    bytesRead := -1
     if handle >= 0
         bytesRead := sd.readHandle(handle, @main_buf, 4)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(buffersMatch(@main_buf, @contentA, 4), @"main cog read its own file: AAAA", true)
-    utils.evaluateSubValue(sd.debugGetDirSec(), @"main cog's working directory is still the root (sector)", rootSec)
+        closeH(handle)
+    utils.evaluateSubBool(bytesRead == 4 AND utils.bytesEqual(@main_buf, @contentA, 4), @"main cog read its own file: AAAA", true)
+    utils.evaluateSubValue(sd.debugGetDirSec(), @"main cog's working directory is still CWDTEST1 (sector)", rootSec)
     utils.checkGuard(@main_buf_guard, @"main_buf guard")
     utils.showSubTestResults()
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest7_StoppedCwdReleased() | rootSec
-    ' Test 7: a stopped cog's working directory is released.
+PRI runTestStoppedCwdReleased() | rootSec
+    ' A stopped cog's working directory is released.
     '
     ' The helper changes into CWDTEST2 and stops there. The main cog then makes one driver
     ' call. A helper started again on the same cog id reads its working directory before it
@@ -894,6 +1184,127 @@ PRI runTest7_StoppedCwdReleased() | rootSec
     sd.changeDirectory(@rootPath)
 
 
+PRI runTestConsumers() | mainSec, rootSec, bStaged, list1, list2, renameStatus, bMainBefore, bMainAfter, bWorkerBefore, bWorkerAfter, bCard, bStays, bOverlap, handle, mainT0, mainT1, mkStatus, idxList, bIndexed, bNewDirs
+    ' A cog's listings, renames and moves resolve in its own working directory, with the cogs working at
+    ' the same time. Main is in CWDTEST1 and lists "." (FILE_A.TXT is there and FILE_B.TXT is not), renames
+    ' FILE_A.TXT to FILEA2.TXT and lists again; the worker is in CWDTEST2 and lists "" (FILE_B.TXT is there
+    ' and FILE_A.TXT is not), moves FILE_B.TXT into the directory MOVED by its bare name and lists again.
+    ' The card is then read by absolute path, and neither cog's working directory has moved.
+    '
+    ' @local mainSec - The main cog's working-directory sector in CWDTEST1
+    ' @local rootSec - The root's sector
+    ' @local bStaged - Main in CWDTEST1, the worker's root change returned, then the worker in another directory
+    ' @local list1 - The main cog's first listing's result
+    ' @local list2 - Its second
+    ' @local renameStatus - rename()'s status
+    ' @local bMainBefore - Main's first listing held FILE_A.TXT and not FILE_B.TXT
+    ' @local bMainAfter - Its second held FILEA2.TXT and not FILE_A.TXT, and the rename succeeded
+    ' @local bWorkerBefore - The worker's first listing held FILE_B.TXT and not FILE_A.TXT
+    ' @local bWorkerAfter - Its second held MOVED and not FILE_B.TXT, and the move succeeded
+    ' @local bCard - The card holds each file where the rename and the move put it, by absolute path
+    ' @local bStays - Neither cog's working directory moved
+    ' @local bOverlap - The two cogs' sequences overlapped in time
+    ' @local handle - A file open
+    ' @local mainT0 - GETCT() when the main cog's sequence began
+    ' @local mainT1 - GETCT() when it ended
+    utils.startTest(@"Each cog's listing, rename and move resolve in its own directory, at the same time")
+    utils.setCheckCountPerTest(9)
+
+    bStaged := (sd.changeDirectory(@rootPath) == sd.SUCCESS)
+    rootSec := sd.debugGetDirSec()
+    bStaged := bStaged AND (sd.changeDirectory(@dirName1) == sd.SUCCESS)
+    mainSec := sd.debugGetDirSec()
+
+    test_phase := 9
+    sync_barrier := 0
+    sync_barrier2 := 0
+    cons_w_list1 := NO_RESULT
+    cons_w_move := NO_RESULT
+    cons_w_list2 := NO_RESULT
+    cons_w_sec := NO_RESULT
+    cons_w_mk := NO_RESULT
+    cons_w_idx := NO_RESULT
+    resetWorker()
+    launchWorker0()
+    bStaged := bStaged AND waitWorkerReady()
+    sync_barrier := 1
+    bStaged := bStaged AND waitBarrier2()
+    bStaged := bStaged AND workerSecDiffers(mainSec)
+    sync_barrier := 2                                   ' both cogs start now
+
+    mainT0 := getct()
+    list1 := listing(@dotPath, @fileNameA, @fileNameB)
+    renameStatus := sd.rename(@fileNameA, @fileA2Name)
+    list2 := listing(@dotPath, @fileA2Name, @fileNameA)
+    mkStatus := sd.newDirectory(@subAName)              ' a bare name: created in this cog's own directory
+    idxList := listByIndex(@subAName, @subBName)
+    mainT1 := getct()
+    bMainBefore := (list1 & 3) == 1
+    bMainAfter := renameStatus == sd.SUCCESS AND (list2 & 3) == 1
+    waitForWorkers()
+    bOverlap := ((mainT0 - cons_w_t1) < 0) AND ((cons_w_t0 - mainT1) < 0)
+    bWorkerBefore := (cons_w_list1 & 3) == 1
+    bWorkerAfter := cons_w_move == sd.SUCCESS AND (cons_w_list2 & 3) == 2
+
+    ' The card, by absolute path
+    handle := sd.openFileRead(@absFileA2)
+    bCard := handle >= 0
+    closeH(handle)
+    handle := sd.openFileRead(@absFileA)
+    bCard := (handle == sd.E_FILE_NOT_FOUND) AND bCard
+    closeH(handle)
+    handle := sd.openFileRead(@absMovedFileB)
+    bCard := (handle >= 0) AND bCard
+    closeH(handle)
+    handle := sd.openFileRead(@absFileB)
+    bCard := (handle == sd.E_FILE_NOT_FOUND) AND bCard
+    closeH(handle)
+    bStays := (sd.debugGetDirSec() == mainSec) AND (cons_w_sec == worker_dir_sec)
+
+    ' Each cog's readDirectory(index) listing holds its own new directory and not the other's, and four
+    ' entries ("." and "..", the file or MOVED, the new directory); the card holds each new directory
+    ' under its own parent only
+    bIndexed := mkStatus == sd.SUCCESS AND (idxList & 3) == 1 AND (idxList >> 8) == 4
+    bIndexed := (cons_w_mk == sd.SUCCESS) AND ((cons_w_idx & 3) == 1) AND ((cons_w_idx >> 8) == 4) AND bIndexed
+    bNewDirs := directoryOpens(@absSubA) AND directoryOpens(@absSubB) AND NOT directoryOpens(@crossSubA) AND NOT directoryOpens(@crossSubB)
+
+    utils.evaluateSubBool(bStaged AND bOverlap, @"STAGING: main in CWDTEST1, the worker's root change returned, the worker in another directory, and the two sequences overlapped", true)
+    utils.evaluateSubBool(bMainBefore, @"main's listing of '.' holds FILE_A.TXT and not FILE_B.TXT", true)
+    utils.evaluateSubBool(bMainAfter, @"main's rename succeeded and its listing holds FILEA2.TXT and not FILE_A.TXT", true)
+    utils.evaluateSubBool(bWorkerBefore, @"the worker's listing of '' holds FILE_B.TXT and not FILE_A.TXT", true)
+    utils.evaluateSubBool(bWorkerAfter, @"the worker's move succeeded and its listing holds MOVED and not FILE_B.TXT", true)
+    utils.evaluateSubBool(bCard, @"the card: FILEA2.TXT in CWDTEST1 and FILE_A.TXT gone; FILE_B.TXT in CWDTEST2/MOVED and gone from CWDTEST2", true)
+    utils.evaluateSubBool(bIndexed, @"each cog's relative newDirectory() succeeded and its readDirectory(index) listing holds its own new directory, not the other's, in four entries", true)
+    utils.evaluateSubBool(bNewDirs, @"the card: SUBA in CWDTEST1 only and SUBB in CWDTEST2 only", true)
+    utils.evaluateSubBool(bStays AND worker_status[0] == STATUS_PASS AND worker_errors[0] == 0, @"neither cog's directory moved, and the worker finished without a failed call", true)
+    showWorkerFailure()
+    utils.showSubTestResults()
+    stopWorkerCogs()
+    sd.changeDirectory(@rootPath)
+
+
+PRI runTestCleanup() | bClean, freeAtEnd, rootGrowth
+    ' The run leaves the card as it found it: every file and directory it made is removed, nothing it
+    ' did not make was in its directories, the card's free sectors equal what they were before the first
+    ' fixture less the clusters the root directory grew by (a directory only grows, so the growth is
+    ' measured from the root's cluster chain, read raw, at the start and the end), no close or delete the
+    ' tests made failed, and the volume unmounts.
+    '
+    ' @local bClean - Every deletion succeeded (or the name was not there)
+    ' @local freeAtEnd - freeSpaceExact() after the cleanup
+    ' @local rootGrowth - Clusters the root directory's chain grew by, or a value that fails the check when it could not be read
+    utils.startTest(@"The run's files and directories are removed, the card's free sectors are as found, and the volume unmounts")
+    utils.setCheckCountPerTest(4)
+    bClean := cleanupTestDirectories()
+    freeAtEnd := sd.freeSpaceExact()
+    rootGrowth := rootChainLength() - root_chain_start
+    utils.evaluateSubBool(bClean AND scrub_removed == 0, @"every file and directory the run made is deleted, and none it did not make was in its directories", true)
+    utils.evaluateSubValue(freeAtEnd + rootGrowth * sd.sectorsPerCluster(), @"free sectors after the cleanup, plus the root's growth in sectors, equal those before the first fixture", free_at_start)
+    utils.evaluateSubValue(housekeeping_failures, @"closes and deletes the tests made that did not succeed", 0)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+
 ' ═══════════════════════════════════════════════════════════════════════════
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -906,8 +1317,8 @@ PRI workerTestDispatch(workerIdx) | rootStatus
     ' (IDLE_WAKE_MS) while its worker is idle, so a cog started again on this id before then could begin in the
     ' directory its previous launch left it in, and a
     ' relative changeDirectory() to a directory name would look for that name inside that
-    ' directory. Every worker except test 7's second launch starts by changing to the root, so
-    ' each launch begins in the same place; that one reads where it begins instead.
+    ' directory. Every worker except phase 8 starts by changing to the root, so
+    ' each launch begins in the same place; phase 8 reads where it begins instead.
     '
     ' @param workerIdx - Worker identifier (always 0 for this suite)
     ' @local rootStatus - changeDirectory() status of the change to the root
@@ -925,13 +1336,14 @@ PRI workerTestDispatch(workerIdx) | rootStatus
 
     if rootStatus == sd.SUCCESS
         case test_phase
-            1: workerTest1(workerIdx)
-            2: workerTest2(workerIdx)
-            3: workerTest3(workerIdx)
-            4: workerTest4(workerIdx)
-            5: workerTest5(workerIdx)
-            6: workerTest6(workerIdx)
-            7: workerTest7(workerIdx)
+            1: workerTwoCogs(workerIdx)
+            2: workerSteps(workerIdx)
+            3: workerCreate(workerIdx)
+            4: workerLoad(workerIdx)
+            5: workerTestRemount(workerIdx)
+            6: workerStoppedChdir(workerIdx)
+            7: workerStoppedCwd(workerIdx)
+            9: workerTestConsumers(workerIdx)
     else
         ' No test can start from an unknown directory: fail the worker, publish the status the
         ' main cog reads for this phase, and release the main cog's mid-test wait.
@@ -939,11 +1351,14 @@ PRI workerTestDispatch(workerIdx) | rootStatus
         workerNoteFailure(workerIdx, @"changeDirectory root", rootStatus, sd.SUCCESS)
         worker_status[workerIdx] := STATUS_FAIL
         sync_barrier2 := 1
+        step_done := STEP_COUNT
 
 
-PRI workerTest1(workerIdx) | handle, bytesRead, cdStatus
-    ' Worker for Test 1: cd to CWDTEST2, read FILE_B.TXT
+PRI workerTwoCogs(workerIdx) | handle, cdStatus
+    ' Worker for the two-cog test: cd to CWDTEST2, publish the directory's sector, read FILE_B.TXT
+    worker_t0 := getct()
     cdStatus := sd.changeDirectory(@dirName2)
+    worker_dir_sec := sd.debugGetDirSec()
     sync_barrier2 := 1    ' Signal cd complete
 
     if cdStatus <> sd.SUCCESS
@@ -953,11 +1368,13 @@ PRI workerTest1(workerIdx) | handle, bytesRead, cdStatus
     else
         handle := sd.openFileRead(@fileNameB)
         worker_result[workerIdx] := handle
+        workerMeetsMain()
 
         if handle >= 0
             bytefill(@worker_buf, 0, 64)
-            bytesRead := sd.readHandle(handle, @worker_buf, 4)
-            sd.closeFileHandle(handle)
+            worker_read_count := sd.readHandle(handle, @worker_buf, 4)
+            workerNoteFailure(workerIdx, @"readHandle FILE_B.TXT (count)", worker_read_count, 4)
+            workerNoteFailure(workerIdx, @"closeFileHandle FILE_B.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
             workerLeaveDirectory(workerIdx)
             worker_status[workerIdx] := STATUS_PASS
         else
@@ -978,22 +1395,41 @@ PRI workerLeaveDirectory(workerIdx) | leaveStatus
 
     leaveStatus := sd.changeDirectory(@rootPath)
     workerNoteFailure(workerIdx, @"changeDirectory root (leave)", leaveStatus, sd.SUCCESS)
+    worker_t1 := getct()                                ' the end of the work the overlap checks span
 
 
-PRI workerTest2(workerIdx) | cdStatus
-    ' Worker for Test 2: just cd to CWDTEST2 and report success
-    cdStatus := sd.changeDirectory(@dirName2)
-    if cdStatus == sd.SUCCESS
-        workerLeaveDirectory(workerIdx)
+PRI workerSteps(workerIdx) | stepNo, stepStatus
+    ' Worker for the merged test: take the steps the main cog allows, one at a time. Each step's status
+    ' and the working-directory sector the worker reads after it are published before step_done moves, so
+    ' the main cog's probe after the step sees where the step left this cog.
+    '
+    ' @param workerIdx - Worker identifier
+    ' @local stepNo - The step
+    ' @local stepStatus - The step's changeDirectory() status
+
+    repeat stepNo from 0 to STEP_COUNT - 1
+        repeat until step_go > stepNo
+        case stepNo
+            0: stepStatus := sd.changeDirectory(@dirName2)
+            1: stepStatus := sd.changeDirectory(@dotDotPath)
+            2: stepStatus := sd.changeDirectory(@absDir2)
+            3: stepStatus := sd.changeDirectory(@noSuchDir)
+            4: stepStatus := sd.changeDirectory(@rootPath)
+        step_status[stepNo] := stepStatus
+        step_sec[stepNo] := sd.debugGetDirSec()
+        step_done := stepNo + 1
+        workerNoteFailure(workerIdx, @"changeDirectory step", stepStatus, (stepNo == 3) ? sd.E_FILE_NOT_FOUND : sd.SUCCESS)
+    if worker_errors[workerIdx] == 0
         worker_status[workerIdx] := STATUS_PASS
     else
-        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
         worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest3(workerIdx) | handle, cdStatus
-    ' Worker for Test 3: cd to CWDTEST2, create COG1.TXT
+PRI workerCreate(workerIdx) | handle, cdStatus
+    ' Worker for the create test: cd to CWDTEST2, publish the directory's sector, create COG1.TXT
+    worker_t0 := getct()
     cdStatus := sd.changeDirectory(@dirName2)
+    worker_dir_sec := sd.debugGetDirSec()
     sync_barrier2 := 1    ' Signal cd complete
 
     if cdStatus <> sd.SUCCESS
@@ -1001,23 +1437,28 @@ PRI workerTest3(workerIdx) | handle, cdStatus
         worker_status[workerIdx] := STATUS_FAIL
     else
         handle := sd.createFileNew(@cogFile1)
+        workerMeetsMain()
         if handle >= 0
-            sd.writeHandle(handle, @contentCog1, strsize(@contentCog1))
-            sd.closeFileHandle(handle)
+            workerNoteFailure(workerIdx, @"writeHandle COG1.TXT", sd.writeHandle(handle, @contentCog1, strsize(@contentCog1)), strsize(@contentCog1))
+            workerNoteFailure(workerIdx, @"closeFileHandle COG1.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
             workerLeaveDirectory(workerIdx)
-            worker_status[workerIdx] := STATUS_PASS
         else
             workerNoteFailure(workerIdx, @"createFileNew COG1.TXT", handle, sd.SUCCESS)
             workerLeaveDirectory(workerIdx)
+        if worker_errors[workerIdx] == 0
+            worker_status[workerIdx] := STATUS_PASS
+        else
             worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest4(workerIdx) | handle, iter, opStatus
-    ' Worker for Test 4: cd to CWDTEST2, do 10 create/delete cycles, verify CWD
+PRI workerLoad(workerIdx) | handle, iter, opStatus
+    ' Worker for the load test: cd to CWDTEST2, do 10 create/delete cycles, leave a marker file and verify CWD
     '
     ' Every create, write, close, delete and change of directory is counted in
     ' worker_errors; the first failure's operation and status are kept for the main cog.
+    worker_t0 := getct()
     opStatus := sd.changeDirectory(@dirName2)
+    worker_dir_sec := sd.debugGetDirSec()
     sync_barrier2 := 1    ' Signal cd complete
 
     if opStatus <> sd.SUCCESS
@@ -1025,24 +1466,30 @@ PRI workerTest4(workerIdx) | handle, iter, opStatus
         worker_status[workerIdx] := STATUS_FAIL
     else
         repeat iter from 0 to 9
-            handle := sd.createFileNew(@"TMPW.TXT")
+            handle := sd.createFileNew(@tmpWFile)
             workerNoteFailure(workerIdx, @"createFileNew TMPW.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+            if iter == 0
+                workerMeetsMain()
             if handle >= 0
                 opStatus := sd.writeHandle(handle, @verifyContent, strsize(@verifyContent))
                 workerNoteFailure(workerIdx, @"writeHandle TMPW.TXT", opStatus, strsize(@verifyContent))
                 opStatus := sd.closeFileHandle(handle)
                 workerNoteFailure(workerIdx, @"closeFileHandle TMPW.TXT", opStatus, sd.SUCCESS)
-                opStatus := sd.deleteFile(@"TMPW.TXT")
+                handle := sd.openFileRead(@absTmpW)
+                workerNoteFailure(workerIdx, @"openFileRead /CWDTEST2/TMPW.TXT (the file landed in CWDTEST2)", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+                if handle >= 0
+                    workerNoteFailure(workerIdx, @"closeFileHandle /CWDTEST2/TMPW.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
+                opStatus := sd.deleteFile(@tmpWFile)
                 workerNoteFailure(workerIdx, @"deleteFile TMPW.TXT", opStatus, sd.SUCCESS)
 
-        ' Verify still in CWDTEST2 by creating a file and checking
-        handle := sd.createFileNew(@verifyFile)
-        workerNoteFailure(workerIdx, @"createFileNew VERIFY.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+        ' Verify still in CWDTEST2 by creating this cog's marker file and checking
+        handle := sd.createFileNew(@verWFile)
+        workerNoteFailure(workerIdx, @"createFileNew VERW.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
         if handle >= 0
             opStatus := sd.writeHandle(handle, @verifyContent, strsize(@verifyContent))
-            workerNoteFailure(workerIdx, @"writeHandle VERIFY.TXT", opStatus, strsize(@verifyContent))
+            workerNoteFailure(workerIdx, @"writeHandle VERW.TXT", opStatus, strsize(@verifyContent))
             opStatus := sd.closeFileHandle(handle)
-            workerNoteFailure(workerIdx, @"closeFileHandle VERIFY.TXT", opStatus, sd.SUCCESS)
+            workerNoteFailure(workerIdx, @"closeFileHandle VERW.TXT", opStatus, sd.SUCCESS)
 
         ' Check that file is in CWDTEST2: walk to it from the root, so the open does not
         ' depend on the working directory this worker is meant to still be in
@@ -1050,13 +1497,11 @@ PRI workerTest4(workerIdx) | handle, iter, opStatus
         workerNoteFailure(workerIdx, @"changeDirectory root", opStatus, sd.SUCCESS)
         opStatus := sd.changeDirectory(@dirName2)
         workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2 (verify)", opStatus, sd.SUCCESS)
-        handle := sd.openFileRead(@verifyFile)
+        handle := sd.openFileRead(@verWFile)
         worker_result[workerIdx] := handle                  ' the caller prints this when the status is not PASS
         if handle >= 0
             opStatus := sd.closeFileHandle(handle)
-            workerNoteFailure(workerIdx, @"closeFileHandle VERIFY.TXT (read)", opStatus, sd.SUCCESS)
-            opStatus := sd.deleteFile(@verifyFile)
-            workerNoteFailure(workerIdx, @"deleteFile VERIFY.TXT", opStatus, sd.SUCCESS)
+            workerNoteFailure(workerIdx, @"closeFileHandle VERW.TXT (read)", opStatus, sd.SUCCESS)
         workerLeaveDirectory(workerIdx)
         if handle >= 0 and worker_errors[workerIdx] == 0
             worker_status[workerIdx] := STATUS_PASS
@@ -1064,26 +1509,47 @@ PRI workerTest4(workerIdx) | handle, iter, opStatus
             worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest5(workerIdx) | cdStatus
-    ' Worker for Test 5: cd to CWDTEST2, wait, then cd to root
+PRI workerTestRemount(workerIdx) | cdStatus, handle
+    ' Worker for the remount test: cd to CWDTEST2 and stay there, with no handle open, while the main cog
+    ' mounts the mounted volume and then unmounts and mounts it. After each the worker reads its own
+    ' working-directory sector and opens FILE_B.TXT by its bare name (found in CWDTEST2, not at the root);
+    ' after the remount it also opens CWDTEST2/FILE_B.TXT, which is found from the root.
+    '
+    ' @param workerIdx - Worker identifier
+    ' @local cdStatus - The change to CWDTEST2
+    ' @local handle - A file open
+
     cdStatus := sd.changeDirectory(@dirName2)
     workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
-    sync_barrier2 := 1    ' Signal cd complete
+    worker_dir_sec := sd.debugGetDirSec()
+    sync_barrier2 := 1
+    repeat until sync_barrier >= 2
 
-    ' Wait for main to release second barrier
-    repeat until sync_barrier == 2
+    handle := sd.openFileRead(@fileNameB)
+    worker_open_a := handle
+    if handle >= 0
+        workerNoteFailure(workerIdx, @"closeFileHandle FILE_B.TXT (after the mount)", sd.closeFileHandle(handle), sd.SUCCESS)
+    worker_sec_a := sd.debugGetDirSec()
+    sync_barrier2 := 2
+    repeat until sync_barrier >= 3
 
-    ' Reset to root
-    cdStatus := sd.changeDirectory(@rootPath)
-    workerNoteFailure(workerIdx, @"changeDirectory root", cdStatus, sd.SUCCESS)
+    handle := sd.openFileRead(@fileNameB)
+    worker_open_b := handle
+    if handle >= 0
+        workerNoteFailure(workerIdx, @"closeFileHandle FILE_B.TXT (after the remount)", sd.closeFileHandle(handle), sd.SUCCESS)
+    handle := sd.openFileRead(@relFileB)
+    worker_open_c := handle
+    if handle >= 0
+        workerNoteFailure(workerIdx, @"closeFileHandle CWDTEST2/FILE_B.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
+    worker_sec_b := sd.debugGetDirSec()
     if worker_errors[workerIdx] == 0
         worker_status[workerIdx] := STATUS_PASS
     else
         worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest6(workerIdx) | cdStatus
-    ' Worker for Test 6: change into the deep directory. The main cog stops this cog while the
+PRI workerStoppedChdir(workerIdx) | cdStatus
+    ' Worker for the stopped-caller directory test: change into the deep directory. The main cog stops this cog while the
     ' worker runs the change, so the lines after the call run only when the staging failed;
     ' they then report the call and leave the directory, as every worker does.
     cdStatus := sd.changeDirectory(@deepPath)
@@ -1093,8 +1559,8 @@ PRI workerTest6(workerIdx) | cdStatus
     worker_status[workerIdx] := STATUS_FAIL                 ' the call returned: this cog was not stopped inside it
 
 
-PRI workerTest7(workerIdx) | cdStatus
-    ' Worker for Test 7: change into CWDTEST2, record the working-directory sector there, and
+PRI workerStoppedCwd(workerIdx) | cdStatus
+    ' Worker for the released-directory test: change into CWDTEST2, record the working-directory sector there, and
     ' stop without leaving it: the directory is what the driver must release.
     cdStatus := sd.changeDirectory(@dirName2)
     worker_dir_sec := sd.debugGetDirSec()
@@ -1105,32 +1571,261 @@ PRI workerTest7(workerIdx) | cdStatus
         worker_status[workerIdx] := STATUS_FAIL
 
 
+PRI workerTestConsumers(workerIdx) | cdStatus
+    ' Worker for the consumers test: cd to CWDTEST2, publish its sector, then at the main cog's signal list
+    ' the directory by the empty name, move FILE_B.TXT into MOVED by its bare name, list again, and publish
+    ' what it got, when it began and ended, and the sector it ends in.
+    '
+    ' @param workerIdx - Worker identifier
+    ' @local cdStatus - The change to CWDTEST2
+
+    cdStatus := sd.changeDirectory(@dirName2)
+    workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
+    worker_dir_sec := sd.debugGetDirSec()
+    sync_barrier2 := 1
+    repeat until sync_barrier >= 2
+
+    cons_w_t0 := getct()
+    cons_w_list1 := listing(@emptyPath, @fileNameB, @fileNameA)
+    cons_w_move := sd.moveFile(@fileNameB, @movedName)
+    cons_w_list2 := listing(@emptyPath, @fileNameB, @movedName)
+    cons_w_mk := sd.newDirectory(@subBName)             ' a bare name: created in this cog's own directory
+    cons_w_idx := listByIndex(@subBName, @subAName)
+    cons_w_t1 := getct()
+    cons_w_sec := sd.debugGetDirSec()
+    workerNoteFailure(workerIdx, @"moveFile FILE_B.TXT to MOVED", cons_w_move, sd.SUCCESS)
+    workerLeaveDirectory(workerIdx)
+    if worker_errors[workerIdx] == 0
+        worker_status[workerIdx] := STATUS_PASS
+    else
+        worker_status[workerIdx] := STATUS_FAIL
+
+
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI buffersMatch(pBuf1, pBuf2, byteCount) : bMatch | idx
-    ' Compare two byte buffers
+PRI openStatus(value) : status
+    ' What a file open's result says, as a value to compare with 0: a failed open keeps its error
+    ' code, a result no open returned (a worker that never got that far) stays as it is, and a valid
+    ' handle collapses to 0, so the log names WHICH failure and a missing call cannot read as "opened".
     '
-    ' @param pBuf1 - Pointer to first buffer
-    ' @param pBuf2 - Pointer to second buffer
-    ' @param byteCount - Number of bytes to compare
-    ' @returns bMatch - TRUE if all bytes match, FALSE otherwise
+    ' @param value - An open's result
+    ' @returns status - 0 for a valid handle, else the value
 
-    bMatch := true
-    repeat idx from 0 to byteCount - 1
-        if BYTE[pBuf1][idx] <> BYTE[pBuf2][idx]
-            bMatch := false
+    status := 0
+    if value < 0 or value == NO_RESULT
+        status := value
+
+PRI rootChainLength() : length | status
+    ' The number of clusters in the root directory's chain, read raw (isp_rt_filemap): a directory only
+    ' grows, so the free sectors a run gives back differ by what the root took.
+    '
+    ' @returns length - Clusters in the chain, or -1 when the raw reads could not tell
+    ' @local status - The reads' status
+
+    length := -1
+    if map.loadVolume() == sd.SUCCESS
+        length, _, status := map.chainWalk(map.rootCluster(), 0, 0)
+        if status <> sd.SUCCESS
+            length := -1
+
+PRI scrubDirectory(pDirPath) : nRemoved | dirHandle, pEntry, idx, nameLen, bFound, status
+    ' Remove every entry of a directory this suite makes, by name, so a leftover of an earlier run
+    ' does not leave the directory refusing its own delete. An entry is found by listing, copied, the
+    ' listing closed, and deleted by path; an entry that is itself a directory with contents is refused
+    ' by the driver and printed. Bounded, so a delete that does not take cannot loop forever.
+    '
+    ' @param pDirPath - The directory's absolute path
+    ' @returns nRemoved - Entries it deleted
+    ' @local dirHandle - The listing's handle
+    ' @local pEntry - The entry pointer readDirectoryHandle() returned
+    ' @local idx - Rounds made
+    ' @local nameLen - The entry's name length
+    ' @local bFound - An entry other than "." and ".." was found
+    ' @local status - deleteFile()'s
+
+    repeat idx from 1 to 32
+        bFound := false
+        dirHandle := sd.openDirectory(pDirPath)
+        if dirHandle < 0
             quit
+        repeat 64
+            pEntry := sd.readDirectoryHandle(dirHandle)
+            if pEntry == 0
+                quit
+            if strcomp(sd.fileName(), @".") or strcomp(sd.fileName(), @"..")
+                next
+            nameLen := strsize(sd.fileName()) <# 15
+            bytemove(@scrub_name, sd.fileName(), nameLen)
+            BYTE[@scrub_name][nameLen] := 0
+            bFound := true
+            quit
+        sd.closeDirectoryHandle(dirHandle)
+        ifnot bFound
+            quit
+        bytemove(@scrub_path, pDirPath, strsize(pDirPath))
+        BYTE[@scrub_path][strsize(pDirPath)] := "/"
+        bytemove(@scrub_path + strsize(pDirPath) + 1, @scrub_name, nameLen + 1)
+        status := sd.deleteFile(@scrub_path)
+        if status <> sd.SUCCESS
+            utils.noteValues2(@"  cleanup: deleteFile(%s) of a stray entry returned %d", @scrub_path, status)
+            quit
+        nRemoved++
+        scrub_removed++
+        utils.noteValue(@"  cleanup: removed a stray entry %s", @scrub_path)
 
+PRI workerSecDiffers(otherSec) : bOk
+    ' The worker published a working-directory sector, and it is not otherSec. A worker that never
+    ' got as far as publishing leaves the sentinel, which is not a sector and does not pass.
+    '
+    ' @param otherSec - The sector it must differ from
+    ' @returns bOk - TRUE when worker_dir_sec is a published sector other than otherSec
+
+    bOk := (worker_dir_sec <> NO_RESULT) AND (worker_dir_sec <> otherSec)
+
+PRI workerSpansOverlap(mainT0, mainT1, bMainMet) : bOk
+    ' The main cog's span of work and the worker's (worker_t0 to worker_t1) share an instant:
+    ' each began before the other ended. Both cogs met mid work (each saw the other's flag, raised
+    ' after its own start and before its own end), so the overlap holds whatever either cog's speed;
+    ' the signed differences confirm it, the counter's wrap handled.
+    '
+    ' @param mainT0 - GETCT() when the main cog's work began
+    ' @param mainT1 - GETCT() when it ended
+    ' @param bMainMet - The main cog saw the worker's flag
+    ' @returns bOk - TRUE when both met, the worker recorded its end, and the spans overlap
+
+    bOk := bMainMet AND worker_met_main AND (worker_t1 <> 0) AND ((mainT0 - worker_t1) < 0) AND ((worker_t0 - mainT1) < 0)
+
+PRI enterDirectory(pDir) : bOk
+    ' Put this cog's working directory at the root and then in pDir, and say whether both changes
+    ' succeeded.
+    '
+    ' @param pDir - A directory in the root, or 0 for the root alone
+    ' @returns bOk - TRUE when every change returned SUCCESS
+
+    bOk := (sd.changeDirectory(@rootPath) == sd.SUCCESS)
+    if pDir <> 0
+        bOk := (sd.changeDirectory(pDir) == sd.SUCCESS) AND bOk
+
+PRI mainProbe() : bOk | handleA, handleB
+    ' This cog's directory holds FILE_A.TXT and does not hold FILE_B.TXT: the two-sided probe of whose
+    ' directory this is.
+    '
+    ' @returns bOk - TRUE when FILE_A.TXT opens and FILE_B.TXT is not found
+    ' @local handleA - FILE_A.TXT's open
+    ' @local handleB - FILE_B.TXT's open
+
+    handleA := sd.openFileRead(@fileNameA)
+    handleB := sd.openFileRead(@fileNameB)
+    bOk := (handleA >= 0) AND (handleB == sd.E_FILE_NOT_FOUND)
+    closeH(handleA)
+    closeH(handleB)
+
+PRI listByIndex(pName1, pName2) : flags | idx, pEntry
+    ' List this cog's own directory with readDirectory(index) and say which of two names it held and
+    ' how many entries it returned.
+    '
+    ' @param pName1 - A name to look for
+    ' @param pName2 - Another
+    ' @returns flags - Bit 0 set when pName1 was listed, bit 1 when pName2 was, the entry count from bit 8
+    ' @local idx - The index
+    ' @local pEntry - The entry pointer readDirectory() returned
+
+    flags := 0
+    repeat idx from 0 to 63
+        pEntry := sd.readDirectory(idx)
+        if pEntry == 0
+            quit
+        if strcomp(sd.fileName(), pName1)
+            flags |= 1
+        if strcomp(sd.fileName(), pName2)
+            flags |= 2
+        flags += 256
+
+PRI listing(pPath, pName1, pName2) : flags | dirHandle, pEntry, count
+    ' List a directory of this cog by the path given and say which of two names it held.
+    '
+    ' @param pPath - The directory to open ("." or "" is this cog's own directory)
+    ' @param pName1 - A name to look for
+    ' @param pName2 - Another
+    ' @returns flags - Bit 0 set when pName1 was listed, bit 1 when pName2 was, -1 when the directory did not open
+    ' @local dirHandle - The directory handle
+    ' @local pEntry - The entry pointer readDirectoryHandle() returned
+    ' @local count - Entries read, bounded so a listing that never ends cannot hang the cog
+
+    flags := 0
+    dirHandle := sd.openDirectory(pPath)
+    if dirHandle < 0
+        return -1
+    repeat while count < 64
+        pEntry := sd.readDirectoryHandle(dirHandle)
+        if pEntry == 0
+            quit
+        count++
+        if strcomp(sd.fileName(), pName1)
+            flags |= 1
+        if strcomp(sd.fileName(), pName2)
+            flags |= 2
+    sd.closeDirectoryHandle(dirHandle)
 
 PRI resetWorker()
-    ' Reset worker status for next test
+    ' Reset worker status for next test, after a worker the last test gave up on has ended
+    settleStale()
     worker_status[0] := STATUS_RUNNING
-    worker_result[0] := 0
+    worker_result[0] := NO_RESULT
     worker_errors[0] := 0
     worker_fail_op[0] := 0
     worker_fail_status[0] := 0
+    worker_ready := 0
+    worker_read_count := NO_RESULT
+    worker_dir_sec := NO_RESULT
+    worker_t0 := 0
+    worker_t1 := 0
+    mid_worker := 0
+    mid_main := 0
+    worker_met_main := FALSE
+
+PRI workerMeetsMain() | t0
+    ' The worker, inside its work: raise its flag, then wait (bounded) for the main cog's.
+    '
+    ' @local t0 - GETCT() when the wait began
+
+    mid_worker := 1
+    t0 := getct()
+    repeat until mid_main <> 0
+        if (getct() - t0) >= clkfreq / 1000 * MID_WAIT_MS
+            quit
+    worker_met_main := mid_main <> 0
+
+PRI mainMeetsWorker() : bMet | t0
+    ' The main cog, inside its work: raise its flag, then wait (bounded) for the worker's. It stops
+    ' waiting early for a worker that has finished without raising it.
+    '
+    ' @returns bMet - TRUE when the worker's flag was seen
+    ' @local t0 - GETCT() when the wait began
+
+    mid_main := 1
+    t0 := getct()
+    repeat until mid_worker <> 0
+        if (getct() - t0) >= clkfreq / 1000 * MID_WAIT_MS
+            quit
+        if worker_status[0] <> STATUS_RUNNING
+            quit
+    bMet := mid_worker <> 0
+
+PRI settleStale() | t0
+    ' A worker a wait gave up on is still running and may still write its status and results. It is waited
+    ' for, bounded, before the next test resets them, so what it writes lands in the test it belongs to.
+    '
+    ' @local t0 - GETCT() when the wait began
+
+    if stale_cog >= 0
+        t0 := getct()
+        repeat while cogchk(stale_cog)
+            if (getct() - t0) >= clkfreq / 1000 * STALE_WAIT_MS
+                quit
+        stale_cog := -1
 
 PRI workerNoteFailure(workerIdx, pOpName, gotValue, expectedValue)
     ' Worker-side check of one operation: when it did not return the expected value, count
@@ -1167,6 +1862,30 @@ PRI showWorkerFailure()
     if worker_errors[0] <> 0
         debug("  worker cog: ", udec_(worker_errors[0]), " failed operation(s), the first was ", zstr_(worker_fail_op[0]), " returning ", sdec_(worker_fail_status[0]))
 
+PRI closeH(handle) | status
+    ' Close a handle the test is finished with, and count the close when it did not succeed (the
+    ' cleanup test judges the count). A negative value is the status of an open that failed: nothing to close.
+    '
+    ' @param handle - A handle, or the negative status of an open that failed
+    ' @local status - closeFileHandle()'s
+
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+        if status <> sd.SUCCESS
+            housekeeping_failures++
+            utils.noteValues2(@"  closeFileHandle(%d) returned %d", handle, status)
+
+PRI removeFile(pPath) | status
+    ' Delete a file a test made, and count the delete when it failed for any reason but the file not
+    ' being there (the cleanup test judges the count).
+    '
+    ' @param pPath - The file's path
+    ' @local status - deleteFile()'s
+
+    status := sd.deleteFile(pPath)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        housekeeping_failures++
+        utils.noteValues2(@"  deleteFile(%s) returned %d", pPath, status)
 
 PRI launchWorker0()
     ' Launch the single worker cog, converting a launch failure into loud named
@@ -1180,16 +1899,51 @@ PRI launchWorker0()
     else
         worker_status[0] := STATUS_FAIL
 
-PRI waitBarrier2()
-    ' Bounded wait for the worker's mid-test barrier. A worker that never
-    ' reaches it (launch failed, worker died mid-step) makes this return after
-    ' ~3s instead of hanging the suite; the caller's worker-status checks then
-    ' fail by name, and waitForWorkers()/stopWorkerCogs() reap the cog.
+PRI waitWorkerReady() : bOk | deadline
+    ' Wait, bounded, until the worker has changed to the root and reached its first barrier.
+    '
+    ' @returns bOk - TRUE when it did
+    ' @local deadline - GETMS() value after which the wait gives up
+
+    deadline := GETMS() + STAGE_TIMEOUT_MS
+    repeat until worker_ready <> 0 or GETMS() - deadline > 0
+    bOk := worker_ready <> 0
+
+PRI waitBarrier2() : bOk
+    ' Bounded wait for the worker's mid-test barrier. A worker that never reaches it (launch failed,
+    ' worker died mid-step) makes this return FALSE after ~3s, with one line, instead of hanging the
+    ' suite; the caller's staging check then fails by name, and waitForWorkers()/stopWorkerCogs() reap
+    ' the cog.
+    '
+    ' @returns bOk - TRUE when the worker reached it
+
+    bOk := waitBarrier2At(1)
+
+PRI waitBarrier2At(value) : bOk
+    ' As waitBarrier2(), for the barrier's value: the worker sets sync_barrier2 to it at each stage.
+    '
+    ' @param value - The value sync_barrier2 must reach
+    ' @returns bOk - TRUE when it did
 
     repeat BARRIER_TIMEOUT_POLLS
-        if sync_barrier2 <> 0
-            return
+        if sync_barrier2 >= value
+            return true
         waitms(1)
+    utils.noteValue(@"  *** the worker never reached its mid-test barrier %u (3 s) ***", value)
+    bOk := false
+
+PRI waitStepDone(stepNo) : bOk | t0
+    ' Wait, bounded, until the worker has taken the step.
+    '
+    ' @param stepNo - The step
+    ' @returns bOk - TRUE when it had
+    ' @local t0 - GETCT() when the wait began
+
+    t0 := getct()
+    repeat until step_done > stepNo
+        if (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
+            return false
+    bOk := true
 
 PRI waitForWorkers()
     ' Wait for all worker cogs to complete.
@@ -1207,17 +1961,20 @@ PRI waitForWorkers()
 
     utils.note(@"  *** waitForWorkers TIMEOUT (30s): worker cog still in a driver call ***")
 
-    ' *** WHY THIS NO LONGER STOPS THE COG. ***
+    ' *** WHY THIS DOES NOT STOP THE COG. ***
     ' A worker still inside a driver call is never fed to cogstop here. Its own result would
     ' be lost with it, and stopping it would leave behind what the driver cannot give back for
     ' it: the handles it opened stay open until the next unmount, and work of several calls
-    ' (a write and then its close) stops part-way. It is left to finish on its own, which it
-    ' always does: every wait under the driver's worker is bounded.
+    ' (a write and then its close) stops part-way. It is left to finish on its own: it finishes
+    ' when the driver's worker answers it. The driver bounds its card waits, but this cog's wait
+    ' for that answer has no bound of its own.
     worker_status[0] := STATUS_FAIL
     debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running")
     ' A later launch onto this cog is refused as a consequence of this timeout, not scored
     ' again as a new finding.
     utils.noteLeftRunning(launched_cogs[0])
+    ' Remember it, so the next test waits for it to end before it resets the worker's slots
+    stale_cog := launched_cogs[0]
     ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs() below from
     ' ever reaching a cogstop() on it too.
     launched_cogs[0] := -1
@@ -1237,7 +1994,7 @@ PRI stopWorkerCogs()
 
 PRI createTestDirectories() : bOk
     ' Create test directories and seed files on the card.
-    ' Creates /CWDTEST1/FILE_A.TXT and /CWDTEST2/FILE_B.TXT
+    ' Creates /CWDTEST1/FILE_A.TXT, /CWDTEST2/FILE_B.TXT, /CWDTEST2/MOVED and the deep chain
     '
     ' @returns bOk - TRUE only when both directories and both seed files landed
     '
@@ -1247,19 +2004,51 @@ PRI createTestDirectories() : bOk
 
     utils.note(@"  Creating test directories...")
 
-    ' Clean up any leftovers from a previous failed run
-    cleanupTestDirectories()
-
     ' Attempt both seeds even if the first fails, so the debug log names every
     ' failing fixture (safe: seedDirWithFile leaves CWD at root on every exit).
     bOk := seedDirWithFile(@dirName1, @fileNameA, @contentA)
     bOk := seedDirWithFile(@dirName2, @fileNameB, @contentB) and bOk
+    bOk := seedMovedDir() and bOk
     bOk := seedDeepChain() and bOk
+    bOk := seedPlacementIsProven() and bOk
     if bOk
         debug("  Test directories created")
 
+PRI seedMovedDir() : bOk
+    ' Create CWDTEST2/MOVED, the directory the consumers test moves a file into, by a path from the
+    ' root so the working directory (the root) is not moved.
+    '
+    ' @returns bOk - TRUE when it was created
+
+    bOk := (sd.newDirectory(@movedPath) == sd.SUCCESS)
+    ifnot bOk
+        debug("    FAILED to create dir ", zstr_(@movedPath), " error=", sdec_(sd.error()))
+
+PRI seedPlacementIsProven() : bOk | handleA, handleB, handleRootA, handleRootB
+    ' The seeds are where the tests assume: from the root, FILE_A.TXT and FILE_B.TXT are not found by
+    ' bare name and each opens through its own directory. Every later probe tells the directories apart
+    ' by these two files.
+    '
+    ' @returns bOk - TRUE when both are where they should be and nowhere else
+    ' @local handleA - CWDTEST1/FILE_A.TXT
+    ' @local handleB - CWDTEST2/FILE_B.TXT
+    ' @local handleRootA - FILE_A.TXT from the root
+    ' @local handleRootB - FILE_B.TXT from the root
+
+    handleRootA := sd.openFileRead(@fileNameA)
+    handleRootB := sd.openFileRead(@fileNameB)
+    handleA := sd.openFileRead(@relFileA)
+    handleB := sd.openFileRead(@relFileB)
+    bOk := (handleRootA == sd.E_FILE_NOT_FOUND) AND (handleRootB == sd.E_FILE_NOT_FOUND) AND (handleA >= 0) AND (handleB >= 0)
+    closeH(handleRootA)
+    closeH(handleRootB)
+    closeH(handleA)
+    closeH(handleB)
+    ifnot bOk
+        debug("    FAILED: a seed file is not where the tests expect it")
+
 PRI seedDeepChain() : bOk | idx, pDir
-    ' Create /CWDDEEP/L1/L2/L3/L4 for test 6, each directory by a path from the root, so the
+    ' Create /CWDDEEP/L1/L2/L3/L4 for the stopped-caller test, each directory by a path from the root, so the
     ' working directory (the root) is not moved.
     '
     ' @returns bOk - TRUE only when all five directories were created
@@ -1292,6 +2081,7 @@ PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, contentLen
         return
     if sd.changeDirectory(pDir) < 0
         debug("    FAILED to enter dir ", zstr_(pDir))
+        sd.changeDirectory(@rootPath)
         return
     handle := sd.createFileNew(pFile)
     if handle < 0
@@ -1302,44 +2092,62 @@ PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, contentLen
     bOk := (sd.writeHandle(handle, pContent, contentLen) == contentLen)
     if sd.closeFileHandle(handle) < 0
         bOk := false
-    sd.changeDirectory(@rootPath)
+    if sd.changeDirectory(@rootPath) <> sd.SUCCESS
+        bOk := false
     if bOk
         debug("    Created ", zstr_(pDir), "/", zstr_(pFile))
     else
         debug("    FAILED to write ", zstr_(pFile))
 
 
-PRI cleanupTestDirectories()
-    ' Remove all test files and directories.
-    ' Tolerates missing files/dirs (deleteFile returns error but doesn't crash).
+PRI cleanupTestDirectories() : bOk
+    ' Remove every file and directory the suite can leave, each by its absolute path or, for the deep chain
+    ' and the stopped-caller file, from a root this cog is checked to be in. A name that is not there is
+    ' not a failure; any other refusal is, and is printed.
+    '
+    ' @returns bOk - TRUE when every deletion succeeded or found nothing to delete
 
-    ' Clean files from CWDTEST1
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
-    sd.deleteFile(@fileNameA)
-    sd.deleteFile(@cogFile0)
-    sd.deleteFile(@verifyFile)
-    sd.deleteFile(@"TMPM.TXT")
+    bOk := (sd.changeDirectory(@rootPath) == sd.SUCCESS)
+    bOk := cleanOne(@absFileA) AND bOk
+    bOk := cleanOne(@absFileA2) AND bOk
+    bOk := cleanOne(@absCog0) AND bOk
+    bOk := cleanOne(@absVerM) AND bOk
+    bOk := cleanOne(@absTmpM) AND bOk
+    bOk := cleanOne(@absFileB) AND bOk
+    bOk := cleanOne(@absCog1) AND bOk
+    bOk := cleanOne(@absVerW) AND bOk
+    bOk := cleanOne(@absTmpW) AND bOk
+    bOk := cleanOne(@absMovedFileB) AND bOk
+    bOk := cleanOne(@absSubA) AND bOk
+    bOk := cleanOne(@absSubB) AND bOk
+    ' What the lists above did not name and the directories still hold is removed, not left to refuse
+    ' the directory's own delete (and the next run's pre-clean); the cleanup test counts it
+    scrubDirectory(@absMoved)
+    scrubDirectory(@absDir1)
+    scrubDirectory(@absDir2)
+    scrubDirectory(@heldPath)
+    bOk := cleanOne(@absMoved) AND bOk
+    bOk := cleanOne(@absDir1) AND bOk
+    bOk := cleanOne(@absDir2) AND bOk
+    bOk := cleanOne(@heldPath) AND bOk
+    bOk := cleanOne(@t6File) AND bOk
+    bOk := cleanOne(@deepDir4) AND bOk
+    bOk := cleanOne(@deepDir3) AND bOk
+    bOk := cleanOne(@deepDir2) AND bOk
+    bOk := cleanOne(@deepDir1) AND bOk
+    bOk := cleanOne(@deepDir0) AND bOk
 
-    ' Clean files from CWDTEST2
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName2)
-    sd.deleteFile(@fileNameB)
-    sd.deleteFile(@cogFile1)
-    sd.deleteFile(@verifyFile)
-    sd.deleteFile(@"TMPW.TXT")
+PRI cleanOne(pPath) : bOk | status
+    ' Delete one file or directory. A name that is not there is fine; any other refusal is printed.
+    '
+    ' @param pPath - Its path
+    ' @returns bOk - TRUE when it was deleted or was not there
+    ' @local status - deleteFile()'s
 
-    ' Return to root and delete directories, the deep chain from its bottom up
-    sd.changeDirectory(@rootPath)
-    sd.deleteFile(@dirName1)
-    sd.deleteFile(@dirName2)
-    sd.deleteFile(@deepDir4)
-    sd.deleteFile(@deepDir3)
-    sd.deleteFile(@deepDir2)
-    sd.deleteFile(@deepDir1)
-    sd.deleteFile(@deepDir0)
-
-    debug("  Test directories cleaned up")
+    status := sd.deleteFile(pPath)
+    bOk := status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND
+    ifnot bOk
+        utils.noteValues2(@"  cleanup: deleteFile(%s) returned %d", pPath, status)
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' A STOPPED CALLER'S REQUEST
@@ -1354,16 +2162,16 @@ PRI runStoppedCallerTests() : bOk
 
     sd.changeDirectory(@rootPath)
     ifnot noQueue(@"A caller stopped while queued: its command is not run, and its slot is answered once")
-        t06_StoppedCallerNotRun()
+        runStoppedQueuedCaller()
     ifnot endCallerTest()
         return false
-    t30_DeathInsideAppend()
+    runDeathInsideAppend()
     ifnot endCallerTest()
         return false
-    t30b_DeathInAppendAcrossStop()
+    runDeathAcrossStop()
     bOk := endCallerTest()
 
-PRI t06_StoppedCallerNotRun() | stoppedCog, answers, bExists
+PRI runStoppedQueuedCaller() | stoppedCog, answers, bExists, bStaged
 ' V posts deleteFile("T6.TXT") behind H0's hold and is stopped while queued. When the worker
 ' reaches V's entry it finds V stopped: it answers the slot once, without running the command,
 ' and releases V's state. The file still exists and debugAnswerCount(V) is exactly 1. Fails if
@@ -1377,18 +2185,19 @@ PRI t06_StoppedCallerNotRun() | stoppedCog, answers, bExists
     stoppedCog := act_cog[1]
     sd.testFlagsClear()
     post(0, ACT_HOLD, CALLER_HOLD_MS)
-    waitDone(0, WAIT_CALL_MS)
-    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    bStaged := waitDone(0, WAIT_CALL_MS)
+    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
     post(1, ACT_DELETE, @t6File)
-    waitQueued(stoppedCog, WAIT_QUEUE_MS)
+    bStaged := bStaged AND waitQueued(stoppedCog, WAIT_QUEUE_MS)
+    ifnot utils.requireSetup(bStaged, @"SETUP: H0's hold in service and V's delete queued behind it before V is stopped")
+        return
     cogstop(stoppedCog)
     act_cog[1] := -1
     post(0, ACT_COLLECT, 0)                             ' returns once the hold is over
     waitDone(0, WAIT_CALL_MS)
-    pauseMs(5)                                          ' the worker has reached V's entry
+    bExists := fileExists(@t6File)                      ' this call was queued behind V's entry, so the worker has dealt with it when this returns
     answers := sd.debugAnswerCount(stoppedCog)
-    bExists := fileExists(@t6File)
-    sd.deleteFile(@t6File)
+    removeFile(@t6File)
     utils.startTest(@"A caller stopped while queued: its command is not run, and its slot is answered once")
     utils.setCheckCountPerTest(3)
     utils.evaluateSubValue(act_result[0], @"H0's getResult()", sd.SUCCESS)
@@ -1396,7 +2205,7 @@ PRI t06_StoppedCallerNotRun() | stoppedCog, answers, bExists
     utils.evaluateSubValue(answers, @"answers the worker published for the stopped caller", 1)
     utils.showSubTestResults()
 
-PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult, tRetry
+PRI runDeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult, tRetry
 ' V stops itself inside its append, between its cog_req write and its tail write, holding the
 ' queue lock (testAppendDie): its slot is in flight with no queue entry. The idle orphan check
 ' is held off until a new program has started on V's id, then allowed again. The orphan check
@@ -1434,8 +2243,8 @@ PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult, tRetry
     utils.evaluateSubValue(replyResult, @"the new program's first call", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
-PRI t30b_DeathInAppendAcrossStop() | appenderCog, bDied, stopResult, mountResult, replyResult
-' As T30, but the idle orphan check stays off throughout: the suite's stop() runs while V's
+PRI runDeathAcrossStop() | appenderCog, bDied, bInFlight, stopResult, mountResult, replyResult
+' As the test before it, but the idle orphan check stays off throughout: the suite's stop() runs while V's
 ' slot is in flight, a new program starts on V's id, and the driver is mounted again. The
 ' check CMD_STOP makes at its close answers V's slot, so the new program's first call is
 ' served. Fails if the close's orphan check is skipped: the slot stays in flight into the new
@@ -1448,6 +2257,7 @@ PRI t30b_DeathInAppendAcrossStop() | appenderCog, bDied, stopResult, mountResult
     post(0, ACT_TELL, 0)
     bDied := waitCogStopped(appenderCog, WAIT_QUEUE_MS)
     act_cog[0] := -1
+    bInFlight, _, _ := sd.debugCogSlotState(appenderCog)    ' read before the stop(): V's slot is what the stop's close must answer
     stopResult := sd.stop()
     startActor(0, appenderCog)
     mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1456,8 +2266,9 @@ PRI t30b_DeathInAppendAcrossStop() | appenderCog, bDied, stopResult, mountResult
     replyResult := act_result[0]
     sd.testOrphanCheckOff(0)
     utils.startTest(@"A slot left in flight by a caller that stopped inside its append is answered by the stop's close")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bDied, @"STAGING: V stopped itself inside its append", true)
+    utils.evaluateSubBool(bInFlight, @"STAGING: V's slot was in flight when stop() ran", true)
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
     utils.evaluateSubValue(mountResult, @"mount()", sd.SUCCESS)
     utils.evaluateSubValue(replyResult, @"the new program's first call in the new session", sd.E_INVALID_HANDLE)
@@ -1470,11 +2281,11 @@ PRI runHeldDirectoryTest() : bOk
 ' @returns bOk - FALSE when a mount after the test failed (a scored setup failure)
 
     sd.changeDirectory(@rootPath)
-    t_DeleteOfAnotherCogsDirectory()
-    sd.deleteFile(@heldPath)                            ' a no-op once the test deleted it
+    runDeleteOfAnotherCogsDir()
+    removeFile(@heldPath)                               ' a no-op once the test deleted it
     bOk := endCallerTest()
 
-PRI t_DeleteOfAnotherCogsDirectory() | bMade, cdStatus, refused, bKept, freed, bGone
+PRI runDeleteOfAnotherCogsDir() | bMade, cdStatus, refused, bKept, freed, bGone
 ' Caller B changes into the empty directory /CWDHELD and stays running. This cog's deleteFile()
 ' of /CWDHELD returns E_FILE_OPEN, and the directory is still on the card (an opened directory
 ' handle finds it). Once B has stopped, the same delete returns SUCCESS (a stopped cog's working
@@ -1516,6 +2327,84 @@ PRI t_DeleteOfAnotherCogsDirectory() | bMade, cdStatus, refused, bKept, freed, b
     utils.evaluateSubBool(bGone, @"/CWDHELD is gone", true)
     utils.showSubTestResults()
 
+PRI runManyCogsTest() : bOk | idx, bCd, bDistinct, bSame, bStable, jdx, mainSec, bMainCd
+' Six cogs, each in its own directory, the actors moving FIRST and the main cog after them (the
+' reverse of the two-cog tests), on cogs 3 to 7. Each actor changes from the root into a directory of
+' its own and reads its sector; main then changes into CWDTEST1; each actor reads its sector again. The
+' six sectors are pairwise different, each actor's sector is unchanged by the others' moves, and each
+' equals the sector this cog reads on entering the same directory itself.
+'
+' @returns bOk - FALSE when a mount after the test failed (a scored setup failure)
+' @local idx - An actor
+' @local bCd - Every change of directory returned SUCCESS
+' @local bDistinct - The six sectors are pairwise different
+' @local bSame - Each actor's sector is the one this cog reads in the same directory
+' @local bStable - Each actor's sector is unchanged after the main cog's moves
+' @local jdx - A second actor index
+' @local mainSec - This cog's sector in CWDTEST1
+' @local bMainCd - This cog's changes succeeded
+
+    longfill(@many_sec, NO_RESULT, ACTOR_COUNT * 3)
+    sd.changeDirectory(@rootPath)
+    ifnot startActors(ACTOR_COUNT)
+        return endCallerTest()
+    bCd := true
+    repeat idx from 0 to ACTOR_COUNT - 1
+        post(idx, ACT_CHDIR, manyPath(idx))
+        ifnot waitDone(idx, WAIT_CALL_MS)
+            bCd := false
+        elseif act_result[idx] <> sd.SUCCESS
+            bCd := false
+    repeat idx from 0 to ACTOR_COUNT - 1
+        post(idx, ACT_DIRSEC, 0)
+        waitDone(idx, WAIT_CALL_MS)
+        many_sec[idx] := act_result[idx]
+
+    bMainCd := enterDirectory(@dirName1)
+    mainSec := sd.debugGetDirSec()
+
+    repeat idx from 0 to ACTOR_COUNT - 1
+        post(idx, ACT_DIRSEC, 0)
+        waitDone(idx, WAIT_CALL_MS)
+        many_sec[ACTOR_COUNT + idx] := act_result[idx]
+
+    bSame := true
+    repeat idx from 0 to ACTOR_COUNT - 1
+        bMainCd := enterDirectory(manyPath(idx)) AND bMainCd
+        many_sec[2 * ACTOR_COUNT + idx] := sd.debugGetDirSec()
+        if many_sec[2 * ACTOR_COUNT + idx] <> many_sec[idx]
+            bSame := false
+    sd.changeDirectory(@rootPath)
+
+    bStable := true
+    bDistinct := true
+    repeat idx from 0 to ACTOR_COUNT - 1
+        if many_sec[ACTOR_COUNT + idx] <> many_sec[idx]
+            bStable := false
+        if many_sec[idx] == mainSec
+            bDistinct := false
+        if idx < ACTOR_COUNT - 1                        ' from idx + 1 to ACTOR_COUNT - 1 counts DOWN when idx is the last
+            repeat jdx from idx + 1 to ACTOR_COUNT - 1
+                if many_sec[idx] == many_sec[jdx]
+                    bDistinct := false
+
+    utils.startTest(@"Six cogs, each in its own directory: no cog's directory is moved by another's, and each is the directory it entered")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bCd AND bMainCd, @"every cog's changes of directory returned SUCCESS", true)
+    utils.evaluateSubBool(bDistinct, @"the six working-directory sectors are pairwise different", true)
+    utils.evaluateSubBool(bStable, @"each actor's sector is unchanged after the main cog moved", true)
+    utils.evaluateSubBool(bSame, @"each actor's sector is the sector this cog reads on entering the same directory", true)
+    utils.showSubTestResults()
+    bOk := endCallerTest()
+
+PRI manyPath(idx) : pPath
+' The directory the many-cogs test sends actor idx to, as a path from the root.
+'
+' @param idx - The actor, 0 to ACTOR_COUNT - 1
+' @returns pPath - Its path
+
+    pPath := lookupz(idx : @dirName2, @deepDir0, @deepDir1, @deepDir2, @deepDir3)
+
 PRI directoryOpens(pPath) : bOpens | dirHandle
 ' TRUE when pPath opens as a directory. The handle is closed again: an open one would refuse a delete.
 
@@ -1540,10 +2429,10 @@ PRI fileExists(pPath) : bExists | openHandle
 
     openHandle := sd.openFileRead(pPath)
     if openHandle >= 0
-        sd.closeFileHandle(openHandle)
+        closeH(openHandle)
         bExists := true
 
-' ---- The stopped-caller group's callers ----
+' ---- The multi-cog groups' callers ----
 
 PRI actor(idx) | cmd
 ' A helper caller. It waits for an action in its slot, makes the driver call and records the
@@ -1565,7 +2454,11 @@ PRI actor(idx) | cmd
             ACT_COLLECT:    act_result[idx] := sd.getResult()
             ACT_TELL:       act_result[idx] := sd.tellHandle(BAD_HANDLE)
             ACT_DELETE:     act_result[idx] := sd.deleteFile(act_p0[idx])
-            ACT_CHDIR:      act_result[idx] := sd.changeDirectory(act_p0[idx])
+            ACT_CHDIR:
+                act_result[idx] := sd.changeDirectory(@rootPath)
+                if act_result[idx] == sd.SUCCESS
+                    act_result[idx] := sd.changeDirectory(act_p0[idx])
+            ACT_DIRSEC:     act_result[idx] := sd.debugGetDirSec()
             other:         act_result[idx] := NO_RESULT
         act_seq[idx]++
 
@@ -1589,7 +2482,7 @@ PRI startActors(callerCount) : bOk | idx
     repeat idx from 0 to callerCount - 1
         ifnot startActor(idx, ACTOR_FIRST_COG + idx)
             bOk := false
-    utils.requireSetup(bOk, @"SETUP: every caller cog of the stopped-caller test started")
+    utils.requireSetup(bOk, @"SETUP: every caller cog of the multi-cog test started")
 
 PRI post(idx, cmd, p0)
 ' Post an action to caller idx.
@@ -1637,7 +2530,7 @@ PRI endCallerTest() : bOk | idx, cog, wkCog
             act_cog[idx] := -1
     stopLeftoverCallers()
     sd.stop()
-    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the stopped-caller test")
+    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the multi-cog test")
 
 PRI stopLeftoverCallers() | cog, wkCog
 ' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still
@@ -1648,7 +2541,7 @@ PRI stopLeftoverCallers() | cog, wkCog
     repeat cog from ACTOR_FIRST_COG to ACTOR_FIRST_COG + ACTOR_COUNT - 1
         if cog <> wkCog and cogchk(cog)
             cogstop(cog)
-            utils.requireSetup(false, @"A caller cog was still running when its stopped-caller test ended")
+            utils.requireSetup(false, @"A caller cog was still running when its multi-cog test ended")
             utils.noteValue(@"   cog %u was left running and has been stopped", cog)
 
 PRI inRing(cog) : bIn | entryCount, idx

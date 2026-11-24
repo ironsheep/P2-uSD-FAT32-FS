@@ -8,7 +8,42 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 5 OCT 2026
+''   Updated.... 24 NOV 2026
+''
+'' =================================================================================================
+''
+'' Two cogs call the driver at once: the suite cog and one worker cog. The fixtures are sized from
+'' the volume's cluster size: the file the readers read spans two clusters, and the file the writer
+'' grows crosses a cluster boundary, so the chain steps and the FAT cache are used while both cogs
+'' work. The writer's file is made to hold a cluster less BOUNDARY_CHUNK (15) chunks before the
+'' writer starts, so with a cluster of 1 KB or more the writer's chunk 15 (the 16th, of its 50)
+'' is the first of the second cluster; a 512-byte cluster is crossed at chunk 8 and again every
+'' 8 chunks. Every byte read or written is this run's nonce pattern at its
+'' position in the file, with the file's 64 KB block number folded into the position, so a stale
+'' sector, a sector served for another position, or a handle crossed between two cogs reads as a
+'' mismatch at every cluster size, and no two sectors of a fixture hold the same bytes. The reads
+'' alternate between a whole sector and a stretch inside one.
+''
+'' The cogs overlap by construction: the suite cog keeps issuing its operations until the worker
+'' has finished (at least its own minimum, and no longer than the worker's timeout), so both cogs
+'' are live for the worker's whole run, whatever their speeds. What each test then scores is that
+'' the driver served the suite cog's operations in both halves of the worker's run, at least one
+'' in each: the worker publishes how many operations it has finished, and the suite cog counts the
+'' operations it began while that number was past 0 and short of the total, separately for the
+'' first half and the second. The reader test also scores at least one read begun after the writer
+'' had finished the chunk that crosses the cluster boundary. No bar depends on a speed.
+''
+'' THE WRITE GATE. tools/run_regression.sh reads the card's identity with a read-only identify and
+'' refuses a card that must never be written (tools/card_gate.py) before it runs any suite, again
+'' before each reformat and each restore replay, and nowhere between suites. A build that carries
+'' the register tier (REGISTERS, which ALL, SPEED and SD_TEST_HS_ALWAYS carry) also reads the CID
+'' raw itself and refuses such a card before its first write. A build without it has no
+'' readCIDRaw() and no in-suite gate: tools/run_test.sh has no identify and no gate, so such a
+'' build is run only through tools/run_regression.sh, never through tools/run_test.sh directly.
+''
+'' When the build carries raw sector access (SD_INCLUDE_RAW or SD_INCLUDE_ALL) the suite also reads
+'' the writer's file raw, through its own FAT chain (isp_rt_filemap), and compares it with the
+'' pattern; the suite declares one more check there.
 ''
 '' =================================================================================================
 
@@ -65,20 +100,19 @@ CON
      SD_SCK  = mon.SD_SCK
 #endif
      ' Stress test configuration
-     STRESS_ITERATIONS = 50          ' Iterations per stress test loop
-     READ_SIZE         = 512         ' One full sector per read
+     STRESS_ITERATIONS = 50          ' Passes of the reader loop, and the fewest chunks the writer writes
+     READ_SIZE         = 512         ' One full sector per aligned read
      WRITE_SIZE        = 64          ' Small writes to maximize queue contention
-     NUM_SECTORS       = 10          ' Sectors in STRESS_R.TXT
+     NUM_SECTORS       = 10          ' Sectors the reader visits per pass, and the fewest the reader file holds
      OPEN_CLOSE_CYCLES = 20          ' Rapid open/close iteration count
      DUAL_READ_CYCLES  = 20          ' Dual-reader iteration count
-
-     ' Peak on-card footprint: STRESS_R.TXT (NUM_SECTORS sectors) plus the
-     ' STRESS_W.TXT the writer worker grows to STRESS_ITERATIONS * WRITE_SIZE.
-     PEAK_BYTES        = NUM_SECTORS * READ_SIZE + STRESS_ITERATIONS * WRITE_SIZE
+     UNALIGNED_OFFSET  = 100         ' Where the reads that stay inside a sector start in it
+     UNALIGNED_LEN     = 300         ' ...and how long they are: they end inside the sector
+     BOUNDARY_CHUNK    = 15          ' Chunks of a cluster the writer's file lacks when it starts: the 16th chunk of its run (index 15 of 50, off the midpoint) begins the second cluster, where the cluster has more than that
 
      ' Multi-cog configuration
      NUM_WORKER_COGS = 1
-     STACK_SIZE      = 160           ' the worker's deepest call chain, which ends in the note formatter, plus 32 longs of headroom
+     STACK_SIZE      = 160           ' the worker's stack: its deepest call chain is a driver call or a nonce-pattern call; the worker prints nothing
 
      ' Hang-proofing budget: bounded wait gives up, records, and reaps instead
      ' of hanging the harness (see waitForWorkers)
@@ -88,22 +122,29 @@ CON
      STATUS_IDLE      = 0
      STATUS_RUNNING   = 1
      STATUS_PASS      = 2
-     STATUS_FAIL      = -1
+     STATUS_FAIL      = 3
 
-#ifdef ST_ARM_ATN_PROBE
-     ' ATN probe (see the arm's note below the #pragma lines)
-     ATN_ROLE_SUITE   = 0            ' record slot: the suite cog (runSuiteBody)
-     ATN_ROLE_WORKER  = 1            ' record slot: the stress worker (workerDispatch)
-     ATN_ROLES        = 2
-     ATN_EVENT_BIT    = 14           ' event 14 = "attention requested by another cog" (Silicon Doc v35 EVENTS)
-     ATN_UNSAMPLED    = -1           ' a record slot no sample point has reached
-#endif
+     ' What the worker does (test_phase)
+     PHASE_WRITER     = 1            ' grow STRESS_W.TXT
+     PHASE_DUAL       = 2            ' read STRESS_R.TXT at its own positions
+     PHASE_RAPID      = 3            ' open, read the last sector, close
+
+     ' What readCheck() found
+     RC_OK            = 0            ' the bytes asked for, holding the pattern
+     RC_SEEK          = 1            ' the seek was refused
+     RC_SHORT         = 2            ' fewer bytes than asked for
+     RC_BYTES         = 3            ' the right count, the wrong bytes
+     RC_OPEN          = 4            ' the open was refused (the rapid open/close test)
+     RC_CLOSE         = 5            ' the close was refused (the rapid open/close test)
+
+     BLOCK_STEP       = $1_0100      ' added to a position per 64 KB block: the nonce pattern repeats every 64 KB, and this makes block k differ from block 0 by 101 * k in every byte
 
 ' Enable all features for testing
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
-' An exported flag is not seen by this file's own #ifdef, so the write gate is named here as well.
+' An exported flag is not seen by this file's own #ifdef, so the write gate and the raw oracle are named here as well.
 #define RT_CID_GATE
+#define STRESS_RAW
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -112,7 +153,9 @@ CON
 ' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
 ' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
 #ifdef SD_INCLUDE_ALL
+#ifndef RT_CID_GATE
 #define RT_CID_GATE
+#endif
 #endif
 #ifdef SD_INCLUDE_REGISTERS
 #ifndef RT_CID_GATE
@@ -125,47 +168,17 @@ CON
 #endif
 #endif
 
-' -------------------------------------------------------------------------------------------
-' MEASUREMENT ARM, OFF BY DEFAULT: -D ST_ARM_ATN_PROBE
-'
-' The question: does a caller cog's attention wait in send_command return early because an
-' attention was ALREADY PENDING on that cog? Every caller cog this suite launches -- the
-' suite cog (runSuiteBody, typically cog 1) and the stress worker (workerDispatch,
-' cog 3) -- samples its own ATN event flag at ENTRY, again IMMEDIATELY BEFORE ITS FIRST
-' DRIVER CALL, and again AFTER ITS LAST ONE. Samples are stored, never printed where they
-' are taken, and nothing is emitted between driver calls in a loop. The stress worker prints
-' its record once, after its last call; the suite cog prints its entry/pre-call pair right
-' after mount() -- before any other caller cog exists -- so it survives a later stall, and
-' its after-last-call sample at the very end. A worker that hangs inside a call cannot
-' print; waitForWorkers()'s timeout branch prints its record from the suite cog instead.
-'
-' *** THE SAMPLE MUST NOT CONSUME WHAT IT MEASURES. *** POLLATN() returns the flag AND
-' CLEARS IT, so polling at entry would itself remove a stale attention before the first
-' attention wait -- the arm would then be testing "clear a stale ATN at entry", a different
-' experiment. The entry and pre-call samples therefore use atnPeek(): GETBRK D WC returns
-' the cog's 16 event flags in D[15:0] without clearing them, and ATN is event 14 (P2KB
-' p2kbPasm2Getbrk and p2kbArchEventSystem, from Silicon Doc v35). That reading is
-' DOCUMENT-DERIVED and UNMEASURED on this silicon, so the suite cog ends with a CONTROL:
-' it sends COGATN to itself and reads peek / POLLATN / peek, which must print 1 1 0. Any
-' other triple means atnPeek() is not reading the ATN flag and the entry readings are void.
-' POLLATN() is used only after a cog's last driver call, where clearing changes nothing.
-'
-' PRE-REGISTERED READINGS (per caller cog):
-'   entry=1                       an attention reached the cog before it had sent anything --
-'                                 at COGINIT or before it existed. The next question is the
-'                                 sender: the DEBUG interrupt taken on COGINIT, or a worker
-'                                 COGATN aimed at a cog it once answered.
-'   entry=0, before-first-call=1  something between entry and the first call delivered it.
-'   0 / 0, after-last-call=1      an attention arrived DURING the cog's run and was left over:
-'                                 the +1 offset of section 2 (a real worker COGATN outliving an
-'                                 early wake) predicts exactly one left pending at the end.
-'   0 / 0 / 0 and a failure       no stray was pending at entry or left at exit. This does NOT
-'                                 by itself exclude a stray arriving mid-run that a later wake
-'                                 absorbed; it excludes H5 in its "pending before the first
-'                                 call" form, which is the form this arm tests.
-'   after-last-call caveat        a worker COGATN for the cog's LAST command can land after the
-'                                 exit sample, so after-last-call=0 is not proof of no leftover.
-' -------------------------------------------------------------------------------------------
+' The raw oracle reads sectors through the driver's raw tier: present when the build names RAW or ALL.
+#ifdef SD_INCLUDE_ALL
+#ifndef STRESS_RAW
+#define STRESS_RAW
+#endif
+#endif
+#ifdef SD_INCLUDE_RAW
+#ifndef STRESS_RAW
+#define STRESS_RAW
+#endif
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -173,6 +186,9 @@ OBJ
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 #ifdef RT_CID_GATE
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+#endif
+#ifdef STRESS_RAW
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
 #endif
 
 DAT
@@ -187,7 +203,7 @@ cidBuf_guard    BYTE    0[16]
 ' Test filenames
 stressReadFile  BYTE    "STRESS_R.TXT", 0
 stressWriteFile BYTE    "STRESS_W.TXT", 0
-rootPath        BYTE    "/", 0
+stressWriteSfn  BYTE    "STRESS_WTXT"           ' that file's name as a directory entry holds it: 8 name bytes and 3 extension bytes
 
 ' Worker cog stacks: STACK_SIZE usable longs + 1 guard long each (stride STACK_SIZE + 1;
 ' see utils.prepWorkerStacks).
@@ -197,6 +213,10 @@ worker_stacks   LONG    0[NUM_WORKER_COGS * (STACK_SIZE + 1)]
 main_read_buf   BYTE    0[READ_SIZE]
 main_read_guard BYTE    0[16]
 
+' Main cog small-read buffer (the size of the worker's reads + guard)
+main_small_buf  BYTE    0[WRITE_SIZE]
+main_small_guard BYTE   0[16]
+
 ' Setup buffer for creating STRESS_R.TXT (512 bytes)
 setup_buf       BYTE    0[READ_SIZE]
 
@@ -204,41 +224,70 @@ setup_buf       BYTE    0[READ_SIZE]
 worker_buf      BYTE    0[WRITE_SIZE]
 worker_buf_guard BYTE   0[16]
 
-' Worker status and results
-worker_status   LONG    0[NUM_WORKER_COGS]
+#ifdef STRESS_RAW
+' A directory entry and a sector read raw, each with its guard
+ent_buf         BYTE    0[32]
+ent_buf_guard   BYTE    0[16]
+raw_buf         BYTE    0[READ_SIZE]
+raw_buf_guard   BYTE    0[16]
+#endif
 
+                ALIGNL
+
+' Worker status and results, published by the worker only while its launch is the current one
+worker_status   LONG    0[NUM_WORKER_COGS]
 worker_result   LONG    0[NUM_WORKER_COGS]
 worker_errors   LONG    0[NUM_WORKER_COGS]
+worker_first_fail LONG  0                       ' the operation (counting from 1) of the worker's first failure, or 0
+worker_progress LONG    0                       ' operations the worker has finished: the suite cog samples it to see the cogs overlap
 
 ' Synchronization
-sync_barrier    LONG    0
+sync_barrier    LONG    0                       ' 0 until the suite cog lets the worker begin
 launched_cogs   LONG    0[NUM_WORKER_COGS]
+launch_epoch    LONG    0                       ' counts launches; a worker publishes only while its own launch is the latest
+worker_stranded LONG    0                       ' TRUE once a worker was left inside a driver call after a timeout
 
 ' Current test phase
 test_phase      LONG    0
 
-' Shared counters for main cog assertions
-sector_errors   LONG    0             ' Data mismatch count (main reader)
-main_cycles_ok  LONG    0             ' Successful open/close cycles (main)
+' What the fixtures hold, set from the volume's cluster size
+fixture_spc     LONG    0                       ' sectors per cluster
+reader_sectors  LONG    0                       ' sectors in STRESS_R.TXT: two clusters, at least NUM_SECTORS
+prefill_bytes   LONG    0                       ' bytes STRESS_W.TXT holds before the writer starts: a cluster less BOUNDARY_CHUNK chunks, or 0
+boundary_at     LONG    0                      ' the chunk of the writer's run that begins a new cluster (counting from 0)
+writer_bytes    LONG    0                       ' bytes the writer leaves in STRESS_W.TXT: prefill_bytes and the writer's chunks
+writer_chunks   LONG    0                       ' chunks the writer appends: STRESS_ITERATIONS
+writer_passed   LONG    0                       ' the reader test's writer finished with no error
 
-#ifdef ST_ARM_ATN_PROBE
-' ATN probe records, one slot per caller-cog role (ATN_ROLE_SUITE, ATN_ROLE_WORKER). -1 means
-' "not sampled yet", so a cog that never reached a sample point reads as such, not as 0.
-atn_entry       LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() at the cog's first statement
-atn_precall     LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() immediately before its first driver call
-atn_exit        LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() after its last driver call returned
-atn_exit_poll   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' POLLATN() right after that (clears; the run is over)
-#endif
+' Shared counters for main cog assertions
+sector_errors   LONG    0                       ' Short reads and wrong bytes (main reader)
+seek_errors     LONG    0                       ' Refused seeks (main reader)
+overlap_early   LONG    0                       ' Reads the main cog began while the worker was in the first half of its work
+overlap_late    LONG    0                       ' ...and in the second half
+overlap_boundary LONG   0                       ' ...and after the writer had finished the chunk that crosses the cluster boundary
+fail_total      LONG    0                       ' Failures the main cog noted, of every kind
+
+' The first failure the main cog saw, to be printed once the worker has joined
+first_fail_kind LONG    0                       ' RC_* of it, or 0
+first_fail_iter LONG    0
+first_fail_sector LONG  0
+first_fail_pos  LONG    0
 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests,
-  ' which is all of them: the reader (3), the writer's data (2), the dual reader (3), the rapid
-  ' open and close (3) and the closing test (2). No build arm changes either number. The numbers
-  ' are a count of the source, to be confirmed by the first transcript of a run.
-  EXPECT_TESTS         = 6
-  EXPECT_FIXED_CHECKS  = 13
+  ' suite opens: the worker's cog (1), the reader during the writer (2), the writer's file (3), the
+  ' dual reader (4), the rapid open and close (5), the fixtures' removal (6) and the closing test
+  ' (7). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which is
+  ' all of them: the reader (7), the writer's file (3, and the raw read of it where the build has
+  ' the raw tier: 4), the dual reader (6), the rapid open and close (4), the removal (2) and the
+  ' closing test (2).
+  EXPECT_TESTS         = 7
+#ifdef STRESS_RAW
+  EXPECT_FIXED_CHECKS  = 25
+#else
+  EXPECT_FIXED_CHECKS  = 24
+#endif
 
 DAT { suite declaration }
 
@@ -307,13 +356,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
-#ifdef ST_ARM_ATN_PROBE
-    atn_entry[ATN_ROLE_SUITE] := atnPeek()                                      ' FIRST statement: nothing has run on this cog yet
-#endif
     runTests()
-#ifdef ST_ARM_ATN_PROBE
-    reportSuiteAtnExit()
-#endif
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
@@ -365,35 +408,17 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     worker_result[0] := 0
     worker_errors[0] := 0
     launched_cogs[0] := -1
-
-    ' Sample-mode arms: each sets the driver's sample-mode override. The driver computes
-    ' miso_wxpin as on-edge at 320 MHz and pre-edge at 250 MHz, but its byte primitives load
-    ' their own on-edge value before every receive, so bytes are sampled on-edge in every arm
-    ' and the override changes only the value the SPI SAMPLING line prints.
-#ifdef SD_TEST_SAMPLE_PRE
-    sd.debugSetSampleMode(0)
-#endif
-#ifdef SD_TEST_SAMPLE_ON
-    sd.debugSetSampleMode(1)
-#endif
+    worker_stranded := FALSE
+    writer_passed := FALSE
 
     ' Mount the filesystem
-#ifdef ST_ARM_ATN_PROBE
-    atn_precall[ATN_ROLE_SUITE] := atnPeek()                                    ' IMMEDIATELY before this cog's first driver call
-#endif
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-#ifdef ST_ARM_ATN_PROBE
-    ' Printed HERE, after mount and before any other caller cog exists, so the reading
-    ' survives a later stall -- and no timed path is running for it to perturb.
-    debug[utils.CH_DETAIL]("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); mount status=", sdec_(status))
-#endif
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting stress tests!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
-    debug[utils.CH_DETAIL]("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
 
 #ifdef RT_CID_GATE
     ifnot cardMayBeWritten()
@@ -403,19 +428,20 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
 #endif
 
     ' ------------------------------------------------------------------
-    ' Precondition gate -- geometry + free space.  Local-first idiom: resolve
-    ' each driver query into its own local BEFORE combining, so two worker-routed
-    ' calls are never chained in one Spin2 expression.
+    ' Precondition gate -- geometry + free space.  Each driver query goes into its own
+    ' local before the values are combined.
     ' ------------------------------------------------------------------
     secPerClus := sd.sectorsPerCluster()
     cBytes     := sd.clusterBytes()
     freeSec    := sd.freeSpaceExact()
     freeClus   := 0
     if secPerClus > 0
-        freeClus := freeSec / secPerClus
-    needClus := utils.clustersForBytes(PEAK_BYTES, cBytes) + 1
+        freeClus := freeSec +/ secPerClus               ' the count is unsigned
+    sizeFixtures(cBytes, secPerClus)
+    needClus := utils.clustersForBytes(reader_sectors * READ_SIZE, cBytes) + utils.clustersForBytes(writer_bytes, cBytes) + 1
 
     debug[utils.CH_DETAIL]("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(cBytes), " bytes/clus, ", udec(freeClus), " free clusters")
+    debug[utils.CH_DETAIL]("* Fixtures: ", udec(reader_sectors), " sectors read, ", udec(writer_bytes), " bytes written")
 
     ' Scored, not just printed: on the dedicated regression card (freshly
     ' formatted, ample space) a failed space check means something real broke,
@@ -435,20 +461,24 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     ' TEST GROUP 1: Sustained Concurrent Read + Write
     ' ----------------------------------
     utils.startTestGroup(@"Sustained Concurrent Read + Write")
-    runTest6_ReaderIntegrity()
-    runTest7_WriterIntegrity()
+    runReaderDuringWrite()
+    runWriterVerification()
 
     ' ----------------------------------
     ' TEST GROUP 2: High-Contention Interleaved Ops
     ' ----------------------------------
     utils.startTestGroup(@"High-Contention Interleaved Ops")
-    runTest8_DualReaderSameFile()
-    runTest9_RapidOpenClose()
+    runDualReaders()
+    runRapidOpenClose()
 
     ' ----------------------------------
     ' Cleanup and summary
     ' ----------------------------------
-    cleanupStressFiles()
+    if worker_stranded
+        utils.note(@"  *** A worker was left inside a driver call: the fixtures are not removed, and the closing unmount may queue behind it ***")
+        utils.requireSetup(false, @"SETUP: a worker was left inside a driver call, so the fixtures were not removed")
+    else
+        runFixtureRemoval()
 
     debug(" ")
     debug("* Concurrent Stress Tests Complete")
@@ -458,52 +488,49 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI runTest6_ReaderIntegrity() | handle_r, bytesRead, iter, sector_idx, expected_fill, byteIdx, closeResult
-    ' Test 6: Reader integrity under concurrent writing
-    ' Main cog reads STRESS_R.TXT while worker writes STRESS_W.TXT
+PRI runReaderDuringWrite() | handle_r, iter, slot, sector, position, count, closeStatus, tStart
+    ' Reader integrity under concurrent writing: the main cog reads STRESS_R.TXT while the
+    ' worker writes STRESS_W.TXT
     utils.startTest(@"Reader integrity during concurrent write")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(7)
     utils.initGuard(@main_read_guard)
     utils.initGuard(@worker_buf_guard)
 
-    sector_errors := 0
+    clearMainCounters()
 
-    ' Launch writer worker
-    test_phase := 6
-    sync_barrier := 0
-    resetWorker()
-    launchWorker0()
-
-    ' Main cog: open read file
+    ' The reader opens its file first: a failed open then leaves no worker launched
     handle_r := sd.openFileRead(@stressReadFile)
     if handle_r < 0
         utils.noteValue(@"  ERROR: Could not open STRESS_R.TXT for read: %d", handle_r)
-        utils.evaluateSubBool(false, @"reader open", true)
-        utils.evaluateSubBool(false, @"zero mismatches", true)
-        utils.evaluateSubBool(false, @"worker zero errs", true)
+        failChecks(7, @"not run: the reader could not open its file")
         utils.showSubTestResults()
-        stopWorkerCogs()
         return
 
-    ' Release barrier
+    ' Launch the writer, then release it
+    test_phase := PHASE_WRITER
+    sync_barrier := 0
+    resetWorker()
+    launchWorker0()
     sync_barrier := 1
 
-    ' Reader loop: 50 iterations x 10 sectors = 500 sector reads
-    repeat iter from 0 to STRESS_ITERATIONS - 1
-        sd.seekHandle(handle_r, 0)
-        repeat sector_idx from 0 to NUM_SECTORS - 1
-            bytefill(@main_read_buf, $FF, READ_SIZE)
-            bytesRead := sd.readHandle(handle_r, @main_read_buf, READ_SIZE)
-            expected_fill := sector_idx * $11
-            if bytesRead == READ_SIZE
-                repeat byteIdx from 0 to READ_SIZE - 1
-                    if BYTE[@main_read_buf][byteIdx] <> expected_fill
-                        sector_errors++
-                        quit
-            else
-                sector_errors++
+    ' Reader loop: passes over NUM_SECTORS sectors, the sectors chosen to include both sides of
+    ' the boundary between the file's two clusters. At least STRESS_ITERATIONS passes, and more
+    ' until the writer has finished, so both cogs are live for the writer's whole run.
+    iter := 0
+    tStart := getms()
+    repeat while keepGoing(iter, STRESS_ITERATIONS, tStart)
+        repeat slot from 0 to NUM_SECTORS - 1
+            sampleOverlap(writer_chunks, boundary_at)
+            sector := readerSector(slot)
+            position := sector * READ_SIZE
+            count := READ_SIZE
+            if iter & 1
+                position += UNALIGNED_OFFSET            ' odd passes read inside the sector, from the handle's buffer
+                count := UNALIGNED_LEN
+            noteOutcome(readCheck(handle_r, position, count, @main_read_buf, FALSE), iter, sector, position)
+        iter++
 
-    closeResult := sd.closeFileHandle(handle_r)
+    closeStatus := sd.closeFileHandle(handle_r)
 
     ' Wait for worker
     waitForWorkers()
@@ -511,52 +538,57 @@ PRI runTest6_ReaderIntegrity() | handle_r, bytesRead, iter, sector_idx, expected
     utils.checkGuard(@worker_buf_guard, @"worker_buf guard")
 
     ' Assertions
-    utils.evaluateSubValue(sector_errors, @"sector mismatches", 0)
+    utils.evaluateSubValue(sector_errors, @"short reads and wrong bytes", 0)
+    utils.evaluateSubValue(seek_errors, @"refused seeks", 0)
+    utils.evaluateSubValue(closeStatus, @"reader's close", sd.SUCCESS)
     utils.evaluateSubValue(worker_errors[0], @"writer errors", 0)
     utils.evaluateSubBool(worker_status[0] == STATUS_PASS, @"writer completed", true)
+    utils.evaluateSubBool(overlapSustained(), @"overlap: the driver served a read in each half of the writer's run", true)
+    utils.evaluateSubBool(overlap_boundary >= 1, @"overlap: the driver served a read after the writer had written the chunk that crosses the cluster boundary", true)
 
+    writer_passed := worker_status[0] == STATUS_PASS
     utils.showSubTestResults()
+    reportFailures()
     stopWorkerCogs()
-    debug[utils.CH_DETAIL]("  Reader: ", udec_(STRESS_ITERATIONS), " iters x ", udec_(NUM_SECTORS), " sectors, ", udec_(sector_errors), " errors")
+    debug[utils.CH_DETAIL]("  Reader: ", udec_(iter), " passes x ", udec_(NUM_SECTORS), " sectors, ", udec_(sector_errors), " errors, ", udec_(overlap_early), " + ", udec_(overlap_late), " reads begun during the write, ", udec_(overlap_boundary), " after the boundary chunk")
 
 
-PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chunk, bMatch
-    ' Test 7: Writer integrity verified after concurrent reading
-    ' Read back STRESS_W.TXT and verify pattern integrity
+PRI runWriterVerification() | handle, fileSize, bytesRead, chunk, bMatch, closeStatus
+    ' Writer integrity verified after concurrent reading: read STRESS_W.TXT back and check
+    ' its size and every chunk of the pattern
+    ifnot utils.requireSetup(writer_passed AND NOT worker_stranded, @"SETUP: the writer of the reader test finished with no error, so its file is complete")
+        return
+
     utils.startTest(@"Writer data integrity verification")
-    utils.setCheckCountPerTest(2)
-
-    expectedSize := STRESS_ITERATIONS * WRITE_SIZE
-
-    ' *** THE DISCRIMINATOR FOR A SHORT-FILE READBACK. ***
-    ' A short file (say 20 bytes where 3_200 were expected) that cannot be reopened
-    ' moments after creation reports E_IO_ERROR (-7), which from openFileRead means
-    ' search_io_status: "could not look", NOT "not there". A stale dir_buf is therefore
-    ' REFUTED as the explanation, because a stale cache yields E_FILE_NOT_FOUND (-40).
-    ' What separates a concurrent-write defect from a symptom of a wedge is whether the
-    ' writer was still running when we looked, so the artifact records it. It costs two
-    ' reads.
-    utils.noteValues3(@"  WRITER STATE AT READBACK: status %d cog %d %s", worker_status[0], launched_cogs[0], writerAliveText())
+#ifdef STRESS_RAW
+    utils.setCheckCountPerTest(4)
+#else
+    utils.setCheckCountPerTest(3)
+#endif
 
     handle := sd.openFileRead(@stressWriteFile)
     if handle < 0
         utils.noteValue(@"  ERROR: Could not open STRESS_W.TXT for read: %d", handle)
-        utils.noteValues3(@"  WRITER STATE AT FAILED OPEN: status %d cog %d %s", worker_status[0], launched_cogs[0], writerAliveText())
-        utils.evaluateSubBool(false, @"file size", true)
-        utils.evaluateSubBool(false, @"data pattern", true)
+#ifdef STRESS_RAW
+        failChecks(4, @"not run: the writer's file could not be opened")
+#else
+        failChecks(3, @"not run: the writer's file could not be opened")
+#endif
         utils.showSubTestResults()
         return
 
     fileSize := sd.fileSizeHandle(handle)
-    utils.evaluateSubValue(fileSize, @"file size", expectedSize)
+    utils.evaluateSubValue(fileSize, @"file size", writer_bytes)
 
     ' Verify pattern for each chunk
     bMatch := true
-    repeat chunk from 0 to STRESS_ITERATIONS - 1
-        bytefill(@main_read_buf, 0, WRITE_SIZE)
-        bytesRead := sd.readHandle(handle, @main_read_buf, WRITE_SIZE)
+    repeat chunk from 0 to writer_bytes / WRITE_SIZE - 1
+        bytefill(@main_small_buf, 0, WRITE_SIZE)
+        utils.initGuard(@main_small_guard)
+        bytesRead := sd.readHandle(handle, @main_small_buf, WRITE_SIZE)
+        utils.checkGuard(@main_small_guard, @"main_small guard")
         if bytesRead == WRITE_SIZE
-            if not utils.verifyBufferNonce(@main_read_buf, WRITE_SIZE, chunk * WRITE_SIZE)     ' the pattern position is the chunk's byte offset in the file
+            if not utils.verifyBufferNonce(@main_small_buf, WRITE_SIZE, patPos(chunk * WRITE_SIZE))     ' the pattern position is the chunk's byte offset in the file, block folded in
                 bMatch := false
                 utils.noteValue(@"  Mismatch at chunk %u", chunk)
                 quit
@@ -566,287 +598,516 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
             quit
 
     utils.evaluateSubBool(bMatch, @"data pattern OK", true)
-    sd.closeFileHandle(handle)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(closeStatus, @"close of the read handle", sd.SUCCESS)
+#ifdef STRESS_RAW
+    utils.evaluateSubBool(rawWriterBytesOk(), @"the writer's bytes on the card, read raw through the file's own chain, are the pattern", true)
+#endif
     utils.showSubTestResults()
 
 
-PRI runTest8_DualReaderSameFile() | handle_m, iter, sector_idx, seekPos, bytesRead, expected_fill, byteIdx, mainMismatches
-    ' Test 8: Both cogs read same file simultaneously
+PRI runDualReaders() | handle_m, iter, sector, position, count, closeStatus, tStart
+    ' Both cogs read the same file simultaneously, each at positions of its own
+    ifnot utils.requireSetup(NOT worker_stranded, @"SETUP: no worker left inside a driver call")
+        return
+
     utils.startTest(@"Both cogs read same file simultaneously")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(6)
     utils.initGuard(@main_read_guard)
     utils.initGuard(@worker_buf_guard)
 
-    mainMismatches := 0
+    clearMainCounters()
 
-    ' Launch worker reader
-    test_phase := 8
-    sync_barrier := 0
-    resetWorker()
-    launchWorker0()
-
-    ' Main cog: open STRESS_R.TXT for read
+    ' The main cog opens its file first: a failed open then leaves no worker launched
     handle_m := sd.openFileRead(@stressReadFile)
     if handle_m < 0
         utils.noteValue(@"  ERROR: main could not open for read: %d", handle_m)
-        utils.evaluateSubBool(false, @"main open", true)
-        utils.evaluateSubBool(false, @"main 0 mismatches", true)
-        utils.evaluateSubBool(false, @"worker 0 mismatches", true)
+        failChecks(6, @"not run: the main cog could not open the file")
         utils.showSubTestResults()
-        stopWorkerCogs()
         return
 
-    ' Release barrier
-    sync_barrier := 1
-
-    ' Main reader: 20 reads at deterministic pseudo-random sector positions
-    repeat iter from 0 to DUAL_READ_CYCLES - 1
-        sector_idx := (iter * 7) +// NUM_SECTORS
-        seekPos := sector_idx * READ_SIZE
-        sd.seekHandle(handle_m, seekPos)
-        bytefill(@main_read_buf, $FF, READ_SIZE)
-        bytesRead := sd.readHandle(handle_m, @main_read_buf, READ_SIZE)
-        expected_fill := sector_idx * $11
-        if bytesRead == READ_SIZE
-            repeat byteIdx from 0 to READ_SIZE - 1
-                if BYTE[@main_read_buf][byteIdx] <> expected_fill
-                    mainMismatches++
-                    quit
-        else
-            mainMismatches++
-
-    sd.closeFileHandle(handle_m)
-
-    ' Wait for worker
-    waitForWorkers()
-    utils.checkGuard(@main_read_guard, @"main_read guard")
-    utils.checkGuard(@worker_buf_guard, @"worker_buf guard")
-
-    ' Assertions
-    utils.evaluateSubValue(mainMismatches, @"main mismatches", 0)
-    utils.evaluateSubValue(worker_errors[0], @"worker mismatches", 0)
-    utils.evaluateSubBool(worker_status[0] == STATUS_PASS, @"worker completed", true)
-
-    utils.showSubTestResults()
-    stopWorkerCogs()
-
-
-PRI runTest9_RapidOpenClose() | iter, handle, bytesRead, mainErrors, expected_fill
-    ' Test 9: Rapid open/close cycles under contention
-    utils.startTest(@"Rapid open/close cycles under contention")
-    utils.setCheckCountPerTest(3)
-    utils.initGuard(@main_read_guard)
-    utils.initGuard(@worker_buf_guard)
-
-    mainErrors := 0
-
-    ' Launch worker that also does rapid open/close
-    test_phase := 9
+    test_phase := PHASE_DUAL
     sync_barrier := 0
     resetWorker()
     launchWorker0()
-
-    ' Release barrier
     sync_barrier := 1
 
-    ' Main cog: 20 cycles of open/read/close
-    expected_fill := 0  ' Sector 0 fill byte is $00
-    repeat iter from 0 to OPEN_CLOSE_CYCLES - 1
-        handle := sd.openFileRead(@stressReadFile)
-        if handle >= 0
-            bytefill(@main_read_buf, $FF, WRITE_SIZE)
-            bytesRead := sd.readHandle(handle, @main_read_buf, WRITE_SIZE)
-            if bytesRead <> WRITE_SIZE
-                mainErrors++
-            else
-                ' First 64 bytes should be sector 0 fill ($00)
-                repeat bytesRead from 0 to WRITE_SIZE - 1
-                    if BYTE[@main_read_buf][bytesRead] <> expected_fill
-                        mainErrors++
-                        quit
-            sd.closeFileHandle(handle)
-        else
-            mainErrors++
+    ' Main reader: the sectors of readerSector() in turn, which lie in both clusters at every cluster
+    ' size; the worker takes them in another order and reads at other offsets. At least
+    ' DUAL_READ_CYCLES reads, and more until the worker has finished.
+    iter := 0
+    tStart := getms()
+    repeat while keepGoing(iter, DUAL_READ_CYCLES, tStart)
+        sampleOverlap(DUAL_READ_CYCLES, -1)
+        sector := readerSector(iter +// NUM_SECTORS)
+        position := sector * READ_SIZE
+        count := READ_SIZE
+        if iter & 1
+            position += UNALIGNED_OFFSET
+            count := UNALIGNED_LEN
+        noteOutcome(readCheck(handle_m, position, count, @main_read_buf, FALSE), iter, sector, position)
+        iter++
+
+    closeStatus := sd.closeFileHandle(handle_m)
 
     ' Wait for worker
     waitForWorkers()
     utils.checkGuard(@main_read_guard, @"main_read guard")
     utils.checkGuard(@worker_buf_guard, @"worker_buf guard")
 
-    main_cycles_ok := OPEN_CLOSE_CYCLES - mainErrors
-
     ' Assertions
-    utils.evaluateSubValue(main_cycles_ok, @"main cycles OK", OPEN_CLOSE_CYCLES)
-    utils.evaluateSubValue(worker_result[0], @"worker cycles OK", OPEN_CLOSE_CYCLES)
+    utils.evaluateSubValue(sector_errors, @"main short reads and wrong bytes", 0)
+    utils.evaluateSubValue(seek_errors, @"main refused seeks", 0)
+    utils.evaluateSubValue(closeStatus, @"main's close", sd.SUCCESS)
+    utils.evaluateSubValue(worker_errors[0], @"worker errors", 0)
     utils.evaluateSubBool(worker_status[0] == STATUS_PASS, @"worker completed", true)
+    utils.evaluateSubBool(overlapSustained(), @"overlap: the driver served a main-cog read in each half of the worker's run", true)
 
     utils.showSubTestResults()
+    reportFailures()
     stopWorkerCogs()
+
+
+PRI runRapidOpenClose() | iter, handle, mainErrors, outcome, closeStatus, tStart
+    ' Rapid open/close cycles under contention. Each cog reads from a position of its own, so a
+    ' handle crossed between the two cogs reads the wrong bytes.
+    ifnot utils.requireSetup(NOT worker_stranded, @"SETUP: no worker left inside a driver call")
+        return
+
+    utils.startTest(@"Rapid open/close cycles under contention")
+    utils.setCheckCountPerTest(4)
+    utils.initGuard(@main_small_guard)
+    utils.initGuard(@worker_buf_guard)
+
+    clearMainCounters()
+    mainErrors := 0
+
+    ' Launch worker that also does rapid open/close
+    test_phase := PHASE_RAPID
+    sync_barrier := 0
+    resetWorker()
+    launchWorker0()
+    sync_barrier := 1
+
+    ' Main cog: cycles of open, read the first bytes of the first sector, close. At least
+    ' OPEN_CLOSE_CYCLES cycles, and more until the worker has finished.
+    iter := 0
+    tStart := getms()
+    repeat while keepGoing(iter, OPEN_CLOSE_CYCLES, tStart)
+        sampleOverlap(OPEN_CLOSE_CYCLES, -1)
+        iter++
+        handle := sd.openFileRead(@stressReadFile)
+        if handle >= 0
+            outcome := readCheck(handle, 0, WRITE_SIZE, @main_small_buf, FALSE)
+            closeStatus := sd.closeFileHandle(handle)
+            if outcome <> RC_OK or closeStatus <> sd.SUCCESS
+                mainErrors++
+                if outcome <> RC_OK
+                    noteOutcome(outcome, iter, 0, 0)
+                else
+                    noteFirstFailure(RC_CLOSE, iter, 0, 0)
+        else
+            mainErrors++
+            noteFirstFailure(RC_OPEN, iter, 0, 0)
+
+    ' Wait for worker
+    waitForWorkers()
+    utils.checkGuard(@main_small_guard, @"main_small guard")
+    utils.checkGuard(@worker_buf_guard, @"worker_buf guard")
+
+    ' Assertions
+    utils.evaluateSubValue(mainErrors, @"main cycles that failed", 0)
+    utils.evaluateSubValue(worker_result[0], @"worker cycles OK", OPEN_CLOSE_CYCLES)
+    utils.evaluateSubBool(worker_status[0] == STATUS_PASS, @"worker completed", true)
+    utils.evaluateSubBool(overlapSustained(), @"overlap: the driver served a main-cog cycle in each half of the worker's run", true)
+
+    utils.showSubTestResults()
+    reportFailures()
+    stopWorkerCogs()
+
+
+PRI runFixtureRemoval()
+    ' The fixtures are deleted, scored: a file the card still holds, or a delete refused, is a failure
+
+    utils.startTest(@"CLEAN-UP: the stress fixtures are deleted")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.deleteFile(@stressReadFile), @"delete STRESS_R.TXT", sd.SUCCESS)
+    utils.evaluateSubValue(sd.deleteFile(@stressWriteFile), @"delete STRESS_W.TXT", sd.SUCCESS)
+    utils.showSubTestResults()
+    debug[utils.CH_TRACE]("  Stress test files cleaned up")
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI workerDispatch(worker_id)
+PRI workerDispatch(worker_id, epoch)
     ' Worker cog dispatcher
     '
     ' @param worker_id - Worker identifier (always 0)
+    ' @param epoch - The launch this worker belongs to: it publishes only while that launch is the latest
 
-#ifdef ST_ARM_ATN_PROBE
-    atn_entry[ATN_ROLE_WORKER] := atnPeek()                                     ' FIRST statement: nothing has run on this cog yet
-#endif
     repeat until sync_barrier <> 0
 
-#ifdef ST_ARM_ATN_PROBE
-    atn_precall[ATN_ROLE_WORKER] := atnPeek()                                   ' IMMEDIATELY before this cog's first driver call
-#endif
     case test_phase
-        6: workerTest6_Writer(worker_id)
-        8: workerTest8_DualReader(worker_id)
-        9: workerTest9_RapidOpenClose(worker_id)
-#ifdef ST_ARM_ATN_PROBE
-    ' Every worker test returns here on its normal AND its failure path, so this is the
-    ' single print point, after the cog's last driver call. A worker that hangs inside a
-    ' call never gets here; waitForWorkers()'s timeout branch prints its record instead.
-    atn_exit[ATN_ROLE_WORKER] := atnPeek()
-    atn_exit_poll[ATN_ROLE_WORKER] := (POLLATN() <> 0) ? 1 : 0                  ' clears -- harmless now, the run is over
-    debug[utils.CH_DETAIL]("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]))
-#endif
+        PHASE_WRITER: workerWriter(worker_id, epoch)
+        PHASE_DUAL:   workerDualReader(worker_id, epoch)
+        PHASE_RAPID:  workerRapidOpenClose(worker_id, epoch)
 
 
-PRI workerTest6_Writer(worker_id) | handle, iter, bytesWritten
-    ' Worker for Test 6: write to STRESS_W.TXT continuously
+PRI workerWriter(worker_id, epoch) | handle, iter, bytesWritten, errors, firstFail, closeStatus
+    ' Worker for the reader test: write writer_chunks chunks of the pattern to STRESS_W.TXT
+    ' continuously, and close it: the close is the proof that every byte landed
+    '
+    ' @param worker_id - Worker identifier
+    ' @param epoch - The launch this worker belongs to
+    ' @local handle - The write handle
+    ' @local iter - The chunk being written
+    ' @local bytesWritten - The write's count
+    ' @local errors - Failures so far
+    ' @local firstFail - The operation, from 1, of the first failure
+    ' @local closeStatus - The close's status
+
+    errors := 0
+    firstFail := 0
     handle := sd.openFileWrite(@stressWriteFile)
     if handle < 0
-        worker_errors[worker_id]++
-        worker_status[worker_id] := STATUS_FAIL
+        publish(worker_id, epoch, 0, 1, 1)
         return
 
-    repeat iter from 0 to STRESS_ITERATIONS - 1
-        utils.fillBufferWithNonce(@worker_buf, WRITE_SIZE, iter * WRITE_SIZE)          ' the pattern position is the chunk's byte offset in the file
+    repeat iter from 0 to writer_chunks - 1
+        utils.fillBufferWithNonce(@worker_buf, WRITE_SIZE, patPos(prefill_bytes + iter * WRITE_SIZE))          ' the pattern position is the chunk's byte offset in the file, block folded in
         bytesWritten := sd.writeHandle(handle, @worker_buf, WRITE_SIZE)
         if bytesWritten <> WRITE_SIZE
-            worker_errors[worker_id]++
+            errors++
+            if firstFail == 0
+                firstFail := iter + 1
+        progress(epoch, iter + 1)
 
-    sd.closeFileHandle(handle)
-    worker_result[worker_id] := STRESS_ITERATIONS
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> sd.SUCCESS
+        errors++
+        if firstFail == 0
+            firstFail := writer_chunks + 1
+    publish(worker_id, epoch, writer_chunks, errors, firstFail)
 
-    if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
-    else
-        worker_status[worker_id] := STATUS_FAIL
 
+PRI workerDualReader(worker_id, epoch) | handle, iter, sector, position, errors, firstFail, closeStatus
+    ' Worker for the dual-reader test: read WRITE_SIZE bytes of STRESS_R.TXT at pseudo-random
+    ' positions, aligned to a sector on even passes and inside one on odd passes
+    '
+    ' @param worker_id - Worker identifier
+    ' @param epoch - The launch this worker belongs to
+    ' @local handle - The read handle
+    ' @local iter - The pass
+    ' @local sector - The sector read
+    ' @local position - The position read
+    ' @local errors - Failures so far
+    ' @local firstFail - The operation, from 1, of the first failure
+    ' @local closeStatus - The close's status
 
-PRI workerTest8_DualReader(worker_id) | handle, iter, sector_idx, seekPos, bytesRead, expected_fill, byteIdx
-    ' Worker for Test 8: read STRESS_R.TXT at pseudo-random sectors
+    errors := 0
+    firstFail := 0
     handle := sd.openFileRead(@stressReadFile)
     if handle < 0
-        worker_errors[worker_id]++
-        worker_status[worker_id] := STATUS_FAIL
+        publish(worker_id, epoch, 0, 1, 1)
         return
 
     repeat iter from 0 to DUAL_READ_CYCLES - 1
-        ' Use different multiplier than main cog for different access pattern
-        sector_idx := (iter * 3) +// NUM_SECTORS
-        seekPos := sector_idx * READ_SIZE
-        sd.seekHandle(handle, seekPos)
-        bytefill(@worker_buf, $FF, WRITE_SIZE)
-        ' Read only 64 bytes into worker_buf (smaller than main's 512)
-        bytesRead := sd.readHandle(handle, @worker_buf, WRITE_SIZE)
-        expected_fill := sector_idx * $11
-        if bytesRead == WRITE_SIZE
-            repeat byteIdx from 0 to WRITE_SIZE - 1
-                if BYTE[@worker_buf][byteIdx] <> expected_fill
-                    worker_errors[worker_id]++
-                    quit
-        else
-            worker_errors[worker_id]++
+        ' Another order than the main cog's, over the same sectors (both clusters), at other offsets
+        sector := readerSector((iter * 3 + 1) +// NUM_SECTORS)
+        position := sector * READ_SIZE + 2 * WRITE_SIZE
+        if iter & 1
+            position += UNALIGNED_OFFSET
+        if readCheck(handle, position, WRITE_SIZE, @worker_buf, TRUE) <> RC_OK
+            errors++
+            if firstFail == 0
+                firstFail := iter + 1
+        progress(epoch, iter + 1)
 
-    sd.closeFileHandle(handle)
-    worker_result[worker_id] := DUAL_READ_CYCLES
-
-    if worker_errors[worker_id] == 0
-        worker_status[worker_id] := STATUS_PASS
-    else
-        worker_status[worker_id] := STATUS_FAIL
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> sd.SUCCESS
+        errors++
+        if firstFail == 0
+            firstFail := DUAL_READ_CYCLES + 1
+    publish(worker_id, epoch, DUAL_READ_CYCLES, errors, firstFail)
 
 
-PRI workerTest9_RapidOpenClose(worker_id) | iter, handle, bytesRead, expected_fill, errors, cyclesOk
-    ' Worker for Test 9: rapid open/read/close cycles
+PRI workerRapidOpenClose(worker_id, epoch) | iter, handle, errors, firstFail, outcome, closeStatus, position
+    ' Worker for the rapid open/close test: open, read the first bytes of the file's LAST sector
+    ' (the main cog reads the first sector), close
+    '
+    ' @param worker_id - Worker identifier
+    ' @param epoch - The launch this worker belongs to
+    ' @local iter - The cycle
+    ' @local handle - The read handle
+    ' @local errors - Cycles that failed
+    ' @local firstFail - The cycle, from 1, of the first failure
+    ' @local outcome - The read's outcome
+    ' @local closeStatus - The close's status
+    ' @local position - Where the worker reads
+
     errors := 0
-    expected_fill := 0  ' Sector 0 fill byte
+    firstFail := 0
+    position := (reader_sectors - 1) * READ_SIZE
 
     repeat iter from 0 to OPEN_CLOSE_CYCLES - 1
         handle := sd.openFileRead(@stressReadFile)
         if handle >= 0
-            bytefill(@worker_buf, $FF, WRITE_SIZE)
-            bytesRead := sd.readHandle(handle, @worker_buf, WRITE_SIZE)
-            if bytesRead <> WRITE_SIZE
+            outcome := readCheck(handle, position, WRITE_SIZE, @worker_buf, TRUE)
+            closeStatus := sd.closeFileHandle(handle)
+            if outcome <> RC_OK or closeStatus <> sd.SUCCESS
                 errors++
-            else
-                repeat bytesRead from 0 to WRITE_SIZE - 1
-                    if BYTE[@worker_buf][bytesRead] <> expected_fill
-                        errors++
-                        quit
-            sd.closeFileHandle(handle)
+                if firstFail == 0
+                    firstFail := iter + 1
         else
             errors++
+            if firstFail == 0
+                firstFail := iter + 1
+        progress(epoch, iter + 1)
 
-    worker_errors[worker_id] := errors
-    cyclesOk := OPEN_CLOSE_CYCLES - errors
-    worker_result[worker_id] := cyclesOk
+    publish(worker_id, epoch, OPEN_CLOSE_CYCLES - errors, errors, firstFail)
 
-    if errors == 0
-        worker_status[worker_id] := STATUS_PASS
-    else
-        worker_status[worker_id] := STATUS_FAIL
+
+PRI publish(worker_id, epoch, result, errors, firstFail)
+    ' Publish a worker's outcome, status last, but only while the worker's launch is the latest. No
+    ' test launches after a worker was left inside a driver call, so this is a second guard: a late
+    ' worker can never write a later launch's results.
+    '
+    ' @param worker_id - Worker identifier
+    ' @param epoch - The launch this worker belongs to
+    ' @param result - Operations that succeeded
+    ' @param errors - Operations that failed
+    ' @param firstFail - The first failure's operation, from 1, or 0
+
+    if epoch == launch_epoch
+        worker_result[worker_id] := result
+        worker_errors[worker_id] := errors
+        worker_first_fail := firstFail
+        worker_status[worker_id] := (errors == 0) ? STATUS_PASS : STATUS_FAIL
+
+
+PRI progress(epoch, done)
+    ' Publish how many operations the worker has finished, while its launch is the latest
+    '
+    ' @param epoch - The launch this worker belongs to
+    ' @param done - Operations finished
+
+    if epoch == launch_epoch
+        worker_progress := done
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
+PRI readCheck(handle, position, count, pBuf, bQuiet) : outcome | status, got, idx
+    ' Seek to a position, read count bytes and check them against the run's nonce pattern at
+    ' that position.
+    '
+    ' @param handle - A read handle
+    ' @param position - File offset of the first byte
+    ' @param count - Bytes to read
+    ' @param pBuf - A buffer of at least count bytes
+    ' @param bQuiet - TRUE from the worker cog, which prints nothing; FALSE prints a mismatch
+    ' @returns outcome - RC_OK, RC_SEEK, RC_SHORT or RC_BYTES
+    ' @local status - The seek's status
+    ' @local got - The read's count
+    ' @local idx - The byte compared
+
+    status := sd.seekHandle(handle, position)
+    if status <> sd.SUCCESS
+        return RC_SEEK
+    bytefill(pBuf, $FF, count)
+    got := sd.readHandle(handle, pBuf, count)
+    if got <> count
+        return RC_SHORT
+    outcome := RC_OK
+    if bQuiet
+        repeat idx from 0 to count - 1
+            if BYTE[pBuf][idx] <> utils.nonceByte(patPos(position) + idx)
+                return RC_BYTES
+    elseifnot utils.verifyBufferNonce(pBuf, count, patPos(position))
+        outcome := RC_BYTES
+
+
+PRI noteOutcome(outcome, iter, sector, position)
+    ' Count a read's outcome for the main cog, and keep the first failure for the report
+    '
+    ' @param outcome - readCheck()'s answer
+    ' @param iter - The pass or cycle
+    ' @param sector - The sector read
+    ' @param position - The file offset read
+
+    if outcome == RC_OK
+        return
+    if outcome == RC_SEEK
+        seek_errors++
+    else
+        sector_errors++
+    noteFirstFailure(outcome, iter, sector, position)
+
+
+PRI noteFirstFailure(kind, iter, sector, position)
+    ' Keep the first failure the main cog sees, for the report
+    '
+    ' @param kind - RC_SEEK, RC_SHORT, RC_BYTES, RC_OPEN or RC_CLOSE
+    ' @param iter - The pass or cycle
+    ' @param sector - The sector read
+    ' @param position - The file offset read
+
+    fail_total++
+    if first_fail_kind == 0
+        first_fail_kind := kind
+        first_fail_iter := iter
+        first_fail_sector := sector
+        first_fail_pos := position
+
+
+PRI reportFailures()
+    ' Print the first failure of each cog, once the worker has joined: the worker prints nothing
+
+    if first_fail_kind <> 0
+        utils.noteValues5(@"  First main-cog failure: kind %d (1 seek, 2 short read, 3 wrong bytes, 4 open, 5 close), pass %d, sector %d, position %d, in %d failures", first_fail_kind, first_fail_iter, first_fail_sector, first_fail_pos, fail_total)
+    if worker_first_fail <> 0
+        utils.noteValue(@"  The worker's first failure was operation %d", worker_first_fail)
+
+
+PRI clearMainCounters()
+    ' Zero what the main cog counts, for a test that is about to start
+
+    sector_errors := 0
+    seek_errors := 0
+    overlap_early := 0
+    overlap_late := 0
+    overlap_boundary := 0
+    first_fail_kind := 0
+    fail_total := 0
+    worker_first_fail := 0
+    worker_progress := 0
+
+
+PRI sampleOverlap(total, boundary) | done
+    ' Count a read the main cog is about to begin while the worker has finished some of its work and
+    ' not all of it: both cogs are then part-way through their runs. Reads are counted by the half
+    ' of the worker's run they fall in, and, when the test has a boundary chunk, by whether the
+    ' worker had finished that chunk.
+    '
+    ' @param total - Operations the worker makes in this test
+    ' @param boundary - The worker's chunk that crosses the cluster boundary (counting from 0), or -1
+    ' @local done - Operations the worker has finished
+
+    done := worker_progress
+    if done > 0 and done < total
+        if done * 2 <= total
+            overlap_early++
+        else
+            overlap_late++
+        if boundary >= 0 and done > boundary
+            overlap_boundary++
+
+
+PRI overlapSustained() : bOk
+    ' TRUE when the driver served at least one main-cog operation in each half of the worker's run.
+    ' The main cog keeps issuing operations until the worker has finished (keepGoing()), so both
+    ' cogs are live for the worker's whole run by construction; this scores what that cannot give:
+    ' that operations were served in both halves of it.
+    '
+    ' @returns bOk - Both halves have one
+
+    bOk := overlap_early >= 1 and overlap_late >= 1
+
+
+PRI keepGoing(done, minimum, tStart) : bGo
+    ' Whether the main cog issues another operation: always until it has made its minimum, then
+    ' while the worker has not finished, but no longer than the worker's own timeout
+    '
+    ' @param done - Operations (or passes) the main cog has made
+    ' @param minimum - The fewest it makes
+    ' @param tStart - getms() when it began
+    ' @returns bGo - TRUE to issue another
+
+    bGo := done < minimum or (worker_status[0] == STATUS_RUNNING and getms() - tStart < WORKER_TIMEOUT_POLLS * 10)
+
+
+PRI patPos(offset) : position
+    ' The nonce-pattern position of a file offset: the offset with the file's 64 KB block number folded
+    ' in, since the pattern alone repeats every 64 KB. A 512-byte sector or a 64-byte chunk never
+    ' crosses a block, and no two blocks of a fixture hold the same bytes.
+    '
+    ' @param offset - File offset
+    ' @returns position - Where the pattern is read for that offset
+
+    position := offset + (offset >> 16) * BLOCK_STEP
+
+
+PRI failChecks(count, pReason) | idx
+    ' Score count failing sub-checks of the open test, for a test that could not begin
+    '
+    ' @param count - The test's declared checks
+    ' @param pReason - What did not run
+
+    repeat idx from 0 to count - 1
+        utils.evaluateSubBool(false, pReason, true)
+
+
+PRI sizeFixtures(cBytes, secPerClus)
+    ' Size the fixtures from the volume's cluster size: the reader's file holds two clusters, and
+    ' the writer's file holds a cluster less BOUNDARY_CHUNK chunks when the writer starts, so the
+    ' writer's chunk BOUNDARY_CHUNK (counting from 0) begins the second cluster. A cluster of
+    ' BOUNDARY_CHUNK chunks or fewer (512 bytes) starts the writer's file empty, and is first
+    ' crossed at the chunk that ends it, and again every cluster after.
+    '
+    ' @param cBytes - Bytes per cluster, or 0 with no volume
+    ' @param secPerClus - Sectors per cluster, or 0 with no volume
+
+    fixture_spc := secPerClus
+    reader_sectors := ((2 * cBytes) / READ_SIZE) #> NUM_SECTORS
+    writer_chunks := STRESS_ITERATIONS
+    prefill_bytes := 0
+    if cBytes > BOUNDARY_CHUNK * WRITE_SIZE
+        prefill_bytes := cBytes - BOUNDARY_CHUNK * WRITE_SIZE   ' the writer's BOUNDARY_CHUNK-th chunk begins the second cluster
+    boundary_at := (cBytes - prefill_bytes) / WRITE_SIZE
+    writer_bytes := prefill_bytes + writer_chunks * WRITE_SIZE
+
+
+PRI readerSector(slot) : sector
+    ' The sector the main reader reads in its slot of a pass: the first, the last of the first
+    ' cluster, the first of the second, the last, and sectors spread between
+    '
+    ' @param slot - 0 to NUM_SECTORS - 1
+    ' @returns sector - A sector of STRESS_R.TXT
+
+    case slot
+        0: sector := 0
+        1: sector := fixture_spc - 1
+        2: sector := fixture_spc
+        3: sector := reader_sectors - 1
+        other: sector := ((slot - 3) * reader_sectors) / (NUM_SECTORS - 2)
+    sector := sector <# (reader_sectors - 1)
+
+
 PRI resetWorker()
     ' Reset worker status for next test
     worker_status[0] := STATUS_RUNNING
     worker_result[0] := 0
     worker_errors[0] := 0
-#ifdef ST_ARM_ATN_PROBE
-    ' Each launch is a new cog and gets a fresh record; "not sampled" must not inherit
-    ' the previous launch's values.
-    atn_entry[ATN_ROLE_WORKER] := ATN_UNSAMPLED
-    atn_precall[ATN_ROLE_WORKER] := ATN_UNSAMPLED
-    atn_exit[ATN_ROLE_WORKER] := ATN_UNSAMPLED
-    atn_exit_poll[ATN_ROLE_WORKER] := ATN_UNSAMPLED
-#endif
+    worker_progress := 0
 
 
 PRI launchWorker0()
     ' Launch the single worker cog, converting a launch failure into loud named
     ' state: STATUS_FAIL makes the caller's worker checks fail by name, and
     ' every bounded wait gives up promptly instead of spinning on a status no
-    ' cog will ever set.
+    ' cog will ever set. The launch counter moves first, so a worker left running from an
+    ' earlier test can no longer publish.
 
+    launch_epoch++
     launched_cogs[0] := -1
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"stress test worker")
-        launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, workerDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
+        launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, workerDispatch(0, launch_epoch), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
     else
         worker_status[0] := STATUS_FAIL
-
-PRI writerAliveText() : pText
-' Whether the writer cog is still running, as a word rather than a Spin2 -1.
-'
-' Reported and not asserted, deliberately. Whether the writer SHOULD still be alive at
-' readback is the open question, so a test that scores it would be asserting the answer
-' it was built to find out.
-
-    if launched_cogs[0] == -1
-        pText := @"(no writer cog)"
-    elseif cogchk(launched_cogs[0])
-        pText := @"writer STILL RUNNING"
-    else
-        pText := @"writer stopped"
 
 PRI waitForWorkers()
     ' Wait for worker cog to complete.
@@ -868,15 +1129,13 @@ PRI waitForWorkers()
     ' A worker still inside a driver call is never fed to cogstop. Its own result would be
     ' lost with it, and stopping it would leave behind what the driver cannot give back for
     ' it: the handles it opened stay open until the next unmount, and work of several calls
-    ' (a write and then its close) stops part-way. It is left to finish on its own, which it
-    ' always does, because every wait under the driver's worker is bounded.
+    ' (a write and then its close) stops part-way. It is left to finish, and the tests that
+    ' follow do not run (worker_stranded).
+    if worker_status[0] <> STATUS_RUNNING                ' it published while the line above printed: not a timeout
+        return
     worker_status[0] := STATUS_FAIL
+    worker_stranded := TRUE
     utils.noteValue(@"  WORKER 0 cog %d still in a driver call -- left running", launched_cogs[0])
-#ifdef ST_ARM_ATN_PROBE
-    ' The hung worker cannot print its own record, so its entry and pre-call samples are
-    ' printed from here. after-last-call reads -1 (never sampled) because it never returned.
-    debug("  [atn probe] HUNG caller cog ", sdec_(launched_cogs[0]), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]))
-#endif
     ' A later launch onto this cog is refused as a consequence of this timeout, not scored
     ' again as a new finding.
     utils.noteLeftRunning(launched_cogs[0])
@@ -887,113 +1146,123 @@ PRI waitForWorkers()
 
 PRI stopWorkerCogs()
     ' Stop the launched worker cog if it finished normally (published its status and
-    ' returned). A cog still STATUS_RUNNING here has already been left alone by
-    ' waitForWorkers()'s timeout path and its roster entry cleared, so this condition is the
-    ' same rule applied a second time, in case a future caller reaches this without going
-    ' through the timeout branch first.
+    ' returned). A worker left running by waitForWorkers()'s timeout has its roster entry
+    ' cleared there, so it is never reached here; the status test is the same rule applied a
+    ' second time, for a caller that did not wait first.
 
     if launched_cogs[0] <> -1 and worker_status[0] <> STATUS_RUNNING
         cogstop(launched_cogs[0])
         launched_cogs[0] := -1
 
 
-PRI createStressFiles() : bOk | handle, sector_idx, fill_byte, bytesWritten
-    ' Create STRESS_R.TXT with 10 sectors of known fill patterns
-    ' and STRESS_W.TXT as empty file.
+PRI createStressFiles() : bOk | handle, sector_idx, bytesWritten, closeStatus
+    ' Create STRESS_R.TXT with reader_sectors sectors of the nonce pattern (the sector's file
+    ' offset is its pattern position, 64 KB block folded in) and STRESS_W.TXT holding prefill_bytes of
+    ' the same pattern.
     '
-    ' @returns bOk - TRUE when both fixtures exist with the expected content.
-    '                FALSE lets the caller report SETUP NOT MET instead of
-    '                running four tests against missing/short files.
+    ' @returns bOk - TRUE when both fixtures were created, every write was accepted in full and
+    '                every close succeeded. FALSE lets the caller report SETUP NOT MET instead
+    '                of running the tests against missing or short files.
 
     debug[utils.CH_TRACE]("  Creating stress test files...")
     bOk := true
 
-    ' Clean up any leftovers
-    sd.deleteFile(@stressReadFile)
-    sd.deleteFile(@stressWriteFile)
+    ' Clean up any leftovers: a file an earlier run left, or E_FILE_NOT_FOUND; any other answer is a failure
+    closeStatus := sd.deleteFile(@stressReadFile)
+    if closeStatus <> sd.SUCCESS and closeStatus <> sd.E_FILE_NOT_FOUND
+        utils.noteValue(@"  ERROR: delete of a leftover STRESS_R.TXT: %d", closeStatus)
+        bOk := false
+    closeStatus := sd.deleteFile(@stressWriteFile)
+    if closeStatus <> sd.SUCCESS and closeStatus <> sd.E_FILE_NOT_FOUND
+        utils.noteValue(@"  ERROR: delete of a leftover STRESS_W.TXT: %d", closeStatus)
+        bOk := false
 
-    ' Create STRESS_R.TXT: 10 sectors, each filled with sector_idx * $11
     handle := sd.createFileNew(@stressReadFile)
     if handle < 0
         utils.noteValue(@"  ERROR: Could not create STRESS_R.TXT: %d", handle)
         return false
 
-    repeat sector_idx from 0 to NUM_SECTORS - 1
-        fill_byte := sector_idx * $11
-        bytefill(@setup_buf, fill_byte, READ_SIZE)
+    repeat sector_idx from 0 to reader_sectors - 1
+        utils.fillBufferWithNonce(@setup_buf, READ_SIZE, patPos(sector_idx * READ_SIZE))
         bytesWritten := sd.writeHandle(handle, @setup_buf, READ_SIZE)
         if bytesWritten <> READ_SIZE
             utils.noteValues2(@"  ERROR: short write to STRESS_R.TXT at sector %u: %d", sector_idx, bytesWritten)
             bOk := false
 
-    sd.closeFileHandle(handle)
-    debug[utils.CH_TRACE]("    Created STRESS_R.TXT (", udec_(NUM_SECTORS * READ_SIZE), " bytes)")
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> sd.SUCCESS
+        utils.noteValue(@"  ERROR: close of STRESS_R.TXT: %d", closeStatus)
+        bOk := false
+    debug[utils.CH_TRACE]("    Created STRESS_R.TXT (", udec_(reader_sectors * READ_SIZE), " bytes)")
 
     ' Create STRESS_W.TXT as empty file
     handle := sd.createFileNew(@stressWriteFile)
     if handle >= 0
-        sd.closeFileHandle(handle)
-        debug[utils.CH_TRACE]("    Created STRESS_W.TXT (empty)")
+        ' The file starts with prefill_bytes of the pattern, so the writer's run crosses a cluster boundary
+        if prefill_bytes > 0                            ' a bound of -1 would count down
+            repeat sector_idx from 0 to prefill_bytes / WRITE_SIZE - 1
+                utils.fillBufferWithNonce(@setup_buf, WRITE_SIZE, patPos(sector_idx * WRITE_SIZE))
+                bytesWritten := sd.writeHandle(handle, @setup_buf, WRITE_SIZE)
+                if bytesWritten <> WRITE_SIZE
+                    utils.noteValues2(@"  ERROR: short write to STRESS_W.TXT at chunk %u: %d", sector_idx, bytesWritten)
+                    bOk := false
+                    quit
+        closeStatus := sd.closeFileHandle(handle)
+        if closeStatus <> sd.SUCCESS
+            utils.noteValue(@"  ERROR: close of STRESS_W.TXT: %d", closeStatus)
+            bOk := false
+        debug[utils.CH_TRACE]("    Created STRESS_W.TXT (", udec_(prefill_bytes), " bytes)")
     else
         utils.noteValue(@"  ERROR: Could not create STRESS_W.TXT: %d", handle)
         bOk := false
 
 
 PRI cleanupStressFiles()
-    ' Remove stress test files
+    ' Remove stress test files, unscored: used where a setup failure has already been scored
 
     sd.deleteFile(@stressReadFile)
     sd.deleteFile(@stressWriteFile)
     debug[utils.CH_TRACE]("  Stress test files cleaned up")
 
-#ifdef ST_ARM_ATN_PROBE
+#ifdef STRESS_RAW
 
-PRI atnPeek() : bPending | eventFlags
-    ' Read THIS cog's ATN event flag WITHOUT clearing it.
+PRI rawWriterBytesOk() : bOk | status, sector, ofs, got, firstClus, take, offset
+    ' STRESS_W.TXT as the card holds it, read raw through the file's own chain (isp_rt_filemap):
+    ' its directory entry names the size the writer wrote, and every byte is the pattern at its
+    ' offset. The driver's own reads are not used.
     '
-    ' POLLATN() would answer the same question and then clear the flag, which at a cog's
-    ' entry removes the very stale attention the probe is looking for. GETBRK D WC returns
-    ' the 16 event flags in D[15:0] and clears nothing (P2KB p2kbPasm2Getbrk, Silicon Doc
-    ' v35); ATN is event 14. Document-derived, not yet measured here -- the self-COGATN
-    ' control in reportSuiteAtnExit() is what confirms or voids it.
-    '
-    ' @returns bPending - 1 if an attention is pending on this cog, 0 if not
-    ' @local eventFlags - GETBRK WC result; bits 15:0 are the event flags
+    ' @returns bOk - TRUE when the entry is found with that size and every byte matches
+    ' @local status - A step's status
+    ' @local sector - The entry's sector
+    ' @local ofs - The entry's offset in it
+    ' @local got - Bytes the raw read returned
+    ' @local firstClus - The file's first cluster
+    ' @local take - Bytes compared in this step
+    ' @local offset - File offset of the next step
 
-    ORG
-              GETBRK    eventFlags              WC      '  D[15:0] = event flags, none cleared
-    END
-    bPending := (eventFlags >> ATN_EVENT_BIT) & 1
-
-PRI reportSuiteAtnExit() | controlPeek, controlPoll, controlAfter
-    ' The suite cog's after-last-call sample, then the CONTROL that validates atnPeek().
-    '
-    ' Runs after runTests() has returned, so every driver call this cog makes is behind it
-    ' and the stress worker has finished (or, hung, been left alone) -- nothing timed is
-    ' left to perturb, and clearing the flag with POLLATN() can no longer change any outcome.
-    '
-    ' THE CONTROL: this cog strobes its own ATN, so the flag is KNOWN to be set. A peek
-    ' that reads it, a POLLATN() that consumes it and a second peek that then finds it
-    ' gone must print 1 1 0. Any other triple voids every atnPeek() reading in this log:
-    '   0 1 0  -- GETBRK D[14] is not the ATN flag (the peek is blind)
-    '   1 1 1  -- the peek reads something that POLLATN() does not clear
-    '   0 0 0  -- a cog's COGATN to itself did not set its own flag; the control could
-    '             not be built this way, so the peek is UNVALIDATED rather than wrong
-    '
-    ' @local controlPeek - atnPeek() after the self-COGATN (expect 1)
-    ' @local controlPoll - POLLATN() after that (expect 1, and it clears)
-    ' @local controlAfter - atnPeek() after the clear (expect 0)
-
-    atn_exit[ATN_ROLE_SUITE] := atnPeek()
-    atn_exit_poll[ATN_ROLE_SUITE] := (POLLATN() <> 0) ? 1 : 0
-
-    COGATN(1 << COGID())
-    controlPeek := atnPeek()
-    controlPoll := (POLLATN() <> 0) ? 1 : 0
-    controlAfter := atnPeek()
-
-    debug[utils.CH_DETAIL]("  [atn probe] suite cog ", udec_(COGID()), " after its last driver call: ATN pending=", sdec_(atn_exit[ATN_ROLE_SUITE]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_SUITE]))
-    debug[utils.CH_DETAIL]("  [atn probe] CONTROL, COGATN to self: peek=", udec_(controlPeek), " POLLATN=", udec_(controlPoll), " peek after=", udec_(controlAfter), " -- must read 1 1 0, or every peek above is void")
+    bOk := false
+    utils.initGuard(@ent_buf_guard)
+    utils.initGuard(@raw_buf_guard)
+    if map.loadVolume() == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, @stressWriteSfn)
+        if status == sd.SUCCESS
+            status := map.readEntry(sector, ofs, @ent_buf)
+        if status == sd.SUCCESS
+            if map.entrySize(@ent_buf) == writer_bytes
+                firstClus := map.entryCluster(@ent_buf)
+                bOk := true
+                offset := 0
+                repeat while offset < writer_bytes and bOk
+                    take := (writer_bytes - offset) <# READ_SIZE
+                    bytefill(@raw_buf, 0, READ_SIZE)
+                    got, status := map.readFileBytes(firstClus, offset, @raw_buf, take)
+                    if got <> take
+                        bOk := false
+                    elseifnot utils.verifyBufferNonce(@raw_buf, take, patPos(offset))
+                        bOk := false
+                    offset += take
+    utils.checkGuard(@ent_buf_guard, @"ent_buf guard")
+    utils.checkGuard(@raw_buf_guard, @"raw_buf guard")
 #endif
 
 con { license }

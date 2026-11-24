@@ -7,21 +7,24 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 12 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' Tests the handle-based file API:
-''   - Allocation: distinct handles, lowest free slot first, freed slots handed back
+''   - Allocation: valid, distinct handles; a closed handle makes room for exactly one open
 ''   - Per-handle independent positions
 ''   - Single-writer policy, in both open orders
 ''   - Pool limits for every open method, and handle values outside the pool
+''   - Directory handles: they share the pool with file handles, and are open beside other handles
 ''   - The wrong kind of handle, in both directions
 ''   - Read counts of zero and below zero
 ''   - handleError() on closed and out-of-range handles
 ''   - Use after close, end-of-file detection, and stale handles whose slot has been handed
 ''     to another file
-''   - Delete, rename and move of a file that has an open handle
+''   - Cross-handle cache coherence: another handle's flushed overwrite is served
+''   - Delete, rename and move of a file that has an open handle, read or write
+''   - syncAllHandles(): every write handle's size and bytes are on the card
 ''   - A reader and a writer open on one file
 ''   - Three write handles open at once, written a sector at a time in turn: each file holds
 ''     only its own bytes
@@ -30,22 +33,29 @@
 ''     sector fails, and after the driver's re-read of that sector fails as well
 ''   - The range invalidation of the sector caches treats sector numbers as unsigned: a
 ''     range that crosses sector $8000_0000 clears a tag inside it and no other
-''   - Data that must reach the card: seek to the exact size, unmount with handles open. Each
+''   - Data that must reach the card: seek to the exact size, unmount with handles open, and what
+''     unmount() returns when a write handle's flush fails or an earlier failure is latched. Each
 ''     is proved by unmounting, mounting again and reading back through a fresh handle.
 ''   - A seek to a nearby position, forward or back, reads and writes at that position
 ''   - A read whose step to the next cluster fails on its FAT read leaves the handle where it was
 ''   - Files of 2 GB and over: size, seek, a write across 2 GB read back from the card,
 ''     and the MAX_FILE_SIZE cap at open and at createFileContiguous()
-''   - The suite returns every cluster it takes: free space at the end equals the start
+''   - The suite returns every cluster it takes: free space at the end equals the start, and the
+''     FSInfo count on the card equals the FAT scan's
 ''
-'' Fault injection (SD_INCLUDE_TEST_HOOKS): setTestFailWriteAfter() and setTestFailSector() fail
-'' a sector write, setTestFailReadAfter() fails a card read, setTestEntrySize() sets a closed
+'' Fault injection (SD_INCLUDE_TEST_HOOKS): setTestFailWriteAfter() fails a sector write,
+'' setTestFailSector() fails a named sector's reads, setTestFailReadAfter() fails a card read,
+'' setTestEntrySize() sets a closed
 '' file's directory-entry size, setTestInvalidateCaches() and testInvalidateCacheRange() drop or
 '' plant sector cache tags, and getTestErrorCount() and getTestReadCallCount() say what a hook
-'' did. Raw sector access (SD_INCLUDE_RAW) locates a file's first sector.
+'' did. Raw sector access (SD_INCLUDE_RAW) is the oracle (isp_rt_filemap) that reads a file's
+'' sectors, its directory entry, the FSInfo sector and FAT[1] from the card.
 ''
-'' A handle is treated as opaque. Its low byte is the pool slot, and that is the only part
-'' of a handle value this suite asserts; anything else is checked only for distinctness.
+'' A handle is treated as opaque: only its sign means anything. This suite asserts that a handle
+'' is not negative, that no two open handles are equal, and that an open is refused when the
+'' pool is full; it never reads a slot number out of a handle value. The groups that pass the
+'' driver a value that was never a handle (the pool's size, -1, 99) are the one use of a number
+'' as a handle: they assert it is refused.
 ''
 '' =================================================================================================
 
@@ -107,22 +117,21 @@ CON
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
-' Fault injection: the failed-close, failed-write and unmount groups make one sector write
-' fail with setTestFailWriteAfter() (the failed-reload group also names the sector with
-' setTestFailSector()), and the sync, cap and failed-read groups drop the sector-cache tags
-' with setTestInvalidateCaches() so their read-back comes from the card. The failed-cluster-step
-' groups refuse every cluster allocation with setTestMaxClusters() and fail one card read
-' with setTestFailReadAfter(). The 2 GB group and the cap group set a
-' closed file's directory-entry size with setTestEntrySize(). The cache-range group plants
-' sector cache tags with testInvalidateCacheRange(). The groups read back what the hooks
-' did with getTestErrorCount() and getTestReadCallCount().
+' Fault injection: the failed-write, failed-reload and unmount groups make one sector write
+' fail with setTestFailWriteAfter() (the failed-reload group also fails the sector's reads with
+' setTestFailSector()). The failed-cluster-step group drops the sector-cache tags with
+' setTestInvalidateCaches() so its FAT read comes from the card, and fails that one card read
+' with setTestFailReadAfter(). The 2 GB group and the cap tests set a closed file's
+' directory-entry size with setTestEntrySize(). The cache-range group plants sector cache
+' tags with testInvalidateCacheRange(). The groups read back what the hooks did with
+' getTestErrorCount() and getTestReadCallCount().
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 ' The 2 GB group reserves its file's cluster chain with createFileContiguous(): FAT writes
 ' only, where writing 2 GB of data would take most of an hour.
 #pragma exportdef SD_INCLUDE_DEFRAG
-' Raw sector access: the failed-reload group finds a file's first sector from the root
-' directory, and the write-at-the-cap group reads and writes the FAT and directory sectors
-' it changes.
+' Raw sector access, through the raw-read oracle (isp_rt_filemap): a file's first sector and
+' its bytes, a directory entry's size, the FSInfo sector, and FAT[1], which the suite saves
+' before its first write and writes back at its end.
 #pragma exportdef SD_INCLUDE_RAW
 ' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
 #pragma exportdef SD_INCLUDE_REGISTERS
@@ -169,11 +178,9 @@ CON { fixtures }
   SIGN_TAG_ABOVE     = $8000_0002               ' a tag one sector above the range
   CACHES_ALL         = %111                     ' testInvalidateCacheRange() result: the directory, FAT and data tags were all cleared
   CACHES_NONE        = %000                     ' ...and none of them was
-  MBR_PARTITION_LBA_OFFSET = $1C6               ' LONG in the MBR: the first partition's first sector
-  BPB_RESERVED_OFFSET = $0E                     ' WORD in the boot sector: reserved sectors before FAT1
-  BPB_FAT_SECTORS_OFFSET = $24                  ' LONG in the boot sector: sectors in one FAT
-  BPB_ROOT_CLUSTER_OFFSET = $2C                 ' LONG in the boot sector: the root directory's first cluster
-  ILV_BYTES          = 2048                     ' interleaved writers: bytes in each of the three files
+  SPEC_MAX_FILE_SIZE = $FFFF_FF00               ' the driver's documented cap on a file's size and position: 4 GB - 256 bytes (a literal, so the driver's own constant is not the expectation)
+  SPEC_ERROR_CODE_FLOOR = -255                  ' the driver's documented lowest error code: every code lies from -1 to -255 (a literal, as above)
+  ILV_BYTES         = 2048                     ' interleaved writers: bytes in each of the three files
   ILV_SEED_BASE      = $1000                    ' interleaved writers: file A's seed; even, as every sector seed is
   ILV_SEED_GAP       = $1000                    ' the distance between the three files' seeds: far more than four sectors' steps
 
@@ -225,7 +232,8 @@ ilvSfnA         BYTE    "MHILVA  BIN"         ' the interleaved files' names as 
 ilvSfnB         BYTE    "MHILVB  BIN"
 ilvSfnC         BYTE    "MHILVC  BIN"
 entBuf          BYTE    0[32]                 ' a directory entry read raw
-shFile1         BYTE    "MHSAH1.TXT", 0       ' the files the syncAllHandles() tests write
+entBuf_guard    BYTE    0[16]
+shFile1        BYTE    "MHSAH1.TXT", 0       ' the files the syncAllHandles() tests write
 shFile2         BYTE    "MHSAH2.TXT", 0
 shFile3         BYTE    "MHSAH3.TXT", 0
 shSfn1          BYTE    "MHSAH1  TXT"
@@ -285,29 +293,35 @@ cohBuffer       BYTE    0[512]
 
 ' One scratch sector for raw reads of the boot sector and the root directory
 rawWorkBuf      BYTE    0[sd.SECTOR_SIZE]
+rawWorkBuf_guard BYTE   0[16]
 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens. In a build with the driver's default pool of 6 handles it is 97: the worker's
-  ' cog (1), the groups written for that pool (2 to 9 and 17 to 86), the pool groups (10 to 16),
-  ' the 2 GB group (87 to 94), the free-space accounting (95), the FAT[1] write-back (96) and the
-  ' closing test (97). A build that overrides the pool (-D RT_MAX_OPEN_FILES_1 or
-  ' RT_MAX_OPEN_FILES_8) runs the pool groups and the fixtures around them only: 11 tests.
-  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which is all of
-  ' them. With the default pool it is the sum of every test's declared checks, 530. The pool
-  ' groups' checks follow the pool: 4 * MAX_OPEN_FILES + 30, with the closing test's 2 added,
-  ' which is all a build with another pool runs. The numbers are a count of the source, to be
-  ' confirmed by the first transcript of a run.
+  ' suite opens. In a build with the driver's default pool of 6 handles it is 102: the worker's
+  ' cog (1), the groups written for that pool (2 to 9 and 17 to 90), the pool groups (10 to 16),
+  ' the 2 GB group (91 to 98), the free-space accounting (99), the FSInfo count (100), the FAT[1]
+  ' write-back (101) and the closing test (102). A build that overrides the pool
+  ' (-D RT_MAX_OPEN_FILES_1 or RT_MAX_OPEN_FILES_8) runs the pool groups and the fixtures around
+  ' them only: 12 tests.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: every test but
+  ' the FSInfo count (FSINFO_TEST), which a card or volume without what it compares is NOT RUN
+  ' and which declares its own 3 checks (declareListedChecks()). With the default pool it is the
+  ' sum of every test's declared checks, 562, less those 3 = 559. The pool groups' checks
+  ' follow the pool: 4 * MAX_OPEN_FILES + 30, with the closing test's 2 added, which is all a
+  ' build with another pool runs. The numbers are a count of the source.
 #ifdef RT_MAX_OPEN_FILES_1
-  EXPECT_TESTS         = 11
+  FSINFO_TEST          = 10
+  EXPECT_TESTS         = 12
   EXPECT_FIXED_CHECKS  = 4 * sd.MAX_OPEN_FILES + 32
 #elseifdef RT_MAX_OPEN_FILES_8
-  EXPECT_TESTS         = 11
+  FSINFO_TEST          = 10
+  EXPECT_TESTS         = 12
   EXPECT_FIXED_CHECKS  = 4 * sd.MAX_OPEN_FILES + 32
 #else
-  EXPECT_TESTS         = 97
-  EXPECT_FIXED_CHECKS  = 530
+  FSINFO_TEST          = 100
+  EXPECT_TESTS         = 102
+  EXPECT_FIXED_CHECKS  = 559
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls, counted
@@ -315,21 +329,22 @@ CON { suite declaration }
   ' recordPass() or recordFail() call. They are the worker's cog (1), the refused create's leftover
   ' (1), the free space after the clean-up (1) and the FAT[1] write-back (1): 4, which is all a
   ' build with another pool runs. The default pool adds handleError() of a closed handle (1), the
-  ' six invalid-handle calls (6), the three cache-range tests (3), the unmount with open handles
-  ' (1) and the delete of the 2 GB chain (1): 12 more, 16.
+  ' six invalid-handle calls (6), the five cache-range tests (5), the unmount with open handles
+  ' (1) and the delete of the 2 GB chain (1): 14 more, 18.
 #ifdef RT_MAX_OPEN_FILES_1
   SCORES_ASSERTS       = 4
 #elseifdef RT_MAX_OPEN_FILES_8
   SCORES_ASSERTS       = 4
 #else
-  SCORES_ASSERTS       = 16
+  SCORES_ASSERTS       = 18
 #endif
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket: none
+' The test numbers whose run depends on the card in the socket: the FSInfo count, NOT RUN for a
+' volume with no valid FSInfo sector (volume) or a card with no data CRC (data-crc)
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG FSINFO_TEST + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
 
 CON { suite cog }
 
@@ -420,6 +435,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
+    utils.declareListedChecks(FSINFO_TEST, 3, 3, 0, 0)  ' the FSInfo count, when it runs: 3 sub-checks
 #ifdef BUS_RECORDER
     if mon.arm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
         mon.trigger()
@@ -528,7 +544,7 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     utils.noteCard(cards.cardName(cardIdx), has, lacks)
     bOk := true
 
-PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
+PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree, fsiStatus
 '' Main entry point for multi-handle regression tests
 ''
 '' Runs one method per test group. The groups that need an empty handle pool run first;
@@ -539,6 +555,9 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
 '' @local freeAtStart - free sectors after the leftover files of an earlier run are removed
 '' @local freeAtEnd - free sectors after this run's own cleanup
 '' @local bFreeKnown - TRUE when the starting free-space scan completed
+'' @local syncStatus - sync()'s status, which writes the FSInfo sector
+'' @local fsiFree - the FSInfo sector's free-cluster count, read raw
+'' @local fsiStatus - that raw read's status
 
     debug(" ")
     debug("==============================================")
@@ -567,7 +586,7 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     ' they go before the starting count is taken.
     cleanupTestFiles()
     freeAtStart := sd.freeSpaceExact()
-    bFreeKnown := utils.requireSetup(freeAtStart > 0, @"SETUP: freeSpace() at the start returns a count")
+    bFreeKnown := utils.requireSetup(freeAtStart +> 0, @"SETUP: freeSpace() at the start returns a count")   ' the count is unsigned
 
     ' Gated: one named, scored setup failure instead of fanning into most of the suite.
     ifnot utils.requireSetup(createTestFiles(), @"SETUP: create multihandle test files")
@@ -575,7 +594,7 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
         return
 
     ' The pool groups are sized by the driver's MAX_OPEN_FILES and run at any size. Every other group
-    ' was written for the default pool (it opens up to six handles at once and names slots 0 to 5), so
+    ' was written for the default pool (it opens up to six handles at once), so
     ' a build that overrides the pool runs the pool groups and the fixtures around them only.
     if sd.MAX_OPEN_FILES == DEFAULT_POOL
         testHandleAllocation()
@@ -632,57 +651,85 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
         freeAtEnd := sd.freeSpaceExact()
         utils.evaluateSingleValue(freeAtEnd, @"free sectors at the end", freeAtStart)
 
+        ' The FAT scan above made the driver's count the true one; sync() writes it to the FSInfo
+        ' sector, which is read here raw and compared with the scan (in clusters). Two properties of
+        ' the card decide whether that comparison can hold, and a card without one is NOT RUN, listed
+        ' as card-dependent (test FSINFO_TEST): a volume whose FSInfo sector has no valid signatures
+        ' (NEEDS_VOLUME, with its premise line), and a card with no data CRC, on which a scan does not
+        ' replace a count the driver already knows (NEEDS_DATA_CRC, a card code).
+        syncStatus := sd.sync()
+        fsiFree, _, fsiStatus := map.fsInfo()
+        utils.startTest(@"After sync(), the FSInfo free-cluster count on the card equals the FAT scan's")
+        if fsiStatus == map.ORC_BAD_FSINFO
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_signatures_valid", 0)
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume's FSInfo sector has no valid signatures, so it holds no count to compare")
+        elseif sd.cardWarnings() & sd.CW_NO_DATA_CRC
+            utils.notePremiseFor(utils.NEEDS_DATA_CRC, @"card_warning_no_data_crc", 1)
+            utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card has no data CRC, so a scan does not replace the count the driver holds")
+        else
+            utils.setCheckCountPerTest(3)
+            utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
+            utils.evaluateSubValue(fsiStatus, @"the FSInfo sector, read raw", sd.SUCCESS)
+            utils.evaluateSubValue(fsiFree, @"FSInfo free count in clusters", freeAtEnd +/ sd.sectorsPerCluster())
+            utils.showSubTestResults()
+
     debug(" ")
 
-PRI testHandleAllocation() | handles[6], reopened[3], idx, extra
-' Allocation: on an empty pool the allocator hands out the lowest free slot, and a slot
-' freed out of order is handed back, lowest first.
+PRI testHandleAllocation() | handles[6], reopened[3], live[6], idx, extra
+' Allocation, by what the contract promises: an open returns a handle that is not negative, no
+' two open handles are equal, an open on a full pool is refused, and closing three handles
+' makes room for exactly three more opens.
 '
 ' @local handles - the handles that fill the pool, in open order
-' @local reopened - the handles opened into the freed slots, in open order
+' @local reopened - the handles opened after three of them were closed
+' @local live - the six handles open after that: the three that stayed open and the three reopened
 ' @local idx - loop index
 ' @local extra - an open attempted on a full pool
 
     utils.startTestGroup(@"Handle Allocation")
 
-    utils.startTest(@"Four opens on an empty pool: distinct handles in slots 0 to 3")
+    utils.startTest(@"Four opens on an empty pool: four valid, distinct handles")
     utils.setCheckCountPerTest(9)
     handles[0] := sd.openFileRead(@testfile1)
     handles[1] := sd.openFileRead(@testfile2)
     handles[2] := sd.openFileRead(@testfile3)
     handles[3] := sd.openFileRead(@testfile4)
     repeat idx from 0 to 3
-        utils.evaluateSubValue(slotOf(handles[idx]), @"slot of this open (expected: its open order)", idx)
+        utils.evaluateSubBool(handles[idx] >= 0, @"this open returned a handle, not an error code", true)
     utils.evaluateSubBool(allDistinct(@handles, 4), @"every pair of the four handles differs", true)
     repeat idx from 0 to 3
         utils.evaluateSubValue(closeIfOpen(handles[idx]), @"close", sd.SUCCESS)
     utils.showSubTestResults()
 
-    ' Fill the pool, free slots 3, 1 and 4 in that order, then open three more. Lowest free
-    ' slot first means they land in 1, 3 and 4, and the pool is full again.
-    utils.startTest(@"Full pool, slots 3, 1, 4 closed: the next three opens take slots 1, 3, 4")
-    utils.setCheckCountPerTest(19)
+    ' Fill the pool, close three handles, then open three more: they fit, the pool is full again,
+    ' and no two of the six open handles are equal.
+    utils.startTest(@"Full pool, three handles closed: three more opens succeed with distinct handles, and the open after is refused")
+    utils.setCheckCountPerTest(21)
     openSixReaders(@handles)
     repeat idx from 0 to 5
-        utils.evaluateSubValue(slotOf(handles[idx]), @"slot of this open (expected: its open order)", idx)
-    utils.evaluateSubValue(sd.closeFileHandle(handles[3]), @"close slot 3", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeFileHandle(handles[1]), @"close slot 1", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeFileHandle(handles[4]), @"close slot 4", sd.SUCCESS)
+        utils.evaluateSubBool(handles[idx] >= 0, @"this open returned a handle, not an error code", true)
+    utils.evaluateSubBool(allDistinct(@handles, 6), @"every pair of the six handles differs", true)
+    utils.evaluateSubValue(sd.closeFileHandle(handles[3]), @"close the fourth handle", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeFileHandle(handles[1]), @"close the second handle", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeFileHandle(handles[4]), @"close the fifth handle", sd.SUCCESS)
     reopened[0] := sd.openFileRead(@testfile4)
     reopened[1] := sd.openFileRead(@testfile2)
     reopened[2] := sd.openFileRead(@testfile3)
-    utils.evaluateSubValue(slotOf(reopened[0]), @"first reopen takes slot 1", 1)
-    utils.evaluateSubValue(slotOf(reopened[1]), @"second reopen takes slot 3", 3)
-    utils.evaluateSubValue(slotOf(reopened[2]), @"third reopen takes slot 4", 4)
+    repeat idx from 0 to 2
+        utils.evaluateSubBool(reopened[idx] >= 0, @"this reopen returned a handle, not an error code", true)
     ' The three reopens filled the pool again, so one more open must be refused
     extra := sd.openFileRead(@testfile1)
     utils.evaluateSubValue(extra, @"seventh open on the refilled pool", sd.E_TOO_MANY_FILES)
     closeIfOpen(extra)                                  ' closes only an open that should have been refused
-    utils.evaluateSubValue(sd.closeFileHandle(handles[0]), @"close slot 0", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeFileHandle(handles[2]), @"close slot 2", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeFileHandle(handles[5]), @"close slot 5", sd.SUCCESS)
-    repeat idx from 0 to 2
-        utils.evaluateSubValue(closeIfOpen(reopened[idx]), @"close a reopened handle", sd.SUCCESS)
+    live[0] := handles[0]
+    live[1] := handles[2]
+    live[2] := handles[5]
+    live[3] := reopened[0]
+    live[4] := reopened[1]
+    live[5] := reopened[2]
+    utils.evaluateSubBool(allDistinct(@live, 6), @"every pair of the six open handles differs", true)
+    repeat idx from 0 to 5
+        utils.evaluateSubValue(closeIfOpen(live[idx]), @"close an open handle", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI testIndependentPositions() | firstHandle, secondHandle, bytesRead
@@ -695,7 +742,7 @@ PRI testIndependentPositions() | firstHandle, secondHandle, bytesRead
     utils.startTestGroup(@"Independent Handle Positions")
 
     utils.startTest(@"Same file on 2 handles have independent positions")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(12)
     firstHandle := sd.openFileRead(@testfile1)
     secondHandle := sd.openFileRead(@testfile1)
     utils.evaluateSubBool(firstHandle >= 0, @"first handle valid", true)
@@ -718,6 +765,8 @@ PRI testIndependentPositions() | firstHandle, secondHandle, bytesRead
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(bytesRead, @"second handle read count", WORD_LEN)
     utils.evaluateSubBool(strncmp(@readBuffer, @"Content", WORD_LEN), @"second handle reads from 0", true)
+    utils.evaluateSubValue(sd.tellHandle(firstHandle), @"first handle's position, after the second handle read", NAME_POS + NAME_LEN)
+    utils.evaluateSubValue(sd.tellHandle(secondHandle), @"second handle's position", WORD_LEN)
 
     utils.evaluateSubValue(closeIfOpen(firstHandle), @"close first handle", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(secondHandle), @"close second handle", sd.SUCCESS)
@@ -772,12 +821,14 @@ PRI testSingleWriter() | firstWriter, secondWriter, writerBeforeRead, readerDuri
 
     ' The file exists, so createFileNew refuses it whoever holds it open
     utils.startTest(@"createFileNew on a file open for write returns E_FILE_EXISTS")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(5)
     writerForCreate := sd.openFileWrite(@testfile1)
     utils.evaluateSubBool(writerForCreate >= 0, @"write-open succeeds", true)
     createResult := sd.createFileNew(@testfile1)
     utils.evaluateSubValue(createResult, @"createFileNew on the open file", sd.E_FILE_EXISTS)
     closeIfOpen(createResult)                           ' closes only a create that should have been refused
+    utils.evaluateSubValue(sd.fileSizeHandle(writerForCreate), @"the writer's size after the refused create", strsize(@content1))
+    utils.evaluateSubValue(sd.handleError(writerForCreate), @"the writer's last outcome after the refused create", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(writerForCreate), @"close writer", sd.SUCCESS)
     utils.showSubTestResults()
 
@@ -861,82 +912,107 @@ PRI testPoolLimits() | handles[POOL_MAX], idx, refusedRead, refusedWrite, refuse
     utils.showSubTestResults()
 
 PRI testPoolSlotReuse() | handles[POOL_MAX], idx, mid, extra
-' Slot reuse at any pool size: with the pool full, a closed slot is handed to the next open
-' (the lowest slot, then a middle one), and the open after that is refused again.
+' Handle reuse at any pool size: with the pool full, closing a handle makes room for the next
+' open (the first handle, then a middle one), the open after that is refused again, and the
+' handles open at the end are all different.
 '
 ' @local handles - the handles that fill the pool, in open order
 ' @local idx - loop index
-' @local mid - the middle slot, which is slot 0 as well when the pool has one slot
+' @local mid - the middle handle, which is the first as well when the pool has one slot
 ' @local extra - an open attempted on a full pool
 
     utils.startTestGroup(@"Handle Pool Slot Reuse")
 
-    utils.startTest(@"Full pool: opens take slots in order, a closed slot is handed back, the open after is refused")
-    utils.setCheckCountPerTest(2 * sd.MAX_OPEN_FILES + 6)
+    utils.startTest(@"Full pool: a closed handle makes room for one open, and the open after is refused")
+    utils.setCheckCountPerTest(2 * sd.MAX_OPEN_FILES + 8)
     mid := sd.MAX_OPEN_FILES / 2
     openPoolReaders(@handles)
     repeat idx from 0 to sd.MAX_OPEN_FILES - 1
-        utils.evaluateSubValue(slotOf(handles[idx]), @"slot of this open (expected: its open order)", idx)
+        utils.evaluateSubBool(handles[idx] >= 0, @"this open returned a handle, not an error code", true)
+    utils.evaluateSubBool(allDistinct(@handles, sd.MAX_OPEN_FILES), @"every pair of the pool's handles differs", true)
     extra := sd.openFileRead(@testfile1)
     utils.evaluateSubValue(extra, @"open on the full pool", sd.E_TOO_MANY_FILES)
     closeIfOpen(extra)
-    utils.evaluateSubValue(closeIfOpen(handles[0]), @"close slot 0", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(handles[0]), @"close the first handle", sd.SUCCESS)
     handles[0] := sd.openFileRead(@testfile2)
-    utils.evaluateSubValue(slotOf(handles[0]), @"the next open takes slot 0", 0)
-    utils.evaluateSubValue(closeIfOpen(handles[mid]), @"close the middle slot", sd.SUCCESS)
+    utils.evaluateSubBool(handles[0] >= 0, @"the next open returned a handle, not an error code", true)
+    utils.evaluateSubValue(closeIfOpen(handles[mid]), @"close the middle handle", sd.SUCCESS)
     handles[mid] := sd.openFileRead(@testfile3)
-    utils.evaluateSubValue(slotOf(handles[mid]), @"the next open takes the middle slot", mid)
+    utils.evaluateSubBool(handles[mid] >= 0, @"the open after that returned a handle, not an error code", true)
     extra := sd.openFileRead(@testfile4)
     utils.evaluateSubValue(extra, @"open on the refilled pool", sd.E_TOO_MANY_FILES)
     closeIfOpen(extra)
+    utils.evaluateSubBool(allDistinct(@handles, sd.MAX_OPEN_FILES), @"every pair of the refilled pool's handles differs", true)
     repeat idx from 0 to sd.MAX_OPEN_FILES - 1
         utils.evaluateSubValue(closeIfOpen(handles[idx]), @"close a pool-filling handle", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testPoolRecycling() | files[4], dirs[2], recycledFile, recycledDir, idx
-' File and directory handles share one pool, and a freed slot of either kind is handed to
-' the next open of either kind, lowest free slot first.
+PRI testPoolRecycling() | held[6], extraFile, extraDir, idx
+' File and directory handles share one pool: a pool full of both kinds refuses an open of
+' either kind, a slot a directory handle gave up is taken by a file open, and one a file
+' handle gave up is taken by a directory open.
 '
-' @local files - four file handles, slots 0 to 3
-' @local dirs - two directory handles, slots 4 and 5
-' @local recycledFile - the file open after slots 1 and 4 are freed
-' @local recycledDir - the directory open after that
+' @local held - six handles: four file handles, then two directory handles; later the
+'               six open after the exchanges
+' @local extraFile - a file open attempted on a full pool
+' @local extraDir - a directory open attempted on a full pool
 ' @local idx - loop index
 
     utils.startTestGroup(@"Handle Pool Recycling")
 
-    utils.startTest(@"Mixed pool, slots 4 (dir) and 1 (file) closed: a file open takes 1, a dir open takes 4")
-    utils.setCheckCountPerTest(16)
-    files[0] := sd.openFileRead(@testfile1)
-    files[1] := sd.openFileRead(@testfile2)
-    files[2] := sd.openFileRead(@testfile3)
-    files[3] := sd.openFileRead(@testfile4)
-    dirs[0] := sd.openDirectory(@".")
-    dirs[1] := sd.openDirectory(@".")
-    repeat idx from 0 to 3
-        utils.evaluateSubValue(slotOf(files[idx]), @"slot of this file open (expected: its open order)", idx)
-    utils.evaluateSubValue(slotOf(dirs[0]), @"first directory open takes slot 4", 4)
-    utils.evaluateSubValue(slotOf(dirs[1]), @"second directory open takes slot 5", 5)
+    utils.startTest(@"Mixed pool: a full pool refuses either kind, a freed directory slot takes a file open and a freed file slot takes a directory open")
+    utils.setCheckCountPerTest(26)
+    held[0] := sd.openFileRead(@testfile1)
+    held[1] := sd.openFileRead(@testfile2)
+    held[2] := sd.openFileRead(@testfile3)
+    held[3] := sd.openFileRead(@testfile4)
+    held[4] := sd.openDirectory(@".")
+    held[5] := sd.openDirectory(@".")
+    repeat idx from 0 to 5
+        utils.evaluateSubBool(held[idx] >= 0, @"this open returned a handle, not an error code", true)
+    utils.evaluateSubBool(allDistinct(@held, 6), @"every pair of the six handles differs", true)
+    extraFile := sd.openFileRead(@testfile1)
+    utils.evaluateSubValue(extraFile, @"a file open on the full mixed pool", sd.E_TOO_MANY_FILES)
+    closeIfOpen(extraFile)                              ' closes only an open that should have been refused
+    extraDir := sd.openDirectory(@".")
+    utils.evaluateSubValue(extraDir, @"a directory open on the full mixed pool", sd.E_TOO_MANY_FILES)
+    if extraDir >= 0
+        sd.closeDirectoryHandle(extraDir)
 
-    utils.evaluateSubValue(sd.closeDirectoryHandle(dirs[0]), @"close the directory in slot 4", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeFileHandle(files[1]), @"close the file in slot 1", sd.SUCCESS)
+    ' The two directory handles give their places up; two file opens take them, and the pool is
+    ' full of file handles
+    utils.evaluateSubValue(sd.closeDirectoryHandle(held[4]), @"close the first directory handle", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeDirectoryHandle(held[5]), @"close the second directory handle", sd.SUCCESS)
+    held[4] := sd.openFileRead(@testfile2)
+    held[5] := sd.openFileRead(@testfile3)
+    utils.evaluateSubBool(held[4] >= 0, @"a file open takes a place a directory handle gave up", true)
+    utils.evaluateSubBool(held[5] >= 0, @"a second file open takes the other", true)
+    extraDir := sd.openDirectory(@".")
+    utils.evaluateSubValue(extraDir, @"a directory open on the pool of six file handles", sd.E_TOO_MANY_FILES)
+    if extraDir >= 0
+        sd.closeDirectoryHandle(extraDir)
 
-    recycledFile := sd.openFileRead(@testfile2)
-    utils.evaluateSubValue(slotOf(recycledFile), @"the file open takes slot 1", 1)
-    recycledDir := sd.openDirectory(@".")
-    utils.evaluateSubValue(slotOf(recycledDir), @"the directory open takes slot 4", 4)
+    ' Two file handles give their places up; two directory opens take them
+    utils.evaluateSubValue(sd.closeFileHandle(held[0]), @"close the first file handle", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeFileHandle(held[1]), @"close the second file handle", sd.SUCCESS)
+    held[0] := sd.openDirectory(@".")
+    held[1] := sd.openDirectory(@".")
+    utils.evaluateSubBool(held[0] >= 0, @"a directory open takes a place a file handle gave up", true)
+    utils.evaluateSubBool(held[1] >= 0, @"a second directory open takes the other", true)
+    extraFile := sd.openFileRead(@testfile1)
+    utils.evaluateSubValue(extraFile, @"a file open on the refilled pool", sd.E_TOO_MANY_FILES)
+    closeIfOpen(extraFile)
+    utils.evaluateSubBool(allDistinct(@held, 6), @"every pair of the six handles open now differs", true)
 
-    utils.evaluateSubValue(closeIfOpen(files[0]), @"close slot 0", sd.SUCCESS)
-    utils.evaluateSubValue(closeIfOpen(recycledFile), @"close the recycled file", sd.SUCCESS)
-    utils.evaluateSubValue(closeIfOpen(files[2]), @"close slot 2", sd.SUCCESS)
-    utils.evaluateSubValue(closeIfOpen(files[3]), @"close slot 3", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeDirectoryHandle(dirs[1]), @"close the directory in slot 5", sd.SUCCESS)
-    utils.evaluateSubValue(sd.closeDirectoryHandle(recycledDir), @"close the recycled directory", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeDirectoryHandle(held[0]), @"close the first directory handle", sd.SUCCESS)
+    utils.evaluateSubValue(sd.closeDirectoryHandle(held[1]), @"close the second directory handle", sd.SUCCESS)
+    repeat idx from 2 to 5
+        utils.evaluateSubValue(closeIfOpen(held[idx]), @"close a file handle", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI testWrongHandleKind() | dirToClose, dirForFileOps, fileToDirClose, fileToDirRead, bytesRead
 ' A file method given a directory handle, and a directory method given a file handle, are
-' each refused with E_NOT_A_DIR_HANDLE, and the handle stays open.
+' each refused with E_WRONG_HANDLE_KIND, and the handle stays open.
 '
 ' @local dirToClose - directory handle passed to closeFileHandle()
 ' @local dirForFileOps - directory handle passed to the file methods
@@ -948,9 +1024,9 @@ PRI testWrongHandleKind() | dirToClose, dirForFileOps, fileToDirClose, fileToDir
 
     dirToClose := sd.openDirectory(@".")
     if utils.requireSetup(dirToClose >= 0, @"SETUP: open a directory handle for closeFileHandle")
-        utils.startTest(@"closeFileHandle on a directory handle returns E_NOT_A_DIR_HANDLE; the handle stays open")
+        utils.startTest(@"closeFileHandle on a directory handle returns E_WRONG_HANDLE_KIND; the handle stays open")
         utils.setCheckCountPerTest(4)
-        utils.evaluateSubValue(sd.closeFileHandle(dirToClose), @"closeFileHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
+        utils.evaluateSubValue(sd.closeFileHandle(dirToClose), @"closeFileHandle(dir)", sd.E_WRONG_HANDLE_KIND)
         ' The root holds the seed files, so a live directory handle returns an entry
         utils.evaluateSubBool(sd.readDirectoryHandle(dirToClose) <> 0, @"the directory handle still returns an entry", true)
         utils.evaluateSubValue(sd.ERROR(), @"readDirectoryHandle ERROR()", sd.SUCCESS)
@@ -959,24 +1035,24 @@ PRI testWrongHandleKind() | dirToClose, dirForFileOps, fileToDirClose, fileToDir
 
     dirForFileOps := sd.openDirectory(@".")
     if utils.requireSetup(dirForFileOps >= 0, @"SETUP: open a directory handle for the file methods")
-        utils.startTest(@"File methods on a directory handle return E_NOT_A_DIR_HANDLE")
+        utils.startTest(@"File methods on a directory handle return E_WRONG_HANDLE_KIND")
         utils.setCheckCountPerTest(7)
         utils.initGuard(@readBuffer_guard)
-        utils.evaluateSubValue(sd.readHandle(dirForFileOps, @readBuffer, 4), @"readHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
+        utils.evaluateSubValue(sd.readHandle(dirForFileOps, @readBuffer, 4), @"readHandle(dir)", sd.E_WRONG_HANDLE_KIND)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(sd.writeHandle(dirForFileOps, @content1, 4), @"writeHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
-        utils.evaluateSubValue(sd.seekHandle(dirForFileOps, 0), @"seekHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
-        utils.evaluateSubValue(sd.tellHandle(dirForFileOps), @"tellHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
-        utils.evaluateSubValue(sd.fileSizeHandle(dirForFileOps), @"fileSizeHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
-        utils.evaluateSubValue(sd.syncHandle(dirForFileOps), @"syncHandle(dir)", sd.E_NOT_A_DIR_HANDLE)
+        utils.evaluateSubValue(sd.writeHandle(dirForFileOps, @content1, 4), @"writeHandle(dir)", sd.E_WRONG_HANDLE_KIND)
+        utils.evaluateSubValue(sd.seekHandle(dirForFileOps, 0), @"seekHandle(dir)", sd.E_WRONG_HANDLE_KIND)
+        utils.evaluateSubValue(sd.tellHandle(dirForFileOps), @"tellHandle(dir)", sd.E_WRONG_HANDLE_KIND)
+        utils.evaluateSubValue(sd.fileSizeHandle(dirForFileOps), @"fileSizeHandle(dir)", sd.E_WRONG_HANDLE_KIND)
+        utils.evaluateSubValue(sd.syncHandle(dirForFileOps), @"syncHandle(dir)", sd.E_WRONG_HANDLE_KIND)
         utils.evaluateSubValue(sd.closeDirectoryHandle(dirForFileOps), @"closeDirectoryHandle", sd.SUCCESS)
         utils.showSubTestResults()
 
     fileToDirClose := sd.openFileRead(@testfile1)
     if utils.requireSetup(fileToDirClose >= 0, @"SETUP: open a file handle for closeDirectoryHandle")
-        utils.startTest(@"closeDirectoryHandle on a file handle returns E_NOT_A_DIR_HANDLE; the handle stays open")
+        utils.startTest(@"closeDirectoryHandle on a file handle returns E_WRONG_HANDLE_KIND; the handle stays open")
         utils.setCheckCountPerTest(4)
-        utils.evaluateSubValue(sd.closeDirectoryHandle(fileToDirClose), @"closeDirectoryHandle(file)", sd.E_NOT_A_DIR_HANDLE)
+        utils.evaluateSubValue(sd.closeDirectoryHandle(fileToDirClose), @"closeDirectoryHandle(file)", sd.E_WRONG_HANDLE_KIND)
         bytefill(@readBuffer, 0, 256)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(fileToDirClose, @readBuffer, WORD_LEN)
@@ -989,10 +1065,10 @@ PRI testWrongHandleKind() | dirToClose, dirForFileOps, fileToDirClose, fileToDir
     fileToDirRead := sd.openFileRead(@testfile1)
     if utils.requireSetup(fileToDirRead >= 0, @"SETUP: open a file handle for readDirectoryHandle")
         ' readDirectoryHandle returns an entry pointer, so a refusal is 0 with the code in ERROR()
-        utils.startTest(@"readDirectoryHandle on a file handle returns 0, ERROR() E_NOT_A_DIR_HANDLE; the handle stays open")
+        utils.startTest(@"readDirectoryHandle on a file handle returns 0, ERROR() E_WRONG_HANDLE_KIND; the handle stays open")
         utils.setCheckCountPerTest(4)
         utils.evaluateSubValue(sd.readDirectoryHandle(fileToDirRead), @"readDirectoryHandle(file)", 0)
-        utils.evaluateSubValue(sd.ERROR(), @"readDirectoryHandle(file) ERROR()", sd.E_NOT_A_DIR_HANDLE)
+        utils.evaluateSubValue(sd.ERROR(), @"readDirectoryHandle(file) ERROR()", sd.E_WRONG_HANDLE_KIND)
         utils.evaluateSubValue(sd.tellHandle(fileToDirRead), @"the file position is untouched", 0)
         utils.evaluateSubValue(sd.closeFileHandle(fileToDirRead), @"closeFileHandle", sd.SUCCESS)
         utils.showSubTestResults()
@@ -1160,7 +1236,7 @@ PRI testEofDetection() | handle, size, bytesRead
     utils.evaluateSubValue(sd.closeFileHandle(handle), @"close", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testCacheCoherence() | writer, reader, overwriter, written, bytesRead
+PRI testCacheCoherence() | writer, reader, overwriter, written, bytesRead, closeStatus
 ' A write handle's flush must invalidate another handle's CLEAN cached copy of the same
 ' sector. The read handle primes its buffer with the file's first sector, the write handle
 ' overwrites that sector on the card, and the read handle must then serve the NEW bytes.
@@ -1173,18 +1249,22 @@ PRI testCacheCoherence() | writer, reader, overwriter, written, bytesRead
 ' @local overwriter - handle that overwrites the sector
 ' @local written - writeHandle() count
 ' @local bytesRead - readHandle() count
+' @local closeStatus - status of the fixture writer's close
 
     utils.startTestGroup(@"Cross-Handle Cache Coherence")
 
-    utils.startTest(@"Read handle sees another handle's flushed overwrite")
-    utils.setCheckCountPerTest(15)
+    ' The file holding pattern A is the fixture: its creation is a gated setup step
     sd.deleteFile(@cohFile)                             ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@cohFile)
-    utils.evaluateSubBool(writer >= 0, @"create file", true)
     utils.fillBufferWithNonce(@cohBuffer, 512, 0)
     written := sd.writeHandle(writer, @cohBuffer, 512)
-    utils.evaluateSubValue(written, @"write full pattern-A sector", 512)
-    utils.evaluateSubValue(closeIfOpen(writer), @"close writer", sd.SUCCESS)
+    closeStatus := closeIfOpen(writer)
+    ifnot utils.requireSetup(writer >= 0 and written == 512 and closeStatus == sd.SUCCESS, @"SETUP: create the file holding one sector of pattern A")
+        sd.deleteFile(@cohFile)
+        return
+
+    utils.startTest(@"Read handle sees another handle's flushed overwrite")
+    utils.setCheckCountPerTest(12)
 
     ' Prime the read handle's buffer with the file's (only) data sector -- clean
     reader := sd.openFileRead(@cohFile)
@@ -1284,6 +1364,8 @@ PRI rawPatternMatches(pName83, nBytes, seed) : bMatch | status, sector, ofs, fir
 ' @local got - Bytes the raw read returned
 
     bMatch := false
+    utils.initGuard(@entBuf_guard)
+    utils.initGuard(@rawWorkBuf_guard)
     if map.loadVolume() == sd.SUCCESS
         status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
         if status == sd.SUCCESS
@@ -1297,6 +1379,8 @@ PRI rawPatternMatches(pName83, nBytes, seed) : bMatch | status, sector, ofs, fir
                 if got <> sd.SECTOR_SIZE OR NOT utils.verifyBufferNonce(@rawWorkBuf, sd.SECTOR_SIZE, seed + sectorIdx * SEED_STEP)
                     bMatch := false
                     quit
+    utils.checkGuard(@entBuf_guard, @"entBuf guard")
+    utils.checkGuard(@rawWorkBuf_guard, @"rawWorkBuf guard")
 
 PRI ilvSeed(fileIdx) : seed
 ' The pattern seed of an interleaved writer's file.
@@ -1331,12 +1415,21 @@ PRI testCacheRangeSignBit() | cleared
     cleared := sd.testInvalidateCacheRange(SIGN_TAG_ABOVE, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
     utils.evaluateSingleValue(cleared, @"caches cleared", CACHES_NONE)
 
+    ' The range is inclusive at both ends
+    utils.startTest(@"The same range clears a tag at its first sector in all three caches")
+    cleared := sd.testInvalidateCacheRange(SIGN_RANGE_FIRST, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
+    utils.evaluateSingleValue(cleared, @"caches cleared (directory | FAT | data)", CACHES_ALL)
+
+    utils.startTest(@"The same range clears a tag at its last sector, which is negative as a signed long, in all three caches")
+    cleared := sd.testInvalidateCacheRange(SIGN_RANGE_LAST, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
+    utils.evaluateSingleValue(cleared, @"caches cleared (directory | FAT | data)", CACHES_ALL)
+
 PRI testOpenFileRefusals() | reader, writer, second, status, mkdirStatus
 ' A file that has an open handle cannot be deleted, renamed or moved: each would leave the
 ' handle describing a directory entry that no longer holds the file.
 '
 ' @local reader - read handle held during the refused operation
-' @local writer - write handle held during the refused rename
+' @local writer - write handle held during the refused rename, delete and move
 ' @local second - a second read handle that proves the file is still under its name
 ' @local status - status of the operation that must be refused
 ' @local mkdirStatus - newDirectory() status of the move's destination
@@ -1386,6 +1479,18 @@ PRI testOpenFileRefusals() | reader, writer, second, status, mkdirStatus
         if status == sd.SUCCESS
             sd.rename(@renamedFile, @guardFile)         ' undo a rename that should have been refused
 
+    writer := sd.openFileWrite(@guardFile)
+    if utils.requireSetup(writer >= 0, @"SETUP: write handle for the delete")
+        utils.startTest(@"deleteFile on a file open for write returns E_FILE_OPEN")
+        utils.setCheckCountPerTest(4)
+        status := sd.deleteFile(@guardFile)
+        utils.evaluateSubValue(status, @"deleteFile(open for write)", sd.E_FILE_OPEN)
+        utils.evaluateSubValue(sd.closeFileHandle(writer), @"close the writer", sd.SUCCESS)
+        second := sd.openFileRead(@guardFile)
+        utils.evaluateSubBool(second >= 0, @"the file is still there", true)
+        utils.evaluateSubValue(closeIfOpen(second), @"close the second handle", sd.SUCCESS)
+        utils.showSubTestResults()
+
     mkdirStatus := sd.newDirectory(@moveDir)
     reader := sd.openFileRead(@guardFile)
     if utils.requireSetup(mkdirStatus == sd.SUCCESS and reader >= 0, @"SETUP: destination directory and read handle for the move")
@@ -1400,6 +1505,20 @@ PRI testOpenFileRefusals() | reader, writer, second, status, mkdirStatus
         utils.showSubTestResults()
     else
         closeIfOpen(reader)
+
+    writer := sd.openFileWrite(@guardFile)
+    if utils.requireSetup(mkdirStatus == sd.SUCCESS and writer >= 0, @"SETUP: destination directory and write handle for the move")
+        utils.startTest(@"moveFile on a file open for write returns E_FILE_OPEN")
+        utils.setCheckCountPerTest(4)
+        status := sd.moveFile(@guardFile, @moveDir)
+        utils.evaluateSubValue(status, @"moveFile(open for write)", sd.E_FILE_OPEN)
+        utils.evaluateSubValue(sd.closeFileHandle(writer), @"close the writer", sd.SUCCESS)
+        second := sd.openFileRead(@guardFile)
+        utils.evaluateSubBool(second >= 0, @"the file stays in this directory", true)
+        utils.evaluateSubValue(closeIfOpen(second), @"close the second handle", sd.SUCCESS)
+        utils.showSubTestResults()
+    else
+        closeIfOpen(writer)
 
     ' Remove the fixture under every name a wrongly accepted operation could have left it
     sd.deleteFile(@moveDest)
@@ -1423,8 +1542,7 @@ PRI testDirectoryPool() | handles[POOL_MAX + 1], idx, count, hDir, status, bFile
     utils.startTestGroup(@"Directory Handles And The Pool")
 
     utils.startTest(@"closeDirectoryHandle releases handle slot")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubBool(sd.MAX_OPEN_FILES <= POOL_MAX, @"the pool fits this test's handle array", true)
+    utils.setCheckCountPerTest(3)
     count := 0
     repeat idx from 1 to sd.MAX_OPEN_FILES
         hDir := sd.openDirectory(@".")
@@ -1451,12 +1569,12 @@ PRI testDirectoryPool() | handles[POOL_MAX + 1], idx, count, hDir, status, bFile
     utils.showSubTestResults()
 
     utils.startTest(@"Dir handle shares pool with file handles")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubBool(sd.MAX_OPEN_FILES <= POOL_MAX, @"the pool fits this test's handle array", true)
+    utils.setCheckCountPerTest(3)
     bFiles := true
-    repeat idx from 0 to sd.MAX_OPEN_FILES - 2
-        handles[idx] := openSeedReader(idx)
-        bFiles := (handles[idx] >= 0) AND bFiles
+    if sd.MAX_OPEN_FILES > 1                            ' a pool of one slot opens no file handle; the documented count of a repeat ... with is above 0
+        repeat sd.MAX_OPEN_FILES - 1 with idx
+            handles[idx] := openSeedReader(idx)
+            bFiles := (handles[idx] >= 0) AND bFiles
     utils.evaluateSubBool(bFiles, @"MAX_OPEN_FILES - 1 file handles OK", true)
     hDir := sd.openDirectory(@".")
     utils.evaluateSubBool(hDir >= 0, @"last handle of the pool (dir) OK", true)
@@ -1464,16 +1582,18 @@ PRI testDirectoryPool() | handles[POOL_MAX + 1], idx, count, hDir, status, bFile
     utils.evaluateSubValue(status, @"the next handle fails", sd.E_TOO_MANY_FILES)
     if status >= 0                                      ' must fail; if it ever opens, close it so the slot does not leak
         sd.closeDirectoryHandle(status)
-    repeat idx from 0 to sd.MAX_OPEN_FILES - 2
-        closeIfOpen(handles[idx])
+    if sd.MAX_OPEN_FILES > 1
+        repeat sd.MAX_OPEN_FILES - 1 with idx
+            closeIfOpen(handles[idx])
     if hDir >= 0
         sd.closeDirectoryHandle(hDir)
     utils.showSubTestResults()
 
-PRI testDirectoryCoexist() | hDir, hDir2, hFile, idx, bytesRead, pEntry, bMade, bSameRoot, bSameDir
+PRI testDirectoryCoexist() | hDir, hDir2, hFile, idx, bytesRead, pEntry, bMade, bSameRoot, bSameDir, bNamed, bDiffer, bListed
 ' Directory handles beside other handles: two directory handles open at once are distinct and each
 ' lists its own directory, read alternately, as it lists it read alone; a file handle and a directory
-' handle open together each work. The fixture is /MHDHDIR holding MHDH1.TXT and MHDH2.TXT.
+' handle open together each work. The fixture is /MHDHDIR holding MHDH1.TXT and MHDH2.TXT, which
+' the directory lists after its "." and ".." entries, so its first three names are never the root's.
 '
 ' @local hDir - The root's directory handle
 ' @local hDir2 - The fixture directory's handle
@@ -1484,6 +1604,9 @@ PRI testDirectoryCoexist() | hDir, hDir2, hFile, idx, bytesRead, pEntry, bMade, 
 ' @local bMade - The fixture was made
 ' @local bSameRoot - The root's three names read alternately match the three read alone
 ' @local bSameDir - The same for the fixture directory
+' @local bNamed - Every one of the six names read alternately is not empty
+' @local bDiffer - No name the fixture directory gave is the root's name at the same position
+' @local bListed - MHDH1.TXT is among the fixture directory's first three names
 
     utils.startTestGroup(@"Directory Handles Open Beside Others")
 
@@ -1502,7 +1625,7 @@ PRI testDirectoryCoexist() | hDir, hDir2, hFile, idx, bytesRead, pEntry, bMade, 
         return
 
     utils.startTest(@"Multiple directory handles simultaneously")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(8)
     hDir := sd.openDirectory(@".")
     hDir2 := sd.openDirectory(@dhDir)
     utils.evaluateSubBool(hDir >= 0, @"first dir handle OK", true)
@@ -1527,11 +1650,20 @@ PRI testDirectoryCoexist() | hDir, hDir2, hFile, idx, bytesRead, pEntry, bMade, 
         sd.closeDirectoryHandle(hDir2)
     bSameRoot := true
     bSameDir := true
+    bNamed := true
+    bDiffer := true
+    bListed := false
     repeat idx from 0 to 2
         bSameRoot := strcomp(@dhNames + idx * 16, @dhAlone + idx * 16) AND bSameRoot
         bSameDir := strcomp(@dhNames + (3 + idx) * 16, @dhAlone + (3 + idx) * 16) AND bSameDir
+        bNamed := BYTE[@dhNames + idx * 16] <> 0 AND BYTE[@dhNames + (3 + idx) * 16] <> 0 AND bNamed
+        bDiffer := NOT strcomp(@dhNames + idx * 16, @dhNames + (3 + idx) * 16) AND bDiffer
+        bListed := strcomp(@dhNames + (3 + idx) * 16, @"MHDH1.TXT") OR bListed
     utils.evaluateSubBool(bSameRoot, @"the root's entries read alternately match its entries read alone", true)
     utils.evaluateSubBool(bSameDir, @"the other directory's entries read alternately match its entries read alone", true)
+    utils.evaluateSubBool(bNamed, @"every entry read alternately has a name", true)
+    utils.evaluateSubBool(bDiffer, @"no name of the other directory is the root's name at the same position", true)
+    utils.evaluateSubBool(bListed, @"the other directory lists MHDH1.TXT among its first three entries", true)
     utils.showSubTestResults()
 
     utils.startTest(@"File and dir handles coexist")
@@ -1576,7 +1708,7 @@ PRI testSyncAllHandles() | first, second, status, len
     sd.deleteFile(@shFile3)
 
     utils.startTest(@"syncAllHandles() flushes multiple write handles")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(5)
     first := sd.createFileNew(@shFile1)
     second := sd.createFileNew(@shFile2)
     if first >= 0
@@ -1587,12 +1719,14 @@ PRI testSyncAllHandles() | first, second, status, len
     utils.evaluateSubValue(status, @"syncAllHandles() multi", sd.SUCCESS)
     utils.evaluateSubValue(rawEntrySize(@shSfn1), @"the first file's size on the card after the sync (raw)", len)
     utils.evaluateSubValue(rawEntrySize(@shSfn2), @"the second file's size on the card after the sync (raw)", len)
+    utils.evaluateSubBool(rawContentMatches(@shSfn1, @content1, len), @"the first file's bytes on the card after the sync (raw) are what was written", true)
+    utils.evaluateSubBool(rawContentMatches(@shSfn2, @content1, len), @"the second file's bytes on the card after the sync (raw) are what was written", true)
     closeIfOpen(first)
     closeIfOpen(second)
     utils.showSubTestResults()
 
     utils.startTest(@"syncAllHandles() with read+write mix")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     first := sd.openFileRead(@shFile1)
     second := sd.createFileNew(@shFile3)
     if second >= 0
@@ -1600,6 +1734,7 @@ PRI testSyncAllHandles() | first, second, status, len
     status := sd.syncAllHandles()
     utils.evaluateSubValue(status, @"syncAllHandles() mix", sd.SUCCESS)
     utils.evaluateSubValue(rawEntrySize(@shSfn3), @"the written file's size on the card after the sync (raw)", len)
+    utils.evaluateSubBool(rawContentMatches(@shSfn3, @content1, len), @"the written file's bytes on the card after the sync (raw) are what was written", true)
     closeIfOpen(first)
     closeIfOpen(second)
     utils.showSubTestResults()
@@ -1618,12 +1753,43 @@ PRI rawEntrySize(pName83) : size | status, sector, ofs
 ' @local ofs - The entry's offset in it
 
     size := -1
+    utils.initGuard(@entBuf_guard)
     if map.loadVolume() == sd.SUCCESS
         status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
         if status == sd.SUCCESS
             status := map.readEntry(sector, ofs, @entBuf)
         if status == sd.SUCCESS
             size := map.entrySize(@entBuf)
+    utils.checkGuard(@entBuf_guard, @"entBuf guard")
+
+PRI rawContentMatches(pName83, pExpected, nBytes) : bMatch | status, sector, ofs, got
+' A root file's first nBytes as the card holds them, read raw through the file's own chain
+' (isp_rt_filemap), compared with the bytes expected. The driver's own reads are not used.
+'
+' @param pName83 - The 11 stored name bytes
+' @param pExpected - The bytes the file must hold
+' @param nBytes - Their count, at most one sector; the entry's size must equal it
+' @returns bMatch - TRUE when the entry is found with that size and its first nBytes equal the expected bytes
+' @local status - A step's status
+' @local sector - The entry's sector
+' @local ofs - The entry's offset in it
+' @local got - Bytes the raw read returned
+
+    bMatch := false
+    utils.initGuard(@entBuf_guard)
+    utils.initGuard(@rawWorkBuf_guard)
+    if map.loadVolume() == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+        if status == sd.SUCCESS
+            status := map.readEntry(sector, ofs, @entBuf)
+        if status == sd.SUCCESS
+            if map.entrySize(@entBuf) == nBytes
+                bytefill(@rawWorkBuf, 0, sd.SECTOR_SIZE)
+                got, status := map.readFileBytes(map.entryCluster(@entBuf), 0, @rawWorkBuf, nBytes)
+                if got == nBytes
+                    bMatch := utils.bytesEqual(@rawWorkBuf, pExpected, nBytes)
+    utils.checkGuard(@entBuf_guard, @"entBuf guard")
+    utils.checkGuard(@rawWorkBuf_guard, @"rawWorkBuf guard")
 
 PRI testThreeFilesAtOnce() | idx, handles[3], bytesRead, bMatch
 ' Three seed files, each with its own content, open for reading at once: three distinct handles, each
@@ -1941,7 +2107,7 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
     utils.showSubTestResults()
     sd.deleteFile(@warmFailFile)
 
-PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstRead, secondRead, fileSec, writer, seekStatus, written, syncStatus, count
+PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstRead, secondRead, fileSec, writer, seekStatus, written, syncStatus, injected, count
 ' Another handle's write of the sector a reader has just finished fails, and so does the
 ' re-read the driver makes of that sector for the readers holding it. The reader must not be
 ' moved: its next read returns the following sector's bytes, not the finished sector a
@@ -1951,8 +2117,14 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
 '
 ' setTestFailWriteAfter(1) fails the sync's flush, and a sticky read fault on the sector's
 ' LBA fails both readers' re-reads; the fault is cleared before either reader reads again.
-' Against a driver that drops a reader's cache tag when the re-read fails, the first
-' reader's next read serves sector 0 again, and the "not sector 0's again" check fails.
+' The injected-failure count proves both faults fired, and how often: one for the write, and,
+' under a sticky read arm, one for every CRC attempt of each re-read (readSector() makes
+' MAX_READ_CRC_RETRIES attempts). The write clears the data cache's tag, so the first re-read
+' misses and reaches the card; it fails and leaves the tag cleared, so the second misses too:
+' 1 + 2 * MAX_READ_CRC_RETRIES. A driver that
+' reloads one reader only counts 1 + MAX_READ_CRC_RETRIES. Against a driver that drops a
+' reader's cache tag when the re-read fails, the first reader's next read serves sector 0
+' again, and the "not sector 0's again" check fails.
 '
 ' @local seed - pattern seed of the file's first sector
 ' @local bSeeded - TRUE when the two-sector file was written
@@ -1965,6 +2137,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
 ' @local seekStatus - status of the writer's seek to 0
 ' @local written - bytes the writer wrote
 ' @local syncStatus - status of the sync whose flush fails
+' @local injected - injected-failure count after that sync
 ' @local count - readHandle() count
 
     utils.startTestGroup(@"Reader on a Sector Boundary, Write And Reload Fail")
@@ -1990,12 +2163,14 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
     sd.setTestFailWriteAfter(1)
     sd.setTestFailSector(fileSec, sd.TF_READ | sd.TF_STICKY)
     syncStatus := sd.syncHandle(writer)
+    injected := sd.getTestErrorCount()
     sd.clearTestErrors()                                ' both faults gone before either reader reads again
 
     utils.startTest(@"After another handle's write and the re-read of the sector a reader has just finished both fail, the reader reads the next sector")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     utils.evaluateSubBool(writer >= 0 and seekStatus == sd.SUCCESS and written == sd.SECTOR_SIZE, @"the writer opened, seeked to 0 and wrote a new sector 0", true)
     utils.evaluateSubValue(syncStatus, @"sync with the flush failing", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(injected, @"injected failures: the write, and every CRC attempt of the two readers' re-reads (1 + 2 * 3)", 1 + 2 * sd.MAX_READ_CRC_RETRIES)
     utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position is still the boundary", sd.SECTOR_SIZE)
     bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
     utils.initGuard(@ioBuffer_guard)
@@ -2036,66 +2211,53 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
     utils.showSubTestResults()
     sd.deleteFile(@warmReloadFile)
 
-PRI rootFileFirstSector(pSfn) : sector | vbrSec, dataSec, rootClus, secPerClus, secIdx, slotOfs, clstr, bDone
-' First data sector of a file in the root directory, from the volume's raw boot sector and the
-' file's directory entry. The root's first cluster is scanned, up to its first unused entry.
-' The file must be an ordinary one with a first cluster.
+PRI rootFileFirstSector(pSfn) : sector | status
+' First data sector of a file in the root directory, from the raw-read oracle (isp_rt_filemap):
+' it reads the volume's geometry from the boot sector, finds the file's directory entry, and
+' follows the entry's first cluster, so no value here comes from the driver under test.
 '
 ' @param pSfn - Pointer to the 11-byte space-padded name as a directory entry holds it
 ' @returns sector - The file's first sector, or -1 when it cannot be found
-' @local vbrSec - The volume's boot sector
-' @local dataSec - First sector of the data region (cluster 2)
-' @local rootClus - The root directory's first cluster
-' @local secPerClus - Sectors per cluster
-' @local secIdx - Sector index within the root's first cluster
-' @local slotOfs - Byte offset of the entry under inspection
-' @local clstr - The file's first cluster
-' @local bDone - TRUE when the scan has ended
+' @local status - The oracle's status
 
-    sector := -1
-    bDone := false
-    secPerClus := sd.sectorsPerCluster()
-    if sd.readSectorRaw(0, @rawWorkBuf) == sd.SUCCESS
-        vbrSec := LONG[@rawWorkBuf + MBR_PARTITION_LBA_OFFSET]
-        if sd.readSectorRaw(vbrSec, @rawWorkBuf) == sd.SUCCESS
-            dataSec := vbrSec + WORD[@rawWorkBuf + BPB_RESERVED_OFFSET] + sd.EXPECTED_FAT_COUNT * LONG[@rawWorkBuf + BPB_FAT_SECTORS_OFFSET]
-            rootClus := LONG[@rawWorkBuf + BPB_ROOT_CLUSTER_OFFSET]
-            repeat secIdx from 0 to secPerClus - 1
-                if sd.readSectorRaw(dataSec + (rootClus - sd.ROOT_CLUSTER) * secPerClus + secIdx, @rawWorkBuf) <> sd.SUCCESS
-                    quit
-                repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
-                    if BYTE[@rawWorkBuf + slotOfs] == 0
-                        bDone := true
-                        quit
-                    if BYTE[@rawWorkBuf + slotOfs] <> sd.DIR_ENTRY_DELETED AND strncmp(@rawWorkBuf + slotOfs, pSfn, sd.SFN_TOTAL_LEN)
-                        clstr := (WORD[@rawWorkBuf + slotOfs + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@rawWorkBuf + slotOfs + sd.DE_CLUS_LO_OFFSET]
-                        sector := dataSec + (clstr - sd.ROOT_CLUSTER) * secPerClus
-                        bDone := true
-                        quit
-                if bDone
-                    quit
+    sector, status := map.sectorOfOffset(pSfn, 0)
+    if status <> sd.SUCCESS
+        sector := -1
 
-PRI testStaleHandles() | seed, bSeeded, staleHandle, staleClose, reissued, seekStatus
+PRI testStaleHandles() | seed, bSeeded, held[6], staleHandle, staleClose, reissued, seekStatus, extra, bOthersClosed, idx
 ' A handle that was closed stays refused after its slot is handed to another open. The
 ' new open's file and position must be untouched by anything done through the old handle.
 '
+' The pool is filled, so the one slot a close frees is the only one the next open can take: the
+' reissued handle is in the stale handle's slot because no other slot was free, not because of
+' the order the driver allocates in.
+'
 ' @local seed - pattern seed of the reissued handle's file
 ' @local bSeeded - TRUE when that file was written
+' @local held - the handles that fill the pool; the last is the stale one
 ' @local staleHandle - the handle that is closed and then used
 ' @local staleClose - status of its close
 ' @local reissued - the handle that takes over its slot
 ' @local seekStatus - status of the seek that places the reissued handle
+' @local extra - an open attempted while the pool is full again
+' @local bOthersClosed - TRUE when the five other pool-filling handles closed
+' @local idx - loop index
 
     utils.startTestGroup(@"Stale Handles")
 
     seed := $44
     bSeeded := writePatternFile(@staleFile, STALE_FILE_BYTES, seed)
-    staleHandle := sd.openFileRead(@testfile1)
+    openSixReaders(@held)
+    staleHandle := held[5]
     staleClose := sd.closeFileHandle(staleHandle)
     reissued := sd.openFileWrite(@staleFile)
     seekStatus := sd.seekHandle(reissued, STALE_SEEK_POS)
-    ' The lowest free slot is the one just freed, so the reissued handle must sit in it
-    ifnot utils.requireSetup(bSeeded and staleHandle >= 0 and staleClose == sd.SUCCESS and reissued >= 0 and slotOf(reissued) == slotOf(staleHandle) and seekStatus == sd.SUCCESS, @"SETUP: a closed handle whose slot another open now holds")
+    extra := sd.openFileRead(@testfile1)                ' the pool is full again, so this must be refused
+    closeIfOpen(extra)
+    bOthersClosed := true
+    repeat idx from 0 to 4
+        bOthersClosed := (closeIfOpen(held[idx]) == sd.SUCCESS) AND bOthersClosed
+    ifnot utils.requireSetup(bSeeded and held[5] >= 0 and staleClose == sd.SUCCESS and reissued >= 0 and seekStatus == sd.SUCCESS and extra == sd.E_TOO_MANY_FILES and bOthersClosed, @"SETUP: a closed handle whose slot, the only one free in a full pool, another open now holds")
         closeIfOpen(reissued)
         return
 
@@ -2375,7 +2537,7 @@ PRI testFailedClusterRead() | clusBytes, seedA, seedB, writerA, writerB, bFixtur
         utils.evaluateSubValue(closeIfOpen(reader), @"close: the failed read's error is latched", sd.E_CRC_ERROR)
         utils.showSubTestResults()
 
-PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dirHandle, status, fresh[6], idx
+PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dirHandle, status, fresh[6], seventh, idx
 ' unmount() with handles open flushes the write handle and ends every handle: each is
 ' refused while unmounted and after the next mount, including once its slot is reissued.
 '
@@ -2387,6 +2549,7 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
 ' @local dirHandle - directory handle
 ' @local status - unmount() and mount() status
 ' @local fresh - the six handles opened after the remount
+' @local seventh - an open attempted when the six are open
 ' @local idx - loop index
 
     utils.startTestGroup(@"Unmount With Open Handles")
@@ -2462,11 +2625,15 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
     utils.evaluateSubValue(sd.closeFileHandle(reader), @"closeFileHandle(reader)", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
-    utils.startTest(@"After the remount, the pool is empty: six opens take slots 0 to 5")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"After the remount, the pool is empty: six opens succeed with distinct handles, and a seventh is refused")
+    utils.setCheckCountPerTest(8)
     openSixReaders(@fresh)
     repeat idx from 0 to 5
-        utils.evaluateSubValue(slotOf(fresh[idx]), @"slot of this open (expected: its open order)", idx)
+        utils.evaluateSubBool(fresh[idx] >= 0, @"this open returned a handle, not an error code", true)
+    utils.evaluateSubBool(allDistinct(@fresh, 6), @"every pair of the six handles differs", true)
+    seventh := sd.openFileRead(@testfile1)
+    utils.evaluateSubValue(seventh, @"the seventh open", sd.E_TOO_MANY_FILES)
+    closeIfOpen(seventh)                                ' closes only an open that should have been refused
     utils.showSubTestResults()
 
     ' Every slot is in use again, so each old handle's slot now belongs to a new open.
@@ -2573,7 +2740,9 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     injected := sd.getTestErrorCount()
     sd.clearTestErrors()                                ' disarmed whatever the write did
     handleLeft := sd.handleError(writer)
-    ifnot utils.requireSetup(partial == sd.SECTOR_SIZE - APPEND_BYTES and injected == 1 and handleLeft == sd.E_WRITE_REJECTED, @"SETUP: the earlier failure is latched")
+    ' The exact count is the file-write suite's clause; the fixture needs a part of the write counted, the
+    ' failure injected once, and the failure latched on the handle
+    ifnot utils.requireSetup(partial > 0 and partial < sd.SECTOR_SIZE and injected == 1 and handleLeft == sd.E_WRITE_REJECTED, @"SETUP: the earlier failure is latched")
         closeIfOpen(writer)
         return
 
@@ -2616,19 +2785,21 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead
-' Files of 2 GB and over, and the MAX_FILE_SIZE cap. A size or position of 2 GB or more is
-' negative as a signed long, so each test here fails while any signed comparison, division
-' or clamp of one is left in the driver.
+PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, bSmall, handle, writer, size, position, seekStatus, written, count, refusedRead
+' Files of 2 GB and over, and the 4 GB - 256 cap on a file's size. A size or position of 2 GB
+' or more is negative as a signed long, so each test here fails while any signed comparison,
+' division or clamp of one is left in the driver.
 '
-' Writing 2 GB would take most of an hour, so the file is built from metadata:
-' createFileContiguous() reserves a chain of 2 GB and one cluster, which is FAT writes only,
-' and setTestEntrySize() then gives the closed file's entry the size under test. Every read,
-' seek and write below stays inside that chain, and every write follows a seek that walked
-' the chain to its position. Only 512 bytes of data are written: the run across 2 GB.
+' Writing 2 GB would take most of an hour, so the files are built from metadata. The tests that
+' need only an open and a size query give a file of one sector a directory entry of the size
+' under test (setTestEntrySize()): they never walk its chain. The tests that seek and write
+' across 2 GB use createFileContiguous(), which reserves a chain of 2 GB and one cluster with
+' FAT writes only, and setTestEntrySize() then gives the closed file's entry the size. Every
+' read, seek and write there stays inside that chain, and every write follows a seek that
+' walked the chain to its position. Only 512 bytes of data are written: the run across 2 GB.
 '
 ' The cap itself is tested at open, by an entry above it, and not by a write up to it: a
-' write at MAX_FILE_SIZE needs a 4 GB chain, twice the setup and cleanup cost of this one.
+' write at the cap needs a 4 GB chain, twice the setup and cleanup cost of this one.
 '
 ' The card must hold the chain; that is a named setup failure when it does not. The cost
 ' grows as the cluster size shrinks: at 4 KB clusters the chain is 524_289 clusters, so the
@@ -2641,6 +2812,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
 ' @local chainClusters - clusters in a chain of 2 GB and one cluster
 ' @local startMs - getms() at the start of a timed step
 ' @local seed - pattern seed of the bytes written across 2 GB
+' @local bSmall - TRUE when the one-sector file exists with the entry size under test
 ' @local handle - read handle, or the handle createFileContiguous() returns
 ' @local writer - write handle
 ' @local size - fileSizeHandle() result
@@ -2656,24 +2828,66 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     utils.startTest(@"isHandleError() is TRUE for -1 to -255 and FALSE for every size and position")
     utils.setCheckCountPerTest(7)
     utils.evaluateSubBool(sd.isHandleError(-1), @"isHandleError(-1)", true)
-    utils.evaluateSubBool(sd.isHandleError(sd.ERROR_CODE_FLOOR), @"isHandleError(-255)", true)
+    utils.evaluateSubBool(sd.isHandleError(SPEC_ERROR_CODE_FLOOR), @"isHandleError(-255)", true)
     utils.evaluateSubBool(sd.isHandleError(sd.E_FILE_TOO_LARGE), @"isHandleError(E_FILE_TOO_LARGE)", true)
     utils.evaluateSubBool(sd.isHandleError(0), @"isHandleError(0)", false)
     utils.evaluateSubBool(sd.isHandleError(TWO_GB), @"isHandleError(2 GB)", false)
-    utils.evaluateSubBool(sd.isHandleError(sd.MAX_FILE_SIZE), @"isHandleError(MAX_FILE_SIZE), -256 as a signed long", false)
-    utils.evaluateSubBool(sd.isHandleError(sd.MAX_FILE_SIZE - 1), @"isHandleError(MAX_FILE_SIZE - 1)", false)
+    utils.evaluateSubBool(sd.isHandleError(SPEC_MAX_FILE_SIZE), @"isHandleError(the 4 GB - 256 cap), -256 as a signed long", false)
+    utils.evaluateSubBool(sd.isHandleError(SPEC_MAX_FILE_SIZE - 1), @"isHandleError(the cap - 1)", false)
     utils.showSubTestResults()
 
-    utils.startTest(@"createFileContiguous() above MAX_FILE_SIZE returns E_FILE_TOO_LARGE and creates nothing")
+    utils.startTest(@"createFileContiguous() above the 4 GB - 256 cap returns E_FILE_TOO_LARGE and creates nothing")
     utils.setCheckCountPerTest(2)
     sd.deleteFile(@bigNoFile)                           ' a leftover from an earlier run, or E_FILE_NOT_FOUND
-    handle := sd.createFileContiguous(@bigNoFile, sd.MAX_FILE_SIZE + 1)
-    utils.evaluateSubValue(handle, @"createFileContiguous(MAX_FILE_SIZE + 1)", sd.E_FILE_TOO_LARGE)
+    handle := sd.createFileContiguous(@bigNoFile, SPEC_MAX_FILE_SIZE + 1)
+    utils.evaluateSubValue(handle, @"createFileContiguous(cap + 1)", sd.E_FILE_TOO_LARGE)
     closeIfOpen(handle)                                 ' closes only a create that should have been refused
     handle := sd.openFileRead(@bigNoFile)
     utils.evaluateSubValue(handle, @"openFileRead of the refused name", sd.E_FILE_NOT_FOUND)
     closeIfOpen(handle)
     utils.showSubTestResults()
+
+    ' The two tests that need only an open and a size query use a file of one sector whose
+    ' directory entry is given the size under test: neither walks the chain, so the 2 GB chain
+    ' is built only for the tests that seek and write across it.
+    bSmall :=utils.requireSetup(writePatternFile(@bigFile, sd.SECTOR_SIZE, $A1), @"SETUP: write the one-sector file whose entry size is set")
+    if bSmall
+        bSmall := utils.requireSetup(sd.setTestEntrySize(@bigFile, BIG_SIZE) == sd.SUCCESS, @"SETUP: give the one-sector file's entry a size of 2 GB + 512")
+    if bSmall
+        utils.startTest(@"A file whose entry size is 2 GB + 512 bytes opens with its whole size, and is not empty")
+        utils.setCheckCountPerTest(6)
+        handle := sd.openFileRead(@bigFile)
+        utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
+        size := sd.fileSizeHandle(handle)
+        utils.evaluateSubValueHex(size, @"fileSizeHandle", BIG_SIZE)
+        utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(the size)", false)
+        utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle at position 0", false)
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        utils.evaluateSubValue(count, @"read of the first sector", sd.SECTOR_SIZE)
+        utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+        utils.showSubTestResults()
+
+        ' Only opens and a size query: nothing here walks the chain
+        utils.startTest(@"An entry whose size is above the 4 GB - 256 cap is refused by openFileRead(), and one at the cap opens")
+        utils.setCheckCountPerTest(7)
+        utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, SPEC_MAX_FILE_SIZE + 1), @"set the entry's size to the cap + 1", sd.SUCCESS)
+        refusedRead := sd.openFileRead(@bigFile)
+        utils.evaluateSubValue(refusedRead, @"openFileRead", sd.E_FILE_TOO_LARGE)
+        closeIfOpen(refusedRead)                        ' closes only an open that should have been refused
+        utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, SPEC_MAX_FILE_SIZE), @"set the entry's size to the cap", sd.SUCCESS)
+        handle := sd.openFileRead(@bigFile)
+        utils.evaluateSubBool(handle >= 0, @"openFileRead at exactly the cap opens the file", true)
+        size := sd.fileSizeHandle(handle)
+        utils.evaluateSubValueHex(size, @"fileSizeHandle", SPEC_MAX_FILE_SIZE)
+        utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(the cap)", false)
+        utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+        utils.showSubTestResults()
+        ifnot utils.requireSetup(sd.deleteFile(@bigFile) == sd.SUCCESS, @"SETUP: delete the one-sector file")
+            return
+    else
+        sd.deleteFile(@bigFile)                         ' whatever the failed setup left
 
     clusBytes := sd.clusterBytes()
     chainClusters := TWO_GB +/ clusBytes + 1
@@ -2682,7 +2896,6 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     ifnot utils.requireSetup(bFreeKnown and freeAtStart +/ sd.sectorsPerCluster() > chainClusters + BIG_FREE_MARGIN, @"SETUP: the card has room for a 2 GB chain")
         return
 
-    sd.deleteFile(@bigFile)                             ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     startMs := getms()
     handle := sd.createFileContiguous(@bigFile, TWO_GB + clusBytes)
     ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileContiguous() reserves a chain of 2 GB and one cluster")
@@ -2701,21 +2914,6 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     ifnot utils.requireSetup(sd.setTestEntrySize(@bigFile, BIG_SIZE) == sd.SUCCESS, @"SETUP: give the closed file's entry a size of 2 GB + 512")
         sd.deleteFile(@bigFile)
         return
-
-    utils.startTest(@"A file of 2 GB + 512 bytes opens with its whole size, and is not empty")
-    utils.setCheckCountPerTest(6)
-    handle := sd.openFileRead(@bigFile)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
-    size := sd.fileSizeHandle(handle)
-    utils.evaluateSubValueHex(size, @"fileSizeHandle", BIG_SIZE)
-    utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(the size)", false)
-    utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle at position 0", false)
-    utils.initGuard(@ioBuffer_guard)
-    count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
-    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
-    utils.evaluateSubValue(count, @"read of the first sector", sd.SECTOR_SIZE)
-    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
-    utils.showSubTestResults()
 
     utils.startTest(@"Seeks to 2 GB and over succeed, tellHandle reports them, and a seek past the size is refused")
     utils.setCheckCountPerTest(13)
@@ -2787,24 +2985,6 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     utils.evaluateSubValue(count, @"read at the size", 0)
     utils.evaluateSubValue(sd.handleError(handle), @"handleError after the read at the size", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
-    utils.showSubTestResults()
-
-    ' Only opens and a size query: nothing here walks the chain, which is far shorter than
-    ' these sizes
-    utils.startTest(@"An entry whose size is above MAX_FILE_SIZE is refused by openFileRead(), and one at the cap opens")
-    utils.setCheckCountPerTest(8)
-    utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE + 1), @"set the entry's size to MAX_FILE_SIZE + 1", sd.SUCCESS)
-    refusedRead := sd.openFileRead(@bigFile)
-    utils.evaluateSubValue(refusedRead, @"openFileRead", sd.E_FILE_TOO_LARGE)
-    closeIfOpen(refusedRead)                            ' closes only an open that should have been refused
-    utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE), @"set the entry's size to MAX_FILE_SIZE", sd.SUCCESS)
-    handle := sd.openFileRead(@bigFile)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead at exactly MAX_FILE_SIZE opens the file", true)
-    utils.evaluateSubValue(slotOf(handle), @"it takes slot 0: the refused opens left the pool empty", 0)
-    size := sd.fileSizeHandle(handle)
-    utils.evaluateSubValueHex(size, @"fileSizeHandle", sd.MAX_FILE_SIZE)
-    utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(MAX_FILE_SIZE)", false)
-    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
     utils.showSubTestResults()
 
     utils.startTest(@"deleteFile() frees the 2 GB chain")
@@ -3032,28 +3212,21 @@ PRI closeIfOpen(handle) : status
     if handle >= 0
         status := sd.closeFileHandle(handle)
 
-PRI slotOf(handle) : slot
-' The pool slot a handle names: its low byte
-'
-' @param handle - A handle value
-' @returns slot - handle & sd.HANDLE_SLOT_MASK
-
-    slot := handle & sd.HANDLE_SLOT_MASK
-
 PRI allDistinct(pHandles, count) : bDistinct | idx, jdx
 ' TRUE when no two of count handles are equal
 '
 ' @param pHandles - Pointer to count longs
-' @param count - Number of handles, at least 2
+' @param count - Number of handles; fewer than 2 has no pair, and is TRUE
 ' @returns bDistinct - TRUE when every pair differs
 ' @local idx - first index of the pair
 ' @local jdx - second index of the pair
 
     bDistinct := true
-    repeat idx from 0 to count - 2
-        repeat jdx from idx + 1 to count - 1
-            if LONG[pHandles][idx] == LONG[pHandles][jdx]
-                bDistinct := false
+    if count > 1                                        ' a bound of count - 2 below 0 would count down
+        repeat idx from 0 to count - 2
+            repeat jdx from idx + 1 to count - 1
+                if LONG[pHandles][idx] == LONG[pHandles][jdx]
+                    bDistinct := false
 
 PRI cleanupTestFiles()
 ' Delete every file and directory this suite creates, and disarm every fault hook. A name
@@ -3074,6 +3247,13 @@ PRI cleanupTestFiles()
     sd.deleteFile(@renamedFile)
     sd.deleteFile(@moveDir)
     sd.deleteFile(@rwFile)
+    sd.deleteFile(@wrFile)
+    sd.deleteFile(@shFile1)
+    sd.deleteFile(@shFile2)
+    sd.deleteFile(@shFile3)
+    sd.deleteFile(@dhFile1)                             ' before dhDir: a directory is deleted only when empty
+    sd.deleteFile(@dhFile2)
+    sd.deleteFile(@dhDir)
     sd.deleteFile(@warmFile)
     sd.deleteFile(@warmFailFile)
     sd.deleteFile(@warmReloadFile)

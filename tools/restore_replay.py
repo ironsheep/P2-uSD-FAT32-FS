@@ -28,9 +28,14 @@ at offset 0 starts a set afresh, so a set printed again for the same lba, with d
 before it: the latest set decides. Complete, it is owed; cut short, the lba is INCOMPLETE and no earlier set for it is
 written back, because the earlier bytes were replaced. A RESTORED line closes the record the sector holds, which is
 that latest set. A bare RESTORED, with no set of its own after the one it follows, closes that set: not owed. A set
-that is missing an offset is INCOMPLETE and cannot be written back, so it is reported and never guessed at. Lines
-are found anywhere in the text (a headless log glues a line to the one before it), after the terminal's colour codes
-are removed.
+that is missing an offset is INCOMPLETE and cannot be written back, so it is reported and never guessed at. A set's
+lines must come at offsets 0, 64, ..., 448 in turn: a line that is lost, split by a timestamp, cut short, repeated or
+off the grid makes every later line of its set out of turn, and the set is INCOMPLETE (a set whose off=0 line is lost
+is INCOMPLETE too, never merged into the set before it). A line with more than 128 hex digits is not read, and
+neither is a CID line with more than 32. Lines are found anywhere in the text (a headless log glues a line to the one
+before it), after the terminal's colour codes are removed. A NUL byte reaches this parser as "~" (run_test.sh maps
+it so), which spoils the line it fell in, and the set is INCOMPLETE. No checksum of the sector is printed by the suites, so the bytes of a whole, in-turn set are
+taken as the log carries them.
 
 `owed` prints one line per owed sector and one per incomplete set. When a sector is owed, the card line decides whose
 sectors they are: the plan carries that CID (plan_cid), and diagnostic-tests/SD_sector_restore.spin2 writes nothing
@@ -44,7 +49,9 @@ Exit codes of `owed`:
     10  sectors are owed (and, if any, incomplete sets are named too), all from the one card the card line names;
         with --plan, the plan is written
     11  no sector is owed and a set is incomplete
-     2  the log cannot be read, or the plan cannot hold the owed sectors
+     2  the log cannot be read, the plan cannot hold the owed sectors, or the plan cannot be written (`empty` exits 2 for
+        that too; the plan is written to <plan>.part and renamed, so a kill between the two leaves a .part file and
+        the plan as it was, and the next write replaces the .part file)
     12  sectors are owed and a set has no card line before it (none at all, none before that set's first RESTORE
         line, or a RESTORE-CARD line that is not 32 hex digits): whose sectors they are is not known; no plan is written
     13  sectors are owed and the log carries two different card lines: no plan is written
@@ -53,8 +60,10 @@ Exit codes of `owed`:
 Every exit but 0 and 10 means nothing may be written back.
 
 `verify` reads the transcript of that vehicle and exits 0 only when every named lba has a RESTORE-VERIFY ... MATCH
-line, a RESTORE-WRITE ... status=0 line before it, the transcript carries RESTORE-DONE with all of them counted, and no
-RESTORE-REFUSED line. Exit 1 otherwise, naming what is missing. The vehicle prints, before any write, one of
+line after it, a RESTORE-WRITE ... status=0 line before it, the transcript carries RESTORE-DONE with all of them
+counted, a last "stop() status" line of 0 and END_SESSION, and no RESTORE-REFUSED line. Exit 1 otherwise, naming what
+is missing. The caller must also treat a nonzero exit of the vehicle's own run as a failure: verify reads only the text.
+The vehicle prints, before any write, one of
 
     RESTORE-REFUSED reason=cid-unread       the seated card's CID could not be read
     RESTORE-REFUSED reason=never-format     the card table's neverFormat() refuses the seated card
@@ -64,6 +73,7 @@ and ends with nothing written.
 """
 
 import argparse
+import os
 import re
 import sys
 
@@ -75,10 +85,14 @@ MAX_PLAN_SECTORS = 64                       # the vehicle's plan is hub memory: 
 REFUSAL_REASONS = ("cid-unread", "never-format", "cid-mismatch")
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+# A RESTORE line is whole when no further hex digit follows its 128 (a glued next line begins with the log's "[" of
+# its timestamp), and a card line when none follows its 32. A line that is not whole is not read at all, and the set
+# it belonged to loses its turn (see scan()). Nothing here reads a fragment, because the suites' own self-checks
+# print RESTORE-shaped text that is not a record.
 _EVENT = re.compile(
-    r"RESTORE lba=(\d+) off=(\d+) bytes=([0-9A-F]{128})"
+    r"RESTORE lba=(\d+) off=(\d+) bytes=([0-9A-F]{128})(?![0-9A-F])"
     r"|RESTORED lba=(\d+)")
-_CARD = re.compile(r"RESTORE-CARD cid=([0-9A-F]{32})")
+_CARD = re.compile(r"RESTORE-CARD cid=([0-9A-F]{32})(?![0-9A-F])")
 _CARD_ANY = re.compile(r"RESTORE-CARD")
 # The vehicle prints its numbers with the debugger's udec_() and sdec_(), which group digits with
 # underscores (8192 prints as 8_192), so the vehicle's patterns take the grouped form and _num()
@@ -86,6 +100,10 @@ _CARD_ANY = re.compile(r"RESTORE-CARD")
 _WRITE = re.compile(r"RESTORE-WRITE lba=(\d[\d_]*) status=(-?\d[\d_]*)")
 _VERIFY = re.compile(r"RESTORE-VERIFY lba=(\d[\d_]*) (MATCH|MISMATCH|READ-FAILED)")
 _DONE = re.compile(r"RESTORE-DONE planned=(\d[\d_]*) written=(\d[\d_]*) matched=(\d[\d_]*)")
+
+
+_BANNER = re.compile(r'End Markers: "[^"]*"(, "[^"]*")*')
+_STOP = re.compile(r"stop\(\) status (-?\d[\d_]*)")
 
 
 def _num(text):
@@ -106,38 +124,50 @@ def clean(text):
     return _ANSI.sub("", text)
 
 
+def ended(text):
+    """Whether the terminal saw the program's END_SESSION: the text, with the headless banner's own naming of the marker
+    (End Markers: "END_SESSION", "DEBUG_END_SESSION") taken out of its line, still holds END_SESSION. The rule of
+    lib_verdict.sh rv_completion(): the banner is printed before anything is downloaded."""
+    return any("END_SESSION" in _BANNER.sub("", line) for line in text.splitlines())
+
+
 def read_text(path):
     with open(path, "rb") as fh:
         return clean(fh.read().decode("utf-8", "replace"))
 
 
 def scan(text):
-    """The last event per lba: {lba: ("restore", {off: 128 hex}, start) | ("restored", None, None)}, in order of first
-    sight. start is the text position of the set's first RESTORE line."""
+    """The last event per lba: {lba: ("restore", {off: 128 hex}, start, stray) | ("restored", None, None, None)}, in
+    order of first sight. start is the text position of the set's first RESTORE line. A set's lines must arrive at
+    offsets 0, 64, 128, ... in turn; stray lists the offsets that did not (a line lost, split, repeated or off the
+    grid puts every line after it out of turn), and a set with any stray is spoiled, never completed by guesswork."""
     state = {}
     for m in _EVENT.finditer(text):
         if m.group(4) is not None:
-            state[int(m.group(4))] = ("restored", None, None)
+            state[int(m.group(4))] = ("restored", None, None, None)
             continue
         lba, off, data = int(m.group(1)), int(m.group(2)), m.group(3)
-        kind, parts, start = state.get(lba, ("restored", None, None))
+        kind, parts, start, stray = state.get(lba, ("restored", None, None, None))
         if kind != "restore" or off == 0:
-            parts, start = {}, m.start()    # a new set: the last one was given back, or this one starts over
-        parts[off] = data
-        state[lba] = ("restore", parts, start)
+            parts, start, stray = {}, m.start(), []     # a new set: the last one was given back, or this one starts over
+        if stray or off != 64 * len(parts):
+            stray.append(off)                           # not the offset this set was due
+        else:
+            parts[off] = data
+        state[lba] = ("restore", parts, start, stray)
     return state
 
 
 def owed_sets(text):
-    """(owed, incomplete): owed is [(lba, 512 bytes, start)] in lba order; incomplete is [(lba, [missing offsets])]."""
+    """(owed, incomplete): owed is [(lba, 512 bytes, start)] in lba order; incomplete is [(lba, [offsets])], the
+    offsets that came out of turn, else the offsets missing."""
     owed_list, incomplete = [], []
-    for lba, (kind, parts, start) in sorted(scan(clean(text)).items()):
+    for lba, (kind, parts, start, stray) in sorted(scan(clean(text)).items()):
         if kind != "restore":
             continue
         missing = [o for o in OFFSETS if o not in parts]
-        bad = [o for o in parts if o not in OFFSETS]
-        if missing or bad:
-            incomplete.append((lba, missing or bad))
+        if stray or missing:
+            incomplete.append((lba, stray or missing))
         else:
             owed_list.append((lba, bytes.fromhex("".join(parts[o] for o in OFFSETS)), start))
     return owed_list, incomplete
@@ -205,16 +235,25 @@ def plan_text(owed_list, cid=bytes(CID_BYTES)):
 def judge(text, lbas):
     """(ok, [problems]) for the write-back vehicle's transcript against the lbas it was given."""
     text = clean(text)
-    written = {_num(m.group(1)): _num(m.group(2)) for m in _WRITE.finditer(text)}
-    verdict = {_num(m.group(1)): m.group(2) for m in _VERIFY.finditer(text)}
+    written = {_num(m.group(1)): (_num(m.group(2)), m.start()) for m in _WRITE.finditer(text)}
+    verdict = {_num(m.group(1)): (m.group(2), m.start()) for m in _VERIFY.finditer(text)}
     problems = []
     for reason in _REFUSED.findall(text):
         problems.append("the vehicle refused the card (reason=%s): nothing was written" % reason)
     for lba in lbas:
-        if written.get(lba) != 0:
-            problems.append("lba %d: write %s" % (lba, "status %d" % written[lba] if lba in written else "not reported"))
-        if verdict.get(lba) != "MATCH":
-            problems.append("lba %d: read-back %s" % (lba, verdict.get(lba, "not reported")))
+        if written.get(lba, (None,))[0] != 0:
+            problems.append("lba %d: write %s" % (lba, "status %d" % written[lba][0] if lba in written else "not reported"))
+        if verdict.get(lba, (None,))[0] != "MATCH":
+            problems.append("lba %d: read-back %s" % (lba, verdict[lba][0] if lba in verdict else "not reported"))
+        elif lba in written and verdict[lba][1] < written[lba][1]:
+            problems.append("lba %d: the read-back came before the write" % lba)
+    if not ended(text):
+        problems.append("no END_SESSION line: the vehicle's log was cut short")
+    stops = _STOP.findall(text)
+    if not stops:
+        problems.append("no stop() status line: the vehicle did not report stopping its worker")
+    elif _num(stops[-1]) != 0:
+        problems.append("the vehicle's stop() status was %s, not 0" % stops[-1])
     done = _DONE.findall(text)
     if not done:
         problems.append("no RESTORE-DONE line: the vehicle did not finish")
@@ -222,6 +261,24 @@ def judge(text, lbas):
         problems.append("RESTORE-DONE planned=%s written=%s matched=%s, expected %d of each" %
                         (done[-1][0], done[-1][1], done[-1][2], len(lbas)))
     return (not problems), problems
+
+
+def write_plan(path, body):
+    """Write the plan whole or not at all: to a sibling file, then renamed over the plan. False, after saying why,
+    when it cannot be written; the plan already on disk is then untouched."""
+    tmp = path + ".part"
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(body)
+        os.replace(tmp, path)
+    except OSError as err:
+        print("restore_replay: cannot write %s: %s" % (path, err))
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def main(argv):
@@ -237,13 +294,7 @@ def main(argv):
     pe.add_argument("plan")
     args = ap.parse_args(argv)
     if args.cmd == "empty":
-        try:
-            with open(args.plan, "w") as fh:
-                fh.write(plan_text([]))
-        except OSError as err:
-            print("restore_replay: cannot write %s: %s" % (args.plan, err))
-            return EXIT_UNREADABLE
-        return 0
+        return EXIT_UNREADABLE if not write_plan(args.plan, plan_text([])) else 0
     try:
         text = read_text(args.log)
     except OSError as err:
@@ -259,7 +310,7 @@ def main(argv):
     for lba, data, _ in owed_list:
         print("OWED lba=%d (512 bytes, first 8: %s)" % (lba, data[:8].hex().upper()))
     for lba, missing in incomplete:
-        print("INCOMPLETE lba=%d (offsets missing or off the grid: %s) -- cannot be written back" %
+        print("INCOMPLETE lba=%d (offsets missing or out of turn: %s) -- cannot be written back" %
               (lba, ",".join(str(o) for o in missing)))
     if not owed_list:
         return EXIT_INCOMPLETE if incomplete else EXIT_NONE
@@ -275,8 +326,8 @@ def main(argv):
         except ValueError as err:
             print("restore_replay: " + str(err))
             return EXIT_UNREADABLE
-        with open(args.plan, "w") as fh:
-            fh.write(body)
+        if not write_plan(args.plan, body):
+            return EXIT_UNREADABLE
     return EXIT_OWED
 
 

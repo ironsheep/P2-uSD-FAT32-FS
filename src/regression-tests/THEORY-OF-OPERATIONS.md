@@ -225,7 +225,7 @@ What a desk program does not prove, and why:
 | 31 | `SD_RT_mount_interaction_tests.spin2` | - | Tier 2: what a mount does to an open session, and a root directory away from cluster 2 | Lifecycle |
 | 32 | `SD_RT_lifecycle_tests.spin2` | - | start(), stop(), the version and feature reports, bad pin geometry, lock pool and cog refusals, a CMD0 at stop(), RAW-mode unmount; the lowest suite in the sweep | Lifecycle |
 | 33 | `SD_RT_file_write_tests.spin2` | - | createFileNew, openFileWrite, writeHandle, syncHandle, syncAllHandles and closeFileHandle, each judged by raw reads through the file-map oracle (entry, both FAT chains, data, nothing else changed, FSInfo) and the idle flush | File Write |
-| 34 | `SD_RT_session_tests.spin2` | - | The driver session: stop() racing or queued behind other cogs, a worker stopped by COGSTOP or COGINIT, the return of the two hardware locks, the worker's stack | Session |
+| 34 | `SD_RT_session_tests.spin2` | - | The driver session: stop() racing or queued behind other cogs, a worker stopped by COGSTOP or COGINIT, the return of the two hardware locks | Session |
 | 35 | `SD_RT_test_hooks_tests.spin2` | - | Each test hook the other suites use as a fixture does what its documentation says, read back raw or by the driver's transfer counters | Test Hooks |
 | 36 | `SD_RT_guard_limb_tests.spin2` | - | The failing limb of the safety guards (metadata-region floor, ROOT_CLUSTER floor, below-ROOT_CLUSTER link and loop cap), each provoked through its real path with a paired disarmed control | Safety Guards |
 | 37 | `SD_RT_v180_contract_tests.spin2` | - | API contract surface introduced in v1.8.0 | API Contract |
@@ -243,7 +243,7 @@ A count cell of `-` is a suite whose count has not been taken; the total, the ve
 | `SD_card_info_tests.spin2` | Struct-based register access certification (CID, SCR, OCR, SD Status) |
 | `SD_freq_sweep_tests.spin2` | SPI frequency sweep characterization (15-25 MHz) |
 | `SD_spi_limit_test.spin2` | Single SPI frequency probe (used by `run_spi_sweep.sh`) |
-| `SD_pad_map.spin2` | The write-streamer pad map and read phase sweep at every rung the build's clock reaches; each point is judged by the card's CRC-16 refusal and by a CRC-checked read-back, and the two must agree or it prints `instrument BROKEN` (`-D PADMAP_MUTATE` must print it). Writes ten scratch sectors only |
+| `SD_pad_map.spin2` | The write-streamer pad map and read phase sweep at a fixed set of rungs of the build's clock (not every half-period); each point is judged by the card's CRC-16 refusal and by a CRC-checked read-back, and the two must agree or it prints `instrument BROKEN` (`-D PADMAP_MUTATE` must print it). Writes ten scratch sectors only |
 
 ### 3.3 Framework File
 
@@ -420,69 +420,74 @@ Three tests are listed as card-dependent, all on the volume: the three size case
 
 ### 4.6 SD_RT_multicog_tests.spin2
 
-**Purpose:** Validate multi-cog safety — the singleton driver pattern, the worker's first-come, first-served handling of calls from multiple P2 cogs, concurrent access from those cogs, and per-cog error isolation.
+**Purpose:** Validate multi-cog safety — the singleton driver pattern, the worker's first-come, first-served handling of calls from multiple P2 cogs, concurrent reads and writes from those cogs, per-cog results and per-cog error isolation (including under an injected read failure), one file shared between cogs, and the arrival queue's behaviour around `stop()`.
 
-**Why we test this:** The P2 has 8 cogs that share hub memory. The SD driver uses a single worker cog for all SPI I/O, serialized through a hardware lock and a shared parameter block. If the lock mechanism fails, concurrent cog access produces corrupted commands, garbled data, or deadlocks. These tests launch 3 worker cogs that hammer the driver simultaneously.
+**Why we test this:** The P2 has 8 cogs that share hub memory. The SD driver uses a single worker cog for all SPI I/O. Each calling cog posts its request in a slot of its own and the worker serves the requests in the order they were queued, answering each cog in its own slot, so one cog's call, result, handle and `error()` are its own and no call waits for another cog's answer. If that fails, concurrent cog access produces crossed results, garbled data, or deadlocks. These tests launch worker cogs (cogs 3 and up) that use the driver simultaneously, and up to five caller cogs for the queue tests. Where a test claims cogs worked at the same time, each cog's span is stamped with `getct()` and the spans must overlap; every staging step is read from the driver's own state and judged.
+
+#### Declaration
+
+**The declaration.** The suite declares every test it opens, in the order of the groups below, the cleanup, the write-back of FAT[1] and the closing test. No test depends on the card. A build with `RT_USER_BUILD` has no worker queue block, so the arrival-queue tests that read the queue block (the ring, a cog that asks again, `stop()` with cogs queued, the answer order) are NOT RUN there for the build (`NEEDS build`, naming `SD_INCLUDE_STACK_CHECK`) and are listed; in any other build they are fixed tests. The suite reads the card's CID raw before it writes (every build carries the register tier), saves FAT[1] of both FATs before its first write and puts it back raw after the last unmount, scoring the write-back, because the injected read failure latches the volume's I/O-failed flag. It records the card's free sectors and the root directory's cluster chain at the start and ends by requiring the free sectors, plus the sectors the root grew by, to equal the start; a worker the wait gave up on is recorded as left running, never stopped, and publishes nothing into a later group.
 
 #### Test Groups
 
-**The declaration.** The suite declares every test it opens, in order: three `start()` calls, the mount and the worker's cog (tests 1 to 5), the singleton group (6 to 8), the concurrent reads (9, 10), the stress test (11, 12), the per-cog results (13) and the enumeration (14), the error slots (15, 16), the two-cog mount (17), `stop()` under load (18), eleven arrival-queue tests (19 to 29), the clean-up unmount and the closing test. No test depends on the card. A build with `RT_USER_BUILD` has no worker queue block, so the two-cog mount and five arrival-queue tests that read the queue block (FIFO order, the ring, a cog that asks again, `stop()` with cogs queued, the answer order) are NOT RUN there for the build (`NEEDS build`, naming `SD_INCLUDE_STACK_CHECK`) and are listed; in any other build they are fixed tests. Two error arms add to the run: `-D MC_ARM_STACK_OVERRUN` adds a group of two tests after the error slots (and the failing test `reportWorkerStacks()` opens for the overrun it makes), and `-D MC_ARM_WORKER_TIMEOUT` adds two checks to the error-slot test. That arm parks the error-slot worker until the suite has scored its timeout, and the reap records the cog with `noteLeftRunning()`; the arm scores the timeout as passes, so the run has scored no failure for the record to follow, and the arm ends with exactly one failure: the totals read `31 Tests - Pass: 31, Fail: 1`, with `*  COGS LEFT RUNNING: cogs <mask> were recorded ...` for the reaped cog, which `edge_release_flag` lets end long before the totals (so it reads LEFT, not STILL running). The arm is a worked example of that line, not a green build.
-
-#### Test Groups
-
-**Group 1: Singleton Pattern Verification** (tests 1 to 5)
+**Group 1: Singleton Pattern Verification**
 
 | Test | API Under Test | What We Verify | Why |
 |------|---------------|----------------|-----|
-| First, second and third `start()` | `start()` | Valid cog ID, then the same ID twice | No duplicate cog allocation |
-| `mount()` succeeds | `mount()` | `SUCCESS` | Filesystem ready for multi-cog |
+| First `start()`, then a second | `start()` | A valid cog ID, then the worker's mapped cog again with `error()` `SUCCESS` (a refused call's failure having been in the slot) | No duplicate cog allocation |
 | Driver worker runs on its mapped cog | `start()` | Cog 2 | The cog map holds |
 
-**Group 2: Multi-Cog Singleton — all cogs see the same driver** (tests 6 to 8)
-Launches 3 worker cogs via `cogspin()`. Each independently calls `start()` and records the returned cog ID: the launch succeeds, all workers see the main cog's ID, and all report success.
+The mount is a setup step, not a test.
 
-**Group 3: Concurrent Read Operations** (tests 9, 10)
-3 worker cogs simultaneously open and read the same file. The arrival queue serves every cog: at most one cog communicates with the worker at a time, and the test fails on a deadlock or an unserved cog.
+**Group 2: Other Cogs Call `start()`**
+Once `start()` has returned on one cog, worker cogs call `start()` together: each finds the running worker and returns its cog with `error()` `SUCCESS`, no second worker is launched and no hardware lock is taken. (Two cogs calling `start()` on a stopped driver at the same moment is outside the contract, which has `start()` called from one cog.)
 
-**Group 4: Stress Test — rapid sequential access** (tests 11, 12)
-Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tight loop; every worker completes and none crashes.
+**Group 3: Concurrent Read Operations**
+3 worker cogs simultaneously open and read the same file, close it, and their spans overlap. The arrival queue serves every cog, and the test fails on a deadlock, an unserved cog or a failed close.
 
-**Group 5: Per-Cog Results Under Contention** (test 13)
+**Group 4: Stress Test — rapid concurrent open, read and close**
+Each of 3 worker cogs performs 10 iterations of open/read/close cycles in a tight loop, checking every call; every worker completes, none crashes and their loops overlap.
+
+**Group 5: Per-Cog Results Under Contention** (and the handles held at once)
 Each worker has its own file of its own length; for 200 rounds it asks the size, seeks to a position no other worker uses, asks the position back and reads the whole file, and every answer is checked against that worker's own values. This is a regression guard only: nothing in it forces a window in which one cog's answer could reach another, so the enumeration group below is the one that discriminates.
 
-**Group 6: Concurrent Directory Enumeration** (test 14)
-Two cogs each list a different directory repeatedly while opening each file they are handed. Every entry a cog receives (the 32 bytes behind the pointer, `fileName()`, `attributes()`, `fileSize()`) must be an entry of its own directory with that file's own size, and every listing returns exactly that directory's entries and ends cleanly while the other cog's listings and opens run between them.
+Every worker holds its handle open until all have opened theirs, and the test then requires the handles to be valid and pairwise different.
 
-**Group 7: Per-Cog Error Storage** (tests 15, 16)
+**Group 6: Concurrent Directory Enumeration**
+Two cogs each list a different directory repeatedly while opening each file they are handed. Every entry a cog receives (the 32 bytes behind the pointer, `fileName()`, `attributes()`, `fileSize()`) must be an entry of its own directory with that file's own size, and every listing returns exactly that directory's entries and ends cleanly. The first cog holds each entry it is handed until the other cog's next open has completed, so the other cog's open falls between the listing call and the reads of the entry; the second keeps listing until the first has finished, and a hold must end that way in each half of the first cog's listings.
+
+**Group 7: Per-Cog Error Storage**
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
-| `error()` for the calling cog | Returns the slot of the calling cog (SUCCESS after the successful close of the fixture read-back) | `error()` uses `COGID()` correctly |
-| One cog's failure does not disturb another cog's slot | Two cogs never see each other's error slots | Every operation writes the slot on success as well as failure, so a shared slot would let one cog's success erase another's error |
+| `error()` for the calling cog | A refused call, a succeeding call and a refused call, each read back at once, then the same alternation with an async operation between | The slot is the calling cog's own and every operation writes it |
+| One cog's call does not disturb another cog's slot | The worker's slot and this cog's slot hold different values (`E_INVALID_HANDLE`, `E_FILE_NOT_FOUND`, `SUCCESS`) in both orders, and each is read after the other cog's call | A shared slot would show the other cog's value whichever cog called last |
+| One cog's reads fail under a sticky fault while another cog's calls succeed | The faulting cog's every read returns `E_CRC_ERROR` with `error()` `E_CRC_ERROR`; the healthy cog's every read returns the file's bytes with `error()` `SUCCESS`; this cog's slot is its own; `handleError()` read by this cog and the close return the first failure | Error isolation under load |
 
-**Group 8: Two Cogs Mount At Once** (test 17) — two cogs mounting at once mount the volume once, and the first cog's handle stays valid.
+**Group 8: Concurrent Writers** — three cogs each create a file of their own and write four sectors of their own pattern, overwriting the source buffer as each write returns; the write loops share an instant, and each file is read raw through its own FAT chain (not through the driver's reads) and holds its writer's pattern.
 
-**Group 9: `stop()` While Another Cog Calls the Driver** (test 18) — `stop()` waits out another cog's call, and every later call is refused.
+**Group 9: One File Shared Between Cogs** — a reader on another cog sees only what the writer has published (`syncHandle()`, the close), never an unsynced write; while one cog holds a file open for writing another cog's `openFileWrite()` returns `E_FILE_ALREADY_OPEN` and its `deleteFile()` `E_FILE_OPEN`, a handle works on a cog other than the one that opened it, a closed handle is refused `E_INVALID_HANDLE` on any cog, and another cog may then open the file for writing.
 
-**Group 10: The Arrival Queue** (tests 19 to 29)
+**Group 10: A Second Cog Mounts** — a second cog's `mount()` while the first cog's handle is open mounts nothing: the handle stays valid and the card is read exactly as often as one cog's mount, open, read and close read it.
+
+**Group 11: `stop()` While Another Cog Calls the Driver** — `stop()` waits out another cog's call, every call after the first refusal is refused, and the pair of locks is returned.
+
+**Group 12: The Arrival Queue**
 
 | Test | What We Verify |
 |------|----------------|
 | A session holds exactly two hardware locks, and none is left after `stop()` | Lock accounting |
-| Cogs are served in the order they queued | Five callers released in descending id order are served so |
-| The ring keeps every entry | Ten FIFO rounds wrap it, and six callers queued at once are served in order |
+| The ring keeps every entry | Ten FIFO rounds (five callers released in descending id order behind a hold, queued together in arrival order, served so) wrap it, and six callers queued at once are served in order |
 | A cog that asks again on its answer joins the back of the queue | No cog is served twice ahead of others |
 | `stop()` with cogs queued before and after it | Those before are served, those after drained |
-| An answer is read only once complete | A drained cog reads `E_NOT_MOUNTED`, not its previous status |
+| An answer is read only once complete | A drained cog reads `E_NOT_MOUNTED`, not its previous status, with the publish gap shown to have been taken by the clock |
 | `stop()` while five cogs call the driver | Each finishes and `stop()` returns the pair of locks |
 | Two cogs stop the driver at once | Both return `SUCCESS` with the pair returned |
-| A `stop()` that read liveness before another cog's `stop()` finished | Still returns `SUCCESS` |
+| A `stop()` that read liveness before another cog's `stop()` finished | Still returns `SUCCESS`; the first `stop()` is read as returned while the second's call is still pending (judged by state, with no time bar) |
 | An append that takes the queue lock after the close | Refuses: the queue stays closed to it |
 | The orphan check reads the tail under the queue lock | An append made just before it is not answered by it |
 
-**Cleanup.** The suite's files are removed, `unmount()` succeeds, and the closing test scores the session end.
-
-**Stack Overrun (error arm, test-only).** Built with `-D MC_ARM_STACK_OVERRUN`: a worker is launched to overrun its own stack by exactly its guard long; the status it returns is not what scores the failure, the guard is, and no other suite memory is touched.
+**Cleanup.** The suite's files are removed (an entry in its directories that it did not make is emptied out and counted), the card's free sectors plus the root's growth equal the start, the worker still runs, FAT[1] is written back, and the closing test scores the session end.
 
 ---
 
@@ -996,19 +1001,24 @@ Its groups, in the order the suite's header lists them:
 
 #### SD_RT_cogcwd_tests.spin2
 
-Per-cog working directory isolation: each cog's working directory is its own, no other cog's call moves it (a caller stopped inside a command included), and a stopped cog's working directory is released. The driver maintains `cog_dir_sec[8]` — one CWD sector per cog. These tests launch actor cogs on stacks the framework registers and verify that `changeDirectory()` on one cog does not affect another cog's CWD. The suite reads the card's CID raw before it writes (a never-format card, a near miss of one, or an unread or CRC-failing CID is refused) in builds that carry the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`), and has no card-dependent test.
+Per-cog working directory isolation: each cog's working directory is its own, no other cog's call moves it (a caller stopped inside a command, a mount while mounted and an unmount and mount included), a stopped cog's working directory is released, and a cog's listings, renames, moves and new directories resolve in its own directory. The driver keeps one working-directory sector for each cog id. The suite runs one worker cog beside the main cog for the two-cog tests and up to five caller cogs (cogs 3 to 7) for the stopped-caller and many-cog tests, all on stacks the framework registers. Where a test claims two cogs worked at once, each cog's span of work is stamped with `getct()` and the spans must overlap, and each cog raises a flag inside its work and waits, bounded, for the other's, so the overlap is held by construction whatever either cog's speed; the staging that precedes each test (the main cog already in its directory, the worker's change to the root returned, the worker then in a different directory, as read back from `debugGetDirSec()`) is judged, never assumed. The run begins by removing what an earlier run left (a directory the suite owns that still holds entries is emptied, and the entries counted) and by recording the card's free sectors and the length of the root directory's cluster chain (read raw); it ends by removing everything and requiring the free sectors, plus the sectors the root grew by, to equal the start. The suite reads the card's CID raw before it writes (a never-format card, a near miss of one, or an unread or CRC-failing CID is refused) in builds that carry the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`), and has no card-dependent test.
 
 | Group | Test | What We Verify | Why |
 |-------|------|----------------|-----|
-| Basic CWD Independence | Two cogs in different dirs see different files | CWD array isolation | Proves per-cog indexing works |
-| | One cog's cd does not affect another cog's CWD | Cross-cog independence | Wrong index or wrong init |
-| | Both cogs create files in their own CWD | Write isolation | Cross-verified by reading from each cog's directory |
-| CWD Persistence Under Load | CWD survives repeated file operations | Stability | `cog_dir_sec` not corrupted by open/close cycles |
-| | CWD isolation when the worker resets to root | Partial reset | `cd "/"` on one cog does not affect another |
+| Basic CWD Independence | Two cogs in different dirs see different files | Each cog opens its own directory's file by bare name and does not find the other's; counts and bytes judged | Proves per-cog indexing works |
+| | Another cog's directory changes leave this cog's working directory | The worker, held at a gate between steps, goes to a directory by name, to `..`, to `/`, to an absolute path and makes one refused change; after each step the main cog's two-sided probe and its own sector are unchanged and the worker's sector says where the step left it | A change to `/` or to a name that reset every cog, or a refused change that moved the caller |
+| | Both cogs create files in their own CWD | Each file is in its own directory, absent from the other's and from the root | A create that ignored the directory |
+| CWD Persistence Under Load | Each cog's working directory holds while both cogs create and delete files | Ten create, write, close, find-by-absolute-path, delete cycles on each cog, then a marker file per cog found only in its own directory | A drift of the directory, even for one cycle |
+| | Every cog is at the root after an unmount and mount, and a mount while mounted changes nothing | A mount of the mounted volume leaves the main cog and the running worker where they were; an unmount and mount puts both at the root | A directory that survives a remount |
 | A Cog That Stops | A caller stopped inside a command moves no other cog's directory | Another cog's CWD unchanged | A command abandoned by its caller does not run against a neighbour's directory |
 | | A stopped cog's working directory is put back at the root | Release on stop | A new program on that cog id starts at the root |
 | A Stopped Caller's Request | A caller stopped while queued: its command is not run and its slot is answered once; a caller that stopped inside its append leaves no stuck slot (a new program on its id is served); a slot left in flight by such a caller is answered by the stop's close | Queue slot hygiene for a caller that disappears | Two tests of the suite read the worker's queue block, so in a build without `SD_INCLUDE_STACK_CHECK` they are NOT RUN for the build (`NEEDS build`, listed with no run declared); in any other build they are fixed tests of 3 checks each |
 | Deleting Another Cog's Working Directory | `deleteFile()` of a directory another running cog works in returns `E_FILE_OPEN` and leaves it on the card; once that cog has stopped the same delete succeeds | A working directory is held open for deletion purposes | |
+| Six Cogs, Each In Its Own Directory | Six cogs (the main cog and five callers on cogs 3 to 7) each in a directory of their own, the callers moving first | The six sectors are pairwise different, each caller's sector is unchanged by the others' moves and equals the sector the main cog reads on entering the same directory | Cogs beyond the first two holding a directory, and the reverse order of movers |
+| Listings, Renames And Moves Resolve In The Caller's Directory | With both cogs working at once: `openDirectory(".")` and `openDirectory("")`, `rename`, `moveFile`, a relative `newDirectory` and a `readDirectory(index)` listing | Each cog sees and changes only its own directory; the card, read by absolute path, agrees; neither cog's directory moved | A path consumer that used a shared directory |
+| Cleanup | Every file and directory is removed (strays in the suite's own directories are emptied and counted), the free sectors plus the root's growth equal the start, no close or delete failed, and the volume unmounts | The run leaves the card as found; a worker that died would fail the unmount | A leaked cluster or file |
+
+A stopped caller's test opens the file by its bare name from the main cog's own directory, so a command run under another directory would not find it. In a build without `SD_INCLUDE_STACK_CHECK` the two tests that read the worker's queue block are NOT RUN for the build.
 
 #### SD_RT_stress_tests.spin2
 
@@ -1016,10 +1026,13 @@ Sustained concurrent load testing. Multiple cogs issue rapid file operations sim
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
-| Reader integrity during concurrent writing | Data not garbled under contention | Lock serializes reads and writes correctly |
-| Writer integrity verification post-read | Written data survives concurrent reads | No read-side mutation of write buffers |
-| Both cogs reading same file simultaneously | Multi-reader safety | Handle-based API allows concurrent readers |
-| Rapid open/close cycles under contention | No handle leak or deadlock | Stress test for handle pool and lock release |
+| Reader integrity during concurrent writing | The suite cog reads a two-cluster file, whole sectors and stretches inside a sector, while the worker appends to another file across a cluster boundary; every byte is the run's nonce pattern at its position (the position carries the 64 KB block, so no two sectors of a fixture match); seeks and closes succeed; the reads overlapped the writer's run in both halves of it, and some began after the boundary chunk was written | Lock serializes reads and writes correctly, and the chain step and FAT cache work under contention |
+| Writer integrity verification post-read | The writer's file has the size written and every chunk of the pattern, through the handle API and, where the build has the raw tier, read raw through the file's own chain; the writer's close landed every byte | No read-side mutation of write buffers; the writer's data reached the card |
+| Both cogs reading same file simultaneously | Each cog reads at positions of its own, whole sectors and stretches inside one; no wrong bytes, refused seeks or failed closes; the reads overlapped in both halves of the worker's run | Handle-based API allows concurrent readers, and a handle crossed between cogs reads wrong bytes |
+| Rapid open/close cycles under contention | Each cog opens, reads from a position of its own (first and last sector) and closes, every cycle; the cycles overlapped | No handle leak, crossed handle or deadlock; stress test for handle pool and lock release |
+| Fixtures' removal | Both fixture files delete with SUCCESS (not run after a worker was left inside a driver call) | The suite leaves the card as it found it |
+
+A worker publishes its result only while its launch is the latest, a worker left inside a driver call by a timeout is recorded as left running, and the tests that follow do not run. The fixtures are sized from the volume's cluster size.
 
 #### SD_RT_timestamp_tests.spin2
 
@@ -1048,21 +1061,23 @@ The idle worker: the driver's worker cog while no call is made. With no calls it
 
 #### SD_RT_async_tests.spin2
 
-Non-blocking file I/O via `SD_INCLUDE_ASYNC` conditional compilation. Tests the two-phase start/getResult protocol.
+Non-blocking file I/O via `SD_INCLUDE_ASYNC` conditional compilation. Tests the two-phase start/getResult protocol: each cog owns one async slot, an operation is collected only by its owner, and every other call of the owner is refused until it is collected.
 
 In a build that carries the register tier (`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_ALL` or `SD_TEST_HS_ALWAYS`) the card's CID is read raw before the first write and a never-format card, a near miss of one, or an unread or CRC-failing CID is refused.
 
+The two tests that arm an injected read failure latch the volume's I/O-failed flag, and the unmount that ends the session then clears the hard-error bit of FAT[1] in both FATs. A build with the raw tier and the register tier saves FAT[1] of both FATs before the first write (`isp_rt_filemap`) and writes it back raw after the last unmount, scoring the write-back; the raw write asks the card gate, which needs the register tier. A build that cannot do that marks those two tests NOT RUN for the build and says which tier is missing, so no build leaves the card's flags changed. The run also records the card's free sectors and the root directory's cluster chain (read raw) at the start, and ends by requiring the free sectors, plus the sectors the root grew by, to equal the start. Every wait on a helper or caller is bounded by the clock, every staging step (an operation queued, in service, answered and uncollected) is read from the driver's own queue and slot state and judged, and a helper that did not report may be waiting inside a driver call, so it is recorded as left running and never stopped; a helper's results carry a launch generation, so one that outlives its test publishes nothing into a later test.
+
 | Group | Test | What We Verify | Why |
 |-------|------|----------------|-----|
-| Async Read Operations | Async read matches blocking read; async write verified by blocking read | `startReadHandle` + `getResult` equals `readHandle`; `startWriteHandle` data is readable afterward | Write-through correct, lock released properly |
-| Async Lifecycle | `isComplete()` transitions FALSE to TRUE; `cancelAsync` completes the op, moves the position and frees the cog's slot | Poll returns FALSE (or TRUE at once on fast cards), then TRUE; a subsequent blocking read succeeds | Completion detection and release work |
-| Multi-Cog Async Interleave | Async + blocking interleave from a second cog | Main async + helper blocking both succeed | The arrival queue serializes async and blocking callers |
-| Async Error Cases | Double start returns `E_ASYNC_BUSY`; a second cog cannot collect or cancel another cog's async op; same-cog blocking calls during its own async return `E_ASYNC_BUSY`; an invalid handle surfaces at collect, not at start | | Prevents double submission and cross-cog collection |
-| Async Failure Paths | An injected read failure surfaces through `getResult()`; a partial count at the second sector carries its reason in `handleError()`; an async append is verified by blocking read-back; `error()` is `SUCCESS` immediately after a good start | | A failed async op reports like a blocking one |
-| An Owner That Stops | An async operation whose owner stops uncollected ends with it, through `stop()` and a new mount | | A dead owner leaves no stuck slot |
+| Async Read Operations | Async read matches blocking read and the file's own bytes, writing nothing past the count; async write to a scratch file verified by blocking read and deleted | `startReadHandle` + `getResult` equals `readHandle` and the content; `startWriteHandle` data is readable afterward | The async path moves the same bytes as the blocking path |
+| Async Lifecycle | `isComplete()` reads TRUE once the read is answered (a bounded poll) and FALSE once collected; `cancelAsync` completes the op, moves the position by the read's own count, lands the bytes (a cancelled write's too) and frees the cog's slot | The result, the bytes, `error()` after the cancel, a later blocking call accepted | Completion detection and release work |
+| Multi-Cog Async Interleave | A helper's blocking read of a count of its own while the owner's answered result is uncollected | Helper count and bytes are its own, the owner's operation is still uncollected afterwards, and the owner then collects its own count and bytes | One cog's async operation never blocks another cog |
+| Async Error Cases | A second start, and a start of the other kind, return `E_ASYNC_BUSY` and leave the first operation's count and bytes; a second cog cannot collect or cancel another cog's operation, its own `error()` says so and its own async read is accepted; same-cog `readHandle`, `closeFileHandle`, `unmount`, `tellHandle`, `fileSizeHandle`, `eofHandle` and a second start return `E_ASYNC_BUSY`, write nothing, leave `error()` at `E_ASYNC_BUSY` and the operation collectable | | Prevents double submission and cross-cog collection |
+| Async Failure Paths | An invalid handle surfaces at collect, not at start, a second collect finds nothing and a cancel returns the failed operation's status; an injected read failure surfaces through `getResult()` with the same code, `error()` and close return as the blocking read; a partial count at the second sector carries its reason in `handleError()` as the blocking read does; an async write to a file reopened for append lands after the existing content; `error()` is `SUCCESS` immediately after a good read start and after a good write start, each after a refused call left a failure there | | A failed async op reports like a blocking one |
+| An Owner That Stops | An async operation whose owner stops uncollected ends with it: through the idle sweep, with a helper started again on the same id not the owner, and through `stop()` called after the owner was stopped with its operation uncollected (its slot read as outstanding just before) returning `SUCCESS`, and a new mount, after which the owner's slot reads idle and a handle from before the unmount is accepted at start and refused `E_INVALID_HANDLE` at collect | | A dead owner leaves no stuck slot |
 | Every Cog's Own Async Slot | A cog's request is queued at most once (its second start and a blocking call are refused at once); an async owner is refused at once while its operation is queued, served or uncollected and other cogs are not; calls refused while an async read is outstanding leave its result; several cogs each with an async read outstanding collect their own count and bytes; `stop()` does not wait for another cog's uncollected result, which stays collectable; `stop()` with the calling cog's own async read outstanding cancels it; `isComplete()` reads TRUE within 2 ms once the worker has stopped and `getResult()` returns `E_NOT_MOUNTED` | | Each cog owns exactly one async slot |
 
-Five of these tests read the worker's queue block, so in a build without `SD_INCLUDE_STACK_CHECK` they are NOT RUN for the build (`NEEDS build`, listed with no run declared); in any other build they are fixed tests. The suite has no other card-dependent test.
+Five of these tests read the worker's queue block, so in a build without `SD_INCLUDE_STACK_CHECK` they are NOT RUN for the build (`NEEDS build`, listed with no run declared); in any other build they are fixed tests. The two failure-injection tests are NOT RUN for a build that cannot put FAT[1] back, as above. The suite has no card-dependent test.
 
 #### SD_card_info_tests.spin2 *(diagnostic-tests/)*
 

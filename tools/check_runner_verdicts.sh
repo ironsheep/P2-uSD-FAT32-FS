@@ -42,7 +42,7 @@
 #   rr_undeclared  rr_infra_cause  rr_binary_md5  rr_run_exit  nul_from  |
 #   kind  args  usage_says (text the console must hold)  |  total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies
 #   not_run_lines  undeclared_lines  roster_suites  selection_note  apparatus_state  apparatus_note
-#   planted_reformats  reformat_failed  closing_audit_fail  preflight_fsck_fail  final_exit
+#   planted_reformats  reformat_failed  closing_audit_fail  closing_audit_note  preflight_fsck_fail  final_exit
 #   final_says  final_lacks  |  status  digest  stamp  |  compare (match | mismatch) and the probe
 #   keys above, plus oracle (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for
 #   the log's NOT RUN tests (rv_not_run_phrase), empty for none. rr_run_exit is the exit code
@@ -288,6 +288,7 @@ check_one() (
             REFORMAT_FAILED="$(get_key "$exp" reformat_failed)" || REFORMAT_FAILED=false
             CLOSING_AUDIT_FAIL="$(get_key "$exp" closing_audit_fail)" || CLOSING_AUDIT_FAIL=false
             PREFLIGHT_FSCK_FAIL="$(get_key "$exp" preflight_fsck_fail)" || PREFLIGHT_FSCK_FAIL=false
+            CLOSING_AUDIT_NOTE="$(get_key "$exp" closing_audit_note)" || CLOSING_AUDIT_NOTE=""
             CARD_LEFT_DIRTY=false
             FAILED_SUITES=(); AUDIT_FAILED_SUITES=(); HANG_LINES=(); TERMINAL_ANOMALIES=(); INFRA_SUITES=()
             NOT_RUN_LINES=(); PLANTED_REFORMATS=(); UNDECLARED_LINES=(); UNJUDGED_LINES=()

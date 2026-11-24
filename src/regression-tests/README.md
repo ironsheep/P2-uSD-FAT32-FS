@@ -46,7 +46,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Mount Interaction Tests** (`SD_RT_mount_interaction_tests`, tier 2) | What a mount does to an open session: high speed across unmount and mount, an open handle and the working directory across a remount, and a root directory away from cluster 2 | - |
 | **Lifecycle Tests** (`SD_RT_lifecycle_tests`) | The driver's lifecycle and identity, the lowest suite in the sweep: the version and feature reports, `start()` refusing each bad pin geometry, an empty lock pool and a chip with no free cog, `start()` on a stopped and a running driver, `stop()` with nothing started and after a raw session, a CMD0 reaching the card at `stop()`, `unmount()` in RAW mode, and the demo serial object's lock held for as long as any start is outstanding | - |
 | **File Write Tests** (`SD_RT_file_write_tests`) | The file-write silo: `createFileNew()`, `openFileWrite()`, `writeHandle()`, `syncHandle()`, `syncAllHandles()` and `closeFileHandle()`, each judged by raw reads alone through the file-map oracle (directory entry, both FAT chains, the data, nothing else changed, FSInfo) and the idle flush; no driver read call is made | - |
-| **Session Tests** (`SD_RT_session_tests`) | The driver session: `stop()` with other cogs queued behind it or racing it, a worker stopped by COGSTOP or over-written by a COGINIT, a caller that stops inside its own append, a `start()` that never publishes its worker, the return of the session's two hardware locks, and the worker's stack. Needs the test hooks | - |
+| **Session Tests** (`SD_RT_session_tests`) | The driver session: `stop()` with other cogs queued behind it or racing it, a worker stopped by COGSTOP or over-written by a COGINIT, a caller that stops inside its own append, a `start()` that never publishes its worker, and the return of the session's two hardware locks. Needs the test hooks | - |
 | **Test Hooks Tests** (`SD_RT_test_hooks_tests`) | The driver's test hooks that other suites use as fixtures: each does what its documentation says, read back raw, counted by the driver's transfer counters, or through the file-map oracle (cache invalidation, named-sector and nth-transfer failures, cluster and directory-entry limits, lost-cluster return, erase block) | - |
 | **Fsck Tests** (`SD_RT_fsck_tests`, `--include-format`) | See the paragraph below the table | - |
 | **Coherence Tests** (`SD_RT_coherence_tests`, tier 2) | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw rewrite (one block, or two with the entry's sector first or second), and the file layer's next call sees it; judged by name against the raw sector, never by a count | - |
@@ -136,11 +136,17 @@ cd tools/
 
 The test runner compiles with `pnut-ts`, downloads to P2 hardware, captures debug output in headless mode, and saves logs to `tools/logs/`.
 
+A binary built ahead of time can be run without compiling: `./run_test.sh --download-only <seal>/<NNNN>/<program>.bin --expect-md5 <md5>`
+downloads a binary that `tools/seal_build.sh` (or a runner's `--seal`) built into a seal, whose `manifest.tsv` records
+each binary's md5, clock, `-D` symbols and source. The md5 is required, and a binary that is not its manifest row's is
+refused before the download. `tools/lib_seal.sh` describes the seal.
+
 ### Running the Full Suite (the normal path)
 
 Use the regression runner. It runs **every** suite in dependency order in a
-single, unattended, end-to-end pass — compile, card identify, incoming audit,
-baseline format, all suites, closing audit, summary table:
+single, unattended, end-to-end pass — card identify, baseline format, all suites
+(each built at its launch, or with `--manifest <file>` downloaded from a seal),
+an audit after each, the closing audit, summary table:
 
 ```bash
 cd tools/
@@ -156,9 +162,10 @@ What it does for you:
   whose byte 15 fails its CRC-7 (unless a `MAY_FORMAT` row holds all 16 of its bytes) refuses the whole
   run (exit 1, nothing written). The in-suite check needs `SD_INCLUDE_REGISTERS`, which the
   single-flag builds (`--flags core`) must not add; this gate holds in every build. There is no bypass.
-- **Preflight** — identifies the card (capacity, geometry, SN, warnings) and runs
-  a read-only FAT32 audit of the card's incoming state, so the transcript records
-  which card produced the results.
+- **Preflight** — identifies the card (capacity, geometry, SN, warnings), so the
+  transcript records which card produced the results. With `--no-reformat` it also
+  runs a read-only FAT32 audit of the card's incoming state; otherwise the baseline
+  format rewrites what that audit would read.
 - **Card as scratch** — establishes a clean FAT32 baseline before the first suite
   and reformats around the destructive suites (`fatchain`, `format`, `fsck`). Authorizing
   a regression run authorizes formatting the card.
@@ -168,7 +175,10 @@ What it does for you:
 - **Rides out serial transients** — a failed download is retried once and, if it
   fails again, reported as `INFRA` (suite never executed), kept distinct from a
   real test failure.
-- **Closing audit** — proves the sweep leaves the card healthy.
+- **Closing audit** — proves the sweep leaves the card healthy. When the audit
+  after the last suite is the last thing that touched the card, that audit is the
+  closing one; when the card was reformatted after the last suite, it ends as the
+  formatter's fresh volume and the verdict says so.
 
 Exit code 0 means every suite ran, every suite passed, and the card ended clean.
 `./run_regression.sh --help` lists all options.
@@ -179,8 +189,7 @@ The default sweep builds each suite the way the suite asks: its own feature flag
 `SD_INCLUDE_STACK_CHECK`, which puts a check in front of every worker command. No user build carries
 that check. A build arm builds the suites another way, so the build a user ships is run too. An arm is a
 subset: it certifies only its own configuration, builds the suites that honor it, prints the ones it left
-out and why, and names itself in the verdict. An arm refuses `--run-only`, because the binaries beside the
-sources would then be taken for the default build's, and it skips the shipped-consumer compile phase.
+out and why, and names itself in the verdict. Under `--compile-only` it skips the shipped-consumer compile phase.
 
 | Option | What it builds |
 |--------|----------------|
