@@ -7,6 +7,10 @@ Usage:
     python3 -I seed_fault.py --check            every mutation's target occurs exactly once in
                                                 the driver and every named test title exists
     python3 -I seed_fault.py NAME [NAME ...]    make tools/logs/seed/NAME/ for each name
+    python3 -I seed_fault.py --batch TREE N1,N2,...
+                                                make tools/logs/seed/TREE/ (TREE begins batch-) holding
+                                                every named edit at once, for a batch seed_campaign.sh
+                                                planned; edits that overlap are refused
     python3 -I seed_fault.py --selftest
 
 Mutations live in seed_fault_expected.json beside this script. For each, the manifest names
@@ -160,6 +164,37 @@ def make_tree(root, data, name):
     return destination
 
 
+def make_batch_tree(root, data, tree_name, names):
+    """One tree holding every named mutation's edit, for a batch seed_campaign.sh planned. Each
+    target must occur exactly once in the source and still exactly once after the edits before
+    it are applied, so two edits that overlap are refused, and no tree is left behind."""
+    by_name = {m["name"]: m for m in data["mutations"]}
+    if tree_name in by_name:
+        raise Refused("a batch tree may not take a mutation's name (%s)" % tree_name)
+    if not re.match(r"^batch-[A-Za-z0-9_.-]+$", tree_name) or ".." in tree_name:
+        raise Refused("a batch tree's name begins batch- and is one plain name, not %r" % tree_name)
+    if len(names) < 2 or len(set(names)) != len(names):
+        raise Refused("a batch names two or more different mutations")
+    for name in names:
+        if name not in by_name:
+            raise Refused("no mutation named %s (see --list)" % name)
+        require_once(target_file(root, data, by_name[name]), by_name[name])
+    destination = os.path.join(root, SEED_BASE, tree_name)
+    if os.path.exists(destination):
+        raise Refused("%s exists; remove it yourself to rebuild" % destination)
+    os.makedirs(destination)
+    try:
+        ignore = shutil.ignore_patterns(*SKIPPED)
+        for sub in COPIED:
+            shutil.copytree(os.path.join(root, sub), os.path.join(destination, sub), ignore=ignore)
+        for name in names:
+            apply_mutation(target_file(destination, data, by_name[name]), by_name[name])
+    except Refused as exc:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise Refused("batch %s: %s (the edits overlap; no tree is left)" % (tree_name, exc))
+    return destination
+
+
 def check_pending(root, mutation, emit):
     """Problems with the mutation's "pending" entry: the unswept file that holds the test which
     catches it, and the titles it names. The entry is {"file": <path from the repository root>,
@@ -290,6 +325,29 @@ def selftest():
 
         expect("a target absent from the mutation's own file is refused even if the driver has it",
                refused("utility-absent"))
+        data["mutations"].append(spec("first-line", "alpha", "ALPHA"))
+        batch = make_batch_tree(mini, data, "batch-demo-1", ["first-line", "in-utility"])
+        expect("a batch tree carries every member's edit, each in its own file",
+               read_text(os.path.join(batch, driver_rel)) == original.replace("alpha", "ALPHA")
+               and read_text(os.path.join(batch, util_rel)) == util_original.replace("two", "TWO"))
+
+        def batch_refused(tree_name, names):
+            try:
+                make_batch_tree(mini, data, tree_name, names)
+            except Refused:
+                return True
+            return False
+
+        data["mutations"].append(spec("eats-gamma", "gamma", "GAMMA"))
+        expect("a batch whose second edit's target the first edit consumed is refused, and leaves no tree",
+               batch_refused("batch-demo-2", ["once", "eats-gamma"])
+               and not os.path.exists(os.path.join(mini, SEED_BASE, "batch-demo-2")))
+        expect("a batch of one, a repeated member, a mutation's name and a bad name are refused",
+               batch_refused("batch-demo-3", ["once"])
+               and batch_refused("batch-demo-4", ["once", "once"])
+               and batch_refused("first-line", ["once", "in-utility"])
+               and batch_refused("demo-5", ["once", "in-utility"]))
+
         util_tree = make_tree(mini, data, "in-utility")
         expect("a mutation with a file edits that file of the copy",
                read_text(os.path.join(util_tree, util_rel)) == util_original.replace("two", "TWO"))
@@ -350,6 +408,7 @@ def main(argv):
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--batch", nargs=2, metavar=("TREE", "NAME,NAME,..."))
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
@@ -358,6 +417,14 @@ def main(argv):
         return listing(data)
     if args.check:
         return check(ROOT, data)
+    if args.batch:
+        try:
+            tree = make_batch_tree(ROOT, data, args.batch[0], [n for n in args.batch[1].split(",") if n])
+            print("made %s" % tree)
+            return 0
+        except Refused as exc:
+            print("REFUSED: %s" % exc)
+            return 1
     if not args.names:
         parser.error("give a mutation name, or --list, --check or --selftest")
     status = 0

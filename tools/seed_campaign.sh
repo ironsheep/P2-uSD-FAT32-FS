@@ -1,13 +1,23 @@
 #!/bin/bash
 #
 # seed_campaign.sh - run the seeded-fault campaign on the bench: each mutation in
-#                    seed_fault_expected.json against each suite it names, one pair at a time
+#                    seed_fault_expected.json against each suite it names, batched
 #
 # Usage (from tools/, or by absolute path; it finds its own tree):
-#   ./seed_campaign.sh [--only NAME[,NAME...]] [--from NAME]     run the campaign (hardware)
-#   ./seed_campaign.sh --dry-run [--only ...] [--from ...]       print the plan and every command
-#   ./seed_campaign.sh --summary [--only ...] [--from ...]       summarise the results file
+#   ./seed_campaign.sh [--only NAME[,NAME...]] [--from NAME] [--single]   run the campaign (hardware)
+#   ./seed_campaign.sh --dry-run [--only ...] [--from ...] [--single]     print the plan and every command
+#   ./seed_campaign.sh --summary [--only ...] [--from ...] [--single]     summarise the results file
 #   ./seed_campaign.sh --selftest                                check the classifier chain, no hardware
+#
+# BATCHES. The pairs of one suite share one suite run when no two of them conflict: two conflict
+#   when they edit the same file and either text contains the other's target, or when they name a
+#   common must_fail title. The plan is a greedy colouring, most-conflicted first, at most 8 to a
+#   batch; a pair with no partner runs alone as before. A batch's tree holds every member's edit
+#   (seed_fault.py --batch); its one log is classified once per member, with that member's own
+#   titles. A member that is not KILLED in its batch runs again alone after the batches, so a kill
+#   another member's edit caused, or a crash it shared, is never the member's verdict. What a batch
+#   KILLED gives up: the kill is in a build that carried other edits too. --single plans one run
+#   per pair, the shape before batches.
 #
 # WHAT A RESULT CLAIMS
 #   One line per (mutation, suite) pair, with the verdict tools/seed_verdict.py gives that suite's
@@ -54,7 +64,8 @@
 #
 # WHERE THINGS GO (all under tools/logs/seed-campaign/)
 #   results.tsv     appended, one line per pair: mutation, suite, verdict, log, run_test.sh exit,
-#                   kind (control or mutant), UTC time. Lines starting with # record each start.
+#                   kind (control or mutant), UTC time, and the batch it ran in ("-" when alone).
+#                   Lines starting with # record each start.
 #   logs/           each suite log, copied out of its tree before the tree is removed, with the
 #                   classifier's report (.verdict.txt) and run_test.sh's console (.console.txt)
 #   campaign_<stamp>.txt   the transcript of one invocation
@@ -112,6 +123,7 @@ NO_LOG="$CAMPAIGN_DIR/no-log-was-written"     # never created: the path seed_ver
 
 DRY_RUN=false
 MODE=run
+SINGLE=0
 ONLY=""
 FROM=""
 RUN_EXIT=""
@@ -131,6 +143,7 @@ while [[ $# -gt 0 ]]; do
         --from)
             [[ -n "${2:-}" && "${2:-}" != -* ]] || { echo "seed_campaign.sh: --from needs a mutation name" >&2; exit 2; }
             FROM="$2"; shift 2 ;;
+        --single)   SINGLE=1; shift ;;
         --dry-run)  MODE=dry; DRY_RUN=true; shift ;;
         --summary)  MODE=summary; shift ;;
         --selftest) MODE=selftest; shift ;;
@@ -146,7 +159,8 @@ done
 # text that runner splits with ${entry##*:}.
 PLAN_PY='
 import json, re, sys
-manifest_path, roster_path, only_arg, from_arg = sys.argv[1:5]
+manifest_path, roster_path, only_arg, from_arg, single_arg = sys.argv[1:6]
+BATCH_CAP = 8
 def fail(msg):
     sys.stderr.write("plan: %s\n" % msg)
     sys.exit(2)
@@ -183,7 +197,7 @@ if from_arg:
         fail("--from %s is not a mutation of this plan" % from_arg)
     selected = selected[selected.index(from_arg):]
 by_name = dict((m["name"], m) for m in mutations)
-index = 0
+pairs = []
 for name in selected:
     for suite, groups in by_name[name].get("suites", {}).items():
         if not re.match(r"^SD_RT_[A-Za-z0-9_]+$", suite):
@@ -196,8 +210,55 @@ for name in selected:
             continue
         if suite not in roster:
             fail("%s (mutation %s) has no timeout in %s" % (suite, name, roster_path))
+        pairs.append((name, suite))
+index = 0
+if single_arg == "1":
+    for name, suite in pairs:
         index += 1
         print("P\t%d\t%s\t%s\t%s" % (index, name, suite, roster[suite]))
+    sys.exit(0)
+# Batches: the pairs of one suite share one run when no two of them conflict. Two conflict when
+# they edit the same file and either text contains the other target (the edits would overlap),
+# or when they name a common must_fail title (a kill could not be told apart). A greedy colouring,
+# most-conflicted first, at most BATCH_CAP to a batch.
+def edit_file(m):
+    return m.get("file", data.get("driver", ""))
+def conflict(a, b, suite):
+    ma, mb = by_name[a], by_name[b]
+    if edit_file(ma) == edit_file(mb):
+        ta, tb = ma["target"], mb["target"]
+        if ta in tb or tb in ta or ta in mb["replacement"] or tb in ma["replacement"]:
+            return True
+    fa = set(ma["suites"][suite]["must_fail"])
+    return bool(fa & set(mb["suites"][suite]["must_fail"]))
+suites = []
+for name, suite in pairs:
+    if suite not in suites:
+        suites.append(suite)
+for suite in suites:
+    members = [n for n, s in pairs if s == suite]
+    degree = dict((n, sum(1 for o in members if o != n and conflict(n, o, suite))) for n in members)
+    order = sorted(members, key=lambda n: (-degree[n], members.index(n)))
+    batches = []
+    for n in order:
+        for b in batches:
+            if len(b) < BATCH_CAP and not any(conflict(n, o, suite) for o in b):
+                b.append(n)
+                break
+        else:
+            batches.append([n])
+    k = 0
+    for b in batches:
+        b.sort(key=members.index)
+        index += 1
+        if len(b) == 1:
+            print("P\t%d\t%s\t%s\t%s" % (index, b[0], suite, roster[suite]))
+        else:
+            k += 1
+            tree = "batch-%s-%d" % (suite[len("SD_RT_"):], k)
+            if tree.lower() in folded:
+                fail("the batch tree name %s is a mutation name" % tree)
+            print("B\t%d\t%s\t%s\t%s\t%s" % (index, tree, suite, roster[suite], ",".join(b)))
 '
 
 TITLES_PY='
@@ -210,7 +271,14 @@ for title in mutation["suites"][sys.argv[3]]["must_fail"]:
 '
 
 _plan() {   # _plan <only> <from>: print the plan, or refuse (exit 2)
-    python3 -I -c "$PLAN_PY" "$MANIFEST" "$ROSTER" "$1" "$2"
+    python3 -I -c "$PLAN_PY" "$MANIFEST" "$ROSTER" "$1" "$2" "$SINGLE"
+}
+
+# _plan_keys <plan>: every planned pair, "mutation<TAB>suite", from P lines and from each B line's members
+_plan_keys() {
+    printf '%s\n' "$1" | awk 'BEGIN { FS = "\t" }
+        $1 == "P" { print $3 "\t" $4 }
+        $1 == "B" { n = split($6, m, ","); for (i = 1; i <= n; i++) print m[i] "\t" $4 }'
 }
 
 # --- Printing and running commands ---------------------------------------------------------
@@ -377,8 +445,8 @@ _classify() {   # _classify <mutation> <suite> <log or ""> <run exit> <report fi
 
 _control_ok() { [[ "$1" == "SURVIVED" ]]; }
 
-_append_result() {   # _append_result <file> <mutation> <suite> <verdict> <log> <run exit> <kind>
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "${5:-none}" "${6:--}" "$7" "$(_utc)" >>"$1"
+_append_result() {   # _append_result <file> <mutation> <suite> <verdict> <log> <run exit> <kind> [<batch>]
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "${5:-none}" "${6:--}" "$7" "$(_utc)" "${8:--}" >>"$1"
 }
 
 _keep_log() {   # _keep_log <mutation> <suite> <log or ""> <stamp>: copy the log out; print the copy
@@ -416,12 +484,49 @@ _run_pair() {   # _run_pair <kind> <tools dir> <mutation> <suite> <timeout> <lab
     return 0
 }
 
+# One batch: reformat, run the suite once in the batch's tree, keep the log, classify EVERY member
+# against it with its own titles, record each. A member that is not KILLED is added to RERUN
+# ("mutation<TAB>suite<TAB>timeout" lines), to run alone after the batches. Returns 3 when the
+# reformat failed.
+RERUN=""
+_run_batch() {   # _run_batch <tools dir> <batch> <suite> <timeout> <members, comma list> <label>
+    local tdir="$1" batch="$2" suite="$3" timeout="$4" members="$5" label="$6" stamp console kept report member
+    stamp="$(_stamp)"
+    console="$CAMPAIGN_DIR/logs/${batch}__${suite}__${stamp}.console.txt"
+    _baton_beat "seed campaign: $label (${batch} / ${suite}) reformat"
+    if ! _reformat; then
+        echo "  REFORMAT FAILED before ${batch} / ${suite}. The card is in no known state; the campaign stops."
+        echo "  Recover with: (cd tools && ./run_regression.sh --reformat-only), then resume with --from <its first member>"
+        [[ "$DRY_RUN" == true ]] || _append_result "$RESULTS" "${members%%,*}" "$suite" STOPPED "" "" mutant "$batch"
+        return 3
+    fi
+    _baton_beat "seed campaign: $label (${batch} / ${suite}) suite"
+    _run_suite "$tdir" "$suite" "$timeout" "$console"
+    kept=""
+    if [[ "$DRY_RUN" != true ]]; then
+        kept="$(_keep_log "$batch" "$suite" "$RUN_LOG" "$stamp")"
+    fi
+    for member in ${members//,/ }; do
+        echo "  member ${member}:"
+        report="$CAMPAIGN_DIR/logs/${batch}__${member}__${suite}__${stamp}.verdict.txt"
+        _classify "$member" "$suite" "$kept" "$RUN_EXIT" "$report"
+        if [[ "$DRY_RUN" != true ]]; then
+            _append_result "$RESULTS" "$member" "$suite" "$VERDICT" "$(_rel "${kept:-}")" "$RUN_EXIT" mutant "$batch"
+        fi
+        if [[ "$DRY_RUN" != true && "$VERDICT" != KILLED ]]; then
+            RERUN="${RERUN}${member}"$'\t'"${suite}"$'\t'"${timeout}"$'\n'
+        fi
+    done
+    [[ "$DRY_RUN" == true ]] && echo "    (a member that is not KILLED runs again alone, after the batches)"
+    return 0
+}
+
 # --- Summary -----------------------------------------------------------------------------------
 # Reads every line of the results file and keeps the LAST verdict of each pair. Exit 0 when every
 # pair of the plan has a KILLED line, 1 otherwise.
 _summary() {   # _summary <results file> <plan text>
     local results="$1" plan="$2" keys skips
-    keys="$(printf '%s\n' "$plan" | awk 'BEGIN { FS = "\t" } $1 == "P" { print $3 "\t" $4 }')"
+    keys="$(_plan_keys "$plan")"
     skips="$(printf '%s\n' "$plan" | awk 'BEGIN { FS = "\t" } $1 == "S" { print $2 " / " $3 ": " $4 }')"
     echo "summary: results file $(_rel "$results")"
     if [[ -n "$skips" ]]; then
@@ -476,7 +581,7 @@ _synth_log() {   # _synth_log <file> <suite in the download line> <allfail|onepa
         echo "[2026-11-04T10:00:00.000] [SYSTEM] Starting download: ${suite}.bin to RAM"
         while IFS= read -r title; do
             n=$((n + 1))
-            [[ "$mode" == cut && $n -gt 1 ]] && break
+            [[ "$mode" == cut ]] && break        # cut before any title: every title ABSENT, whatever their number
             score=FAIL
             [[ "$mode" == allpass ]] && score=pass
             [[ "$mode" == onepass && $n -eq 1 ]] && score=pass
@@ -518,28 +623,62 @@ _selftest() {
     # The plan, from the real manifest and the real roster.
     plan="$(_plan "" "")"
     _expect "the plan is built from the manifest and the roster" $?
-    count_p="$(printf '%s\n' "$plan" | grep -c '^P')"
+    count_p="$(_plan_keys "$plan" | grep -c .)"
     count_s="$(printf '%s\n' "$plan" | grep -c '^S')"
-    entries="$(grep -c -E '"(must_fail|survivor_check)"[[:space:]]*:' "$MANIFEST")"
+    [[ "$(_plan_keys "$plan" | sort | uniq -d | grep -c .)" -eq 0 ]]
+    _expect "no pair is planned twice across the single runs and the batches" $?
+    local single_plan
+    single_plan="$(SINGLE=1 _plan "" "")"
+    [[ "$(printf '%s\n' "$single_plan" | grep -c '^P')" -eq "$count_p" ]]
+    _expect "--single plans exactly the pairs the batched plan holds, one run each" $?
+    # Every batch: two to eight members, no two sharing a must_fail title of its suite, no two
+    # whose edits overlap; checked by a second reading of the manifest.
+    printf '%s\n' "$plan" | python3 -I -c '
+import json, sys
+data = json.load(open(sys.argv[1], "rb"))
+by = dict((m["name"], m) for m in data["mutations"])
+bad = 0
+for line in sys.stdin:
+    f = line.rstrip("\n").split("\t")
+    if f[0] != "B":
+        continue
+    suite, members = f[3], f[5].split(",")
+    if not 2 <= len(members) <= 8:
+        bad += 1
+    seen = set()
+    for n in members:
+        titles = set(by[n]["suites"][suite]["must_fail"])
+        if titles & seen:
+            bad += 1
+        seen |= titles
+    for i, a in enumerate(members):
+        for b in members[i + 1:]:
+            ma, mb = by[a], by[b]
+            if ma.get("file", data["driver"]) == mb.get("file", data["driver"]) and (
+                    ma["target"] in mb["target"] or mb["target"] in ma["target"]):
+                bad += 1
+sys.exit(1 if bad else 0)' "$MANIFEST"
+    _expect "every batch holds 2 to 8 members, no shared must_fail title, no overlapping target" $?
+    entries="$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1], "rb")); print(sum(len(m.get("suites", {})) for m in d["mutations"]))' "$MANIFEST")"
     [[ $((count_p + count_s)) -eq "$entries" && "$count_p" -gt 0 ]]
     _expect "every suite entry of the manifest is planned or listed as not run ($count_p + $count_s = $entries)" $?
-    [[ "$count_s" -eq "$(grep -c '"survivor_check"' "$MANIFEST")" ]]
-    _expect "the pairs not run are exactly the survivor_check entries" $?
+    [[ "$count_s" -eq "$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1], "rb")); print(sum(1 for m in d["mutations"] for g in m.get("suites", {}).values() if not g.get("must_fail")))' "$MANIFEST")" ]]
+    _expect "the pairs not run are exactly the entries with no must_fail title" $?
 
     # Every timeout is the roster's, read a second way (grep, not the plan's regular expression).
     pairs_only=0
-    while IFS="$(printf '\t')" read -r tag _n mutation suite timeout; do
-        [[ "$tag" == P ]] || continue
+    while IFS="$(printf '\t')" read -r tag _n mutation suite timeout _members; do
+        [[ "$tag" == P || "$tag" == B ]] || continue
         roster_t="$(grep -o "\"${suite}\.spin2:[0-9]*\"" "$ROSTER" | head -1 | sed 's/.*:\([0-9]*\)"$/\1/')"
         [[ -n "$roster_t" && "$roster_t" == "$timeout" ]] || pairs_only=$((pairs_only + 1))
     done <<<"$plan"
     _expect "every pair's timeout equals a grep of run_regression.sh's roster" "$pairs_only"
 
-    first="$(printf '%s\n' "$plan" | grep -m1 '^P')"
+    first="$(printf '%s\n' "$single_plan" | grep -m1 '^P')"
     mutation="$(printf '%s\n' "$first" | cut -f3)"
     suite="$(printf '%s\n' "$first" | cut -f4)"
     timeout="$(printf '%s\n' "$first" | cut -f5)"
-    second="$(printf '%s\n' "$plan" | awk -v m="$mutation" 'BEGIN { FS = "\t" } $1 == "P" && $3 != m { print $3; exit }')"
+    second="$(printf '%s\n' "$single_plan" | awk -v m="$mutation" 'BEGIN { FS = "\t" } $1 == "P" && $3 != m { print $3; exit }')"
 
     ! _plan "no-such-mutation" "" >/dev/null 2>&1
     _expect "--only with an unknown name is refused" $?
@@ -547,9 +686,9 @@ _selftest() {
     _expect "--from with an unknown name is refused" $?
     ! _plan "$mutation" "$second" >/dev/null 2>&1
     _expect "--from outside the --only list is refused" $?
-    [[ "$(_plan "$mutation" "" | grep '^P' | cut -f3 | sort -u)" == "$mutation" ]]
+    [[ "$(_plan_keys "$(_plan "$mutation" "")" | cut -f1 | sort -u)" == "$mutation" ]]
     _expect "--only $mutation plans that mutation alone" $?
-    [[ "$(_plan "" "$second" | grep -m1 '^P' | cut -f3)" == "$second" ]]
+    [[ "$(SINGLE=1 _plan "" "$second" | awk 'BEGIN { FS = "\t" } $1 == "P" && !done { print $3; done = 1 }')" == "$second" ]]
     _expect "--from $second starts the plan there" $?
 
     # A stub run_test.sh in a tree of its own: it copies STUB_LOG into its logs/ under a name no
@@ -622,8 +761,39 @@ _selftest() {
     expected="KILLED SURVIVED INCONCLUSIVE INCONCLUSIVE INCONCLUSIVE VERDICT-ERROR SURVIVED KILLED "
     [[ "$verdicts" == "$expected" ]]
     _expect "the results file holds one line per run, in order, with its verdict" $?
-    [[ "$(awk 'BEGIN { FS = "\t" } NF != 7 { bad++ } END { print bad + 0 }' "$results")" == 0 ]]
-    _expect "every results line has its seven fields" $?
+    [[ "$(awk 'BEGIN { FS = "\t" } NF != 8 { bad++ } END { print bad + 0 }' "$results")" == 0 ]]
+    _expect "every results line has its eight fields" $?
+
+    # A batch: one run, every member classified against its log with its own titles. Two real
+    # mutations of one batched suite; the log fails the first's titles and passes the second's.
+    local bline bsuite bm1 bm2 t1 t2 blog
+    bline="$(printf '%s\n' "$plan" | grep -m1 '^B')"
+    bsuite="$(printf '%s\n' "$bline" | cut -f4)"
+    bm1="$(printf '%s\n' "$bline" | cut -f6 | cut -d, -f1)"
+    bm2="$(printf '%s\n' "$bline" | cut -f6 | cut -d, -f2)"
+    t1="$work/b1.txt"; t2="$work/b2.txt"; blog="$work/batch.log"
+    python3 -I -c "$TITLES_PY" "$MANIFEST" "$bm1" "$bsuite" >"$t1"
+    python3 -I -c "$TITLES_PY" "$MANIFEST" "$bm2" "$bsuite" >"$t2"
+    {
+        echo "=== Headless Mode Session Started ==="
+        echo "[2026-11-04T10:00:00.000] [SYSTEM] Starting download: ${bsuite}.bin to RAM"
+        n=0
+        while IFS= read -r line; do n=$((n + 1)); printf '[2026-11-04T10:00:01.000] Cog1  * Test #%d: %s\n[2026-11-04T10:00:01.001] Cog1     -> FAIL\n' "$n" "$line"; done <"$t1"
+        while IFS= read -r line; do n=$((n + 1)); printf '[2026-11-04T10:00:01.000] Cog1  * Test #%d: %s\n[2026-11-04T10:00:01.001] Cog1     -> pass\n' "$n" "$line"; done <"$t2"
+        echo "[2026-11-04T10:00:09.000] Cog1  * $n Tests - Pass: 0, Fail: 0"
+        echo '[2026-11-04T10:00:10.000] [SYSTEM] End marker "END_SESSION" detected - initiating shutdown'
+    } >"$blog"
+    STUB_LOG="$blog"; STUB_EXIT=5; rm -f "$STUB_COUNT"; RERUN=""
+    mkdir -p "$fake/logs"
+    suite="$bsuite"
+    _reformat() { return 0; }
+    _run_batch "$fake" batch-selftest "$bsuite" 60 "$bm1,$bm2" "selftest" >/dev/null
+    [[ "$(cat "$STUB_COUNT")" == 1 ]]
+    _expect "a batch is one suite run" $?
+    [[ "$(tail -2 "$results" | cut -f1,3,8 | tr '\t\n' ' ')" == "$bm1 KILLED batch-selftest $bm2 SURVIVED batch-selftest " ]]
+    _expect "each member is judged on its own titles and recorded with its batch" $?
+    [[ "$RERUN" == "$bm2"$'\t'"$bsuite"$'\t'60$'\n' ]]
+    _expect "only the member not KILLED is queued to run alone" $?
 
     # Tree paths: only a real directory directly under the base, by a single plain name.
     mkdir -p "$work/base/good" "$work/outside"
@@ -689,8 +859,10 @@ if [[ "$MODE" == selftest ]]; then
 fi
 
 PLAN="$(_plan "$ONLY" "$FROM")" || exit 2
-NPAIRS="$(printf '%s\n' "$PLAN" | grep -c '^P')"
-NMUT="$(printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t" } $1 == "P" { print $3 }' | sort -u | wc -l | tr -d ' ')"
+NPAIRS="$(_plan_keys "$PLAN" | grep -c .)"
+NMUT="$(_plan_keys "$PLAN" | cut -f1 | sort -u | wc -l | tr -d ' ')"
+NRUNS="$(printf '%s\n' "$PLAN" | grep -c -E '^(P|B)')"
+NBATCH="$(printf '%s\n' "$PLAN" | grep -c '^B')"
 NSKIP="$(printf '%s\n' "$PLAN" | grep -c '^S')"
 if [[ "$NPAIRS" -eq 0 ]]; then
     echo "seed_campaign.sh: the plan holds no pair to run" >&2
@@ -713,8 +885,9 @@ fi
 echo "seed campaign: tree $ROOT"
 echo "seed campaign: build $(_build_id)"
 echo "seed campaign: driver md5 $(_md5 "$ROOT/src/micro_sd_fat32_fs.spin2")  manifest md5 $(_md5 "$MANIFEST")"
-echo "seed campaign: plan $NPAIRS pair(s) from $NMUT mutation(s); $NSKIP pair(s) not run by design${ONLY:+; --only $ONLY}${FROM:+; --from $FROM}"
+echo "seed campaign: plan $NPAIRS pair(s) from $NMUT mutation(s) in $NRUNS suite run(s), $NBATCH of them batches; $NSKIP pair(s) not run by design${ONLY:+; --only $ONLY}${FROM:+; --from $FROM}$( [[ "$SINGLE" == 1 ]] && echo "; --single")"
 printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t" } $1 == "S" { print "seed campaign: not run by design: " $2 " / " $3 ": " $4 }'
+printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t" } $1 == "B" { print "seed campaign: run " $2 " is " $3 " on " $4 ": " $6 }'
 # The ceiling: the sum of every time limit the campaign can wait out. The control and each pair
 # are one reformat and one suite, and the closing reformat is one more. A suite's limit is its
 # roster timeout. A reformat's is run_regression.sh's REFORMAT_TIMEOUT at scale 1, which is how
@@ -725,9 +898,9 @@ if [[ -z "$REFORMAT_SECS" ]]; then
     echo "seed_campaign.sh: cannot read REFORMAT_TIMEOUT from $ROSTER" >&2
     exit 2
 fi
-SUITE_SECS="$(printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t"; s = 0; c = 0 } $1 == "P" { s += $5; if (c == 0) c = $5 } END { print s + c }')"
-CEILING_SECS=$(( SUITE_SECS + (NPAIRS + 2) * REFORMAT_SECS ))
-echo "seed campaign: ceiling $(( CEILING_SECS / 3600 )) h $(( CEILING_SECS % 3600 / 60 )) min (${CEILING_SECS} s): $(( NPAIRS + 1 )) suite run(s) at their roster timeouts, the control included, and $(( NPAIRS + 2 )) reformat(s) at ${REFORMAT_SECS} s; compile, download and retries are not in it"
+SUITE_SECS="$(printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t"; s = 0; c = 0 } $1 == "P" || $1 == "B" { s += $5; if (c == 0) c = $5 } END { print s + c }')"
+CEILING_SECS=$(( SUITE_SECS + (NRUNS + 2) * REFORMAT_SECS ))
+echo "seed campaign: ceiling $(( CEILING_SECS / 3600 )) h $(( CEILING_SECS % 3600 / 60 )) min (${CEILING_SECS} s): $(( NRUNS + 1 )) suite run(s) at their roster timeouts, the control included, and $(( NRUNS + 2 )) reformat(s) at ${REFORMAT_SECS} s; a batch member's run alone, compile, download and retries are not in it"
 if [[ -n "${BATON_FILE:-}" ]]; then
     if [[ -f "$BATON_FILE" ]]; then
         echo "seed campaign: baton $BATON_FILE found; beats as ${BATON_HOLDER:-bench}"
@@ -757,10 +930,14 @@ if [[ "$MODE" == run ]]; then
 fi
 
 # The control: the first pair, against the live tree. It must say SURVIVED.
-FIRST="$(printf '%s\n' "$PLAN" | grep -m1 '^P')"
-C_MUT="$(printf '%s\n' "$FIRST" | cut -f3)"
+FIRST="$(printf '%s\n' "$PLAN" | grep -m1 -E '^(P|B)')"
 C_SUITE="$(printf '%s\n' "$FIRST" | cut -f4)"
 C_TIMEOUT="$(printf '%s\n' "$FIRST" | cut -f5)"
+if [[ "$FIRST" == B* ]]; then
+    C_MUT="$(printf '%s\n' "$FIRST" | cut -f6 | cut -d, -f1)"
+else
+    C_MUT="$(printf '%s\n' "$FIRST" | cut -f3)"
+fi
 echo ""
 echo "control: ${C_MUT} / ${C_SUITE} against the UNMUTATED live tree; expected SURVIVED"
 _run_pair control "$TOOLS" "$C_MUT" "$C_SUITE" "$C_TIMEOUT" "control"
@@ -773,7 +950,32 @@ fi
 
 CURRENT=""
 BUILT=false
-while IFS="$(printf '\t')" read -r -u 3 TAG N MUT SUITE TIMEOUT; do
+while IFS="$(printf '\t')" read -r -u 3 TAG N MUT SUITE TIMEOUT MEMBERS; do
+    if [[ "$TAG" == B ]]; then
+        # MUT is the batch's tree name here
+        if [[ -n "$CURRENT" ]]; then
+            echo "  tree done: ${CURRENT}"
+            _drop_tree "$SEED_BASE" "$CURRENT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+            CURRENT=""
+        fi
+        echo ""
+        echo "run ${N} of ${NRUNS}: batch ${MUT} / ${SUITE} (-t ${TIMEOUT}): ${MEMBERS}"
+        _drop_tree "$SEED_BASE" "$MUT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+        _show "$ROOT" python3 -I tools/seed_fault.py --batch "$MUT" "$MEMBERS"
+        if [[ "$DRY_RUN" != true ]]; then
+            ( cd "$ROOT" && python3 -I tools/seed_fault.py --batch "$MUT" "$MEMBERS" ) </dev/null 2>&1 | sed 's/^/    /'
+            if [[ ! -d "$SEED_BASE/$MUT/tools" ]]; then
+                echo "  seed_fault.py made no tree for ${MUT}; its members run alone after the batches"
+                for M in ${MEMBERS//,/ }; do RERUN="${RERUN}${M}"$'\t'"${SUITE}"$'\t'"${TIMEOUT}"$'\n'; done
+                continue
+            fi
+        fi
+        _run_batch "$SEED_BASE/$MUT/tools" "$MUT" "$SUITE" "$TIMEOUT" "$MEMBERS" "run ${N} of ${NRUNS}"
+        [[ $? -eq 3 ]] && exit 3
+        echo "  tree done: ${MUT}"
+        _drop_tree "$SEED_BASE" "$MUT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+        continue
+    fi
     [[ "$TAG" == P ]] || continue
     if [[ "$MUT" != "$CURRENT" ]]; then
         if [[ -n "$CURRENT" ]]; then
@@ -791,18 +993,44 @@ while IFS="$(printf '\t')" read -r -u 3 TAG N MUT SUITE TIMEOUT; do
             echo "  seed_fault.py made no tree for ${MUT}; its pairs are recorded NOT-BUILT"
         fi
     fi
-    echo "pair ${N} of ${NPAIRS}: ${MUT} / ${SUITE} (-t ${TIMEOUT})"
+    echo "run ${N} of ${NRUNS}: ${MUT} / ${SUITE} (-t ${TIMEOUT})"
     if [[ "$BUILT" != true ]]; then
         [[ "$DRY_RUN" == true ]] || _append_result "$RESULTS" "$MUT" "$SUITE" NOT-BUILT "" "" mutant
         continue
     fi
-    _run_pair mutant "$SEED_BASE/$MUT/tools" "$MUT" "$SUITE" "$TIMEOUT" "pair ${N} of ${NPAIRS}"
+    _run_pair mutant "$SEED_BASE/$MUT/tools" "$MUT" "$SUITE" "$TIMEOUT" "run ${N} of ${NRUNS}"
     [[ $? -eq 3 ]] && exit 3
 done 3<<<"$PLAN"
 
 if [[ -n "$CURRENT" ]]; then
     echo "  tree done: ${CURRENT}"
     _drop_tree "$SEED_BASE" "$CURRENT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+fi
+
+# Each batch member that was not KILLED runs alone, the one-mutation shape, so a kill or a survival
+# is its own and a member that crashed its batch is judged on its own run. Its line follows the
+# batch's in the results, and the summary keeps the last.
+if [[ -n "$RERUN" ]]; then
+    NRE="$(printf '%s' "$RERUN" | grep -c .)"
+    echo ""
+    echo "alone: ${NRE} batch member(s) not KILLED in their batch run again alone"
+    K=0
+    while IFS="$(printf '\t')" read -r -u 4 MUT SUITE TIMEOUT; do
+        [[ -n "$MUT" ]] || continue
+        K=$((K + 1))
+        echo ""
+        echo "alone ${K} of ${NRE}: ${MUT} / ${SUITE} (-t ${TIMEOUT})"
+        _drop_tree "$SEED_BASE" "$MUT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+        if ! _build_tree "$MUT"; then
+            echo "  seed_fault.py made no tree for ${MUT}; recorded NOT-BUILT"
+            _append_result "$RESULTS" "$MUT" "$SUITE" NOT-BUILT "" "" mutant
+            continue
+        fi
+        _run_pair mutant "$SEED_BASE/$MUT/tools" "$MUT" "$SUITE" "$TIMEOUT" "alone ${K} of ${NRE}"
+        [[ $? -eq 3 ]] && exit 3
+        echo "  tree done: ${MUT}"
+        _drop_tree "$SEED_BASE" "$MUT" || { echo "  the tree path was refused; the campaign stops"; exit 3; }
+    done 4<<<"$RERUN"
 fi
 echo ""
 echo "closing: the card is formatted by the live formatter, as a sweep leaves it"

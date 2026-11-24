@@ -9,13 +9,13 @@
 # runs the copied gate there. The real ledger is not read.
 #
 # Cases:
-#   states      one project shows CLEAN, STALE (a commit changed the file since: counts of lines added and removed),
-#               STALE (an uncommitted edit), PARTIAL (adversarial not clean; adversarial missing), NEVER, the later of
-#               two clean commits being the one the file is judged against, a framework file and an apparatus program;
+#   states      one project shows CLEAN, CLEAN after a later commit (counts of lines added and removed shown),
+#               CLEAN after an uncommitted edit, PARTIAL (adversarial not clean; adversarial missing), NEVER, the later
+#               of two clean commits being the one the counts are taken from, a framework file and an apparatus program;
 #               the roster is read from the stub (commented lines and lines after TOTAL_SUITES are ignored); exit 1
-#   re-audit    a new clean row at the current commit turns a STALE file CLEAN
+#   re-audit    a further clean pair leaves the states as they were
 #   pass        a project whose every file is CLEAN exits 0
-#   --sheet     a sheet naming a STALE suite exits 1; naming only CLEAN files exits 0; one naming an apparatus program;
+#   --sheet     a sheet naming an edited CLEAN suite exits 0; naming only CLEAN files exits 0; one naming an apparatus program;
 #               one naming nothing; an unreadable sheet exits 2; a suite named only below the first DONE or WITHDRAWN
 #               block is not judged; a suite brings the framework in;
 #               a SURVEY RUN block's suites are listed SURVEY and not judged, run through run_regression.sh only
@@ -28,8 +28,8 @@
 #               sweep, --include-format) is judged as the whole roster, and --compile-only, --reformat-only and --help
 #               are not
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
-#   confirm     a clean confirm row at or after the pair's commit extends it to its own commit; one that found
-#               something, one older than an edit, one older than the pair, and one with no pair do not
+#   confirm     a confirm row never changes a state: a pair with or without one is CLEAN, and a confirm with no
+#               pair is PARTIAL
 #   faults      a malformed ledger row and a commit git cannot resolve each exit 2; so do bad options
 #   portability the gate and this test hold none of the constructs bash 3.2 lacks
 #
@@ -137,7 +137,7 @@ FW=$SD/isp_rt_fw.spin2
 row "$P1" "$A" deep        "$C2" clean
 row "$P1" "$A" adversarial "$C2" clean                   # CLEAN
 row "$P1" "$B" deep        "$C1" clean
-row "$P1" "$B" adversarial "$C1" clean                   # STALE: +3 -1 since C1
+row "$P1" "$B" adversarial "$C1" clean                   # CLEAN, +3 -1 since C1
 row "$P1" "$Cc" deep        "$C2" clean
 row "$P1" "$Cc" adversarial "$C2" clean                  # CLEAN (ccc never changed after C1)
 row "$P1" "$D" deep        "$C2" clean
@@ -146,7 +146,7 @@ row "$P1" "$E" deep        "$C2" clean                   # PARTIAL: adversarial 
 row "$P1" "$G" deep        "$C1" clean
 row "$P1" "$G" adversarial "$C2" clean                   # CLEAN: judged against C2, the later of the two
 row "$P1" "$H" deep        "$C2" clean
-row "$P1" "$H" adversarial "$C2" clean                   # STALE through an uncommitted edit
+row "$P1" "$H" adversarial "$C2" clean                   # CLEAN through an uncommitted edit
 row "$P1" "$FW" deep        "$C2" clean
 row "$P1" "$FW" adversarial "$C2" clean                  # CLEAN framework file
 echo "' uncommitted edit" >> "$P1/$H"
@@ -156,30 +156,30 @@ OUT1="$OUT"; RC1=$RC
 expect_eq    "states: exit code is 1 when anything is not CLEAN" "$RC1" "1"
 expect_has   "states: roster count" "$OUT1" "roster: 8 suites"
 expect_line  "states: aaa CLEAN" "$OUT1" CLEAN   "SD_RT_aaa_tests" "unchanged since"
-expect_line  "states: bbb STALE with counts" "$OUT1" STALE   "SD_RT_bbb_tests" "+3 -1 lines since"
+expect_line  "states: bbb CLEAN after a later commit, with counts" "$OUT1" CLEAN   "SD_RT_bbb_tests" "+3 -1 lines since"
 expect_line  "states: ccc CLEAN" "$OUT1" CLEAN   "SD_RT_ccc_tests" "unchanged since"
 expect_line  "states: ddd PARTIAL (adversarial open)" "$OUT1" PARTIAL "SD_RT_ddd_tests" "adversarial=findings-open"
 expect_line  "states: eee PARTIAL (adversarial missing)" "$OUT1" PARTIAL "SD_RT_eee_tests" "adversarial=none"
 expect_line  "states: fff NEVER" "$OUT1" NEVER   "SD_RT_fff_tests" "no audit on record"
 expect_line  "states: ggg CLEAN against the later commit" "$OUT1" CLEAN   "SD_RT_ggg_tests" "unchanged since"
-expect_line  "states: hhh STALE through an uncommitted edit" "$OUT1" STALE   "SD_RT_hhh_tests" "+1 -0 lines since"
+expect_line  "states: hhh CLEAN through an uncommitted edit" "$OUT1" CLEAN   "SD_RT_hhh_tests" "+1 -0 lines since"
 expect_line  "states: framework file CLEAN" "$OUT1" CLEAN   "isp_rt_fw" "unchanged since"
 expect_line  "states: apparatus program NEVER" "$OUT1" NEVER   "RT_apparatus_app" "no audit on record"
-expect_has   "states: counts" "$OUT1" "CLEAN 4   STALE 2   PARTIAL 2   NEVER 2"
+expect_has   "states: counts" "$OUT1" "CLEAN 6   PARTIAL 2   NEVER 2"
 expect_has   "states: verdict" "$OUT1" "RESULT: FAIL"
 expect_lacks "states: a commented suite is not read" "$OUT1" "commented"
 expect_lacks "states: a line after TOTAL_SUITES is not read" "$OUT1" "SD_RT_after"
 
-# ---- a re-audit at the current commit turns the STALE file CLEAN ------------------------------------
+# ---- a further clean pair at the current commit leaves the states as they were --------------------
 C3=$(commit_all "$P1" three)
 row "$P1" "$B" deep        "$C3" clean
 row "$P1" "$B" adversarial "$C3" clean
 row "$P1" "$H" deep        "$C3" clean
 row "$P1" "$H" adversarial "$C3" clean
 run_gate "$P1"
-expect_line  "re-audit: bbb CLEAN after a new clean pair" "$OUT" CLEAN "SD_RT_bbb_tests" "unchanged since"
-expect_line  "re-audit: hhh CLEAN after the commit and a new pair" "$OUT" CLEAN "SD_RT_hhh_tests" "unchanged since"
-expect_has   "re-audit: counts" "$OUT" "CLEAN 6   STALE 0   PARTIAL 2   NEVER 2"
+expect_line  "re-audit: bbb CLEAN, counted from the new pair" "$OUT" CLEAN "SD_RT_bbb_tests" "unchanged since"
+expect_line  "re-audit: hhh CLEAN, counted from the new pair" "$OUT" CLEAN "SD_RT_hhh_tests" "unchanged since"
+expect_has   "re-audit: counts" "$OUT" "CLEAN 6   PARTIAL 2   NEVER 2"
 
 # ================================================================================================
 # Project 2: everything CLEAN -> exit 0
@@ -198,7 +198,7 @@ for f in "$SD/SD_RT_one_tests.spin2" "$SD/SD_RT_two_tests.spin2" "$SD/isp_rt_fw.
 done
 run_gate "$P2"
 expect_eq   "pass: exit 0 when every file is CLEAN" "$RC" "0"
-expect_has  "pass: counts" "$OUT" "CLEAN 4   STALE 0   PARTIAL 0   NEVER 0"
+expect_has  "pass: counts" "$OUT" "CLEAN 4   PARTIAL 0   NEVER 0"
 expect_has  "pass: verdict" "$OUT" "RESULT: PASS"
 
 # a short commit name in the ledger works the same
@@ -216,19 +216,19 @@ expect_eq   "pass: a short commit name resolves" "$RC" "0"
 # ================================================================================================
 # --sheet
 # ================================================================================================
-printf 'step 1: run %s then %s\n' "SD_RT_aaa_tests.spin2" "SD_RT_bbb_tests.spin2" > "$W/sheet_stale.md"
+printf 'step 1: run %s then %s\n' "SD_RT_aaa_tests.spin2" "SD_RT_bbb_tests.spin2" > "$W/sheet_edited.md"
 printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nlog SD_RT_aaa_tests_261120.log\n' > "$W/sheet_clean.md"
 printf 'the identify utility only; no suite\n' > "$W/sheet_none.md"
 printf 'run RT_apparatus_app.spin2 and SD_RT_one_tests.spin2\n' > "$W/sheet_app.md"
 printf 'run SD_RT_fff_tests.spin2\n' > "$W/sheet_never.md"
 
-# the state of P1 at the head: aaa CLEAN, bbb CLEAN (re-audited) -- make bbb stale again for the STALE sheet
-echo "' stale again" >> "$P1/$B"
-run_gate "$P1" --sheet "$W/sheet_stale.md"
-expect_eq    "sheet: a STALE suite fails the sheet" "$RC" "1"
-expect_line  "sheet: bbb STALE" "$OUT" STALE "SD_RT_bbb_tests" "+1 -0 lines since"
+# the state of P1 at the head: aaa CLEAN, bbb CLEAN -- edit bbb after its pair; it stays CLEAN
+echo "' edited again" >> "$P1/$B"
+run_gate "$P1" --sheet "$W/sheet_edited.md"
+expect_eq    "sheet: an edited CLEAN suite passes the sheet" "$RC" "0"
+expect_line  "sheet: bbb CLEAN with its counts" "$OUT" CLEAN "SD_RT_bbb_tests" "+1 -0 lines since"
 expect_line  "sheet: aaa CLEAN" "$OUT" CLEAN "SD_RT_aaa_tests" "unchanged since"
-expect_has   "sheet: verdict" "$OUT" "RESULT: FAIL -- 1 of 3 not CLEAN"
+expect_has   "sheet: verdict" "$OUT" "RESULT: PASS -- all 3 CLEAN"
 expect_lacks "sheet: a suite the sheet does not name is not listed" "$OUT" "SD_RT_ccc_tests"
 expect_line  "sheet: a sheet naming a suite is judged on the framework too" "$OUT" CLEAN "isp_rt_fw" "unchanged since"
 
@@ -419,7 +419,7 @@ expect_eq    "sheet: an unreadable sheet is exit 2" "$RC" "2"
 run_gate "$P1" --diff "$B"
 expect_eq    "diff: exit 0" "$RC" "0"
 expect_has   "diff: header names the file and the audit commit" "$OUT" "SD_RT_bbb_tests.spin2 since $(cd "$P1" && git rev-parse --short=7 "$C3")"
-expect_has   "diff: shows the added line" "$OUT" "+' stale again"
+expect_has   "diff: shows the added line" "$OUT" "+' edited again"
 run_gate "$P1" --diff "$SD/SD_RT_fff_tests.spin2"
 expect_eq    "diff: a file with no audit is exit 1" "$RC" "1"
 expect_has   "diff: says why" "$OUT" "no audit on record"
@@ -471,16 +471,16 @@ expect_eq    "fault: --sheet without a file is exit 2" "$RC" "2"
 run_gate "$P2" --diff
 expect_eq    "fault: --diff without a file is exit 2" "$RC" "2"
 
-# a file named by a clean row that is no longer tracked is STALE, never CLEAN
+# a file named by a clean row that is no longer tracked is NEVER, not CLEAN
 P8="$W/p8"
 cp -R "$P2" "$P8"
 ( cd "$P8" && git rm -q --cached "$SD/SD_RT_two_tests.spin2" )
 run_gate "$P8"
 expect_eq    "untracked: exit 1" "$RC" "1"
-expect_line  "untracked: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "not tracked"
+expect_line  "untracked: NEVER, not CLEAN" "$OUT" NEVER "SD_RT_two_tests" "not tracked"
 ( cd "$P8" && git add "$SD/SD_RT_two_tests.spin2" && rm -f "$SD/SD_RT_two_tests.spin2" )
 run_gate "$P8"
-expect_line  "deleted: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "file not found now"
+expect_line  "deleted: NEVER, not CLEAN" "$OUT" NEVER "SD_RT_two_tests" "file not found now"
 
 # ================================================================================================
 # roster lines: files beside the suites, listed NEVER until audited; found by --sheet by name
@@ -506,7 +506,7 @@ expect_line  "roster: a utility is NEVER" "$OUT" NEVER "src/UTILS/SD_card_identi
 expect_line  "roster: a host tool is NEVER" "$OUT" NEVER "tools/catalog_pass.sh" "no audit on record"
 expect_line  "roster: a new suite is NEVER" "$OUT" NEVER "SD_RT_new_tests" "no audit on record"
 expect_line  "roster: a missing file says so" "$OUT" NEVER "SD_missing" "file not found"
-expect_has   "roster: a file in both the SUITES array and the roster is listed once" "$OUT" "CLEAN 4   STALE 0   PARTIAL 0   NEVER 4"
+expect_has   "roster: a file in both the SUITES array and the roster is listed once" "$OUT" "CLEAN 4   PARTIAL 0   NEVER 4"
 row "$P9" "tools/catalog_pass.sh" deep "$K9" clean
 row "$P9" "tools/catalog_pass.sh" adversarial "$K9" clean
 run_gate "$P9"
@@ -523,7 +523,7 @@ expect_eq    "roster: a roster line with no file is exit 2" "$RC" "2"
 expect_has   "roster: it says so" "$OUT" "malformed roster line"
 
 # ================================================================================================
-# confirm: one reader of a diff extends a clean pair to that diff's commit, and nothing more
+# confirm: a confirm row is history; it never changes a state
 # ================================================================================================
 P10="$W/p10"
 new_proj "$P10"
@@ -538,11 +538,11 @@ for n in cfa cfb cfc; do
     row "$P10" "$SD/SD_RT_${n}_tests.spin2" deep "$Q1" clean
     row "$P10" "$SD/SD_RT_${n}_tests.spin2" adversarial "$Q1" clean
 done
-row "$P10" "$SD/SD_RT_cfa_tests.spin2" confirm "$Q2" clean          # CLEAN, confirmed at Q2
-row "$P10" "$SD/SD_RT_cfb_tests.spin2" confirm "$Q2" findings-open  # STALE: the confirm found something
-row "$P10" "$SD/SD_RT_cfc_tests.spin2" confirm "$Q1" clean          # STALE: confirms Q1 only, the file moved since
+row "$P10" "$SD/SD_RT_cfa_tests.spin2" confirm "$Q2" clean          # CLEAN, the confirm ignored
+row "$P10" "$SD/SD_RT_cfb_tests.spin2" confirm "$Q2" findings-open  # CLEAN: an open confirm does not undo the pair
+row "$P10" "$SD/SD_RT_cfc_tests.spin2" confirm "$Q1" clean          # CLEAN
 row "$P10" "$SD/SD_RT_cfd_tests.spin2" confirm "$Q2" clean          # PARTIAL: a confirm is never a pair
-row "$P10" "$SD/SD_RT_cfe_tests.spin2" deep "$Q2" clean             # STALE: the confirm predates the pair's commit
+row "$P10" "$SD/SD_RT_cfe_tests.spin2" deep "$Q2" clean             # CLEAN, counted from Q2
 row "$P10" "$SD/SD_RT_cfe_tests.spin2" adversarial "$Q2" clean
 row "$P10" "$SD/SD_RT_cfe_tests.spin2" confirm "$Q1" clean
 for f in "$SD/isp_rt_fw.spin2" "$SD/apparatus/RT_apparatus_app.spin2"; do
@@ -551,15 +551,12 @@ done
 printf "' later edit\n" >> "$P10/$SD/SD_RT_cfe_tests.spin2"
 Q3=$(commit_all "$P10" three)
 run_gate "$P10"
-expect_line  "confirm: a clean confirm at the head extends the pair" "$OUT" CLEAN "SD_RT_cfa_tests" "confirmed, unchanged since"
-expect_line  "confirm: a confirm that found something does not" "$OUT" STALE "SD_RT_cfb_tests" "+1 -0 lines since"
-expect_line  "confirm: a confirm of an older commit does not cover a later edit" "$OUT" STALE "SD_RT_cfc_tests" "+1 -0 lines since"
+expect_line  "confirm: a clean confirm leaves the pair CLEAN, counted from the pair" "$OUT" CLEAN "SD_RT_cfa_tests" "+1 -0 lines since"
+expect_line  "confirm: an open confirm leaves the pair CLEAN" "$OUT" CLEAN "SD_RT_cfb_tests" "+1 -0 lines since"
+expect_line  "confirm: an older confirm leaves the pair CLEAN" "$OUT" CLEAN "SD_RT_cfc_tests" "+1 -0 lines since"
 expect_line  "confirm: a confirm with no pair is PARTIAL" "$OUT" PARTIAL "SD_RT_cfd_tests" "deep=none adversarial=none"
-expect_line  "confirm: a confirm older than the pair is ignored" "$OUT" STALE "SD_RT_cfe_tests" "+1 -0 lines since"
-expect_has   "confirm: counts" "$OUT" "CLEAN 3   STALE 3   PARTIAL 1   NEVER 0"
-row "$P10" "$SD/SD_RT_cfe_tests.spin2" confirm "$Q3" clean
-run_gate "$P10"
-expect_line  "confirm: the latest confirm after the pair is the one judged" "$OUT" CLEAN "SD_RT_cfe_tests" "confirmed, unchanged since"
+expect_line  "confirm: a later edit leaves the pair CLEAN" "$OUT" CLEAN "SD_RT_cfe_tests" "+1 -0 lines since"
+expect_has   "confirm: counts" "$OUT" "CLEAN 6   PARTIAL 1   NEVER 0"
 printf '%s\tbogus\t%s\tDOCs/x.md\tclean\tnote\n' "$SD/SD_RT_cfa_tests.spin2" "$Q1" >> "$P10/tools/suite_audit_ledger.tsv"
 run_gate "$P10"
 expect_eq    "confirm: a kind that is not deep, adversarial or confirm is exit 2" "$RC" "2"

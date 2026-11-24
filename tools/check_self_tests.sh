@@ -54,6 +54,8 @@ SELF_TESTS=(
     "bash check_runner_verdicts.sh"
     "python3 -I gen_card_vectors.py --check"
     "python3 -I seed_fault.py --check"
+    "python3 -I seed_fault.py --selftest"
+    "bash seed_campaign.sh --selftest"
 )
 
 if [ "${1:-}" = "--list" ]; then

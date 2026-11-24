@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# check_suite_audits.sh -- has every regression suite passed a deep audit and an independent adversarial audit
-# that read the file as it is now?
+# check_suite_audits.sh -- has every regression suite had its once-through: a deep audit and an independent
+# adversarial audit, each clean (every finding repaired and gated)?
 #
-# The rule (charter DOCs/Plans/V1.8.0-RELEASE-CHARTER.md section 7.5 step 2a, and 7.4): no suite runs on the bench
-# unless a deep audit and an adversarial audit are both clean, and a file that changed after its audits is stale and
-# needs both again, on its diff. The record is tools/suite_audit_ledger.tsv (its header says how a row is made).
+# The rule (Stephen, 2026-11-23): every file gets its readings once. A file with a clean deep row and a clean
+# adversarial row is checked off for good; a later change to it is verified by its run, the machine checks and the
+# seeded-fault campaign, never by another reading. The record is tools/suite_audit_ledger.tsv (its header says how a
+# row is made).
 #
 # Usage:
 #   tools/check_suite_audits.sh                every suite in tools/run_regression.sh's SUITES array, plus the
@@ -51,21 +52,16 @@
 # It is a comment to the row parser, so a file is listed, as NEVER, before any audit of it exists. A
 # suite only finds its way into the default listing through run_regression.sh's SUITES array or a roster
 # line; --sheet finds any SD_RT_*_tests token by itself.
-#   tools/check_suite_audits.sh --diff FILE    the git diff of FILE since the commit of its latest audit row, the
-#                                              brief for a re-audit
+#   tools/check_suite_audits.sh --diff FILE    the git diff of FILE since the commit of its latest audit row
 #
-# The confirm kind (charter section 7.4, the audit is proportional). A diff that changes only comments or wording,
-# or that fixes only the minor findings of a full pair that left no blocking or should-fix open, is read by one fresh
-# reader, not a new pair. Its row has kind "confirm" and the commit the reader read. A clean confirm row counts only
-# when its commit is the pair's commit or a descendant of it: it extends the pair to that commit, and never stands in
-# for a missing deep or adversarial row.
+# The confirm kind. A confirm row records one fresh reader of a repair made during the once-through. It is kept
+# as history and never changes a file's state.
 #
 # States:
-#   CLEAN     a clean deep row and a clean adversarial row, and the file (working tree included) is unchanged since
-#             the later of the two rows' commits, or since a clean confirm row's commit that descends from it
-#   STALE     both kinds clean, but the file changed since; the line counts added and removed are shown
+#   CLEAN     a clean deep row and a clean adversarial row; the file exists and is tracked. Later edits do not
+#             undo it; the line counts changed since the pair are shown for information
 #   PARTIAL   some audit is on record, but a kind is missing or no row of it is clean
-#   NEVER     no audit row at all (or the file does not exist and no row names it)
+#   NEVER     no audit row at all, or the file named is not found or not tracked by git
 #
 # Exit:  0 every file named is CLEAN | 1 at least one is not (or --diff has nothing to diff against)
 #        2 the gate could not judge: bad usage, an unreadable roster or ledger, a malformed ledger row, a ledger
@@ -82,7 +78,7 @@ SUITE_DIR="src/regression-tests"
 APPARATUS_DIR="src/regression-tests/apparatus"
 TAB="$(printf '\t')"
 
-N_CLEAN=0; N_STALE=0; N_PARTIAL=0; N_NEVER=0
+N_CLEAN=0; N_PARTIAL=0; N_NEVER=0
 LEDGER_FAULT=0
 
 usage() {
@@ -154,7 +150,7 @@ rows_for() {
 audit_state() {
     local file="$1" rows line f kind commit doc outcome note sha
     local deep_best="none" adv_best="none" deep_sha="" adv_sha="" latest="" nrows=0 r
-    local conf_shas="" c pair how="deep and adversarial clean"
+    local how="deep and adversarial clean"
     local at ref added removed numstat
 
     rows=$(rows_for "$file")
@@ -170,7 +166,7 @@ audit_state() {
             latest=$(later "$latest" "$sha")
             r=$(rank "$outcome")
             if [ "$kind" = "confirm" ]; then
-                if [ "$outcome" = "clean" ]; then conf_shas="$conf_shas $sha"; fi
+                :
             elif [ "$kind" = "deep" ]; then
                 if [ "$r" -gt "$(rank "$deep_best")" ] || [ "$deep_best" = "none" ]; then deep_best="$outcome"; fi
                 if [ "$outcome" = "clean" ]; then deep_sha=$(later "$deep_sha" "$sha"); fi
@@ -198,40 +194,28 @@ EOF
     fi
 
     ref=$(later "$deep_sha" "$adv_sha")
-    # a clean confirm row at or after the pair's commit extends the pair to its own commit (the latest such row)
-    pair="$ref"
-    for c in $conf_shas; do
-        if [ "$c" = "$pair" ] || gitr merge-base --is-ancestor "$pair" "$c" 2>/dev/null; then
-            ref=$(later "$ref" "$c"); how="deep and adversarial clean, confirmed"
-        fi
-    done
     at=$(gitr rev-parse --short=7 "$ref")
 
     if [ ! -f "$ROOT/$file" ]; then
-        STATE="STALE"; DETAIL="audited at $at; file not found now (deleted or renamed since)"
-        N_STALE=$((N_STALE + 1))
+        STATE="NEVER"; DETAIL="audited at $at; file not found now (deleted or renamed since)"
+        N_NEVER=$((N_NEVER + 1))
         return
     fi
     if ! gitr ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
-        STATE="STALE"; DETAIL="audited at $at; file is not tracked by git now"
-        N_STALE=$((N_STALE + 1))
+        STATE="NEVER"; DETAIL="audited at $at; file is not tracked by git now"
+        N_NEVER=$((N_NEVER + 1))
         return
     fi
+    STATE="CLEAN"
     if gitr diff --quiet "$ref" -- "$file" 2>/dev/null; then
-        STATE="CLEAN"; DETAIL="$how, unchanged since $at"
-        N_CLEAN=$((N_CLEAN + 1))
-        return
-    fi
-    numstat=$(gitr diff --numstat "$ref" -- "$file" 2>/dev/null | head -1)
-    added=$(printf '%s' "$numstat" | cut -f1)
-    removed=$(printf '%s' "$numstat" | cut -f2)
-    if [ -z "$added" ]; then
-        DETAIL="audited at $at; changed since (no line count)"
+        DETAIL="$how at $at, unchanged since"
     else
-        DETAIL="audited at $at; +$added -$removed lines since"
+        numstat=$(gitr diff --numstat "$ref" -- "$file" 2>/dev/null | head -1)
+        added=$(printf '%s' "$numstat" | cut -f1)
+        removed=$(printf '%s' "$numstat" | cut -f2)
+        DETAIL="$how at $at; +${added:-?} -${removed:-?} lines since"
     fi
-    STATE="STALE"
-    N_STALE=$((N_STALE + 1))
+    N_CLEAN=$((N_CLEAN + 1))
 }
 
 report_file() {
@@ -241,12 +225,12 @@ report_file() {
 
 print_counts() {
     echo "--"
-    echo "CLEAN $N_CLEAN   STALE $N_STALE   PARTIAL $N_PARTIAL   NEVER $N_NEVER   (files $((N_CLEAN + N_STALE + N_PARTIAL + N_NEVER)))"
+    echo "CLEAN $N_CLEAN   PARTIAL $N_PARTIAL   NEVER $N_NEVER   (files $((N_CLEAN + N_PARTIAL + N_NEVER)))"
 }
 
 # finish: exit 2 on a ledger fault, 1 if anything is not CLEAN, else 0
 finish() {
-    local total=$((N_CLEAN + N_STALE + N_PARTIAL + N_NEVER))
+    local total=$((N_CLEAN + N_PARTIAL + N_NEVER))
     if [ "$LEDGER_FAULT" -ne 0 ]; then
         echo "RESULT: UNREAD -- the ledger names a commit git cannot resolve; nothing is proved"
         exit 2
@@ -379,9 +363,9 @@ EOF
 # report_survey <newline-separated repo-relative files>: each as "SURVEY <file> (<audit state>: <detail>)". A survey
 # suite is evidence only, so it is not counted and cannot fail the sheet (a ledger fault still does).
 report_survey() {
-    local f c s p n
+    local f c p n
     [ -n "$1" ] || return 0
-    c=$N_CLEAN; s=$N_STALE; p=$N_PARTIAL; n=$N_NEVER
+    c=$N_CLEAN; p=$N_PARTIAL; n=$N_NEVER
     while IFS= read -r f; do
         [ -n "$f" ] || continue
         audit_state "$f"
@@ -389,7 +373,7 @@ report_survey() {
     done <<EOF
 $1
 EOF
-    N_CLEAN=$c; N_STALE=$s; N_PARTIAL=$p; N_NEVER=$n
+    N_CLEAN=$c; N_PARTIAL=$p; N_NEVER=$n
 }
 
 mode_sheet() {
