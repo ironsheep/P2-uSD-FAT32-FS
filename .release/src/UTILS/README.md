@@ -358,12 +358,17 @@ fsck writes nothing when it cannot be sure a repair is right. These cases are re
 When the directory walk cannot finish, the lost clusters are counted but not freed, and a directory's chain is never
 cut. See *When fsck Writes Nothing* in [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md).
 
+A clean run can still write the card: a fully walked run with no error standing sets FAT[1]'s clean-shutdown and
+no-disk-error bits in both FATs, and fills an FSInfo free count of `$FFFFFFFF` (not known) with the count it measured.
+Neither is counted as a repair, so such a run can end `Repairs: 0` and `STATUS: CLEAN` over a card it wrote. Only the
+audit never writes.
+
 **Four-Pass Architecture:**
 
 | Pass | Name | Purpose |
 |------|------|---------|
 | **Pass 1** | Structural Integrity | Compare FAT1 with FAT2; repair VBR backup, FSInfo signatures, FAT[0]/[1]/[2] entries |
-| **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains and entries, detect cross-links |
+| **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains and entries, detect cross-links, recover entries stranded past a spurious end-of-directory marker |
 | **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory, after a walk of the whole tree |
 | **Pass 4** | FAT Sync & Free Count | Rewrite from FAT1 a FAT2 sector this run's write did not reach; correct FSInfo free cluster count and next-free hint |
 
@@ -376,6 +381,7 @@ cut. See *When fsck Writes Nothing* in [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/
 | **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually FAT[2]) |
 | **Cluster chains** | End a file's chain at a bad reference; a directory's chain is never cut |
 | **Cross-links** | Detect clusters referenced by multiple chains |
+| **Stranded entries** | Rewrite a spurious `$00` end-of-directory marker as `$E5` so live entries beyond it are reachable again, when only plausible entries lie past it |
 | **Lost clusters** | Free allocated but unreferenced clusters, when the directory walk completed |
 | **FAT sync** | Rewrite from FAT1 a FAT2 sector this run's write did not reach |
 | **Free count** | Recalculate and update FSInfo free cluster count and next-free hint |
@@ -390,7 +396,7 @@ the canonical, capture-stamped transcript for this utility.
 
 **Status Messages:** every run ends with `=== FSCK COMPLETE ===` (`=== AUDIT COMPLETE ===` for the audit) and one of:
 - **CLEAN** - No errors or repairs needed, and the whole tree was walked
-- **REPAIRED** - Errors found and successfully repaired (fsck)
+- **REPAIRED** - No error remains and every repair found was made (fsck)
 - **REPAIRS NEEDED** - No errors, but the repairs listed are needed (audit)
 - **ERRORS REMAIN** - Some errors could not be automatically repaired, or the run wrote nothing over a cause above
 - **UNSUPPORTED** - A legal volume this driver does not support; nothing was checked or changed

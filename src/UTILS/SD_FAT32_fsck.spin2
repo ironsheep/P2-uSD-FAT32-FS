@@ -7,7 +7,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =========================================================================================
 
@@ -20,19 +20,32 @@
    FAT2 that differ, a volume larger than the card), and frees no lost cluster unless it read
    the whole directory tree. Every run ends with "=== FSCK COMPLETE ===" and one STATUS line.
 
+   A run that finds nothing wrong still writes the card in two ways, and counts neither as a
+   repair: it fills an FSInfo free count that was unknown ($FFFFFFFF) with the count it
+   measured, and, when the whole tree was walked and no error stands, it sets FAT[1]'s
+   clean-shutdown and no-disk-error bits in both FATs. "Repairs: 0" with "STATUS: CLEAN" therefore does not
+   mean the card was left untouched; SD_FAT32_audit is the run that never writes.
+
    A run that makes no progress -- no output line and no sector read or written -- for
    NO_PROGRESS_MS is asked to stop at its next safe point, and its closing lines are still
    shown; one that does not stop even then is halted, and this program prints the closing
-   lines itself.
+   lines itself. A halted run may have written some sectors: run SD_FAT32_audit again to see
+   the card's state.
 }
 
 CON
 
     _CLKFREQ        = 320_000_000
 
-    ' The longest the run may go with no output line and no sector read or written. A sector
-    ' takes well under a second, card initialisation with its recovery ladder a few seconds.
-    NO_PROGRESS_MS  = 60_000
+    ' The longest the run may go with no output line and no sector read or written. A healthy
+    ' sector takes well under a second, but the driver bounds one stalled card call at about 45 s
+    ' (its recovery ladder: "a run ends within about 45 s" in micro_sd_fat32_fs.spin2's
+    ' recoverCard() notes) and a card initialisation at up to about 13 s (the worst case its
+    ' reinitForResend() notes give for the same CMD0/CMD8/ACMD41 sequence) plus that ladder, so
+    ' 120 s is twice the longest of those added together: a run is asked to stop only when it
+    ' has stood still past that. The 45 s is the ladder alone; the command itself and a write's
+    ' re-sends can add to it, and one such write call still ends well inside 120 s.
+    NO_PROGRESS_MS  = 120_000
     ' After a stop was asked for, how long its closing lines may take to arrive
     STOP_GRACE_MS   = 5_000
 
@@ -93,22 +106,34 @@ PUB go() | pStr, lastMs, lastProgress, bStopAsked, bHalted, passCnt, failCnt, re
                 lastProgress := fsck.progress()
                 lastMs := getms()
             elseif not bStopAsked and getms() - lastMs > NO_PROGRESS_MS
-                debug("ERROR: the check made no progress for 60 s -- it is asked to stop")
+                debug("WARNING: the check made no progress for ", udec_(NO_PROGRESS_MS / 1000), " s -- it is asked to stop, and its verdict follows from that stop")
                 fsck.requestStop()
                 bStopAsked := true
                 lastMs := getms()
             elseif bStopAsked and getms() - lastMs > STOP_GRACE_MS
-                bHalted := true
-                quit
+                ifnot fsck.isDone()                                     '  one last look: a run that has just ended is drained above, not halted
+                    bHalted := true
+                    quit
 
-        fsck.stop()
         if bHalted
+            ' The closing lines come first: stop() may wait on a write already under way, and the
+            ' user should have them before that wait. The repair figure counts only repairs that
+            ' read back as written; whether this run was writing or had withheld its repairs is not
+            ' known here, so the line says only what was verified.
             fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
-            debug("ERROR: the check did not stop when asked and was halted -- what it did is not known")
+            debug("ERROR: the check did not stop when asked and is being halted -- what it did is not known")
+            debug("       It may have written some sectors: run SD_FAT32_audit again to see the card's state.")
             debug(" ")
             debug("=== FSCK COMPLETE ===")
-            debug("Errors: ", udec_(errorCnt + 1), "  Repairs: ", udec_(repairCnt))
+            debug("Errors: ", udec_(errorCnt + 1), "  Repairs: ", udec_(repairCnt), " (verified)")
             debug("STATUS: ERRORS REMAIN")
+
+        fsck.stop()
+        if bHalted and fsck.isDone()
+            ' The run finished while stop() waited, so the halt above was not needed. Its own
+            ' lines were discarded by stop(); its counts are final.
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            debug("NOTE: the check finished on its own while it was being halted, with ", udec_(errorCnt), " errors and ", udec_(repairCnt), " repairs, but its own STATUS line was discarded -- run SD_FAT32_audit for the card's state")
     else
         debug("FATAL: Could not start FSCK cog")
         debug(" ")

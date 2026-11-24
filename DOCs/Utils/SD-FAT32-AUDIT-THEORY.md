@@ -6,7 +6,7 @@
 
 The audit utility is the **read-only mode of the fsck engine**. It runs the same four-pass scan as `SD_FAT32_fsck.spin2` — itemized boot-sector checks, structural integrity, directory and chain validation with lost-cluster detection, and FAT sync with free count — and reports every problem the repair run would fix, but writes nothing to the card. Use it to verify filesystem integrity after testing, before deployment, or to diagnose a card that will not mount.
 
-`SD_FAT32_audit.spin2` is a thin wrapper. It calls `startAudit()` on `isp_fsck_utility`, pumps the utility's output strings to `debug()` until the utility cog reports it is done, stops the utility, waits 500 ms so the last line (`STATUS:`) is not cut off by the headless terminal's shutdown, and then emits `END_SESSION`. A run that shows no output line and reads no sector for 60 seconds is asked to stop (`requestStop()`), and its closing lines are still shown; one that does not stop within 5 more seconds is halted, and the wrapper prints `=== AUDIT COMPLETE ===` and `STATUS: ERRORS REMAIN` itself. All of the checking lives in `isp_fsck_utility.spin2`, which serves both modes.
+`SD_FAT32_audit.spin2` is a thin wrapper. It calls `startAudit()` on `isp_fsck_utility`, pumps the utility's output strings to `debug()` until the utility cog reports it is done, stops the utility, waits 500 ms so the last line (`STATUS:`) is not cut off by the headless terminal's shutdown, and then emits `END_SESSION`. A run that shows no output line and reads no sector for 120 seconds (`NO_PROGRESS_MS`, longer than the driver's own bounds: about 45 s for one stalled card call, and up to about 13 s for a card initialisation, before that) is asked to stop (`requestStop()`), and its closing lines are still shown; one that does not stop within 5 more seconds is halted, and the wrapper prints `=== AUDIT COMPLETE ===` and `STATUS: ERRORS REMAIN` itself, before it calls `stop()`, and tells you to run the audit again. The audit writes nothing, so a halted run leaves the card as it was. All of the checking lives in `isp_fsck_utility.spin2`, which serves both modes.
 
 This document covers what is specific to audit mode. **The mechanics of the passes — the cluster bitmap, windowing, chain validation, the FAT cache, geometry extraction and timing — are described once, in [SD-FAT32-FSCK-THEORY.md](SD-FAT32-FSCK-THEORY.md), and are not repeated here.**
 
@@ -34,7 +34,7 @@ Card: <sectors> sectors (<MB> MB)
 readGeometry()      MBR -> partition start, VBR -> geometry
 checkCardCapacity() the volume fits the card
 auditMBR()          5 itemized MBR checks
-auditVBR()          18 itemized VBR checks
+auditVBR()          up to 17 itemized VBR checks
 Pass 1              FAT1 against FAT2, then structural integrity
 Pass 2 (+ pass 3)   directory walk, chain validation, lost clusters (per bitmap window)
 Pass 4              FAT1/FAT2 after writes, free count and next-free hint
@@ -45,7 +45,7 @@ Every run ends with the summary, its banner and a status line, whatever stopped 
 
 ### Itemized MBR and VBR checks
 
-These 23 checks run in both modes. They are checks, not repairs: the MBR and VBR are never rewritten. Each prints `[PASS]` or `[FAIL]` with the test name, and the run summary carries the pass and fail totals.
+These up to 22 checks (5 MBR, up to 17 VBR) run in both modes. They are checks, not repairs: the MBR and VBR are never rewritten. Each prints `[PASS]` or `[FAIL]` with the test name, and the run summary carries the pass and fail totals.
 
 **MBR (sector 0) — 5 checks:**
 
@@ -126,13 +126,13 @@ An unreadable sector is never certified clean. `readOrFail()` reports `ERROR: Co
 
 ## Verdict and Summary
 
-The run closes with a banner and a summary. From a run on a 64 GB card, 2026-10-06, whose FSInfo free count was six clusters high:
+The run closes with a banner and a summary. From a run on a 64 GB card, 2026-11-10, whose FSInfo free count was one cluster high:
 
 ```
 === AUDIT COMPLETE ===
 Errors: 0  Repairs needed: 1
 Warnings: 0
-Structural checks: 23 pass, 0 fail
+Structural checks: 22 pass, 0 fail
 Directories: 1  Files: 2
 Nothing was repaired -- run SD_FAT32_fsck to fix what is listed above.
 STATUS: REPAIRS NEEDED
@@ -152,7 +152,7 @@ followed by one of five statuses, computed from the error count, the repair coun
 
 Every run prints the banner and the summary before its status line: a card that could not be initialised, a boot record that cannot be read or accepted (the MBR or the VBR could not be read, or a boot signature is wrong; the error is counted, nothing is checked, and the status is `ERRORS REMAIN`) and a refused volume included. The stack guard of the utility's cog is checked first: a run that overran its stack counts that as an error, and the status follows from it.
 
-`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`, and counts only repairs whose write read back as written. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line. Every failed damage check counts its own error, and the summary counts one more if a check failed, no error was counted and pass 1 did not repair its cause. So a failed structural check never ends in `CLEAN`, and ends in `REPAIRS NEEDED` or `REPAIRED` only when it failed on a root cluster whose FAT cell is free, the one cause pass 1 repairs. That run shows the failed check in its `Structural checks` line (`1 fail`) and counts the root cell as a repair (needed, in the audit), but no error. Every other failed check ends the run `ERRORS REMAIN`. A `[NOTE]` is in no count.
+`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`, and counts only repairs whose write read back as written. A repair run that withheld its repairs and wrote nothing still reads `Repairs needed`, as the audit does, and a tool that reads the line accepts both forms. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line. Every failed damage check counts its own error, and the summary counts one more if a check failed, no error was counted and pass 1 did not repair its cause. So a failed structural check never ends in `CLEAN`, and ends in `REPAIRS NEEDED` or `REPAIRED` only when it failed on a root cluster whose FAT cell is free, the one cause pass 1 repairs. That run shows the failed check in its `Structural checks` line (`1 fail`) and counts the root cell as a repair (needed, in the audit), but no error. Every other failed check ends the run `ERRORS REMAIN`. A `[NOTE]` is in no count.
 
 ## Which Inconsistencies Are Benign
 
@@ -213,7 +213,7 @@ The audit and FSCK are two front-ends over one engine. Everything the audit repo
 | `isDone()` | TRUE when the cog has finished its work; drain remaining output before stopping |
 | `progress()` | Sectors the run has read or written so far: a caller that sees neither this nor the output move for a long time may give the run up |
 | `getResults(...)` | Copy pass, fail, repair, error, warning, directory and file counts to caller variables |
-| `requestStop()` | Ask the run to stop at its next safe point (between sectors, never between the FAT1 and FAT2 writes of one FAT sector); it writes and frees nothing more, and ends with its banner and status line |
-| `stop()` | Ask an unfinished run to stop and wait for it, discarding its lines; halt it after two seconds, never mid FAT sector pair, and stop the SD driver worker it started. A finished run has stopped its own worker, and nothing is stopped |
+| `requestStop()` | Ask the run to stop at its next safe point (between sectors and between 128 cluster hops of a chain walk, never between the FAT1 and FAT2 writes of one FAT sector); it writes and frees nothing more, and ends with its banner and status line |
+| `stop()` | Ask an unfinished run to stop and wait for it, discarding its lines; halt it after two seconds, waiting up to 100 seconds more for a FAT sector pair already in flight (one still in flight then is cut, and the FATs can differ), and stop the SD driver worker it started (also when the halt came during card initialisation). A finished run has stopped its own worker, and nothing is stopped |
 
 A second `startAudit()` or `startFsck()` while a run is under way is refused (returns FALSE).

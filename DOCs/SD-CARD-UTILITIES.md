@@ -544,6 +544,12 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 | **FAT sync** | Rewrite from FAT1 a FAT2 sector this run's write did not reach (FATs that differed before the run are not synced: the run writes nothing) |
 | **Free count** | Recalculate and update FSInfo free cluster count; reset a next-free hint that names no cluster to `$FFFFFFFF` |
 
+**A clean run can still write the card.** A fully walked fsck run with no error standing sets
+FAT[1]'s clean-shutdown and no-disk-error bits in both FATs, so the next mount finds the volume
+marked clean, and it fills an FSInfo free count of `$FFFFFFFF` (not known) with the count it
+measured. Neither is counted as a repair, so such a run can end `Repairs: 0` and `STATUS: CLEAN`
+over a card it wrote. Only `SD_FAT32_audit` never writes.
+
 ### When fsck Writes Nothing
 
 A repair is only as right as the geometry it is computed from, and a cluster is only lost
@@ -773,10 +779,15 @@ FAT[1] bits.
 
 **Status Messages:** every run ends with `=== FSCK COMPLETE ===` (or `=== AUDIT COMPLETE ===`),
 the counts and one of these, a card that could not be initialised and a refused boot record
-included. `SD_FAT32_fsck` and `SD_FAT32_audit` ask a run that makes no progress for 60 s to
-stop, and print the banner and `ERRORS REMAIN` themselves for one that does not stop.
+included. `SD_FAT32_fsck` and `SD_FAT32_audit` ask a run that makes no progress for 120 s
+(`NO_PROGRESS_MS`, longer than the driver's own bounds of about 45 s for one stalled card call
+and up to about 13 s for a card initialisation) to stop, and print the banner and
+`ERRORS REMAIN` themselves for one that does not stop within 5 s more. A run halted that way
+may have left the card changed (fsck) or its findings incomplete (audit): run
+`SD_FAT32_audit` again. The halted fsck summary reads `Repairs: N (verified)`, the repairs that
+read back as written.
 - **CLEAN** - No errors, nothing needed repair, and the whole tree was walked
-- **REPAIRED** - (fsck) No error remains, the whole tree was walked, and everything found was repaired
+- **REPAIRED** - (fsck) No error remains, the whole tree was walked, and every repair found was made
 - **REPAIRS NEEDED** - (audit) No error, but the repairs listed are needed; run `SD_FAT32_fsck` to make them
 - **ERRORS REMAIN** - At least one error stands. Every fsck run that withheld its repairs ends here, as does a run whose directory walk stopped at damage, a run with a repair whose write did not land, a card that could not be initialised, and a run that could not read or does not accept the boot records
 - **UNSUPPORTED** - The volume is legal but uses a feature this driver does not support (bytes per sector other than 512, one FAT, FAT mirroring disabled); nothing was checked or changed

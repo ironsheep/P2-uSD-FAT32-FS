@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =========================================================================================
 
@@ -49,7 +49,9 @@
    Both modes report FAT[1]'s clean-shutdown and hard-error bits; neither counts them, since
    they are the last session's account of itself rather than damage. A repair run that ends
    with no error standing and the whole tree walked sets both, in both FATs, so the next mount
-   finds the volume marked clean.
+   finds the volume marked clean. A repair run whose pass 4 finished also writes the free count it
+   measured into an FSInfo sector whose count is unknown ($FFFFFFFF). Neither write is counted as
+   a repair, so a repair run can report Repairs: 0 and STATUS: CLEAN over a card it did write.
 
    EVERY RUN ENDS WITH ITS COMPLETION MARKER (=== AUDIT COMPLETE === or === FSCK COMPLETE ===),
    the counts and one STATUS line, a card that cannot be initialised and a boot record that is
@@ -164,6 +166,15 @@ CON { FAT32 structure constants }
   ' How long stop() waits for a run to reach a safe point before it halts the cog
   STOP_WAIT_MS        = 2_000
 
+  ' How long stop() then waits for a FAT sector's FAT1 and FAT2 writes already in flight. One pair
+  ' is two writes and two read-backs. The driver bounds its recovery ladder at about 45 s, but a
+  ' write can also re-send and re-initialise before it answers, so a slow pair that is still
+  ' progressing can outlast any fixed wait. This bound only keeps stop() from waiting for ever on
+  ' a worker that has died: a pair still in flight when it ends is cut, and FAT1 and FAT2 can then
+  ' differ, which the next run's FAT compare reports and refuses to repair over. It is kept short
+  ' enough that a halted repair run still ends inside the regression runner's fsck timeout.
+  FAT_PAIR_WAIT_MS    = 100_000
+
   ' Stack for cogspin'd cog. The directory walk calls itself once per level, down to
   ' MAX_DIR_DEPTH; tools/check_stack_budget.sh computes the worst chain, and this is that with
   ' the checker's 32-long headroom, rounded up. The guard follows the stack, before anything
@@ -268,6 +279,7 @@ VAR
   LONG    stopNoted             ' TRUE once the run has reported a stop the caller asked for
   LONG    v_lostCount           ' lost clusters freed (in a run that writes nothing: that would be freed)
   LONG    v_lostHeld            ' clusters that looked lost while the walk was incomplete -- reported, never freed
+  LONG    pass3Unread           ' TRUE once pass 3 met a FAT sector it could not read
   LONG    v_fragmentedFileCount ' files with fragment_count > 1
   LONG    v_totalFragments      ' sum of all fragment counts
   LONG    windowStart           ' first cluster in current bitmap window
@@ -410,7 +422,11 @@ PUB isDone() : bDone
 PUB progress() : count
 '' How far the run has got: the sectors it has read or written so far. A caller that sees
 '' neither this count move nor a line of output for a long time may give the run up (see
-'' requestStop()); no single sector takes more than a second or two.
+'' requestStop()). A healthy sector takes well under a second, but the driver bounds a stalled
+'' card call at about 45 s (its recovery ladder, which runs before the call is given up), and a
+'' card initialisation at up to about 13 s plus that ladder, so a caller's limit has to be longer
+'' than that sum: the wrappers use 120 s. The 45 s is the ladder alone; the command itself and a
+'' write's re-sends can add to it.
 ''
 '' @returns count - Sectors read or written since the run started
 
@@ -449,8 +465,9 @@ PUB getUnsupportedCount() : count
 
 
 PUB requestStop()
-'' Ask a run that has not finished to stop at its next safe point: between two sectors, never
-'' between the FAT1 and FAT2 writes of one FAT sector. The run then frees nothing more, writes
+'' Ask a run that has not finished to stop at its next safe point: between two sectors, and
+'' between 128 cluster hops of a chain walk, never between the FAT1 and FAT2 writes of one FAT
+'' sector and never inside a chain repair. The run then frees nothing more, writes
 '' nothing more, and ends with its completion marker and a STATUS line (INCOMPLETE, or ERRORS
 '' REMAIN if it found errors), which the caller reads as usual before stop().
 
@@ -463,9 +480,12 @@ PUB stop() | startMs
 ''
 '' A run that has not finished is asked to stop (requestStop()) and waited for; the lines it
 '' prints meanwhile are discarded, so a caller that wants them calls requestStop() first and
-'' reads until isDone(). A run that has not stopped after STOP_WAIT_MS is halted, but never
-'' while a FAT sector's FAT1 and FAT2 writes are in flight, and the driver worker it started
-'' is then stopped here. A finished run has stopped its own worker and its cog ended by
+'' reads until isDone(). A run that has not stopped after STOP_WAIT_MS is halted, but not
+'' while a FAT sector's FAT1 and FAT2 writes are in flight: those are waited for, for at most
+'' FAT_PAIR_WAIT_MS, and a pair still not over by then is cut short with the cog. The driver
+'' worker the run started is then stopped here, however far its card initialisation had got.
+'' A run that finishes while stop() waits has isDone() TRUE afterwards, and its lines were
+'' discarded. A finished run has stopped its own worker and its cog ended by
 '' itself, so nothing is stopped then: the cog number may since belong to another cog, which a
 '' cogstop() would halt, and a worker the run did not start belongs to whoever started it.
 
@@ -476,7 +496,8 @@ PUB stop() | startMs
             fifo.getOutput()                                                    '  a run waiting for room in the FIFO reaches its safe point
             if getms() - startMs > STOP_WAIT_MS
                 op_kill := true                                                 '  no FAT sector pair is begun after this
-                repeat while op_fatPair and not op_done
+                startMs := getms()
+                repeat while op_fatPair and not op_done and getms() - startMs <= FAT_PAIR_WAIT_MS
                     fifo.getOutput()
                 if not op_done
                     cogstop(cog_id)
@@ -548,6 +569,11 @@ PRI run() | initStatus, cardSectors
         fifo.put(@"=== FAT32 Filesystem Check & Repair ===")
 
     ' Initialize card for raw sector access
+    ' Until initCardOnly() answers, the run counts the worker as its own: a stop() that halts this
+    ' cog inside the call (a card init takes up to about 13 s, and its recovery ladder about 45 s
+    ' more) must still stop the worker the call started. sd.stop() is safe when no worker ever
+    ' started, and a refusal, which answers at once, is sorted out below.
+    op_ownsWorker := true
     initStatus := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
     op_ownsWorker := startedWorker(initStatus)
     if initStatus < 0
@@ -611,6 +637,7 @@ PRI resetRun()
     v_fileCount := 0
     v_lostCount := 0
     v_lostHeld := 0
+    pass3Unread := false
     v_fragmentedFileCount := 0
     v_totalFragments := 0
     v_passCount := 0
@@ -1106,7 +1133,9 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 ' that nothing changed, and the next thing anyone does with a volume believed repaired is
 ' trust it. A failed write, a failed read-back and a read-back that differs are each reported,
 ' counted as an error so the run cannot reach CLEAN, and returned FALSE so the caller neither
-' counts the repair nor says it was made.
+' counts the repair nor says it was made. A write that failed is not known to have left the
+' sector alone: a card that went busy or timed out may have taken the data, so the failure line
+' says the sector's contents are not known, never that the card was not changed.
 '
 ' @param sector - Sector number to write
 ' @param pBuf - Pointer to 512-byte buffer to write
@@ -1117,7 +1146,7 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
     op_progress++
     wrStatus := sd.writeSectorRaw(sector, pBuf)
     if wrStatus < 0
-        fifo.putFmt2(@"  ERROR: repair write to sector %u FAILED (status %d) -- the card was NOT changed", sector, wrStatus)
+        fifo.putFmt2(@"  ERROR: repair write to sector %u FAILED (status %d) -- its contents are not known", sector, wrStatus)
         v_errorCount++
         return false
     op_progress++
@@ -1135,9 +1164,11 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 
 PRI writeFatPair(fatIndex, pBuf) : bWritten
 ' Write one FAT sector to both FATs: FAT1 first, and FAT2 only once FAT1's write landed (read
-' back equal, see doRepairWrite()). A FAT1 write that failed leaves both copies as they were.
-' While the pair is in flight stop() does not halt the cog, and once stop() has run out of
-' patience no pair is begun. A run that writes nothing returns TRUE and writes nothing.
+' back equal, see doRepairWrite()). A FAT1 write that failed leaves FAT2 as it was, and says that
+' FAT1's sector is not known; a FAT2 write that failed after FAT1 landed leaves the two FATs
+' different in this sector, and says so. While the pair is in flight stop() does not halt the
+' cog until its FAT_PAIR_WAIT_MS has run out, and once stop() has run out of patience no pair is
+' begun. A run that writes nothing returns TRUE and writes nothing.
 '
 ' @param fatIndex - The sector's index within a FAT (0 = the FAT's first sector)
 ' @param pBuf - Pointer to the 512-byte sector
@@ -1153,6 +1184,8 @@ PRI writeFatPair(fatIndex, pBuf) : bWritten
     bWritten := doRepairWrite(fat1Start + fatIndex, pBuf)
     if bWritten
         bWritten := doRepairWrite(fat2Start + fatIndex, pBuf)
+        if not bWritten
+            fifo.putFmt1(@"  ERROR: FAT sector %u: FAT1 landed, FAT2 did not -- the FATs now differ", fatIndex)
     op_fatPair := false
 
 
@@ -1174,8 +1207,9 @@ PRI withholdRepairs(pLine)
 
 PRI stopRequested() : bStop
 ' Whether the caller has asked the run to stop (requestStop(), stop()). Every loop that reads
-' the card asks between sectors, which is the run's safe point. The first time it says so the
-' walk becomes incomplete -- nothing is freed from then on -- and the run says why.
+' the card asks between sectors, and a chain walk asks every 128 hops: those are the run's safe
+' points. The first time it says so the walk becomes incomplete -- nothing is freed from then
+' on -- and the run says why.
 '
 ' @returns bStop - TRUE once a stop has been asked for
 
@@ -1955,7 +1989,12 @@ PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned
         fifo.putFmt2(@"  %s: %u lost clusters", repairTag(), v_lostCount)
         v_repairCount += v_lostCount
     elseif v_lostHeld == 0
-        fifo.put(@"  [OK] No lost clusters")
+        ' "No lost clusters" is said only when pass 3 ran to the end of every window and read every
+        ' FAT sector it needed: a stop, or a sector it could not read, leaves the question open
+        if stopNoted or pass3Unread
+            fifo.put(@"  [--] Lost clusters not checked")
+        else
+            fifo.put(@"  [OK] No lost clusters")
     ' Clusters that looked lost to a walk that did not finish are not known to be lost, so
     ' they are neither freed nor counted as repairs (see fsckPass3Window())
     if v_lostHeld > 0
@@ -2330,7 +2369,7 @@ PRI onScanPath(cluster) : bOnPath | idx
             quit
 
 
-PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expectedLen, fragCount, prevClus, errorsAtStart, limit
+PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expectedLen, fragCount, prevClus, errorsAtStart, limit, bStopped
 ' Follow a cluster chain and validate integrity.
 ' Marks each visited cluster in the bitmap to detect cross-links.
 ' On the reporting walk (walkReports): reports, and repairs file chains. On the later windows'
@@ -2366,6 +2405,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
 ' @local prevClus - The cluster before clus in the chain; 0 while clus is the first
 ' @local errorsAtStart - Error count when the walk began, to tell whether the walk counted one
 ' @local limit - The most clusters the chain may hold
+' @local bStopped - TRUE when the caller's stop ended the walk part way along the chain
 
     errorsAtStart := v_errorCount
     fragCount := 1
@@ -2403,6 +2443,13 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
                 scanIncomplete := true
             chainLen := limit
             quit
+
+        ' A chain can be as long as the volume, so a stop is asked after every 128 hops, and never
+        ' where a repair is half done: a repair below is written at once, at its own quit
+        if (chainLen & 127) == 0                                                '  its own if: Spin2's and evaluates both sides
+            if stopRequested()
+                bStopped := true
+                quit
 
         ' Read next cluster in chain
         nextClus := readFAT(clus) & sd.FAT32_ENTRY_MASK
@@ -2482,8 +2529,8 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
         prevClus := clus
         clus := nextClus
 
-    if not walkReports or isDir
-        return
+    if not walkReports or isDir or bStopped
+        return                                                                  '  a walk a stop cut short judges nothing
 
     ' Track fragmentation statistics (files only)
     if chainLen > 0 and fragCount > 1
@@ -2820,6 +2867,12 @@ PRI fsckPass3Window() | clus, fatVal, lastClus
 ' directories. So nothing is freed from then on, in this window or a later one: the clusters
 ' that look lost are counted in v_lostHeld, and fsckPass2() reports them as a warning.
 '
+' A FAT sector this pass could not read leaves its cells unknown, not free: the cell reads as
+' free, so it is skipped, and the run is marked unread (pass3Unread) and incomplete
+' (scanIncomplete), as every other place that meets an unreadable FAT sector does. readOrFail()
+' has counted the error. A stop ends the loop where it stands (stopNoted). fsckPass2() says
+' "No lost clusters" only when neither happened.
+'
 ' @local clus - Cluster under test
 ' @local fatVal - Its FAT cell, reserved bits masked off
 ' @local lastClus - The window's last cluster of the volume
@@ -2827,13 +2880,17 @@ PRI fsckPass3Window() | clus, fatVal, lastClus
     lastClus := (windowEnd - 1) <# (totalClusters + 1)
     clus := windowStart #> 2
     repeat while clus +<= lastClus
-        if (clus & CLUSTER_OFFSET_MASK) == 0 and stopRequested()                '  between FAT sectors: the safe point
-            quit
+        if (clus & CLUSTER_OFFSET_MASK) == 0                                    '  between FAT sectors: the safe point; its own if,
+            if stopRequested()                                                  '   since Spin2's and evaluates both sides
+                quit
 
         ' If not in bitmap, it was not referenced by any file/dir
         if not testBit(clus)
             fatVal := readFAT(clus) & sd.FAT32_ENTRY_MASK
-            if fatVal <> FAT_FREE and fatVal <> FAT_BAD
+            if fatBufUnknown
+                pass3Unread := true                                             '  the cell is a substitute, not the card's
+                scanIncomplete := true
+            elseif fatVal <> FAT_FREE and fatVal <> FAT_BAD
                 if scanIncomplete
                     v_lostHeld++                                                '  looks lost, is not known to be: never freed
                 elseif dryRun
@@ -2917,10 +2974,13 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
         fifo.put(@"  [OK] FAT1 and FAT2 in sync")
 
     if not bComplete
-        fifo.put(@"  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD")
+        ' A scan a stop ended has not met a bad sector (as compareFats() tells the two apart)
+        if stopNoted
+            fifo.put(@"  [--] FAT scan stopped -- sync verdict WITHHELD")
+        else
+            fifo.put(@"  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD")
         fifo.put(@"       Free cluster count is UNMEASURED, so it is neither reported nor written.")
-        fifo.put(@"       FSInfo left untouched: a count from a scan that did not finish would")
-        fifo.put(@"       overwrite a correct value with an artifact of the abort.")
+        fifo.put(@"       FSInfo left untouched: a count from an unfinished scan would overwrite a correct one.")
         fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
         fifo.put(@" ")
         return
@@ -3163,7 +3223,8 @@ PRI flushFAT() : bWritten
 PRI evictFAT()
 ' Make the FAT cache free for another sector: flush it, and if its write fails again, give its
 ' changes up -- the cache holds one sector, and the walk must go on. The failed write has been
-' reported and counted; the card keeps the cells as they were.
+' reported and counted; what the card now holds in those cells is not known (a write that failed
+' may have landed in part, and FAT2's copy may differ from FAT1's).
 
     if not flushFAT()
         fifo.putFmt1(@"  [--] The repairs held for FAT sector %u are given up: its write failed (above)", fatBufSector - fat1Start)

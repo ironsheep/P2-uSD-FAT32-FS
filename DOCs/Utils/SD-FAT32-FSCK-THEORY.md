@@ -149,6 +149,7 @@ Identifies "lost" clusters -- those marked as allocated in the FAT but not refer
 - For each cluster NOT in the bitmap, reads its FAT entry
 - If the FAT entry is not free (`$00000000`) and not bad (`$0FFFFFF7`), the cluster is unreferenced
 - After a complete walk, frees unreferenced clusters by writing `$00000000` to their FAT entry; after an incomplete one, counts them as held and frees none
+- A FAT sector it cannot read leaves its cells unknown: they are skipped, the walk becomes incomplete, and the run does not say `No lost clusters`
 - Flushes the FAT cache after processing the window's clusters; the freed clusters are counted once their FAT sector reached both FATs
 
 ### Pass 4: FAT Sync & Free Count
@@ -202,7 +203,7 @@ The FAT cache holds one sector at a time. When a different sector is needed, the
 
 **Writing**: `writeFAT(cluster, value)` loads the sector if needed, then modifies the entry. The upper 4 reserved bits of existing FAT entries are always preserved: `(value & $0FFFFFFF) | (existing & $F0000000)`.
 
-**Flushing**: `flushFAT()` writes the dirty sector to FAT1, and to FAT2 (`fat2sector = fatBufSector - fat1Start + fat2Start`) only once the FAT1 write read back equal. A sector whose write failed stays dirty and is tried again at the next flush; when the cache must hold another sector, its changes are given up, the card keeping the cells as they were.
+**Flushing**: `flushFAT()` writes the dirty sector to FAT1, and to FAT2 (`fat2sector = fatBufSector - fat1Start + fat2Start`) only once the FAT1 write read back equal. A sector whose write failed stays dirty and is tried again at the next flush; when the cache must hold another sector, its changes are given up, and what the card now holds in those cells is not known (a write that failed may have landed in part; a FAT1 write that landed beside a FAT2 write that did not is reported as `the FATs now differ`).
 
 ### Simulated FAT Changes (audit)
 
@@ -264,11 +265,15 @@ Every run ends with its completion marker — `=== FSCK COMPLETE ===` (or `=== A
 | `STATUS: UNSUPPORTED` | A legal volume this driver does not mount (one FAT, FAT mirroring disabled, other than 512 bytes per sector); nothing checked or changed |
 | `STATUS: INCOMPLETE` | No error, but part of the tree was not checked — a tree nested past 16 levels, bytes past an end-of-directory marker that are not entries, a stop the caller asked for — so nothing was freed as lost. A warning says why |
 
+**A clean run can still have written the card.** A fully walked fsck run with no error standing sets FAT[1]'s clean-shutdown and no-disk-error bits in both FATs, so the next mount finds the volume marked clean, and it fills an FSInfo free count of `$FFFFFFFF` (not known) with the count it measured. Neither is counted as a repair, so such a run can end `Repairs: 0` and `STATUS: CLEAN` over a card it wrote; the audit, which never writes, reports both as lines and `[NOTE]`s and counts nothing either. A run that stops, or leaves an error standing, or leaves part of the tree unchecked, does not set the two bits.
+
 A run that overran its cog's stack reports it as an error before the status line, which is then `ERRORS REMAIN`. A failed structural check that nothing else counted is counted as an error by the summary, unless pass 1 repaired its cause (a free root-cluster cell).
 
 ## Stopping a Run
 
-`progress()` counts the sectors the run has read or written. A caller that sees neither it nor the output move for a long time calls `requestStop()`: the run stops at its next safe point — between two sectors, never between the FAT1 and FAT2 writes of one FAT sector — frees and writes nothing more, and ends with its marker and `STATUS: INCOMPLETE` (or `ERRORS REMAIN`). `stop()` asks the same and waits; a run that has not stopped after two seconds is halted, never while a FAT sector pair is being written. A second `startFsck()` or `startAudit()` while a run is under way is refused. The utility stops the driver worker only when its own `initCardOnly()` started it: a refused init leaves a caller's running session alone. `SD_FAT32_fsck` and `SD_FAT32_audit` ask a run to stop after 60 seconds without progress.
+`progress()` counts the sectors the run has read or written. A caller that sees neither it nor the output move for a long time calls `requestStop()`: the run stops at its next safe point — between two sectors, and between 128 cluster hops of a chain walk (never inside a chain repair), and never between the FAT1 and FAT2 writes of one FAT sector — frees and writes nothing more, and ends with its marker and `STATUS: INCOMPLETE` (or `ERRORS REMAIN`). `stop()` asks the same and waits; a run that has not stopped after two seconds is halted, and a FAT sector pair being written is waited for, for at most 100 seconds, after which the cog is halted anyway. One pair is two writes and two read-backs, and a write that re-sends and re-initialises can take longer than the driver's 45 s ladder bound, so a pair still in flight at that point is cut: FAT1 and FAT2 can then differ, and the next run's FAT compare reports it and refuses to repair over it. A second `startFsck()` or `startAudit()` while a run is under way is refused. The utility stops the driver worker only when its own `initCardOnly()` started it: a refused init leaves a caller's running session alone, and a halt during the init stops the worker the init started. `SD_FAT32_fsck` and `SD_FAT32_audit` ask a run to stop after 120 seconds without progress (`NO_PROGRESS_MS`): the driver bounds one stalled card call at about 45 s and a card initialisation at up to about 13 s before that. A run that does not stop within five more seconds is halted; the wrapper prints its closing lines itself (`STATUS: ERRORS REMAIN`) and tells you to run `SD_FAT32_audit` again, since an fsck run halted this way may have written some sectors. The halted fsck line reads `Repairs: N (verified)`, the repairs that read back as written, because whether the run was writing or had withheld its repairs is not known from outside.
+
+After a stop, pass 3 says `[--] Lost clusters not checked` instead of `[OK] No lost clusters`, and so does a pass 3 that met a FAT sector it could not read (which leaves the walk incomplete, as every unreadable FAT sector does). Pass 4 says `FAT scan stopped` for a scan a stop ended, and `ABORTED on an unreadable sector` only for a sector it could not read.
 
 ## What Is Not Checked
 

@@ -8,7 +8,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =========================================================================================
 
@@ -19,16 +19,24 @@
 
    A run that makes no progress -- no output line and no sector read -- for NO_PROGRESS_MS is
    asked to stop at its next safe point, and its closing lines are still shown; one that does
-   not stop even then is halted, and this program prints the closing lines itself.
+   not stop even then is halted, and this program prints the closing lines itself. The audit
+   never writes, so a halted run leaves the card as it was; only its findings are incomplete,
+   and running SD_FAT32_audit again repeats it.
 }
 
 CON
 
     _CLKFREQ        = 320_000_000
 
-    ' The longest the run may go with no output line and no sector read. A sector takes well
-    ' under a second, card initialisation with its recovery ladder a few seconds.
-    NO_PROGRESS_MS  = 60_000
+    ' The longest the run may go with no output line and no sector read. A healthy sector takes
+    ' well under a second, but the driver bounds one stalled card call at about 45 s (its recovery
+    ' ladder: "a run ends within about 45 s" in micro_sd_fat32_fs.spin2's recoverCard() notes) and
+    ' a card initialisation at up to about 13 s (the worst case its reinitForResend() notes give
+    ' for the same CMD0/CMD8/ACMD41 sequence) plus that ladder, so 120 s is twice the longest of
+    ' those added together: a run is asked to stop only when it has stood still past that. The
+    ' 45 s is the ladder alone; the command itself and a write's re-sends can add to it, and one
+    ' such write call still ends well inside 120 s.
+    NO_PROGRESS_MS  = 120_000
     ' After a stop was asked for, how long its closing lines may take to arrive
     STOP_GRACE_MS   = 5_000
 
@@ -89,22 +97,33 @@ PUB go() | pStr, lastMs, lastProgress, bStopAsked, bHalted, passCnt, failCnt, re
                 lastProgress := fsck.progress()
                 lastMs := getms()
             elseif not bStopAsked and getms() - lastMs > NO_PROGRESS_MS
-                debug("ERROR: the audit made no progress for 60 s -- it is asked to stop")
+                debug("WARNING: the audit made no progress for ", udec_(NO_PROGRESS_MS / 1000), " s -- it is asked to stop, and its verdict follows from that stop")
                 fsck.requestStop()
                 bStopAsked := true
                 lastMs := getms()
             elseif bStopAsked and getms() - lastMs > STOP_GRACE_MS
-                bHalted := true
-                quit
+                ifnot fsck.isDone()                                     '  one last look: a run that has just ended is drained above, not halted
+                    bHalted := true
+                    quit
 
-        fsck.stop()
         if bHalted
+            ' The closing lines come first: stop() may wait, and the user should have them before
+            ' that. The audit writes nothing, so the halt left the card as it was; the counts are
+            ' those the run had reached, and the findings are incomplete.
             fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
-            debug("ERROR: the audit did not stop when asked and was halted -- its findings are incomplete")
+            debug("ERROR: the audit did not stop when asked and is being halted -- its findings are incomplete")
+            debug("       The audit writes nothing: run SD_FAT32_audit again.")
             debug(" ")
             debug("=== AUDIT COMPLETE ===")
             debug("Errors: ", udec_(errorCnt + 1), "  Repairs needed: ", udec_(repairCnt))
             debug("STATUS: ERRORS REMAIN")
+
+        fsck.stop()
+        if bHalted and fsck.isDone()
+            ' The run finished while stop() waited, so the halt above was not needed. Its own
+            ' lines were discarded by stop(); its counts are final.
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            debug("NOTE: the audit finished on its own while it was being halted, with ", udec_(errorCnt), " errors and ", udec_(repairCnt), " repairs needed, but its own STATUS line was discarded -- run SD_FAT32_audit again for its verdict")
     else
         debug("FATAL: Could not start Audit cog")
         debug(" ")

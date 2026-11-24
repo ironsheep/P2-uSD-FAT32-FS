@@ -1230,12 +1230,13 @@ _run_fsck() {   # _run_fsck <label>
         return 1
     fi
 
-    # Repair mode summarizes as "Errors: N  Repairs: N". Never default to 0 —
+    # Repair mode summarizes as "Errors: N  Repairs: N", or "Errors: N  Repairs needed: N" when
+    # the run withheld its repairs and wrote nothing. Never default to 0 —
     # an unparseable summary is not a clean card.
     summary=$(echo "$clean" | grep -aE "Errors: *[0-9]+" | tail -1)
     if [[ -n "$summary" ]]; then
         FSCK_ERRORS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Errors: *([0-9_]+).*/\1/')")
-        FSCK_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs: *([0-9_]+).*/\1/')")
+        FSCK_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs( needed)?: *([0-9_]+).*/\2/')")
     fi
     if ! [[ "$FSCK_ERRORS" =~ ^[0-9]+$ && "$FSCK_REPAIRS" =~ ^[0-9]+$ ]]; then
         printf "${RED}UNPARSEABLE${NC} [%3ds]\n" "$elapsed"

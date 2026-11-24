@@ -385,6 +385,11 @@ fsck writes nothing when it cannot be sure a repair is right. These cases are re
 When the directory walk cannot finish, the lost clusters are counted but not freed, and a directory's chain is never
 cut. See *When fsck Writes Nothing* in [`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md).
 
+A clean run can still write the card: a fully walked run with no error standing sets FAT[1]'s clean-shutdown and
+no-disk-error bits in both FATs, and fills an FSInfo free count of `$FFFFFFFF` (not known) with the count it measured.
+Neither is counted as a repair, so such a run can end `Repairs: 0` and `STATUS: CLEAN` over a card it wrote. Only the
+audit never writes.
+
 **Four-Pass Architecture:**
 
 | Pass | Name | Purpose |
@@ -418,7 +423,7 @@ the canonical, capture-stamped transcript for this utility.
 
 **Status Messages:** every run ends with `=== FSCK COMPLETE ===` (`=== AUDIT COMPLETE ===` for the audit) and one of:
 - **CLEAN** - No errors or repairs needed, and the whole tree was walked
-- **REPAIRED** - Errors found and successfully repaired (fsck)
+- **REPAIRED** - No error remains and every repair found was made (fsck)
 - **REPAIRS NEEDED** - No errors, but the repairs listed are needed (audit)
 - **ERRORS REMAIN** - Some errors could not be automatically repaired, or the run wrote nothing over a cause above
 - **UNSUPPORTED** - A legal volume this driver does not support; nothing was checked or changed
@@ -477,7 +482,7 @@ From the `tools/` directory:
 
 4. **Audit** - Verify filesystem structure
    ```bash
-   ./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 60
+   ./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
    ```
 
 5. **Benchmark** - Measure performance baseline
@@ -489,7 +494,7 @@ From the `tools/` directory:
 
 Run the audit tool to verify filesystem integrity:
 ```bash
-./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 60
+./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
 ```
 
 If the audit reports failures, run FSCK to auto-repair:
