@@ -9,26 +9,33 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' Tests:
 ''   - a listing of a directory, a create in it, and a listing again: the new name is listed
 ''     ("Dir-Create-Dir shows new file (cache invalidation)")
-''   - the same, with a delete in place of the create ("Dir after delete shows correct count")
-''   - a raw multi-block rewrite of a directory entry's sector: the new name opens and the old
-''     name is gone
+''   - a listing, a delete, and a listing again: the name is gone and the other is kept
+''     ("Dir after delete no longer lists the deleted file")
+''   - a raw rewrite of a directory entry's sector, behind a lookup that holds that sector: the new
+''     name opens and the old name is gone. It is made four ways: writeSectorsRaw() of one block,
+''     writeSectorRaw(), and writeSectorsRaw() of two blocks, the entry's sector the first of them
+''     and then the second of them, the other sector read raw and written back as it was.
 ''
 '' EVERY TEST IS BUILT SO THAT A STALE CACHE CAN BE SEEN. The directory is a fresh one, so its
 '' first sector holds ".", ".." and the entries made in it, and the listing and the lookup both
-'' read from that sector. The entry's place is found raw (isp_rt_filemap) before the call under
-'' test is judged, so the test names the sector a stale copy would be served from. What a listing
-'' shows is judged by name against what the raw sector holds, never by a count.
+'' read from that sector. What a listing shows is judged by name against what the raw sector holds,
+'' never by a count.
 ''
-'' The documentation of writeSectorRaw() and writeSectorsRaw() says a raw write can change any
-'' sector behind the filesystem's back, and says nothing of whether the file layer then sees the
-'' change: the clause the third test asserts is not yet in the contract.
+'' THE ORDER OF EACH LISTING TEST MATTERS. The listing is served from the driver's data-sector cache.
+'' A raw read of a sector takes that cache's place with the card's own copy of it, so a raw read
+'' between the change and the second listing would refresh the very cache the listing is served
+'' from, and no stale copy could be seen. The raw look at the entry therefore comes after the
+'' second listing, and shows that the entry lies in the sector the listing had been primed with.
+''
+'' The raw rewrite tests prime the directory-sector cache that name lookups are served from (an
+'' open of the file), rewrite that sector raw, and look the names up again.
 ''
 '' =================================================================================================
 
@@ -87,6 +94,13 @@ CON
      SECTOR_BYTES      = 512
      ENTRY_BYTES       = 32                     ' fatgen103 p.22
      NAME83_BYTES      = 11                     ' fatgen103 p.23
+     CK_WORK_LONGS     = map.SELF_CHECK_WORK_BYTES / 4    ' the scratch the oracle's self-check needs
+
+     ' What a raw rewrite case writes with (rawRewriteCase())
+     RW_MULTI1         = 0                      ' writeSectorsRaw() of one block
+     RW_SINGLE         = 1                      ' writeSectorRaw()
+     RW_MULTI2         = 2                      ' writeSectorsRaw() of two blocks, the entry's sector first
+     RW_MULTI2_SECOND  = 3                      ' writeSectorsRaw() of two blocks, the entry's sector second
 
 ' Raw sector access for the oracle and the raw rewrite
 #ifdef __SPINTOOLS__
@@ -126,19 +140,20 @@ CON { suite declaration }
   ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
   ' tests. No test is card-dependent, so the list below is empty.
   '
-  '   worker cog (0 checks) + create variant (6) + delete variant (5) + raw rewrite (4)
-  '   + closing (2) = 5 tests, 17 checks
+  '   worker cog (0 checks) + oracle self-check (0) + create variant (7) + delete variant (5)
+  '   + four raw rewrites (4 each, 16) + closing (2) = 9 tests, 30 checks
   '
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript.
-  EXPECT_TESTS         = 5
-  EXPECT_FIXED_CHECKS  = 17
+  EXPECT_TESTS         = 9
+  EXPECT_FIXED_CHECKS  = 30
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores
-  ' of the tests that are not card-dependent. Only the worker-cog test scores by assertion (one
-  ' evaluateSingleValue()); every other test scores through its sub-check record, and the suite
-  ' makes no recordPass() or recordFail() call.
-  EXPECT_ASSERTS       = 1
+  ' of the tests that are not card-dependent. The worker-cog test and the oracle's self-check
+  ' score by assertion (one evaluateSingleValue() and one evaluateSingleValueHex()); every other
+  ' test scores through its sub-check record, and the suite makes no recordPass() or recordFail()
+  ' call.
+  EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -162,7 +177,10 @@ DAT { names and state }
     sfnCohB         BYTE    "WICOHB  TXT"
     cohProbe        BYTE    "coherence probe", 0
                     ALIGNL
-    cohSector       BYTE    0[SECTOR_BYTES]             ' the directory sector the raw rewrite reads, renames in, and writes back
+    cohSector       BYTE    0[2 * SECTOR_BYTES]         ' the directory sector the raw rewrite reads, renames in, and writes back; for two blocks, the sector next to it follows it, or precedes it when the entry's sector is the second block
+    cohNeighbour    BYTE    0[SECTOR_BYTES]             ' the sector next to the entry's, read back after a two-block rewrite
+                    ALIGNL
+    ckWork          LONG    0[CK_WORK_LONGS]            ' the oracle self-check's scratch
 
     ' What the last listDirectory() saw
     dirOpenCode     LONG    0                           ' openDirectory()'s return
@@ -272,7 +290,7 @@ PRI runTests() | status
     ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
         return
 
-    ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle reads the card's geometry")
+    ifnot oracleReady()
         return
 
     cleanupItems()
@@ -280,11 +298,42 @@ PRI runTests() | status
     rawRewriteGroup()
     cleanupItems()
 
-PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, slotSec, slotOfs, bPrimed, bFoundA, bFoundB
+PRI oracleReady() : bReady | mask, cardMask
+' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
+' geometry and of the card's own records. Every test after this one is NOT RUN when it fails, and the
+' declared run fails.
+'
+' @returns bReady - TRUE when the self-check holds, the geometry loaded and the card's records agree
+' @local mask - selfCheck()'s failing check groups
+' @local cardMask - cardCheck()'s failing checks
+
+    utils.startTestGroup(@"The raw oracle's known answers")
+
+    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+    mask := map.selfCheck(@ckWork)
+    if mask == 0
+        debug[utils.CH_TRACE]("  instrument ok")
+    else
+        debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
+    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+
+    bReady := FALSE
+    if mask == 0
+        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := utils.requireSetup(bReady, @"SETUP: the oracle is sound and reads the card's geometry: 512-byte sectors, FAT32")
+    if bReady
+        cardMask := map.cardCheck() & !(map.CARD_NO_BACKUP | map.CARD_FSINFO)
+        if cardMask <> 0
+            debug("  cardCheck: ", zstr_(map.cardCheckName(cardMask)), " (mask ", uhex_(cardMask), ")")
+        bReady := utils.requireSetup(cardMask == 0, @"SETUP: the card's own records agree: FAT[0], the root's chain in both FATs, and the backup boot record when it names one (cardCheck)")
+
+PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, slotSec, slotOfs, bPrimed, bFoundA, bFoundB, closeStatus
 ' A listing of a directory is primed, the directory then changes (a create, then a delete), and the
 ' listing is made again. COHDIR is made in the root and entered; COHA.TXT is created in it and
 ' found raw, so the sector a listing is served from is known. A stale copy of that sector would
-' show neither the new name nor the removal.
+' show neither the new name nor the removal. The create and the delete write that sector through
+' the directory tier, and the listing is read through the data tier, so a stale listing is a write
+' that left the data tier's copy of the sector in place.
 '
 ' @local dirClus - COHDIR's first cluster, from its entry in the root (raw)
 ' @local status - A step's status
@@ -298,6 +347,7 @@ PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, sl
 ' @local bPrimed - The priming listing listed COHA.TXT
 ' @local bFoundA - The listing after the create listed COHA.TXT
 ' @local bFoundB - ... and COHB.TXT
+' @local closeStatus - COHB.TXT's close status
 
     utils.startTestGroup(@"A listing is current after the directory changes")
 
@@ -320,55 +370,90 @@ PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, sl
         slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnA)
         bFixture := slotStatus == sd.SUCCESS AND slotSec == firstSec
     ifnot utils.requireSetup(bFixture, @"SETUP: COHDIR made and entered, COHA.TXT created in it, its entry in the directory's first sector (raw)")
-        sd.changeDirectory(@rootPath)
+        toRoot()
         return
 
     ' Prime the listing: it reads the directory's first sector
     listDirectory(@nameA, 0)
     bPrimed := dirFoundA
 
+    ' THE LISTING COMES BEFORE THE RAW LOOK. A raw read puts the card's own copy of the sector in the
+    ' cache the listing is served from, which would hide a stale one.
     utils.startTest(@"Dir-Create-Dir shows new file (cache invalidation)")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     utils.evaluateSubBool(bPrimed, @"the priming listing lists COHA.TXT", TRUE)
     hB := sd.createFileNew(@nameB)
     utils.evaluateSubBool(hB >= 0, @"createFileNew() of COHB.TXT", TRUE)
+    closeStatus := sd.E_INVALID_HANDLE
     if hB >= 0
-        sd.closeFileHandle(hB)
-    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnB)
-    utils.evaluateSubBool(slotStatus == sd.SUCCESS AND slotSec == firstSec, @"COHB.TXT's entry is in the sector the listing was primed with, the directory's first (raw)", TRUE)
+        closeStatus := sd.closeFileHandle(hB)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle() of COHB.TXT", sd.SUCCESS)
     listDirectory(@nameA, @nameB)
     bFoundA := dirFoundA
     bFoundB := dirFoundB
     utils.evaluateSubBool(bFoundB, @"the listing after the create lists COHB.TXT", TRUE)
     utils.evaluateSubBool(bFoundA, @"... and still lists COHA.TXT", TRUE)
     utils.evaluateSubValue(dirEndError, @"enumeration ends with ERROR() E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnB)
+    utils.evaluateSubBool(slotStatus == sd.SUCCESS AND slotSec == firstSec, @"COHB.TXT's entry is in the sector the listing was primed with, the directory's first (raw)", TRUE)
     utils.showSubTestResults()
 
-    utils.startTest(@"Dir after delete shows correct count")
+    ' This test starts from its own priming: COHB.TXT is made if the first test did not, and a listing
+    ' that lists both names reads the sector the delete is about to change.
+    hB := sd.createFileNew(@nameB)
+    bFixture := hB >= 0 OR hB == sd.E_FILE_EXISTS
+    if hB >= 0
+        bFixture := sd.closeFileHandle(hB) == sd.SUCCESS
+    listDirectory(@nameA, @nameB)
+    bPrimed := dirFoundA AND dirFoundB
+    ifnot utils.requireSetup(bFixture AND bPrimed, @"SETUP: COHB.TXT is on the card, and a listing of COHDIR lists COHA.TXT and COHB.TXT")
+        toRoot()
+        return
+
+    utils.startTest(@"Dir after delete no longer lists the deleted file")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubValue(sd.deleteFile(@nameA), @"deleteFile() of COHA.TXT", sd.SUCCESS)
-    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnA)
-    utils.evaluateSubBool(slotStatus <> sd.SUCCESS, @"COHA.TXT has no live entry in the directory (raw)", TRUE)
     listDirectory(@nameA, @nameB)
     utils.evaluateSubBool(NOT dirFoundA, @"the listing after the delete does not list COHA.TXT", TRUE)
     utils.evaluateSubBool(dirFoundB, @"... and still lists COHB.TXT", TRUE)
     utils.evaluateSubValue(dirEndError, @"enumeration ends with ERROR() E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnA)
+    utils.evaluateSubValue(slotStatus, @"COHA.TXT has no live entry in the directory (raw)", sd.E_FILE_NOT_FOUND)
     utils.showSubTestResults()
 
-    sd.changeDirectory(@rootPath)
+    toRoot()
 
-PRI rawRewriteGroup() | entrySec, entryOfs, status, writeStatus, hProbe, hPrime, hNew, hStale, written, closeStatus, bFixture
+PRI rawRewriteGroup()
+' The raw rewrite of a directory entry's sector, made three ways. Each way is its own test with its
+' own fixture, so each starts from a lookup primed afresh.
+
+    utils.startTestGroup(@"A raw write of a directory sector is seen by the file layer")
+    rawRewriteCase(@"writeSectorsRaw() of one block over a directory entry's sector: the new name opens and the old name is gone", RW_MULTI1)
+    rawRewriteCase(@"writeSectorRaw() over a directory entry's sector: the new name opens and the old name is gone", RW_SINGLE)
+    rawRewriteCase(@"writeSectorsRaw() of two blocks, the first a directory entry's sector: the new name opens and the old name is gone", RW_MULTI2)
+    rawRewriteCase(@"writeSectorsRaw() of two blocks, the second a directory entry's sector: the new name opens and the old name is gone", RW_MULTI2_SECOND)
+
+PRI rawRewriteCase(pTitle, mode) | entrySec, entryOfs, entBase, nbrSec, nbrBase, status, writeStatus, hProbe, hPrime, hNew, hStale, written, closeStatus, bFixture, bNeighbour, closePrime, closeNew, closeStale
 ' Creates a file, locates its directory entry on disk through the oracle, primes the directory
-' cache with that sector, then REWRITES the sector via CMD25 with the entry renamed -- a raw
-' multi-block write behind the file layer's back. Opening the new name must succeed and the old
-' name must be gone. Against a driver whose multi-block write invalidates no cache tier, the
-' directory cache serves the stale pre-rename sector: the new name is not found and the old name
-' still opens.
+' cache with that sector, then REWRITES the sector with the entry renamed -- a raw write behind the
+' file layer's back. Opening the new name must succeed and the old name must be gone. Against a
+' driver whose raw write leaves the directory cache holding the old sector, the cache serves the
+' stale pre-rename sector: the new name is not found and the old name still opens.
 '
+' The two-block writes carry the sector next to the entry's, read raw and written back as it was: the
+' one after it when the entry's sector is the first block, the one before it when the entry's sector
+' is the second. The second case is the one in which the cached sector is the last of the range, so a
+' driver that drops only the first sector's cache tag leaves the stale one.
+'
+' @param pTitle - The test's title
+' @param mode - RW_MULTI1, RW_SINGLE, RW_MULTI2 or RW_MULTI2_SECOND: how the sector is written back
 ' @local entrySec - The entry's sector
 ' @local entryOfs - The entry's offset in that sector
+' @local entBase - Offset in cohSector of the image of the entry's sector
+' @local nbrSec - The sector written with it in a two-block write
+' @local nbrBase - Offset in cohSector of its image
 ' @local status - The oracle's lookup status
-' @local writeStatus - writeSectorsRaw()'s status
+' @local writeStatus - The raw write's status
 ' @local hProbe - The fixture's handle
 ' @local hPrime - The priming open's handle
 ' @local hNew - The open of the new name
@@ -376,8 +461,10 @@ PRI rawRewriteGroup() | entrySec, entryOfs, status, writeStatus, hProbe, hPrime,
 ' @local written - Bytes the fixture's write accepted
 ' @local closeStatus - The fixture's close status
 ' @local bFixture - The fixture is in place
-
-    utils.startTestGroup(@"Raw multi-block write of a directory sector is seen by the file layer")
+' @local bNeighbour - The other sector of a two-block write reads back as it was
+' @local closePrime - The priming open's close status
+' @local closeNew - The new name's close status
+' @local closeStale - The old name's close status
 
     removeFixture(@cohFileA)                                ' self-establishing preconditions
     removeFixture(@cohFileB)
@@ -391,51 +478,79 @@ PRI rawRewriteGroup() | entrySec, entryOfs, status, writeStatus, hProbe, hPrime,
         closeStatus := sd.closeFileHandle(hProbe)
     bFixture := utils.requireSetup(hProbe >= 0 AND written == strsize(@cohProbe) AND closeStatus == sd.SUCCESS, @"SETUP: the coherence probe file is created, written and closed")
 
+    entBase := 0
+    nbrSec := -1
+    nbrBase := SECTOR_BYTES
+    if mode == RW_MULTI2_SECOND
+        entBase := SECTOR_BYTES
+        nbrBase := 0
     entrySec := -1
     if bFixture
         status, entrySec, entryOfs := map.findEntry83(map.ROOT_DIR, @sfnCohA)
-        bFixture := utils.requireSetup(status == sd.SUCCESS AND sd.readSectorRaw(entrySec, @cohSector) == sd.SUCCESS, @"SETUP: the new entry is found in the root, raw, and its sector read")
+        bFixture := utils.requireSetup(status == sd.SUCCESS AND sd.readSectorRaw(entrySec, @cohSector + entBase) == sd.SUCCESS, @"SETUP: the new entry is found in the root, raw, and its sector read")
+
+    if bFixture AND mode >= RW_MULTI2
+        nbrSec := entrySec + 1
+        if mode == RW_MULTI2_SECOND
+            nbrSec := entrySec - 1
+        bFixture := utils.requireSetup(sd.readSectorRaw(nbrSec, @cohSector + nbrBase) == sd.SUCCESS, @"SETUP: the sector next to the entry's is read raw, to be written back with it")
 
     if bFixture
-        utils.startTest(@"CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone")
+        utils.startTest(pTitle)
         utils.setCheckCountPerTest(4)
 
         ' Prime the directory cache with the entry's sector (the open's search
         ' walks the root directory and leaves that sector cached)
         hPrime := sd.openFileRead(@cohFileA)
+        closePrime := sd.E_INVALID_HANDLE
         if hPrime >= 0
-            sd.closeFileHandle(hPrime)
-        utils.evaluateSubBool(hPrime >= 0, @"the priming open found the file", true)
+            closePrime := sd.closeFileHandle(hPrime)
+        utils.evaluateSubBool(hPrime >= 0 AND closePrime == sd.SUCCESS, @"the priming open found the file and closed", true)
 
-        ' Rename the entry ON DISK via CMD25, behind the file layer's back
-        bytemove(@cohSector + entryOfs, @sfnCohB, NAME83_BYTES)
-        writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)
-        utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() of the renamed entry's sector", sd.SUCCESS)
+        ' Rename the entry ON DISK, behind the file layer's back
+        bytemove(@cohSector + entBase + entryOfs, @sfnCohB, NAME83_BYTES)
+        case mode
+            RW_SINGLE:
+                writeStatus := sd.writeSectorRaw(entrySec, @cohSector)
+            RW_MULTI2:
+                writeStatus := sd.writeSectorsRaw(entrySec, 2, @cohSector)
+            RW_MULTI2_SECOND:
+                writeStatus := sd.writeSectorsRaw(entrySec - 1, 2, @cohSector)
+            other:
+                writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)
+        bNeighbour := TRUE
+        if mode >= RW_MULTI2 AND writeStatus == sd.SUCCESS
+            bNeighbour := sd.readSectorRaw(nbrSec, @cohNeighbour) == sd.SUCCESS AND utils.bytesEqual(@cohNeighbour, @cohSector + nbrBase, SECTOR_BYTES)
+        utils.evaluateSubBool(writeStatus == sd.SUCCESS AND bNeighbour, @"the raw write of the renamed entry's sector succeeds, and the other sector of a two-block write reads back as it was", true)
 
-        ' The file layer must see the post-CMD25 directory contents. The old name is no longer
+        ' The file layer must see the rewritten directory contents. The old name is no longer
         ' in the directory, so it is not found.
         hNew := sd.openFileRead(@cohFileB)
         hStale := sd.openFileRead(@cohFileA)
+        closeNew := sd.E_INVALID_HANDLE
+        closeStale := sd.SUCCESS
         if hStale >= 0
-            sd.closeFileHandle(hStale)
+            closeStale := sd.closeFileHandle(hStale)
         if hNew >= 0
-            sd.closeFileHandle(hNew)
+            closeNew := sd.closeFileHandle(hNew)
         debug("  [cache coherence] sector ", udec_(entrySec), ", priming open=", sdec_(hPrime), " new name open=", sdec_(hNew), " old name open=", sdec_(hStale))
-        utils.evaluateSubBool(hNew >= 0, @"the new name opens (cache re-read after CMD25)", true)
-        utils.evaluateSubValue(hStale, @"the old name is gone", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(hNew >= 0 AND closeNew == sd.SUCCESS, @"the new name opens and closes (cache re-read after the raw write)", true)
+        utils.evaluateSubBool(hStale == sd.E_FILE_NOT_FOUND AND closeStale == sd.SUCCESS, @"the old name is gone: opening it returns E_FILE_NOT_FOUND", true)
         utils.showSubTestResults()
 
     removeFixture(@cohFileB)                                ' the entry's on-disk name is B after the rewrite
     removeFixture(@cohFileA)                                ' not there when renamed; covers early-failure residue
 
-PRI listDirectory(pNameA, pNameB) | dh, pEntry
+PRI listDirectory(pNameA, pNameB) | dh, pEntry, closeCode
 ' Enumerate the current directory. What was seen is left in dirOpenCode, dirEndError (read before
-' the handle is closed, as closing overwrites ERROR()), dirFoundA and dirFoundB.
+' the handle is closed, as closing overwrites ERROR(); a close that fails leaves its code there
+' instead), dirFoundA and dirFoundB.
 '
 ' @param pNameA - Name to look for in the listing, or 0 for none
 ' @param pNameB - A second name to look for, or 0 for none
 ' @local dh - The directory handle
 ' @local pEntry - readDirectoryHandle()'s entry pointer
+' @local closeCode - closeDirectoryHandle()'s status
 
     dirFoundA := false
     dirFoundB := false
@@ -454,7 +569,9 @@ PRI listDirectory(pNameA, pNameB) | dh, pEntry
                 if strcomp(sd.fileName(), pNameB)
                     dirFoundB := true
         dirEndError := sd.ERROR()
-        sd.closeDirectoryHandle(dh)
+        closeCode := sd.closeDirectoryHandle(dh)
+        if closeCode <> sd.SUCCESS
+            dirEndError := closeCode
 
 PRI removeFixture(pName) | status
 ' Delete a fixture. "Not there" is fine; any other failure is a failed clean-up, scored by name.
@@ -472,14 +589,19 @@ PRI cleanupItems()
 ' the body (residue from an aborted run) and as teardown: an item that is not there is fine. The
 ' directory is emptied before it is removed.
 
-    sd.changeDirectory(@rootPath)
+    toRoot()
     if sd.changeDirectory(@cohDir) == sd.SUCCESS
         removeFixture(@nameA)
         removeFixture(@nameB)
-        sd.changeDirectory(@rootPath)
+        toRoot()
     removeFixture(@cohDir)
     removeFixture(@cohFileA)
     removeFixture(@cohFileB)
+
+PRI toRoot()
+' Return the working directory to the root; a failure is scored by name.
+
+    utils.requireSetup(sd.changeDirectory(@rootPath) == sd.SUCCESS, @"CLEAN-UP: the working directory returns to the root")
 
 con { license }
 

@@ -7,7 +7,19 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 21 FEB 2026
+''   Updated.... 23 NOV 2026
+''
+'' =================================================================================================
+''
+'' One cog drives both ends of the FIFO, so this suite holds its sequential contract: the empty
+'' and full states, init(), the order and content of what comes out, the wrap of the head and tail
+'' indices, the bounded wait of putWithin() on a full FIFO, the cut at SLOT_SIZE-1 characters
+'' (put() and putFmt0() to putFmt3()), and the arguments putFmt1() to putFmt3() pass on, among
+'' them a %s string pointer. The documented sizes (16 slots, 15 usable, 127 characters) are held as
+'' literals, so a changed NUM_SLOTS or SLOT_SIZE fails a check. What the formatter prints for each
+'' other conversion is isp_mem_strings' own and is not asserted here. The
+'' claims that need a second cog (a put() that waits for a consumer, putWithin() that waits and
+'' then succeeds, the head published only after the copy) are not asserted by this suite.
 ''
 '' =================================================================================================
 
@@ -48,7 +60,14 @@ CON
      ' reach. Nothing in this suite configures or drives it.
      DEBUG_PIN_RX    = 54
 
-     SLOT_SIZE        = 128          ' must match isp_string_fifo SLOT_SIZE
+     ' The documented dimensions, written as literals so that the object's own constants are
+     ' checked against them rather than copied from them.
+     DOC_SLOTS        = 16                       ' slots in the FIFO
+     CAPACITY         = 15                       ' the strings the FIFO holds: one slot stays empty
+     DOC_SLOT_BYTES   = 128                      ' bytes of one slot
+     DOC_MAX_CHARS    = 127                      ' characters a slot keeps, before its terminator
+     NAME_STRIDE      = 8                        ' bytes of one entry of slotText: six characters, a terminator and a pad
+     FIFO_WAIT_DIV    = 100                      ' putWithin() waits clkfreq / this many clocks (10 ms) on a full FIFO
 
 OBJ
     fifo  : "isp_string_fifo"
@@ -59,23 +78,44 @@ DAT
 
 resultBuf       BYTE    0[256]
 
+' Fifteen distinct strings, NAME_STRIDE bytes apart: slotName(index) points at "slot<nn>". The
+' tests put these and compare what comes out against these literals, so a slot put in the wrong
+' place, or read from the wrong one, reads as a different string. CAPACITY entries are held.
+slotText        BYTE    "slot01", 0, 0
+                BYTE    "slot02", 0, 0
+                BYTE    "slot03", 0, 0
+                BYTE    "slot04", 0, 0
+                BYTE    "slot05", 0, 0
+                BYTE    "slot06", 0, 0
+                BYTE    "slot07", 0, 0
+                BYTE    "slot08", 0, 0
+                BYTE    "slot09", 0, 0
+                BYTE    "slot10", 0, 0
+                BYTE    "slot11", 0, 0
+                BYTE    "slot12", 0, 0
+                BYTE    "slot13", 0, 0
+                BYTE    "slot14", 0, 0
+                BYTE    "slot15", 0, 0
+
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
   ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: this suite
-  ' has no driver and no card, so none of its tests is card-dependent, and every test scores
-  ' through one evaluate call or a recordPass()/recordFail(), so it runs no sub-check. A test added
-  ' to or removed from the suite changes the run's count and fails the run until the number here is
-  ' counted again. The count is a count of this source, confirmed by the first transcript.
-  EXPECT_TESTS         = 21
-  EXPECT_FIXED_CHECKS  = 0
+  ' has no driver and no card, so none of its tests is card-dependent. A test or a check added to
+  ' or removed from the suite changes the run's count, and the run's totals line is held to it.
+  '
+  '   sub-check tests, by test number: 1 (4), 2 (2), 3 (3), 4 (4), 5 (24), 6 (19), 7 (2), 8 (2),
+  '                                    9 (20), 10 (10), 16 (8), 17 (5)
+  '                                    = 12 tests, 4+2+3+4+24+19+2+2+20+10+8+5 = 103 checks
+  '   assert tests:                    11, 12, 13, 14, 15, one evaluateStringMatch() each = 5 tests
+  '                                    = 17 tests in all
+  EXPECT_TESTS         = 17
+  EXPECT_FIXED_CHECKS  = 103
 
-  ' What the suite declares to utils.declareScores() in go(), counted from the source along the
-  ' path of a run that finds nothing wrong. Four of the 21 tests score by a recordPass() (the three
-  ' strings in order, the drain of 15 slots, the 32 wrap-around cycles and the interleaved
-  ' order); the other 17 score by one evaluate*() call.
-  SCORES_ASSERTS       = 17
-  SCORES_BARE          = 4
+  ' What the suite declares to utils.declareScores() in go(): the single scores of the five
+  ' assert tests (11 to 15), and no bare recordPass() or recordFail().
+  SCORES_ASSERTS       = 5
+  SCORES_BARE          = 0
 
 DAT { suite declaration }
 
@@ -132,8 +172,79 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | pStr, idx, bOk, nLen
+PRI slotName(index) : pName
+' The index-th string of slotText.
+'
+' @param index - 1 to CAPACITY
+' @returns pName - pointer to "slot<nn>"
+
+    pName := @slotText + (index - 1) * NAME_STRIDE
+
+PRI sameString(pActual, pExpected) : bSame
+' Whether pActual points at a string equal to pExpected; a null pointer (an empty FIFO's
+' getOutput()) is never equal.
+'
+' @param pActual - the string under test, or 0
+' @param pExpected - the string it must equal
+' @returns bSame - TRUE when both strings are equal
+
+    bSame := false
+    if pActual
+        bSame := strcomp(pActual, pExpected)
+
+PRI allBytes(pBytes, value, count) : bAll | idx
+' Whether count bytes from pBytes all hold value.
+'
+' @param pBytes - the first byte
+' @param value - the byte every one must be
+' @param count - how many bytes
+' @returns bAll - TRUE when every byte is value
+' @local idx - byte index
+
+    bAll := true
+    repeat idx from 0 to count - 1
+        if byte[pBytes][idx] <> value
+            bAll := false
+            quit
+
+PRI primeSlots() | idx
+' Leave the FIFO empty, with head and tail at 0, and every one of its slots holding 127
+' "B" and a terminator, so that a string written past its own slot lands on bytes that are
+' known. resultBuf is left holding that string.
+'
+' @local idx - put count
+
+    fifo.init()
+    bytefill(@resultBuf, "B", DOC_MAX_CHARS)
+    resultBuf[DOC_MAX_CHARS] := 0
+    repeat idx from 1 to CAPACITY
+        fifo.put(@resultBuf)
+    repeat idx from 1 to CAPACITY
+        fifo.getOutput()
+    fifo.put(@resultBuf)                                ' the sixteenth slot
+    fifo.getOutput()
+
+PRI textOf(char, count)
+' Fill resultBuf with count copies of char and a terminator.
+'
+' @param char - the character
+' @param count - characters, below the buffer's size
+
+    bytefill(@resultBuf, char, count)
+    resultBuf[count] := 0
+
+PRI runTests() | pStr, idx, bOk, t0, elapsed, bound, pExpect
 '' Main entry point -- tests the SPSC FIFO for inter-cog string communication.
+''
+'' @local pStr - A string getOutput() returned
+'' @local idx - Loop index
+'' @local bOk - Every step of a loop held
+'' @local t0 - system counter before a bounded wait
+'' @local elapsed - clocks the bounded wait took
+'' @local bound - the bounded wait's limit, in clocks
+'' @local pExpect - the string the next getOutput() must return
+
+    bound := clkfreq / FIFO_WAIT_DIV
 
     debug(" ")
     debug("==============================================")
@@ -145,253 +256,254 @@ PRI runTests() | pStr, idx, bOk, nLen
     ' ----------------------------------
     utils.startTestGroup(@"Init and empty state")
 
-    utils.startTest(@"init() resets FIFO to empty")
+    utils.startTest(@"init() empties a FIFO that holds strings, from a fresh and from a wrapped head and tail")
+    utils.setCheckCountPerTest(4)
     fifo.init()
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after init", false)
+    repeat idx from 1 to 3
+        fifo.put(@"Held")
+    fifo.init()
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after init() of three held strings", false)
+    utils.evaluateSubValue(fifo.getOutput(), @"getOutput() after init()", 0)
+    repeat idx from 1 to 7                              ' head 7, tail 3: neither index at its start
+        fifo.put(@"Held")
+    repeat idx from 1 to 3
+        fifo.getOutput()
+    fifo.init()
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after init() of a FIFO with head 7 and tail 3", false)
+    fifo.put(@"After")
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"After"), @"a string put after init() comes out", true)
+    utils.showSubTestResults()
 
-    utils.startTest(@"getOutput() on empty returns 0")
-    pStr := fifo.getOutput()
-    utils.evaluateSingleValue(pStr, @"getOutput() when empty", 0)
+    utils.startTest(@"getOutput() on an empty FIFO returns 0 and leaves it empty")
+    utils.setCheckCountPerTest(2)
+    fifo.init()
+    utils.evaluateSubValue(fifo.getOutput(), @"getOutput() when empty", 0)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after getOutput() of an empty FIFO", false)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Single put/get
     ' ----------------------------------
     utils.startTestGroup(@"Single put/get")
 
-    utils.startTest(@"put() then hasOutput() returns true")
+    utils.startTest(@"put() then hasOutput() is true, getOutput() returns the string, and the FIFO is then empty")
+    utils.setCheckCountPerTest(3)
     fifo.init()
     fifo.put(@"Hello World")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after put", true)
-
-    utils.startTest(@"getOutput() returns correct string content")
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"put/get content", @"Hello World")
-    else
-        utils.recordFail()
-
-    utils.startTest(@"FIFO empty after consuming single item")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after get", false)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after put", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"Hello World"), @"the string put comes out", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after the get", false)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Multiple put/get in sequence
     ' ----------------------------------
     utils.startTestGroup(@"Multiple put/get in sequence")
 
-    utils.startTest(@"put 3 strings then get them in order")
+    utils.startTest(@"put 3 strings then get them in order, and the FIFO is then empty")
+    utils.setCheckCountPerTest(4)
     fifo.init()
     fifo.put(@"First")
     fifo.put(@"Second")
     fifo.put(@"Third")
-
-    pStr := fifo.getOutput()
-    bOk := true
-    if pStr
-        if not strcomp(pStr, @"First")
-            bOk := false
-    else
-        bOk := false
-
-    pStr := fifo.getOutput()
-    if pStr
-        if not strcomp(pStr, @"Second")
-            bOk := false
-    else
-        bOk := false
-
-    pStr := fifo.getOutput()
-    if pStr
-        if not strcomp(pStr, @"Third")
-            bOk := false
-    else
-        bOk := false
-
-    if bOk
-        utils.recordPass()
-    else
-        utils.recordFail()
-
-    utils.startTest(@"FIFO empty after consuming all 3")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after all consumed", false)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"First"), @"the first string", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"Second"), @"the second string", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"Third"), @"the third string", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after all three", false)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Fill to capacity (15 slots usable)
     ' ----------------------------------
     utils.startTestGroup(@"Fill to capacity (15 usable slots)")
 
-    utils.startTest(@"Fill 15 slots without blocking")
+    utils.startTest(@"15 puts fill the FIFO, a 16th is refused after its bounded wait, and the 15 drain in order")
+    utils.setCheckCountPerTest(24)
+    utils.evaluateSubValue(fifo.NUM_SLOTS, @"the object's slot count is the documented 16", DOC_SLOTS)
     fifo.init()
-    repeat idx from 1 to 15
-        fifo.put(@"slot")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() when full", true)
+    repeat idx from 1 to CAPACITY - 1
+        fifo.put(slotName(idx))
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() with one slot still free", false)
+    fifo.put(slotName(CAPACITY))
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() with 15 strings held", true)
+    t0 := getct()
+    bOk := fifo.putWithin(@"Sixteenth", bound)
+    elapsed := getct() - t0
+    utils.evaluateSubBool(bOk, @"putWithin() on a full FIFO", false)
+    utils.evaluateSubBool(elapsed +>= bound, @"putWithin() waited the whole bound before refusing", true)
+    utils.evaluateSubBool(elapsed +< bound * 10, @"putWithin() gave up within ten times the bound", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), slotName(1)), @"the first string put is the first out", true)
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() after one get", false)
+    repeat idx from 2 to CAPACITY
+        utils.evaluateSubBool(sameString(fifo.getOutput(), slotName(idx)), @"a string drained from the full FIFO is the one put in that place", true)
+    utils.evaluateSubValue(fifo.getOutput(), @"getOutput() after the 15 (the refused string was not put)", 0)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after the drain", false)
+    utils.showSubTestResults()
 
-    utils.startTest(@"Drain all 15 slots")
-    bOk := true
-    repeat idx from 1 to 15
-        pStr := fifo.getOutput()
-        if pStr == 0
-            bOk := false
-            quit
-    if bOk
-        utils.recordPass()
-    else
-        utils.recordFail()
+    utils.startTest(@"a slot a get freed takes the next put, and the strings then come out in order")
+    utils.setCheckCountPerTest(19)
+    fifo.init()
+    repeat idx from 1 to CAPACITY
+        fifo.put(slotName(idx))
+    fifo.getOutput()
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() after one get", false)
+    utils.evaluateSubBool(fifo.putWithin(@"Late", bound), @"putWithin() with a free slot", true)
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() after that put", true)
+    repeat idx from 2 to CAPACITY + 1
+        if idx <= CAPACITY
+            pExpect := slotName(idx)
+        else
+            pExpect := @"Late"
+        utils.evaluateSubBool(sameString(fifo.getOutput(), pExpect), @"the strings come out in the order put, the late one last", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after the drain", false)
+    utils.showSubTestResults()
 
-    utils.startTest(@"FIFO empty after draining")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after drain", false)
+    utils.startTest(@"putWithin() on a FIFO with room puts the string and returns TRUE")
+    utils.setCheckCountPerTest(2)
+    fifo.init()
+    utils.evaluateSubBool(fifo.putWithin(@"Now", bound), @"putWithin() on an empty FIFO", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"Now"), @"the string comes out", true)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Wrap-around
     ' ----------------------------------
     utils.startTestGroup(@"Wrap-around behavior")
 
-    utils.startTest(@"put/get cycles wrap head and tail past NUM_SLOTS")
+    utils.startTest(@"32 put/get cycles carry head and tail past the end of the slots, every string intact")
+    utils.setCheckCountPerTest(2)
     fifo.init()
     bOk := true
-    ' Do 32 put/get cycles -- head and tail both wrap past 16
     repeat idx from 1 to 32
-        bytemove(@resultBuf, @"Cycle", 5)
-        resultBuf[5] := 0
-        fifo.put(@resultBuf)
-        pStr := fifo.getOutput()
-        if pStr == 0
+        pExpect := slotName(1 + idx // CAPACITY)
+        fifo.put(pExpect)
+        if not sameString(fifo.getOutput(), pExpect)
             bOk := false
             quit
-        if not strcomp(pStr, @"Cycle")
+    utils.evaluateSubBool(bOk, @"every string put came out as put", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after the cycles", false)
+    utils.showSubTestResults()
+
+    utils.startTest(@"15 strings put from head 9 wrap past the end, isFull() holds at the wrapped position, and they drain in order")
+    utils.setCheckCountPerTest(20)
+    fifo.init()
+    repeat idx from 1 to 9
+        fifo.put(@"Advance")
+        fifo.getOutput()
+    repeat idx from 1 to CAPACITY - 1
+        fifo.put(slotName(idx))
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() with 14 strings held across the wrap", false)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() with 14 strings held and the head index below the tail index", true)
+    fifo.put(slotName(CAPACITY))
+    utils.evaluateSubBool(fifo.isFull(), @"isFull() with 15 strings held across the wrap", true)
+    bOk := true
+    repeat idx from 1 to CAPACITY
+        if not fifo.hasOutput()
             bOk := false
-            quit
-
-    if bOk
-        utils.recordPass()
-    else
-        utils.recordFail()
-
-    utils.startTest(@"FIFO empty after wrap-around cycles")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() after cycles", false)
+        utils.evaluateSubBool(sameString(fifo.getOutput(), slotName(idx)), @"a string drained across the wrap is the one put in that place", true)
+    utils.evaluateSubBool(bOk, @"hasOutput() was true before every get of the drain", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after the drain", false)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Truncation
     ' ----------------------------------
     utils.startTestGroup(@"String truncation at SLOT_SIZE")
 
-    utils.startTest(@"Long string truncated to SLOT_SIZE-1 chars")
-    fifo.init()
-    ' Fill resultBuf with 200 'A' characters
-    bytefill(@resultBuf, "A", 200)
-    resultBuf[200] := 0
+    utils.startTest(@"put() cuts a 200-character string to 127, writes only its own slot, and takes 127 whole and 128 cut to 127")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubValue(fifo.SLOT_SIZE, @"the object's slot size is the documented 128 bytes", DOC_SLOT_BYTES)
+    primeSlots()
+    textOf("A", 200)
     fifo.put(@resultBuf)
     pStr := fifo.getOutput()
-    if pStr
-        nLen := strsize(pStr)
-        utils.evaluateSingleValue(nLen, @"truncated length", SLOT_SIZE - 1)
-    else
-        debug("  ERROR: getOutput() returned null")
-        utils.recordFail()
+    utils.evaluateSubValue(strsize(pStr), @"the length of a 200-character string put", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr, "A", DOC_MAX_CHARS), @"the 127 characters kept are the first 127", true)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the next slot is untouched", true)
+    textOf("C", DOC_MAX_CHARS)
+    fifo.put(@resultBuf)
+    pStr := fifo.getOutput()
+    utils.evaluateSubValue(strsize(pStr), @"the length of a 127-character string put", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr, "C", DOC_MAX_CHARS), @"a 127-character string is kept whole", true)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after a 127-character string is untouched", true)
+    textOf("D", DOC_MAX_CHARS + 1)
+    fifo.put(@resultBuf)
+    pStr := fifo.getOutput()
+    utils.evaluateSubValue(strsize(pStr), @"the length of a 128-character string put", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr, "D", DOC_MAX_CHARS), @"a 128-character string is cut to its first 127", true)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after a 128-character string is untouched", true)
+    utils.showSubTestResults()
 
     ' ----------------------------------
-    ' TEST GROUP: putFmtN formatting
+    ' TEST GROUP: putFmtN argument forwarding
     ' ----------------------------------
-    utils.startTestGroup(@"putFmtN formatting helpers")
+    utils.startTestGroup(@"putFmtN argument forwarding")
 
-    utils.startTest(@"putFmt0 with plain string")
+    utils.startTest(@"putFmt0 puts its format string in the slot")
     fifo.init()
     fifo.putFmt0(@"No args here")
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt0 content", @"No args here")
-    else
-        utils.recordFail()
+    utils.evaluateStringMatch(fifo.getOutput(), @"putFmt0 content", @"No args here")
 
-    utils.startTest(@"putFmt1 with decimal arg")
+    utils.startTest(@"putFmt1 passes its argument")
     fifo.init()
     fifo.putFmt1(@"Value=%d", 42)
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt1 content", @"Value=42")
-    else
-        utils.recordFail()
+    utils.evaluateStringMatch(fifo.getOutput(), @"putFmt1 content", @"Value=42")
 
-    utils.startTest(@"putFmt2 with two args")
+    utils.startTest(@"putFmt2 passes its two arguments in order")
     fifo.init()
     fifo.putFmt2(@"A=%d B=%d", 10, 20)
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt2 content", @"A=10 B=20")
-    else
-        utils.recordFail()
+    utils.evaluateStringMatch(fifo.getOutput(), @"putFmt2 content", @"A=10 B=20")
 
-    utils.startTest(@"putFmt3 with three args")
+    utils.startTest(@"putFmt3 passes its three arguments in order")
     fifo.init()
     fifo.putFmt3(@"X=%d Y=%d Z=%d", 1, 2, 3)
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt3 content", @"X=1 Y=2 Z=3")
-    else
-        utils.recordFail()
+    utils.evaluateStringMatch(fifo.getOutput(), @"putFmt3 content", @"X=1 Y=2 Z=3")
 
-    utils.startTest(@"putFmt1 with hex arg")
+    utils.startTest(@"putFmt1 passes a string pointer argument on")
     fifo.init()
-    fifo.putFmt1(@"Hex=$%x", $DEAD)
-    pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt1 hex content", @"Hex=$DEAD")
-    else
-        utils.recordFail()
+    fifo.putFmt1(@"Name=%s", @"slot01")
+    utils.evaluateStringMatch(fifo.getOutput(), @"putFmt1 %s content", @"Name=slot01")
 
-    utils.startTest(@"putFmt1 with string arg")
-    fifo.init()
-    fifo.putFmt1(@"Name=%s", @"TestFile.txt")
+    utils.startTest(@"putFmt0 to putFmt3 cut a result longer than the slot to 127 and write only their own slot")
+    utils.setCheckCountPerTest(8)
+    primeSlots()
+    textOf("A", 200)
+    fifo.putFmt0(@resultBuf)
     pStr := fifo.getOutput()
-    if pStr
-        utils.evaluateStringMatch(pStr, @"putFmt1 string content", @"Name=TestFile.txt")
-    else
-        utils.recordFail()
+    utils.evaluateSubValue(strsize(pStr), @"putFmt0 length of a 200-character format", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after putFmt0's is untouched", true)
+    fifo.putFmt1(@"%s", @resultBuf)
+    pStr := fifo.getOutput()
+    utils.evaluateSubValue(strsize(pStr), @"putFmt1 length of a 200-character result", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after putFmt1's is untouched", true)
+    fifo.putFmt2(@"%s%s", @resultBuf, @resultBuf)
+    pStr := fifo.getOutput()
+    utils.evaluateSubValue(strsize(pStr), @"putFmt2 length of a 400-character result", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after putFmt2's is untouched", true)
+    fifo.putFmt3(@"%s%s%s", @resultBuf, @resultBuf, @resultBuf)
+    pStr := fifo.getOutput()
+    utils.evaluateSubValue(strsize(pStr), @"putFmt3 length of a 600-character result", DOC_MAX_CHARS)
+    utils.evaluateSubBool(allBytes(pStr + DOC_SLOT_BYTES, "B", DOC_MAX_CHARS), @"the slot after putFmt3's is untouched", true)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Interleaved put/get
     ' ----------------------------------
     utils.startTestGroup(@"Interleaved put/get patterns")
 
-    utils.startTest(@"Alternating: put 2, get 1, put 2, get 3")
+    utils.startTest(@"put 2, get 1, put 2, get 3 returns the strings in the order put, and the FIFO is then empty")
+    utils.setCheckCountPerTest(5)
     fifo.init()
     fifo.put(@"A")
     fifo.put(@"B")
-    pStr := fifo.getOutput()    ' get "A"
-    bOk := true
-    if pStr
-        if not strcomp(pStr, @"A")
-            bOk := false
-    else
-        bOk := false
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"A"), @"first get", true)
     fifo.put(@"C")
     fifo.put(@"D")
-    ' should have B, C, D in FIFO
-    pStr := fifo.getOutput()
-    if pStr
-        if not strcomp(pStr, @"B")
-            bOk := false
-    else
-        bOk := false
-    pStr := fifo.getOutput()
-    if pStr
-        if not strcomp(pStr, @"C")
-            bOk := false
-    else
-        bOk := false
-    pStr := fifo.getOutput()
-    if pStr
-        if not strcomp(pStr, @"D")
-            bOk := false
-    else
-        bOk := false
-
-    if bOk
-        utils.recordPass()
-    else
-        utils.recordFail()
-
-    utils.startTest(@"FIFO empty after interleaved test")
-    utils.evaluateBool(fifo.hasOutput(), @"hasOutput() is FALSE: the FIFO holds nothing", false)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"B"), @"second get", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"C"), @"third get", true)
+    utils.evaluateSubBool(sameString(fifo.getOutput(), @"D"), @"fourth get", true)
+    utils.evaluateSubBool(fifo.hasOutput(), @"hasOutput() after all four", false)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' Done

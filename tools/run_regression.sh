@@ -51,15 +51,16 @@
 #                          (an "#ifndef RT_FLAGS_FROM_BUILD" line); the rest are listed as owed.
 #                          A set carries the flags its feature suites need beyond the named one, and the
 #                          flag lists in the option parse say why. Feature suites and flags per set:
-#                            async       async                    ASYNC DEBUG RAW TEST_HOOKS
+#                            async       async, error_handling    ASYNC DEBUG RAW TEST_HOOKS
 #                            defrag      defrag                   DEFRAG RAW DEBUG
 #                            raw         raw_sector               RAW DEBUG SPEED REGISTERS TEST_HOOKS INSTRUMENT
 #                            registers   register                 REGISTERS RAW
 #                            speed       speed, v180_contract     SPEED REGISTERS RAW
 #                            debug       error_handling           DEBUG
 #                            test_hooks  test_hooks               TEST_HOOKS RAW REGISTERS DEBUG
-#                            all         v180_contract, volume, directory, mount, crc_validation,
-#                                        multiblock, recovery, error_injection, cogcwd, stress
+#                            all         v180_contract, volume, directory, mount, mount_interaction,
+#                                        crc_validation, multiblock, recovery, error_injection, cogcwd,
+#                                        stress
 #                                                                 ALL TEST_HOOKS
 #                            core, health, instrument, demo   the smoke suite only (health has no suite
 #                                        of its own: mount and crc_validation need the raw, debug, speed
@@ -494,7 +495,7 @@ while [[ $# -gt 0 ]]; do
             echo "                     the -D flags of the set (a user build, without STACK_CHECK):"
             echo "                       core         no flag"
             echo "                       health debug  that flag alone (debug: error_handling too)"
-            echo "                       async        ASYNC + DEBUG + RAW + TEST_HOOKS (async suite)"
+            echo "                       async        ASYNC + DEBUG + RAW + TEST_HOOKS (async, error_handling suites)"
             echo "                       defrag       DEFRAG + RAW + DEBUG (defrag suite)"
             echo "                       raw          RAW + DEBUG + SPEED + REGISTERS + TEST_HOOKS + INSTRUMENT (raw_sector suite)"
             echo "                       registers    REGISTERS + RAW (register suite)"
@@ -502,8 +503,8 @@ while [[ $# -gt 0 ]]; do
             echo "                       instrument   INSTRUMENT (implies DEBUG and HEALTH)"
             echo "                       test_hooks   TEST_HOOKS + RAW + REGISTERS + DEBUG (test_hooks suite)"
             echo "                       all          ALL + TEST_HOOKS (v180_contract, volume, directory, mount,"
-            echo "                                    crc_validation, multiblock, recovery, error_injection,"
-            echo "                                    cogcwd, stress)"
+            echo "                                    mount_interaction, crc_validation, multiblock, recovery,"
+            echo "                                    error_injection, cogcwd, stress)"
             echo "                       demo         ASYNC + RAW + REGISTERS + DEFRAG + HEALTH, the demo shell's set"
             echo "                     Does not combine with --user-build, --max-open-files, --debug-channels,"
             echo "                     --layer or --only."
@@ -702,7 +703,8 @@ if [[ -n "$FLAGS_SET" ]]; then
         #               the test hooks that force its CMD13 answers and data responses, and the instrument getters
         #   registers   register reads start the card with initCardOnly(), which is RAW
         #   speed       its high-speed write and read-back go through raw sector calls
-        #   debug       error_handling needs DEBUG alone
+        #   debug       error_handling builds with DEBUG alone; the async set runs it too, the one
+        #               build that holds its isComplete() check
         #   test_hooks  the hook suite plants and reads sectors raw, reads the SCR and uses debug getters
         #   all         ALL does not include TEST_HOOKS; the suites in it use the hooks to build their fixtures
         async)       FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_DEBUG SD_INCLUDE_RAW SD_INCLUDE_TEST_HOOKS" ;;
@@ -870,9 +872,20 @@ REFORMAT_AFTER=(
 #   format       — formats the card, and writes raw sectors inside the partition
 #   fsck         — plants damaged boot sectors, FATs and directories
 #   fatchain     — writes sector images raw inside the volume
-#   defrag       — writes FAT1, FAT2 and directory sectors raw
+#   defrag       — writes FAT1, FAT2 and directory sectors raw, fills each compaction's free destination
+#                  run with a poison pattern raw, and writes FAT[1] back after the last unmount
 #   multihandle  — writes FSInfo, FAT1 and FAT2 raw and erases an erase block
-#   guard_limb   — zeroes a directory entry's cluster fields raw
+#   guard_limb   — zeroes a directory entry's cluster fields raw, writes the VBR and the floor sector
+#                  before it back raw with their own bytes, puts back the boot sector, its backup and
+#                  the gap and mirror sectors when a refusal failed, and writes FAT[1] of both FATs and
+#                  FSInfo back after the last unmount
+#   seek         — plants one FAT1 cell and one directory entry's size field raw and puts each back,
+#                  plants FAT[1] clean in both FATs before each session and writes it back as found
+#                  after the last unmount, and marks a leftover entry deleted raw
+#   coherence    — rewrites a root entry's sector raw with the entry renamed, behind the file layer's
+#                  back (in the two-block cases with the sector after it, or the sector before it,
+#                  written back unchanged)
+#   recovery     — writes FAT[1] back in both FATs raw after the last unmount (restoreFat1())
 #   file_ops     — writes sector images raw inside the volume
 #   directory    — fills directory clusters raw, patches a directory entry and FAT cells raw,
 #                  and FAT[1] and FSInfo's next-free hint after the unmount
@@ -881,9 +894,11 @@ REFORMAT_AFTER=(
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
 #                  and erases an erase block
 #   file_write   — patches a directory entry and a FAT1 cell raw, and FAT[1] after the unmount
-#   write_read_seek — plants a FAT1 cell raw and writes sector images back, and FAT[1] after the unmount
-#   mount_interaction — plants FSInfo and FAT[1] raw, moves the root directory off cluster 2 and puts it
-#                  back, and writes FAT[1] and FSInfo back after the unmount
+#   mount_interaction — moves the root directory off cluster 2 and puts it back: patches the boot sector
+#                  and its backup, patches the FAT cells of the moved root and of cluster 2, and copies
+#                  the root; writes FAT[1] and FSInfo back after the unmount
+#   read_write   — plants a FAT1 cell and a directory entry raw, and FAT[1] clean in both FATs, and
+#                  writes FAT[1] back after the last unmount
 PLANTS_DAMAGE=(
     "SD_RT_mount_tests"
     "SD_RT_format_tests"
@@ -892,14 +907,17 @@ PLANTS_DAMAGE=(
     "SD_RT_defrag_tests"
     "SD_RT_multihandle_tests"
     "SD_RT_guard_limb_tests"
+    "SD_RT_seek_tests"
+    "SD_RT_coherence_tests"
+    "SD_RT_recovery_tests"
     "SD_RT_file_ops_tests"
     "SD_RT_directory_tests"
     "SD_RT_dirhandle_tests"
     "SD_RT_volume_tests"
     "SD_RT_test_hooks_tests"
     "SD_RT_file_write_tests"
-    "SD_RT_write_read_seek_tests"
     "SD_RT_mount_interaction_tests"
+    "SD_RT_read_write_tests"
 )
 
 REFORMAT_COUNT=0
@@ -1500,21 +1518,32 @@ SUITES+=(
     # the FAT, and the wedge tests now add ~4 s of programming time: about 200 s, and 600 s is
     # 3x that
     "SD_RT_error_injection_tests.spin2:600"
+    # The tier-2 recovery suite, estimated. The last survey run measured 8 s on the 8 GB, before it
+    # took a whole-FAT freeSpaceExact() in the disk-full test (about 10 to 14 s on a 64 GB card) and
+    # the raw FAT compares over at most DF_CAP_MAX clusters (at most 3,072 raw reads, about 4 s).
+    # Seven tests, two remounts, one exhaustive read failure: about 30 s; 120 s is four times that.
     "SD_RT_recovery_tests.spin2:120"
-    # The tier-2 mount-interaction suite, estimated, not yet measured. About 12 mounts and
-    # unmounts at up to 1.5 s each: 20 s. The exhausted SPI-ceiling probe walks the half-period
-    # ladder to its bottom and is slow: 30 s. The FSInfo cases and the root move each count the
-    # free space with a whole-FAT scan (four to six scans: 60-80 s measured on the 8 GB and 64 GB
-    # cards for four) and the root move copies a cluster and restores it: 20 s. About 150 s in
-    # all; 360 s is twice that.
-    "SD_RT_mount_interaction_tests.spin2:360"
+    # The tier-2 mount-interaction suite, estimated. The last survey run measured 55 s on the 8 GB
+    # with ten tests; four have since left it (the SPI-ceiling probe, the FSInfo cases). About ten
+    # mounts, six unmounts and a few raw-mode inits at up to 1.5 s each: 25 s. Four whole-FAT reads (freeSpaceExact() around
+    # the double mount, a raw count of the free cells before the root move, and freeSpaceExact()
+    # after the move and after the restore, each about 15 s on a 64 GB card): 60 s. The root move
+    # copies a cluster and restores it: 5 s. The raw checks of the handle and directory tests: 5 s.
+    # About 95 s; 240 s is about 2.5 times that.
+    "SD_RT_mount_interaction_tests.spin2:240"
     # Fault injection against the three chain-safety guards, each provoked through its
     # real code path with a paired disarmed control. Layer 4 because a guard that does
     # not fire is an error-contract failure, and every suite below would then be running
     # against chain handling that is not actually protected.
-    # Budget: the whole suite is 1.19 s of test time on silicon,
-    # of which guard 3's 100_001-iteration cap walk is 962 ms. 120 s is ~100x headroom.
-    "SD_RT_guard_limb_tests.spin2:120"
+    # Budget: the last survey run measured 39 s on the 8 GB. Guard 3's cap walk makes one hop
+    # per cluster of the volume (about 1.9 M on the 8 GB, near 10 us a hop: about 19 s; the suite
+    # prints the measured time), and six whole-FAT reads (freeSpaceExact() and a raw count of the
+    # free cells at the start, freeSpaceExact() before each of guards 1fs, 2 and 3, and a raw count
+    # at the end) take about 60 s on a 64 GB card. The measured 39 s already held two of those reads
+    # and the rest of the suite, so about 39 + 19 + 40 = 100 s; 240 s is 2.4 times that. A volume
+    # of much smaller clusters (4 KB on 64 GB, about 16 M clusters) would need about 160 s for the
+    # walk alone and does not fit: the bench cards are formatted at the formatter's default.
+    "SD_RT_guard_limb_tests.spin2:240"
 )
 
 # Layer 5: Basic file I/O
@@ -1593,13 +1622,14 @@ SUITES+=(
     # oracle's self-check, one session of its own and the clean-up: 20 s. About 60 s at 128
     # sectors per cluster; 240 s is four times that.
     "SD_RT_seek_tests.spin2:240"
-    # The tier-2 write, read and seek suite, estimated, not yet measured. No whole-FAT scan. One
-    # three-cluster file built and overwritten in place and read back (at 128 sectors per cluster
-    # about 400 sector writes and 400 reads), a two-cluster file for four planted-link cases, each
-    # of about 14 raw reads and writes plus its restore, the geometry and FAT[1] read and put
-    # back, and a 600-byte dirty-seek test: about 30 s at 128 sectors per cluster; 120 s is four
-    # times that.
-    "SD_RT_write_read_seek_tests.spin2:120"
+    # The tier-2 write, read and seek suite, estimated. The last survey run measured 24 s on the
+    # 8 GB, before the suite grew to ten tests. No raw write. Two raw whole-FAT counts by the
+    # oracle (the free count before the fixtures and after the deletes, about 14 s each on a
+    # 64 GB card), and freeSpace() scans only when the count is unknown. One three-cluster file
+    # overwritten in place with every sector read back raw (at 128 sectors per cluster about 400
+    # sector writes and 1,200 reads), four interleaved files of a few clusters, the refused-write
+    # file and the two-step dirty-seek test: about 30 s. About 60 s in all; 240 s is four times that.
+    "SD_RT_write_read_seek_tests.spin2:240"
     # The volume silo, estimated, not yet measured. Four whole-FAT freeSpace() scans and one raw
     # read of every FAT1 sector: four such scans and a FAT read were measured at 60-80 s on the
     # 8 GB and 64 GB cards, so 80 s. About 40 mount cycles, each an unmount, an initCardOnly() and a
@@ -1623,15 +1653,17 @@ SUITES+=(
     # cluster 4 GiB up: about 5 s), and the limited-allocator test scans the clusters below its
     # growth once for free ones (about 10 us a cluster) and marks up to 256 of them: about 5 s more.
     "SD_RT_directory_tests.spin2:300"
-    # The directory-listing silo, estimated, not yet measured. No whole-FAT scan. About 40 tests,
+    # The directory-listing silo, estimated, not yet measured. Three whole-FAT reads: the driver's
+    # scan at the start and at the clean-up, and the oracle's raw count at the clean-up, each about
+    # 10 to 14 s on a 64 GB card. About 40 tests,
     # each a sync() and a CRC snapshot of FSInfo, the FATs' first sectors, the root and one or two
     # directories read twice: at 64 sectors per cluster about 400 raw reads each, 16,000 in all.
     # Eight plants of a directory cluster filled and put back raw (about 200 transfers each), the
     # two-cluster DHPLANT planted and put back, and readDirectory() walking each directory from its
     # start for every index: 4,000. The cycle walks 2 MiB of directory sectors twice, about 8,200
     # reads; the suite prints its time. The oracle's self-check and the fixtures: 20 s. About 60 s
-    # at 64 sectors per cluster, twice that at 128; 300 s is 2.5 times the larger.
-    "SD_RT_dirhandle_tests.spin2:300"
+    # at 64 sectors per cluster, twice that at 128, and the three FAT reads 42 s: 162 s; 360 s is 2.2 times that.
+    "SD_RT_dirhandle_tests.spin2:360"
 )
 
 # Layer 8: Inter-cog
@@ -1643,8 +1675,9 @@ SUITES+=(
     # timeouts are for 320 MHz (one counter wrap 2^32 / 320 MHz = 13.42 s, a hold or scan of "one wrap and 4 s" is 17 s) and a
     # --clock below it stretches them. The file tests and the 5 s advance: 15 s. The per-reading check: the settle and the 2-wrap
     # precondition, counted from reset, at most 2 x 13.42 = 27 s, then two wraps of 14 s = 28 s: 55 s. The hold: 17 + 3 + 3 = 23 s.
-    # The FAT scan: 17 s + up to 10 s overshoot on a 64 GB card + 3 + 3 = 33 s. Sum 15 + 55 + 23 + 33 = 126 s; three times is 378 s.
-    "SD_RT_timestamp_tests.spin2:380"
+    # The FAT scan: 17 s + up to 10 s overshoot on a 64 GB card + 3 + 3 = 33 s. The starting point's whole-FAT scan: 14 s.
+    # Sum 15 + 55 + 23 + 33 + 14 = 140 s; three times is 420 s.
+    "SD_RT_timestamp_tests.spin2:420"
     # The clock suite, estimated, not re-measured since it took the date-request tests. At 320 MHz (wrap 13.42 s):
     # calendar, session and round-trip tests 50 s. Date requests behind holds, on a settled clock (settle <= 15.4 s): refused
     # getDate() 1 s, getDate() behind a 17 s hold 18 s, setDate() behind holds of 3.3 s, 18.4 s and 2 x 13.42 + 5 = 31.8 s, wrap-phase
@@ -1657,29 +1690,35 @@ SUITES+=(
     "SD_RT_clock_start_tests.spin2:1062"
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
-    "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, about 30 tests that stop and restart the worker
+    "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, 24 tests that stop and restart the worker
     # The high-speed integrity suite, estimated, not yet measured: at most 3 min with the reformat and the
     # audit around it at the slowest clock it runs at (200 MHz; DOCs/Analysis/HS-INTEGRITY-AND-PADMAP-DESIGN-2026-11-20.md
     # section 7), so 540 s is three times that. Built with the flags it names itself (SPEED, REGISTERS, RAW, ASYNC,
     # HEALTH); it honors -D RT_USER_BUILD and the clock symbols, takes no MAX_OPEN_FILES override (pool arms leave it out)
     # and is in no --flags set.
     "SD_RT_hs_integrity_tests.spin2:540"
-    "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
+    # The defrag silo, estimated. The last survey run measured 212 s on the 8 GB with 28 tests and
+    # about 13 whole-FAT scans. The suite now has 41 tests and one whole-FAT freeSpaceExact() scan
+    # (about 14 s on a 64 GB card); the free counts are read raw over the FAT sectors that hold each
+    # test's chains. About 4,000 raw sector reads for the pattern checks, nine fixtures of up to 256
+    # sector writes, nine poison fills, three compactions with copy and verify, and the free-run
+    # searches over the whole FAT: about 115 to 155 s. 600 s is about four times that.
+    "SD_RT_defrag_tests.spin2:600"
 )
 
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
 # --include-format. Format: 420 s. 76 s was measured on the 64 GB card for the suite's three
 # whole-card formats (about 25 s each); the suite now makes three more, so six at that rate are
 # 152 s, before the wider poison pass, which is not measured. 420 s is 2.8 times the 152 s.
-# fsck: 540 s, about 95 s expected and a worst
-# case of about 332 s with every full audit or fsck pass at its 20 s limit (the suite has grown
-# past the 232 s its earlier arithmetic gave, which is in SD_RT_fsck_tests.spin2 beside
-# AUDIT_LIMIT_MS); 540 is that worst case with 60% margin. The timeouts are multiplied by
+# fsck: 900 s. The last survey run measured 119 s on the 8 GB with 32 tests; the suite now has
+# 48, about 274 s expected and a worst case of about 778 s with every full audit or fsck pass at
+# its 20 s limit (the arithmetic is in SD_RT_fsck_tests.spin2 beside AUDIT_LIMIT_MS); 900 is
+# that worst case with 16% margin. The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_format_tests.spin2:420")
-    SUITES+=("SD_RT_fsck_tests.spin2:540")
+    SUITES+=("SD_RT_fsck_tests.spin2:900")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -1794,7 +1833,7 @@ ARM_OWED=()
 #   in one flow, so they run in the 'all' set; the HEALTH-only build is shown by the smoke suite.
 _flag_set_suites() {   # _flag_set_suites <set>
     case "$1" in
-        async)       echo "async" ;;
+        async)       echo "async,error_handling" ;;
         defrag)      echo "defrag" ;;
         raw)         echo "raw_sector" ;;
         registers)   echo "register" ;;

@@ -254,6 +254,8 @@ VAR
   ' Statistics / results
   LONG    v_passCount
   LONG    v_failCount
+  LONG    v_failRepaired        ' failed structural checks whose cause pass 1 repaired (not counted as errors)
+  LONG    rootCheckFree         ' TRUE when auditRootCluster() failed its check on a free root cell, the cause pass 1 repairs
   LONG    v_repairCount
   LONG    v_errorCount
   LONG    v_unsupportedCount    ' legal volume features this driver and tool refuse (not damage, not counted in v_errorCount)
@@ -613,6 +615,8 @@ PRI resetRun()
     v_totalFragments := 0
     v_passCount := 0
     v_failCount := 0
+    v_failRepaired := 0
+    rootCheckFree := false
     scanDepth := 0
     scanIncomplete := false
     stopNoted := false
@@ -698,9 +702,10 @@ PRI runFsck(cardSectors) | vbrErrors
 
     ' A failed structural check is damage. Each damage check counts its own error, so this
     ' is the backstop that makes the verdict structural: a run with a failed check and no
-    ' error counted cannot end CLEAN, whatever was repaired beside it. It runs before the
-    ' volume is marked clean, so the error it counts also leaves FAT[1]'s state bits as found.
-    if v_failCount > 0 and v_errorCount == 0
+    ' error counted cannot end CLEAN, whatever was repaired beside it. A check whose cause
+    ' pass 1 repaired (a free root cell) is not counted. It runs before the volume is marked
+    ' clean, so the error it counts also leaves FAT[1]'s state bits as found.
+    if v_failCount > v_failRepaired and v_errorCount == 0
         fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
         v_errorCount++
 
@@ -1460,7 +1465,9 @@ PRI auditRootCluster() | rootCell
 ' marked bad puts the root in a cluster that cannot hold data. Neither can be repaired here,
 ' so each is also counted as an error. A cell that reads free is repaired by pass 1, and a
 ' link that names no cluster of the volume is judged by pass 2's chain check, so those fail
-' this check without being counted as errors twice.
+' this check without being counted as errors twice. A check that failed on a free cell sets
+' rootCheckFree, which is what lets pass 1 count its repair against the failed check
+' (v_failRepaired).
 '
 ' The cell's FAT sector is read into buf2, never through the FAT cache: pass 1 rewrites FAT
 ' sector 0 from buf, and a cached copy taken here would later be flushed back over that
@@ -1477,13 +1484,15 @@ PRI auditRootCluster() | rootCell
     else
         rootCell := LONG[@buf2 + (rootCluster & CLUSTER_OFFSET_MASK) * 4] & sd.FAT32_ENTRY_MASK
         auditRunTest(@nameRootTest, rootCell +>= sd.FAT32_EOC_MIN or (rootCell +>= sd.ROOT_CLUSTER and rootCell +< totalClusters + 2))
+        if rootCell == FAT_FREE
+            rootCheckFree := true                                               '  pass 1 repairs this cause
         if rootCell == FAT_BAD
             fifo.putFmt1(@"  ERROR: root cluster %u is marked bad in the FAT", rootCluster)
             v_errorCount++
     fifo.putFmt1(@"    Root cluster: %u", rootCluster)
 
 
-PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bRootRead, pRootCell, rootCell
+PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bRootRead, pRootCell, rootCell, bRootFixed
 ' Check and repair structural elements.
 ' Compares FAT1 with FAT2, then verifies the backup boot record (where BPB_BkBootSec says),
 ' the FSInfo signatures (the sector BPB_FSInfo names), FAT[0], FAT[1], and the FAT cell of the
@@ -1509,6 +1518,7 @@ PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bR
 ' @local bRootRead - TRUE when buf holds that sector
 ' @local pRootCell - Address of the root cluster's cell in buf
 ' @local rootCell - The root cluster's cell, reserved bits masked off
+' @local bRootFixed - TRUE when a free root cell's repair was written (or suppressed under dryRun)
 
     fifo.put(@"--- Pass 1: Structural Integrity ---")
     startRepairs := v_repairCount
@@ -1667,7 +1677,10 @@ PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bR
                 if dryRun
                     overlaySet(rootCluster, sd.FAT32_EOC_MARK)
                 LONG[pRootCell] := sd.FAT32_EOC_MARK | (LONG[pRootCell] & $F0000000)
-                fifo.putFmt2(@"  %s: root cluster %u marked free", repaired(writeFatPair(rootSector - fat1Start, @buf)), rootCluster)
+                bRootFixed := writeFatPair(rootSector - fat1Start, @buf)
+                if bRootFixed and rootCheckFree
+                    v_failRepaired++                                            '  the root check auditRootCluster() failed on this free cell
+                fifo.putFmt2(@"  %s: root cluster %u marked free", repaired(bRootFixed), rootCluster)
             elseif rootCell == FAT_BAD
                 fifo.putFmt1(@"  [--] Root cluster %u FAT cell is the bad-cluster mark (an error, reported above)", rootCluster)
             elseif rootCell +>= sd.FAT32_EOC_MIN or (rootCell +>= sd.ROOT_CLUSTER and rootCell +< totalClusters + 2)

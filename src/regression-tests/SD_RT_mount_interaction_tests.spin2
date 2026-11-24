@@ -12,25 +12,31 @@
 ''
 '' =================================================================================================
 ''
-'' Each test asserts an interaction between the card init and mount(): something the init leaves
-'' behind that mount() then reads, or a mount made while a session is open.
+'' Each test asserts an interaction between mount() or the card init and another API group: a
+'' high-speed attempt followed by an unmount and a mount, a mount made while a session is open, or
+'' a mount of a volume whose root is away from cluster 2.
 ''
 '' Tests:
-''   - An exhausted SPI-ceiling probe leaves no rejected bytes cached for mount()
-''   - After a high-speed attempt, unmount() and mount() leave high speed off and the card usable
-''     (the unmount's own return to default speed is a test of SD_RT_mount_tests)
-''   - A double mount keeps an open file handle, and keeps the working directory
-''   - FSInfo trust across a session: a count above the volume's clusters and a bad trail
-''     signature are unknown and left alone; a count the session takes out of range is written
-''     as unknown
-''   - A root directory away from cluster 2 serves listing, file and directory operations, and
-''     the card is restored afterwards
+''   - After a high-speed attempt, unmount() and mount() leave high speed off, the SPI clock where
+''     it was, and the card usable (the unmount's own return to default speed is a test of
+''     SD_RT_mount_tests)
+''   - A double mount keeps an open file handle, sends the card nothing and keeps the free count,
+''     and keeps the working directory; each outcome is read raw from the card as well as through
+''     the driver
+''   - A root directory away from cluster 2 serves listing, file and directory operations, each
+''     entry it holds is read raw along the moved root's whole cluster chain, a delete in it
+''     removes the entry, and the card is restored afterwards
 ''
 '' The card's identity is read raw from its CID at the start, and the card table (isp_rt_cards)
-'' says what each card-dependent test expects; for a card it holds no answer for, that test is
-'' NOT RUN. Several of these write through the file layer, or raw while mounted, so the unmount
-'' that follows writes FAT[1]'s volume bits. The suite puts FAT[1] of both FATs and the FSInfo
-'' sector back at its end, as the mount suite does with saveFound() and restoreFound().
+'' says what each card-dependent test expects. The high-speed test judges the attempt's answer
+'' against the table when the table holds one, and otherwise runs its other checks without it.
+'' Several of these write through the file layer, or raw while mounted, so the unmount
+'' that follows writes FAT[1]'s volume bits and the FSInfo count. The suite puts FAT[1] of both
+'' FATs and the FSInfo sector back at its end, as the mount suite does with saveFound() and
+'' restoreFound(). The root-move case leaves the deleted marker file's entry in the root
+'' directory as an $E5 slot. The entries of the file and directory made after the move are in a
+'' copy of the root's first cluster left in the cluster it was moved to, which is free again once
+'' its FAT cells are put back.
 ''
 '' =================================================================================================
 
@@ -54,6 +60,7 @@ CON
 #else
      _CLKFREQ        = 320_000_000
 #endif
+     DEBUG_BAUD      = 2_000_000
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -90,10 +97,6 @@ CON
      BUFFER_SIZE              = 512
      CID_BYTES                = 16
 
-     ' FSInfo plant values: any the driver accepts as a known count
-     PLANTED_FREE_COUNT       = 1_000
-     FSI_CLUSTERS_PAST_VOLUME = 5                       ' how far above the volume's cluster count the planted FSInfo free count sits
-
      ' Boot-sector and FSInfo field offsets (FAT32 BPB, little-endian)
      BPB_SEC_PER_CLUS_OFFSET  = $0D
      BPB_RESERVED_OFFSET      = $0E
@@ -105,8 +108,6 @@ CON
      BS_BOOT_SIG_OFFSET       = $42
      BS_BOOT_SIG_VALUE        = $29
      BS_VOL_LABEL_OFFSET      = $47
-     FSI_FREE_COUNT_OFFSET    = 488
-     FSI_TRAIL_SIG_OFFSET     = 508
 
      ' Root-move case: FAT values and limits
      FAT_BAD_CLUSTER_MARK     = $0FFF_FFF7
@@ -114,23 +115,23 @@ CON
      RELOC_SCAN_CELLS         = 8_192
      RELOC_CLUSTERS_TAKEN     = 3                       ' clusters in use after the move that were free before it: the moved root, a new file, a new directory
 
-' SD_INCLUDE_ALL does not imply TEST_HOOKS -- these tests force the init probes, so they ask
-' for the hooks by name.
+' SD_INCLUDE_ALL brings in the debug getters (getRxCallCount()) and the raw tier. The suite uses
+' no test hook.
 #ifdef __SPINTOOLS__
+#ifndef RT_FLAGS_FROM_BUILD
 #define SD_INCLUDE_ALL
-#define SD_INCLUDE_TEST_HOOKS
+#endif
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
+#ifndef RT_FLAGS_FROM_BUILD
 #define SD_INCLUDE_ALL
-#define SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_ALL
-#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
-#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -165,12 +166,14 @@ bkSaveBuffer    BYTE    0[512]
 bkSaveBuffer_guard BYTE 0[16]
 rootSaveBuffer  BYTE    0[512]
 rootSaveBuffer_guard BYTE 0[16]
-expectedLabel   BYTE    0[12]
+entryBuf        BYTE    0[32]                           ' one directory entry, read raw
 
 dmHandleFile    BYTE    "DMHFILE.TXT", 0                ' double-mount handle case
-fsiCycleFile    BYTE    "FSICYC.TXT", 0                 ' FSInfo cases: a file made so the cached free count moves
-fsiCycleText    BYTE    "FSInfo group file", 0
+dmHandleName83  BYTE    "DMHFILE TXT"                   ' the same name as its directory entry holds it
+dmtDirName83    BYTE    "DMTDIR     "                   ' the working-directory case's directory, as its entry holds the name
+dmtFileName83   BYTE    "DMTFILE TXT"                   ' its file, as its entry holds the name
 relocMarkFile   BYTE    "ROOTMRK.TXT", 0                ' made in the root before the move; must be found after it
+relocMarkName83 BYTE    "ROOTMRK TXT"                   ' the same name as its directory entry holds it
 relocMarkText   BYTE    "made before the root moved", 0
 relocNewFile    BYTE    "RELOCF.TXT", 0                 ' made in the root after the move
 relocNewName83  BYTE    "RELOCF  TXT"                   ' the same name as its directory entry holds it
@@ -208,34 +211,32 @@ CON { suite declaration }
   ' EXPECT_TESTS is every test the suite opens, the NOT RUN one included. EXPECT_FIXED_CHECKS is
   ' the sub-checks of the tests not in cardDependentTests.
   '
-  '   1  exhausted SPI-ceiling probe (3)
-  '   2  after a high-speed attempt, unmount() and mount() (4; card-dependent)
-  '   3  double mount keeps the open handle (5)
-  '   4  double mount keeps the working directory (5)
-  '   5  FSInfo count above the volume's clusters (7)
-  '   6  FSInfo with a bad trail signature (7)
-  '   7  a count taken out of range is written as unknown (7)
-  '   8  a root directory away from cluster 2 (13)
-  '   9  the card restored after the root move (6)
-  '   10 unmount() and stop() (2)
+  '   1  after a high-speed attempt, unmount() and mount() (6 when the card table holds a
+  '      high-speed answer for the card, 5 when it does not; card-dependent)
+  '   2  double mount keeps the open handle (8)
+  '   3  double mount keeps the working directory (7)
+  '   4  a root directory away from cluster 2 (14)
+  '   5  the card restored after the root move (7)
+  '   6  unmount() and stop() (2)
   '
+  ' The fixed checks are 8 + 7 + 14 + 7 + 2 = 38 (test 1 is the card-dependent one).
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript of a run on a card that runs everything.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' every test of the suite scores by a sub-check record, so there is no assertion and no bare
   ' recordPass() or recordFail() call.
-  EXPECT_TESTS         = 10
-  EXPECT_FIXED_CHECKS  = 55
+  EXPECT_TESTS         = 6
+  EXPECT_FIXED_CHECKS  = 38
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
-' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
-' its own declared check count when it runs:
-'   2   After a high-speed attempt, unmount() and mount() leave high speed off (the card table holds an answer for the card): NOT RUN waits on high-speed
+' The tests whose run depends on the card, by number. Each is held to its own declared check
+' count when it runs:
+'   1   After a high-speed attempt, unmount() and mount() leave high speed off: 6 checks when the card table holds a high-speed answer for the card, 5 when it holds none
                 ALIGNL
-cardDependentTests LONG 2 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 0
 
 CON { suite cog }
 
@@ -264,7 +265,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
-    utils.declareListedChecks(2, 4, 4, 0, 0)               ' the high-speed unmount test: 4 sub-checks (the precondition, the remount, the HS flag, the round trip), no single score
+    utils.declareListedChecks(1, 5, 6, 0, 0)               ' the high-speed unmount test: 5 sub-checks (the unmount, the remount, the HS flag, the SPI clock, the round trip), and a sixth, the attempt's answer against the card table, when the table holds one; no single score
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -309,7 +310,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, errCount
+PRI runTests() | status
 
     debug(" ")
     debug("==============================================")
@@ -339,66 +340,32 @@ PRI runTests() | status, errCount
         return
     ifnot utils.requireSetup(saveFound(), @"SETUP: FAT[1] of both FATs and the FSInfo sector read raw, to be written back at the end")
         return
-    sd.clearTestErrors()
-
-    utils.startTestGroup(@"Init-Time SPI Ceiling Probe")
-
-    ' The sibling of the test above, in a path it never opened. Both probes run inside
-    ' initCard(); do_mount invalidates the cache tags BEFORE initCard() and reads the MBR AFTER
-    ' it, so anything either probe leaves tagged is served to that read without the card being
-    ' touched.
-    '
-    ' probeSpiCeiling rejects a sample when its CRC disagrees with the ground truth it took at
-    ' 1 MHz -- and then, on the exhausted-ladder exit, left those rejected bytes tagged as a
-    ' valid sector 0. It runs only on CW_NO_DATA_CRC cards, where readSector's CRC check is
-    ' permanently skipped, so every sample "succeeds" and commits the tag; only the probe's own
-    ' comparison says otherwise.
-    '
-    ' THE ASSERTION IS THE MOUNT, NOT THE PROBE. The hook zeroes the buffer it rejects, so if
-    ' the tag survives, do_mount reads zeroes where the MBR should be and reports E_NOT_FAT32. A
-    ' mount that succeeds is the proof that sector 0 was re-read from the card.
-    '
-    ' EXPECT THIS ONE TO BE SLOW: the forced rejection walks the half-period ladder to 32 and
-    ' leaves the driver at the bottom of it until the remount.
-    utils.startTest(@"An exhausted SPI-ceiling probe leaves no rejected bytes cached")
-    utils.setCheckCountPerTest(3)
-    sd.unmount()
-    sd.clearTestErrors()                                                        ' also disarms the one-shot flags, so it comes before the arming
-    sd.setTestForceSpiCeilingFail(true)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    ' The number of rejected samples depends on how far up the half-period ladder the probe
-    ' walked (it counts one per sample), so the card-independent fact is that it rejected some.
-    debug("  mount status=", sdec_(status), " rejected samples counted=", udec_(errCount))
-    utils.evaluateSubBool(errCount > 0, @"the probe ran and rejected samples (count above 0)", true)
-    utils.evaluateSubValue(status, @"mount succeeds -- sector 0 was re-read from the card", 0)
-    sd.unmount()
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"and the hook did not survive into the next mount", 0)
-    utils.showSubTestResults()
-
-    sd.clearTestErrors()
+    ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle reads the card's geometry from its boot records")
+        return
 
     speedUnmountExit()
     doubleMountHandle()
     doubleMountCwd()
-    fsInfoTrustGroup()
     relocatedRootInteraction()
     debug(" ")
 
-PRI speedUnmountExit() | hsExpect, hsResult, errCode, remountStatus, writeStatus, readStatus, bMatch
-' After a high-speed attempt while mounted, unmount() and the next mount() leave high speed off
-' and the card usable: the remount re-inits a card the session left in whatever mode the attempt
-' put it in. That the unmount itself takes the card back to default speed is a clause of the
-' mount suite, judged there by the card's TRAN_SPEED (SD_RT_mount_tests), and is not
-' claimed here. The card table says whether the attempt switches this card, so the attempt's
-' answer is a precondition judged against the table; a card the table holds no answer for is
-' NOT RUN. The link after the remount is judged by a raw round trip on a scratch sector of the
+PRI speedUnmountExit() | hsExpect, bTableKnows, hsResult, errCode, freqBefore, unmountStatus, remountStatus, writeStatus, readStatus, bMatch
+' After a high-speed attempt while mounted, unmount() and the next mount() leave high speed off,
+' the SPI clock where it was before the attempt, and the card usable: the remount re-inits a card
+' the session left in whatever mode the attempt put it in. That the unmount itself takes the
+' card back to default speed is a clause of the mount suite, judged there by the card's
+' TRAN_SPEED (SD_RT_mount_tests), and is not claimed here. The card table says whether the
+' attempt switches this card, so when it holds an answer the attempt's answer is a precondition
+' judged against the table; for a card it holds no answer for that one check is left out and the
+' rest run. The link after the remount is judged by a raw round trip on a scratch sector of the
 ' volume (utils.scratchRegion()) carrying this run's nonce pattern, not through the file layer.
 '
 ' @local hsExpect - What the card table says about the card switching to high speed
+' @local bTableKnows - The table holds a yes or a no for the card
 ' @local hsResult - attemptHighSpeed()'s answer
 ' @local errCode - ERROR() straight after it
+' @local freqBefore - getSPIFrequency() before the attempt
+' @local unmountStatus - The unmount() after the attempt
 ' @local remountStatus - The mount() after the unmount
 ' @local writeStatus - The round trip's write status
 ' @local readStatus - Its read status
@@ -412,42 +379,66 @@ PRI speedUnmountExit() | hsExpect, hsResult, errCode, remountStatus, writeStatus
         return
 
     hsExpect := cards.highSpeed(cardIdx)
-    utils.startTest(@"After a high-speed attempt, unmount() and mount() leave high speed off and the card usable")
-    if NOT (cards.isYes(hsExpect) OR cards.isNo(hsExpect))
-        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table holds no high-speed answer for this card")
-        return
-    utils.setCheckCountPerTest(4)
+    bTableKnows := cards.isYes(hsExpect) OR cards.isNo(hsExpect)
+    utils.startTest(@"After a high-speed attempt, unmount() and mount() leave high speed off, the SPI clock where it was, and the card usable")
+    utils.setCheckCountPerTest(bTableKnows ? 6 : 5)
+    freqBefore := sd.getSPIFrequency()
     hsResult := sd.attemptHighSpeed()
     errCode := sd.ERROR()                                                       ' Capture before the unmount can move the slot
     debug("   attemptHighSpeed() ", sdec_(hsResult), ", ERROR() ", sdec_(errCode), "; the card table says it switches: ", zstr_(cards.expectText(hsExpect)))
-    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answers as the card table says (precondition)", cards.isYes(hsExpect))
-    sd.unmount()
+    if bTableKnows
+        utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answers as the card table says (precondition)", cards.isYes(hsExpect))
+    unmountStatus := sd.unmount()
+    utils.evaluateSubValue(unmountStatus, @"unmount() after the attempt", sd.SUCCESS)
     remountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(remountStatus, @"mount() after the unmount", sd.SUCCESS)
     utils.evaluateSubBool(sd.isHighSpeedActive(), @"HS clear after remount", false)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"SPI clock after the remount is the one before the attempt", freqBefore)
     writeStatus, readStatus, bMatch := rawRoundTrip()
     debug("   round trip at sector ", udec_(scratchLba), " after the remount: write status ", sdec_(writeStatus), ", read status ", sdec_(readStatus))
     utils.evaluateSubBool(bMatch, @"a raw round trip with this run's nonce pattern works after the unmount and remount", true)
     utils.showSubTestResults()
 
-PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result
+PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result, freeBefore, rxBefore, rxAfter, bRxSame, bFreeSame
 ' A mount() while mounted keeps a write handle open across it. The 20 bytes written are this
 ' run's nonce pattern, ten before the mount and ten after it, so a cluster an earlier run left
-' holding them does not pass. The read-back goes through the read API.
+' holding them does not pass. The mount of a mounted volume does nothing, so the count of bus
+' transfers (getRxCallCount()) and the free count are read on each side of it: only the first
+' catches a mount that read the card again. The second does not catch a mount that merely made the
+' count unknown, because freeSpace() rescans an unknown count and heals it; it catches one that left a different
+' count. The data is judged twice: read back through the read API, and read raw from the
+' file's own cluster chain, where the entry's size and the 20 bytes are found.
+'
+' @local handle - The file's handle
+' @local bytesWritten - writeHandle()'s answer
+' @local bytesRead - readHandle()'s answer
+' @local result - The second mount()'s status
+' @local freeBefore - The exact free count, in sectors, just before the second mount
+' @local rxBefore - getRxCallCount() just before it
+' @local rxAfter - getRxCallCount() just after it
+' @local bRxSame - The second mount sent the card nothing
+' @local bFreeSame - The free count after it is the one before it
 
     utils.startTestGroup(@"Double-Mount Interactions")
     ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount for the double-mount tests")
         return
 
     utils.startTest(@"Double mount preserves open file handle")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(8)
+    bRxSame := FALSE
+    bFreeSame := FALSE
     sd.deleteFile(@dmHandleFile)
     utils.fillBufferWithNonce(@writeBuffer, 20, 0)
     handle := sd.createFileNew(@dmHandleFile)
     if handle >= 0
         bytesWritten := sd.writeHandle(handle, @writeBuffer, 10)
         utils.evaluateSubValue(bytesWritten, @"write before mount", 10)
+        freeBefore := sd.freeSpaceExact()                                       ' the scan is made here, outside the mount's window
+        rxBefore := sd.getRxCallCount()
         result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        rxAfter := sd.getRxCallCount()
+        bRxSame := rxAfter == rxBefore
+        bFreeSame := freeBefore > 0 AND sd.freeSpace() == freeBefore
         utils.evaluateSubValue(result, @"mount() during write", sd.SUCCESS)
         bytesWritten := sd.writeHandle(handle, @writeBuffer + 10, 10)
         utils.evaluateSubValue(bytesWritten, @"write after mount", 10)
@@ -470,19 +461,23 @@ PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result
         utils.evaluateSubBool(false, @"write after mount", true)
         utils.evaluateSubBool(false, @"read 20 bytes", true)
         utils.evaluateSubBool(false, @"data intact: all 20 bytes of this run's nonce pattern as written (first differing offset, -1 = none)", true)
+    utils.evaluateSubBool(bRxSame, @"the second mount() sent the card nothing: the bus transfer count is the same on each side of it", true)
+    utils.evaluateSubBool(bFreeSame, @"and left the free count as it was", true)
+    utils.evaluateSubBool(rawFileHolds(map.ROOT_DIR, @dmHandleName83, @writeBuffer, 20), @"raw: the entry's size is 20 and its cluster holds the 20 bytes as written", true)
     utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-    sd.deleteFile(@dmHandleFile)
+    utils.requireSetup(sd.deleteFile(@dmHandleFile) == sd.SUCCESS, @"CLEANUP: the double-mount handle case's file deleted")
 
-PRI doubleMountCwd() | result, handle, written, bMade
+PRI doubleMountCwd() | result, handle, written, bMade, status
 ' The property under test is that the mount does not reset CWD. That only means anything if
 ' we were provably IN the subdirectory first. A file made by relative name after the second
 ' mount lands in the working directory the mount left, so it is looked up by absolute path from
 ' the root: present inside DMTDIR and absent from the root. The file's create, write and close
-' are scored, so a file that was never made cannot pass as one made in the wrong place.
+' are scored, so a file that was never made cannot pass as one made in the wrong place. The place
+' is judged twice: by opening the two paths through the driver, and by looking for the file's entry
+' raw in DMTDIR's own cluster chain and in the root's.
 
     utils.startTest(@"Double mount preserves working directory")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(7)
     sd.deleteFile(@"/DMTDIR/DMTFILE.TXT")               ' empty first: an aborted prior run leaves the file inside,
     sd.deleteFile(@"/DMTFILE.TXT")                      '  or at the root, and delete of a populated directory refuses (E_DIR_NOT_EMPTY)
     sd.deleteFile(@"/DMTDIR")
@@ -506,288 +501,24 @@ PRI doubleMountCwd() | result, handle, written, bMade
     utils.evaluateSubBool(handle >= 0, @"file found at the root", false)
     if handle >= 0
         sd.closeFileHandle(handle)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    ' Cleanup: both places the file may be
-    sd.deleteFile(@"/DMTFILE.TXT")
-    sd.deleteFile(@"/DMTDIR/DMTFILE.TXT")
-    sd.changeDirectory(@"/")
-    sd.deleteFile(@"/DMTDIR")
-
-PRI fsInfoTrustGroup() | vbrSec
-' The FSInfo sector is a hint: a count the volume cannot hold and a sector whose trail signature
-' fails are not trusted, and nothing is written over them; a count the session's own changes take
-' out of range is written as unknown. Each case makes and deletes a file so the cached count
-' would move: that interaction of mount's FSInfo intake with the allocator is what they test.
-' Entered mounted; runs in RAW mode between its mounts; left in RAW mode.
-'
-' @local vbrSec - The boot sector's LBA, from the MBR
-
-    utils.startTestGroup(@"FSInfo Trust Across A Session")
-    sd.unmount()
-    ifnot utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: initCardOnly for the FSInfo cases")
-        return
-    vbrSec := 0
-    if sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
-        vbrSec := utils.rd32(@sectorBuffer, sd.MBR_PART_LBA_OFFSET)
-    ifnot utils.requireSetup(vbrSec > 0 AND vbrSec +< sd.cardSizeSectors(), @"SETUP: the MBR's first partition starts inside the card")
-        return
-    fsInfoTrustCases(vbrSec)
-
-PRI fsInfoTrustCases(vbrLba) | reserved, fatSectors, clusterSectors, totalSectors, clusters
-' The two FSInfo conditions the driver must treat as "count unknown", and the count it drops.
-' The volume's cluster count is derived from the boot sector's own geometry, never from the
-' driver's getter, and its inputs are printed. Entered in RAW mode, left in RAW mode.
-'
-' @param vbrLba - The VBR's LBA
-' @local reserved - Reserved sectors from the VBR
-' @local fatSectors - Sectors per FAT from the VBR
-' @local clusterSectors - Sectors per cluster from the VBR
-' @local totalSectors - Total sectors of the volume from the VBR
-' @local clusters - Data clusters of the volume; 0 when the geometry could not be read
-
-    clusters := 0
-    if sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS
-        reserved := utils.rd16(@sectorBuffer, BPB_RESERVED_OFFSET)
-        fatSectors := utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET)
-        clusterSectors := sectorBuffer[BPB_SEC_PER_CLUS_OFFSET]
-        totalSectors := utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET)
-        if clusterSectors > 0 AND totalSectors +> reserved + sd.EXPECTED_FAT_COUNT * fatSectors
-            clusters := (totalSectors - reserved - sd.EXPECTED_FAT_COUNT * fatSectors) +/ clusterSectors
-        debug("  FSInfo cases: reserved ", udec_(reserved), ", sectors per FAT ", udec_(fatSectors), ", sectors per cluster ", udec_(clusterSectors), ", total sectors ", udec_(totalSectors), " -> ", udec_(clusters), " data clusters")
-    if utils.requireSetup(clusters > 0, @"SETUP: the boot sector's geometry gives the volume's cluster count")
-        fsInfoUnknownCase(@"FSInfo free count above the volume's clusters is treated as unknown", vbrLba, clusters + FSI_CLUSTERS_PAST_VOLUME, sd.FSINFO_TRAIL_SIG)
-        fsInfoUnknownCase(@"FSInfo with a bad trail signature is treated as unknown", vbrLba, PLANTED_FREE_COUNT, 0)
-        fsInfoDroppedCase(vbrLba, clusters)
-
-PRI removeFsiCycleFile()
-' Delete the FSInfo cases' file if an aborted earlier run left it, so the case that follows
-' creates it fresh. Mounts, deletes and unmounts, then returns the card to RAW mode. Entered
-' in RAW mode.
-
-    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-        sd.deleteFile(@fsiCycleFile)
-        sd.unmount()
-    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-
-PRI plantFat1Clean(vbrLba) : bOk | reserved, fatSectors, fatLba, copyIdx
-' Set the clean-shutdown and no-disk-error bits of FAT[1] in the first sector of both FATs, each
-' read raw, changed in that one long and written back, so the next mount trusts FSInfo's count.
-' The FATs' geometry is the boot sector's own. Entered in RAW mode; leaves sectorBuffer changed.
-'
-' @param vbrLba - The VBR's LBA
-' @returns bOk - TRUE when every read and write succeeded
-' @local reserved - Reserved sectors from the VBR
-' @local fatSectors - Sectors per FAT from the VBR
-' @local fatLba - The first sector of one FAT
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bOk := sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS
-    if bOk
-        reserved := utils.rd16(@sectorBuffer, BPB_RESERVED_OFFSET)
-        fatSectors := utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET)
-        repeat copyIdx from 0 to 1
-            if bOk
-                fatLba := vbrLba + reserved + copyIdx * fatSectors
-                bOk := sd.readSectorRaw(fatLba, @sectorBuffer) == sd.SUCCESS
-            if bOk
-                utils.wr32(@sectorBuffer, sd.FAT1_CELL_OFFSET, utils.rd32(@sectorBuffer, sd.FAT1_CELL_OFFSET) | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)
-                bOk := sd.writeSectorRaw(fatLba, @sectorBuffer) == sd.SUCCESS
-
-PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uStatus, fsiLba, bPlanted, bSaved, bFile, bMade, handle
-' Plant FAT[1] clean in both FATs, so that only the planted FSInfo can make the count unknown,
-' then an FSInfo sector with valid lead and struct signatures, one count and one trail
-' signature; mount; make a file with data so the cached count would move if it were trusted;
-' unmount. The driver's design for an unknown count is to leave the sector alone, so the
-' count on the card must be exactly the one planted. A driver that adopts the count writes it
-' back one lower. A second mount deletes the file; the sector is then restored. The card is
-' restored on every path that touched it.
-'
-' @param pTitle - Test title
-' @param vbrLba - The VBR's LBA
-' @param plantedCount - FSI_Free_Count to plant
-' @param plantedTrail - FSI_TrailSig to plant
-' @local status - Most recent raw-I/O or driver return code
-' @local uStatus - The unmount's return code
-' @local fsiLba - The FSInfo sector's LBA
-' @local bPlanted - The planted sector reads back as planted
-' @local bSaved - The FSInfo sector as found was captured (so a restore is owed)
-' @local bFile - The file was made, written and closed
-' @local bMade - The file exists (its delete is owed)
-' @local handle - The file's handle
-
-    utils.startTest(pTitle)
-    utils.setCheckCountPerTest(7)
-
-    removeFsiCycleFile()
-    bSaved := false
-    bPlanted := false
-    fsiLba := 0
-    status := sd.readSectorRaw(vbrLba, @sectorBuffer)
-    if status == 0
-        fsiLba := vbrLba + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
-        if fsiLba > vbrLba
-            status := sd.readSectorRaw(fsiLba, @saveBuffer)
-            bSaved := status == 0
-    if bSaved
-        bSaved := plantFat1Clean(vbrLba)                 ' a volume found unclean would take the count as unknown whatever FSInfo holds
-    if bSaved
-        bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
-        utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)
-        utils.wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)
-        utils.wr32(@sectorBuffer, FSI_FREE_COUNT_OFFSET, plantedCount)
-        utils.wr32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET, plantedTrail)
-        status := sd.writeSectorRaw(fsiLba, @sectorBuffer)
-        if status == 0
-            status := sd.readSectorRaw(fsiLba, @sectorBuffer)
-        bPlanted := status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == plantedCount AND utils.rd32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET) == plantedTrail
-    utils.evaluateSubBool(bPlanted, @"FSInfo planted (precondition)", true)
-
-    bFile := false
-    bMade := false
-    status := -1
-    if bPlanted
-        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"mount over the planted FSInfo returns SUCCESS", sd.SUCCESS)
-    if status == 0
-        handle := sd.createFileNew(@fsiCycleFile)
-        if handle >= 0
-            bMade := true
-            bFile := sd.writeHandle(handle, @fsiCycleText, strsize(@fsiCycleText)) == strsize(@fsiCycleText)
-            if sd.closeFileHandle(handle) <> sd.SUCCESS
-                bFile := false
-    utils.evaluateSubBool(bFile, @"a file with data is made (the cached count would move)", true)
-
-    status := -1
-    if bPlanted
-        uStatus := sd.unmount()
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        if uStatus <> sd.SUCCESS
-            status := uStatus
-    utils.evaluateSubValue(status, @"unmount returns SUCCESS and the card is reachable raw", sd.SUCCESS)
-
-    status := -1
-    if bPlanted
-        status := sd.readSectorRaw(fsiLba, @sectorBuffer)
-    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == plantedCount, @"the FSInfo count on the card is still the planted one", true)
-
-    ' Remove the file: a second mount reads the same unknown count, so this also writes nothing.
-    status := -1
-    if bMade
-        if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-            status := sd.deleteFile(@fsiCycleFile)
-            if sd.unmount() <> sd.SUCCESS
-                status := -1
-            sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    elseif bPlanted
-        status := sd.SUCCESS                             ' nothing was made, so nothing to delete
-    utils.evaluateSubValue(status, @"the file is deleted by a second mount", sd.SUCCESS)
-
-    status := sd.SUCCESS
-    if bSaved
-        status := (restoreSector(fsiLba, @saveBuffer)) ? sd.SUCCESS : -1
-    utils.evaluateSubValue(status, @"FSInfo restored", sd.SUCCESS)
+    status := rawEntryStatus(@dmtDirName83, @dmtFileName83)
+    utils.evaluateSubValue(status, @"raw: DMTFILE.TXT has exactly one live entry in DMTDIR's cluster chain", sd.SUCCESS)
+    status := rawEntryStatus(0, @dmtFileName83)
+    utils.evaluateSubValue(status, @"raw: DMTFILE.TXT has no entry in the root's cluster chain", sd.E_FILE_NOT_FOUND)
     utils.showSubTestResults()
 
-PRI fsInfoDroppedCase(vbrLba, clusters) | status, uStatus, fsiLba, bPlanted, bSaved, bMade, handle
-' Plant FAT[1] clean in both FATs, so that the mount trusts a count in range. Make a file with
-' data, then plant an FSInfo count equal to the volume's cluster count: in
-' range, so the mount trusts it, but too high for a volume holding that file. Mount and delete
-' the file. The delete frees the file's clusters, which takes the count past the volume's
-' clusters, so it becomes unknown. The card's FSInfo must then say unknown ($FFFF_FFFF) after
-' the unmount: the planted count is wrong, and the next mount would trust it. The sector is
-' restored on every path that changed it.
-'
-' @param vbrLba - The VBR's LBA
-' @param clusters - Data clusters of the volume
-' @local status - Most recent raw-I/O or driver return code
-' @local uStatus - The unmount's return code
-' @local fsiLba - The FSInfo sector's LBA
-' @local bPlanted - The planted sector reads back as planted
-' @local bSaved - The FSInfo sector as found was captured (so a restore is owed)
-' @local bMade - The file exists (its delete is owed)
-' @local handle - The file's handle
+    ' Cleanup: both places the file may be. The file is not at the root, so that delete finds
+    ' nothing; each of the others must succeed, and each is scored.
+    result := sd.deleteFile(@"/DMTFILE.TXT")
+    utils.requireSetup(result == sd.E_FILE_NOT_FOUND, @"CLEANUP: the working-directory case left no file at the root")
+    result := sd.deleteFile(@"/DMTDIR/DMTFILE.TXT")
+    utils.requireSetup(result == sd.SUCCESS, @"CLEANUP: the working-directory case's file deleted from DMTDIR")
+    result := sd.changeDirectory(@"/")
+    utils.requireSetup(result == sd.SUCCESS, @"CLEANUP: the working directory back at the root")
+    result := sd.deleteFile(@"/DMTDIR")
+    utils.requireSetup(result == sd.SUCCESS, @"CLEANUP: DMTDIR deleted")
 
-    utils.startTest(@"A free count the session takes out of range is written to FSInfo as unknown")
-    utils.setCheckCountPerTest(7)
-
-    removeFsiCycleFile()
-    bMade := false
-    bSaved := false
-    bPlanted := false
-    fsiLba := 0
-    ' The sector is captured before the file exists: the case ends with the file deleted, so a
-    ' copy taken while the file held its clusters would put back a count that is too low
-    status := sd.readSectorRaw(vbrLba, @sectorBuffer)
-    if status == 0
-        fsiLba := vbrLba + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
-        if fsiLba > vbrLba
-            status := sd.readSectorRaw(fsiLba, @saveBuffer)
-            bSaved := status == 0
-    if bSaved
-        bSaved := plantFat1Clean(vbrLba)                 ' a volume found unclean would take the count as unknown whatever FSInfo holds
-
-    status := -1
-    if bSaved
-        if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-            handle := sd.createFileNew(@fsiCycleFile)
-            if handle >= 0
-                bMade := true
-                if sd.writeHandle(handle, @fsiCycleText, strsize(@fsiCycleText)) == strsize(@fsiCycleText)
-                    status := sd.closeFileHandle(handle)
-                else
-                    sd.closeFileHandle(handle)
-            if sd.unmount() <> sd.SUCCESS
-                status := -1
-        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"a file with data is made and the volume unmounted", sd.SUCCESS)
-
-    if status == sd.SUCCESS
-        bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
-        utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)
-        utils.wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)
-        utils.wr32(@sectorBuffer, FSI_FREE_COUNT_OFFSET, clusters)
-        utils.wr32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET, sd.FSINFO_TRAIL_SIG)
-        status := sd.writeSectorRaw(fsiLba, @sectorBuffer)
-        if status == 0
-            status := sd.readSectorRaw(fsiLba, @sectorBuffer)
-        bPlanted := status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == clusters AND utils.rd32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET) == sd.FSINFO_TRAIL_SIG
-    utils.evaluateSubBool(bPlanted, @"FSInfo count planted as the volume's cluster count (precondition)", true)
-
-    status := -1
-    if bPlanted
-        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"mount over the planted count returns SUCCESS", sd.SUCCESS)
-
-    if status == sd.SUCCESS
-        status := sd.deleteFile(@fsiCycleFile)
-        if status == sd.SUCCESS
-            bMade := false
-    utils.evaluateSubValue(status, @"deleting the file returns SUCCESS", sd.SUCCESS)
-
-    status := -1
-    if bPlanted
-        uStatus := sd.unmount()
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        if uStatus <> sd.SUCCESS
-            status := uStatus
-    utils.evaluateSubValue(status, @"unmount returns SUCCESS and the card is reachable raw", sd.SUCCESS)
-
-    status := -1
-    if bPlanted
-        status := sd.readSectorRaw(fsiLba, @sectorBuffer)
-    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == $FFFF_FFFF, @"the FSInfo count on the card is $FFFF_FFFF (unknown)", true)
-
-    if bMade
-        removeFsiCycleFile()
-    status := sd.SUCCESS
-    if bSaved
-        status := (restoreSector(fsiLba, @saveBuffer)) ? sd.SUCCESS : -1
-    utils.evaluateSubValue(status, @"FSInfo restored", sd.SUCCESS)
-    utils.showSubTestResults()
-
-PRI relocatedRootInteraction() | status, handle, written, vbrSec, reserved, fatSectors, totalSectors, clusters, bSaved, bkRel, fsiRel, bMarked, bFreeCounted
+PRI relocatedRootInteraction() | status, handle, written, vbrSec, reserved, fatSectors, totalSectors, clusters, bSaved, bkRel, fsiRel, bMarked, bFreeCounted, bOk
 ' Move the root directory off cluster 2 on the real card, mount it there, use it through the
 ' listing, file and directory calls, and put everything back. The move, in RAW mode: a marker
 ' file is made in the root first; the root's first cluster is copied to the first free cluster
@@ -865,9 +596,10 @@ PRI relocatedRootInteraction() | status, handle, written, vbrSec, reserved, fatS
                 relocatedRootChecks()
             restoreRelocatedRoot()
         else
-            if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-                sd.deleteFile(@relocMarkFile)
-            sd.unmount()
+            bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+            if bOk
+                bOk := sd.deleteFile(@relocMarkFile) == sd.SUCCESS
+            utils.requireSetup(sd.unmount() == sd.SUCCESS AND bOk, @"CLEANUP: the marker file deleted after the setup that could not move the root, and the card unmounted")
 
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     utils.checkGuard(@saveBuffer_guard, @"saveBuffer guard")
@@ -911,30 +643,33 @@ PRI relocateRoot() : bLanded | idx, status, rootLba
     if bLanded AND relocBkLba <> 0
         bLanded := patchBootSector(relocBkLba, @bkSaveBuffer)
 
-PRI relocatedRootChecks() | status, handle, written, rootLba, dirClus, dotdot, pLabel, bOk
-' Mount the moved root and use it. Where the driver's own sector getters used to be the oracle,
-' the card is read raw: the new file's and the new directory's entries are found in the moved
-' root's cluster, and the new directory's '..' is read from the cluster its entry names. Every
-' check is scored whatever the mount returned. Ends unmounted, with the file and directory it
-' made deleted.
+PRI relocatedRootChecks() | status, handle, written, dirClus, dotClus, dotdot, bOk
+' Mount the moved root and use it. The mount of a volume whose BPB names another root cluster, and
+' the volume label it reads there, are the mount suite's (SD_RT_mount_tests); here the mount is a
+' fixture and a failed one is a setup failure. The card is read raw, by the oracle, along the
+' moved root's whole cluster chain (it starts at the cluster the move chose, not at the cluster
+' the oracle's own geometry names as the root): the marker file's and the new file's entries are
+' found there and the size and the bytes of each are read from the cluster its entry names, the
+' new directory's '.' and '..' are read from the cluster its entry names, and a delete in the
+' moved root is judged by its entry no longer being live there. Every check is scored whatever
+' the mount returned. Ends unmounted, with the file and directory it made deleted.
+'
+' @local status - The last call's status
+' @local handle - The new file's handle
+' @local written - What writeHandle() took
+' @local dirClus - The new directory's first cluster, from its entry
+' @local dotClus - The cluster its '.' names
+' @local dotdot - The cluster its '..' names, -1 when the oracle could not judge them
+' @local bOk - The last judgement
 
-    rootLba := relocDataLba + (relocNewRoot - sd.ROOT_CLUSTER) * relocClusSectors
+    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount() of a volume whose BPB names another root cluster")
+        return
     utils.startTest(@"A root directory away from cluster 2 serves listing, file and directory operations")
-    utils.setCheckCountPerTest(13)
+    utils.setCheckCountPerTest(14)
 
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"mount() of a volume whose BPB names another root cluster", sd.SUCCESS)
-
-    bytemove(@expectedLabel, @vbrOnlyLabel, sd.SFN_TOTAL_LEN)
-    expectedLabel[sd.SFN_TOTAL_LEN] := 0
-    pLabel := labelEntryIn(@rootSaveBuffer)
-    if pLabel <> 0
-        bytemove(@expectedLabel, pLabel, sd.SFN_TOTAL_LEN)
-        if expectedLabel[0] == sd.DIR_ENTRY_KANJI
-            expectedLabel[0] := sd.DIR_ENTRY_DELETED
-    utils.evaluateSubValue(firstDifference(sd.volumeLabel(), @expectedLabel, sd.SFN_TOTAL_LEN), @"volumeLabel() is the moved root's label entry (first differing byte, -1 = none)", -1)
     utils.evaluateSubBool(dirListsName(@"/", @relocMarkFile), @"openDirectory(/) lists the file made before the move", true)
     utils.evaluateSubBool(fileHolds(@relocMarkFile, @relocMarkText), @"the file made before the move reads back", true)
+    utils.evaluateSubBool(rawFileHolds(relocNewRoot, @relocMarkName83, @relocMarkText, strsize(@relocMarkText)), @"raw: the file made before the move has its entry in the moved root's chain, names its size, and its cluster holds its bytes", true)
 
     written := -1
     handle := sd.createFileNew(@relocNewFile)
@@ -945,21 +680,21 @@ PRI relocatedRootChecks() | status, handle, written, rootLba, dirClus, dotdot, p
     if bOk
         bOk := fileHolds(@relocNewFile, @relocNewText)
     utils.evaluateSubBool(bOk, @"a file made in the moved root reads back", true)
-    utils.evaluateSubBool(entryFirstCluster(rootLba, relocClusSectors, @relocNewName83) >= 0, @"the new file's entry is in the moved root's cluster (raw)", true)
+    utils.evaluateSubBool(rawFileHolds(relocNewRoot, @relocNewName83, @relocNewText, strsize(@relocNewText)), @"raw: the new file's entry is in the moved root's chain, names its size, and its cluster holds its bytes", true)
 
     status := sd.newDirectory(@relocNewDir)
     utils.evaluateSubValue(status, @"newDirectory() in the moved root", sd.SUCCESS)
 
     ' A first-level directory's '..' holds cluster 0 for the root "even for FAT32 volumes"
-    ' (fatgen103), wherever the root's own cluster is. The directory's first sector is found from
-    ' its entry in the moved root, read raw.
+    ' (fatgen103), wherever the root's own cluster is. The directory's first cluster is found
+    ' from its entry in the moved root, and the oracle reads its '.' and '..' from there.
     dotdot := -1
-    dirClus := entryFirstCluster(rootLba, relocClusSectors, @relocDirName83)
-    if dirClus >= sd.ROOT_CLUSTER
-        if sd.readSectorRaw(relocDataLba + (dirClus - sd.ROOT_CLUSTER) * relocClusSectors, @sectorBuffer) == sd.SUCCESS
-            if sectorBuffer[sd.DIR_ENTRY_SIZE] == "." AND sectorBuffer[sd.DIR_ENTRY_SIZE + 1] == "."
-                dotdot := utils.rd16(@sectorBuffer, sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@sectorBuffer, sd.DIR_ENTRY_SIZE + sd.DE_CLUS_LO_OFFSET)
-    utils.evaluateSubValue(dotdot, @"the new directory's .. holds cluster 0 (raw)", 0)
+    status, dirClus := movedRootEntry(@relocDirName83)
+    if status == sd.SUCCESS
+        dotClus, dotdot, status := map.dirDots(dirClus)
+        if status <> sd.SUCCESS
+            dotdot := -1
+    utils.evaluateSubValue(dotdot, @"the new directory's .. holds cluster 0, and its . its own cluster (raw)", 0)
 
     status := sd.changeDirectory(@relocNewDir)
     if status == sd.SUCCESS
@@ -973,38 +708,55 @@ PRI relocatedRootChecks() | status, handle, written, rootLba, dirClus, dotdot, p
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"unmount() and mount() again", sd.SUCCESS)
     utils.evaluateSubBool(fileHolds(@relocNewFile, @relocNewText), @"after the remount the new file reads back", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
 
-    sd.deleteFile(@relocNewFile)
+    status := sd.deleteFile(@relocNewFile)
+    bOk := movedRootEntryStatus(@relocNewName83) == sd.E_FILE_NOT_FOUND
+    utils.evaluateSubBool(status == sd.SUCCESS AND bOk, @"deleteFile() in the moved root succeeds and the entry is no longer live in the moved root's chain (raw)", true)
     sd.changeDirectory(@"/")
-    sd.deleteFile(@relocNewDir)
-    sd.unmount()
+    status := sd.deleteFile(@relocNewDir)
+    bOk := movedRootEntryStatus(@relocDirName83) == sd.E_FILE_NOT_FOUND
+    utils.evaluateSubBool(status == sd.SUCCESS AND bOk, @"deleting the directory in the moved root succeeds and the entry is no longer live in the moved root's chain (raw)", true)
+    utils.showSubTestResults()
+    utils.requireSetup(sd.unmount() == sd.SUCCESS, @"CLEANUP: the card unmounted at the end of the moved-root case")
 
-PRI restoreRelocatedRoot() | status, bOk, freeAfter
+PRI restoreRelocatedRoot() | status, bOk, bInit, freeAfter
 ' Put back everything relocateRoot() changed, prove it raw, then mount the restored volume and
 ' read the marker back through it, and take the marker off the card. The copy left in the
 ' moved-to cluster is not restored; that cluster is free again once its FAT cells are.
+'
+' The put-back runs in an order in which every intermediate state mounts: the root's first sector,
+' cluster 2's FAT cells, the backup boot sector, the boot sector, and last the FAT cells of the
+' cluster the root was moved to. The boot sector names the root at cluster 2 only once that root
+' and its FAT cells are back, and the moved-to cluster stays marked in use until then. Each write
+' that does not land is made once more, and every step is attempted whatever an earlier one did.
+'
+' @local status - The restored volume's mount status
+' @local bOk - The last step landed
+' @local bInit - The card was initialised in raw mode
+' @local freeAfter - The exact free count after the restore
 
     utils.startTest(@"The card is restored after the root-move case, and its volume serves the root at cluster 2")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
 
-    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-    if bOk
-        bOk := restoreSector(relocVbrLba, @saveBuffer)
-    utils.evaluateSubBool(bOk, @"boot sector restored", true)
+    bInit := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    bOk := restoreSector(relocDataLba, @rootSaveBuffer)
+    utils.evaluateSubBool(bInit AND bOk, @"the card is in raw mode and the root's first sector restored", true)
 
-    bOk := true
+    bOk := putFatCell(relocFat1Lba, sd.ROOT_CLUSTER, relocCell2Fat1)
+    bOk := putFatCell(relocFat2Lba, sd.ROOT_CLUSTER, relocCell2Fat2) AND bOk
+    utils.evaluateSubBool(bOk, @"the FAT cells of cluster 2 restored in both FATs", true)
+
+    bOk := TRUE
     if relocBkLba <> 0
         bOk := restoreSector(relocBkLba, @bkSaveBuffer)
     utils.evaluateSubBool(bOk, @"backup boot sector restored", true)
 
-    bOk := writeFatCell(relocFat1Lba, sd.ROOT_CLUSTER, relocCell2Fat1)
-    bOk := writeFatCell(relocFat2Lba, sd.ROOT_CLUSTER, relocCell2Fat2) AND bOk
-    bOk := writeFatCell(relocFat1Lba, relocNewRoot, relocNewFat1) AND bOk
-    bOk := writeFatCell(relocFat2Lba, relocNewRoot, relocNewFat2) AND bOk
-    utils.evaluateSubBool(bOk, @"the FAT cells of cluster 2 and the moved-to cluster restored in both FATs", true)
-    utils.evaluateSubBool(restoreSector(relocDataLba, @rootSaveBuffer), @"the root's first sector restored", true)
+    bOk := restoreSector(relocVbrLba, @saveBuffer)
+    utils.evaluateSubBool(bOk, @"boot sector restored", true)
+
+    bOk := putFatCell(relocFat1Lba, relocNewRoot, relocNewFat1)
+    bOk := putFatCell(relocFat2Lba, relocNewRoot, relocNewFat2) AND bOk
+    utils.evaluateSubBool(bOk, @"the FAT cells of the moved-to cluster restored in both FATs", true)
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"the restored volume mounts", sd.SUCCESS)
@@ -1013,12 +765,11 @@ PRI restoreRelocatedRoot() | status, bOk, freeAfter
         freeAfter := sd.freeSpaceExact()
         bOk := freeAfter == relocFreeBefore
         debug("  freeSpace() after the restore ", udec_(freeAfter), ", counted raw before the move ", udec_(relocFreeBefore))
-    utils.evaluateSubBool(bOk, @"the marker reads back through the root at cluster 2 and freeSpace() is as before the move", true)
+    utils.evaluateSubBool(bOk, @"the marker reads back through the root at cluster 2 and freeSpace() is as before the move (a cluster leaked by this case's own file or directory shows here)", true)
     utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
 
-    sd.deleteFile(@relocMarkFile)
-    sd.unmount()
+    bOk := sd.deleteFile(@relocMarkFile) == sd.SUCCESS
+    utils.requireSetup(sd.unmount() == sd.SUCCESS AND bOk, @"CLEANUP: the marker file deleted from the restored volume, and the card unmounted")
 
 PRI saveFound() : bSaved
 ' Keep FAT[1] from both FATs, through map.saveFat1(), and the whole FSInfo sector, read raw from
@@ -1119,14 +870,29 @@ PRI patchBootSector(lba, pOriginal) : bWritten
     if bWritten
         bWritten := utils.rd32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET) == relocNewRoot
 
-PRI restoreSector(lba, pOriginal) : bRestored
-' Write a sector back as it was found, and prove it by reading it back.
+PRI restoreSector(lba, pOriginal) : bRestored | attempt
+' Write a sector back as it was found, and prove it by reading it back. A write that does not
+' land, or a sector that does not read back as pOriginal, is tried once more.
+'
+' @local attempt - Writes made so far
 
-    bRestored := sd.writeSectorRaw(lba, pOriginal) == sd.SUCCESS
-    if bRestored
-        bRestored := sd.readSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
-    if bRestored
-        bRestored := utils.bytesEqual(@sectorBuffer, pOriginal, sd.SECTOR_SIZE)
+    bRestored := FALSE
+    repeat attempt from 1 to 2
+        bRestored := sd.writeSectorRaw(lba, pOriginal) == sd.SUCCESS
+        if bRestored
+            bRestored := sd.readSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
+        if bRestored
+            bRestored := utils.bytesEqual(@sectorBuffer, pOriginal, sd.SECTOR_SIZE)
+        if bRestored
+            quit
+
+PRI putFatCell(fatLba, cell, cellValue) : bWritten
+' Write one FAT cell back, raw, as writeFatCell() does; a write that does not read back as
+' written is made once more.
+
+    bWritten := writeFatCell(fatLba, cell, cellValue)
+    ifnot bWritten
+        bWritten := writeFatCell(fatLba, cell, cellValue)
 
 PRI sectorFilledWith(lba, fillValue) : bFilled | idx
 ' Whether a sector reads back with every byte equal to one value.
@@ -1138,17 +904,90 @@ PRI sectorFilledWith(lba, fillValue) : bFilled | idx
                 bFilled := false
                 quit
 
-PRI labelEntryIn(pSector) : pLabel | idx, pEntry
-' A live volume-label entry in one directory sector, as the driver's mount scan finds it; 0 for none.
+PRI rawEntryStatus(pDirName83, pName83) : status | sector, ofs
+' rawFind()'s status alone.
+'
+' @param pDirName83 - The directory's 11-byte name as its entry in the root holds it; 0 for the root itself
+' @param pName83 - The name looked for, 11 bytes as an entry holds it
+' @returns status - As rawFind()
+' @local sector - The entry's sector, unused
+' @local ofs - Its offset, unused
 
-    pLabel := 0
-    repeat idx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
-        pEntry := pSector + idx * sd.DIR_ENTRY_SIZE
-        if BYTE[pEntry] == 0
-            quit
-        if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND BYTE[pEntry + sd.DE_ATTR_OFFSET] == sd.ATTR_VOLUME_ID
-            pLabel := pEntry
-            quit
+    status, sector, ofs := rawFind(pDirName83, pName83)
+
+PRI rawFind(pDirName83, pName83) : status, sector, ofs | dirClus
+' Look for one 8.3 name in a directory through the raw oracle, which walks the directory's whole
+' cluster chain on the card.
+'
+' @param pDirName83 - The directory's 11-byte name as its entry in the root holds it; 0 for the root itself
+' @param pName83 - The name looked for, 11 bytes as an entry holds it
+' @returns status - SUCCESS for exactly one live entry; E_FILE_NOT_FOUND for none; another code when the card could not be read to the end
+' @returns sector - The entry's sector when SUCCESS
+' @returns ofs - Its byte offset in that sector when SUCCESS
+' @local dirClus - The directory's first cluster, ROOT_DIR for the root
+
+    sector := -1
+    ofs := -1
+    dirClus := map.ROOT_DIR
+    status := sd.SUCCESS
+    if pDirName83 <> 0
+        dirClus, status := map.dirClusterOf(map.ROOT_DIR, pDirName83)
+    if status == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(dirClus, pName83)
+
+PRI movedRootEntry(pName83) : status, clus | sector, ofs
+' A live entry of the moved root, found by the raw oracle along the whole cluster chain that
+' starts at the cluster the move chose, and the first cluster it names.
+'
+' @param pName83 - The 11-byte name as the entry holds it
+' @returns status - SUCCESS for exactly one live entry; E_FILE_NOT_FOUND for none; another code when the chain could not be read to its end
+' @returns clus - The entry's first cluster when SUCCESS, else -1
+' @local sector - The entry's sector
+' @local ofs - Its offset
+
+    clus := -1
+    status, sector, ofs := map.findEntry83(relocNewRoot, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entryBuf)
+    if status == sd.SUCCESS
+        clus := map.entryCluster(@entryBuf)
+
+PRI movedRootEntryStatus(pName83) : status | clus
+' movedRootEntry()'s status alone.
+'
+' @param pName83 - The 11-byte name as the entry holds it
+' @returns status - As movedRootEntry()
+' @local clus - The entry's first cluster, unused
+
+    status, clus := movedRootEntry(pName83)
+
+PRI rawFileHolds(dirClus, pName83, pExpect, length) : bHolds | status, sector, ofs, clus, got
+' Whether a file in a directory has exactly length bytes and they equal pExpect, read raw: its
+' entry found on the card along the directory's whole cluster chain, then its data read through
+' the chain the FAT gives.
+'
+' @param dirClus - The directory's first cluster; map.ROOT_DIR for the root the boot record names
+' @param pName83 - The file's 11-byte name as its entry holds it
+' @param pExpect - The bytes it must hold
+' @param length - Their count, and the size its entry must name
+' @returns bHolds - TRUE when the entry is found, names length bytes, and the chain's first length bytes equal pExpect
+' @local status - The last raw call's status
+' @local sector - The entry's sector
+' @local ofs - Its offset
+' @local clus - The entry's first cluster
+' @local got - Bytes read from the chain
+
+    bHolds := false
+    status, sector, ofs := map.findEntry83(dirClus, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entryBuf)
+    if status == sd.SUCCESS
+        if map.entrySize(@entryBuf) == length
+            clus := map.entryCluster(@entryBuf)
+            bytefill(@readBuffer, 0, BUFFER_SIZE)
+            got, status := map.readFileBytes(clus, 0, @readBuffer, length)
+            if status == sd.SUCCESS AND got == length
+                bHolds := utils.bytesEqual(@readBuffer, pExpect, length)
 
 PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 ' Where two byte ranges first differ; -1 when they are identical.
@@ -1215,22 +1054,6 @@ PRI fileHolds(pName, pText) : bHolds | handle, textLen
         if sd.readHandle(handle, @sectorBuffer, sd.SECTOR_SIZE) == textLen
             bHolds := utils.bytesEqual(@sectorBuffer, pText, textLen)
         sd.closeFileHandle(handle)
-
-PRI entryFirstCluster(firstLba, sectorCount, pName83) : clus | sector, idx, pEntry
-' Find a live directory entry by its 11-byte name in a run of sectors, raw, and return the first
-' cluster it names; -1 when no entry carries the name.
-
-    clus := -1
-    repeat sector from firstLba to firstLba + sectorCount - 1
-        if sd.readSectorRaw(sector, @sectorBuffer) <> sd.SUCCESS
-            quit
-        repeat idx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
-            pEntry := @sectorBuffer + idx * sd.DIR_ENTRY_SIZE
-            if utils.bytesEqual(pEntry, pName83, sd.SFN_TOTAL_LEN)
-                clus := utils.rd16(pEntry, sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(pEntry, sd.DE_CLUS_LO_OFFSET)
-                quit
-        if clus >= 0
-            quit
 
 PRI scratchSector() : lba | status, mbrStatus, bootStatus, bootLba, fatLba, twinLba, twinStatus
 ' One scratch sector through utils.scratchRegionRead(), with its cluster checked free in FAT1 and

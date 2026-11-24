@@ -44,8 +44,21 @@
 # with a failure line appended, and, for each required marker in turn, with that marker's lines removed. A judge that
 # cannot fail certifies nothing.
 #
-# Exit: 0 every selected program passed (or, for --self-test, every fixture held and every break failed);
-#       1 a program failed or was not run, or a fixture did not hold; 2 usage.
+# THE CARD GATE. Every program but the characterizer (which only reads the card's registers) writes the card, and a
+# bench run is gated for all of them. Before the first program, and again before each one after it, the card in the
+# socket is identified (SD_card_identify through run_test.sh, as run_regression.sh's gate does) and tools/card_gate.py
+# --step1 is asked whether it may be written; every check after the first must also name the card the first one named
+# (card_gate.py --same-as <first log> --require-cid), so a card swapped between programs ends the run. Any answer but
+# PERMITTED stops the run before the next program is downloaded, with exit 20: the identify program failing, leaving
+# no log, or ending with a run_test.sh exit but 0; python3 missing; card_gate.py exiting 1, 2 or 3; a different card.
+# The programs not yet run are recorded NOT RUN. --self-test proves the gate's verdicts against stub run_test.sh and
+# card_gate.py programs in a temporary tools/ tree (--self-test-gate is the mode it runs there: the gate twice, no
+# program): every case above except a missing python3, which is held by reading. The main loop's NOT RUN records
+# and its exit 20 after a refusal are also held by reading, not by a stub.
+#
+# Exit: 0 every selected program passed (or, for --self-test, every fixture held, every break failed and every gate
+#       case held); 1 a program failed or was not run, or a fixture did not hold; 2 usage; 20 the card gate refused the
+#       card, or the card could not be identified or judged, before any program or between two of them.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [[ "$(basename "$SCRIPT_DIR")" != "tools" ]]; then
@@ -350,9 +363,12 @@ _sp_self_test() {
             fi
         done
     done
+    # The card gate, against stubs in a temporary tools/ tree.
+    _sp_gate_self_test "$work/gate-tree"
+    failures=$((failures + GATE_FAILS))
     echo ""
-    echo "run_shipped_programs self-test: ${checked} fixture(s) judged, ${proven} deliberate break(s) failed as they must, ${failures} problem(s)"
-    [[ $failures -eq 0 && $checked -gt 0 ]]
+    echo "run_shipped_programs self-test: ${checked} fixture(s) judged, ${proven} deliberate break(s) failed as they must, ${GATE_CHECKS} card-gate check(s), ${failures} problem(s)"
+    [[ $failures -eq 0 && $checked -gt 0 && $GATE_CHECKS -gt 0 ]]
 }
 
 # --- Bench ------------------------------------------------------------------------------------------
@@ -397,6 +413,130 @@ _sp_bench_one() {   # _sp_bench_one <program> <external flag>
     return 1
 }
 
+# --- The card gate ---------------------------------------------------------------------------------
+# _sp_card_gate <external flag>: identifies the card in the socket (SD_card_identify through run_test.sh) and judges
+# the transcript with card_gate.py --step1; every gate after the first that passed must also name the card the first
+# one named (--same-as <first log> --require-cid, the rule run_regression.sh's _card_gate applies). Returns 0 when the
+# card may be written, 20 when it may not or could not be judged. Sets GATE_VERDICT (never empty after a refusal) and,
+# on the first pass, GATE_FIRST_LOG.
+GATE_FIRST_LOG=""
+GATE_VERDICT=""
+_sp_card_gate() {
+    local ext="$1" console log exit_code verdict rc same
+    GATE_VERDICT=""
+    console=$(mktemp "${TMPDIR:-/tmp}/sp_card_gate.XXXXXX") || { GATE_VERDICT="card gate: CANNOT JUDGE (cannot create a scratch file)"; return 20; }
+    "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/src/UTILS/SD_card_identify.spin2" -t 120 $ext > "$console" 2>&1
+    exit_code=$?
+    log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
+    rm -f "$console"
+    if [[ -z "$log" || ! -f "$log" ]]; then
+        verdict="card gate: CANNOT JUDGE (the identity program left no log; run_test.sh exit $exit_code)"
+        rc=2
+    elif [[ $exit_code -ne 0 ]]; then
+        verdict="card gate: CANNOT JUDGE (the identity program ended with run_test.sh exit $exit_code: only exit 0 is an answer)"
+        rc=2
+    elif ! command -v python3 >/dev/null 2>&1; then
+        verdict="card gate: CANNOT JUDGE (python3 is not installed, and card_gate.py needs it)"
+        rc=2
+    else
+        verdict=$(python3 -I "$SCRIPT_DIR/card_gate.py" "$log" --step1)
+        rc=$?
+        if [[ $rc -ne 0 && -z "$verdict" ]]; then
+            verdict="card gate: CANNOT JUDGE (card_gate.py --step1 printed nothing; exit $rc)"
+        fi
+        if [[ $rc -eq 0 && -n "$GATE_FIRST_LOG" ]]; then
+            same=$(python3 -I "$SCRIPT_DIR/card_gate.py" "$log" --same-as "$GATE_FIRST_LOG" --require-cid)
+            if [[ $? -ne 0 ]]; then
+                verdict="${same:-card gate: CANNOT JUDGE (card_gate.py --same-as printed nothing)}: the card in the socket is not the one this run began with"
+                rc=1
+            fi
+        fi
+    fi
+    GATE_VERDICT="$verdict"
+    if [[ $rc -ne 0 ]]; then
+        [[ -n "$GATE_VERDICT" ]] || GATE_VERDICT="card gate: CANNOT JUDGE (no verdict; exit $rc)"
+        return 20
+    fi
+    [[ -n "$GATE_FIRST_LOG" ]] || GATE_FIRST_LOG="$log"
+    return 0
+}
+
+# _sp_gate_self_test: the gate against stub programs in a temporary tree named tools/ (the script's own location check),
+# proving that every way the gate can fail ends in exit 20 and that a permitted card passes both checks. Sets
+# GATE_CHECKS and GATE_FAILS.
+GATE_CHECKS=0
+GATE_FAILS=0
+_sp_gate_case() {   # _sp_gate_case <name> <want rc> <must say> -- runs the copied script's --self-test-gate under the env set by the caller
+    local name="$1" want="$2" say="$3" out rc
+    rm -f "$GATE_TREE/n" "$GATE_TREE/calls"
+    out=$(cd "$GATE_TREE/tools" && bash ./run_shipped_programs.sh --self-test-gate 2>&1)
+    rc=$?
+    GATE_CHECKS=$((GATE_CHECKS + 1))
+    if [[ $rc -ne $want ]]; then
+        echo "FAIL gate $name: exit $rc, wanted $want: $(printf '%s' "$out" | head -c 300)"; GATE_FAILS=$((GATE_FAILS + 1)); return
+    fi
+    case "$out" in
+        *"$say"*) ;;
+        *) echo "FAIL gate $name: the output lacks [$say]: $(printf '%s' "$out" | head -c 300)"; GATE_FAILS=$((GATE_FAILS + 1)); return ;;
+    esac
+    case "$out" in
+        *"card gate: card gate"*|*"Card gate: card gate"*) echo "FAIL gate $name: the verdict names the gate twice: $out"; GATE_FAILS=$((GATE_FAILS + 1)); return ;;
+    esac
+    echo "ok   gate $name: exit $rc"
+}
+_sp_gate_self_test() {
+    local tree="$1"
+    GATE_TREE="$tree"
+    mkdir -p "$tree/tools" "$tree/src/UTILS" || { echo "FAIL gate: cannot make $tree/tools"; GATE_FAILS=$((GATE_FAILS + 1)); return; }
+    cp "$SCRIPT_DIR/run_shipped_programs.sh" "$SCRIPT_DIR/lib_verdict.sh" "$tree/tools/" || { echo "FAIL gate: cannot copy the script"; GATE_FAILS=$((GATE_FAILS + 1)); return; }
+    cat > "$tree/tools/run_test.sh" <<'STUB_RUN_TEST'
+#!/bin/bash
+n=$(cat "$STUB_DIR/n" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$STUB_DIR/n"
+if [ -z "$STUB_NO_LOG" ]; then
+    log="$STUB_DIR/identify_$n.log"
+    echo "identify $n" > "$log"
+    [ -n "$STUB_MISSING_LOG" ] && log="$STUB_DIR/not_there.log"
+    echo "Log file: $log"
+fi
+exit "${STUB_RT_EXIT:-0}"
+STUB_RUN_TEST
+    cat > "$tree/tools/card_gate.py" <<'STUB_CARD_GATE'
+import os, sys
+a = sys.argv[1:]
+with open(os.path.join(os.environ["STUB_DIR"], "calls"), "a") as f:
+    f.write(" ".join(a) + "\n")
+if "--same-as" in a:
+    rc = int(os.environ.get("STUB_SAME_RC", "0"))
+    print("card gate: stub same-card verdict, exit %d" % rc)
+else:
+    rc = int(os.environ.get("STUB_STEP1_RC", "0"))
+    print("card gate: stub PERMITTED, exit %d" % rc)
+sys.exit(rc)
+STUB_CARD_GATE
+    chmod +x "$tree/tools/run_test.sh"
+    export STUB_DIR="$tree"
+    unset STUB_NO_LOG STUB_MISSING_LOG STUB_RT_EXIT STUB_STEP1_RC STUB_SAME_RC
+    _sp_gate_case "a permitted card passes both checks" 0 "Card gate: stub PERMITTED"
+    GATE_CHECKS=$((GATE_CHECKS + 1))
+    if [[ "$(grep -c -- '--step1' "$tree/calls")" == 2 && "$(grep -c -- '--same-as' "$tree/calls")" == 1 ]] \
+        && grep -q -- "identify_2.log --same-as $tree/identify_1.log --require-cid" "$tree/calls"; then
+        echo "ok   gate the second check is --same-as the first log with --require-cid"
+    else
+        echo "FAIL gate the second check did not name the first log and --require-cid: $(tr '\n' '|' < "$tree/calls")"; GATE_FAILS=$((GATE_FAILS + 1))
+    fi
+    STUB_RT_EXIT=3 _sp_gate_case "run_test.sh exit nonzero" 20 "CANNOT JUDGE"
+    STUB_NO_LOG=1 _sp_gate_case "no log" 20 "left no log"
+    STUB_MISSING_LOG=1 _sp_gate_case "a log that is not there" 20 "left no log"
+    STUB_STEP1_RC=1 _sp_gate_case "card_gate.py exit 1" 20 "stub PERMITTED, exit 1"
+    STUB_STEP1_RC=2 _sp_gate_case "card_gate.py exit 2" 20 "stub PERMITTED, exit 2"
+    STUB_STEP1_RC=3 _sp_gate_case "card_gate.py exit 3" 20 "stub PERMITTED, exit 3"
+    STUB_SAME_RC=1 _sp_gate_case "a changed card on the second check" 20 "not the one this run began with"
+    STUB_SAME_RC=2 _sp_gate_case "an unjudgeable second check" 20 "not the one this run began with"
+    unset STUB_DIR
+}
+
 _sp_usage() {
     echo "Usage: $0 --list"
     echo "       $0 --build-only [<program>...]"
@@ -404,6 +544,8 @@ _sp_usage() {
     echo "       $0 --judge <program> <logfile>                      (no hardware)"
     echo "       $0 --self-test                                      (no hardware)"
     echo "Programs: $ALL_PROGRAMS"
+    echo "A bench run identifies the card and asks card_gate.py before every program, and exits 20 (nothing more is run)"
+    echo "when the card is refused, cannot be judged, or is not the one the first check named."
 }
 
 # --- Main -------------------------------------------------------------------------------------------
@@ -419,6 +561,7 @@ while [[ $# -gt 0 ]]; do
         --list)            MODE=list; shift ;;
         --build-only)      MODE=build; shift ;;
         --self-test)       MODE=selftest; shift ;;
+        --self-test-gate)  MODE=gatecheck; shift ;;
         --card-is-scratch) SCRATCH_OK=true; shift ;;
         --external)        EXTERNAL_FLAG="--external"; shift ;;
         --judge)
@@ -448,6 +591,18 @@ case "$MODE" in
         _sp_self_test
         exit $?
         ;;
+    gatecheck)
+        # Run by --self-test on a copy of this script in a stub tree: the card gate twice (the second check names the
+        # first), as a bench run does before each of two programs, and no program.
+        for gate_check in 1 2; do
+            if ! _sp_card_gate "$EXTERNAL_FLAG"; then
+                echo "Error: $GATE_VERDICT" >&2
+                exit 20
+            fi
+            echo "Card gate: ${GATE_VERDICT#card gate: }"
+        done
+        exit 0
+        ;;
     judge)
         if ! _sp_spec "$JUDGE_PROG"; then echo "Error: no such program: $JUDGE_PROG" >&2; exit 2; fi
         sp_judge "$JUDGE_PROG" "$JUDGE_LOG"
@@ -472,8 +627,26 @@ if [[ "$SCRATCH_OK" != true ]]; then
     echo "       pass --card-is-scratch to say the card in the socket may be written." >&2
     exit 2
 fi
+# The card gate runs before every program: the first identify must be PERMITTED, and every later one must also name the
+# card the first one named. A refusal ends the run (exit 20); the programs after it are recorded NOT RUN.
 bad=0
-for p in "${SELECTED[@]}"; do _sp_bench_one "$p" "$EXTERNAL_FLAG" || bad=1; done
+for p in "${SELECTED[@]}"; do
+    if ! _sp_card_gate "$EXTERNAL_FLAG"; then
+        echo "Error: $GATE_VERDICT" >&2
+        echo "       the card in the socket may not be written; $p was not run." >&2
+        skipping=false
+        for q in "${SELECTED[@]}"; do
+            [[ "$q" == "$p" ]] && skipping=true
+            [[ "$skipping" == true ]] && _sp_record "$q" "NOT RUN" "the card gate refused the card (exit 20)"
+        done
+        echo ""
+        echo "Shipped programs:"
+        printf '%s\n' "${RESULT_LINES[@]}"
+        exit 20
+    fi
+    echo "Card gate: ${GATE_VERDICT#card gate: }"
+    _sp_bench_one "$p" "$EXTERNAL_FLAG" || bad=1
+done
 echo ""
 echo "Shipped programs:"
 printf '%s\n' "${RESULT_LINES[@]}"

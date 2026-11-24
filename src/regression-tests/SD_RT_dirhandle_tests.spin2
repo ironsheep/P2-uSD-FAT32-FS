@@ -101,8 +101,8 @@
 '' raw after the last unmount as the suite found it, since a session that met E_BAD_CHAIN or a
 '' failed read leaves the volume marked for repair.
 ''
-'' THE CARD. A FAT32 card with two FATs and FSInfo holding a known free count of at least
-'' FREE_NEEDED clusters, on a volume made by the driver's formatter: the declared test and check
+'' THE CARD. A FAT32 card with two FATs, FSInfo, and at least FREE_NEEDED free clusters (the
+'' setup counts the FAT, so the count FSInfo held is not needed), on a volume made by the driver's formatter: the declared test and check
 '' counts assume its short root, which every snapshot fits, and a run on any other volume fails
 '' the declared count. Each snapshot must fit SNAP_CAP rows; a test whose snapshot would not fit,
 '' on a card whose root is longer, is NOT RUN with that reason, and so are the cases that need two
@@ -574,12 +574,16 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
-' Clear raw what an earlier run left planted, remove what it left, then take FSInfo's free count
-' after a sync() as the count the clean-up must come back to, and the root's length, since a root
-' that grows for an entry keeps the cluster it gained.
+PRI prepare() : bOk | scanStatus, status, freeCount, hint, fsiStatus, rootStatus
+' Clear raw what an earlier run left planted, remove what it left, then count the FAT with
+' freeSpaceExact() and take FSInfo's free count after a sync() as the count the clean-up must come
+' back to, and the root's length, since a root that grows for an entry keeps the cluster it gained.
+' The scan makes the count the FAT's own, whatever count the card held when the suite began, but
+' for the driver's documented exception: on a card whose data CRC is not checked, a scan fills in
+' an unknown count and does not replace a known one (the clean-up's oracle count then shows it).
 '
 ' @returns bOk - TRUE when none of the suite's names is in the root and FSInfo holds a known count with room for the fixtures
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local status - sync()'s status
 ' @local freeCount - FSInfo's free count
 ' @local hint - FSInfo's next-free hint
@@ -594,10 +598,14 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
     bOk := utils.requireSetup(fixturesAbsent(), @"SETUP: what an earlier run left is removed, and none of the suite's names is in the root (raw)")
     ifnot bOk
         return
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     status := sd.sync()
     freeCount, hint, fsiStatus := map.fsInfo()
     rootStartLen, _, rootStatus := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
-    bOk := utils.requireSetup(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS, @"SETUP: sync(), FSInfo holds a known free count with room for the fixtures, and the root's chain reads to its end (raw)")
+    bOk := utils.requireSetup(scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS, @"SETUP: a full FAT scan and sync(), FSInfo holds a known free count with room for the fixtures, and the root's chain reads to its end (raw)")
+    ifnot bOk
+        utils.noteValues6(@"  setup: scan %d, sync() %d, fsInfo %d, free count %u (needed %u), root walk %d", scanStatus, status, fsiStatus, freeCount, FREE_NEEDED, rootStatus)
     fsiStartFree := freeCount
     bStartKnown := bOk
     rootRowCount := rootStartLen * spc
@@ -2311,15 +2319,23 @@ PRI openDeleteTest() | handle, openRefused, bListed, closeStatus, handle2, bEmpt
 ' Clean-up
 ' =================================================================================================
 
-PRI cleanup() | bUnplanted, bBack, bAbsent, syncStatus, freeCount, hint, status, rootLen, rootStatus, wantFree, flushError
+PRI cleanup() | bUnplanted, bBack, bAbsent, scanStatus, syncStatus, freeCount, hint, status, rootLen, rootStatus, wantFree, flushError, rawFree, rawStatus, bCountOk
 ' Put DHPLANT back and remove every fixture, then check the volume as the run leaves it, scored
 ' once as clean-up. A root that grew for an entry keeps the clusters it gained, so the free count
-' must be the one found at the start less the clusters the root's chain gained. When the start
-' was never read (a setup failure, already scored), the free count is not judged.
+' must be the one found at the start less the clusters the root's chain gained. The suite's
+' injected read failures make the driver's count unknown (the volume records a disk error, and a
+' mount that finds it treats FSInfo's count as unknown), so the clean-up first counts the FAT with
+' freeSpaceExact(), which makes a completed scan's count the driver's own; the sync() then writes
+' that true count, and a cluster the run lost shows as a difference. The count written is also
+' held to the oracle's own count of the FAT's free cells, read raw, so the driver's scan is not
+' its own judge. The count the driver keeps call by call is not judged here, since the scan
+' replaces it; the FSInfo suites hold that. When the start was never read (a setup failure,
+' already scored), the free count is not judged.
 '
 ' @local bUnplanted - DHPLANT is one zeroed cluster again, or was never planted
 ' @local bBack - Any test's plant still held was put back
 ' @local bAbsent - None of the suite's names is in the root (raw)
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local syncStatus - sync()'s status
 ' @local freeCount - FSInfo's free count after the sync
 ' @local hint - FSInfo's next-free hint
@@ -2328,6 +2344,9 @@ PRI cleanup() | bUnplanted, bBack, bAbsent, syncStatus, freeCount, hint, status,
 ' @local rootStatus - Its walk's status
 ' @local wantFree - The free count the clean-up must find
 ' @local flushError - lastFlushError()
+' @local rawFree - The oracle's count of free cells in the FAT, read raw
+' @local rawStatus - Its raw reads' status
+' @local bCountOk - Every read succeeded and the free count is the FAT's own and the one expected
 
     sd.changeDirectory(@"/")
     bBack := putBack()
@@ -2338,22 +2357,26 @@ PRI cleanup() | bUnplanted, bBack, bAbsent, syncStatus, freeCount, hint, status,
             bUnplanted := unplantDirectory()                ' once more: a planted long-name set left in DHPLANT would stay on the card
     removeTree()
     bAbsent := fixturesAbsent()
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     syncStatus := sd.sync()
     freeCount, hint, status := map.fsInfo()
     rootLen, _, rootStatus := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
     wantFree := fsiStartFree - (rootLen - rootStartLen)
+    rawFree, rawStatus := map.countFree(map.FIRST_DATA_CLUSTER, map.lastCluster())
     flushError := sd.lastFlushError()
-    utils.startTest(@"CLEAN-UP: DHPLANT put back raw and every fixture gone from the root; after sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
+    utils.startTest(@"CLEAN-UP: DHPLANT put back raw and every fixture gone from the root; after a full FAT scan and sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
     utils.setCheckCountPerTest(bStartKnown ? 5 : 4)
     utils.evaluateSubBool(bUnplanted AND bBack, @"DHPLANT put back as made, and every plant put back (raw)", TRUE)
     utils.evaluateSubBool(bAbsent, @"none of the suite's names is in the root (raw)", TRUE)
     utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
+    bCountOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rawStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree AND freeCount == rawFree
     if bStartKnown
-        utils.evaluateSubBool(status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree, @"FSInfo: the free count found at the start less the root's gained clusters (raw)", TRUE)
+        utils.evaluateSubBool(bCountOk, @"FSInfo: the FAT scan completed, and the free count is the FAT's own and the one found at the start less the root's gained clusters (raw)", TRUE)
     utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
     utils.showSubTestResults()
-    if bStartKnown AND freeCount <> wantFree
-        utils.noteValues4(@"  FSInfo free count %u, at the start %u, root clusters %u -> %u", freeCount, fsiStartFree, rootStartLen, rootLen)
+    if bStartKnown AND NOT bCountOk
+        utils.noteValues9(@"  FSInfo free count %u, at the start %u, the FAT's own %u, root clusters %u -> %u; scan %d, fsInfo %d, root walk %d, raw count %d", freeCount, fsiStartFree, rawFree, rootStartLen, rootLen, scanStatus, status, rootStatus, rawStatus)
 
 PRI removeTree()
 ' Delete every file and directory the suite makes, deepest first, through the driver. A name not

@@ -22,7 +22,7 @@
 ''
 '' =================================================================================================
 ''
-''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 380
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 420
 ''
 '' EVERY STAMP IS READ RAW and judged against this cog's own count of GETCT() slices, or against
 '' the date the test set, never against a driver reading.
@@ -30,8 +30,8 @@
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The per-reading check after settle runs two
 '' wraps (about 30 s); the hold of more than one wrap runs one wrap plus 4 s, and the FAT scan of
 '' more than one wrap runs its requested length and up to one more pass on a 64 GB card; the hold
-'' and the scan have the clock settled first, which the session already is by then. The limit is
-'' 380 s.
+'' and the scan have the clock settled first, which the session already is by then. The starting
+'' point counts the whole FAT once more (about 14 s on a 64 GB card). The limit is 420 s.
 ''
 '' =================================================================================================
 
@@ -175,8 +175,8 @@ dotBuf          BYTE    0[map.ENTRY_BYTES]
 dotdotBuf       BYTE    0[map.ENTRY_BYTES]
                 ALIGNL
 nCleanBad       LONG    0                               ' cleanup deletes and clock put-backs that failed or left their entry
-freeStart       LONG    0                               ' FSInfo's free count, read raw, when the first test began
-rootStartLen    LONG    0                               ' clusters in the root's chain, read raw, when the first test began
+freeStart       LONG    0                               ' FSInfo's free count, read raw, after the mount default's test and a FAT scan
+rootStartLen    LONG    0                               ' clusters in the root's chain, read raw, at the same point
 
 CON { suite declaration }
 
@@ -363,14 +363,18 @@ PRI runTests() | status
     sd.deleteFile(@tsTestFile4)
     ifnot utils.requireSetup(suiteNamesInRoot() == 0, @"SETUP: files an earlier run left are removed, and none of the suite's names is in the root (raw)")
         return
-    ifnot utils.requireSetup(noteStartingPoint(), @"SETUP: sync() is SUCCESS, FSInfo holds a known free count, and the root's chain reads to its end (raw)")
-        return
 
     ' ----------------------------------
     ' TEST GROUP: the mount default (first: no setDate() has been made in this session)
     ' ----------------------------------
     utils.startTestGroup(@"The mount default")
     testDefaultDateAtMount()
+
+    ' The starting point is taken after the mount default's test, whose stamps are judged within
+    ' 4 s of the mount: the full FAT scan here can take longer than that on a large card. That
+    ' test creates and deletes one file, so the count and the root it leaves are the ones it found.
+    ifnot utils.requireSetup(noteStartingPoint(), @"SETUP: the FAT scan and sync() are SUCCESS, FSInfo holds a known free count, and the root's chain reads to its end (raw)")
+        return
 
     ' ----------------------------------
     ' TEST GROUP: what a create stamps
@@ -907,7 +911,7 @@ PRI testLongScanKeepsClock() | scanMs, bSettled, status, freeCount, commandMs, p
 ' @local scanMs - The scan's requested length, in ms
 ' @local bSettled - The clock settled before the test began
 ' @local status - startTestLongScan()'s result
-' @local freeCount - The scan's result: the last scan's free count, or its error
+' @local freeCount - The scan's result: the last scan's free space in sectors, or its error
 ' @local commandMs - How long the scan held the worker, by this cog's count
 ' @local passes - How many whole-FAT scans the command made
 ' @local stampDelta - The new file's stamp minus the set time plus this cog's count, in seconds
@@ -1120,20 +1124,27 @@ PRI suiteNamesInRoot() : nPresent
     ifnot nameAbsent(@tsName4Entry)
         nPresent++
 
-PRI noteStartingPoint() : bOk | status, hint, fsiStatus, rootStatus
-' Take the volume's state the cleanup test must find again: after a sync(), FSInfo's free count
-' and the length of the root's chain, both read raw.
+PRI noteStartingPoint() : bOk | scanStatus, status, hint, fsiStatus, rootStatus
+' Take the volume's state the cleanup test must find again: after a full FAT scan and a sync(),
+' FSInfo's free count and the length of the root's chain, both read raw. The scan makes the count
+' known whatever the card held when the suite began (a volume that recorded a disk error mounts
+' with the count unknown), so the count the cleanup compares against is the FAT's own. The one
+' exception is the driver's documented one: on a card whose data CRC is not checked, a scan fills
+' in an unknown count but does not replace a known one.
 '
-' @returns bOk - TRUE when sync() succeeded, FSInfo holds a known count, and the root's chain was read to its end
+' @returns bOk - TRUE when the scan completed, sync() succeeded, FSInfo holds a known count, and the root's chain was read to its end
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local status - sync()'s status
 ' @local hint - FSInfo's next-free hint, unused
 ' @local fsiStatus - fsInfo()'s status
 ' @local rootStatus - The root's chain walk's status
 
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     status := sd.sync()
     freeStart, hint, fsiStatus := map.fsInfo()
     rootStartLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
-    bOk := status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeStart <> FSI_UNKNOWN AND rootStatus == sd.SUCCESS
+    bOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeStart <> FSI_UNKNOWN AND rootStatus == sd.SUCCESS
 
 PRI dropFile(pName, pName83) | status, bGone
 ' Delete a file or directory this suite made, and count it in nCleanBad when the delete failed

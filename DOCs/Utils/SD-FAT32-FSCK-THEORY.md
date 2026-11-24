@@ -70,7 +70,7 @@ Every FAT sector pass 1 repairs is written to FAT1 and then to FAT2.
 
 **Three kinds of finding, and what each does to the verdict.** Every itemized check has one class, decided by what the Microsoft FAT specification (2005) says of the field:
 
-- **Damage** — a "must" of the specification is broken, or two structures disagree. It is a `[FAIL]` line (or an `ERROR:` line), counted as an error, and the run ends in `STATUS: ERRORS REMAIN`. A failed structural check can never stand beside `STATUS: CLEAN`: the summary counts one as an error if nothing else did, whatever was repaired beside it.
+- **Damage** — a "must" of the specification is broken, or two structures disagree. It is a `[FAIL]` line (or an `ERROR:` line), counted as an error, and the run ends in `STATUS: ERRORS REMAIN`. A failed structural check can never stand beside `STATUS: CLEAN`: the summary counts one as an error if nothing else did, unless pass 1 repaired its cause. The one such cause is a free root-cluster cell: its check fails, pass 1 writes the end-of-chain mark, and the run ends `STATUS: REPAIRED` (fsck) or `STATUS: REPAIRS NEEDED` (audit) with the failed check still shown and no error counted.
 - **Unsupported** — legal, but this driver and tool refuse it: one FAT (the specification recommends 2 and accepts 1), FAT mirroring disabled (`BPB_ExtFlags` bit 7), and 1024, 2048 or 4096 bytes per sector. The run refuses the volume before any pass and writes nothing, as for damage, but shows an `[UNSUPPORTED]` line, counts no error (`getUnsupportedCount()` counts it), and ends with `STATUS: UNSUPPORTED`. It is never `ERRORS REMAIN` and never `CLEAN`.
 - **Advisory** — legal and differing from the layout this formatter writes, or informational: a `[NOTE]` line, never a `[FAIL]`, no effect on any count or on the verdict. A reserved sector count other than 32, a backup boot sector of 0 (none), a root cluster other than 2, hidden sectors other than 0 or the partition start, a media byte other than `$F8`, an extended boot signature that is absent while `BS_VolID`, `BS_VolLab` and `BS_FilSysType` are all zero, a file system type string other than `FAT32`, a chain longer than its file's size needs (size above 0), and an FSInfo free count of `$FFFFFFFF` belong here.
 
@@ -264,7 +264,7 @@ Every run ends with its completion marker — `=== FSCK COMPLETE ===` (or `=== A
 | `STATUS: UNSUPPORTED` | A legal volume this driver does not mount (one FAT, FAT mirroring disabled, other than 512 bytes per sector); nothing checked or changed |
 | `STATUS: INCOMPLETE` | No error, but part of the tree was not checked — a tree nested past 16 levels, bytes past an end-of-directory marker that are not entries, a stop the caller asked for — so nothing was freed as lost. A warning says why |
 
-A run that overran its cog's stack reports it as an error before the status line, which is then `ERRORS REMAIN`. A failed structural check that nothing else counted is counted as an error by the summary, whatever was repaired beside it.
+A run that overran its cog's stack reports it as an error before the status line, which is then `ERRORS REMAIN`. A failed structural check that nothing else counted is counted as an error by the summary, unless pass 1 repaired its cause (a free root-cluster cell).
 
 ## Stopping a Run
 

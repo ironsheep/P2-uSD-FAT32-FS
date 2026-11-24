@@ -437,7 +437,7 @@ CON ' command codes for worker cog
   CMD_TEST_INVAL_RANGE     = 88                                               ' TEST: Plant one tag in all three sector caches, invalidate a range: param0=tag, param1=first sector, param2=last sector, returns data0=mask of caches cleared
   CMD_TEST_HOLD            = 91                                               ' TEST: Hold the worker: param0=milliseconds, counted in GETCT() differences
   CMD_TEST_SELF_POST       = 92                                               ' TEST: The worker calls its own API: param0=0 calls tellHandle(0), 1 calls driverReady()
-  CMD_TEST_LONG_SCAN       = 93                                               ' TEST: Repeat the free-space FAT scan until param0 milliseconds have passed, returns data0=the last scan's free count
+  CMD_TEST_LONG_SCAN       = 93                                               ' TEST: Repeat the free-space FAT scan until param0 milliseconds have passed, returns data0=the last scan's free space in sectors
   CMD_TEST_CLOCK           = 95                                               ' TEST: The clock now, as the worker computes it (debugClockState()): param0=hub address of four longs for the rate, day, second of the day and clocks past it; accepted in every mode
 #endif
 
@@ -2280,6 +2280,8 @@ DAT  ' ---- Singleton Control ----
         ' limb is reachable from its own real code path instead of asserted directly.
         test_force_write_sector                 LONG    -1                       ' Force h_sector[handle] below data_sec on the NEXT lazy first-cluster allocation in do_write_h (one-shot; -1 = disarmed)
         test_force_bad_fat_link                 LONG    -1                       ' Substitute the next FAT link freeClusterChain() reads with this value once (one-shot; -1 = disarmed)
+        test_chain_cap_count                    LONG    0                        ' Times freeClusterChain()'s loop cap fired, since load (debugChainCapCount())
+        test_chain_cap_hops                     LONG    0                        ' The hop count (loop_count) at which the loop cap last fired; 0 until it has (debugChainCapHops())
         test_force_cyclic_chain                 BYTE    0                        ' Flag: make freeClusterChain() read back the SAME cluster it just followed, every time -- builds a real self-referential cycle (sticky; caller disarms)
         test_force_fc_fat_sector                LONG    -1                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
         ' SCK transitions WITHHELD from every streamer burst of the next transfer -- each CRC
@@ -4707,9 +4709,13 @@ PUB createFileContiguous(p_path, file_size) : handle | status
 '' (E_FILE_EXISTS, invalid path) allocates nothing -- free space is unchanged.
 ''
 '' file_size is UNSIGNED and may be as large as MAX_FILE_SIZE (4 GB - 256); the cluster
-'' count is rounded up from it without overflow. A size above MAX_FILE_SIZE is refused with
-'' E_FILE_TOO_LARGE before anything is allocated. The new file's size is 0: it grows as
-'' writeHandle() fills the reserved chain.
+'' count is rounded up from it without overflow, and is at least one cluster, so a size of 0
+'' reserves one cluster. A size above MAX_FILE_SIZE is refused with E_FILE_TOO_LARGE before
+'' anything is allocated. The new file's size is 0: it grows as writeHandle() fills the
+'' reserved chain.
+''
+'' WHICH CLUSTERS ARE TAKEN. The run is the first run of enough free clusters found by a scan
+'' of the FAT from cluster 2 upward; the next-free hint is not consulted.
 ''
 '' AN EMPTY FILE HAS NO CLUSTER ON THE CARD. The directory entry is written with size 0 and
 '' first cluster 0, as the FAT specification requires of a file with no data; the reserved
@@ -9075,11 +9081,16 @@ PUB setTestForceCyclicChain(enabled)
 '' substituted with the CLUSTER IT WAS JUST FOLLOWING, so the walk loops on
 '' itself forever -- a real self-referential cycle -- instead of ever reaching
 '' end-of-chain. This is what makes the loop-cap guard (the volume's cluster count,
-'' maxChainClusters()) reachable from an actual chain walk: nothing about the value is
-'' out of range (it is always a cluster of the volume), so the chain-link rule does not
-'' fire first and the walk genuinely runs one iteration past the cluster count before
-'' the cap's own comparison and return trigger. On a large card that is millions of
-'' iterations, all inside the FAT cache, so the refused delete takes seconds.
+'' maxChainClusters()) reachable from an actual chain walk: the substitute is always a
+'' cluster of the volume, and the walk zeroes each cell it visits, so the chain-link
+'' rule's E_BAD_CHAIN for the zeroed cell is substituted as well (a FAT read that failed
+'' with a card-level code is not). The walk then runs one iteration past the cluster count
+'' before the cap's own comparison and return trigger. debugChainCapCount() counts the cap
+'' firing and debugChainCapHops() reports the hop it fired at. The walk makes one hop per
+'' cluster of the volume, all inside the FAT cache, so the refused delete takes time in
+'' proportion to the cluster count. Each hop's read of the zeroed cell goes through
+'' chainNext(), which prints one line per hop on a build that compiles the CH_SECTOR debug
+'' channel.
 ''
 '' Sticky by necessity, not by convention (see the header rule): a one-shot
 '' substitution corrupts exactly one link and then the walk resumes following
@@ -9091,14 +9102,34 @@ PUB setTestForceCyclicChain(enabled)
 ''
 '' The cycle stays entirely in the cached FAT sector: the substituted cluster
 '' never changes, so the sector-boundary write inside the loop never triggers
-'' and the final "always write" block is skipped because status is E_BAD_CHAIN,
-'' not SUCCESS -- no corrupted FAT sector is ever committed to the card. The
-'' cached sector is dropped and the free count is left as it was, so the
-'' cluster the walk was looping on stays allocated, as a lost cluster.
+'' and no FAT sector is committed to the card. When the cap stops the walk the
+'' cached sector is dropped (its tag is cleared) and the cells counted as freed in
+'' it are discarded, so the free count is left as it was and the cluster the walk was
+'' looping on stays allocated, as a lost cluster.
 ''
 '' @param enabled - Non-zero arms (every cluster visited becomes a self-loop), zero disarms
 
   test_force_cyclic_chain := (enabled <> 0) ? 1 : 0
+
+PUB debugChainCapCount() : count
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: How many times freeClusterChain()'s loop cap (the
+'' volume's cluster count, maxChainClusters()) has stopped a walk since the driver was
+'' loaded. The cap and the chain-link rule both return E_BAD_CHAIN; this count tells them
+'' apart, read before and after a walk. A plain read of the worker's count: no request is made.
+''
+'' @returns count - Walks the cap stopped since load
+
+  count := test_chain_cap_count
+
+PUB debugChainCapHops() : hops
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The hop count at which freeClusterChain()'s loop cap
+'' last stopped a walk. The cap fires on the first hop past maxChainClusters(), the volume's
+'' cluster count, so on a correct driver this reads that count plus one. A plain read of the
+'' worker's value: no request is made.
+''
+'' @returns hops - The loop count when the cap last fired; 0 until it has fired since load
+
+  hops := test_chain_cap_hops
 
 PUB setTestForceFreeChainFatSector(sector)
 '' Arm a one-shot fault: the NEXT time freeClusterChain()'s walk crosses a FAT-sector
@@ -10015,7 +10046,7 @@ PUB testLongScan(ms) : status, freeCount
 ''
 '' @param ms - Milliseconds, measured on the worker with GETMS()
 '' @returns status - SUCCESS, the last scan's error, or E_NOT_MOUNTED with no volume mounted
-'' @returns freeCount - The last scan's free count
+'' @returns freeCount - The last scan's free space in sectors, as freeSpaceExact() returns it
 
   status, freeCount := send_command(CMD_TEST_LONG_SCAN, ms, 0, 0)
 
@@ -10081,8 +10112,8 @@ PUB startTestHold(ms) : status | me
 
 PUB startTestLongScan(ms) : status | me
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS, SD_INCLUDE_ASYNC]: testLongScan() as an async request of
-'' this cog's. Collect it with getResult(), which returns the last scan's free count or the
-'' error; like any async operation it makes this cog's other calls E_ASYNC_BUSY until then.
+'' this cog's. Collect it with getResult(), which returns the last scan's free space in sectors
+'' (as freeSpaceExact() returns it) or the error; like any async operation it makes this cog's other calls E_ASYNC_BUSY until then.
 ''
 '' @param ms - Milliseconds, measured on the worker with GETMS()
 '' @returns status - PENDING (1) once queued, or the refusal (E_ASYNC_BUSY, E_NOT_MOUNTED)
@@ -18632,16 +18663,25 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
       ' a real link. Two shapes, one site:
       '  - test_force_cyclic_chain: read back the SAME cluster forever -- a real
       '    self-referential cycle, so the loop-cap guard (3) is reached by actually
-      '    looping, not by asserting loop_count.
+      '    looping, not by asserting loop_count. The walk zeroes each cell it visits,
+      '    so from the second hop on the real read is the zeroed cell, which the
+      '    chain-link rule answers E_BAD_CHAIN: that answer is substituted too, or the
+      '    walk would be refused there after one hop and never reach the cap. A FAT
+      '    read that returned a card-level code is never substituted. A FAT sector
+      '    beyond the card's end is answered E_BAD_CHAIN by readSector() and so is
+      '    substituted like the zeroed cell; a validated volume's FAT lies inside the card,
+      '    so that read is not reachable. Each hop's read of the zeroed cell goes through
+      '    chainNext(), which prints one line per hop on a build that compiles the
+      '    CH_SECTOR debug channel.
       '  - test_force_bad_fat_link: one-shot substitute an out-of-range link (e.g. 0),
       '    so the chain-link guard (2) sees a value shaped exactly like the
       '    corrupted card seen in practice (FAT[0][0] == 0).
-      if next_clus >= 0
-        if test_force_cyclic_chain
+      if test_force_cyclic_chain
+        if next_clus >= 0 OR next_clus == E_BAD_CHAIN
           next_clus := classifyChainLink(clus)
-        elseif test_force_bad_fat_link >= 0
-          next_clus := classifyChainLink(test_force_bad_fat_link)
-          test_force_bad_fat_link := -1                 ' one-shot
+      elseif next_clus >= 0 AND test_force_bad_fat_link >= 0
+        next_clus := classifyChainLink(test_force_bad_fat_link)
+        test_force_bad_fat_link := -1                   ' one-shot
 #endif
       ' A link that is not a chain link, or a FAT sector that could not be read, aborts
       ' BEFORE anything is zeroed: following a garbage link frees clusters belonging to
@@ -18694,10 +18734,17 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
       ' is already marked deleted when the walk starts. A REAL cycle never reaches this
       ' cap: the walk zeroes each entry as it visits it, so the first revisit reads 0, trips
       ' the chain-link rule above, and aborts after N+1 hops. What does reach it
-      ' is setTestForceCyclicChain(), which substitutes the link rather than letting the
-      ' walk read the zeroed cell; SD_RT_guard_limb_tests drives it that way.
+      ' is setTestForceCyclicChain(), which substitutes the link, the zeroed cell's refusal
+      ' included, rather than letting the walk stop at the zeroed cell. Each time the cap
+      ' fires it is counted (debugChainCapCount()) and the hop it fired at is kept
+      ' (debugChainCapHops()), so a test can tell it from the chain-link refusal, which
+      ' returns the same E_BAD_CHAIN, and can read the bound it fired at.
       if loop_count +> maxChainClusters()
         DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
+#ifdef SD_INCLUDE_TEST_HOOKS
+        test_chain_cap_count++
+        test_chain_cap_hops := loop_count
+#endif
         status := E_BAD_CHAIN
         quit
     until next_clus == END_OF_CHAIN                                             ' the last cell's sector was committed above

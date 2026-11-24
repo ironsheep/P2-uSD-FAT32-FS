@@ -11,7 +11,7 @@
 ''
 '' =================================================================================================
 ''
-'' A suite for builds that carry few or none of the driver's feature flags. It names no
+'' A suite for builds that carry few or none of the driver's feature flags. It defines no
 '' SD_INCLUDE_* flag itself: the build line gives it the flags under test (-D SD_INCLUDE_RAW, ...),
 '' and a build with none is the core driver. tools/run_regression.sh --flags <set> builds it that way.
 ''
@@ -37,12 +37,14 @@
 ''
 '' When the build carries raw sector access (SD_INCLUDE_RAW or SD_INCLUDE_ALL) it also reads the
 '' file's sectors raw, through the file's own FAT chain (isp_rt_filemap), and compares them with the
-'' same pattern. The oracle's declaration compiles only with that tier, so the test and the
-'' declaration are left out of every other build, and the suite declares one test fewer there.
+'' same pattern, and checks the chain holds the clusters the size needs. After the delete it reads
+'' the file's directory slot (deleted) and every cluster of that chain, in FAT1 and in FAT2 (free),
+'' raw. The oracle's declaration compiles only with that tier, so the test and the declaration are
+'' left out of every other build, and the suite declares one test fewer there.
 ''
 '' The suite uses no fault injection and no instrument, so it compiles and runs with
-'' SD_INCLUDE_STACK_CHECK present or absent: the observer is given the worker's state only when
-'' the build has it.
+'' SD_INCLUDE_STACK_CHECK or SD_INCLUDE_STACK_REPORT present or absent: the observer is given the
+'' worker's state only when the build has one of them.
 ''
 '' =================================================================================================
 
@@ -137,6 +139,18 @@ CON
 #endif
 #endif
 
+' The driver has workerStackState() when it measures the worker's stack: with SD_INCLUDE_STACK_CHECK,
+' and with SD_INCLUDE_STACK_REPORT, which the driver takes to imply it in its own file only. The
+' suite names both, so a --stack-report build hands the observer the worker's stack state too.
+#ifdef SD_INCLUDE_STACK_CHECK
+#define SMOKE_STACK
+#endif
+#ifdef SD_INCLUDE_STACK_REPORT
+#ifndef SMOKE_STACK
+#define SMOKE_STACK
+#endif
+#endif
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -166,8 +180,15 @@ readBuf_guard   BYTE    0[16]
 rawBuf          BYTE    0[512]
 rawBuf_guard    BYTE    0[16]
 
+#ifdef SMOKE_RAW
 ' The file's directory entry, read raw
 entBuf          BYTE    0[32]
+
+' The file's clusters in chain order, one per cluster of a file of SECTORS_IN_FILE sectors at the
+' smallest cluster size, so a chain that is longer does not fit and is reported
+                ALIGNL
+chainClus       LONG    0[SECTORS_IN_FILE]
+#endif
 
 CON { suite declaration }
 
@@ -177,13 +198,14 @@ CON { suite declaration }
   '
   '   core path:  worker cog (0 checks) + write/read (15) + remount (8) + delete (2) + closing (2)
   '               = 5 tests, 27 checks
-  '   raw path:   the same plus the raw read of the file (10) = 6 tests, 37 checks
+  '   raw path:   the same, with the delete's checks 6 in place of 2 (the directory slot's read and
+  '               kind, the chain's cells free in FAT1 and in FAT2), plus the raw read of the file (12)
+  '               = 6 tests, 27 + 4 + 12 = 43 checks
   '
-  ' A test or a check added or removed changes the run's count and fails the run until the number
-  ' here is counted again from a transcript.
+  ' A test or a check added or removed changes the run's count, and the run's totals line is held to it.
 #ifdef SMOKE_RAW
   EXPECT_TESTS         = 6
-  EXPECT_FIXED_CHECKS  = 37
+  EXPECT_FIXED_CHECKS  = 43
 #else
   EXPECT_TESTS         = 5
   EXPECT_FIXED_CHECKS  = 27
@@ -192,6 +214,7 @@ CON { suite declaration }
 DAT { suite declaration }
 
 ' The test numbers whose run depends on the card, ascending, zero-ended: none
+                ALIGNL
 cardDependentTests LONG 0
 
 CON { suite cog }
@@ -231,7 +254,7 @@ PUB go() | suiteCog
     utils.declareScores(1, 0)                           ' from a source count: the worker test's one evaluateSingleValue(); every other test scores through its sub-checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
-#ifdef SD_INCLUDE_STACK_CHECK
+#ifdef SMOKE_STACK
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 #else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
@@ -298,7 +321,7 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     bOk := true
 #endif
 
-PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
+PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus, chainLen, bFree1, bFree2
 '' Main entry point for the smoke tests
 ''
 '' @local status - A driver or oracle status
@@ -309,6 +332,9 @@ PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
 '' @local entSector - The sector holding the file's directory entry (raw path)
 '' @local entOfs - The entry's offset in that sector (raw path)
 '' @local firstClus - The file's first cluster (raw path)
+'' @local chainLen - Clusters in the file's chain, read before the delete (raw path)
+'' @local bFree1 - Every cluster of that chain reads free in FAT1 after the delete (raw path)
+'' @local bFree2 - ...and in FAT2 (raw path)
 
     debug(" ")
     debug("==============================================")
@@ -363,7 +389,7 @@ PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
     utils.startTestGroup(@"File on the card")
 
     utils.startTest(@"The same bytes are on the card, read raw through the file's own FAT chain")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(12)
     status := map.loadVolume()
     utils.evaluateSubValue(status, @"loadVolume()", sd.SUCCESS)
     status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @smokeSfn)
@@ -372,6 +398,9 @@ PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
     utils.evaluateSubValue(status, @"readEntry()", sd.SUCCESS)
     utils.evaluateSubValue(map.entrySize(@entBuf), @"the directory entry's size", FILE_BYTES)
     firstClus := map.entryCluster(@entBuf)
+    chainLen, status := map.chainList(firstClus, @chainClus, SECTORS_IN_FILE)
+    utils.evaluateSubValue(status, @"chainList() of the file's chain, which fits one cluster per sector", sd.SUCCESS)
+    utils.evaluateSubValue(chainLen, @"the file's chain holds the clusters its size needs and no more", (FILE_BYTES + map.clusterBytes() - 1) / map.clusterBytes())
     repeat idx from 0 to SECTORS_IN_FILE - 1
         bytefill(@rawBuf, 0, 512)
         got, status := map.readFileBytes(firstClus, idx * 512, @rawBuf, 512)
@@ -400,10 +429,32 @@ PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
 
     utils.startTestGroup(@"Delete")
 
+#ifdef SMOKE_RAW
+    utils.startTest(@"deleteFile() removes the file, openFileRead() then reports it missing, and the card holds a deleted entry and a free chain in both FATs")
+    utils.setCheckCountPerTest(6)
+#else
     utils.startTest(@"deleteFile() removes the file and openFileRead() then reports it missing")
     utils.setCheckCountPerTest(2)
+#endif
     utils.evaluateSubValue(sd.deleteFile(@smokeFile), @"deleteFile()", sd.SUCCESS)
     utils.evaluateSubValue(sd.openFileRead(@smokeFile), @"openFileRead() of the deleted file", sd.E_FILE_NOT_FOUND)
+#ifdef SMOKE_RAW
+    status := map.readEntry(entSector, entOfs, @entBuf)
+    utils.evaluateSubValue(status, @"readEntry() of the file's directory slot", sd.SUCCESS)
+    utils.evaluateSubValue(map.entryKind(@entBuf), @"the file's directory slot on the card, read raw (a failed read fills it with a file entry's bytes, which is not the deleted kind)", map.KIND_DELETED)
+    bFree1 := chainLen > 0                                      ' an empty list proves nothing, and a failed read gives FAT_CELL_UNKNOWN, never a free cell
+    bFree2 := chainLen > 0
+    if chainLen > 0
+        repeat idx from 0 to chainLen - 1
+            got, status := map.fatCell(0, chainClus[idx])
+            if (got & map.CELL_MASK) <> 0
+                bFree1 := false
+            got, status := map.fatCell(1, chainClus[idx])
+            if (got & map.CELL_MASK) <> 0
+                bFree2 := false
+    utils.evaluateSubBool(bFree1, @"every cluster of the file's chain is free in FAT1 on the card, read raw", true)
+    utils.evaluateSubBool(bFree2, @"every cluster of the file's chain is free in FAT2 on the card, read raw", true)
+#endif
     utils.showSubTestResults()
 
     debug(" ")

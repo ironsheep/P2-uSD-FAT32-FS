@@ -23,7 +23,15 @@
 #                                              program), every program brings in the objects it reaches through
 #                                              OBJ lines (the driver excepted), and a sheet naming any suite or
 #                                              apparatus program is judged on the framework (isp_rt_*.spin2) too.
-#                                              A bench sheet must pass this
+#                                              A bench sheet must pass this. A run_regression.sh line is read as the
+#                                              runner reads it: a trailing backslash joins the next line, every
+#                                              --only on it is judged (the runner takes the last), quotes and trailing
+#                                              punctuation are stripped, and a list element that is not a plain name
+#                                              refuses the sheet (exit 1, the line shown). A line with no --only,
+#                                              other than --compile-only, --reformat-only and --help, is judged as
+#                                              the runner's whole roster (its SUITES array, plus format and fsck
+#                                              with --include-format), so a full-sweep sheet needs every roster suite
+#                                              CLEAN
 #
 # The survey block (charter section 7.5, the certification batches: one survey run of the next batch's
 # uncertified suites comes last in a bench visit, and its reds are evidence, never a verdict). A heading line
@@ -392,24 +400,130 @@ mode_sheet() {
     fi
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
-    text=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet")
+    # A line ending in a backslash is joined to the next one (the shell reads them as one command line), except that a
+    # heading is never joined into the line above it.
+    text=$(awk '
+        /^# (DONE|\(WITHDRAWN)/ { exit }
+        {
+            s = $0
+            if (pend && s ~ /^#/) { print acc; pend = 0 }
+            if (pend) s = acc " " s
+            if (s ~ /\\[ \t]*$/) { sub(/\\[ \t]*$/, "", s); acc = s; pend = 1; next }
+            pend = 0
+            print s
+        }
+        END { if (pend) print acc }' "$sheet")
     # The smoke suite has a build (no register tier) with no gate on the target, and tools/run_test.sh has none: the
     # card gate is tools/run_regression.sh's. A line that holds both run_test.sh and the smoke suite is refused.
     smoke_steps=$(printf '%s\n' "$text" | grep -n -E 'run_test\.sh.*SD_RT_smoke_tests|SD_RT_smoke_tests.*run_test\.sh' || true)
     if [ -n "$smoke_steps" ]; then
-        echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke, or --flags <set>), which holds the card gate:" >&2
+        echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke), which holds the card gate. A --flags <set> line also runs it, and this gate judges such a line as the whole roster:" >&2
         printf '%s\n' "$smoke_steps" | sed 's/^/  sheet line /' >&2
         exit 1
     fi
     # A survey block ("^#+ .*SURVEY RUN" heading, to the next heading of the same or a higher level) holds suites run
     # for evidence only. Each line is marked S (inside one) or M (outside), and the two texts are split apart.
-    marked=$(printf '%s\n' "$text" | awk '
+    # A run_regression.sh line names its suites by their short names after --only (--only smoke,fsck): each is
+    # appended to the line as its SD_RT_<name>_tests token, so it is judged where the line stands, a survey suite
+    # inside a survey block and a certification suite outside one. A name already written in full is on the line.
+    # The runner takes the last --only on a command line; the gate reads every one, strips quotes and trailing
+    # punctuation, and refuses the sheet (exit 1) when an element left is not a plain name. A command line with no
+    # --only that runs suites (anything but --compile-only, --reformat-only and --help) stands for the runner's whole
+    # roster: every suite of its SUITES array, plus format and fsck with --include-format. An invocation is the
+    # runner's name written as a path (./ or tools/), after bash or sh, at the start of a line, or followed by an option.
+    sweep_base=$(roster_suites 2>/dev/null | sed 's/\.spin2$//' | grep -v -E '^SD_RT_(format|fsck)_tests$' | tr '\n' ' ' || true)
+    marked=$(printf '%s\n' "$text" | awk -v base="$sweep_base" '
+        function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        function isq(c) { return (c == "\"" || c == "\047") }
+        function stripq(s,   c) {
+            s = trimsp(s)
+            while (length(s) > 0 && (isq(substr(s, 1, 1)) || substr(s, 1, 1) == "(" || substr(s, 1, 1) == "[")) s = trimsp(substr(s, 2))
+            while (length(s) > 0) {
+                c = substr(s, length(s), 1)
+                if (isq(c) || index(".,;:)]}*!?", c) > 0) s = trimsp(substr(s, 1, length(s) - 1))
+                else break
+            }
+            return s
+        }
+        function judge(line,   rest, consumed, before, seg, cut, p, isinv, tk, nt, j, t, arg, qc, k, closed, cl, n, el, i, e, incf, skip, hasonly, extra) {
+            extra = ""; BADMSG = ""; hasonly = 0; incf = 0; skip = 0
+            rest = line
+            while (match(rest, /run_regression\.sh/)) {
+                consumed = length(line) - length(rest)
+                before = substr(line, 1, consumed + RSTART - 1)
+                seg = substr(rest, RSTART + RLENGTH)
+                rest = seg
+                cut = length(seg) + 1
+                p = index(seg, "`");  if (p > 0 && p < cut) cut = p
+                p = index(seg, "&&"); if (p > 0 && p < cut) cut = p
+                p = index(seg, ";");  if (p > 0 && p < cut) cut = p
+                p = index(seg, "|");  if (p > 0 && p < cut) cut = p
+                seg = substr(seg, 1, cut - 1)
+                nt = split(seg, tk, /[ \t]+/)
+                isinv = 0
+                if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
+                for (j = 1; j <= nt; j++) if (tk[j] ~ /^--?[A-Za-z]/) isinv = 1
+                if (!isinv) continue
+                hasonly = 0; incf = 0; skip = 0
+                for (j = 1; j <= nt; j++) {
+                    t = tk[j]
+                    if (t == "") continue
+                    if (t == "--include-format") incf = 1
+                    else if (t == "--compile-only" || t == "--reformat-only" || t == "--help" || t == "-h") skip = 1
+                    else if (t == "--only" || substr(t, 1, 7) == "--only=") {
+                        hasonly = 1
+                        if (t == "--only") {
+                            arg = ""
+                            for (j = j + 1; j <= nt; j++) if (tk[j] != "") { arg = tk[j]; break }
+                        } else arg = substr(t, 8)
+                        if (arg == "") { BADMSG = "--only names no list"; return "" }
+                        qc = substr(arg, 1, 1)
+                        if (isq(qc)) {
+                            closed = (index(substr(arg, 2), qc) > 0)
+                            for (k = j + 1; !closed && k <= nt; k++) {
+                                arg = arg " " tk[k]; j = k
+                                if (index(tk[k], qc) > 0) closed = 1
+                            }
+                            if (!closed) { BADMSG = "--only has an unterminated quote"; return "" }
+                        }
+                        cl = stripq(arg)
+                        if (cl == "") { BADMSG = "--only names no list"; return "" }
+                        n = split(cl, el, ",")
+                        for (i = 1; i <= n; i++) {
+                            e = stripq(el[i])
+                            if (e !~ /^[A-Za-z0-9_]+$/) { BADMSG = "--only element [" e "] is not a suite name"; return "" }
+                            if (e !~ /^SD_RT_/) extra = extra " SD_RT_" e "_tests"
+                        }
+                    }
+                }
+                if (!hasonly && !skip) {
+                    if (base == "") { BADMSG = "a run with no --only needs the roster, and tools/run_regression.sh has none"; return "" }
+                    extra = extra " " base
+                    if (incf) extra = extra " SD_RT_format_tests SD_RT_fsck_tests"
+                }
+            }
+            return extra
+        }
         /^#+ / {
             lvl = 0; while (substr($0, lvl + 1, 1) == "#") lvl++
             if (insv && lvl <= svl) insv = 0
             if (!insv && $0 ~ /^#+ .*SURVEY RUN/) { insv = 1; svl = lvl }
         }
-        { print (insv ? "S " : "M ") $0 }')
+        {
+            line = $0
+            if (line ~ /run_regression\.sh/) {
+                x = judge(line)
+                if (BADMSG != "") { print "B " BADMSG ": " line; next }
+                line = line x
+            }
+            print (insv ? "S " : "M ") line
+        }')
+    survey_bad=$(printf '%s\n' "$marked" | sed -n 's/^B //p')
+    if [ -n "$survey_bad" ]; then
+        echo "check_suite_audits: the sheet holds a run_regression.sh line whose suites cannot be read, so they cannot be judged:" >&2
+        printf '%s\n' "$survey_bad" | sed 's/^/  sheet line: /' >&2
+        exit 1
+    fi
     survey_text=$(printf '%s\n' "$marked" | sed -n 's/^S //p')
     main_text=$(printf '%s\n' "$marked" | sed -n 's/^M //p')
     survey_bad=$(printf '%s\n' "$survey_text" | grep -E 'SD_RT_[A-Za-z0-9_]+_tests' | grep -F 'run_test.sh' || true)

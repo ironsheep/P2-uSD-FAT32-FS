@@ -2,36 +2,26 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_recovery_tests.spin2
-''   Purpose.... This object tests recovery scenarios after injected CRC errors
+''   Purpose.... This object tests how the driver recovers after an injected fault, across calls of different groups
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 4 OCT 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' Tests recovery behavior after various error conditions:
-''   - Continue reading after CRC retry
-''   - Seek and retry after exhaustive CRC failure
-''   - File data preservation after write rejection
-''   - Retry write after rejection
-''   - Remount recovery after errors
-''   - Handle isolation (error on one handle doesn't corrupt others)
-''   - Handle reuse after error close
-''   - A genuine streamer stall is bounded and its teardown leaves the card between blocks
-''   - A short-clocked (misaligned) read burst fails its CRC, and the card is still readable
-''   - CMD0 answering $00 is a present card, not an empty socket
+'' Tests what a call of one group finds after a fault met by a call of another:
+''   - A file read that failed with an exhaustive CRC error: seek back and read the file again
+''   - A close whose flush is refused: the file stays open (a delete is refused), its entry and
+''     its FAT cells are as they were, and the retried close lands every byte and releases the handle
+''   - A file read that failed, then unmount and mount: the file reads on
+''   - Disk full, delete a file, create a file: the new file takes the cluster the delete freed,
+''     and every cluster of the limit is free again at the clean-up, in both FATs and in FSInfo
 ''
-'' Discriminator arms (compile-time, off by default):
-''   -D RC_ARM_SHORT_CLOCK_16   withhold 16 SCK transitions (byte-aligned) instead of 8
-''   -D RC_ARM_SHORT_CLOCK_24   withhold 24 (12 bits: a half-byte left over)
-''   -D RC_ARM_SHORT_CLOCK_32   withhold 32 (16 bits: whole bytes)
-''   -D RC_ARM_REMOUNT          after the misaligned read, unmount and mount before the recovery read
-''   -D RC_ARM_CAPTURE_R1       print the last R1 cmd() saw after the misaligned read and
-''                              after the read that follows it
+'' Every card change is judged by raw reads through the oracle (isp_rt_filemap).
 ''
-'' Depends on: the CRC error injection test hooks (SD_INCLUDE_TEST_HOOKS)
+'' Depends on: the test hooks (SD_INCLUDE_TEST_HOOKS) and the raw oracle
 ''
 '' =================================================================================================
 
@@ -88,19 +78,25 @@ CON
 #endif
      BUFFER_SIZE = 512
 
-     ' Where each fixture's first sector sits in this run's nonce pattern (utils.nonceByte()). A
-     ' file's sectors follow at BUFFER_SIZE steps. Each base differs from the others by a
-     ' number of 256-byte steps that is not a multiple of 256, so no two fixtures read alike.
+     STALE_BYTE  = $5A    ' fills a buffer before a raw read, so a read that never happened cannot match
+
+     ' Where each fixture's first sector sits in this run's nonce pattern (utils.nonceByte()).
+     ' The two bases differ by a number of 256-byte steps that is not a multiple of 256, so the
+     ' two fixtures do not read alike.
      RECOV1_POS = $3100
      RECOV2_POS = $4200
-     RECOV3_POS = $5300
 
-     ' Sector for the raw-read limbs of the streamer-stall and short-clock tests. Sector 0 is the MBR:
-     ' present on every card this suite can run against, readable without a filesystem,
-     ' and never written here -- so the test cannot depend on a fixture it also creates.
-     RAW_PROBE_SECTOR = 0
+     ' The disk-full fixture: the cluster limit is set just above the DF_FREE_CLUSTERS-th free
+     ' cluster of the volume, found by a raw scan, so the limit leaves exactly that many clusters
+     ' allocatable whatever the card holds.
+     DF_FREE_CLUSTERS = 6
+     DF_FILES_MAX = 30                                  ' the fixture names DF00 to DF29, and the most files a run may make
 
-     MAX_READ_CRC_RETRIES = 3  ' Must match driver constant
+     ' The highest cluster limit the disk-full test accepts: 512 clusters, four FAT sectors. The
+     ' test compares the two FATs cell by cell over every cluster under the limit, three times, and
+     ' each comparison costs two raw reads per cluster, so the limit bounds the test's raw reads
+     ' to 3 * 2 * 512 = 3,072.
+     DF_CAP_MAX = 512
 
 ' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this program
 ' uses fault injection, so it asks for the hooks by name.
@@ -122,6 +118,8 @@ CON
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+' The #ifdef below does not see an exportdef made in this file, so the gate is named here too.
+#define RT_CID_GATE
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -131,7 +129,9 @@ CON
 ' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
 ' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
 #ifdef SD_INCLUDE_ALL
+#ifndef RT_CID_GATE
 #define RT_CID_GATE
+#endif
 #endif
 #ifdef SD_INCLUDE_REGISTERS
 #ifndef RT_CID_GATE
@@ -153,31 +153,23 @@ OBJ
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 #endif
 
-CON { the volume recovery group }
-
-     VR_SECTOR_BYTES = 512
-     VR_SECTOR_LONGS = VR_SECTOR_BYTES / 4
-     VR_FAT1_CELL    = 1                                ' FAT[1], as a long of each FAT's first sector
-     VR_DF_MAX_CLUSTERS = 20                            ' the disk-full fixture's simulated cluster limit
-     VR_DF_FILES_MAX = 30
-
-DAT { the volume recovery group }
-
-                    ALIGNL
-    vrIoBuf         LONG    0[VR_SECTOR_LONGS]
-    vrEntryHold     LONG    0[VR_SECTOR_LONGS]
-    vrDfName        BYTE    "DF00.BIN", 0
-    vrDfRetry       BYTE    "DFTEST.BIN", 0
-    vrDmgFile       BYTE    "VFLAGS.BIN", 0
-    vrDmgFile83     BYTE    "VFLAGS  BIN"
-
 DAT
 
-' Test filenames
+' Test filenames, and the 11 bytes each is stored as in its directory entry
 recFile1        BYTE    "RECOV1.BIN", 0
+recFile183      BYTE    "RECOV1  BIN"                   ' 11 bytes: RECOV1, two spaces, BIN
 recFile2        BYTE    "RECOV2.BIN", 0
-recFile3        BYTE    "RECOV3.BIN", 0
+recFile283      BYTE    "RECOV2  BIN"                   ' 11 bytes: RECOV2, two spaces, BIN
 recWriteFile    BYTE    "RECWR1.TXT", 0
+recWrite83      BYTE    "RECWR1  TXT"                   ' 11 bytes: RECWR1, two spaces, TXT
+dfName          BYTE    "DF00.BIN", 0                   ' the disk-full fixture; dfNumber() writes its two digits
+dfName83        BYTE    "DF00    BIN"                   ' 11 bytes: DF, two digits, four spaces, BIN (dfNumber() writes the digits)
+dfRetry         BYTE    "DFTEST.BIN", 0
+dfRetry83       BYTE    "DFTEST  BIN"                   ' 11 bytes: DFTEST, two spaces, BIN
+
+' Titles of the two tests a dummy-CRC card cannot run, which open themselves either way
+ttlSeekRetry    BYTE    "After a file read fails with an exhaustive CRC error, seekHandle(0) and a read return the file's first sector, as the card holds it (raw), and the close releases the handle", 0
+ttlRemount      BYTE    "After a file read fails with an exhaustive CRC error and the volume is unmounted and mounted, the file reads on and returns the sector the card holds (raw)", 0
 
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
@@ -185,6 +177,8 @@ readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[16]
 readBuffer2     BYTE    0[BUFFER_SIZE]
 readBuffer2_guard BYTE  0[16]
+entBuf          BYTE    0[32]
+entBefore       BYTE    0[32]                           ' a directory entry as the card held it before a call
 
 #ifdef RT_CID_GATE
 ' The card's CID, read raw before anything is written
@@ -192,32 +186,35 @@ cidBuf          BYTE    0[cards.CID_BYTES]
 cidBuf_guard    BYTE    0[16]
 #endif
 
-' Short content for write tests
+' Short content for the close test
 beforeContent   BYTE    "BEFORE", 0
 afterContent    BYTE    "AFTER", 0
+bothContent     BYTE    "BEFOREAFTER", 0                ' what the file holds once the retried close lands: 11 bytes
 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests,
-  ' which is all of them: the CRC-retry read (2), the seek and retry (4), the preserved data (2),
-  ' the retried write (4), the remount (3), the handle isolation (3), the stall (3), the short
-  ' clock (3), CMD0 (2), disk full (2), the damaged volume (4) and the closing test (2). The
-  ' tests that end in a single check score none. No build arm changes either number. The numbers
-  ' are a count of the source, to be confirmed by the first transcript of a run.
-  EXPECT_TESTS         = 15
-  EXPECT_FIXED_CHECKS  = 34
+  ' suite opens, a NOT RUN one included: the worker's cog (1), the seek after a failed read (2),
+  ' the failed close (3), the remount after a failed read (4), disk full (5), the FAT[1] clean-up (6)
+  ' and the closing test (7). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' cardDependentTests: the failed close (14), disk full (16) and the closing test (2). Tests 2 and 4
+  ' need a card whose data CRC is validated, so they are card-dependent, and declareListedChecks()
+  ' gives their 11 and 14 checks in go(). The worker's cog and the FAT[1] clean-up score by a single
+  ' assertion and no checks. No build flag changes either number. The numbers are a count of the
+  ' source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 7
+  EXPECT_FIXED_CHECKS  = 14 + 16 + 2
 
   ' What the suite declares to utils.declareScores() in go(), counted from the source: the single
-  ' evaluate*() calls are the worker's cog (1), the handle reuse (1) and the FAT[1] clean-up (1).
-  ' The suite makes no recordPass() or recordFail() call.
-  SCORES_ASSERTS       = 3
+  ' evaluate*() calls are the worker's cog (1) and the FAT[1] clean-up (1). The suite makes no
+  ' recordPass() or recordFail() call.
+  SCORES_ASSERTS       = 2
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket: none
+' The test numbers whose run depends on the card in the socket: 2 and 4 (a card whose data CRC is not validated)
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 4 + utils.NEEDS_DATA_CRC, 0
 
 CON { suite cog }
 
@@ -251,6 +248,8 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareListedChecks(2, 11, 11, 0, 0)          ' the seek after a failed read, when the card validates its data CRC
+    utils.declareListedChecks(4, 14, 14, 0, 0)          ' the remount after a failed read, likewise
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -316,8 +315,18 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     bOk := true
 #endif
 
-PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, bytesRead2, crcBaseline, dummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmdR1, cmdR1Op
+PRI runTests() | result, bDummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 '' Main entry point for recovery scenario regression tests
+'
+' @local result - The mount's status
+' @local bDummyCRC - The card is a dummy-CRC card, whose data CRC is not validated
+' @local stallSckIn - The first stall's SCK level
+' @local stallSckZ - The first stall's SCK pin state
+' @local stallMisoZ - The first stall's MISO pin state
+' @local cmd12R1 - CMD12's reply byte at init
+' @local cmd0Tries - CMD0 attempts at init
+' @local cmd0R1s - CMD0's reply bytes
+' @local cmd0Last - CMD0's last reply
 
     debug(" ")
     debug("==============================================")
@@ -367,15 +376,15 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
 
     ' FAT[1] of each FAT as the card came: read raw here, before the session's first write (the
     ' fixtures below are the first) and before any fault injection or remount can change it, so the
-    ' volume group at the end can put back what was found and not the session's own state.
-    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the volume group can put it back as found")
+    ' end of the run can put back what was found and not the session's own state.
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the clean-up can put it back as found")
         return
 
     ' Detect dummy-CRC cards. On these cards (CW_NO_DATA_CRC), the driver
     ' permanently skips read-side CRC validation, so read-side error injection
     ' is a no-op - exhaustive injection cannot force a read failure.
-    dummyCRC := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
-    utils.noteValue(@"   Dummy-CRC card: %u", dummyCRC)
+    bDummyCRC := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+    utils.noteValue(@"   Dummy-CRC card: %u", bDummyCRC)
 
     ' Show card info
     debug(" ")
@@ -383,7 +392,12 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     utils.noteValue(@"   Volume Label: %s", sd.volumeLabel())
 
     ' Clean up any existing test files
-    deleteRecoveryFiles()
+    ifnot utils.requireSetup(removeRecoveryFiles() == 0, @"SETUP: a fixture name left by an earlier run is removed")
+        cleanUpFat1()
+        return
+    ifnot utils.requireSetup(removeDiskFullFiles() == 0, @"SETUP: a disk-full fixture name left by an earlier run is removed")
+        cleanUpFat1()
+        return
 
     ' Create the pattern fixtures. Gated: every recovery test reads one of
     ' these, so a failed seed is one named, scored setup failure -- not a
@@ -392,7 +406,8 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
         ' seedPatternFile() has already printed WHICH file and WHICH call failed, with its
         ' status; this line says what the exit itself did, so a 0-test run reads as a
         ' decision and not as silence.
-        deleteRecoveryFiles()
+        utils.requireSetup(removeRecoveryFiles() == 0, @"SETUP: the fixtures a failed seed left are removed")
+        cleanUpFat1()
         utils.note(@"  EARLY EXIT: recovery fixtures could not be seeded (see FAILED to seed lines above)")
         return
 
@@ -403,560 +418,546 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     ' TEST GROUP: Recovery After Read Errors
     ' ======================================================================
     utils.startTestGroup(@"Recovery After Read Errors")
-
-    ' Test 1: Continue reading after CRC retry
-    ' Open file -> arm force(1) -> read 512B twice -> both succeed
-    utils.startTest(@"Continue reading after CRC retry")
-    utils.setCheckCountPerTest(2)
-    bytesRead := 0                                                              ' Zeroed: the check below runs on the skip path too
-    handle := sd.openFileRead(@recFile1)
-    if handle >= 0
-        sd.setTestForceReadError(1)
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"first read 512 bytes", BUFFER_SIZE)
-
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"second read 512 bytes", BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    utils.showSubTestResults()
-
-    ' Test 2: Seek and retry after exhaustive error
-    ' open file -> arm(3) -> read fails -> clear -> seek(0) -> read succeeds
-    ' NOTE: the read hooks fire only on a cache MISS, and test #1 just read both
-    ' of recFile1's sectors into the data cache -- whether the armed read below
-    ' misses would otherwise depend on which sector the cache happens to hold.
-    ' Dropping the cache tags makes the miss (and the injection) deterministic.
-    utils.startTest(@"Seek and retry after exhaustive CRC error")
-    utils.setCheckCountPerTest(4)
-    sd.clearTestErrors()
-    bytesRead := 0                                                              ' Zeroed: the check below runs on the skip path too
-    handle := sd.openFileRead(@recFile1)
-    if handle >= 0
-        crcBaseline := sd.getCRCMismatchCount()
-        sd.setTestInvalidateCaches()
-        sd.setTestForceReadError(MAX_READ_CRC_RETRIES)
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        if dummyCRC
-            ' Read-side validation is permanently skipped on this card class, so
-            ' exhaustive injection cannot force failure. Read returns 512 bytes
-            ' and mismatch counter stays unchanged.
-            utils.evaluateSubValue(bytesRead, @"read returns 512 (validation skipped)", BUFFER_SIZE)
-            utils.evaluateSubValue(sd.getCRCMismatchCount(), @"mismatch count unchanged (validation skipped)", crcBaseline)
-        else
-            ' *** THE EXPECTED CODE IS E_CRC_ERROR, NOT E_IO_ERROR. *** Exhausting
-            ' MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR, and the filesystem
-            ' call sites propagate it instead of substituting E_IO_ERROR. A stale
-            ' E_IO_ERROR expectation would report a correct driver as a REAL DEFECT,
-            ' deterministically.
-            utils.evaluateSubValue(bytesRead, @"read fails with the CRC code, never a zero", sd.E_CRC_ERROR)
-            utils.evaluateSubBool(sd.getCRCMismatchCount() > crcBaseline, @"CRC mismatches counted", true)
-
-        ' Clear errors and seek back to start
-        sd.clearTestErrors()
-        sd.seekHandle(handle, 0)
-
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"retry read 512 bytes", BUFFER_SIZE)
-
-        result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV1_POS)
-        utils.evaluateSubBool(result, @"data matches pattern", true)
-        sd.closeFileHandle(handle)
-    utils.showSubTestResults()
+    seekAfterFailedReadTest(bDummyCRC)
 
     ' ======================================================================
     ' TEST GROUP: Recovery After Write Errors
     ' ======================================================================
     utils.startTestGroup(@"Recovery After Write Errors")
-
-    ' Test 3: File data preserved after write rejection
-    ' Write "BEFORE", close, reopen write, arm error, attempt write -> close
-    ' Reopen read -> "BEFORE" still present
-    utils.startTest(@"File data preserved after write rejection")
-    sd.clearTestErrors()
-    sd.deleteFile(@recWriteFile)
-    handle := sd.createFileNew(@recWriteFile)
-    if handle >= 0
-        sd.writeHandle(handle, @beforeContent, strsize(@beforeContent))
-        sd.closeFileHandle(handle)
-
-    ' Reopen for write, arm the failure, attempt write.
-    ' setTestFailWriteAfter, NOT setTestForceWriteError: the legacy hook only
-    ' corrupts the wire CRC, and a card with CRC checking off accepts the
-    ' "rejected" append -- the data lands and this test fails -- while on a card
-    ' with checking on (the mount default where the card proves it enforces) the
-    ' driver re-sends the block and the append lands anyway. The counted hook
-    ' rejects before CMD24 and outside that retry, deterministically, on any card. The 5-byte
-    ' append stays in the handle buffer, so the next writeSector() is the
-    ' close's flush -- exactly the write that must fail. A close whose flush fails keeps
-    ' its handle open for a retry, so the writer is kept for Test 4.
-    writer := sd.openFileWrite(@recWriteFile)
-    if writer >= 0
-        sd.setTestFailWriteAfter(1)
-        sd.writeHandle(writer, @afterContent, strsize(@afterContent))
-        sd.closeFileHandle(writer)
-
-    ' Read back and verify the ORIGINAL content survived.
-    ' This checked only the LENGTH ("at least 6 bytes"), which a corrupted file
-    ' satisfies just as well as an intact one -- the rejected write could have
-    ' scribbled "AFTER\0" or arbitrary bytes over it and this still passed. Since
-    ' the property under test is precisely that the data was NOT damaged, the
-    ' content itself has to be compared.
-    utils.setCheckCountPerTest(2)
-    sd.clearTestErrors()
-    bytesRead := 0
-    handle := sd.openFileRead(@recWriteFile)
-    if handle >= 0
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        bytesRead := sd.readHandle(handle, @readBuffer, 64)
-        sd.closeFileHandle(handle)
-    debug("  Read back: ", udec_(bytesRead), " bytes, content=[", lstr_(@readBuffer, bytesRead <# 20), "]")
-    utils.evaluateSubValue(bytesRead, @"read back the original length", strsize(@beforeContent))
-    utils.evaluateSubBool(strcomp(@readBuffer, @beforeContent), @"content is still BEFORE (not corrupted)", true)
-    utils.showSubTestResults()
-
-    ' Test 4: Retry write after rejection succeeds
-    ' The retry is first the refused close itself: with the injection cleared, the same
-    ' close lands the append and releases the handle. Then the file is replaced and written
-    ' again. Until that close succeeds the file is open, and deleteFile() refuses it.
-    utils.startTest(@"Retry write after rejection succeeds")
-    sd.clearTestErrors()
-    utils.setCheckCountPerTest(4)
-    if writer >= 0
-        utils.evaluateSubValue(sd.closeFileHandle(writer), @"the refused close, retried, succeeds", sd.SUCCESS)
-    else
-        utils.evaluateSubValue(writer, @"Test 3's openFileWrite", sd.SUCCESS)
-    utils.evaluateSubValue(sd.deleteFile(@recWriteFile), @"deleteFile once the writer is closed", sd.SUCCESS)
-    handle := sd.createFileNew(@recWriteFile)
-    if handle >= 0
-        sd.writeHandle(handle, @afterContent, strsize(@afterContent))
-        sd.closeFileHandle(handle)
-
-    ' Verify "AFTER" was written -- content, not just byte count. A 5-byte file of
-    ' the wrong bytes would pass a byte-count check.
-    bytesRead := 0
-    handle := sd.openFileRead(@recWriteFile)
-    if handle >= 0
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        bytesRead := sd.readHandle(handle, @readBuffer, 64)
-        sd.closeFileHandle(handle)
-    debug("  Read back: ", udec_(bytesRead), " bytes, content=[", lstr_(@readBuffer, bytesRead <# 20), "]")
-    utils.evaluateSubValue(bytesRead, @"retried write produced the right length", strsize(@afterContent))
-    utils.evaluateSubBool(strcomp(@readBuffer, @afterContent), @"content is AFTER", true)
-    utils.showSubTestResults()
+    failedCloseTest()
 
     ' ======================================================================
     ' TEST GROUP: Remount Recovery
     ' ======================================================================
     utils.startTestGroup(@"Remount Recovery")
-
-    ' Test 5: Remount after errors restores operation
-    utils.startTest(@"Remount after errors restores operation")
-    utils.setCheckCountPerTest(3)
-    ' Force some errors then unmount/remount
-    sd.setTestForceReadError(1)
-    sd.unmount()
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"remount succeeds", sd.SUCCESS)
-
-    ' Create a new file
-    sd.clearTestErrors()
-    sd.deleteFile(@"REMOUNT.TXT")
-    handle := sd.createFileNew(@"REMOUNT.TXT")
-    if handle >= 0
-        sd.writeHandle(handle, @"Remount test", 12)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(handle >= 0, @"create file after remount", true)
-
-    ' Read existing file
-    bytesRead := 0                                                              ' Zeroed: the check below runs on the skip path too
-    handle := sd.openFileRead(@recFile2)
-    if handle >= 0
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV2_POS)
-    utils.evaluateSubBool(result, @"existing file data OK", true)
-    utils.showSubTestResults()
-
-    sd.deleteFile(@"REMOUNT.TXT")
+    remountAfterFailedReadTest(bDummyCRC)
 
     ' ======================================================================
-    ' TEST GROUP: Handle Isolation
+    ' TEST GROUP: Recovery of the volume
     ' ======================================================================
-    utils.startTestGroup(@"Handle Isolation")
-
-    ' Test 6: Error on one handle does not corrupt others
-    utils.startTest(@"Error on one handle does not corrupt others")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-
-    ' Open three files
-    handle0 := sd.openFileRead(@recFile1)
-    handle1 := sd.openFileRead(@recFile2)
-    handle2 := sd.openFileRead(@recFile3)
-
-    ' Read handle0 successfully
-    bytefill(@readBuffer, 0, BUFFER_SIZE)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle0, @readBuffer, BUFFER_SIZE)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV1_POS)
-    utils.evaluateSubBool(result, @"handle0 read correct", true)
-
-    ' Force error on handle1
-    sd.setTestForceReadError(MAX_READ_CRC_RETRIES)
-    bytesRead := sd.readHandle(handle1, @readBuffer, BUFFER_SIZE)
-    utils.noteValue(@"  handle1 read after force error: %d", bytesRead)
-
-    ' Clear errors, verify handle0 and handle2 still work
-    sd.clearTestErrors()
-    ' handle0 is at position 512 (already read first sector), read second sector
-    bytefill(@readBuffer, 0, BUFFER_SIZE)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle0, @readBuffer, BUFFER_SIZE)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(bytesRead, @"handle0 2nd read OK", BUFFER_SIZE)
-
-    bytefill(@readBuffer2, 0, BUFFER_SIZE)
-    utils.initGuard(@readBuffer2_guard)
-    bytesRead2 := sd.readHandle(handle2, @readBuffer2, BUFFER_SIZE)
-    utils.checkGuard(@readBuffer2_guard, @"readBuffer2 guard")
-    result := utils.verifyBufferNonce(@readBuffer2, BUFFER_SIZE, RECOV3_POS)
-    utils.evaluateSubBool(result, @"handle2 read correct", true)
-
-    sd.closeFileHandle(handle0)
-    sd.closeFileHandle(handle1)
-    sd.closeFileHandle(handle2)
-    utils.showSubTestResults()
-
-    ' Test 7: Handle reuse after error close
-    utils.startTest(@"Handle reuse after error close")
-    sd.clearTestErrors()
-    ' handle1 was closed above, open a new file in freed slot
-    bytesRead := 0                                                              ' Zeroed: the check below runs on the skip path too
-    handle := sd.openFileRead(@recFile2)
-    if handle >= 0
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV2_POS)
-    utils.evaluateBool(result, @"reused handle reads OK", true)
-
-    ' ======================================================================
-    ' GROUP: the bounded-WAITXFI and CMD0-presence driver behaviours, each proved by its own cause
-    ' ======================================================================
-    ' *** THE STALL TEST AND THE CMD0 TEST EXIST TO FAIL ON THE UNFIXED DRIVER. ***
-    ' Both arm the CAUSE rather than the symptom, and both carry a disarmed control,
-    ' because a discriminator whose negative case has never been measured is a
-    ' discriminator that could be inverted and nobody would know. The short-clock test
-    ' between them is kept for what it genuinely measures (the CRC-retry path after a
-    ' misaligned burst); its own comment says why it is not the expiry test.
-    utils.startTestGroup(@"Bounded WAITXFI and CMD0 presence")
-
-    ' ------------------------------------------------------------------
-    ' Test: a streamer stall is bounded, and the teardown leaves the card between blocks
-    ' ------------------------------------------------------------------
-    ' The test the short-clock test below was meant to be. setTestForceStreamerStall()
-    ' starves the streamer's NCO for one burst (TEST_STALL_XFRQ: one rollover takes longer
-    ' than the whole poll bound), so the burst genuinely cannot finish and the
-    ' bounded-WAITXFI expiry path runs. SCK is left alone and delivers every transition, so
-    ' the card still owes only its CRC when the bound fires -- the state a real expiry
-    ' leaves -- and readSector()'s teardown reads that CRC before deselecting.
-    '
-    ' RUN FIRST IN THE GROUP ON PURPOSE: the short-clock test below deliberately misaligns
-    ' a burst, and this test must not inherit whatever state that leaves the card in.
-    '
-    ' ON A DRIVER WITHOUT THE BOUND THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG
-    ' FOREVER (a caller asleep in WAITATN, 600 s,
-    ' twice). A harness timeout is that driver's signature; a reported result is this one's.
-    utils.startTest(@"a streamer stall is bounded and the teardown leaves the card between blocks")
-    utils.setCheckCountPerTest(3)
-
-    ' LIMB 1 -- the disarmed control: a bound that fired on a healthy burst would also
-    ' "pass" limb 2, so this must pass first.
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
-
-    ' LIMB 2 -- armed. The burst cannot complete, so the bound must engage: E_TIMEOUT,
-    ' after about 0.4 s at 320 MHz.
-    sd.setTestForceStreamerStall()
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"armed: stalled streamer yields E_TIMEOUT", sd.E_TIMEOUT)
-
-    ' LIMB 3 -- recovery. XSTOP and DIRL tore the streamer and clock pin down, and the
-    ' teardown drained the CRC so the card ended between blocks. A bound that escapes the
-    ' hang but leaves the card mid-block, or the bus unusable, fails HERE.
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"recovery: bus and card still work after the stall", 0)
-    utils.noteValue(@"  stall teardowns that left the card mid-block (expect 0): %u", sd.getStreamerMidBlockCount())
-    utils.showSubTestResults()
-
-    ' ------------------------------------------------------------------
-    ' Test: a short-clocked (misaligned) burst fails its CRC, and the card is still readable
-    ' ------------------------------------------------------------------
-    ' *** THIS IS NOT THE STREAMER-EXPIRY TEST. *** It cannot reach the expiry:
-    ' setTestForceShortClock() withholds SCK
-    ' edges, but the streamer counts bits on its own NCO rollovers, not on SCK edges, so it
-    ' finishes on time and xfi_late is never set. What the withheld edges DO is leave the
-    ' card still owing bits: 8 transitions is 4 bits, so the CRC read after the burst is shifted
-    ' by half a byte, the CRC check fails, and every retry is short-clocked the same way
-    ' (the count is computed once, ahead of the retry loop).
-    '
-    ' So what it measures is real, just different: the CRC-retry path, and how the card
-    ' answers the next command after a misaligned burst. The expiry itself is the test
-    ' above, driven by setTestForceStreamerStall().
-    '
-    ' WHAT A SHORT BURST WOULD BREAK, AND WHY IT DOES NOT. SCK clocks
-    ' every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX is one. Left in
-    ' smart-pin mode through the read burst, a burst whose SCK count was not a
-    ' multiple of 8 cycles would leave its shifter part-way through a word, and every later
-    ' command would go out misframed by the leftover bits until a remount: 8 or 24 withheld
-    ' (a half-byte left over) read -7 with R1 $0F, then -7 with R1 $4F, every time.
-    ' readSector takes MOSI out of smart-pin mode for the burst and resets it after, so
-    ' only the card's own framing is disturbed -- and raising CS between attempts restarts
-    ' that (spec 7.2: the card counts clocks from the assertion of CS).
-    '
-    ' EXPECTED for EVERY arm -- 8 (default), 16, 24, 32, and REMOUNT after 8:
-    '   armed read -4 (E_CRC_ERROR) with R1 $00 -- each attempt's CMD17 is answered cleanly
-    '       and each attempt fails its data CRC, until the retries run out
-    '   recovery read 0 with R1 $00
-    ' A driver that does not reset MOSI after the burst reads -7 instead. ANY -7
-    ' here means the burst handling is incomplete: a shifter is still being clocked through
-    ' a burst it was not armed for.
-    '   -D RC_ARM_CAPTURE_R1      prints the R1 byte cmd() last saw after the armed read and
-    '                             after the recovery read -- the two R1s named above.
-    utils.startTest(@"short-clocked burst fails its CRC, and the card is still readable after")
-    utils.setCheckCountPerTest(3)
-
-    ' LIMB 1 -- the disarmed control. If this does not pass, the two limbs below say nothing.
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
-
-    ' LIMB 2 -- armed. Every attempt is short-clocked the same way, so every attempt fails
-    ' its CRC and readSector() returns E_CRC_ERROR after MAX_READ_CRC_RETRIES. No E_TIMEOUT
-    ' is reachable on this path: the streamer finishes on its NCO.
-#ifdef RC_ARM_SHORT_CLOCK_16
-    sd.setTestForceShortClock(16)
-#else
-#ifdef RC_ARM_SHORT_CLOCK_24
-    sd.setTestForceShortClock(24)
-#else
-#ifdef RC_ARM_SHORT_CLOCK_32
-    sd.setTestForceShortClock(32)
-#else
-    sd.setTestForceShortClock(8)
-#endif
-#endif
-#endif
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-#ifdef RC_ARM_CAPTURE_R1
-    cmdR1, cmdR1Op := sd.getCmdLastR1()
-    utils.noteValues4(@"  RC_ARM_CAPTURE_R1 after ARMED read: status=%d last cmd=CMD%u R1=%d (%b)", result, cmdR1Op, cmdR1, cmdR1)
-#endif
-    utils.evaluateSubValue(result, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
-
-#ifdef RC_ARM_REMOUNT
-    ' THE REMOUNT ARM: an unmount and mount between the misaligned read and
-    ' the recovery read. Without the MOSI reset this was the only thing that cleared the
-    ' slip, because initSPIPins resets MOSI. With it, it should change nothing: the armed read
-    ' is -4, the unmount and mount are 0, and the recovery read is 0, as on every other arm.
-    result := sd.unmount()
-    utils.noteValue(@"  RC_ARM_REMOUNT unmount after the misaligned read: %d", result)
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.noteValue(@"  RC_ARM_REMOUNT mount after the misaligned read: %d", result)
-#endif
-
-    ' LIMB 3 -- the FALSIFICATION. Nothing about a misaligned burst should stop the NEXT
-    ' read from succeeding. A -7 here says a shifter (MOSI's) is still being clocked
-    ' through a burst.
-    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-#ifdef RC_ARM_CAPTURE_R1
-    cmdR1, cmdR1Op := sd.getCmdLastR1()
-    utils.noteValues4(@"  RC_ARM_CAPTURE_R1 after RECOVERY read: status=%d last cmd=CMD%u R1=%d (%b)", result, cmdR1Op, cmdR1, cmdR1)
-#endif
-    utils.evaluateSubValue(result, @"recovery: a clean read succeeds after the misaligned one", 0)
-    utils.showSubTestResults()
-
-    ' ------------------------------------------------------------------
-    ' Test: a card answering CMD0 with $00 is not reported as an empty socket
-    ' ------------------------------------------------------------------
-    ' R1 = $00 is a legal reply per the SD Physical Layer -- "no errors, not in idle" --
-    ' and cmd() also returns 0 when it TIMED OUT, so initCard could not tell a present,
-    ' responding card from an empty socket and answered E_NO_CARD for both.
-    '
-    ' The hook makes the two states distinguishable on purpose: it substitutes the R1 AND
-    ' sets cmd_r1_ms := 0, whose own comment reads "a substituted R1 is an R1 that
-    ' arrived". So the forged card is present by construction, and the driver has to
-    ' agree. E_BAD_RESPONSE is the right answer -- something replied, just not with idle.
-    utils.startTest(@"CMD0 answering $00 is a present card, not an empty socket")
-    utils.setCheckCountPerTest(2)
-
-    sd.unmount()
-    sd.setTestForceR1(sd.CMD0, $00, sd.CMD0_MAX_RETRIES)
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ' *** THE WHOLE TEST IS THIS ONE COMPARISON. *** Unfixed: E_NO_CARD (-8). Fixed:
-    ' E_BAD_RESPONSE (-3). Any other value is a third behaviour and worth stopping for.
-    utils.evaluateSubValue(result, @"forged $00 R1 is NOT reported as E_NO_CARD", sd.E_BAD_RESPONSE)
-
-    ' Remount for the teardown below -- and the remount is itself the control: it proves
-    ' the injected failure left the driver able to mount normally.
-    sd.clearTestErrors()
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"control: mount succeeds once disarmed", 0)
-    utils.showSubTestResults()
-
-    volumeRecoveryGroup()
+    utils.startTestGroup(@"Recovery of the volume")
+    diskFullRecoveryTest()
 
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     sd.clearTestErrors()
-    deleteRecoveryFiles()
+    utils.requireSetup(removeRecoveryFiles() == 0, @"SETUP: the suite's fixtures are removed at the end")
+    cleanUpFat1()                                       ' last: any delete above clears the clean-shutdown bit again
 
     debug(" ")
 
-PRI volumeRecoveryGroup() | status
-' Recovery of the volume itself: a delete frees space a full volume then reuses, and a session that
-' finds the volume damaged leaves the clean-shutdown bit clear. FAT[1] of each FAT was kept at the
-' start of the session (runTests()) and is written back raw at the end, and the volume mounted again.
+PRI seekAfterFailedReadTest(bDummyCRC) | handle, crcBaseline, crcAfter, bytesRead, readError, injected, status, rawStatus, bRawSame
+' A file read that fails with an exhaustive CRC error leaves the handle usable: seekHandle(0) and a
+' read return the file's first sector, which is the sector the card holds (raw), and the close
+' reports the failure and releases the handle. The read hooks fire only on a cache MISS, so the caches
+' are dropped before the arm; the armed read then reaches the card on every retry, and the hook fires
+' and the mismatch counter rises once per attempt, MAX_READ_CRC_RETRIES times. A dummy-CRC card does
+' not validate the data CRC, so exhaustive injection cannot force a failure there and the test is NOT RUN.
 '
-' @local status - The geometry load's status
+' @param bDummyCRC - The card does not validate its data CRC
+' @local handle - RECOV1.BIN's handle
+' @local crcBaseline - The CRC mismatch count before the armed read
+' @local crcAfter - The CRC mismatch count right after the armed read
+' @local bytesRead - A read's count, or the sentinel when no read ran
+' @local readError - ERROR() right after the armed read
+' @local injected - Failures the hook injected during the armed read
+' @local status - The seek's status, then the close's status, then handleError() after the close
+' @local rawStatus - The raw read's status
+' @local bRawSame - The retry read equals the sector read raw
 
-    utils.startTestGroup(@"Recovery of the volume")
-    status := map.loadVolume()
-    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the raw oracle reads the card's geometry")
-        vrCleanUpFat1()                                     ' FAT[1] was kept at the start of the session: put it back as found
+    if bDummyCRC
+        utils.skipTestFor(@ttlSeekRetry, utils.NEEDS_DATA_CRC, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so an injected exhaustive read error cannot fail a read")
         return
-    vrCleanup()
-    diskFullRecoveryTest()
-    damagedVolumeTest()
-    vrCleanup()
-    vrCleanUpFat1()
+    utils.startTest(@ttlSeekRetry)
+    utils.setCheckCountPerTest(11)
+    sd.clearTestErrors()
+    handle := sd.openFileRead(@recFile1)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    bytesRead := sd.E_INVALID_HANDLE
+    readError := sd.SUCCESS
+    injected := -1
+    crcBaseline := sd.getCRCMismatchCount()
+    crcAfter := crcBaseline
+    if handle >= 0
+        sd.setTestInvalidateCaches()
+        sd.setTestForceReadError(sd.MAX_READ_CRC_RETRIES)
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
+        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readError := sd.ERROR()
+        injected := sd.getTestErrorCount()
+        crcAfter := sd.getCRCMismatchCount()
+        sd.clearTestErrors()
+    ' *** THE EXPECTED CODE IS E_CRC_ERROR, NOT E_IO_ERROR. *** Exhausting
+    ' MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR, and the filesystem
+    ' call sites return that same code to the caller; none of them replaces it with E_IO_ERROR.
+    utils.evaluateSubValue(bytesRead, @"read fails with the CRC code, never a zero", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(readError, @"ERROR() after the failed read", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(injected, @"failures the hook injected: one per read attempt", sd.MAX_READ_CRC_RETRIES)
+    utils.evaluateSubValue(crcAfter - crcBaseline, @"CRC mismatches counted: one per read attempt", sd.MAX_READ_CRC_RETRIES)
 
-PRI diskFullRecoveryTest() | idx, handle, written, made, last, freeCells, freeStatus, bOk
-' Files of one cluster are made under a cluster limit of VR_DF_MAX_CLUSTERS until a first write is
-' refused; the first is deleted, and a new file's first write takes the cluster it freed.
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.seekHandle(handle, 0)
+    utils.evaluateSubValue(status, @"seekHandle(0) after the failed read", sd.SUCCESS)
+
+    bytefill(@readBuffer, 0, BUFFER_SIZE)
+    bytesRead := sd.E_INVALID_HANDLE
+    if handle >= 0
+        utils.initGuard(@readBuffer_guard)
+        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(bytesRead, @"retry read 512 bytes", BUFFER_SIZE)
+
+    rawStatus := rawFileSector(@recFile183)
+    bRawSame := rawStatus == sd.SUCCESS AND utils.bytesEqual(@readBuffer, @readBuffer2, BUFFER_SIZE)
+    ifnot bRawSame
+        utils.noteValue(@"  raw read of the file's first sector: %d", rawStatus)
+    utils.evaluateSubBool(bRawSame, @"retry read is the file's first sector as the card holds it (raw)", TRUE)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV1_POS), @"data matches pattern", TRUE)
+
+    ' The read that failed is latched against the handle: the close that lands everything else
+    ' returns that first failure and releases the handle.
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle() returns the failure the read latched", sd.E_CRC_ERROR)
+    status := sd.E_NOT_MOUNTED
+    if handle >= 0
+        status := sd.handleError(handle)
+    utils.evaluateSubValue(status, @"handleError() after the close: the handle is released", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+PRI failedCloseTest() | handle, writer, bOk, entStatus, entSec, entOfs, appended, closeStatus, closeError, injected, deleteStatus, sizePending, sizeAfter, clusBefore, clusAfter, rawStatus, pendStatus, bEntSame, bCellSame, cellA1, cellB1, cellA2, cellB2, statusA, statusB, got, bSame, retryStatus, writerState, deleteAfter, goneStatus
+' A close whose flush is refused keeps the file open, so a delete of it is refused and its entry on
+' the card (all 32 bytes) and the file's FAT cell in both FATs are as they were; the retried close
+' then lands every byte (raw) and releases the writer, and the delete after it removes the entry
+' (raw). The file holds BEFORE; a write handle appends AFTER, the next sector write is refused (the
+' close's flush of the dirty buffer), and the hook is disarmed at once. The pending state is judged
+' by raw reads taken before the retry. The idle flush that could land the handle's data starts only
+' after 200 ms with no command, and every call between the refused close and the retry, a raw read
+' included, is a command that restarts that wait.
+'
+' @local handle - The fixture's handle
+' @local writer - The write handle that is closed twice
+' @local bOk - A fixture step held
+' @local entStatus - The entry lookup's status
+' @local entSec - The entry's sector
+' @local entOfs - Its offset
+' @local appended - Bytes writeHandle() accepted
+' @local closeStatus - The refused close's status
+' @local closeError - ERROR() right after the refused close
+' @local injected - Failures the hook injected during it
+' @local deleteStatus - The delete's status while the close is pending
+' @local sizePending - The entry's size (raw) while the close is pending
+' @local sizeAfter - The entry's size (raw) after the retried close
+' @local clusBefore - The entry's first cluster (raw) before the close
+' @local clusAfter - Its first cluster after the retried close
+' @local rawStatus - A raw read's status
+' @local pendStatus - The raw entry read's status while the close is pending
+' @local bEntSame - The entry's 32 bytes while the close is pending equal those before it
+' @local bCellSame - The file's FAT cell, in each FAT, while the close is pending equals the one before it
+' @local cellA1 - The file's FAT1 cell before the close
+' @local cellB1 - Its FAT2 cell
+' @local cellA2 - The FAT1 cell while the close is pending
+' @local cellB2 - The FAT2 cell
+' @local statusA - A FAT1 read's status
+' @local statusB - A FAT2 read's status
+' @local got - Bytes read raw
+' @local bSame - The bytes on the card are BEFOREAFTER
+' @local retryStatus - The retried close's status
+' @local writerState - handleError() of the writer after the retried close
+' @local deleteAfter - The delete's status once the file is closed
+' @local goneStatus - The raw lookup's status once the file is deleted
+
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@recWriteFile)
+    bOk := handle >= 0
+    if bOk
+        bOk := sd.writeHandle(handle, @beforeContent, strsize(@beforeContent)) == strsize(@beforeContent)
+        bOk := sd.closeFileHandle(handle) == sd.SUCCESS AND bOk
+    ifnot utils.requireSetup(bOk, @"SETUP: RECWR1.TXT created holding BEFORE")
+        return
+    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @recWrite83)
+    ifnot utils.requireSetup(entStatus == sd.SUCCESS, @"SETUP: RECWR1.TXT's entry found raw")
+        return
+    writer := sd.openFileWrite(@recWriteFile)
+    ifnot utils.requireSetup(writer >= 0, @"SETUP: RECWR1.TXT opened for write")
+        return
+
+    ' setTestFailWriteAfter, NOT setTestForceWriteError: the legacy hook only corrupts the wire CRC,
+    ' and a card with CRC checking off accepts the "rejected" write. The counted hook rejects before
+    ' CMD24, deterministically, on any card. The 5-byte append stays in the handle buffer, so the next
+    ' writeSector() is the close's flush -- exactly the write that must fail.
+    appended := sd.writeHandle(writer, @afterContent, strsize(@afterContent))
+    ' The entry and the file's FAT cell in each FAT, as the card holds them before the close.
+    _, clusBefore, rawStatus := rawEntry(entSec, entOfs)
+    bytemove(@entBefore, @entBuf, map.ENTRY_BYTES)
+    cellA1, statusA := map.fatCell(0, clusBefore)
+    cellB1, statusB := map.fatCell(1, clusBefore)
+    ifnot utils.requireSetup(rawStatus == sd.SUCCESS AND statusA == sd.SUCCESS AND statusB == sd.SUCCESS AND (cellA1 & map.CELL_MASK) +>= map.CELL_EOC_MIN AND (cellB1 & map.CELL_MASK) +>= map.CELL_EOC_MIN, @"SETUP: RECWR1.TXT's entry and its one cluster's FAT cells (an end of chain in both FATs) read raw before the close")
+        sd.closeFileHandle(writer)
+        return
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(1)
+    closeStatus := sd.closeFileHandle(writer)
+    closeError := sd.ERROR()
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    deleteStatus := sd.deleteFile(@recWriteFile)
+    sizePending, _, pendStatus := rawEntry(entSec, entOfs)
+    bEntSame := pendStatus == sd.SUCCESS AND utils.bytesEqual(@entBefore, @entBuf, map.ENTRY_BYTES)
+    cellA2, statusA := map.fatCell(0, clusBefore)
+    cellB2, statusB := map.fatCell(1, clusBefore)
+    bCellSame := statusA == sd.SUCCESS AND statusB == sd.SUCCESS AND cellA2 == cellA1 AND cellB2 == cellB1
+    retryStatus := sd.closeFileHandle(writer)
+    writerState := sd.handleError(writer)
+    sizeAfter, clusAfter, rawStatus := rawEntry(entSec, entOfs)
+    bytefill(@readBuffer2, STALE_BYTE, 16)
+    bSame := FALSE
+    if rawStatus == sd.SUCCESS
+        got, rawStatus := map.readFileBytes(clusAfter, 0, @readBuffer2, strsize(@bothContent))
+        bSame := rawStatus == sd.SUCCESS AND got == strsize(@bothContent) AND utils.bytesEqual(@readBuffer2, @bothContent, strsize(@bothContent))
+    deleteAfter := sd.deleteFile(@recWriteFile)
+    goneStatus, _, _ := map.findEntry83(map.ROOT_DIR, @recWrite83)
+
+    utils.startTest(@"A close whose flush is refused keeps the file open: a delete is refused and the entry and FAT cells are as they were (raw); the retried close lands every byte (raw) and releases the writer; the delete after it removes the entry (raw)")
+    utils.setCheckCountPerTest(14)
+    utils.evaluateSubValue(appended, @"writeHandle() accepted the append", strsize(@afterContent))
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle() with the flush refused", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(closeError, @"ERROR() after the refused close", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(injected, @"failures the hook injected", 1)
+    utils.evaluateSubValue(deleteStatus, @"deleteFile() while the close is pending", sd.E_FILE_OPEN)
+    utils.evaluateSubValue(sizePending, @"entry size while the close is pending (raw)", strsize(@beforeContent))
+    ifnot bEntSame
+        utils.noteValue(@"  raw read of the entry while the close is pending: %d", pendStatus)
+    utils.evaluateSubBool(bEntSame, @"all 32 bytes of the entry while the close is pending are as they were (raw)", TRUE)
+    utils.evaluateSubBool(bCellSame, @"the file's FAT cell while the close is pending is as it was, in FAT1 and FAT2 (raw)", TRUE)
+    utils.evaluateSubValue(retryStatus, @"the retried closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(writerState, @"handleError() after the retried close: the writer is released", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(sizeAfter, @"entry size after the retried close (raw)", strsize(@bothContent))
+    utils.evaluateSubBool(bSame, @"the file's bytes on the card are BEFOREAFTER (raw)", TRUE)
+    utils.evaluateSubValue(deleteAfter, @"deleteFile() once the file is closed", sd.SUCCESS)
+    utils.evaluateSubValue(goneStatus, @"the entry is gone after the delete (raw lookup)", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
+PRI remountAfterFailedReadTest(bDummyCRC) | handle, bytesRead, readError, injected, crcBaseline, crcAfter, status, rawStatus, bRawSame
+' A file read that fails with an exhaustive CRC error, then unmount and mount: the volume mounts again and
+' the file reads on, returning the sector the card holds (raw). The hooks are disarmed before the unmount,
+' so the failure is one the caller met and not one the mount absorbed; the hook fires and the mismatch
+' counter rises once per attempt, MAX_READ_CRC_RETRIES times. A dummy-CRC card does not validate
+' the data CRC, so the test is NOT RUN there.
+'
+' @param bDummyCRC - The card does not validate its data CRC
+' @local handle - RECOV2.BIN's handle, before the remount, then after it
+' @local bytesRead - A read's count, or the sentinel when no read ran
+' @local readError - ERROR() right after the armed read
+' @local injected - Failures the hook injected during the armed read
+' @local crcBaseline - The CRC mismatch count before the armed read
+' @local crcAfter - The CRC mismatch count right after the armed read
+' @local status - A step's status
+' @local rawStatus - The raw read's status
+' @local bRawSame - The read after the remount equals the sector read raw
+
+    if bDummyCRC
+        utils.skipTestFor(@ttlRemount, utils.NEEDS_DATA_CRC, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so an injected exhaustive read error cannot fail a read")
+        return
+    utils.startTest(@ttlRemount)
+    utils.setCheckCountPerTest(14)
+    sd.clearTestErrors()
+    handle := sd.openFileRead(@recFile2)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    bytesRead := sd.E_INVALID_HANDLE
+    readError := sd.SUCCESS
+    injected := -1
+    crcBaseline := sd.getCRCMismatchCount()
+    crcAfter := crcBaseline
+    if handle >= 0
+        sd.setTestInvalidateCaches()
+        sd.setTestForceReadError(sd.MAX_READ_CRC_RETRIES)
+        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readError := sd.ERROR()
+        injected := sd.getTestErrorCount()
+        crcAfter := sd.getCRCMismatchCount()
+        sd.clearTestErrors()
+    utils.evaluateSubValue(bytesRead, @"read fails with the CRC code", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(readError, @"ERROR() after the failed read", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(injected, @"failures the hook injected: one per read attempt", sd.MAX_READ_CRC_RETRIES)
+    utils.evaluateSubValue(crcAfter - crcBaseline, @"CRC mismatches counted: one per read attempt", sd.MAX_READ_CRC_RETRIES)
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)            ' the read that failed is latched: the close returns it and releases the handle
+    utils.evaluateSubValue(status, @"closeFileHandle() returns the failure the read latched", sd.E_CRC_ERROR)
+    status := sd.E_NOT_MOUNTED
+    if handle >= 0
+        status := sd.handleError(handle)
+    utils.evaluateSubValue(status, @"handleError() after the close: the handle is released", sd.E_INVALID_HANDLE)
+
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+
+    handle := sd.openFileRead(@recFile2)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() after the remount returns a handle", TRUE)
+    bytefill(@readBuffer, 0, BUFFER_SIZE)
+    bytesRead := sd.E_INVALID_HANDLE
+    if handle >= 0
+        utils.initGuard(@readBuffer_guard)
+        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(bytesRead, @"read after the remount returns 512 bytes", BUFFER_SIZE)
+    rawStatus := rawFileSector(@recFile283)
+    bRawSame := rawStatus == sd.SUCCESS AND utils.bytesEqual(@readBuffer, @readBuffer2, BUFFER_SIZE)
+    ifnot bRawSame
+        utils.noteValue(@"  raw read of the file's first sector: %d", rawStatus)
+    utils.evaluateSubBool(bRawSame, @"read after the remount is the file's first sector as the card holds it (raw)", TRUE)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV2_POS), @"data matches pattern", TRUE)
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle() of the reader after the remount", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI diskFullRecoveryTest() | idx, handle, written, closeStatus, made, last, freeBefore, freeAfter, freeStatus, afterStatus, syncStatus, bReleased, bOk, dfStatus, dfSec, dfOfs, dfClus, newStatus, newSec, newOfs, newSize, newClus, cellA, cellB, statusA, statusB, bEoc, nBad, dfCap, scanFrom, scanClus, scanStatus, exactStatus, refusedIdx, refusedError, refusedClose, refusedRelease, refusedStatus, refusedSec, refusedOfs, refusedSize, refusedClus, fatDiffFull, fatDiffAfter, fsiBefore, fsiFull, fsiAfter, fsiStatusBefore, fsiStatusFull, fsiStatusAfter, fatDiffBase, rootBefore, rootBeforeStatus, rootFull, rootFullStatus
+' The clusters the files take are chosen by a raw scan: the cluster limit is set just above the
+' DF_FREE_CLUSTERS-th free cluster of the volume, so exactly that many clusters are allocatable
+' whatever the card holds. Files of one cluster are made under that limit until a first write is
+' refused; the first is deleted, and a new file's first write takes the cluster it freed: with every
+' other cluster of the limit in use, the freed cluster is the only one the new file can take, so its
+' entry names the first cluster the deleted file had, and both FATs end a chain there (raw). The
+' refused file's close returns E_DISK_FULL and releases it, ERROR() reads E_DISK_FULL after the
+' refused write, and its entry names no cluster and holds no size (raw). Both FATs agree over the
+' limit's clusters before the fixtures (a premise: the cluster limit is at most DF_CAP_MAX and the
+' two FATs agree under it), with the fixtures made and again after the clean-up, the root
+' directory's chain is as long with the fixtures made as it was before them (a premise), and the FSInfo sector, read
+' raw after a sync, holds the free count the fixtures took and then gave back. Every fixture is
+' then removed and the clusters of the limit are free again, as many as before the test (raw).
 '
 ' @local idx - A file's number
 ' @local handle - Its handle
 ' @local written - Its write's count
+' @local closeStatus - Its close's status
 ' @local made - Files made
 ' @local last - The refusal's code
-' @local freeCells - Free cells of clusters 2 to VR_DF_MAX_CLUSTERS - 1, raw
-' @local freeStatus - That count's status
+' @local freeBefore - Free cells of clusters 2 to dfCap - 1 before the test, raw
+' @local freeAfter - The same after the clean-up, raw
+' @local freeStatus - The first count's status
+' @local afterStatus - The second count's status
+' @local syncStatus - sync()'s status before the first count, then before the second
+' @local bReleased - Every fixture's handle was released by its close
 ' @local bOk - The setup held
+' @local dfCap - The cluster limit: one above the DF_FREE_CLUSTERS-th free cluster
+' @local scanFrom - Where the scan for the next free cluster starts
+' @local scanClus - The free cluster the scan found
+' @local scanStatus - The scan's status
+' @local exactStatus - ERROR() after freeSpaceExact()
+' @local refusedIdx - The number of the file whose first write was refused; -1 when none was
+' @local refusedError - ERROR() right after that write
+' @local refusedClose - Its close's status
+' @local refusedRelease - handleError() of its handle after the close
+' @local refusedStatus - Its raw lookup's status
+' @local refusedSec - Its entry's sector
+' @local refusedOfs - Its offset
+' @local refusedSize - Its size, raw
+' @local refusedClus - Its first cluster, raw
+' @local fatDiffFull - Clusters of the limit whose FAT2 cell differs from FAT1's, with the fixtures made; -1 when a read failed
+' @local fatDiffAfter - The same after the clean-up
+' @local fatDiffBase - The same before the fixtures; -1 when a read failed
+' @local rootBefore - Clusters in the root directory's chain before the fixtures, raw
+' @local rootBeforeStatus - The chain walk's status
+' @local rootFull - The same with the fixtures made
+' @local rootFullStatus - The chain walk's status
+' @local fsiBefore - FSInfo's free count (raw) after a sync, before the fixtures
+' @local fsiFull - The same after a sync with the fixtures made
+' @local fsiAfter - The same after the clean-up and a sync
+' @local fsiStatusBefore - The FSInfo read's status before the fixtures
+' @local fsiStatusFull - The FSInfo read's status with the fixtures made
+' @local fsiStatusAfter - The FSInfo read's status after the clean-up
+' @local dfStatus - The first fixture's raw lookup status
+' @local dfSec - Its entry's sector
+' @local dfOfs - Its offset
+' @local dfClus - Its first cluster, raw
+' @local newStatus - The new file's raw lookup status
+' @local newSec - Its entry's sector
+' @local newOfs - Its offset
+' @local newSize - Its size, raw
+' @local newClus - Its first cluster, raw
+' @local cellA - That cluster's FAT1 cell, raw
+' @local cellB - Its FAT2 cell
+' @local statusA - The FAT1 read's status
+' @local statusB - The FAT2 read's status
+' @local bEoc - Both cells end a chain
+' @local nBad - Fixtures whose delete returned a status other than SUCCESS or not found
 
-    freeCells, freeStatus := map.countFree(sd.ROOT_CLUSTER, VR_DF_MAX_CLUSTERS - 1)
-    sd.sync()
-    sd.setTestMaxClusters(VR_DF_MAX_CLUSTERS)
-    made := 0
-    last := 0
-    repeat idx from 0 to VR_DF_FILES_MAX - 1
-        vrDfNumber(idx)
-        handle := sd.createFileNew(@vrDfName)
-        if handle < 0
-            last := handle
+    ' The free count the driver keeps is established by a count of the FAT, and a sync writes it to
+    ' FSInfo, which is then read raw. The limit comes from a raw scan for the free clusters.
+    sd.freeSpaceExact()
+    exactStatus := sd.ERROR()
+    syncStatus := sd.sync()
+    fsiBefore, _, fsiStatusBefore := map.fsInfo()
+    scanFrom := sd.ROOT_CLUSTER
+    scanStatus := sd.SUCCESS
+    repeat idx from 1 to DF_FREE_CLUSTERS
+        scanClus, scanStatus := map.findFreeCluster(scanFrom, map.lastCluster(), FALSE)
+        if scanStatus <> sd.SUCCESS
             quit
-        written := sd.writeHandle(handle, @"X", 1)
-        sd.closeFileHandle(handle)
-        if written < 0
-            last := written
-            quit
-        made++
-    bOk := utils.requireSetup(freeStatus == sd.SUCCESS AND made == freeCells AND last == sd.E_DISK_FULL, @"SETUP: files of one cluster made under the cluster limit until a first write is refused with E_DISK_FULL, as many as the free cells of clusters 2 to 19 (raw)")
+        scanFrom := scanClus + 1
+    dfCap := scanFrom
+    bOk := exactStatus == sd.SUCCESS AND syncStatus == sd.SUCCESS AND fsiStatusBefore == sd.SUCCESS AND fsiBefore <> -1 AND scanStatus == sd.SUCCESS
+    ifnot bOk
+        utils.noteValues5(@"  disk-full premise: freeSpaceExact %d, sync %d, FSInfo read %d, FSInfo free count %d, scan for free clusters %d", exactStatus, syncStatus, fsiStatusBefore, fsiBefore, scanStatus)
+    bOk := utils.requireSetup(bOk, @"SETUP: the volume's free count is counted and written to FSInfo (read raw, a known count), and the volume has DF_FREE_CLUSTERS free clusters (raw scan)")
     if bOk
-        utils.startTest(@"Recovery after disk full - delete and retry")
-        utils.setCheckCountPerTest(2)
-        vrDfNumber(0)
-        utils.evaluateSubValue(sd.deleteFile(@vrDfName), @"delete DF00", sd.SUCCESS)
-        handle := sd.createFileNew(@vrDfRetry)
+        bOk := utils.requireSetup(dfCap <= DF_CAP_MAX, @"SETUP: the cluster limit the free clusters give is at most DF_CAP_MAX, so the cell-by-cell FAT comparisons stay short (raw scan)")
+    if bOk
+        ' The driver copies FAT1's cells over FAT2 at its first write, so a difference found here
+        ' would vanish with the fixtures and the comparisons after them would not be about the test.
+        fatDiffBase := fatCopiesDiffer(sd.ROOT_CLUSTER, dfCap - 1)
+        rootBefore, _, rootBeforeStatus := map.chainWalk(map.rootCluster(), 0, 0)
+        bOk := fatDiffBase == 0 AND rootBeforeStatus == sd.SUCCESS
+        ifnot bOk
+            utils.noteValues3(@"  disk-full premise: clusters of the limit whose FATs differ %d, root chain walk %d, root chain length %d", fatDiffBase, rootBeforeStatus, rootBefore)
+        bOk := utils.requireSetup(bOk, @"SETUP: the two FATs agree in every cluster under the cluster limit before the fixtures (raw), and the root directory's chain is read")
+    if bOk
+        freeBefore, freeStatus := map.countFree(sd.ROOT_CLUSTER, dfCap - 1)
+        sd.setTestMaxClusters(dfCap)
+        made := 0
+        last := 0
+        bReleased := TRUE
+        refusedIdx := -1
+        refusedError := sd.SUCCESS
+        refusedClose := sd.SUCCESS
+        refusedRelease := sd.SUCCESS
+        repeat idx from 0 to DF_FILES_MAX - 1
+            dfNumber(idx)
+            handle := sd.createFileNew(@dfName)
+            if handle < 0
+                last := handle
+                quit
+            written := sd.writeHandle(handle, @"X", 1)
+            if written < 0
+                refusedError := sd.ERROR()
+            closeStatus := sd.closeFileHandle(handle)
+            bReleased := sd.handleError(handle) == sd.E_INVALID_HANDLE AND bReleased
+            if written < 0
+                last := written
+                refusedIdx := idx
+                refusedClose := closeStatus
+                refusedRelease := sd.handleError(handle)
+                quit
+            if closeStatus <> sd.SUCCESS
+                last := closeStatus
+                quit
+            made++
+        syncStatus := sd.sync()
+        fsiFull, _, fsiStatusFull := map.fsInfo()
+        if fsiStatusFull <> sd.SUCCESS
+            fsiFull := -2
+        fatDiffFull := fatCopiesDiffer(sd.ROOT_CLUSTER, dfCap - 1)
+        rootFull, _, rootFullStatus := map.chainWalk(map.rootCluster(), 0, 0)
+        bOk := utils.requireSetup(rootFullStatus == sd.SUCCESS AND rootFull == rootBefore, @"SETUP: the root directory's chain is as long with the fixtures made as before them (raw), so no fixture took a cluster for the directory")
+    if bOk
+        bOk := syncStatus == sd.SUCCESS AND freeStatus == sd.SUCCESS AND freeBefore == DF_FREE_CLUSTERS AND made == freeBefore AND last == sd.E_DISK_FULL AND refusedIdx >= 0 AND bReleased
+        ifnot bOk
+            utils.noteValues5(@"  disk-full fixture: sync %d, free count status %d, made %d of %d free cells, refusal %d", syncStatus, freeStatus, made, freeBefore, last)
+        bOk := utils.requireSetup(bOk,@"SETUP: files of one cluster made under the cluster limit until a first write is refused with E_DISK_FULL, as many as the free cells under the limit (raw), which are DF_FREE_CLUSTERS, every handle released")
+    if bOk
+        dfNumber(0)
+        dfClus := -1
+        dfStatus, dfSec, dfOfs := map.findEntry83(map.ROOT_DIR, @dfName83)
+        if dfStatus == sd.SUCCESS
+            _, dfClus, dfStatus := rawEntry(dfSec, dfOfs)
+        refusedSize := -1
+        refusedClus := -1
+        dfNumber(refusedIdx)
+        refusedStatus, refusedSec, refusedOfs := map.findEntry83(map.ROOT_DIR, @dfName83)
+        if refusedStatus == sd.SUCCESS
+            refusedSize, refusedClus, refusedStatus := rawEntry(refusedSec, refusedOfs)
+        bOk := utils.requireSetup(dfStatus == sd.SUCCESS AND dfClus >= sd.ROOT_CLUSTER AND refusedStatus == sd.SUCCESS, @"SETUP: the first disk-full fixture's entry found raw, naming a data cluster, and the refused fixture's entry found raw")
+    if bOk
+        utils.startTest(@"Recovery after disk full - delete and retry: the refused file has no cluster, the new file takes the cluster the delete freed (a chain end in both FATs, raw), and every cluster of the limit is free again in both FATs and FSInfo")
+        utils.setCheckCountPerTest(16)
+        utils.evaluateSubValue(refusedError, @"ERROR() after the refused first write", sd.E_DISK_FULL)
+        utils.evaluateSubValue(refusedClose, @"closeFileHandle() of the refused file returns the full-disk failure", sd.E_DISK_FULL)
+        utils.evaluateSubValue(refusedRelease, @"handleError() after that close: the refused file's handle is released", sd.E_INVALID_HANDLE)
+        utils.evaluateSubValue(refusedClus, @"the refused file's first cluster is 0 (raw)", 0)
+        utils.evaluateSubValue(refusedSize, @"the refused file's size is 0 (raw)", 0)
+        utils.evaluateSubValue(fatDiffFull, @"clusters of the limit whose FAT2 cell differs from FAT1's, fixtures made (raw)", 0)
+        utils.evaluateSubValue(fsiFull, @"FSInfo's free count after a sync, fixtures made (raw): the count before, less the clusters they took", fsiBefore - made)
+        dfNumber(0)
+        utils.evaluateSubValue(sd.deleteFile(@dfName), @"delete DF00", sd.SUCCESS)
+        handle := sd.createFileNew(@dfRetry)
         written := -1
+        closeStatus := sd.E_INVALID_HANDLE
         if handle >= 0
             written := sd.writeHandle(handle, @"X", 1)
-            sd.closeFileHandle(handle)
-        utils.evaluateSubBool(written == 1, @"create and write in freed space", TRUE)
+            closeStatus := sd.closeFileHandle(handle)
+        sd.clearTestErrors()
+        utils.evaluateSubBool(written == 1 AND closeStatus == sd.SUCCESS, @"create and write in freed space", TRUE)
+        newClus := -1
+        newSize := -1
+        newStatus, newSec, newOfs := map.findEntry83(map.ROOT_DIR, @dfRetry83)
+        if newStatus == sd.SUCCESS
+            newSize, newClus, newStatus := rawEntry(newSec, newOfs)
+        utils.evaluateSubValue(newClus, @"DFTEST's first cluster is the cluster DF00 had (raw)", dfClus)
+        utils.evaluateSubValue(newSize, @"DFTEST's size (raw)", 1)
+        cellA, statusA := map.fatCell(0, newClus)
+        cellB, statusB := map.fatCell(1, newClus)
+        bEoc := statusA == sd.SUCCESS AND statusB == sd.SUCCESS AND (cellA & map.CELL_MASK) +>= map.CELL_EOC_MIN AND (cellB & map.CELL_MASK) +>= map.CELL_EOC_MIN
+        utils.evaluateSubBool(bEoc, @"that cluster ends a chain in FAT1 and FAT2 (raw)", TRUE)
+        nBad := removeDiskFullFiles()
+        utils.evaluateSubValue(nBad, @"disk-full fixtures whose delete failed", 0)
+        syncStatus := sd.sync()
+        freeAfter, afterStatus := map.countFree(sd.ROOT_CLUSTER, dfCap - 1)
+        ifnot syncStatus == sd.SUCCESS AND afterStatus == sd.SUCCESS AND freeAfter == freeBefore
+            utils.noteValues4(@"  clusters under the limit free: before %d, after %d (sync %d, count status %d)", freeBefore, freeAfter, syncStatus, afterStatus)
+        utils.evaluateSubBool(syncStatus == sd.SUCCESS AND afterStatus == sd.SUCCESS AND freeAfter == freeBefore, @"the clusters under the limit are as free as before the test (raw)", TRUE)
+        fatDiffAfter := fatCopiesDiffer(sd.ROOT_CLUSTER, dfCap - 1)
+        utils.evaluateSubValue(fatDiffAfter, @"clusters of the limit whose FAT2 cell differs from FAT1's, after the clean-up (raw)", 0)
+        fsiAfter, _, fsiStatusAfter := map.fsInfo()
+        if fsiStatusAfter <> sd.SUCCESS
+            fsiAfter := -2
+        utils.evaluateSubValue(fsiAfter, @"FSInfo's free count after the clean-up and a sync (raw) is the count before the test", fsiBefore)
         utils.showSubTestResults()
-    sd.clearTestErrors()
-    repeat idx from 0 to VR_DF_FILES_MAX - 1
-        vrDfNumber(idx)
-        sd.deleteFile(@vrDfName)
-    sd.deleteFile(@vrDfRetry)
+    else
+        utils.requireSetup(removeDiskFullFiles() == 0, @"SETUP: the disk-full fixtures a failed setup left are removed")
 
-PRI damagedVolumeTest() | bOk, status, sector, ofs, bPlanted, cell1, cell2
-' A session that finds the volume damaged (an entry whose first cluster is 1) leaves FAT[1]'s
-' clean-shutdown bit clear at the unmount, in both FATs. The session starts on a volume whose
-' FAT[1] is planted clean in raw mode. The entry is put back.
+PRI rawEntry(sector, ofs) : size, clus, status
+' Read one directory entry raw and take its size and first cluster.
 '
-' @local bOk - A step succeeded
-' @local status - A step's status
-' @local sector - The fixture's entry's sector
-' @local ofs - Its offset
-' @local bPlanted - The plant was written
-' @local cell1 - FAT1's FAT[1] after the unmount
-' @local cell2 - FAT2's
+' @param sector - The entry's sector
+' @param ofs - Its byte offset
+' @returns size - The entry's size; -1 unless status is SUCCESS
+' @returns clus - Its first cluster; -1 unless status is SUCCESS
+' @returns status - The raw read's status
 
-    bOk := map.fat1Saved()
-    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the session would be remounted after a failed save
-        bOk := vrRemountClean()
-    if bOk
-        bOk := vrWriteFile(@vrDmgFile) == 1
-    if bOk
-        status, sector, ofs := map.findEntry83(map.ROOT_DIR, @vrDmgFile83)
-        bOk := status == sd.SUCCESS
-        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the sector would be read into vrEntryHold after a failed lookup
-            bOk := sd.readSectorRaw(sector, @vrEntryHold) == sd.SUCCESS
-    bPlanted := FALSE
-    if bOk
-        bytemove(@vrIoBuf, @vrEntryHold, VR_SECTOR_BYTES)
-        utils.wr16(@vrIoBuf, ofs + map.DE_CLUS_LO, 1)
-        utils.wr16(@vrIoBuf, ofs + map.DE_CLUS_HI, 0)
-        bPlanted := TRUE
-        bOk := sd.writeSectorRaw(sector, @vrIoBuf) == sd.SUCCESS
-        sd.setTestInvalidateCaches()
-    ifnot utils.requireSetup(bOk, @"SETUP: the fixture file written and its entry planted with first cluster 1 (raw)")
-        if bPlanted
-            sd.writeSectorRaw(sector, @vrEntryHold)
-        sd.deleteFile(@vrDmgFile)
-        return
-    utils.startTest(@"A session that finds the volume damaged leaves the clean-shutdown bit clear at the unmount, in both FATs")
-    utils.setCheckCountPerTest(4)
-    status := sd.openFileRead(@vrDmgFile)
-    if status >= 0
-        sd.closeFileHandle(status)
-    utils.evaluateSubValue(status, @"openFileRead() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
-    bOk := sd.writeSectorRaw(sector, @vrEntryHold) == sd.SUCCESS
-    sd.setTestInvalidateCaches()
-    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the file would be deleted after a failed put-back
-        bOk := sd.deleteFile(@vrDmgFile) == sd.SUCCESS
-    utils.evaluateSubBool(bOk, @"the entry put back and the file deleted", TRUE)
-    sd.unmount()
-    cell1 := -1
-    cell2 := -1
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-        if sd.readSectorRaw(map.fat1SavedSector(0), @vrIoBuf) == sd.SUCCESS
-            cell1 := vrIoBuf[VR_FAT1_CELL]
-        if sd.readSectorRaw(map.fat1SavedSector(1), @vrIoBuf) == sd.SUCCESS
-            cell2 := vrIoBuf[VR_FAT1_CELL]
-    utils.evaluateSubValueHex(cell1 & sd.FAT1_CLEAN_SHUTDOWN, @"FAT1's clean-shutdown bit (raw)", 0)
-    utils.evaluateSubValueHex(cell2 & sd.FAT1_CLEAN_SHUTDOWN, @"FAT2's clean-shutdown bit (raw)", 0)
-    utils.showSubTestResults()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    size := -1
+    clus := -1
+    status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        size := map.entrySize(@entBuf)
+        clus := map.entryCluster(@entBuf)
 
-PRI vrCleanUpFat1() | bRestored
+PRI rawFileSector(pName83) : status | entSec, entOfs, size, clus, got
+' Read the first sector of a root-directory file raw, through its entry and its chain, into readBuffer2.
+'
+' @param pName83 - The file's 11 stored bytes
+' @returns status - SUCCESS, or the status of the step that failed
+' @local entSec - The entry's sector
+' @local entOfs - Its offset
+' @local size - Its size
+' @local clus - Its first cluster
+' @local got - Bytes read
+
+    bytefill(@readBuffer2, STALE_BYTE, BUFFER_SIZE)
+    status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, pName83)
+    if status == sd.SUCCESS
+        size, clus, status := rawEntry(entSec, entOfs)
+    if status == sd.SUCCESS
+        utils.initGuard(@readBuffer2_guard)
+        got, status := map.readFileBytes(clus, 0, @readBuffer2, BUFFER_SIZE)
+        utils.checkGuard(@readBuffer2_guard, @"readBuffer2 guard")
+
+PRI cleanUpFat1() | bRestored
 ' Unmount, put FAT[1] back in each FAT as map.saveFat1() found it, in raw mode, score it, and
 ' mount the volume again. Does nothing when FAT[1] was not kept.
 '
@@ -971,73 +972,85 @@ PRI vrCleanUpFat1() | bRestored
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
         sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
-PRI vrRemountClean() : bOk | copyIdx
-' Unmount, plant FAT[1] of both FATs clean in raw mode (as found, both state bits set), and mount.
-'
-' @returns bOk - TRUE when every step succeeded
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    sd.unmount()
-    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-    repeat copyIdx from 0 to 1
-        if bOk
-            bOk := sd.readSectorRaw(map.fat1SavedSector(copyIdx), @vrIoBuf) == sd.SUCCESS
-        if bOk
-            vrIoBuf[VR_FAT1_CELL] := map.fat1SavedCell(copyIdx) | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
-            bOk := sd.writeSectorRaw(map.fat1SavedSector(copyIdx), @vrIoBuf) == sd.SUCCESS
-    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
-
-PRI vrWriteFile(pName) : written | handle
-' Create a file and write one byte to it, and close it.
-'
-' @param pName - Its name
-' @returns written - 1, or the create's or the write's code
-' @local handle - Its handle
-
-    handle := sd.createFileNew(pName)
-    written := handle
-    if handle >= 0
-        written := sd.writeHandle(handle, @"V", 1)
-        sd.closeFileHandle(handle)
-
-PRI vrDfNumber(idx)
-' Put a number 0 to 99 into the disk-full fixture's name, DFnn.BIN.
+PRI dfNumber(idx)
+' Put a number 0 to 99 into the disk-full fixture's name, DFnn.BIN, and into its 11 stored bytes.
 '
 ' @param idx - The number
 
-    vrDfName[2] := "0" + idx / 10
-    vrDfName[3] := "0" + idx // 10
+    dfName[2] := "0" + idx / 10
+    dfName[3] := "0" + idx // 10
+    dfName83[2] := dfName[2]
+    dfName83[3] := dfName[3]
 
-PRI vrCleanup() | idx
-' Remove every file this group makes; a name that is absent is left alone.
+PRI fatCopiesDiffer(firstClus, lastClus) : nDiff | clus, cellA, cellB, statusA, statusB
+' Count the clusters of a range whose FAT2 cell differs from FAT1's, raw: the 28 bits that are the
+' cell, the four reserved bits left out.
 '
+' @param firstClus - The range's first cluster
+' @param lastClus - Its last
+' @returns nDiff - Clusters whose two cells differ; -1 when a read failed
+' @local clus - The cluster being compared
+' @local cellA - Its FAT1 cell
+' @local cellB - Its FAT2 cell
+' @local statusA - The FAT1 read's status
+' @local statusB - The FAT2 read's status
+
+    nDiff := 0
+    repeat clus from firstClus to lastClus
+        cellA, statusA := map.fatCell(0, clus)
+        cellB, statusB := map.fatCell(1, clus)
+        if statusA <> sd.SUCCESS OR statusB <> sd.SUCCESS
+            nDiff := -1
+            return
+        if (cellA & map.CELL_MASK) <> (cellB & map.CELL_MASK)
+            nDiff++
+
+PRI removeDiskFullFiles() : nBad | idx, status
+' Remove every file the disk-full test makes, and the cluster limit with them; a name that is
+' absent is left alone and a delete that fails any other way is counted.
+'
+' @returns nBad - Deletes that returned a status other than SUCCESS or E_FILE_NOT_FOUND
 ' @local idx - A disk-full fixture's number
+' @local status - A delete's status
 
-    sd.deleteFile(@vrDmgFile)
-    sd.deleteFile(@vrDfRetry)
-    repeat idx from 0 to VR_DF_FILES_MAX - 1
-        vrDfNumber(idx)
-        sd.deleteFile(@vrDfName)
+    sd.clearTestErrors()
+    nBad := 0
+    repeat idx from 0 to DF_FILES_MAX - 1
+        dfNumber(idx)
+        status := sd.deleteFile(@dfName)
+        if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+            nBad++
+    status := sd.deleteFile(@dfRetry)
+    if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+        nBad++
 
-PRI deleteRecoveryFiles()
-' Delete every fixture name this suite can leave behind -- the one roster,
-' used by the pre-clean, the setup-failure bail, and the teardown alike.
+PRI removeRecoveryFiles() : nBad | status
+' Remove every fixture name this suite can leave behind, the one roster for the pre-clean, the
+' setup-failure exit and the teardown alike; a name that is absent is left alone and a delete that
+' fails any other way is counted.
+'
+' @returns nBad - Deletes that returned a status other than SUCCESS or E_FILE_NOT_FOUND
+' @local status - A delete's status
 
-    sd.deleteFile(@recFile1)
-    sd.deleteFile(@recFile2)
-    sd.deleteFile(@recFile3)
-    sd.deleteFile(@recWriteFile)
+    nBad := 0
+    status := sd.deleteFile(@recFile1)
+    if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+        nBad++
+    status := sd.deleteFile(@recFile2)
+    if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+        nBad++
+    status := sd.deleteFile(@recWriteFile)
+    if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+        nBad++
 
 PRI createRecoveryFiles() : bOk
-' Create the three pattern fixtures the recovery tests read.
-' recFile1: 2 sectors from RECOV1_POS; recFile2: 1 sector from RECOV2_POS; recFile3: 1 sector
-' from RECOV3_POS, each in this run's nonce pattern.
+' Create the two pattern fixtures the recovery tests read.
+' recFile1: 1 sector from RECOV1_POS; recFile2: 1 sector from RECOV2_POS, each in this run's nonce pattern.
 '
 ' @returns bOk - TRUE only when every file was created and fully written
 
-    bOk := seedPatternFile(@recFile1, RECOV1_POS, 2)
+    bOk := seedPatternFile(@recFile1, RECOV1_POS, 1)
     bOk := seedPatternFile(@recFile2, RECOV2_POS, 1) and bOk
-    bOk := seedPatternFile(@recFile3, RECOV3_POS, 1) and bOk
 
 PRI seedPatternFile(pFile, patternPos, sectorCount) : bOk | handle, idx, written, closeStatus
 ' Create one fixture of sectorCount sectors in this run's nonce pattern

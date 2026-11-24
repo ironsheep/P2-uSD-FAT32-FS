@@ -124,6 +124,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
         printf 'FAIL  %s\n' "$relpath"
         grep -E ":[0-9]+:error:" <<<"$out" | head -2 | sed 's/^/        /'
         [[ $rc -ne 0 ]] && grep -qv ":[0-9]+:error:" <<<"$out" && printf '        (exit %d)\n' "$rc"
+    elif [[ -z "$DEFS" && "$b" == SD_RT_*_tests.spin2 && -f "$d/${b%.spin2}.bin" ]] \
+            && grep -a -q "WRITE GATE NOT BUILT" "$d/${b%.spin2}.bin"; then
+        # *** A SUITE'S DEFAULT IMAGE MUST CARRY ITS CARD WRITE GATE. *** A suite that names its own
+        # flags with #pragma exportdef cannot see them with #ifdef in the same file, so a gate keyed
+        # on SD_INCLUDE_REGISTERS alone is compiled out and the suite writes with no CID read when
+        # run through run_test.sh. The image then holds the note "IN-SUITE WRITE GATE NOT BUILT".
+        fail=$((fail+1)); failed+="  $relpath (default image has no card write gate)"$'\n'
+        printf 'FAIL  %s\n        the default image prints "IN-SUITE WRITE GATE NOT BUILT": the card write gate is compiled out\n' "$relpath"
     else
         pass=$((pass+1))
     fi

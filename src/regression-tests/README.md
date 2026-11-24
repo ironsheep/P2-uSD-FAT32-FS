@@ -30,28 +30,28 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Volume Tests** | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | 38 |
 | **Register Tests** | CSD, CID, SCR, SD Status and OCR register access, timeout values, capacity cross-check, RAW-mode repeat | 17 |
 | **Speed Tests** | SPI frequency, CMD6, high-speed mode, speed boundaries, **TX phase-cliff rule (hp-aware write pad)** | 21 |
-| **Error Handling Tests** | Error conditions, invalid handles, dir handle type mismatch, rename edge cases | 19 |
+| **Error Handling Tests** | ERROR() across the tiers: what a read of it leaves, a success of a file, directory, volume or timestamp call clearing a stored failure, the pure accessors leaving it alone, and the handle, file and already-exists codes reaching it | 19 |
 | **Error Injection Tests** | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver (primitive reporting, Tier-1 corruption, search failure, short counts); background flush reporting (slow: waits out idle windows); sync/freeSpace/stop status propagation; directory-extend true error codes | 36 |
 | **CRC Validation Tests** | CRC match/mismatch/retry counters on a healthy card (before any fault is armed), CRC error injection hooks, forced read/write CRC errors, hook state management, multi-block CRC mismatch reporting, register CRC validation and retry, init-time probe CRC, command CRC-7 published vectors, CMD59 command-CRC probe (both limbs), the mount's CRC-checking default and the public enable, the card's refusal of a bad write CRC and the driver's re-send | 20 |
-| **Recovery Tests** | Recovery after read/write errors, CRC counter verification, remount recovery, handle isolation, bounded-WAITXFI timeout, CMD0 $00 presence | 9 |
-| **FIFO Tests** | String FIFO (isp_string_fifo) inter-cog communication | 21 |
+| **Recovery Tests** | Recovery across calls: a seek and read after an exhaustive read failure, a close whose flush failed and its retry, a remount after a real read error, and the cluster a delete frees reused under a cluster cap, each judged raw | 9 |
+| **FIFO Tests** | String FIFO (isp_string_fifo) on one cog: capacity, wrap, order, the 127-character cut, `putWithin()` and the formatted puts | 21 |
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
 | **Stress Tests** | Concurrent reader/writer integrity, rapid open/close under contention | 4 |
 | **Timestamp Tests** | setDate/getDate round-trip, parameter validation bounds, live clock advance, the calendar carries and the clamp at 2107, the 64-bit anchor clock across holds and scans longer than a counter wrap, setDate's exact lag, getDate() served by the worker (behind a long command, refused while its own async is outstanding), a reading behind a concurrent setDate, and the write date and time stamped into a file's directory entry | 8 |
 | **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock alone: setDate() and getDate() and their refusals, the clock's start under simulated erratum E3 (larger reading, settle rule, straddle), date requests behind holds, and on real silicon getDate() from a cog newly started in an idle group. It reads no directory entry | - |
 | **Idle Worker Tests** (`SD_RT_idle_worker_tests`) | The sleeping idle worker: its wake rate and idle-flush wake, wake latency, no lost wake-up, a COGATN that only wakes it early, and a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7) | - |
-| **Smoke Tests** (`SD_RT_smoke_tests`) | What every build of the driver must do, whatever feature flags it carries: a three-sector file written and read back through the handle API and compared with the run's nonce pattern, a remount and a read of the last sector, a delete. With the raw tier in the build it also reads the file raw through its own FAT chain. It names no `SD_INCLUDE_*` flag; `run_regression.sh --flags <set>` builds it with the set's flag | - |
+| **Smoke Tests** (`SD_RT_smoke_tests`) | What every build of the driver must do, whatever feature flags it carries: a three-sector file written and read back through the handle API and compared with the run's nonce pattern, a remount and a read of the last sector, a delete. With the raw tier in the build it also reads the file raw through its own FAT chain, and judges the delete raw (the slot deleted, every cell of the chain free in both FATs). It names no `SD_INCLUDE_*` flag; `run_regression.sh --flags <set>` builds it with the set's flag | - |
 | **High-Speed Integrity Tests** (`SD_RT_hs_integrity_tests`) | Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, a file across clusters, four files at once, async I/O and three cogs at once, each proven at the default rate by raw reads; a known answer opens and closes the window (`-D HSI_MUTATE` must print "instrument BROKEN"); NOT RUN on a card the card table does not know to switch to high speed | - |
-| **Write/Read/Seek Tests** (`SD_RT_write_read_seek_tests`, tier 2) | One handle with calls of more than one silo interleaved on it, judged by the handle's answers and by raw reads: a cross-boundary in-place overwrite follows the chain, `E_BAD_CHAIN` at planted links, an unsynced write survives a cross-sector seek | - |
-| **Mount Interaction Tests** (`SD_RT_mount_interaction_tests`, tier 2) | What the card init leaves behind and mount() reads, and what a mount does to an open session: the exhausted SPI-ceiling probe, high speed across unmount and mount, a double mount, FSInfo trust, a root directory away from cluster 2 | - |
+| **Write/Read/Seek Tests** (`SD_RT_write_read_seek_tests`, tier 2) | One handle with calls of more than one silo interleaved on it, judged by the handle's answers and by raw reads: a cross-boundary in-place overwrite follows the chain, writes, seeks and reads interleaved across sector and cluster boundaries, a seek to the size of a one-cluster file then an append, a refused write that leaves the handle sound, an unsynced write written at a cross-sector seek, and the free count read raw before and after; the suite writes nothing raw | - |
+| **Mount Interaction Tests** (`SD_RT_mount_interaction_tests`, tier 2) | What a mount does to an open session: high speed across unmount and mount, an open handle and the working directory across a remount, and a root directory away from cluster 2 | - |
 | **Lifecycle Tests** (`SD_RT_lifecycle_tests`) | The driver's lifecycle and identity, the lowest suite in the sweep: the version and feature reports, `start()` refusing each bad pin geometry, an empty lock pool and a chip with no free cog, `start()` on a stopped and a running driver, `stop()` with nothing started and after a raw session, a CMD0 reaching the card at `stop()`, `unmount()` in RAW mode, and the demo serial object's lock held for as long as any start is outstanding | - |
 | **File Write Tests** (`SD_RT_file_write_tests`) | The file-write silo: `createFileNew()`, `openFileWrite()`, `writeHandle()`, `syncHandle()`, `syncAllHandles()` and `closeFileHandle()`, each judged by raw reads alone through the file-map oracle (directory entry, both FAT chains, the data, nothing else changed, FSInfo) and the idle flush; no driver read call is made | - |
 | **Session Tests** (`SD_RT_session_tests`) | The driver session: `stop()` with other cogs queued behind it or racing it, a worker stopped by COGSTOP or over-written by a COGINIT, a caller that stops inside its own append, a `start()` that never publishes its worker, the return of the session's two hardware locks, and the worker's stack. Needs the test hooks | - |
 | **Test Hooks Tests** (`SD_RT_test_hooks_tests`) | The driver's test hooks that other suites use as fixtures: each does what its documentation says, read back raw, counted by the driver's transfer counters, or through the file-map oracle (cache invalidation, named-sector and nth-transfer failures, cluster and directory-entry limits, lost-cluster return, erase block) | - |
 | **Fsck Tests** (`SD_RT_fsck_tests`, `--include-format`) | See the paragraph below the table | - |
-| **Coherence Tests** (`SD_RT_coherence_tests`, tier 2) | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw multi-block rewrite, and the file layer's next call sees it; judged by name against the raw sector, never by a count | - |
+| **Coherence Tests** (`SD_RT_coherence_tests`, tier 2) | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw rewrite (one block, or two with the entry's sector first or second), and the file layer's next call sees it; judged by name against the raw sector, never by a count | - |
 | **Async I/O Tests** | Non-blocking read/write, isComplete polling, cancelAsync, multi-cog interleave, per-cog ownership, same-cog busy guard, failure paths (injected read failure, partial count, collect-time errors) | 13 |
-| **Defrag Tests** | fileFragments, isFileContiguous, compactFile, createFileContiguous, duplicate-create leak witness, bystander-chain integrity across a compaction, next-fit allocation | 14 |
+| **Defrag Tests** | The defrag group's silo, judged raw: fileFragments and isFileContiguous (empty, damaged, directory and three-fragment entries), createFileContiguous (sizes, rounding, the over-maximum refusal, first-fit placement), compactFile (a mid-cluster tail, a bystander chain, a fragmented open file, the read-only refusal, and five injected failures), next-fit allocation past a hole | 14 |
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
 | **Write Integrity Tests** | Content written is content stored: byte-level verification against an independently generated pattern across sector boundaries (511/512/513, 1023/1024/1025), cluster boundaries derived from `clusterBytes()` at run time, three files written interleaved, and a raw multi-block round-trip that bypasses the file layer. Classifies a mismatch as SHIFTED-LATE / SHIFTED-EARLY / OTHER so a write-phase fault is named on sight | 13 |
 | **v1.8.0 Contract Tests** | API contract surface introduced in v1.8.0 | 17 |
@@ -204,9 +204,14 @@ markers: it must reach `END_SESSION`, the generic failure scan must find nothing
 must appear as often as it must, and no forbidden text may appear. The programs are the card
 characterizer, the benchmark, the demo shell and the four examples. The demo shell is built with
 `-D SHELL_SELFTEST`, an arm compiled out of the shipped build, which feeds a fixed script to the shell's
-own parser and dispatcher; the serial input path is not exercised. A bench run writes the card and needs
-`--card-is-scratch`. `--list`, `--build-only`, `--judge <program> <log>` and `--self-test` need no card;
-`--self-test` breaks every passing fixture on purpose and requires each break to fail.
+own parser and dispatcher; the serial input path is not exercised. A bench run writes the card (every
+program but the characterizer, which only reads registers) and needs `--card-is-scratch`. It is gated: before the first
+program, and again before each one after it, the card in the socket is identified (`SD_card_identify`) and
+`tools/card_gate.py --step1` must permit it, and every check after the first must also name the card the first one
+named (`--same-as`). A refusal, an identify that failed or left no log, a missing `python3` or a swapped card ends the
+run with **exit 20** and no further program is downloaded. `--list`, `--build-only`, `--judge <program> <log>` and
+`--self-test` need no card; `--self-test` breaks every passing fixture on purpose and requires each break to fail,
+and runs the gate against stub programs to prove each refusal ends in exit 20 and a permitted card passes.
 
 ### Running Individual Suites
 
@@ -233,14 +238,14 @@ cd tools/
 
 # Cache coherence and mount interaction tests
 ./run_test.sh ../src/regression-tests/SD_RT_coherence_tests.spin2
-./run_test.sh ../src/regression-tests/SD_RT_mount_interaction_tests.spin2 -t 360
+./run_test.sh ../src/regression-tests/SD_RT_mount_interaction_tests.spin2 -t 240
 
 # Smoke and high-speed integrity tests
 ./run_test.sh ../src/regression-tests/SD_RT_smoke_tests.spin2 -t 120
 ./run_test.sh ../src/regression-tests/SD_RT_hs_integrity_tests.spin2 -t 540
 
 # Write, read and seek tests (tier 2)
-./run_test.sh ../src/regression-tests/SD_RT_write_read_seek_tests.spin2 -t 120
+./run_test.sh ../src/regression-tests/SD_RT_write_read_seek_tests.spin2 -t 240
 
 # CRC error injection and recovery tests
 ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
@@ -254,7 +259,7 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2
 
 # Timestamp, clock start, idle worker and async I/O tests
-./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 380
+./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 420
 ./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 1062
 ./run_test.sh ../src/regression-tests/SD_RT_idle_worker_tests.spin2 -t 480
 ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
@@ -264,7 +269,7 @@ cd tools/
 
 # Format and fsck tests (WARNING: erase the card!)
 ./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 420
-./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 540
+./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 900
 ```
 
 **Note:** Format and fsck tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).

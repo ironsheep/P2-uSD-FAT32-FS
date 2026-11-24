@@ -2,22 +2,21 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_error_handling_tests.spin2
-''   Purpose.... This object tests error conditions and edge cases for the SD card driver
+''   Purpose.... This object tests how ERROR() behaves across the driver's command groups
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 23 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' This test file focuses on error conditions that require specific setup scenarios:
-''   - File state errors (E_FILE_NOT_OPEN, E_END_OF_FILE)
-''   - Directory errors (E_FILE_EXISTS for directories, E_FILE_NOT_FOUND in non-existent paths)
-''   - Handle patterns (handle reuse, simultaneous read/write on same file)
-''   - V1 legacy API behavior without open file (documents no-op behavior)
-''   - Handle type mismatch (write on read handle, read on write handle)
-''   - Rename edge cases (rename to existing destination)
+'' This test file checks the error slot that ERROR() reads, where a failure in one call is read
+'' after, or overwritten by, a call of another command group:
+''   - A failing call is readable through ERROR(), and reading it does not clear it
+''   - A successful file, directory, volume or timestamp call overwrites a stored failure with SUCCESS
+''   - The pure accessors leave a stored failure as it was
+''   - A handle-tier error, a file-tier error and an already-exists error each reach ERROR()
 ''
 '' =================================================================================================
 
@@ -58,8 +57,6 @@ CON
      ' reach. Nothing in this suite configures or drives it.
      DEBUG_PIN_RX    = 54
 
-     STALE_BYTE      = $5A    ' fills a buffer before a read, so a read that never happened cannot match
-
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
      ' to use the external SD header (base pin 16).
@@ -75,28 +72,22 @@ CON
      SD_SCK  = mon.SD_SCK
 #endif
 
-' Enable raw sector access for MBR integrity check and debug features
+' The driver tiers this suite builds: the card registers (the write gate's readCIDRaw()) and the stack check
 #ifdef __SPINTOOLS__
-#define SD_INCLUDE_RAW
-#define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
-#define SD_INCLUDE_RAW
-#pragma exportdef SD_INCLUDE_RAW
-#define SD_INCLUDE_DEBUG
-#pragma exportdef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #ifndef RT_FLAGS_FROM_BUILD
-#pragma exportdef SD_INCLUDE_RAW
-#pragma exportdef SD_INCLUDE_DEBUG
 ' The card registers: readCIDRaw(), which the write gate reads before the suite writes anything.
 ' A build that takes its flags from the build line has them only when the line names them.
+' The #ifdef below does not see an exportdef made in this file, so the gate is named here too.
 #pragma exportdef SD_INCLUDE_REGISTERS
+#define RT_CID_GATE
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -106,7 +97,9 @@ CON
 ' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
 ' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
 #ifdef SD_INCLUDE_ALL
+#ifndef RT_CID_GATE
 #define RT_CID_GATE
+#endif
 #endif
 #ifdef SD_INCLUDE_REGISTERS
 #ifndef RT_CID_GATE
@@ -116,6 +109,16 @@ CON
 #ifdef SD_TEST_HS_ALWAYS
 #ifndef RT_CID_GATE
 #define RT_CID_GATE
+#endif
+#endif
+
+' isComplete() is the driver's async tier: the pure-accessor test calls it when the build names ASYNC or ALL.
+#ifdef SD_INCLUDE_ALL
+#define RT_ASYNC_API
+#endif
+#ifdef SD_INCLUDE_ASYNC
+#ifndef RT_ASYNC_API
+#define RT_ASYNC_API
 #endif
 #endif
 
@@ -129,31 +132,14 @@ OBJ
 
 DAT
 
-' Test filenames
-testfile1       BYTE    "ERTEST1.TXT", 0
-testfile2       BYTE    "ERTEST2.TXT", 0
-testfile3       BYTE    "ERTEST3.TXT", 0
-testfile4       BYTE    "ERTEST4.TXT", 0
-testfile5       BYTE    "ERTEST5.TXT", 0
-testdir1        BYTE    "ERTDIR1", 0
-testdir2        BYTE    "NONEXIST", 0
-badPath1        BYTE    "NOEXIST/CHILD", 0    ' parent doesn't exist
-noexistDir      BYTE    "NOEXIST", 0          ' pre-clean target: badPath1's parent
-childName       BYTE    "CHILD", 0            ' pre-clean target: badPath1's leaf
-noexistFile     BYTE    "NOEXIST.TXT", 0      ' pre-clean target: unowned negative-test name
+' Test names
+testfile3       BYTE    "ERTEST3.TXT", 0      ' created by the file-call success check
+testdir1        BYTE    "ERTDIR1", 0          ' created by the already-exists check
+testdir2        BYTE    "NONEXIST", 0         ' must not exist: the file-tier checks open it and delete it
 rootPath        BYTE    "/", 0
-testContent     BYTE    "0123456789", 0       ' Exactly 10 bytes
-typeMismatchData BYTE   "TestData1", 0        ' Exactly 9 bytes, written to the handle-type fixture
 
-' Buffers for MBR integrity check: sector 0 before the bad-path call and again after it
-mbr_buf         BYTE    0[sd.SECTOR_SIZE]
-mbr_after       BYTE    0[sd.SECTOR_SIZE]
-
-' Handles held open at once to fill the pool
-pooledHandle    LONG    0[sd.MAX_OPEN_FILES]
-
+' The buffer the never-opened-handle reads name; the driver refuses the handle before it writes
 readBuffer      BYTE    0[64]
-readBuffer_guard BYTE   0[16]
 
 #ifdef RT_CID_GATE
 ' The card's CID, read raw before anything is written
@@ -165,23 +151,28 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
   ' opens, a NOT RUN one included. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
-  ' cardDependentTests, which run the same checks on every card: the read-past-EOF test's 8, the
-  ' handle-slot test's 6, the write-handle read's 3, the eofHandle test's 2, the ERROR() re-read's 2,
-  ' the pure-accessor test's 6, the tier test's 3, and the closing test's 2. A test added to or
+  ' cardDependentTests, which run the same checks on every card: the ERROR() read test's 2, the
+  ' success-clears test's 9, the pure-accessor test's 11 (12 in a build that names the async tier,
+  ' which adds isComplete()), the tier test's 4, and the closing test's 2: 2 + 9 + 11 + 4 + 2 = 28,
+  ' and 29 with the async tier. A test added to or
   ' removed from the suite, or a check added to or removed from one of those tests, changes the
   ' run's count and fails the run until the number here is counted again. The numbers are a count
   ' of this source, confirmed by the first transcript of a run on a card that runs everything.
-  EXPECT_TESTS         = 17
-  EXPECT_FIXED_CHECKS  = 32
+  EXPECT_TESTS         = 6
+  EXPECT_FIXED_CHECKS  = 28 + EH_ASYNC_CHECKS
+
+  ' The pure-accessor test's checks that only an async build has: the isComplete() check
+#ifdef RT_ASYNC_API
+  EH_ASYNC_CHECKS      = 1
+#else
+  EH_ASYNC_CHECKS      = 0
+#endif
 
   ' What the suite declares to utils.declareScores() in go(), counted from the source along the
-  ' path of a run that finds nothing wrong: the other 9 of the 17 tests (the 8 above score by
-  ' sub-checks), each one evaluate*() call. They are the worker's cog, the never-opened handle, the
-  ' write on a read handle, the three directory-handle queries (tell, size, sync), the rename onto
-  ' an existing name, the failing operation read through ERROR() and the successful create. The
-  ' suite makes no recordPass() call, and its recordFail() calls are on the paths where a fixture
-  ' did not open.
-  SCORES_ASSERTS       = 9
+  ' path of a run that finds nothing wrong: the 1 test of the 6 that scores by a single evaluate*()
+  ' call, the worker's cog (the other 5 score by sub-checks). The suite makes no recordPass() and
+  ' no recordFail() call.
+  SCORES_ASSERTS       = 1
 
 DAT { suite declaration }
 
@@ -290,10 +281,10 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     bOk := true
 #endif
 
-PRI runTests() | status, handle, hndl1, hndl2, hDir, bytesRead, bytesWritten, closeStatus, statusBefore, statusAfter, bSame
-'' Main entry point for error handling regression tests
+PRI runTests() | status, handle
+'' Main entry point for the ERROR() regression tests
 ''
-'' Tests error conditions and edge cases for the SD card driver
+'' Tests the error slot ERROR() reads across the driver's command groups
 
     debug(" ")
     debug("==============================================")
@@ -320,337 +311,115 @@ PRI runTests() | status, handle, hndl1, hndl2, hDir, bytesRead, bytesWritten, cl
     utils.note(@"* SD Card mounted successfully")
     utils.noteValue(@"   Volume Label: %s", sd.volumeLabel())
 
-    ' Clean up any leftover test files/directories
-    sd.deleteFile(@testfile1)
-    sd.deleteFile(@testfile2)
-    sd.deleteFile(@testfile3)
-    sd.deleteFile(@testfile4)
-    sd.deleteFile(@testfile5)
-    sd.deleteFile(@testdir1)
-
-    ' The names this suite expects NOT to exist must be pre-cleaned too. Debris
-    ' named NONEXIST turns the cd-negative test at "cd to non-existent dir" into a
-    ' successful cd, and the suite then runs the ENTIRE remainder inside that
-    ' directory. NOEXIST must go child-first: its child has to be removed before
-    ' the parent, or the child's cluster chain is stranded.
-    if sd.changeDirectory(@noexistDir) == sd.SUCCESS
-        sd.deleteFile(@childName)
-        sd.changeDirectory(@rootPath)
-    sd.deleteFile(@noexistDir)
-    sd.deleteFile(@noexistFile)
-    sd.deleteFile(@testdir2)
-
-    ' ----------------------------------
-    ' TEST GROUP: File State Errors
-    ' ----------------------------------
-    utils.startTestGroup(@"File State Errors")
-
-    ' EXPECTED ERROR: 99 is outside the handle pool and was never opened, so the
-    ' handle validation must reject it before any I/O. This complements the
-    ' multihandle tests, which cover the closed-handle and in-use cases.
-    utils.startTest(@"readHandle() on never-opened handle returns error")
-    bytesRead := sd.readHandle(99, @readBuffer, 10)
-    utils.evaluateSingleValue(bytesRead, @"readHandle(99)", sd.E_INVALID_HANDLE)
-
-    ' Test: E_END_OF_FILE - create small file, read past end
-    utils.startTest(@"Read past EOF returns partial data then 0")
-    utils.setCheckCountPerTest(8)
-    ' Create a 10-byte file
-    handle := sd.createFileNew(@testfile1)
-    bytesWritten := sd.E_INVALID_HANDLE
-    closeStatus := sd.E_INVALID_HANDLE
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @testContent, 10)
-        closeStatus := sd.closeFileHandle(handle)
-    subHandle(handle, @"createFileNew()")
-    utils.evaluateSubValue(bytesWritten, @"writeHandle() accepted the content", 10)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle() of the writer", sd.SUCCESS)
-
-    ' Reopen for read and try to read 20 bytes. Every check below runs whether or not the
-    ' open succeeded, so a failed open is a named failure and not a shortfall.
-    handle := sd.openFileRead(@testfile1)
-    bytefill(@readBuffer, STALE_BYTE, 64)
-    bytesRead := sd.E_INVALID_HANDLE
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 20)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    subHandle(handle, @"openFileRead()")
-    ' Should get exactly 10 bytes (file size), not 20
-    utils.evaluateSubValue(bytesRead, @"first read gets 10 bytes", 10)
-    ' ...and those 10 bytes are the ones written
-    bSame := utils.bytesEqual(@readBuffer, @testContent, 10)
-    ifnot bSame
-        debug("  read back: ", uhex_byte_array_(@readBuffer, 10), "  written: ", uhex_byte_array_(@testContent, 10))
-    utils.evaluateSubBool(bSame, @"partial data is the 10 bytes written", true)
-    ' Second read should get 0 (EOF)
-    bytesRead := sd.E_INVALID_HANDLE
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 10)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(bytesRead, @"second read gets 0 (EOF)", 0)
-    closeStatus := sd.E_INVALID_HANDLE
-    if handle >= 0
-        closeStatus := sd.closeFileHandle(handle)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle() of the reader", sd.SUCCESS)
-
-    ' newDirectory() of a name that exists, changeDirectory() of a missing name, and
-    ' newDirectory() of a path whose parent is missing (with sector 0 read raw as a witness)
-    ' are the directory silo's clauses, judged there by raw reads.
-
-    ' ----------------------------------
-    ' TEST GROUP: Handle Reuse Patterns
-    ' ----------------------------------
-    utils.startTestGroup(@"Handle Reuse Patterns")
-
-    ' Clean up before handle tests
-    sd.deleteFile(@testfile1)
-    sd.deleteFile(@testfile2)
-    sd.deleteFile(@testfile3)
-    sd.deleteFile(@testfile4)
-    sd.deleteFile(@testfile5)
-
-    ' Create test files for handle tests
-    hndl1 := sd.createFileNew(@testfile1)
-    if hndl1 >= 0
-        sd.writeHandle(hndl1, @"File1", 5)
-        sd.closeFileHandle(hndl1)
-    hndl1 := sd.createFileNew(@testfile2)
-    if hndl1 >= 0
-        sd.writeHandle(hndl1, @"File2", 5)
-        sd.closeFileHandle(hndl1)
-    hndl1 := sd.createFileNew(@testfile3)
-    if hndl1 >= 0
-        sd.writeHandle(hndl1, @"File3", 5)
-        sd.closeFileHandle(hndl1)
-    hndl1 := sd.createFileNew(@testfile4)
-    if hndl1 >= 0
-        sd.writeHandle(hndl1, @"File4", 5)
-        sd.closeFileHandle(hndl1)
-    hndl1 := sd.createFileNew(@testfile5)
-    if hndl1 >= 0
-        sd.writeHandle(hndl1, @"File5", 5)
-        sd.closeFileHandle(hndl1)
-
-    ' Test: Handle reuse - fill the pool, see it refuse, close one, the next open takes that slot
-    utils.startTest(@"Handle slot reuse after close")
-    utils.setCheckCountPerTest(6)
-    poolReuseTest()
-
-    ' The test of one file open for write and for read at once holds two handles, which is the
-    ' many-files layer: it is in SD_RT_multihandle_tests.
-
-    ' ----------------------------------
-    ' TEST GROUP: Handle Type Mismatch
-    ' ----------------------------------
-    utils.startTestGroup(@"Handle Type Mismatch")
-
-    ' Ensure test file exists for these tests
-    sd.deleteFile(@testfile1)
-    handle := sd.createFileNew(@testfile1)
-    if handle >= 0
-        sd.writeHandle(handle, @typeMismatchData, strsize(@typeMismatchData))
-        sd.closeFileHandle(handle)
-
-    ' Test: writeHandle on read-only handle returns E_WRONG_HANDLE_KIND -- a live handle
-    ' of the wrong kind for a write, not a value that is not a handle (E_INVALID_HANDLE)
-    utils.startTest(@"writeHandle on read-only handle returns E_WRONG_HANDLE_KIND")
-    handle := sd.openFileRead(@testfile1)
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @testContent, 10)
-        utils.noteValue(@"  writeHandle on read handle: %d", bytesWritten)
-        utils.evaluateSingleValue(bytesWritten, @"writeHandle()", sd.E_WRONG_HANDLE_KIND)
-        sd.closeFileHandle(handle)
-    else
-        ' A failed open must not skip the assertion SILENTLY, leaving a started test with no
-        ' result (BAD TEST COUNTS) and no value in the log. The precondition's VALUE, on one
-        ' line, and a scored fail.
-        utils.noteValues2(@"  PRECONDITION FAILED: openFileRead(testfile1) returned %d error=%d", handle, sd.error())
-        utils.recordFail()
-
-    ' Test: readHandle on write handle is allowed. openFileWrite() positions the handle at the
-    ' end of the file, so the read starts after a seek to 0 and must return the 9 bytes written.
-    utils.startTest(@"readHandle on write handle allowed")
-    handle := sd.openFileWrite(@testfile1)
-    if handle >= 0
-        utils.setCheckCountPerTest(3)
-        bytefill(@readBuffer, STALE_BYTE, 64)
-        status := sd.seekHandle(handle, 0)
-        utils.evaluateSubValue(status, @"seekHandle(0) on the write handle", sd.SUCCESS)
-        bytesRead := sd.readHandle(handle, @readBuffer, strsize(@typeMismatchData))
-        utils.noteValue(@"  readHandle on write handle: %d", bytesRead)
-        utils.evaluateSubValue(bytesRead, @"readHandle on a write handle", strsize(@typeMismatchData))
-        bSame := utils.bytesEqual(@readBuffer, @typeMismatchData, strsize(@typeMismatchData))
-        ifnot bSame
-            debug("  read back: ", uhex_byte_array_(@readBuffer, strsize(@typeMismatchData)), "  written: ", uhex_byte_array_(@typeMismatchData, strsize(@typeMismatchData)))
-        utils.evaluateSubBool(bSame, @"bytes read are the bytes written", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.noteValues2(@"  PRECONDITION FAILED: openFileWrite(testfile1) returned %d error=%d", handle, sd.error())
-        utils.recordFail()
-
-    ' Test: tellHandle on dir handle returns E_NOT_A_DIR_HANDLE
-    utils.startTest(@"tellHandle on dir handle returns error")
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        status := sd.tellHandle(hDir)
-        utils.evaluateSingleValue(status, @"tellHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
-        sd.closeDirectoryHandle(hDir)
-    else
-        utils.noteValues2(@"  PRECONDITION FAILED: openDirectory(.) returned %d error=%d", hDir, sd.error())
-        utils.recordFail()
-
-    ' Test: fileSizeHandle on dir handle returns E_NOT_A_DIR_HANDLE
-    utils.startTest(@"fileSizeHandle on dir handle returns error")
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        status := sd.fileSizeHandle(hDir)
-        utils.evaluateSingleValue(status, @"fileSizeHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
-        sd.closeDirectoryHandle(hDir)
-    else
-        utils.noteValues2(@"  PRECONDITION FAILED: openDirectory(.) returned %d error=%d", hDir, sd.error())
-        utils.recordFail()
-
-    ' Test: eofHandle on dir handle reports TRUE, and ERROR() carries E_NOT_A_DIR_HANDLE.
-    ' eofHandle is boolean-only by design -- it cannot return the code itself, because
-    ' TRUE and E_TIMEOUT are both -1. The code is recovered from ERROR().
-    utils.startTest(@"eofHandle on dir handle returns error")
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        utils.setCheckCountPerTest(2)
-        status := sd.eofHandle(hDir)
-        utils.evaluateSubBool(status <> 0, @"eofHandle(dirH) reports TRUE", true)
-        utils.evaluateSubValue(sd.ERROR(), @"ERROR() is E_NOT_A_DIR_HANDLE", sd.E_NOT_A_DIR_HANDLE)
-        utils.showSubTestResults()
-        utils.setCheckCountPerTest(1)
-        sd.closeDirectoryHandle(hDir)
-    else
-        utils.noteValues2(@"  PRECONDITION FAILED: openDirectory(.) returned %d error=%d", hDir, sd.error())
-        utils.recordFail()
-
-    ' Test: syncHandle on dir handle returns E_NOT_A_DIR_HANDLE
-    utils.startTest(@"syncHandle on dir handle returns error")
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        status := sd.syncHandle(hDir)
-        utils.evaluateSingleValue(status, @"syncHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
-        sd.closeDirectoryHandle(hDir)
-    else
-        utils.noteValues2(@"  PRECONDITION FAILED: openDirectory(.) returned %d error=%d", hDir, sd.error())
-        utils.recordFail()
-
-    ' ----------------------------------
-    ' TEST GROUP: Rename Edge Cases
-    ' ----------------------------------
-    utils.startTestGroup(@"Rename Edge Cases")
-
-    ' Clean up and create two test files
-    sd.deleteFile(@testfile1)
-    sd.deleteFile(@testfile2)
-    handle := sd.createFileNew(@testfile1)
-    if handle >= 0
-        sd.writeHandle(handle, @"File1", 5)
-        sd.closeFileHandle(handle)
-    handle := sd.createFileNew(@testfile2)
-    if handle >= 0
-        sd.writeHandle(handle, @"File2", 5)
-        sd.closeFileHandle(handle)
-
-    ' EXPECTED ERROR: the destination name already exists, so the rename must be
-    ' refused rather than clobbering it. rename() returns a status code, not a
-    ' boolean -- E_FILE_EXISTS is the specific refusal.
-    utils.startTest(@"rename to existing destination returns E_FILE_EXISTS")
-    status := sd.rename(@testfile1, @testfile2)
-    utils.noteValue(@"  rename(ERTEST1 -> ERTEST2): %d", status)
-    utils.evaluateSingleValue(status, @"rename to existing", sd.E_FILE_EXISTS)
+    ' The state the tests need: the suite starts in the root, and the names it creates are absent
+    ' (a leftover is removed), and NONEXIST, which the file-tier check opens, does not exist. Each
+    ' removal is scored: a name that is there and cannot be removed fails the suite's setup.
+    ifnot utils.requireSetup(sd.changeDirectory(@rootPath) == sd.SUCCESS, @"SETUP: start in the root directory")
+        return
+    removeItem(@testfile3)
+    removeItem(@testdir1)
+    removeItem(@testdir2)
 
     ' ----------------------------------
     ' TEST GROUP: ERROR() Write-On-Exit Semantics
     ' ----------------------------------
-    ' ERROR() must not be sticky since boot: if nothing stored SUCCESS it would
-    ' return the last error this cog had EVER hit while its docstring claims
-    ' "the most recent operation". Every command records its outcome on every
-    ' exit path -- success included -- and these tests pin that contract.
+    ' ERROR() describes the most recent operation this cog issued. Every command
+    ' records its outcome on every exit path, success included, and these tests
+    ' check that contract across the command groups.
     utils.startTestGroup(@"ERROR() Write-On-Exit Semantics")
 
-    ' Test: a failing operation is readable through ERROR() immediately
-    utils.startTest(@"ERROR() reports the failing operation")
-    sd.readHandle(99, @readBuffer, 10)
-    utils.evaluateSingleValue(sd.ERROR(), @"ERROR() after bad handle", sd.E_INVALID_HANDLE)
-
-    ' Test: reading ERROR() does not clear it -- only the next operation overwrites
-    utils.startTest(@"ERROR() does not clear on read")
+    ' Test: a failing operation is readable through ERROR(), and reading it does not clear it --
+    ' only the next operation overwrites. 99 is outside the handle pool and was never opened, so
+    ' the handle check refuses it before any I/O.
+    utils.startTest(@"ERROR() reports the failing operation and reading it does not clear it")
     utils.setCheckCountPerTest(2)
     sd.readHandle(99, @readBuffer, 10)                  ' arm a known error
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() first read", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() re-read", sd.E_INVALID_HANDLE)
-
-    ' Test: THE regression this change exists to prevent. Under the old sticky
-    ' semantics a success left the previous failure in place, so a caller checking
-    ' ERROR() after a successful call saw a stale error and acted on it.
-    utils.startTest(@"A successful operation clears ERROR() to SUCCESS")
-    sd.deleteFile(@testfile3)
-    sd.readHandle(99, @readBuffer, 10)                  ' arm a known error: the delete above succeeded and left SUCCESS
-    handle := sd.createFileNew(@testfile3)
-    utils.evaluateSingleValue(sd.ERROR(), @"ERROR() after successful create", sd.SUCCESS)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    ' Test: the pure-accessor carve-out. Without it a diagnostic call between the
-    ' failure and the check would store SUCCESS over the error being diagnosed.
-    utils.startTest(@"Pure accessors do not disturb ERROR()")
-    utils.setCheckCountPerTest(6)
-    sd.readHandle(99, @readBuffer, 10)                  ' arm a known error
-    sd.fileName()
-    utils.evaluateSubValue(sd.ERROR(), @"after fileName()", sd.E_INVALID_HANDLE)
-    sd.fileSize()
-    utils.evaluateSubValue(sd.ERROR(), @"after fileSize()", sd.E_INVALID_HANDLE)
-    sd.attributes()
-    utils.evaluateSubValue(sd.ERROR(), @"after attributes()", sd.E_INVALID_HANDLE)
-    sd.volumeLabel()
-    utils.evaluateSubValue(sd.ERROR(), @"after volumeLabel()", sd.E_INVALID_HANDLE)
-    sd.sectorsPerCluster()
-    utils.evaluateSubValue(sd.ERROR(), @"after sectorsPerCluster()", sd.E_INVALID_HANDLE)
-    sd.clusterBytes()
-    utils.evaluateSubValue(sd.ERROR(), @"after clusterBytes()", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
-    ' Test: each error tier is readable through ERROR() right after its call
+    ' Test: a success of a call of each command group overwrites a stored failure, so a caller
+    ' checking ERROR() after a successful call never sees an earlier call's error. Each success is
+    ' preceded by a scored arming of the failure, so a call that left the slot untouched could not
+    ' pass on an empty slot. The volume call is sync(), which counts no FAT.
+    utils.startTest(@"A successful file, directory, volume or timestamp call clears a stored ERROR() to SUCCESS")
+    utils.setCheckCountPerTest(9)
+    utils.evaluateSubValue(armError(), @"failure stored before the file call", sd.E_INVALID_HANDLE)
+    handle := sd.createFileNew(@testfile3)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after createFileNew()", sd.SUCCESS)
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle() of the created file", sd.SUCCESS)
+    utils.evaluateSubValue(armError(), @"failure stored before the directory call", sd.E_INVALID_HANDLE)
+    sd.changeDirectory(@rootPath)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after changeDirectory()", sd.SUCCESS)
+    utils.evaluateSubValue(armError(), @"failure stored before the volume call", sd.E_INVALID_HANDLE)
+    sd.sync()
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after sync()", sd.SUCCESS)
+    utils.evaluateSubValue(armError(), @"failure stored before the timestamp call", sd.E_INVALID_HANDLE)
+    sd.getDate()
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after getDate()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' Test: the pure-accessor carve-out. Without it a diagnostic call between the
+    ' failure and the check would store SUCCESS over the error being diagnosed. The
+    ' accessors are the ones the driver's ERROR() documentation names; getDate() is
+    ' not one, and the test above holds it. The armed failure is E_FILE_NOT_FOUND, a code
+    ' handleError(99) cannot itself return (it returns E_INVALID_HANDLE), so an accessor
+    ' that stored its own result would show.
+    utils.startTest(@"Pure accessors do not disturb ERROR()")
+    utils.setCheckCountPerTest(11 + EH_ASYNC_CHECKS)
+    utils.evaluateSubValue(armNotFound(), @"failure stored before the accessors", sd.E_FILE_NOT_FOUND)
+    sd.fileName()
+    utils.evaluateSubValue(sd.ERROR(), @"after fileName()", sd.E_FILE_NOT_FOUND)
+    sd.fileSize()
+    utils.evaluateSubValue(sd.ERROR(), @"after fileSize()", sd.E_FILE_NOT_FOUND)
+    sd.attributes()
+    utils.evaluateSubValue(sd.ERROR(), @"after attributes()", sd.E_FILE_NOT_FOUND)
+    sd.volumeLabel()
+    utils.evaluateSubValue(sd.ERROR(), @"after volumeLabel()", sd.E_FILE_NOT_FOUND)
+    sd.sectorsPerCluster()
+    utils.evaluateSubValue(sd.ERROR(), @"after sectorsPerCluster()", sd.E_FILE_NOT_FOUND)
+    sd.clusterBytes()
+    utils.evaluateSubValue(sd.ERROR(), @"after clusterBytes()", sd.E_FILE_NOT_FOUND)
+    sd.handleError(99)
+    utils.evaluateSubValue(sd.ERROR(), @"after handleError()", sd.E_FILE_NOT_FOUND)
+    sd.isHandleError(sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(sd.ERROR(), @"after isHandleError()", sd.E_FILE_NOT_FOUND)
+    sd.lastFlushError()
+    utils.evaluateSubValue(sd.ERROR(), @"after lastFlushError()", sd.E_FILE_NOT_FOUND)
+    sd.ERROR()
+    utils.evaluateSubValue(sd.ERROR(), @"after ERROR()", sd.E_FILE_NOT_FOUND)
+#ifdef RT_ASYNC_API
+    sd.isComplete()
+    utils.evaluateSubValue(sd.ERROR(), @"after isComplete()", sd.E_FILE_NOT_FOUND)
+#endif
+    utils.showSubTestResults()
+
+    ' Test: each error tier is readable through ERROR() right after its call. The first
+    ' newDirectory() is scored, so the second is known to be the refusal of a name that exists.
     utils.startTest(@"Handle-tier and file-tier errors reach ERROR()")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     sd.readHandle(99, @readBuffer, 10)                  ' handle tier
     utils.evaluateSubValue(sd.ERROR(), @"handle tier", sd.E_INVALID_HANDLE)
     handle := sd.openFileRead(@testdir2)                ' file tier: NONEXIST
     utils.evaluateSubValue(sd.ERROR(), @"file tier", sd.E_FILE_NOT_FOUND)
     if handle >= 0                                      ' Must fail; if it ever opens, do not leak the slot
         sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.newDirectory(@testdir1), @"newDirectory() of a new name", sd.SUCCESS)
     sd.newDirectory(@testdir1)                          ' file tier: already exists
-    sd.newDirectory(@testdir1)
     utils.evaluateSubValue(sd.ERROR(), @"already-exists code", sd.E_FILE_EXISTS)
     utils.showSubTestResults()
-    removeItem(@testdir1)
 
     ' ----------------------------------
     ' Cleanup: Delete test files and directories
     ' ----------------------------------
     debug(" ")
     debug("* Cleaning up test files...")
-    sd.changeDirectory(@rootPath)                       ' Cleanup names are root-relative -- never delete from a stray CWD
-    removeItem(@testfile1)
-    removeItem(@testfile2)
+    utils.requireSetup(sd.changeDirectory(@rootPath) == sd.SUCCESS, @"SETUP: return to the root directory for the cleanup")  ' Cleanup names are root-relative -- never delete from a stray CWD
     removeItem(@testfile3)
-    removeItem(@testfile4)
-    removeItem(@testfile5)
     removeItem(@testdir1)
-    ' Same negative-test names as the pre-clean, so this suite never leaves debris
-    ' behind for the next one to trip over. Child-first again.
-    if sd.changeDirectory(@noexistDir) == sd.SUCCESS
-        removeItem(@childName)
-        sd.changeDirectory(@rootPath)
-    removeItem(@noexistDir)
-    removeItem(@noexistFile)
-    removeItem(@testdir2)
 
     ' ----------------------------------
     ' Summary
@@ -659,15 +428,23 @@ PRI runTests() | status, handle, hndl1, hndl2, hDir, bytesRead, bytesWritten, cl
     debug(" ")
     debug("* Error Handling Tests Complete")
 
-PRI subHandle(handle, pMsg)
-' Score one sub-check: a handle came back, not an error code (printed when it is one)
+PRI armError() : status
+' Store a known failure in this cog's error slot and read it back: a read of a handle value that
+' was never issued is refused before any I/O
 '
-' @param handle - Value returned by an open or create
-' @param pMsg - Label of the check
+' @returns status - ERROR() after the refused read; E_INVALID_HANDLE when the failure was stored
 
-    if handle < 0
-        utils.noteValues2(@"  %s returned %d", pMsg, handle)
-    utils.evaluateSubBool(handle >= 0, pMsg, true)
+    sd.readHandle(99, @readBuffer, 10)
+    status := sd.ERROR()
+
+PRI armNotFound() : status
+' Store a failure of the file tier in this cog's error slot and read it back: a delete of a name
+' that does not exist
+'
+' @returns status - ERROR() after the delete; E_FILE_NOT_FOUND when the failure was stored
+
+    sd.deleteFile(@testdir2)
+    status := sd.ERROR()
 
 PRI removeItem(pName) | status
 ' Delete a fixture or directory; a delete that fails for any reason other than "not there"
@@ -679,65 +456,6 @@ PRI removeItem(pName) | status
     if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
         utils.noteValues2(@"  fixture %s could not be deleted: %d", pName, status)
     utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture is removable")
-
-PRI sectorsIdentical(pFirst, pSecond) : bSame | idx
-' Compare two sector buffers byte for byte, printing the first difference
-'
-' @param pFirst - First sector
-' @param pSecond - Second sector
-' @returns bSame - TRUE when all bytes are identical
-
-    bSame := true
-    repeat idx from 0 to sd.SECTOR_SIZE - 1
-        if BYTE[pFirst][idx] <> BYTE[pSecond][idx]
-            bSame := false
-            utils.noteValues3(@"  sector differs at byte %u: first %b second %b", idx, BYTE[pFirst][idx], BYTE[pSecond][idx])
-            quit
-
-PRI poolReuseTest() | idx, openedCount, closedCount, overflowHandle, closedHandle, newHandle, closeStatus
-' Hold sd.MAX_OPEN_FILES read handles on one file, see the next open refused, close one handle,
-' and see the next open succeed in the slot just freed. Scores six sub-checks.
-
-    openedCount := 0
-    repeat idx from 0 to sd.MAX_OPEN_FILES - 1
-        pooledHandle[idx] := sd.openFileRead(@testfile1)
-        if pooledHandle[idx] >= 0
-            openedCount++
-    utils.evaluateSubValue(openedCount, @"opened handles up to the pool size", sd.MAX_OPEN_FILES)
-
-    ' EXPECTED ERROR: every slot is in use
-    overflowHandle := sd.openFileRead(@testfile5)
-    utils.evaluateSubValue(overflowHandle, @"open beyond the pool size", sd.E_TOO_MANY_FILES)
-    if overflowHandle >= 0                              ' Must fail; if it ever opens, do not leak the slot
-        sd.closeFileHandle(overflowHandle)
-
-    ' Close the first handle; its slot is now the only free one
-    closedHandle := pooledHandle[0]
-    closeStatus := sd.E_INVALID_HANDLE
-    if closedHandle >= 0
-        closeStatus := sd.closeFileHandle(closedHandle)
-        pooledHandle[0] := sd.E_INVALID_HANDLE
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle() of one pooled handle", sd.SUCCESS)
-
-    newHandle := sd.openFileRead(@testfile5)
-    subHandle(newHandle, @"open after one close")
-    if newHandle < 0 or closedHandle < 0
-        utils.noteValues2(@"  slots: closed handle %d new handle %d", closedHandle, newHandle)
-    else
-        utils.noteValues2(@"  slots: closed %u new %u", closedHandle & sd.HANDLE_SLOT_MASK, newHandle & sd.HANDLE_SLOT_MASK)
-    utils.evaluateSubBool(newHandle >= 0 and closedHandle >= 0 and (newHandle & sd.HANDLE_SLOT_MASK) == (closedHandle & sd.HANDLE_SLOT_MASK), @"new handle took the freed slot", true)
-
-    ' Close the rest, and the new handle, and count the successes
-    closedCount := 0
-    if newHandle >= 0
-        if sd.closeFileHandle(newHandle) == sd.SUCCESS
-            closedCount++
-    if sd.MAX_OPEN_FILES > 1                            ' repeat 1 to 0 would count down
-        repeat idx from 1 to sd.MAX_OPEN_FILES - 1
-            if pooledHandle[idx] >= 0
-                if sd.closeFileHandle(pooledHandle[idx]) == sd.SUCCESS
-                    closedCount++
-    utils.evaluateSubValue(closedCount, @"remaining handles closed", sd.MAX_OPEN_FILES)
 
 con { license }
 
