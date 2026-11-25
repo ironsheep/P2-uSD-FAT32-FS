@@ -19,7 +19,8 @@ The characterization and benchmark utilities are for **evaluating untested cards
 | **SD_card_characterize.spin2** | Card register reader | No |
 | **SD_performance_benchmark.spin2** | Throughput measurement | Yes* |
 
-*Creates temporary test files that are deleted after testing.
+*Writes a 64-sector region of free clusters and restores it, and creates and deletes `PERFTEST.BIN`; with
+`-D READ_ONLY` it writes nothing.
 
 ---
 
@@ -264,31 +265,59 @@ pnut-term-ts -r SD_performance_benchmark.bin
 | 128 KB | Small display image |
 | 256 KB | Larger display image |
 
-**Output Format:**
+**Clock:** a build with no clock symbol runs at 320 MHz. Add one `-D SD_TEST_CLK_<MHz>`
+symbol (200, 201, 250, 251, 300, 301 or 340) to run at another clock, for example
+`-D SD_TEST_CLK_300` or `-D SD_TEST_CLK_250` (each gives an exact 25 MHz SCK); two clock
+symbols together stop the compile.
+
+**What it writes to the card, and what it puts back:**
+- **Raw write tests** write one 64-sector region inside the mounted volume's data area, in
+  clusters that are free in every FAT copy (the lowest such run, found by scanning the FAT
+  upward). The region's original content is read first, and written back and read back after
+  the raw tests. A region that cannot be restored prints `ERROR:` and names the sectors.
+  If no free region is found, the raw write tests do not run and a `TIER SKIPPED: raw_write`
+  line says why.
+- **File tests** create `PERFTEST.BIN` in the root directory and delete it again. If a file
+  of that name already exists, the file tests do not run (`TIER SKIPPED: file ...`) and the
+  existing file is left alone.
+- **`-D READ_ONLY`** makes no call that writes a sector or creates a file: the raw tests only
+  read, the file tests and the free-space count are not run.
+- With no mountable FAT32 volume the raw tests run reads only, from sector 0 onward.
+- The free-space line calls `freeSpace()`, which counts the FAT when the driver holds no
+  trusted count; on a large card that can take several seconds.
+
+**Output Format** (the shape of the transcript; every number below is a placeholder):
 ```
-SD Card Performance Benchmark
-=============================
-Card: Gigastone 32GB
-
-Raw Sector Performance:
-  Read:  512 bytes in 0.42 ms (1.19 MB/s)
-  Write: 512 bytes in 2.31 ms (0.22 MB/s)
-
-Multi-Sector Performance (64 sectors = 32KB):
-  Read:  32768 bytes in 18.2 ms (1.76 MB/s)
-  Write: 32768 bytes in 45.7 ms (0.70 MB/s)
-
-Filesystem Performance:
-  File Read (32KB):  62.3 ms (513 KB/s)
-  File Write (32KB): 89.1 ms (359 KB/s)
-  File Open:         12.4 ms
-  File Close:        8.7 ms
+SD Card Performance Benchmark v2.0
+Driver version: <version>
+SysClk: <MHz> MHz
+MOUNT:
+  Mount time: <n>.<n> ms
+  SPI Frequency: <n> kHz
+  Volume: <label>
+  Free: <n> MB (<n> sectors)
+  Card: MID=$<hex> OID='<xx>' PNM='<name>' rev <n>.<n>
+CATALOG-CARD: tool=performance_benchmark drv=<version> mid=$<hex> pnm=<name> ...
+  Raw region: 64 sectors from sector <n> (from cluster <n>, free in all <n> FAT copies)
+Single-Sector Read (10 iterations):
+  1 sector(s) (512B): Min=<n> Avg=<n> Max=<n> us => <n> KB/s  [<n>% of bus, <limiter>]
+CATALOG-ROW: instr=throughput run=1 op=raw_read bytes=512 avg_us=<n> ... arm=std
+  ...raw write, multi-sector (8/32/64 sectors) and file write/read lines in the same shape...
+File Open/Close:
+  Open:  Min=<n> Avg=<n> Max=<n> us
+  Close: Min=<n> Avg=<n> Max=<n> us
+Unmount:
+  Unmount time: <n> ms
+  Driver stopped
+  Benchmark Complete
 ```
+A failure of any step prints at least one line beginning `ERROR:`, and the size it concerns
+prints no `CATALOG-ROW`.
 
 **Statistics:**
 - Each measurement repeated 10 times
 - Reports min/avg/max values
-- Calculates throughput in KB/s and MB/s
+- Calculates throughput in KB/s (1 KB = 1000 bytes)
 
 **Use Cases:**
 - Establish performance baselines

@@ -43,7 +43,7 @@
 #   ./run_shipped_programs.sh <options>  run_shipped_programs.sh <options> --seal DIR: every program it names and the
 #                                      card gate's identify (--card-is-scratch, --build-only, --manifest and
 #                                      --manifest-md5 dropped; --list, --judge and --self-test lines build nothing)
-#   ./catalog_pass.sh <options> <PSN>  catalog_pass.sh --seal DIR <PSN>: the visit's eleven programs, the formatter for
+#   ./catalog_pass.sh <options> <PSN>  catalog_pass.sh --seal DIR <PSN>: the visit's fifteen programs, the formatter for
 #                                      that PSN (--dry-run, --list-binaries and --write-md5-table lines build nothing)
 #   run_spi_sweep.sh, run_stall_rate.sh, run_prefix_single_sweep.sh, and any other run_*.sh
 #                                      compile on the bench and have no sealed path: a sheet that runs one cannot be
@@ -326,7 +326,7 @@ while IFS="$(printf '\t')" read -r kind line; do
                 continue
             fi
             # The visit's PSN is its one argument that is not an option (its options take no value but --md5-table and
-            # --manifest/--manifest-md5, which are dropped); its seal is the eleven programs, the formatter for that PSN.
+            # --manifest/--manifest-md5, which are dropped); its seal is the fifteen programs, the formatter for that PSN.
             _keep ${args[@]+"${args[@]}"}
             psn=""
             skip=0

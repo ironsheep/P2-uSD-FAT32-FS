@@ -159,12 +159,16 @@ Run at **two sysclk speeds** (300 MHz and 250 MHz):
 
 ### 300 MHz Run
 
-300 MHz is the benchmark's default; no source edit is needed.
+Build the 300 MHz arm with its symbol (a build with no clock symbol runs at 320 MHz);
+no source edit is needed.
 
 ```bash
 cd tools/
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_300 -t 300
 ```
+
+The 300 s timeout (the one `tools/run_shipped_programs.sh` uses) covers the FAT scan (at most
+about 4 MB read), the raw tests, the region restore and read-back, and the file tests.
 
 ### 250 MHz Run
 
@@ -172,7 +176,7 @@ Build the 250 MHz arm; do not edit the constant.
 
 ```bash
 cd tools/
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 120
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 300
 ```
 
 **What to capture for each run:**
@@ -269,9 +273,9 @@ To benchmark an existing card at 300/250 MHz (e.g., to update catalog data from 
 ### Quick benchmark (performance only)
 
 1. Insert the card
-2. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120` (300 MHz is the default)
+2. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_300 -t 300`
 3. Save the log
-4. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 120`
+4. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 300`
 5. Save the log
 6. Update the card's catalog file with both new benchmark tables
 

@@ -249,8 +249,14 @@ the card where it counts.
 > does **not** require a filesystem — every raw arm calls only `readSectorRaw` /
 > `writeSectorRaw`, which work under `initCardOnly()`. In `SD_performance_benchmark`
 > a failed `mount()` falls back to `initCardOnly()` and the raw arms still yield
-> rows, and **`-D READ_ONLY`** runs
-> the benchmark without writing at all. So the raw tier is reachable on a card we
+> rows, **reads only** (with no mounted volume nothing says which sectors are free, so
+> nothing is written), and **`-D READ_ONLY`** runs the benchmark without writing at
+> all: the raw read tests then time reads of the region the program would otherwise
+> write (free clusters inside the volume's data area, or sector 0 onward with no
+> volume), and the file tier does not run. Without `-D READ_ONLY` on a mounted
+> volume the benchmark writes one 64-sector region it first reads and keeps, restores
+> and reads back, and the file `PERFTEST.BIN` (it refuses to run the file tier if that
+> file already exists). So the raw tier is reachable on a card we
 > may **not** format — the case where the ordering matters — and it buys nothing
 > extra for blank stock, which gets formatted anyway.
 
@@ -623,10 +629,16 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ### 4. Performance benchmark — first sysclk (300 MHz)
 
 ```bash
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 180
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_300 -t 300
 ```
 
-- Default sysclk: 300 MHz (exact 25 MHz SCK)
+> **Timeout 300 s, both clocks** (the value `tools/run_shipped_programs.sh` gives the
+> benchmark): a FAT scan of at most 4096 sectors per copy (about 4 MB read), the raw tests,
+> the region restore with its read-back, and the file tests with their pattern checks.
+
+- Sysclk: 300 MHz (exact 25 MHz SCK), chosen with `-D SD_TEST_CLK_300`. A build with no
+  clock symbol runs at 320 MHz (SCK below 25 MHz) and is not the catalog's 300 MHz run;
+  `tools/catalog_generate.py` accepts a bare build only at 320 MHz.
 - Output: throughput for RAW single-sector, RAW multi-sector (CMD18/CMD25 at
   8/32/64 sectors), and FILE-LEVEL (handle API) at standard sizes
 - Capture the log; paste numbers into the card's per-card data sheet
@@ -637,7 +649,7 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ### 5. Performance benchmark — second sysclk (250 MHz)
 
 ```bash
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 180
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 300
 ```
 
 > **Build the arm; do not edit the constant.** Hand-editing `_CLKFREQ` and restoring
@@ -646,7 +658,8 @@ the catalog conflates "slow card" with "card the driver had to detune."
 > omission is silent — every later row would carry the wrong sysclk and read as
 > correct data. `-D SD_TEST_CLK_250` cannot be left on by accident, because it lives in
 > the command rather than in the file. It is the one `SD_TEST_CLK_<MHz>` symbol family that
-> sets the clock in every program; the benchmark's build with no symbol is 300 MHz.
+> sets the clock in every program; the benchmark's build with no symbol is 320 MHz, and two
+> clock symbols together stop the compile.
 
 - Same throughput categories, lower sysclk
 - Per-card data sheet records both rows: `300 MHz` and `250 MHz`
@@ -708,5 +721,5 @@ SCK would slightly understate throughput for no good reason.
 | `SD_card_identify` | 300 MHz | One-shot register read; aligned with benchmark sysclks (exact 25 MHz SCK) |
 | `SD_card_characterize` | 300 MHz | One-shot register dump; aligned with benchmark sysclks (exact 25 MHz SCK) |
 | `SD_speed_characterize` | 300 MHz | Capability table instrument; was 270 MHz, which landed 22.5 MHz for a 25 MHz request |
-| `SD_performance_benchmark` | 300 MHz | Build with `-D SD_TEST_CLK_250` for the low-sysclk catalog row |
+| `SD_performance_benchmark` | 320 MHz (no symbol) | Catalog rows are built with `-D SD_TEST_CLK_300` and `-D SD_TEST_CLK_250` |
 | Regression suites | 320 MHz | Standardized across all `SD_RT_*_tests.spin2`; every suite also takes one `-D SD_TEST_CLK_<MHz>` (200, 201, 250, 251, 300, 301, 340) |

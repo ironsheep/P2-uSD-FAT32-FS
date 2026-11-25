@@ -505,6 +505,10 @@ else
     # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
     check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"
     check_file src/regression-tests/SD_RT_hs_integrity_tests.spin2 "" "-D HSI_MUTATE"
+    # The shipped benchmark: the catalog pass runs it on every card, in the standard and the
+    # high-speed build, and a user runs READ_ONLY on a card that must not be written. A mute arm
+    # would print no figure and look like a card that cannot run.
+    check_file src/UTILS/SD_performance_benchmark.spin2 "" "-D HIGH_SPEED" "-D READ_ONLY" "-D READ_ONLY -D HIGH_SPEED"
 fi
 
 echo

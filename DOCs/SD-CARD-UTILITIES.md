@@ -17,7 +17,8 @@ The utilities are located in `src/UTILS/`. Each is a standalone top-level progra
 | **SD_FAT32_audit.spin2** | Deep filesystem scan, read-only (same engine as fsck) | No |
 | **SD_FAT32_fsck.spin2** | Filesystem check & repair | Yes |
 
-*Creates temporary test files that are deleted after testing.
+*Writes a 64-sector region of free clusters and restores it, and creates and deletes `PERFTEST.BIN`; with
+`-D READ_ONLY` it writes nothing.
 
 ---
 
@@ -309,63 +310,56 @@ pnut-term-ts -r SD_performance_benchmark.bin
 | 128 KB | Small display image |
 | 256 KB | Larger display image |
 
-**Output Format** — captured on a SharedOEM SDHC (8 GB marketing / 7,431 MiB actual)
-at 350 MHz sysclk and 25 MHz SPI, v1.6.1, 2026-07-26. Abridged. These are one card's
-numbers, not a specification: throughput varies substantially between cards, so run it
-on yours for figures you can rely on.
+**Clock:** a build with no clock symbol runs at 320 MHz. Add one `-D SD_TEST_CLK_<MHz>`
+symbol (200, 201, 250, 251, 300, 301 or 340) to run at another clock, for example
+`-D SD_TEST_CLK_300` or `-D SD_TEST_CLK_250` (each gives an exact 25 MHz SCK); two clock
+symbols together stop the compile.
 
+**What it writes to the card, and what it puts back:**
+- **Raw write tests** write one 64-sector region inside the mounted volume's data area, in
+  clusters that are free in every FAT copy (the lowest such run, found by scanning the FAT
+  upward). The region's original content is read first, and written back and read back after
+  the raw tests. A region that cannot be restored prints `ERROR:` and names the sectors.
+  If no free region is found, the raw write tests do not run and a `TIER SKIPPED: raw_write`
+  line says why.
+- **File tests** create `PERFTEST.BIN` in the root directory and delete it again. If a file
+  of that name already exists, the file tests do not run (`TIER SKIPPED: file ...`) and the
+  existing file is left alone.
+- **`-D READ_ONLY`** makes no call that writes a sector or creates a file: the raw tests only
+  read, the file tests and the free-space count are not run.
+- With no mountable FAT32 volume the raw tests run reads only, from sector 0 onward.
+- The free-space line calls `freeSpace()`, which counts the FAT when the driver holds no
+  trusted count; on a large card that can take several seconds.
+
+**Output Format** (the shape of the transcript; every number below is a placeholder, and
+throughput varies substantially between cards, so run it on yours for figures you can rely on):
 ```
-======================================================
-  SD Card Performance Benchmark v2.0
-======================================================
-
-SysClk: 350 MHz
-Iterations per test: 10
-
+SD Card Performance Benchmark v2.0
+Driver version: <version>
+SysClk: <MHz> MHz
 MOUNT:
-  Mount time: 216.7 ms
-  SPI Frequency: 25_000 kHz
-  Volume: P2-BENCH
-  Free: 7_426 MB (15_210_472 sectors)
-
-------------------------------------------------------
-  CARD IDENTIFICATION
-------------------------------------------------------
-  MID: $9F  Product: 00000
-  CID: $9F $54 $49 $30 $30 $30 $30 $30
-       $00 $00 $01 $B9 $D5 $01 $59 $93
-
-------------------------------------------------------
-  RAW SINGLE-SECTOR (1x512B per operation)
-------------------------------------------------------
-
+  Mount time: <n>.<n> ms
+  SPI Frequency: <n> kHz
+  Volume: <label>
+  Free: <n> MB (<n> sectors)
+  Card: MID=$<hex> OID='<xx>' PNM='<name>' rev <n>.<n>
+CATALOG-CARD: tool=performance_benchmark drv=<version> mid=$<hex> pnm=<name> ...
+  Raw region: 64 sectors from sector <n> (from cluster <n>, free in all <n> FAT copies)
 Single-Sector Read (10 iterations):
-  1 sector(s) (512B): Min=817 Avg=849 Max=1_131 us => 603 KB/s
-
-------------------------------------------------------
-  RAW MULTI-SECTOR (CMD18/CMD25 bulk transfers)
-------------------------------------------------------
-
-Multi-Sector Read (CMD18):
-  8 sector(s) (4_096B): Min=2_531 Avg=2_563 Max=2_845 us => 1_598 KB/s
-  32 sector(s) (16_384B): Min=8_458 Avg=8_490 Max=8_772 us => 1_929 KB/s
-  64 sector(s) (32_768B): Min=16_334 Avg=16_366 Max=16_648 us => 2_002 KB/s
-
-File Read (open + read + close):
-  4KB: Min=5_760 Avg=5_879 Max=6_951 us => 696 KB/s
-  32KB: Min=50_720 Avg=50_926 Max=52_776 us => 643 KB/s
-  128KB: Min=203_818 Avg=204_023 Max=205_863 us => 642 KB/s
-
+  1 sector(s) (512B): Min=<n> Avg=<n> Max=<n> us => <n> KB/s  [<n>% of bus, <limiter>]
+CATALOG-ROW: instr=throughput run=1 op=raw_read bytes=512 avg_us=<n> ... arm=std
+  ...raw write, multi-sector (8/32/64 sectors) and file write/read lines in the same shape...
 File Open/Close:
-  Open:  Min=149 Avg=270 Max=1_357 us
-  Close: Min=37 Avg=37 Max=37 us
-
-  ... single-sector write, CMD25 write and unmount sections follow ...
-
-======================================================
+  Open:  Min=<n> Avg=<n> Max=<n> us
+  Close: Min=<n> Avg=<n> Max=<n> us
+Unmount:
+  Unmount time: <n> ms
+  Driver stopped
   Benchmark Complete
-======================================================
 ```
+A failure of any step prints a line beginning `ERROR:`, and the size it concerns prints no
+`CATALOG-ROW`. A tier that did not run in a build that should have run it prints a
+`TIER SKIPPED: <tier> <why>` line.
 
 Every measurement reports `Min`/`Avg`/`Max` across its iterations, so a single slow
 outlier is visible rather than averaged away.
@@ -376,19 +370,20 @@ max_us kbps pct_bus limiter spi_hz crc_val crc_retries crc_mismatch moved arm`. 
 bytes one iteration moved and always equals `bytes`, so a row can be checked from its own text.
 A row is printed only for a transfer proven whole:
 
-- **Raw read and raw write:** every iteration returned SUCCESS. A raw write's row is printed
-  after its read-back compared equal; a write that fails the read-back prints its `VERIFY`
-  lines and no row.
-- **File write and file read:** every iteration moved exactly the requested bytes and every
-  close returned SUCCESS. Otherwise the benchmark prints one line,
-  `ERROR: <what> moved <n> of <m> (status <s>)`, and no row for that size.
+- **Raw read and raw write:** every iteration returned SUCCESS and the driver counted every
+  sector. A raw write's row is printed after its read-back compared equal; a write that fails
+  the read-back prints its `ERROR: VERIFY` lines and no row.
+- **File write and file read:** every iteration moved exactly the requested bytes, every
+  close returned SUCCESS, and the data compared equal to the pattern written. Otherwise the
+  benchmark prints a line such as `ERROR: <what> moved <n> of <m> (status <s>)`, and no row for
+  that size.
 
-`tools/catalog_generate.py` refuses a transcript that carries an `ERROR:` line.
+`tools/catalog_generate.py` refuses a transcript that carries a line beginning `ERROR:`.
 
 **Statistics:**
 - Each measurement repeated 10 times
 - Reports min/avg/max values
-- Calculates throughput in KB/s and MB/s
+- Calculates throughput in KB/s (1 KB = 1000 bytes)
 
 **Use Cases:**
 - Establish performance baselines

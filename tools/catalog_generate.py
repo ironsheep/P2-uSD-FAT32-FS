@@ -103,12 +103,13 @@ Commands
               row's kbps is not its bytes * 1000 // avg_us, when a row lacks a field the figure is read
               from, when a raw write row has no "verify: <bytes> bytes match" line of its own size before
               it, when a row is not the standard arm, when END_SESSION is missing, when it carries an
-              ERROR:, VERIFY MISMATCH, read-back FAILED, CONFIRMED WRITE CORRUPTION, speed dropped, STACK
+              a line beginning ERROR:, VERIFY MISMATCH, read-back FAILED, CONFIRMED WRITE CORRUPTION, speed was dropped, STACK
               GUARD, HANG SIGNATURE, SILENCE STOP or [SYSTEM] Timeout expired line, when a published column has a CRC retry or mismatch
               (a column measured with crc_val=0 is marked n/a), when its system clock is above 320 MHz
               (unless --internal, which never writes), when run_test.sh's BUILD line (read at the start of
               a raw line, as the shell reads it) is missing, has a clock other than the card line's
-              sysclk, or defines anything but the one SD_TEST_CLK_<MHz> symbol that names that clock, when
+              sysclk, or defines anything but the one SD_TEST_CLK_<MHz> symbol that names that clock (a build with
+              no symbol is the benchmark's 320 MHz default, and is accepted at 320 MHz only), when
               the card line's pnm holds a byte that is not printable ASCII or a field is not key=value,
               when the transcripts come from two drivers, repeat a card at one clock or give one PSN two
               card identities, and when their stamped binary md5s (run_test.sh's "[SYSTEM] run_test.sh
@@ -1307,11 +1308,11 @@ def classify_hs(census, load, expect_card=None):
 
 STEP_NAMES = {
     "1": "cold identify", "2": "format", "3a": "crc_validation", "3b": "register", "3c": "multiblock",
-    "3d": "raw_sector", "3e": "mount", "4": "census", "5": "high-speed load arm", "6": "error_injection",
-    "6b": "capacity check", "7": "closing identify",
+    "3d": "raw_sector", "3e": "mount", "3f": "lifecycle", "3g": "speed", "3h": "benchmark", "4": "census",
+    "5": "high-speed load arm", "5b": "benchmark-hs", "6": "error_injection", "6b": "capacity check", "7": "closing identify",
 }
 IDENTIFY_STEPS = ("1", "7")
-SUITE_STEPS = ("3a", "3b", "3c", "3d", "3e", "6")
+SUITE_STEPS = ("3a", "3b", "3c", "3d", "3e", "3f", "3g", "6")      # 3h and 5b, the benchmark's two runs, are judged by the runner
 INSTRUMENT_STEPS = ("4", "5", "6b")
 CLOCK_EXPECT = {"1": "identify", "7": "identify", "4": "census", "5": "hs_load"}
 
@@ -2173,10 +2174,10 @@ VISIT_ENDS = {"full": ("0", "10", "11"), "census-only": ("0", "10", "11"), "step
 # it to, and (SCOPE_SKIP_KINDS) the kind of folder the runner gives it in (test_catalog_generate.py holds both to the
 # runner's source). A skip with any other note, or with a scope note on a step or in a kind of folder the runner never
 # gives it to, is a skip by failure.
-_AFTER_STEP1 = ("2", "3a", "3b", "3c", "3d", "3e", "4", "5", "6", "6b", "7")
+_AFTER_STEP1 = ("2", "3a", "3b", "3c", "3d", "3e", "3f", "3g", "3h", "4", "5", "5b", "6", "6b", "7")
 SCOPE_SKIP_NOTES = {
-    "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked": ("5",),
-    "step 4 did not switch and verify high speed": ("5",),
+    "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked": ("5", "5b"),
+    "step 4 did not switch and verify high speed": ("5", "5b"),
     "not a counterfeit": ("6b",),
     "census-only run": tuple(s for s in _AFTER_STEP1 if s != "4"),
     "conditional card: cold identify only": _AFTER_STEP1,
@@ -3034,8 +3035,9 @@ _BUILD_STAMP = re.compile(r"^\[SYSTEM\] run_test\.sh BUILD clock_hz=([0-9]+) def
 # terminal's session header names the timeout it was given ("Timeout: <n> seconds", "[SYSTEM] Timeout configured: ..."),
 # which every transcript carries and which is no fault.
 _FIGURE_REFUSALS = ("ERROR:", "VERIFY MISMATCH", "read-back FAILED", "read-back ALSO failed", "CONFIRMED WRITE CORRUPTION",
-                    "speed dropped", "STACK GUARD", "HANG SIGNATURE", "[SYSTEM] Timeout expired", "SILENCE STOP")
+                    "speed was dropped", "STACK GUARD", "HANG SIGNATURE", "[SYSTEM] Timeout expired", "SILENCE STOP")
 FIGURES_MAX_HZ = 320_000_000        # the formally supported system clock; above it only --internal reads a transcript
+BENCH_DEFAULT_HZ = 320_000_000      # the clock the benchmark runs at when it is built with no SD_TEST_CLK_<MHz> symbol
 
 
 class FigureRefused(Exception):
@@ -3074,7 +3076,10 @@ def read_benchmark(path, internal=False):
         if line.startswith("[SYSTEM] run_test.sh BINARY md5=") or line.startswith("[SYSTEM] run_test.sh BUILD "):
             continue
         for marker in _FIGURE_REFUSALS:
-            if marker in line:
+            # The benchmark's failure lines begin ERROR: (after the terminal's prefix, which read_lines removed). A text
+            # the card supplies, such as the volume label, can hold the word anywhere else in a line, so that marker
+            # is matched at the start of the line only; every other marker is matched anywhere, as before.
+            if line.startswith(marker) if marker == "ERROR:" else marker in line:
                 raise FigureRefused("%s: the transcript carries %r (%s): a measurement that reports a fault is not published"
                                     % (name, marker, line[:100]))
         if line.startswith("CATALOG-ROWS-WITHHELD"):
@@ -3173,14 +3178,17 @@ def read_benchmark(path, internal=False):
         raise FigureRefused("%s: sysclk=%d is not a whole MHz" % (name, sysclk))
     if build_hz != sysclk:
         raise FigureRefused("%s: the build asked for %d Hz and the card line says sysclk=%d" % (name, build_hz, sysclk))
-    # A published figure is the plain build given exactly the one clock symbol of the clock it ran at. With no symbol
-    # run_test.sh records the clock from the compiler's listing (the benchmark's own 300 MHz default), which says what
-    # the binary was built for but not that the build was the one the figure names, so the symbol is still required.
+    # A published figure is the plain build given exactly the one clock symbol of the clock it ran at, except at the
+    # benchmark's own default clock: a build with no symbol runs at 320 MHz, and run_test.sh records that clock from the
+    # compiler's listing, so a bare build whose recorded clock is 320 MHz is the build that clock names. At any other
+    # clock a bare build is not the build the figure names, so its symbol is still required.
     given = [d for d in defines.split(",") if d]
     want = "SD_TEST_CLK_%d" % (sysclk // 1_000_000)
-    if given != [want]:
+    bare_default = not given and sysclk == BENCH_DEFAULT_HZ
+    if given != [want] and not bare_default:
         raise FigureRefused("%s: the build was made with %s; a published figure is the plain build given exactly -D %s, the "
-                            "symbol of the clock it ran at" % (name, "-D " + ",".join(given) if given else "no -D symbol", want))
+                            "symbol of the clock it ran at (only a build at %d MHz is made with no symbol)"
+                            % (name, "-D " + ",".join(given) if given else "no -D symbol", want, BENCH_DEFAULT_HZ // 1_000_000))
     if sysclk > FIGURES_MAX_HZ and not internal:
         raise FigureRefused("%s: sysclk=%d Hz is above the formally supported %d Hz; --internal reads it, and never publishes it"
                             % (name, sysclk, FIGURES_MAX_HZ))

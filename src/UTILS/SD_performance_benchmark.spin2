@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 25 NOV 2026
 ''
 '' =========================================================================================
 
@@ -24,9 +24,10 @@
         - Includes FAT traversal, cluster allocation, sector caching
         - Real-world throughput an application developer will see
 
-   Run on each card, at both 300 MHz and 250 MHz sysclk (no symbol, which is 300 MHz, and
-   -D SD_TEST_CLK_250), to build performance catalog.
-   Both sysclks yield an exact 25 MHz SCK on cards that can sustain it
+   Run on each card, at both 300 MHz and 250 MHz sysclk (-D SD_TEST_CLK_300 and
+   -D SD_TEST_CLK_250), to build performance catalog. A build with no clock symbol runs at
+   320 MHz, the driver chain's default clock.
+   Both catalog sysclks yield an exact 25 MHz SCK on cards that can sustain it
    (300/12 = 25.00, 250/10 = 25.00), so throughput is directly comparable across
    cards. 300 MHz samples MISO on-edge (hp 6) and 250 MHz pre-edge (hp 5), so the pair
    covers both sampling modes. See DOCs/cards/CATALOG-PROCEDURE.md for the full per-card
@@ -36,48 +37,69 @@
      Write: 512B (log entry), 4KB (config), 32KB (data batch)
      Read:  4KB (config), 32KB (icon), 128KB (small image), 256KB (large image)
 
+   WHAT THIS PROGRAM WRITES TO THE CARD, AND WHAT IT PUTS BACK:
+     - Raw write tier. Every raw write goes to one region of 64 sectors inside the mounted
+       volume's data area, in whole clusters that read free in every FAT copy: the LOWEST such
+       run, found by scanning the FAT upward from cluster 2 through the raw read calls (the
+       volume's boot sector is located through MBR partition entry 1, the entry the driver
+       mounts). The scan reads at most a bounded number of FAT sectors and prints a progress
+       line every few steps. Before the first write the region's content is read and kept (in the
+       upper part of testBuffer). The raw read tests then write their known pattern into the
+       region before they time reads, so the reads cover written sectors, and after the raw
+       tier the original content is written back (one retry) and read back sector by sector.
+       A region that cannot be restored prints "ERROR:" and names the sectors that differ. If
+       no run of free clusters is found within the scan limit, or the volume cannot be placed,
+       the raw write tier does not run and the transcript says so on a line beginning
+       "TIER SKIPPED: raw_write".
+     - File tier. It creates PERFTEST.BIN in the root directory of the mounted volume, rewrites
+       and deletes it as the tests need, and deletes it at the end. If PERFTEST.BIN already
+       exists, the file tier does not run and prints "TIER SKIPPED: file ...": this program never
+       deletes a file it did not create.
+     - As with any program that writes to a mounted volume, the driver marks the volume in use
+       while the session writes and writes the volume's state at unmount.
+     - No mounted volume (the card has no FAT32 volume, or the mount failed): the raw tier runs
+       reads only, from sector 0 onward, and nothing is written. A mount that fails for any
+       reason other than a missing FAT32 volume also prints "ERROR:".
+     - Built with -D READ_ONLY: this program makes no call that writes a sector or creates a
+       file. The raw read tests time reads of the region as they find it, and the file tier does
+       not run. The free count is not taken, because counting the FAT can make the driver adopt
+       the count and write the volume's FSInfo sector at unmount.
+     - Without -D READ_ONLY the free-space line near the top calls freeSpace(), which counts the
+       FAT when the driver holds no trusted free count; on a large card that can take seconds.
+
    What is printed as a figure. Each size prints a human-readable line and one CATALOG-ROW
    line (fields: instr run op bytes avg_us min_us max_us kbps pct_bus limiter spi_hz crc_val
-   crc_retries crc_mismatch moved arm). moved= is the bytes one iteration moved; it always
-   equals bytes=, so a row can be checked from its own text. A row is printed only for a
+   crc_retries crc_mismatch moved arm). moved= is the bytes one iteration moved as the driver
+   reported it; it always equals bytes=, so a row can be checked from its own text. The crc_
+   deltas of a row are the driver's counters between the start and the end of the measurement
+   loop, so they cover the loop's own card traffic and nothing after it (not the read-backs).
+   For file_write that traffic includes the delete at the start of each iteration; for
+   raw_read it excludes the pattern write that precedes the loop. A row is printed only for a
    transfer that was proven whole:
-     - raw read / raw write: every iteration returned SUCCESS. A raw write's row is printed
-       after its read-back compared equal, so a write that fails the read-back has no row.
+     - raw read / raw write: every iteration returned SUCCESS and the driver counted every
+       sector. A raw write's row is printed after its read-back compared equal, so a write that
+       fails the read-back has no row.
      - file write / file read: every iteration moved exactly the requested bytes and closed
-       with SUCCESS. Otherwise one line "ERROR: <what> moved <n> of <m> (status <s>)" is
-       printed and that size has no row.
-   A transcript carrying any ERROR: line is refused by tools/catalog_generate.py.
+       with SUCCESS, and the data was compared with the pattern written: a file write is read
+       back once after its timed loop, and every file read reads into a buffer that was filled
+       with the pattern's inverse first. A mismatch withholds the row.
+   Every failure line begins "ERROR: <what>" (one failure may print several such lines), with
+   "(status <s>)" when a driver status exists, and "moved <n> of <m>" in the <what>
+   of a transfer that came up short. That size then has no row. A transcript carrying any line
+   that begins ERROR: is refused by tools/catalog_generate.py.
 }
 
 CON
 
-    ' The system clock: at most one -D SD_TEST_CLK_<MHz> symbol (200, 201, 250, 251, 300, 301,
-    ' 340) -- the one symbol family that sets the clock in every program. The catalog convention
-    ' is a 300 + 250 pair per card: build with no symbol (or -D SD_TEST_CLK_300) and with
-    ' -D SD_TEST_CLK_250, each an exact 25 MHz SCK (hp 6 and hp 5). Do not edit these constants:
-    ' hand-editing forces a source edit on whoever runs the benchmark, and a missed "restore when
-    ' done" step silently mislabels every later row.
+    ' The system clock. A build with no clock symbol runs at 320 MHz, the driver chain's
+    ' default clock. Every other clock is chosen with exactly one -D SD_TEST_CLK_<MHz> symbol
+    ' (200, 201, 250, 251, 300, 301 or 340) -- the one symbol family that sets the clock in every
+    ' program -- and two clock symbols together stop the compile. The catalog convention is a
+    ' 300 + 250 pair per card, built with -D SD_TEST_CLK_300 and -D SD_TEST_CLK_250: each is an
+    ' exact 25 MHz SCK (half-period 6 and 5 system clocks), where 320 MHz gives a SCK below 25 MHz
+    ' (half-period 7). Do not edit these constants: hand-editing forces a source edit on whoever
+    ' runs the benchmark, and a missed "restore when done" step silently mislabels every later row.
     '
-    ' THIS PROGRAM'S DEFAULT IS 300 MHz, NOT THE CHAIN'S 320. A build that names no SD_TEST_CLK_
-    ' symbol is given SD_TEST_CLK_300 here: 300 MHz runs the SPI clock at exactly 25 MHz (hp 6),
-    ' where 320 MHz runs it at 22.857 MHz (hp 7) and every published throughput figure would read
-    ' slower. A #define is seen by this file's own #ifdef below; it is file-local, so no child
-    ' object sees it.
-#ifndef SD_TEST_CLK_200
-#ifndef SD_TEST_CLK_201
-#ifndef SD_TEST_CLK_250
-#ifndef SD_TEST_CLK_251
-#ifndef SD_TEST_CLK_300
-#ifndef SD_TEST_CLK_301
-#ifndef SD_TEST_CLK_340
-#define SD_TEST_CLK_300
-#endif
-#endif
-#endif
-#endif
-#endif
-#endif
-#endif
 #ifdef SD_TEST_CLK_200
      _CLKFREQ        = 200_000_000
 #elseifdef SD_TEST_CLK_201
@@ -94,6 +116,49 @@ CON
      _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
+#endif
+
+    ' Two clock symbols together stop the compile. The marker below is a file-local #define,
+    ' seen by this file's own #ifdef lines only, so no child object sees it. These checks
+    ' follow the chain above, which stays the template's chain exactly.
+#ifdef SD_TEST_CLK_200
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_201
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_250
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_251
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_300
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_301
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
+#endif
+#ifdef SD_TEST_CLK_340
+#ifdef BENCH_CLK_CHOSEN
+#error "Only one SD_TEST_CLK_<MHz> symbol may be defined"
+#endif
+#define BENCH_CLK_CHOSEN
 #endif
 
     ' SD card pin assignments
@@ -115,27 +180,17 @@ CON
 
     ' REPEAT RUNS -- measure RUN variance before INSTANCE variance.
     '
-    ' The same physical PNY card has been measured moving by up to 3x between
-    ' sessions, with 6x dispersion inside a single measurement loop, while its
-    ' high-speed numbers repeated to 0.3%. So a difference between two cards means
-    ' nothing until the run-to-run spread of one card is known. Set this above 1
-    ' and the whole measurement set repeats on the mounted card; every emitted
-    ' CATALOG-ROW carries its run number, so the spread is visible in the harvested
-    ' table as a range rather than averaged away.
-    '
-    ' Measurement ORDER may matter too -- the first run of a card can differ from
-    ' later ones -- which is a second reason the runs are reported separately
-    ' instead of being folded together here.
+    ' Set this above 1 and the whole measurement set repeats on the mounted card, so the
+    ' run-to-run spread of one card can be read before two cards are compared. Every emitted
+    ' CATALOG-ROW carries its run number, so the spread is visible in the harvested table as a
+    ' range rather than averaged away; the runs are reported separately, never folded together,
+    ' because the first run of a card can differ from later ones.
     ' Selected at build time -- pnut-ts -D defines a symbol, it cannot pass a
     ' value, so the useful counts are named. Default stays 1.
 #ifdef REPEAT_10
-    ' Deep window. REPEAT_5 caps the question this arm answers: the Samsung EVO's write rate decays 405 -> 289 -> 153 across three passes,
-    ' which is consistent with an SLC write cache being absorbed and then folded. Five
-    ' passes cannot show whether the curve FLATTENS or keeps falling, and that difference
-    ' decides whether every catalog write row is a sample of an unmeasured curve taken at
-    ' an arbitrary point. Ten can. Expect a long run -- this is a deliberate instrument,
-    ' not a default.
-    REPEAT_RUNS     = 10                ' cache-exhaustion window (-D REPEAT_10)
+    ' The longest window: enough passes to see whether a write rate that changes from pass to
+    ' pass settles or keeps changing. Expect a long run.
+    REPEAT_RUNS     = 10                ' long window (-D REPEAT_10)
 #elseifdef REPEAT_5
     REPEAT_RUNS     = 5                 ' wide-dispersion card   (-D REPEAT_5)
 #elseifdef REPEAT_3
@@ -168,8 +223,30 @@ CON
     MULTI_8         = 8                 ' 4KB
     MULTI_32        = 32                ' 16KB
     MULTI_64        = 64                ' 32KB
-    TEST_SECTOR     = 200_000           ' First raw test sector: inside the data area of a large card, so the card must be one that may be overwritten
     CID_PNM_LEN     = 5                 ' CID product name field length
+
+    ' The raw test region: the largest raw transfer (MULTI_64 sectors), placed inside the mounted
+    ' volume's data area (chooseRawRegion). Its original content is kept in testBuffer at
+    ' RAW_SAVE_OFFSET, above the 32 KB the raw tests use and inside the 256 KB the file tests
+    ' use, so the keep costs no hub RAM of its own. The keep is held only from the start of one
+    ' run's raw tier to the end of it, and the file tier never runs inside that span.
+    RAW_REGION_SECTORS = MULTI_64
+    RAW_SAVE_OFFSET = 65536             ' + 64 sectors * 512 = 98304, inside BUFFER_SIZE
+
+    ' The FAT scan reads this many FAT sectors per step from each FAT copy, into the two halves
+    ' of testBuffer's first 32 KB (one half per copy). It stops after FAT_SCAN_LIMIT FAT sectors
+    ' per copy (128 entries each) whether or not a region was found: at most that many sectors
+    ' times the FAT copies are read, which takes a few seconds at the 25 MHz bus rate, well inside
+    ' the runner's silence limit. A progress line is printed every FAT_PROGRESS_STEPS steps, so a
+    ' slow card never looks silent.
+    FAT_SCAN_SECTORS = 32
+    FAT_SCAN_HALF   = 16384
+    FAT_SCAN_LIMIT  = 4096
+    FAT_PROGRESS_STEPS = 8
+
+    ' The most FAT sectors a FAT32 volume can have (2^28 clusters at 128 entries per sector);
+    ' a boot sector that claims more is not read.
+    FAT32_MAX_FAT_SECTORS = $0020_0000
 
     ' BUS-CEILING ATTRIBUTION
     ' A 512-byte sector is 4096 bits on a 1-bit SPI data line, so the bus can
@@ -240,19 +317,35 @@ currentRun      LONG    1
 cardNamed       LONG    0
 rowsWithheld    LONG    0
 
-' CRC counter marks, snapshotted immediately before each measurement loop so that
-' emitCatalogRow can report the DELTA across that one traffic type rather than the
-' driver's running total. Published to DAT for the same reason currentRun is: it
-' avoids threading two more values through four reporters.
+' The raw test region and what may be done to it. rawBase is the first sector the raw tests
+' address: the chosen region's first sector, else sector 0 (reads only).
+' rawWriteOk is TRUE only between a successful keep of the region's content and its restore,
+' and never in a READ_ONLY build. rawRestoreFailed latches a restore that did not verify:
+' the region is not written again. rawWhy names the reason the raw write tier is not running.
+rawBase         LONG    0
+rawWriteOk      LONG    0
+rawRestoreFailed LONG   0
+rawWhy          LONG    0
+
+' TRUE while PERFTEST.BIN, made by this program, is believed to be on the card. It is what
+' lets every delete be skipped when there is nothing to delete, and checked when there is.
+testFileExists  LONG    0
+
+' CRC counter marks, snapshotted immediately before and immediately after each timed
+' measurement loop so that emitCatalogRow can report the DELTA across that one traffic type
+' rather than the driver's running total. Published to DAT for the same reason currentRun is:
+' it avoids threading four more values through four reporters.
 '
 ' WHY THESE ARE ON THE ROW AT ALL. A high-speed write regression that is BYTE-CORRECT
 ' is the signature of retry-driven recovery -- the data lands, only time is lost. The
 ' driver counts retries (getCRCRetryCount); without reporting them, a sweep could measure
-' a card losing 52% of its write throughput and throw away the one number that says
-' whether the cause was our timing margin or the card's own programming time. Non-zero retries on a losing card means the fault is ours and
-' is fixable; zero means it is the card.
+' a card losing much of its write throughput and throw away the one number that says
+' whether the cause was our timing margin or the card's own programming time. Non-zero
+' retries on a losing card means the fault is ours and is fixable; zero means it is the card.
 crcRetryMark    LONG    0
 crcMismMark     LONG    0
+crcRetryEnd     LONG    0
+crcMismEnd      LONG    0
 
 ' Card identification buffer
 cid_buf         BYTE    0[16]
@@ -271,7 +364,7 @@ str_bus_bound   BYTE    "BUS-bound", 0
 str_card_bound  BYTE    "CARD-bound", 0
 str_mixed       BYTE    "mixed", 0
 
-PUB go() | status, spi_hz, runIdx, fsAvailable
+PUB go() | status, spi_hz, runIdx, bMounted, bCardOk, mountStatus
 '' Main entry point - runs comprehensive SD card performance benchmark.
 
     debug(" ")
@@ -295,27 +388,34 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
     ' upgrade -- a cheaper operation, and no longer the same measurement.
     '
     ' If the card has no FAT32 volume, stopping dead would make the
-    ' arrival protocol's tier 2 (raw throughput, no filesystem required) a promise
-    ' the tooling could not keep. Every raw arm here calls only readSectorsRaw /
-    ' writeSectorsRaw, which need MODE_RAW and nothing more. So a failed mount
-    ' falls back to initCardOnly() and the raw tier still yields its rows; only the
-    ' file-level tier is skipped, and the transcript says which tier was reached.
-    status := runMountBenchmark()
-    fsAvailable := status >= 0
-    if not fsAvailable
+    ' raw throughput tier (no filesystem required) a promise the tooling could not keep.
+    ' Every raw arm here calls only readSectorsRaw / writeSectorsRaw, which need MODE_RAW and
+    ' nothing more. So a failed mount falls back to initCardOnly() and the raw tier still
+    ' yields its rows, reads only: with no volume mounted nothing says which sectors are free,
+    ' so nothing is written. Only the file-level tier is skipped, and the transcript says which
+    ' tier was reached.
+    mountStatus := runMountBenchmark()
+    bMounted := mountStatus >= 0
+    bCardOk := bMounted
+    if not bMounted
         debug(" ")
-        debug("  NO FAT32 VOLUME -- falling back to raw tier (arrival protocol tier 2)")
-        debug("  This is a recorded state, not a failed run. File-level arms are skipped.")
+        if mountStatus == sd.E_NOT_FAT32
+            debug("  NO FAT32 VOLUME -- the card holds no FAT32 volume to mount (mount status ", sdec_(mountStatus), ")")
+        else
+            debug("ERROR: mount refused for a reason other than a missing FAT32 volume (status ", sdec_(mountStatus), ")")
+        debug("  Falling back to the raw tier, reads only: nothing is written to this card.")
+        debug("  File-level arms are skipped.")
         status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        if status < 0
-            debug("  initCardOnly() also failed: ", sdec_(status), " -- the card is not readable")
+        bCardOk := status >= 0
+        if not bCardOk
+            debug("ERROR: initCardOnly() also failed -- the card is not readable (status ", sdec_(status), ")")
 
-    if status >= 0
+    if bCardOk
 
 #ifdef HIGH_SPEED
         ' HIGH-SPEED ARM. Negotiate CMD6 high speed BEFORE any
         ' measurement, so every number below is taken at the faster clock. This is
-        ' the explicit, opt-in form -- the driver does NOT do this at mount today.
+        ' the explicit, opt-in form -- the driver does NOT do this at mount.
         ' The whole point of this arm is to measure whether it is worth making it
         ' automatic, so the answer must not be assumed by the instrument.
         '
@@ -334,30 +434,21 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
         '      thing."
         '
         ' So the else branch must not print "card DECLINED" REGARDLESS of ERROR(); that would
-        ' collapse the exact distinction that paragraph exists to preserve. For example, Lexar
-        ' Silver Plus $300E_D3B0 returns -7 (E_IO_ERROR) deterministically 3/3 and must not be
-        ' labelled "DECLINED". Genuine declines (both SanDisk Extremes) record ERROR() == 0.
+        ' collapse the exact distinction that paragraph exists to preserve. A card whose
+        ' negotiation returns an I/O error is a failed negotiation, and must not be labelled
+        ' "DECLINED"; only a card whose ERROR() is zero declined.
         '
-        ' *** WHY A WRONG LABEL HERE IS EXPENSIVE: a catalog row would publish "declined high
-        ' speed" for a card that ERRORED during negotiation, and -- worse -- an arm recorded
-        ' as "high speed" that actually ran at 25 MHz manufactures a spurious write-throughput
-        ' regression. A rested card's arm is a ONE-SHOT, so a mislabelled cell cannot be
-        ' re-measured. ***
+        ' The outcome is stamped into every row as arm=, so a row that ran at standard speed
+        ' after a declined or failed negotiation is never read as a high-speed row.
         if sd.attemptHighSpeed()
             hsOutcome := 1
             debug("  HIGH-SPEED ARM: negotiated, running at ", udec_(sd.getSPIFrequency() / 1000), " kHz")
         elseif sd.ERROR() == 0
             hsOutcome := 2
-            debug("  HIGH-SPEED ARM: card DECLINED cleanly (ERROR(): 0) -- the card said no.")
-            debug("    *** THIS ARM RAN AT STANDARD SPEED (", udec_(sd.getSPIFrequency() / 1000), " kHz). Do not label it high speed. ***")
+            debug("  HIGH-SPEED ARM: card declined (status 0); this arm ran at standard speed, ", udec_(sd.getSPIFrequency() / 1000), " kHz")
         else
             hsOutcome := 3
-            debug("  *** HIGH-SPEED NEGOTIATION FAILED -- THIS IS NOT A DECLINE (ERROR(): ", sdec_(sd.ERROR()), ") ***")
-            debug("    The query or the verification failed; the card never said no. That is a")
-            debug("    FINDING, not a card capability. Do not record this card as declining.")
-            debug("    *** THIS ARM RAN AT STANDARD SPEED (", udec_(sd.getSPIFrequency() / 1000), " kHz). ***")
-            debug("    A rested card's arm is spendable once -- treat this run's rested cell as")
-            debug("    STANDARD-rested, never as high-speed-rested.")
+            debug("ERROR: HIGH-SPEED NEGOTIATION FAILED, not a decline (status ", sdec_(sd.ERROR()), "); this arm ran at standard speed, ", udec_(sd.getSPIFrequency() / 1000), " kHz")
 #endif
 
         ' Show SPI frequency and volume info
@@ -365,7 +456,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
         debug("  SPI Frequency: ", udec_(spi_hz / 1000), " kHz")
         debug("  Bus ceiling at this clock: ", udec_(busCeilingKBps()), " KB/s (spi_freq / 8; 1 data line)")
         debug("  Rates below are annotated [% of bus, limiter] -- see the tool header")
-        if fsAvailable
+        if bMounted
             showVolumeInfo()
         else
             debug("  Volume: NONE -- raw tier only")
@@ -374,9 +465,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
         debug("------------------------------------------------------")
         debug("  CARD IDENTIFICATION")
         debug("------------------------------------------------------")
-        status := identifyCard()
-        if status == false
-            debug("  WARNING: Could not read CID")
+        identifyCard()
         debug(" ")
 
         ' === THE MEASUREMENT SET, repeated REPEAT_RUNS times ===
@@ -397,6 +486,9 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
                 debug("  RUN ", udec_(currentRun), " of ", udec_(REPEAT_RUNS))
                 debug("######################################################")
 
+            ' === THE RAW TEST REGION: chosen, and its content kept, before any raw write ===
+            prepareRawRegion(bMounted)
+
             ' === RAW SINGLE-SECTOR BENCHMARKS ===
             debug(" ")
             debug("------------------------------------------------------")
@@ -404,7 +496,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
             debug("------------------------------------------------------")
             runSingleSectorBenchmarks()
 
-            ' === RAW MULTI-SECTOR BENCHMARKS ===
+            ' === RAW MULTI-SECTOR BENCHMARKS (restores the raw region when it is done) ===
             debug(" ")
             debug("------------------------------------------------------")
             debug("  RAW MULTI-SECTOR (CMD18/CMD25 bulk transfers)")
@@ -419,38 +511,34 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
 #ifdef READ_ONLY
             debug("  SKIPPED (-D READ_ONLY -- the file-level tier creates and writes files)")
 #else
-            if fsAvailable
+            if bMounted
                 runFileLevelBenchmarks()
             else
                 debug("  SKIPPED -- no FAT32 volume. This tier needs one; the raw tiers above do not.")
 #endif
 
-        ' Unmount with timing
+        ' Unmount with timing, then stop the driver
         debug(" ")
         debug("------------------------------------------------------")
         debug("  OVERHEAD")
         debug("------------------------------------------------------")
 #ifdef READ_ONLY
-        debug("  SKIPPED (-D READ_ONLY)")
-        if fsAvailable
-            runUnmountBenchmark()
-        else
-            sd.stop()
+        debug("  SKIPPED (-D READ_ONLY -- the file open/close arm creates a file)")
 #else
-        if fsAvailable
+        if bMounted
             runFileOpenCloseBenchmark()
-            runUnmountBenchmark()
         else
             debug("  SKIPPED -- no FAT32 volume to open files on or unmount.")
-            sd.stop()
 #endif
+        releaseCard(bMounted)
 
         debug(" ")
         debug("======================================================")
         debug("  Benchmark Complete")
         debug("======================================================")
     else
-        debug("ERROR: the card will neither mount nor initialize -- it is not readable")
+        debug("ERROR: the card will neither mount nor initialize -- it is not readable (status ", sdec_(status), ")")
+        releaseCard(false)
 
     ' Drain the headless terminal log backlog before END_SESSION triggers
     ' shutdown -- without this the closing banner above is cut off mid-line
@@ -461,7 +549,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
 
 ' CARD IDENTIFICATION
 
-PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
+PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month, nOdd, cidStatus
 ' Identify card by reading CID (call after mount).
 '
 ' THE IDENTITY BLOCK IS THE ROW KEY. Catalog rows are per physical instance,
@@ -469,8 +557,7 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
 ' printed as hex rather than a brand name on purpose: mapping MID to a
 ' manufacturer is a lookup the CATALOG owns in one place, and an instrument
 ' carrying its own copy would go stale silently. Brand does not predict
-' controller in any case -- Gigastone-branded cards in this project's own drawer
-' carry three different MIDs.
+' controller in any case -- cards sold under one brand can carry several MIDs.
 '
 ' MID and the 5-character product name alone cannot distinguish two cards of the
 ' same model. The PSN can.
@@ -482,18 +569,22 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
 ' @local psn - Product serial number, the field that distinguishes two same-model cards
 ' @local mdt_year - Manufacture year, decoded from the 12-bit MDT field
 ' @local mdt_month - Manufacture month
+' @local nOdd - Name-field bytes that were not printable text and are shown as '?'
 
     bIdentified := false
-    if sd.readCIDRaw(@cid_buf) >= 0
+    cidStatus := sd.readCIDRaw(@cid_buf)
+    if cidStatus >= 0
         psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
         mdt_year := 2000 + ((cid_buf[13] & $0F) << 4) + (cid_buf[14] >> 4)
         mdt_month := cid_buf[14] & $0F
 
-        buildCidKeys()
+        nOdd := buildCidKeys()
 
         fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
             cid_buf[0], @oidKey, @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
         debug(zstr_(@keyBuf))
+        if nOdd > 0
+            debug("  NOTE: ", udec_(nOdd), " byte(s) of the OID/PNM fields are not printable text; the keys show each as '?'")
 
         fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  >>> SERIAL PSN=$%.4x_%.4x  mfg %d/%d <<<", ...
             psn >> 16, psn & $FFFF, mdt_year, mdt_month)
@@ -505,7 +596,7 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
         cardNamed := true
         bIdentified := true
     else
-        debug("  Could not read the card ID register")
+        debug("ERROR: could not read the card ID register (status ", sdec_(cidStatus), ")")
 
 
 ' MOUNT / UNMOUNT TIMING
@@ -514,38 +605,337 @@ PRI runMountBenchmark() : status | start_ct, elapsed_ct, elapsed_us
 ' Mount card and display timing.
 '
 ' @returns status - mount() status; negative means there is no mountable FAT32
-'                   volume, which is the caller's tier gate
+'                   volume, which is the caller's tier gate. The mount time is printed only
+'                   for a mount that succeeded.
 
     debug("MOUNT:")
     start_ct := getct()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     elapsed_ct := getct() - start_ct
 
-    elapsed_us := elapsed_ct / (clkfreq / 1_000_000)
-    debug("  Mount time: ", udec_(elapsed_us / 1000), ".", udec_((elapsed_us // 1000) / 100), " ms")
+    if status >= 0
+        elapsed_us := ctToUs(elapsed_ct)
+        debug("  Mount time: ", udec_(elapsed_us / 1000), ".", udec_((elapsed_us // 1000) / 100), " ms")
 
 
-PRI runUnmountBenchmark() | start_ct, elapsed_ct, elapsed_ms
-' Unmount card and display timing.
+PRI releaseCard(bTimed) | start_ct, elapsed_ct, status
+' End the session on every path: unmount (timed when a volume was mounted), then stop the
+' driver. Both statuses are checked and a failure of either prints ERROR:. The unmount of a
+' raw-only session releases the raw session and returns SUCCESS; stop() returns the final
+' unmount's status and halts the worker cog.
+'
+' @param bTimed - TRUE when a volume was mounted: the unmount time is printed, for a SUCCESS only
+' @local status - unmount() status, then stop() status
 
     debug(" ")
     debug("Unmount:")
     start_ct := getct()
-    sd.unmount()
+    status := sd.unmount()
     elapsed_ct := getct() - start_ct
+    if status == 0
+        if bTimed
+            debug("  Unmount time: ", udec_(elapsed_ct +/ (clkfreq / 1000)), " ms")
+    else
+        debug("ERROR: unmount returned a failure (status ", sdec_(status), ")")
 
-    elapsed_ms := elapsed_ct / (clkfreq / 1000)
-    debug("  Unmount time: ", udec_(elapsed_ms), " ms")
+    status := sd.stop()
+    if status == 0
+        debug("  Driver stopped")
+    else
+        debug("ERROR: stop returned a failure (status ", sdec_(status), ")")
 
 
 PRI showVolumeInfo() | free_sectors, free_mb
 ' Display mounted volume info.
+'
+' The free count is not taken in a READ_ONLY build: when the driver holds no trusted count,
+' freeSpace() counts the FAT and adopts the result, and the unmount would then write the
+' volume's FSInfo sector. A freeSpace() that fails returns 0 with the reason in ERROR(), which
+' is printed as an error rather than as a volume with no free space.
 
     debug("  Volume: ", zstr_(sd.volumeLabel()))
+#ifdef READ_ONLY
+    debug("  Free count: not taken under -D READ_ONLY")
+#else
+    debug("  Free count: may take a while on a large card")
     free_sectors := sd.freeSpace()
-    free_mb := free_sectors +/ 2048                     ' unsigned: 1 TB and over is 2^31 sectors and over
-    debug("  Free: ", udec_(free_mb), " MB (", udec_(free_sectors), " sectors)")
+    if free_sectors == 0 and sd.ERROR() <> 0
+        debug("ERROR: free count unavailable (status ", sdec_(sd.ERROR()), ")")
+    else
+        free_mb := free_sectors +/ 2048                 ' unsigned: 1 TB and over is 2^31 sectors and over
+        debug("  Free: ", udec_(free_mb), " MB (", udec_(free_sectors), " sectors)")
+#endif
     debug(" ")
+
+
+' THE RAW TEST REGION
+
+PRI prepareRawRegion(bMounted) | status, moved, cardSectors
+' Choose the region the raw tests address and, when raw writes are allowed, keep its content.
+'
+' Raw writes are allowed only with a mounted volume, a region that reads free in every FAT
+' copy, a successful read of its content, no earlier failed restore, and no -D READ_ONLY.
+' Otherwise rawWriteOk stays FALSE, rawWhy names the reason, and the raw tier reads only. A
+' build that should have written prints the reason on a "TIER SKIPPED: raw_write" line; a
+' -D READ_ONLY build or a run with no volume expects no write tier, so it prints the reason
+' (when a region could not be chosen) as a plain note.
+' Reads use the chosen region when there is one, else sector 0 onward.
+'
+' @param bMounted - TRUE when a FAT32 volume is mounted
+
+    rawWriteOk := false
+    rawBase := 0
+    debug(" ")
+    debug("------------------------------------------------------")
+    debug("  RAW TEST REGION")
+    debug("------------------------------------------------------")
+    if not bMounted
+        rawWhy := @"no mounted volume: nothing says which sectors are free"
+        debug("  No mounted volume: raw reads use sector 0 onward and nothing is written.")
+        return
+
+    if not chooseRawRegion()
+        debug("  Raw reads use sector 0 onward.")
+#ifdef READ_ONLY
+        debug("  Note: no raw region: ", zstr_(rawWhy))
+#else
+        tierSkipped(@"raw_write", rawWhy)
+#endif
+        return
+
+#ifdef READ_ONLY
+    rawWhy := @"-D READ_ONLY"
+    debug("  -D READ_ONLY: the region is read as found; nothing is written.")
+#else
+    if rawRestoreFailed
+        rawWhy := @"an earlier restore of the raw region did not verify"
+        tierSkipped(@"raw_write", rawWhy)
+    else
+        status := sd.readSectorsRaw(rawBase, RAW_REGION_SECTORS, @testBuffer + RAW_SAVE_OFFSET)
+        if status == 0
+            rawWriteOk := true
+            debug("  The region's original content is kept and is written back after the raw tier.")
+        else
+            moved := sd.lastRawSectorCount()
+            cardSectors := sd.cardSizeSectors()
+            if cardSectors <> 0 and (rawBase + RAW_REGION_SECTORS) +> cardSectors
+                rawWhy := @"the region lies past the card's end"
+                debug("ERROR: the volume's boot sector claims sectors past the card's last one; the raw region read moved ", udec_(moved), " of ", udec_(RAW_REGION_SECTORS), " sectors (status ", sdec_(status), ")")
+            else
+                rawWhy := @"the region's content could not be read to keep it"
+                debug("ERROR: reading the raw region to keep its content moved ", udec_(moved), " of ", udec_(RAW_REGION_SECTORS), " sectors (status ", sdec_(status), ")")
+            tierSkipped(@"raw_write", rawWhy)
+#endif
+
+
+PRI tierSkipped(p_tier, p_why)
+' One machine line for a tier that did not run in a build that should have run it (no free
+' region, a PERFTEST.BIN that is already on the card). It is not an ERROR: -- a user's card can
+' legitimately cause it -- and a tier a build skips by design (-D READ_ONLY, no volume) does
+' not print it.
+'
+' @param p_tier - Pointer to the tier's name
+' @param p_why - Pointer to the reason
+
+    debug("TIER SKIPPED: ", zstr_(p_tier), " ", zstr_(p_why))
+
+
+PRI chooseRawRegion() : bFound | status, p_vbr, p_mbr, p_cand, p_fat1, bps, spc, rsvd, nfats, totSec, fatSz, dataOff, nClusters, vbrLba, fat0, fat1, dataLba, needClusters, runLen, runStart, topCluster, lastIdx, scanTarget, cardSize, secIdx, nSecs, scanned, steps, idx, slot, cl, ent, startCluster, lba
+' Choose the raw test region: RAW_REGION_SECTORS sectors in whole data clusters that read
+' free in every FAT copy, the LOWEST such run.
+'
+' The lowest run is chosen because the bottom of the data area is the part of a card that is
+' certainly backed by storage; the top of a card's claimed capacity is where a card that claims
+' more than it holds wraps onto, or discards, other sectors. It also keeps the region off the
+' card's last sector.
+'
+' The volume's geometry comes from its boot sector (readVBRRaw) and its place on the card from
+' matching that sector with the start of MBR partition entry 1, the entry the driver mounts, so
+' every sector address here is absolute. Then the FAT is read upward from cluster 2, one step of
+' FAT_SCAN_SECTORS sectors from each copy at a time, until RAW_REGION_SECTORS worth of
+' consecutive clusters (needClusters) are free in every copy, or FAT_SCAN_LIMIT FAT sectors have
+' been read. A progress line is printed every FAT_PROGRESS_STEPS steps. The scratch space is
+' the front of testBuffer, which nothing else is using at this point. Every FAT entry is read
+' through the raw calls, so the answer is the card's, not the driver's cached view; the driver's
+' own allocator is not involved and no write is issued.
+'
+' On a refusal rawWhy names the reason (the caller prints it); a card read that fails also
+' prints ERROR:.
+'
+' @returns bFound - TRUE when rawBase names a region
+' @local startCluster - Lowest cluster of the free run, 0 until one is found
+' @local runStart - First cluster of the free run being counted
+
+    bFound := false
+    p_vbr := @testBuffer
+    p_mbr := @testBuffer + 512
+    p_cand := @testBuffer + 1024
+    p_fat1 := @testBuffer + FAT_SCAN_HALF
+
+    status := sd.readVBRRaw(p_vbr)
+    if status <> 0
+        rawWhy := @"the volume's boot sector could not be read"
+        debug("ERROR: reading the volume's boot sector (status ", sdec_(status), ")")
+        return
+
+    bps := le16(p_vbr + 11)
+    spc := BYTE[p_vbr][13]
+    rsvd := le16(p_vbr + 14)
+    nfats := BYTE[p_vbr][16]
+    totSec := le32(p_vbr + 32)
+    fatSz := le32(p_vbr + 36)
+    dataOff := rsvd + nfats * fatSz
+    if bps <> sd.SECTOR_SIZE or spc == 0 or spc > 128 or spc <> sd.sectorsPerCluster() or rsvd == 0 or nfats < 1 or nfats > 2 or fatSz == 0 or fatSz +> FAT32_MAX_FAT_SECTORS or totSec == 0 or dataOff +>= totSec
+        rawWhy := @"the volume's geometry is not one this program reads"
+        return
+    nClusters := (totSec - dataOff) +/ spc
+    nClusters <#= (fatSz << 7) - 2                      ' the FAT holds 128 entries per sector, two of them reserved
+
+    ' Where is the boot sector? The driver mounts MBR partition entry 1 and refuses a volume
+    ' that starts at sector 0, so it is the start of entry 1.
+    status := sd.readSectorRaw(0, p_mbr)
+    if status <> 0
+        rawWhy := @"sector 0 could not be read"
+        debug("ERROR: reading sector 0 (status ", sdec_(status), ")")
+        return
+    vbrLba := 0
+    lba := le32(p_mbr + 446 + 8)
+    if BYTE[p_mbr][446 + 4] <> 0 and lba > 0
+        if sd.readSectorRaw(lba, p_cand) == 0
+            if sameSector(p_cand, p_vbr)
+                vbrLba := lba
+    if vbrLba == 0
+        rawWhy := @"the mounted boot sector is not at the start of MBR partition entry 1"
+        return
+    cardSize := sd.cardSizeSectors()
+    if cardSize <> 0 and (vbrLba + totSec) +> cardSize
+        rawWhy := @"the volume claims sectors past the card's end"
+        return
+
+    fat0 := vbrLba + rsvd
+    fat1 := fat0 + fatSz
+    dataLba := vbrLba + dataOff
+    needClusters := (RAW_REGION_SECTORS + spc - 1) / spc
+    topCluster := nClusters + 1
+    lastIdx := topCluster >> 7
+    scanTarget := (lastIdx + 1) <# FAT_SCAN_LIMIT
+    runLen := 0
+    startCluster := 0
+    scanned := 0
+    steps := 0
+
+    secIdx := 0
+    repeat while secIdx <= lastIdx and startCluster == 0 and scanned < FAT_SCAN_LIMIT
+        nSecs := (lastIdx - secIdx + 1) <# FAT_SCAN_SECTORS
+        status := sd.readSectorsRaw(fat0 + secIdx, nSecs, @testBuffer)
+        if status == 0 and nfats == 2
+            status := sd.readSectorsRaw(fat1 + secIdx, nSecs, p_fat1)
+        if status <> 0
+            rawWhy := @"the FAT could not be read"
+            debug("ERROR: reading the FAT while looking for free clusters (status ", sdec_(status), ")")
+            return
+        repeat idx from 0 to nSecs - 1
+            repeat slot from 0 to 127
+                cl := ((secIdx + idx) << 7) + slot
+                if cl >= 2 and cl <= topCluster
+                    ent := LONG[@testBuffer][idx * 128 + slot] & $0FFF_FFFF
+                    if nfats == 2
+                        ent |= LONG[p_fat1][idx * 128 + slot] & $0FFF_FFFF
+                    if ent == 0
+                        if runLen == 0
+                            runStart := cl
+                        runLen++
+                        if runLen == needClusters
+                            startCluster := runStart
+                            quit
+                    else
+                        runLen := 0
+            if startCluster <> 0
+                quit
+        secIdx += nSecs
+        scanned += nSecs
+        steps++
+        if steps // FAT_PROGRESS_STEPS == 0 and startCluster == 0
+            debug("  Scanning the FAT for free clusters: ", udec_(scanned), " of ", udec_(scanTarget), " FAT sectors")
+
+    if startCluster == 0
+        if secIdx <= lastIdx
+            rawWhy := @"no raw region found within the scan limit"
+        else
+            rawWhy := @"no run of free clusters in every FAT copy"
+        return
+
+    rawBase := dataLba + (startCluster - 2) * spc
+    bFound := true
+    debug("  Raw region: ", udec_(RAW_REGION_SECTORS), " sectors from sector ", udec_(rawBase), " (from cluster ", udec_(startCluster), ", free in all ", udec_(nfats), " FAT copies)")
+
+
+PRI le16(p_src) : value
+' The little-endian 16-bit value at p_src, however p_src is aligned.
+
+    value := BYTE[p_src][0] | (BYTE[p_src][1] << 8)
+
+
+PRI le32(p_src) : value
+' The little-endian 32-bit value at p_src, however p_src is aligned.
+
+    value := BYTE[p_src][0] | (BYTE[p_src][1] << 8) | (BYTE[p_src][2] << 16) | (BYTE[p_src][3] << 24)
+
+
+PRI sameSector(p_a, p_b) : bSame | idx
+' TRUE when the 512 bytes at p_a and at p_b are equal (compared a long at a time).
+
+    bSame := true
+    repeat idx from 0 to (sd.SECTOR_SIZE / 4) - 1
+        if LONG[p_a][idx] <> LONG[p_b][idx]
+            bSame := false
+            quit
+
+
+PRI restoreRawRegion() | status, written, sec, readStatus, bad, shown, nFail
+' Write the raw region's kept content back and prove it by reading it back sector by sector.
+'
+' The write is made again once when it fails. The read-back stops after four consecutive read
+' failures, so a card that has stopped answering cannot run the program into the runner's
+' silence limit; the sectors it did not reach count as not restored. A restore that does not
+' verify prints ERROR: for the write's status, for each sector (the first eight) that does not
+' hold its original content, and for the count, and latches rawRestoreFailed so the region is
+' not written again.
+
+    status := sd.writeSectorsRaw(rawBase, RAW_REGION_SECTORS, @testBuffer + RAW_SAVE_OFFSET)
+    if status <> 0
+        status := sd.writeSectorsRaw(rawBase, RAW_REGION_SECTORS, @testBuffer + RAW_SAVE_OFFSET)
+    written := sd.lastRawSectorCount()
+    bad := 0
+    shown := 0
+    nFail := 0
+    repeat sec from 0 to RAW_REGION_SECTORS - 1
+        readStatus := sd.readSectorRaw(rawBase + sec, @verifyBuf)
+        if readStatus <> 0
+            nFail++
+        else
+            nFail := 0
+        if readStatus <> 0 or not sameSector(@verifyBuf, @testBuffer + RAW_SAVE_OFFSET + (sec * sd.SECTOR_SIZE))
+            bad++
+            if shown < 8
+                if readStatus <> 0
+                    debug("ERROR: raw region sector ", udec_(rawBase + sec), " could not be read back (status ", sdec_(readStatus), ")")
+                else
+                    debug("ERROR: raw region sector ", udec_(rawBase + sec), " does not hold its original content")
+                shown++
+        if nFail >= 4
+            bad += RAW_REGION_SECTORS - 1 - sec
+            debug("ERROR: the raw region read-back stopped after ", udec_(nFail), " consecutive read failures at sector ", udec_(rawBase + sec), "; the rest is not verified (status ", sdec_(readStatus), ")")
+            quit
+    if status <> 0
+        debug("ERROR: restoring the raw region wrote ", udec_(written), " of ", udec_(RAW_REGION_SECTORS), " sectors (status ", sdec_(status), ")")
+    if bad > 0
+        debug("ERROR: ", udec_(bad), " of ", udec_(RAW_REGION_SECTORS), " raw region sectors from sector ", udec_(rawBase), " are not restored")
+    if status <> 0 or bad > 0
+        rawRestoreFailed := true
+    else
+        debug("  Raw region restored: ", udec_(RAW_REGION_SECTORS), " sectors from sector ", udec_(rawBase), " read back equal to their original content")
+    rawWriteOk := false
 
 
 ' RAW SINGLE-SECTOR BENCHMARKS
@@ -554,10 +944,10 @@ PRI runSingleSectorBenchmarks()
 ' Measure raw single-sector read and write performance.
 ' Uses readSectorsRaw/writeSectorsRaw with count=1 to avoid debug print overhead.
 '
-' READ_ONLY. The raw tier is two halves with different consequences:
-' raw READS touch nothing, raw WRITES scribble at TEST_SECTOR. Reaching the raw
-' tier on a card whose contents must survive -- a customer's card, or one whose
-' state is evidence -- therefore means reads only. Build with -D READ_ONLY.
+' The raw tier is two halves with different consequences: raw READS touch nothing, raw WRITES
+' change the raw region (prepareRawRegion). The writes run only when prepareRawRegion kept the
+' region's content (rawWriteOk); on a card whose contents must survive -- a customer's card, or
+' one whose state is evidence -- build with -D READ_ONLY and the raw tier reads only.
 
     debug(" ")
     debug("Single-Sector Read (", udec_(ITERATIONS), " iterations):")
@@ -568,15 +958,20 @@ PRI runSingleSectorBenchmarks()
     debug("Single-Sector Write: SKIPPED (-D READ_ONLY -- this card must not be written)")
 #else
     debug(" ")
-    debug("Single-Sector Write (", udec_(ITERATIONS), " iterations):")
-    runRawWriteTest(1)
+    if rawWriteOk
+        debug("Single-Sector Write (", udec_(ITERATIONS), " iterations):")
+        runRawWriteTest(1)
+    else
+        debug("Single-Sector Write: SKIPPED (", zstr_(rawWhy), ")")
 #endif
 
 
 ' RAW MULTI-SECTOR BENCHMARKS
 
 PRI runMultiSectorBenchmarks()
-' Run all multi-sector read and write benchmarks at multiple sector counts.
+' Run all multi-sector read and write benchmarks at multiple sector counts. The write
+' benchmarks and the comparison (which writes its setup data) are followed by the restore of
+' the raw region's original content.
 
     debug(" ")
     debug("Multi-Sector Read (CMD18):")
@@ -590,28 +985,47 @@ PRI runMultiSectorBenchmarks()
     debug("Single vs Multi Comparison: SKIPPED (-D READ_ONLY -- its setup writes)")
 #else
     debug(" ")
-    debug("Multi-Sector Write (CMD25):")
-    runRawWriteTest(MULTI_8)
-    runRawWriteTest(MULTI_32)
-    runRawWriteTest(MULTI_64)
+    if rawWriteOk
+        debug("Multi-Sector Write (CMD25):")
+        runRawWriteTest(MULTI_8)
+        runRawWriteTest(MULTI_32)
+        runRawWriteTest(MULTI_64)
 
-    debug(" ")
-    debug("Single vs Multi Comparison (", udec_(MULTI_64), " sectors):")
-    runComparisonTest(MULTI_64)
+        debug(" ")
+        debug("Single vs Multi Comparison (", udec_(MULTI_64), " sectors):")
+        runComparisonTest(MULTI_64)
+
+        debug(" ")
+        debug("Raw region restore:")
+        restoreRawRegion()
+    else
+        debug("Multi-Sector Write: SKIPPED (", zstr_(rawWhy), ")")
+        debug("Single vs Multi Comparison: SKIPPED (", zstr_(rawWhy), " -- its setup writes)")
 #endif
 
 
-PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, size, readStatus, pct, ok
+PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, size, readStatus, pct, ok, moved
 ' Benchmark raw sector read at specified count.
 ' Works for both single-sector (count=1) and multi-sector operations.
+' When raw writes are allowed (rawWriteOk) the pattern is first written to the sectors read, so
+' the reads time sectors the card has mapped and written, as the raw write tests leave them;
+' the restore puts the original content back. Otherwise (-D READ_ONLY, no volume, no region)
+' it reads the region as it finds it and writes nothing, and a READ_ONLY build contains no
+' write call here at all.
 '
 ' @param count - Number of sectors to read per iteration
+' @local moved - Bytes the driver reported validating in the last iteration (sectors x sector size)
 
     size := count * sd.SECTOR_SIZE
 
-    ' Ensure test area has data
-    fillBuffer(size, $A5)
-    sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer)
+#ifndef READ_ONLY
+    if rawWriteOk
+        fillBuffer(size, $A5)
+        readStatus := sd.writeSectorsRaw(rawBase, count, @testBuffer)
+        if readStatus <> 0
+            debug("ERROR: raw read setup write moved ", udec_(sd.lastRawSectorCount() * sd.SECTOR_SIZE), " of ", udec_(size), " bytes (status ", sdec_(readStatus), ")")
+            return
+#endif
 
     min_us := $7FFF_FFFF
     max_us := 0
@@ -621,20 +1035,22 @@ PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us
     markCRC()
     repeat iter from 0 to ITERATIONS - 1
         start_ct := getct()
-        readStatus := sd.readSectorsRaw(TEST_SECTOR, count, @testBuffer)                  ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+        readStatus := sd.readSectorsRaw(rawBase, count, @testBuffer)                      ' a status, not a count: SUCCESS (0) or negative
         elapsed_ct := getct() - start_ct
+        moved := sd.lastRawSectorCount() * sd.SECTOR_SIZE
 
-        if readStatus == 0
-            timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
+        if readStatus == 0 and moved == size
+            timings[iter] := ctToUs(elapsed_ct)
             total_us += timings[iter]
             if timings[iter] < min_us
                 min_us := timings[iter]
             if timings[iter] > max_us
                 max_us := timings[iter]
         else
-            debug("  ERROR: bulk read failed, status ", sdec_(readStatus), " (validated ", udec_(sd.lastRawSectorCount()), " of ", udec_(count), ")")
+            debug("ERROR: raw read moved ", udec_(moved), " of ", udec_(size), " bytes (status ", sdec_(readStatus), ")")
             ok := false
             quit
+    endCRC()
 
     if ok
         avg_us := total_us / ITERATIONS
@@ -646,7 +1062,7 @@ PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us
 
         pct := pctOfCeiling(size, avg_us)
         debug("  ", udec_(count), " sector(s) (", udec_(size), "B): Min=", udec_(min_us), " Avg=", udec_(avg_us), " Max=", udec_(max_us), " us => ", udec_(kbps), " KB/s  [", udec_(pct), "% of bus, ", zstr_(limiterTag(pct)), "]")
-        emitCatalogRow(string("raw_read"), size, avg_us, min_us, max_us, kbps, pct, size)      ' every iteration returned SUCCESS, so all of size moved
+        emitCatalogRow(string("raw_read"), size, avg_us, min_us, max_us, kbps, pct, moved)
 
 
 PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
@@ -654,7 +1070,7 @@ PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
 '
 ' BUILT AS A STRING, NOT PRINTED WITH debug()'s FORMATTERS. debug() formats for a human at a terminal, and three of its habits
 ' corrupt a machine key: uhex_* emit their own "$" (giving "$$AD"), longs are
-' digit-grouped ("$3584_1E2E", "350_000_000"), and udec_ groups anything >= 1000
+' digit-grouped ("$1234_ABCD", "350_000_000"), and udec_ groups anything >= 1000
 ' so a 2025/7 date rendered "2_02507". The grouping is the dangerous one --
 ' harvest_catalog.sh reads numbers with awk`s "+0", and awk parses "2_500" as 2,
 ' so every rate and timing in a swept catalog would be silently truncated.
@@ -685,7 +1101,7 @@ PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
         psn, mdt_year, mdt_month, clkfreq, sd.getSPIFrequency())
     debug(zstr_(@keyBuf))
 
-PRI buildCidKeys()
+PRI buildCidKeys() : nOdd | idx, ch, last, nLen
 ' Build the NUL-terminated OID and PNM strings every format call here depends on.
 '
 ' The CID's PNM field is five bytes, NUL-padded when the product name is shorter
@@ -701,37 +1117,76 @@ PRI buildCidKeys()
 ' Linux hosts. It shows on a card whose PNM is four characters; a five-character PNM
 ' has no padding and reads as clean, so the defect is deterministic per card while
 ' looking intermittent across a drawer.
+'
+' Only the TRAILING NULs and spaces are padding. A byte inside the name that is not printable
+' text (a NUL included) would end a %s key early and drop the rest of the name without a word,
+' so each such byte, in the PNM and in the OID, is kept as a '?' and counted: the key stays
+' whole and the caller says it happened.
+'
+' @returns nOdd - Bytes of the OID and PNM that were not printable text and are shown as '?'
+' @local last - Index of the PNM's last byte that is not padding, -1 when it is all padding
+' @local nLen - Characters the PNM key holds
 
-    bytemove(@pnmKey, @cid_buf[3], CID_PNM_LEN)
-    pnmKey[CID_PNM_LEN] := 0
-    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
-        pnmKey[strsize(@pnmKey) - 1] := 0
+    nOdd := 0
 
-    bytemove(@oidKey, @cid_buf[1], 2)
+    last := -1
+    repeat idx from 0 to CID_PNM_LEN - 1
+        ch := cid_buf[3 + idx]
+        pnmKey[idx] := ch
+        if ch <> 0 and ch <> " "
+            last := idx
+    nLen := last + 1
+    repeat idx from 0 to nLen - 1
+        if pnmKey[idx] < $20 or pnmKey[idx] > $7E
+            pnmKey[idx] := "?"
+            nOdd++
+    pnmKey[nLen] := 0
+
+    repeat idx from 0 to 1
+        ch := cid_buf[1 + idx]
+        if ch < $20 or ch > $7E
+            ch := "?"
+            nOdd++
+        oidKey[idx] := ch
     oidKey[2] := 0
 
 
 PRI markCRC()
 ' Snapshot the driver's CRC counters immediately before a measurement loop.
 '
-' Every measurement block calls this first, and emitCatalogRow subtracts, so each
-' row carries the retries and mismatches attributable to THAT traffic type at THAT
-' size -- not the run-to-date total, which would smear a single bad cell across
-' every row after it.
+' Every measurement block calls this first and endCRC() right after its timed loop, and
+' emitCatalogRow subtracts, so each row carries the retries and mismatches attributable to
+' THAT traffic type at THAT size -- not the run-to-date total, which would smear a single bad
+' cell across every row after it, and not the traffic of the read-back that follows a write.
 
     crcRetryMark := sd.getCRCRetryCount()
     crcMismMark  := sd.getCRCMismatchCount()
 
 
+PRI endCRC()
+' Snapshot the driver's CRC counters immediately after a measurement loop, before any
+' read-back or other untimed traffic. See markCRC.
+
+    crcRetryEnd := sd.getCRCRetryCount()
+    crcMismEnd  := sd.getCRCMismatchCount()
+
+
+PRI ctToUs(ct) : us
+' Microseconds in a system-clock count. The count is a difference of getct() values, which is
+' an unsigned 32-bit number, so the divide is unsigned: past 2^31 clocks a signed divide
+' would return a negative time.
+
+    us := ct +/ (clkfreq / 1_000_000)
+
+
 PRI crcValidated() : bValidated
 ' Is read-CRC validation actually in force for the card in the socket?
 '
-' THIS MATTERS MORE THAN IT LOOKS. The driver skips validation entirely on a card
-' flagged CW_NO_DATA_CRC -- the counterfeit asdfg class sends idle filler in the CRC
-' slot, so there is nothing to check. Those cards therefore report zero retries by
-' CONSTRUCTION, not by health. Emitting a bare "0" would let the catalog claim two
-' counterfeits had perfect CRC integrity, which is the opposite of what we know about
-' them. The row carries this flag so the harvester can render "n/a" instead of "0".
+' The driver skips read-CRC validation entirely on a card flagged CW_NO_DATA_CRC (one that
+' sends filler in the CRC slot, so there is nothing to check). Such a card reports zero
+' retries because nothing was checked, not because the data was clean. A bare "0" would
+' read as perfect CRC integrity, so the row carries this flag and the harvester can render
+' "n/a" instead of "0".
 
     bValidated := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
 
@@ -751,6 +1206,9 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct, bytes_c
 '
 ' Identity is NOT repeated per row; rows inherit the most recent CATALOG-CARD line.
 '
+' The crc_retries and crc_mismatch fields are the counter deltas between markCRC() and
+' endCRC(): the timed loop's own traffic.
+'
 ' @param p_op - Pointer to the traffic-type label, e.g. "raw_read"
 ' @param bytes_moved - Bytes per iteration
 ' @param avg_us - Average microseconds per iteration
@@ -758,7 +1216,9 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct, bytes_c
 ' @param max_us - Slowest iteration
 ' @param kbps - Throughput in KB/s (KB = 1000)
 ' @param pct - Percent of the bus ceiling at the current clock
-' @param bytes_confirmed - Bytes the driver reported moving per iteration (moved=). The callers
+' @param bytes_confirmed - Bytes the driver reported moving per iteration (moved=): for a raw
+'                          transfer, lastRawSectorCount() times the sector size; for a file
+'                          transfer, the count readHandle()/writeHandle() returned. The callers
 '                          print a row only when every transfer succeeded, so this equals
 '                          bytes_moved; the field lets a reader check the figure from the row.
 
@@ -776,25 +1236,19 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct, bytes_c
   nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d kbps=%d pct_bus=%d limiter=%s spi_hz=%d", ...
       max_us, kbps, pct, limiterTag(pct), sd.getSPIFrequency())
   nLen += fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d moved=%d", ...
-      crcValidated() ? 1 : 0, sd.getCRCRetryCount() - crcRetryMark, sd.getCRCMismatchCount() - crcMismMark, bytes_confirmed)
+      crcValidated() ? 1 : 0, crcRetryEnd - crcRetryMark, crcMismEnd - crcMismMark, bytes_confirmed)
 
-  ' *** WHICH ARM PRODUCED THIS ROW. WITHOUT IT THE CONTAMINATION BELOW IS INVISIBLE. ***
-  '
-  ' `spi_hz` alone CANNOT distinguish a standard-arm row from a high-speed-arm row taken on
-  ' a card whose negotiation failed -- both read 25000000. And those are NOT the same
-  ' measurement: after a failed attemptHighSpeed(), reads are systematically displaced --
-  ' large file reads +9 to +11 %, raw_read_512 -12 %, writes untouched -- reproducible
-  ' to the decimal across two physical cards.
-  '
-  ' So two rows that look identical in every recorded field can differ by ~10 % on reads
-  ' for a reason that has nothing to do with the card. This field is what makes that
-  ' detectable in the harvested table instead of silently mixing populations.
+  ' The arm the row was measured in. spi_hz alone cannot tell a standard-arm row from a row
+  ' taken at standard speed after a failed high-speed negotiation -- both read the same
+  ' frequency -- and those are different measurements (the failed negotiation leaves the card
+  ' in whatever state it stopped in). arm= keeps the two populations apart in the harvested
+  ' table.
   '
   '   arm=std        this build never called attemptHighSpeed()
   '   arm=hs_ok      negotiated; the row really is high speed
   '   arm=hs_declined  card said no cleanly (ERROR() == 0); ran at standard
-  '   arm=hs_failed  *** negotiation ERRORED; ran at standard AND the read path is
-  '                  displaced. NOT comparable to an arm=std row. ***
+  '   arm=hs_failed  negotiation returned an error; ran at standard, not comparable to
+  '                  an arm=std row
   fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" arm=%s", armTag())
   debug(zstr_(@keyBuf))
 
@@ -849,11 +1303,12 @@ PRI limiterTag(pct) : p_tag
   else
     p_tag := @str_mixed
 
-PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, size, writeStatus, pct, ok
-' Benchmark raw sector write at specified count.
-' Works for both single-sector (count=1) and multi-sector operations.
+PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, size, writeStatus, pct, ok, moved
+' Benchmark raw sector write at specified count, into the raw region whose content
+' prepareRawRegion kept. Works for both single-sector (count=1) and multi-sector operations.
 '
 ' @param count - Number of sectors to write per iteration
+' @local moved - Bytes the driver reported programming in the last iteration (sectors x sector size)
 
     size := count * sd.SECTOR_SIZE
     fillBuffer(size, $5A)
@@ -866,20 +1321,22 @@ PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_u
     markCRC()
     repeat iter from 0 to ITERATIONS - 1
         start_ct := getct()
-        writeStatus := sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer)                ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+        writeStatus := sd.writeSectorsRaw(rawBase, count, @testBuffer)                    ' a status, not a count: SUCCESS (0) or negative
         elapsed_ct := getct() - start_ct
+        moved := sd.lastRawSectorCount() * sd.SECTOR_SIZE
 
-        if writeStatus == 0
-            timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
+        if writeStatus == 0 and moved == size
+            timings[iter] := ctToUs(elapsed_ct)
             total_us += timings[iter]
             if timings[iter] < min_us
                 min_us := timings[iter]
             if timings[iter] > max_us
                 max_us := timings[iter]
         else
-            debug("  ERROR: bulk write failed, status ", sdec_(writeStatus), " (wrote ", udec_(sd.lastRawSectorCount()), " of ", udec_(count), ")")
+            debug("ERROR: raw write moved ", udec_(moved), " of ", udec_(size), " bytes (status ", sdec_(writeStatus), ")")
             ok := false
             quit
+    endCRC()                                                                              ' before the read-back: the row's deltas are the timed traffic's own
 
     if ok
         avg_us := total_us / ITERATIONS
@@ -894,14 +1351,14 @@ PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_u
         ' The row is printed only once the read-back matched; a write that fails its verify leaves no row.
         if verifyRawWrite(count) == 0
             debug("    verify: ", udec_(size), " bytes match")
-            emitCatalogRow(string("raw_write"), size, avg_us, min_us, max_us, kbps, pct, size)
+            emitCatalogRow(string("raw_write"), size, avg_us, min_us, max_us, kbps, pct, moved)
 
 
-PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
+PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs, actual_hz
 ' Read back what runRawWriteTest just wrote and compare it, byte for byte.
 '
 ' WHY THIS EXISTS. Writes can measure dramatically SLOWER in CMD6 high-speed
-' mode -- PNY -64%, Samsung -55% -- with zero reported errors. But "no errors"
+' mode than at standard speed with zero reported errors. But "no errors"
 ' only means no card REJECTIONS: without a read-back, nothing checks that the
 ' bytes on the card match the bytes we sent. A driver-side tx phase can produce
 ' exactly that failure -- silent whole-sector corruption the card accepts without
@@ -913,29 +1370,33 @@ PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
 '
 ' TWO-STAGE ON MISMATCH, and the order matters. The first read-back happens at
 ' the CURRENT speed -- cheap, and no disturbance to card state in the common
-' case. But a mismatch there is ambiguous: a bad READ at hp=4 looks identical to
-' a bad WRITE. So a mismatch triggers a second read at a known-good speed, and
+' case. But a mismatch there is ambiguous: a bad READ at a fast clock looks identical to
+' a bad WRITE. So a mismatch triggers a second read at the 25 MHz standard speed, and
 ' the two answers separate the cases:
-'   persists at safe speed -> the WRITE really did corrupt the card's contents
-'   clears at safe speed   -> the write was fine; the fast READ-BACK was wrong
-' Dropping to a safe speed exits high-speed mode (a hand-set clock always does),
-' which is why it is reserved for the mismatch path -- by then the run has found
-' what it came for and the remaining timings are forfeit anyway.
+'   persists at the second read -> the WRITE really did corrupt the card's contents
+'   clears at the second read   -> the write was fine; the first READ-BACK was wrong
+' In a high-speed build the second read leaves high-speed mode (a hand-set clock always
+' does), which is why it is reserved for the mismatch path -- by then the run has found
+' what it came for and the remaining timings are forfeit anyway. In a standard build the
+' card already runs at 25 MHz or the nearest lower rate, so the second read is a plain
+' retry at the same speed: it tells a transient read fault from a persistent one, and the
+' transcript says so.
 '
 ' @param count - Number of sectors runRawWriteTest just wrote
 ' @returns status - 0 clean, -1 read-back-only fault, -2 confirmed write corruption
 ' @local sec - Sector loop counter
 ' @local bad - Mismatched byte count
 ' @local first_bad - Byte offset of the first mismatch
-' @local was_hs - Whether high-speed mode was active before the safe-speed re-read
+' @local was_hs - Whether high-speed mode was active before the second read
+' @local actual_hz - The frequency setSPISpeed() reports having set, 0 when it set none
 
     status := 0
     bad := 0
     first_bad := -1
 
     repeat sec from 0 to count - 1
-        if sd.readSectorsRaw(TEST_SECTOR + sec, 1, @verifyBuf) <> 0                   ' status, not count (v1.8.0)
-            debug("  VERIFY: read-back FAILED at sector +", udec_(sec))
+        if sd.readSectorsRaw(rawBase + sec, 1, @verifyBuf) <> 0
+            debug("ERROR: VERIFY read-back FAILED at sector +", udec_(sec), " (status ", sdec_(sd.ERROR()), ")")
             return -1
         repeat idx from 0 to sd.SECTOR_SIZE - 1
             exp := BYTE[@testBuffer][(sec * sd.SECTOR_SIZE) + idx]
@@ -944,36 +1405,42 @@ PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
                 bad++
                 if first_bad < 0
                     first_bad := (sec * sd.SECTOR_SIZE) + idx
-                    debug("  VERIFY MISMATCH: offset ", udec_(first_bad), " expected ", uhex_byte_(exp), " got ", uhex_byte_(got))
+                    debug("ERROR: VERIFY MISMATCH: offset ", udec_(first_bad), " expected ", uhex_byte_(exp), " got ", uhex_byte_(got))
 
     if bad == 0
         return 0
 
-    debug("  VERIFY: ", udec_(bad), " mismatched byte(s) at ", udec_(sd.getSPIFrequency() / 1000), " kHz -- re-reading at a trusted speed")
-
     ' Stage two: was it the write, or the read-back?
     was_hs := sd.isHighSpeedActive()
-    sd.setSPISpeed(25_000_000)
+    actual_hz := sd.setSPISpeed(25_000_000)
+    if actual_hz == 0
+        debug("ERROR: VERIFY speed not set for the second read, cannot attribute (status ", sdec_(sd.ERROR()), ")")
+        return -1
+    if was_hs
+        debug("  VERIFY: ", udec_(bad), " mismatched byte(s); high-speed mode left to re-read at ", udec_(actual_hz / 1000), " kHz")
+    else
+        debug("  VERIFY: ", udec_(bad), " mismatched byte(s); standard-speed build, the second read is a plain retry at ", udec_(actual_hz / 1000), " kHz")
     bad := 0
     repeat sec from 0 to count - 1
-        if sd.readSectorsRaw(TEST_SECTOR + sec, 1, @verifyBuf) <> 0                   ' status, not count (v1.8.0)
-            debug("  VERIFY: safe-speed read-back ALSO failed -- cannot attribute")
+        if sd.readSectorsRaw(rawBase + sec, 1, @verifyBuf) <> 0
+            debug("ERROR: VERIFY second read-back ALSO failed, cannot attribute (status ", sdec_(sd.ERROR()), ")")
             return -1
         repeat idx from 0 to sd.SECTOR_SIZE - 1
             if BYTE[@testBuffer][(sec * sd.SECTOR_SIZE) + idx] <> BYTE[@verifyBuf][idx]
                 bad++
 
     if bad > 0
-        debug("  >>> CONFIRMED WRITE CORRUPTION: ", udec_(bad), " byte(s) still wrong at 25 MHz <<<")
+        debug("ERROR: CONFIRMED WRITE CORRUPTION: ", udec_(bad), " byte(s) still wrong at ", udec_(actual_hz / 1000), " kHz")
         status := -2
     else
-        debug("  >>> Write was CLEAN; the fast READ-BACK was at fault (HS active before: ", sdec_(was_hs), ") <<<")
+        debug("ERROR: VERIFY the write was clean, the first read-back was at fault")
         status := -1
 
-    debug("  NOTE: speed was dropped to attribute this; high-speed mode is now OFF and later timings in this run are not comparable.")
+    if was_hs
+        debug("  NOTE: speed was dropped to attribute this; high-speed mode is now OFF and later timings in this run are not comparable.")
 
-PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, size, improvement, readStatus, ok
-' Compare N individual single-sector reads vs one multi-sector read.
+PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, size, improvement, readStatus, ok, writeStatus
+' Compare N individual single-sector reads vs one multi-sector read, in the raw region.
 '
 ' @param count - Number of sectors for comparison
 
@@ -981,40 +1448,41 @@ PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, s
 
     ' EVERY OPERATION IS CHECKED BEFORE ITS TIMING IS PUBLISHED.
     ' Timing whatever happened, failed or not, would on a card whose multi-sector
-    ' path was dead print something like "4_290_217_290 us" -- a wrapped negative
-    ' -- and then derive an "Improvement:" percentage from operations that never
-    ' ran. A number that shape is obviously wrong to a human reading it once; it is
-    ' not obviously wrong to a harvester, and this transcript feeds the catalog.
-    ' A failed comparison reports the failure and publishes nothing.
+    ' path was dead print a wrapped negative time -- and then derive an "Improvement:"
+    ' percentage from operations that never ran. A number that shape is obviously wrong to a
+    ' human reading it once; it is not obviously wrong to a harvester, and this transcript
+    ' feeds the catalog. A failed comparison reports the failure and publishes nothing.
 
     ' Ensure test data exists
     fillBuffer(size, $CC)
-    if sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer) <> 0                       ' status, not count (v1.8.0)
-        debug("  ERROR: comparison setup write failed -- no comparison is possible on this card")
+    writeStatus := sd.writeSectorsRaw(rawBase, count, @testBuffer)
+    if writeStatus <> 0
+        debug("ERROR: comparison setup write moved ", udec_(sd.lastRawSectorCount()), " of ", udec_(count), " sectors (status ", sdec_(writeStatus), ") -- no comparison is possible")
         return
 
     ' Time N individual single-sector reads
     ok := true
     start_ct := getct()
     repeat idx from 0 to count - 1
-        readStatus := sd.readSectorsRaw(TEST_SECTOR + idx, 1, @testBuffer + (idx * sd.SECTOR_SIZE))
-        if readStatus <> 0                                                                ' status, not count (v1.8.0)
+        readStatus := sd.readSectorsRaw(rawBase + idx, 1, @testBuffer + (idx * sd.SECTOR_SIZE))
+        if readStatus <> 0
             ok := false
     elapsed_ct := getct() - start_ct
-    single_us := elapsed_ct / (clkfreq / 1_000_000)
+    single_us := ctToUs(elapsed_ct)
 
     ' Time one multi-sector read
     start_ct := getct()
-    readStatus := sd.readSectorsRaw(TEST_SECTOR, count, @testBuffer)
-    if readStatus <> 0                                                                    ' status, not count (v1.8.0)
+    readStatus := sd.readSectorsRaw(rawBase, count, @testBuffer)
+    if readStatus <> 0
         ok := false
     elapsed_ct := getct() - start_ct
-    multi_us := elapsed_ct / (clkfreq / 1_000_000)
+    multi_us := ctToUs(elapsed_ct)
 
     if not ok
-        debug("  ERROR: one or more reads failed -- timings withheld, no Improvement figure")
+        debug("ERROR: one or more comparison reads failed -- timings withheld, no Improvement figure (status ", sdec_(readStatus), ")")
         return
 
+    ' Signed: a multi-sector read that was slower is a negative improvement, not a wrapped one.
     if single_us > 0
         improvement := ((single_us - multi_us) * 100) / single_us
     else
@@ -1022,17 +1490,74 @@ PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, s
 
     debug("  ", udec_(count), "x single-sector (CMD18x", udec_(count), "): ", udec_(single_us), " us")
     debug("  1x multi-sector  (CMD18x1):     ", udec_(multi_us), " us")
-    debug("  Improvement: ", udec_(improvement), "%")
+    debug("  Improvement: ", sdec_(improvement), "%")
 
 
 ' FILE-LEVEL BENCHMARKS (handle-based API)
 
+PRI fileTierAllowed(p_tier) : bAllowed | handle
+' May the file tier create PERFTEST.BIN? Only when no file of that name is on the card:
+' this program deletes PERFTEST.BIN as its tests need, and never deletes one it did not create.
+' When it says no it prints one "TIER SKIPPED:" line naming the tier and the reason.
+'
+' @param p_tier - Pointer to the name of the tier that asks
+' @returns bAllowed - TRUE when PERFTEST.BIN is absent and no earlier test left one behind
+
+    bAllowed := false
+    if testFileExists
+        tierSkipped(p_tier, @"PERFTEST.BIN from an earlier test is still on the card")
+        return
+
+    handle := sd.openFileRead(@testFile)
+    if handle >= 0
+        releaseHandle(handle, sd.closeFileHandle(handle))
+        tierSkipped(p_tier, @"PERFTEST.BIN already exists on the card and is not deleted")
+    elseif handle == sd.E_FILE_NOT_FOUND
+        bAllowed := true
+    else
+        debug("ERROR: checking whether PERFTEST.BIN exists (status ", sdec_(handle), ")")
+        tierSkipped(p_tier, @"PERFTEST.BIN could not be checked")
+
+
+PRI removeTestFile() : bOk | status
+' Delete PERFTEST.BIN when this program made it and it is still there. A delete that does not
+' return SUCCESS prints ERROR: and says the file may be left on the card.
+'
+' @returns bOk - TRUE when there is no such file afterward
+
+    bOk := true
+    if testFileExists
+        status := sd.deleteFile(@testFile)
+        if status == 0
+            testFileExists := false
+        else
+            bOk := false
+            debug("ERROR: deleting PERFTEST.BIN, which may be left on the card (status ", sdec_(status), ")")
+
+
+PRI releaseHandle(handle, closeStatus) | status
+' After closeFileHandle() returned closeStatus: a failed close keeps the handle open, and an
+' open handle makes the file undeletable. So a close that failed is tried once more, outside any
+' timed span; a handle that stays open is reported (it is released by unmount or stop).
+'
+' @param handle - The handle that was closed
+' @param closeStatus - What closeFileHandle() returned for it
+
+    if closeStatus <> 0
+        if sd.handleError(handle) <> sd.E_INVALID_HANDLE                              ' the failed close left it open
+            status := sd.closeFileHandle(handle)
+            if status <> 0
+                if sd.handleError(handle) <> sd.E_INVALID_HANDLE
+                    debug("ERROR: handle ", udec_(handle), " cannot be closed and stays open until unmount, so PERFTEST.BIN cannot be deleted before then (status ", sdec_(status), ")")
+
+
 PRI runFileLevelBenchmarks()
 ' Run all file-level benchmarks using handle-based API.
 ' Timing includes open + transfer + close (the full user-visible cost).
+' The tier does not run when PERFTEST.BIN already exists (fileTierAllowed prints why).
 
-    ' Clean up any leftover test file
-    sd.deleteFile(@testFile)
+    if not fileTierAllowed(@"file")
+        return
 
     debug(" ")
     debug("File Write (create + write + close):")
@@ -1048,7 +1573,7 @@ PRI runFileLevelBenchmarks()
     runFileReadTest(SIZE_256KB, string("256KB"))
 
     ' Cleanup
-    sd.deleteFile(@testFile)
+    removeTestFile()
 
 
 PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, written, closeStatus, pct, ok
@@ -1056,8 +1581,9 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
 ' Measures the full cycle an application would perform.
 '
 ' A row is printed only when every iteration wrote exactly `size` bytes and closed with
-' SUCCESS. Otherwise one "ERROR: ... moved <n> of <m> (status <s>)" line is printed and
-' no row is, so a short or failed transfer never yields a figure.
+' SUCCESS, and the last file read back equal to the pattern written (verifyFileWrite, outside
+' the timed span). Otherwise one "ERROR: ..." line is printed and no row is, so a short, failed
+' or wrong transfer never yields a figure.
 '
 ' @param size - Number of bytes to write
 ' @param p_label - Pointer to label string for display
@@ -1071,8 +1597,13 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
 
     markCRC()
     repeat iter from 0 to ITERATIONS - 1
-        ' Delete previous iteration's file
-        sd.deleteFile(@testFile)
+        ' Delete the previous iteration's file (and the previous size's)
+        if not removeTestFile()
+            ok := false
+            quit
+
+        written := 0
+        closeStatus := 0
 
         ' Time the full write cycle
         start_ct := getct()
@@ -1083,25 +1614,32 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
         elapsed_ct := getct() - start_ct
 
         if handle < 0
-            debug("  ERROR: createFileNew failed (", sdec_(handle), ")")
+            debug("ERROR: file write could not create PERFTEST.BIN (status ", sdec_(handle), ")")
             ok := false
             quit
+        testFileExists := true
 
+        if closeStatus <> 0
+            releaseHandle(handle, closeStatus)
         if written <> size
-            debug("  ERROR: file write moved ", udec_(written #> 0), " of ", udec_(size), " (status ", sdec_(written < 0 ? written : 0), ")")
+            debug("ERROR: file write moved ", udec_(written #> 0), " of ", udec_(size), " (status ", sdec_(written < 0 ? written : closeStatus), ")")
             ok := false
             quit
         if closeStatus <> 0
-            debug("  ERROR: file write close moved ", udec_(written), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
+            debug("ERROR: file write close (status ", sdec_(closeStatus), ")")
             ok := false
             quit
 
-        timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
+        timings[iter] := ctToUs(elapsed_ct)
         total_us += timings[iter]
         if timings[iter] < min_us
             min_us := timings[iter]
         if timings[iter] > max_us
             max_us := timings[iter]
+    endCRC()
+
+    if ok
+        ok := verifyFileWrite(size, $5A)
 
     if ok
         avg_us := total_us / ITERATIONS
@@ -1116,32 +1654,71 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
         emitCatalogRow(string("file_write"), size, avg_us, min_us, max_us, kbps, pct, written)
 
 
-PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, bytesRead, closeStatus, pct, ok
+PRI verifyFileWrite(size, seed) : bOk | handle, got, closeStatus, bad
+' Read PERFTEST.BIN back and compare it with the pattern fillBuffer(size, seed) wrote.
+' Called once after a file write test's timed loop, so none of its cost is in a figure.
+' The buffer is filled with the pattern's inverse first, so a read that returns SUCCESS and
+' moves nothing cannot compare equal.
+'
+' @param size - Bytes the file holds
+' @param seed - The seed the pattern was written with
+' @returns bOk - TRUE when the file read back whole and equal
+
+    bOk := false
+    fillInverse(size, seed)
+    handle := sd.openFileRead(@testFile)
+    if handle < 0
+        debug("ERROR: file write read-back could not open PERFTEST.BIN (status ", sdec_(handle), ")")
+        return
+    got := sd.readHandle(handle, @testBuffer, size)
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> 0
+        releaseHandle(handle, closeStatus)
+    if got <> size
+        debug("ERROR: file write read-back moved ", udec_(got #> 0), " of ", udec_(size), " (status ", sdec_(got < 0 ? got : closeStatus), ")")
+        return
+    if closeStatus <> 0
+        debug("ERROR: file write read-back close (status ", sdec_(closeStatus), ")")
+        return
+    bad := firstMismatch(size, seed)
+    if bad >= 0
+        debug("ERROR: file write read-back differs from the pattern written, first at byte ", udec_(bad))
+        return
+    bOk := true
+
+
+PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, bytesRead, closeStatus, pct, ok, written, bad
 ' Benchmark file read: openFileRead + readHandle + closeFileHandle.
 ' Creates a file of the target size first, then times repeated reads.
 '
 ' A row is printed only when the file was written whole and every read returned exactly
-' `size` bytes and closed with SUCCESS. Otherwise one "ERROR: ... moved <n> of <m>
-' (status <s>)" line is printed and no row is.
+' `size` bytes, closed with SUCCESS, and delivered the pattern the file was written with. Each
+' read goes into a buffer filled with the pattern's inverse first, and the comparison follows
+' the read, both outside the timed span. Otherwise one "ERROR: ..." line is printed and no row is.
 '
 ' @param size - Number of bytes to read per iteration
 ' @param p_label - Pointer to label string for display
+' @local written - Bytes the setup write reported
 
     ' Create test file of required size
-    sd.deleteFile(@testFile)
-    handle := sd.createFileNew(@testFile)
-    ok := handle >= 0
-    if not ok
-        debug("  ERROR: Could not create test file for read benchmark")
-    else
+    ok := removeTestFile()
+    if ok
+        handle := sd.createFileNew(@testFile)
+        ok := handle >= 0
+        if not ok
+            debug("ERROR: file read setup could not create PERFTEST.BIN (status ", sdec_(handle), ")")
+    if ok
+        testFileExists := true
         fillBuffer(size, $A5)
-        bytesRead := sd.writeHandle(handle, @testBuffer, size)                           ' here the bytes written to the test file
+        written := sd.writeHandle(handle, @testBuffer, size)
         closeStatus := sd.closeFileHandle(handle)
-        if bytesRead <> size
-            debug("  ERROR: file read setup write moved ", udec_(bytesRead #> 0), " of ", udec_(size), " (status ", sdec_(bytesRead < 0 ? bytesRead : 0), ")")
+        if closeStatus <> 0
+            releaseHandle(handle, closeStatus)
+        if written <> size
+            debug("ERROR: file read setup write moved ", udec_(written #> 0), " of ", udec_(size), " (status ", sdec_(written < 0 ? written : closeStatus), ")")
             ok := false
         elseif closeStatus <> 0
-            debug("  ERROR: file read setup close moved ", udec_(bytesRead), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
+            debug("ERROR: file read setup close (status ", sdec_(closeStatus), ")")
             ok := false
 
     if ok
@@ -1151,6 +1728,10 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
 
         markCRC()
         repeat iter from 0 to ITERATIONS - 1
+            fillInverse(size, $A5)                                                    ' untimed: a read that moves nothing cannot match
+            bytesRead := 0
+            closeStatus := 0
+
             ' Time the full read cycle
             start_ct := getct()
             handle := sd.openFileRead(@testFile)
@@ -1160,25 +1741,34 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
             elapsed_ct := getct() - start_ct
 
             if handle < 0
-                debug("  ERROR: openFileRead failed (", sdec_(handle), ")")
+                debug("ERROR: file read could not open PERFTEST.BIN (status ", sdec_(handle), ")")
                 ok := false
                 quit
 
+            if closeStatus <> 0
+                releaseHandle(handle, closeStatus)
             if bytesRead <> size
-                debug("  ERROR: file read moved ", udec_(bytesRead #> 0), " of ", udec_(size), " (status ", sdec_(bytesRead < 0 ? bytesRead : 0), ")")
+                debug("ERROR: file read moved ", udec_(bytesRead #> 0), " of ", udec_(size), " (status ", sdec_(bytesRead < 0 ? bytesRead : closeStatus), ")")
                 ok := false
                 quit
             if closeStatus <> 0
-                debug("  ERROR: file read close moved ", udec_(bytesRead), " of ", udec_(size), " (status ", sdec_(closeStatus), ")")
+                debug("ERROR: file read close (status ", sdec_(closeStatus), ")")
                 ok := false
                 quit
 
-            timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
+            bad := firstMismatch(size, $A5)                                           ' untimed
+            if bad >= 0
+                debug("ERROR: file read data differs from the pattern written, first at byte ", udec_(bad))
+                ok := false
+                quit
+
+            timings[iter] := ctToUs(elapsed_ct)
             total_us += timings[iter]
             if timings[iter] < min_us
                 min_us := timings[iter]
             if timings[iter] > max_us
                 max_us := timings[iter]
+        endCRC()
 
         if ok
             avg_us := total_us / ITERATIONS
@@ -1195,17 +1785,33 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
 
 ' FILE OPEN/CLOSE OVERHEAD
 
-PRI runFileOpenCloseBenchmark() | iter, handle, start_ct, elapsed_ct, open_min, open_max, open_total, close_min, close_max, close_total, open_avg, close_avg
+PRI runFileOpenCloseBenchmark() | iter, handle, start_ct, elapsed_ct, open_min, open_max, open_total, close_min, close_max, close_total, open_avg, close_avg, written, closeStatus, ok
 ' Measure file open and close overhead independently.
-' Uses a small existing file to isolate open/close latency.
+' Uses a small file this method creates, to isolate open/close latency. Every call is
+' checked: a failure prints ERROR: and the timing lines are not printed.
+' The arm does not run when PERFTEST.BIN already exists (fileTierAllowed).
+
+    if not fileTierAllowed(@"file_open_close")
+        return
 
     ' Create a small test file
-    sd.deleteFile(@testFile)
     handle := sd.createFileNew(@testFile)
-    if handle >= 0
-        fillBuffer(1024, $AA)
-        sd.writeHandle(handle, @testBuffer, 1024)
-        sd.closeFileHandle(handle)
+    if handle < 0
+        debug("ERROR: file open/close setup could not create PERFTEST.BIN (status ", sdec_(handle), ")")
+        return
+    testFileExists := true
+    fillBuffer(1024, $AA)
+    written := sd.writeHandle(handle, @testBuffer, 1024)
+    closeStatus := sd.closeFileHandle(handle)
+    if closeStatus <> 0
+        releaseHandle(handle, closeStatus)
+    ok := true
+    if written <> 1024
+        debug("ERROR: file open/close setup write moved ", udec_(written #> 0), " of 1024 (status ", sdec_(written < 0 ? written : closeStatus), ")")
+        ok := false
+    elseif closeStatus <> 0
+        debug("ERROR: file open/close setup close (status ", sdec_(closeStatus), ")")
+        ok := false
 
     open_min := $7FFF_FFFF
     open_max := 0
@@ -1214,39 +1820,50 @@ PRI runFileOpenCloseBenchmark() | iter, handle, start_ct, elapsed_ct, open_min, 
     close_max := 0
     close_total := 0
 
-    repeat iter from 0 to ITERATIONS - 1
-        ' Measure open
-        start_ct := getct()
-        handle := sd.openFileRead(@testFile)
-        elapsed_ct := getct() - start_ct
-        timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
-        open_total += timings[iter]
-        if timings[iter] < open_min
-            open_min := timings[iter]
-        if timings[iter] > open_max
-            open_max := timings[iter]
+    if ok
+        repeat iter from 0 to ITERATIONS - 1
+            ' Measure open
+            start_ct := getct()
+            handle := sd.openFileRead(@testFile)
+            elapsed_ct := getct() - start_ct
+            if handle < 0
+                debug("ERROR: file open/close could not open PERFTEST.BIN (status ", sdec_(handle), ")")
+                ok := false
+                quit
+            timings[iter] := ctToUs(elapsed_ct)
+            open_total += timings[iter]
+            if timings[iter] < open_min
+                open_min := timings[iter]
+            if timings[iter] > open_max
+                open_max := timings[iter]
 
-        ' Measure close
-        start_ct := getct()
-        sd.closeFileHandle(handle)
-        elapsed_ct := getct() - start_ct
-        timings[iter] := elapsed_ct / (clkfreq / 1_000_000)
-        close_total += timings[iter]
-        if timings[iter] < close_min
-            close_min := timings[iter]
-        if timings[iter] > close_max
-            close_max := timings[iter]
+            ' Measure close
+            start_ct := getct()
+            closeStatus := sd.closeFileHandle(handle)
+            elapsed_ct := getct() - start_ct
+            if closeStatus <> 0
+                releaseHandle(handle, closeStatus)
+                debug("ERROR: file open/close close (status ", sdec_(closeStatus), ")")
+                ok := false
+                quit
+            timings[iter] := ctToUs(elapsed_ct)
+            close_total += timings[iter]
+            if timings[iter] < close_min
+                close_min := timings[iter]
+            if timings[iter] > close_max
+                close_max := timings[iter]
 
-    open_avg := open_total / ITERATIONS
-    close_avg := close_total / ITERATIONS
+    if ok
+        open_avg := open_total / ITERATIONS
+        close_avg := close_total / ITERATIONS
 
-    debug(" ")
-    debug("File Open/Close:")
-    debug("  Open:  Min=", udec_(open_min), " Avg=", udec_(open_avg), " Max=", udec_(open_max), " us")
-    debug("  Close: Min=", udec_(close_min), " Avg=", udec_(close_avg), " Max=", udec_(close_max), " us")
+        debug(" ")
+        debug("File Open/Close:")
+        debug("  Open:  Min=", udec_(open_min), " Avg=", udec_(open_avg), " Max=", udec_(open_max), " us")
+        debug("  Close: Min=", udec_(close_min), " Avg=", udec_(close_avg), " Max=", udec_(close_max), " us")
 
     ' Cleanup
-    sd.deleteFile(@testFile)
+    removeTestFile()
 
 
 ' UTILITY
@@ -1257,8 +1874,7 @@ PRI fillBuffer(size, seed)
 ' A bytefill() of one repeated value would be worthless for verification: a read (or
 ' write) shifted by a bit or a byte reproduces a uniform pattern EXACTLY, including
 ' its CRC, so the corruption this benchmark checks for would compare equal and pass.
-' That is not a hypothetical -- it is the aliasing that blinds a socket shmoo whose
-' reference sector is uniform.
+' A uniform reference sector aliases in exactly that way.
 '
 ' The pattern varies within a sector AND between sectors, so a shift, a dropped
 ' byte, and a wrong-sector read are all distinguishable, and the offset of a
@@ -1283,6 +1899,30 @@ PRI fillPattern(p_buf, size, seed) | idx
 
     repeat idx from 0 to size - 1
         BYTE[p_buf][idx] := (idx + (idx >> 8) + seed) & $FF
+
+PRI fillInverse(size, seed) | idx
+' Fill the test buffer with the bitwise inverse of the pattern fillBuffer(size, seed) writes,
+' so that every byte differs from the pattern: a read that was meant to replace this content
+' and did not is caught at its first byte.
+'
+' @param size - Number of bytes to fill
+' @param seed - The seed of the pattern whose inverse is wanted
+
+    repeat idx from 0 to size - 1
+        BYTE[@testBuffer][idx] := (idx + (idx >> 8) + seed) ^ $FF
+
+PRI firstMismatch(size, seed) : offset | idx
+' Compare the test buffer with the pattern fillBuffer(size, seed) writes.
+'
+' @param size - Number of bytes to compare
+' @param seed - The seed the pattern was written with
+' @returns offset - Byte offset of the first difference, -1 when the buffer holds the pattern
+
+    offset := -1
+    repeat idx from 0 to size - 1
+        if BYTE[@testBuffer][idx] <> ((idx + (idx >> 8) + seed) & $FF)
+            offset := idx
+            quit
 
 con { license }
 

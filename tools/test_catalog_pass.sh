@@ -89,7 +89,8 @@ for k in src/UTILS/SD_card_identify src/UTILS/SD_format_card src/regression-test
          src/regression-tests/SD_RT_register_tests src/regression-tests/SD_RT_multiblock_tests \
          src/regression-tests/SD_RT_raw_sector_tests src/regression-tests/SD_RT_mount_tests \
          src/regression-tests/SD_RT_error_injection_tests diagnostic-tests/SD_card_census diagnostic-tests/SD_hs_load_arm \
-         diagnostic-tests/SD_capacity_check; do
+         diagnostic-tests/SD_capacity_check src/regression-tests/SD_RT_lifecycle_tests src/regression-tests/SD_RT_speed_tests \
+         src/UTILS/SD_performance_benchmark; do
     mkdir -p "$P/$(dirname "$k")"
     echo "' placeholder for $k" > "$P/$k.spin2"
 done
@@ -403,6 +404,34 @@ for fx in census_yes census_decline load_ok cap_ok; do
     sed 's/instrument ok/instrument BROKEN: the clock/' "$STUB/fixtures/$fx.log" > "$STUB/fixtures/${fx}_broken.log"
 done
 
+# mkbench <8 hex digit PSN> <arm> <out>: a benchmark transcript in the form SD_performance_benchmark prints (no CLOCK line;
+# the system clock is on its CATALOG-CARD line), with four rows each stamped arm=<arm>
+mkbench() {
+    local ts="[2026-11-20T10:00:00.000] Cog0  "
+    {
+        echo "${ts}  SD Card Performance Benchmark v2.0"
+        echo "${ts}CATALOG-CARD: tool=performance_benchmark drv=1.8.0 mid=\$12 pnm=ASTC prv=2.0 psn=\$$1 mdt=2023/6 sysclk=320000000 spi_hz=22857143"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_read bytes=512 avg_us=702 min_us=647 max_us=1197 kbps=729 pct_bus=23 limiter=CARD-bound spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_write bytes=512 avg_us=1529 min_us=1178 max_us=4387 kbps=334 pct_bus=10 limiter=CARD-bound spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_write bytes=4096 avg_us=3227 min_us=2836 max_us=5637 kbps=1269 pct_bus=40 limiter=mixed spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_read bytes=4096 avg_us=2438 min_us=2390 max_us=2875 kbps=1680 pct_bus=53 limiter=mixed spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
+        echo "${ts}  Benchmark Complete"
+    } > "$STUB/fixtures/$3"
+}
+mkbench 00000F14 std bench_std.log
+mkbench 00000F14 hs_ok bench_hs.log
+mkbench 00000F14 hs_declined bench_hs_declined.log
+mkbench 00000F14 hs_failed bench_hs_failed.log
+mkbench 000001F4 std bench_std_l.log
+mkbench 000001F4 hs_ok bench_hs_l.log
+mkbench 000001C7 std bench_other.log
+mkbench 00000F14 hs_ok bench_std_wrongarm.log             # a default-speed run whose rows say hs_ok
+{ cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0  ERROR: file_write moved 2048 of 4096 (status -4)"; } > "$STUB/fixtures/bench_error.log"
+grep -av 'CATALOG-ROW' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_norows.log"
+grep -av 'CATALOG-CARD' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_nocard.log"
+sed 's/sysclk=320000000//' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_noclock.log"
+{ cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0  CATALOG-ROWS-WITHHELD: the card could not be identified, so no CATALOG-ROW can be placed"; } > "$STUB/fixtures/bench_withheld.log"
+
 git -C "$P" init -q . && git -C "$P" add -A >/dev/null 2>&1 && \
     git -C "$P" -c user.name=t -c user.email=t@t commit -q -m scratch >/dev/null 2>&1 || { echo "git setup failed"; exit 1; }
 gitc() { git -C "$P" -c user.name=t -c user.email=t@t "$@"; }
@@ -414,13 +443,20 @@ expect_has "--write-md5-table names the source and pnut-ts" "$TABLE_OUT" "pnut-t
 expect_has "table header carries the FULL source sha" "$(head -1 "$T/catalog_md5_expected.md")" "source-sha=$(git -C "$P" log --format=%H -1) "
 expect_has "a table written from a clean tree says dirty=0" "$(head -1 "$T/catalog_md5_expected.md")" "dirty=0"
 expect_eq "the full sha is 40 hex digits" "$(head -1 "$T/catalog_md5_expected.md" | sed -n 's/^<!-- catalog-md5-table source-sha=\([0-9a-f]*\) .*/\1/p' | tr -d '\n' | wc -c | tr -d ' ')" 40
-expect_eq "table holds the 10 binaries that are the same for every card" "$(grep -c '^| `\.\./' "$T/catalog_md5_expected.md")" 10
+expect_eq "table holds the 13 binaries that are the same for every card" "$(grep -c '^| `\.\./' "$T/catalog_md5_expected.md")" 13
+expect_has "the table holds the benchmark's one path (the default-speed build)" "$(cat "$T/catalog_md5_expected.md")" "SD_performance_benchmark.bin"
+expect_eq "the default-speed benchmark's row is its own build, not the high-speed one" \
+    "$(grep 'SD_performance_benchmark.bin' "$T/catalog_md5_expected.md" | sed 's/.*| `\([0-9a-f]*\)` |$/\1/')" \
+    "$(printf 'BIN SD_performance_benchmark\n' | md5s)"
 expect_lacks "the formatter, whose bench build carries the card's serial number, is not in the table" "$(cat "$T/catalog_md5_expected.md")" "SD_format_card.bin"
 expect_has "the census is in the table under its define" "$(cat "$T/catalog_md5_expected.md")" "SD_card_census.bin"
 expect_eq "census md5 is the -D CENSUS_ONESHOT -D SD_DBG_HSPEED build" \
     "$(grep 'SD_card_census.bin' "$T/catalog_md5_expected.md" | sed 's/.*| `\([0-9a-f]*\)` |$/\1/')" \
     "$(printf 'BIN SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED\n' | md5s)"
-expect_eq "--list-binaries lists 11" "$("$T/catalog_pass.sh" --list-binaries | wc -l | tr -d ' ')" 11
+expect_eq "--list-binaries lists 14 files (15 builds: the benchmark's two are one source file, listed once)" "$("$T/catalog_pass.sh" --list-binaries | wc -l | tr -d ' ')" 14
+expect_eq "--list-binaries names the benchmark once" "$("$T/catalog_pass.sh" --list-binaries | grep -c 'SD_performance_benchmark.bin')" 1
+expect_has "--list-binaries names lifecycle" "$("$T/catalog_pass.sh" --list-binaries)" "SD_RT_lifecycle_tests.bin"
+expect_has "--list-binaries names speed" "$("$T/catalog_pass.sh" --list-binaries)" "SD_RT_speed_tests.bin"
 # the table is a file of the repository like the tools: committed, so a visit can pin it
 gitc add tools/catalog_md5_expected.md >/dev/null 2>&1 && gitc commit -q -m table >/dev/null 2>&1
 
@@ -428,6 +464,7 @@ gitc add tools/catalog_md5_expected.md >/dev/null 2>&1 && gitc commit -q -m tabl
 IDN="SD_card_identify"; FMT="SD_format_card"; CEN="SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED"
 CRC="SD_RT_crc_validation_tests"; REG="SD_RT_register_tests"; MB="SD_RT_multiblock_tests"; RAW="SD_RT_raw_sector_tests"
 MNT="SD_RT_mount_tests"; EI="SD_RT_error_injection_tests"; HS="SD_hs_load_arm"; CAP="SD_capacity_check"
+LIFE="SD_RT_lifecycle_tests"; SPD="SD_RT_speed_tests"; BEN="SD_performance_benchmark"; BENHS="SD_performance_benchmark HIGH_SPEED"
 reset() {
     rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/args.txt" "$STUB/term_calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs" \
            "$STUB/date_armed"
@@ -437,9 +474,14 @@ reset() {
     # a healthy card: violet by default
     printf '0 ident_violet.log\n' > "$STUB/default/SD_card_identify"
     printf '0 fmt_violet.log\n' > "$STUB/default/SD_format_card"
-    for s in crc_validation register multiblock raw_sector mount error_injection; do
+    for s in crc_validation register multiblock raw_sector mount lifecycle speed error_injection; do
         printf '0 suite_pass.log\n' > "$STUB/default/SD_RT_${s}_tests"
     done
+    # the stub's queue is per program source, so the default-speed build (3h) takes the first outcome and the -D HIGH_SPEED
+    # build (5b) the second
+    printf '0 bench_std.log\n' > "$STUB/default/SD_performance_benchmark"
+    printf '0 bench_std.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+    export STUB_NOCLOCK="SD_performance_benchmark"                              # the benchmark prints no CLOCK line: its CATALOG-CARD's sysclk= names the clock
     printf '0 census_yes.log\n' > "$STUB/default/SD_card_census"
     printf '0 load_ok.log\n' > "$STUB/default/SD_hs_load_arm"
     printf '0 cap_ok.log\n' > "$STUB/default/SD_capacity_check"
@@ -450,6 +492,8 @@ lerdisk() {   # the counterfeit $000001F4 is seated
     printf '0 fmt_lerdisk.log\n' > "$STUB/default/SD_format_card"
     printf '0 census_decline_l.log\n' > "$STUB/default/SD_card_census"
     printf '0 load_ok_l.log\n' > "$STUB/default/SD_hs_load_arm"
+    printf '0 bench_std_l.log\n' > "$STUB/default/SD_performance_benchmark"
+    printf '0 bench_std_l.log\n0 bench_hs_l.log\n' > "$STUB/q/SD_performance_benchmark"
 }
 queue() { echo "$2" >> "$STUB/q/$1"; }       # queue <program base> "<exit> <log>"
 idq() {   # idq <n> "<exit> <log>": the next n identifies answer that
@@ -469,8 +513,8 @@ writes_gated() {
         prev = ""
         for (i = 1; i <= NF; i++) {
             w = $i
-            if (w == "CENSUS_ONESHOT" || w == "SD_DBG_HSPEED") continue
-            if ((w ~ /^SD_RT_/ || w == "SD_format_card" || w == "SD_hs_load_arm" || w == "SD_capacity_check") && prev != "SD_card_identify") {
+            if (w == "CENSUS_ONESHOT" || w == "SD_DBG_HSPEED" || w == "HIGH_SPEED") continue
+            if ((w ~ /^SD_RT_/ || w == "SD_format_card" || w == "SD_hs_load_arm" || w == "SD_capacity_check" || w == "SD_performance_benchmark") && prev != "SD_card_identify") {
                 print "write " w " at word " i " follows " (prev == "" ? "nothing" : prev); exit
             }
             prev = w
@@ -479,7 +523,7 @@ writes_gated() {
     }'
 }
 # the order of a green seating of the violet card: an identify before every write (step 1 is the first format's)
-HAPPY="$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN "
+HAPPY="$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 run() {   # run <args...>: sets OUTTXT and RC
     OUTTXT="$("$T/catalog_pass.sh" "$@" 2>&1)"; RC=$?
 }
@@ -822,11 +866,11 @@ expect_lacks "happy path: no step ran without an expected md5" "$(cat "$STUB/arg
 expect_has "happy path: the census step carries its hash" "$(grep '^SD_card_census' "$STUB/args.txt")" "--expect-md5 $(printf 'BIN SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED\n' | md5s)"
 expect_has "happy path: the run log ends with one CANARY count and one PREMISE-INVALID count" "$(tail -4 "$D/run.log")" "CANARY lines: 0; PREMISE-INVALID: 0"
 expect_eq "happy path: no canary" "$(cat "$D/CANARY" | wc -l | tr -d ' ')" 0
-expect_eq "happy path: steps.tsv has a header, a row per step run or gate, the skipped 6b, and the visit's end" "$(grep -c . "$D/steps.tsv")" 23
+expect_eq "happy path: steps.tsv has a header, a row per step run or gate, the skipped 6b, and the visit's end" "$(grep -c . "$D/steps.tsv")" 31
 expect_eq "happy path: steps.tsv's last row is the visit's end with its exit code" "$(tail -1 "$D/steps.tsv" | cut -f1,3,4)" "visit	end	0"
 expect_eq "happy path: build.txt ends with the visit's exit code" "$(tail -1 "$D/build.txt")" "visit_exit=0"
 expect_has "steps.tsv records the census clock" "$(grep -P '^4\t' "$D/steps.tsv" 2>/dev/null || grep '^4	' "$D/steps.tsv")" "320000000"
-expect_eq "every transcript was kept (20 and run.log)" "$(ls "$D"/*.log | wc -l | tr -d ' ')" 21
+expect_eq "every transcript was kept (28 and run.log)" "$(ls "$D"/*.log | wc -l | tr -d ' ')" 29
 expect_has "build.txt records the source sha" "$(cat "$D/build.txt")" "source_sha="
 expect_has "build.txt pins catalog_pass.sh by hash and state" "$(cat "$D/build.txt")" "pin: catalog_pass.sh hash="
 expect_has "build.txt pins card_gate.py as clean" "$(cat "$D/build.txt")" "state=clean"
@@ -844,7 +888,7 @@ expect_eq "build.txt: a clean visit lists no dirty tool" "$(grep '^dirty_tools='
 expect_has "build.txt records the expectation table path" "$(cat "$D/build.txt")" "catalog_expect_path=$T/catalog_expect.json"
 expect_has "build.txt records the card-state directory" "$(cat "$D/build.txt")" "catalog_cards_dir="
 expect_eq "the pin hash is git's own" "$(grep '^pin: card_gate.py' "$D/build.txt" | sed 's/.*hash=\([0-9a-f]*\) .*/\1/')" "$(git -C "$P" hash-object "$T/card_gate.py")"
-expect_eq "md5.tsv has the 11 binaries" "$(grep -c . "$D/md5.tsv")" 12
+expect_eq "md5.tsv has the 15 binaries" "$(grep -c . "$D/md5.tsv")" 16
 expect_has "happy path: the pre-write identifies have their own transcripts" "$(ls "$D")" "pre-3a-identify-before-3a.log"
 # a reformat followed the load arm (always): the second format call is after SD_hs_load_arm
 seq_str="$(tr '\n' ' ' < "$STUB/calls.txt")"
@@ -852,12 +896,166 @@ expect_lacks "happy path: no reformat after a green run except the one the load 
 expect_has "happy path: the pre-reformat identify has its own transcript" "$(ls "$D")" "pre-rf1-identify-before-rf1.log"
 expect_has "happy path says every step ran" "$OUTTXT" "DONE: every step ran or was skipped by scope"
 
+# --- lifecycle, speed and the benchmark: steps 3f, 3g, 3h and 5b (visit 2) ------------------------------------------------
+reset
+run '$00000F14'
+D="$T/logs/catalog/00000F14"
+for s in 3f 3g 3h 5b; do
+    expect_eq "step $s ran, exit 0" "$(grep "^$s	" "$D/steps.tsv" | cut -f3,4)" "ran	0"
+done
+expect_has "lifecycle takes the roster's timeout" "$(cat "$D/run.log")" "SD_RT_lifecycle_tests.spin2 -t 120"
+expect_has "speed takes the roster's timeout" "$(cat "$D/run.log")" "SD_RT_speed_tests.spin2 -t 120"
+expect_has "the benchmark takes 300 s" "$(cat "$D/run.log")" "[step 3h] benchmark: run_test.sh src/UTILS/SD_performance_benchmark.spin2 -t 300 --expect-md5"
+expect_has "the high-speed benchmark is the same source built -D HIGH_SPEED" "$(cat "$STUB/calls.txt")" "SD_performance_benchmark HIGH_SPEED"
+expect_eq "the default-speed benchmark has no -D symbol (a bare build runs at 320 MHz)" "$(grep -c '^SD_performance_benchmark$' "$STUB/calls.txt")" 1
+expect_eq "the two benchmark builds expect two different md5s" "$(grep '^SD_performance_benchmark' "$STUB/args.txt" | sed 's/.*--expect-md5 //' | sort -u | wc -l | tr -d ' ')" 2
+expect_has "the high-speed benchmark is pinned to this visit's own build of it" "$(grep 'benchmark_hs' "$D/md5.tsv")" "-D HIGH_SPEED"
+expect_eq "a green seating: no reformat follows the benchmarks (the program restores what it writes)" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 2
+expect_has "the benchmark's clock is named by its CATALOG-CARD (it prints no CLOCK line)" "$(grep '^3h	' "$D/steps.tsv")" "320000000"
+expect_eq "the benchmarks' transcripts are kept" "$(ls "$D" | grep -Ec '^(3h-benchmark|5b-benchmark-hs).log$')" 2
+# the benchmark's default timeout is run_shipped_programs.sh's, and CATALOG_BENCH_TIMEOUT overrides it
+expect_eq "the benchmark's timeout is run_shipped_programs.sh's own" "$(sed -n 's/.*SD_performance_benchmark.spin2"; SP_TIMEOUT=\([0-9]*\).*/\1/p' "$REAL_ROOT/tools/run_shipped_programs.sh")" 300
+CATALOG_BENCH_TIMEOUT=88 run --dry-run '$00000F14'
+expect_has "CATALOG_BENCH_TIMEOUT sets 3h's timeout" "$OUTTXT" "SD_performance_benchmark.spin2 -t 88"
+expect_has "the dry plan lists step 3h" "$OUTTXT" "3h  benchmark"
+expect_has "the dry plan lists step 5b with its define" "$OUTTXT" "-t 88 -D HIGH_SPEED"
+expect_has "the dry plan lists lifecycle and speed" "$OUTTXT" "3g  speed"
+
+# a red in one of the new steps ends that step, not the seating
+for pair in "lifecycle:3f" "speed:3g"; do
+    sname="${pair%%:*}"; id="${pair##*:}"; s="$sname"
+    reset
+    queue SD_RT_${sname}_tests "5 suite_fail.log"
+    run '$00000F14'
+    expect_eq "a red ${sname} ends the step, not the seating" "$RC" 0
+    expect_has "a red ${sname} is a CANARY at step $id" "$(canary 00000F14)" "step $id: FAIL in test(s)"
+    expect_eq "a red $sname: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
+    expect_eq "a red $sname: the seating went on to error_injection" "$(calls | grep -c SD_RT_error_injection_tests)" 1
+    expect_eq "a red $sname: the card was reformatted before the next writing step" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 3
+done
+reset
+queue SD_RT_lifecycle_tests "3 suite_hang.log"
+run '$00000F14'
+expect_eq "a lifecycle hang with an answering card goes on" "$RC" 0
+expect_has "a lifecycle hang is a CANARY at 3f" "$(canary 00000F14)" "step 3f: run_test.sh exit 3"
+reset
+printf '5 bench_std.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_eq "a red benchmark (exit 5) ends the step, not the seating" "$RC" 0
+expect_has "a red benchmark is a CANARY at 3h" "$(canary 00000F14)" "step 3h: run_test.sh exit 5"
+expect_has "the seating went on to the high-speed benchmark" "$(calls)" "$BENHS"
+expect_eq "a red benchmark: the card was reformatted before the next writing step (3 formats: step 2, that one, the load arm's)" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 3
+reset
+printf '0 bench_std.log\n5 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_eq "a red high-speed benchmark (exit 5) ends the step, not the seating" "$RC" 0
+expect_has "a red high-speed benchmark is a CANARY at 5b" "$(canary 00000F14)" "step 5b: run_test.sh exit 5"
+expect_eq "a red high-speed benchmark: reformatted before error_injection" "$(calls | sed 's/.*SD_performance_benchmark HIGH_SPEED//')" " $IDN $FMT $IDN $EI $IDN "
+reset
+printf '3 bench_norows.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_eq "a benchmark hang with an answering card goes on" "$RC" 0
+expect_has "a benchmark hang is a CANARY at 3h" "$(canary 00000F14)" "step 3h: run_test.sh exit 3"
+# what the runner judges of a benchmark that exited 0
+benchcase() {   # benchcase <title> <3h/5b fixture pair queue text> <canary text> [<3h|5b>]
+    reset
+    printf '%b' "$2" > "$STUB/q/SD_performance_benchmark"
+    run '$00000F14'
+    expect_eq "$1: the seating goes on" "$RC" 0
+    expect_has "$1: is a CANARY" "$(canary 00000F14)" "$3"
+}
+benchcase "default-speed rows that are not arm=std" "0 bench_std_wrongarm.log\n0 bench_hs.log\n" "step 3h: BENCHMARK-ARM: 4 of 4 CATALOG-ROW line(s) are not arm=std"
+benchcase "a high-speed benchmark whose card declined" "0 bench_std.log\n0 bench_hs_declined.log\n" "step 5b: BENCHMARK-ARM: 4 of 4 CATALOG-ROW line(s) are not arm=hs_ok"
+benchcase "a high-speed benchmark whose negotiation failed" "0 bench_std.log\n0 bench_hs_failed.log\n" "step 5b: BENCHMARK-ARM"
+benchcase "a benchmark with an ERROR: line" "0 bench_error.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: 1 ERROR: line(s)"
+expect_eq "an ERROR: line (a region not restored) forces a reformat before the next writing step" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 3
+# the program's own skipped tiers and the write rows a non-READ_ONLY build must print
+{ cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0  TIER SKIPPED: the raw write tier did not run: no run of free clusters"; } > "$STUB/fixtures/bench_tier.log"
+grep -av 'op=raw_write' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_noraw.log"
+grep -av 'op=file_write' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_nofile.log"
+benchcase "a benchmark that printed TIER SKIPPED:" "0 bench_tier.log\n0 bench_hs.log\n" "step 3h: BENCHMARK-TIER: 1 TIER SKIPPED: line(s)"
+benchcase "a high-speed benchmark that printed TIER SKIPPED:" "0 bench_std.log\n0 bench_tier.log\n" "step 5b: BENCHMARK-TIER: 1 TIER SKIPPED: line(s)"
+benchcase "a benchmark with no raw_write row" "0 bench_noraw.log\n0 bench_hs.log\n" "step 3h: BENCHMARK-TIER: no op=raw_write CATALOG-ROW line"
+benchcase "a benchmark with no file_write row" "0 bench_std.log\n0 bench_nofile.log\n" "step 5b: BENCHMARK-TIER: no op=file_write CATALOG-ROW line"
+benchcase "a benchmark with no rows" "0 bench_norows.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: no CATALOG-ROW line"
+benchcase "a benchmark that withheld its rows" "0 bench_withheld.log\n0 bench_hs.log\n" "CATALOG-ROWS-WITHHELD"
+# another card's serial number, and a transcript with no clock at all, stop the visit
+reset
+printf '0 bench_other.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_eq "a benchmark that names another card stops the visit with 30" "$RC" 30
+expect_has "that is an IDENTITY-CHANGED canary at 3h (the card gate's same-card check meets the CATALOG-CARD first)" "$(canary 00000F14)" "step 3h: IDENTITY-CHANGED"
+reset
+printf '0 bench_noclock.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_eq "a benchmark transcript with no sysclk= and no CLOCK line stops the visit with 30" "$RC" 30
+expect_has "that is a TRANSCRIPT-IDENTITY canary" "$(canary 00000F14)" "step 3h: TRANSCRIPT-IDENTITY"
+# the high-speed benchmark runs only when step 4 switched and verified
+reset
+queue SD_card_census "0 census_decline.log"
+run '$00000F14'
+expect_eq "a census that declined: exit 0" "$RC" 0
+expect_lacks "a census that declined: no high-speed benchmark" "$(calls)" "HIGH_SPEED"
+expect_has "5b is skipped by scope, naming the census" "$(grep '^5b	' "$T/logs/catalog/00000F14/steps.tsv")" "skipped	"
+expect_has "5b's note is the scope note" "$(grep '^5b	' "$T/logs/catalog/00000F14/steps.tsv")" "step 4 did not switch and verify high speed"
+expect_eq "a scope skip of 5b is no canary" "$(canary 00000F14 | grep -c 'step 5b')" 0
+reset
+printf '0 census_spec0.log\n' > "$STUB/default/SD_card_census"
+run '$00000F14'
+expect_lacks "SD_SPEC 0: no high-speed benchmark" "$(calls)" "HIGH_SPEED"
+expect_has "SD_SPEC 0: 5b is skipped as no CMD6" "$(grep '^5b	' "$T/logs/catalog/00000F14/steps.tsv")" "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
+expect_has "SD_SPEC 0: the default-speed benchmark still ran" "$(calls)" "$BEN"
+reset
+run --census-only '$00000F14'
+expect_lacks "census-only: no benchmark ran" "$(calls)" "SD_performance_benchmark"
+expect_eq "census-only: 3f, 3g, 3h and 5b are recorded as skipped" "$(grep -Ec '^(3f|3g|3h|5b)	.*census-only run' "$T/logs/catalog/_census-only"/00000F14-*/steps.tsv)" 4
+
+# --- the driver paths of each recorded field --------------------------------------------------------------------------------
+DRVNAMES="$W/driver_names.txt"
+sed -n -E 's/^(PUB|PRI) +([A-Za-z0-9_]+).*/\2/p' "$REAL_ROOT/src/micro_sd_fat32_fs.spin2" | sort -u > "$DRVNAMES"
+expect_has "the driver's own method list was read" "$(cat "$DRVNAMES")" "attemptHighSpeed"
+reset
+run '$00000F14'
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "fields.tsv has its header" "$(head -1 "$F")" "field	step	value	driver_paths"
+for f in recovery_rung.cold recovery_rung.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
+         lifecycle.outcome speed.outcome benchmark.figures hs.class hs.load_arm benchmark_hs.figures error_injection.outcome capacity.outcome; do
+    expect_eq "fields.tsv records $f once, with driver paths" "$(grep -c "^$f	" "$F") $(grep "^$f	" "$F" | cut -f4 | grep -c .)" "1 1"
+done
+expect_has "a card's own facts carry no label" "$(grep '^card.identity' "$F")" "	-"
+expect_has "the high-speed class names the negotiation it depends on" "$(grep '^hs.class	' "$F")" "attemptHighSpeed"
+expect_has "the high-speed class records the census's verdict" "$(grep '^hs.class	' "$F")" "hs_verified=1"
+expect_has "the lifecycle outcome names start and stop" "$(grep '^lifecycle.outcome	' "$F")" "start,stop"
+expect_has "the benchmark field records the figures it measured" "$(grep '^benchmark.figures	' "$F")" "raw_read:512:729"
+expect_has "the benchmark field records its arm" "$(grep '^benchmark.figures	' "$F")" "arms=std"
+expect_has "the high-speed benchmark's arm is recorded" "$(grep '^benchmark_hs.figures	' "$F")" "arms=hs_ok"
+expect_lacks "the default-speed benchmark does not depend on the negotiation (it is not compiled in)" "$(grep '^benchmark.figures	' "$F")" "attemptHighSpeed"
+expect_has "the high-speed benchmark does" "$(grep '^benchmark_hs.figures	' "$F")" "attemptHighSpeed"
+expect_has "the recovery rung is recorded from the transcript" "$(grep '^recovery_rung.cold	' "$F")" "recovery: state 0 runs 0"
+expect_has "the recovery rung names the ladder" "$(grep '^recovery_rung.cold	' "$F")" "recoverCard"
+expect_eq "every driver path named in fields.tsv is a method the driver declares" \
+    "$(sed 1d "$F" | cut -f4 | tr ',' '\n' | grep -vx -- '-' | grep -vxF -f "$DRVNAMES" | sort -u | tr '\n' ' ')" ""
+# a CANARY takes the paths of the step it names
+reset
+queue SD_RT_speed_tests "5 suite_fail.log"
+run '$00000F14'
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "a CANARY at step 3g is a field of its own with that step's paths" "$(grep '^canary@3g	' "$F")" "setSPISpeed"
+expect_eq "every method named in the canary rows is declared too" "$(sed 1d "$F" | cut -f4 | tr ',' '\n' | grep -vx -- '-' | grep -vxF -f "$DRVNAMES" | sort -u | tr '\n' ' ')" ""
+reset
+run --census-only '$00000F14'
+expect_has "a census-only visit records its fields too" "$(ls "$T/logs/catalog"/_census-only/00000F14-*/)" "fields.tsv"
+reset
+queue SD_card_identify "0 ident_other.log"
+run '$00000F14'
+expect_lacks "a visit refused at step 1 records no fields" "$(ls "$(cdir 00000F14)")" "fields.tsv"
+
 # an earlier seating is moved aside, never overwritten, and only when the next visit ends as a full one ending 0, 10 or 11
 reset
 run '$00000F14'
 run '$00000F14'
 expect_eq "the earlier seating was kept" "$(ls "$T/logs/catalog/_superseded" | grep -c '^00000F14-')" 1
-expect_eq "the new seating took <PSN>/" "$(ls "$T/logs/catalog/00000F14"/*.log | wc -l | tr -d ' ')" 21
+expect_eq "the new seating took <PSN>/" "$(ls "$T/logs/catalog/00000F14"/*.log | wc -l | tr -d ' ')" 29
 reset
 run '$00000F14'
 before="$(ls "$T/logs/catalog/00000F14" | tr '\n' ' ')"
@@ -883,7 +1081,7 @@ expect_eq "census-only: nothing was superseded" "$([ -d "$T/logs/catalog/_supers
 expect_has "census-only: the identity was confirmed before the census" "$(cat "$D/run.log")" "identity confirmed: \$00000F14"
 expect_eq "census-only: the census passed --expect-md5 with a hash" "$(grep -c -- '^SD_card_census.*--expect-md5 [0-9a-f]\{32\}$' "$STUB/args.txt")" 1
 expect_eq "census-only: steps.tsv has steps 1 and 4 run and every other step skipped" \
-    "$(grep -c '	ran	' "$D/steps.tsv") $(grep -c '	skipped	.*census-only run' "$D/steps.tsv")" "2 10"
+    "$(grep -c '	ran	' "$D/steps.tsv") $(grep -c '	skipped	.*census-only run' "$D/steps.tsv")" "2 14"
 expect_has "census-only: build.txt records the mode" "$(cat "$D/build.txt")" "mode=census-only"
 expect_has "census-only: the run says nothing was written" "$OUTTXT" "nothing was written to the card"
 reset
@@ -928,7 +1126,7 @@ queue SD_RT_register_tests "5 suite_fail.log"
 run '$00000F14'
 expect_eq "a red suite does not stop the visit" "$RC" 0
 expect_eq "red suite: identify and reformat before the next writing step, run goes on" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $FMT $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $FMT $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 expect_eq "red suite: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_has "red suite: a CANARY names the failed test" "$(canary 00000F14)" "step 3b: FAIL in test(s) #4"
 # exit 4 (terminal anomaly) is a canary too
@@ -1369,7 +1567,7 @@ queue SD_RT_mount_tests "5 suite_fail_setaside.log"
 run '$000001F4'
 expect_eq "counterfeit exits 0" "$RC" 0
 expect_eq "counterfeit: no load arm, capacity check and reformats in place" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $FMT $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $FMT $IDN $EI $IDN $FMT $IDN $CAP $IDN $FMT $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $FMT $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $EI $IDN $FMT $IDN $CAP $IDN $FMT $IDN "
 expect_eq "counterfeit: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_eq "counterfeit: every format step carries the counterfeit's own serial number" \
     "$(grep -c "^SD_format_card $(fmt_defs 000001F4) --expect-md5 " "$STUB/args.txt")" "$(grep -c '^SD_format_card' "$STUB/args.txt")"
@@ -1422,7 +1620,7 @@ queue SD_RT_mount_tests "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang with an answering card goes on" "$RC" 0
 expect_eq "hang: identify, reformat, then the rest" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $FMT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 expect_has "hang is a CANARY" "$(canary 00000F14)" "exit 3"
 expect_eq "hang: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 
@@ -1480,7 +1678,7 @@ queue SD_card_identify "0 ident_sdstatus.log"   # R1
 run '$00000F14'
 expect_eq "a failed read at the identify after a hang does not stop the visit (30): the pass goes on" "$RC" 0
 expect_eq "a failed read at R1: its own gate, then the reformat, then the rest" "$(calls)" \
-    "$HUNG_3E$IDN $FMT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN "
+    "$HUNG_3E$IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 expect_eq "a failed read at R1: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_has "R1 records READ-FAILED and that it clears no write" "$(canary 00000F14)" "step R1: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
 expect_has "R1's record says the reformat waits on its own gate" "$(canary 00000F14)" "this identify clears no write, so the reformat that follows the hang waits on a write gate of its own"
@@ -1536,28 +1734,28 @@ queue SD_card_census "3 census_yes.log"        # a census that hung after it ver
 run '$00000F14'
 expect_eq "a census hang with an answering card exits 0" "$RC" 0
 expect_eq "census hang: identify, reformat, and the load arm still runs on the census's own facts" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $FMT $IDN $HS $IDN $FMT $IDN $EI $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $FMT $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 reset
 queue SD_card_census "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 9 "0 ident_violet.log"                       # the cold identify and the gates of 3a-3h
 queue SD_card_identify "5 ident_none.log"
 printf '5 ident_none.log\n' > "$STUB/default/SD_card_identify"
 run '$00000F14'
 expect_eq "a wedge at the census exits 10" "$RC" 10
-expect_eq "a wedge at the census: nothing after the recovery identify" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN "
-expect_eq "steps 5, 6 and 7 are skipped as a wedge" "$(grep -c '	skipped	.*card stopped answering' "$T/logs/catalog/00000F14/steps.tsv")" 3
+expect_eq "a wedge at the census: nothing after the recovery identify" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN "
+expect_eq "steps 5, 5b, 6 and 7 are skipped as a wedge" "$(grep -c '	skipped	.*card stopped answering' "$T/logs/catalog/00000F14/steps.tsv")" 4
 reset
 queue SD_hs_load_arm "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang in the load arm with an answering card exits 0" "$RC" 0
 expect_eq "load arm hang: identify, reformat, then the reformat the arm always forces, then error_injection" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $HS $IDN $FMT $IDN $FMT $IDN $EI $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
 reset
 queue SD_RT_error_injection_tests "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang in error_injection with an answering card exits 0" "$RC" 0
 expect_eq "error_injection hang: identify, reformat, then the closing identify" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN $FMT $IDN "
+    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN $FMT $IDN "
 reset
 lerdisk
 queue SD_capacity_check "3 suite_hang.log"
@@ -1566,7 +1764,7 @@ expect_eq "a hang in the capacity check with an answering card exits 0" "$RC" 0
 expect_has "capacity check hang: the identify and a reformat follow" "$(calls)" "$CAP $IDN $FMT"
 expect_eq "capacity check hang: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 reset
-idq 9 "0 ident_violet.log"                       # the cold identify and the gates of 3a-3e, 5, rf1 and 6
+idq 13 "0 ident_violet.log"                     # the cold identify and every gate of the seating, as HAPPY lists them
 queue SD_card_identify "5 ident_none.log"      # the closing identify does not answer
 run '$00000F14'
 expect_eq "an unanswered closing identify exits 10" "$RC" 10
@@ -1640,6 +1838,9 @@ printf '0 fmt_max.log\n' > "$STUB/default/SD_format_card"
 mkfmt ident_max fmt_max.log
 mkfix census_decline census_max.log --from-psn 00000F14 --psn 5BFECCD8 --cid-line-from ident_max.log
 printf '0 census_max.log\n' > "$STUB/default/SD_card_census"
+mkbench 5BFECCD8 std bench_std_max.log; mkbench 5BFECCD8 hs_ok bench_hs_max.log
+printf '0 bench_std_max.log\n' > "$STUB/default/SD_performance_benchmark"
+printf '0 bench_std_max.log\n0 bench_hs_max.log\n' > "$STUB/q/SD_performance_benchmark"
 run --confirm-conditional '$5BFECCD8'
 expect_eq "--confirm-conditional runs the whole pass on the conditional card" "$RC" 0
 expect_has "--confirm-conditional formats it" "$(calls)" "$FMT"
@@ -1681,11 +1882,14 @@ mkseal() {
     for spec in "src/UTILS/SD_card_identify|" "src/UTILS/SD_format_card|$(fmt_defs "$1")" \
                 "src/regression-tests/SD_RT_crc_validation_tests|" "src/regression-tests/SD_RT_register_tests|" \
                 "src/regression-tests/SD_RT_multiblock_tests|" "src/regression-tests/SD_RT_raw_sector_tests|" \
-                "src/regression-tests/SD_RT_mount_tests|" "src/regression-tests/SD_RT_error_injection_tests|" \
+                "src/regression-tests/SD_RT_mount_tests|" "src/regression-tests/SD_RT_lifecycle_tests|" \
+                "src/regression-tests/SD_RT_speed_tests|" "src/UTILS/SD_performance_benchmark|" \
+                "src/UTILS/SD_performance_benchmark|HIGH_SPEED" "src/regression-tests/SD_RT_error_injection_tests|" \
                 "diagnostic-tests/SD_card_census|CENSUS_ONESHOT SD_DBG_HSPEED" "diagnostic-tests/SD_hs_load_arm|" \
                 "diagnostic-tests/SD_capacity_check|"; do
         src="${spec%%|*}"; defs="${spec#*|}"; base="$(basename "$src")"
         n=$((n + 1)); d="$(printf '%04d' "$n")"; mkdir -p "$W/seal/$d"
+        # the benchmark's two rows share a base name: each is told apart by its -D set and its own directory
         printf 'BIN %s%s\n' "$base" "$(for x in $defs; do printf ' %s' "$x"; done)" > "$W/seal/$d/$base.bin"
         syms="$(printf '%s' "$defs" | tr ' ' ',')"
         printf '%s/%s.bin\t%s\t320000000\t%s\t%s.spin2\t-\n' "$d" "$base" "$(md5s < "$W/seal/$d/$base.bin")" "${syms:--}" "$src" >> "$SEALM"
@@ -1698,7 +1902,7 @@ D="$T/logs/catalog/00000F14"
 expect_eq "--manifest: a seal of every program runs the whole seating" "$RC" 0
 expect_eq "--manifest: the steps are the happy path's, in order" "$(calls)" "$HAPPY"
 expect_eq "--manifest: every step is a download" "$(grep -c -- '--download-only$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
-expect_has "--manifest: the pre-flight is the seal's row, not a build" "$(cat "$D/build-census.txt")" "SEALED: $W/seal/0009/SD_card_census.bin"
+expect_has "--manifest: the pre-flight is the seal's row, not a build" "$(cat "$D/build-census.txt")" "SEALED: $W/seal/0013/SD_card_census.bin"
 expect_lacks "--manifest: no pre-flight build was made" "$(cat "$D"/build-*.txt)" "BUILD-ONLY:"
 expect_has "--manifest: every format step is pinned to the seal's formatter for this card" \
     "$(grep '^SD_format_card' "$STUB/args.txt" | sort -u)" "--expect-md5 $(md5s < "$W/seal/0002/SD_format_card.bin") --download-only"
@@ -1710,7 +1914,7 @@ expect_has "--manifest: md5.tsv's expected md5s are the seal's rows" "$(grep '^c
 DRY="$("$T/catalog_pass.sh" --dry-run --manifest "$SEALM" --manifest-md5 "$(md5s < "$SEALM")" '$00000F14' 2>&1)"
 expect_has "--manifest: the dry plan says every step is a download" "$DRY" "every step is run_test.sh --download-only"
 expect_has "--manifest: the dry plan's census line is the download of its sealed row" "$DRY" \
-    "run_test.sh --download-only $W/seal/0009/SD_card_census.bin --expect-md5 $(md5s < "$W/seal/0009/SD_card_census.bin") --manifest-md5 $(md5s < "$SEALM")"
+    "run_test.sh --download-only $W/seal/0013/SD_card_census.bin --expect-md5 $(md5s < "$W/seal/0013/SD_card_census.bin") --manifest-md5 $(md5s < "$SEALM")"
 expect_lacks "--manifest: the dry plan names no compile" "$DRY" "SD_card_census.spin2 -t"
 expect_has "--manifest: the dry plan says the seal passes the bench check" "$DRY" "the seal: passes the bench check"
 DRY="$("$T/catalog_pass.sh" --dry-run --manifest "$SEALM" --manifest-md5 ffffffffffffffffffffffffffffffff '$00000F14' 2>&1)"
@@ -1782,7 +1986,8 @@ reset
 rm -rf "$W/seal2"
 run --seal "$W/seal2" '$00000F14'
 expect_eq "--seal seals the visit's binaries" "$RC" 0
-expect_eq "--seal writes a row for each of the eleven programs" "$(grep -vc '^#' "$W/seal2/manifest.tsv")" 11
+expect_eq "--seal writes a row for each of the fifteen programs" "$(grep -vc '^#' "$W/seal2/manifest.tsv")" 15
+expect_eq "--seal holds the benchmark twice, the second by its -D HIGH_SPEED" "$(grep -c 'SD_performance_benchmark' "$W/seal2/manifest.tsv") $(grep 'SD_performance_benchmark' "$W/seal2/manifest.tsv" | grep -c 'HIGH_SPEED')" "2 1"
 expect_has "--seal seals the formatter for the visit's PSN" "$(grep 'SD_format_card' "$W/seal2/manifest.tsv")" "$(fmt_defs 00000F14 | tr ' ' ',')"
 expect_eq "--seal runs nothing on the card" "$(calls)" ""
 mrun "$W/seal2/manifest.tsv" '$00000F14'
@@ -1993,7 +2198,8 @@ run '$00000F14'
 expect_eq "a census that exited 5 and did not switch: the visit ends 11, not 0" "$RC" 11
 expect_has "step 5 is skipped by failure, naming the census's exit" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "step 4 did not end clean (run_test.sh exit 5"
 expect_has "that skip is a canary" "$(canary 00000F14)" "step 5: skipped: step 4 did not end clean"
-expect_has "a skip by failure with no blocked write is named as one" "$OUTTXT" "NOT PUT THROUGH EVERY STEP: 1 step(s) were skipped by failure"
+expect_has "a skip by failure with no blocked write is named as one" "$OUTTXT" "NOT PUT THROUGH EVERY STEP: 2 step(s) were skipped by failure"
+expect_has "step 5b is skipped by failure with it" "$(canary 00000F14)" "step 5b: skipped: step 4 did not end clean"
 expect_lacks "nothing blocked the writes there, and the final line does not say so" "$OUTTXT" "WRITES BLOCKED"
 expect_lacks "nothing blocked the writes there: no blocked-writes clause" "$OUTTXT" "the writes were blocked"
 reset
@@ -2166,7 +2372,7 @@ reset
 mkdir -p "$T/logs/catalog/00000F14"
 run '$00000F14'
 expect_eq "an empty <PSN>/ is replaced by the seating" "$RC" 0
-expect_eq "the seating is <PSN>/ itself, not nested in it" "$(ls "$T/logs/catalog/00000F14"/*.log | wc -l | tr -d ' ')" 21
+expect_eq "the seating is <PSN>/ itself, not nested in it" "$(ls "$T/logs/catalog/00000F14"/*.log | wc -l | tr -d ' ')" 29
 expect_eq "no work folder nested in <PSN>/" "$(ls -d "$T/logs/catalog/00000F14"/_work-* 2>/dev/null | wc -l | tr -d ' ')" 0
 expect_eq "an empty <PSN>/ is not superseded" "$([ -d "$T/logs/catalog/_superseded" ] && echo yes || echo no)" no
 reset

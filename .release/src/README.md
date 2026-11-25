@@ -131,7 +131,8 @@ Standalone utility programs for preparing SD cards for embedded use, diagnosing 
 | **SD_card_identify.spin2** | Card identity summary: manufacturer, capacity, serial, date code, speed class, the CSD's speed claim and warnings, the command-CRC scan | No |
 | **SD_performance_benchmark.spin2** | Read/write throughput measurement | Yes* |
 
-*Creates temporary test files that are deleted after testing.
+*Writes a 64-sector region of free clusters and restores it, and creates and deletes `PERFTEST.BIN`; with
+`-D READ_ONLY` it writes nothing.
 
 Support libraries used by the utilities:
 

@@ -6,10 +6,11 @@
 #   ./catalog_pass.sh [options] <PSN>        run steps 1-7 on the card in the Edge module socket
 #   ./catalog_pass.sh --dry-run [options] <PSN>   print the plan for that card; run nothing
 #   ./catalog_pass.sh --census-only [options] <PSN>   step 1's identity confirmation, then the census only; no writes
-#   ./catalog_pass.sh --list-binaries        print the tools-relative path of every binary the visit builds
+#   ./catalog_pass.sh --list-binaries        print the tools-relative path of every binary the visit builds (once each: the
+#                                            benchmark's two builds are one source file)
 #   ./catalog_pass.sh --write-md5-table [FILE]   (container) build every binary and write the expected-md5 table
 #   ./catalog_pass.sh --manifest FILE --manifest-md5 HEX [options] <PSN>   steps 1-7 from sealed binaries, none compiled
-#   ./catalog_pass.sh --seal DIR <PSN>       (container) seal the visit's eleven binaries, the formatter for <PSN>
+#   ./catalog_pass.sh --seal DIR <PSN>       (container) seal the visit's fifteen binaries, the formatter for <PSN>
 #
 #   <PSN> is the card's product serial number, with or without '$', '_' or 0x: $0000_0F14, 00000F14, f14.
 #
@@ -33,7 +34,7 @@
 #   --md5-table FILE     the expected-md5 table (default tools/catalog_md5_expected.md)
 #   --manifest FILE      the visit's binaries are the seal's (tools/lib_seal.sh; seal them in the container with
 #                        --seal, or ./seal_build.sh, which seals a sheet's catalog_pass.sh lines): see BUILD PINNING
-#   --seal DIR           (container) build the visit's eleven programs through run_test.sh --build-only, uncached, the
+#   --seal DIR           (container) build the visit's fifteen programs through run_test.sh --build-only, uncached, the
 #                        formatter's bench build for <PSN>, into the seal DIR (a build it holds is not built again); exit 0
 #                        every build sealed, 1 a build failed, 20 a tree that cannot be sealed (uncommitted source or
 #                        tools/, a seal opened at another commit). Touches no hardware
@@ -54,16 +55,31 @@
 #                                refuses the CID; wrong-card when the CID carries another serial number. A card it lets
 #                                through it names by "FORMAT-PERMITTED expect=$XXXX_XXXX"
 #   3a-e crc_validation register multiblock raw_sector mount     (writing)
+#   3f  lifecycle                SD_RT_lifecycle_tests, a suite (writing step; the roster's timeout)
+#   3g  speed                    SD_RT_speed_tests, a suite (writing step; the roster's timeout)
+#   3h  benchmark                src/UTILS/SD_performance_benchmark.spin2 at default speed, a bare build (320 MHz; the
+#                                program run_shipped_programs.sh runs; timeout 300 s, CATALOG_BENCH_TIMEOUT); writing:
+#                                one 64-sector raw region in the lowest free run of clusters in both FATs, which it saves and
+#                                restores, and PERFTEST.BIN, which it deletes. It puts back what it wrote, so a green run
+#                                is not followed by a reformat; one that prints an ERROR: line (a region it could not
+#                                restore) is. Judged by this runner (benchmark_judge): CATALOG-ROW lines, every one
+#                                arm=std, no ERROR: or TIER SKIPPED: line, a raw_write and a file_write row, no withheld
+#                                rows, the card it names the card of the visit
 #   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends) and
 #                                -D SD_DBG_HSPEED (without it the driver's high-speed stage lines are absent and a
 #                                failed negotiation cannot be classed)
 #   5   high-speed load arm      writing; only when step 4 switched and verified; ALWAYS followed by a reformat
+#   5b  benchmark-hs             the benchmark again, built -D HIGH_SPEED (its own high-speed arm: it calls
+#                                attemptHighSpeed() before every measurement and stamps every CATALOG-ROW with arm=hs_ok,
+#                                hs_declined or hs_failed); only when step 4 switched and verified, with step 5's
+#                                conditions (a bare build plus -D HIGH_SPEED: 320 MHz, the high-speed verdict's clock);
+#                                every row must be arm=hs_ok; reformatted after only as 3h is
 #   6   error_injection          writing
 #   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat
 #   7   closing identify         read-only
 #
-# THE WRITE GATE. Before EVERY step that writes -- each format attempt (a retry included), each suite (3a-3e, 6), the
-# load arm, the capacity check and every reformat -- a read-only identify (step id pre-<step>) runs and must meet step
+# THE WRITE GATE. Before EVERY step that writes -- each format attempt (a retry included), each suite (3a-3g, 6), each
+# benchmark (3h, 5b), the load arm, the capacity check and every reformat -- a read-only identify (step id pre-<step>) runs and must meet step
 # 1's whole standard: run_test.sh exit 0, IDENTIFY-RESULT answers=1, 'instrument ok', STOP status 0 with
 # crc_on_after_stop=0, mid_match=1, every read status on the ID-READ line 0 (cid, scr, csd, sdstatus, sector0, vbr;
 # vbr=skipped allowed) and no CID-READ line, and CID bytes 9-12 that are the visit's PSN (card_gate.py --step1
@@ -88,9 +104,10 @@
 #   The marker files are hashed once more straight before that call, so a marker added after the gate also refuses the
 #   card (20) before that write. The one window left is inside that call: run_test.sh's own compile (or seal check) and
 #   md5 check, before its download.
-#   An identify takes about 5 s (plan section 4), so a green seating carries seven more than one per reformat (3a-3e, 5,
-#   6), about 35 s on its 12-15 minutes; a counterfeit the same (3a-3e, 6, 6b). Each red or hung step adds one more (its
-#   reformat), and a format retry one.
+#   An identify takes about 5 s (plan section 4), so a green seating of a card that switches to high speed carries
+#   one before each of 3a-3h, 5, 5b and 6 (eleven, about 55 s), and one for the reformat after 5; a card that
+#   does not switch has no 5 or 5b, and a counterfeit adds 6b. Each red or hung step adds one more (its reformat), and a
+#   format retry one.
 #
 # POLICY (plan section 4.1; the exit codes are lib_verdict.sh's and are never redefined here)
 #   run_test.sh exit 0   goes on
@@ -249,6 +266,14 @@
 # CHECKER FAILURES. Every call of catalog_generate.py is checked for its exit status and for output; a failure is
 # recorded as "CANARY: ... checker failed on step N: <stderr tail>" and never silenced.
 #
+# DRIVER PATHS OF EACH FIELD (charter 7.5 step 6, "Catalog fields"; plan sections 4 and 8). Every driver-dependent field
+# a seating records is written to fields.tsv beside its value with the names of the PUB/PRI methods of
+# src/micro_sd_fat32_fs.spin2 whose behaviour it depends on, so a later driver change re-measures only the fields its
+# diff reaches. The one owner of the mapping is field_label() and driver_group() below (a static table); a card's own
+# facts (CID, CSD, SCR, OCR, SD Status, capacity, counterfeit) carry no label, because they never move with the driver.
+# A CANARY line is labelled by the step it names. test_catalog_pass.sh holds every name in the table to a method that
+# the driver declares.
+#
 # OUTPUT. A visit works in tools/logs/catalog/_work-<PSN>-<time>/ until it ends, and nothing earlier is touched until
 #   then. When it ends, the folder is moved by what the visit was and how it ended:
 #     <PSN>/                       a full visit whose step 1 passed, ending 0, 10 or 11 (an earlier <PSN>/ is then moved
@@ -260,7 +285,8 @@
 #   A folder holds every transcript (NN-step.log) and run_test.sh console (.console), steps.tsv (step, name, status,
 #   run_test.sh exit, seconds, clock, log, start, note; its last row, step "visit" with status "end", carries the
 #   visit's exit code), build.txt (ending visit_exit=<code>), md5.tsv, build-<key>.txt (each binary's build output),
-#   cksums.txt, CANARY, PREMISE-INVALID, NOTES, run.log, and pinned/ (the checkers and tables the visit ran). build.txt's
+#   cksums.txt, fields.tsv (field, step, value, driver paths), CANARY, PREMISE-INVALID, NOTES, run.log, and pinned/ (the
+#   checkers and tables the visit ran). build.txt's
 #   "table flags" line is the expectation table's; its "card flags" line is what the cold identify's SD_SPEC made of
 #   them, and a "card flags after the census" line follows when a census that ended clean says SD_SPEC 0 and so turns
 #   no_cmd6 to 1.
@@ -310,6 +336,10 @@ MD5_TABLE="$TOOLS/catalog_md5_expected.md"
 CENSUS_TIMEOUT="${CATALOG_CENSUS_TIMEOUT:-120}"
 HS_LOAD_TIMEOUT="${CATALOG_HS_LOAD_TIMEOUT:-300}"
 CAPACITY_TIMEOUT="${CATALOG_CAPACITY_TIMEOUT:-600}"
+# The benchmark's: the 300 s run_shipped_programs.sh gives it (its SP_TIMEOUT; test_catalog_pass.sh holds the two equal).
+# Measured sessions are 26 s on a 64 GB card and 60 s on an 8 GB one (tools/logs, 2026-11-04, the program before its
+# raw region and read-back changes: the new build's time is not measured).
+BENCH_TIMEOUT="${CATALOG_BENCH_TIMEOUT:-300}"
 
 DRY_RUN=0; CENSUS_ONLY=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=run; PSN_ARG=""; MD5_OUT=""
 SEAL_MANIFEST=""      # --manifest: the seal the visit downloads from
@@ -346,17 +376,22 @@ done
 # ---------------------------------------------------------------------------------------------
 # The programs of a visit, by key. Source paths are relative to the repo root.
 # ---------------------------------------------------------------------------------------------
-BUILD_KEYS="identify format crc_validation register multiblock raw_sector mount error_injection census hs_load capacity"
+BUILD_KEYS="identify format crc_validation register multiblock raw_sector mount lifecycle speed benchmark benchmark_hs error_injection census hs_load capacity"
 # The md5 table holds every binary but the formatter, whose bench build carries the card's serial number and so differs
-# per card (see format_card_defs): its md5 is the visit's own pre-flight build's.
-TABLE_KEYS="identify crc_validation register multiblock raw_sector mount error_injection census hs_load capacity"
-SUITE_KEYS=" crc_validation register multiblock raw_sector mount error_injection "
-WRITE_KEYS=" format${SUITE_KEYS}hs_load capacity "     # the programs that write to the card
+# per card (see format_card_defs): its md5 is the visit's own pre-flight build's. The high-speed benchmark (benchmark_hs)
+# is the second build of the benchmark's one source file, so it has the same binary path as the default-speed build and
+# no row of its own in that table (rows are named by path): like the formatter, its md5 is the visit's own pre-flight
+# build's (a sealed visit has both rows in the seal, told apart by their -D sets).
+TABLE_KEYS="identify crc_validation register multiblock raw_sector mount lifecycle speed benchmark error_injection census hs_load capacity"
+SUITE_KEYS=" crc_validation register multiblock raw_sector mount lifecycle speed error_injection "
+BENCH_KEYS=" benchmark benchmark_hs "
+WRITE_KEYS=" format${SUITE_KEYS}${BENCH_KEYS}hs_load capacity "     # the programs that write to the card
 
 prog_src() {
     case "$1" in
         identify)  echo "src/UTILS/SD_card_identify.spin2" ;;
         format)    echo "src/UTILS/SD_format_card.spin2" ;;
+        benchmark|benchmark_hs) echo "src/UTILS/SD_performance_benchmark.spin2" ;;
         census)    echo "diagnostic-tests/SD_card_census.spin2" ;;
         hs_load)   echo "diagnostic-tests/SD_hs_load_arm.spin2" ;;
         capacity)  echo "diagnostic-tests/SD_capacity_check.spin2" ;;
@@ -385,6 +420,7 @@ prog_defs() {   # the -D symbols a program needs
     case "$1" in
         census) echo "CENSUS_ONESHOT SD_DBG_HSPEED" ;;
         format) format_card_defs ;;
+        benchmark_hs) echo "HIGH_SPEED" ;;     # the benchmark's own high-speed arm (#ifdef HIGH_SPEED: attemptHighSpeed(), arm=<outcome>)
         *) echo "" ;;
     esac
 }
@@ -394,7 +430,13 @@ prog_bin() {    # tools-relative path of the binary
 }
 
 if [ "$MODE" = list ]; then
-    for k in $BUILD_KEYS; do prog_bin "$k"; done
+    listed=" "
+    for k in $BUILD_KEYS; do
+        b="$(prog_bin "$k")"
+        case "$listed" in *" $b "*) continue ;; esac     # the benchmark's two builds are one file
+        listed="$listed$b "
+        echo "$b"
+    done
     exit 0
 fi
 
@@ -724,7 +766,8 @@ IDENTIFY_TIMEOUT="$(roster_const IDENTIFY_TIMEOUT)"
 [ -n "$REFORMAT_TIMEOUT" ] && [ -n "$IDENTIFY_TIMEOUT" ] || { echo "catalog_pass.sh: cannot read REFORMAT_TIMEOUT / IDENTIFY_TIMEOUT from $ROSTER" >&2; exit $EX_REFUSED; }
 T_CRC="$(roster_timeout crc_validation)"; T_REG="$(roster_timeout register)"; T_MB="$(roster_timeout multiblock)"
 T_RAW="$(roster_timeout raw_sector)"; T_MOUNT="$(roster_timeout mount)"; T_EI="$(roster_timeout error_injection)"
-for t in "$T_CRC" "$T_REG" "$T_MB" "$T_RAW" "$T_MOUNT" "$T_EI"; do
+T_LIFE="$(roster_timeout lifecycle)"; T_SPEED="$(roster_timeout speed)"
+for t in "$T_CRC" "$T_REG" "$T_MB" "$T_RAW" "$T_MOUNT" "$T_EI" "$T_LIFE" "$T_SPEED"; do
     [ -n "$t" ] || { echo "catalog_pass.sh: a suite timeout is missing from the roster in $ROSTER" >&2; exit $EX_REFUSED; }
 done
 
@@ -879,7 +922,7 @@ fi
 load_expect_vars "$EXPECT"
 expect_refusals
 
-SUITE_LIST="3a:crc_validation:$T_CRC 3b:register:$T_REG 3c:multiblock:$T_MB 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT"
+SUITE_LIST="3a:crc_validation:$T_CRC 3b:register:$T_REG 3c:multiblock:$T_MB 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT 3f:lifecycle:$T_LIFE 3g:speed:$T_SPEED"
 
 # plan_cmd <key> <timeout>: the run_test.sh command a step runs: a compile of the program with its -D set, or under
 # --manifest the download of its sealed row (named by the seal, when the manifest can be read).
@@ -940,7 +983,7 @@ print_plan() {
     fi
     if [ "$CENSUS_ONLY" -eq 1 ]; then
         echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz; a timeout is followed by a read-only identify, never by a reformat"
-        echo "    2, 3a-3e, 5, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
+        echo "    2, 3a-3h, 5, 5b, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
         echo "DRY RUN: nothing was executed"
         return
     fi
@@ -950,11 +993,14 @@ print_plan() {
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
         echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate $(plan_cmd "$key" "$tmo")"
     done
+    echo "    3h  benchmark            $gate $(plan_cmd benchmark "$BENCH_TIMEOUT")   default speed (a bare build, 320 MHz); writes one saved-and-restored raw region and PERFTEST.BIN; every row arm=std"
     echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz"
     if [ "$E_NOCMD6" = 1 ]; then
         echo "    5   SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
+        echo "    5b  SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
     else
         echo "    5   high-speed load arm  $gate $(plan_cmd hs_load "$HS_LOAD_TIMEOUT")   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
+        echo "    5b  benchmark-hs         $gate $(plan_cmd benchmark_hs "$BENCH_TIMEOUT")   only if step 4 switched and verified; the benchmark's -D HIGH_SPEED arm (320 MHz); every row arm=hs_ok"
     fi
     echo "    6   error_injection      $gate $(plan_cmd error_injection "$T_EI")$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
     if [ "$E_FAKE" = 1 ]; then
@@ -1107,6 +1153,15 @@ done
 # binaries above, equal to the container's table, show the toolchain here builds the same bytes.
 WANT_format="$(built_md5 format)"
 [ -n "$WANT_format" ] || refuse "the formatter's bench build printed no md5"
+# The high-speed benchmark is the second build of the benchmark's source: the md5 table names binaries by path and holds
+# the default-speed build's row, so this one's expected md5 is the visit's own pre-flight build's (a seal's row, when sealed).
+WANT_benchmark_hs="$(built_md5 benchmark_hs)"
+[ -n "$WANT_benchmark_hs" ] || refuse "the high-speed benchmark's build printed no md5"
+if [ -n "$SEAL_MANIFEST" ]; then
+    printf '%s\t%s\t%s\t%s\n' benchmark_hs "$(sealed_bin benchmark_hs)" "$WANT_benchmark_hs" "the seal's row (-D HIGH_SPEED)" >> "$OUT/md5.tsv"
+else
+    printf '%s\t%s\t%s\t%s\n' benchmark_hs "$(prog_bin benchmark_hs)" "$WANT_benchmark_hs" "this visit's build (-D HIGH_SPEED; the path is the default-speed benchmark's)" >> "$OUT/md5.tsv"
+fi
 if [ -n "$SEAL_MANIFEST" ]; then
     printf '%s\t%s\t%s\t%s\n' format "$(sealed_bin format)" "$WANT_format" "the seal's row for this card ($(format_card_defs))" >> "$OUT/md5.tsv"
     say "  every binary is the seal's ($SEAL_MANIFEST, head ${SEAL_HEAD:0:7}); nothing is compiled; each step's expected md5 is its sealed row's, the formatter's this card's (each step is run_test.sh --download-only with --expect-md5)"
@@ -1163,8 +1218,8 @@ live_pins_unchanged() {   # live_pins_unchanged <id>: 0 when they are; else a CA
 # copied again) and carrying the program's own CLOCK line (every program the visit runs prints one first: the
 # instruments "CLOCK: <Hz>", the suites "CLOCK: clkfreq=<Hz>", the formatter "CLOCK: <Hz>"). A transcript that fails
 # is a harness fault: INFRA, the visit stops before the next write.
-transcript_identity() {   # transcript_identity <id>: reads STEP_LOG
-    local id="$1" sum earlier
+transcript_identity() {   # transcript_identity <id> <program key>: reads STEP_LOG
+    local id="$1" key="${2:-}" sum earlier clockre='CLOCK: *(clkfreq=)?[0-9]' clockwhat="CLOCK: <Hz>"
     [ -n "$STEP_LOG" ] || return 0
     sum="$(cksum < "$STEP_LOG" | tr ' ' '_')"
     earlier="$(awk -v s="$sum" '$2 == s { print $1; exit }' "$OUT/cksums.txt" 2>/dev/null)"
@@ -1174,8 +1229,12 @@ transcript_identity() {   # transcript_identity <id>: reads STEP_LOG
         INFRA=1
         return 0
     fi
-    if ! grep -aqE 'CLOCK: *(clkfreq=)?[0-9]' "$STEP_LOG"; then
-        record_canary "$id" "TRANSCRIPT-IDENTITY: the transcript has no CLOCK line, which every program of the visit prints first: it is not proven to be this program's. The visit stops."
+    # The benchmark prints no CLOCK line (its transcript names the system clock on its CATALOG-CARD line, sysclk=<Hz>).
+    case "$BENCH_KEYS" in
+        *" $key "*) clockre='CATALOG-CARD: .*sysclk=[0-9]'; clockwhat="a CATALOG-CARD line with sysclk=" ;;
+    esac
+    if ! grep -aqE "$clockre" "$STEP_LOG"; then
+        record_canary "$id" "TRANSCRIPT-IDENTITY: the transcript has no CLOCK line ($clockwhat), which every program of the visit prints first: it is not proven to be this program's. The visit stops."
         INFRA=1
     fi
     return 0
@@ -1329,7 +1388,7 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
     add_step_row "$id" "$name" ran "$STEP_EXIT" "$STEP_SECS" "${clock:-n/a}" "${STEP_LOG:+$(basename "$STEP_LOG")}" "$start" \
         "failed=$(fact_of failed "$STEP_FACTS") not_run=$(fact_of not_run "$STEP_FACTS")"
     say "  [step $id] $name: exit $STEP_EXIT in ${STEP_SECS}s, clock ${clock:-n/a}"
-    transcript_identity "$id"
+    transcript_identity "$id" "$key"
     if [ "$id" != 1 ] && [ "$(fact_of psn_invalid "$STEP_FACTS")" = 1 ]; then
         record_canary "$id" "PSN-INVALID: the transcript prints a serial number that is not exactly 8 hex digits. The visit stops before the next write."
         INFRA=1
@@ -1628,10 +1687,61 @@ maybe_reformat() {   # before a writing step: put a clean volume back if a red o
     do_format "rf$REFORMAT_N" "reformat-$1"
 }
 
+# bench_norm <log>: the transcript's lines as catalog_generate.read_lines reads them (the pnut-term-ts timestamp, the CogN
+# prefix and the surrounding blanks removed).
+bench_norm() {
+    sed -E 's/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+\][[:space:]]?//; s/^\.?Cog[0-7][[:space:]]+//; s/^[[:space:]]+//' "$1" 2>/dev/null | tr -d '\r'
+}
+# benchmark_judge <id> <program key> <transcript>: what a benchmark run that ended run_test.sh exit 0 must also show
+# (catalog_generate.py judges no benchmark step; an ERROR: line, which includes a raw region the program could not
+# restore, also leaves the volume unclean: the next writing step reformats): at least one CATALOG-ROW; every row stamped with this build's arm (std for
+# the default-speed build, hs_ok for the -D HIGH_SPEED build: hs_declined and hs_failed are the card's answer, a CANARY,
+# never a high-speed measurement); no "ERROR:" line (a transfer that was not whole) and no CATALOG-ROWS-WITHHELD line;
+# no "TIER SKIPPED:" line; at least one raw_write and one file_write row (the builds here are never -D READ_ONLY); and
+# a CATALOG-CARD line that names the card of the visit (another card's stops the visit). The run is a CANARY, never
+# the seating's end, except the wrong card.
+benchmark_judge() {
+    local id="$1" key="$2" log="$3" want=std rows bad errs seen skipped op n
+    [ -n "$log" ] && [ -f "$log" ] || return 0          # post_step recorded the missing transcript
+    [ "$key" != benchmark_hs ] || want=hs_ok
+    rows="$(bench_norm "$log" | grep -c '^CATALOG-ROW:')"
+    bad="$(bench_norm "$log" | grep '^CATALOG-ROW:' | grep -vc " arm=$want[[:space:]]*\$")"
+    errs="$(bench_norm "$log" | grep -c '^ERROR: ')"
+    seen="$(bench_norm "$log" | sed -n 's/^CATALOG-CARD: .*psn=\$\([0-9A-Fa-f_]*\).*/\1/p' | head -1 | tr -d '_' | tr 'a-f' 'A-F')"
+    if [ -z "$seen" ]; then
+        record_canary "$id" "BENCHMARK: the transcript has no CATALOG-CARD line naming a serial number: no row can be placed on a card"
+    elif [ "$seen" != "$PSN" ]; then
+        record_canary "$id" "CARD-GATE: the benchmark's CATALOG-CARD names serial number '$seen', not \$$PSN. The visit stops."
+        INFRA=1
+        return 0
+    fi
+    [ "${rows:-0}" -gt 0 ] || record_canary "$id" "BENCHMARK: no CATALOG-ROW line: nothing was measured"
+    [ "${bad:-0}" -eq 0 ] || record_canary "$id" "BENCHMARK-ARM: $bad of $rows CATALOG-ROW line(s) are not arm=$want$([ "$want" = hs_ok ] && echo ': the high-speed arm did not negotiate (arm=hs_declined or hs_failed), so those rows are standard-speed measurements')"
+    if [ "${errs:-0}" -ne 0 ]; then
+        record_canary "$id" "BENCHMARK: $errs ERROR: line(s): a transfer that was not whole has no row, or the raw region was not restored; the card is reformatted before the next writing step"
+        NEEDS_REFORMAT=1
+    fi
+    # a tier the program should run and did not (no raw region, PERFTEST.BIN present, a region past the card's end)
+    skipped="$(bench_norm "$log" | grep -c '^TIER SKIPPED: ')"
+    [ "${skipped:-0}" -eq 0 ] || record_canary "$id" "BENCHMARK-TIER: $skipped TIER SKIPPED: line(s): a tier the benchmark should run did not run: $(bench_norm "$log" | grep '^TIER SKIPPED: ' | head -1 | cut -c1-160)"
+    # this runner builds the benchmark without -D READ_ONLY, so the write rows must exist
+    for op in raw_write file_write; do
+        n="$(bench_norm "$log" | grep '^CATALOG-ROW:' | grep -c " op=$op ")"
+        [ "${n:-0}" -gt 0 ] || record_canary "$id" "BENCHMARK-TIER: no op=$op CATALOG-ROW line: the write tier did not produce a figure"
+    done
+    if bench_norm "$log" | grep -q '^CATALOG-ROWS-WITHHELD'; then
+        record_canary "$id" "BENCHMARK: the benchmark withheld its rows (CATALOG-ROWS-WITHHELD): the card could not be identified"
+    fi
+    if bench_norm "$log" | grep -q 'NO FAT32 VOLUME'; then
+        record_canary "$id" "BENCHMARK: no FAT32 volume after the format: the file-level rows were skipped"
+    fi
+    return 0
+}
+
 # writing_step <id> <name> <program key> <timeout> <suite 0|1>: a reformat when one is due, the write gate, then the
 # step. 1 when the step did not run (it is recorded as skipped).
 writing_step() {
-    local id="$1" name="$2" key="$3" tmo="$4" suite="$5"
+    local id="$1" name="$2" key="$3" tmo="$4" suite="$5" own_log own_exit
     if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "$WEDGED_WHY" 1; return 1; fi
     if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "$BLOCKED_WHY" 1; return 1; fi
     maybe_reformat "before-$name"
@@ -1644,14 +1754,153 @@ writing_step() {
         return 1
     fi
     run_step "$id" "$name" "$key" "$tmo"
+    own_log="$STEP_LOG"; own_exit="$STEP_EXIT"      # post_step's recovery identify replaces both
     post_step "$id" 1 1 "$suite" 0
+    case "$BENCH_KEYS" in
+        *" $key "*) [ "$own_exit" -ne "$RV_EXIT_PASS" ] || [ "$INFRA" -ne 0 ] || benchmark_judge "$id" "$key" "$own_log" ;;
+    esac
     stop_if_infra
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# The driver paths each recorded field depends on (DRIVER PATHS OF EACH FIELD, above). THE ONE OWNER of the mapping:
+# driver_group() names the PUB/PRI methods of src/micro_sd_fat32_fs.spin2 that make one path; field_table() says which
+# paths each recorded field takes. A field's label is the union of its paths, each method once. Derived from the
+# calls each step's program makes (the suites' and programs' own `sd.` calls, and the driver paths those calls reach), and
+# kept conservative: where a step may reach a method, it is listed. A method added to the driver that a step reaches
+# belongs in its group when it is added.
+# ---------------------------------------------------------------------------------------------
+driver_group() {
+    case "$1" in
+        # start(), stop(), the worker, its locks and the version reports (the lifecycle suite; every program starts a worker)
+        START) echo "start stop null driverVersion driverVersionString compiledFeatures onWorker aliveHeld driverReady postRequest appendSelf awaitAnswer waitAttention answer orphanCheck orphanBody returnPair reclaimDeadSession finishStopped anyCogFree stackFree workerMayLeave workerRelease workerFinish fs_worker pinGeometryBad pinsDifferFromRunning releaseStoppedCogs releaseCog checkStackGuard reportStackDepth workerStackState workerStackEndMark workerQueue" ;;
+        # card initialisation: the CMD0..CMD58 sequence, the probes, the pins and the SPI byte primitives
+        INIT) echo "initCardOnly do_init_card_only initCard initSPIPins configureEvent applySPISpeed initReplyByte getInitCmdReplies getLastInitProbe cmd cmdWithCRC send_command readR3R7 noteR1 noteOutOfStep noteDoubt cardFault judgePreselect probeCmd13 probeCmd23 probeCommandCrc probeDataCrc cmdCrcControlAccepted enableCrcByDefault probeSpiCeiling do_release_card do_set_cmd_crc setCommandCRCChecking commandCRCChecking cardWarnings cardCapabilities cardSizeSectors do_get_card_size parseCardSectors parseTransSpeed parseMfrId parseTimeouts identifyCard fetchCSD fetchCID sp_transfer sp_transfer_8 sp_read_ff sp_poll_ff noteByteStall getCmd23Supported" ;;
+        # the recovery ladder and the record of it
+        LADDER) echo "initLadder ladderClearRecord ladderBegin ladderEnd ladderElapsedMs ladderOverBudget ladderRung ladderCmd0 ladderBusyBeforeCmd0 ladderWatch ladderBusyWait ladderStopToken ladderStop ladderBlock ladderSingleClocks ladderProof recoverToIdle recoverCard getCardRecovery reinitForResend getWriteRecovery" ;;
+        # the card's registers and the reads that fetch them
+        REGS) echo "readCIDRaw readCSDRaw readSCRRaw readSDStatusRaw getOCR readVBRRaw do_read_cid do_read_csd do_read_scr do_read_sd_status fetchDataRegister fetchDataRegisterOnce checkRegisterCRC fetchSCR fetchSDStatus fetchAppRegister sendAppCmdPrefix" ;;
+        # the raw sector path: single and multi-block reads and writes, the data token and response, busy wait, CMD12, status checks
+        RAWIO) echo "readSectorRaw writeSectorRaw readSectorsRaw writeSectorsRaw lastRawSectorCount readSector readSectors readSectorSlow writeSector writeSectors storeSector waitDataToken waitDataResponse waitBusyComplete wtFinish sendStopTransmission stopWriteAfterError sp_transfer_32 cmd18FailStatus cmd25FailStatus lastBlockOutOfRange lastWriteBlockOutOfRange setPostLoopFail checkCardStatus noteStatusCheck sendCmd13Transaction noteCmd18CrcMismatch invalidateCacheRange probeInvalidateRange" ;;
+        # CRC-7 and CRC-16 on commands, data and registers, the counters and the validation switch
+        CRC) echo "setCRCValidation calcDataCRC calcCRC16 calcCommandCRC debugCalcCRC16 debugCalcCommandCRC getLastReceivedCRC getLastCalculatedCRC getLastSentCRC getCRCMatchCount getCRCMismatchCount getCRCRetryCount getWriteCRCRetryCount getCommandCRCProbe setCommandCRCChecking commandCRCChecking probeCommandCrc probeDataCrc enableCrcByDefault checkRegisterCRC setTestForceProbeCrcMismatch setTestForceCmdCrcR1" ;;
+        # the SPI clock: half-period, sampling and alignment rules, the ceiling, the clock-change follow
+        SPEED) echo "setSPISpeed getSPIFrequency getCardMaxSpeed clampUserSpeed applySPISpeed setOptimalSpeed parseTransSpeed isHighSpeedActive effectiveAlignDelay effectiveTxAlignDelay debugGetCurrentHp debugGetTxAlignDelay debugGetEffectiveTxAlignDelay debugGetEffectiveAlignDelay debugSetTxPadRuleEnabled debugSetOverspeedAllowed probeSpiCeiling spiFollowClock debugOnClockChange initSPIPins configureEvent" ;;
+        # CMD6 negotiation: query, switch, verify read, and the policy
+        HS) echo "attemptHighSpeed do_attempt_high_speed probeHighSpeed applyHighSpeed applyDefaultSpeedMode reselectHighSpeed issueCMD6 checkCMD6Support checkHighSpeedCapability do_check_hs_capability readSwitchStatusRaw setHighSpeedNegotiation highSpeedNegotiation setTestForceHighSpeedMismatch" ;;
+        # the volume: mount, unmount, the volume flags and FSInfo, and the file path a benchmark or a suite takes
+        VOLUME) echo "mount unmount do_mount do_unmount clearVolumeGeometry bpbRefusals volumeFlagsAtMount markVolumeDirty finishVolumeFlags writeVolumeFlags volumeFlagCell updateFSInfo openFileRead openFileWrite createFileNew closeFileHandle readHandle writeHandle syncHandle deleteFile do_open_read do_open_write do_create do_close_h do_read_h do_write_h do_sync_h do_delete flushHandleBuffer writeAdvanceCluster allocateCluster freeClusterChain readFat commitFatSector chainNext validateChain searchDirectory searchDirectoryFor prepareNewEntry prepareEntrySlot growDirectory freeSpace do_freespace volumeLabel findVolumeLabel clearCluster readNextSector allocateHandle freeHandle validateHandle handleToken" ;;
+        # the boot sector, partition and FSInfo readers a mount takes its geometry from
+        MOUNTPARSE) echo "partType partLbaSize partLbaStart vbrBytesPerSec vbrSecPerClus vbrReservedSec vbrNumFats vbrSecPerFat32 vbrTotalSec32 vbrRootCluster vbrFsInfoSec vbrBackBootSec vbrExtFlags vbrFsVersion vbrRootEntCnt vbrTotalSec16 vbrSecPerFat16 vbrBootSig vbrExtBootSig vbrVolLabelAddr fsiLeadSig fsiStructSig fsiTrailSig fsiFreeClusters fsiNextFreeHint fsiSetFreeClusters fsiSetNextFreeHint dataClusterCount fatClusterCapacity sectorsPerCluster clusterBytes sec2clus clus2sec" ;;
+        # the rest of the file system a mount or fault-injection suite exercises: seeks, directories, rename, sync, the idle flush
+        FSOPS) echo "seekHandle do_seek_h tellHandle eofHandle fileSizeHandle sync syncAllHandles syncDirCache do_sync do_sync_h do_sync_all do_idle_flush idleDuties openDirectory readDirectoryHandle closeDirectoryHandle readDirectory newDirectory changeDirectory rename moveFile do_open_dir do_read_dir_h do_close_dir_h do_readdir do_newdir do_newfile do_chdir do_rename do_movefile do_close do_close_h releaseEmptyReservation releaseUnnamedChain abandonPendingEntry entryMatches to83 finalComponent findEntryForModify findRootFreeSlot checkDirGrowth dropAddedCluster linkAddedCluster freeSpaceExact setHandleError setHandleRefusal handleError isHandleError lastFlushError clearFlushError publishToReaders recordFlushError" ;;
+        # the status and error surface a failure reaches the caller by
+        STATUS) echo "ERROR set_error wedgedStatus mayTalkToCard noteIoFailure getLastReplyFault getCmdLastR1 getWriteDiag getWriteBusyExpired getLastCMD12R1 getLastCMD12Result getLastCMD18FailPath getLastCMD18SectorsRead getLastCMD25FailPath getLastCMD25Stop getLastCMD25StopCase getLastCMD25SectorsWritten getLastCMD25DataResponse" ;;
+        # the fault-injection hooks, and what reads their effect back
+        HOOKS) echo "setTestForceReadError setTestForceWriteError getTestErrorCount setTestFailSector setTestFailWriteAfter getTestWriteCallCount setTestFailReadAfter getTestReadCallCount setTestMaxClusters setTestForceStreamerStall setTestForceShortClock setTestForceBusyTimeout setTestForceNoAnswer setTestForceR1 setTestForceCardUnknown setTestForceR1Lead setTestForcePreselect setTestForceDataResponse setTestForceDataResponseAfter debugForceCMD13Response clearTestErrors setTestInvalidateCaches testFailArmedFor quietTestHooks wakeTestHooks setTestForceRxExpiry setTestForceCmd23Demotion setTestForceWriteStopReply setTestCmd25StopVariant getTestStopReport setTestForceCtrlR1 setTestForceRegisterR1 setTestForceRegisterCrcError setTestForceRegisterCrcValue getTestCardRecovery setTestForceSpiCeilingFail setTestForceHighSpeedMismatch debugGetWriteRefusedCount" ;;
+        *) echo "" ;;
+    esac
+}
+# field_table: one line per driver-dependent field: <field>|<step id>|<paths>. A card's own facts are not in it.
+field_table() {
+    cat <<'EOF'
+recovery_rung.cold|1|START INIT LADDER REGS RAWIO
+recovery_rung.closing|7|START INIT LADDER REGS RAWIO
+canary.crc_validation|3a|START INIT REGS RAWIO CRC HOOKS STATUS
+canary.register|3b|START INIT REGS CRC HOOKS STATUS
+canary.multiblock|3c|START INIT LADDER RAWIO CRC SPEED HOOKS STATUS
+canary.raw_sector|3d|START INIT LADDER RAWIO CRC SPEED HOOKS STATUS
+canary.mount|3e|START INIT LADDER REGS RAWIO CRC VOLUME MOUNTPARSE FSOPS HOOKS STATUS
+lifecycle.outcome|3f|START INIT LADDER REGS RAWIO CRC HOOKS STATUS
+speed.outcome|3g|START INIT REGS RAWIO CRC SPEED HS HOOKS STATUS
+benchmark.figures|3h|START INIT REGS RAWIO CRC SPEED VOLUME MOUNTPARSE FSOPS STATUS
+hs.class|4|START INIT LADDER REGS RAWIO CRC SPEED HS STATUS
+hs.load_arm|5|START INIT REGS RAWIO CRC SPEED HS VOLUME MOUNTPARSE FSOPS STATUS
+benchmark_hs.figures|5b|START INIT REGS RAWIO CRC SPEED HS VOLUME MOUNTPARSE FSOPS STATUS
+error_injection.outcome|6|START INIT LADDER REGS RAWIO CRC VOLUME MOUNTPARSE FSOPS HOOKS STATUS
+capacity.outcome|6b|START INIT REGS RAWIO CRC STATUS
+EOF
+}
+# step_paths <step id>: the paths of the field recorded at that step (a CANARY names a step, and takes its field's paths);
+# gate identifies (pre-<step>, R<n>) take the identify's, and step 0 (the runner's own pins and overrides) takes none.
+step_paths() {
+    local line
+    case "$1" in
+        0) echo ""; return 0 ;;
+        pre-*|R[0-9]*) echo "START INIT LADDER REGS RAWIO"; return 0 ;;
+        2|rf*|2-*) echo "START INIT RAWIO CRC VOLUME MOUNTPARSE STATUS"; return 0 ;;     # the formatter's own driver calls
+    esac
+    line="$(field_table | awk -F'|' -v s="$1" '$2 == s { print $3; exit }')"
+    echo "$line"
+}
+# labelled_methods <paths>: the methods of those paths, each once, in first-seen order
+labelled_methods() {
+    local g m seen=" " out=""
+    for g in $1; do
+        for m in $(driver_group "$g"); do
+            case "$seen" in *" $m "*) continue ;; esac
+            seen="$seen$m "
+            out="$out${out:+,}$m"
+        done
+    done
+    echo "$out"
+}
+step_value() {   # step_value <id>: what steps.tsv says the step did: status, run_test.sh exit and the note
+    awk -F'\t' -v s="$1" '$1 == s { v = $3 " exit=" ($4 == "" ? "-" : $4) ($9 == "" ? "" : " " $9) } END { print (v == "" ? "not reached" : v) }' "$OUT/steps.tsv" 2>/dev/null
+}
+step_logfile() {   # step_logfile <id>: the folder's transcript of the step, empty when it has none
+    local name
+    name="$(awk -F'\t' -v s="$1" '$1 == s && $7 != "" { n = $7 } END { print n }' "$OUT/steps.tsv" 2>/dev/null)"
+    [ -n "$name" ] && [ -f "$OUT/$name" ] && echo "$OUT/$name"
+}
+benchmark_figures() {   # benchmark_figures <log>: rows=<n> arms=<set> and op:bytes:kbps for every CATALOG-ROW
+    bench_norm "$1" | awk '
+        /^CATALOG-ROW:/ {
+            n++; op = ""; by = ""; kb = ""; arm = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^op=/) op = substr($i, 4)
+                if ($i ~ /^bytes=/) by = substr($i, 7)
+                if ($i ~ /^kbps=/) kb = substr($i, 6)
+                if ($i ~ /^arm=/) arm = substr($i, 5)
+            }
+            figs = figs (figs == "" ? "" : ",") op ":" by ":" kb
+            if (index(" " arms " ", " " arm " ") == 0) arms = arms (arms == "" ? "" : "+") arm
+        }
+        END { printf "rows=%d arms=%s %s", n, (arms == "" ? "none" : arms), figs }'
+}
+# emit_field_labels: fields.tsv beside the visit's other records: each driver-dependent field the seating recorded, its
+# value, and the driver methods it depends on. Best effort: a failure here never changes how the visit ends.
+emit_field_labels() {
+    local f step paths value log out="$OUT/fields.tsv" cs
+    [ -f "$OUT/steps.tsv" ] || return 0
+    printf 'field\tstep\tvalue\tdriver_paths\n' > "$out" || return 0
+    printf 'card.identity (CID CSD SCR OCR SD-Status capacity counterfeit)\t1\tsee the step 1 and step 4 transcripts\t-\n' >> "$out"
+    field_table | while IFS='|' read -r f step paths; do
+        value="$(step_value "$step")"
+        log="$(step_logfile "$step")"
+        case "$f" in
+            recovery_rung.*) [ -z "$log" ] || value="$value; $(bench_norm "$log" | sed -n 's/^.*\(recovery: state.*\)$/\1/p' | head -1)" ;;
+            benchmark*.figures) [ -z "$log" ] || value="$value; $(benchmark_figures "$log")" ;;
+            hs.class) value="$value; hs_verified=${HS_VERIFIED:-0}" ;;
+        esac
+        printf '%s\t%s\t%s\t%s\n' "$f" "$step" "$value" "$(labelled_methods "$paths")" >> "$out"
+    done
+    # a CANARY names the step it was found at: it takes that step's driver paths
+    if [ -s "$OUT/CANARY" ]; then
+        sed -n 's/^CANARY: [^ ]* step \([^:]*\):.*$/\1/p' "$OUT/CANARY" | sort -u | while IFS= read -r cs; do
+            printf 'canary@%s\t%s\t%s CANARY line(s)\t%s\n' "$cs" "$cs" "$(grep -c "^CANARY: [^ ]* step $cs:" "$OUT/CANARY")" \
+                "$(labelled_methods "$(step_paths "$cs")")" >> "$out"
+        done
+    fi
     return 0
 }
 
 finish() {   # finish <exit code> <message>: the visit's end is recorded and its folder moved to where its end belongs
     local code="$1"
     say "$2"
+    # the driver paths of every field the visit recorded (a visit that ended before step 1 passed recorded none)
+    [ "$VISIT_KIND" = refused ] || emit_field_labels 2>/dev/null || true
     say "visit time $(( $(date +%s) - VISIT_START )) s; CANARY lines: $(count_lines '^CANARY:' "$OUT/CANARY"); PREMISE-INVALID: $(count_lines '^PREMISE-INVALID:' "$OUT/PREMISE-INVALID")"
     # the folder is placed first, so that the exit the records name is the one the script exits with
     if ! place_folder "$code"; then
@@ -1684,7 +1933,7 @@ post_step 1 0 0 0 0
 stop_if_infra
 step1_skips() {   # step1_skips <why>: every later step is recorded as not run
     local s
-    for s in 2 3a 3b 3c 3d 3e 4 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "$1"; done
+    for s in 2 3a 3b 3c 3d 3e 3f 3g 3h 4 5 5b 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "$1"; done
 }
 cold_psn="$(fact_of psn "$STEP_FACTS")"
 # READ-FAILED at step 1: an identify that answers (run_test.sh exit 0, answers=1) but one of whose reads failed (an
@@ -1775,7 +2024,7 @@ if [ "$CENSUS_ONLY" -eq 1 ]; then
     census_clean=0; census_ended_clean && census_clean=1; census_why="$CENSUS_WHY"
     post_step 4 0 1 0 0              # a hang runs the read-only identify; recover_after_timeout writes nothing here
     stop_if_infra
-    for s in 2 3a 3b 3c 3d 3e 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
+    for s in 2 3a 3b 3c 3d 3e 3f 3g 3h 5 5b 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
     if [ "$WEDGED" -eq 1 ]; then
         case "$WEDGED_WHY" in
             *READ-FAILED*) finish $EX_WEDGED "STOPPED: the census hung, and $WEDGED_WHY; nothing was written to the card" ;;
@@ -1802,11 +2051,14 @@ if [ "$FORMAT_OK" -ne 1 ]; then
     fi
 fi
 
-# --- step 3: the default-speed canary suites ----------------------------------------------
+# --- step 3: the default-speed canary suites (3a-3e), lifecycle and speed (3f, 3g), the benchmark (3h) -------------------
+# A red or hung suite or benchmark ends its step: it is recorded, the next writing step reformats, and the seating goes on.
 for s in $SUITE_LIST; do
     id="${s%%:*}"; rest="${s#*:}"; key="${rest%%:*}"; tmo="${rest#*:}"
     writing_step "$id" "$key" "$key" "$tmo" 1 || true
 done
+# the benchmark saves and restores the raw region it writes and deletes its file: no reformat follows unless it says it failed
+writing_step 3h benchmark benchmark "$BENCH_TIMEOUT" 0 || true
 
 # --- step 4: census (read-only, needs no clean volume) ------------------------------------
 HS_VERIFIED=0; CENSUS_SPEC=""; CENSUS_CLEAN=0; census_why=""
@@ -1845,6 +2097,19 @@ elif [ "$HS_VERIFIED" -ne 1 ]; then
     skip_step 5 hs_load "step 4 did not end clean ($census_why), so whether it switched and verified high speed is not known" 1
 elif writing_step 5 hs_load hs_load "$HS_LOAD_TIMEOUT" 0; then
     NEEDS_REFORMAT=1                # the arm leaves the volume marked in use: a reformat always follows
+fi
+
+# --- step 5b: the benchmark at high speed, on the cards that switched and verified (step 5's conditions) ------------------
+if [ "$WEDGED" -eq 1 ]; then
+    skip_step 5b benchmark-hs "$WEDGED_WHY" 1
+elif [ "$E_NOCMD6" = 1 ]; then
+    skip_step 5b benchmark-hs "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked" 0
+elif [ "$HS_VERIFIED" -ne 1 ] && [ "$CENSUS_CLEAN" -eq 1 ]; then
+    skip_step 5b benchmark-hs "step 4 did not switch and verify high speed" 0
+elif [ "$HS_VERIFIED" -ne 1 ]; then
+    skip_step 5b benchmark-hs "step 4 did not end clean ($census_why), so whether it switched and verified high speed is not known" 1
+else
+    writing_step 5b benchmark-hs benchmark_hs "$BENCH_TIMEOUT" 0 || true
 fi
 
 # --- step 6: error_injection --------------------------------------------------------------

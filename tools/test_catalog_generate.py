@@ -3126,14 +3126,48 @@ class PerformanceFigures(unittest.TestCase):
         self.assertEqual(open(doc, encoding="utf-8").read(), before)
 
     def test_a_transcript_that_reports_a_fault_is_refused_whatever_rows_follow(self):
-        for marker in ("  ERROR: bulk write failed, status -7 (wrote 3 of 64)", "  VERIFY MISMATCH: offset 4 expected $12 got $34",
-                       "  VERIFY: read-back FAILED at sector +3", "  >>> CONFIRMED WRITE CORRUPTION: 9 byte(s) still wrong at 25 MHz <<<",
-                       "  speed dropped from 25 MHz", "STACK GUARD VIOLATION: cog 2", "HANG SIGNATURE: B suite-silent",
+        # the speed-dropped line is the one the benchmark prints, read out of its source so that a change of wording is caught
+        with open(os.path.join(ROOT, "src", "UTILS", "SD_performance_benchmark.spin2"), encoding="utf-8") as handle:
+            dropped = re.search(r'debug\("  (NOTE: speed was dropped[^"]*)"\)', handle.read())
+        self.assertIsNotNone(dropped, "the benchmark no longer prints its speed-was-dropped NOTE")
+        # the benchmark's own shapes: every failure line begins ERROR:, and the markers that follow it are the generator's
+        # other refusals, which must also refuse a line that does not begin that way
+        for marker in ("ERROR: raw write moved 1536 of 32768 bytes (status -7)", "ERROR: VERIFY MISMATCH: offset 4 expected $12 got $34",
+                       "ERROR: VERIFY read-back FAILED at sector +3 (status -7)",
+                       "ERROR: CONFIRMED WRITE CORRUPTION: 9 byte(s) still wrong at 25000 kHz",
+                       "VERIFY MISMATCH: offset 4 expected $12 got $34", "VERIFY read-back FAILED at sector +3",
+                       "CONFIRMED WRITE CORRUPTION: 9 byte(s) still wrong at 25000 kHz",
+                       "  " + dropped.group(1),
+                       "ERROR: VERIFY second read-back ALSO failed, cannot attribute (status -7)",
+                       "VERIFY second read-back ALSO failed, cannot attribute",
+                       "ERROR: HIGH-SPEED NEGOTIATION FAILED, not a decline (status -7)",
+                       "STACK GUARD VIOLATION: cog 2", "HANG SIGNATURE: B suite-silent",
                        "[SYSTEM] Timeout expired", "[SYSTEM] run_test.sh SILENCE STOP: silent=61s limit=60s"):
             rc, out, _ = self.run_cli(self.write("m.log", bench_text(FIGS_300, extra=[marker])))
             self.assertEqual(rc, 2, marker)
             self.assertIn("reports a fault", out, marker)
             self.assertFalse(os.path.exists(self.out), marker)
+
+    def test_error_text_inside_a_line_the_card_supplied_is_not_a_failure_line(self):
+        # a volume label is the card's own text: ERROR: inside it is not the benchmark reporting a failure
+        for line in ("  Volume: ERROR: DISK", "  Volume: MY ERROR:LABEL"):
+            rc, out, err = self.run_cli(self.write("l.log", bench_text(FIGS_300, extra=[line])))
+            self.assertEqual(rc, 0, (line, out + err))
+        # the same text at the start of a line is a failure line, however the terminal prefixed it
+        rc, out, _ = self.run_cli(self.write("l2.log", bench_text(FIGS_300, extra=["ERROR: DISK"])))
+        self.assertEqual(rc, 2)
+        self.assertIn("reports a fault", out)
+
+    def test_every_refusal_marker_the_benchmark_prints_is_in_its_source(self):
+        with open(os.path.join(ROOT, "src", "UTILS", "SD_performance_benchmark.spin2"), encoding="utf-8") as handle:
+            source = handle.read()
+        # the framework's and run_test.sh's markers are not the benchmark's to print
+        printed_by_benchmark = [m for m in CG._FIGURE_REFUSALS
+                                if m in ("ERROR:", "VERIFY MISMATCH", "read-back FAILED", "read-back ALSO failed",
+                                         "CONFIRMED WRITE CORRUPTION", "speed was dropped")]
+        self.assertEqual(len(printed_by_benchmark), 6)
+        for marker in printed_by_benchmark:
+            self.assertIn(marker, source, marker)
 
     def test_crc_trouble_in_a_published_column_is_refused_and_crc_val_0_is_marked_na(self):
         for kw in (dict(retries=1), dict(mismatch=2)):
@@ -3409,6 +3443,21 @@ class PerformanceFigures(unittest.TestCase):
             self.assertEqual(rc, 2, (what, out))
             self.assertIn(phrase, out, what)
             self.assertIn("exactly -D SD_TEST_CLK_300", out, what)
+
+    def test_a_bare_build_is_the_320_mhz_default_and_only_that(self):
+        # the benchmark built with no clock symbol runs at 320 MHz: that transcript is a published build
+        rc, out, err = self.run_cli(self.write("b320.log", bench_text(FIGS_300, sysclk=320000000, build=build_stamp(320000000))))
+        self.assertEqual(rc, 0, out + err)
+        # a bare build at any other clock is not the build its figure names
+        for hz in (250000000, 300000000):
+            rc, out, _ = self.run_cli(self.write("bx.log", bench_text(FIGS_300, sysclk=hz, build=build_stamp(hz))))
+            self.assertEqual(rc, 2, hz)
+            self.assertIn("no -D symbol", out, hz)
+            self.assertIn("exactly -D SD_TEST_CLK_%d" % (hz // 1_000_000), out, hz)
+        # a bare build whose recorded clock differs from the card line's is still the clock mismatch
+        rc, out, _ = self.run_cli(self.write("bm.log", bench_text(FIGS_300, sysclk=320000000, build=build_stamp(300000000))))
+        self.assertEqual(rc, 2)
+        self.assertIn("asked for 300000000 Hz", out)
 
     def test_a_raw_write_row_needs_its_own_verify_line(self):
         rc, out, _ = self.run_cli(self.write("x.log", bench_text(FIGS_300, verify=False)))

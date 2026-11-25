@@ -35,9 +35,11 @@
 # INPUT PATH (rxline, the prompt wait) IS NOT EXERCISED: no line is typed. It is also not shown that the headless
 # capture records the shell's raw serial text; the first bench run settles that.
 #
-# THE CARD IS WRITTEN. The examples create and delete files, and the benchmark writes raw sectors from sector
-# 200,000 up (inside the data area of a large card: whatever is stored there is overwritten) and a file
-# PERFTEST.BIN, so a bench run requires --card-is-scratch. The directory-walk example
+# THE CARD IS WRITTEN. The examples create and delete files, and the benchmark writes one 64-sector raw region
+# (the lowest run of clusters free in every FAT copy of the mounted volume; its content is saved first and
+# written back and read back afterward) and a file PERFTEST.BIN (never over a file of that name that already
+# exists). Without a mounted volume it writes nothing, and nothing under -D READ_ONLY. A bench run requires
+# --card-is-scratch. The directory-walk example
 # deletes the leftovers of an earlier run, so it can run again on the same card.
 #
 # PROVING THE JUDGE. --self-test runs every fixture in fixtures/shipped/ (*.expect: program, log, verdict, and an
@@ -880,7 +882,7 @@ esac
 
 # A bench run: the card is written.
 if [[ "$SCRATCH_OK" != true ]]; then
-    echo "Error: a bench run writes the card (the examples make and delete files, the benchmark writes raw sectors from 200,000 up);" >&2
+    echo "Error: a bench run writes the card (the examples make and delete files, the benchmark writes a 64-sector raw region of free clusters, which it saves and restores, and PERFTEST.BIN);" >&2
     echo "       pass --card-is-scratch to say the card in the socket may be written." >&2
     exit 2
 fi
