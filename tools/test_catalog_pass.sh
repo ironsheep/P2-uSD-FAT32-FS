@@ -67,12 +67,17 @@ P="$W/proj"
 T="$P/tools"
 STUB="$W/stub"
 mkdir -p "$T" "$P/.claude" "$P/DOCs/cards" "$W/bin" "$STUB/q" "$STUB/default" "$STUB/fixtures"
-for f in catalog_pass.sh catalog_generate.py card_gate.py catalog_expect.json lib_verdict.sh lib_scope.sh lib_seal.sh run_regression.sh sheet_md5_table.sh; do
+for f in catalog_pass.sh catalog_generate.py catalog_labels.py card_gate.py catalog_expect.json lib_verdict.sh lib_scope.sh lib_seal.sh run_regression.sh sheet_md5_table.sh; do
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "cannot copy $f"; exit 1; }
 done
-# the card gate reads the never-format table from the project's own tree
-mkdir -p "$P/src/regression-tests"
-cp "$REAL_ROOT/src/regression-tests/isp_rt_cards.spin2" "$P/src/regression-tests/isp_rt_cards.spin2" || { echo "cannot copy isp_rt_cards.spin2"; exit 1; }
+# the real sources: the card gate reads the never-format table from the project's own tree, and catalog_labels.py derives
+# every field's driver methods from the driver and the programs' own sources (the programs below are only placeholders
+# where the tree has none)
+mkdir -p "$P/src" "$P/diagnostic-tests"
+cp -R "$REAL_ROOT/src/." "$P/src/" || { echo "cannot copy src"; exit 1; }
+cp -R "$REAL_ROOT/diagnostic-tests/." "$P/diagnostic-tests/" || { echo "cannot copy diagnostic-tests"; exit 1; }
+find "$P/src" "$P/diagnostic-tests" \( -name '*.bin' -o -name '*.lst' \) -delete
+[ -f "$P/src/regression-tests/isp_rt_cards.spin2" ] || { echo "cannot find isp_rt_cards.spin2"; exit 1; }
 # the never-format marker files are fixture copies made here, never the tree's: generate --write rewrites those, and a
 # self-test must not change its answer when it does. They hold a card row and no marker, as the tree's do.
 printf '# Card state (fixture)\n\n| Card | PSN | HS |\n|---|---|---|\n| Gigastone "Camera Plus" 64GB SDXC | `$0000_0F14` | **yes** |\n' \
@@ -92,7 +97,7 @@ for k in src/UTILS/SD_card_identify src/UTILS/SD_format_card src/regression-test
          diagnostic-tests/SD_capacity_check src/regression-tests/SD_RT_lifecycle_tests src/regression-tests/SD_RT_speed_tests \
          src/UTILS/SD_performance_benchmark; do
     mkdir -p "$P/$(dirname "$k")"
-    echo "' placeholder for $k" > "$P/$k.spin2"
+    [ -f "$P/$k.spin2" ] || echo "' placeholder for $k" > "$P/$k.spin2"
 done
 
 # No compile_one.sh is made: the runner must not call it (it needs bash 4). A call would fail the build and every case.
@@ -404,17 +409,20 @@ for fx in census_yes census_decline load_ok cap_ok; do
     sed 's/instrument ok/instrument BROKEN: the clock/' "$STUB/fixtures/$fx.log" > "$STUB/fixtures/${fx}_broken.log"
 done
 
-# mkbench <8 hex digit PSN> <arm> <out>: a benchmark transcript in the form SD_performance_benchmark prints (no CLOCK line;
-# the system clock is on its CATALOG-CARD line), with four rows each stamped arm=<arm>
+# mkbench <8 hex digit PSN> <arm> <out>: a benchmark transcript in the form SD_performance_benchmark prints (its CLOCK line
+# first, in the suites' form, then its CATALOG-CARD line with sysclk=), with four rows each stamped arm=<arm> and the SPI
+# clock that arm means (hs_ok: 50 MHz, every other arm a standard-speed clock)
 mkbench() {
-    local ts="[2026-11-20T10:00:00.000] Cog0  "
+    local ts="[2026-11-20T10:00:00.000] Cog0  " hz=25000000
+    [ "$2" != hs_ok ] || hz=50000000
     {
+        echo "${ts}* CLOCK: clkfreq=320000000 RT_CLKFREQ=320000000"
         echo "${ts}  SD Card Performance Benchmark v2.0"
         echo "${ts}CATALOG-CARD: tool=performance_benchmark drv=1.8.0 mid=\$12 pnm=ASTC prv=2.0 psn=\$$1 mdt=2023/6 sysclk=320000000 spi_hz=22857143"
-        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_read bytes=512 avg_us=702 min_us=647 max_us=1197 kbps=729 pct_bus=23 limiter=CARD-bound spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
-        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_write bytes=512 avg_us=1529 min_us=1178 max_us=4387 kbps=334 pct_bus=10 limiter=CARD-bound spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
-        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_write bytes=4096 avg_us=3227 min_us=2836 max_us=5637 kbps=1269 pct_bus=40 limiter=mixed spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
-        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_read bytes=4096 avg_us=2438 min_us=2390 max_us=2875 kbps=1680 pct_bus=53 limiter=mixed spi_hz=25000000 crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_read bytes=512 avg_us=702 min_us=647 max_us=1197 kbps=729 pct_bus=23 limiter=CARD-bound spi_hz=$hz crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=raw_write bytes=512 avg_us=1529 min_us=1178 max_us=4387 kbps=334 pct_bus=10 limiter=CARD-bound spi_hz=$hz crc_val=1 crc_retries=0 crc_mismatch=0 moved=512 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_write bytes=4096 avg_us=3227 min_us=2836 max_us=5637 kbps=1269 pct_bus=40 limiter=mixed spi_hz=$hz crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
+        echo "${ts}CATALOG-ROW: instr=throughput run=1 op=file_read bytes=4096 avg_us=2438 min_us=2390 max_us=2875 kbps=1680 pct_bus=53 limiter=mixed spi_hz=$hz crc_val=1 crc_retries=0 crc_mismatch=0 moved=4096 arm=$2"
         echo "${ts}  Benchmark Complete"
     } > "$STUB/fixtures/$3"
 }
@@ -428,8 +436,27 @@ mkbench 000001C7 std bench_other.log
 mkbench 00000F14 hs_ok bench_std_wrongarm.log             # a default-speed run whose rows say hs_ok
 { cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0  ERROR: file_write moved 2048 of 4096 (status -4)"; } > "$STUB/fixtures/bench_error.log"
 grep -av 'CATALOG-ROW' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_norows.log"
+# a transcript with its rows and no CATALOG-CARD line (the judge's own check: a run that exited 0 and never named the card)
 grep -av 'CATALOG-CARD' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_nocard.log"
-sed 's/sysclk=320000000//' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_noclock.log"
+# no clock line anywhere: not the benchmark's transcript as far as the runner can prove (its CLOCK line comes first)
+grep -av 'CLOCK:' "$STUB/fixtures/bench_std.log" | sed 's/sysclk=320000000//' > "$STUB/fixtures/bench_noclock.log"
+# a benchmark that printed its CLOCK line and its banner and then hung in mount or init: no CATALOG-CARD line, no rows
+{ echo "[2026-11-20T10:00:00.000] Cog0  * CLOCK: clkfreq=320000000 RT_CLKFREQ=320000000"
+  echo "[2026-11-20T10:00:00.000] Cog0  SD Card Performance Benchmark v2.0"
+  echo "[2026-11-20T10:00:00.000] Cog0  Driver version: 1.8.0"; } > "$STUB/fixtures/bench_hang_early.log"
+# the same, ending as the program ends when the card will neither mount nor initialize
+{ cat "$STUB/fixtures/bench_hang_early.log"
+  echo "[2026-11-20T10:00:00.000] Cog0  ERROR: mount refused for a reason other than a missing FAT32 volume (status -7)"
+  echo "[2026-11-20T10:00:00.000] Cog0  ERROR: initCardOnly() also failed -- the card is not readable (status -7)"
+  echo "[2026-11-20T10:00:00.000] Cog0  ERROR: the card will neither mount nor initialize -- it is not readable (status -7)"; } \
+    > "$STUB/fixtures/bench_nomount.log"
+# the run that fell back to the raw tier because the card holds no FAT32 volume
+{ cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0    NO FAT32 VOLUME -- the card holds no FAT32 volume to mount (mount status -9)"; } > "$STUB/fixtures/bench_novolume.log"
+# the high-speed benchmark's negotiation that ended in an error (not a decline): its own line, its rows stamped arm=hs_failed
+{ cat "$STUB/fixtures/bench_hs_failed.log"; echo "[2026-11-20T10:00:00.000] Cog0  ERROR: HIGH-SPEED NEGOTIATION FAILED, not a decline (status -7); this arm ran at standard speed, 22857 kHz"; } > "$STUB/fixtures/bench_hs_negfail.log"
+# rows whose clock does not match their arm: a default-speed row above 25 MHz, a high-speed row at or below it
+sed 's/spi_hz=25000000 crc_val/spi_hz=50000000 crc_val/' "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_std_fast.log"
+sed 's/spi_hz=50000000 crc_val/spi_hz=25000000 crc_val/' "$STUB/fixtures/bench_hs.log" > "$STUB/fixtures/bench_hs_slow.log"
 { cat "$STUB/fixtures/bench_std.log"; echo "[2026-11-20T10:00:00.000] Cog0  CATALOG-ROWS-WITHHELD: the card could not be identified, so no CATALOG-ROW can be placed"; } > "$STUB/fixtures/bench_withheld.log"
 
 git -C "$P" init -q . && git -C "$P" add -A >/dev/null 2>&1 && \
@@ -481,7 +508,6 @@ reset() {
     # build (5b) the second
     printf '0 bench_std.log\n' > "$STUB/default/SD_performance_benchmark"
     printf '0 bench_std.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
-    export STUB_NOCLOCK="SD_performance_benchmark"                              # the benchmark prints no CLOCK line: its CATALOG-CARD's sysclk= names the clock
     printf '0 census_yes.log\n' > "$STUB/default/SD_card_census"
     printf '0 load_ok.log\n' > "$STUB/default/SD_hs_load_arm"
     printf '0 cap_ok.log\n' > "$STUB/default/SD_capacity_check"
@@ -874,7 +900,7 @@ expect_eq "every transcript was kept (28 and run.log)" "$(ls "$D"/*.log | wc -l 
 expect_has "build.txt records the source sha" "$(cat "$D/build.txt")" "source_sha="
 expect_has "build.txt pins catalog_pass.sh by hash and state" "$(cat "$D/build.txt")" "pin: catalog_pass.sh hash="
 expect_has "build.txt pins card_gate.py as clean" "$(cat "$D/build.txt")" "state=clean"
-expect_eq "build.txt pins thirteen files" "$(grep -c '^pin: ' "$D/build.txt")" 13
+expect_eq "build.txt pins fourteen files (catalog_labels.py among them)" "$(grep -c '^pin: ' "$D/build.txt")" 14
 for f in lib_scope.sh lib_baton.sh lib_seal.sh run_regression.sh sheet_md5_table.sh isp_rt_cards.spin2; do
     expect_has "build.txt pins $f" "$(cat "$D/build.txt")" "pin: $f hash="
 done
@@ -911,7 +937,9 @@ expect_eq "the default-speed benchmark has no -D symbol (a bare build runs at 32
 expect_eq "the two benchmark builds expect two different md5s" "$(grep '^SD_performance_benchmark' "$STUB/args.txt" | sed 's/.*--expect-md5 //' | sort -u | wc -l | tr -d ' ')" 2
 expect_has "the high-speed benchmark is pinned to this visit's own build of it" "$(grep 'benchmark_hs' "$D/md5.tsv")" "-D HIGH_SPEED"
 expect_eq "a green seating: no reformat follows the benchmarks (the program restores what it writes)" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 2
-expect_has "the benchmark's clock is named by its CATALOG-CARD (it prints no CLOCK line)" "$(grep '^3h	' "$D/steps.tsv")" "320000000"
+expect_has "the benchmark's clock is named by the CLOCK line it prints first" "$(grep '^3h	' "$D/steps.tsv")" "320000000"
+expect_has "5b's clock is named the same way" "$(grep '^5b	' "$D/steps.tsv")" "320000000"
+expect_eq "a green seating: the benchmark steps drew no CANARY (the clock the plan names for them is the clock they ran at)" "$(canary 00000F14 | grep -c -E 'step (3h|5b):')" 0
 expect_eq "the benchmarks' transcripts are kept" "$(ls "$D" | grep -Ec '^(3h-benchmark|5b-benchmark-hs).log$')" 2
 # the benchmark's default timeout is run_shipped_programs.sh's, and CATALOG_BENCH_TIMEOUT overrides it
 expect_eq "the benchmark's timeout is run_shipped_programs.sh's own" "$(sed -n 's/.*SD_performance_benchmark.spin2"; SP_TIMEOUT=\([0-9]*\).*/\1/p' "$REAL_ROOT/tools/run_shipped_programs.sh")" 300
@@ -956,6 +984,36 @@ printf '3 bench_norows.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmar
 run '$00000F14'
 expect_eq "a benchmark hang with an answering card goes on" "$RC" 0
 expect_has "a benchmark hang is a CANARY at 3h" "$(canary 00000F14)" "step 3h: run_test.sh exit 3"
+# A benchmark that hangs before it names the card (the transcript has its CLOCK line and banner, NO CATALOG-CARD line and
+# no rows) is still the benchmark's own transcript: the step takes the hang path (the recovery identify, the reformat),
+# the seating goes on, and the figures it recorded for the step are withheld. Not an infrastructure stop (exit 30).
+for fx in bench_hang_early bench_nomount; do
+    reset
+    printf '3 %s.log\n0 bench_hs.log\n' "$fx" > "$STUB/q/SD_performance_benchmark"
+    run '$00000F14'
+    D="$T/logs/catalog/00000F14"
+    expect_eq "a benchmark that hung before its CATALOG-CARD ($fx): the seating goes on, exit 0 and not 30" "$RC" 0
+    expect_has "$fx: the hang is a CANARY at 3h" "$(canary 00000F14)" "step 3h: run_test.sh exit 3"
+    expect_lacks "$fx: it is no TRANSCRIPT-IDENTITY stop" "$(canary 00000F14)" "TRANSCRIPT-IDENTITY"
+    expect_eq "$fx: the transcript has no CATALOG-CARD line and no rows" "$(grep -acE 'CATALOG-CARD|CATALOG-ROW' "$D/3h-benchmark.log")" 0
+    expect_has "$fx: the recovery identify ran" "$(ls "$D")" "R1-identify-after-3h.log"
+    expect_eq "$fx: the card was reformatted after the hang (3 formats: step 2, that one, the load arm's)" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 3
+    expect_has "$fx: the seating went on to the high-speed benchmark" "$(calls)" "$BENHS"
+    expect_eq "$fx: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
+    expect_has "$fx: 3h's figures are withheld in fields.tsv" "$(grep '^benchmark.figures	' "$D/fields.tsv")" "figures WITHHELD"
+    expect_has "$fx: 5b's figures are recorded" "$(grep '^benchmark_hs.figures	' "$D/fields.tsv")" "rows=4 arms=hs_ok"
+done
+# the same hang with a card that does not answer afterwards: the remaining steps are skipped and recorded, exit 10
+reset
+printf '3 bench_hang_early.log\n' > "$STUB/q/SD_performance_benchmark"
+idq 9 "0 ident_violet.log"                 # step 1 and the gates of 3a-3h
+queue SD_card_identify "5 ident_none.log"  # R1
+run '$00000F14'
+expect_eq "a benchmark that hung before its CATALOG-CARD with a card that does not answer afterwards exits 10" "$RC" 10
+expect_has "that is a CANARY of the silent identify" "$(canary 00000F14)" "step R1: the card does not answer"
+expect_lacks "that is no TRANSCRIPT-IDENTITY stop" "$(canary 00000F14)" "TRANSCRIPT-IDENTITY"
+expect_lacks "the high-speed benchmark did not run" "$(calls)" "HIGH_SPEED"
+expect_has "the later steps are recorded as skipped" "$(grep '^5b	' "$T/logs/catalog/00000F14/steps.tsv")" "skipped"
 # what the runner judges of a benchmark that exited 0
 benchcase() {   # benchcase <title> <3h/5b fixture pair queue text> <canary text> [<3h|5b>]
     reset
@@ -979,6 +1037,41 @@ benchcase "a benchmark with no raw_write row" "0 bench_noraw.log\n0 bench_hs.log
 benchcase "a benchmark with no file_write row" "0 bench_std.log\n0 bench_nofile.log\n" "step 5b: BENCHMARK-TIER: no op=file_write CATALOG-ROW line"
 benchcase "a benchmark with no rows" "0 bench_norows.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: no CATALOG-ROW line"
 benchcase "a benchmark that withheld its rows" "0 bench_withheld.log\n0 bench_hs.log\n" "CATALOG-ROWS-WITHHELD"
+# every branch of the judge is reachable: a run that exited 0 and printed its CLOCK line but never named the card (rows and
+# no CATALOG-CARD line), one that fell back to the raw tier for want of a volume, and one that ended on its mount error
+benchcase "a benchmark that exited 0 with no CATALOG-CARD line" "0 bench_nocard.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: the transcript has no CATALOG-CARD line naming a serial number"
+benchcase "a benchmark that found no FAT32 volume" "0 bench_novolume.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: no FAT32 volume after the format"
+benchcase "a benchmark that ended on 'the card will neither mount nor initialize'" "0 bench_nomount.log\n0 bench_hs.log\n" "step 3h: BENCHMARK: 3 ERROR: line(s)"
+expect_has "that run has no CATALOG-CARD line either" "$(canary 00000F14)" "step 3h: BENCHMARK: the transcript has no CATALOG-CARD line"
+expect_has "and no rows" "$(canary 00000F14)" "step 3h: BENCHMARK: no CATALOG-ROW line"
+# the SPI clock each arm's rows ran at: std at most 25 MHz, hs_ok above it
+benchcase "default-speed rows that ran above 25 MHz" "0 bench_std_fast.log\n0 bench_hs.log\n" "step 3h: BENCHMARK-SPEED: 4 arm=std CATALOG-ROW line(s)"
+benchcase "high-speed rows that ran at 25 MHz" "0 bench_std.log\n0 bench_hs_slow.log\n" "step 5b: BENCHMARK-SPEED: 4 arm=hs_ok CATALOG-ROW line(s)"
+# the high-speed negotiation's own error line is the arm's canary, never a failed transfer: no reformat on its account
+benchcase "a high-speed benchmark whose negotiation ended in an error" "0 bench_std.log\n0 bench_hs_negfail.log\n" "step 5b: BENCHMARK-HS: the high-speed negotiation failed with an error"
+expect_lacks "a failed negotiation is not a transfer that was not whole" "$(canary 00000F14)" "ERROR: line(s)"
+expect_eq "a failed negotiation forces no reformat on its own (the 2 formats are step 2 and the load arm's)" "$(grep -c '^SD_format_card' "$STUB/args.txt")" 2
+# the figures of a run the judge did not pass are withheld, in fields.tsv, from the figures of a run it passed
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "a 5b the judge did not pass: its figures are withheld" "$(grep '^benchmark_hs.figures	' "$F")" "figures WITHHELD"
+expect_has "a 3h the judge passed: its figures are recorded" "$(grep '^benchmark.figures	' "$F")" "raw_read:512:729"
+benchcase "default-speed rows that are not arm=std" "0 bench_std_wrongarm.log\n0 bench_hs.log\n" "step 3h: BENCHMARK-ARM"
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "a 3h the judge did not pass: its figures are withheld, and the text says the run exited 0" "$(grep '^benchmark.figures	' "$F")" "figures WITHHELD: the run exited 0 and the judge (or the clock check) did not pass step 3h"
+# a run at another clock than the plan names (the checker's CANARY, not the judge's) withholds the figures too
+sed -e 's/clkfreq=320000000 RT_CLKFREQ=320000000/clkfreq=300000000 RT_CLKFREQ=300000000/' -e 's/sysclk=320000000/sysclk=300000000/' \
+    "$STUB/fixtures/bench_std.log" > "$STUB/fixtures/bench_std_300.log"
+benchcase "a default-speed benchmark that ran at 300 MHz" "0 bench_std_300.log\n0 bench_hs.log\n" "step 3h: ran at 300000000 Hz, the plan names 320000000 Hz"
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "a 3h at the wrong clock: its figures are withheld" "$(grep '^benchmark.figures	' "$F")" "figures WITHHELD"
+expect_lacks "a 3h at the wrong clock: the judge's own canaries are absent (the clock check alone withheld it)" "$(canary 00000F14)" "step 3h: BENCHMARK"
+# a run that did not exit 0 says so, and is not called a judged run
+reset
+printf '5 bench_std.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+run '$00000F14'
+expect_has "a 3h that exited 5: its figures are withheld, and the text says it exited 5" "$(grep '^benchmark.figures	' "$T/logs/catalog/00000F14/fields.tsv")" "figures WITHHELD: the run exited 5, so it was not judged"
+F="$T/logs/catalog/00000F14/fields.tsv"
+expect_has "a 5b the judge passed: its figures are recorded" "$(grep '^benchmark_hs.figures	' "$F")" "arms=hs_ok"
 # another card's serial number, and a transcript with no clock at all, stop the visit
 reset
 printf '0 bench_other.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
@@ -987,7 +1080,9 @@ expect_eq "a benchmark that names another card stops the visit with 30" "$RC" 30
 expect_has "that is an IDENTITY-CHANGED canary at 3h (the card gate's same-card check meets the CATALOG-CARD first)" "$(canary 00000F14)" "step 3h: IDENTITY-CHANGED"
 reset
 printf '0 bench_noclock.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
+export STUB_NOCLOCK="SD_performance_benchmark"       # the stub adds no clock line of its own to it
 run '$00000F14'
+unset STUB_NOCLOCK
 expect_eq "a benchmark transcript with no sysclk= and no CLOCK line stops the visit with 30" "$RC" 30
 expect_has "that is a TRANSCRIPT-IDENTITY canary" "$(canary 00000F14)" "step 3h: TRANSCRIPT-IDENTITY"
 # the high-speed benchmark runs only when step 4 switched and verified
@@ -1025,16 +1120,59 @@ done
 expect_has "a card's own facts carry no label" "$(grep '^card.identity' "$F")" "	-"
 expect_has "the high-speed class names the negotiation it depends on" "$(grep '^hs.class	' "$F")" "attemptHighSpeed"
 expect_has "the high-speed class records the census's verdict" "$(grep '^hs.class	' "$F")" "hs_verified=1"
-expect_has "the lifecycle outcome names start and stop" "$(grep '^lifecycle.outcome	' "$F")" "start,stop"
+labelhas() {   # labelhas <field> <method>: yes when that field's label (fields.tsv, last column) names the method
+    if grep "^$1	" "$F" | cut -f4 | tr ',' '\n' | grep -qx -- "$2"; then echo yes; else echo no; fi
+}
+# the labels are derived (catalog_labels.py), not listed: each field's label holds what its own program reaches
+for m in start stop unmount recoverCard initCardOnly do_unmount; do
+    expect_eq "the lifecycle outcome's label names $m" "$(labelhas lifecycle.outcome $m)" yes
+done
+for f in canary.mount canary.raw_sector; do
+    expect_eq "$f's label names the SPI speed methods its suite calls" "$(labelhas $f setSPISpeed)$(labelhas $f getSPIFrequency)" yesyes
+done
+expect_eq "the load arm's label names createFileContiguous and lastStatusUnverified" "$(labelhas hs.load_arm createFileContiguous)$(labelhas hs.load_arm lastStatusUnverified)" yesyes
+for f in recovery_rung.cold recovery_rung.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
+         lifecycle.outcome speed.outcome benchmark.figures hs.class hs.load_arm benchmark_hs.figures error_injection.outcome capacity.outcome; do
+    expect_eq "$f's label holds the ladder the worker runs before any command (recoverCard)" "$(labelhas $f recoverCard)" yes
+    expect_eq "$f's label holds the worker (fs_worker)" "$(labelhas $f fs_worker)" yes
+done
 expect_has "the benchmark field records the figures it measured" "$(grep '^benchmark.figures	' "$F")" "raw_read:512:729"
 expect_has "the benchmark field records its arm" "$(grep '^benchmark.figures	' "$F")" "arms=std"
 expect_has "the high-speed benchmark's arm is recorded" "$(grep '^benchmark_hs.figures	' "$F")" "arms=hs_ok"
-expect_lacks "the default-speed benchmark does not depend on the negotiation (it is not compiled in)" "$(grep '^benchmark.figures	' "$F")" "attemptHighSpeed"
-expect_has "the high-speed benchmark does" "$(grep '^benchmark_hs.figures	' "$F")" "attemptHighSpeed"
+expect_eq "the two benchmark builds are one source and carry one label (a call under #ifdef is a call: the label is the safe side)" \
+    "$(grep '^benchmark.figures	' "$F" | cut -f4)" "$(grep '^benchmark_hs.figures	' "$F" | cut -f4)"
+expect_eq "both benchmark labels name the negotiation the high-speed build calls" "$(labelhas benchmark.figures attemptHighSpeed)$(labelhas benchmark_hs.figures attemptHighSpeed)" yesyes
+expect_eq "the visit's labels.tsv has a line for each of the 15 programs" "$(grep -c . "$T/logs/catalog/00000F14/labels.tsv")" 15
+expect_has "build.txt records the labels tool by its hash" "$(cat "$T/logs/catalog/00000F14/build.txt")" "labels_tool=catalog_labels.py hash=$(git -C "$P" hash-object "$T/catalog_labels.py")"
+expect_eq "a field's label is the program's own derivation (the same bytes catalog_labels.py prints for it)" \
+    "$(grep '^lifecycle.outcome	' "$F" | cut -f4 | tr ',' '\n' | LC_ALL=C sort -u -f | tr '\n' ' ')" \
+    "$(python3 -I "$T/catalog_labels.py" --driver "$P/src/micro_sd_fat32_fs.spin2" --program "$P/src/regression-tests/SD_RT_lifecycle_tests.spin2" --root "$P" | LC_ALL=C sort -u -f | tr '\n' ' ')"
 expect_has "the recovery rung is recorded from the transcript" "$(grep '^recovery_rung.cold	' "$F")" "recovery: state 0 runs 0"
 expect_has "the recovery rung names the ladder" "$(grep '^recovery_rung.cold	' "$F")" "recoverCard"
 expect_eq "every driver path named in fields.tsv is a method the driver declares" \
     "$(sed 1d "$F" | cut -f4 | tr ',' '\n' | grep -vx -- '-' | grep -vxF -f "$DRVNAMES" | sort -u | tr '\n' ' ')" ""
+# labels that cannot be derived refuse the visit before anything runs: nothing is written on unlabelled fields
+reset
+mv "$P/src/micro_sd_fat32_fs.spin2" "$W/driver.hold"
+run --allow-dirty '$00000F14'
+mv "$W/driver.hold" "$P/src/micro_sd_fat32_fs.spin2"
+expect_eq "a tree whose labels cannot be derived refuses the visit (20), and nothing ran" "$RC $(calls)" "20 "
+expect_has "the refusal names the cause and the program" "$OUTTXT" "cannot be derived: identify: catalog_labels.py: cannot read"
+# a driver queueing a command the worker has no arm for: the tool fails loudly, and so does the visit
+reset
+printf '\nPUB zzNoArm() : s\n  s := send_command(CMD_ZZ_NO_ARM, 0, 0, 0)\n' >> "$P/src/micro_sd_fat32_fs.spin2"
+run --allow-dirty '$00000F14'
+gitc -C "$P" checkout -q -- src/micro_sd_fat32_fs.spin2
+expect_eq "a driver with a command that has no arm refuses the visit (20), and nothing ran" "$RC $(calls)" "20 "
+expect_has "the refusal names the command" "$OUTTXT" "CMD_ZZ_NO_ARM (queued by zzNoArm)"
+expect_eq "the tree is whole again" "$(git -C "$P" status --porcelain | grep -c micro_sd_fat32_fs)" 0
+# the unsealed pre-flight runs the pinned copy of the tool: an edit to catalog_labels.py is a judging-code change
+reset
+tools_edit catalog_labels.py
+run '$00000F14'
+tools_restore catalog_labels.py
+expect_eq "an edited catalog_labels.py refuses the visit as judging code" "$RC" 20
+expect_has "that names it" "$OUTTXT" "catalog_labels.py(modified)"
 # a CANARY takes the paths of the step it names
 reset
 queue SD_RT_speed_tests "5 suite_fail.log"
@@ -1868,8 +2006,8 @@ expect_has "the formatter's drift is a binary md5 mismatch" "$(canary 00000F14)"
 expect_eq "the visit stopped at the refused format" "$(calls)" "$IDN $FMT "
 
 # --- --manifest: the visit's binaries are a seal's, and nothing is compiled -------------------------------------------------
-# mkseal <PSN>: a seal (tools/lib_seal.sh) of the visit's eleven programs, the formatter's for that PSN, each binary the
-# bytes the stub's own build of it writes (so the ten table binaries are the table's md5), its header this tree's.
+# mkseal <PSN>: a seal (tools/lib_seal.sh) of the visit's fifteen programs, the formatter's for that PSN, each binary the
+# bytes the stub's own build of it writes (so the thirteen table binaries are the table's md5), its header this tree's.
 SEALM="$W/seal/manifest.tsv"
 . "$T/lib_scope.sh" && seal_scope_load "$P" 2>/dev/null
 # mrun <manifest> <args...>: a visit from that seal, pinned to the manifest's md5 as a sheet line pins it
@@ -1894,11 +2032,28 @@ mkseal() {
         syms="$(printf '%s' "$defs" | tr ' ' ',')"
         printf '%s/%s.bin\t%s\t320000000\t%s\t%s.spin2\t-\n' "$d" "$base" "$(md5s < "$W/seal/$d/$base.bin")" "${syms:--}" "$src" >> "$SEALM"
     done
+    # the labels --seal derives beside the manifest: a sealed visit reads them and refuses a seal without
+    for x in identify format crc_validation register multiblock raw_sector mount lifecycle speed benchmark benchmark_hs error_injection census hs_load capacity; do
+        printf '%s\tstart,stop,recoverCard\n' "$x"
+    done > "$W/seal/labels.tsv"
 }
 reset
 mkseal 00000F14
+mv "$W/seal/labels.tsv" "$W/seal/labels.hold"
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a seal with no labels.tsv refuses the visit before anything runs" "$RC $(calls)" "20 "
+expect_has "--manifest: the refusal names the missing labels" "$OUTTXT" "the seal has no labels.tsv beside its manifest"
+mv "$W/seal/labels.hold" "$W/seal/labels.tsv"
+grep -v '^census	' "$W/seal/labels.tsv" > "$W/seal/labels.short"; mv "$W/seal/labels.tsv" "$W/seal/labels.hold"; mv "$W/seal/labels.short" "$W/seal/labels.tsv"
+reset
+mrun "$SEALM" '$00000F14'
+expect_eq "--manifest: a labels.tsv that lacks a program refuses the visit" "$RC $(calls)" "20 "
+expect_has "--manifest: the refusal names the program" "$OUTTXT" "has no line for the program census"
+mv "$W/seal/labels.hold" "$W/seal/labels.tsv"
+reset
 mrun "$SEALM" '$00000F14'
 D="$T/logs/catalog/00000F14"
+expect_has "--manifest: the visit's fields carry the seal's labels" "$(grep '^lifecycle.outcome	' "$D/fields.tsv")" "recoverCard,start,stop"
 expect_eq "--manifest: a seal of every program runs the whole seating" "$RC" 0
 expect_eq "--manifest: the steps are the happy path's, in order" "$(calls)" "$HAPPY"
 expect_eq "--manifest: every step is a download" "$(grep -c -- '--download-only$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
@@ -1987,6 +2142,9 @@ rm -rf "$W/seal2"
 run --seal "$W/seal2" '$00000F14'
 expect_eq "--seal seals the visit's binaries" "$RC" 0
 expect_eq "--seal writes a row for each of the fifteen programs" "$(grep -vc '^#' "$W/seal2/manifest.tsv")" 15
+expect_eq "--seal derives the driver labels of the fifteen programs, beside the manifest" "$(grep -c . "$W/seal2/labels.tsv")" 15
+expect_has "--seal's labels hold what the lifecycle suite reaches (unmount, recoverCard)" "$(grep '^lifecycle	' "$W/seal2/labels.tsv")" ",unmount,"
+expect_has "--seal says it derived the labels" "$OUTTXT" "driver labels derived for 15 programs"
 expect_eq "--seal holds the benchmark twice, the second by its -D HIGH_SPEED" "$(grep -c 'SD_performance_benchmark' "$W/seal2/manifest.tsv") $(grep 'SD_performance_benchmark' "$W/seal2/manifest.tsv" | grep -c 'HIGH_SPEED')" "2 1"
 expect_has "--seal seals the formatter for the visit's PSN" "$(grep 'SD_format_card' "$W/seal2/manifest.tsv")" "$(fmt_defs 00000F14 | tr ' ' ',')"
 expect_eq "--seal runs nothing on the card" "$(calls)" ""

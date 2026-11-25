@@ -226,7 +226,8 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
         "generated_from": {"card_state": os.path.relpath(card_state, ROOT), "driver": state["driver"], "census_log": state["log"],
                            "counterfeit_doc": os.path.relpath(counterfeit_doc, ROOT), "plan": PLAN},
         "meta": {"pnut_version": "v1.55.12",
-                 "clock_hz": {"identify": 300000000, "format": 270000000, "census": 320000000, "hs_load": 320000000}},
+                 "clock_hz": {"identify": 300000000, "format": 270000000, "census": 320000000, "hs_load": 320000000,
+                              "benchmark": 320000000}},
         "never_format_floor": list(CG.NEVER_FORMAT_FLOOR),
         "cards": cards,
     }

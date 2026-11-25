@@ -1314,7 +1314,8 @@ STEP_NAMES = {
 IDENTIFY_STEPS = ("1", "7")
 SUITE_STEPS = ("3a", "3b", "3c", "3d", "3e", "3f", "3g", "6")      # 3h and 5b, the benchmark's two runs, are judged by the runner
 INSTRUMENT_STEPS = ("4", "5", "6b")
-CLOCK_EXPECT = {"1": "identify", "7": "identify", "4": "census", "5": "hs_load"}
+BENCHMARK_STEPS = ("3h", "5b")      # judged by the runner (catalog_pass.sh benchmark_judge); this checks the clock they ran at
+CLOCK_EXPECT = {"1": "identify", "7": "identify", "4": "census", "5": "hs_load", "3h": "benchmark", "5b": "benchmark"}
 
 # The only tests a card that sends a dummy data CRC may fail without it being the card's or the driver's fault: the ones
 # whose premise is a real data CRC. Exact titles, by step, as the suites' utils.startTest() literals give them
@@ -1450,8 +1451,8 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
     if want_clock is not None:
         got = f.get("clock_hz")
         if got is None:
-            if step in INSTRUMENT_STEPS:
-                canary("the instrument printed no CLOCK line (expected %d Hz)" % want_clock)
+            if step in INSTRUMENT_STEPS or step in BENCHMARK_STEPS:
+                canary("the program printed no CLOCK line (expected %d Hz)" % want_clock)
         elif got != want_clock:
             canary("ran at %d Hz, the plan names %d Hz" % (got, want_clock))
 

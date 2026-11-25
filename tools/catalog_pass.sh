@@ -62,9 +62,12 @@
 #                                one 64-sector raw region in the lowest free run of clusters in both FATs, which it saves and
 #                                restores, and PERFTEST.BIN, which it deletes. It puts back what it wrote, so a green run
 #                                is not followed by a reformat; one that prints an ERROR: line (a region it could not
-#                                restore) is. Judged by this runner (benchmark_judge): CATALOG-ROW lines, every one
-#                                arm=std, no ERROR: or TIER SKIPPED: line, a raw_write and a file_write row, no withheld
-#                                rows, the card it names the card of the visit
+#                                restore) is. It prints its CLOCK line first, as the suites do, so a run that hangs
+#                                before it names the card is still its own transcript and takes the hang path (4.1).
+#                                Judged by this runner (benchmark_judge): CATALOG-ROW lines, every one
+#                                arm=std with an spi_hz of at most 25 MHz, no ERROR: or TIER SKIPPED: line, a raw_write
+#                                and a file_write row, no withheld rows, the card it names the card of the visit; the
+#                                figures of a run that does not pass are withheld in fields.tsv
 #   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends) and
 #                                -D SD_DBG_HSPEED (without it the driver's high-speed stage lines are absent and a
 #                                failed negotiation cannot be classed)
@@ -73,7 +76,7 @@
 #                                attemptHighSpeed() before every measurement and stamps every CATALOG-ROW with arm=hs_ok,
 #                                hs_declined or hs_failed); only when step 4 switched and verified, with step 5's
 #                                conditions (a bare build plus -D HIGH_SPEED: 320 MHz, the high-speed verdict's clock);
-#                                every row must be arm=hs_ok; reformatted after only as 3h is
+#                                every row must be arm=hs_ok with an spi_hz above 25 MHz; reformatted after only as 3h is
 #   6   error_injection          writing
 #   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat
 #   7   closing identify         read-only
@@ -225,7 +228,7 @@
 #   THE FORMATTER is not in the table: its bench build carries the card's serial number (format_card_defs), so its
 #   bytes differ per card (plan section 6.3). Its expected md5 is the visit's own pre-flight build of it, made from the
 #   same source (its SHA the table's, and without --allow-dirty its scope clean) with the same defines, and every format
-#   step passes that md5. The ten table binaries matching the container's table show this toolchain builds the same
+#   step passes that md5. The thirteen table binaries matching the container's table show this toolchain builds the same
 #   bytes. Under --allow-dirty an edit that only the formatter compiles is not caught by that comparison: nothing from the
 #   container is compared with it, and the DIRTY-SOURCE canary is its record.
 #   WITH --manifest NOTHING IS COMPILED. The pre-flight builds are replaced by the seal's rows: each program's row (its
@@ -242,7 +245,7 @@
 #   before the next step. build.txt records the manifest (path, md5, head). A --dry-run with --manifest prints those
 #   download commands and whether the seal passes the bench check. --seal refuses a compiler that is not v1.55.12 (the
 #   bench would refuse its seal), and is not combined with --dry-run. Without --manifest the visit builds as above.
-# THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, the expectation table, the card
+# THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, catalog_labels.py, the expectation table, the card
 # table (src/regression-tests/isp_rt_cards.spin2), lib_verdict.sh, lib_scope.sh, lib_baton.sh, lib_seal.sh, run_test.sh,
 # run_regression.sh (the roster's timeouts), sheet_md5_table.sh and the md5 table (not under --manifest) are each recorded in build.txt with their
 # git hash-object and their state (clean, modified, untracked, outside-repo). Any that is not clean refuses the visit
@@ -269,10 +272,17 @@
 # DRIVER PATHS OF EACH FIELD (charter 7.5 step 6, "Catalog fields"; plan sections 4 and 8). Every driver-dependent field
 # a seating records is written to fields.tsv beside its value with the names of the PUB/PRI methods of
 # src/micro_sd_fat32_fs.spin2 whose behaviour it depends on, so a later driver change re-measures only the fields its
-# diff reaches. The one owner of the mapping is field_label() and driver_group() below (a static table); a card's own
-# facts (CID, CSD, SCR, OCR, SD Status, capacity, counterfeit) carry no label, because they never move with the driver.
-# A CANARY line is labelled by the step it names. test_catalog_pass.sh holds every name in the table to a method that
-# the driver declares.
+# diff reaches. THE LABELS ARE DERIVED, NEVER LISTED: tools/catalog_labels.py reads each step's program and follows the
+# calls its OBJ tree makes through the driver object, the driver's own call graph and the worker's command dispatch (a
+# PUB that queues a command reaches that command's arm of fs_worker, and the worker's always-run text, recoverCard()
+# included), and the closure is the label. They are derived at --seal (labels.tsv beside the manifest) or, for a visit
+# that is not sealed, at its pre-flight by the pinned copy of the tool; a sealed visit reads the seal's labels.tsv and
+# refuses one that is missing or short (labels.tsv in the visit folder, one line per program). A tree the tool cannot
+# label (it fails loudly: no worker, a command with no arm, a ladder unreachable, unbalanced comments, a method declared
+# twice with different bodies) refuses the seal and the visit: nothing runs on unlabelled fields. field_table() below only says which program or programs each field's step runs: a field that runs two takes the
+# union. A card's own facts (CID, CSD, SCR, OCR, SD Status, capacity, counterfeit) carry no label, because they never
+# move with the driver. A CANARY line is labelled by the step it names. test_catalog_labels.py holds the derivation
+# to synthetic drivers and, on the real tree, to a plain grep of every program's OBJ tree.
 #
 # OUTPUT. A visit works in tools/logs/catalog/_work-<PSN>-<time>/ until it ends, and nothing earlier is touched until
 #   then. When it ends, the folder is moved by what the visit was and how it ended:
@@ -428,6 +438,25 @@ prog_bin() {    # tools-relative path of the binary
     local src; src="$(prog_src "$1")"
     echo "../${src%.spin2}.bin"
 }
+# derive_labels <out file>: the driver methods each program depends on, derived from the sources by catalog_labels.py
+# (see DRIVER PATHS OF EACH FIELD): one line per program key, <key> TAB <method,method,...>. 0 when every program was
+# derived and the file is written; else 1 with LABELS_WHY naming the first program that could not be (nothing is written).
+LABELS_WHY=""
+LABELS_PY="$TOOLS/catalog_labels.py"     # a visit runs its pinned copy (set after the pins are copied)
+derive_labels() {
+    local k csv tmp="$1.tmp"
+    LABELS_WHY=""
+    : > "$tmp" || { LABELS_WHY="cannot write $1"; return 1; }
+    for k in $BUILD_KEYS; do
+        if ! csv="$(python3 -I "$LABELS_PY" --driver "$ROOT/src/micro_sd_fat32_fs.spin2" --program "$ROOT/$(prog_src "$k")" --root "$ROOT" --csv 2>&1)"; then
+            LABELS_WHY="$k: $csv"
+            rm -f "$tmp"
+            return 1
+        fi
+        printf '%s\t%s\n' "$k" "$csv" >> "$tmp"
+    done
+    mv "$tmp" "$1"
+}
 
 if [ "$MODE" = list ]; then
     listed=" "
@@ -520,7 +549,7 @@ pin_file() {
 }
 
 judging_files() {   # one path per line: the files whose content decides what is written and what a transcript means
-    printf '%s\n' "$TOOLS/catalog_pass.sh" "$TOOLS/card_gate.py" "$TOOLS/catalog_generate.py" "$EXPECT" "$CARDS_TABLE" \
+    printf '%s\n' "$TOOLS/catalog_pass.sh" "$TOOLS/card_gate.py" "$TOOLS/catalog_generate.py" "$TOOLS/catalog_labels.py" "$EXPECT" "$CARDS_TABLE" \
         "$TOOLS/lib_verdict.sh" "$TOOLS/lib_scope.sh" "$TOOLS/lib_baton.sh" "$TOOLS/lib_seal.sh" "$TOOLS/run_test.sh" \
         "$TOOLS/run_regression.sh" "$TOOLS/sheet_md5_table.sh"
     [ "${1:-0}" -ne 1 ] || printf '%s\n' "$MD5_TABLE"
@@ -912,6 +941,9 @@ if [ "$MODE" = seal ]; then
     done
     [ "$sealed_bad" -eq 0 ] || { echo "catalog_pass.sh --seal: some binary is not sealed (above)"; exit 1; }
     seal_close "$SEAL_DIR" "$ROOT" || { echo "catalog_pass.sh --seal: REFUSED at the close -- $SEAL_WHY"; exit 1; }
+    # the driver methods each program depends on (DRIVER PATHS OF EACH FIELD), derived from the sealed tree's sources
+    derive_labels "$SEAL_DIR/labels.tsv" || { echo "REFUSED: catalog_pass.sh --seal: the driver labels cannot be derived -- $LABELS_WHY" >&2; exit $EX_REFUSED; }
+    echo "catalog_pass.sh --seal: driver labels derived for $(grep -c . "$SEAL_DIR/labels.tsv") programs ($SEAL_DIR/labels.tsv)"
     echo "catalog_pass.sh --seal: the visit of \$$PSN is sealed in $SEAL_DIR/manifest.tsv"
     exit 0
 fi
@@ -960,7 +992,7 @@ print_plan() {
     else
         echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs; promoted to $PSN/ when it ends (0, 10 or 11) after the pins, the identity and the card gate passed (an older $PSN/ is then moved to _superseded/); a refused or stopped visit goes to _refused/"
     fi
-    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py $(basename "$EXPECT") isp_rt_cards.spin2 lib_verdict.sh lib_scope.sh lib_baton.sh lib_seal.sh run_test.sh run_regression.sh sheet_md5_table.sh$([ -z "$SEAL_MANIFEST" ] && echo " and the md5 table"); the checkers and tables run from the visit's pinned/ copies"
+    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py catalog_labels.py $(basename "$EXPECT") isp_rt_cards.spin2 lib_verdict.sh lib_scope.sh lib_baton.sh lib_seal.sh run_test.sh run_regression.sh sheet_md5_table.sh$([ -z "$SEAL_MANIFEST" ] && echo " and the md5 table"); the checkers and tables run from the visit's pinned/ copies"
     if [ -n "$SEAL_MANIFEST" ]; then
         echo "  gates before step 1: the seal $SEAL_MANIFEST must be the tree's and its compiler v$PINNED_PNUT; source SHA recorded; every binary is its sealed row (the formatter's for \$$PSN), nothing compiled;"
         echo "    the expected md5s are the seal's rows ($(basename "$MD5_TABLE") is not read); every step is run_test.sh --download-only with --expect-md5"
@@ -1109,6 +1141,7 @@ pin_copy() {   # pin_copy <pinned path> <copy>: the copy, which must hash as the
 mkdir -p "$PIN_DIR/tools" "$PIN_DIR/src/regression-tests" || refuse "cannot create $PIN_DIR"
 pin_copy "$TOOLS/catalog_generate.py" "$PIN_DIR/tools/catalog_generate.py" || refuse "the pinned copy of catalog_generate.py is not the file that was pinned"
 pin_copy "$TOOLS/card_gate.py" "$PIN_DIR/tools/card_gate.py" || refuse "the pinned copy of card_gate.py is not the file that was pinned"
+pin_copy "$TOOLS/catalog_labels.py" "$PIN_DIR/tools/catalog_labels.py" || refuse "the pinned copy of catalog_labels.py is not the file that was pinned"
 pin_copy "$EXPECT" "$PIN_DIR/tools/catalog_expect.json" || refuse "the pinned copy of $(basename "$EXPECT") is not the file that was pinned"
 pin_copy "$CARDS_TABLE" "$PIN_DIR/src/regression-tests/isp_rt_cards.spin2" || refuse "the pinned copy of isp_rt_cards.spin2 is not the file that was pinned"
 if [ "$TABLE_PINNED" -eq 1 ]; then
@@ -1119,6 +1152,7 @@ if [ "$TABLE_PINNED" -eq 1 ]; then
 fi
 GEN="$PIN_DIR/tools/catalog_generate.py"
 GATE="$PIN_DIR/tools/card_gate.py"
+LABELS_PY="$PIN_DIR/tools/catalog_labels.py"
 EXPECT_RUN="$PIN_DIR/tools/catalog_expect.json"
 CARDS_TABLE="$PIN_DIR/src/regression-tests/isp_rt_cards.spin2"
 # the expectation the visit acts on is the pinned one, and its refusals are made again from it
@@ -1149,8 +1183,8 @@ for k in $TABLE_KEYS; do
 done
 [ -z "$MD5_BAD" ] || refuse "binary md5 differs from the expected table:$MD5_BAD"
 # The formatter's bench build is this card's own: every format step is pinned to the md5 of this pre-flight build, from
-# the same source (its SHA is the table's, and without --allow-dirty its scope clean) and with the same defines. The ten
-# binaries above, equal to the container's table, show the toolchain here builds the same bytes.
+# the same source (its SHA is the table's, and without --allow-dirty its scope clean) and with the same defines. The
+# thirteen binaries above, equal to the container's table, show the toolchain here builds the same bytes.
 WANT_format="$(built_md5 format)"
 [ -n "$WANT_format" ] || refuse "the formatter's bench build printed no md5"
 # The high-speed benchmark is the second build of the benchmark's source: the md5 table names binaries by path and holds
@@ -1169,6 +1203,21 @@ else
     printf '%s\t%s\t%s\t%s\n' format "$(prog_bin format)" "$WANT_format" "this visit's build ($(format_card_defs))" >> "$OUT/md5.tsv"
     say "  every binary built once by run_test.sh --build-only; md5s match the table, the formatter's is this card's own build (each step passes --expect-md5)"
 fi
+# The driver methods each program depends on, derived from this tree's sources (DRIVER PATHS OF EACH FIELD). A tree whose
+# labels cannot be derived still seats the card: the fields are recorded unlabelled and the visit says so (a CANARY).
+if [ -n "$SEAL_MANIFEST" ]; then
+    # a sealed visit reads the labels the seal was made with (labels.tsv beside its manifest) and refuses one without them
+    [ -s "$(dirname "$SEAL_MANIFEST")/labels.tsv" ] || refuse "the seal has no labels.tsv beside its manifest: seal again with --seal"
+    cp "$(dirname "$SEAL_MANIFEST")/labels.tsv" "$OUT/labels.tsv" || refuse "cannot copy the seal's labels.tsv"
+    for k in $BUILD_KEYS; do
+        grep -q "^$k	" "$OUT/labels.tsv" || refuse "the seal's labels.tsv has no line for the program $k"
+    done
+    say "  driver labels read from the seal ($(grep -c . "$OUT/labels.tsv") programs, labels.tsv)"
+else
+    derive_labels "$OUT/labels.tsv" || refuse "the driver methods each field depends on cannot be derived: $LABELS_WHY"
+    say "  driver labels derived for $(grep -c . "$OUT/labels.tsv") programs (labels.tsv)"
+fi
+echo "labels_tool=catalog_labels.py hash=$(pinned_hash "$TOOLS/catalog_labels.py")" >> "$OUT/build.txt"
 
 # ---------------------------------------------------------------------------------------------
 # Running one step
@@ -1182,6 +1231,7 @@ WEDGED_WHY="the card stopped answering"  # why the remaining steps are skipped, 
 INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
 GATED=0         # 1 only straight after an identify that passed the write gate: the next run_step clears it
 COLD_LOG=""; CENSUS_LOG=""; COLD_PSN=""
+BENCH_GREEN=" "   # the benchmark steps (3h, 5b) whose run exited 0 and which benchmark_judge passed: only their figures are recorded
 
 add_step_row() {   # add_step_row <id> <name> <status> <exit> <secs> <clock> <log> <start> <note>
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" >> "$OUT/steps.tsv"
@@ -1216,7 +1266,7 @@ live_pins_unchanged() {   # live_pins_unchanged <id>: 0 when they are; else a CA
 
 # A transcript is accepted only when it is this step's: not byte-identical to an earlier step's (a log of another run,
 # copied again) and carrying the program's own CLOCK line (every program the visit runs prints one first: the
-# instruments "CLOCK: <Hz>", the suites "CLOCK: clkfreq=<Hz>", the formatter "CLOCK: <Hz>"). A transcript that fails
+# instruments "CLOCK: <Hz>", the suites and the benchmark "* CLOCK: clkfreq=<Hz>", the formatter "CLOCK: <Hz>"). A transcript that fails
 # is a harness fault: INFRA, the visit stops before the next write.
 transcript_identity() {   # transcript_identity <id> <program key>: reads STEP_LOG
     local id="$1" key="${2:-}" sum earlier clockre='CLOCK: *(clkfreq=)?[0-9]' clockwhat="CLOCK: <Hz>"
@@ -1229,10 +1279,8 @@ transcript_identity() {   # transcript_identity <id> <program key>: reads STEP_L
         INFRA=1
         return 0
     fi
-    # The benchmark prints no CLOCK line (its transcript names the system clock on its CATALOG-CARD line, sysclk=<Hz>).
-    case "$BENCH_KEYS" in
-        *" $key "*) clockre='CATALOG-CARD: .*sysclk=[0-9]'; clockwhat="a CATALOG-CARD line with sysclk=" ;;
-    esac
+    # The benchmark prints its CLOCK line first, in the suites' form ("* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz>"), before it
+    # touches the card: one that hangs before its CATALOG-CARD line is still this program's transcript.
     if ! grep -aqE "$clockre" "$STEP_LOG"; then
         record_canary "$id" "TRANSCRIPT-IDENTITY: the transcript has no CLOCK line ($clockwhat), which every program of the visit prints first: it is not proven to be this program's. The visit stops."
         INFRA=1
@@ -1696,46 +1744,89 @@ bench_norm() {
 # (catalog_generate.py judges no benchmark step; an ERROR: line, which includes a raw region the program could not
 # restore, also leaves the volume unclean: the next writing step reformats): at least one CATALOG-ROW; every row stamped with this build's arm (std for
 # the default-speed build, hs_ok for the -D HIGH_SPEED build: hs_declined and hs_failed are the card's answer, a CANARY,
-# never a high-speed measurement); no "ERROR:" line (a transfer that was not whole) and no CATALOG-ROWS-WITHHELD line;
-# no "TIER SKIPPED:" line; at least one raw_write and one file_write row (the builds here are never -D READ_ONLY); and
-# a CATALOG-CARD line that names the card of the visit (another card's stops the visit). The run is a CANARY, never
-# the seating's end, except the wrong card.
+# never a high-speed measurement) and with the SPI clock that arm means (every arm=std row's spi_hz at most 25 MHz, every
+# arm=hs_ok row's above it: an arm label alone cannot say which clock a row ran at); no "ERROR:" line (a transfer that was
+# not whole; the high-speed negotiation's own failure line is judged as the arm's, not as a transfer) and no
+# CATALOG-ROWS-WITHHELD line; no "TIER SKIPPED:" line; at least one raw_write and one file_write row (the builds here are
+# never -D READ_ONLY); no "NO FAT32 VOLUME" line; and a CATALOG-CARD line that names the card of the visit (another
+# card's stops the visit; none at all is a CANARY, the run having printed its CLOCK line and stopped before it named the
+# card). The run is a CANARY, never the seating's end, except the wrong card. Returns 0 when it recorded no CANARY (the
+# figures are the card's), 1 when it did (they are withheld from fields.tsv).
+SPI_STD_CEILING_HZ=25000000     # the standard-speed clock's ceiling: the SD default-speed bus is 25 MHz, high speed is above it
 benchmark_judge() {
-    local id="$1" key="$2" log="$3" want=std rows bad errs seen skipped op n
-    [ -n "$log" ] && [ -f "$log" ] || return 0          # post_step recorded the missing transcript
+    local id="$1" key="$2" log="$3" want=std rows bad errs hserrs seen skipped op n spibad red=0
+    [ -n "$log" ] && [ -f "$log" ] || return 1          # post_step recorded the missing transcript
     [ "$key" != benchmark_hs ] || want=hs_ok
     rows="$(bench_norm "$log" | grep -c '^CATALOG-ROW:')"
     bad="$(bench_norm "$log" | grep '^CATALOG-ROW:' | grep -vc " arm=$want[[:space:]]*\$")"
-    errs="$(bench_norm "$log" | grep -c '^ERROR: ')"
+    errs="$(bench_norm "$log" | grep '^ERROR: ' | grep -vc '^ERROR: HIGH-SPEED NEGOTIATION FAILED')"
+    hserrs="$(bench_norm "$log" | grep -c '^ERROR: HIGH-SPEED NEGOTIATION FAILED')"
     seen="$(bench_norm "$log" | sed -n 's/^CATALOG-CARD: .*psn=\$\([0-9A-Fa-f_]*\).*/\1/p' | head -1 | tr -d '_' | tr 'a-f' 'A-F')"
     if [ -z "$seen" ]; then
         record_canary "$id" "BENCHMARK: the transcript has no CATALOG-CARD line naming a serial number: no row can be placed on a card"
+        red=1
     elif [ "$seen" != "$PSN" ]; then
         record_canary "$id" "CARD-GATE: the benchmark's CATALOG-CARD names serial number '$seen', not \$$PSN. The visit stops."
         INFRA=1
-        return 0
+        return 1
     fi
-    [ "${rows:-0}" -gt 0 ] || record_canary "$id" "BENCHMARK: no CATALOG-ROW line: nothing was measured"
-    [ "${bad:-0}" -eq 0 ] || record_canary "$id" "BENCHMARK-ARM: $bad of $rows CATALOG-ROW line(s) are not arm=$want$([ "$want" = hs_ok ] && echo ': the high-speed arm did not negotiate (arm=hs_declined or hs_failed), so those rows are standard-speed measurements')"
+    [ "${rows:-0}" -gt 0 ] || { record_canary "$id" "BENCHMARK: no CATALOG-ROW line: nothing was measured"; red=1; }
+    if [ "${bad:-0}" -ne 0 ]; then
+        record_canary "$id" "BENCHMARK-ARM: $bad of $rows CATALOG-ROW line(s) are not arm=$want$([ "$want" = hs_ok ] && echo ': the high-speed arm did not negotiate (arm=hs_declined or hs_failed), so those rows are standard-speed measurements')"
+        red=1
+    fi
+    # the clock each arm's rows ran at: a row with no spi_hz= counts against its arm
+    spibad="$(bench_norm "$log" | awk -v ceil="$SPI_STD_CEILING_HZ" '
+        /^CATALOG-ROW:/ {
+            arm = ""; hz = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^arm=/) arm = substr($i, 5)
+                if ($i ~ /^spi_hz=/) hz = substr($i, 8)
+            }
+            if (arm == "std" && !(hz != "" && hz + 0 <= ceil)) std++
+            if (arm == "hs_ok" && !(hz != "" && hz + 0 > ceil)) hs++
+        }
+        END { printf "%d %d", std + 0, hs + 0 }')"
+    if [ "${spibad%% *}" -ne 0 ]; then
+        record_canary "$id" "BENCHMARK-SPEED: ${spibad%% *} arm=std CATALOG-ROW line(s) have no spi_hz or one above $SPI_STD_CEILING_HZ Hz: a standard-speed row ran at a clock above the standard one (a high-speed mode that outlived the negotiation), so it is not a standard-speed measurement"
+        red=1
+    fi
+    if [ "${spibad##* }" -ne 0 ]; then
+        record_canary "$id" "BENCHMARK-SPEED: ${spibad##* } arm=hs_ok CATALOG-ROW line(s) have no spi_hz or one at or below $SPI_STD_CEILING_HZ Hz: a row stamped as a high-speed measurement did not run at a high-speed clock"
+        red=1
+    fi
     if [ "${errs:-0}" -ne 0 ]; then
         record_canary "$id" "BENCHMARK: $errs ERROR: line(s): a transfer that was not whole has no row, or the raw region was not restored; the card is reformatted before the next writing step"
         NEEDS_REFORMAT=1
+        red=1
+    fi
+    if [ "${hserrs:-0}" -ne 0 ]; then
+        # the program's own line for a CMD6 negotiation that ended in an I/O error, not a decline: it transferred nothing, and
+        # the arm ran at standard speed (its rows are stamped arm=hs_failed, counted above). Nothing was written by the
+        # negotiation, so unlike an ERROR: line of a transfer it forces no reformat (NEEDS_REFORMAT stays as it was).
+        record_canary "$id" "BENCHMARK-HS: the high-speed negotiation failed with an error, which is not the card declining it (HIGH-SPEED NEGOTIATION FAILED): this arm ran at standard speed and its rows are not high-speed measurements"
+        red=1
     fi
     # a tier the program should run and did not (no raw region, PERFTEST.BIN present, a region past the card's end)
     skipped="$(bench_norm "$log" | grep -c '^TIER SKIPPED: ')"
-    [ "${skipped:-0}" -eq 0 ] || record_canary "$id" "BENCHMARK-TIER: $skipped TIER SKIPPED: line(s): a tier the benchmark should run did not run: $(bench_norm "$log" | grep '^TIER SKIPPED: ' | head -1 | cut -c1-160)"
+    if [ "${skipped:-0}" -ne 0 ]; then
+        record_canary "$id" "BENCHMARK-TIER: $skipped TIER SKIPPED: line(s): a tier the benchmark should run did not run: $(bench_norm "$log" | grep '^TIER SKIPPED: ' | head -1 | cut -c1-160)"
+        red=1
+    fi
     # this runner builds the benchmark without -D READ_ONLY, so the write rows must exist
     for op in raw_write file_write; do
         n="$(bench_norm "$log" | grep '^CATALOG-ROW:' | grep -c " op=$op ")"
-        [ "${n:-0}" -gt 0 ] || record_canary "$id" "BENCHMARK-TIER: no op=$op CATALOG-ROW line: the write tier did not produce a figure"
+        [ "${n:-0}" -gt 0 ] || { record_canary "$id" "BENCHMARK-TIER: no op=$op CATALOG-ROW line: the write tier did not produce a figure"; red=1; }
     done
     if bench_norm "$log" | grep -q '^CATALOG-ROWS-WITHHELD'; then
         record_canary "$id" "BENCHMARK: the benchmark withheld its rows (CATALOG-ROWS-WITHHELD): the card could not be identified"
+        red=1
     fi
     if bench_norm "$log" | grep -q 'NO FAT32 VOLUME'; then
         record_canary "$id" "BENCHMARK: no FAT32 volume after the format: the file-level rows were skipped"
+        red=1
     fi
-    return 0
+    return "$red"
 }
 
 # writing_step <id> <name> <program key> <timeout> <suite 0|1>: a reformat when one is due, the write gate, then the
@@ -1757,94 +1848,63 @@ writing_step() {
     own_log="$STEP_LOG"; own_exit="$STEP_EXIT"      # post_step's recovery identify replaces both
     post_step "$id" 1 1 "$suite" 0
     case "$BENCH_KEYS" in
-        *" $key "*) [ "$own_exit" -ne "$RV_EXIT_PASS" ] || [ "$INFRA" -ne 0 ] || benchmark_judge "$id" "$key" "$own_log" ;;
+        *" $key "*)
+            # only a run that exited 0, was not refused as another's, passed the judge and drew no CANARY of the checker
+            # (the clock it ran at) records its figures
+            if [ "$own_exit" -eq "$RV_EXIT_PASS" ] && [ "$INFRA" -eq 0 ] && benchmark_judge "$id" "$key" "$own_log" \
+                && ! grep -q "^CANARY: [^ ]* step $id:" "$OUT/CANARY" 2>/dev/null; then
+                BENCH_GREEN="$BENCH_GREEN$id "
+            fi ;;
     esac
     stop_if_infra
     return 0
 }
 
 # ---------------------------------------------------------------------------------------------
-# The driver paths each recorded field depends on (DRIVER PATHS OF EACH FIELD, above). THE ONE OWNER of the mapping:
-# driver_group() names the PUB/PRI methods of src/micro_sd_fat32_fs.spin2 that make one path; field_table() says which
-# paths each recorded field takes. A field's label is the union of its paths, each method once. Derived from the
-# calls each step's program makes (the suites' and programs' own `sd.` calls, and the driver paths those calls reach), and
-# kept conservative: where a step may reach a method, it is listed. A method added to the driver that a step reaches
-# belongs in its group when it is added.
+# The field table: which program (or programs, a field whose step runs two takes the union) each recorded field's step
+# runs. The driver methods the field depends on are derived from those programs' sources (derive_labels, DRIVER PATHS OF
+# EACH FIELD); nothing here lists a method. A new field is one line.
 # ---------------------------------------------------------------------------------------------
-driver_group() {
-    case "$1" in
-        # start(), stop(), the worker, its locks and the version reports (the lifecycle suite; every program starts a worker)
-        START) echo "start stop null driverVersion driverVersionString compiledFeatures onWorker aliveHeld driverReady postRequest appendSelf awaitAnswer waitAttention answer orphanCheck orphanBody returnPair reclaimDeadSession finishStopped anyCogFree stackFree workerMayLeave workerRelease workerFinish fs_worker pinGeometryBad pinsDifferFromRunning releaseStoppedCogs releaseCog checkStackGuard reportStackDepth workerStackState workerStackEndMark workerQueue" ;;
-        # card initialisation: the CMD0..CMD58 sequence, the probes, the pins and the SPI byte primitives
-        INIT) echo "initCardOnly do_init_card_only initCard initSPIPins configureEvent applySPISpeed initReplyByte getInitCmdReplies getLastInitProbe cmd cmdWithCRC send_command readR3R7 noteR1 noteOutOfStep noteDoubt cardFault judgePreselect probeCmd13 probeCmd23 probeCommandCrc probeDataCrc cmdCrcControlAccepted enableCrcByDefault probeSpiCeiling do_release_card do_set_cmd_crc setCommandCRCChecking commandCRCChecking cardWarnings cardCapabilities cardSizeSectors do_get_card_size parseCardSectors parseTransSpeed parseMfrId parseTimeouts identifyCard fetchCSD fetchCID sp_transfer sp_transfer_8 sp_read_ff sp_poll_ff noteByteStall getCmd23Supported" ;;
-        # the recovery ladder and the record of it
-        LADDER) echo "initLadder ladderClearRecord ladderBegin ladderEnd ladderElapsedMs ladderOverBudget ladderRung ladderCmd0 ladderBusyBeforeCmd0 ladderWatch ladderBusyWait ladderStopToken ladderStop ladderBlock ladderSingleClocks ladderProof recoverToIdle recoverCard getCardRecovery reinitForResend getWriteRecovery" ;;
-        # the card's registers and the reads that fetch them
-        REGS) echo "readCIDRaw readCSDRaw readSCRRaw readSDStatusRaw getOCR readVBRRaw do_read_cid do_read_csd do_read_scr do_read_sd_status fetchDataRegister fetchDataRegisterOnce checkRegisterCRC fetchSCR fetchSDStatus fetchAppRegister sendAppCmdPrefix" ;;
-        # the raw sector path: single and multi-block reads and writes, the data token and response, busy wait, CMD12, status checks
-        RAWIO) echo "readSectorRaw writeSectorRaw readSectorsRaw writeSectorsRaw lastRawSectorCount readSector readSectors readSectorSlow writeSector writeSectors storeSector waitDataToken waitDataResponse waitBusyComplete wtFinish sendStopTransmission stopWriteAfterError sp_transfer_32 cmd18FailStatus cmd25FailStatus lastBlockOutOfRange lastWriteBlockOutOfRange setPostLoopFail checkCardStatus noteStatusCheck sendCmd13Transaction noteCmd18CrcMismatch invalidateCacheRange probeInvalidateRange" ;;
-        # CRC-7 and CRC-16 on commands, data and registers, the counters and the validation switch
-        CRC) echo "setCRCValidation calcDataCRC calcCRC16 calcCommandCRC debugCalcCRC16 debugCalcCommandCRC getLastReceivedCRC getLastCalculatedCRC getLastSentCRC getCRCMatchCount getCRCMismatchCount getCRCRetryCount getWriteCRCRetryCount getCommandCRCProbe setCommandCRCChecking commandCRCChecking probeCommandCrc probeDataCrc enableCrcByDefault checkRegisterCRC setTestForceProbeCrcMismatch setTestForceCmdCrcR1" ;;
-        # the SPI clock: half-period, sampling and alignment rules, the ceiling, the clock-change follow
-        SPEED) echo "setSPISpeed getSPIFrequency getCardMaxSpeed clampUserSpeed applySPISpeed setOptimalSpeed parseTransSpeed isHighSpeedActive effectiveAlignDelay effectiveTxAlignDelay debugGetCurrentHp debugGetTxAlignDelay debugGetEffectiveTxAlignDelay debugGetEffectiveAlignDelay debugSetTxPadRuleEnabled debugSetOverspeedAllowed probeSpiCeiling spiFollowClock debugOnClockChange initSPIPins configureEvent" ;;
-        # CMD6 negotiation: query, switch, verify read, and the policy
-        HS) echo "attemptHighSpeed do_attempt_high_speed probeHighSpeed applyHighSpeed applyDefaultSpeedMode reselectHighSpeed issueCMD6 checkCMD6Support checkHighSpeedCapability do_check_hs_capability readSwitchStatusRaw setHighSpeedNegotiation highSpeedNegotiation setTestForceHighSpeedMismatch" ;;
-        # the volume: mount, unmount, the volume flags and FSInfo, and the file path a benchmark or a suite takes
-        VOLUME) echo "mount unmount do_mount do_unmount clearVolumeGeometry bpbRefusals volumeFlagsAtMount markVolumeDirty finishVolumeFlags writeVolumeFlags volumeFlagCell updateFSInfo openFileRead openFileWrite createFileNew closeFileHandle readHandle writeHandle syncHandle deleteFile do_open_read do_open_write do_create do_close_h do_read_h do_write_h do_sync_h do_delete flushHandleBuffer writeAdvanceCluster allocateCluster freeClusterChain readFat commitFatSector chainNext validateChain searchDirectory searchDirectoryFor prepareNewEntry prepareEntrySlot growDirectory freeSpace do_freespace volumeLabel findVolumeLabel clearCluster readNextSector allocateHandle freeHandle validateHandle handleToken" ;;
-        # the boot sector, partition and FSInfo readers a mount takes its geometry from
-        MOUNTPARSE) echo "partType partLbaSize partLbaStart vbrBytesPerSec vbrSecPerClus vbrReservedSec vbrNumFats vbrSecPerFat32 vbrTotalSec32 vbrRootCluster vbrFsInfoSec vbrBackBootSec vbrExtFlags vbrFsVersion vbrRootEntCnt vbrTotalSec16 vbrSecPerFat16 vbrBootSig vbrExtBootSig vbrVolLabelAddr fsiLeadSig fsiStructSig fsiTrailSig fsiFreeClusters fsiNextFreeHint fsiSetFreeClusters fsiSetNextFreeHint dataClusterCount fatClusterCapacity sectorsPerCluster clusterBytes sec2clus clus2sec" ;;
-        # the rest of the file system a mount or fault-injection suite exercises: seeks, directories, rename, sync, the idle flush
-        FSOPS) echo "seekHandle do_seek_h tellHandle eofHandle fileSizeHandle sync syncAllHandles syncDirCache do_sync do_sync_h do_sync_all do_idle_flush idleDuties openDirectory readDirectoryHandle closeDirectoryHandle readDirectory newDirectory changeDirectory rename moveFile do_open_dir do_read_dir_h do_close_dir_h do_readdir do_newdir do_newfile do_chdir do_rename do_movefile do_close do_close_h releaseEmptyReservation releaseUnnamedChain abandonPendingEntry entryMatches to83 finalComponent findEntryForModify findRootFreeSlot checkDirGrowth dropAddedCluster linkAddedCluster freeSpaceExact setHandleError setHandleRefusal handleError isHandleError lastFlushError clearFlushError publishToReaders recordFlushError" ;;
-        # the status and error surface a failure reaches the caller by
-        STATUS) echo "ERROR set_error wedgedStatus mayTalkToCard noteIoFailure getLastReplyFault getCmdLastR1 getWriteDiag getWriteBusyExpired getLastCMD12R1 getLastCMD12Result getLastCMD18FailPath getLastCMD18SectorsRead getLastCMD25FailPath getLastCMD25Stop getLastCMD25StopCase getLastCMD25SectorsWritten getLastCMD25DataResponse" ;;
-        # the fault-injection hooks, and what reads their effect back
-        HOOKS) echo "setTestForceReadError setTestForceWriteError getTestErrorCount setTestFailSector setTestFailWriteAfter getTestWriteCallCount setTestFailReadAfter getTestReadCallCount setTestMaxClusters setTestForceStreamerStall setTestForceShortClock setTestForceBusyTimeout setTestForceNoAnswer setTestForceR1 setTestForceCardUnknown setTestForceR1Lead setTestForcePreselect setTestForceDataResponse setTestForceDataResponseAfter debugForceCMD13Response clearTestErrors setTestInvalidateCaches testFailArmedFor quietTestHooks wakeTestHooks setTestForceRxExpiry setTestForceCmd23Demotion setTestForceWriteStopReply setTestCmd25StopVariant getTestStopReport setTestForceCtrlR1 setTestForceRegisterR1 setTestForceRegisterCrcError setTestForceRegisterCrcValue getTestCardRecovery setTestForceSpiCeilingFail setTestForceHighSpeedMismatch debugGetWriteRefusedCount" ;;
-        *) echo "" ;;
-    esac
-}
-# field_table: one line per driver-dependent field: <field>|<step id>|<paths>. A card's own facts are not in it.
+# field_table: one line per driver-dependent field: <field>|<step id>|<program keys>. A card's own facts are not in it.
 field_table() {
     cat <<'EOF'
-recovery_rung.cold|1|START INIT LADDER REGS RAWIO
-recovery_rung.closing|7|START INIT LADDER REGS RAWIO
-canary.crc_validation|3a|START INIT REGS RAWIO CRC HOOKS STATUS
-canary.register|3b|START INIT REGS CRC HOOKS STATUS
-canary.multiblock|3c|START INIT LADDER RAWIO CRC SPEED HOOKS STATUS
-canary.raw_sector|3d|START INIT LADDER RAWIO CRC SPEED HOOKS STATUS
-canary.mount|3e|START INIT LADDER REGS RAWIO CRC VOLUME MOUNTPARSE FSOPS HOOKS STATUS
-lifecycle.outcome|3f|START INIT LADDER REGS RAWIO CRC HOOKS STATUS
-speed.outcome|3g|START INIT REGS RAWIO CRC SPEED HS HOOKS STATUS
-benchmark.figures|3h|START INIT REGS RAWIO CRC SPEED VOLUME MOUNTPARSE FSOPS STATUS
-hs.class|4|START INIT LADDER REGS RAWIO CRC SPEED HS STATUS
-hs.load_arm|5|START INIT REGS RAWIO CRC SPEED HS VOLUME MOUNTPARSE FSOPS STATUS
-benchmark_hs.figures|5b|START INIT REGS RAWIO CRC SPEED HS VOLUME MOUNTPARSE FSOPS STATUS
-error_injection.outcome|6|START INIT LADDER REGS RAWIO CRC VOLUME MOUNTPARSE FSOPS HOOKS STATUS
-capacity.outcome|6b|START INIT REGS RAWIO CRC STATUS
+recovery_rung.cold|1|identify
+recovery_rung.closing|7|identify
+canary.crc_validation|3a|crc_validation
+canary.register|3b|register
+canary.multiblock|3c|multiblock
+canary.raw_sector|3d|raw_sector
+canary.mount|3e|mount
+lifecycle.outcome|3f|lifecycle
+speed.outcome|3g|speed
+benchmark.figures|3h|benchmark
+hs.class|4|census
+hs.load_arm|5|hs_load
+benchmark_hs.figures|5b|benchmark_hs
+error_injection.outcome|6|error_injection
+capacity.outcome|6b|capacity
 EOF
 }
-# step_paths <step id>: the paths of the field recorded at that step (a CANARY names a step, and takes its field's paths);
-# gate identifies (pre-<step>, R<n>) take the identify's, and step 0 (the runner's own pins and overrides) takes none.
-step_paths() {
-    local line
+# step_keys <step id>: the program keys of the field recorded at that step (a CANARY names a step, and takes its field's
+# programs); gate identifies (pre-<step>, R<n>) run the identify, the formatter's steps the formatter, and step 0 (the
+# runner's own pins and overrides) runs none.
+step_keys() {
     case "$1" in
         0) echo ""; return 0 ;;
-        pre-*|R[0-9]*) echo "START INIT LADDER REGS RAWIO"; return 0 ;;
-        2|rf*|2-*) echo "START INIT RAWIO CRC VOLUME MOUNTPARSE STATUS"; return 0 ;;     # the formatter's own driver calls
+        pre-*|R[0-9]*) echo "identify"; return 0 ;;
+        2|rf*|2-*) echo "format"; return 0 ;;
     esac
-    line="$(field_table | awk -F'|' -v s="$1" '$2 == s { print $3; exit }')"
-    echo "$line"
+    field_table | awk -F'|' -v s="$1" '$2 == s { print $3; exit }'
 }
-# labelled_methods <paths>: the methods of those paths, each once, in first-seen order
+# labelled_methods <program keys>: the union of those programs' derived methods, each once, sorted without case, comma
+# separated. Empty for no program. When the visit derived no labels, or a key has none, the answer is UNLABELLED and says why.
 labelled_methods() {
-    local g m seen=" " out=""
-    for g in $1; do
-        for m in $(driver_group "$g"); do
-            case "$seen" in *" $m "*) continue ;; esac
-            seen="$seen$m "
-            out="$out${out:+,}$m"
-        done
-    done
-    echo "$out"
+    local out
+    [ -n "$1" ] || { echo ""; return 0; }
+    if [ ! -s "$OUT/labels.tsv" ]; then echo "UNLABELLED: the driver labels were not derived for this visit (see the LABELS CANARY)"; return 0; fi
+    out="$(awk -F'\t' -v keys=" $1 " 'index(keys, " " $1 " ") > 0 { n = split($2, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") print a[i] }' "$OUT/labels.tsv" \
+        | LC_ALL=C sort -u -f | paste -s -d, -)"
+    if [ -z "$out" ]; then echo "UNLABELLED: no derived methods for program(s) $1"; else echo "$out"; fi
 }
 step_value() {   # step_value <id>: what steps.tsv says the step did: status, run_test.sh exit and the note
     awk -F'\t' -v s="$1" '$1 == s { v = $3 " exit=" ($4 == "" ? "-" : $4) ($9 == "" ? "" : " " $9) } END { print (v == "" ? "not reached" : v) }' "$OUT/steps.tsv" 2>/dev/null
@@ -1872,25 +1932,34 @@ benchmark_figures() {   # benchmark_figures <log>: rows=<n> arms=<set> and op:by
 # emit_field_labels: fields.tsv beside the visit's other records: each driver-dependent field the seating recorded, its
 # value, and the driver methods it depends on. Best effort: a failure here never changes how the visit ends.
 emit_field_labels() {
-    local f step paths value log out="$OUT/fields.tsv" cs
+    local f step keys value log ex out="$OUT/fields.tsv" cs
     [ -f "$OUT/steps.tsv" ] || return 0
     printf 'field\tstep\tvalue\tdriver_paths\n' > "$out" || return 0
     printf 'card.identity (CID CSD SCR OCR SD-Status capacity counterfeit)\t1\tsee the step 1 and step 4 transcripts\t-\n' >> "$out"
-    field_table | while IFS='|' read -r f step paths; do
+    field_table | while IFS='|' read -r f step keys; do
         value="$(step_value "$step")"
         log="$(step_logfile "$step")"
         case "$f" in
             recovery_rung.*) [ -z "$log" ] || value="$value; $(bench_norm "$log" | sed -n 's/^.*\(recovery: state.*\)$/\1/p' | head -1)" ;;
-            benchmark*.figures) [ -z "$log" ] || value="$value; $(benchmark_figures "$log")" ;;
+            benchmark*.figures)
+                # the figures of a run the judge did not pass are withheld: a red run's numbers are never read as the card's
+                if [ -z "$log" ]; then :
+                elif case "$BENCH_GREEN" in *" $step "*) true ;; *) false ;; esac; then value="$value; $(benchmark_figures "$log")"
+                else
+                    ex="$(awk -F'\t' -v s="$step" '$1 == s && $3 == "ran" { e = $4 } END { print e }' "$OUT/steps.tsv" 2>/dev/null)"
+                    if [ -n "$ex" ] && [ "$ex" != 0 ]; then value="$value; figures WITHHELD: the run exited $ex, so it was not judged"
+                    else value="$value; figures WITHHELD: the run exited 0 and the judge (or the clock check) did not pass step $step"
+                    fi
+                fi ;;
             hs.class) value="$value; hs_verified=${HS_VERIFIED:-0}" ;;
         esac
-        printf '%s\t%s\t%s\t%s\n' "$f" "$step" "$value" "$(labelled_methods "$paths")" >> "$out"
+        printf '%s\t%s\t%s\t%s\n' "$f" "$step" "$value" "$(labelled_methods "$keys")" >> "$out"
     done
-    # a CANARY names the step it was found at: it takes that step's driver paths
+    # a CANARY names the step it was found at: it takes that step's programs' methods
     if [ -s "$OUT/CANARY" ]; then
         sed -n 's/^CANARY: [^ ]* step \([^:]*\):.*$/\1/p' "$OUT/CANARY" | sort -u | while IFS= read -r cs; do
             printf 'canary@%s\t%s\t%s CANARY line(s)\t%s\n' "$cs" "$cs" "$(grep -c "^CANARY: [^ ]* step $cs:" "$OUT/CANARY")" \
-                "$(labelled_methods "$(step_paths "$cs")")" >> "$out"
+                "$(labelled_methods "$(step_keys "$cs")")" >> "$out"
         done
     fi
     return 0

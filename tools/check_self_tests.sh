@@ -37,6 +37,7 @@ SELF_TESTS=(
     "python3 -I test_capture_inventory.py"
     "python3 -I test_card_gate.py"
     "python3 -I test_catalog_generate.py"
+    "python3 -I test_catalog_labels.py"
     "python3 -I test_cmd_crc.py"
     "python3 -I test_cmd_crc_limbs.py"
     "python3 -I test_derive_test_counts.py"

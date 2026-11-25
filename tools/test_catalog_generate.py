@@ -1094,6 +1094,22 @@ class CheckStep(unittest.TestCase):
     def test_a_clean_identify_has_no_canary(self):
         self.assertEqual(self.check("1", "00000F14", identify_text()), [])
 
+    def test_the_benchmark_steps_run_at_the_benchmark_clock(self):
+        # 3h and 5b are the benchmark's two runs; the plan names 320 MHz for both (a bare build, and the same with -D HIGH_SPEED)
+        self.expect["meta"]["clock_hz"]["benchmark"] = 320000000
+        for step in ("3h", "5b"):
+            text = "\n".join(self.check(step, "00000F14", bench_text(FIGS_300, sysclk=300000000)))
+            self.assertIn("ran at 300000000 Hz, the plan names 320000000 Hz", text, step)
+            text = "\n".join(self.check(step, "00000F14", bench_text(FIGS_300, sysclk=320000000)))
+            self.assertNotIn("the plan names", text, step)
+        # the clock line the benchmark prints first is read as a suite's is, with no CATALOG-CARD line at all
+        clock_only = bench_text(FIGS_300, with_card=False, sysclk=320000000,
+                                extra=["* CLOCK: clkfreq=300000000 RT_CLKFREQ=300000000"])
+        self.assertIn("ran at 300000000 Hz, the plan names 320000000 Hz", "\n".join(self.check("3h", "00000F14", clock_only)))
+        # a benchmark transcript with no clock at all is a CANARY
+        none = bench_text(FIGS_300, with_card=False, sysclk=320000000)
+        self.assertIn("the program printed no CLOCK line (expected 320000000 Hz)", "\n".join(self.check("5b", "00000F14", none)))
+
     def test_identify_deviations_are_flagged(self):
         out = self.check("1", "00000F14", identify_text(warnings="$40", tries=3, last="$FF", runs=1, notes=2, clock=250000000))
         text = "\n".join(out)
