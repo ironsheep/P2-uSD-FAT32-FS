@@ -2896,7 +2896,7 @@
           "must_fail": [
             "A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, a write at the cap accepts nothing, and the close reports it; only the bytes that fit changed, and the entry holds MAX_FILE_SIZE (raw)",
             "A write that ends exactly at MAX_FILE_SIZE is accepted whole with handleError() SUCCESS, the next byte is refused with E_FILE_TOO_LARGE, and the close reports it; only the bytes written changed on the media, and the entry holds MAX_FILE_SIZE (raw)",
-            "openFileWrite() of a file of exactly MAX_FILE_SIZE opens, a write of one byte returns E_FILE_TOO_LARGE, and the close reports it; nothing on the media changes but the entry's stamp, and the entry holds MAX_FILE_SIZE (raw)"
+            "openFileWrite() of a file of exactly MAX_FILE_SIZE opens, a write of one byte returns E_FILE_TOO_LARGE, and the close reports it; nothing on the media changes, and the entry holds MAX_FILE_SIZE (raw)"
           ]
         }
       }
@@ -5368,6 +5368,123 @@
             "fsck keeps the chain of a file whose attribute gained the volume-label bit",
             "fsck keeps a directory whose attribute gained the label bit, and follows a file named ..BAK as a file"
           ]
+        }
+      }
+    },
+    {
+      "name": "await-reads-counter-before-liveness",
+      "helper": "awaitAnswer (the order of its two reads)",
+      "edit": "the counter is read before liveness, with the await-split hook between the two reads",
+      "target": "    bAlive := aliveHeld()                               ' liveness first,\n#ifdef SD_INCLUDE_TEST_HOOKS\n    if test_wait_pause_cog == me\n      if (GETCT() - t0) < clkfreq / 1000 * test_wait_pause_ms\n        bAlive := TRUE\n      else\n        test_wait_pause_cog := NO_COG\n    if test_await_split_cog == me\n      if test_await_split_state == 0\n        test_await_split_state := 1                     ' the first read is made: the worker may publish\n        testWaitEquals(@test_await_split_state, 2)      ' until the worker has released its alive lock\n#endif\n    ifnot bAlive\n      if LONG[@cog_done][me] <> req                     ' then the counter: this read is final",
+      "replacement": "    sinceCall := LONG[@cog_done][me]                    ' the counter first,\n#ifdef SD_INCLUDE_TEST_HOOKS\n    if test_await_split_cog == me\n      if test_await_split_state == 0\n        test_await_split_state := 1                     ' the first read is made: the worker may publish\n        testWaitEquals(@test_await_split_state, 2)      ' until the worker has released its alive lock\n#endif\n    bAlive := aliveHeld()\n#ifdef SD_INCLUDE_TEST_HOOKS\n    if test_wait_pause_cog == me\n      if (GETCT() - t0) < clkfreq / 1000 * test_wait_pause_ms\n        bAlive := TRUE\n      else\n        test_wait_pause_cog := NO_COG\n#endif\n    ifnot bAlive\n      if sinceCall <> req                     ' then the counter: this read is final",
+      "note": "sinceCall is reused as the counter's copy; it is recomputed before its own use on every slice. The served stopper reads its counter unanswered, is held until the worker's LOCKREL, reads free and overwrites the answer: stop() returns E_NOT_MOUNTED.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["The served stopper reads liveness before its counter and keeps the worker's answer"]
+        }
+      }
+    },
+    {
+      "name": "returnpair-without-worker-waits",
+      "helper": "returnPair (the alive-lock and worker_done waits)",
+      "edit": "returnPair() does not wait for the alive lock to read free or for worker_done",
+      "target": "  t0 := GETCT()\n  repeat while aliveHeld()                              ' a worker in its last statements, or an unpublished one leaving\n    if (GETCT() - t0) >= clkfreq / 1000 * ALIVE_DROP_MS\n      return FALSE\n  ifnot bStopped\n    t0 := GETCT()\n    repeat until worker_done == sess                    ' the worker's last shared write\n      if queue_lock <> lq\n        return                                          ' another cog has returned it\n      if (GETCT() - t0) >= clkfreq / 1000 * STOP_TAIL_MS\n        quit                                            ' stopped before that write: the free alive lock shows it is gone\n",
+      "replacement": "",
+      "note": "The second start() returns the unpublished worker's pair while it still holds its alive lock: RP_RET la is logged before its WK_REL la.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["No start() fills or launches on the worker stack while a finished worker still runs on it"]
+        }
+      }
+    },
+    {
+      "name": "stackfree-returns-at-once",
+      "helper": "stackFree",
+      "edit": "stackFree() returns at once",
+      "target": "  t0 := GETCT()\n  repeat while stack_cog == STACK_LAUNCHING             ' a launched worker writes its own id as its first act\n",
+      "replacement": "  return\n  t0 := GETCT()\n  repeat while stack_cog == STACK_LAUNCHING             ' a launched worker writes its own id as its first act\n",
+      "note": "stop() returns inside the worker's 100 ms tail (its cog still runs), and the start() after logs ST_FILL 1.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["No start() fills or launches on the worker stack while a finished worker still runs on it"]
+        }
+      }
+    },
+    {
+      "name": "start-omits-stackfree",
+      "helper": "start (stackFree())",
+      "edit": "start() does not wait for the last worker's cog to stop before its guard fill and launch",
+      "target": "  stackFree()                                           ' no earlier worker is still running on cog_stack\n",
+      "replacement": "",
+      "note": "The second start() after an unpublished worker logs ST_FILL 1 during that worker's tail.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["No start() fills or launches on the worker stack while a finished worker still runs on it"]
+        }
+      }
+    },
+    {
+      "name": "worker-without-publish-gate",
+      "helper": "fs_worker (the publish gate)",
+      "edit": "the worker does not wait to be published",
+      "target": "  repeat until cog_id == COGID()                        ' wait to be published before touching the pins or the ring\n    if (GETCT() - t0) >= clkfreq / 1000 * WORKER_GRACE_MS\n      if workerMayLeave()\n        workerRelease(aliveLock)\n        workerFinish(sess)\n        return\n",
+      "replacement": "",
+      "note": "During start()'s 200 ms post-launch pause the worker reaches its first idle pass, reads cog_id -1 and leaves: the alive lock reads free 10 ms after start() returns, and initCardOnly() opens a new session.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["A worker held at its publish gate keeps its alive lock, and the initCardOnly() after start() uses it"]
+        }
+      }
+    },
+    {
+      "name": "worker-without-self-exit",
+      "helper": "workerMayLeave",
+      "edit": "a worker never leaves by itself",
+      "target": "  bMay := TRUE\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_no_self_exit\n",
+      "replacement": "  bMay := FALSE\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_no_self_exit\n",
+      "note": "The unpublished worker still runs holding its lock at WORKER_GRACE_MS + 50 ms; the test stops it so the next start() can run.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["A worker start() never published leaves by itself, and the next start() returns its pair"]
+        }
+      }
+    },
+    {
+      "name": "failed-launch-leaks-pair",
+      "helper": "start (the handshake timeout)",
+      "edit": "a launch whose worker never takes its lock does not return the fresh pair",
+      "target": "      returnPair(TRUE)\n      DEBUG[CH_API](\"  [start] FAIL: the worker cog did not start",
+      "replacement": "      DEBUG[CH_API](\"  [start] FAIL: the worker cog did not start",
+      "note": "The free lock count after start() returns E_NO_COG is 2 short.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["A worker that never takes its lock: start() returns E_NO_COG after its handshake bound, stops that cog and returns both locks"]
+        }
+      }
+    },
+    {
+      "name": "alive-lock-starts-at-0",
+      "helper": "DAT alive_lock",
+      "edit": "alive_lock is initialized to 0",
+      "target": "        alive_lock                              LONG    -1",
+      "replacement": "        alive_lock                              LONG    0 ",
+      "note": "debugPairState() reads alive_lock 0 before any call.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["Before any call the lock pair reads -1 and -1, and the first start() logs no lock return"]
+        }
+      }
+    },
+    {
+      "name": "queue-lock-starts-at-0",
+      "helper": "DAT queue_lock",
+      "edit": "queue_lock is initialized to 0",
+      "target": "        queue_lock                              LONG    -1",
+      "replacement": "        queue_lock                              LONG    0 ",
+      "note": "debugPairState() reads 0, and the first start()'s returnPair() takes lock 0 and logs RP_TRY_OK and RP_RET 0.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["Before any call the lock pair reads -1 and -1, and the first start() logs no lock return"]
         }
       }
     }

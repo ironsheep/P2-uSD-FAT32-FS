@@ -15,6 +15,7 @@
 '' are proven first.
 ''
 '' Tests:
+''   - before any call both session lock variables read -1, and the first start() returns no lock
 ''   - driverVersion() and driverVersionString() report the release this suite names
 ''   - null() and compiledFeatures() are pure, and compiledFeatures() names exactly the features
 ''     this build compiled
@@ -22,6 +23,11 @@
 ''     only one (giving that one back), and a
 ''     chip with no free cog, each with its own code, and launches no worker; a data pin exactly
 ''     3 from SCK, on either side, is accepted, and one 4 from it is refused
+''   - the session's lock pair and its worker: a worker that never takes its lock fails start() with
+''     E_NO_COG and leaks no lock; the stop() that ran returns the pair; the served stopper reads
+''     the worker's liveness before its counter; a worker waits at its publish gate holding its
+''     alive lock, and leaves by itself when start() never publishes it; no start() fills or
+''     launches on the stack of a worker that still runs
 ''   - start() from a stopped driver launches the worker on its mapped cog and takes two locks;
 ''     start() on a running driver returns the worker's cog without checking the pins again
 ''   - stop() with nothing started returns SUCCESS; stop() halts the worker, gives back its locks
@@ -31,7 +37,7 @@
 ''   - a CMD0 reaches the card at stop(): after stop() and a new initCardOnly(), the first reply
 ''     the card draws (CMD12's R1) carries the idle bit, while after unmount() alone it does not.
 ''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks
-''   - unmount() in RAW mode returns SUCCESS and writes nothing
+''   - unmount() in RAW mode returns SUCCESS and writes nothing, and leaves the worker running
 ''
 ''   - the demo's serial object takes one hardware lock for as long as any start is outstanding
 ''     and gives it back at the last stop(): twenty start and stop pairs leave the free lock count
@@ -121,14 +127,14 @@ CON
 
      ' The features this suite compiles in, written here by hand and not built from the driver's
      ' SD_FEAT_* constants: bit 2 raw access, bit 3 the register reads, bit 5 the health getters,
-     ' bit 8 the test hooks and bit 9 the stack check (the driver's CON: SD_FEAT_RAW = 1 << 2,
-     ' SD_FEAT_REGISTERS = 1 << 3, SD_FEAT_HEALTH = 1 << 5, SD_FEAT_TEST_HOOKS = 1 << 8,
-     ' SD_FEAT_STACK_CHECK = 1 << 9). A build with -D RT_USER_BUILD leaves the stack check out, so
-     ' bit 9 is clear there.
+     ' bit 6 the debug getters, bit 8 the test hooks and bit 9 the stack check (the driver's CON:
+     ' SD_FEAT_RAW = 1 << 2, SD_FEAT_REGISTERS = 1 << 3, SD_FEAT_HEALTH = 1 << 5, SD_FEAT_DEBUG =
+     ' 1 << 6, SD_FEAT_TEST_HOOKS = 1 << 8, SD_FEAT_STACK_CHECK = 1 << 9). A build with
+     ' -D RT_USER_BUILD leaves the stack check out, so bit 9 is clear there.
 #ifdef RT_USER_BUILD
-     EXPECTED_FEATURES        = %0001_0010_1100
+     EXPECTED_FEATURES        = %0001_0110_1100
 #else
-     EXPECTED_FEATURES        = %0011_0010_1100
+     EXPECTED_FEATURES        = %0011_0110_1100
 #endif
 
      ' The hardware locks there are, and the cogs occupied so that none is free: every cog from
@@ -218,14 +224,25 @@ CON
      ' The first byte of the ascending pattern a buffer holds before a read that must leave it as given
      BUFFER_PATTERN_START     = $5A
 
+     ' A number or a cog that matches any entry in a lock-log search, and the bounds of the session tests
+     ANY                      = -100
+     START_PAUSE_MS           = 200                      ' start()'s pause after its launch, which the publish-gate test holds
+     GATE_CHECK_MS            = 10                       ' how long after start() returns the held worker's lock is read
+     WORKER_TAIL_MS           = 100                      ' the worker's tail on its stack after it publishes its finish
+     HANDSHAKE_BOUND_MS       = sd.HANDSHAKE_MS + 50     ' start()'s bound on a worker that never takes its lock, and a margin
+     HANDSHAKE_FLOOR_MS       = sd.HANDSHAKE_MS - 10     ' the least start() may take to give up on it: the bound less a margin
+     SELF_EXIT_MARGIN_MS      = 50                       ' how long after the publish-gate bound the unpublished worker is read
+
 ' Exactly these features, so compiledFeatures() has one known answer: raw access (the card is
 ' initialized raw), the register reads (the card's CID, for the card table), the health
-' getters (the reply the init drew from the card, for the stop() hand-back test), the hooks (the
-' CMD59 refusal), and the stack check every suite builds with.
+' getters (the reply the init drew from the card, for the stop() hand-back test), the debug
+' getters (the session's lock pair), the hooks (the CMD59 refusal and the session's lock log),
+' and the stack check every suite builds with.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
@@ -235,6 +252,8 @@ CON
 #pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_HEALTH
 #pragma exportdef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEBUG
+#pragma exportdef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
@@ -243,6 +262,7 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -265,6 +285,9 @@ countedLocks    LONG    0[LOCK_COUNT]
 watchedAbsent   LONG    0                               ' findWatchedSectors(): bit 0 the boot sector names no FSInfo sector, bit 1 no backup boot sector
 occupyStacks    LONG    0[OCCUPIER_COGS * OCCUPIER_STACK_LONGS]
 cardIdx         LONG    0                               ' the card's entry in the card table, cards.CARD_UNKNOWN when it has none
+lockBoot        LONG    0                               ' the free hardware locks before any session: the driver holds none
+lockLog         LONG    0[sd.LOCK_LOG_LEN * 4]          ' the driver's lock event log as copied by readLockLog(): sequence, event, number, cog and repeats per entry
+lockLogUsed     LONG    0                               ' the entries in lockLog
 
 expectedVersion BYTE    "1.8.0", 0                      ' EXPECTED_MAJOR.EXPECTED_MINOR.EXPECTED_PATCH as text
 sectorBuffer    BYTE    0[512]                          ' raw reads: the refused one after stop(), the boot records, the watched sectors after the unmount
@@ -286,24 +309,24 @@ CON { suite declaration }
   ' tests, changes the run's count and fails the run until the number here is counted again. The
   ' numbers are a count of this source. Every build declares the same: the user build and the
   ' features expectation change an expected value, not a test or a check.
-  EXPECT_TESTS         = 21
-  EXPECT_FIXED_CHECKS  = 122
+  EXPECT_TESTS         = 28
+  EXPECT_FIXED_CHECKS  = 161
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
-' its own declared check count when it runs (3 for tests 16 and 17, 10 for test 20). A NOT RUN of test 16 or 17 stands for the card's command
+' its own declared check count when it runs (3 for tests 23 and 24, 10 for test 27). A NOT RUN of test 23 or 24 stands for the card's command
 ' CRC checking (utils.NEEDS_CMD_CRC) on a card the table holds no command-CRC answer for that
 ' broke under CRC checking in the init probe, so the driver refuses the enable; or for the card's
 ' state (utils.NEEDS_CARD_STATE), with the status as its premise, on a card the table does not
 ' record as enforcing command CRC that refused, or did not answer, the CMD59(1) that turns its
-' checking on, and stayed off. Test 20 is NOT RUN for the volume (utils.NEEDS_VOLUME) when the
+' checking on, and stayed off. Test 27 is NOT RUN for the volume (utils.NEEDS_VOLUME) when the
 ' boot sector names no FSInfo sector or no backup boot sector.
-'   16  stop() whose CMD59(0) is refused (NOT RUN as above; 3 checks otherwise): cmd-crc, card-state
-'   17  stop() whose CMD59(0) the card takes (the same): cmd-crc, card-state
-'   20  unmount() in RAW mode writes nothing (NOT RUN as above; 10 checks otherwise): volume
+'   23  stop() whose CMD59(0) is refused (NOT RUN as above; 3 checks otherwise): cmd-crc, card-state
+'   24  stop() whose CMD59(0) the card takes (the same): cmd-crc, card-state
+'   27  unmount() in RAW mode writes nothing (NOT RUN as above; 10 checks otherwise): volume
                 ALIGNL
-cardDependentTests LONG 16 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 17 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 20 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 23 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 24 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 27 + utils.NEEDS_VOLUME, 0
 
 CON { suite cog }
 
@@ -329,10 +352,10 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareScores(1, 0)                           ' from a source count: test 2's one evaluateStringMatch(); every other test scores through its sub-checks
-    utils.declareListedChecks(16, 3, 3, 0, 0)           ' stop() with its CMD59(0) refused: 3 sub-checks
-    utils.declareListedChecks(17, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
-    utils.declareListedChecks(20, 3 + WATCHED_SECTORS, 3 + WATCHED_SECTORS, 0, 0) ' unmount() in RAW mode: 3 sub-checks and one per watched sector
+    utils.declareScores(1, 0)                           ' from a source count: test 3's one evaluateStringMatch(); every other test scores through its sub-checks
+    utils.declareListedChecks(23, 3, 3, 0, 0)           ' stop() with its CMD59(0) refused: 3 sub-checks
+    utils.declareListedChecks(24, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
+    utils.declareListedChecks(27, 3 + WATCHED_SECTORS, 3 + WATCHED_SECTORS, 0, 0) ' unmount() in RAW mode: 3 sub-checks and one per watched sector
     utils.prepWorkerStacks(@occupyStacks, OCCUPIER_LOW_STACKS, OCCUPIER_USABLE_LONGS)
     utils.prepWorkerStacks(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], OCCUPIER_HELPER_STACKS, OCCUPIER_USABLE_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -380,14 +403,24 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     suite_done := 1
 
 PRI runTests() | vMajor, vMinor, vPatch, status
-'' The lifecycle and identity tests, in the order they need the driver: identity and the
-'' start() refusals with nothing started, then the running-driver and stop() tests, then the
-'' RAW-mode unmount. Ends with a raw session running.
+'' The lifecycle and identity tests, in the order they need the driver: the lock pair before
+'' any call, identity and the start() refusals with nothing started, the session's lock pair and
+'' worker, then the running-driver and stop() tests, then the RAW-mode unmount. Ends with a raw
+'' session running.
 
     debug(" ")
     debug("==============================================")
     debug("  Lifecycle and identity tests")
     debug("==============================================")
+
+    ' ----------------------------------
+    ' The lock pair before any call
+    ' ----------------------------------
+    ' First: nothing has called the driver yet, so its lock variables still hold their initial
+    ' values and the first start() is the first thing its lock log records.
+    lockBoot := countFreeLocks()                        ' no session yet: the driver holds no lock
+    utils.startTestGroup(@"The lock pair before any call")
+    initialPair()
 
     ' ----------------------------------
     ' Driver identity
@@ -415,9 +448,9 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     sd.null()
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after null()", sd.E_BAD_PIN_CONFIG)
 #ifdef RT_USER_BUILD
-    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH and TEST_HOOKS, nothing else (the suite's literal)", EXPECTED_FEATURES)
+    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH, DEBUG and TEST_HOOKS, nothing else (the suite's literal)", EXPECTED_FEATURES)
 #else
-    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH, TEST_HOOKS and STACK_CHECK, nothing else (the suite's literal)", EXPECTED_FEATURES)
+    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH, DEBUG, TEST_HOOKS and STACK_CHECK, nothing else (the suite's literal)", EXPECTED_FEATURES)
 #endif
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after compiledFeatures()", sd.E_BAD_PIN_CONFIG)
     utils.showSubTestResults()
@@ -432,6 +465,17 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     startOneLockFree()
     startNoCog()
     stopNothingStarted()
+
+    ' ----------------------------------
+    ' The session's lock pair and worker
+    ' ----------------------------------
+    utils.startTestGroup(@"The session's lock pair and worker")
+    handshakeTimeout()
+    servedStopper()
+    waitOrder()
+    publishGate()
+    selfExit()
+    stackNotReused()
 
     ' ----------------------------------
     ' The serial object's lock
@@ -666,6 +710,253 @@ PRI stopNothingStarted() | setupErr, status
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
     utils.showSubTestResults()
 
+PRI initialPair() | lq, la, workerCog
+' One test, the first thing the suite does to the driver: before any call both lock variables read
+' -1, and the first start() logs no lock-return event. A queue_lock or an alive_lock that starts at
+' 0 reads 0 here, and with queue_lock at 0 the first start()'s returnPair() takes lock 0, passes its
+' re-check and logs the return of a lock this driver never allocated. The worker the start() launched
+' is stopped afterwards, as cleanup.
+'
+' @local lq - The queue lock's number before any call
+' @local la - The alive lock's number before any call
+' @local workerCog - start()'s return
+
+    utils.startTest(@"Before any call the lock pair reads -1 and -1, and the first start() logs no lock return")
+    utils.setCheckCountPerTest(4)
+    lq, la, _, _ := sd.debugPairState()
+    utils.evaluateSubValue(lq, @"queue_lock before any call", -1)
+    utils.evaluateSubValue(la, @"alive_lock before any call", -1)
+    sd.testFlagsClear()
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(workerCog, @"the first start()", utils.COG_WORKER)
+    readLockLog()
+    utils.evaluateSubValue(returnEventCount(ANY), @"lock-return events (RP_*) the first start() logged", 0)
+    utils.showSubTestResults()
+    stopSession()
+
+PRI handshakeTimeout() | status, t0, ms, running
+' One test: a worker that never takes its alive lock (testSkipAliveTake) makes start() give up after
+' its handshake bound, stop that cog, return the fresh pair and report E_NO_COG. A start() that leaks
+' the fresh pair leaves two locks fewer free. A start() that launched a worker anyway is stopped
+' before anything is scored.
+'
+' @local status - start()'s return
+' @local t0 - GETCT() just before the call
+' @local ms - Milliseconds the call took
+' @local running - cogchk() of the worker's cog just after it (0 = stopped)
+
+    sd.stop()
+    sd.testSkipAliveTake(1)
+    t0 := getct()
+    status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ms := msSince(t0)
+    running := cogchk(utils.COG_WORKER)
+    sd.testSkipAliveTake(0)
+    utils.startTest(@"A worker that never takes its lock: start() returns E_NO_COG after its handshake bound, stops that cog and returns both locks")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(status, @"start()", sd.E_NO_COG)
+    utils.evaluateSubBool(ms < HANDSHAKE_BOUND_MS, @"start() returned within the handshake bound and its margin", true)
+    utils.evaluateSubBool(ms >= HANDSHAKE_FLOOR_MS, @"start() waited out the handshake bound, less a margin, before it gave up", true)
+    utils.evaluateSubValue(running, @"the launched cog is running after start() returned (0 = stopped)", 0)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks after start() returned (the count before any session)", lockBoot)
+    utils.showSubTestResults()
+    if status >= 0
+        stopSession()
+
+PRI servedStopper() | workerCog, sess, status, lq, la, done
+' One test: the stop() that ran returns the session's pair itself. At its return both lock variables
+' read -1, worker_done names the session, and the free lock count is back. A stop() that leaves the
+' pair allocated leaves the variables at 0 or more and the count two short.
+'
+' @local workerCog - start()'s return
+' @local sess - The session number
+' @local status - stop()'s return
+' @local lq - The queue lock's number at stop()'s return
+' @local la - The alive lock's number at stop()'s return
+' @local done - worker_done at stop()'s return
+
+    sd.stop()
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    _, _, sess, _ := sd.debugPairState()
+    status := sd.stop()
+    lq, la, _, done := sd.debugPairState()
+    utils.startTest(@"The stop() that ran returns the pair: both lock variables -1, worker_done the session, the lock count restored")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.COG_WORKER)
+    utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(lq, @"queue_lock at stop()'s return", -1)
+    utils.evaluateSubValue(la, @"alive_lock at stop()'s return", -1)
+    utils.evaluateSubValue(done, @"worker_done at stop()'s return (the session)", sess)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks at stop()'s return", lockBoot)
+    utils.showSubTestResults()
+
+PRI waitOrder() | workerCog, status
+' One test: the served stopper's wait reads the worker's liveness before its counter. testAwaitSplit
+' interleaves the two: the worker publishes its answer only after the stopper's first read, and the
+' stopper makes its second read only after the worker has released its alive lock. The stopper read
+' "held" first, so it skips the self-answer and then sees its counter, and stop() returns the
+' worker's own status. A wait that reads its counter before liveness reads the counter unanswered,
+' is held until the release, reads "free" and overwrites the answer with E_NOT_MOUNTED.
+'
+' @local workerCog - start()'s return
+' @local status - stop()'s return
+
+    sd.stop()
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testFlagsClear()
+    sd.testAwaitSplit(cogid())
+    status := sd.stop()
+    sd.testAwaitSplit(sd.NO_COG)
+    utils.startTest(@"The served stopper reads liveness before its counter and keeps the worker's answer")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.COG_WORKER)
+    utils.evaluateSubValue(status, @"stop() (the worker's own status)", sd.SUCCESS)
+    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out", 0)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop()", lockBoot)
+    utils.showSubTestResults()
+
+PRI publishGate() | startedCog, la, chk, sessStart, sessInit, status, rawStatus
+' One test: a worker launched and not yet published waits at its publish gate holding its alive lock
+' while start() pauses (testStartPauseAfterLaunchMs). 10 ms after start() returns, a non-holder's
+' LOCKCHK reads the lock held by that worker, and the initCardOnly() after it uses that worker (the
+' session number is unchanged) and reads the card through it. A worker that does not wait for
+' its publish gate reaches its first idle pass during the pause, reads cog_id -1 and leaves: the lock
+' reads free and initCardOnly() opens a new session. The worker is stopped afterwards, as cleanup.
+'
+' @local startedCog - start()'s return
+' @local la - The alive lock's number
+' @local chk - LOCKCHK of the alive lock 10 ms after start() returned
+' @local sessStart - The session number start() opened
+' @local sessInit - The session number after initCardOnly()
+' @local status - initCardOnly()'s return
+' @local rawStatus - readSectorRaw()'s return
+
+    sd.stop()
+    sd.testStartPauseAfterLaunchMs(START_PAUSE_MS)
+    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testStartPauseAfterLaunchMs(0)
+    pauseMs(GATE_CHECK_MS)
+    _, la, sessStart, _ := sd.debugPairState()
+    chk := 0
+    if la >= 0
+        chk := lockchk(la)                              ' this cog never holds la: LOCKCHK only reads
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    _, _, sessInit, _ := sd.debugPairState()
+    utils.initGuard(@sectorBuffer_guard)
+    rawStatus := sd.readSectorRaw(0, @sectorBuffer)
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.startTest(@"A worker held at its publish gate keeps its alive lock, and the initCardOnly() after start() uses it")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(startedCog, @"start()", utils.COG_WORKER)
+    utils.evaluateSubValueHex(chk, @"LOCKCHK of the alive lock 10 ms after start() (held by the worker)", sd.LOCK_HELD | startedCog)
+    utils.evaluateSubValue(status, @"initCardOnly()", sd.SUCCESS)
+    utils.evaluateSubValue(sessInit, @"session number after initCardOnly() (the one start() opened)", sessStart)
+    utils.evaluateSubValue(rawStatus, @"readSectorRaw() through that worker", sd.SUCCESS)
+    utils.showSubTestResults()
+    stopSession()
+
+PRI selfExit() | orphanCog, la, t0, running, chk, nextCog, nextRunning, status
+' One test: a worker start() never publishes (testStartOrphan) leaves by itself at its publish-gate
+' bound: at WORKER_GRACE_MS + 50 ms its cog is stopped and its alive lock free, and the next start()
+' returns its pair and runs a new worker. A worker with no self-exit still runs holding its lock, and
+' the next start() waits out ALIVE_DROP_MS and returns E_DRIVER_BUSY. A worker that did not leave is
+' stopped before the next start(), so the rest of the test can run.
+'
+' @local orphanCog - start()'s return for the unpublished worker
+' @local la - The alive lock's number
+' @local t0 - GETCT() just after that start() returned
+' @local running - cogchk() of the unpublished worker's cog at WORKER_GRACE_MS + 50 ms
+' @local chk - LOCKCHK of its alive lock then
+' @local nextCog - The next start()'s return
+' @local nextRunning - cogchk() of that worker's cog
+' @local status - stop()'s return
+
+    sd.stop()
+    sd.testStartOrphan(1)
+    orphanCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    t0 := getct()
+    sd.testStartOrphan(0)
+    _, la, _, _ := sd.debugPairState()
+    pauseFrom(t0, sd.WORKER_GRACE_MS + SELF_EXIT_MARGIN_MS)
+    running := (orphanCog >= 0) ? cogchk(orphanCog) : 0
+    chk := (la >= 0) ? lockchk(la) : 0
+    if running
+        cogstop(orphanCog)                              ' a worker that did not leave: stopped, so the rest can run
+    nextCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    nextRunning := (nextCog >= 0) ? cogchk(nextCog) : 0
+    status := sd.stop()
+    utils.startTest(@"A worker start() never published leaves by itself, and the next start() returns its pair")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(orphanCog >= 0, @"STAGING: start() launched the unpublished worker", true)
+    utils.evaluateSubValue(running, @"its cog at WORKER_GRACE_MS + 50 ms (0 = stopped)", 0)
+    utils.evaluateSubValue(chk & sd.LOCK_HELD, @"its alive lock at WORKER_GRACE_MS + 50 ms (0 = free)", 0)
+    utils.evaluateSubBool(nextCog >= 0 AND nextRunning <> 0, @"the next start() returns a running worker", true)
+    utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop()", lockBoot)
+    utils.showSubTestResults()
+
+PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laOrphan, orphanCog, nextCog, iRel, iRet, fillAfterOrphan
+' One test: no worker runs on the worker's stack while start() fills its guard or launches on it.
+' Each worker runs a 100 ms tail on its stack after it writes worker_done (testWorkerTailMs), and
+' start() logs ST_FILL with the tail flag just before its guard fill.
+'   (i) stop() returns only after the tail, with the old worker's cog stopped, and the start() right
+'       after logs ST_FILL 0. A stackFree() that returns at once lets stop() return inside the tail
+'       (the cog still runs) and the start() log ST_FILL 1.
+'  (ii) an unpublished worker, then start() at once: that start() waits for the worker to leave and
+'       finish its tail, so it logs ST_FILL 0, and the worker's WK_REL precedes the pair's RP_RET. A
+'       start() with no stackFree() logs ST_FILL 1; a returnPair() that skips the alive-lock and
+'       worker_done waits logs RP_RET of the alive lock before the worker's WK_REL.
+' The worker the last start() launched is stopped afterwards, as cleanup.
+'
+' @local firstCog - start()'s return for the worker the first stop() ends
+' @local status - the first stop()'s return
+' @local running - cogchk() of that worker's cog at stop()'s return (0 = stopped)
+' @local restartCog - The start() after that stop()
+' @local fillAfterStop - ST_FILL's tail flag of that start()
+' @local laOrphan - The alive lock's number of the unpublished worker
+' @local orphanCog - start()'s return for the unpublished worker
+' @local nextCog - The start() right after it
+' @local iRel - The log index of the unpublished worker's WK_REL
+' @local iRet - The log index of the RP_RET of its alive lock
+' @local fillAfterOrphan - ST_FILL's tail flag of the start() right after it
+
+    sd.stop()
+    sd.testFlagsClear()
+    sd.testWorkerTailMs(WORKER_TAIL_MS)
+    firstCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    status := sd.stop()
+    running := (firstCog >= 0) ? cogchk(firstCog) : -1
+    restartCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    readLockLog()
+    fillAfterStop := lastFillFlag()
+
+    sd.stop()
+    sd.testFlagsClear()
+    sd.testStartOrphan(1)
+    orphanCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testStartOrphan(0)
+    _, laOrphan, _, _ := sd.debugPairState()
+    nextCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testWorkerTailMs(0)
+    readLockLog()
+    iRel := logFind(sd.LK_WK_REL, laOrphan, orphanCog, 0)
+    iRet := logFind(sd.LK_RP_RET, laOrphan, ANY, 0)
+    fillAfterOrphan := lastFillFlag()
+
+    utils.startTest(@"No start() fills or launches on the worker stack while a finished worker still runs on it")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(firstCog == utils.COG_WORKER, @"(i) start() launched the worker the first stop() ends", true)
+    utils.evaluateSubValue(status, @"(i) stop()", sd.SUCCESS)
+    utils.evaluateSubValue(running, @"(i) the old worker's cog at stop()'s return (0 = stopped)", 0)
+    utils.evaluateSubBool(restartCog >= 0, @"(i) the start() after it", true)
+    utils.evaluateSubValue(fillAfterStop, @"(i) ST_FILL's tail flag", 0)
+    utils.evaluateSubBool(orphanCog >= 0 AND nextCog >= 0, @"(ii) both start() calls launched a worker", true)
+    utils.evaluateSubBool(iRel >= 0 AND iRel < iRet, @"(ii) the unpublished worker's WK_REL precedes RP_RET of its alive lock", true)
+    utils.evaluateSubValue(fillAfterOrphan, @"(ii) the second start()'s ST_FILL tail flag", 0)
+    utils.showSubTestResults()
+    showLockLogUnless(iRel >= 0 AND iRel < iRet AND fillAfterStop == 0 AND fillAfterOrphan == 0)
+    stopSession()
+
 PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, status
 ' One test: start() from a stopped driver with good pins launches the worker on the cog the map
 ' gives it, returns that cog, writes SUCCESS to ERROR() and takes exactly two locks. A refused
@@ -868,8 +1159,10 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 ' record that answer as a known one, to keep the instrument honest.
 '
 ' The first, the control: unmount() ends the raw session and no CMD0 follows, with the worker
-' running. The init after it draws a reply with the idle bit clear: the card finished its
-' last init out of idle. A reading that always carried the idle bit could prove nothing.
+' running, and the worker's cog is read as still running right after the unmount (unmount()
+' ends the session, never the worker). The init after it draws a reply with the idle bit clear:
+' the card finished its last init out of idle. A reading that always carried the idle bit could
+' prove nothing.
 '
 ' The second: stop(), which halts the worker, then initCardOnly(), which starts a new one.
 ' The first reply the card draws has the idle bit set. A stop() that skipped the CMD0 leaves
@@ -885,9 +1178,10 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 ' @local cmd0Last - The final CMD0 attempt's R1
 
     utils.startTest(@"After unmount() alone, the next init's first reply from the card (CMD12's R1) does not carry the idle bit: no CMD0 reached the card in between")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
     status := sd.unmount()
     utils.evaluateSubValue(status, @"unmount() of the raw session", sd.SUCCESS)
+    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is still running after unmount(): it ends the session and not the worker", true)
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"initCardOnly() initializes the card again", sd.SUCCESS)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
@@ -1116,6 +1410,113 @@ PRI serialLockShared() | freeBefore, freeAfterFirstStop, freeAfterLastStop
     utils.evaluateSubValue(freeAfterFirstStop, @"free locks after the first stop: still one fewer", freeBefore - 1)
     utils.evaluateSubValue(freeAfterLastStop, @"free locks after the last stop", freeBefore)
     utils.showSubTestResults()
+
+PRI stopSession() | status
+' End the session a test leaves running, as cleanup: stop() returns SUCCESS and the worker's cog is
+' stopped.
+'
+' @local status - stop()'s return
+
+    status := sd.stop()
+    utils.requireSetup(status == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"CLEANUP: stop() the worker the test left running")
+
+PRI readLockLog()
+' Copy the driver's lock event log, oldest first.
+
+    lockLogUsed := sd.debugLockLog(@lockLog)
+
+PRI logFind(event, number, cog, first) : at | idx
+' The index of the first copied lock-log entry at or after first with that event, number and cog
+' (ANY matches any), or -1.
+'
+' @param event - An LK_* event
+' @param number - The number it concerns, or ANY
+' @param cog - The cog that logged it, or ANY
+' @param first - The first index searched
+' @returns at - The entry's index, or -1
+' @local idx - The entry checked
+
+    at := -1
+    idx := first #> 0
+    repeat while idx < lockLogUsed
+        if lockLog[idx * 4 + 1] == event
+            if number == ANY OR lockLog[idx * 4 + 2] == number
+                if cog == ANY OR (lockLog[idx * 4 + 3] & $FF) == cog
+                    return idx
+        idx++
+
+PRI logEventCount(event, number, cog) : count | idx
+' How many times that event was logged, repeats folded into one entry included.
+'
+' @param event - An LK_* event
+' @param number - The number it concerns, or ANY
+' @param cog - The cog that logged it, or ANY
+' @returns count - The times it was logged
+' @local idx - The entry checked
+
+    count := 0
+    repeat idx from 0 to sd.LOCK_LOG_LEN - 1
+        if idx < lockLogUsed
+            if lockLog[idx * 4 + 1] == event
+                if number == ANY OR lockLog[idx * 4 + 2] == number
+                    if cog == ANY OR (lockLog[idx * 4 + 3] & $FF) == cog
+                        count += 1 + (lockLog[idx * 4 + 3] >> 8)
+
+PRI returnEventCount(cog) : count
+' Every returnPair() event logged by cog (ANY: by any cog).
+'
+' @param cog - The logging cog, or ANY
+' @returns count - The events logged
+
+    count := logEventCount(sd.LK_RP_TRY_OK, ANY, cog) + logEventCount(sd.LK_RP_TRY_FAIL, ANY, cog)
+    count += logEventCount(sd.LK_RP_CHECK_PASS, ANY, cog) + logEventCount(sd.LK_RP_CHECK_FAIL, ANY, cog)
+    count += logEventCount(sd.LK_RP_RET, ANY, cog)
+
+PRI lastFillFlag() : flag | idx
+' The tail flag of the last ST_FILL the suite cog logged, or -1 when it logged none.
+'
+' @returns flag - The tail flag, or -1
+' @local idx - The entry checked
+
+    flag := -1
+    repeat idx from 0 to sd.LOCK_LOG_LEN - 1
+        if idx < lockLogUsed
+            if lockLog[idx * 4 + 1] == sd.LK_ST_FILL AND (lockLog[idx * 4 + 3] & $FF) == cogid()
+                flag := lockLog[idx * 4 + 2]
+
+PRI showLockLogUnless(bOk) | idx
+' Print the copied lock log when the log-based checks of the test just scored failed.
+'
+' @param bOk - TRUE when they passed
+' @local idx - The entry printed
+
+    ifnot bOk
+        repeat idx from 0 to sd.LOCK_LOG_LEN - 1
+            if idx < lockLogUsed
+                debug[utils.CH_DETAIL]("   lock log ", udec_(idx), ": seq ", udec_(lockLog[idx * 4]), " event ", udec_(lockLog[idx * 4 + 1]), " number ", sdec_(lockLog[idx * 4 + 2]), " cog ", udec_(lockLog[idx * 4 + 3] & $FF), " +", udec_(lockLog[idx * 4 + 3] >> 8))
+
+PRI pauseMs(ms)
+' Pause ms, counted in GETCT() differences (ms at most a few seconds).
+'
+' @param ms - The pause
+
+    pauseFrom(getct(), ms)
+
+PRI pauseFrom(t0, ms)
+' Pause until ms after GETCT() t0.
+'
+' @param t0 - GETCT() the pause counts from
+' @param ms - The pause
+
+    repeat until (getct() - t0) >= clkfreq / 1000 * ms
+
+PRI msSince(t0) : ms
+' Milliseconds since GETCT() t0.
+'
+' @param t0 - GETCT() the count starts from
+' @returns ms - The milliseconds
+
+    ms := (getct() - t0) / (clkfreq / 1000)
 
 PRI holdAllLocks() : held | lockId
 ' Take every free hardware lock into heldLocks[]; returns how many were taken.

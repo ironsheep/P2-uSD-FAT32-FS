@@ -540,7 +540,7 @@ CON { suite declaration }
   ' pin refusals (5), unmount() (1), the second mount (1), the two pin refusals after a prior
   ' mount (2), the mount that follows them (1), initCardOnly() while mounted (1) and the
   ' readVBRRaw() pair (2).
-  ' The tests are 94. Tests 27, 29, 32 to 79 and 82 are card-dependent (and 80 in the SD_TEST_HS_ALWAYS
+  ' The tests are 95. Tests 27, 29, 32 to 79 and 82 are card-dependent (and 80 in the SD_TEST_HS_ALWAYS
   ' build); every other test is fixed.
   ' The arithmetic of EXPECT_FIXED_CHECKS, test by test (tests numbered as a run opens them):
   '   1 freeSpace() before mount 3, 3 stop() with no driver 3, 4 to 7 the four start() refusals 4 each (16),
@@ -548,20 +548,20 @@ CON { suite declaration }
   '   16 the cluster geometry 3, 18 operations after unmount 3, 19 the getters after unmount 4, 21 three
   '   cycles 6, 24 other pins refused 8, 26 double mount 3, 28 the probe CRC mismatch 2, 30 stop() after
   '   the worker was stopped 4, 31 the unreadable FAT 3, 80 mount under HS_AUTO 6, 81 mount under
-  '   HS_ALWAYS 5, 83 readVBRRaw() in RAW mode 4, 84 the boot-record judge 28, 85 the cluster helpers 5,
+  '   HS_ALWAYS and HS_NEVER 11, 83 readVBRRaw() in RAW mode 4, 84 the boot-record judge 28, 85 the cluster helpers 5,
   '   86 the repeat initCardOnly() 6, 87 the init refused without the idle bit 2, 88 the init timed out
-  '   without ACMD41 ready 3, 89 the upgrade 3, 93 the suite's own instruments 9, 94 the closing
-  '   unmount() and stop() 5:
-  '   3+3+16+4+8+3+3+3+4+6+8+3+2+4+3+6+5+4+28+5+6+2+3+3+9+5 = 149.
+  '   without ACMD41 ready 3, 89 the mount refused by a CMD0 reply of $00 3, 90 the upgrade 3, 94 the
+  '   suite's own instruments 9, 95 the closing unmount() and stop() 5:
+  '   3+3+16+4+8+3+3+3+4+6+8+3+2+4+3+6+11+4+28+5+6+2+3+3+3+9+5 = 158.
   '   In the SD_TEST_HS_ALWAYS build test 80 is the high-speed test that card can leave NOT RUN, so it
-  '   is on the list and its 6 checks are not counted: 143.
+  '   is on the list and its 6 checks are not counted: 152.
   ' These numbers are counted from the source, not from a transcript, and are not confirmed until a
   ' run on a card that runs everything has been read against them.
-  EXPECT_TESTS         = 94
+  EXPECT_TESTS         = 95
 #ifdef SD_TEST_HS_ALWAYS
-  EXPECT_FIXED_CHECKS  = 143
+  EXPECT_FIXED_CHECKS  = 152
 #else
-  EXPECT_FIXED_CHECKS  = 149
+  EXPECT_FIXED_CHECKS  = 158
 #endif
   EXPECT_ASSERTS       = 14
   EXPECT_BARE          = 0
@@ -1250,6 +1250,7 @@ PRI rawModeGroup() | result, bRaw, rawSpc, bRead, freeAfter
     initCardOnlyRepeat()
     initRefusedWithoutIdle()
     initTimesOutWithoutReady()
+    mountRefusedByZeroReply()
 
     ' The upgrade is judged by the volume it describes: the geometry the boot sector holds, read
     ' raw first, in RAW mode, before the mount.
@@ -1891,10 +1892,12 @@ PRI restateSessionRecords() | fatCopy
     fsInfoTarget(@fatTarget, scanFreeCount())
     printFsInfoRecord(@fatTarget)
 
-PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bHsMounted, bHsUnmounted, tranBefore, tranMounted, tranUnmounted, settingAfter, spiUnmounted
+PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bHsMounted, bHsUnmounted, tranBefore, tranMounted, tranUnmounted, settingAfter, spiUnmounted, neverSetStatus, neverMountStatus, neverUnmountStatus, neverSettingAfter, settingMounted, neverSettingMounted
 ' Three tests. mount() under HS_AUTO enters no high-speed mode. mount() under HS_ALWAYS succeeds
-' whatever the card answers, and unmount() then resets the setting to HS_AUTO: that holds on
-' every card. And under HS_ALWAYS the mount enters high-speed mode exactly when the card table
+' whatever the card answers, and unmount() then resets the setting to the mode a mount starts in
+' (HS_AUTO, or HS_ALWAYS in the SD_TEST_HS_ALWAYS build); so does the unmount of a mount made under
+' HS_NEVER, which is not the start mode in either build, so a driver that reset only HS_ALWAYS
+' fails: that holds on every card. And under HS_ALWAYS the mount enters high-speed mode exactly when the card table
 ' says the card switches, and unmount() leaves it: that test needs the table's answer, so it is
 ' NOT RUN for a card the table does not know or whose high-speed answer it does not hold.
 '
@@ -1922,6 +1925,12 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
 ' @local tranUnmounted - TRAN_SPEED read raw after its unmount; -1 when the CSD read failed
 ' @local settingAfter - highSpeedNegotiation() after the unmount
 ' @local spiUnmounted - getSPIFrequency() after the unmount
+' @local settingMounted - highSpeedNegotiation() right after the HS_ALWAYS mount
+' @local neverSettingMounted - highSpeedNegotiation() right after the HS_NEVER mount
+' @local neverSetStatus - setHighSpeedNegotiation(HS_NEVER)'s return
+' @local neverMountStatus - mount()'s return under HS_NEVER
+' @local neverUnmountStatus - unmount()'s return after it
+' @local neverSettingAfter - highSpeedNegotiation() after that unmount
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initCardOnly to read the CID")
@@ -1978,6 +1987,7 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     setStatus := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bHsMounted := sd.isHighSpeedActive()
+    settingMounted := sd.highSpeedNegotiation()
     tranMounted := readTranSpeed()
     utils.noteValues3(@"   HS_ALWAYS mount: active %d, TRAN_SPEED %d, SPI clock %u Hz", bHsMounted, tranMounted, sd.getSPIFrequency())
     unmountStatus := sd.unmount()
@@ -1987,20 +1997,40 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     settingAfter := sd.highSpeedNegotiation()
     utils.noteValues3(@"   its unmount: active %d, TRAN_SPEED %d, highSpeedNegotiation() %d", bHsUnmounted, tranUnmounted, settingAfter)
 
+    ' A second session, under HS_NEVER: a setting that is not the start mode in either build, so an
+    ' unmount that reset only HS_ALWAYS leaves HS_NEVER in place and fails the last check.
+    neverSetStatus := sd.setHighSpeedNegotiation(sd.HS_NEVER)
+    neverMountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    neverSettingMounted := sd.highSpeedNegotiation()
+    neverUnmountStatus := sd.unmount()
+    neverSettingAfter := sd.highSpeedNegotiation()
+    utils.noteValues3(@"   HS_NEVER mount %d, its unmount %d, highSpeedNegotiation() after it %d", neverMountStatus, neverUnmountStatus, neverSettingAfter)
+
     ' HS_ALWAYS negotiates as part of mount(), and the mount succeeds whatever the card answers:
     ' a driver that failed the mount on a card that declined, or on a switch that fell back,
     ' fails the second check on such a card. unmount() leaves any high-speed mode and resets the
-    ' setting to HS_AUTO, so a driver that kept either fails the last two checks.
-    utils.startTest(@"mount() under HS_ALWAYS succeeds whatever the card answers, and unmount() leaves high-speed mode and resets the setting")
-    utils.setCheckCountPerTest(5)
+    ' setting to the mode a mount starts in, from HS_ALWAYS and from HS_NEVER, so a driver that
+    ' kept either fails the checks of the setting.
+    utils.startTest(@"mount() under HS_ALWAYS succeeds whatever the card answers, and unmount() leaves high-speed mode and resets the setting, from HS_ALWAYS and from HS_NEVER")
+    utils.setCheckCountPerTest(11)
     utils.evaluateSubValue(setStatus, @"setHighSpeedNegotiation(HS_ALWAYS)", sd.SUCCESS)
     utils.evaluateSubValue(status, @"mount() under HS_ALWAYS", sd.SUCCESS)
+    utils.evaluateSubValue(settingMounted, @"highSpeedNegotiation() while mounted: the mode held, not reset by the mount", sd.HS_ALWAYS)
     utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
     utils.evaluateSubBool(bHsUnmounted, @"isHighSpeedActive() after the unmount", false)
 #ifdef SD_TEST_HS_ALWAYS
     utils.evaluateSubValue(settingAfter, @"highSpeedNegotiation() after the unmount (the SD_TEST_HS_ALWAYS build's start value)", sd.HS_ALWAYS)
 #else
     utils.evaluateSubValue(settingAfter, @"highSpeedNegotiation() after the unmount", sd.HS_AUTO)
+#endif
+    utils.evaluateSubValue(neverSetStatus, @"setHighSpeedNegotiation(HS_NEVER)", sd.SUCCESS)
+    utils.evaluateSubValue(neverMountStatus, @"mount() under HS_NEVER", sd.SUCCESS)
+    utils.evaluateSubValue(neverSettingMounted, @"highSpeedNegotiation() while mounted: the mode held, not reset by the mount", sd.HS_NEVER)
+    utils.evaluateSubValue(neverUnmountStatus, @"unmount() after it", sd.SUCCESS)
+#ifdef SD_TEST_HS_ALWAYS
+    utils.evaluateSubValue(neverSettingAfter, @"highSpeedNegotiation() after the unmount of the HS_NEVER mount (the SD_TEST_HS_ALWAYS build's start value)", sd.HS_ALWAYS)
+#else
+    utils.evaluateSubValue(neverSettingAfter, @"highSpeedNegotiation() after the unmount of the HS_NEVER mount", sd.HS_AUTO)
 #endif
     utils.showSubTestResults()
 
@@ -4348,6 +4378,35 @@ PRI initRefusedWithoutIdle() | status, errCount
     sd.setTestForceR1(-1, 0, 0)
     utils.evaluateSubValue(errCount, @"precondition: every CMD0 attempt was forged", sd.CMD0_MAX_RETRIES)
     utils.evaluateSubValue(status, @"the init reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.showSubTestResults()
+    reinitRaw()
+
+PRI mountRefusedByZeroReply() | status, errCount
+' One test, on mount()'s clause that a CMD0 reply of $00 (no error and no idle bit, a legal R1) is
+' a card that answered, not an empty socket: the mount fails with E_BAD_RESPONSE and not E_NO_CARD.
+' The driver's own timeout of a command also reads as 0, so a driver that took the reply for silence
+' would report E_NO_CARD; the hook substitutes the R1 and marks it as one that arrived, so the forged
+' card is present by construction, and the count of forged replies shows each attempt was forged.
+' Starts with the RAW session ended, so the mount runs a full init; the card is initialized again
+' afterwards. The disarmed mount that follows the refusal is the control: it proves the refusal left
+' the driver able to mount. Entered in RAW mode; left in RAW mode.
+'
+' @local status - mount()'s return
+' @local errCount - The CMD0 replies the hook forged
+
+    ifnot endRawSession()
+        return
+    utils.startTest(@"A CMD0 answered $00 refuses the mount with E_BAD_RESPONSE, not E_NO_CARD")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    sd.setTestForceR1(sd.CMD0, $00, sd.CMD0_MAX_RETRIES)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCount := sd.getTestErrorCount()
+    sd.setTestForceR1(-1, 0, 0)
+    utils.evaluateSubValue(errCount, @"precondition: every CMD0 attempt was forged", sd.CMD0_MAX_RETRIES)
+    utils.evaluateSubValue(status, @"the mount reports E_BAD_RESPONSE, not E_NO_CARD", sd.E_BAD_RESPONSE)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"control: mount succeeds once disarmed", sd.SUCCESS)
     utils.showSubTestResults()
     reinitRaw()
 

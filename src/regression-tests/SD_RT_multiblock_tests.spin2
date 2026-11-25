@@ -138,9 +138,15 @@
 ''   ends on the last sector, the range that crosses the end, a count that wraps, a tail with
 ''   nothing in it to tell a shifted read by) run only once the driver is shown to hold the
 ''   card's size (cardEnd: it refuses a read at cardSizeSectors() without sending anything, and
-''   reads the sector before it). They write those sectors only outside every partition, or
-''   only if the driver wrongly accepts a write it must refuse, and put back what was there,
-''   reading it back.
+''   reads the sector before it). The write tests write those sectors only outside every
+''   partition, or only if the driver wrongly accepts a write it must refuse. The read test
+''   whose tail has nothing in it to tell a shifted read by plants the tail also when every tail
+''   sector lies in a cluster free in every FAT, or in slack past the volume's last cluster and
+''   inside partition 1, and no other partition entry reaches it. Every such write puts back what
+''   was there, reading it back. The tail plant is first printed in the form
+''   tools/restore_replay.py reads (RESTORE-CARD, RESTORE lines of each sector's original bytes,
+''   RESTORED after the proven put-back), so a run cut short between plant and put-back leaves the
+''   tail owed to the replay.
 ''
 '' =================================================================================================
 
@@ -270,6 +276,23 @@ CON
     SHIFT_ALIGN_2    = SHIFT_INVERT                         ' the buffer-offset test's second pass: positions 50..53
     SHIFT_ALIGN_3    = SHIFT_INVERT + 4 * BLOCK_BYTES       ' its third: positions 54..57
     TAIL_PLANT_OFFSET = 58                                  ' the card-end tail's planted pattern (complemented): positions 58..61
+    ' What tailFreeReason() answers: 0 when every tail sector is in a data cluster free in every FAT
+    ' or in slack past the last cluster and inside partition 1, and no other MBR entry reaches it.
+    TAIL_FREE         = 0
+    TAIL_FREE_NOT_ASKED = -1                                ' the question was not put: the tail is not blind as found, it is outside every partition, or the card may not be written
+    TAIL_FREE_OTHER_PART = 7                                ' another MBR entry (2 to 4) reaches the tail, or has a type and no length
+    TAIL_FREE_NO_VOLUME = 1                                 ' the volume's boot records could not be read or were refused
+    TAIL_FREE_METADATA  = 2                                 ' a tail sector lies before the data area (boot records, FATs) or before cluster 2
+    TAIL_FREE_PAST_DATA = 3                                 ' a tail sector lies past the end of partition 1 (past the volume's last cluster, but not in it)
+    TAIL_FREE_FAT_READ  = 4                                 ' a FAT cell could not be read
+    TAIL_FREE_ALLOCATED = 5                                 ' a tail sector's cluster is not free in FAT1
+    TAIL_FREE_ALLOC_FAT2 = 6                                ' a tail sector's cluster is free in FAT1 but not in FAT2
+    ' The restore record tools/restore_replay.py reads: RESTORE_LINE_BYTES of a sector a line
+    RESTORE_LINE_BYTES = 64
+    RESTORE_LINES      = BLOCK_BYTES / RESTORE_LINE_BYTES
+    RESTORE_LINE_MAX   = RESTORE_LINE_BYTES * 2 + 64        ' the line's hex digits, its heading and the zero that ends it
+    MBR_PART1_LBA     = 446 + 8                            ' partition 1's first sector in the MBR, then its length 4 bytes on
+    FAT_CELL_BITS     = $0FFF_FFFF                         ' the 28 bits of a FAT32 cell that name the cluster state
 
     COUNT_ZERO_FILL         = $5A       ' sentinel in read_buf for the count=0 read
     COUNT_ZERO_WRITE_FILL   = $A5       ' what the count=0 write is handed; it must never reach the card
@@ -351,6 +374,7 @@ OBJ
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: the volume's geometry and FAT cells, for the card-end tail's free-cluster proof
 
 VAR
     ' Buffers for multi-sector operations. Each buffer a read fills has a guard zone of 16 bytes
@@ -375,6 +399,7 @@ VAR
 
     BYTE    cardCid[16]                         ' the CID the card table is looked up by
     BYTE    cardCid_guard[16]
+    BYTE    restoreLine[RESTORE_LINE_MAX]                       ' one line of a restore record, built here and printed through utils.note()
 
     LONG    scratchBase                         ' First scratch sector, as scratchRegionStart() chose it, or negative when the gate refused
     LONG    cardIdx                             ' the card's entry in the card table, cards.CARD_UNKNOWN when it has none
@@ -456,7 +481,7 @@ DAT { suite declaration }
 '   21  The write ending on the last sector (13 checks): card-state, the card's last sectors lie inside a partition
 '   22  Reads of 65 to 256 sectors (28 checks): card-state, the long range was not written and read back this run
 '   24  CMD23 in SPI mode is the card table's (a card the table holds an answer for; 3 checks): cmd23
-'   25  The read ending on the last sector (9 checks): card-state, a tail that cannot show a shifted read and cannot be planted
+'   25  The read ending on the last sector (9 checks): card-state, a tail that cannot show a shifted read and cannot be planted (not outside every partition, and not on clusters free in every FAT)
 '   26  The last-block OUT_OF_RANGE (8 checks): card known or card state, as 15
 '   27  The CMD23-honoured read (9 checks): cmd23, a card the table records as honouring CMD23
 '   29  The demoted read whose CMD12 is confirmed, and the read after it (13 checks): card known or card state, a read's CMD12 reply that is not known to read clean; also card-state where the table's CMD23 column is not NO
@@ -2828,6 +2853,196 @@ PRI tailOutsidePartitions(tailStart) : bOutside | status, idx, entry, partType, 
                     bOutside := false
     checkGuards(BUF_FENCE)
 
+PRI tailFreeReason(tailStart) : why | idx, sector, dataStart, spc, lastClus, slackStart, partEnd, entry, otherStart, otherLen, clus, cell, status, copy
+' Whether every one of the END_SPAN tail sectors lies in a data cluster of the FAT32 volume that
+' reads free (its low 28 bits 0) in every FAT copy. Reads only: the volume is read raw through
+' the file map (map.loadVolume(), then map.fatCell() for each cluster in FAT1 and, when the
+' volume has two FATs, FAT2), so a tail in the boot records, a FAT, a live file or a directory is
+' refused. A sector past the volume's last cluster and inside partition 1 (whose end is read
+' from the MBR) is slack no cluster holds, so it needs no free cell and passes; one past the
+' partition's end is refused, as is a tail that any other MBR entry reaches.
+'
+' @param tailStart - The tail's first sector
+' @returns why - TAIL_FREE when the tail is on free clusters, else the TAIL_FREE_* reason it is not
+' @local idx - Sector index
+' @local sector - The tail sector being judged
+' @local dataStart - The data area's first sector (cluster 2's)
+' @local spc - Sectors per cluster
+' @local lastClus - The volume's highest data cluster
+' @local slackStart - The first sector past that cluster
+' @local partEnd - The first sector past partition 1
+' @local entry - Byte offset of another MBR entry
+' @local otherStart - That entry's first sector
+' @local otherLen - Its length in sectors
+' @local clus - The cluster holding the sector
+' @local cell - A FAT cell
+' @local status - The cell read's status
+' @local copy - 0 for FAT1, 1 for FAT2
+
+    why := TAIL_FREE_NO_VOLUME
+    if map.loadVolume() <> sd.SUCCESS
+        return
+    dataStart := map.dataStart()
+    spc := map.secPerClus()
+    lastClus := map.lastCluster()
+    slackStart := dataStart + (lastClus - 1) * spc                              ' the first sector past cluster lastClus: no cluster holds it
+    bytefill(@fence_buf, 0, BLOCK_BYTES)
+    armGuards(BUF_FENCE)
+    status := sd.readSectorRaw(0, @fence_buf)
+    checkGuards(BUF_FENCE)
+    if status <> sd.SUCCESS OR utils.rd32(@fence_buf, MBR_PART1_LBA) <> map.vbrSector()
+        return
+    partEnd := map.vbrSector() + utils.rd32(@fence_buf, MBR_PART1_LBA + 4)
+    repeat idx from 1 to 3                                                      ' the MBR's other entries: none may reach the tail, nor have a type and no length
+        entry := 446 + idx * 16
+        otherStart := utils.rd32(@fence_buf, entry + 8)
+        otherLen := utils.rd32(@fence_buf, entry + 12)
+        if fence_buf[entry + 4] <> 0 AND otherLen == 0
+            return TAIL_FREE_OTHER_PART
+        if otherLen <> 0 AND otherStart +< tailStart + END_SPAN
+            if otherStart +> tailStart OR otherLen +> tailStart - otherStart
+                return TAIL_FREE_OTHER_PART
+    repeat idx from 0 to END_SPAN - 1
+        sector := tailStart + idx
+        if sector +< dataStart
+            return TAIL_FREE_METADATA
+        if sector +>= slackStart
+            if sector +>= partEnd
+                return TAIL_FREE_PAST_DATA
+        else
+            clus := (sector - dataStart) +/ spc + 2
+            repeat copy from 0 to map.fatCount() - 1
+                cell, status := map.fatCell(copy, clus)
+                if status <> sd.SUCCESS
+                    return TAIL_FREE_FAT_READ
+                if cell & FAT_CELL_BITS
+                    return (copy == 0) ? TAIL_FREE_ALLOCATED : TAIL_FREE_ALLOC_FAT2
+    why := TAIL_FREE
+
+PRI printTailRecords(tailStart) | idx, line
+' Print the card line, then each tail sector's original bytes (held in large_read_buf) as a
+' restore record, RESTORE_LINES lines of "RESTORE lba=<n> off=<o> bytes=<h>" a sector, in the form
+' tools/restore_replay.py reads. It is printed before the plant, so a run cut short at any later
+' point can be put back from the log alone; each record stays owed until printTailRestored().
+'
+' @param tailStart - The tail's first sector
+' @local idx - Sector index
+' @local line - The line of its record
+
+    printRestoreCard()
+    repeat idx from 0 to END_SPAN - 1
+        repeat line from 0 to RESTORE_LINES - 1
+            buildRestoreLine(tailStart + idx, line, @large_read_buf + idx * BLOCK_BYTES)
+            utils.note(@restoreLine)
+    utils.noteValue(@"  the %u tail sectors above are saved and owed until a RESTORED line names each; they are written now", END_SPAN)
+
+PRI printTailRestored(tailStart) | idx, pOut
+' Print "RESTORED lba=<n>" for each tail sector, once the put-back is proven.
+'
+' @param tailStart - The tail's first sector
+' @local idx - Sector index
+' @local pOut - Where the next character of the line goes
+
+    repeat idx from 0 to END_SPAN - 1
+        pOut := putText(@restoreLine, @"RESTORED lba=")
+        pOut := putDecimal(pOut, tailStart + idx)
+        BYTE[pOut] := 0
+        utils.note(@restoreLine)
+
+PRI buildRestoreLine(lba, line, pSector) | pOut
+' Build line number line of a sector's restore record in restoreLine, zero-ended:
+' "RESTORE lba=<n> off=<o> bytes=<h>", RESTORE_LINE_BYTES bytes as upper-case hex
+'
+' @param lba - The sector, printed in decimal
+' @param line - Which line, 0 to RESTORE_LINES - 1
+' @param pSector - The sector's BLOCK_BYTES bytes
+' @local pOut - Where the next character of the line goes
+
+    pOut := putText(@restoreLine, @"RESTORE lba=")
+    pOut := putDecimal(pOut, lba)
+    pOut := putText(pOut, @" off=")
+    pOut := putDecimal(pOut, line * RESTORE_LINE_BYTES)
+    pOut := putText(pOut, @" bytes=")
+    pOut := putHexBytes(pOut, pSector + line * RESTORE_LINE_BYTES, RESTORE_LINE_BYTES)
+    BYTE[pOut] := 0
+
+PRI printRestoreCard() | pOut
+' Print the line that names the card every restore record is read from: "RESTORE-CARD cid=<h>",
+' h the 16 CID bytes of cardCid (readCIDRaw() order) as 32 upper-case hex digits.
+'
+' @local pOut - Where the next character of the line goes
+
+    pOut := putText(@restoreLine, @"RESTORE-CARD cid=")
+    pOut := putHexBytes(pOut, @cardCid, 16)
+    BYTE[pOut] := 0
+    utils.note(@restoreLine)
+
+PRI putText(pOut, pText) : pNew | ch
+' Append a zero-ended text to the line being built
+'
+' @param pOut - Where the text goes
+' @param pText - The zero-ended text
+' @returns pNew - The place after the last character written
+' @local ch - The character being copied
+
+    pNew := pOut
+    repeat
+        ch := BYTE[pText++]
+        if ch == 0
+            quit
+        BYTE[pNew++] := ch
+
+PRI putDecimal(pOut, value) : pNew | count, idx, digits[3]
+' Append an unsigned 32-bit number in decimal, with no separators
+'
+' @param pOut - Where the digits go
+' @param value - The number, unsigned
+' @returns pNew - The place after the last digit written
+' @local count - Digits produced, least significant first
+' @local idx - The digit being copied out
+' @local digits - The digits, one byte each (a 32-bit value has at most 10)
+
+    count := 0
+    repeat
+        digits.BYTE[count++] := "0" + value +// 10
+        value := value +/ 10
+        if value == 0
+            quit
+    pNew := pOut
+    repeat idx from count - 1 to 0
+        BYTE[pNew++] := digits.BYTE[idx]
+
+PRI putHexBytes(pOut, pBytes, count) : pNew | idx, nibble
+' Append bytes as upper-case hexadecimal, two digits a byte, in order, with no separators
+'
+' @param pOut - Where the digits go
+' @param pBytes - The bytes
+' @param count - How many, 1 or more
+' @returns pNew - The place after the last digit written
+' @local idx - The byte being written
+' @local nibble - Half of it
+
+    pNew := pOut
+    repeat idx from 0 to count - 1
+        nibble := BYTE[pBytes][idx] >> 4
+        BYTE[pNew++] := (nibble < 10) ? "0" + nibble : "A" + nibble - 10
+        nibble := BYTE[pBytes][idx] & $0F
+        BYTE[pNew++] := (nibble < 10) ? "0" + nibble : "A" + nibble - 10
+
+PRI tailHoldsPlant(tailStart) : bHolds | idx
+' Whether each of the END_SPAN tail sectors, read raw one at a time, holds the pattern plantTail()
+' wrote to it. The expected sector is built in write_buf; sectorIsSnapshot() reads into fence_buf.
+'
+' @param tailStart - The tail's first sector
+' @returns bHolds - TRUE when every sector reads and holds its planted pattern
+' @local idx - Sector index
+
+    bHolds := true
+    repeat idx from 0 to END_SPAN - 1
+        fillSectors(@write_buf, TAIL_PLANT_OFFSET + idx, 1, SHIFT_INVERT)
+        ifnot sectorIsSnapshot(tailStart + idx, @write_buf)
+            bHolds := false
+
 PRI plantTail(tailStart) : bPlanted | idx
 ' Write the END_SPAN tail sectors with the complemented pattern at TAIL_PLANT_OFFSET, one
 ' writeSectorRaw() each.
@@ -2868,7 +3083,7 @@ PRI tailHoldsSnapshot(tailStart) : bHolds | idx
         ifnot sectorIsSnapshot(tailStart + idx, @large_read_buf + idx * BLOCK_BYTES)
             bHolds := false
 
-PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOutside, bPlanted, bDidPlant, bDiscrim, bRestored, bMatch
+PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOutside, freeWhy, bPlanted, bDidPlant, bDiscrim, bRestored, bMatch
 ' TEST 25: a multi-block read of the card's last END_SPAN sectors is an ordinary read. The SD
 ' Physical Layer Simplified Specification v9.10, 4.3.3 (p52), says a card may raise
 ' OUT_OF_RANGE after the last block of the user area is read with CMD18, and that the host
@@ -2881,11 +3096,19 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
 ' That comparison shows a shifted or misframed read only if the sectors differ from one another
 ' and none is uniform, which a card's unused tail often is not. The tail is read first and
 ' reported. When it could not tell, it is planted with a pattern of its own (read from the card
-' as it was first, put back at the end) provided it lies outside every partition and the card
-' may be written; when it cannot be planted the test is NOT RUN for the card's state, after
-' printing the readings. At the end the tail is read again and must hold what it held before
-' the test, put back or not. A planted tail makes the test card-dependent in what it needs,
-' never in how many checks it runs.
+' as it was first, put back at the end) provided the card may be written and either the tail
+' lies outside every partition, or every tail sector lies in a data cluster of the FAT32 volume
+' that is free in every FAT (tailFreeReason(), read raw); a tail in a partition's metadata or on
+' allocated clusters is never written. When it cannot be planted the test is NOT RUN for the
+' card's state, after printing the readings and the reason. At the end the tail is read again and
+' must hold what it held before the test, put back or not; a put-back that cannot be proven
+' (tried twice) is printed as TAIL NOT PUT BACK and fails the check. Before the plant the
+' original bytes are printed as RESTORE-CARD / RESTORE lines, and RESTORED lines follow the
+' proven put-back, so tools/restore_replay.py can put the tail back after a run cut short. Each
+' tail sector is read back raw after the plant and must hold the planted pattern; when one does
+' not, the precondition that the tail can show a shifted read fails by name, the rest of the
+' test's checks are still made (its count is fixed), and the tail is put back. A planted tail makes the
+' test card-dependent in what it needs, never in how many checks it runs.
 '
 ' @param cardSectors - cardEnd: cardSizeSectors(), which the driver is shown to hold
 ' @local tailStart - The tail's first sector
@@ -2893,6 +3116,7 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
 ' @local bSnap - The tail was read
 ' @local bBlind - The tail as found could not show a shifted read
 ' @local bOutside - The tail lies outside every partition
+' @local freeWhy - tailFreeReason()'s answer: TAIL_FREE, a reason, or TAIL_FREE_NOT_ASKED
 ' @local bPlanted - The tail was planted
 ' @local bDidPlant - A plant was attempted, so the tail must be put back
 ' @local bDiscrim - The tail can show a shifted read, as found or planted
@@ -2910,13 +3134,18 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
     checkGuards(BUF_LARGE)
     bBlind := bSnap AND tailIsBlind()
     bOutside := false
+    freeWhy := TAIL_FREE_NOT_ASKED
     if bBlind
         bOutside := tailOutsidePartitions(tailStart)
+        if bWriters AND NOT bOutside
+            freeWhy := tailFreeReason(tailStart)
     utils.noteValues4(@"  [tail] the last sectors were read %d, could not show a shifted read %d, lie outside every partition %d, the card may be written %d", bSnap, bBlind, bOutside, bWriters)
-    if bBlind AND (NOT (bOutside AND bWriters))
+    utils.noteValues2(@"  [tail] on clusters free in every FAT: reason %d (0 yes, -1 not asked, else tailFreeReason()), the tail will be planted %d", freeWhy, bBlind AND bWriters AND (bOutside OR freeWhy == TAIL_FREE))
+    if bBlind AND (NOT (bWriters AND (bOutside OR freeWhy == TAIL_FREE)))
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"tail_outside_partitions", bOutside)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"tail_free_clusters_reason", freeWhy)
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"card_may_be_written", bWriters)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's last sectors are uniform or alike and cannot be planted (inside a partition, or the card may not be written), so a shifted read would not show")
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's last sectors are uniform or alike and cannot be planted (inside a partition on sectors that are not on clusters free in every FAT, or the card may not be written), so a shifted read would not show")
         return
 
     utils.setCheckCountPerTest(9)
@@ -2924,7 +3153,11 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
     bDidPlant := false
     if bBlind
         bDidPlant := true
+        printTailRecords(tailStart)
         bPlanted := plantTail(tailStart)
+        bPlanted := tailHoldsPlant(tailStart) AND bPlanted
+        ifnot bPlanted
+            utils.noteValue(@"  *** TAIL PLANT NOT READ BACK AS PLANTED: the %u tail sectors were written and are about to be put back; the test's precondition fails", END_SPAN)
     bDiscrim := bSnap AND ((NOT bBlind) OR bPlanted)
 
     bytefill(@read_buf, SENTINEL_FILL, END_SPAN * BLOCK_BYTES)
@@ -2936,10 +3169,16 @@ PRI testReadEndsOnLastSector(cardSectors) | tailStart, idx, bSnap, bBlind, bOuts
     bMatch := sectorsMatchSingles(tailStart, END_SPAN, @read_buf)
     if bDidPlant
         bRestored := restoreTail(tailStart)
+        ifnot bRestored
+            bRestored := restoreTail(tailStart)                                 ' one more try before the put-back is declared unproven
+        ifnot bRestored
+            utils.noteValues2(@"  *** TAIL NOT PUT BACK: the card's last %u sectors from %u may still hold the planted pattern; the RESTORE lines printed before the plant hold their original bytes and put them back (tools/restore_replay.py)", END_SPAN, tailStart)
+        else
+            printTailRestored(tailStart)
     else
         bRestored := bSnap AND tailHoldsSnapshot(tailStart)
     utils.evaluateSubBool(bSnap, @"precondition: the card's last sectors were read before the test", true)
-    utils.evaluateSubBool(bDiscrim, @"precondition: the tail can show a shifted read (as found, or planted)", true)
+    utils.evaluateSubBool(bDiscrim, @"precondition: the tail can show a shifted read (as found, or planted and read back as planted)", true)
     utils.evaluateSubBool(bMatch, @"each sector the multi-block read delivered matches its single-sector read", true)
     utils.evaluateSubBool(bRestored, @"the card's last sectors, read again at the end of the test, hold what they held before it", true)
     utils.showSubTestResults()

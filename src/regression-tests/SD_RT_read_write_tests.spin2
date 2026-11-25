@@ -63,7 +63,8 @@
 ''      names cluster 0, a directory sector that cannot be read during a name search, and a
 ''      name whose entry lies after a $00 entry;
 ''  11. handles: readHandle() on a write handle, a closed read handle, values that are not
-''      handles;
+''      handles; and writeHandle() on a read handle, refused with E_WRONG_HANDLE_KIND, the handle
+''      still reading its file, nothing changed on the card;
 ''  12. at the end: the files removed and FSInfo's count back where it started, less any cluster
 ''      the root gained; openFileRead() with no volume mounted.
 ''
@@ -247,9 +248,10 @@ CON { suite declaration }
   ' the oracle's self-check (3), the two latch sessions (4, 5), seven reads of written files (6
   ' to 12), three by name (13 to 15), the empty file (16), four refusals (17 to 20), eight on
   ' planted entries (21 to 28), six on planted links (29 to 34), two on card read failures (35,
-  ' 36), six on paths (37 to 42), three on handles (43 to 45), the clean-up (46), the
-  ' end-of-session open (47), the FAT[1] write-back (48) and the closing test (49).
-  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 309. A test is marked
+  ' 36), six on paths (37 to 42), three on handles (43 to 45), a write call on a read handle (46),
+  ' the clean-up (47), the end-of-session open (48), the FAT[1] write-back (49) and the closing
+  ' test (50).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 315. A test is marked
   ' NOT RUN for a snapshot that does not fit (snapFits(): a root or directory longer than the
   ' formatter's fresh one makes about thirty tests NOT RUN) or an FSInfo count unknown at the
   ' start (the setup refuses it). The procedure controls each, so none is accepted: an unprepared
@@ -257,10 +259,10 @@ CON { suite declaration }
   ' capability marks a test NOT RUN. No build arm changes either number. The numbers are a count
   ' of the source: per group, latch sessions 18, reads of written files 59, by name 17, the empty
   ' file 9, refusals 15, planted entries 38, planted links 70, read failures 21, paths 32,
-  ' handles 22, the clean-up 4, and the two checks each of the end-of-session open and the
-  ' closing test.
-  EXPECT_TESTS         = 49
-  EXPECT_FIXED_CHECKS  = 309
+  ' handles 22, a write call on a read handle 6, the clean-up 4, and the two checks each of the
+  ' end-of-session open and the closing test.
+  EXPECT_TESTS         = 50
+  EXPECT_FIXED_CHECKS  = 315
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list (none is). Four assertions: the open before any mount
@@ -519,6 +521,7 @@ PRI runTests() | status
                 if dirFixtures()
                     pathGroup()
                 handleGroup()
+                writeKindGroup()
     cleanup()
 
 ' =================================================================================================
@@ -2048,6 +2051,46 @@ PRI notHandleTest() | idx, value, nRefused, answer, bEof, eofError
         if bEof AND eofError == sd.E_INVALID_HANDLE
             nRefused++
     utils.evaluateSubValue(nRefused, @"calls answered E_INVALID_HANDLE, of 12", BAD_HANDLE_COUNT * NOT_HANDLE_CALLS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI writeKindGroup()
+' A write call on a read handle.
+
+    utils.startTestGroup(@"writeHandle() of a read handle")
+    writeOnReadHandleTest()
+
+PRI writeOnReadHandleTest() | handle, count, got, pData, bSame, closeStatus
+' writeHandle() of a read handle, which is a live handle of the wrong kind for a write and not a
+' value that is not a handle. The refusal is E_WRONG_HANDLE_KIND, the read handle goes on reading
+' the file's own bytes, and nothing on the card changes: the entry, the chain and the file's bytes
+' are as the raw snapshot found them.
+'
+' @local handle - openFileRead()'s handle
+' @local count - writeHandle()'s answer
+' @local got - readHandle()'s answer after the refusal
+' @local pData - Where the bytes went
+' @local bSame - The bytes are the card's
+' @local closeStatus - closeFileHandle()'s status
+
+    utils.startTest(@"writeHandle() of a read handle returns E_WRONG_HANDLE_KIND, the handle still reads the file's own 10 bytes and closes with SUCCESS, and nothing changes (raw)")
+    utils.setCheckCountPerTest(6)
+    ifnot snapFits(F_SMALL, -1, 0, 0)
+        return
+    snapFor(F_SMALL, -1, 0, 0)
+    handle := sd.openFileRead(@nmSmall)
+    bytefill(@wrBuf, WRITE_FILL, SMALL_BYTES)
+    count := sd.writeHandle(handle, @wrBuf, SMALL_BYTES)
+    got, pData := readInto(handle, SMALL_BYTES)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SMALL, 0)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead(RDSMALL.BIN) returns a handle", TRUE)
+    utils.evaluateSubValue(count, @"writeHandle() of the read handle", sd.E_WRONG_HANDLE_KIND)
+    utils.evaluateSubValue(got, @"readHandle(10) of the handle after the refusal", SMALL_BYTES)
+    utils.evaluateSubBool(bSame, @"the 10 bytes are the card's (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     scoreSnap()
     utils.showSubTestResults()
 

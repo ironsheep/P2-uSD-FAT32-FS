@@ -1,0 +1,175 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_clockdecl.spin2
+''   Purpose.... Apparatus probe: every refusal of declareClockChange() and recordNotRunForHeldCog()
+''               fires on its own, and a declared clock change the observer never reads fails the
+''               run -- each build makes one of those calls break one rule and no other, so a
+''               framework that lost that rule changes the transcript the build's .expect pins
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 25 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. It declares 2 tests, no checks, no card-dependent test, and runs:
+''   test 1  one recordPass()                fixed
+''   test 2  one recordPass()                fixed (in the held-cog builds, the held-cog NOT RUN)
+'' It changes no clock: a CLKSET is the clock-rate suite's, on the bench. Built as it stands, go()
+'' declares a change to OTHER_HZ twice; the second call is refused. Each -D symbol builds one other
+'' case, and every one is judged against its own .expect by tools/run_apparatus.sh:
+''   CONTROL          no declaration and no held-cog call: the run passes
+''   DECLARE_BUILD    go() declares a change to RT_CLKFREQ, the build's own clock
+''   DECLARE_ZERO     go() declares a change to 0 Hz
+''   DECLARE_COG      the probe body declares a change, from cog 1, while cog 0 waits for it before
+''                    observeSuiteCog() begins, so the call breaks the observer's-cog rule alone
+''   DECLARE_LATE     go() declares a change after observeSuiteCog() has returned
+''   DECLARE_UNSEEN   go() declares a valid change and nothing sets that clock: the observer never
+''                    reads it, which fails the run at the totals
+''   HELD_FREE        test 2 asks for a held-cog NOT RUN of cog 6 in a build that holds no cog
+''   HELD_IDLE        built with RT_WATCH too: cog 6 is the build's, the watch is never armed, so
+''                    the cog is not running, and test 2's held-cog NOT RUN of it is refused
+'' A refusal made in go() with no test open opens and fails a framework test of its own (test 1,
+'' "clock change declaration valid"), so the probe's tests become 2 and 3 and the run opens one test
+'' more than it declared. DECLARE_LATE's refusal comes with test 2 open and already passed, so that
+'' pass is re-scored as a failure. A refused held-cog NOT RUN marks test 2 to fail and test 2 then
+'' scores nothing, which the count check fails.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     OTHER_HZ        = 200_000_000              ' the other clock the declaring builds name
+     COG_WAIT_MS     = 5_000                    ' DECLARE_COG: the longest cog 0 waits for the body's call
+
+#ifdef HELD_FREE
+#define HELD_CALL
+#endif
+#ifdef HELD_IDLE
+#define HELD_CALL
+#endif
+
+#ifdef HELD_CALL
+     DECL_BARE       = 1                        ' test 1's recordPass(); test 2 makes the held-cog call instead
+#else
+     DECL_BARE       = 2                        ' tests 1 and 2, one recordPass() each
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+    body_declared   LONG    0                   ' DECLARE_COG: set by the body once its call is made
+
+PUB go() | suiteCog, t0
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches
+'' it, prints the totals and END_SESSION, exactly as a suite does.
+''
+'' @local t0 - DECLARE_COG: getms() when cog 0 began to wait for the body's call
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(2, 0, 0)
+    utils.declareScores(0, DECL_BARE)
+#ifdef DECLARE_BUILD
+    utils.declareClockChange(utils.RT_CLKFREQ)                         ' refused for one rule only: the build's own clock
+#elseifdef DECLARE_ZERO
+    utils.declareClockChange(0)                                        ' refused for one rule only: below 1 Hz
+#elseifdef DECLARE_UNSEEN
+    utils.declareClockChange(OTHER_HZ)                                 ' accepted; nothing sets the clock
+#elseifdef CONTROL
+#elseifdef DECLARE_COG
+#elseifdef DECLARE_LATE
+#elseifdef HELD_CALL
+#else
+    utils.declareClockChange(OTHER_HZ)                                 ' accepted
+    utils.declareClockChange(OTHER_HZ)                                 ' refused for one rule only: a second call
+#endif
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef DECLARE_COG
+        t0 := getms()
+        repeat until body_declared OR getms() - t0 > COG_WAIT_MS       ' the body's call is made before observeSuiteCog() begins
+#endif
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+#ifdef DECLARE_LATE
+    utils.declareClockChange(OTHER_HZ)                                 ' refused for one rule only: observeSuiteCog() has run
+#endif
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+#ifdef DECLARE_COG
+    utils.declareClockChange(OTHER_HZ)                                 ' refused for one rule only: not the observer's cog
+    body_declared := 1
+#endif
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"Clock-change declarations and held-cog NOT RUNs refused one rule at a time")
+
+    utils.startTest(@"one bare pass")
+    utils.recordPass()
+
+#ifdef HELD_CALL
+    utils.startTest(@"a test that needs every cog")
+    utils.recordNotRunForHeldCog(6, @"cog 6 is held for the framework")      ' refused: HELD_FREE holds no cog, HELD_IDLE's cog 6 is not running
+#else
+    utils.startTest(@"a second bare pass")
+    utils.recordPass()
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

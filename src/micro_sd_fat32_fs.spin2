@@ -951,12 +951,16 @@ CON ' Multi-file handle configuration
   '  HF_READ  (1)   - Handle is open for reading
   '  HF_WRITE (2)   - Handle is open for writing
   '  HF_DIR   (4)   - Handle is a directory enumeration handle
+  '  HF_DIRSTALE ($40) - A write handle's directory entry on the card is behind the handle and
+  '                     is owed (OR'd with mode): set by every write that accepts a byte, by an
+  '                     open whose entry the handle does not match, and by a failed entry
+  '                     update; cleared when do_sync_h's entry write lands
   '  HF_DIRTY ($80) - Handle buffer has pending writes (OR'd with mode)
   HF_FREE         = 0
   HF_READ         = 1
   HF_WRITE        = 2
   HF_DIR          = 4
-  HF_DIRSTALE     = $40                                 ' Directory entry update failed and is owed (see do_sync_h)
+  HF_DIRSTALE     = $40                                 ' Directory entry owed: written since it last landed, or its update failed (see do_sync_h)
   HF_DIRTY        = $80
   STEP_NONE       = 0                                   ' do_read_dir_h: the pass has not moved the handle's sector
   STEP_SECTOR     = 1                                   ' do_read_dir_h: the pass moved to the next sector of the same cluster
@@ -1867,12 +1871,15 @@ DAT  ' ---- Singleton Control ----
         sample_mode_override                    LONG    -1                       ' -1 = auto-by-hp, 0 = pre-edge, 1 = on-edge
 #endif
 
-        ' Cached target SPI rate for debugOnClockChange() recompute path.
-        ' applySPISpeed sets this on every call so debugOnClockChange() knows
-        ' what target frequency to recompute against after a runtime clkset().
+        ' Cached target SPI rate: the rate the half-period is derived again from after a
+        ' clkfreq change. applySPISpeed sets this on every call, so spiFollowClock() (at every
+        ' dispatch and as the idle flush starts), debugOnClockChange() and the paths that save
+        ' and restore the rate (the recovery ladder, the re-initialisation for a re-send, the
+        ' ceiling probe) all know what target to use.
         ' Default 25_000_000 matches the post-init rate; the actual
         ' value is overwritten on the first applySPISpeed call during init.
         current_spi_target_hz                   LONG    25_000_000               ' Most recent applySPISpeed target (Hz)
+        spi_clk_hz                              LONG    0                        ' The clkfreq spi_period was derived at; 0 while this worker has set no bus rate (see spiFollowClock())
 
         ' Adaptive Path B alignment tuning (streamer DMA align_delay)
         ' align_delay_offset is added to spi_period (= hp) at every streamer-burst
@@ -2690,6 +2697,7 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, wCo
   longfill(@cmd_accepted, 0, 2)
   ladderClearRecord()
   sec_in_buf := -1                                    ' buf holds no tagged sector: a stopped worker may have left it half written
+  spi_clk_hz := 0                                       ' a new worker has set no bus rate: its pins are set up by the first mount() or initCardOnly(), and nothing follows a clock change before then
 #ifdef SD_INCLUDE_SPEED
   hs_reselect_target := 0                               ' a switch-back a stopped worker owed is not owed by this one
 #endif
@@ -3488,10 +3496,13 @@ PUB createFileNew(p_path) : handle | status
     DEBUG[CH_API]("  [createFileNew] Failed: ", sdec_(handle))
 
 PUB closeFileHandle(handle) : status
-'' Close file handle - flushes pending writes and, for a write handle, updates the
-'' directory entry, then releases the handle. The entry is rewritten exactly as syncHandle()
-'' rewrites it: the final size, the start cluster (0 while the size is 0), the current
-'' modification time, and the archive bit set. A released handle
+'' Close file handle - flushes pending writes and, for a write handle whose directory entry
+'' is owed, updates the entry, then releases the handle. The entry is rewritten exactly as
+'' syncHandle() rewrites it, and only when syncHandle() would (see there for when the entry
+'' is owed): the final size, the start cluster (0 while the size is 0), the current
+'' modification time, and the archive bit set. A write handle whose entry is not owed -- one
+'' that has written nothing since its entry last reached the card, opened on an entry it
+'' matches -- leaves the entry as the card holds it. A released handle
 '' is refused with E_INVALID_HANDLE by every method, and stays refused after the driver
 '' reuses its slot for another open.
 ''
@@ -3658,7 +3669,8 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written | status
 '' the call returns. The sector the write ends in is held in the handle's buffer until a later
 '' write, a seek, a sync or the close writes it (and the idle flush may); the directory entry
 '' that names the new size, and a first cluster taken by the first write, reach the card only
-'' at a sync or close.
+'' at a sync, the close or the idle flush. Every write that accepts a byte leaves the entry
+'' owed, so the next of those rewrites it (see syncHandle()).
 ''
 '' A WRITE THAT REACHES THE END OF A CLUSTER FOLLOWS THE CHAIN, AND ALLOCATES ONLY AT AN END
 '' MARK. A chain may be longer than the file's size needs (a contiguous reservation, for one):
@@ -3878,15 +3890,22 @@ PUB isHandleError(value) : bIsError
   bIsError := value < 0 AND value >= ERROR_CODE_FLOOR
 
 PUB syncHandle(handle) : status
-'' Flush handle to disk - flushes pending writes and updates directory.
-'' File remains open for further operations.
+'' Flush handle to disk - flushes pending writes and, when the entry is owed (below), updates
+'' the directory entry. File remains open for further operations.
 ''
-'' For a write handle the file's directory entry is rewritten with the handle's size, its
-'' start cluster (0 while the size is 0), the current modification time, and the archive bit
-'' set. The entry is written only after the data sector has reached the card: a failed data
+'' For a write handle whose entry is owed, the file's directory entry is rewritten with the
+'' handle's size, its start cluster (0 while the size is 0), the current modification time,
+'' and the archive bit set. The entry is written only after the data sector has reached the card: a failed data
 '' flush returns its error and leaves the entry as it was. On a failure the handle stays dirty
 '' and a later syncHandle(), closeFileHandle() or the idle flush retries. A read handle has
 '' nothing to write and returns SUCCESS.
+''
+'' THE ENTRY IS REWRITTEN ONLY WHEN IT IS OWED: when writeHandle() has accepted a byte since
+'' the entry last reached the card, when the last entry update failed, or, for a file opened by
+'' openFileWrite() whose entry gave size 0 and named a cluster, at the first sync after the
+'' open (the entry is then written with cluster 0). A write handle whose entry is not owed
+'' writes no directory sector, and its modification time and archive bit stay as the card
+'' holds them; the call still flushes any buffered data.
 ''
 '' The entry names the handle's start cluster, so a first cluster allocated lazily by the first
 '' write (a file made by createFileNew(), or a PC-written empty file with start cluster 0) is
@@ -3945,7 +3964,8 @@ PUB syncAllHandles() : status
 
 PUB sync() : status
 '' Flush all pending writes to the card (multi-cog safe): every open write
-'' handle's buffered data and directory entry, which reach the card with both FATs, then
+'' handle's buffered data and, when the handle owes it (see syncHandle()), its directory
+'' entry, which reach the card with both FATs, then
 '' the FSInfo free-space sector when its count or hint changed. While the driver does not
 '' know the free count no FSInfo sector is written, except the $FFFF_FFFF a session writes when
 '' its own FAT changes took a known count out of range (see mount() and freeSpace()).
@@ -4580,11 +4600,20 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 '' A FAT stamp holds seconds in 2-second units, so getDate() and the stamps read back even
 '' seconds. The range is 1980-01-01 to 2107-12-31; the clock stops at the last instant a FAT
 '' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. To change clkfreq, call
-'' unmount() first, change clkfreq with no driver call in between, then call mount(). The SPI
-'' clock is set from the system clock when mount() starts the card, so until then the bus
-'' would run at the old setting's rate for the new clock; unmount() can write the volume's state
-'' (FAT[1] when the session wrote anything or found damage, and FSInfo when its count or hint
-'' changed), so it must run before the change, at the rate the card was set up for. The driver cannot see the change itself, so the clock counts at the
+'' unmount() first, change clkfreq with no driver call in between, then call mount(), which
+'' starts the card again and sets its rate at the new clock. THE SPI CLOCK FOLLOWS A CHANGE BY
+'' ITSELF: its half-period is a count of system clocks, and the worker derives it again from the
+'' rate it was set to at the next driver call (before that call talks to the card) and as an idle
+'' flush starts, so no exchange that begins after the change runs the bus above that rate. At a
+'' lower clock the half-period's floor of 4 system clocks can leave the bus below it
+'' (getSPIFrequency() reads the rate in force once the worker has followed). A rate the mount
+'' chose by probing the card (the SCK ceiling probe of a card that sends no data CRC) is not
+'' probed again: the bus keeps that rate as its target and stays at or below it, at a
+'' half-period the probe did not try until the next mount(). An exchange with the
+'' card already under way when the clock changes -- a driver call, or the idle flush, which runs
+'' IDLE_FLUSH_MS after a command while a volume is mounted -- is not followed until it ends: change
+'' the clock only while neither runs, which unmount() before the change makes sure of. The driver
+'' cannot see the change itself, so the clock counts at the
 '' old rate until the worker notices it, which is at the next driver call (that mount()), or
 '' with no call at the idle worker's next timed wake (about
 '' IDLE_WAKE_MS later, longer after a decrease). A lower clock leaves the clock slow by up to
@@ -4770,6 +4799,40 @@ PUB compactFile(p_path) : status
 ''
 '' A file with the read-only attribute is refused with E_FILE_PROTECTED (-48) and left as it
 '' was: compaction moves its clusters and rewrites its directory entry.
+''
+'' WHERE THE FILE GOES. Its clusters are copied to the first run of free clusters long enough
+'' to hold them, found by a scan of the FAT from cluster 2 upward. The next-free hint is not
+'' consulted; once the run is linked the hint names the cluster after it (cluster 2 when the
+'' run ends on the volume's last cluster), even if the run is given back. The file's own
+'' clusters are in use while the scan runs, so the run never overlaps them, and when no run is
+'' long enough the call returns E_NO_CONTIGUOUS_SPACE and changes nothing. An empty file, and a file
+'' already in one run, are left as they are and return SUCCESS.
+''
+'' WHAT THE ENTRY KEEPS. Only its first cluster changes (both its high and low words). The
+'' name, the attributes, the size, the creation, modification and access stamps and every
+'' other byte of the entry and of its directory sector are written back as the card held
+'' them: a compaction moves the bytes, it does not change the file, so it is not stamped and
+'' its archive bit is not set.
+''
+'' THE ORDER IS COPY, VERIFY, LINK, NAME, FREE. Every cluster is copied to the run and read
+'' back and compared, the run is linked in both FATs, the entry is made to name it, and only
+'' then is the old chain freed in both FATs. A failure on the way leaves the file whole, on
+'' whichever chain its entry names:
+''  - a failed copy or verify has linked nothing, and leaves the FAT and the free count as
+''    they were;
+''  - a failed read or write of the entry's sector gives the linked run back, freed in both
+''    FATs and counted free again, when the card is known to hold the old entry (the read
+''    failed, or a read of the sector after the failed write shows the old first cluster),
+''    and the failure's code is returned. A write reported failed whose read-back shows the
+''    new first cluster landed after all: the compaction goes on, frees the old chain, and
+''    returns that free's status (SUCCESS when it lands). When the read-back fails, or shows
+''    neither cluster, both chains are left allocated rather than risk an entry naming free
+''    clusters, the write's code is returned, and fsck reports the unnamed one as a lost
+''    chain;
+''  - a FAT write that fails while the run is being linked can leave the part of the run
+''    already linked allocated and reached by no entry, also a lost chain for fsck.
+'' A failure of the old chain's free, after the entry names the run, leaves the file whole on
+'' its new run and the old chain partly allocated (E_BAD_CHAIN or the write's code).
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns status - SUCCESS, E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_FILE_PROTECTED,
@@ -6174,6 +6237,28 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' only when the driver knows the count, and a sector whose signatures the raw write broke is
 '' not written: the update returns E_BAD_FSINFO.
 ''
+'' WHAT THE FILE LAYER SEES AFTER A RAW WRITE, while a volume is mounted:
+''  - THE SECTOR CACHES READ THE CARD. The driver's directory, FAT and data sector caches drop
+''    the sector before it is sent, so the next directory search, readDirectory(), FAT walk or
+''    file read that needs it reads it from the card: the bytes written when the write landed,
+''    the old ones when it did not.
+''  - A HANDLE'S CLEAN BUFFER IS BROUGHT UP TO DATE. Every open handle (a file's or a directory
+''    handle's) whose sector buffer holds the sector and holds no unflushed bytes is given the
+''    bytes written when the write succeeds, and is read from the card again when it fails, so
+''    readHandle() and readDirectoryHandle() serve what the card holds.
+''  - A WRITE HANDLE'S UNFLUSHED BUFFER WINS. A handle whose buffer holds bytes it has not yet
+''    written (the sector its last write ended in) keeps them, and its next flush writes them
+''    over the raw write's bytes.
+''  - NOTHING ELSE IS READ AGAIN. The driver keeps what it derived from the card before the
+''    write: the volume geometry and label read at mount (a raw write of the boot sector is
+''    seen only after unmount() and mount()), the free-cluster count and next-free hint (a raw
+''    change to FAT cells leaves freeSpace() as it was; freeSpaceExact() counts the FAT again),
+''    each cog's working directory, and each open handle's size, first cluster, position,
+''    place in its chain and the place of its directory entry. A raw write over the entry of
+''    a file open for write is overwritten in part by that handle's next entry update, which
+''    reads the sector and rewrites the entry's size, first cluster, modification stamp and
+''    archive bit (see syncHandle()), keeping the rest of what the raw write put there.
+''
 '' A sector past the card's last one (cardSizeSectors() or above) is refused by the driver
 '' before any command for it is sent, and before a mounted session's volume mark: it
 '' returns E_INVALID_PARAM, and nothing is written. As for readSectorRaw(), the recovery ladder
@@ -6308,6 +6393,15 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' use in FAT[1]. And as with writeSectorRaw(), a range that includes the volume's FSInfo
 '' sector makes the next FSInfo update write that sector from the driver's count and hint
 '' (when it knows the count), over what the raw write put there.
+''
+'' WHAT THE FILE LAYER SEES AFTERWARD is what it sees after writeSectorRaw() (see there), for
+'' every sector of the range: the driver's directory, FAT and data caches drop every sector of
+'' the range before the transfer, and nothing the driver derived from the card is read again.
+'' A handle's clean buffer holding a sector of the range is given the bytes written when the
+'' card reports that block programmed (the blocks lastRawSectorCount() counts); the block in
+'' flight when a transfer stops is read from the card again for such a handle, and a block
+'' the transfer never reached is unchanged on the card and in the buffer. A write handle's
+'' unflushed buffer keeps its bytes, and its next flush writes them over the range.
 ''
 '' A COUNT OF 0 returns SUCCESS and writes nothing: no sector is addressed, and
 '' lastRawSectorCount() reads 0. It sends the card nothing, unless an earlier call left the
@@ -6651,6 +6745,8 @@ PUB checkCMD6Support() : bSupported | scr[2], sd_spec
 '' RETURNS AN HONEST BOOLEAN. FALSE means the card is SD 1.0x, or that the SCR could not be
 '' read at all; ERROR() says which. See attemptHighSpeed() for why the two must not be the
 '' same answer.
+''
+'' With no worker cog running it returns FALSE and stores E_NOT_MOUNTED in ERROR().
 ''
 '' @returns bSupported - TRUE if CMD6 is available, FALSE if not or unknown (see ERROR())
 ' @local scr - SCR register data (2 longs = 8 bytes)
@@ -10645,7 +10741,7 @@ PRI showSector(pSector) | address, char, idx, BYTE ascii[16]
             ascii[idx] := char // 26 + "a"
     DEBUG[CH_SECTOR](uhex_word_(address),uhex_byte_array_(pSector + address,8),"-",uhex_byte_array_(pSector + address + 8,8)," | ",lstr_(@ascii,16))
 
-PRI recompute_clock_state() | half_period
+PRI recompute_clock_state() | half_period, clk
 ' Recompute host-side sysclk-dependent state against the new
 ' clkfreq, using the cached current_spi_target_hz to drive the SPI rate
 ' calculation. Same formula as applySPISpeed (ceiling division clamped to >=4).
@@ -10655,16 +10751,26 @@ PRI recompute_clock_state() | half_period
 ' On the worker it first re-anchors the session clock at the new clkfreq (clockCheck()), the
 ' clocks before the change counted at the old rate. On another cog no worker runs, so there is
 ' no session clock to follow the change.
+'
+' clkfreq is read once, into clk, and every value below is derived from that one reading: a
+' clkset() between two reads would leave spi_clk_hz naming a clock the half-period was not
+' derived at, and the bus would never follow it.
+'
+' @local half_period - The new half-period in system clocks
+' @local clk - clkfreq, read once
 
   if onWorker()
     clockCheck()                                        ' re-anchor at the new clkfreq, the clocks before it counted at the old rate
 
+  clk := clkfreq                                        ' one reading for the half-period, the rate, spi_clk_hz and the timers
   ' Recompute spi_period (= hp) from new clkfreq against cached SPI target
-  half_period := (clkfreq + (current_spi_target_hz * 2) - 1) / (current_spi_target_hz * 2)
+  half_period := (clk + (current_spi_target_hz * 2) - 1) / (current_spi_target_hz * 2)
   if half_period < 4
     half_period := 4
   spi_period := half_period
-  spi_freq := (clkfreq + (half_period * 2) - 1) / (half_period * 2)        ' rounded up, as applySPISpeed() reports it
+  spi_freq := (clk + (half_period * 2) - 1) / (half_period * 2)            ' rounded up, as applySPISpeed() reports it
+  if spi_clk_hz <> 0
+    spi_clk_hz := clk                                                       ' derived at this clock; a worker that has set no bus rate keeps 0
 
   ' Recompute miso_wxpin against the new hp
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -10684,8 +10790,8 @@ PRI recompute_clock_state() | half_period
 #endif
 
   ' Recompute worker-cog timing thresholds against new clkfreq
-  idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS
-  idle_duty_clocks := clkfreq / 1000 * IDLE_WAKE_MS
+  idle_flush_clocks := clk / 1000 * IDLE_FLUSH_MS
+  idle_duty_clocks := clk / 1000 * IDLE_WAKE_MS
 
 #endif                                                  ' SD_INCLUDE_DEBUG
 
@@ -10910,6 +11016,8 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
       tbRead()                                                                  ' the worker has not read the counter for a quarter wrap
     if clkfreq <> clk_hz
       clockCheck()                                                              ' a clkfreq change is followed at every request
+    if clkfreq <> spi_clk_hz
+      spiFollowClock()                                                          ' and by the bus, before the recovery ladder and the command talk to the card
 #ifdef SD_INCLUDE_TEST_HOOKS
     LONG[@test_service_log][test_service_count & (SERVICE_LOG_LEN - 1)] := caller
     test_service_count++
@@ -11859,8 +11967,10 @@ PRI clockFollow(lo, hi) | dayNum, sod, rem
 ' Follow a clkfreq change at the true reading {hi, lo}: re-anchor there. The date at that reading
 ' is computed with the clocks since the anchor counted at the rate they ran at (clk_hz), becomes
 ' the anchor's date, and the sub-second remainder is converted to the new rate with MULDIV64 so
-' nothing is truncated. The idle timers follow the new rate from here; the SPI rate follows only
-' recompute_clock_state(). The driver cannot see the clkfreq change itself, so the clocks from
+' nothing is truncated. The idle timers follow the new rate from here; the SPI rate follows in
+' spiFollowClock(), which keeps its own record of the clock it was derived at, because this
+' method also runs inside a command (stampNow()) where the bus is not changed. The driver cannot
+' see the clkfreq change itself, so the clocks from
 ' the change to this call were counted at the old rate. Worker cog only.
 '
 ' @param lo - The counter's lower long, from tbRead()
@@ -11895,6 +12005,20 @@ PRI clockCheck() | lo, hi
 
   lo, hi := tbRead()
   clockFollow(lo, hi)
+
+PRI spiFollowClock()
+' Follow a clkfreq change on the bus: the SPI half-period is a count of system clocks, so a
+' clock that changed since it was derived would run the bus at a rate nobody set (200 to 320 MHz
+' at a half-period of 4 runs a 25 MHz card at 40 MHz). It is derived again here from the same
+' target rate, as applySPISpeed() derives it, so the bus never runs above that rate; at a lower
+' clock the floor of 4 can leave it below. The worker calls it only between exchanges with the
+' card: at each request, after the time base has followed the change and before the recovery
+' ladder or the command, and as the idle flush starts. A worker that has set no bus rate yet
+' (spi_clk_hz 0: its pins are not set up) is left alone. Worker cog only: it writes SCK's smart pin.
+' The streamer's rate and phase pads are derived from spi_period at every burst, so they follow too.
+
+  if spi_clk_hz <> 0
+    applySPISpeed(current_spi_target_hz)
 
 PRI clockSet(dayNum, sod, lagHi, lagLo, refCt) | lo, hi, sinceRef
 ' Anchor the clock: (dayNum, sod) was the time {lagHi, lagLo} clocks before the lower-long
@@ -14097,6 +14221,11 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
       h_sector[handle] := (start_cluster < ROOT_CLUSTER) ? 0 : clus2sec(start_cluster)
 
     h_flags[handle] := HF_WRITE
+    ' An empty entry that names a cluster does not match the handle, which holds none: its
+    ' entry is owed, so the first sync, the close or the idle flush writes it with cluster 0
+    ' even when nothing is written. An entry the handle matches is owed nothing until a write.
+    if file_size == 0 AND firstCluster() <> 0
+      h_flags[handle] |= HF_DIRSTALE
     DEBUG[CH_FILE]("  [do_open_write] Success: handle=", udec_(handle), " size=", udec_(file_size), " pos=", udec_(h_position[handle]))
 
 PRI do_create(p_path) : handle | prep_status, first_cluster, wr_status, rd_status, stamp
@@ -14176,7 +14305,8 @@ PRI do_create(p_path) : handle | prep_status, first_cluster, wr_status, rd_statu
 
 PRI do_close_h(handle) : status | earlier_error, release_status
 ' Close file handle - flushes writes, updates the directory entry with the final file
-' size, and releases the slot ONLY if both of those landed.
+' size when the entry is owed (HF_DIRSTALE, see do_sync_h), and releases the slot ONLY if
+' what it wrote landed. A write handle that owes nothing writes no directory sector.
 '
 ' *** A CLOSE WHOSE SYNC FAILS KEEPS THE HANDLE. *** Releasing the slot would drop the
 ' dirty sector with it, and the caller would hold an error and no way to act on it. So on
@@ -14239,10 +14369,13 @@ PRI releaseEmptyReservation(handle) : status
 ' A FAT file with size 0 has first cluster 0 (the specification's DIR_FstClusHI/LO rule), so
 ' a chain reserved for a file that never received a byte is not left on the card: the whole
 ' chain is freed in both FATs, as a delete frees it, and the handle's start cluster becomes
-' 0. This runs only for a write handle whose size is still 0 and whose directory entry is
-' known to be on the card (no HF_DIRSTALE), where do_sync_h() has already written the entry
-' with first cluster 0 for any handle of size 0 -- so the entry never names a cluster this
-' frees. A chain kept for a file that has data, including clusters reserved beyond its size,
+' 0. This runs only for a write handle whose size is still 0 and whose directory entry owes
+' nothing (no HF_DIRSTALE), so the entry on the card holds what the handle last published:
+' size 0 and first cluster 0, written so by the create (createFileNew(),
+' createFileContiguous()) with nothing owed since, or by do_sync_h(), which writes cluster 0
+' for any handle of size 0 -- so the entry never names a cluster this frees. A handle that
+' still owes its entry keeps its chain here; the unmount's releaseUnnamedChain() reads the card
+' for it. A chain kept for a file that has data, including clusters reserved beyond its size,
 ' is left alone: a chain may be longer than the size needs.
 '
 ' THE CHAIN FREED IS ALWAYS ONE THIS HANDLE ALLOCATED. A handle of size 0 gets its start
@@ -14710,7 +14843,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 
       ' Copy data from user buffer to handle buffer
       bytemove(p_hbuf + offset, p_buffer, to_write)
-      h_flags[handle] |= HF_DIRTY
+      h_flags[handle] |= HF_DIRTY | HF_DIRSTALE         ' the buffer holds bytes the card lacks, and the entry is owed its stamp, size and cluster from the next sync
 
       ' Advance positions
       p_buffer += to_write
@@ -14976,8 +15109,13 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       h_flags[handle] &= !HF_DIRTY
 
 PRI do_sync_h(handle) : status | wr_status, rd_status
-' Sync handle buffer to disk - flushes pending writes and updates directory.
-' Does NOT close handle - file remains open for further operations.
+' Sync handle buffer to disk - flushes pending writes and, when the entry is owed, updates
+' the directory entry. Does NOT close handle - file remains open for further operations.
+'
+' A WRITE HANDLE'S ENTRY IS WRITTEN ONLY WHEN IT IS OWED (HF_DIRSTALE): a byte was written
+' since the entry last landed, the open found an entry the handle does not match, or the last
+' entry update failed. A write handle that owes nothing reads and writes no directory sector,
+' so its stamp and archive bit stay as the card holds them.
 '
 ' THE FIRST-ERROR LATCH (h_first_error) TAKES EVERY WRITE THE HANDLE'S OWN DATA OR ENTRY
 ' NEEDS, FROM THIS ONE METHOD. The data sector's write is latched in flushHandleBuffer(); the
@@ -15009,10 +15147,14 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
     ' the data is still pending in the handle buffer and a future sync retries.
     status := flushHandleBuffer(handle)
 
-    ' If opened for write, update directory entry with current size. Skip when
+    ' If opened for write and the entry is owed (HF_DIRSTALE: the handle wrote since its
+    ' entry last landed, the open found an entry the handle does not match, or the last
+    ' update failed), update the directory entry with the current size. Skip when
     ' the dirty-buffer flush above failed -- writing a dir entry that claims
     ' a size whose backing data didn't reach disk would corrupt the filesystem.
-    if status == SUCCESS AND (h_flags[handle] & HF_WRITE)
+    ' A write handle that owes nothing is left alone: its entry already holds what the handle
+    ' holds, so a sync with nothing written since writes no sector and moves no stamp.
+    if status == SUCCESS AND (h_flags[handle] & HF_WRITE) AND (h_flags[handle] & HF_DIRSTALE)
       DEBUG[CH_FILE]("  [do_sync_h] Updating directory: size=", udec_(h_size[handle]))
       if (rd_status := readSector(h_dir_sector[handle], BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_sync_h] Directory read FAILED for sector ", udec_(h_dir_sector[handle]))
@@ -15022,7 +15164,7 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
       else
         LONG[@dir_buf + h_dir_offset[handle] + DE_FILESIZE_OFFSET] := h_size[handle]
         LONG[@dir_buf + h_dir_offset[handle] + DE_WRT_TIME_OFFSET] := stampNow()  ' Update modification timestamp: this instant
-        BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] |= ATTR_ARCHIVE    ' A file written to is marked for backup utilities (fatgen103, the ATTR_ARCHIVE row); the entry is re-stamped with every write handle's sync, so the bit is too
+        BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] |= ATTR_ARCHIVE    ' A file written to is marked for backup utilities (fatgen103, the ATTR_ARCHIVE row); the entry is re-stamped only when it is owed, so the bit is set with the stamp
         ' Publish the start cluster unconditionally: a no-op re-stamp for a
         ' normal file, and the moment a lazily-allocated first cluster (a
         ' cluster-0 entry appended to) reaches the on-disk entry. Ordering is
@@ -15125,6 +15267,9 @@ PRI do_idle_flush() | idx, bAborted, status
   if card_state <> CS_READY
     flush_done := true
     return
+
+  if clkfreq <> spi_clk_hz
+    spiFollowClock()                                    ' a clkfreq change since the last command: the bus follows it before the flush talks to the card
 
   bAborted := false
   repeat idx from 0 TO MAX_OPEN_FILES - 1
@@ -18859,6 +19004,12 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
 ' Relocates a file's clusters into a contiguous chain using copy-then-free.
 ' 12-step process with mandatory read-back verification.
 '
+' The new run is the first run of free clusters long enough, found by findContiguousRun()'s
+' scan from cluster 2 upward; the file's own clusters are in use, so the run never overlaps
+' them. Only the entry's first cluster changes. A failed entry update is settled by a read of
+' the entry back from the card: the old entry gives the run back, the new one goes on to free
+' the old chain (see step 9).
+'
 ' A file with the read-only attribute is refused with E_FILE_PROTECTED: compaction moves its
 ' clusters and rewrites its directory entry, which is a write to the file.
 '
@@ -18975,10 +19126,28 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
         if status >= 0
           status := allocateContiguousChain(new_first, cluster_count)
 
-        ' Step 9: Update directory entry to point to new first cluster
+        ' Step 9: Update directory entry to point to new first cluster. The entry's sector is
+        ' read from the card again (the verify phase used dir_buf), and only the first cluster
+        ' changes: every other byte of the entry and of its sector is written back as read.
+        '
+        ' A FAILED ENTRY UPDATE IS SETTLED BY WHAT THE CARD HOLDS. Step 8 linked the new run in
+        ' both FATs. When the update failed, a read of the entry's sector back from the card
+        ' (writeSector() drops dir_buf's tag before it transfers, so the read reaches the card)
+        ' says which chain the entry names:
+        '  - THE OLD CHAIN (or the entry read failed, so nothing was written to the sector):
+        '    nothing reaches the new run, which left alone would be a lost chain with the free
+        '    count short by its length. It is freed in both FATs, and the update's own code is
+        '    returned; a failure of the free does not replace it.
+        '  - THE NEW RUN: the write landed although it was reported failed. The file is whole on
+        '    the new run, so the compaction goes on to step 10 and frees the old chain, and its
+        '    status is step 10's.
+        '  - NEITHER, OR THE READ-BACK FAILS: what the card holds is not known. Both chains are
+        '    left allocated (a lost chain at worst, never an entry naming free cells) and the
+        '    update's code is returned.
         if status >= 0
           if (rd_status := readSector(dir_sec, BUF_DIR)) < 0
             status := rd_status
+            freeClusterChain(new_first)                 ' nothing was written to the entry's sector: it names the old chain
           else
             bytemove(@entry_buffer, @dir_buf + dir_off, DIR_ENTRY_SIZE)
             dirEntSetStartClus(@entry_buffer, new_first)
@@ -18986,6 +19155,11 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             if (wr_status := storeSector(dir_sec, BUF_DIR)) < 0
               DEBUG[CH_FILE]("  [do_compact_file] dir entry write FAILED for sector ", udec_(dir_sec))
               status := wr_status
+              if readSector(dir_sec, BUF_DIR) == SUCCESS
+                if dirEntStartClus(@dir_buf + dir_off) == start_cluster
+                  freeClusterChain(new_first)           ' the card holds the old entry: no entry reaches the new run
+                elseif dirEntStartClus(@dir_buf + dir_off) == new_first
+                  status := SUCCESS                     ' the card holds the new entry: the update landed, and step 10 frees the old chain
 
         ' Step 10: Free old clusters. Propagate failure so caller knows the
         ' FAT may be in an inconsistent state (clusters leaked). The chain was walked,
@@ -19362,7 +19536,7 @@ PRI configureEvent(event_config) | ev
               SETSE1    ev
   END
 
-PRI applySPISpeed(freq) | half_period, actual_freq
+PRI applySPISpeed(freq) | half_period, actual_freq, clk
 ' Set SPI clock frequency - configure SPI clock speed for sysclk-independent operation.
 ' Must only be called from worker cog context (owns the SPI pins).
 ' Using P_TRANSITION mode: X = half-period (time between transitions)
@@ -19376,12 +19550,16 @@ PRI applySPISpeed(freq) | half_period, actual_freq
 ' @param freq - Target SPI frequency in Hz (e.g., 400_000 or 25_000_000)
 ' @local half_period - Calculated half-period in system clocks
 ' @local actual_freq - Actual achieved frequency
+' @local clk - clkfreq, read once: the half-period, the rate reported and spi_clk_hz all come
+'              from this one reading, so a clkset() during the call cannot leave spi_clk_hz
+'              naming a clock the half-period was not derived at (the follow would never fire)
 
 ' Calculate half-period (time between transitions) in system clocks
 ' Use ceiling division to ensure we never exceed target frequency
 ' Formula: ceil(a/b) = (a + b - 1) / b
 
-  half_period := (clkfreq + (freq * 2) - 1) / (freq * 2)
+  clk := clkfreq
+  half_period := (clk + (freq * 2) - 1) / (freq * 2)
 
   ' Guard against too-small period (ManAtWork uses minimum of 4)
   if half_period < 4
@@ -19392,12 +19570,13 @@ PRI applySPISpeed(freq) | half_period, actual_freq
   ' number, and rounding it down would report a rate that, passed back to this method, needs
   ' one half-period more: setSPISpeed(getSPIFrequency()) would slow the bus a step. Rounded up,
   ' the ceiling division above maps it back to the same hp. The bus rate itself is unchanged.
-  actual_freq := (clkfreq + (half_period * 2) - 1) / (half_period * 2)
+  actual_freq := (clk + (half_period * 2) - 1) / (half_period * 2)
 
   ' Store in DAT variables for debugging/monitoring
   spi_period := half_period
   spi_freq := actual_freq
-  current_spi_target_hz := freq                                                 ' Cache target for debugOnClockChange()
+  current_spi_target_hz := freq                                                 ' Cache target for spiFollowClock() and debugOnClockChange()
+  spi_clk_hz := clk                                                             ' the clock the half-period was derived at
 
   ' Compute MISO's smart-pin X value from hp and sample_mode_override. It is what the
   ' WXPIN(_miso, miso_wxpin) sites write, and the byte primitives replace it with their

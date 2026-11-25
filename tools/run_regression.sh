@@ -60,12 +60,11 @@
 #                            defrag      defrag                   DEFRAG RAW DEBUG
 #                            raw         raw_sector               RAW DEBUG SPEED REGISTERS TEST_HOOKS INSTRUMENT
 #                            registers   register                 REGISTERS RAW
-#                            speed       speed, v180_contract     SPEED REGISTERS RAW
+#                            speed       speed                    SPEED REGISTERS RAW
 #                            debug       error_handling           DEBUG
 #                            test_hooks  test_hooks               TEST_HOOKS RAW REGISTERS DEBUG
-#                            all         v180_contract, volume, directory, mount, mount_interaction,
-#                                        crc_validation, multiblock, recovery, error_injection, cogcwd,
-#                                        stress
+#                            all         volume, directory, mount, mount_interaction, crc_validation,
+#                                        multiblock, recovery, error_injection, cogcwd, stress
 #                                                                 ALL TEST_HOOKS
 #                            core, health, instrument, demo   the smoke suite only (health has no suite
 #                                        of its own: mount and crc_validation need the raw, debug, speed
@@ -610,12 +609,12 @@ while [[ $# -gt 0 ]]; do
             echo "                       defrag       DEFRAG + RAW + DEBUG (defrag suite)"
             echo "                       raw          RAW + DEBUG + SPEED + REGISTERS + TEST_HOOKS + INSTRUMENT (raw_sector suite)"
             echo "                       registers    REGISTERS + RAW (register suite)"
-            echo "                       speed        SPEED + REGISTERS + RAW (speed, v180_contract suites)"
+            echo "                       speed        SPEED + REGISTERS + RAW (speed suite)"
             echo "                       instrument   INSTRUMENT (implies DEBUG and HEALTH)"
             echo "                       test_hooks   TEST_HOOKS + RAW + REGISTERS + DEBUG (test_hooks suite)"
-            echo "                       all          ALL + TEST_HOOKS (v180_contract, volume, directory, mount,"
-            echo "                                    mount_interaction, crc_validation, multiblock, recovery,"
-            echo "                                    error_injection, cogcwd, stress)"
+            echo "                       all          ALL + TEST_HOOKS (volume, directory, mount, mount_interaction,"
+            echo "                                    crc_validation, multiblock, recovery, error_injection,"
+            echo "                                    cogcwd, stress)"
             echo "                       demo         ASYNC + RAW + REGISTERS + DEFRAG + HEALTH, the demo shell's set"
             echo "                     Does not combine with --user-build, --max-open-files, --debug-channels,"
             echo "                     --layer or --only."
@@ -657,11 +656,11 @@ while [[ $# -gt 0 ]]; do
             echo "                           crc_validation register speed test_hooks (and format,"
             echo "                           still only with --include-format)"
             echo "                       L1  single-file filesystem: smoke file_write idle_worker read_write"
-            echo "                           file_ops seek write_read_seek timestamp clock_start fatchain"
-            echo "                           directory"
+            echo "                           file_ops seek write_read_seek timestamp clock_start clock_rate"
+            echo "                           fatchain directory"
             echo "                           dirhandle volume error_handling"
             echo "                       L2  multi-handle, faults and recovery: multihandle"
-            echo "                           recovery error_injection guard_limb defrag v180_contract"
+            echo "                           recovery error_injection guard_limb defrag"
             echo "                           mount_interaction coherence"
             echo "                       L3  multi-cog: multicog cogcwd async stress hs_integrity"
             echo "                       L4  whole-volume utilities: fsck (only with --include-format,"
@@ -1083,7 +1082,10 @@ REFORMAT_AFTER=(
 #   volume       — writes sector images raw inside the volume
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
 #                  and erases an erase block
-#   file_write   — patches a directory entry and a FAT1 cell raw, and FAT[1] after the unmount
+#   file_write   — patches a directory entry and a FAT1 cell raw, plants a chain of about a million cells in
+#                  both FATs at a free run it finds and zeroes it again, and FAT[1] after the unmount
+#   multiblock   — plants the card's last four sectors raw (outside every partition, in free clusters or in
+#                  the partition's slack past the last cluster) and puts them back
 #   mount_interaction — moves the root directory off cluster 2 and puts it back: patches the boot sector
 #                  and its backup, patches the FAT cells of the moved root and of cluster 2, and copies
 #                  the root; writes FAT[1] and FSInfo back after the unmount
@@ -1107,6 +1109,7 @@ PLANTS_DAMAGE=(
     "SD_RT_volume_tests"
     "SD_RT_test_hooks_tests"
     "SD_RT_file_write_tests"
+    "SD_RT_multiblock_tests"
     "SD_RT_mount_interaction_tests"
     "SD_RT_read_write_tests"
 )
@@ -1727,10 +1730,6 @@ SUITES+=(
 
 # Layer 4: Error handling and recovery
 SUITES+=(
-    # v1.8.0 API and error-contract changes. Placed here rather than later because a
-    # failure means the new codes or accessors are wrong at the contract level, and
-    # every suite below would then be testing against a surface that does not hold.
-    "SD_RT_v180_contract_tests.spin2:120"
     "SD_RT_error_handling_tests.spin2:120"
     # Whole-FAT scans (freeSpaceExact() and the free-count tests), a full two-FAT compare
     # (12.5 s measured) and ~25 remounts. On the 8 GB at 8 sectors per cluster (1.9M clusters)
@@ -1797,14 +1796,16 @@ SUITES+=(
     # case at 64 sectors per cluster and 14 s at 8, once per case, three cases. The chain is
     # checked free (1 MB read at 64 sectors per cluster, 8 MB at 8), planted and put back (2 MB
     # written at 64, 16 MB at 8) at an estimated 1 to 3 MB/s, with Spin2 loops over its cells
-    # (about 3 us a cell): 4 to 6 s on the 64 GB card, 20 to 40 s on the 8 GB card. So about 120 s
-    # on the 64 GB card at 64 sectors per cluster, and 200 to 230 s on the 8 GB card at 8. 540 s is
-    # kept: it is about 2.3 times the top of the 8 GB estimate and 4.5 times the 64 GB one. At 1
-    # sector per cluster (--format-spc 1) each open and each scan is about 109 s, so the whole run
-    # is estimated at 930 to 1,030 s: past the suite observer's own 900 s limit, and past 540 s, so
-    # that arm runs with --timeout-scale 2, which multiplies this roster timeout. The suite prints
-    # each cap open's elapsed time ("CAP case").
-    "SD_RT_file_write_tests.spin2:540"
+    # (about 3 us a cell): 4 to 6 s on the 64 GB card, 20 to 40 s on the 8 GB card. Before the plant the
+    # suite scans both FATs for a free run long enough for the chain (capFindRun()), and after the put-back
+    # it reads the run's cells again (with the gate's re-read, three passes over about a million cells): about
+    # 25 to 35 s at 8 sectors per cluster and 3 to 5 s at 64. So about 125 s on the 64 GB card at 64 sectors
+    # per cluster, and 225 to 265 s on the 8 GB card at 8. 700 s is about 2.6 times the top of the 8 GB
+    # estimate. At 1 sector per cluster (--format-spc 1) each open and each scan is about 109 s and the added
+    # passes about 200 to 280 s, so the whole run is estimated at 1,130 to 1,310 s: past the suite observer's
+    # own 900 s limit, so that arm runs with --timeout-scale 2, which makes this ceiling 1,400 s. The suite
+    # prints each cap open's elapsed time ("CAP case").
+    "SD_RT_file_write_tests.spin2:700"
     # The idle-worker suite, estimated, not yet measured. At 320 MHz: a settle of 15.4 s, the wake rate and the idle-flush
     # wake 13 s, 20 latency rounds 26 s, the lost wake-up 3 s, the COGATN wake 3 s, and the card-deadline test (3 tries of
     # two waits of up to one wrap, 80.5 s, plus the restart's settle 18.4 s) 99 s: 160 s; three times is 480 s. It follows
@@ -1910,6 +1911,15 @@ SUITES+=(
     # 50 + 114 + 22 + 35 + 25 + 37 + 15 + 56 = 354 s; three times is 1,062 s. The suite passes the same 1,062 s to its own
     # observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
     "SD_RT_clock_start_tests.spin2:1062"
+    # The clock-rate suite: the driver's clock and bus rate across a clkfreq change it makes itself, between the build's
+    # clock and one other (200 MHz, or 320 MHz for a build at 200 or 201 MHz), declared to the framework, the build's clock
+    # set back before it scores. An estimate, as its header gives it at 320 MHz (wrap 13.42 s): the mount,
+    # the identity gate and the reference read 3 s; the change at once 5 s; the bus rate measured by the bus monitor (cog 7)
+    # over three raw reads 2 s; the follow switched off 4.5 s; the idle worker's follow, its settle at most one wrap and 2 s,
+    # 21.1 s; the last test and the closing unmount() and stop() 1 s. Sum 36.6 s; three times is 110 s. A build clock below 320 MHz stretches the settle (one wrap is 21.47 s at 200 MHz). After
+    # clock_start, so the clock is certified at one rate before it is held across a change, and in a suite of its own, so a
+    # failed restore of the build's clock takes down no other suite's run.
+    "SD_RT_clock_rate_tests.spin2:110"
     "SD_RT_stress_tests.spin2:300"                # the main cog keeps working until the worker finishes, each phase bounded by its 30 s budget
     "SD_RT_async_tests.spin2:300"
     "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return, 25 tests that stop and restart the worker
@@ -2018,11 +2028,11 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
         SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
         SD_RT_file_write_tests|SD_RT_idle_worker_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|SD_RT_write_read_seek_tests|\
-        SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|\
+        SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_clock_rate_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|\
         SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests|SD_RT_smoke_tests)
             echo "L1" ;;
         SD_RT_multihandle_tests|SD_RT_recovery_tests|SD_RT_error_injection_tests|\
-        SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_v180_contract_tests|SD_RT_mount_interaction_tests|SD_RT_coherence_tests)
+        SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_mount_interaction_tests|SD_RT_coherence_tests)
             echo "L2" ;;
         SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests|SD_RT_session_tests|SD_RT_hs_integrity_tests)
             echo "L3" ;;
@@ -2059,10 +2069,10 @@ _flag_set_suites() {   # _flag_set_suites <set>
         defrag)      echo "defrag" ;;
         raw)         echo "raw_sector" ;;
         registers)   echo "register" ;;
-        speed)       echo "speed,v180_contract" ;;
+        speed)       echo "speed" ;;
         debug)       echo "error_handling" ;;
         test_hooks)  echo "test_hooks" ;;
-        all)         echo "v180_contract,volume,directory,mount,mount_interaction,crc_validation,multiblock,recovery,error_injection,cogcwd,stress" ;;
+        all)         echo "volume,directory,mount,mount_interaction,crc_validation,multiblock,recovery,error_injection,cogcwd,stress" ;;
         *)           echo "" ;;
     esac
 }

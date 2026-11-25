@@ -16,10 +16,10 @@
 '' instrument has to be calibrated before anything measured with it can be believed.
 '' This suite is that calibration, used on the driver. The hooks' own behavior (arming,
 '' disarming, the counters, the direction of a fail, a one-shot and a sticky fail) is
-'' held by the test-hooks suite; setTestForceReadError() firing and the single-block short-clock
-'' and stall are held by the recovery suite, the forced read errors also by crc_validation, and
-'' the stall of a multi-block transfer also by the multiblock suite. This suite is the hooks
-'' turned on the driver:
+'' held by the test-hooks suite; setTestForceReadError() firing is held by the recovery suite, the
+'' forced read errors also by crc_validation, and the stall of a multi-block transfer also by the
+'' multiblock suite. This suite holds the single-block stall and short-clock reads itself, and is
+'' the hooks turned on the driver:
 ''
 ''   - setTestFailSector(sector, mode) - fail one named LBA, read and/or write,
 ''     one-shot or sticky
@@ -77,6 +77,9 @@
 ''     still reported when the handle closes; a clean file does not inherit it)
 ''   - Multi-Block Streamer Stall Stops With A Clean CMD12 (a CMD18 whose first burst is expired
 ''     sends exactly one CMD12, which gets a clean R1, and the next multi-block read works)
+''   - Single-Block Streamer Stall And Short Clock On A Read (a raw read whose burst the streamer
+''     cannot finish is bounded and ends E_TIMEOUT, and the next read works; a raw read whose burst
+''     the card receives 4 bits short fails its CRC on every attempt and the next read works)
 ''   - Multi-Block Misaligned Read, Multi-Block Misaligned Write (a burst the card receives a few
 ''     bits short: the read stops with one clean CMD12; the write fails with nothing counted, the
 ''     media is read raw, and the card is recovered; each group writes a fixture of its own to the
@@ -391,6 +394,8 @@ CON
      CHECKS_FORCED_STOP_CONFIRMED = 3    ' the forced refusal's stop test after a confirmed stop: the stop confirmed, the status check made (the forged reply taken where CMD13 is relied on, the check counted as skipped where it is flagged unreliable), the card's state
      CHECKS_FORCED_STOP_UNCONFIRMED = 3  ' ... after an unconfirmed stop or a busy past the ceiling: the stop case the stop sent implies, no status check (no forged reply taken, no check skipped), the card unknown
      CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
+     CHECKS_STALL_READ_ONE        = 6   ' single-block read: control read, armed status, recovery read, no mid-block teardown, card state ready, no ladder run
+     CHECKS_SHORT_CLOCK_READ      = 3   ' single-block read: control read, armed status, recovery read
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
      ' DIRTY_MATCH_DIVISOR) still equal the fill: a card's sector can hold the fill's byte at a few
@@ -502,6 +507,11 @@ cardSectors     LONG    0
 ' The dirty fill a receiving buffer carries before a recovery read, kept so that the buffer can be
 ' compared with it byte for byte afterwards.
 dirtyRef        BYTE    0[BUFFER_SIZE * 2]
+
+' The titles of the single-block read tests that follow the multi-block read stall.
+grpReadBurst    BYTE    "Single-Block Streamer Stall And Short Clock On A Read", 0
+ttlReadStall    BYTE    "a streamer stall is bounded and the teardown leaves the card between blocks", 0
+ttlReadShort    BYTE    "short-clocked burst fails its CRC, and the card is still readable after", 0
 
 ' The titles of the write-stall tests. A scenario that is not run marks each of its tests NOT RUN,
 ' so each test keeps its number on every card.
@@ -670,14 +680,14 @@ CON { suite declaration }
   '   24 clean flush 4 | 25 failed flush 5 | 26 traffic 3 | 27 syncHandle 4 | 28 sync 4 |
   '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 8 | 34 extend 5 |
   '   35 nothing written 2 | 36 fixture 5 | 37 ignored 3 | 38 later write 3 | 39 reused 2 |
-  '   40 read stall 11 : 2..40 = 150
-  '   50 forced refusal 14 | 52 wedge 18 | 53 6 | 54 7 | 55 10 | 56 ladder 13 | 58 preselect 10 |
-  '   59 data response 10 | 62 rejected response 5 | 63 scratch 6 | 64 FAT copies 7 |
-  '   65 free count 2 | 66 unmount and stop 2 : 110. 150 + 110 = 260.
-  ' Tests 41 to 49, 51, 57, 60 and 61 are on the list below and are held to the ranges
+  '   40 read stall 11 | 41 single-block read stall 6 : 2..41 = 156
+  '   52 forced refusal 14 | 54 wedge 18 | 55 6 | 56 7 | 57 10 | 58 ladder 13 | 60 preselect 10 |
+  '   61 data response 10 | 64 rejected response 5 | 65 scratch 6 | 66 FAT copies 7 |
+  '   67 free count 2 | 68 unmount and stop 2 : 110. 156 + 110 = 266.
+  ' Tests 42 to 51, 53, 59, 62 and 63 are on the list below and are held to the ranges
   ' declareListedChecks() gives them in go().
-  EXPECT_TESTS         = 66
-  EXPECT_FIXED_CHECKS  = 260
+  EXPECT_TESTS         = 68
+  EXPECT_FIXED_CHECKS  = 266
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 
@@ -689,16 +699,19 @@ DAT { suite declaration }
 ' on an unlisted test fails the suite, so a lost card or a taken scratch cluster is accepted only
 ' on the listed tests; the others fail, as they should. A NOT RUN for card-state, volume, clock
 ' or timing prints its premise for that code first (utils.notePremiseFor()):
-'   41-47  the CMD25 and CMD24 streamer-stall tests: the branch is the card's answer to the stalled
+'   42     the short-clocked single-block read: NOT RUN for card-state when the card does not answer
+'          a read after the stall test, and for data-crc on a dummy-CRC card, whose data CRC is not
+'          checked, so a short-clocked block is not refused for its CRC
+'   43-49  the CMD25 and CMD24 streamer-stall tests: the branch is the card's answer to the stalled
 '          block (refused, stored, or not answered), so they run on every reading of the write-CRC
 '          measurement. NOT RUN for card-state after a lost card, when a stall-group setup failure
-'          (scored red on test 41: a taken scratch cluster, a changed scratch pair, unreadable
+'          (scored red on test 43: a taken scratch cluster, a changed scratch pair, unreadable
 '          neighbours, a measurement with no reading) skips them, and, for the armed and recovery
-'          tests 42, 43, 46 and 47, when their control failed; 44, the CMD25 stall with a failed
+'          tests 44, 45, 48 and 49, when their control failed; 46, the CMD25 stall with a failed
 '          status check, also on a card whose CMD13 is flagged unreliable
-'   48     the misaligned CMD18 read: NOT RUN for data-crc on a dummy-CRC card, whose data CRC is
+'   50     the misaligned CMD18 read: NOT RUN for data-crc on a dummy-CRC card, whose data CRC is
 '          not checked, and for card-state when a group gate keeps it from running
-'   49     the misaligned CMD25 write: NOT RUN for cmd-crc on a card the write-CRC measurement found
+'   51     the misaligned CMD25 write: NOT RUN for cmd-crc on a card the write-CRC measurement found
 '          refusing a bad CRC with CMD59 already off, and for card-state when a group gate or an
 '          unmeasured premise keeps it, when the mount's checking is on on a card whose command-CRC
 '          probe could not restore it (the driver refuses the CMD59(1) that would give the record
@@ -710,12 +723,12 @@ DAT { suite declaration }
 '          status noted, and the card probed), or when the card refuses, or does not answer, the
 '          CMD59(0) that turns its checking off and checking still reads on (after no answer the
 '          CMD59(1) is sent unscored, its status noted, and the card probed)
-'   51     the stop of the forced refusal: NOT RUN for card-state when the card stopped answering, or
+'   53     the stop of the forced refusal: NOT RUN for card-state when the card stopped answering, or
 '          when the group's gate keeps the group from running
-'   57     the traffic test that forges a leading byte before a status reply, and
-'   60-61  the two that forge a status reply (each NOT RUN on a card whose CMD13 is unreliable): card-state
+'   59     the traffic test that forges a leading byte before a status reply, and
+'   62-63  the two that forge a status reply (each NOT RUN on a card whose CMD13 is unreliable): card-state
                 ALIGNL
-cardDependentTests LONG 41 + utils.NEEDS_CARD_STATE, 42 + utils.NEEDS_CARD_STATE, 43 + utils.NEEDS_CARD_STATE, 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE, 46 + utils.NEEDS_CARD_STATE, 47 + utils.NEEDS_CARD_STATE, 48 + utils.NEEDS_CARD_STATE + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 49 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 51 + utils.NEEDS_CARD_STATE, 57 + utils.NEEDS_CARD_STATE, 60 + utils.NEEDS_CARD_STATE, 61 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 42 + utils.NEEDS_CARD_STATE + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT),43 + utils.NEEDS_CARD_STATE, 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE, 46 + utils.NEEDS_CARD_STATE, 47 + utils.NEEDS_CARD_STATE, 48 + utils.NEEDS_CARD_STATE, 49 + utils.NEEDS_CARD_STATE, 50 + utils.NEEDS_CARD_STATE + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 51 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 53 + utils.NEEDS_CARD_STATE, 59 + utils.NEEDS_CARD_STATE, 62 + utils.NEEDS_CARD_STATE, 63 + utils.NEEDS_CARD_STATE, 0
 
 CON { suite cog }
 
@@ -754,19 +767,20 @@ PUB go() | suiteCog
     ' What each listed test makes when it runs: its fewest and most sub-checks over the branches
     ' it can take (the armed and recovery tests score the branch the card's answer chose), and no
     ' single scores.
-    utils.declareListedChecks(41, CMD25_CHECKS_CONTROL, CMD25_CHECKS_CONTROL, 0, 0)
-    utils.declareListedChecks(42, CHECKS_NOT_APPLIED, CMD25_CHECKS_ARMED, 0, 0)
-    utils.declareListedChecks(43, CHECKS_RECOVERY_LOST, CMD25_CHECKS_RECOVER_ANSWERED, 0, 0)
-    utils.declareListedChecks(44, CMD25_CHECKS_CONTROL, CMD25_CHECKS_CONTROL + CMD25_CHECKS_ARMED + CHECK_FORGED_CMD13 + CMD25_CHECKS_RECOVER_ANSWERED, 0, 0)
-    utils.declareListedChecks(45, CMD24_CHECKS_CONTROL, CMD24_CHECKS_CONTROL, 0, 0)
-    utils.declareListedChecks(46, CHECKS_NOT_APPLIED, CMD24_CHECKS_ARMED, 0, 0)
-    utils.declareListedChecks(47, CHECKS_RECOVERY_LOST, CMD24_CHECKS_RECOVER, 0, 0)
-    utils.declareListedChecks(48, CHECKS_MISALIGN_READ, CHECKS_MISALIGN_READ, 0, 0)
-    utils.declareListedChecks(49, CHECKS_MISALIGN_WRITE_REFUSED, CHECKS_MISALIGN_WRITE, 0, 0)
-    utils.declareListedChecks(51, CHECKS_FORCED_STOP_UNCONFIRMED, CHECKS_FORCED_STOP_CONFIRMED, 0, 0)
-    utils.declareListedChecks(57, TRAFFIC1_CHECKS, TRAFFIC1_CHECKS, 0, 0)
-    utils.declareListedChecks(60, TRAFFIC4_CHECKS, TRAFFIC4_CHECKS, 0, 0)
-    utils.declareListedChecks(61, TRAFFIC5_CHECKS, TRAFFIC5_CHECKS, 0, 0)
+    utils.declareListedChecks(42, CHECKS_SHORT_CLOCK_READ, CHECKS_SHORT_CLOCK_READ, 0, 0)
+    utils.declareListedChecks(43, CMD25_CHECKS_CONTROL, CMD25_CHECKS_CONTROL, 0, 0)
+    utils.declareListedChecks(44, CHECKS_NOT_APPLIED, CMD25_CHECKS_ARMED, 0, 0)
+    utils.declareListedChecks(45, CHECKS_RECOVERY_LOST, CMD25_CHECKS_RECOVER_ANSWERED, 0, 0)
+    utils.declareListedChecks(46, CMD25_CHECKS_CONTROL, CMD25_CHECKS_CONTROL + CMD25_CHECKS_ARMED + CHECK_FORGED_CMD13 + CMD25_CHECKS_RECOVER_ANSWERED, 0, 0)
+    utils.declareListedChecks(47, CMD24_CHECKS_CONTROL, CMD24_CHECKS_CONTROL, 0, 0)
+    utils.declareListedChecks(48, CHECKS_NOT_APPLIED, CMD24_CHECKS_ARMED, 0, 0)
+    utils.declareListedChecks(49, CHECKS_RECOVERY_LOST, CMD24_CHECKS_RECOVER, 0, 0)
+    utils.declareListedChecks(50, CHECKS_MISALIGN_READ, CHECKS_MISALIGN_READ, 0, 0)
+    utils.declareListedChecks(51, CHECKS_MISALIGN_WRITE_REFUSED, CHECKS_MISALIGN_WRITE, 0, 0)
+    utils.declareListedChecks(53, CHECKS_FORCED_STOP_UNCONFIRMED, CHECKS_FORCED_STOP_CONFIRMED, 0, 0)
+    utils.declareListedChecks(59, TRAFFIC1_CHECKS, TRAFFIC1_CHECKS, 0, 0)
+    utils.declareListedChecks(62, TRAFFIC4_CHECKS, TRAFFIC4_CHECKS, 0, 0)
+    utils.declareListedChecks(63, TRAFFIC5_CHECKS, TRAFFIC5_CHECKS, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -2264,8 +2278,8 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     return runState == GROUP_CARD_LOST
 
 PRI readOnlyTests(pWhy) | sector
-' The tests that only read, run on a card the suite may not write: the multi-block read stall is the
-' only one, and it reads the scratch sector the geometry names. Every test that writes is skipped,
+' The tests that only read, run on a card the suite may not write: the multi-block read stall and
+' the single-block stall and short-clock reads, which read the scratch sector the geometry names. Every test that writes is skipped,
 ' and the reason is printed first. When the geometry or the scratch pair cannot be had, nothing
 ' runs and the reason for that is printed too.
 '
@@ -2289,7 +2303,8 @@ PRI readOnlyTests(pWhy) | sector
     testStallRead(sector)
 
 PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, cmd12Mark, startCt
-' The multi-block read stall group: one test, and it only reads. setTestForceStreamerStall() starves
+' The multi-block read stall group: one test, and it only reads; the single-block read tests follow
+' it (testReadBurst()). setTestForceStreamerStall() starves
 ' the first burst's NCO, so the streamer cannot finish inside XFI_POLL_LIMIT: the expiry branch of
 ' readSectors() runs and quits with CS still low, and the post-loop CMD12 owns the deselect. A
 ' timed-out multi-block transfer must not leave the card mid-stream, and this test checks that on a
@@ -2348,6 +2363,82 @@ PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecove
     utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the reads", true)
     utils.showSubTestResults()
     sd.clearTestErrors()
+    testReadBurst(testSector)
+
+PRI testReadBurst(testSector) | status, runsBefore, midBefore, bAnswers
+' The single-block read group: two tests, both read only, run straight after the multi-block read
+' stall and before any group that writes the scratch pair. The second is NOT RUN for card-state
+' when the card does not answer a read after the first, and for data-crc on a dummy-CRC card.
+'
+' The first reaches the bounded-WAITXFI expiry. setTestForceStreamerStall() starves the streamer's
+' NCO for one burst (one rollover takes longer than the whole poll bound), so the burst cannot
+' finish and the expiry path runs. SCK is left alone and delivers every transition, so the card
+' still owes only its CRC when the bound fires, and readSector()'s teardown reads that CRC before
+' it deselects. A disarmed control read comes first, because a bound that fired on a healthy burst
+' would also pass the armed limb; the recovery read after the stall fails if the teardown left the
+' card mid-block or the bus unusable. A driver without the bound hangs the worker cog in this
+' test: a harness timeout is that driver's signature, and a reported result is this one's.
+'
+' The second is not an expiry test and cannot be one. setTestForceShortClock() withholds SCK edges,
+' but the streamer counts bits on its own NCO rollovers, not on SCK edges, so it finishes on time.
+' What the withheld edges do is leave the card still owing bits: 8 transitions is 4 bits, so the CRC
+' read after the burst is shifted by half a byte, the CRC check fails, and every retry is
+' short-clocked the same way (the count is computed once, ahead of the retry loop). The test
+' measures the CRC-retry path and how the card answers the next command after a misaligned burst.
+' SCK clocks every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX is one: readSector()
+' takes MOSI out of smart-pin mode for the burst and resets it after, so only the card's own
+' framing is disturbed. A driver that did not reset MOSI would leave its shifter misframed and the
+' recovery read would fail with a status other than SUCCESS. It holds only while data-CRC
+' validation is on, so it is NOT RUN on a CW_NO_DATA_CRC card.
+'
+' @param testSector - The suite's scratch sector, read by both tests
+' @local status - A raw read's status
+' @local runsBefore - Recovery ladder runs before the armed stall
+' @local midBefore - Stall teardowns that left the card mid-block, before it
+' @local bAnswers - The card answered a read after the stall test
+
+    utils.startTestGroup(@grpReadBurst)
+
+    utils.startTest(@ttlReadStall)
+    utils.setCheckCountPerTest(CHECKS_STALL_READ_ONE)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"control: normal raw read succeeds", sd.SUCCESS)
+    runsBefore := runsNow()
+    midBefore := sd.getStreamerMidBlockCount()
+    sd.setTestForceStreamerStall()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"armed: stalled streamer yields E_TIMEOUT", sd.E_TIMEOUT)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"recovery: bus and card still work after the stall", sd.SUCCESS)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(sd.getStreamerMidBlockCount() - midBefore, @"stall teardowns that left the card mid-block", 0)
+    utils.evaluateSubValue(cardStateNow(), @"the driver's view of the card after the stall and the recovery read is CS_READY", sd.CS_READY)
+    utils.evaluateSubValue(runsNow() - runsBefore, @"no recovery ladder ran: the teardown left the card between blocks", 0)
+    utils.showSubTestResults()
+
+    bAnswers := cardAnswersAfter(testSector, @"the single-block stall test")
+    ifnot bAnswers
+        skipLost(@ttlReadShort)
+        return
+    if (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+        utils.noteValues2(@"  NOT RUN premise: cardWarnings()=%x, of which the no-data-CRC bit is %d", sd.cardWarnings(), (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0)
+        utils.skipTestFor(@ttlReadShort, utils.NEEDS_DATA_CRC, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so a short-clocked block is not refused for its CRC and the derivation of this test does not hold")
+        return
+    utils.startTest(@ttlReadShort)
+    utils.setCheckCountPerTest(CHECKS_SHORT_CLOCK_READ)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"control: normal raw read succeeds", sd.SUCCESS)
+    sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"recovery: a clean read succeeds after the misaligned one", sd.SUCCESS)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.showSubTestResults()
 
 PRI nextState(current, outcome) : state
 ' The run state after a group: the first state other than GROUP_DONE stays, so a lost card is

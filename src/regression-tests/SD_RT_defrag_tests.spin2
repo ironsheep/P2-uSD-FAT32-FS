@@ -356,12 +356,12 @@ CON { suite declaration }
   ' The count by test, in run order (worker 1, the oracle's self-check 2):
   '   3: 1   4: 1   5: 3   6: 17   7: 3   8: 11   9: 1   10: 7   11: 4   12: 5   13: 4   14: 2
   '   15: 8   16: 8   17: 4 (hooks)   18: 8   19: 11   20: 6   21: 7   22-25: 7 each   26-27: 7 each
-  '   28: 8   29: 6   30: 10   31: 7   32: 6   33: 5   34-36: 7 each (hooks)   37: 6 (hooks)
+  '   28: 8   29: 6   30: 10   31: 7   32: 6   33: 5   34-36: 7 each (hooks)   37: 8 (hooks)
   '   38-39: 7 each (hooks)   40: the FAT[1] write-back, one assertion and no sub-check   41: 2
-  '   without the hooks 193; with them 193 + 4 + (7 + 7 + 7 + 6 + 7 + 7) = 193 + 45 = 238
+  '   without the hooks 193; with them 193 + 4 + (7 + 7 + 7 + 8 + 7 + 7) = 193 + 47 = 240
   EXPECT_TESTS         = 41
 #ifdef DFR_HOOKS
-  EXPECT_FIXED_CHECKS  = 238
+  EXPECT_FIXED_CHECKS  = 240
 #else
   EXPECT_FIXED_CHECKS  = 193
 #endif
@@ -1474,7 +1474,7 @@ PRI gapAllocated(prevLast, nextFirst) : bAllocated | freeCount, status
 ' =================================================================================================
 
 #ifdef DFR_HOOKS
-PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, listLen, listStatus, walkLen, walkStatus, bad, bPre, bRestored, freeNow, heldSectors, heldClusters
+PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, listLen, listStatus, walkLen, walkStatus, bad, bPre, bRestored, freeNow, freeSpaceNow, heldSectors, heldClusters
 ' compactFile() of the fragmented fixture with one fault armed, at one of the places a compaction can
 ' fail: the run search (no free run), the first read of the file's data, the first copy write, the
 ' write of the FAT sector that links the new run, the write of the file's directory sector, and a write
@@ -1484,11 +1484,17 @@ PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, list
 ' code of that write, E_WRITE_REJECTED; the other faults are judged as an error only.
 '
 ' The compaction that fails before it links the new run leaves the FAT as it found it, and the free
-' clusters too. The compaction whose entry write is refused has already linked the new run in both FATs
-' and does not release it: the entry still names the old chain, so the file is whole, and the cells of
-' the run are put back raw from the images taken before the call, which a read proves. The driver's
-' free count, which moved with that link, is set back to the count it held before the call, and so is
-' the count after the refused FAT write, which the driver then no longer knows.
+' clusters too. The compaction whose entry write is refused has linked the new run in both FATs and
+' releases it again: the entry still names the old chain, so the file is whole, the run's cells read as
+' saved in both FATs with nothing put back, and the driver's free count is the one it held before the
+' call. A run that was leaked is still put back raw so it cannot reach the tests after it, and that
+' put-back is scored. The count after the refused FAT write, which the driver then no longer knows,
+' is set back to the count it held before the call.
+'
+' Of the branches the driver takes after a refused entry write, this case covers the one where the
+' read-back shows the old entry. The branch where the entry read fails, the one where the read-back
+' shows the new cluster, and the one where it shows neither need a write that reports failure but
+' lands, which no hook makes; they are not exercised here.
 '
 ' @param mode - MF_NOSPACE, MF_READ, MF_WRITE, MF_ENTRY, MF_IO or MF_FAT
 ' @local pTitle - The test's title
@@ -1504,7 +1510,8 @@ PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, list
 ' @local bPre - The FAT sectors the new run would touch are as they were, before any put-back
 ' @local bRestored - They were as saved, or were written back and read as saved
 ' @local freeNow - Free clusters of the followed FAT sectors
-' @local heldSectors - The free sectors the driver held before the call
+' @local freeSpaceNow - freeSpace() after the call, read before any put-back
+' @local heldSectors - The free sectors the driver held before the call, -1 when they could not be read
 ' @local heldClusters - The free clusters that is, or COUNT_UNKNOWN when it could not be read
 
     bExact := FALSE
@@ -1531,16 +1538,16 @@ PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, list
         dropFragmented()
         return
     heldClusters := COUNT_UNKNOWN
+    heldSectors := -1                                                           ' a count that could not be read stays -1, so the check of it fails and is not skipped
     if mode == MF_ENTRY OR mode == MF_FAT
         heldSectors := sd.freeSpace()                                           ' the driver's own count, before the fault moves or loses it
         if sd.ERROR() == sd.SUCCESS
             heldClusters := heldSectors +/ map.secPerClus()
+        else
+            heldSectors := -1
 
     utils.startTest(pTitle)
-    if mode == MF_ENTRY
-        utils.setCheckCountPerTest(6)
-    else
-        utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest((mode == MF_ENTRY) ? 8 : 7)
 
     case mode
         MF_NOSPACE:
@@ -1572,15 +1579,18 @@ PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, list
     utils.evaluateSubValue(bad, @"every byte of the file, read raw through the old chain, is the byte written at its position", -1)
 
     bPre := imagesSame()
+    freeNow := rawFree()                                                        ' read before any put-back, so a leaked run shows
+    freeSpaceNow := sd.freeSpace()
     bRestored := TRUE
     if NOT bPre
-        bRestored := imagesRestore()
-    freeNow := rawFree()
-    if mode == MF_ENTRY OR mode == MF_FAT
+        bRestored := imagesRestore()                                            ' a leaked run is put back so it cannot reach the tests after this one
+    if mode == MF_FAT
         sd.setTestFreeCount(heldClusters)
     if mode == MF_ENTRY
-        utils.evaluateSubBool(bRestored, @"the FAT sectors the new run was linked in are put back in both FATs and read as saved (raw)", TRUE)
-        utils.evaluateSubValue(freeNow, @"after the put-back the free clusters of the followed FAT sectors are as many as before (raw)", fxFree)
+        utils.evaluateSubBool(bPre, @"the FAT sectors the new run was linked in read as saved in both FATs, with nothing put back: the run's cells are free again (raw)", TRUE)
+        utils.evaluateSubBool(bRestored, @"the FAT sectors are as saved: nothing needed putting back, or the put-back landed and reads as saved (raw)", TRUE)
+        utils.evaluateSubValue(freeNow, @"the free clusters of the followed FAT sectors are as many as before (raw)", fxFree)
+        utils.evaluateSubValue(freeSpaceNow, @"freeSpace() is the sectors the driver held before the call", heldSectors)
     else
         utils.evaluateSubBool(bPre, @"the FAT sectors the new run would take are as they were in both FATs (raw)", TRUE)
         utils.evaluateSubBool(bRestored, @"the FAT sectors are as saved: nothing needed putting back, or the put-back landed and reads as saved (raw)", TRUE)

@@ -3,8 +3,8 @@
 ''
 ''   File....... SD_RT_clock_rate_tests.spin2
 ''   Purpose.... This object tests the driver's clock across a change of the system clock
-''               (clkfreq): the clock follows the change at the next driver call (the caller's
-''               unmount() and mount() at once), or with no call at the idle worker's next timed
+''               (clkfreq): the clock and the bus rate follow the change at the next driver call
+''               (the caller's unmount() and mount() at once), or with no call at the idle worker's next timed
 ''               wake, slow by at most the bound setDate() documents after a decrease and fast by
 ''               under a second after an increase; and the follow switched off by its test hook,
 ''               which leaves the clock at the old rate. Every change is between the build's clock
@@ -14,18 +14,18 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 23 NOV 2026
+''   Updated.... 24 NOV 2026
 ''
 '' =================================================================================================
 ''
-''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_clock_rate_tests.spin2 -t 105
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_clock_rate_tests.spin2 -t 110
 ''
 '' WHAT setDate() DOCUMENTS OF A CLOCK CHANGE, AND WHICH TEST ASSERTS EACH CLAUSE
 ''
 ''   Documented clause                                                              Test
 ''   -----------------------------------------------------------------------------  ------------
 ''   Change clkfreq only while the driver is idle, then call unmount() and mount()
-''   at once                                                                        3, 4, 5 (each
+''   at once                                                                        3 to 6 (each
 ''                                                                                  change is made
 ''                                                                                  with no command
 ''                                                                                  running, and
@@ -33,17 +33,22 @@
 ''                                                                                  with the pair)
 ''   The clock counts at the old rate until the worker notices the change, at the
 ''   next driver call                                                               3
+''   The bus rate follows the change at that call, before the next mount(): the
+''   half-period is derived again from the new clock and the target set (read
+''   through getSPIFrequency())                                                     3
+''   ... and SCK runs at that half-period on the wire (measured by the bus monitor;
+''   not in a build with SD_PINS_EXTERNAL, whose pins the monitor cannot see)      4
 ''   ... or, with no call, at the idle worker's next timed wake (about
-''   IDLE_WAKE_MS later, longer after a decrease)                                   5
-''   A lower clock leaves the clock slow by up to IDLE_WAKE_MS x (old / new - 1)   5
-''   A higher clock leaves it fast by under a second                                5
+''   IDLE_WAKE_MS later, longer after a decrease)                                   6
+''   A lower clock leaves the clock slow by up to IDLE_WAKE_MS x (old / new - 1)   6
+''   A higher clock leaves it fast by under a second                                6
 ''   A command running across the change counts the rest of its length at the
 ''   old rate                                                                       not asserted:
 ''                                                                                  the caller's
 ''                                                                                  rule above runs
 ''                                                                                  no command
 ''                                                                                  across a change
-''   testRateFollowOff(): while set, the clock keeps its anchor and its old rate    4
+''   testRateFollowOff(): while set, the clock keeps its anchor and its old rate    5
 ''
 '' THE CALLER'S OWN TIME. Every interval is judged against this cog's stopwatch (rtPoll()), which
 '' counts GETCT() clocks at the clkfreq in force and is folded just before each CLKSET, so it never
@@ -62,19 +67,33 @@
 ''
 '' THE BUILD'S CLOCK IS SET BACK ON EVERY PATH. A test that changes the clock has no return between
 '' its first CLKSET and the CLKSET that sets the build's clock back; it reads what it measures, sets
-'' the clock back, then scores. The suite reads no sector at a clock the card was not mounted at:
-'' the unmount() of the caller's rule is the one call made there that may reach the card.
+'' the clock back, then scores. The suite reads a sector at a clock the card was not mounted at only
+'' in test 4, and only with the bus target pinned at SPI_PIN_HZ (390 kHz), at which a half-period
+'' left from either clock of any pair this suite sets runs the bus between 229 kHz (340 MHz's half-period
+'' at 200 MHz) and 623 kHz (200 MHz's at 320 MHz), safe for any card; otherwise the
+'' unmount() of the caller's rule is the one call made there that may reach the card.
 '' runSuiteBody() sets the build's clock back once more, before the closing unmount() and stop(),
-'' should anything have left it changed, and test 6 asserts that the clock is back.
+'' should anything have left it changed, and test 7 asserts that the clock is back (test 6 in a build
+'' with SD_PINS_EXTERNAL, which has no test 4: its tests after 3 are numbered one lower).
+''
+'' THE BUS MONITOR IS ARMED, in test 4 only (isp_bus_monitor, cog 7): it records the Edge socket's
+'' lanes once per system clock from the first CS fall of the read it is armed for, and the suite
+'' measures SCK's half-period from the record (measuredRead()).
+''
+'' THE CHANGE IS DECLARED. go() declares OTHER_HZ to the framework (utils.declareClockChange()),
+'' so the observer's readings may be the build's clock or OTHER_HZ and no other, the observer
+'' must read OTHER_HZ at least once, and the run starts and ends at the build's clock; the host
+'' holds the transcript's clock readings to the same rule.
 ''
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The mount, the identity gate and
 '' the reference read: 3 s. The clock-mode derivation: none. The change at once: 1 s at each clock
 '' and two unmount()-mount() pairs of about 1.5 s: 5 s. The follow switched off: 1 s, then 2 s at
-'' the other clock, then one pair: 4.5 s. The idle worker's follow: the settle (at most one wrap and
-'' 2 s: 15.4 s), two waits for a timed wake (at most 1 s each), the two follows (1.6 s after the
-'' decrease and 0.625 s after the increase) and one pair: 21.1 s. The last test and the closing
-'' unmount() and stop(): 1 s. The sum is 3 + 5 + 4.5 + 21.1 + 1 = 34.6 s, 35 s; three times is
-'' 105 s, the harness timeout above. A build clock below 320 MHz stretches the settle (one wrap is
+'' the other clock, then one pair: 4.5 s. The measured bus rate: three raw reads at 390 kHz (about
+'' 11 ms each), three arms of the monitor (2 ms each) and one pair: 2 s. The idle worker's follow:
+'' the settle (at most one wrap and 2 s: 15.4 s), two waits for a timed wake (at most 1 s each), the
+'' two follows (1.6 s after the decrease and 0.625 s after the increase) and one pair: 21.1 s. The
+'' last test and the closing unmount() and stop(): 1 s. The sum is 3 + 5 + 2 + 4.5 + 21.1 + 1 =
+'' 36.6 s; three times is 110 s, the harness timeout above. A build clock below 320 MHz stretches the settle (one wrap is
 '' 21.47 s at 200 MHz).
 ''
 '' =================================================================================================
@@ -166,6 +185,29 @@ CON
      RCFAST_MIN_MHZ  = 20                       ' RCFAST runs at 20 MHz at least (P2KB p2kbArchClockSystem): the rate the stopwatch counts CLKSET's switch at
      READ_SLACK_US   = 1_000                    ' a pair of clock readings: each is the worker's reading at its service, and the stopwatch's count when the answer came back
      CHANGE_GAP_MS   = 1_000                    ' the time at a clock before a change made at once
+
+     ' The bus target pinned before each change made at once (setSPISpeed()). Below 400 kHz, the
+     ' lowest bound setSPISpeed() holds any card to, so no card's ceiling clamps it; and it gives a
+     ' different rate at the two clocks of every pair this suite sets (spiRateFor(): 389_106 Hz at
+     ' 200 MHz, 389_295 at 320, 389_535 at 201, 389_409 at 250, 389_752 at 251, 389_611 at 300,
+     ' 389_897 at 301, 389_909 at 340), so a half-period left from the old clock reads wrong.
+     SPI_PIN_HZ      = 390_000
+     SPI_MIN_HP      = 4                        ' setSPISpeed()'s documented floor: the half-period is never below 4 clocks
+
+     ' The measured bus rate (measuredRead()). The bus monitor takes one sample of the lanes per
+     ' system clock (its streamer at CAP_XFRQ $8000_0000, one sample per sysclk), and SCK's smart
+     ' pin makes each transition a whole number of system clocks after the last, so a half-period of
+     ' SCK reads as exactly that many samples between two SCK edges. The tolerance is one sample
+     ' either way, the monitor's resolution, for an edge the lane's input path places one sample
+     ' early or late. A half-period left from the other clock differs from the expected one by at
+     ' least 64 samples at every pair this suite sets (at 390 kHz: 321 at 250 MHz against 257 at
+     ' 200; 411 at 320 against 257), so the tolerance cannot pass one. Between two bytes the bus
+     ' pauses, so those gaps are longer and are neither counted nor failed; a gap shorter than the
+     ' half-period less the tolerance is SCK faster than the target, and fails.
+     CAP_SAMPLES     = 32_768                   ' samples (system clocks) per capture: at most 79 half-periods at 320 MHz, 127 at 200
+     HP_TOL_SAMPLES  = 1
+     MIN_HALF_PERIODS = 16                      ' half-periods of the expected length a capture must hold: two bytes' worth
+     CAP_WAIT_MS     = mon.DONE_BOUND_MS * 2 + 1_000    ' the monitor's arming bound at MON_CLKFREQ, doubled for a 200 MHz clock, and a second for the capture and its reduction
      OFF_GAP_MS      = 2_000                    ' the time at the other clock with the follow off
 
      ' The date the clock tests set: mid-morning, so no reading of a test crosses a day
@@ -192,7 +234,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
-    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    mon   : "isp_bus_monitor"                   ' armed in test 4 only (measuredRead()), on cog 7; idle in a build with SD_PINS_EXTERNAL
     cp    : "isp_rt_clockprobe"                 ' its settle wait only
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
@@ -207,6 +249,14 @@ sec0Ref_guard   BYTE    0[16]
 secBuf          LONG    0[SECTOR_LONGS]         ' sector 0, read again at a changed clock and at the end
 secBuf_guard    BYTE    0[16]
                 ALIGNL
+
+#ifndef SD_PINS_EXTERNAL
+' The bus monitor's capture (measuredRead()): the samples, the reduced events and its control block
+capBuf          BYTE    0[CAP_SAMPLES]
+                ALIGNL
+capEvents       LONG    0[mon.EVENT_MAX]
+capCtl          LONG    0[mon.CTL_LONGS]
+#endif
 
 ' The clock mode of the other clock, derived from clkmode_ (deriveMode()); 0 when it cannot be
 other_mode      LONG    0
@@ -231,12 +281,18 @@ CON { suite declaration }
   ' or the build: every build runs the same checks. A test added to or removed from the suite, or
   ' a check added to or removed from one of them, changes the run's count and fails the run until
   ' the number here is counted again.
-  ' The checks add up to 42, counted test by test (tests numbered as a run opens them): 2 the
-  ' clock mode 6, 3 the change at once 12, 4 the follow switched off 8, 5 the idle worker's follow
-  ' 9, 6 the build's clock back 5, 7 the closing unmount() and stop() 2: 6+12+8+9+5+2 = 42.
-  ' Test 1 is scored by its one evaluateSingleValue() (declareScores()).
+  ' The checks add up to 57, counted test by test (tests numbered as a run opens them): 2 the
+  ' clock mode 6, 3 the change at once 16, 4 the measured bus rate 11, 5 the follow switched off 8,
+  ' 6 the idle worker's follow 9, 7 the build's clock back 5, 8 the closing unmount() and stop() 2:
+  ' 6+16+11+8+9+5+2 = 57. A build with SD_PINS_EXTERNAL has no test 4 (the monitor cannot see its
+  ' pins): 7 tests and 46 checks. Test 1 is scored by its one evaluateSingleValue() (declareScores()).
+#ifdef SD_PINS_EXTERNAL
   EXPECT_TESTS         = 7
-  EXPECT_FIXED_CHECKS  = 42
+  EXPECT_FIXED_CHECKS  = 46
+#else
+  EXPECT_TESTS         = 8
+  EXPECT_FIXED_CHECKS  = 57
+#endif
 
 DAT { suite declaration }
 
@@ -272,6 +328,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    utils.declareClockChange(OTHER_HZ)                  ' the one other clock the tests set, and set back from, before the totals
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -387,6 +444,9 @@ PRI runTests() | status
     ' ----------------------------------
     utils.startTestGroup(@"A clkfreq change, then unmount() and mount() at once")
     testChangeAtOnce()
+#ifndef SD_PINS_EXTERNAL
+    testBusRateMeasured()
+#endif
     testFollowOff()
 
     ' ----------------------------------
@@ -448,17 +508,26 @@ PRI testModeDerivation() : bOk | bPll, bPost, bCompiled, bBack, bOnlyMult, bOthe
     utils.showSubTestResults()
     bOk := bPll AND bPost AND bCompiled AND bBack AND bOnlyMult AND bOther
 
-PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2, mt2, rdStatus, bSame, t1, t2, e1, e2, year, month, day, hour, minute, second, gdUs, gs, bDate
+PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2, mt2, pin1, pin2, spiF1, spiF2, rdStatus, bSame, t1, t2, e1, e2, year, month, day, hour, minute, second, gdUs, gs, bDate
 ' The caller's rule: a change made while the driver is idle, then unmount() and mount() at once.
 ' The clock is set at the build's clock and read (reading 0); after CHANGE_GAP_MS the other clock
 ' is set, unmount() and mount() are called at once, and the clock is read again (reading 1); sector
 ' 0 is read raw at the other clock and compared with the reference read at the build's clock;
 ' after CHANGE_GAP_MS more the build's clock is set back, with unmount() and mount() at once, and
-' the clock is read (reading 2) and read through getDate(). The unmount() is the next driver call
-' after each change, at which the worker notices it, so the clock lags the stopwatch by no more than
-' the switches so far and never runs ahead of it: by reading 1, the first switch; by reading 2,
-' both. getDate() reads the time set plus the stopwatch's time since the setDate() call, within its
-' 2-second unit and the same lag. The CLKSET back is unconditional, and the checks are made after it.
+' the clock is read (reading 2) and read through getDate(). The worker notices each change at the
+' first driver call after it (the bus-rate request below, then the unmount()), so the clock lags the
+' stopwatch by no more than the switches so far and never runs ahead of it: by reading 1, the first
+' switch; by reading 2, both. getDate() reads the time set plus the stopwatch's time since the
+' setDate() call, within its 2-second unit and the same lag. The CLKSET back is unconditional, and
+' the checks are made after it.
+'
+' The bus rate follows each change at that first call. Before each change the bus target is pinned
+' with setSPISpeed(SPI_PIN_HZ), so the rate the follow must give is spiRateFor() of the new clock
+' and that target, whatever rate mount() chose (a high-speed mode, a ceiling probe). Just after the
+' change one request is made that touches no card (busRateAfterCall()), and getSPIFrequency() then
+' reads the rate the worker derived for the new clock; the unmount() and mount() follow. SPI_PIN_HZ
+' gives a different rate at the two clocks of every pair this suite sets, so a half-period left from
+' the old clock reads as the old clock's rate and fails.
 '
 ' A clock that counted the interval at the other clock at the old rate would lag by 1 - new / old
 ' of the mount() (hundreds of ms); one that counted the interval before the change at the new rate
@@ -469,6 +538,9 @@ PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2,
 ' @local hzOther - clkfreq just after the CLKSET to the other clock
 ' @local hzBack - clkfreq just after the CLKSET back
 ' @local um1 - unmount() at the other clock (and mt1, mount(); um2, mt2, at the build's)
+' @local pin1 - setSPISpeed(SPI_PIN_HZ) at the build's clock, before the change (and pin2, at the
+'               other clock, before the change back)
+' @local spiF1 - The bus rate after the first call at the other clock (and spiF2, at the build's)
 ' @local rdStatus - readSectorRaw() at the other clock
 ' @local bSame - Sector 0 read at the other clock equals the reference
 ' @local t1 - The first switch, in microseconds, as the stopwatch counted it (and t2, the second)
@@ -478,15 +550,17 @@ PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2,
 ' @local gs - getDate()'s seconds since SET_HOUR:00:00
 ' @local bDate - getDate() reads the time the stopwatch gives
 
-    utils.startTest(@"A clkfreq change, then unmount() and mount() at once: the clock follows at that call, lagging the caller's time by no more than CLKSET's switch, to the other clock and back")
-    utils.setCheckCountPerTest(12)
+    utils.startTest(@"A clkfreq change, then unmount() and mount() at once: the clock and the bus rate follow at that call, the clock lagging the caller's time by no more than CLKSET's switch, to the other clock and back")
+    utils.setCheckCountPerTest(16)
     rtStart()
     status := sd.setDate(SET_YEAR, SET_MONTH, SET_DAY, SET_HOUR, 0, 0)
     takeReading(0)
+    pin1 := sd.setSPISpeed(SPI_PIN_HZ)                  ' the target the follow derives from, whatever mount() chose
     rtWaitMs(CHANGE_GAP_MS)
 
     trans1 := rtChangeClock(other_mode, OTHER_HZ)
     hzOther := clkfreq
+    spiF1 := busRateAfterCall()
     um1 := sd.unmount()
     mt1 := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     takeReading(1)
@@ -495,10 +569,12 @@ PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2,
     rdStatus := sd.readSectorRaw(0, @secBuf)
     utils.checkGuard(@secBuf_guard, @"secBuf guard")
     bSame := utils.bytesEqual(@secBuf, @sec0Ref, SECTOR_BYTES)
+    pin2 := sd.setSPISpeed(SPI_PIN_HZ)
     rtWaitMs(CHANGE_GAP_MS)
 
     trans2 := rtChangeClock(clkmode_, clkfreq_)         ' the build's clock back, on every path
     hzBack := clkfreq
+    spiF2 := busRateAfterCall()
     um2 := sd.unmount()
     mt2 := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     takeReading(2)
@@ -514,19 +590,141 @@ PRI testChangeAtOnce() | status, trans1, trans2, hzOther, hzBack, um1, mt1, um2,
     if year == SET_YEAR AND month == SET_MONTH AND day == SET_DAY AND hour == SET_HOUR AND minute == 0  ' the test runs seconds, so the hour and minute are the ones set, and gs x 10^6 stays in 32 bits
         bDate := gs * US_PER_S <= gdUs + READ_SLACK_US AND gs * US_PER_S >= gdUs - (t1 + t2 + READ_SLACK_US) - 2 * US_PER_S
     utils.noteValues6(@"  at once: switches %u and %u clocks; the clock less the caller's time: %d us after the change, %d us after the change back; getDate() %u s at %u us", trans1, trans2, e1, e2, gs, gdUs)
+    utils.noteValues4(@"  bus rate: pinned %u Hz, %u Hz after the first call at the other clock; pinned %u Hz, %u Hz after the first call at the build's clock", pin1, spiF1, pin2, spiF2)
     utils.evaluateSubValue(status, @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(pin1, @"setSPISpeed(SPI_PIN_HZ) at the build's clock", spiRateFor(clkfreq_, SPI_PIN_HZ))
     utils.evaluateSubValue(hzOther, @"clkfreq after CLKSET to the other clock", OTHER_HZ)
+    utils.evaluateSubValue(spiF1, @"the bus rate after the first call at the other clock is derived from that clock", spiRateFor(OTHER_HZ, SPI_PIN_HZ))
     utils.evaluateSubValue(um1, @"unmount() at once at the other clock", sd.SUCCESS)
     utils.evaluateSubValue(mt1, @"mount() at once at the other clock", sd.SUCCESS)
     utils.evaluateSubBool(inWindow(e1, -(t1 + READ_SLACK_US), READ_SLACK_US), @"after the change the clock lags the caller's time by no more than the switch, and is not ahead", true)
     utils.evaluateSubValue(rdStatus, @"readSectorRaw(0) at the other clock", sd.SUCCESS)
     utils.evaluateSubBool(bSame, @"sector 0 at the other clock equals the read at the build's clock", true)
+    utils.evaluateSubValue(pin2, @"setSPISpeed(SPI_PIN_HZ) at the other clock", spiRateFor(OTHER_HZ, SPI_PIN_HZ))
     utils.evaluateSubValue(hzBack, @"clkfreq after CLKSET back to the build's clock", clkfreq_)
+    utils.evaluateSubValue(spiF2, @"the bus rate after the first call at the build's clock is derived from that clock", spiRateFor(clkfreq_, SPI_PIN_HZ))
     utils.evaluateSubValue(um2, @"unmount() at once at the build's clock", sd.SUCCESS)
     utils.evaluateSubValue(mt2, @"mount() at once at the build's clock", sd.SUCCESS)
     utils.evaluateSubBool(inWindow(e2, -(t1 + t2 + READ_SLACK_US), READ_SLACK_US), @"after the change back the clock lags the caller's time by no more than the two switches, and is not ahead", true)
     utils.evaluateSubBool(bDate, @"getDate() reads the time set plus the caller's time since, within its 2 s unit and the two switches", true)
     utils.showSubTestResults()
+
+#ifndef SD_PINS_EXTERNAL
+PRI testBusRateMeasured() | pin, trans1, trans2, hzOther, hzBack, umStatus, mtStatus, st0, tol0, fast0, cap0, st1, tol1, fast1, cap1, st2, tol2, fast2, cap2
+' The bus rate on the wire. The bus target is pinned with setSPISpeed(SPI_PIN_HZ) at the build's
+' clock, and SCK is measured by the bus monitor over a raw read of sector 0 there (the control: the
+' instrument reads the half-period the formula gives at a clock that did not change). Then the
+' other clock is set and the next driver call is that read, measured again, and the build's clock
+' is set back and the read measured a third time; unmount() and mount() follow at once. Each
+' measurement must show at least MIN_HALF_PERIODS half-periods of spiHalfFor(the clock in force,
+' SPI_PIN_HZ) samples, HP_TOL_SAMPLES either way, and none shorter: the driver re-derived the
+' half-period for the new clock before that read's first exchange with the card. The CLKSET back is
+' unconditional, and the checks are made after it.
+'
+' @local pin - setSPISpeed(SPI_PIN_HZ) at the build's clock
+' @local trans1 - Clocks of the CLKSET's switch to the other clock (and trans2, back)
+' @local hzOther - clkfreq just after the CLKSET to the other clock
+' @local hzBack - clkfreq just after the CLKSET back
+' @local umStatus - unmount() at the build's clock (and mtStatus, mount())
+' @local st0 - The read's status at the build's clock before the change (and st1 at the other
+'              clock, st2 back), with tol0, the half-periods of the expected length, fast0, those
+'              shorter, and cap0, the capture completed (measuredRead())
+
+    utils.startTest(@"SCK measured on the wire by the bus monitor runs at the half-period the formula gives for the clock in force, at the build's clock, at the first call after a change to the other clock, and after the change back")
+    utils.setCheckCountPerTest(11)
+    rtStart()
+    pin := sd.setSPISpeed(SPI_PIN_HZ)
+    st0, tol0, fast0, cap0 := measuredRead(spiHalfFor(clkfreq_, SPI_PIN_HZ))
+
+    trans1 := rtChangeClock(other_mode, OTHER_HZ)
+    hzOther := clkfreq
+    st1, tol1, fast1, cap1 := measuredRead(spiHalfFor(OTHER_HZ, SPI_PIN_HZ))
+
+    trans2 := rtChangeClock(clkmode_, clkfreq_)         ' the build's clock back, on every path
+    hzBack := clkfreq
+    st2, tol2, fast2, cap2 := measuredRead(spiHalfFor(clkfreq_, SPI_PIN_HZ))
+    umStatus := sd.unmount()
+    mtStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    utils.noteValues6(@"  SCK at the build's clock: %u half-periods of %u samples, %u shorter, captured %d; switches %u and %u clocks", tol0, spiHalfFor(clkfreq_, SPI_PIN_HZ), fast0, cap0, trans1, trans2)
+    utils.noteValues4(@"  SCK at the other clock: %u half-periods of %u samples, %u shorter, captured %d", tol1, spiHalfFor(OTHER_HZ, SPI_PIN_HZ), fast1, cap1)
+    utils.noteValues4(@"  SCK back at the build's clock: %u half-periods of %u samples, %u shorter, captured %d", tol2, spiHalfFor(clkfreq_, SPI_PIN_HZ), fast2, cap2)
+    utils.evaluateSubValue(pin, @"setSPISpeed(SPI_PIN_HZ) at the build's clock", spiRateFor(clkfreq_, SPI_PIN_HZ))
+    utils.evaluateSubValue(st0, @"readSectorRaw(0) at the build's clock", sd.SUCCESS)
+    utils.evaluateSubBool(cap0 AND tol0 >= MIN_HALF_PERIODS AND fast0 == 0, @"SCK's measured half-period at the build's clock is the formula's", true)
+    utils.evaluateSubValue(hzOther, @"clkfreq after CLKSET to the other clock", OTHER_HZ)
+    utils.evaluateSubValue(st1, @"readSectorRaw(0), the first call at the other clock", sd.SUCCESS)
+    utils.evaluateSubBool(cap1 AND tol1 >= MIN_HALF_PERIODS AND fast1 == 0, @"SCK's measured half-period at the first call at the other clock is the formula's for that clock", true)
+    utils.evaluateSubValue(hzBack, @"clkfreq after CLKSET back to the build's clock", clkfreq_)
+    utils.evaluateSubValue(st2, @"readSectorRaw(0), the first call back at the build's clock", sd.SUCCESS)
+    utils.evaluateSubBool(cap2 AND tol2 >= MIN_HALF_PERIODS AND fast2 == 0, @"SCK's measured half-period at the first call back at the build's clock is the formula's", true)
+    utils.evaluateSubValue(umStatus, @"unmount() at the build's clock", sd.SUCCESS)
+    utils.evaluateSubValue(mtStatus, @"mount() at the build's clock", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI measuredRead(expHp) : status, inTol, faster, captured | bArmed, idx, nEvents, ev, sck, prevSck, lastEdge, gap
+' Arm the bus monitor, read sector 0 raw, and measure SCK's half-periods in the capture: the
+' intervals, in samples (system clocks), between successive changes of the SCK lane, each counted
+' as of the expected length (within HP_TOL_SAMPLES of expHp) or shorter. Longer ones are the
+' pauses between bytes and are not counted. The read is the first driver call the method makes.
+'
+' @param expHp - The half-period expected, in system clocks
+' @returns status - readSectorRaw()'s result
+' @returns inTol - Half-periods of the expected length
+' @returns faster - Half-periods shorter than that
+' @returns captured - The monitor armed, finished in time and reduced its record
+' @local bArmed - mon.arm() succeeded
+' @local idx - The event being read
+' @local nEvents - Events in the record
+' @local ev - One event: (sample index << EVENT_IDX_SHIFT) | lanes
+' @local sck - The SCK lane in it
+' @local prevSck - The SCK lane in the event before, -1 at the first
+' @local lastEdge - The sample index of the last SCK change, -1 before the first
+' @local gap - Samples since that change
+
+    bArmed := mon.arm(@capBuf, CAP_SAMPLES, @capEvents, @capCtl)
+    if bArmed
+        mon.trigger()
+    bytefill(@secBuf, 0, SECTOR_BYTES)
+    utils.initGuard(@secBuf_guard)
+    status := sd.readSectorRaw(0, @secBuf)
+    utils.checkGuard(@secBuf_guard, @"secBuf guard")
+    ifnot bArmed
+        utils.note(@"  the bus monitor did not arm: nothing was measured")
+        return
+    captured := mon.waitDone(CAP_WAIT_MS)
+    captured := captured AND capCtl[mon.CTL_STAGE] == mon.STAGE_REDUCED
+    ifnot captured
+        utils.noteValue(@"  the bus monitor's capture did not complete: stage %u", capCtl[mon.CTL_STAGE])
+        return
+    nEvents := capCtl[mon.CTL_EVENTS]
+    prevSck := -1
+    lastEdge := -1
+    idx := 0
+    repeat while idx < nEvents
+        ev := capEvents[idx]
+        sck := (ev >> mon.CH_SCK) & 1
+        if prevSck >= 0 AND sck <> prevSck
+            if lastEdge >= 0
+                gap := (ev >> mon.EVENT_IDX_SHIFT) - lastEdge
+                if abs(gap - expHp) <= HP_TOL_SAMPLES
+                    inTol++
+                elseif gap < expHp - HP_TOL_SAMPLES
+                    faster++
+            lastEdge := ev >> mon.EVENT_IDX_SHIFT
+        prevSck := sck
+        idx++
+
+PRI spiHalfFor(hz, targetHz) : halfPeriod
+' The half-period setSPISpeed() documents for a target at a system clock, computed here and never
+' read from the driver: clkfreq / (2 x target) rounded up, never below SPI_MIN_HP.
+'
+' @param hz - The system clock
+' @param targetHz - The target rate
+' @returns halfPeriod - In system clocks
+
+    halfPeriod := (hz + targetHz * 2 - 1) / (targetHz * 2) #> SPI_MIN_HP
+#endif
 
 PRI testFollowOff() | status, trans1, trans2, hzOther, hzBack, umStatus, mtStatus, clkUs, expUs, errUs, t1, bWrong
 ' The negative control. With the follow switched off (testRateFollowOff()), whose doc says the
@@ -539,7 +737,9 @@ PRI testFollowOff() | status, trans1, trans2, hzOther, hzBack, umStatus, mtStatu
 ' stopwatch's clocks between them divided by the build's clock; and against the stopwatch's time it
 ' is wrong by more than testChangeAtOnce()'s window allows, by OFF_GAP_MS x (1 - other / build):
 ' so it is the follow that keeps the clock right there. The CLKSET back is unconditional, and the
-' checks are made after it.
+' checks are made after it. The hook switches off the clock's follow only: the bus rate still
+' follows each change at the next request, so the reading at the other clock and the unmount()
+' back at the build's clock run at the rate derived for the clock in force.
 '
 ' @local status - setDate()'s result
 ' @local trans1 - Clocks of the CLKSET's switch to the other clock (and trans2, back)
@@ -736,6 +936,30 @@ PRI restoreBuildClock() : bChanged
     if clkfreq <> clkfreq_ OR clkmode <> clkmode_
         clkset(clkmode_, clkfreq_)
         bChanged := true
+
+PRI spiRateFor(hz, targetHz) : rate | halfPeriod
+' The bus rate setSPISpeed() documents for a target at a system clock, computed here and never
+' read from the driver: the half-period is clkfreq / (2 x target) rounded up and never below
+' SPI_MIN_HP, and the rate clkfreq / (2 x half-period) rounded up to a whole Hz, as
+' getSPIFrequency() reports it.
+'
+' @param hz - The system clock
+' @param targetHz - The target rate
+' @returns rate - The rate, in Hz
+' @local halfPeriod - The half-period, in system clocks
+
+    halfPeriod := (hz + targetHz * 2 - 1) / (targetHz * 2) #> SPI_MIN_HP
+    rate := (hz + halfPeriod * 2 - 1) / (halfPeriod * 2)
+
+PRI busRateAfterCall() : rate | hz, day, sod, fracClk
+' Make one driver call that touches no card, debugClockState() (a request the worker serves, at
+' which it follows a clkfreq change), then read the bus rate the worker derived, getSPIFrequency().
+'
+' @returns rate - getSPIFrequency() after the call
+' @local hz - The call's answers (and day, sod, fracClk), unused
+
+    hz, day, sod, fracClk := sd.debugClockState()
+    rate := sd.getSPIFrequency()
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPERS: THE CALLER'S STOPWATCH AND THE CLOCK READINGS

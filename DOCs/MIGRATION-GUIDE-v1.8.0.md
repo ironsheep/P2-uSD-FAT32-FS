@@ -796,8 +796,11 @@ it was written, and `getDate()` is a queued request the worker answers with the 
 it serves it. A change of `clkfreq` is followed at the next driver call, or with no call
 at the idle worker's next timed wake (about a second later; a lower clock leaves the clock slow
 by up to a second times the ratio of the old rate to the new, less one, 2.2 s for 320 to 100 MHz,
-and a higher clock fast by under a second): make the change while the driver is idle, then call
-`unmount()` and `mount()` at once. Five behaviours differ from v1.7.0:
+and a higher clock fast by under a second). To change `clkfreq`, call `unmount()` first, make
+the change with no driver call in between, then call `mount()`, the order `setDate()`'s
+documentation gives. The SPI bus rate follows a change by itself, at the next driver call and
+as an idle flush starts, and never runs above the rate it was set to. Five behaviours differ
+from v1.7.0:
 
 1. **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
    session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session

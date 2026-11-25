@@ -280,10 +280,10 @@ CON { suite declaration }
   ' in the fixed checks below; the closing test is 31). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
   ' cardDependentTests, on a card whose scratch sector is chosen (a card where it is not fails
   ' its setup by name):
-  '   with no worker (9), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
+  '   with no worker (15), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
   '   checkCMD6Support() (4), the round trip after the HS attempt (3), the restored clock (2),
-  '   the refused unknown negotiation mode (7), the accepted setting and HS_NEVER (8),
-  '   the round trip after the restore (4), the 25 MHz setting (2), the closing test (2) = 50;
+  '   the refused unknown negotiation mode (11), the accepted setting and HS_NEVER (8),
+  '   the round trip after the restore (4), the 25 MHz setting (2), the closing test (2) = 60;
   '   with the fault-injection hooks, the could-not-ask attempt (7), the refused CMD6 status read
   '   (3) and HS_NEVER not asking the card (7) = 17 more;
   '   with the INSTRUMENT tier, the pad at every hp (10), hp 5 (3), the rule's switch (2), hp 7 (2)
@@ -298,15 +298,15 @@ CON { suite declaration }
   EXPECT_BARE          = 0
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 104
+  EXPECT_FIXED_CHECKS  = 114
 #else
-  EXPECT_FIXED_CHECKS  = 67
+  EXPECT_FIXED_CHECKS  = 77
 #endif
 #else
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 87
+  EXPECT_FIXED_CHECKS  = 97
 #else
-  EXPECT_FIXED_CHECKS  = 50
+  EXPECT_FIXED_CHECKS  = 60
 #endif
 #endif
 
@@ -1090,15 +1090,16 @@ PRI switchStatusRead(computedSpeed, scrStatus, sdSpec) | status, bCapable, capEr
     utils.showSubTestResults()
 
 PRI noWorkerRefusals() | result
-' One test: with no worker running, attemptHighSpeed(), checkHighSpeedCapability() and
-' setSPISpeed() each report E_NOT_MOUNTED in ERROR(), and return FALSE, FALSE and 0. Before each
-' call a refused setHighSpeedNegotiation() leaves E_INVALID_PARAM in the slot, and that is
-' scored, so the code read afterwards is the call's own.
+' One test: with no worker running, attemptHighSpeed(), checkHighSpeedCapability(),
+' checkCMD6Support(), readSwitchStatusRaw() and setSPISpeed() each report E_NOT_MOUNTED in ERROR(),
+' and return FALSE, FALSE, FALSE, E_NOT_MOUNTED and 0. Before each call a refused
+' setHighSpeedNegotiation() leaves E_INVALID_PARAM in the slot, and that is scored, so the code
+' read afterwards is the call's own.
 '
 ' @local result - The call's return value
 
-    utils.startTest(@"With no worker, attemptHighSpeed(), checkHighSpeedCapability() and setSPISpeed() report E_NOT_MOUNTED")
-    utils.setCheckCountPerTest(9)
+    utils.startTest(@"With no worker, attemptHighSpeed(), checkHighSpeedCapability(), checkCMD6Support(), readSwitchStatusRaw() and setSPISpeed() report E_NOT_MOUNTED")
+    utils.setCheckCountPerTest(15)
 
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before attemptHighSpeed() (precondition)", sd.E_INVALID_PARAM)
@@ -1111,6 +1112,20 @@ PRI noWorkerRefusals() | result
     result := sd.checkHighSpeedCapability()
     utils.evaluateSubBool(result, @"checkHighSpeedCapability() with no worker", false)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after checkHighSpeedCapability()", sd.E_NOT_MOUNTED)
+
+    sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before checkCMD6Support() (precondition)", sd.E_INVALID_PARAM)
+    result := sd.checkCMD6Support()
+    utils.evaluateSubBool(result, @"checkCMD6Support() with no worker", false)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after checkCMD6Support()", sd.E_NOT_MOUNTED)
+
+    sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before readSwitchStatusRaw() (precondition)", sd.E_INVALID_PARAM)
+    utils.initGuard(@cmd6Buf_guard)
+    result := sd.readSwitchStatusRaw(@cmd6Buf)
+    utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
+    utils.evaluateSubValue(result, @"readSwitchStatusRaw() with no worker", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after readSwitchStatusRaw()", sd.E_NOT_MOUNTED)
 
     sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() holds the refusal's code before setSPISpeed() (precondition)", sd.E_INVALID_PARAM)
@@ -1418,30 +1433,44 @@ PRI negotiationNeverNotAsked(computedSpeed) | status, spiFreq, hsResult, hookCou
 PRI negotiationRefused() | status
 ' One test of the high-speed negotiation setting. setHighSpeedNegotiation() refuses a mode
 ' outside HS_AUTO..HS_NEVER with E_INVALID_PARAM and keeps the setting, and highSpeedNegotiation()
-' reads it back. The setting ends at the mode a mount starts in.
+' reads it back. The setting held while it is refused is HS_NEVER, which is not the mode a mount
+' starts in in either build, so a refusal that reset the setting to the start mode reads back
+' differently. A second mode (the one the accepted setting then holds) is refused again, and must
+' be kept too. Every setting made is scored by its status. The setting ends at the mode a mount
+' starts in.
 '
 ' @local status - setHighSpeedNegotiation()'s return
 
     utils.startTest(@"setHighSpeedNegotiation() refuses an unknown mode with E_INVALID_PARAM and keeps the setting")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(11)
 #ifdef SD_TEST_HS_ALWAYS
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting (HS_ALWAYS in the SD_TEST_HS_ALWAYS build)", HS_START_MODE)
 #else
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting (HS_AUTO)", HS_START_MODE)
 #endif
+    status := sd.setHighSpeedNegotiation(sd.HS_NEVER)                          ' a mode other than the start mode, so a refusal that reset the setting would read back differently
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_NEVER)", sd.SUCCESS)
     status := sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)
     utils.evaluateSubValue(status, @"setHighSpeedNegotiation(3)", sd.E_INVALID_PARAM)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after setHighSpeedNegotiation(3)", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of 3", HS_START_MODE)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of 3 (HS_NEVER kept)", sd.HS_NEVER)
     status := sd.setHighSpeedNegotiation(-1)
     utils.evaluateSubValue(status, @"setHighSpeedNegotiation(-1)", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of -1", HS_START_MODE)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of -1 (HS_NEVER kept)", sd.HS_NEVER)
 #ifdef SD_TEST_HS_ALWAYS
-    status := sd.setHighSpeedNegotiation(sd.HS_AUTO)                           ' a mode other than the start mode, so the read-back can fail
+    status := sd.setHighSpeedNegotiation(sd.HS_AUTO)                           ' a mode other than the setting held, so the read-back can fail
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_AUTO)", sd.SUCCESS)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after HS_AUTO is accepted", sd.HS_AUTO)
+    status := sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)                       ' refused again, now holding a second mode, so a refusal that sets HS_NEVER fails
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(3) with HS_AUTO held", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of 3 (HS_AUTO kept)", sd.HS_AUTO)
 #else
     status := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(HS_ALWAYS)", sd.SUCCESS)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after HS_ALWAYS is accepted", sd.HS_ALWAYS)
+    status := sd.setHighSpeedNegotiation(HS_MODE_UNKNOWN)                       ' refused again, now holding a second mode, so a refusal that sets HS_NEVER fails
+    utils.evaluateSubValue(status, @"setHighSpeedNegotiation(3) with HS_ALWAYS held", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting after the refusal of 3 (HS_ALWAYS kept)", sd.HS_ALWAYS)
 #endif
     utils.showSubTestResults()
     sd.setHighSpeedNegotiation(HS_START_MODE)                                   ' the setting ends where a mount starts it

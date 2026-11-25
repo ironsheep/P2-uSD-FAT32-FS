@@ -171,8 +171,10 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #                                 the hub-write watch (isp_rt_watch) was not running, or its cog was
 #                                 another program's, when its results were read: nothing it reports holds
 #   "*  CLOCK MISMATCH"           the program's clock differs from the one its build asked for, at
-#                                 the start or at the end of the run (the host also checks every
-#                                 clkfreq= itself: see THE CLOCK below)
+#                                 the start or at the end of the run; or, during the run, the
+#                                 observer read a clock that is neither the build's nor the one the
+#                                 suite declared, or never read the declared one (the host also
+#                                 checks every clkfreq= itself: see THE CLOCK below)
 #   "* STACK VERDICT (<when>): ... end=BROKEN" or "guard=BROKEN"
 #                                 a worker, suite or helper stack end mark, or the worker's byte
 #                                 guard, is broken
@@ -314,6 +316,8 @@ rv_scan_markers() {
 #     NOT RUN NEEDS: test #<t> <token>
 # and before it, for a token that is not the card's own, its premise:
 #     * PREMISE: test #<t> build=<symbol>                the -D symbol the test needs
+#     * PREMISE: test #<t> held-cog=<symbol> cog=<n>     the -D symbol under which the framework holds
+#                                                        a cog the test needs
 #     * PREMISE: test #<t> <token>:<name>=<value>        what the run found, and the one code it is
 #                                                        evidence for, by its NOT RUN NEEDS token
 #                                                        (volume, card-state, clock, timing)
@@ -355,6 +359,9 @@ rv_scan_markers() {
 #                             accepted unjudged
 #                build        needs its "PREMISE: ... build=<symbol>" line, and fails when the build's
 #                             -D set (run_test.sh's BUILD line) holds the symbol or is not recorded
+#                held-cog     needs its "PREMISE: ... held-cog=<symbol>" line naming RT_WATCH or
+#                             RT_MEM_WATCH, and fails when the build's -D set does not hold the
+#                             symbol or is not recorded
 #                volume, card-state, clock, timing
 #                             needs a PREMISE line in the same test before the NOT RUN whose token is
 #                             the one the NOT RUN carries: a line for the clock stands before no NOT RUN
@@ -404,6 +411,8 @@ function num(s) { if (match(s, /^[0-9_]+/)) return ungroup(substr(s, 1, RLENGTH)
 function why(msg) { reasons = reasons (reasons == "" ? "" : "; ") msg }
 function isCardToken(t) { return t == "card-known" || t == "cmd-crc" || t == "data-crc" || t == "cmd23" || t == "high-speed" }
 function isPremiseToken(t) { return t == "volume" || t == "card-state" || t == "clock" || t == "timing" }
+# The -D symbols under which isp_rt_utilities holds a cog for its own use (RT_HELD_COGS there).
+function isHoldingSymbol(s) { return s == "RT_WATCH" || s == "RT_MEM_WATCH" }
 function inList(t, list,   parts, k, m) { m = split(list, parts, ","); for (k = 1; k <= m; k++) if (parts[k] == t) return 1; return 0 }
 # The balance of a green totals line, declared or not (see THE BALANCE below).
 function balance(   n, nrHeads, heads, missing, nMissing) {
@@ -467,6 +476,7 @@ BEGIN {
             value = substr(s, k + 1)
             if (index(value, " ") > 0) value = substr(value, 1, index(value, " ") - 1)
             if (name == "build") buildSym[cur] = value
+            else if (name == "held-cog") heldSym[cur] = value
             else if (name ~ /^[a-z0-9-]+:[^:]/) {
                 ptok = substr(name, 1, index(name, ":") - 1)
                 if (!((cur, ptok) in premTok)) { premTok[cur, ptok] = 1; premToks[cur] = premToks[cur] (premToks[cur] == "" ? "" : ",") ptok }
@@ -581,6 +591,11 @@ END {
             if (!(n in buildSym)) why("test #" n " is NOT RUN for build and names no build symbol: no \"* PREMISE: test #" n " build=\" line before it")
             else if (definesRecorded + 0 != 1) why("test #" n " is NOT RUN for build symbol " buildSym[n] ", and the log records no -D set to judge it by (run_test.sh BUILD defines=)")
             else if (buildSym[n] in defSet) why("test #" n " is NOT RUN for build symbol " buildSym[n] ", which the build defines")
+        } else if (tok == "held-cog") {
+            if (!(n in heldSym)) why("test #" n " is NOT RUN for held-cog and names no holding symbol: no \"* PREMISE: test #" n " held-cog=\" line before it")
+            else if (!isHoldingSymbol(heldSym[n])) why("test #" n " is NOT RUN for held-cog symbol " heldSym[n] ", under which the framework holds no cog (it holds one under RT_WATCH or RT_MEM_WATCH)")
+            else if (definesRecorded + 0 != 1) why("test #" n " is NOT RUN for held-cog symbol " heldSym[n] ", and the log records no -D set to judge it by (run_test.sh BUILD defines=)")
+            else if (!(heldSym[n] in defSet)) why("test #" n " is NOT RUN for held-cog symbol " heldSym[n] ", which the build does not define")
         } else if (isPremiseToken(tok)) {
             if ((n, tok) in premTok) { unjudged++; unjudgedList = unjudgedList " " n }
             else if (n in premToks) why("test #" n " is NOT RUN for " tok ", and its premise lines before it are for " premToks[n] " only (\"* PREMISE: test #" n " " tok ":<name>=<value>\")")
@@ -677,6 +692,7 @@ rv_unjudged_phrase() {
 # The transcript carries the clock the program read, every time it read it:
 #     * CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> ...          the first line of the run
 #     * SUITE STACK: t=<s> ... clkfreq=<Hz> ...           each 5 s tick
+#     * CLOCK CHANGE: t=<s> clkfreq=<Hz>                  the observer's poll read a new clkfreq
 #     * CLOCK END: clkfreq=<Hz> RT_CLKFREQ=<Hz>           just before the totals
 # and the host holds each of them, numbers ungrouped:
 #   with the clock recorded   every clkfreq= and every RT_CLKFREQ= equals it, and a transcript that
@@ -686,6 +702,15 @@ rv_unjudged_phrase() {
 #                             "BINARY md5=" line) and carries no BUILD line fails, clock not recorded:
 #                             with no record the framework would be compared with itself
 #   a whole totals line       needs a CLOCK END line before it, whatever was recorded
+# A suite that changes the clock on purpose declares the one other clock it sets, from go()
+# (isp_rt_utilities declareClockChange()), and the observer's cog prints
+#     * CLOCK CHANGE DECLARED: other_hz=<Hz> build_hz=<Hz>
+# A tick line or a CLOCK CHANGE line printed after that line may read the declared clock instead;
+# the CLOCK and CLOCK END lines may not, and no reading may be a third clock. The declaration is
+# read from cog 0's lines only, and only once: a second one fails, and so does one that declares
+# the clock the build asked for, or a clock below 1 Hz. With no declaration every reading is held to the build's clock,
+# so an undeclared change seen on any tick or CLOCK CHANGE line fails. (A declared change the
+# observer never read fails on the framework's own "*  CLOCK MISMATCH" line.)
 # A transcript with no framework lines and no clock recorded (a diagnostic) is not judged. The two
 # line rules (CLOCK END, clock not recorded) are off while RV_CLOCK_LINES_REQUIRED is 0, which only
 # check_runner_verdicts.sh sets, for a fixture transcript recorded before those lines existed.
@@ -711,11 +736,18 @@ BEGIN { wh = "^" ENVIRON["P_WH"] }
         else clockEndLines++
         f = grab(line, "clkfreq=")
         r = grab(line, "RT_CLKFREQ=")
-        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = (line ~ /CLOCK END/ ? "the CLOCK END line" : "the CLOCK line") }
+        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = (line ~ /CLOCK END/ ? "the CLOCK END line" : "the CLOCK line"); mayOther[nSample] = 0 }
         if (r != "") { nBuilt++; built[nBuilt] = r }
+    } else if (line ~ /^Cog0 +\* CLOCK CHANGE DECLARED: other_hz=/) {
+        decls++
+        d = grab(line, "other_hz=")
+        if (decls == 1 && d != "") declHz = d
+    } else if (line ~ /^Cog[0-7] +\* CLOCK CHANGE: t=/ && index(line, " clkfreq=") > 0) {
+        f = grab(line, " clkfreq=")
+        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = "a CLOCK CHANGE line"; mayOther[nSample] = (decls > 0) }
     } else if (line ~ /^Cog[0-7] +\* SUITE STACK: t=/ && index(line, " clkfreq=") > 0) {
         f = grab(line, " clkfreq=")
-        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = "a tick line" }
+        if (f != "") { nSample++; sample[nSample] = f; where[nSample] = "a tick line"; mayOther[nSample] = (decls > 0) }
     }
 }
 END {
@@ -732,9 +764,17 @@ END {
         for (i = 1; i <= nBuilt; i++) if (built[i] != want) { why("the program was built for RT_CLKFREQ=" built[i] " and the runner asked for " want " Hz"); break }
         if (framework && clockLines == 0) why("the runner asked for " want " Hz and the transcript prints no \"* CLOCK:\" line")
     }
+    if (decls > 1) why("the clock change is declared " decls " times")
+    if (decls == 1 && declHz == want) why("the suite declares a change to " want " Hz, the clock it was built for")
+    if (decls == 1 && declHz != "" && declHz < 1) why("the suite declares a change to " declHz " Hz, which is no clock")
+    other = (decls == 1 && declHz != "" && declHz >= 1 && declHz != want) ? declHz : ""
     bad = 0
-    for (i = 1; i <= nSample; i++) if (sample[i] != want) { bad++; if (bad == 1) first = "clkfreq=" sample[i] " on " where[i] }
-    if (bad > 0) why(bad " clock reading(s) differ from " want " Hz, the first " first)
+    for (i = 1; i <= nSample; i++) {
+        if (sample[i] == want) continue
+        if (other != "" && mayOther[i] && sample[i] == other) continue
+        bad++; if (bad == 1) first = "clkfreq=" sample[i] " on " where[i]
+    }
+    if (bad > 0) why(bad " clock reading(s) differ from " want " Hz" (other != "" ? " and from the declared " other " Hz" : "") ", the first " first)
     print (reasons == "" ? "ok" : "fail"); print reasons
 }
 '

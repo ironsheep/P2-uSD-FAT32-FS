@@ -161,6 +161,8 @@ CON { fixtures }
   NEAR_POS           = 600                      ' a position in sector 1 of a pattern file, 88 bytes in
   NEAR_POS_OFFSET    = 88                       ' that position's offset in its sector
   NEAR_LEN           = 10                       ' bytes read or written at the position seeked to
+  SPLIT_HEAD         = 4                        ' bytes the read across a sector boundary takes from the sector it is in
+  SPLIT_LEN          = 8                        ' bytes that read asks for: SPLIT_HEAD of them in the one sector, the rest in the next
   NEAR_NEW_SEED_OFFSET = $41                    ' odd, so the bytes written over sector 1 never repeat any sector's (even) seed
   STEP_LEN           = 10                       ' bytes of the read whose step to the next cluster fails
   STEP_B_SEED_OFFSET = 1                        ' odd: the file beside the grown one never repeats any of its sector seeds
@@ -239,6 +241,7 @@ shFile3         BYTE    "MHSAH3.TXT", 0
 shSfn1          BYTE    "MHSAH1  TXT"
 shSfn2          BYTE    "MHSAH2  TXT"
 shSfn3          BYTE    "MHSAH3  TXT"
+sfnSeed2        BYTE    "MHTEST2 TXT"         ' the second seed file's name as its directory entry holds it
 dhDir           BYTE    "/MHDHDIR", 0        ' a directory opened beside another directory handle and beside a file handle
 dhFile1         BYTE    "/MHDHDIR/MHDH1.TXT", 0
 dhFile2         BYTE    "/MHDHDIR/MHDH2.TXT", 0
@@ -298,16 +301,16 @@ rawWorkBuf_guard BYTE   0[16]
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens. In a build with the driver's default pool of 6 handles it is 102: the worker's
-  ' cog (1), the groups written for that pool (2 to 9 and 17 to 90), the pool groups (10 to 16),
-  ' the 2 GB group (91 to 98), the free-space accounting (99), the FSInfo count (100), the FAT[1]
-  ' write-back (101) and the closing test (102). A build that overrides the pool
+  ' suite opens. In a build with the driver's default pool of 6 handles it is 103: the worker's
+  ' cog (1), the groups written for that pool (2 to 9 and 17 to 91), the pool groups (10 to 16),
+  ' the 2 GB group (92 to 99), the free-space accounting (100), the FSInfo count (101), the FAT[1]
+  ' write-back (102) and the closing test (103). A build that overrides the pool
   ' (-D RT_MAX_OPEN_FILES_1 or RT_MAX_OPEN_FILES_8) runs the pool groups and the fixtures around
   ' them only: 12 tests.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: every test but
   ' the FSInfo count (FSINFO_TEST), which a card or volume without what it compares is NOT RUN
   ' and which declares its own 3 checks (declareListedChecks()). With the default pool it is the
-  ' sum of every test's declared checks, 562, less those 3 = 559. The pool groups' checks
+  ' sum of every test's declared checks, 576, less those 3 = 573. The pool groups' checks
   ' follow the pool: 4 * MAX_OPEN_FILES + 30, with the closing test's 2 added, which is all a
   ' build with another pool runs. The numbers are a count of the source.
 #ifdef RT_MAX_OPEN_FILES_1
@@ -319,9 +322,9 @@ CON { suite declaration }
   EXPECT_TESTS         = 12
   EXPECT_FIXED_CHECKS  = 4 * sd.MAX_OPEN_FILES + 32
 #else
-  FSINFO_TEST          = 100
-  EXPECT_TESTS         = 102
-  EXPECT_FIXED_CHECKS  = 559
+  FSINFO_TEST          = 101
+  EXPECT_TESTS         = 103
+  EXPECT_FIXED_CHECKS  = 573
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls, counted
@@ -622,6 +625,7 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
         testOpenFileRefusals()
         testDirectoryCoexist()
         testThreeFilesAtOnce()
+        testReadErrorOnOneOfThree()
         testSyncAllHandles()
         testWriterAndReaderOpen()
         testReaderAndWriter()
@@ -1824,6 +1828,110 @@ PRI testThreeFilesAtOnce() | idx, handles[3], bytesRead, bMatch
     utils.showSubTestResults()
     repeat idx from 0 to 2
         closeIfOpen(handles[idx])
+
+PRI testReadErrorOnOneOfThree() | handles[3], sector2, seed, bSeeded, firstRead, count2, injected, why2, position0, position1, position2, count0, bRest0, count2Again, bBytes2, count3, bBytes3
+' Three files open for reading at once: the first a two-sector pattern file read up to four bytes
+' short of its sector boundary, the other two the second and third seed files. The card's read of
+' the second seed file's only sector then fails (a sticky read fault on that sector, with the sector
+' caches dropped first so the read reaches the card), so that handle's read returns E_CRC_ERROR and
+' moves nothing, and its handle latches the error. While the fault is still armed the other two are
+' read: the first reads across its sector boundary, so its read has to load the next sector from the
+' card, and the third reads its whole file, each with its own bytes and its own position, and each
+' closes with SUCCESS. Once the fault is gone the failed handle reads its own whole file from the
+' start, and its close reports the error latched on it.
+'
+' @local handles - The three read handles
+' @local sector2 - The second seed file's first sector, from the raw-read oracle
+' @local seed - The pattern seed of the first handle's file
+' @local bSeeded - The two-sector pattern file was written
+' @local firstRead - Bytes read from the first handle before the fault
+' @local count2 - The failing handle's read
+' @local injected - The injected-failure count after it
+' @local why2 - handleError() of the failing handle
+' @local position0 - tellHandle() of the first handle after the failure
+' @local position1 - tellHandle() of the failing handle after it
+' @local position2 - tellHandle() of the third handle after it
+' @local count0 - The first handle's read across its sector boundary, with the fault armed
+' @local bRest0 - Those bytes are its file's, the two parts each from their own sector
+' @local count2Again - The failing handle's read once the fault is gone
+' @local bBytes2 - Those bytes are its whole file
+' @local count3 - The third handle's read of its whole file, with the fault armed
+' @local bBytes3 - Those bytes are its file
+
+    utils.startTestGroup(@"A Read Error On One Of Three Open Handles")
+
+    seed := $70
+    bSeeded := writePatternFile(@warmFile, WARM_FILE_BYTES, seed)
+    handles[0] := sd.openFileRead(@warmFile)
+    handles[1] := openSeedReader(1)
+    handles[2] := openSeedReader(2)
+    sector2 := rootFileFirstSector(@sfnSeed2)
+    firstRead := -1
+    if handles[0] >= 0
+        firstRead := readAndDiscard(handles[0], sd.SECTOR_SIZE - SPLIT_HEAD)
+
+    if sector2 > 0
+        sd.clearTestErrors()
+        sd.setTestInvalidateCaches()
+        sd.setTestFailSector(sector2, sd.TF_READ | sd.TF_STICKY)
+    count2 := -1
+    why2 := 0
+    if handles[1] >= 0
+        count2 := sd.readHandle(handles[1], @ioBuffer, strsize(@content2))
+        why2 := sd.handleError(handles[1])
+    injected := sd.getTestErrorCount()
+    position0 := sd.tellHandle(handles[0])
+    position1 := sd.tellHandle(handles[1])
+    position2 := sd.tellHandle(handles[2])
+
+    ' the fault is still armed: the others read on, the first into the sector it has not buffered
+    bytefill(@ioBuffer, 0, SPLIT_LEN)
+    utils.initGuard(@ioBuffer_guard)
+    count0 := -1
+    if handles[0] >= 0
+        count0 := sd.readHandle(handles[0], @ioBuffer, SPLIT_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    bRest0 := utils.verifyBufferNonce(@ioBuffer, SPLIT_HEAD, seed + sd.SECTOR_SIZE - SPLIT_HEAD)
+    bRest0 := utils.verifyBufferNonce(@ioBuffer + SPLIT_HEAD, SPLIT_LEN - SPLIT_HEAD, seed + SEED_STEP) AND bRest0
+    bRest0 := bRest0 AND count0 == SPLIT_LEN
+
+    bytefill(@readBuffer, 0, 64)
+    utils.initGuard(@readBuffer_guard)
+    count3 := -1
+    if handles[2] >= 0
+        count3 := sd.readHandle(handles[2], @readBuffer, strsize(@content3))
+    bBytes3 := false
+    if count3 == strsize(@content3)                     ' its own if: Spin2's AND evaluates both sides, so bytesEqual() would be asked for a negative count
+        bBytes3 := utils.bytesEqual(@readBuffer, @content3, count3)
+    sd.clearTestErrors()                                ' the fault is gone before the failed handle reads again
+
+    bytefill(@readBuffer, 0, 64)
+    count2Again := -1
+    if handles[1] >= 0
+        count2Again := sd.readHandle(handles[1], @readBuffer, strsize(@content2))
+    bBytes2 := false
+    if count2Again == strsize(@content2)
+        bBytes2 := utils.bytesEqual(@readBuffer, @content2, count2Again)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+    utils.startTest(@"A read error on one of three open handles leaves the other two's bytes and positions alone")
+    utils.setCheckCountPerTest(14)
+    utils.evaluateSubBool(bSeeded AND handles[0] >= 0 AND handles[1] >= 0 AND handles[2] >= 0 AND handles[0] <> handles[1] AND handles[1] <> handles[2] AND handles[0] <> handles[2] AND sector2 > 0, @"STAGING: the pattern file written, three distinct read handles open, and the second seed file's sector known (raw)", true)
+    utils.evaluateSubValue(firstRead, @"the first handle read up to four bytes short of its sector boundary", sd.SECTOR_SIZE - SPLIT_HEAD)
+    utils.evaluateSubValue(count2, @"readHandle() of the second handle with its sector failing", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(injected > 0, @"the fault fired", true)
+    utils.evaluateSubValue(why2, @"handleError() of the second handle", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(position0, @"the first handle's position is where it stopped", sd.SECTOR_SIZE - SPLIT_HEAD)
+    utils.evaluateSubValue(position1, @"the second handle's position moved nothing", 0)
+    utils.evaluateSubValue(position2, @"the third handle's position is its start", 0)
+    utils.evaluateSubBool(bRest0, @"the first handle, the fault still armed, reads across its sector boundary with its own bytes", true)
+    utils.evaluateSubBool(bBytes3, @"the third handle, the fault still armed, reads its whole file with its own bytes", true)
+    utils.evaluateSubBool(bBytes2, @"the second handle, the fault gone, reads its whole file from the start", true)
+    utils.evaluateSubValue(closeIfOpen(handles[0]), @"close of the first handle", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(handles[2]), @"close of the third handle", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(handles[1]), @"close of the second handle reports the error latched on it", sd.E_CRC_ERROR)
+    utils.showSubTestResults()
+    sd.deleteFile(@warmFile)
 
 PRI openSeedReader(idx) : handle
 ' Open one of the four seed files for reading, in the fixed order testfile1 to testfile4, round again.

@@ -39,6 +39,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Stress Tests** | Concurrent reader/writer integrity, rapid open/close under contention | 4 |
 | **Timestamp Tests** | setDate/getDate round-trip, parameter validation bounds, live clock advance, the calendar carries and the clamp at 2107, the 64-bit anchor clock across holds and scans longer than a counter wrap, setDate's exact lag, getDate() served by the worker (behind a long command, refused while its own async is outstanding), a reading behind a concurrent setDate, and the write date and time stamped into a file's directory entry | 8 |
 | **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock alone: setDate() and getDate() and their refusals, the clock's start under simulated erratum E3 (larger reading, settle rule, straddle), date requests behind holds, and on real silicon getDate() from a cog newly started in an idle group. It reads no directory entry | - |
+| **Clock Rate Tests** (`SD_RT_clock_rate_tests`) | The clock and the bus rate across a clkfreq change the suite makes and declares (`declareClockChange()`): followed at the next driver call, at the idle worker's timed wake within setDate()'s bounds, and not followed with the clock's follow hook off; the build's clock set back before it scores. It writes no sector | - |
 | **Idle Worker Tests** (`SD_RT_idle_worker_tests`) | The sleeping idle worker: its wake rate and idle-flush wake, wake latency, no lost wake-up, a COGATN that only wakes it early, and a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7) | - |
 | **Smoke Tests** (`SD_RT_smoke_tests`) | What every build of the driver must do, whatever feature flags it carries: a three-sector file written and read back through the handle API and compared with the run's nonce pattern, a remount and a read of the last sector, a delete. With the raw tier in the build it also reads the file raw through its own FAT chain, and judges the delete raw (the slot deleted, every cell of the chain free in both FATs). It names no `SD_INCLUDE_*` flag; `run_regression.sh --flags <set>` builds it with the set's flag | - |
 | **High-Speed Integrity Tests** (`SD_RT_hs_integrity_tests`) | Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, a file across clusters, four files at once, async I/O and three cogs at once, each proven at the default rate by raw reads; a known answer opens and closes the window (`-D HSI_MUTATE` must print "instrument BROKEN"); NOT RUN on a card the card table does not know to switch to high speed | - |
@@ -61,8 +62,8 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 
 > ⚠ **635 IS STALE AND KNOWINGLY SO.** (It read 590 until the counts pass that raised it; the
 > warning survived the number it was written about, which is why it now names the current one.)
-> It predates `SD_RT_v180_contract_tests` (17) and the
-> `TX Phase-Cliff Rule` group added to the speed suite (4). It is left as a **parseable number**
+> It predates the `TX Phase-Cliff Rule` group added to the speed suite (4) and every suite
+> whose row reads `-`. It is left as a **parseable number**
 > rather than replaced with a guess, so `tools/check_doc_counts.sh` keeps reporting the drift
 > until a full regression run supplies the real figure — the totals cannot be derived from source
 > (see the two corrections above), and substituting one unverified number for another would defeat
@@ -93,7 +94,7 @@ Two corrections apply, and together they mean **the grep is a hint, not the numb
 out to be right.*
 
 > ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **30**
-> (`SD_RT_v180_contract_tests` and `SD_RT_guard_limb_tests` were added after the 28 the rows
+> (`SD_RT_guard_limb_tests` and the suites after it were added after the 28 the rows
 > below were written for). The **grand totals need
 > the next regression run**, because suites that open tests in helpers or loops cannot be resolved from source.
 > Substituting one unverified number for another would defeat the point of the check that caught
@@ -270,6 +271,7 @@ cd tools/
 # Timestamp, clock start, idle worker and async I/O tests
 ./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 420
 ./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 1062
+./run_test.sh ../src/regression-tests/SD_RT_clock_rate_tests.spin2 -t 110
 ./run_test.sh ../src/regression-tests/SD_RT_idle_worker_tests.spin2 -t 480
 ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
 
@@ -439,6 +441,13 @@ ACCEPTED UNJUDGED`. A row added to the card table moves a card token's NOT RUN i
 | `card-state` | `NEEDS_CARD_STATE` | the card did in this run what the test needs |
 | `clock` | `NEEDS_CLOCK` | the system clock is one the test can run at |
 | `timing` | `NEEDS_TIMING` | a moment the test needs occurred in the run |
+| `held-cog` | `NEEDS_HELD_COG` | every cog the test needs is free: the build holds none for the framework (the write watch under `RT_WATCH`, the cog-0 witness under `RT_MEM_WATCH`, both on cog 6) |
+
+`utils.recordNotRunForHeldCog(<cog>, @"<reason>")` (or `skipTestForHeldCog()`) marks a `held-cog` NOT RUN. The
+framework, not the suite, says whether its build holds that cog and under which `-D` symbol, and prints
+`* PREMISE: test #<n> held-cog=<symbol> cog=<n>`; a cog the build does not hold, or holds and is not running at the
+call, is refused and fails the test. The
+host fails the NOT RUN when the build's recorded `-D` set does not hold the symbol, or when no set is recorded.
 
 **The `* CARD:` line.** A suite that declares the card table calls `utils.noteCard(pName, hasMask, lacksMask)`
 once, after it reads the card, with `needsBit()` of each card code (`card-known` through `high-speed`) built
@@ -446,7 +455,7 @@ from `isYes()` and `isNo()`. It prints `* CARD: name=<name>`, then one `* CARD: 
 `* CARD: lacks=<token>` per code it states; a code in neither mask is unknown. The run is judged against it: a
 NOT RUN for a capability the card line says the card has fails, and so does a NOT RUN carrying a token other
 than the ones its entry names. A call whose masks contradict an earlier call (a code stated as had, then as
-lacked) is refused. The other tokens (`build` through `timing`) are not the card's: they are held to their
+lacked) is refused. The other tokens (`build` through `held-cog`) are not the card's: they are held to their
 premise (above), not to the card line.
 
 **A card-dependent test that runs.** Listing a test takes it out of the fixed totals, so each listed test that may
@@ -492,7 +501,7 @@ full line in a `HANG SIGNATURES` block at the end of the sweep.
 
 All test files use the shared `isp_rt_utilities.spin2` framework.
 
-`isp_bus_monitor.spin2` is the SD-bus capture cog, which runs on fixed cog 7. Every suite declares it and leaves it idle, so the object is compiled into every suite but never armed. A bench build that arms it is the only path that starts the cog.
+`isp_bus_monitor.spin2` is the SD-bus capture cog, which runs on fixed cog 7. Every suite declares it, and every suite but one leaves it idle, so the object is compiled into every suite and starts no cog there. `SD_RT_clock_rate_tests` arms it in one test to measure SCK's half-period on the wire (not in a build with `SD_PINS_EXTERNAL`, whose pins it cannot see), and a bench build that arms it is the other path that starts the cog.
 
 ### The system clock of a test build
 
@@ -519,6 +528,19 @@ before any test of the suite opens. A program whose own chain has drifted from t
 there. A program whose default is not 320 MHz sets its own with an in-file `#define` before its chain: the
 benchmark gives itself `SD_TEST_CLK_300` when the build line names no clock, because 300 MHz runs the SPI
 clock at exactly 25 MHz.
+
+**A suite changes the clock only by declaring it.** The observer reads `clkfreq` on every poll and prints
+`* CLOCK CHANGE: t=<s> clkfreq=<Hz>` for each new value. A suite that sets one other clock on purpose and back
+calls `utils.declareClockChange(<Hz>)` from `go()`, after `declareSuite()` and before `observeSuiteCog()`, which
+prints `* CLOCK CHANGE DECLARED: other_hz=<Hz> build_hz=<Hz>`. At the totals the run fails once, on a `*  CLOCK
+MISMATCH during the run` line, for a reading at a clock that is neither the build's nor the declared one, and once
+for a declared clock the observer never read. The start and the end are held to the build's clock either way. The
+host holds the transcript to the same rule: a tick or CLOCK CHANGE line after the declaration may read the declared
+clock, and every other reading is held to the build's. The observer's own time, and the cog-0 witness's, are kept
+across a change, since `getms()` jumps when `clkfreq` changes; the observer prints nothing for `CLKSET_QUIET_MS`
+(20 ms) after it first reads a new `clkfreq`, which is past CLKSET's switch. **The rule samples.** The observer reads
+the hub `clkfreq` once per poll (`POLL_MS`, 50 ms), so a change and its return inside one poll, or a clock set by a
+raw `HUBSET` that leaves the hub `clkfreq` alone, is not seen. `SD_RT_clock_rate_tests` is the suite that declares one.
 
 ### Proving the framework itself
 
@@ -702,7 +724,7 @@ fails the run once for that cog, whether the cog still runs then or has ended.
 | 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()`. While the driver is stopped a suite may launch its own cog here too, behind `cogFreeForLaunch()` and on a `workerStack()` stack (the clock_start suite parks one, the session suite starts a spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7) |
 | 3-7 | The suite's helpers and callers, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6. Every guarded launch from cog 2 to cog 7 is the suite's own and is paired with the registered stack it runs on. One `prepWorkerStacks()` array holds at most `HELPER_SLOTS` (5) stacks, so a suite whose own cogs span cogs 2 to 7 registers two arrays |
 | 6 | Also the write watch's cog in an `RT_WATCH` build, and the cog-0 witness's in an `RT_MEM_WATCH` build |
-| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite and never armed by a suite, so a caller may use it; never in `DEBUG_COGS` |
+| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite; only the clock-rate suite arms it (one test), so any other suite's caller may use it; never in `DEBUG_COGS` |
 
 A suite that starts helpers launches helper `idx` with
 `cogspin(utils.COG_HELPER_BASE + idx, ...)` behind `cogFreeForLaunch()`.
@@ -770,6 +792,8 @@ its own purposes starts it again (`mount()` or `initCardOnly()`) before `runTest
 | `recordNotRun(pReason)` | Mark the open test NOT RUN, naming no capability (`NEEDS_UNNAMED`); for a suite that declares nothing, since a declared suite fails a NOT RUN that names nothing |
 | `recordNotRunFor(needs, pReason)` | Mark the open test NOT RUN for a named capability, one of the `NEEDS_*` values; it must be a value the test's declared entry names, and `volume`, `card-state`, `clock` and `timing` need a `notePremiseFor()` line for the same code before it |
 | `recordNotRunForBuild(pSymbol, pReason)` | Mark the open test NOT RUN for `NEEDS_BUILD`, naming the `-D` symbol it needs; the host fails it when the build defined that symbol |
+| `recordNotRunForHeldCog(cogNum, pReason)`, `skipTestForHeldCog(pTitle, cogNum, pReason)` | Mark the open test (or open one and mark it) NOT RUN for `NEEDS_HELD_COG`: the build holds that cog for the framework. A cog the build does not hold is refused; the host fails it when the build did not define the holding symbol |
+| `declareClockChange(otherHz)` | Declare, from `go()` after `declareSuite()` and before `observeSuiteCog()`, the one other system clock the suite sets during the run (see *The system clock of a test build*) |
 | `notePremiseFor(needs, pName, value)` | Print `* PREMISE: test #<n> <token>:<name>=<value>`: what the open test found that stops it, before its NOT RUN for `needs`, whose token the line carries (see *One premise line covers one code*) |
 | `skipTest(pTitle, pReason, bFail)`, `skipTestFor(pTitle, needs, pReason)`, `skipTestForPremise(pTitle, needs, pName, value, pReason)`, `skipTestForBuild(pTitle, pSymbol, pReason)` | Open a test and mark it NOT RUN (or, with `bFail`, a failed setup) in one call, for a test number the suite must keep; the last two print the premise as well |
 | `noteCard(pName, hasMask, lacksMask)`, `needsBit(needs)` | State what the card in the socket is known to have and to lack, from the card table (`isYes()` and `isNo()`), so a NOT RUN for a capability the card has fails; `needsBit()` builds a mask bit from a `NEEDS_*` value. Prints the `* CARD:` lines. A declared run with a NOT RUN for one of the card's own codes and no card line fails; a card the table does not know is stated with two empty masks |
