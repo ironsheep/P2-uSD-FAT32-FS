@@ -79,7 +79,9 @@
 ''     sends exactly one CMD12, which gets a clean R1, and the next multi-block read works)
 ''   - Single-Block Streamer Stall And Short Clock On A Read (a raw read whose burst the streamer
 ''     cannot finish is bounded and ends E_TIMEOUT, and the next read works; a raw read whose burst
-''     the card receives 4 bits short fails its CRC on every attempt and the next read works)
+''     the card receives 4 bits short fails its CRC on every attempt and the next read works; the
+''     short-clock read plants a non-uniform pattern in the scratch sector first, because an
+''     all-zero sector reads clean when shifted, and writes the original content back after)
 ''   - Multi-Block Misaligned Read, Multi-Block Misaligned Write (a burst the card receives a few
 ''     bits short: the read stops with one clean CMD12; the write fails with nothing counted, the
 ''     media is read raw, and the card is recovered; each group writes a fixture of its own to the
@@ -144,8 +146,11 @@
 '' lies inside the volume and the volume inside the card. The suite reads the FAT1 and FAT2
 '' cell of every cluster the pair touches before anything is written, and again before the
 '' write-stall tests and before each later group that writes the pair: each must be free. Both
-'' sectors' contents are read and kept first, read again before the first write to the pair (a
-'' pair that changed fails the setup and the writing groups are NOT RUN), and the closing group
+'' sectors' contents are read and kept first. The single-block short-clock read test, which runs
+'' before the write-stall tests, reads the scratch sector again and, when it still holds that
+'' content, writes a pattern of its own there and writes the content back and checks it; the
+'' sector is read again before the write-stall tests' first write (a pair that changed fails the
+'' setup and the writing groups are NOT RUN). The closing group
 '' writes them back and compares. Between those two points the streamer-stall groups, the
 '' misaligned groups and the forced-refusal group write known patterns of their own to the pair,
 '' and those and the groups after them may leave other bytes there (a stalled block a card kept
@@ -334,7 +339,7 @@ CON
      GROUP_CARD_LOST     = 1             ' the card stopped answering: the groups after it are NOT RUN
      GROUP_SCRATCH_TAKEN = 2             ' a scratch cluster is no longer free: the groups that write the pair are NOT RUN
      GATE_TAKEN_NOW      = 3             ' groupGate(): the free check found a scratch cluster taken, in this group
-     GROUP_PAIR_BAD      = 4             ' a write-stall control or recovery check found the scratch pair in a state it could not account for (stallDataBad set), or the pair no longer held what the setup read before the first write to it (stallDataBad clear): the groups that write the pair are NOT RUN
+     GROUP_PAIR_BAD      = 4             ' a write-stall control or recovery check found the scratch pair in a state it could not account for (stallDataBad set), the pair no longer held what the setup read before the first write-stall write (stallDataBad clear), or the short-clock read test could not take its planted pattern back (plantUnrestored, with stallDataBad clear): the groups that write the pair are NOT RUN
 
      ' The status reply forced on the status check after a write's stop (the CMD25 stall's stop after
      ' the stalled block, and the forced refusal's CMD12): an R1 with the illegal-command bit set, which
@@ -395,7 +400,8 @@ CON
      CHECKS_FORCED_STOP_UNCONFIRMED = 3  ' ... after an unconfirmed stop or a busy past the ceiling: the stop case the stop sent implies, no status check (no forged reply taken, no check skipped), the card unknown
      CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
      CHECKS_STALL_READ_ONE        = 6   ' single-block read: control read, armed status, recovery read, no mid-block teardown, card state ready, no ladder run
-     CHECKS_SHORT_CLOCK_READ      = 3   ' single-block read: control read, armed status, recovery read
+     CHECKS_SHORT_CLOCK_READ      = 3   ' single-block read of the sector as found: control read, armed status, recovery read
+     CHECKS_SHORT_CLOCK_PLANTED   = 7   ' ... of a planted sector: the plant write, control read, control content, armed status, recovery read, restore write, restore read-back
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
      ' DIRTY_MATCH_DIVISOR) still equal the fill: a card's sector can hold the fill's byte at a few
@@ -558,7 +564,8 @@ txtSkipLost     BYTE    "the card stopped answering in an earlier group, so no t
 txtSkipTaken    BYTE    "a scratch cluster is no longer free in FAT1 and FAT2, so no raw write may land on the scratch pair", 0
 txtSkipPairBad  BYTE    "a write-stall control or recovery check found the scratch pair in a state it could not account for, so no later test measures it", 0
 txtSkipPairChanged BYTE "the scratch pair no longer held what the suite read at setup, or could not be read, before the first write to it, so no test writes it", 0
-txtSetupTaken   BYTE    "a scratch cluster is no longer free in FAT1 and FAT2 (a file took it since the setup check)", 0
+txtSkipPairPlant BYTE   "the single-block short-clock read test planted a pattern in the scratch sector and could not write the original content back, so no test writes the pair", 0
+txtSetupTaken   BYTE   "a scratch cluster is no longer free in FAT1 and FAT2 (a file took it since the setup check)", 0
 
 ' The words the write-stall tests share when they score a stall that did not take the expected path
 ' (scoreNotApplied()) and their recovery reads (scoreRecovery()). The CMD25 tests share the CMD25 words,
@@ -604,6 +611,11 @@ frSkips         LONG    0                       ' the status checks the forced c
 ' Set when a write-stall control or recovery check found the scratch pair in a state the stall tests
 ' could not account for: the groups after them are then NOT RUN, so they do not measure a pair left in doubt.
 stallDataBad    LONG    0
+
+' Set when the short-clock read test planted a pattern in the scratch sector and could not put the
+' original content back in two tries: the write-stall group is then NOT RUN for it, and the
+' closing group writes the content back whatever the run state, unless the card is lost.
+plantUnrestored LONG    0
 
 ' How many CMD12 stops the driver could not confirm so far in this run (each is on a CANARY line).
 unconfirmedStops LONG   0
@@ -700,8 +712,10 @@ DAT { suite declaration }
 ' on the listed tests; the others fail, as they should. A NOT RUN for card-state, volume, clock
 ' or timing prints its premise for that code first (utils.notePremiseFor()):
 '   42     the short-clocked single-block read: NOT RUN for card-state when the card does not answer
-'          a read after the stall test, and for data-crc on a dummy-CRC card, whose data CRC is not
-'          checked, so a short-clocked block is not refused for its CRC
+'          a read after the stall test, for card-state when the scratch sector reads all zero and
+'          cannot be planted (a 4-bit shift cannot change the CRC16 of zeros, so the read passes), and
+'          for data-crc on a dummy-CRC card, whose data CRC is not checked, so a short-clocked block
+'          is not refused for its CRC. It runs 7 checks on a planted sector, 3 on one read as found
 '   43-49  the CMD25 and CMD24 streamer-stall tests: the branch is the card's answer to the stalled
 '          block (refused, stored, or not answered), so they run on every reading of the write-CRC
 '          measurement. NOT RUN for card-state after a lost card, when a stall-group setup failure
@@ -767,7 +781,7 @@ PUB go() | suiteCog
     ' What each listed test makes when it runs: its fewest and most sub-checks over the branches
     ' it can take (the armed and recovery tests score the branch the card's answer chose), and no
     ' single scores.
-    utils.declareListedChecks(42, CHECKS_SHORT_CLOCK_READ, CHECKS_SHORT_CLOCK_READ, 0, 0)
+    utils.declareListedChecks(42, CHECKS_SHORT_CLOCK_READ, CHECKS_SHORT_CLOCK_PLANTED, 0, 0)
     utils.declareListedChecks(43, CMD25_CHECKS_CONTROL, CMD25_CHECKS_CONTROL, 0, 0)
     utils.declareListedChecks(44, CHECKS_NOT_APPLIED, CMD25_CHECKS_ARMED, 0, 0)
     utils.declareListedChecks(45, CHECKS_RECOVERY_LOST, CMD25_CHECKS_RECOVER_ANSWERED, 0, 0)
@@ -903,7 +917,8 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     ' suite -- every raw read and write aimed at "the scratch sector" uses it. The groups that
     ' write two sectors at once write testSector and testSector + 1, the scratch pair; nothing
     ' else in the data area is written raw. The early groups write back the content read from
-    ' the scratch sector; the streamer-stall and misaligned groups write known patterns, and
+    ' the scratch sector; the short-clock read test plants a pattern in the scratch sector and
+    ' writes the content back; the streamer-stall and misaligned groups write known patterns, and
     ' the closing group writes the original content of both sectors back and checks it.
     debug[utils.CH_DETAIL]("   Dummy-CRC card: ", udec((sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0))
 
@@ -927,7 +942,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     utils.checkGuard(@nextSectorBuffer_guard, @"nextSectorBuffer guard")
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the sector after the scratch sector read for the closing comparison")
         utils.note(@"  the tests that write are skipped: the sector after the scratch sector could not be read")
-        testStallRead(testSector)
+        testStallRead(testSector, FALSE)
         return
 
     ' The scratch sector's own content, read here and not inside a test: every early write puts it
@@ -938,7 +953,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the scratch sector's original content read for the writes that put it back and the closing comparison")
         utils.note(@"  the tests that write are skipped: the scratch sector could not be read")
-        testStallRead(testSector)
+        testStallRead(testSector, FALSE)
         return
 
     ' FAT[1] as the card holds it, read raw before anything is written or injected: the end of
@@ -948,7 +963,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     fatFlagsAtStart2 := fatFlagsCell(2)
     ifnot utils.requireSetup(status == sd.SUCCESS AND fatFlagsStatus == sd.SUCCESS, @"SETUP: FAT[1] read from both FAT copies")
         utils.note(@"  the tests that write are skipped: FAT[1] could not be read, so it could not be put back")
-        testStallRead(testSector)
+        testStallRead(testSector, FALSE)
         return
     debug[utils.CH_DETAIL]("   FAT[1] at start: FAT1=", uhex_long_(fatFlagsAtStart1), " FAT2=", uhex_long_(fatFlagsAtStart2))
 
@@ -963,7 +978,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     fatCopiesScan()
     ifnot utils.requireSetup(NOT fatScanReadFailed, @"SETUP: every sector of both FAT copies read for the closing comparison")
         utils.note(@"  the tests that write are skipped: a FAT sector could not be read, so the closing group could not tell the suite's changes from the card's")
-        testStallRead(testSector)
+        testStallRead(testSector, FALSE)
         return
     longmove(@fatDiffStart, @fatDiffFound, FAT_DIFF_KEEP)
     fatDiffStartTotal := fatDiffFoundTotal
@@ -2254,7 +2269,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     ' Running it after them fails: the misaligned read left the bus misframed (the CMD12 R1 reads
     ' $F0, a clean $00 four bits out of step), so the control read would fail before the hook was
     ' armed and the reading would measure the misalignment, not the stall.
-    testStallRead(testSector)
+    testStallRead(testSector, TRUE)
 
     ' ======================================================================
     ' TEST GROUPS: Streamer Stall Of A Write (the card's reaction)
@@ -2300,9 +2315,9 @@ PRI readOnlyTests(pWhy) | sector
     if sector < 0
         utils.noteValue(@"  the read-only tests are skipped too: no scratch sector could be chosen (status %d)", sector)
         return
-    testStallRead(sector)
+    testStallRead(sector, FALSE)
 
-PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, cmd12Mark, startCt
+PRI testStallRead(testSector, bMayPlant) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, cmd12Mark, startCt
 ' The multi-block read stall group: one test, and it only reads; the single-block read tests follow
 ' it (testReadBurst()). setTestForceStreamerStall() starves
 ' the first burst's NCO, so the streamer cannot finish inside XFI_POLL_LIMIT: the expiry branch of
@@ -2312,6 +2327,7 @@ PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecove
 ' been replaced after the reads that succeed.
 '
 ' @param testSector - The suite's scratch sector
+' @param bMayPlant - Handed on to testReadBurst(): TRUE when the suite may write the scratch pair
 ' @local mbReadStatus - A read's status
 ' @local mbCmd12R1 - getLastCMD12R1()
 ' @local mbCmd12Result - getLastCMD12Result()
@@ -2363,12 +2379,13 @@ PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecove
     utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the reads", true)
     utils.showSubTestResults()
     sd.clearTestErrors()
-    testReadBurst(testSector)
+    testReadBurst(testSector, bMayPlant)
 
-PRI testReadBurst(testSector) | status, runsBefore, midBefore, bAnswers
-' The single-block read group: two tests, both read only, run straight after the multi-block read
-' stall and before any group that writes the scratch pair. The second is NOT RUN for card-state
-' when the card does not answer a read after the first, and for data-crc on a dummy-CRC card.
+PRI testReadBurst(testSector, bMayPlant) | status, runsBefore, midBefore, bAnswers, bPlanted, bRestored, idx, nWhy, pWhy, restoreStatus
+' The single-block read group: two tests, run straight after the multi-block read stall and before
+' the groups that write known patterns to the scratch pair. The first only reads. The second is NOT RUN for
+' card-state when the card does not answer a read after the first, and for data-crc on a dummy-CRC
+' card.
 '
 ' The first reaches the bounded-WAITXFI expiry. setTestForceStreamerStall() starves the streamer's
 ' NCO for one burst (one rollover takes longer than the whole poll bound), so the burst cannot
@@ -2391,11 +2408,32 @@ PRI testReadBurst(testSector) | status, runsBefore, midBefore, bAnswers
 ' recovery read would fail with a status other than SUCCESS. It holds only while data-CRC
 ' validation is on, so it is NOT RUN on a CW_NO_DATA_CRC card.
 '
+' The second test also needs a sector whose CRC a 4-bit shift changes, and a sector of all zeros is
+' not one: the shifted data and CRC windows read zeros, and the CRC16 of zeros is zero, so the read
+' passes. When bMayPlant is TRUE and groupGate() finds the scratch pair still free, the test writes
+' a non-uniform pattern to the scratch sector from writeBuffer (every later user of that buffer
+' fills it first), checks the control and recovery reads return it, and after them writes
+' sectorBuffer, the content found at setup, back and checks a read-back equals it (once more when
+' the first try does not hold; plantUnrestored is set when neither does, and the closing group
+' writes the content back), because the write-stall group after this one takes a changed pair for
+' a setup failure. The sector is not planted when bMayPlant is FALSE, when a scratch cluster was
+' taken, or when a read of it no longer equals sectorBuffer; it is then read as found and, when it
+' is all zero, the test is NOT RUN for card-state, with the reason that applies. A sector that read
+' successfully has its first byte and whether it is uniform noted.
+'
 ' @param testSector - The suite's scratch sector, read by both tests
+' @param bMayPlant - TRUE when this call may write the scratch pair (the writing path); FALSE on a
+'                    card the suite may not write, or after a setup step failed
 ' @local status - A raw read's status
 ' @local runsBefore - Recovery ladder runs before the armed stall
 ' @local midBefore - Stall teardowns that left the card mid-block, before it
 ' @local bAnswers - The card answered a read after the stall test
+' @local bPlanted - The scratch sector is planted for the short-clock test
+' @local bRestored - The read-back after the restore equals the content found at setup
+' @local idx - Byte index of the planted pattern
+' @local nWhy - Why the sector is not planted: 1 this call may not write it, 2 a scratch cluster was taken, 3 it changed since setup, 4 it could not be read to compare
+' @local pWhy - The reason the test is NOT RUN for an all-zero sector
+' @local restoreStatus - The restore write's status
 
     utils.startTestGroup(@grpReadBurst)
 
@@ -2426,19 +2464,107 @@ PRI testReadBurst(testSector) | status, runsBefore, midBefore, bAnswers
         utils.noteValues2(@"  NOT RUN premise: cardWarnings()=%x, of which the no-data-CRC bit is %d", sd.cardWarnings(), (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0)
         utils.skipTestFor(@ttlReadShort, utils.NEEDS_DATA_CRC, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so a short-clocked block is not refused for its CRC and the derivation of this test does not hold")
         return
+
+    ' The scratch pair is planted only when this call may write it, the pair is still free, and the
+    ' sector still holds what the setup read (an unscored read; another writer's change is not
+    ' overwritten).
+    bPlanted := FALSE
+    nWhy := 1                                           ' why the sector is not planted: 1 this call may not write it, 2 a scratch cluster was taken, 3 the sector changed, 4 it could not be read to compare
+    if bMayPlant
+        nWhy := 2
+        if groupGate(testSector, GROUP_DONE) == GROUP_DONE
+            nWhy := 4
+            sd.clearTestErrors()
+            utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
+            status := sd.readSectorRaw(testSector, @compareBuffer)
+            utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
+            if status == sd.SUCCESS
+                nWhy := 3
+                bPlanted := utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE)
+                ifnot bPlanted
+                    utils.note(@"  the scratch sector no longer holds what the setup read: it is not planted")
+            else
+                utils.noteValue(@"  the scratch sector could not be read to compare it with the setup's copy (status %d): it is not planted", status)
+    ifnot bPlanted
+        ' The sector as the card holds it. An all-zero sector cannot show the shift: the shifted data
+        ' window and CRC window read zeros, and the CRC16 of zeros is zero, so the read passes.
+        sd.clearTestErrors()
+        utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
+        status := sd.readSectorRaw(testSector, @readBuffer)
+        if status == sd.SUCCESS
+            noteSectorShape(@readBuffer, @"  scratch sector as found by the pre-read")
+            if utils.bytesAreZero(@readBuffer, BUFFER_SIZE)
+                case nWhy
+                    1:
+                        pWhy := @"the scratch sector is all zero and this call may not write it: a 4-bit shift cannot change the CRC16 of zeros, so a short-clocked read passes and the test cannot fail a CRC"
+                    2:
+                        pWhy := @"the scratch sector is all zero and a scratch cluster was taken since setup, so it is not planted: a 4-bit shift cannot change the CRC16 of zeros, so a short-clocked read passes"
+                    3:
+                        pWhy := @"the scratch sector is all zero and it changed since setup, so it is not planted: a 4-bit shift cannot change the CRC16 of zeros, so a short-clocked read passes"
+                    other:
+                        pWhy := @"the scratch sector is all zero and could not be read to compare it with setup's copy, so it is not planted: a 4-bit shift cannot change the CRC16 of zeros, so a short-clocked read passes"
+                utils.skipTestForPremise(@ttlReadShort, utils.NEEDS_CARD_STATE, @"scratch_sector_all_zero", nWhy, pWhy)
+                return
     utils.startTest(@ttlReadShort)
-    utils.setCheckCountPerTest(CHECKS_SHORT_CLOCK_READ)
+    utils.setCheckCountPerTest(bPlanted ? CHECKS_SHORT_CLOCK_PLANTED : CHECKS_SHORT_CLOCK_READ)
     sd.clearTestErrors()
+    if bPlanted
+        noteSectorShape(@sectorBuffer, @"  scratch sector as found at setup")
+        repeat idx from 0 to BUFFER_SIZE - 1
+            BYTE[@writeBuffer][idx] := ((idx * 167 + 29) & $FF) | $11      ' no zero nibble, so no run of zero bits
+        utils.evaluateSubValue(sd.writeSectorRaw(testSector, @writeBuffer), @"plant: a non-uniform pattern is written to the scratch sector", sd.SUCCESS)
+    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     status := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(status, @"control: normal raw read succeeds", sd.SUCCESS)
+    if status == sd.SUCCESS
+        noteSectorShape(@readBuffer, @"  scratch sector at the control read")
+    if bPlanted
+        utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @writeBuffer, BUFFER_SIZE), @"control: the read returned the planted pattern", true)
     sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
     status := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(status, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
     sd.clearTestErrors()
+    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     status := sd.readSectorRaw(testSector, @readBuffer)
-    utils.evaluateSubValue(status, @"recovery: a clean read succeeds after the misaligned one", sd.SUCCESS)
+    if bPlanted
+        utils.evaluateSubBool(status == sd.SUCCESS AND utils.bytesEqual(@readBuffer, @writeBuffer, BUFFER_SIZE), @"recovery: a clean read succeeds after the misaligned one and returns the planted pattern", true)
+    else
+        utils.evaluateSubValue(status, @"recovery: a clean read succeeds after the misaligned one", sd.SUCCESS)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    if bPlanted
+        ' The pair is put back and read back, once more when the first try does not hold: the
+        ' write-stall group takes a changed pair for a setup failure.
+        repeat 2
+            restoreStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+            utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
+            status := sd.readSectorRaw(testSector, @compareBuffer)
+            bRestored := restoreStatus == sd.SUCCESS AND status == sd.SUCCESS AND utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE)
+            if bRestored
+                quit
+        utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
+        utils.evaluateSubValue(restoreStatus, @"restore: the scratch sector's original content is written back", sd.SUCCESS)
+        utils.evaluateSubBool(status == sd.SUCCESS AND utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE), @"restore: a read-back equals the content found at setup", true)
+        plantUnrestored := NOT bRestored
+        if bRestored
+            utils.note(@"  scratch sector RESTORED to its original content")
+        else
+            utils.note(@"  scratch sector NOT restored after two tries: the write-stall group is NOT RUN for it, and the closing group writes the original content back again")
     utils.showSubTestResults()
+
+PRI noteSectorShape(pBuf, pWhat) | idx, bUniform
+' Print a sector's first byte and whether every byte of it equals the first.
+'
+' @param pBuf - A BUFFER_SIZE buffer holding a sector a read returned SUCCESS for
+' @param pWhat - The line's lead-in, naming which read it came from
+' @local idx - Byte index
+' @local bUniform - Every byte equals the first
+
+    bUniform := TRUE
+    repeat idx from 1 to BUFFER_SIZE - 1
+        if BYTE[pBuf][idx] <> BYTE[pBuf][0]
+            bUniform := FALSE
+            quit
+    utils.noteValues3(@"%s: first byte %b, uniform %d", pWhat, BYTE[pBuf][0], bUniform ? 1 : 0)
 
 PRI nextState(current, outcome) : state
 ' The run state after a group: the first state other than GROUP_DONE stays, so a lost card is
@@ -2465,9 +2591,10 @@ PRI groupGate(testSector, runState) : gate
     gate := scratchPairFree(testSector) ? GROUP_DONE : GATE_TAKEN_NOW
 
 PRI gateReason(gate) : pReason
-' The words a skipped test carries. GROUP_PAIR_BAD has two causes, told apart by stallDataBad: a
-' write-stall control or recovery check (set), or the setup's read of the pair before the first
-' write to it (clear).
+' The words a skipped test carries. GROUP_PAIR_BAD has three causes: a restore of the short-clock read
+' write-stall control or recovery check (stallDataBad set, which wins when both hold), a restore of
+' the short-clock read test that did not hold (plantUnrestored, with stallDataBad clear), or the
+' read of the pair before the first write-stall write that found it changed (both clear).
 '
 ' @param gate - A groupGate() value other than GROUP_DONE
 ' @returns pReason - A pointer to the reason
@@ -2477,7 +2604,9 @@ PRI gateReason(gate) : pReason
     if gate == GATE_TAKEN_NOW
         return @txtSetupTaken
     if gate == GROUP_PAIR_BAD
-        return stallDataBad ? @txtSkipPairBad : @txtSkipPairChanged
+        if stallDataBad
+            return @txtSkipPairBad
+        return plantUnrestored ? @txtSkipPairPlant : @txtSkipPairChanged
     return @txtSkipTaken
 
 PRI gateResult(gate) : outcome
@@ -3336,18 +3465,22 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
         ifnot cardAnswers(testSector)
             return cardLostLine(@"the wedge group", testSector)
 
-PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNow
+PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNow, bPlantBack
 ' The cleanup and the group that leaves the card as the suite found it: three tests. When the card
 ' was lost the three are NOT RUN and nothing is sent to it. When a scratch cluster is taken (found
 ' earlier, or by the free check here) the scratch pair is left alone: its restore test is NOT RUN,
 ' or fails as a setup failure when found here, and the cleanup, the FAT[1] write-back and the
 ' free-count check, which need no part of the pair, still run. After a write-stall check found the
-' pair in doubt the pair is still written back when its clusters read free.
+' pair in doubt the pair is still written back when its clusters read free. A pattern the
+' short-clock read test planted and could not take back (plantUnrestored) is written back to the
+' scratch sector in any run state but a lost card, unscored, when the restore test is not the one
+' to do it.
 '
 ' @param testSector - The suite's scratch sector
 ' @param freeAtStart - The free count the card carried when the suite began
 ' @param runState - The run state after the last group
 ' @local bPairFree - The scratch pair is free in FAT1 and FAT2 and may be written back
+' @local bPlantBack - The unscored write-back of an unrestored plant held
 ' @local bTakenNow - The free check found a scratch cluster taken in this group
 
     if runState == GROUP_CARD_LOST
@@ -3368,12 +3501,36 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     ' The pair is written back when its clusters read free now: after a run that ended GROUP_DONE,
     ' and after one a write-stall check ended GROUP_PAIR_BAD (stallDataBad), whose later groups left
     ' the pair alone but the stall tests had written their patterns to it. A pair the setup found
-    ' changed before the first write (GROUP_PAIR_BAD with stallDataBad clear) is left as it is.
+    ' changed before the first write (GROUP_PAIR_BAD with stallDataBad clear) is not written back by
+    ' the restore test; only an unrestored plant (plantUnrestored) is, by the block below.
     bPairFree := FALSE
     bTakenNow := FALSE
     if runState == GROUP_DONE OR (runState == GROUP_PAIR_BAD AND stallDataBad)
         bPairFree := scratchPairFree(testSector)
         bTakenNow := NOT bPairFree
+
+    ' A pattern the short-clock read test planted and could not take back is written back here
+    ' in any run state but those that make the write unsafe, when the restore test below does not
+    ' already do it: an unscored write and read-back, whose outcome is noted. It writes nothing,
+    ' and says why, when the run state is a lost card or a taken scratch cluster, when the pair
+    ' does not read free now, or when the card does not answer a read.
+    if plantUnrestored AND NOT bPairFree
+        bPlantBack := FALSE
+        if runState == GROUP_CARD_LOST OR runState == GROUP_SCRATCH_TAKEN
+            utils.note(@"  the pattern the short-clock read test planted is NOT written back: the run state is a lost card or a taken scratch cluster")
+        elseifnot scratchPairFree(testSector)
+            utils.note(@"  the pattern the short-clock read test planted is NOT written back: a scratch cluster does not read free now")
+        elseifnot cardAnswersAfter(testSector, @"the cleanup, before the write-back of the planted sector")
+            utils.note(@"  the pattern the short-clock read test planted is NOT written back: the card does not answer a read")
+        else
+            status := sd.writeSectorRaw(testSector, @sectorBuffer)
+            utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
+            bPlantBack := status == sd.SUCCESS AND sd.readSectorRaw(testSector, @compareBuffer) == sd.SUCCESS AND utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE)
+            utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
+            if bPlantBack
+                utils.note(@"  the pattern the short-clock read test planted is written back to the scratch sector")
+            else
+                utils.noteValue(@"  the pattern the short-clock read test planted could NOT be written back to the scratch sector (write status %d)", status)
 
     ' ======================================================================
     ' TEST GROUP: The Card Is Left As The Suite Found It
@@ -3488,9 +3645,10 @@ PRI testStallWrites(testSector) : code | premise, pSkip, bLost
         skipStallScenarios(@txtSetupTaken, TRUE)
         return GROUP_SCRATCH_TAKEN
 
-    ' The baseline the closing group compares with was read once at setup. Nothing has written the
-    ' pair since, so it is read again before the first write: a pair that has changed means another
-    ' writer is on the card, and the closing comparison could not tell its writes from the suite's.
+    ' The baseline the closing group compares with was read once at setup. The only write to the pair
+    ' since is the short-clock read test's plant and restore, so the pair is read again before this
+    ' group's first write: a pair that has changed means another writer is on the card, or that
+    ' restore did not hold, and the closing comparison could not tell its writes from the suite's.
     ifnot scratchBaselineHolds(testSector)
         skipStallScenarios(@"SETUP: the scratch pair no longer holds what the suite read at setup, or cannot be read", TRUE)
         return GROUP_PAIR_BAD
@@ -4120,9 +4278,9 @@ PRI skipGated(pTitle, gate, bFailTaken)
 ' Open a test its group's gate keeps from running. A scratch cluster found taken in this group is a
 ' setup failure and scores the test red; any other gate is NOT RUN for the card's state, with the
 ' gate's value printed as its premise (1 the card stopped answering earlier, 2 a scratch cluster
-' was taken earlier, 4 a write-stall check found the scratch pair in a state it could not account
-' for, or the pair had changed before the first write to it), and the reason gateReason() gives for
-' that value.
+' was taken earlier, 4 the scratch pair is in a state the write-stall tests could not account for,
+' had changed before the first write-stall write, or holds a pattern the short-clock read test
+' could not take back), and the reason gateReason() gives for that value.
 '
 ' @param pTitle - The test's title
 ' @param gate - A groupGate() value other than GROUP_DONE
