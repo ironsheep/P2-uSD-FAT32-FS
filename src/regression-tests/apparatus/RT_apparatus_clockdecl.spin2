@@ -8,16 +8,20 @@
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
-''   Started.... 25 NOV 2026
+''   Started.... 24 NOV 2026
 ''
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE. It declares 2 tests, no checks, no card-dependent test, and runs:
 ''   test 1  one recordPass()                fixed
-''   test 2  one recordPass()                fixed (in the held-cog builds, the held-cog NOT RUN)
+''   test 2  one recordPass()                fixed (in the refused held-cog builds, the held-cog
+''                                           NOT RUN and then a recordPass() that scores its mark)
+'' HELD_OK alone declares a third test and lists tests 2 and 3 as card-dependent for a held cog.
 '' It changes no clock: a CLKSET is the clock-rate suite's, on the bench. Built as it stands, go()
-'' declares a change to OTHER_HZ twice; the second call is refused. Each -D symbol builds one other
-'' case, and every one is judged against its own .expect by tools/run_apparatus.sh:
+'' declares a change to OTHER_HZ and then to SECOND_HZ; the second call is refused and the first
+'' declaration stands, which the CLOCK MISMATCH line at the totals shows by naming OTHER_HZ. Each
+'' -D symbol builds one other case, and every one is judged against its own .expect by
+'' tools/run_apparatus.sh:
 ''   CONTROL          no declaration and no held-cog call: the run passes
 ''   DECLARE_BUILD    go() declares a change to RT_CLKFREQ, the build's own clock
 ''   DECLARE_ZERO     go() declares a change to 0 Hz
@@ -26,14 +30,21 @@
 ''   DECLARE_LATE     go() declares a change after observeSuiteCog() has returned
 ''   DECLARE_UNSEEN   go() declares a valid change and nothing sets that clock: the observer never
 ''                    reads it, which fails the run at the totals
+''   BEFORE_SUITE     go() declares a change before declareSuite(), so the call breaks the
+''                    suite-declared rule alone
 ''   HELD_FREE        test 2 asks for a held-cog NOT RUN of cog 6 in a build that holds no cog
 ''   HELD_IDLE        built with RT_WATCH too: cog 6 is the build's, the watch is never armed, so
 ''                    the cog is not running, and test 2's held-cog NOT RUN of it is refused
+''   HELD_OK          built with RT_WATCH too, the watch armed from the probe body as a suite arms
+''                    it: cog 6 runs, and held-cog NOT RUNs of it are accepted, test 2 by
+''                    recordNotRunForHeldCog() and test 3 by skipTestForHeldCog()
 '' A refusal made in go() with no test open opens and fails a framework test of its own (test 1,
 '' "clock change declaration valid"), so the probe's tests become 2 and 3 and the run opens one test
 '' more than it declared. DECLARE_LATE's refusal comes with test 2 open and already passed, so that
-'' pass is re-scored as a failure. A refused held-cog NOT RUN marks test 2 to fail and test 2 then
-'' scores nothing, which the count check fails.
+'' pass is re-scored as a failure. A refused held-cog NOT RUN marks test 2 to fail, and the bare
+'' recordPass() the probe makes after it scores that failure, so a refusal that lost its mark
+'' would score a pass instead. HELD_OK declares 3 tests, tests 2 and 3 card-dependent for a held
+'' cog, and makes no score in them.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -54,6 +65,7 @@ CON
      SUITE_STACK_LONGS = 1024
 
      OTHER_HZ        = 200_000_000              ' the other clock the declaring builds name
+     SECOND_HZ       = 250_000_000              ' the base build's second, refused call names this one
      COG_WAIT_MS     = 5_000                    ' DECLARE_COG: the longest cog 0 waits for the body's call
 
 #ifdef HELD_FREE
@@ -63,10 +75,12 @@ CON
 #define HELD_CALL
 #endif
 
-#ifdef HELD_CALL
-     DECL_BARE       = 1                        ' test 1's recordPass(); test 2 makes the held-cog call instead
+#ifdef HELD_OK
+     DECL_TESTS      = 3                        ' test 1, then two held-cog NOT RUNs
+     DECL_BARE       = 1                        ' test 1's recordPass(); tests 2 and 3 score nothing
 #else
-     DECL_BARE       = 2                        ' tests 1 and 2, one recordPass() each
+     DECL_TESTS      = 2
+     DECL_BARE       = 2                        ' tests 1 and 2, one recordPass() each (the refused held-cog builds: test 2's scores its marked failure)
 #endif
 
 OBJ
@@ -80,6 +94,11 @@ DAT { probe cog }
     suite_guard     LONG    0
     suite_done      LONG    0
     body_declared   LONG    0                   ' DECLARE_COG: set by the body once its call is made
+#ifdef HELD_OK
+    watch_end_mark  LONG    0                   ' stands in for the worker's stack end mark
+    watch_queue     LONG    0[4]                ' stands in for the driver's arrival-queue block (4 longs)
+    card_tests      LONG    2 + utils.NEEDS_HELD_COG, 3 + utils.NEEDS_HELD_COG, 0
+#endif
 
 PUB go() | suiteCog, t0
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches
@@ -88,7 +107,14 @@ PUB go() | suiteCog, t0
 '' @local t0 - DECLARE_COG: getms() when cog 0 began to wait for the body's call
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(2, 0, 0)
+#ifdef BEFORE_SUITE
+    utils.declareClockChange(OTHER_HZ)                                 ' refused for one rule only: no declareSuite() yet
+#endif
+#ifdef HELD_OK
+    utils.declareSuite(DECL_TESTS, 0, @card_tests)
+#else
+    utils.declareSuite(DECL_TESTS, 0, 0)
+#endif
     utils.declareScores(0, DECL_BARE)
 #ifdef DECLARE_BUILD
     utils.declareClockChange(utils.RT_CLKFREQ)                         ' refused for one rule only: the build's own clock
@@ -100,9 +126,11 @@ PUB go() | suiteCog, t0
 #elseifdef DECLARE_COG
 #elseifdef DECLARE_LATE
 #elseifdef HELD_CALL
+#elseifdef HELD_OK
+#elseifdef BEFORE_SUITE
 #else
     utils.declareClockChange(OTHER_HZ)                                 ' accepted
-    utils.declareClockChange(OTHER_HZ)                                 ' refused for one rule only: a second call
+    utils.declareClockChange(SECOND_HZ)                                ' refused for one rule only: a second call, to another clock; the first stands
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -132,6 +160,9 @@ PRI runSuiteBody()
 PRI runTests()
 ' The cases, in the order the .expect files number them.
 
+#ifdef HELD_OK
+    utils.armWatch(@suite_stack + (SUITE_STACK_LONGS - 1) * 4, @watch_end_mark, @watch_queue)       ' as a suite arms it: cog 6 runs from here
+#endif
     utils.startTestGroup(@"Clock-change declarations and held-cog NOT RUNs refused one rule at a time")
 
     utils.startTest(@"one bare pass")
@@ -140,6 +171,12 @@ PRI runTests()
 #ifdef HELD_CALL
     utils.startTest(@"a test that needs every cog")
     utils.recordNotRunForHeldCog(6, @"cog 6 is held for the framework")      ' refused: HELD_FREE holds no cog, HELD_IDLE's cog 6 is not running
+    utils.recordPass()                                                       ' scores the failure the refusal marked: without the mark it would be a pass
+#elseifdef HELD_OK
+    utils.startTest(@"a test that needs cog 6, which the armed watch holds")
+    utils.recordNotRunForHeldCog(6, @"cog 6 is held for the framework")      ' accepted: RT_WATCH holds cog 6 and the watch runs on it
+
+    utils.skipTestForHeldCog(@"a second test that needs cog 6", 6, @"cog 6 is held for the framework")   ' accepted, as the call above
 #else
     utils.startTest(@"a second bare pass")
     utils.recordPass()

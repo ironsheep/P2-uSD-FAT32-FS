@@ -246,10 +246,12 @@ RT_apparatus_busmon.control
 RT_apparatus_busmon.lost_at_launch
 RT_apparatus_busmon.lost_at_wait
 RT_apparatus_clockdecl
+RT_apparatus_clockdecl.before_suite
 RT_apparatus_clockdecl.build_clock
 RT_apparatus_clockdecl.control
 RT_apparatus_clockdecl.held_free
 RT_apparatus_clockdecl.held_idle
+RT_apparatus_clockdecl.held_ok
 RT_apparatus_clockdecl.late
 RT_apparatus_clockdecl.unseen
 RT_apparatus_clockdecl.wrong_cog
