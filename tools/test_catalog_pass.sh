@@ -549,7 +549,8 @@ writes_gated() {
     }'
 }
 # the order of a green seating of the violet card: an identify before every write (step 1 is the first format's)
-HAPPY="$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+# (the suites that fault the card run last: 3c, 3a, 6, then the closing identify)
+HAPPY="$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 run() {   # run <args...>: sets OUTTXT and RC
     OUTTXT="$("$T/catalog_pass.sh" "$@" 2>&1)"; RC=$?
 }
@@ -915,7 +916,7 @@ expect_has "build.txt records the expectation table path" "$(cat "$D/build.txt")
 expect_has "build.txt records the card-state directory" "$(cat "$D/build.txt")" "catalog_cards_dir="
 expect_eq "the pin hash is git's own" "$(grep '^pin: card_gate.py' "$D/build.txt" | sed 's/.*hash=\([0-9a-f]*\) .*/\1/')" "$(git -C "$P" hash-object "$T/card_gate.py")"
 expect_eq "md5.tsv has the 15 binaries" "$(grep -c . "$D/md5.tsv")" 16
-expect_has "happy path: the pre-write identifies have their own transcripts" "$(ls "$D")" "pre-3a-identify-before-3a.log"
+expect_has "happy path: the pre-write identifies have their own transcripts" "$(ls "$D")" "pre-3b-identify-before-3b.log"
 # a reformat followed the load arm (always): the second format call is after SD_hs_load_arm
 seq_str="$(tr '\n' ' ' < "$STUB/calls.txt")"
 expect_lacks "happy path: no reformat after a green run except the one the load arm forces" "${seq_str%SD_hs_load_arm*}" "SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_format_card"
@@ -978,7 +979,7 @@ printf '0 bench_std.log\n5 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
 run '$00000F14'
 expect_eq "a red high-speed benchmark (exit 5) ends the step, not the seating" "$RC" 0
 expect_has "a red high-speed benchmark is a CANARY at 5b" "$(canary 00000F14)" "step 5b: run_test.sh exit 5"
-expect_eq "a red high-speed benchmark: reformatted before error_injection" "$(calls | sed 's/.*SD_performance_benchmark HIGH_SPEED//')" " $IDN $FMT $IDN $EI $IDN "
+expect_eq "a red high-speed benchmark: reformatted before the next writing step, then the faulting suites" "$(calls | sed 's/.*SD_performance_benchmark HIGH_SPEED//')" " $IDN $FMT $IDN $MB $IDN $CRC $IDN $EI $IDN "
 reset
 printf '3 bench_norows.log\n0 bench_hs.log\n' > "$STUB/q/SD_performance_benchmark"
 run '$00000F14'
@@ -1006,7 +1007,7 @@ done
 # the same hang with a card that does not answer afterwards: the remaining steps are skipped and recorded, exit 10
 reset
 printf '3 bench_hang_early.log\n' > "$STUB/q/SD_performance_benchmark"
-idq 9 "0 ident_violet.log"                 # step 1 and the gates of 3a-3h
+idq 7 "0 ident_violet.log"                 # step 1 and the gates of 3b, 3d-3h
 queue SD_card_identify "5 ident_none.log"  # R1
 run '$00000F14'
 expect_eq "a benchmark that hung before its CATALOG-CARD with a card that does not answer afterwards exits 10" "$RC" 10
@@ -1264,7 +1265,7 @@ queue SD_RT_register_tests "5 suite_fail.log"
 run '$00000F14'
 expect_eq "a red suite does not stop the visit" "$RC" 0
 expect_eq "red suite: identify and reformat before the next writing step, run goes on" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $FMT $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+    "$IDN $FMT $IDN $REG $IDN $FMT $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 expect_eq "red suite: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_has "red suite: a CANARY names the failed test" "$(canary 00000F14)" "step 3b: FAIL in test(s) #4"
 # exit 4 (terminal anomaly) is a canary too
@@ -1275,11 +1276,11 @@ expect_eq "exit 4 goes on" "$RC" 0
 expect_has "exit 4 is a CANARY" "$(canary 00000F14)" "exit 4"
 
 # --- a reformat is preceded by an identify and the gate ---------------------------------------------------------------
-# identifies before the pre-reformat one: the cold one, and the gates of 3a and 3b
-PRE_RF="$IDN $FMT $IDN $CRC $IDN $REG $IDN "
+# identifies before the pre-reformat one: the cold one, and the gate of 3b
+PRE_RF="$IDN $FMT $IDN $REG $IDN "
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
-idq 3 "0 ident_violet.log"
+idq 2 "0 ident_violet.log"
 queue SD_card_identify "0 ident_other.log"       # the pre-reformat identify finds another card
 run '$00000F14'
 expect_eq "another card at the pre-reformat identify stops the visit with 30" "$RC" 30
@@ -1289,7 +1290,7 @@ expect_eq "a stopped visit is never a seating: no <PSN>/ folder" "$([ -d "$T/log
 expect_eq "a stopped visit goes to _refused/ with its exit code" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=30"
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
-idq 3 "0 ident_violet.log"
+idq 2 "0 ident_violet.log"
 queue SD_card_identify "5 ident_none.log"        # and one that does not answer
 run '$00000F14'
 expect_eq "a silent card at the pre-reformat identify exits 10" "$RC" 10
@@ -1301,7 +1302,7 @@ expect_eq "a wedged seating is a seating: it takes <PSN>/" "$(tail -1 "$T/logs/c
 for fx in nocid broken crcon stopbad nostop noresult midmatch0; do
     reset
     queue SD_RT_register_tests "5 suite_fail.log"
-    idq 3 "0 ident_violet.log"
+    idq 2 "0 ident_violet.log"
     queue SD_card_identify "0 ident_$fx.log"
     run '$00000F14'
     expect_eq "a pre-reformat identify that is not whole ($fx) stops the visit with 30" "$RC" 30
@@ -1309,13 +1310,13 @@ for fx in nocid broken crcon stopbad nostop noresult midmatch0; do
 done
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
-idq 3 "0 ident_violet.log"
+idq 2 "0 ident_violet.log"
 queue SD_card_identify "0 ident_nocid.log"
 run '$00000F14'
 expect_has "an answer with no CID before the reformat cannot be judged" "$(canary 00000F14)" "CANNOT JUDGE"
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
-idq 3 "0 ident_violet.log"
+idq 2 "0 ident_violet.log"
 queue SD_card_identify "0 ident_broken.log"
 run '$00000F14'
 expect_has "a broken instrument before the reformat is a CARD-GATE canary" "$(canary 00000F14)" "CARD-GATE"
@@ -1324,7 +1325,7 @@ expect_has "the gate names the step-1 standard" "$(canary 00000F14)" "step-1 tra
 for code in 3 4 5; do
     reset
     queue SD_RT_register_tests "5 suite_fail.log"
-    idq 3 "0 ident_violet.log"
+    idq 2 "0 ident_violet.log"
     queue SD_card_identify "$code ident_violet.log"
     run '$00000F14'
     expect_eq "a pre-reformat identify that exits $code with an answer printed exits 10" "$RC" 10
@@ -1334,7 +1335,7 @@ done
 for code in 1 2 64 137; do
     reset
     queue SD_RT_register_tests "5 suite_fail.log"
-    idq 3 "0 ident_violet.log"
+    idq 2 "0 ident_violet.log"
     queue SD_card_identify "$code none"
     run '$00000F14'
     expect_eq "a pre-reformat identify that exits $code stops the visit with 30" "$RC" 30
@@ -1344,26 +1345,26 @@ done
 # --- a write gate whose identify answers but one of whose reads failed (READ-FAILED): the card's side, not 30 ----------
 reset
 idq 1 "0 ident_violet.log"
-queue SD_card_identify "0 ident_sdstatus.log"    # the gate of 3a: the SD Status read failed
+queue SD_card_identify "0 ident_sdstatus.log"    # the gate of 3b, the first suite: the SD Status read failed
 run '$00000F14'
 expect_eq "a failed read at a write gate ends the visit 10, not 30" "$RC" 10
-expect_eq "a failed read at the gate of 3a: 3a and everything after it are not run" "$(calls)" "$IDN $FMT $IDN "
-expect_has "the gate of 3a records READ-FAILED with the gate's line" "$(canary 00000F14)" "step pre-3a: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
+expect_eq "a failed read at the gate of 3b: 3b and everything after it are not run" "$(calls)" "$IDN $FMT $IDN "
+expect_has "the gate of 3b records READ-FAILED with the gate's line" "$(canary 00000F14)" "step pre-3b: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
 expect_has "the READ-FAILED canary names the plan's end" "$(canary 00000F14)" "the next swap is its power cycle (plan section 4.1, exit 3's row, and section 8: exit 10)"
 expect_lacks "a failed read at a write gate is no CARD-GATE refusal" "$(canary 00000F14)" "CARD-GATE"
 expect_lacks "a failed read at a write gate is no infrastructure stop" "$OUTTXT" "infrastructure fault"
-expect_has "the skipped steps name the failed read" "$(grep '^3b	' "$T/logs/catalog/00000F14/steps.tsv")" "a read of the card failed at the identify before step 3a (READ-FAILED)"
+expect_has "the skipped steps name the failed read" "$(grep '^3b	' "$T/logs/catalog/00000F14/steps.tsv")" "a read of the card failed at the identify before step 3b (READ-FAILED)"
 expect_has "the census is skipped and recorded too" "$(grep '^4	' "$T/logs/catalog/00000F14/steps.tsv")" "skipped"
-expect_has "the run's last line names the failed read" "$OUTTXT" "DONE WITH SKIPS: a read of the card failed at the identify before step 3a (READ-FAILED)"
+expect_has "the run's last line names the failed read" "$OUTTXT" "DONE WITH SKIPS: a read of the card failed at the identify before step 3b (READ-FAILED)"
 expect_eq "a failed read at a write gate: a seating, under <PSN>/, ending 10" "$(tail -1 "$T/logs/catalog/00000F14/build.txt")" "visit_exit=10"
 # a gate whose CID read failed says answers=0: a card that does not answer (10), never a card gate stop (30)
 reset
 idq 3 "0 ident_violet.log"
-queue SD_card_identify "0 ident_cidread.log"     # the gate of 3c
+queue SD_card_identify "0 ident_cidread.log"     # the gate of 3e (after the cold identify and the gates of 3b and 3d)
 run '$00000F14'
 expect_eq "a failed CID read at a write gate ends the visit 10, not 30" "$RC" 10
-expect_eq "a failed CID read at the gate of 3c: 3c is not run" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN "
-expect_has "the failed CID read is a card that does not answer" "$(canary 00000F14)" "step pre-3c: the card does not answer the identify before step 3c"
+expect_eq "a failed CID read at the gate of 3e: 3e is not run" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW $IDN "
+expect_has "the failed CID read is a card that does not answer" "$(canary 00000F14)" "step pre-3e: the card does not answer the identify before step 3e"
 expect_lacks "a failed CID read is not taken for a card that prints another serial number" "$(canary 00000F14)" "prints serial number ''"
 expect_lacks "a failed CID read is not IDENTITY-CHANGED" "$(canary 00000F14)" "IDENTITY-CHANGED"
 # a failed read in a transcript that names another card is still the other card: 30
@@ -1378,19 +1379,20 @@ expect_eq "another card with a failed read: 3a never ran" "$(calls)" "$IDN $FMT 
 # --- every write has its own gate: a card swapped between two writes is found before the second ----------------------
 reset
 idq 3 "0 ident_violet.log"
-queue SD_card_identify "0 ident_other.log"       # the gate of 3c finds another card
+queue SD_card_identify "0 ident_other.log"       # the gate of 3e finds another card
 run '$00000F14'
 expect_eq "another card at a suite's gate stops the visit with 30" "$RC" 30
-expect_eq "another card at a suite's gate: the suite never ran" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN "
-expect_has "the gate of 3c is the one that found it" "$(canary 00000F14)" "step pre-3c: IDENTITY-CHANGED"
+expect_eq "another card at a suite's gate: the suite never ran" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW $IDN "
+expect_has "the gate of 3e is the one that found it" "$(canary 00000F14)" "step pre-3e: IDENTITY-CHANGED"
 reset
-idq 6 "0 ident_violet.log"
+idq 7 "0 ident_violet.log"
 queue SD_card_identify "0 ident_e2f_real.log"    # the never-format card's CID, swapped in before the load arm
 run '$00000F14'
 expect_eq "the never-format card at the load arm's gate stops the visit with 30" "$RC" 30
 expect_lacks "the never-format card: the load arm never ran" "$(calls)" "$HS"
+expect_has "the never-format card: the gate that found it is the load arm's" "$(canary 00000F14)" "step pre-5"
 reset
-idq 6 "0 ident_violet.log"
+idq 7 "0 ident_violet.log"
 queue SD_card_identify "5 ident_none.log"        # silent at the load arm's gate
 printf '5 ident_none.log\n' > "$STUB/default/SD_card_identify"
 run '$00000F14'
@@ -1610,7 +1612,7 @@ queue SD_format_card "0 fmt_violet.log"
 queue SD_format_card "5 fmt_refused_unread.log"  # the reformat's formatter cannot read the CID
 run '$00000F14'
 expect_eq "an unread refusal at a mid-visit reformat blocks the writes (11)" "$RC" 11
-expect_has "an unread refusal at a reformat: the skip says the reformat wrote nothing" "$(grep '^3c	' "$T/logs/catalog/00000F14/steps.tsv")" "so the reformat wrote nothing and the volume the steps before it left is not clean"
+expect_has "an unread refusal at a reformat: the skip says the reformat wrote nothing" "$(grep '^3d	' "$T/logs/catalog/00000F14/steps.tsv")" "so the reformat wrote nothing and the volume the steps before it left is not clean"
 expect_lacks "an unread refusal at a reformat: the skip does not say no volume was written" "$(cat "$T/logs/catalog/00000F14/steps.tsv")" "no volume was written"
 reset
 queue SD_RT_register_tests "5 suite_fail.log"
@@ -1652,10 +1654,10 @@ expect_has "a format that exits 4 is a canary" "$(canary 00000F14)" "step 2: run
 
 # --- a transcript must be this step's own ----------------------------------------------------------------------------------
 reset
-STUB_NOUNIQUE="$CRC $REG" run '$00000F14'
+STUB_NOUNIQUE="$REG $RAW" run '$00000F14'
 expect_eq "a transcript identical to an earlier step's stops the visit with 30" "$RC" 30
-expect_has "the identical transcript is a CANARY naming the step" "$(canary 00000F14)" "byte-identical to step 3a"
-expect_eq "nothing ran after the repeated transcript" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG "
+expect_has "the identical transcript is a CANARY naming the step" "$(canary 00000F14)" "byte-identical to step 3b"
+expect_eq "nothing ran after the repeated transcript" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW "
 reset
 STUB_NOCLOCK="$REG" run '$00000F14'
 expect_eq "a transcript with no CLOCK line stops the visit with 30" "$RC" 30
@@ -1680,7 +1682,7 @@ reset
 queue SD_RT_raw_sector_tests "1 none"
 run '$00000F14'
 expect_eq "exit 1 stops the visit with 30" "$RC" 30
-expect_eq "exit 1: nothing ran after the failing step" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW "
+expect_eq "exit 1: nothing ran after the failing step" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW "
 expect_has "exit 1 is recorded" "$(canary 00000F14)" "INFRASTRUCTURE"
 expect_has "exit 1 is named as a failed compile" "$(canary 00000F14)" "run_test.sh exit 1: the compile failed"
 reset
@@ -1705,7 +1707,7 @@ queue SD_RT_mount_tests "5 suite_fail_setaside.log"
 run '$000001F4'
 expect_eq "counterfeit exits 0" "$RC" 0
 expect_eq "counterfeit: no load arm, capacity check and reformats in place" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $FMT $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $EI $IDN $FMT $IDN $CAP $IDN $FMT $IDN "
+    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $CAP $IDN $FMT $IDN $MB $IDN $CRC $IDN $FMT $IDN $EI $IDN "
 expect_eq "counterfeit: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_eq "counterfeit: every format step carries the counterfeit's own serial number" \
     "$(grep -c "^SD_format_card $(fmt_defs 000001F4) --expect-md5 " "$STUB/args.txt")" "$(grep -c '^SD_format_card' "$STUB/args.txt")"
@@ -1758,15 +1760,15 @@ queue SD_RT_mount_tests "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang with an answering card goes on" "$RC" 0
 expect_eq "hang: identify, reformat, then the rest" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 expect_has "hang is a CANARY" "$(canary 00000F14)" "exit 3"
 expect_eq "hang: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 
-# identifies before the one after a hang in 3e: the cold one and the gates of 3a-3e
-HUNG_3E="$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN "
+# identifies before the one after a hang in 3e: the cold one and the gates of 3b, 3d, 3e
+HUNG_3E="$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN "
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "5 ident_none.log"      # the identify after the hang does not answer
 printf '5 ident_none.log\n' > "$STUB/default/SD_card_identify"
 run '$00000F14'
@@ -1776,7 +1778,7 @@ expect_has "the skip is recorded" "$(canary 00000F14)" "does not answer after th
 # the identify after a hang must itself be exit 0: an exit 3 that printed an L1 and an answer is no answer
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "3 ident_violet.log"
 run '$00000F14'
 expect_eq "an identify after a hang that itself hit the timeout exits 10, whatever it printed" "$RC" 10
@@ -1784,7 +1786,7 @@ expect_eq "that identify's timeout: no reformat, nothing after it" "$(calls)" "$
 expect_has "that identify's own timeout is a CANARY" "$(canary 00000F14)" "step R1: run_test.sh exit 3"
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "137 none"
 run '$00000F14'
 expect_eq "an identify after a hang that exits 137 stops the visit with 30" "$RC" 30
@@ -1792,7 +1794,7 @@ expect_has "exit 137 there is infrastructure, not a silent card" "$(canary 00000
 expect_lacks "exit 137 there is not a silent card" "$(canary 00000F14)" "does not answer after the hang"
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "0 ident_other.log"     # another card answers after the hang
 run '$00000F14'
 expect_eq "another card at the identify after a hang stops the visit with 30" "$RC" 30
@@ -1801,7 +1803,7 @@ expect_eq "another card after a hang: no reformat" "$(calls)" "$HUNG_3E"
 for fx in nocid broken crcon; do
     reset
     queue SD_RT_mount_tests "3 suite_hang.log"
-    idq 6 "0 ident_violet.log"
+    idq 4 "0 ident_violet.log"
     queue SD_card_identify "0 ident_$fx.log"
     run '$00000F14'
     expect_eq "an identify after a hang that is not whole ($fx) stops the visit with 30" "$RC" 30
@@ -1811,12 +1813,12 @@ done
 # reformat follows (plan 4.1, exit 3's row), but behind a write gate of its own, since that identify clears no write
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "0 ident_sdstatus.log"   # R1
 run '$00000F14'
 expect_eq "a failed read at the identify after a hang does not stop the visit (30): the pass goes on" "$RC" 0
 expect_eq "a failed read at R1: its own gate, then the reformat, then the rest" "$(calls)" \
-    "$HUNG_3E$IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+    "$HUNG_3E$IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 expect_eq "a failed read at R1: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_has "R1 records READ-FAILED and that it clears no write" "$(canary 00000F14)" "step R1: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
 expect_has "R1's record says the reformat waits on its own gate" "$(canary 00000F14)" "this identify clears no write, so the reformat that follows the hang waits on a write gate of its own"
@@ -1825,8 +1827,8 @@ expect_lacks "a failed read at R1 is no CARD-GATE stop" "$(canary 00000F14)" "CA
 # and when the reformat's own gate fails a read too, the card's remaining steps are skipped (10)
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
-idq 2 "0 ident_sdstatus.log"                    # R1 and the reformat's gate
+idq 4 "0 ident_violet.log"
+idq 2 "0 ident_sdstatus.log"                    # R1 and the reformat's gate (the cold identify and 3b, 3d, 3e before it)
 run '$00000F14'
 expect_eq "a failed read at R1 and at the reformat's gate ends the visit 10" "$RC" 10
 expect_eq "a failed read at R1 and at the reformat's gate: no reformat" "$(calls)" "$HUNG_3E$IDN "
@@ -1872,28 +1874,29 @@ queue SD_card_census "3 census_yes.log"        # a census that hung after it ver
 run '$00000F14'
 expect_eq "a census hang with an answering card exits 0" "$RC" 0
 expect_eq "census hang: identify, reformat, and the load arm still runs on the census's own facts" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $FMT $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $FMT $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 reset
 queue SD_card_census "3 suite_hang.log"
-idq 9 "0 ident_violet.log"                       # the cold identify and the gates of 3a-3h
+idq 7 "0 ident_violet.log"                       # the cold identify and the gates of 3b, 3d-3h
 queue SD_card_identify "5 ident_none.log"
 printf '5 ident_none.log\n' > "$STUB/default/SD_card_identify"
 run '$00000F14'
 expect_eq "a wedge at the census exits 10" "$RC" 10
-expect_eq "a wedge at the census: nothing after the recovery identify" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN "
-expect_eq "steps 5, 5b, 6 and 7 are skipped as a wedge" "$(grep -c '	skipped	.*card stopped answering' "$T/logs/catalog/00000F14/steps.tsv")" 4
+expect_eq "a wedge at the census: nothing after the recovery identify" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN "
+expect_eq "steps 5, 5b, 3c, 3a, 6 and 7 are skipped as a wedge" "$(grep -c '	skipped	.*card stopped answering' "$T/logs/catalog/00000F14/steps.tsv")" 6
+expect_eq "a wedge at the census: steps.tsv lists the rows in execution order" "$(cut -f1 "$T/logs/catalog/00000F14/steps.tsv" | grep -E '^(5|5b|3c|3a|6|7)$' | tr '\n' ' ')" "5 5b 3c 3a 6 7 "
 reset
 queue SD_hs_load_arm "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang in the load arm with an answering card exits 0" "$RC" 0
 expect_eq "load arm hang: identify, reformat, then the reformat the arm always forces, then error_injection" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $FMT $IDN $BENHS $IDN $EI $IDN "
+    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN "
 reset
 queue SD_RT_error_injection_tests "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang in error_injection with an answering card exits 0" "$RC" 0
 expect_eq "error_injection hang: identify, reformat, then the closing identify" "$(calls)" \
-    "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $EI $IDN $FMT $IDN "
+    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $HS $IDN $FMT $IDN $BENHS $IDN $MB $IDN $CRC $IDN $EI $IDN $FMT $IDN "
 reset
 lerdisk
 queue SD_capacity_check "3 suite_hang.log"
@@ -1998,7 +2001,7 @@ reset
 STUB_DRIFT=SD_RT_mount_tests run '$00000F14'
 expect_eq "a step whose own build is not the table's stops the visit with 30" "$RC" 30
 expect_has "the refusal is recorded as a binary md5 mismatch" "$(canary 00000F14)" "BINARY-MD5-MISMATCH"
-expect_eq "the visit stopped at the refused step" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN $MB $IDN $RAW $IDN $MNT "
+expect_eq "the visit stopped at the refused step" "$(calls)" "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT "
 reset
 STUB_DRIFT=SD_format_card run '$00000F14'
 expect_eq "a format step whose build is not this visit's own pre-flight build stops the visit with 30" "$RC" 30
@@ -2085,10 +2088,10 @@ expect_has "--manifest: that stop names the manifest" "$(canary 00000F14)" "JUDG
 # a sealed binary whose md5 is not its row's when the step comes: run_test.sh refuses it (exit 6), never retried
 reset
 mkseal 00000F14
-STUB_HOOK_AT=2 STUB_HOOK="echo moved >> '$W/seal/0003/SD_RT_crc_validation_tests.bin'" mrun "$SEALM" '$00000F14'
+STUB_HOOK_AT=2 STUB_HOOK="echo moved >> '$W/seal/0004/SD_RT_register_tests.bin'" mrun "$SEALM" '$00000F14'
 expect_eq "--manifest: a sealed binary refused at its step stops the visit (infrastructure)" "$RC" 30
 expect_has "--manifest: the refusal is a BINARY-REFUSED canary with run_test.sh's line" "$(canary 00000F14)" "BINARY-REFUSED: === REFUSED: sealed binary md5"
-expect_eq "--manifest: the refused step is not retried" "$(grep -c "^$CRC --expect-md5" "$STUB/args.txt")" 1
+expect_eq "--manifest: the refused step is not retried" "$(grep -c "^$REG --expect-md5" "$STUB/args.txt")" 1
 # the seal is the one owner of the md5s: a sealed binary the table does not hold, with no table at all, is the visit's
 reset
 mkseal 00000F14
@@ -2310,11 +2313,11 @@ expect_eq "a failing checker does not stop the visit" "$RC" 0
 expect_has "a check-step that exits non-zero is a CANARY with its stderr" "$(canary 00000F14)" "checker failed on step 3b: exit 2: boom: injected failure"
 expect_has "a facts call that prints nothing is a CANARY" "$(canary 00000F14)" "checker failed on step 3c: no output"
 reset
-FAKE_FACTS_FAIL=pre-3b REAL_GEN="$REAL_ROOT/tools/catalog_generate.py" run --allow-dirty '$00000F14'
+FAKE_FACTS_FAIL=pre-3d REAL_GEN="$REAL_ROOT/tools/catalog_generate.py" run --allow-dirty '$00000F14'
 expect_eq "a facts call that fails on a write gate's identify stops the visit with 30" "$RC" 30
 expect_has "that failure is a checker fault, not a silent card" "$(canary 00000F14)" "CHECKER-FAULT"
 expect_lacks "that failure is not read as a card that does not answer" "$(canary 00000F14)" "does not answer"
-expect_eq "nothing wrote after the checker fault" "$(calls)" "$IDN $FMT $IDN $CRC $IDN "
+expect_eq "nothing wrote after the checker fault" "$(calls)" "$IDN $FMT $IDN $REG $IDN "
 cp "$W/catalog_generate.real" "$T/catalog_generate.py"
 
 # --- an identify after a hang that is the harness failing is infrastructure, not "no answer" ------------------------------
@@ -2432,7 +2435,7 @@ expect_eq "lib_seal.sh, which run_test.sh sources for a download, edited during 
 expect_has "that change is named" "$(canary 00000F14)" "JUDGING-CODE-CHANGED: lib_seal.sh"
 reset
 idq 1 "0 ident_violet.log"
-queue SD_card_identify "0 ident_other.log"       # the gate of 3a finds another card, after the tree's card gate was made to permit anything
+queue SD_card_identify "0 ident_other.log"       # the gate of 3b finds another card, after the tree's card gate was made to permit anything
 STUB_HOOK_AT=2 STUB_HOOK='printf "import sys\nprint(\"card gate: PERMITTED (edited)\")\nsys.exit(0)\n" > "$SD/card_gate.py"' run '$00000F14'
 git -C "$P" checkout -q -- tools/card_gate.py
 expect_eq "an edit to the tree's card gate during the visit does not change it: the pinned copy refuses" "$RC" 30
@@ -2561,13 +2564,13 @@ expect_has "the run says why it did not reformat" "$OUTTXT" "the writes are bloc
 # --- a write gate's identify and a recovery identify are judged as identifies ----------------------------------------------
 reset
 idq 2 "0 ident_violet.log"
-queue SD_card_identify "0 ident_ladder.log"      # the gate of 3b: the card needed the recovery ladder at init
+queue SD_card_identify "0 ident_ladder.log"      # the gate of 3d: the card needed the recovery ladder at init
 run '$00000F14'
 expect_eq "a gate identify that needed the ladder is a canary, and the visit goes on" "$RC" 0
-expect_has "the ladder at the gate of 3b is a CANARY naming that gate" "$(canary 00000F14)" "step pre-3b: recovery ladder ran 1 time"
+expect_has "the ladder at the gate of 3d is a CANARY naming that gate" "$(canary 00000F14)" "step pre-3d: recovery ladder ran 1 time"
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
+idq 4 "0 ident_violet.log"
 queue SD_card_identify "0 ident_ladder_init.log" # the identify after the hang: init ran the ladder to recover the card
 run '$00000F14'
 expect_lacks "the ladder of the identify after a hang is the recovery it was run for, not a CANARY" "$(canary 00000F14)" "step R1: recovery ladder"
@@ -2599,15 +2602,15 @@ reset
 STUB_HOOK_AT=3 STUB_HOOK='printf "\nnever-format \$0000_0F14\n" >> "$SD/../DOCs/cards/CARD-STATE-NOTES.md"' run '$00000F14'
 git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
 expect_eq "a marker added during the visit refuses it at the next write gate (20)" "$RC" 20
-expect_has "the gate of 3a names the changed marker file" "$(canary 00000F14)" "step pre-3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
+expect_has "the gate of 3b names the changed marker file" "$(canary 00000F14)" "step pre-3b: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
 expect_eq "a marker added during the visit: the suite after that gate never ran" "$(calls)" "$IDN $FMT $IDN "
 expect_eq "a marker added during the visit: the visit's records end 20" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
 expect_eq "a marker added during the visit: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
 expect_eq "a marker added during the visit: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
-idq 6 "0 ident_violet.log"
-STUB_HOOK_AT=13 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run '$00000F14'
+idq 4 "0 ident_violet.log"
+STUB_HOOK_AT=9 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run '$00000F14'
 git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
 expect_eq "a marker file changed before the identify after a hang refuses the reformat (20)" "$RC" 20
 expect_has "the recovery identify names the changed marker file" "$(canary 00000F14)" "step R1: MARKER-FILE-CHANGED: CARD-STATE.md"
@@ -2618,14 +2621,14 @@ STUB_HOOK_AT=3 STUB_HOOK='touch "$STUB/date_armed"' \
     STUB_DATE_HOOK="echo 'never-format \$0000_0F14 (added during the visit)' >> '$P/DOCs/cards/CARD-STATE-NOTES.md'" run '$00000F14'
 notes_after="$(cat "$P/DOCs/cards/CARD-STATE-NOTES.md")"
 git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
-expect_has "the marker was added after the gate of 3a had run its checks" "$notes_after" "added during the visit"
-expect_eq "a marker added after the gate of 3a, before its write, refuses the visit (20)" "$RC" 20
-expect_eq "a marker added after the gate of 3a: the suite that gate cleared never ran" "$(calls)" "$IDN $FMT $IDN "
-expect_has "step 3a's own check names the changed marker file" "$(canary 00000F14)" "step 3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
-expect_has "step 3a is recorded as not run" "$(grep '^3a	' "$(cdir 00000F14)/steps.tsv")" "not-run"
-expect_eq "a marker added after the gate of 3a: the visit's records end 20" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
-expect_eq "a marker added after the gate of 3a: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
-expect_eq "a marker added after the gate of 3a: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
+expect_has "the marker was added after the gate of 3b had run its checks" "$notes_after" "added during the visit"
+expect_eq "a marker added after the gate of 3b, before its write, refuses the visit (20)" "$RC" 20
+expect_eq "a marker added after the gate of 3b: the suite that gate cleared never ran" "$(calls)" "$IDN $FMT $IDN "
+expect_has "step 3b's own check names the changed marker file" "$(canary 00000F14)" "step 3b: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
+expect_has "step 3b is recorded as not run" "$(grep '^3b	' "$(cdir 00000F14)/steps.tsv")" "not-run"
+expect_eq "a marker added after the gate of 3b: the visit's records end 20" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+expect_eq "a marker added after the gate of 3b: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+expect_eq "a marker added after the gate of 3b: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
 # the same after step 1, the gate of the first format
 reset
 STUB_HOOK_AT=1 STUB_HOOK='touch "$STUB/date_armed"' \

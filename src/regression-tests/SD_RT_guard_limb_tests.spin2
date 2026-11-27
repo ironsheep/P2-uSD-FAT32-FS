@@ -667,6 +667,10 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, freeAft
         ' -> the worker dispatch -> send_command -> deleteFile() to arrive here.
         ' The refused-count/sector assertions below prove WHICH guard fired,
         ' independently of what any caller does with the code.
+        ' setTestForceFreeChainFatSector() is an unfaithful forgery at the filesystem layer: the
+        ' FAT on the card is healthy and the driver's computed sector is replaced. A pass shows the
+        ' floor's refusal, its counters and that nothing reached the card; it does not show what the
+        ' driver does with a FAT that really mis-addresses a sector.
         utils.startTest(@"Delete with computed sector forced below the boot sector is refused")
         utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
 
@@ -813,7 +817,11 @@ PRI guard1bProvoke(pFile, pSfn, forcedLba, pSave, bReserved) | handle, bytesWrit
             bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
             sd.clearTestErrors()                                                ' the hook is one-shot; disarmed whether or not the write reached it
             bLazyLeaked := true
-            utils.startTest(bReserved ? @"Lazy-allocated write with its sector forced into the reserved area is refused" : @"Lazy-allocated write with corrupted sector is refused")
+            ' setTestForceWriteSector() is an unfaithful forgery at the filesystem layer: the FAT on
+            ' the card is healthy and the allocator's answer is replaced. A pass shows the write
+            ' loop's floor refusing the forced sector and that nothing was written there; it does
+            ' not show the driver's behaviour on a card whose allocator really answers wrongly.
+            utils.startTest(bReserved ? @"Lazy-allocated write with its sector forced into the reserved area is refused" : @"Lazy-allocated write with its sector forced below the boot sector is refused")
             utils.evaluateSingleValue(bytesWritten, @"bytes written", sd.E_BAD_CHAIN)
 
             utils.startTest(bReserved ? @"handleError() reports E_BAD_CHAIN for the sector forced into the reserved area" : @"handleError() reports E_BAD_CHAIN")
@@ -884,7 +892,11 @@ PRI guard2Group() | handle, status, orphan, freeBefore, freeAfter, bLeaked
         sd.setTestForceBadFatLink(0)                                            ' one-shot: next FAT link read comes back 0
         status := sd.deleteFile(@chainFileA)
         sd.clearTestErrors()                                                    ' disarmed whether or not the walk consumed it
-        utils.startTest(@"Delete with corrupted first link is refused")
+        ' setTestForceBadFatLink() is an unfaithful forgery at the filesystem layer: the FAT on the
+        ' card is healthy, only the one link read the driver takes is forced to 0. A pass shows the
+        ' driver's below-ROOT_CLUSTER refusal and its bookkeeping (status, free count); the free-count
+        ' check is made on a healthy FAT and does not show what a really corrupted chain leaves.
+        utils.startTest(@"Delete whose first link read is forced to 0 is refused (the FAT on the card is healthy)")
         utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
 
         ' ORDER MATTERS (do_delete's own contract): the entry is already marked deleted
@@ -954,7 +966,11 @@ PRI guard3Group() | handle, status, orphan, freeBefore, freeAfter, bLeaked, star
         ' The walk makes one hop per cluster of the volume and the suite scores nothing until it
         ' ends, so the test is opened, and a line printed, before the hook is armed: a walk that
         ' never ends is then the one the transcript names.
-        utils.startTest(@"Delete of a cyclic chain is refused")
+        ' setTestForceCyclicChain() is an unfaithful forgery at the filesystem layer: the FAT on the
+        ' card is healthy and the chain on it ends normally, only the driver's link reads are forced
+        ' to loop. A pass shows the loop cap's refusal and the free count the driver keeps; it does
+        ' not show what a really cyclic FAT leaves on the card.
+        utils.startTest(@"Delete whose link reads are forced to loop on one cluster is refused (the FAT on the card is healthy)")
         debug("  arming the cyclic-chain hook: the delete makes one hop per cluster, ", udec_(clusterCount), " of them, and a stall after this line is in it")
         sd.setTestForceCyclicChain(true)                                        ' sticky -- every link read loops on itself
         capBefore := sd.debugChainCapCount()

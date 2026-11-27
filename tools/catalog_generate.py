@@ -913,6 +913,12 @@ _FAIL_PATTERNS = (
 )
 
 
+# The lines the framework prints and scores as one failure each, apart from any failed test: "*  EXPECT MISMATCH: ..."
+# and "*  CLOCK MISMATCH ...". (Its other additions to the Fail count -- ledger writers, helper stacks, cogs left running,
+# BAD TEST COUNTS -- add a count that is not one per line, and stay a disagreement the runner reports.)
+_EXTRA_FAIL_LINE = re.compile(r"^\*\s+(EXPECT|CLOCK) MISMATCH")
+
+
 def suite_facts(f):
     """Failed tests (number, title), NOT RUN count and the totals line of a suite transcript."""
     cur = None
@@ -921,6 +927,7 @@ def suite_facts(f):
     markers = []
     marker_tests = []
     not_run = 0
+    extra_fail = 0
     totals = None
     for line in f["lines"]:
         m = _TEST_HDR.match(line)
@@ -940,13 +947,18 @@ def suite_facts(f):
                 failed.append((n, title))
         if re.match(r"^-> NOT RUN", line):
             not_run += 1
+        # The framework adds one failure to the totals line's Fail count for each of these lines (isp_rt_utilities.spin2
+        # checkExpectation() and the CLOCK MISMATCH checks in the totals), though no test of the run failed.
+        if _EXTRA_FAIL_LINE.match(line):
+            extra_fail += 1
         m = re.match(r"^\* ([0-9_]+) Tests - Pass: ([0-9_]+), Fail: ([0-9_]+)", line)
         if m:
             totals = (num(m.group(1)), num(m.group(2)), num(m.group(3)))
         if any(p.search(line) for p in _FAIL_PATTERNS):
             markers.append(line)
             marker_tests.append((line, cur[0] if cur else None))
-    return {"failed": failed, "not_run": not_run, "totals": totals, "markers": markers, "marker_tests": marker_tests}
+    return {"failed": failed, "not_run": not_run, "totals": totals, "markers": markers, "marker_tests": marker_tests,
+            "extra_fail": extra_fail}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1574,9 +1586,13 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
         totals = s["totals"]
         if totals is not None:
             count, passed, failed_n = totals
-            if failed_n != len(s["failed"]):
-                canary("the totals line says %d test(s) failed and the desk scan found %d failed test line(s)" % (failed_n, len(s["failed"])))
-            if passed + failed_n != count and passed + failed_n + s["not_run"] != count:
+            # the Fail count is the failed tests plus one for each EXPECT MISMATCH / CLOCK MISMATCH line the framework printed
+            extra_fail = s["extra_fail"]
+            if failed_n != len(s["failed"]) + extra_fail:
+                canary("the totals line says %d test(s) failed and the desk scan found %d failed test line(s) and %d EXPECT/CLOCK MISMATCH line(s)"
+                       % (failed_n, len(s["failed"]), extra_fail))
+            test_failed = failed_n - extra_fail if failed_n >= extra_fail else failed_n
+            if passed + test_failed != count and passed + test_failed + s["not_run"] != count:
                 canary("the totals line does not add up: %d tests, %d passed, %d failed, %d NOT RUN" % (count, passed, failed_n, s["not_run"]))
         if f.get("hang"):
             canary("hang: %s" % f["hang"])
@@ -1775,8 +1791,7 @@ def _check_identify_instrument(canary, f):
     checking; 1 is a CANARY."""
     cc = f.get("catalog_card", {})
     if cc.get("mdt_ok") == "0":
-        canary("the identify reports the CID's manufacturing date invalid (CATALOG-CARD mdt_ok=0): not a month of 1 to 12 "
-               "with the reserved bits clear")
+        canary("the identify reports the CID's manufacturing date invalid (CATALOG-CARD mdt_ok=0): not a month of 1 to 12")
     cid = f["regs"].get("CID")
     if cc.get("cid_crc7") in ("0", "1") and cid and len(cid) == 16:
         desk = 1 if decode_cid(cid)["crc7_ok"] and decode_cid(cid)["end_bit"] == 1 else 0
@@ -2175,7 +2190,7 @@ VISIT_ENDS = {"full": ("0", "10", "11"), "census-only": ("0", "10", "11"), "step
 # it to, and (SCOPE_SKIP_KINDS) the kind of folder the runner gives it in (test_catalog_generate.py holds both to the
 # runner's source). A skip with any other note, or with a scope note on a step or in a kind of folder the runner never
 # gives it to, is a skip by failure.
-_AFTER_STEP1 = ("2", "3a", "3b", "3c", "3d", "3e", "3f", "3g", "3h", "4", "5", "5b", "6", "6b", "7")
+_AFTER_STEP1 = ("2", "3b", "3d", "3e", "3f", "3g", "3h", "4", "5", "5b", "6b", "3c", "3a", "6", "7")   # the runner's execution order
 SCOPE_SKIP_NOTES = {
     "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked": ("5", "5b"),
     "step 4 did not switch and verify high speed": ("5", "5b"),

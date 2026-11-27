@@ -68,10 +68,11 @@
 ''     (setTestForceR1Lead(), setTestForcePreselect() and setTestForceDataResponse() forge one
 ''     byte a card out of step sends. A leading byte before an R1 and a byte before a command
 ''     are recorded and the call succeeds with the card still ready; a busy line is waited
-''     out; an unknown data response fails the write and makes the card unknown, and the next
-''     call recovers it; a write that its own re-send rescued leaves the card ready; a doubt
-''     raised in a call that then fails on a full disk leaves the card ready; and a rejected data
-''     response leaves the card usable)
+''     out; a forged unknown data response (the card stored the block) fails the write and makes
+''     the card unknown, and the next call runs the ladder first; a write whose first send is
+''     forged refused and whose re-send succeeds leaves the card ready; a doubt raised in a call
+''     that then fails on a full disk leaves the card ready; and after a forged write-error data
+''     response the next commands are not rejected)
 ''
 ''   - Sticky First Failure Reaches Close (a failure the caller walked past on one handle is
 ''     still reported when the handle closes; a clean file does not inherit it)
@@ -516,6 +517,7 @@ dirtyRef        BYTE    0[BUFFER_SIZE * 2]
 
 ' The titles of the single-block read tests that follow the multi-block read stall.
 grpReadBurst    BYTE    "Single-Block Streamer Stall And Short Clock On A Read", 0
+ttlStallRead    BYTE    "CMD18 streamer stall: CMD12 gets a clean R1 from the one stop the call sends, and the bus still works after", 0
 ttlReadStall    BYTE    "a streamer stall is bounded and the teardown leaves the card between blocks", 0
 ttlReadShort    BYTE    "short-clocked burst fails its CRC, and the card is still readable after", 0
 
@@ -550,10 +552,10 @@ ttlLadder       BYTE    "a healthy card forced to state unknown is recovered at 
 grpTraffic      BYTE    "What The Driver Notes In The Card's Traffic, And When The Card Becomes Unknown", 0
 ttlTraffic1     BYTE    "a leading byte before an R1 is passed over and recorded; the read succeeds, the card stays ready, and no ladder runs", 0
 ttlTraffic2     BYTE    "the line before a command: a busy is waited out and the command runs; a byte that is no busy level is recorded and the command is sent", 0
-ttlTraffic3     BYTE    "an unknown data response fails the write, the failed call leaves the card unknown, and it is recovered before the next call", 0
-ttlTraffic4     BYTE    "a write its own re-send rescued leaves the card ready: a doubt raised on the way is discarded and no ladder runs", 0
+ttlTraffic3     BYTE    "a forged unknown data response (the card stored the block) fails the write, the failed call leaves the card unknown, and the next call runs the ladder first", 0
+ttlTraffic4     BYTE    "a write whose first send was forged refused ($0B on a card that kept the block) and whose re-send succeeded leaves the card ready: a doubt raised on the way is discarded and no ladder runs", 0
 ttlTraffic5     BYTE    "a doubt raised in a call that then fails for a reason of the filesystem's own (a full disk) leaves the card ready: no ladder runs", 0
-ttlTraffic6     BYTE    "A rejected data response leaves the card usable", 0
+ttlTraffic6     BYTE    "A forged write-error data response ($0D on a card that kept the block) is refused to the caller, and the next commands are not rejected", 0
 grpClosing      BYTE    "Card Left As Found", 0
 ttlClosing1     BYTE    "Scratch sector and the one after it hold their original content again", 0
 ttlClosing2     BYTE    "FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with", 0
@@ -566,6 +568,8 @@ txtSkipPairBad  BYTE    "a write-stall control or recovery check found the scrat
 txtSkipPairChanged BYTE "the scratch pair no longer held what the suite read at setup, or could not be read, before the first write to it, so no test writes it", 0
 txtSkipPairPlant BYTE   "the single-block short-clock read test planted a pattern in the scratch sector and could not write the original content back, so no test writes the pair", 0
 txtSetupTaken   BYTE   "a scratch cluster is no longer free in FAT1 and FAT2 (a file took it since the setup check)", 0
+txtSkipFatRead  BYTE    "a FAT sector holding a scratch cluster's cell could not be read, so it is not known whether the cluster is free and no raw write may land on the scratch pair", 0
+txtNotHealthy   BYTE    "the card did not read the scratch sector before the fault was armed, so the fault's own checks would measure a card that was already failing", 0
 
 ' The words the write-stall tests share when they score a stall that did not take the expected path
 ' (scoreNotApplied()) and their recovery reads (scoreRecovery()). The CMD25 tests share the CMD25 words,
@@ -664,6 +668,15 @@ fatDiffStartTotal LONG  0
 fatDiffFound    LONG    0[FAT_DIFF_KEEP]
 fatDiffFoundTotal LONG  0
 fatScanReadFailed LONG  0                       ' the latest scan could not read a FAT sector of one copy or the other
+fatScanFailStatus LONG  0                       ' the status of the read that failed first in the latest scan
+fatScanFailSector LONG  0                       ' the card sector of that read (the first sector of its chunk)
+
+' The status of the latest raw read fatCell() made, and the first status other than SUCCESS the latest
+' scratchPairFree() met (SUCCESS when all four cell reads worked), so a pair that could not be read is
+' told from one that is taken.
+fatCellStatus   LONG    0
+healthStatus    LONG    0                       ' the status of the latest cardHealthyBefore() read
+scratchReadStatus LONG  0
 
 ' The two FAT copies, compared FAT_CMP_SECTORS sectors at a time.
 fatCmpCopy1     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
@@ -2336,7 +2349,10 @@ PRI testStallRead(testSector, bMayPlant) | mbReadStatus, mbCmd12R1, mbCmd12Resul
 ' @local startCt - getct() just before the armed read
 
     utils.startTestGroup(@"Multi-Block Streamer Stall Stops With A Clean CMD12")
-    utils.startTest(@"CMD18 streamer stall: CMD12 gets a clean R1 from the one stop the call sends, and the bus still works after")
+    ifnot cardHealthyBefore(testSector, @ttlStallRead)
+        testReadBurst(testSector, bMayPlant)                                    ' the single-block group still runs, under its own health check
+        return
+    utils.startTest(@ttlStallRead)
     utils.setCheckCountPerTest(CHECKS_STALL_READ)
     sd.clearTestErrors()
 
@@ -2437,6 +2453,9 @@ PRI testReadBurst(testSector, bMayPlant) | status, runsBefore, midBefore, bAnswe
 
     utils.startTestGroup(@grpReadBurst)
 
+    ifnot cardHealthyBefore(testSector, @ttlReadStall)
+        skipPremise(@ttlReadShort, utils.NEEDS_CARD_STATE, @"healthy_before_fault", healthStatus, @txtNotHealthy)
+        return
     utils.startTest(@ttlReadStall)
     utils.setCheckCountPerTest(CHECKS_STALL_READ_ONE)
     sd.clearTestErrors()
@@ -2505,6 +2524,12 @@ PRI testReadBurst(testSector, bMayPlant) | status, runsBefore, midBefore, bAnswe
                         pWhy := @"the scratch sector is all zero and could not be read to compare it with setup's copy, so it is not planted: a 4-bit shift cannot change the CRC16 of zeros, so a short-clocked read passes"
                 utils.skipTestForPremise(@ttlReadShort, utils.NEEDS_CARD_STATE, @"scratch_sector_all_zero", nWhy, pWhy)
                 return
+    ifnot cardHealthyBefore(testSector, @ttlReadShort)
+        return
+    ' setTestForceShortClock() is real on the wire but is an input the SD specification forbids: a
+    ' transaction that is not a multiple of 8 clocks. A pass shows the driver's CRC-retry branch and
+    ' that the card answered the next read after that one misaligned burst; it does not show recovery
+    ' from anything a healthy bus produces.
     utils.startTest(@ttlReadShort)
     utils.setCheckCountPerTest(bPlanted ? CHECKS_SHORT_CLOCK_PLANTED : CHECKS_SHORT_CLOCK_READ)
     sd.clearTestErrors()
@@ -2522,6 +2547,7 @@ PRI testReadBurst(testSector, bMayPlant) | status, runsBefore, midBefore, bAnswe
         utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @writeBuffer, BUFFER_SIZE), @"control: the read returned the planted pattern", true)
     sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
     status := sd.readSectorRaw(testSector, @readBuffer)
+    noteShortClockReading(status)
     utils.evaluateSubValue(status, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
     sd.clearTestErrors()
     utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
@@ -2551,6 +2577,42 @@ PRI testReadBurst(testSector, bMayPlant) | status, runsBefore, midBefore, bAnswe
             utils.note(@"  scratch sector NOT restored after two tries: the write-stall group is NOT RUN for it, and the closing group writes the original content back again")
     utils.showSubTestResults()
 
+PRI noteShortClockReading(status) | cmdOp, r1, preByte, r1Ms, polls, rfCause, rfOp, rfValue, rfFaults, rfWaits, state, reached, recovered, ladderMs, runs, l2Seen, l5Block
+' Print the driver's own record of the armed short-clocked read: its last command with the R1 the
+' driver acted on, the byte clocked in before that command, and how long and how many polls the R1
+' took; the last thing noted in the card's replies; the CRC mismatch and retry counts; and the
+' card's recovery state. Printed before the test's checks, so the lines are there when a check fails.
+'
+' @param status - The armed read's status
+' @local cmdOp - The command of the last cmd() call
+' @local r1 - The R1 that call reported (-1 = none arrived)
+' @local preByte - The byte read with CS low before that command's frame (-1 = no command yet)
+' @local r1Ms - Whole milliseconds to the R1 (-1 = timed out)
+' @local polls - Byte polls before the R1
+' @local rfCause - RF_* code of the last reply fault noted
+' @local rfOp - The command it belonged to
+' @local rfValue - The byte noted
+' @local rfFaults - Reply faults since init
+' @local rfWaits - Commands since init that waited for a busy line
+' @local state - The card's state
+' @local reached - The highest ladder rung the last run started
+' @local recovered - The rung whose proof passed
+' @local ladderMs - How long the last run took
+' @local runs - Ladder runs since the record was cleared
+' @local l2Seen - What L2 saw on MISO
+' @local l5Block - What L5 did
+
+    r1, cmdOp := sd.getCmdLastR1()
+    preByte, _ := sd.getCmdPreselectByte()
+    r1Ms, polls, _ := sd.getCmdR1Diag()
+    rfCause, rfOp, rfValue, rfFaults, rfWaits := sd.getLastReplyFault()
+    state, reached, recovered, ladderMs, runs, l2Seen, l5Block := sd.getCardRecovery()
+    utils.noteValue(@"  [short-clock] armed read returned status %d", status)
+    utils.noteValues5(@"  [short-clock] last command CMD%d: R1 acted on %d (-1 = none arrived), byte before its frame %x, R1 after %d ms and %d polls", cmdOp, r1, preByte, r1Ms, polls)
+    utils.noteValues5(@"  [short-clock] reply faults since init %d, the last cause %d on CMD%d, byte %x; commands that waited for a busy line %d", rfFaults, rfCause, rfOp, rfValue, rfWaits)
+    utils.noteValues2(@"  [short-clock] CRC mismatches %d, read retries after a CRC event %d", sd.getCRCMismatchCount(), sd.getCRCRetryCount())
+    utils.noteValues7(@"  [short-clock] card state %d, ladder runs %d, last run reached rung %d and recovered at rung %d in %d ms, L2 saw %d, L5 block %d", state, runs, reached, recovered, ladderMs, l2Seen, l5Block)
+
 PRI noteSectorShape(pBuf, pWhat) | idx, bUniform
 ' Print a sector's first byte and whether every byte of it equals the first.
 '
@@ -2565,6 +2627,25 @@ PRI noteSectorShape(pBuf, pWhat) | idx, bUniform
             bUniform := FALSE
             quit
     utils.noteValues3(@"%s: first byte %b, uniform %d", pWhat, BYTE[pBuf][0], bUniform ? 1 : 0)
+
+PRI cardHealthyBefore(testSector, pTitle) : bHealthy
+' A read of the scratch sector, unscored, before a test arms a hook that disturbs the card on the
+' wire. When it fails the card was not healthy before the fault, and the test is recorded NOT RUN
+' for the card's state with the read's status as its premise, so the fault's own checks are not
+' scored against a card that was already failing. The status is left in healthStatus.
+'
+' @param testSector - The suite's scratch sector
+' @param pTitle - The title of the test the fault belongs to
+' @returns bHealthy - TRUE when the read returned SUCCESS; FALSE when the test was recorded NOT RUN
+
+    sd.clearTestErrors()
+    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
+    healthStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    bHealthy := healthStatus == sd.SUCCESS
+    ifnot bHealthy
+        utils.noteValue(@"  health read before the fault: the scratch sector read returned status %d, so the card was not healthy before the fault was armed", healthStatus)
+        skipPremise(pTitle, utils.NEEDS_CARD_STATE, @"healthy_before_fault", healthStatus, @txtNotHealthy)
 
 PRI nextState(current, outcome) : state
 ' The run state after a group: the first state other than GROUP_DONE stays, so a lost card is
@@ -2584,7 +2665,8 @@ PRI groupGate(testSector, runState) : gate
 ' @param testSector - The suite's scratch sector
 ' @param runState - The run state before the group
 ' @returns gate - GROUP_DONE (run), GROUP_CARD_LOST or GROUP_SCRATCH_TAKEN (skip for that reason),
-'                 or GATE_TAKEN_NOW (skip: the free check just found a cluster taken)
+'                 or GATE_TAKEN_NOW (skip: the free check just found a cluster taken, or could
+'                 not read a cell; gateReason() says which)
 
     if runState <> GROUP_DONE
         return runState
@@ -2602,12 +2684,21 @@ PRI gateReason(gate) : pReason
     if gate == GROUP_CARD_LOST
         return @txtSkipLost
     if gate == GATE_TAKEN_NOW
-        return @txtSetupTaken
+        return takenReason(@txtSetupTaken)
     if gate == GROUP_PAIR_BAD
         if stallDataBad
             return @txtSkipPairBad
         return plantUnrestored ? @txtSkipPairPlant : @txtSkipPairChanged
-    return @txtSkipTaken
+    return takenReason(@txtSkipTaken)
+
+PRI takenReason(pTaken) : pReason
+' The reason for a scratch pair that is not free: the words for a failed FAT read when the latest
+' scratchPairFree() could not read a cell, else the words handed in for a taken cluster.
+'
+' @param pTaken - The reason for a cluster that was read and found taken
+' @returns pReason - A pointer to the reason
+
+    pReason := (scratchReadStatus <> sd.SUCCESS) ? @txtSkipFatRead : pTaken
 
 PRI gateResult(gate) : outcome
 ' The run state a skipped group hands on: a cluster found taken now becomes GROUP_SCRATCH_TAKEN.
@@ -2660,7 +2751,13 @@ PRI testMisalignedRead(testSector, runState) : outcome | mbReadStatus, mbCmd12R1
         utils.noteValues2(@"  NOT RUN premise: cardWarnings()=%x, of which the no-data-CRC bit is %d", sd.cardWarnings(), (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0)
         utils.skipTestFor(@ttlMisRead, utils.NEEDS_DATA_CRC, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so a misaligned block is counted and the derivation of this group does not hold")
         return GROUP_DONE
+    ifnot cardHealthyBefore(testSector, @ttlMisRead)
+        return GROUP_DONE
 
+    ' setTestForceShortClock() is real on the wire but is an input the SD specification forbids: a
+    ' transaction that is not a multiple of 8 clocks. A pass shows the driver's CRC-failure and stop
+    ' path and that the bus and the card answered after that one misaligned burst; it does not show
+    ' recovery from a fault a healthy bus produces.
     utils.startTest(@ttlMisRead)
     utils.setCheckCountPerTest(CHECKS_MISALIGN_READ)
     sd.clearTestErrors()
@@ -2865,6 +2962,9 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
     ' the next call's ladder gives back only if its proof passes. Any other answer,
     ' E_NOT_MOUNTED (a fixture fault) among them, fails the test: the limbs are not run, and the
     ' CRC setting the mount chose is given back and judged.
+    ifnot cardHealthyBefore(testSector, @ttlMisWrite)                           ' read before CMD59 is touched, so nothing is left to give back
+        utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
+        return GROUP_DONE
     premiseStatus := sd.setCommandCRCChecking(false)                            ' premise (1), by construction
     premiseErr := sd.ERROR()
     bCrcAfterOff := sd.commandCRCChecking()
@@ -2896,6 +2996,10 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, bWedged, pr
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
         return GROUP_DONE
     bPremise := bPremiseLaw AND bCrcAfterOff == 0
+    ' setTestForceShortClock() is real on the wire but is an input the SD specification forbids: a
+    ' transaction that is not a multiple of 8 clocks. A pass shows the driver's branch for a failed
+    ' misaligned write and that the card took a later write and read after that one misaligned
+    ' burst; it does not show recovery from a fault a healthy bus produces.
     utils.startTest(@ttlMisWrite)
     utils.setCheckCountPerTest(bPremise ? CHECKS_MISALIGN_WRITE : CHECKS_MISALIGN_WRITE_REFUSED)
     sd.clearTestErrors()
@@ -3095,6 +3199,12 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")                ' the earlier transfers all landed in spanBuffer; a broken guard fails this test
         return gateResult(gate)
 
+    ' setTestForceDataResponse() is an unfaithful forgery: the card really accepted and stored the
+    ' block, where a real $0B discards it and ignores the blocks after it. The forged status reply
+    ' is a forgery of the same kind. A pass shows the driver's branch for a $0B (fail path, status,
+    ' stop and bookkeeping) and that the card read after the driver's stop; it does not show what a
+    ' card that really discarded the block leaves, and sector 0 is not checked because it holds the
+    ' stored block.
     utils.startTest(@ttlForced)
     utils.setCheckCountPerTest(CHECKS_FORCED_REFUSAL)
     sd.clearTestErrors()
@@ -3163,7 +3273,7 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     utils.noteValues2(@"  [forced-refusal] the card state after the call %d (CS_UNKNOWN is %d)", frCardState, sd.CS_UNKNOWN)
     utils.evaluateSubValue(runsNow() - runsBefore, @"forced $0B: that read ran the recovery ladder once when the call left the card unknown, and not at all when it left it ready", (frCardState == sd.CS_UNKNOWN) ? 1 : 0)
     offset1 := utils.firstSeededPatternMismatch(@spanBuffer + BUFFER_SIZE, BUFFER_SIZE, SEED_FORCED + SEED_SECOND_OFFSET)
-    utils.evaluateSubBool(offset1 == -1, @"forced $0B: sector 1, which the refused block never let the write reach, still holds its pattern", true)
+    utils.evaluateSubBool(offset1 == -1, @"forced $0B: sector 1, which the driver's stop after the forged $0B kept the write from reaching, still holds its pattern", true)
     utils.evaluateSubBool(bEdgesCaptured AND edgesUnchanged(testSector), @"the sectors before and after the pair hold what they held before the group wrote", true)
     utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the forced-refusal transfers", true)
     utils.showSubTestResults()
@@ -3185,6 +3295,10 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     if readStatus <> sd.SUCCESS
         ifnot cardAnswers(testSector)
             bLost := TRUE
+    ' The forged $0B and the forged status reply are unfaithful forgeries (the card stored the
+    ' block and was never sent a failing status check). A pass shows the driver's stop, status-check
+    ' and card-state bookkeeping for a $0B; it does not show the state a card that really refused
+    ' the block would be left in.
     utils.startTest(@ttlForced2)
     if bLost
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"card_answers", 0)
@@ -3238,6 +3352,14 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     ' setTestForceBusyTimeout() reports one busy wait as run out, and setTestForceNoAnswer()
     ' makes every command time out for its R1 at once, with the frame unsent.
     '
+    ' Both hooks are unfaithful forgeries: setTestForceBusyTimeout() leaves the card not busy,
+    ' and setTestForceNoAnswer() sends the card nothing, so it stays healthy and its state is
+    ' never disturbed. A pass shows the driver's session-history rule (which status a silence
+    ' maps to, and what clears it) and its bookkeeping; it does not show that a card which
+    ' really went silent after a busy timeout is wedged, or that the recovery ladder brings
+    ' such a card back. The one real card behaviour is the programming wait in
+    ' letCardFinishProgramming().
+    '
     ' *** EVERY LIMB HAS ITS CONTROL. *** The unwedged limbs show the same silence is
     ' E_NO_CARD when there is no write behind it: after the card has answered again, and in
     ' a new session. A driver that said E_CARD_WEDGED for any silence would pass the first
@@ -3285,8 +3407,9 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     sd.setTestForceBusyTimeout(0)
     letCardFinishProgramming()
 
-    ' LIMB 3 -- and the card then answers nothing. The unmount's own writes fail against
-    ' the silent card, as they would against a wedged one; it always completes.
+    ' LIMB 3 -- and every command then times out for its R1, with nothing sent to the card. The
+    ' unmount's own writes fail against the forged silence, as they would against a wedged
+    ' card; it always completes.
     sd.setTestForceNoAnswer(TRUE)
 
     ' The first sign of a wedge is usually a read or a write: while the history stands, a
@@ -3334,7 +3457,7 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     ' as well, and this limb is for the CMD0 answer alone.
     sd.clearTestErrors()
     wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(wedgeStatus, @"released: the card answers CMD0 idle and initCardOnly() succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(wedgeStatus, @"released: with the forged silence released, CMD0 is answered idle and initCardOnly() succeeds", sd.SUCCESS)
 
     ' LIMB 6 -- the falsifier of the clear. The same silence, with no write behind it since
     ' the card answered, is an absent card again.
@@ -3400,12 +3523,12 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's read is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
     sd.clearTestErrors()
-    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: the card answers again, the recovery ladder brings it back, and it reads", sd.SUCCESS)
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: with the forged silence released, the recovery ladder runs and the read succeeds", sd.SUCCESS)
     sd.setTestForceNoAnswer(TRUE)
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's write is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
     sd.clearTestErrors()
-    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: the card is brought back again and reads", sd.SUCCESS)
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: with the forged silence released, the read succeeds again", sd.SUCCESS)
 
     ' ... and a line held low, which a read takes for a bad token, is E_BAD_RESPONSE.
     sd.setTestForceNoAnswer(2)
@@ -3413,7 +3536,7 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     utils.evaluateSubValue(wedgeStatus, @"no history: a held-low line's read is E_BAD_RESPONSE, not E_CARD_WEDGED", sd.E_BAD_RESPONSE)
     sd.clearTestErrors()
     wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.evaluateSubValue(wedgeStatus, @"released: the card reads again", sd.SUCCESS)
+    utils.evaluateSubValue(wedgeStatus, @"released: with the forged silence released, the read succeeds", sd.SUCCESS)
     utils.showSubTestResults()
 
     ' A raw session throughout, so that no unmount or volume mark writes to the card between the
@@ -3556,7 +3679,7 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
         utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @nextSectorBuffer, BUFFER_SIZE), @"next sector content matches the baseline captured at the start", true)
         utils.showSubTestResults()
     elseif bTakenNow
-        utils.skipTest(@ttlClosing1, @txtSetupTaken, TRUE)
+        utils.skipTest(@ttlClosing1, takenReason(@txtSetupTaken), TRUE)
     else
         skipPremise(@ttlClosing1, utils.NEEDS_CARD_STATE, @"run_state", runState, gateReason(runState))
 
@@ -3642,7 +3765,7 @@ PRI testStallWrites(testSector) : code | premise, pSkip, bLost
     code := GROUP_DONE
     pSkip := 0
     if groupGate(testSector, GROUP_DONE) <> GROUP_DONE
-        skipStallScenarios(@txtSetupTaken, TRUE)
+        skipStallScenarios(takenReason(@txtSetupTaken), TRUE)
         return GROUP_SCRATCH_TAKEN
 
     ' The baseline the closing group compares with was read once at setup. The only write to the pair
@@ -4305,7 +4428,9 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
 
 PRI scratchPairFree(sector) : bFree | clusterA, clusterB, cellA1, cellA2, cellB1, cellB2
 ' Whether both clusters of the scratch pair read free in FAT1 and in FAT2, read from the card past
-' every driver cache. A cell that cannot be read is not free.
+' every driver cache. A cell that cannot be read is not free, and is not taken either: the first
+' read status other than SUCCESS is left in scratchReadStatus (SUCCESS when every read worked), and
+' a pair that could not be read is reported as such by that status, not as a taken cluster.
 '
 ' @param sector - The scratch sector; the pair is it and the sector after it
 ' @returns bFree - TRUE when the four cells read 0
@@ -4318,13 +4443,31 @@ PRI scratchPairFree(sector) : bFree | clusterA, clusterB, cellA1, cellA2, cellB1
 
     clusterA := clusterOfSector(sector)
     clusterB := clusterOfSector(sector + 1)
+    scratchReadStatus := sd.SUCCESS
     cellA1 := fatCell(1, clusterA)
+    noteScratchRead(1, clusterA)
     cellA2 := fatCell(2, clusterA)
+    noteScratchRead(2, clusterA)
     cellB1 := fatCell(1, clusterB)
+    noteScratchRead(1, clusterB)
     cellB2 := fatCell(2, clusterB)
+    noteScratchRead(2, clusterB)
     bFree := cellA1 == 0 AND cellA2 == 0 AND cellB1 == 0 AND cellB2 == 0
     ifnot bFree
         utils.noteValues6(@"  scratch pair cells (-1 unread): cluster %u FAT1 %d FAT2 %d, cluster %u FAT1 %d FAT2 %d", clusterA, cellA1, cellA2, clusterB, cellB1, cellB2)
+
+PRI noteScratchRead(fatCopy, cluster)
+' After a fatCell() read made for scratchPairFree(): keep the first failed status in
+' scratchReadStatus and print the read that failed, its status and its FAT sector.
+'
+' @param fatCopy - The FAT copy fatCell() read
+' @param cluster - The cluster it read
+
+    if fatCellStatus == sd.SUCCESS
+        return
+    if scratchReadStatus == sd.SUCCESS
+        scratchReadStatus := fatCellStatus
+    utils.noteValues3(@"  the FAT read for the scratch pair failed: FAT%d sector %u returned status %d", fatCopy, (fatCopy == 1 ? geoFat1Sector : geoFat2Sector) + (cluster >> 7), fatCellStatus)
 
 PRI scratchPairStart() : start | lba, status, mbrStatus
 ' Choose the two scratch sectors through utils.scratchRegionRead() and check their clusters free
@@ -4353,6 +4496,8 @@ PRI scratchPairStart() : start | lba, status, mbrStatus
     if utils.scratchDataStart() <> geoDataSector
         return utils.SCRATCH_E_GEOMETRY
     ifnot scratchPairFree(start)
+        if scratchReadStatus <> sd.SUCCESS
+            return scratchReadStatus                    ' a FAT read failed: not a taken cluster
         return utils.SCRATCH_E_CLUSTER_IN_USE
 
 PRI cardAnswers(sector) : bAnswers
@@ -4800,6 +4945,11 @@ PRI stallTestCmd25Status(sector, premise, pSkip) : bCardLost | ctlWrite, ctlRead
     fillPair(@stallPattern, SEED_CMD25_STATUS_ARMED)                            ' a pair of its own, so a second block that landed shows on sector 1
     runsBefore := runsNow()
     stopsBefore := sd.getTestCmd12StopCount()
+    ' Two injections are stacked: setTestForceStreamerStall() is real on the wire (a legal block of
+    ' wrong data), and the forged status reply is a forgery of the card's answer to the driver's
+    ' CMD13, which the card never saw fail. A pass shows the driver's branch for a status check that
+    ' fails after a stalled block; it does not show what a card that really reported that status
+    ' leaves.
     sd.setTestForceStreamerStall()
     sd.debugForceCMD13Response(FORCED_CMD13_R1, FORCED_CMD13_STATUS, 1)
     startCt := getct()
@@ -5070,6 +5220,10 @@ PRI testRecoveryLadder(testSector, runState) : outcome | status, state, reached,
         skipGated(@ttlLadder, gate, gate == GATE_TAKEN_NOW)
         return gateResult(gate)
 
+    ' setTestForceCardUnknown() is an unfaithful forgery: the card was never disturbed, only the
+    ' driver's record of it is set to unknown. A pass shows the ladder's first rung and its proof
+    ' on a healthy card, and that the session's settings are given back; it does not show that the
+    ' ladder brings back a card that really lost its place.
     utils.startTest(@ttlLadder)
     utils.setCheckCountPerTest(13)
     sd.clearTestErrors()
@@ -5085,7 +5239,7 @@ PRI testRecoveryLadder(testSector, runState) : outcome | status, state, reached,
     state, reached, recovered, ms, runs, l2Seen, l5Block := sd.getCardRecovery()
     debug[utils.CH_DETAIL]("   ladder: reached ", udec_(reached), ", recovered ", udec_(recovered), ", ", udec_(ms), " ms, runs ", udec_(runs))
     utils.evaluateSubValue(runs, @"the ladder ran once", runsBefore + 1)
-    utils.evaluateSubValue(recovered, @"rung 1 brought the card back", 1)
+    utils.evaluateSubValue(recovered, @"rung 1's proof passed: the forced doubt about a healthy card ended at rung 1", 1)
     utils.evaluateSubValue(reached, @"no rung past the first was started", 1)
     utils.evaluateSubValue(state, @"the card's state is CS_READY again", sd.CS_READY)
     utils.evaluateSubBool(ms < sd.LADDER_BUDGET_MS, @"the run ended inside the ladder's budget", true)
@@ -5120,14 +5274,18 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
 '     other byte is recorded and the command is sent: the read succeeds and the state stays ready.
 '   - A data response the specification does not define (setTestForceDataResponse() with $0F):
 '     the unknown rejection. The write fails E_IO_ERROR (getWriteDiag() code 5), and because the
-'     call is unsuccessful while the card's state is in doubt, its state is unknown; the next call recovers it,
+'     call is unsuccessful while the card's state is in doubt, its state is unknown; the next call runs the ladder first,
 '     and a write and a read after that agree.
-'   - A write its own re-send rescued (setTestForceDataResponse() with $0B, then a status check
-'     before the re-send that reports three error bits at once, which cannot be true of a card):
-'     the doubt is raised, the write succeeds, and the card's state stays ready with no ladder.
+'   - A write whose first send is forged refused and whose re-send succeeds (setTestForceDataResponse()
+'     with $0B, then a status check before the re-send that reports three error bits at once, which
+'     cannot be true of a card): the doubt is raised, the write succeeds, and the card's state stays
+'     ready with no ladder.
 '   - A data response of write error ($0D, setTestForceDataResponse()): the caller gets
 '     E_WRITE_REJECTED, the very next command is not rejected, a normal write succeeds after it and
 '     the sector holds that write's block.
+' setTestForceDataResponse() is an unfaithful forgery in all three: the card really stored the
+' block that was sent. These tests show the driver's branch for each response and its bookkeeping
+' on a healthy card; they do not show what a card that really refused or misanswered a block leaves.
 ' The writes land on the scratch sector; the closing group writes its original content back.
 ' The group is six tests whatever the card does: the first, the fourth and the fifth are NOT RUN on
 ' a card whose status checks are off, each on its own, and the whole group is NOT RUN, with its tests counted, when
@@ -5204,6 +5362,10 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
     _, _, _, faultsBefore, _ := sd.getLastReplyFault()
 
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $96)
+    ' setTestForceDataResponse() is an unfaithful forgery: the card really accepted and stored the
+    ' block. A pass shows the driver's branch for an undefined response, the card state it leaves
+    ' and that the next write runs the ladder on a healthy card; it does not show recovery of a
+    ' card that really misanswered, and the read-back compares the next write's block only.
     sd.setTestForceDataResponse($0F)                                            ' the format's fixed bits right, its status undefined
     status := sd.writeSectorRaw(testSector, @writeBuffer)
     state, _, _, _, runs, _, _ := sd.getCardRecovery()
@@ -5225,7 +5387,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
     utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
     utils.evaluateSubValue(sd.readSectorRaw(testSector, @compareBuffer), @"a read after it succeeds", sd.SUCCESS)
     utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
-    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the recovered card was given", true)
+    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the next write was given", true)
     sd.clearTestErrors()
     utils.showSubTestResults()
 
@@ -5312,12 +5474,16 @@ PRI trafficRescuedWrite(testSector) : bCallFailed | status, state, runs, runsBef
     injectedBefore := sd.getTestErrorCount()
 
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5A)
-    sd.setTestForceDataResponse($0B)                                            ' the first attempt is refused
+    ' setTestForceDataResponse() is an unfaithful forgery: the card stored the first send, where a
+    ' real $0B discards it, so the re-send lands on a card that already holds the block. A pass shows
+    ' the driver's re-send, doubt and card-state bookkeeping; it does not show that a re-send
+    ' rescues a write the card really refused, and the read-back would match either way.
+    sd.setTestForceDataResponse($0B)                                            ' the first attempt's data response is forged $0B
     sd.debugForceCMD13Response($00, $07, 1)                                     ' the status check before the re-send reports three error bits at once: a reply that cannot be true
     status := sd.writeSectorRaw(testSector, @writeBuffer)
     state, _, _, _, runs, _, _ := sd.getCardRecovery()
     debug[utils.CH_DETAIL]("   rescued write: status ", sdec_(status), " state ", udec_(state), " retries ", udec_(sd.getWriteCRCRetryCount() - retriesBefore), " injected ", udec_(sd.getTestErrorCount() - injectedBefore))
-    utils.evaluateSubValue(status, @"the write whose first attempt was refused is rescued by its re-send: SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"the write whose first attempt got the forged $0B succeeds on its re-send: SUCCESS", sd.SUCCESS)
     utils.evaluateSubValue(sd.getWriteCRCRetryCount() - retriesBefore, @"one re-send was made", 1)
     utils.evaluateSubValue(sd.getTestErrorCount() - injectedBefore, @"both forgeries fired (the refusal and the status reply)", 2)
     cause, op, value, faults, _ := sd.getLastReplyFault()
@@ -5333,7 +5499,7 @@ PRI trafficRescuedWrite(testSector) : bCallFailed | status, state, runs, runsBef
     utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
     bCallFailed := status <> sd.SUCCESS
     utils.evaluateSubValue(status, @"a read after it succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the rescued write carried", true)
+    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the re-sent write carried", true)
     sd.clearTestErrors()
     utils.showSubTestResults()
 
@@ -5364,7 +5530,10 @@ PRI trafficFullDisk(testSector) : bCallFailed | status, state, runs, runsBefore,
     injectedBefore := sd.getTestErrorCount()
 
     sd.setTestMaxClusters(3)                                                    ' only the root's cluster lies below the cap: the next cluster cannot be taken
-    sd.setTestForceDataResponse($0B)                                            ' the flush of the cluster's last sector is refused first
+    ' setTestForceDataResponse() is an unfaithful forgery: the card stored the flushed sector, where
+    ' a real $0B discards it. A pass shows that the driver's doubt does not turn a filesystem error
+    ' into a card fault; it does not show the state a card that really refused the block leaves.
+    sd.setTestForceDataResponse($0B)                                            ' the flush of the cluster's last sector gets a forged $0B first
     sd.debugForceCMD13Response($00, $07, 1)                                     ' the status check before the re-send reports three error bits at once
     status := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
     state, _, _, _, runs, _, _ := sd.getCardRecovery()
@@ -5393,8 +5562,11 @@ PRI trafficFullDisk(testSector) : bCallFailed | status, state, runs, runsBefore,
 
 PRI trafficRejectedResponse(testSector) : bCallFailed | status, nextStatus, afterStatus, readBackStatus, idx
 ' The sixth traffic test's body: a write the card answers with the write-error data response ($0D)
-' is refused to the caller as E_WRITE_REJECTED, and the card is usable at once afterwards: the very
-' next command is not rejected, a normal write succeeds, and the sector holds that write's block.
+' is refused to the caller as E_WRITE_REJECTED, and the commands after it are not rejected: the very
+' next command succeeds, a normal write succeeds, and the sector holds that write's block.
+' setTestForceDataResponse() is an unfaithful forgery: the card really accepted and stored the
+' first block. A pass shows the driver's branch for a $0D and that its next commands run on a
+' healthy card; it does not show that a card which really failed the write is usable after it.
 ' The test is already started. The read buffer is filled with the complement of the pattern the
 ' card should hold before the read-back, so a read that fills nothing cannot match it.
 '
@@ -5518,11 +5690,15 @@ PRI extDirIsOurs() : bOurs | idx
 PRI fatCell(fatCopy, cluster) : value
 ' Read a cluster's cell from FAT1 or FAT2 on the card, past every driver cache.
 '
+' The read's status is left in fatCellStatus, so a caller can tell a cell that read -1 for the
+' read's failure from one that holds a value.
+'
 ' @param fatCopy - 1 for FAT1, 2 for FAT2
 ' @param cluster - Cluster number
 ' @returns value - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read
 
-  if sd.readSectorRaw((fatCopy == 1 ? geoFat1Sector : geoFat2Sector) + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+  fatCellStatus := sd.readSectorRaw((fatCopy == 1 ? geoFat1Sector : geoFat2Sector) + (cluster >> 7), @fatScratch)
+  if fatCellStatus <> sd.SUCCESS
     return -1
   value := long[@fatScratch + ((cluster & 127) << 2)] & SPEC_FAT_ENTRY_MASK
   utils.checkGuard(@fatScratch_guard, @"fatScratch guard")
@@ -5725,7 +5901,9 @@ PRI fatCopiesScan() : outside | sectorIdx, count, chunkIdx, longIdx, startMs, bD
 ' recorded anything counts them all. A sector that cannot be read is always counted: it cannot
 ' be shown to hold what the suite found, whatever the starting record allows, and the read
 ' failure is left in fatScanReadFailed (the setup ends the run on it, so the starting record holds
-' only sectors that were read). When more sectors differed at the start than were kept, one more
+' only sectors that were read). The scan stops at the first failed read, counts that chunk, prints
+' the status and the card sector, and leaves them in fatScanFailStatus and fatScanFailSector; the
+' sectors after the chunk are not read and not counted. When more sectors differed at the start than were kept, one more
 ' is counted: no sector beyond the kept ones is allowed, and the record is incomplete.
 '
 ' @returns outside - How many differing or unreadable sectors the starting record does not allow
@@ -5743,12 +5921,18 @@ PRI fatCopiesScan() : outside | sectorIdx, count, chunkIdx, longIdx, startMs, bD
   sectorIdx := 0
   repeat while sectorIdx < geoFatSectors
     count := (geoFatSectors - sectorIdx) <# FAT_CMP_SECTORS
-    if sd.readSectorsRaw(geoFat1Sector + sectorIdx, count, @fatCmpCopy1) <> sd.SUCCESS or sd.readSectorsRaw(geoFat2Sector + sectorIdx, count, @fatCmpCopy2) <> sd.SUCCESS
-      utils.noteValue(@"  [fat copies] a read failed at FAT sector offset %u: its sectors count as differing, and no starting difference excuses them", sectorIdx)
+    fatScanFailSector := geoFat1Sector + sectorIdx
+    fatScanFailStatus := sd.readSectorsRaw(fatScanFailSector, count, @fatCmpCopy1)
+    if fatScanFailStatus == sd.SUCCESS
+      fatScanFailSector := geoFat2Sector + sectorIdx
+      fatScanFailStatus := sd.readSectorsRaw(fatScanFailSector, count, @fatCmpCopy2)
+    if fatScanFailStatus <> sd.SUCCESS
+      utils.noteValues4(@"  [fat copies] the read of %d sectors from card sector %u failed with status %d (FAT sector offset %u): the scan stops here", count, fatScanFailSector, fatScanFailStatus, sectorIdx)
       fatScanReadFailed := TRUE
       repeat chunkIdx from 0 to count - 1
         noteFatDiff(sectorIdx + chunkIdx)
         outside++
+      quit
     else
       repeat chunkIdx from 0 to count - 1
         bDiffers := FALSE

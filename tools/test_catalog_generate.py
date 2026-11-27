@@ -1645,6 +1645,23 @@ class CheckStep(unittest.TestCase):
         out = self.check("3c", "00000F14", cog(["* Test #1: ok", "   -> FAIL", "* 1 Tests - Pass: 0, Fail: 1"]), run_exit=0)
         self.assertTrue(any(l.startswith("CANARY") for l in out), out)
 
+    def test_expect_mismatch_lines_are_failures_the_totals_count(self):
+        # the framework adds one failure to the Fail count per "EXPECT MISMATCH" line (checkExpectation()): no test failed,
+        # the totals line says Fail: 1, and that is neither "does not add up" nor a failed count the desk scan cannot place
+        text = ["* Test #1: ok", "   -> pass", "* Test #2: ok", "   -> pass",
+                "*  EXPECT MISMATCH: 2 test(s) opened, 3 declared", "* 2 Tests - Pass: 2, Fail: 1"]
+        out = self.check("3a", "00000F14", cog(text), run_exit=5)
+        self.assertFalse(any("does not add up" in l for l in out), out)
+        self.assertFalse(any("the totals line says" in l for l in out), out)
+        # a Fail count one above what the lines account for is still reported
+        out = self.check("3a", "00000F14", cog(text[:4] + ["* 2 Tests - Pass: 2, Fail: 2"]), run_exit=5)
+        self.assertTrue(any("the totals line says 2 test(s) failed" in l for l in out), out)
+        # a failed test plus an EXPECT MISMATCH line: Fail: 2 over 2 tests, Pass: 1
+        mixed = ["* Test #1: ok", "   -> pass", "* Test #2: bad", "   -> FAIL",
+                 "*  EXPECT MISMATCH: 1 sub-check(s) run in the fixed tests, 2 declared", "* 2 Tests - Pass: 1, Fail: 2"]
+        out = self.check("3a", "00000F14", cog(mixed), run_exit=5)
+        self.assertFalse(any("does not add up" in l or "the totals line says" in l for l in out), out)
+
     def test_check_step_needs_its_exit_status(self):
         rc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "check-step", "--psn", "00000F14",
                              "--step", "3b", "--log", self.write("e.log", cog(["* 1 Tests - Pass: 1, Fail: 0"]))],

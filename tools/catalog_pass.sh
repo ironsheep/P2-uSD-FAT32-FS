@@ -40,7 +40,14 @@
 #                        tools/, a seal opened at another commit). Touches no hardware
 #
 # THE STEPS (plan section 4) and what each reads from the card
-#   1   cold identify            read-only. The runner aborts here, before anything writes, unless the transcript is a
+# EXECUTION ORDER (the ids are names and field keys, not the order): 1, 2, 3b, 3d, 3e, 3f, 3g, 3h, 4, 5 (reformat),
+# 5b, 6b, then the suites whose hooks really disturb the card on the wire: 3c (multiblock: streamer stall), 3a
+# (crc_validation: forced write CRC), 6 (error_injection: short clock, streamer stall), and 7 last. A card those lose
+# costs only them and the closing identify; every reading step and ordinary writing step is already recorded.
+# steps.tsv lists the rows in execution order (a skipped step too). Every step keeps its pre-<id> write gate. Each of
+# 3c, 3a and 6 starts on the volume the steps before it left: step 5's reformat and 5b's restore leave one, a red or hung
+# step is reformatted before the next writing step, and 6b (which destroys the volume) is reformatted before 3c.
+#   1   cold identify           read-only. The runner aborts here, before anything writes, unless the transcript is a
 #                                complete identify (IDENTIFY-RESULT answers=1, run_test.sh exit 0, 'instrument ok', a STOP
 #                                line with status 0 and crc_on_after_stop=0, mid_match=1, every read status on the
 #                                ID-READ line 0 with vbr=skipped allowed, and no CID-READ line), the CID's bytes 9-12 (not
@@ -77,8 +84,8 @@
 #                                hs_declined or hs_failed); only when step 4 switched and verified, with step 5's
 #                                conditions (a bare build plus -D HIGH_SPEED: 320 MHz, the high-speed verdict's clock);
 #                                every row must be arm=hs_ok with an spi_hz above 25 MHz; reformatted after only as 3h is
-#   6   error_injection          writing
-#   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat
+#   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat (before 3c, the next writing step)
+#   6   error_injection          writing; runs after 3c and 3a, last of the writing steps
 #   7   closing identify         read-only
 #
 # THE WRITE GATE. Before EVERY step that writes -- each format attempt (a retry included), each suite (3a-3g, 6), each
@@ -954,7 +961,12 @@ fi
 load_expect_vars "$EXPECT"
 expect_refusals
 
-SUITE_LIST="3a:crc_validation:$T_CRC 3b:register:$T_REG 3c:multiblock:$T_MB 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT 3f:lifecycle:$T_LIFE 3g:speed:$T_SPEED"
+# The suites of step 3 in execution order, "<id>:<key>:<timeout>". SUITE_LIST runs after the format and before the
+# benchmark (3h). FAULT_LIST (3c, 3a) arms hooks that really disturb the card on the wire (a streamer stall, a forced
+# write CRC), so it runs after every reading and ordinary writing step, with step 6 (error_injection) after it and step 7
+# last: a card those suites lose costs only the steps after them. Ids, field names and log names do not move.
+SUITE_LIST="3b:register:$T_REG 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT 3f:lifecycle:$T_LIFE 3g:speed:$T_SPEED"
+FAULT_LIST="3c:multiblock:$T_MB 3a:crc_validation:$T_CRC"
 
 # plan_cmd <key> <timeout>: the run_test.sh command a step runs: a compile of the program with its -D set, or under
 # --manifest the download of its sealed row (named by the seal, when the manifest can be read).
@@ -1015,7 +1027,7 @@ print_plan() {
     fi
     if [ "$CENSUS_ONLY" -eq 1 ]; then
         echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz; a timeout is followed by a read-only identify, never by a reformat"
-        echo "    2, 3a-3h, 5, 5b, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
+        echo "    2, 3a-3h, 5, 5b, 6b, 6, 7 NOT RUN: --census-only (nothing is written to the card)"
         echo "DRY RUN: nothing was executed"
         return
     fi
@@ -1025,7 +1037,7 @@ print_plan() {
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
         echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate $(plan_cmd "$key" "$tmo")"
     done
-    echo "    3h  benchmark            $gate $(plan_cmd benchmark "$BENCH_TIMEOUT")   default speed (a bare build, 320 MHz); writes one saved-and-restored raw region and PERFTEST.BIN; every row arm=std"
+    echo "    3h  benchmark           $gate $(plan_cmd benchmark "$BENCH_TIMEOUT")   default speed (a bare build, 320 MHz); writes one saved-and-restored raw region and PERFTEST.BIN; every row arm=std"
     echo "    4   census               $(plan_cmd census "$CENSUS_TIMEOUT")   read-only; expected clock 320 MHz"
     if [ "$E_NOCMD6" = 1 ]; then
         echo "    5   SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
@@ -1034,12 +1046,17 @@ print_plan() {
         echo "    5   high-speed load arm  $gate $(plan_cmd hs_load "$HS_LOAD_TIMEOUT")   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
         echo "    5b  benchmark-hs         $gate $(plan_cmd benchmark_hs "$BENCH_TIMEOUT")   only if step 4 switched and verified; the benchmark's -D HIGH_SPEED arm (320 MHz); every row arm=hs_ok"
     fi
-    echo "    6   error_injection      $gate $(plan_cmd error_injection "$T_EI")$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
     if [ "$E_FAKE" = 1 ]; then
-        echo "    6b  capacity check       $gate $(plan_cmd capacity "$CAPACITY_TIMEOUT")   counterfeit; writes; a reformat ALWAYS follows, before step 7"
+        echo "    6b  capacity check       $gate $(plan_cmd capacity "$CAPACITY_TIMEOUT")   counterfeit; writes; a reformat ALWAYS follows, before the next writing step (3c)"
     else
         echo "    6b  SKIPPED: not a counterfeit"
     fi
+    echo "  the suites that fault the card run last, after every reading and ordinary writing step (order: 3c, 3a, 6, then 7):"
+    for s in $FAULT_LIST; do
+        id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
+        echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate $(plan_cmd "$key" "$tmo")"
+    done
+    echo "    6   error_injection      $gate $(plan_cmd error_injection "$T_EI")$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
     echo "    7   closing identify     $(plan_cmd identify "$IDENTIFY_TIMEOUT")        compared with step 1; recovery 'runs 0' expected"
     echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat ($(plan_cmd format "$REFORMAT_TIMEOUT")) before the next writing step;"
     echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits (behind a gate of its own if a read failed), else skip the rest; exit 1/2/6/64 or any other code -> the visit stops (exit $EX_INFRA)"
@@ -1228,7 +1245,7 @@ GATE_READ_FAILED=3       # card_gate.py --step1's exit for an identify whose rea
 GATE_LINE=""             # the card gate's line for the identify whole_answer last judged
 BLOCKED_WHY="the writes are blocked"     # what blocked them, the note of every writing step skipped for it
 WEDGED_WHY="the card stopped answering"  # why the remaining steps are skipped, the note of every step skipped for it
-INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
+INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
 GATED=0         # 1 only straight after an identify that passed the write gate: the next run_step clears it
 COLD_LOG=""; CENSUS_LOG=""; COLD_PSN=""
 BENCH_GREEN=" "   # the benchmark steps (3h, 5b) whose run exited 0 and which benchmark_judge passed: only their figures are recorded
@@ -2002,7 +2019,7 @@ post_step 1 0 0 0 0
 stop_if_infra
 step1_skips() {   # step1_skips <why>: every later step is recorded as not run
     local s
-    for s in 2 3a 3b 3c 3d 3e 3f 3g 3h 4 5 5b 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "$1"; done
+    for s in 2 3b 3d 3e 3f 3g 3h 4 5 5b 6b 3c 3a 6 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "$1"; done
 }
 cold_psn="$(fact_of psn "$STEP_FACTS")"
 # READ-FAILED at step 1: an identify that answers (run_test.sh exit 0, answers=1) but one of whose reads failed (an
@@ -2093,7 +2110,7 @@ if [ "$CENSUS_ONLY" -eq 1 ]; then
     census_clean=0; census_ended_clean && census_clean=1; census_why="$CENSUS_WHY"
     post_step 4 0 1 0 0              # a hang runs the read-only identify; recover_after_timeout writes nothing here
     stop_if_infra
-    for s in 2 3a 3b 3c 3d 3e 3f 3g 3h 5 5b 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
+    for s in 2 3b 3d 3e 3f 3g 3h 5 5b 6b 3c 3a 6 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
     if [ "$WEDGED" -eq 1 ]; then
         case "$WEDGED_WHY" in
             *READ-FAILED*) finish $EX_WEDGED "STOPPED: the census hung, and $WEDGED_WHY; nothing was written to the card" ;;
@@ -2120,7 +2137,8 @@ if [ "$FORMAT_OK" -ne 1 ]; then
     fi
 fi
 
-# --- step 3: the default-speed canary suites (3a-3e), lifecycle and speed (3f, 3g), the benchmark (3h) -------------------
+# --- step 3: the default-speed canary suites that do not fault the card (3b, 3d, 3e), lifecycle and speed (3f, 3g), the
+# benchmark (3h). 3c and 3a run after step 6b (below): their hooks disturb the card on the wire. ---------------------------
 # A red or hung suite or benchmark ends its step: it is recorded, the next writing step reformats, and the seating goes on.
 for s in $SUITE_LIST; do
     id="${s%%:*}"; rest="${s#*:}"; key="${rest%%:*}"; tmo="${rest#*:}"
@@ -2181,37 +2199,35 @@ else
     writing_step 5b benchmark-hs benchmark_hs "$BENCH_TIMEOUT" 0 || true
 fi
 
-# --- step 6: error_injection --------------------------------------------------------------
-writing_step 6 error_injection error_injection "$T_EI" 1 || true
-
 # --- step 6b: capacity check, counterfeits only -------------------------------------------
+# It runs before the faulting suites: it destroys the volume, and the reformat before the next writing step (3c) puts a
+# clean one back for the suites that follow.
 if [ "$E_FAKE" != 1 ]; then
     skip_step 6b capacity "not a counterfeit" 0
 elif writing_step 6b capacity capacity "$CAPACITY_TIMEOUT" 0; then
-    NEEDS_REFORMAT=1; REFORMAT_BEFORE_7=1   # destructive: a reformat always follows, before step 7
+    NEEDS_REFORMAT=1                # destructive: a reformat always follows, before the next writing step
 fi
+
+# --- the suites that fault the card, last: 3c (streamer stall), 3a (forced write CRC), 6 (short clock, streamer stall) ---
+# A card these lose costs only the steps after them. Each keeps its write gate and its reformat after a red or a hang.
+for s in $FAULT_LIST; do
+    id="${s%%:*}"; rest="${s#*:}"; key="${rest%%:*}"; tmo="${rest#*:}"
+    writing_step "$id" "$key" "$key" "$tmo" 1 || true
+done
+# --- step 6: error_injection --------------------------------------------------------------
+writing_step 6 error_injection error_injection "$T_EI" 1 || true
 
 # --- step 7: closing identify -------------------------------------------------------------
 if [ "$WEDGED" -eq 1 ]; then
     skip_step 7 identify-closing "$WEDGED_WHY" 0
 else
-    if [ "$REFORMAT_BEFORE_7" -eq 1 ] && [ "$WRITES_BLOCKED" -eq 0 ]; then
-        REFORMAT_N=$((REFORMAT_N + 1))
-        say "  reformatting before the closing identify (the capacity check is destructive)"
-        do_format "rf$REFORMAT_N" reformat-before-closing
-        stop_if_infra
-    fi
-    if [ "$WEDGED" -eq 1 ]; then
-        skip_step 7 identify-closing "$WEDGED_WHY" 0
-    else
-        run_step 7 identify-closing identify "$IDENTIFY_TIMEOUT"
-        post_step 7 0 0 0 0
-        stop_if_infra
-        # an unanswered closing identify is a card that stopped answering, not a clean end
-        if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ]; then
-            WEDGED=1
-            record_canary 7 "the closing identify did not answer: the card is wedged; the next swap is its power cycle"
-        fi
+    run_step 7 identify-closing identify "$IDENTIFY_TIMEOUT"
+    post_step 7 0 0 0 0
+    stop_if_infra
+    # an unanswered closing identify is a card that stopped answering, not a clean end
+    if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ]; then
+        WEDGED=1
+        record_canary 7 "the closing identify did not answer: the card is wedged; the next swap is its power cycle"
     fi
 fi
 
