@@ -26,6 +26,26 @@
 ''
 ''   Author..... Iron Sheep Productions, LLC
 ''
+'' THE LIMIT THIS SWEEP RUNS UNDER. It steps the write pad across whole SCK periods, so some of
+'' its writes break the card's setup and hold on purpose: that is how the host's own write timing
+'' edge is measured. The code holds five bounds, and ends the sweep when one does not hold.
+''   1. Diagnostic only: this is a stand-alone program, never part of a regression run.
+''   2. SCK at or under the ceiling: 25 MHz, or 50 MHz inside verified high-speed mode (TX_HS,
+''      where the card negotiated and hp is checked). Before every pad's writes the landed
+''      half-period is read back from the driver (sckUnderCeiling()); a pad above the ceiling is
+''      refused with a SWEEP STOP line.
+''   3. Writes go to the scratch sectors only, and only on a daily card: the card's PSN must be
+''      $0001_B9D5 (the 8 GB card) or $0000_0F14 (the violet card), or a SWEEP REFUSED line names
+''      the PSN and nothing is written. The scratch sectors are SECTOR_A and SECTOR_B; onePoint()
+''      refuses any other sector, and the health check writes SECTOR_A.
+''   4. After each failing pad (either pattern not CORRECT) the safe pad is restored (the driver's
+''      pad rule on, the shipped pad, the shipped write order), a known pattern is written to
+''      SECTOR_A at the sweep's own in-spec SCK and read back (healthCheck()). A pass lets the sweep
+''      go on; a fail prints a SWEEP STOP line naming the pad and ends the sweep, with no verdict.
+''   5. What the sweep reports after a failing-pad write is a host-timing result, never a finding
+''      about the card: the sweep prints a HOST-TIMING line before the walk, and the shape report
+''      is headed as a host-timing result.
+''
 '' =================================================================================================
 
 CON
@@ -94,6 +114,12 @@ CON
     SECTOR_A = 100_000
     SECTOR_B = 100_001
 
+    ' The limit: the only cards the sweep writes to, and the SCK ceiling it holds
+    PSN_DAILY_8GB     = $0001_B9D5                ' the 8 GB daily card
+    PSN_DAILY_VIOLET  = $0000_0F14                ' the violet daily card
+    SCK_CEILING_HZ    = 25_000_000                ' default speed
+    SCK_CEILING_HS_HZ = 50_000_000                ' inside verified high-speed mode
+
     ' Pad sweep: extended to two full bit periods. The pad->phase map is a sawtooth
     ' with period hp (SCK starts on base-period boundaries; streamer start moves
     ' continuously), so only hp distinct phases exist; the extended range tests the
@@ -129,8 +155,9 @@ VAR
     LONG    verdictA[PAD_MAX + 1]
     LONG    verdictB[PAD_MAX + 1]
     LONG    failPad[PAD_MAX + 2]
+    LONG    sweepStopped                        ' a SWEEP STOP ended the walk
 
-PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx, bMayWrite
+PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx, bMayWrite, psn
 
     debug(" ")
     debug("============================================================")
@@ -154,7 +181,9 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     ' The same read is the WRITE GATE: a CID that was not read, or that names a card that must
     ' never be written, ends the run before any sector is written.
     bMayWrite := FALSE
+    psn := 0
     if sd.readCIDRaw(@cid_buf) == 0
+        psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
         bMayWrite := NOT cards.neverFormat(@cid_buf)
         buildCidStrings(@cid_buf)
         debug("  >>> SERIAL PSN=", uhex_long_((cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]), ...
@@ -164,6 +193,13 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
         waitms(500)
         debug("END_SESSION")
         return
+    if psn <> PSN_DAILY_8GB AND psn <> PSN_DAILY_VIOLET
+        debug("  SWEEP REFUSED: PSN=", uhex_long_(psn), " is not a daily card (the 8 GB $0001_B9D5 or the violet $0000_0F14); nothing was written")
+        waitms(500)
+        debug("END_SESSION")
+        return
+    debug("  HOST-TIMING: the pad walk breaks the card's setup and hold on purpose; what it reports is a host-timing result, never a finding about the card")
+    debug("  scratch sectors: ", udec_(SECTOR_A), " and ", udec_(SECTOR_B), " only")
 
 #ifdef TX_HS
     ' ---- hp=4 ARM, INSIDE VERIFIED HIGH-SPEED MODE ---------------------------------------
@@ -282,11 +318,31 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     ' calls, never inside a burst. A pad completes all four operations in 17-33 ms,
     ' and four short lines at 2 Mbaud add well under a millisecond -- but the reason they are
     ' safe is their POSITION, not their cost.
+    sweepStopped := false
     repeat pad from PAD_MIN to PAD_MAX
+        ifnot sckUnderCeiling()
+            debug("  SWEEP STOP: pad=", udec_(pad), " hp=", udec_(sd.debugGetCurrentHp()), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling of ", udec_(ceilingHz()), " Hz; no write is made")
+            sweepStopped := true
+            quit
         sd.debugSetTxAlignDelay(pad)
         verdictA[pad] := onePoint(SECTOR_A, 0, pad, @patAName)
         verdictB[pad] := onePoint(SECTOR_B, 1, pad, @patBName)
         debug("* pad=", udec_(pad), ": A=", zstr_(verdictName(verdictA[pad])), "  B=", zstr_(verdictName(verdictB[pad])))
+        if sweepStopped
+            quit
+        if verdictA[pad] <> V_CORRECT or verdictB[pad] <> V_CORRECT
+            ifnot healthCheck(pad, prodPad)
+                sweepStopped := true
+                quit
+
+    if sweepStopped
+        ' No shape or band is reported from a part-walked sweep: the pads after the stop hold no verdict
+        debug("* HOST-TIMING: the sweep ended early at the SWEEP STOP above; no shape is reported")
+        debug(" ")
+        waitms(500)
+        sd.debugSetTxPadRuleEnabled(true)                                       ' hygiene: leave the driver in its shipped state
+        debug("END_SESSION")
+        return
 
     ' ==================================================================================
     ' TOOTH DETECTION FIRST -- because the band finder answers the WRONG QUESTION here.
@@ -311,7 +367,7 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
             nFail++
 
     debug(" ")
-    debug("* ---------------- SHAPE OF THE RESULT ----------------")
+    debug("* ---------------- SHAPE OF THE RESULT (a host-timing result) ----------------")
     ' *** AN ALL-PASS MEANS TWO OPPOSITE THINGS AND THE BUILD KNOWS WHICH. ***
     '
     ' Running this file twice on one card at one rung, minutes apart: Rule OFF finds SIX
@@ -355,9 +411,9 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
         debug("* >>> ALL ", udec_(nFail), " PADS FAIL -- NO BAND EXISTS ON THIS RUNG.")
         debug("*    No safe centre is offered and the production pad is NOT assessed:")
         debug("*    with zero passing pads there is no phase relationship to centre on.")
-        debug("*    A total failure is a statement about the RUNG or the CARD, not about")
-        debug("*    phase -- check the requested clock against the card's declared TRAN_SPEED")
-        debug("*    before reading any phase meaning into it.")
+        debug("*    A total failure is a statement about the RUNG's clock, not about phase,")
+        debug("*    and a host-timing result: check the requested clock against the card's")
+        debug("*    declared TRAN_SPEED before reading any phase meaning into it.")
     elseif nFail == 1
         debug("* ONE failing pad (", udec_(failPad[0]), ") -- not enough to establish periodicity.")
     else
@@ -536,11 +592,64 @@ PRI buildCidStrings(p_cid) | idx
     BYTE[@cidPnm][5] := 0
 
 
+PRI ceilingHz() : hz
+' The SCK ceiling in force: 25 MHz, or 50 MHz inside verified high-speed mode.
+
+    hz := sd.isHighSpeedActive() ? SCK_CEILING_HS_HZ : SCK_CEILING_HZ
+
+
+PRI sckUnderCeiling() : bOk | hp
+' The landed half-period, as the driver holds it, against the ceiling. The SCK is clkfreq / (2 hp),
+' so the check rounds the rate up: a rate that passes here is at or under the ceiling.
+
+    hp := sd.debugGetCurrentHp() #> 1
+    bOk := (clkfreq + 2 * hp - 1) / (2 * hp) <= ceilingHz()
+
+
+PRI isScratchSector(sector) : bScratch
+' The only sectors this sweep writes.
+
+    bScratch := sector == SECTOR_A OR sector == SECTOR_B
+
+
+PRI healthCheck(padNum, shippedPad) : bOk
+' After a failing pad: the safe pad is restored (the driver's pad rule on, the shipped pad, the
+' shipped write order), pattern A is written to SECTOR_A at the sweep's own SCK and read back. A
+' pass answers TRUE and puts the sweep's own settings back. A fail prints a SWEEP STOP line naming
+' the pad.
+'
+' @param padNum - The pad whose point failed
+' @param shippedPad - The write pad as the driver shipped it, captured before the sweep
+' @returns bOk - TRUE when the pattern was stored and read back intact
+
+    sd.debugSetTxPadRuleEnabled(true)
+#ifdef TX_WYPIN_EARLY
+    sd.debugSetTxWypinEarly(false)
+#endif
+    sd.debugSetTxAlignDelay(shippedPad)
+    bOk := onePoint(SECTOR_A, 0, padNum, @patAName) == V_CORRECT
+    if bOk
+        debug("* HOST-TIMING: safe pad ", udec_(shippedPad), " stored and read back a known block after pad ", udec_(padNum), " -- the sweep goes on")
+    else
+        debug("  SWEEP STOP: after pad ", udec_(padNum), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- the sweep ends here")
+#ifndef RULE_ON
+    sd.debugSetTxPadRuleEnabled(false)                                          ' the walk goes on with the rule off
+#endif
+#ifdef TX_WYPIN_EARLY
+    sd.debugSetTxWypinEarly(true)
+#endif
+
+
 PRI onePoint(sector, patSel, padNum, p_patName) : verdict | idx, status, corr, prev, nxt, late, early, nCorr, nLate, nEarly
 ' Write the selected pattern to sector, read it back, classify.
 '
 ' padNum and p_patName are carried ONLY so the read marker can name where a stall sits. They
 ' take no part in the measurement and nothing branches on them.
+
+    ifnot isScratchSector(sector)
+        debug("  SWEEP STOP: sector ", udec_(sector), " is not a scratch sector -- no write is made")
+        sweepStopped := true
+        return V_WRFAIL
 
     repeat idx from 0 to 511
         tx_buf[idx] := patByte(patSel, idx)

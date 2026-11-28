@@ -13,6 +13,25 @@
 ''
 '' =================================================================================================
 ''
+'' THE LIMIT THIS SWEEP RUNS UNDER. It steps the write pad across whole SCK periods, so some of its
+'' writes break the card's setup and hold on purpose: that is how the host's own write timing edge is
+'' measured. The code holds five bounds, and ends the sweep when one does not hold.
+''   1. Diagnostic only: it is a stand-alone program, never part of a regression run.
+''   2. SCK at or under the ceiling: 25 MHz, or 50 MHz inside verified high-speed mode. Before a
+''      rung's first write the landed half-period is read back from the driver (sckUnderCeiling()),
+''      and a rung above the ceiling is refused with a PADMAP-STOP line.
+''   3. Writes go to the scratch sectors only, and only on a daily card: the card's PSN must be
+''      $0001_B9D5 (the 8 GB card) or $0000_0F14 (the violet card), or a PADMAP-REFUSED line names
+''      the PSN and nothing is written. The writes go to the work sectors of the scratch region
+''      (see WHERE IT WRITES), and each rung checks that every work sector lies inside it.
+''   4. After each pad at which a block was lost, refused or not read, the safe pad is restored (the
+''      driver's pad rule on, the shipped pad), a known pattern is written to a work sector at the
+''      rung's own in-spec SCK and read back by the byte path (healthCheck()). A pass lets the sweep
+''      go on; a fail prints a PADMAP-STOP line naming the pad and ends the sweep.
+''   5. What the sweep reports after a failing-pad write is a host-timing result, never a finding
+''      about the card: the PADMAP-LIMIT line says so, and the lines that follow a failing pad are
+''      labelled HOST-TIMING.
+''
 '' WHAT IT MEASURES. The driver writes a sector with the streamer, started a WAITX pad after the
 '' SCK counter starts. Which pads store a sector intact depends on the half-period (hp), and the
 '' driver chooses the pad from a rule fitted to the rungs measured so far (effectiveTxAlignDelay()).
@@ -73,8 +92,9 @@
 ''
 '' REFUSALS. It writes nothing, prints a PADMAP-REFUSED line and no verdict, on a card that must
 '' never be formatted, a card that sends a dummy data CRC, a card that does not check write CRC,
-'' a card that did not initialise or whose CID could not be read, and a card with no free scratch
-'' region. The card judge needs a card that checks write CRC.
+'' a card that did not initialise or whose CID could not be read, a card that is not a daily card
+'' (the refusal names its PSN), and a card with no free scratch region. The card judge needs a card
+'' that checks write CRC.
 ''
 '' WHERE IT WRITES. Ten sectors from utils.scratchRegion(): a guard sector, eight work sectors and a
 '' guard sector, in clusters FAT1 says are free; nothing is written until they read free. A point
@@ -95,6 +115,11 @@
 ''   CARD: mid=$xx pnm=<name> psn=$xxxxxxxx
 ''   SHIPPED: tx_pad=<n> tx_pad_effective=<n> align_delay=<n> crc_checking=<0|1>
 ''   REGION: lba=<n> sectors=<n> (guard, eight work sectors, guard)
+''   PADMAP-LIMIT: ...                the limit the sweep runs under; its results are host-timing results
+''   PADMAP-HEALTH: pad hp mode ok    the safe-pad write and read-back after a failing pad passed
+''   PADMAP-STOP: ...                 the sweep was ended: a rung over the SCK ceiling, a work sector
+''                                    outside the scratch region, or a failed health check
+''   HOST-TIMING: ...                 a result about the host's write timing, from failing-pad writes
 ''   PADMAP-REFUSED: <reason> -- nothing is mapped and no verdict is printed
 ''   PADMAP-KA-A: ...                 each desk vector and its class
 ''   PADMAP: clk hp mode pass pad site j2 j1 retries        one line per block per pass
@@ -106,7 +131,8 @@
 ''   PADMAP-CONFIRM: clk hp mode bad
 ''   PADMAP-HS: ...                   the negotiation, and whether a high-speed claim is made
 ''   PADMAP-IDENTITY: <where>: expected hp mode hz, found hp hs hz     the rung moved: BROKEN
-''   FINDING: ...                     a result about the driver's rule, not the instrument
+''   FINDING: ...                     the configured pad is not the documented one
+''                                    (the results of the sweep are HOST-TIMING lines, above)
 ''   PADMAP-SUMMARY: rungs points unjudged findings broken
 ''   instrument ok | instrument BROKEN: <reason> (<n> reason(s)), then BROKEN-REASON lines
 ''   PADMAP-TRUNCATED: ...            only when a machine line was cut at the line buffer's end
@@ -192,6 +218,12 @@ CON
     RX_OFF_COUNT    = RX_OFF_MAX - RX_OFF_MIN + 1
     RX_EDGE_HP_LIMIT = 12                       ' above this the clamp cannot reach both band edges
     ROT_MIN_DIFF    = 400                       ' bytes a one-bit rotation must change
+
+    ' The limit: the only cards the sweep writes to, and the SCK ceiling it holds
+    PSN_DAILY_8GB   = $0001_B9D5                ' the 8 GB daily card
+    PSN_DAILY_VIOLET = $0000_0F14               ' the violet daily card
+    SCK_CEILING_HZ  = 25_000_000                ' default speed
+    SCK_CEILING_HS_HZ = 50_000_000              ' inside verified high-speed mode
 
     SAFE_MARGIN     = 2                         ' the rule's own threshold, in pads
     SHIFT_MIN_BYTES = 500                       ' of the 510 interior bytes, for a shift or a smear class
@@ -316,6 +348,8 @@ DAT
     brokenWhy       LONG    0[BROKEN_MAX]
     brokenCount     LONG    0
     refused         LONG    0
+    sweepEnded      LONG    0                               ' a PADMAP-STOP ended the sweep
+    pointFailed     LONG    0                               ' the last point lost, refused or could not read a block
     findings        LONG    0
     truncSeen       LONG    0
     nPads           LONG    0
@@ -371,7 +405,7 @@ PUB go()
     debug(" ")
     debug("END_SESSION")
 
-PRI runSession() | status, warn, caps
+PRI runSession() | status, warn, caps, psn
 ' Steps 1 to 10 of the session: initialise, refuse what cannot be mapped, choose the region, the
 ' known answer and every rung, then put the driver back as it ships and stop it.
 
@@ -386,12 +420,15 @@ PRI runSession() | status, warn, caps
         sd.stop()
         return
     buildPnm()
-    emit3(@"CARD: mid=$%.2x pnm=%s psn=$%.8x", cidBuf[0], @cidPnm, (cidBuf[9] << 24) | (cidBuf[10] << 16) | (cidBuf[11] << 8) | cidBuf[12])
+    psn := (cidBuf[9] << 24) | (cidBuf[10] << 16) | (cidBuf[11] << 8) | cidBuf[12]
+    emit3(@"CARD: mid=$%.2x pnm=%s psn=$%.8x", cidBuf[0], @cidPnm, psn)
 
     warn := sd.cardWarnings()
     caps := sd.cardCapabilities()
     if cards.neverFormat(@cidBuf)
         refuse0(@"a never-format card, a near miss of one, or a CID that fails its CRC-7: nothing is written to it")
+    elseif psn <> PSN_DAILY_8GB AND psn <> PSN_DAILY_VIOLET
+        refuse1(@"the card's PSN $%.8x is not a daily card (the 8 GB $0001_B9D5 or the violet $0000_0F14): the sweep writes only to a daily card", psn)
     elseif warn & sd.CW_NO_DATA_CRC
         refuse0(@"the card sends a dummy data CRC, so the byte-path judge has no CRC")
     elseif (caps & sd.CC_CRC_SUPPORTED) == 0 OR (warn & sd.CW_NO_CMD_CRC) <> 0
@@ -406,6 +443,7 @@ PRI runSession() | status, warn, caps
     if prodPad <> TX_PAD_SHIPPED
         finding2(@"FINDING: the configured write pad is %d, and the driver documents %d", prodPad, TX_PAD_SHIPPED)
 
+    emit0(@"PADMAP-LIMIT: the pad walk breaks the card's setup and hold on purpose, on a daily card, at or under the SCK ceiling, in the scratch region only; what it reports is a host-timing result, never a finding about the card")
     ifnot setupRegion()
         sd.stop()
         return
@@ -417,7 +455,6 @@ PRI runSession() | status, warn, caps
         runRungs()
     else
         emit0(@"PADMAP: no rung is mapped: the instrument is already BROKEN")
-
     checkGuards()
     restoreShipped()
     sd.stop()
@@ -463,26 +500,31 @@ PRI runRungs() | hp
 
     mapRung(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, false)
     hp := utils.RT_DEFAULT_HP + 1
-    repeat while hp <= FULL_LADDER_TOP AND brokenCount == 0
+    repeat while hp <= FULL_LADDER_TOP AND mayGoOn()
         ladderRung(hp, false)
         hp++
-    if brokenCount == 0
+    if mayGoOn()
         ladderRung(LADDER_EXTRA_1, false)
-    if brokenCount == 0
+    if mayGoOn()
         ladderRung(LADDER_EXTRA_2, false)
-    if brokenCount == 0
+    if mayGoOn()
         ladderRung(WINDOW_HP_1, true)
-    if brokenCount == 0
+    if mayGoOn()
         ladderRung(WINDOW_HP_2, true)
-    if brokenCount == 0
+    if mayGoOn()
         ladderRung(initHp(), true)
 
     sd.setSPISpeed(DEFAULT_REQUEST_HZ)
     if checkIdentity(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, @"the default rung after the ladder")
-        if brokenCount == 0
+        if mayGoOn()
             hsShape()
     sd.setSPISpeed(DEFAULT_REQUEST_HZ)                                          ' leaves high speed
     checkIdentity(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, @"the default rung after high speed")
+
+PRI mayGoOn() : bGo
+' The sweep goes on while the instrument is sound and no PADMAP-STOP has ended it.
+
+    bGo := brokenCount == 0 AND NOT sweepEnded
 
 PRI ladderRung(hp, bWindowed) | expHz
 ' Set one ladder rung with the request the driver's own ceiling probe makes, ceil(clkfreq / 2 hp),
@@ -515,6 +557,8 @@ PRI hsShape() | bHs, err
 PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, bSiteSame, bConfirm, args[17]
 ' The TX map of one rung, its shape and margin, the RX sweep and the production confirmation.
 
+    ifnot rungMayWrite(hp, mode)
+        return
     buildPads(hp, bWindowed)
     rungUnjudged := 0
     rungRxObs := 0
@@ -526,9 +570,15 @@ PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, 
         ifnot onePoint(hp, mode, expHz, idx)
             bAborted := true
             quit
+        if pointFailed
+            ifnot healthCheck(hp, mode, padList[idx])
+                quit
+            sd.debugSetTxPadRuleEnabled(false)                                  ' the walk goes on with the rule off
     sd.debugSetTxAlignDelay(prodPad)
     sd.debugSetTxPadRuleEnabled(true)
     sd.setCommandCRCChecking(crcDefault)
+    if sweepEnded
+        return
     if bAborted
         emit3(@"PADMAP-RUNG: clk=%d hp=%d mode=%s aborted: the rung's identity moved", clkfreq, hp, modeText(mode))
         return
@@ -569,15 +619,15 @@ PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, 
         emit6(@"PADMAP-BAND: hp=%d mode=%s band=%d..%d lo_edge=%s hi_edge=%s", hp, modeText(mode), shBandLo, shBandHi, edgeText(shLoLimit), edgeText(shHiLimit))
 
     if padEff <> expectedPadEff(hp)
-        finding3(@"FINDING: at hp %d the rule chooses pad %d where the hand table says %d", hp, padEff, expectedPadEff(hp))
+        finding3(@"HOST-TIMING: at hp %d the rule chooses pad %d where the hand table says %d", hp, padEff, expectedPadEff(hp))
     ifnot bSiteSame
-        finding2(@"FINDING: at hp %d (%s) the CMD25 burst site loses at other pads than the CMD24 site", hp, modeText(mode))
+        finding2(@"HOST-TIMING: at hp %d (%s) the CMD25 burst site loses at other pads than the CMD24 site", hp, modeText(mode))
     ifnot bConfirm
-        finding2(@"FINDING: at hp %d (%s) a production write did not store its block intact", hp, modeText(mode))
+        finding2(@"HOST-TIMING: at hp %d (%s) a production write did not store its block intact", hp, modeText(mode))
     if rungMarginal > 0
-        finding3(@"FINDING: at hp %d (%s) %d block(s) the card accepted only after a re-send: those pads are MARGINAL", hp, modeText(mode), rungMarginal)
+        finding3(@"HOST-TIMING: at hp %d (%s) %d block(s) were accepted only after a re-send: those pads are MARGINAL", hp, modeText(mode), rungMarginal)
     if rungUnjudged == 0 AND margin >= 0 AND margin < SAFE_MARGIN
-        finding3(@"FINDING: at hp %d (%s) the production pad's margin is %d", hp, modeText(mode), margin)
+        finding3(@"HOST-TIMING: at hp %d (%s) the production pad's margin is %d", hp, modeText(mode), margin)
 
 PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetry0, dresp24, dresp25, bJudged, bPointUnjudged, pBlk, pExpect, bMediaOk, bNeedsOff, status
 ' One point: the OFF pass and the ON pass at the pad padList[idx], both judges, their agreement, and
@@ -684,6 +734,12 @@ PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetr
     if bPointUnjudged
         rungUnjudged++
         totalUnjudged++
+
+    ' A failing pad: a block lost, refused, sent only a second time or not read back
+    pointFailed := false
+    repeat blk from 0 to POINT_BLOCKS - 1
+        if j2Code[blk] <> J2_CORRECT OR j1Code[blk] <> J1_ACC
+            pointFailed := true
 
     bStay := checkIdentity(hp, mode, expHz, @"after a point")
 
@@ -1030,6 +1086,62 @@ PRI addPad(pad)
     if nPads < PAD_SLOTS
         padList[nPads] := pad
         nPads++
+
+PRI ceilingHz() : hz
+' The SCK ceiling in force: 25 MHz, or 50 MHz inside verified high-speed mode.
+
+    hz := sd.isHighSpeedActive() ? SCK_CEILING_HS_HZ : SCK_CEILING_HZ
+
+PRI sckUnderCeiling() : bOk | hp
+' The landed half-period, as the driver holds it, against the ceiling. The SCK is clkfreq / (2 hp),
+' so the check rounds the rate up: a rate that passes here is at or under the ceiling.
+
+    hp := sd.debugGetCurrentHp() #> 1
+    bOk := (clkfreq + 2 * hp - 1) / (2 * hp) <= ceilingHz()
+
+PRI workInScratch(lba, count) : bIn
+' TRUE when the count sectors from lba all lie among the region's work sectors, between its guards.
+
+    bIn := lba > regionLba AND lba + count - 1 < regionLba + REGION_SECTORS - 1
+
+PRI rungMayWrite(hp, mode) : bOk
+' Before a rung's first write: the landed SCK at or under the ceiling, and every work sector inside
+' the scratch region. Otherwise nothing is written and the sweep ends.
+
+    bOk := false
+    if NOT sckUnderCeiling()
+        emit4(@"PADMAP-STOP: hp=%d mode=%s: the landed SCK is %d Hz, above the ceiling of %d Hz; no write is made and the sweep ends", hp, modeText(mode), sd.getSPIFrequency(), ceilingHz())
+    elseif NOT workInScratch(workLba(0), CONFIRM_BLOCKS)
+        emit2(@"PADMAP-STOP: hp=%d mode=%s: a work sector lies outside the scratch region; no write is made and the sweep ends", hp, modeText(mode))
+    else
+        bOk := true
+    if NOT bOk
+        sweepEnded := true
+
+PRI healthCheck(hp, mode, pad) : bOk | status
+' After a failing pad: the safe pad is restored (the driver's pad rule on, the shipped pad), a
+' known block is written to the first work sector at the rung's own SCK and read back by the byte
+' path. A pass answers TRUE. A fail ends the sweep with a PADMAP-STOP line naming the pad.
+'
+' @param hp - The rung's half-period
+' @param mode - The rung's mode
+' @param pad - The pad whose point failed
+' @returns bOk - TRUE when the block was stored and read back intact
+
+    restoreShipped()
+    bOk := false
+    passSeq++
+    utils.fillBufferWithSeededPattern(@wrBuf, SECTOR_BYTES, seedOf(0))
+    if workInScratch(workLba(0), 1) AND sckUnderCeiling()
+        status := sd.writeSectorRaw(workLba(0), @wrBuf)
+        if status == sd.SUCCESS
+            bOk := oracleRead(workLba(0), @readBuf) AND utils.bytesEqual(@readBuf, @wrBuf, SECTOR_BYTES)
+    readPrev()                                                                  ' the work sectors hold what they hold now
+    if bOk
+        emit3(@"PADMAP-HEALTH: pad=%d hp=%d mode=%s the safe pad stored a known block and read it back; the sweep goes on", pad, hp, modeText(mode))
+    else
+        sweepEnded := true
+        emit3(@"PADMAP-STOP: pad=%d hp=%d mode=%s the safe pad did not store a known block and read it back after this pad; the sweep ends here", pad, hp, modeText(mode))
 
 PRI checkIdentity(hp, mode, hz, pWhere) : bOk | gotHp, gotHs, gotHz
 ' The rung's identity: half-period, mode and SPI frequency, each against its hand value.

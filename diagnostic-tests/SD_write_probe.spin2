@@ -41,6 +41,27 @@
 '' DESTRUCTIVE: writes scratch sectors at WRITE_SECTOR_BASE and above. Do not run
 '' against a card whose contents matter.
 ''
+'' THE LIMIT THE PAD SWEEPS RUN UNDER. The pad grid (runGrid()) and the HS_PAD_SWEEP arm step the
+'' write pad across whole SCK periods, so some of their writes break the card's setup and hold on
+'' purpose: that is how the host's own write timing edge is measured. The code holds five bounds,
+'' and ends the sweep when one does not hold.
+''   1. Diagnostic only: this is a stand-alone program, never part of a regression run.
+''   2. SCK at or under the ceiling: 25 MHz, or 50 MHz inside verified high-speed mode. Before every
+''      sweep write the landed half-period is read back from the driver (sckUnderCeiling()); a
+''      write above the ceiling is refused with a SWEEP STOP line.
+''   3. Writes go to the scratch sectors only, and only on a daily card: the card's PSN must be
+''      $0001_B9D5 (the 8 GB card) or $0000_0F14 (the violet card), or a SWEEP REFUSED line names
+''      the PSN and no sweep write is made. The scratch region is the SCRATCH_SECTORS sectors from
+''      WRITE_SECTOR_BASE; the last of them is the health sector, and every sweep write is checked
+''      to lie in the region before it is made (scratchBounded()).
+''   4. After each failing pad (a write error, a read-back error or a data mismatch) the safe pad is
+''      restored (the driver's pad rule on, TX_PAD_DEFAULT), a known pattern is written to the
+''      health sector at an in-spec rate and read back (healthCheck()). A pass lets the sweep go on;
+''      a fail prints a SWEEP STOP line naming the pad and ends the sweep.
+''   5. What a sweep reports after a failing-pad write is a host-timing result, never a finding
+''      about the card: the sweep prints a HOST-TIMING line before it starts, and the lines a sweep
+''      prints after a failing pad make no claim about the card.
+''
 '' =================================================================================================
 
 CON
@@ -74,7 +95,16 @@ CON
      READBACK_HP      = 14                       ' 11.43 MHz at 320 MHz sysclk -- deep inside every measured read band
 
      WRITE_SECTOR_BASE = 200_100                 ' Scratch area (freq-sweep convention)
+     SCRATCH_SECTORS  = 512                      ' The scratch region: WRITE_SECTOR_BASE .. + 511
+     HEALTH_SECTOR    = WRITE_SECTOR_BASE + SCRATCH_SECTORS - 1  ' The last scratch sector: the health check's
      CMD25_COUNT      = 2                        ' Sectors per multi-block write cell
+
+     ' The limit the sweeps run under: the only cards they write to, and the SCK ceiling
+     PSN_DAILY_8GB    = $0001_B9D5               ' the 8 GB daily card
+     PSN_DAILY_VIOLET = $0000_0F14               ' the violet daily card
+     SCK_CEILING_HZ   = 25_000_000               ' default speed
+     SCK_CEILING_HS_HZ = 50_000_000              ' inside verified high-speed mode
+     HEALTH_SEED      = 211                      ' Pattern step of the health check's known block
 
      ' Cell fill pattern: byte i = (i*PATTERN_STRIDE + k*PATTERN_SEED_STEP) mod 256,
      ' where k varies the pattern per cell (cell sequence number, or pad in the HS
@@ -150,6 +180,16 @@ cellSeq         long    0
 
 ' One full dual dump per socket phase, on the first data-mismatching cell
 phaseDumped     byte    0
+
+' The sweep limit's state
+                alignl
+cardDaily       long    0                      ' the card in the socket is a daily card
+cardPsn         long    0                       ' its serial, for the refusal line
+inSweep         long    0                       ' a pad sweep is running: its cells are health-checked
+sweepStopped    long    0                       ' a SWEEP STOP ended the sweep
+hsVerified      long    0                       ' the card was negotiated into high speed and hp was checked
+lastHp          long    0                       ' the last cell's half-period, for the stop line
+lastPad         long    0                       ' the last cell's pad, for the stop line
 
 edgeName        byte    "EDGE (onboard)", 0
 adptName        byte    "ADAPTER (header, base 16)", 0
@@ -260,6 +300,13 @@ PRI beginSocket(socketIdx, pName, cs, mosi, miso, sck) : ok | status
         debug("  WRITE GATE CLOSED: the card's CID was not read, or this card must never be written; nothing was written -- socket skipped")
         sd.stop()
         return false
+    cardDaily := (cardPsn == PSN_DAILY_8GB OR cardPsn == PSN_DAILY_VIOLET)
+    inSweep := false
+    sweepStopped := false
+    hsVerified := false
+    if NOT cardDaily
+        debug("  SWEEP REFUSED: PSN=", uhex_long_(cardPsn), " is not a daily card (the 8 GB $0001_B9D5 or the violet $0000_0F14); no pad-sweep write is made on it")
+    debug("  HOST-TIMING: a sweep write at a failing pad breaks the card's setup and hold on purpose; what follows one is a host-timing result, never a finding about the card")
     debug("  hp  pad  cmd    result   (result: PASS, WRITE_ERR, READBACK_ERR, DATA_MISMATCH)")
     debug("  --  ---  -----  ------")
     ok := true
@@ -268,13 +315,26 @@ PRI beginSocket(socketIdx, pName, cs, mosi, miso, sck) : ok | status
 PRI runGrid(useCmd25) | freqIdx, hp, pad
 ' One command-type's full grid on the current socket: every freq x every pad.
 
+    ifnot cardDaily
+        debug("  (grid not run: this card is not a daily card)")
+        return
+    if sweepStopped
+        debug("  (grid not run: the sweep on this card was stopped)")
+        return
+
+    inSweep := true
     repeat freqIdx from 0 to NUM_FREQS - 1
         hp := hpTable[freqIdx]
         repeat pad from PAD_MIN to PAD_MIN + (2 * hp)
             runWriteCell(hp, pad, useCmd25)
+            if sweepStopped
+                quit
             if pad == PAD_MIN
                 ' Prove the knob reaches driver state (once per freq group)
                 debug("        (tx pad readback: ", udec_(sd.debugGetTxAlignDelay()), ")")
+        if sweepStopped
+            quit
+    inSweep := false
 
     ' Restore the characterized default before leaving this grid
     sd.debugSetTxAlignDelay(TX_PAD_DEFAULT)
@@ -335,6 +395,10 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
 
     if not beginSocket(0, @edgeName, EDGE_CS, EDGE_MOSI, EDGE_MISO, EDGE_SCK)
         return
+    ifnot cardDaily
+        debug("  (HS pad sweep not run: this card is not a daily card)")
+        sd.stop()
+        return
 
     ' --- negotiate, and refuse to guess if the card will not go ---
     if not sd.attemptHighSpeed()
@@ -350,22 +414,42 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
         debug("  >>> UNEXPECTED hp (wanted ", udec_(HP_HS), ") -- sysclk assumption broken, STOP and report <<<")
         sd.stop()
         return
+    hsVerified := true                                  ' negotiated and hp checked: the 50 MHz ceiling applies
 
     nPads := (2 * hp) + 1
     debug("  sweeping pads ", udec_(PAD_MIN), "..", udec_(PAD_MIN + (2 * hp)), " (one full SCK period), CMD24, one sector each")
+    debug("  scratch region: sectors ", udec_(WRITE_SECTOR_BASE), "..", udec_(WRITE_SECTOR_BASE + SCRATCH_SECTORS - 1), ", health sector ", udec_(HEALTH_SECTOR))
     debug(" ")
 
     ' --- phase 1: all writes, still in high speed ---
+    inSweep := true
     repeat pad from PAD_MIN to PAD_MIN + (2 * hp)
         sector := WRITE_SECTOR_BASE + ((pad - PAD_MIN) * CMD25_COUNT)
+        if NOT scratchBounded(sector, 1) OR sector >= HEALTH_SECTOR
+            debug("  SWEEP STOP: pad ", udec_(pad), " would write sector ", udec_(sector), " outside the scratch region -- no write is made")
+            sweepStopped := true
+            quit
+        ifnot sckUnderCeiling(hsVerified)
+            debug("  SWEEP STOP: pad ", udec_(pad), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling -- no write is made")
+            sweepStopped := true
+            quit
         repeat idx from 0 to sd.SECTOR_SIZE - 1
             writeBuffer[idx] := (idx * PATTERN_STRIDE + pad * PATTERN_SEED_STEP) & $FF
         sd.debugSetTxAlignDelay(pad)
         wrOk[pad - PAD_MIN] := (sd.writeSectorRaw(sector, @writeBuffer) >= 0) ? 1 : 0
         if wrOk[pad - PAD_MIN] == 0
             debug("  pad ", udec_(pad), ": WRITE_ERR (", sdec_(sd.error()), ")")
+            ifnot healthThenReenterHighSpeed(pad)
+                sweepStopped := true
+                quit
+    if sweepStopped
+        inSweep := false
+        debug("  HS pad sweep ended early -- no pad after the stop was written; the pads above are host-timing results")
+        sd.stop()
+        return
 
     ' --- exit high speed ONCE, then score everything at the safe configuration ---
+    hsVerified := false
     sd.setSPISpeed(clkfreq / (READBACK_HP * 2) + 1)
     debug("  high speed exited; reading back at ", udec_(sd.getSPIFrequency() / 1000), " kHz (hp=", udec_(READBACK_HP), ")")
     debug(" ")
@@ -380,6 +464,9 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
         bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
         if sd.readSectorsRaw(sector, 1, @readBuffer) <> 0  ' status, not count (v1.8.0) -- SUCCESS (0) or negative
             debug("  ", udec_(pad), "    READBACK_ERR (", sdec_(sd.error()), ")")
+            ifnot healthCheck(READBACK_HP, pad)
+                sweepStopped := true
+                quit
             next
         repeat idx from 0 to sd.SECTOR_SIZE - 1
             writeBuffer[idx] := (idx * PATTERN_STRIDE + pad * PATTERN_SEED_STEP) & $FF   ' regenerate the expectation
@@ -393,14 +480,38 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
         if diffs > 0
             debug("  ", udec_(pad), "    DATA_MISMATCH diffs=", udec_(diffs), " first at ", udec_(firstDiff), ...
                   " exp=", uhex_byte_(writeBuffer[firstDiff]), " got=", uhex_byte_(readBuffer[firstDiff]))
+            ifnot healthCheck(READBACK_HP, pad)
+                sweepStopped := true
+                quit
         else
             debug("  ", udec_(pad), "    PASS")
 
+    inSweep := false
     debug(" ")
+    if sweepStopped
+        debug("  HS pad sweep ended early at a failed health check: the pads scored above are host-timing results")
     debug("  Report the PASSING BAND and its centre. The shipped default is pad ", udec_(TX_PAD_DEFAULT), ".")
     debug("  A default that falls OUTSIDE the band explains a write regression at the default.")
-    debug("  Every pad passing means the pad is NOT the cause and the regression is card-side.")
+    debug("  Every pad passing means the pad is NOT the cause of a write regression at the default.")
     sd.stop()
+
+
+PRI healthThenReenterHighSpeed(pad) : bOk
+' After a write error inside high speed: leave high speed, run the health check at default speed,
+' then negotiate high speed again and check that hp is HP_HS, so the next pad is written in the
+' same verified state as the ones before it.
+'
+' @param pad - The pad whose write failed
+' @returns bOk - TRUE when the health check passed and high speed is active again at HP_HS
+
+    hsVerified := false
+    bOk := healthCheck(READBACK_HP, pad)
+    if bOk
+        if sd.attemptHighSpeed() AND sd.debugGetCurrentHp() == HP_HS
+            hsVerified := true
+        else
+            bOk := false
+            debug("        SWEEP STOP: after pad ", udec_(pad), " high speed was not negotiated again at hp=", udec_(HP_HS), " -- the sweep ends here")
 
 PRI runDetectSelftest() | status, idx, sawMismatch, sawWriteErr
 ' DETECT_SELFTEST arm: prove the probe's failure reporting is REACHABLE, so a
@@ -451,20 +562,45 @@ PRI runDetectSelftest() | status, idx, sawMismatch, sawWriteErr
     sd.stop()
 
 
-PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readStatus, diffs, firstDiff, cellResult
+PRI runWriteCell(hp, pad, useCmd25) | bFailed
+' One cell, then, inside a pad sweep, the health check after a failing pad. A health check
+' that fails stops the sweep.
+
+    bFailed := writeCell(hp, pad, useCmd25)
+    if bFailed AND inSweep AND NOT sweepStopped
+        ifnot healthCheck(hp, pad)
+            sweepStopped := true
+
+
+PRI writeCell(hp, pad, useCmd25) : bFailed | sector, count, idx, status, readStatus, diffs, firstDiff, cellResult
 ' One cell: set freq+pad, write the pattern, read back at the safe config, compare.
 ' A failed write triggers the wedge check, which aborts the session if the card
 ' is truly stuck.
+'
+' @returns bFailed - TRUE when the cell's write or read-back failed, or the data differed
 
+    bFailed := false
     count := useCmd25 ? CMD25_COUNT : 1
     sector := WRITE_SECTOR_BASE + (cellSeq * CMD25_COUNT)
     cellSeq++
+    lastHp := hp
+    lastPad := pad
+
+    ' The target is computed, so it is bounded: inside the scratch region and short of the health sector
+    if NOT scratchBounded(sector, count) OR sector + count - 1 >= HEALTH_SECTOR
+        debug("  SWEEP STOP: hp=", udec_(hp), " pad=", udec_(pad), " would write sector ", udec_(sector), " outside the scratch region -- no write is made")
+        sweepStopped := true
+        return
 
     ' Non-uniform pattern, unique per cell -- see PATTERN_STRIDE / PATTERN_SEED_STEP
     repeat idx from 0 to (count * sd.SECTOR_SIZE) - 1
         writeBuffer[idx] := (idx * PATTERN_STRIDE + cellSeq * PATTERN_SEED_STEP) & $FF
 
     sd.setSPISpeed(clkfreq / (hp * 2) + 1)
+    ifnot sckUnderCeiling(false)
+        debug("  SWEEP STOP: hp=", udec_(hp), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling of ", udec_(SCK_CEILING_HZ), " Hz -- no write is made")
+        sweepStopped := true
+        return
     sd.debugSetTxAlignDelay(pad)
 
     cellResult := R_PASS
@@ -478,6 +614,7 @@ PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readStatus, di
     if cellResult == R_WRITE_ERR
         printCell(hp, pad, useCmd25, cellResult, sd.error())
         wedgeCheck()                                    ' aborts the session if stuck
+        bFailed := true
         return
 
     ' Read back at the safe configuration -- failures now attribute to the write
@@ -489,6 +626,7 @@ PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readStatus, di
     if readStatus <> 0
         printCell(hp, pad, useCmd25, R_READBACK_ERR, sd.error())
         wedgeCheck()
+        bFailed := true
         return
 
     diffs := 0
@@ -504,9 +642,57 @@ PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readStatus, di
         if phaseDumped == 0
             phaseDumped := 1
             dumpMismatch(count)
+        bFailed := true
         return
 
     printCell(hp, pad, useCmd25, R_PASS, 0)
+
+
+PRI sckUnderCeiling(bHighSpeed) : bOk | hp
+' The landed half-period, as the driver holds it, against the SCK ceiling: 25 MHz, or 50 MHz when
+' the caller has verified high speed. The SCK is clkfreq / (2 hp), so the check rounds the rate up:
+' a rate that passes here is at or under the ceiling.
+
+    hp := sd.debugGetCurrentHp() #> 1
+    bOk := (clkfreq + 2 * hp - 1) / (2 * hp) <= (bHighSpeed ? SCK_CEILING_HS_HZ : SCK_CEILING_HZ)
+
+
+PRI scratchBounded(sector, count) : bIn
+' TRUE when the count sectors from sector all lie in the scratch region.
+
+    bIn := sector >= WRITE_SECTOR_BASE AND sector + count - 1 < WRITE_SECTOR_BASE + SCRATCH_SECTORS
+
+
+PRI healthCheck(hp, pad) : bOk | idx
+' After a failing pad: the safe pad is restored (the driver's pad rule on, TX_PAD_DEFAULT), a known
+' pattern is written to the health sector at an in-spec rate (hp, which the caller names) and read
+' back at the safe read configuration. A pass answers TRUE. A fail prints a SWEEP STOP line naming
+' the pad.
+'
+' @param hp - Half-period of the in-spec write: a default-speed one, never the high-speed hp
+' @param pad - The pad whose cell failed
+' @returns bOk - TRUE when the pattern was stored and read back intact
+
+    bOk := false
+    sd.debugSetTxPadRuleEnabled(true)
+    sd.debugSetTxAlignDelay(TX_PAD_DEFAULT)
+    sd.setSPISpeed(clkfreq / (hp * 2) + 1)
+    if sckUnderCeiling(false) AND scratchBounded(HEALTH_SECTOR, 1)
+        repeat idx from 0 to sd.SECTOR_SIZE - 1
+            writeBuffer[idx] := (idx * PATTERN_STRIDE + HEALTH_SEED * PATTERN_SEED_STEP) & $FF
+        if sd.writeSectorRaw(HEALTH_SECTOR, @writeBuffer) >= 0
+            sd.setSPISpeed(clkfreq / (READBACK_HP * 2) + 1)
+            bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
+            if sd.readSectorRaw(HEALTH_SECTOR, @readBuffer) >= 0
+                bOk := true
+                repeat idx from 0 to sd.SECTOR_SIZE - 1
+                    if readBuffer[idx] <> writeBuffer[idx]
+                        bOk := false
+                        quit
+    if bOk
+        debug("        HOST-TIMING: safe pad ", udec_(TX_PAD_DEFAULT), " stored and read back a known block after pad ", udec_(pad), " -- the sweep goes on")
+    else
+        debug("        SWEEP STOP: after pad ", udec_(pad), " at hp=", udec_(hp), " the safe pad ", udec_(TX_PAD_DEFAULT), " did not store a known block and read it back -- the sweep ends here")
 
 
 PRI printCell(hp, pad, useCmd25, cellResult, detail)
@@ -535,21 +721,32 @@ PRI wedgeCheck() | status
     sd.setSPISpeed(clkfreq / (READBACK_HP * 2) + 1)
     status := sd.readSectorRaw(0, @readBuffer)
     if status == 0
-        debug("        (card still answers reads -- transient failure, sweep continues)")
+        if inSweep
+            debug("        (read probe answered -- host-timing result, sweep continues after the health check)")
+        else
+            debug("        (card still answers reads -- transient failure, sweep continues)")
         return
 
     debug("        read probe FAILED (status=", sdec_(status), ") -- attempting re-init")
     sd.stop()
     status := sd.initCardOnly(curCS, curMOSI, curMISO, curSCK)
     if status == 0
-        debug("        re-init recovered the card -- sweep continues (NOTE: recoverable, not #3240)")
+        if inSweep
+            debug("        re-init answered -- host-timing result, sweep continues after the health check")
+        else
+            debug("        re-init recovered the card -- sweep continues (NOTE: recoverable, not #3240)")
         return
 
     ' ---- AUTOPSY: the card is wedged. Learn everything before the power cycle. ----
     debug(" ")
-    debug("  ############################################################")
-    debug("  ##  CARD WEDGED -- POWER CYCLE REQUIRED (bug #3240 class) ##")
-    debug("  ############################################################")
+    if inSweep
+        ' After a failing-pad write the card's state is a host-timing result, not a finding about the card
+        debug("  SWEEP STOP: after pad ", udec_(lastPad), " at hp=", udec_(lastHp), " the card answered neither a read probe nor a re-init;")
+        debug("  HOST-TIMING result, not a finding about the card. Power cycle the rig before the next run.")
+    else
+        debug("  ############################################################")
+        debug("  ##  CARD WEDGED -- POWER CYCLE REQUIRED (bug #3240 class) ##")
+        debug("  ############################################################")
     debug("  Autopsy (every probe below runs against the wedged card):")
     debug("    re-init attempt returned: ", sdec_(status))
     sd.stop()
@@ -614,6 +811,7 @@ PRI printCID() : bMayWrite | status, psn, mdtYear, mdtMonth
         return
 
     psn := (cidBuffer[9] << 24) | (cidBuffer[10] << 16) | (cidBuffer[11] << 8) | cidBuffer[12]
+    cardPsn := psn
     mdtYear := 2000 + ((cidBuffer[13] & $0F) << 4) + (cidBuffer[14] >> 4)
     mdtMonth := cidBuffer[14] & $0F
     buildCidStrings(@cidBuffer)
