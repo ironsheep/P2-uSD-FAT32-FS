@@ -1809,6 +1809,8 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `attemptHighSpeed() : bool` | Switch to 50 MHz, verified READ-ONLY (see below) |
 | `checkCMD6Support() : bool` | Check if card supports CMD6 |
 | `checkHighSpeedCapability() : bool` | Query high-speed capability |
+| `readSwitchStatusRaw(pBuf) : result` | Read the 64-byte CMD6 status block in check mode (mode 0); switches nothing |
+| `readSwitchResultRaw(pBuf) : result` | Ask the CMD6 mode 1 switch to high speed and read the 64-byte block it answers; a card that may have switched is switched back before it returns, and a mode 0 query that changes nothing must then show it in the default access mode, else `E_IO_ERROR`; the SPI clock is not raised |
 
 **How the 50 MHz switch is verified.** `attemptHighSpeed()` captures a baseline
 sector at the current known-good speed, performs the CMD6 switch, then re-reads
@@ -1818,7 +1820,7 @@ compared the result against itself, which cannot detect the failure the check
 exists to catch; it also risked a bad write to the root sector on a card that
 could not sustain the higher rate. On any mismatch the driver falls back.
 
-All three of these return an **honest boolean**, and `FALSE` is ambiguous on its
+The first three of these return an **honest boolean**, and `FALSE` is ambiguous on its
 own: "the card does not offer high speed" and "the card could not be asked" are
 both `FALSE`. `ERROR()` separates them — `SUCCESS` when the card simply declined,
 a negative code when the query or the verification failed. Without that split a

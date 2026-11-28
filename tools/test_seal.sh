@@ -40,7 +40,8 @@
 #                  an assignment, or prose, is refused as NOT CONSUMED, and so is a line naming one that no span or
 #                  fence of the reader consumes (a ``...`` span, a span across two lines, a ~~~ or four-backtick
 #                  fence's line, an indented block, a bare table cell, <code>), each against the clean sheet; a pin
-#                  row's pin is not read as a step, and a further runner span on it is
+#                  row's pin is not read as a step, and a further runner span on it is; a catalog_pass.sh identity-pass
+#                  line (--identity --position N) is sealed as the census alone and printed pinned with its position
 #   a download never starts pnut-ts, not even for its version
 #   a restore replay under --manifest  the suite times out owing one sector: the replay's card gate (a sealed
 #                  download) runs before the plan is written, the vehicle is built from the written plan and writes
@@ -68,12 +69,13 @@ P="$W/proj"
 T="$P/tools"
 STUB="$W/stub"
 mkdir -p "$T" "$P/.claude" "$P/src/UTILS" "$P/src/regression-tests/apparatus" "$P/diagnostic-tests" "$W/bin" "$STUB" || exit 2
-for f in run_test.sh lib_verdict.sh lib_baton.sh lib_seal.sh lib_scope.sh run_regression.sh seal_build.sh run_apparatus.sh; do
+for f in run_test.sh lib_verdict.sh lib_baton.sh lib_seal.sh lib_scope.sh run_regression.sh seal_build.sh run_apparatus.sh \
+         catalog_pass.sh; do
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "test_seal: cannot copy $f"; exit 2; }
 done
 cp "$REAL_ROOT/.claude/baton-flip.conf" "$P/.claude/baton-flip.conf" || exit 2   # the one scope declaration
 for k in src/UTILS/SD_card_identify src/UTILS/SD_FAT32_audit src/UTILS/SD_format_card \
-         src/regression-tests/SD_RT_defrag_tests src/regression-tests/SD_RT_mount_tests; do
+         src/regression-tests/SD_RT_defrag_tests src/regression-tests/SD_RT_mount_tests diagnostic-tests/SD_card_census; do
     echo "' placeholder for $k" > "$P/$k.spin2"
 done
 # the apparatus: its .expect files and probe sources, and the framework sources its static checks read
@@ -375,6 +377,26 @@ done
 seal_find "$SEAL/manifest.tsv" src/UTILS/SD_format_card.spin2 \
     "FORMAT_EXPECT_CID,FORMAT_PSN_0_0,FORMAT_PSN_1_0,FORMAT_PSN_2_0,FORMAT_PSN_3_0,FORMAT_PSN_4_0,FORMAT_PSN_5_F,FORMAT_PSN_6_1,FORMAT_PSN_7_4"
 expect_eq "seal_build sealed the formatter's bench build for the --card" "$?" 0
+# an identity-pass line names a holder position, not a PSN: it seals the census alone, and runs from that seal
+printf '# an identity sheet\n| B1 | position 3 | `./catalog_pass.sh --identity --position 3` |\n' > "$W/sheet_id.md"
+rm -rf "$W/seal_id"
+OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_id.md" --card 00000F14 --out "$W/seal_id" 2>&1)"; R1=$?
+expect_eq "seal_build seals an identity-pass line" "$R1" 0
+expect_eq "seal_build: the identity-pass seal holds one row" "$(grep -vc '^#' "$W/seal_id/manifest.tsv" 2>/dev/null)" 1
+seal_find "$W/seal_id/manifest.tsv" diagnostic-tests/SD_card_census.spin2 "CENSUS_ONESHOT,SD_DBG_HSPEED"
+expect_eq "seal_build: that row is the census as the catalog pass builds it" "$?" 0
+expect_has "seal_build prints the identity line pinned to its seal, its position kept" "$OUT" \
+    "--manifest-md5 $(_seal_md5 "$W/seal_id/manifest.tsv") --identity --position 3"
+expect_lacks "seal_build seals no formatter for an identity line (no PSN is read from the position)" "$(cat "$W/seal_id/manifest.tsv")" "SD_format_card"
+# the identity summary is written at the desk from transcripts: its line runs nothing on the bench and is not sealed
+printf '# a summary sheet\n| B2 | summary | `./catalog_pass.sh --identity-summary` |\n' > "$W/sheet_sum.md"
+rm -rf "$W/seal_sum"
+OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_sum.md" --card 00000F14 --out "$W/seal_sum" 2>&1)"; R1=$?
+expect_eq "seal_build accepts an --identity-summary line" "$R1" 0
+expect_has "seal_build says an --identity-summary line runs nothing on the bench" "$OUT" "runs nothing on the bench"
+expect_eq "seal_build seals nothing for an --identity-summary line" "$(grep -vc '^#' "$W/seal_sum/manifest.tsv" 2>/dev/null || true)" 0
+pair "seal_build: an --identity-summary line against an identity-pass line" \
+    "$(grep -vc '^#' "$W/seal_sum/manifest.tsv" 2>/dev/null || true)" "$(grep -vc '^#' "$W/seal_id/manifest.tsv" 2>/dev/null)"
 # the parser fails closed: each variant, appended to the clean sheet, is refused as NOT CONSUMED and named
 parse_case() {   # parse_case <title> <text appended to the clean sheet> <what the refusal names> [<its word>]
     local out rc word="${4:-NOT CONSUMED}"

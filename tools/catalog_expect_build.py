@@ -7,7 +7,9 @@ Usage:  python3 -I tools/catalog_expect_build.py [--card-state P] [--notes P] [-
 
 Per PSN the table holds: the identify fields the driver relies on (CID MID/PNM/PRV/MDT, the raw
 CID/CSD/SCR, SD_SPEC, CSD version, capacity, cardWarnings(), the CMD23 capability bit), the August
-high-speed result and the plan class it predicts, and the scope flags, each with where it came from.
+high-speed result and the plan class it predicts, the expected result of the switch the census asks of a card whose
+CMD6 check does not offer High-Speed ($F for every card, HS_SWITCH_ANYWAY_EXPECTED), and the scope flags, each with
+where it came from.
 SD_SPEC is recorded only from a valid SCR (CG.scr_valid(): SD_BUS_WIDTHS bits 0 and 2 set); an SCR that
 fails that, an all-zero one included, says nothing of the card's SD_SPEC and records none.
 
@@ -67,6 +69,10 @@ CANNOT_RUN = {
 CONDITIONAL = {"5BFECCD8": "SanDisk MAX Endurance 32 GB is held to step 1 until --confirm-conditional is given, after the power cycle that opens its seating (" + PLAN + " sections 3 and 8)"}
 HS_CLASS = {"yes": "holds", "decline": "declines cleanly", "pre-2.0": "no baseline (August never asked: SD_SPEC 1)",
             "stage4": "pending D1"}
+# The census asks the CMD6 mode 1 switch to High-Speed of a card whose check-mode block does not offer it. The expected
+# group 1 result, for every card, is the specification's answer to a selection the card does not support: $F, the
+# selection refused and nothing changed (Physical Layer 4.3.10.3). Any other result is a CANARY at step 4.
+HS_SWITCH_ANYWAY_EXPECTED = "$F"
 
 
 def counterfeit_psns(doc_path, cards_dir):
@@ -156,6 +162,7 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
             "name": name, "name_source": "CARD-STATE.md August row", "identify": ident,
             "hs_august": hs, "hs_class_expected": HS_CLASS.get(hs, "unclassified (August: %s)" % hs),
             "hs_august_asked": hs != "pre-2.0",       # "pre-2.0" is August's label for a card that was never asked
+            "hs_switch_anyway_expected": HS_SWITCH_ANYWAY_EXPECTED,
             "august": {"flush": int(flush_txt) if flush_txt.isdigit() else None, "err": cells[5].strip(),
                        "wp": cells[7].strip(), "crc_std": cells[9].strip(), "crc_hs": cells[10].strip(),
                        "driver": state["driver"], "census_log": state["log"]},
@@ -184,6 +191,7 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
             "name_source": "CARD-STATE-NOTES.md row",
             "identify": {"mid": int(mid, 16), "pnm": pnm, "prv": prv, "mdt": row["cells"][2].strip()},
             "hs_august": "none", "hs_class_expected": "unclassified (never censused: no baseline)",
+            "hs_switch_anyway_expected": HS_SWITCH_ANYWAY_EXPECTED,
             "august": {}, "flags": {"no_cmd6": False, "dummy_crc": False, "counterfeit": False, "never_format": False,
                                     "conditional": False},
             "flag_sources": {}, "scope": "retired" if retired else "full",
@@ -195,6 +203,7 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
         "name": "Gigastone Camera Plus 64GB, UNMARKED", "name_source": "CLAUDE.md Settled; " + PLAN,
         "identify": {"mid": 0x12, "pnm": "ASTC", "prv": "2.0", "mdt": "2023/6"},
         "hs_august": "none", "hs_class_expected": "unclassified (read-only census in crossing 148)", "august": {},
+        "hs_switch_anyway_expected": HS_SWITCH_ANYWAY_EXPECTED,
         "flags": {"no_cmd6": False, "dummy_crc": False, "counterfeit": False, "never_format": True, "conditional": False},
         "flag_sources": {"never_format": "CLAUDE.md Settled: $0000_0E2F may be seated and read, never formatted"},
         "scope": "read-only-elsewhere", "scope_reason": "cold identify and census in crossing 148's study block; never seated in this pass",

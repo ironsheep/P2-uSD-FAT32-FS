@@ -880,7 +880,7 @@ The groups run in this order.
 
 | Group | Test | What We Verify | Why |
 |-------|------|----------------|-----|
-| Speed Calls With No Worker | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()` | Each reports `E_NOT_MOUNTED`, after a refused `setHighSpeedNegotiation()` has put another code in the cog's `ERROR()` slot | The call refused, not an answer |
+| Speed Calls With No Worker | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `checkCMD6Support()`, `readSwitchStatusRaw()`, `readSwitchResultRaw()`, `setSPISpeed()` | Each reports `E_NOT_MOUNTED`, after a refused `setHighSpeedNegotiation()` has put another code in the cog's `ERROR()` slot | The call refused, not an answer |
 | Always-Available Speed Info | `getSPIFrequency()` after init | The standard 25 MHz rung on a card the table records as sending a real data CRC; any legal rung at or below it on a dummy-CRC card (NOT RUN, data-crc, for a card the table does not hold or records as unknown) | A probe that backed off fails a real-CRC card |
 | | The clock after init | A legal rung at or below the standard speed on every card | |
 | | `isHighSpeedActive()` | False at the standard clock | |
@@ -898,6 +898,7 @@ The groups run in this order.
 | High-Speed Mode Exits | `setSPISpeed()` exits high-speed mode | Card-dependent, high-speed (a card the table holds a high-speed answer for) | |
 | TX Phase-Cliff Rule (instrument) | The effective TX pad clears the measured cliff at every measured half-period; hp 5 moves the pad off the configured default; `debugSetTxPadRuleEnabled()` defeats and restores the rule; the shipped hp 7 configuration is untouched; `setSPISpeed(getSPIFrequency())` keeps the rate and half-period at every rung visited | NOT RUN for the build without `SD_INCLUDE_INSTRUMENT` | |
 | The CMD6 status block | `readSwitchStatusRaw()` | Returns the CMD6 status block; its high-speed support bit agrees with `checkHighSpeedCapability()`; `E_BAD_RESPONSE` on an SD_SPEC 0 card (1 check when the SCR could not be read or says SD_SPEC 0, else 6; never NOT RUN, its entry names high-speed) | The status block is the byte-13 oracle for the capability query |
+| The CMD6 switch asked of any card | `readSwitchResultRaw()` | Returns `SUCCESS` with a function group 1 result of 1 (switched, and switched back) where the card's check-mode block, read first, offers High-Speed, and `$F` (refused) where it does not; afterwards `isHighSpeedActive()` is false, `getSPIFrequency()` is the clock before the call, and a sector 0 read at that clock succeeds; `E_BAD_RESPONSE` on an SD_SPEC 0 card (1 check when the SCR could not be read or says SD_SPEC 0, else 5; never NOT RUN, its entry names high-speed) | The switch the census asks of a card whose check says no leaves the card in default speed mode at its clock |
 
 The closing test scores `unmount()` and `stop()`. The suite no longer tests `getReadTimeout()` and `getWriteTimeout()`; they belong to the register suite (§4.14, Group 4).
 
@@ -1187,6 +1188,8 @@ This matrix maps every public driver API method to the test file(s) that exercis
 | `isHighSpeedActive()` | **Y** | | HS state query |
 | `checkCMD6Support()` | **Y** | | CMD6 availability check |
 | `checkHighSpeedCapability()` | **Y** | | HS capability query |
+| `readSwitchStatusRaw()` | **Y** | | CMD6 check-mode status block |
+| `readSwitchResultRaw()` | **Y** | | CMD6 mode 1 switch asked of any card; card left in default speed mode at its clock |
 | `getReadTimeout()` | **Y** | **Y** | Timeout from CSD |
 | `getWriteTimeout()` | **Y** | **Y** | Timeout from CSD |
 

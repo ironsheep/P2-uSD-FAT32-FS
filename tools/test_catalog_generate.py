@@ -463,6 +463,29 @@ def cmd6_status(supported):
     return status
 
 
+def cmd6_status_declined(version=0):
+    """The check-mode block a card that does not support High-Speed answers to the census's query for it, as the
+    specification gives it (4.3.10.2): support bits $8001, the function group 1 selection $F (the selected function was
+    invalid), a maximum current of 0 ("If one of the selected functions was wrong, the return value will be 0"), and
+    the data structure version given."""
+    status = [0] * 64
+    status[12], status[13] = 0x80, 0x01
+    status[16] = 0x0F
+    status[17] = version
+    return status
+
+
+def cmd6_switch_result(result):
+    """The block a card answers to the CMD6 mode 1 switch to High-Speed (4.3.10.3): support bits $8001, the function
+    group 1 result given ($F: the selection was refused and nothing changed; 1: the card switched), data structure
+    version 1, and a maximum current of 0 for a refusal or $0140 for a switch."""
+    status = cmd6_status_declined(1)
+    status[16] = result
+    if result != 0x0F:
+        status[0], status[1] = 0x01, 0x40
+    return status
+
+
 def dict_with(status, changes):
     """A copy of a 64-byte status with the bytes at the indexes in changes replaced."""
     out = list(status)
@@ -473,11 +496,16 @@ def dict_with(status, changes):
 
 def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", flush=0, instrument="instrument ok", clock=320000000,
                 trace="auto", traced=1, psn="$00000F14", cmd6="auto", asked=1, distinct="auto", csd_parsed=1, vbr="ok",
-                omit=(), end=True, extra=(), stop=(0, 0, 0)):
+                omit=(), end=True, extra=(), stop=(0, 0, 0), cmd6sw="auto", arms=True):
     """A census transcript of the shape SD_card_census.spin2 prints (extra: lines added before the verdict). trace names the driver's high-speed trace (hs_trace kinds;
     "auto" is verified for a card that switched and declined for one that did not; None prints no trace lines, as a build
     without SD_DBG_HSPEED). cmd6 is the card's own CMD6 status the instrument printed as REG-CMD6-LO / REG-CMD6-HI:
-    "supported", "unsupported", "auto" (supported when the card switched) or None for none. distinct is HS-VERIFY-SECTOR's
+    "supported", "unsupported", "auto" (supported when the card switched) or None for none. cmd6sw is the answer to the switch
+    the census asks of a card whose CMD6 status does not offer High-Speed, printed as REG-CMD6SW-LO / REG-CMD6SW-HI: a
+    group 1 result (cmd6_switch_result()), "fail" for a CMD6SW-READ line of E_TIMEOUT, "unconfirmed" for one of
+    E_IO_ERROR (the switch back not confirmed), None for none, or "auto" ($F, the refusal, for an unsupported cmd6 and
+    none otherwise, as the census asks it). arms prints the CENSUS-ARMS line the census prints after CLOCK (False: a
+    build before it). distinct is HS-VERIFY-SECTOR's
     distinct_bytes ("auto": 2 for a card that switched, none printed for one that did not). vbr is "ok", "skipped1",
     "skipped2" or None. csd_parsed 0 prints CARD-DRV's unknown form (with probe_status -6). stop is the STOP line's (status,
     crc_on_after_stop, hs_active_after_stop).
@@ -490,12 +518,22 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
     if distinct == "auto":
         distinct = 2 if hs_ok else None
     lines = ["CLOCK: %d" % clock]
+    if arms:
+        lines.append(instrument_line(CENSUS_SOURCE, "CENSUS-ARMS:", 1))
     for name, reg in (("CID", VIOLET["CID"]), ("CSD", VIOLET["CSD"]), ("SCR", VIOLET["SCR"]),
                       ("SDSTAT-LO", VIOLET_SDSTAT_LO), ("SDSTAT-HI", " ".join(["$00"] * 32))):
         lines.append("  REG-%s: %s" % (name, reg))
+    if cmd6sw == "auto":
+        cmd6sw = 0x0F if cmd6 == "unsupported" else None
     if cmd6 is not None:
         status = cmd6_status(cmd6 == "supported")
         for name, part in (("CMD6-LO", status[:32]), ("CMD6-HI", status[32:])):
+            lines.append("  REG-%s: %s" % (name, " ".join("$%02X" % x for x in part)))
+    if cmd6sw in ("fail", "unconfirmed"):
+        lines.append(instrument_line(CENSUS_SOURCE, "%s-READ: status=", "CMD6SW", -1 if cmd6sw == "fail" else -7))
+    elif cmd6sw is not None:
+        answer = cmd6_switch_result(cmd6sw)
+        for name, part in (("CMD6SW-LO", answer[:32]), ("CMD6SW-HI", answer[32:])):
             lines.append("  REG-%s: %s" % (name, " ".join("$%02X" % x for x in part)))
     lines += ["  REG-OCR: $C0 $FF $80 $00",
               instrument_line(CENSUS_SOURCE, "REG-CRC7:", 1, 1),
@@ -527,7 +565,7 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
     return cog([census_card_tag(l) for l in lines])
 
 
-CENSUS_TAGGED = re.compile(r"^(CLOCK:|CARD-DRV:|HS-VERIFY-SECTOR:|CATALOG-CARD:|CATALOG-ROW: instr=census|STOP:)")
+CENSUS_TAGGED = re.compile(r"^(CLOCK:|CENSUS-ARMS:|CARD-DRV:|HS-VERIFY-SECTOR:|CATALOG-CARD:|CATALOG-ROW: instr=census|STOP:)")
 
 
 def census_card_tag(line, number=1):
@@ -1211,6 +1249,39 @@ class CheckStep(unittest.TestCase):
             out = "\n".join(self.check(step, "00000F14", make()))
             self.assertIn("buffer cap", out, step)
 
+    def test_a_card_that_switches_against_its_own_check_is_a_canary_and_a_refusal_is_quiet(self):
+        # the refusal, $F, is every card's expected answer (catalog_expect.json hs_switch_anyway_expected)
+        quiet = "\n".join(self.check("4", "43694009", census_of(cid_with(psn="43694009"), "43694009", hs_ok=0, hs_err=0,
+                                                                active=0)))
+        self.assertNotIn("switch asked", quiet)
+        self.assertNotIn("CMD6SW", quiet)
+        for result, words in ((1, "returned result 1: it switched against its own check (the driver switched it back); "
+                                  "expected $F"),
+                              (0, "returned result $0, expected $F")):
+            out = "\n".join(self.check("4", "43694009", census_of(cid_with(psn="43694009"), "43694009", hs_ok=0, hs_err=0,
+                                                                  active=0, cmd6sw=result)))
+            self.assertIn(words, out, result)
+        failed = "\n".join(self.check("4", "43694009", census_of(cid_with(psn="43694009"), "43694009", hs_ok=0, hs_err=0,
+                                                                 active=0, cmd6sw="fail")))
+        self.assertIn("the CMD6SW read failed (CMD6SW-READ: status=-1)", failed)
+        self.assertNotIn("lines are missing", failed)
+        # a card whose check offers High-Speed is not asked, and nothing is said of it
+        self.assertNotIn("switch asked", "\n".join(self.check("4", "00000F14", census_text())))
+
+    def test_a_census_that_asks_the_switch_and_prints_no_answer_is_a_canary_and_an_older_one_is_quiet(self):
+        decline = dict(hs_ok=0, hs_err=0, active=0, cmd6sw=None)
+        lost = "\n".join(self.check("4", "43694009", census_of(cid_with(psn="43694009"), "43694009", **decline)))
+        self.assertIn("its transcript has neither REG-CMD6SW-LO/-HI nor CMD6SW-READ: the answer's lines are missing", lost)
+        older = "\n".join(self.check("4", "43694009", census_of(cid_with(psn="43694009"), "43694009", arms=False, **decline)))
+        self.assertNotIn("lines are missing", older)
+        # a card the census does not ask (its check offers High-Speed, or its SCR is not valid) misses nothing
+        self.assertNotIn("lines are missing", "\n".join(self.check("4", "00000F14", census_text())))
+        invalid = census_of(cid_with(psn="43694009"), "43694009", **decline).replace(VIOLET["SCR"], "$02 $C4 $84 $83 $00 $00 $00 $00")
+        self.assertNotIn("lines are missing", "\n".join(self.check("4", "43694009", invalid)))
+        # the CENSUS-ARMS line is the census's own, ends in card=, and is read
+        line = [l for l in census_text().splitlines() if "CENSUS-ARMS:" in l][0]
+        self.assertTrue(line.endswith("CENSUS-ARMS: switch_anyway=1 card=1"), line)
+
     def test_a_census_psn_that_is_not_eight_hex_digits_is_a_canary(self):
         out = "\n".join(self.check("4", "00000F14", census_text(psn="$0F14")))
         self.assertIn("not exactly 8 hex digits", out)
@@ -1781,6 +1852,10 @@ class ExpectTable(unittest.TestCase):
         self.assertEqual(scopes["31899471"], "full")
         self.assertEqual(scopes["00000E2F"], "read-only-elsewhere")
         self.assertEqual(sum(1 for s in scopes.values() if s == "full"), 32)     # the plan's 32 seatings
+
+    def test_every_card_expects_the_switch_asked_anyway_to_be_refused(self):
+        # 4.3.10.3: a selection the card does not support is refused with $F and changes nothing
+        self.assertEqual({c.get("hs_switch_anyway_expected") for c in self.built["cards"].values()}, {"$F"})
 
     def test_august_classes(self):
         c = self.built["cards"]
@@ -4355,6 +4430,31 @@ class CardsRows(unittest.TestCase):
         self.assertEqual(CG.decode_cmd6_status(cmd6_status(True))["max_current"], 0x0140)
         self.assertEqual(CG.decode_cmd6_status(cmd6_status(True))["version"], 1)
 
+    def test_a_decliners_in_spec_check_answer_is_an_answer(self):
+        # 4.3.10.2: a check of a function the card does not support answers $F for it, and a maximum current of 0
+        for version in (0, 1):
+            declined = cmd6_status_declined(version)
+            decoded = CG.decode_cmd6_status(declined)
+            self.assertIsNone(decoded["invalid"], version)
+            self.assertFalse(decoded["high_speed_supported"])
+            self.assertEqual(decoded["group1_selected"], 0x0F)
+        # $F from a card whose support bits list High-Speed contradicts itself, and stays not an answer
+        self.assertIsNotNone(CG.decode_cmd6_status(dict_with(cmd6_status(True), {16: 0x0F}))["invalid"])
+        # a selection that is not $F with a version and a maximum current both 0 stays not an answer
+        self.assertIsNotNone(CG.decode_cmd6_status(dict_with(cmd6_status(True), {0: 0, 1: 0, 17: 0}))["invalid"])
+
+    def test_cards_rows_reads_a_decliners_in_spec_block_as_no_and_a_supporting_card_as_before(self):
+        expect = CG.load_expect(self.expect)
+        lo = " ".join("$%02X" % x for x in cmd6_status_declined(0)[:32])
+        text = re.sub(r"REG-CMD6-LO: [^\n]*", "REG-CMD6-LO: " + lo, new_card_census(hs_ok=0, hs_err=0, active=0, cmd6="unsupported"))
+        row = CG.card_row(self.write("dec.log", text), expect)
+        self.assertEqual(row["answers"]["high speed"], "EXPECT_NO")
+        self.assertFalse(any("high speed" in u for u in row["unknown"]), row["unknown"])
+        self.assertEqual(row["disagree"], [])
+        row = CG.card_row(self.write("sup.log", new_card_census()), expect)
+        self.assertEqual(row["answers"]["high speed"], "EXPECT_YES")
+        self.assertIn("function group 1 support bits $8003, High-Speed (bit 1) set", row["cite"]["high speed"])
+
     def test_no_cmd6_flag_gives_no_without_status_bytes(self):
         self.write_expect(**{NEW_PSN: {"no_cmd6": True}})
         rc, out, err = self.run_rows(self.write("c.log", new_card_census(cmd6=None)))
@@ -4831,6 +4931,236 @@ class CardTableOwner(unittest.TestCase):
         self.assertNotIn("CARD_COUNT", self.text)                       # the count is derived from the table's size, never written
 
 
+def cid_with(base=VIOLET["CID"], psn=None, mid=None, pnm=None, prv=None, mdt=None, crc_ok=True):
+    """A CID as a REG- line's text: base with the fields given replaced (Table 5-2: MID byte 0, PNM bytes 3-7, PRV byte 8,
+    PSN bytes 9-12, MDT bytes 13-14 as [19:8]), and its CRC-7 byte made right again, or wrong with crc_ok False."""
+    cid = b(base)
+    if mid is not None:
+        cid[0] = mid
+    if pnm is not None:
+        cid[3:8] = list(pnm.encode("latin-1").ljust(5, b"\x00"))
+    if prv is not None:
+        major, minor = prv.split(".")
+        cid[8] = (int(major) << 4) | int(minor)
+    if psn is not None:
+        cid[9:13] = list(int(psn, 16).to_bytes(4, "big"))
+    if mdt is not None:
+        year, month = (int(x) for x in mdt.split("/"))
+        value = ((year - 2000) << 4) | month
+        cid[13], cid[14] = (value >> 8) & 0x0F, value & 0xFF
+    cid[15] = (CG.crc7(cid[:15]) << 1) | 1
+    if not crc_ok:
+        cid[15] ^= 0x02
+    return " ".join("$%02X" % x for x in cid)
+
+
+def census_of(cid, psn, **kw):
+    """census_text() for another card: its REG-CID line cid and its CATALOG-CARD psn (8 hex digits)."""
+    return census_text(psn="$" + psn, **kw).replace(VIOLET["CID"], cid)
+
+
+class IdentityPass(unittest.TestCase):
+    """The identity pass's desk side: holder positions, the catalog match, the high-speed indicator and the summary."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="catid_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.expect = CG.load_expect()
+
+    def write_log(self, text):
+        path = os.path.join(self.tmp, "w.log")
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def record(self, text, run_exit=0, position=1):
+        path = os.path.join(self.tmp, "c%d.log" % position)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return dict(CG.identity_record(position, path, run_exit, self.expect))
+
+    def seat(self, position, text, run_exit=0):
+        """A pos-NN/ folder as catalog_pass.sh --identity leaves it: census.log and record.txt."""
+        folder = os.path.join(self.tmp, "ident", "pos-%02d" % position)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "census.log"), "w") as handle:
+            handle.write(text)
+        log = os.path.join(folder, "census.log")
+        with open(os.path.join(folder, "record.txt"), "w") as handle:
+            for key, value in CG.identity_record(position, log, run_exit, self.expect):
+                handle.write("%s=%s\n" % (key, value))
+
+    def run_cli(self, *args):
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py")] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    @staticmethod
+    def read(path):
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_the_holder_order_is_ten_ten_ten_and_five(self):
+        self.assertEqual(CG.IDENTITY_POSITIONS, 35)
+        for position, want in ((1, (1, 1)), (10, (1, 10)), (11, (2, 1)), (20, (2, 10)), (21, (3, 1)), (30, (3, 10)),
+                               (31, (4, 1)), (35, (4, 5))):
+            self.assertEqual(CG.identity_slot(position), want, position)
+        for bad in (0, 36, -1, "3"):
+            with self.assertRaises(ValueError):
+                CG.identity_slot(bad)
+        rc, out, _ = self.run_cli("identity-position", "--position", "36")
+        self.assertEqual(rc, 2)
+        rc, out, _ = self.run_cli("identity-position", "--position", "12")
+        self.assertEqual((rc, out.split()), (0, ["position=12", "holder=2", "slot=2", "positions=35"]))
+
+    def test_a_card_whose_whole_cid_is_on_record_is_matched(self):
+        rec = self.record(census_text())
+        self.assertEqual((rec["result"], rec["psn"], rec["basis"], rec["scope"]), ("matched", "00000F14", "CID", "full"))
+        self.assertEqual(rec["entry"], self.expect["cards"]["00000F14"]["name"])
+        self.assertEqual((rec["census_clean"], rec["census_why"]), (1, ""))
+        self.assertEqual((rec["hs_claim"], rec["hs_switch"], rec["hs_verify"], rec["hs_vocab"]), ("yes", "accepted", "ok", "yes"))
+        self.assertEqual((rec["holder"], rec["slot"]), (1, 1))
+
+    def test_a_decliner_and_a_card_with_no_cmd6_say_so(self):
+        rec = self.record(census_text(hs_ok=0, hs_err=0, active=0))
+        self.assertEqual((rec["hs_claim"], rec["hs_switch"], rec["hs_verify"], rec["hs_vocab"]),
+                         ("no", "asked anyway: refused (result $F, nothing changed)", "n/a", "decline"))
+        for answer, want in ((1, "asked anyway: ACCEPTED against its own check (result 1; switched back)"),
+                             (0, "asked anyway: result $0 (the function it is in)"),
+                             ("fail", "asked anyway: unread (CMD6SW status -1)"),
+                             ("unconfirmed", "asked anyway: switch back NOT confirmed (CMD6SW status -7)"),
+                             (None, "not sent (the card says no)")):
+            rec = self.record(census_text(hs_ok=0, hs_err=0, active=0, cmd6sw=answer))
+            self.assertEqual(rec["hs_switch"], want, answer)
+        # the census asks it only of a card whose check says no: a card that offers High-Speed prints no answer to it
+        self.assertNotIn("REG-CMD6SW", census_text())
+        self.assertEqual(CG.parse_log(self.write_log(census_text(hs_ok=0, hs_err=0, active=0)))["regs"]["CMD6SW-LO"][16], 0x0F)
+        damaged = census_text(hs_ok=0, hs_err=0, active=0).replace("REG-CMD6SW-HI: $00", "REG-CMD6SW-HI: $0")
+        self.assertIn("CMD6SW-HI", CG.parse_log(self.write_log(damaged))["damaged_reg"])
+        spec0 = census_text(hs_ok=0, hs_err=0, active=0, cmd6=None, trace=None).replace(VIOLET["SCR"], "$00 $85 $00 $00 $00 $00 $00 $00")
+        rec = self.record(spec0)
+        self.assertEqual(rec["hs_claim"], "no CMD6 (SD_SPEC 0)")
+        self.assertEqual(rec["result"], "matched")
+
+    def test_a_claim_that_fails_to_switch_and_a_verify_that_fails_are_told_apart(self):
+        rec = self.record(census_text(hs_ok=0, hs_err=-9, active=0, trace="switch_failed", cmd6="supported"))
+        self.assertEqual((rec["hs_claim"], rec["hs_switch"], rec["hs_verify"]), ("yes", "refused", "n/a"))
+        rec = self.record(census_text(hs_ok=0, hs_err=-7, active=0, trace="verify_failed", cmd6="supported"))
+        self.assertEqual((rec["hs_claim"], rec["hs_switch"], rec["hs_verify"]), ("yes", "accepted", "read failed"))
+        rec = self.record(census_text(hs_ok=1, distinct=1))
+        self.assertEqual(rec["hs_verify"], "unproven (the verify sector holds one byte value)")
+
+    def test_a_psn_the_catalog_does_not_hold_is_unmatched(self):
+        rec = self.record(census_of(cid_with(psn="12345678"), "12345678"))
+        self.assertEqual((rec["result"], rec["psn"], rec["entry"]), ("unmatched", "12345678", ""))
+        self.assertIn("not in the expectation table", rec["why"])
+
+    def test_a_held_psn_with_another_cid_is_a_mismatch_never_a_match(self):
+        rec = self.record(census_of(cid_with(psn="000001C7"), "000001C7"))
+        self.assertEqual(rec["result"], "mismatch")
+        self.assertIn("differs from the one on record", rec["why"])
+
+    def test_an_entry_with_no_cid_on_record_is_matched_by_mid_pnm_prv_and_mdt(self):
+        red = cid_with(psn="31899471", mid=173, pnm="MSSD0", prv="6.1", mdt="2024/11")
+        rec = self.record(census_of(red, "31899471"))
+        self.assertEqual((rec["result"], rec["basis"]), ("matched", "MID, PNM, PRV and MDT (the entry records no CID)"))
+        rec = self.record(census_of(cid_with(psn="31899471", mid=173, pnm="MSSD0", prv="6.1", mdt="2024/10"), "31899471"))
+        self.assertEqual(rec["result"], "mismatch")
+        self.assertIn("MDT 2024/10, not 2024/11", rec["why"])
+
+    def test_the_never_format_card_is_read_and_recorded_never_format(self):
+        never = cid_with(psn="00000E2F", mid=0x12, pnm="ASTC", prv="2.0", mdt="2023/6")
+        rec = self.record(census_of(never, "00000E2F"))
+        self.assertEqual((rec["result"], rec["scope"]), ("matched", "read-only-elsewhere"))
+        self.assertIn("NEVER FORMAT", rec["handling"])
+
+    def test_a_counterfeit_whose_recorded_cid_fails_its_crc7_is_matched_by_that_cid(self):
+        # the Lerdisk 1 GB sends byte 15 $00 (CRC 0, end bit 0): its recorded CID is the card's own, as the card gate holds
+        recorded = self.expect["cards"]["000001F4"]["identify"]["cid"]
+        self.assertFalse(CG.decode_cid(b(recorded))["end_bit"])
+        rec = self.record(census_of(recorded, "000001F4"))
+        self.assertEqual((rec["result"], rec["psn"], rec["basis"]), ("matched", "000001F4", "CID"))
+        # the same failing CRC on a CID the table does not record for its PSN is still never matched
+        other = b(recorded)
+        other[14] ^= 0x01
+        rec = self.record(census_of(" ".join("$%02X" % x for x in other), "000001F4"))
+        self.assertEqual(rec["result"], "unidentified")
+        self.assertIn("is not the CID the expectation table records for PSN $0000_01F4", rec["why"])
+
+    def test_an_all_zero_cid_never_matches_the_entry_that_records_one(self):
+        # the faulty Samsung $0000_0000's entry records 16 x $00: a read that did not happen must not match it
+        self.assertEqual(self.expect["cards"]["00000000"]["identify"]["cid"], " ".join(["$00"] * 16))
+        rec = self.record(census_of(" ".join(["$00"] * 16), "00000000"))
+        self.assertEqual((rec["result"], rec["psn"]), ("unidentified", ""))
+        self.assertIn("bytes 0-14 are all $00: a read that did not happen", rec["why"])
+        # bytes 0-14 of one other value are a floating line, even with a byte 15 that is their CRC-7
+        stuck = [0xFF] * 15
+        stuck.append((CG.crc7(stuck) << 1) | 1)
+        rec = self.record(census_of(" ".join("$%02X" % x for x in stuck), "FFFFFFFF"))
+        self.assertEqual(rec["result"], "unidentified")
+        self.assertIn("a floating or stuck line", rec["why"])
+
+    def test_a_card_with_no_sound_cid_is_unidentified(self):
+        rec = self.record(census_text().replace(VIOLET["CID"], cid_with(crc_ok=False)))
+        self.assertEqual(rec["result"], "unidentified")
+        self.assertIn("CRC-7", rec["why"])
+        rec = self.record(cog(noinit_census()), run_exit=5)
+        self.assertEqual((rec["result"], rec["census_clean"]), ("unidentified", 0))
+        self.assertIn("did not initialize", rec["why"])
+        rec = self.record(census_text().replace("REG-CID: " + VIOLET["CID"], "CID-READ: status=-7"))
+        self.assertEqual(rec["result"], "unidentified")
+        self.assertIn("CID-READ: status=-7", rec["why"])
+        rec = dict(CG.identity_record(3, os.path.join(self.tmp, "absent.log"), 3, self.expect))
+        self.assertEqual(rec["result"], "unidentified")
+
+    def test_a_census_that_did_not_end_clean_keeps_its_match_and_says_so(self):
+        rec = self.record(census_text(), run_exit=3)
+        self.assertEqual((rec["result"], rec["census_clean"]), ("matched", 0))
+        self.assertIn("run_test.sh exit 3", rec["census_why"])
+        rec = self.record(census_text(instrument="instrument BROKEN: a machine line reached the buffer cap"))
+        self.assertEqual((rec["result"], rec["census_clean"]), ("matched", 0))
+
+    def test_the_summary_has_every_position_and_names_duplicates_and_unplaced_entries(self):
+        self.seat(1, census_text())
+        self.seat(2, census_of(cid_with(psn="12345678"), "12345678"))
+        self.seat(12, census_text())
+        ident = os.path.join(self.tmp, "ident")
+        os.makedirs(os.path.join(ident, "_superseded", "pos-03-261128-000000"))
+        rc, out, err = self.run_cli("identity-summary", "--identity-dir", ident)
+        self.assertEqual(rc, 0, err)
+        text = self.read(os.path.join(ident, "SUMMARY.md"))
+        rows = [l for l in text.splitlines() if re.match(r"^\| \d+ \|", l)]
+        self.assertEqual(len(rows), 35)
+        self.assertIn("Seated: 3 of 35. Matched: 0.", text)
+        self.assertRegex(rows[0], r"^\| 1 \| 1\.1 \| `\$0000_0F14` \| .*\(full\) \| claims yes; switch accepted; verify ok \[yes\] \| "
+                                  r"matched by CID; DUPLICATE: the same CID as position 12 \|$")
+        self.assertIn("unmatched", rows[1])
+        self.assertTrue(rows[2].endswith("| not seated |"), rows[2])
+        self.assertIn("2.2", rows[11])
+        unplaced = text.split("## Catalog entries no position names")[1].split("The high-speed")[0]
+        self.assertNotIn("`$0000_0F14`", unplaced)          # read twice, so placed: the duplicate is the desk's to settle
+        self.assertIn("`$0000_01C7` Gigastone Camera Plus 32GB (full)", unplaced)
+        self.assertNotIn("1234", unplaced)                   # an unmatched card names no entry
+        rc, out, err = self.run_cli("identity-record", "--position", "5", "--log", os.path.join(ident, "pos-01", "census.log"),
+                                    "--exit", "0", "--identity-dir", ident)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("duplicate_of=1,12", out.splitlines())
+        self.assertIn("result=matched", out.splitlines())
+
+    def test_the_summary_is_derived_from_the_transcript_not_the_record(self):
+        self.seat(1, census_text())
+        ident = os.path.join(self.tmp, "ident")
+        path = os.path.join(ident, "pos-01", "record.txt")
+        text = self.read(path).replace("result=matched", "result=unmatched").replace("entry=", "entry=TYPED ")
+        with open(path, "w") as handle:
+            handle.write(text)
+        rc, _, err = self.run_cli("identity-summary", "--identity-dir", ident)
+        self.assertEqual(rc, 0, err)
+        summary = self.read(os.path.join(ident, "SUMMARY.md"))
+        self.assertIn("Matched: 1.", summary)
+        self.assertNotIn("TYPED", summary)
+
+
 def emit_fixtures(directory):
     """The transcripts test_catalog_pass.sh feeds its stub run_test.sh, one file each."""
     os.makedirs(directory, exist_ok=True)
@@ -4860,6 +5190,8 @@ def emit_fixtures(directory):
         # an SD_SPEC 0 card: the driver asks no CMD6 of a version 1.0x card, so the census prints no CMD6 status
         "census_spec0.log": census_text(hs_ok=0, hs_err=0, active=0, cmd6=None).replace(VIOLET["SCR"],
                                                                                          "$00 $85 $00 $00 $00 $00 $00 $00"),
+        # a card that would not initialize: the probe row, the STOP line and a BROKEN verdict
+        "census_noinit.log": cog(noinit_census()),
         "suite_fail_other.log": cog(["* Test #9: Something else", "   -> FAIL", "* 2 Tests - Pass: 1, Fail: 1"]),
         "load_ok.log": load_text(),
         "load_skipped.log": load_text(skipped="switched=0 err=0 spi_hz=25000000"),

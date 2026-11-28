@@ -472,6 +472,7 @@ CON ' command codes for worker cog
   CMD_CHECK_HS_CAPABILITY  = 84                                               ' Check CMD6 high-speed support: returns data0=boolean
   CMD_SET_SPI_SPEED        = 85                                               ' Set SPI clock frequency: param0=target Hz, returns data0=actual Hz
   CMD_READ_SWITCH_STATUS   = 96                                               ' Read the CMD6 mode-0 status block: param0=buffer ptr (64 bytes); switches nothing
+  CMD_READ_SWITCH_RESULT   = 97                                               ' Ask the CMD6 mode-1 High-Speed switch and read its status block: param0=buffer ptr (64 bytes); a card that may have switched is switched back and that is confirmed (else E_IO_ERROR); SCK unchanged
 #endif
 
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -6606,6 +6607,63 @@ PUB readSwitchStatusRaw(p_buf) : status
   else
     DEBUG[CH_HSPEED]("  [readSwitchStatusRaw] CMD6 status read FAILED")
 
+PUB readSwitchResultRaw(p_buf) : status
+'' Ask the card to switch to High-Speed (CMD6 mode 1, function group 1 set to function 1, every
+'' other group $F, which leaves it as it is) and read the 64-byte status block it answers with.
+'' This asks the question attemptHighSpeed() asks only of a card whose check-mode block offers
+'' High-Speed, of any card, and nothing more: no sector is read, and the SPI clock is not raised.
+'' Routes through worker cog which owns the SPI pins.
+''
+'' Byte 16 bits [3:0] are the switch's result in function group 1: 1 when the card switched, $F
+'' when it refused the selection and changed nothing (Physical Layer 4.3.10.3), and the function
+'' it is in when that function is busy. Bytes 12-13 are the support bits, as readSwitchStatusRaw()
+'' describes.
+''
+'' A CARD THAT MAY HAVE SWITCHED IS SWITCHED BACK, AND THE SWITCH BACK IS CONFIRMED. A card that
+'' was in default speed mode and reports function 1 is sent the switch back to function 0 before
+'' the call returns, and so is one whose answer could not be read, since it may have switched; a
+'' card that refused CMD6 itself (E_BAD_RESPONSE) did not take the command and is sent nothing
+'' more. After a switch back the driver asks a CMD6 query that changes nothing (mode 0, every group
+'' $F) and requires function group 1 to report function 0. The confirmation rests on Physical Layer
+'' Table 4-15, which gives the status of a supported group asked $F as "current selected function"
+'' (section 4.3.10.2's prose reads otherwise for a selection the card does not support); a card
+'' that answers $F there reads as unconfirmed, which is the safe direction. When the switch back
+'' cannot be confirmed, the call returns E_IO_ERROR, never SUCCESS, and the card's mode is unknown:
+'' stop() or the next init's CMD0 returns every function to the default (Physical Layer
+'' 4.3.10.1). isHighSpeedActive() stays FALSE and the clock where it was. A card already in
+'' verified high-speed mode is left in it. The capability answer kept for attemptHighSpeed() is not
+'' touched. The block's CRC-16 is checked and the read retried as readCIDRaw() describes, and the
+'' status is also left in ERROR(). A failed read may leave part of the block in the buffer: use no
+'' byte of it.
+''
+'' CMD6 is mandatory from Physical Layer version 1.10 on. An SD 1.0x card (SD_SPEC 0 in the SCR)
+'' does not have it; read the SCR first (checkCMD6Support()) and ask only a card that has it.
+''
+'' @param p_buf - Pointer to 64-byte buffer to receive the switch function status
+'' @returns status - SUCCESS (0): the block was read, and a card that switched was switched back and
+''                   confirmed in the default access mode;
+''                   E_IO_ERROR: a switch back was sent (the card reported function 1, or its answer
+''                   could not be read for a reason other than E_BAD_RESPONSE) and the query after
+''                   it did not show function 0, so the card's mode is unknown; a card that never
+''                   answers ends here too, since its switch back cannot be confirmed; the buffer
+''                   may hold the card's answer;
+''                   otherwise the mode 1 read's own failure, returned when its switch back was
+''                   confirmed: E_CRC_ERROR when the CRC was wrong on every one of
+''                   MAX_REG_CRC_ATTEMPTS attempts, E_TIMEOUT when no R1 or no data token arrived;
+''                   E_BAD_RESPONSE when the card refused CMD6 with an error R1 (nothing more is
+''                   sent: the card did not take the command);
+''                   and, with nothing sent to the card: E_NOT_MOUNTED (-20) when the worker cog is
+''                   not running; E_ASYNC_BUSY when the calling cog's own async operation is in
+''                   flight (a build with SD_INCLUDE_ASYNC); E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten; E_CARD_WEDGED when a write left the card busy past
+''                   its timeout and it has not answered since
+
+  status, _ := send_command(CMD_READ_SWITCH_RESULT, p_buf, 0, 0)
+  if status == SUCCESS
+    DEBUG[CH_HSPEED]("  [readSwitchResultRaw] CMD6 switch result read, group 1 result=", uhex_byte_(BYTE[p_buf][16] & $0F))
+  else
+    DEBUG[CH_HSPEED]("  [readSwitchResultRaw] CMD6 switch result read FAILED")
+
 PUB setSPISpeed(freq) : actual_hz | status, data
 '' Set SPI clock frequency. Routes through worker cog which owns the SPI pins.
 '' SCK runs at the highest achievable frequency that does not exceed freq: the clock's
@@ -10758,6 +10816,22 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         ' Check mode only ($00FFFFF1 switches nothing). It answers with its own status and
         ' leaves hs_query_error alone, so it cannot change what a later capability query reports.
         wk_status := issueCMD6($00FFFFF1, cmd_param0)
+
+      CMD_READ_SWITCH_RESULT:
+        ' Mode 1, function group 1 set to High-Speed, every other group $F (no influence). A card
+        ' that cannot switch answers $F in the group 1 result and changes nothing. A card that was
+        ' in default speed mode and now reports function 1, or whose answer could not be read for
+        ' any reason but a refused CMD6 (E_BAD_RESPONSE: the card did not take the command, so it
+        ' did not switch), is sent the switch back to function 0, and the switch back is then
+        ' confirmed by defaultSpeedConfirmed(). One that cannot be confirmed answers E_IO_ERROR,
+        ' never SUCCESS; one that is confirmed keeps the mode 1 read's own status. The SPI clock is
+        ' not touched, and hs_query_error is left alone, as for the check-mode read.
+        wk_status := issueCMD6($80FFFFF1, cmd_param0)
+        if NOT hs_mode_active AND wk_status <> E_BAD_RESPONSE
+          if wk_status <> SUCCESS OR (BYTE[cmd_param0][16] & $0F) == 1
+            applyDefaultSpeedMode()
+            if NOT defaultSpeedConfirmed()
+              wk_status := E_IO_ERROR
 
       CMD_SET_SPI_SPEED:
         ' A hand-set clock takes the card OUT of high-speed mode first. The CMD6
@@ -24922,11 +24996,27 @@ PRI applyDefaultSpeedMode() | cmd6_status[16]
 '
 ' This is the one place a CMD6 takes the card out of high-speed mode. Every exit from
 ' high speed by command routes here -- the three failed-switch/failed-verify paths, a user
-' speed change, and unmount. A CMD0 also returns the card to default mode (spec 4.3.10), and
+' speed change, unmount, and the switch-result read (CMD_READ_SWITCH_RESULT) undoing a switch
+' it asked for. A CMD0 also returns the card to default mode (spec 4.3.10), and
 ' the one method that sends one in a session, initCard(), clears hs_mode_active itself.
 
   issueCMD6($80FFFFF0, @cmd6_status)
   hs_mode_active := false
+
+PRI defaultSpeedConfirmed() : bConfirmed | cmd6_status[16]
+' Confirm that the card is in the default access mode, by a CMD6 query that changes nothing: mode 0
+' with every function group $F. For a $F argument the status of a supported group is its current
+' selected function (Physical Layer Table 4-15: "Fh ... current selected function"), so function
+' group 1 (bits [379:376], byte 16 bits [3:0]) reports 0 when the card is in default speed mode. A
+' card that reports $F there instead is read as unconfirmed, the safe direction. Read at the clock
+' and timing the card was switched back to.
+'
+' @returns bConfirmed - TRUE when the query was read and function group 1 reports function 0
+' @local cmd6_status - CMD6 status structure (16 longs = 64 bytes)
+
+  if issueCMD6($00FFFFFF, @cmd6_status) == SUCCESS
+    bConfirmed := (cmd6_status.BYTE[16] & $0F) == 0
+  DEBUG[CH_HSPEED]("  [defaultSpeedConfirmed] default access mode confirmed=", udec_(bConfirmed & 1))
 
 #endif
 

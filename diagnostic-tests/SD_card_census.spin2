@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... AUG 2026
-''   Updated.... 21 NOV 2026
+''   Updated.... 28 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -15,17 +15,35 @@
 '' Machine lines, built with sFormatStr, which the catalog generator reads:
 ''
 ''   CLOCK: <sysclk Hz> card=<n>       first line of a card's census
+''   CENSUS-ARMS: switch_anyway=1 card=<n>
+''                                     the second line: this build asks the switch of a card whose
+''                                     check-mode block does not offer High-Speed (REG-CMD6SW below), so a
+''                                     card it applies to that prints neither REG-CMD6SW nor CMD6SW-READ
+''                                     lost them; a transcript without this line is of a build that did
+''                                     not ask
 ''   REG-<NAME>: $xx $xx ...           raw register or sector bytes, decoded on the desk, never here:
 ''                                     CID, CSD, SCR, OCR, SDSTAT-LO, SDSTAT-HI, CMD6-LO, CMD6-HI,
-''                                     MBR-P1, MBR-SIG, VBR-0, VBR-1, VBR-2
+''                                     CMD6SW-LO, CMD6SW-HI, MBR-P1, MBR-SIG, VBR-0, VBR-1, VBR-2
 ''   CID-READ: status=<code>           in place of the REG line when that read failed (CSD-READ, SCR-READ,
-''   CSD-READ: status=<code>           SDSTAT-READ and CMD6-READ likewise). The buffer was zeroed before
-''   SCR-READ: status=<code>           the read and nothing is derived from what a failed read left in it.
-''   SDSTAT-READ: status=<code>        CMD6 is asked only of a card whose SCR was read and says SD_SPEC 1 or
-''   CMD6-READ: status=<code>          above, as the driver's own negotiation asks it (the specification calls
-''                                     SD_SPEC informative, so a card that misreports it shows no CMD6 data
-''                                     here); REG-CMD6-LO (bytes 0-31) and REG-CMD6-HI (bytes 32-63) print on
-''                                     success only
+''   CSD-READ: status=<code>           SDSTAT-READ, CMD6-READ and CMD6SW-READ likewise). The buffer was
+''   SCR-READ: status=<code>           zeroed before the read and nothing is derived from what a failed
+''   SDSTAT-READ: status=<code>        read left in it. CMD6 is asked only of a card whose SCR was read
+''   CMD6-READ: status=<code>          and says SD_SPEC 1 or above, as the driver's own negotiation asks
+''   CMD6SW-READ: status=<code>        it (the specification calls SD_SPEC informative, so a card that
+''                                     misreports it shows no CMD6 data here); REG-CMD6-LO (bytes 0-31)
+''                                     and REG-CMD6-HI (bytes 32-63) are the check-mode block and print on
+''                                     success only. REG-CMD6SW-LO and REG-CMD6SW-HI are the answer to the
+''                                     switch (CMD6 mode 1, High-Speed) asked of a card whose SCR is valid
+''                                     (SD_BUS_WIDTHS bits 0 and 2 set) and whose check-mode block does
+''                                     not offer High-Speed, which attemptHighSpeed() does not ask: its
+''                                     byte 16 bits [3:0] are $F for a refusal that changed nothing, or 1
+''                                     for a card that switched. The driver switches back a card that may
+''                                     have switched and confirms it with a query that changes nothing
+''                                     (mode 0, every group $F), whose group 1 status Table 4-15 gives as
+''                                     the current selected function ("Fh: current selected function")
+''                                     and must be 0; a card that answers $F there reads as unconfirmed,
+''                                     the safe direction. One it cannot confirm prints CMD6SW-READ:
+''                                     status=-7 (E_IO_ERROR). They print on success only
 ''   REG-CRC7: cid=<-1|0|1> csd=<-1|0|1>
 ''                                     1 when the register's own CRC7 matches the bytes read and its end
 ''                                     bit is 1, 0 when not, -1 when the register was not read
@@ -78,7 +96,7 @@
 ''                                     the init failed before it touched the card, so the probe fields
 ''                                     belong to an earlier card and are not printed
 ''   READS-FAILED: <names>             before the verdict, when a register read failed: CID, CSD, SCR,
-''                                     SDSTAT, CMD6
+''                                     SDSTAT, CMD6, CMD6SW
 ''   STOP: status=<code> crc_on_after_stop=<0|1> hs_active_after_stop=<0|1> card=<n>
 ''                                     what stop() returned, whether the driver still recorded the card's
 ''                                     CRC checking on after it, and whether the driver still had the card
@@ -92,8 +110,8 @@
 ''   instrument ok | instrument BROKEN: <reason>   the self-check, the last line before END_SESSION
 ''
 '' card=<n> is the card's number in this run: 1 in the one-shot build, and 1, 2, 3 ... in the
-'' continuous build. It ends CLOCK:, CARD-DRV, HS-VERIFY-SECTOR, CATALOG-CARD, every census
-'' CATALOG-ROW and STOP, so a reader can tell whether two of those lines are of one card, and
+'' continuous build. It ends CLOCK:, CENSUS-ARMS, CARD-DRV, HS-VERIFY-SECTOR, CATALOG-CARD, every
+'' census CATALOG-ROW and STOP, so a reader can tell whether two of those lines are of one card, and
 '' whether one of them was printed to its end: a line cut short in capture loses its card= first.
 '' The other machine lines (the REG lines, the <NAME>-READ lines, MBR-READ, VBR-READ,
 '' CENSUS-NOINIT, READS-FAILED, CENSUS-TRUNCATED), the driver's trace and the verdict carry none.
@@ -125,10 +143,14 @@
 '' NO DATA SECTOR IS WRITTEN; CARD CONFIGURATION IS RESTORED BY stop(). The census can change two
 '' of the card's settings: the driver turns the card's CRC checking on for a card that proves it
 '' enforces it, and an attemptHighSpeed() that verifies leaves the card in high speed (a failed one
-'' switches it back). stop() puts both back (CMD59(0), then CMD0). The STOP line gives what stop()
-'' returned and the driver's record of each setting afterwards. crc_on_after_stop stays 1 only when
-'' checking was on and the CMD59(0) drew no answer, or the card refused it, on its CRC-7 or with a
-'' fatal bit (a command refused on its CRC-7 or as an illegal command is not executed and the card
+'' switches it back). The switch asked of a card that does not offer High-Speed is meant to leave
+'' nothing changed: a card that refuses changes nothing, and one that may have switched is switched
+'' back by readSwitchResultRaw() before it returns, which confirms the default access mode with a
+'' query that changes nothing, or answers E_IO_ERROR when it cannot (CMD6SW-READ: status=-7; the
+'' CMD0 that stop() sends returns every function to the default, Physical Layer 4.3.10.1). stop()
+'' puts both back (CMD59(0), then CMD0). The STOP line gives what stop() returned and the driver's
+'' record of each setting afterwards. crc_on_after_stop stays 1 only when checking was on and the
+'' CMD59(0) drew no answer, or the card refused it, on its CRC-7 or with a fatal bit (a command refused on its CRC-7 or as an illegal command is not executed and the card
 '' keeps its state, Physical Layer 4.6.1; for an address or parameter error the specification does
 '' not say; either way the card may still be checking, so the driver keeps checking recorded on),
 '' or the card had never answered, so it was not sent. The driver records checking off only when
@@ -302,7 +324,8 @@ CON
     FAIL_SCR        = $04
     FAIL_SDSTAT     = $08
     FAIL_CMD6       = $10
-    FAIL_NAMES_LEN  = 40                                        ' "CID CSD SCR SDSTAT CMD6" is 23 characters
+    FAIL_CMD6SW     = $20
+    FAIL_NAMES_LEN  = 40                                        ' "CID CSD SCR SDSTAT CMD6 CMD6SW" is 30 characters
 
     ' A sector at or past the end of every size the driver can hold, so a driver that holds one
     ' refuses it before sending anything; one that holds none asks the card for a block past the
@@ -313,11 +336,21 @@ CON
     SD_SPEC_MASK    = $0F
     SD_SPEC_CMD6_MIN = 1
 
+    ' SCR byte 1 bits [3:0] are SD_BUS_WIDTHS (SCR [51:48]); every card that meets the specification
+    ' sets bits 0 (1 bit) and 2 (4 bit), so an SCR without both is not the card's register
+    SCR_WIDTHS_MASK     = $0F
+    SCR_WIDTHS_REQUIRED = %0101
+
     ' The registers' sizes
     CID_BYTES       = 16
     SCR_BYTES       = 8
     CMD6_BYTES      = 64
     SECTOR_BYTES    = 512
+
+    ' The CMD6 status block's function group 1 support bits are bytes 12-13 (bits [415:400], Physical
+    ' Layer Table 4-13); bit 1 of byte 13 is function 1, High-Speed
+    CMD6_SUPPORT_BYTE   = 13
+    CMD6_HS_SUPPORT_BIT = $02
 
 ' Census needs registers (CID/CSD/SCR/SD Status), raw sectors, CMD6 high speed,
 ' and the debug getters (getLastInitProbe, CRC counters).
@@ -344,6 +377,7 @@ DAT
     sdst_buf      BYTE    0[64]
     csd_buf       BYTE    0[16]
     cmd6_buf      BYTE    0[CMD6_BYTES]
+    cmd6sw_buf    BYTE    0[CMD6_BYTES]                         ' the switch's answer (emitSwitchResult())
     seenBuf       BYTE    0[256]                                ' which byte values a sector holds
     failBuf       BYTE    0[FAIL_NAMES_LEN]                     ' the names of the failed reads
     read_buf      BYTE    0[LARGE_BYTES]
@@ -491,9 +525,13 @@ PRI stopAndReport() | crcFlag, hsFlag
 
 
 PRI emitClock()
-' The card's first line: the system clock this program runs at, and the card's number.
+' The card's first line: the system clock this program runs at, and the card's number. Then the
+' census's arms line, which names the questions this build asks beyond the registers, so a reader can
+' tell a card that was not asked one from a transcript of a build that does not ask it.
 
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
+    cardRow()
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CENSUS-ARMS: switch_anyway=%d", 1)
     cardRow()
 
 
@@ -621,12 +659,19 @@ PRI emitDriverValues() | nLen, sectors, probeStatus
     cardRow()
 
 
-PRI emitSwitchStatus(scrSt, sdSpec) | cmd6St
+PRI emitSwitchStatus(scrSt, sdSpec, busWidths) | cmd6St
 ' The card's CMD6 status block, read in check mode (nothing is switched), as two REG lines: its
 ' function group 1 support bits say what the card offers. Asked only of a card whose SCR was read
 ' and says SD_SPEC 1 or above: a card below that has no CMD6 and refuses it. Printed on success
 ' only; a failed read prints CMD6-READ: status=<code> and no bytes, because a zero buffer would
 ' decode as "high speed not supported", a false answer.
+'
+' A card whose check-mode block does not offer High-Speed (byte 13 bit 1 clear) is then asked the
+' switch anyway (emitSwitchResult()), because attemptHighSpeed() asks it only of a card that offers
+' it; and only when its SCR is valid, SD_BUS_WIDTHS (SCR [51:48], the low nibble of byte 1) with
+' bits 0 and 2 set, which every card that meets the specification sets (Physical Layer 5.6): an
+' SCR without them is not the card's register, so its SD_SPEC does not show that the card has
+' CMD6. The desk applies the same rule (catalog_generate.py scr_valid()).
 '
 ' Runs before the first CRC window and before attemptHighSpeed(), so it is in neither.
 
@@ -636,8 +681,29 @@ PRI emitSwitchStatus(scrSt, sdSpec) | cmd6St
         if cmd6St == sd.SUCCESS
             lines.regHex(@"CMD6-LO", @cmd6_buf, CMD6_BYTES / 2)
             lines.regHex(@"CMD6-HI", @cmd6_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+            if (cmd6_buf[CMD6_SUPPORT_BYTE] & CMD6_HS_SUPPORT_BIT) == 0 and (busWidths & SCR_WIDTHS_REQUIRED) == SCR_WIDTHS_REQUIRED
+                emitSwitchResult()
         else
             emitReadFailed(@"CMD6", cmd6St, FAIL_CMD6)
+
+
+PRI emitSwitchResult() | swSt
+' The switch asked of a card whose check-mode block says it does not offer High-Speed: CMD6 mode 1,
+' function group 1 set to High-Speed, read through readSwitchResultRaw(), whose 64-byte answer is
+' printed as REG-CMD6SW-LO (bytes 0-31) and REG-CMD6SW-HI (bytes 32-63). Byte 16 bits [3:0] are the
+' result: $F when the card refused the selection and changed nothing (Physical Layer 4.3.10.3), 1
+' when it switched. A card that may have switched has been switched back before the call returns,
+' and the switch back confirmed by a query that changes nothing; one that could not be confirmed
+' answers E_IO_ERROR, printed as CMD6SW-READ: status=-7. The SPI clock is not raised and no sector
+' is read. A failed read prints CMD6SW-READ: status=<code> and no bytes.
+
+    bytefill(@cmd6sw_buf, 0, CMD6_BYTES)
+    swSt := sd.readSwitchResultRaw(@cmd6sw_buf)
+    if swSt == sd.SUCCESS
+        lines.regHex(@"CMD6SW-LO", @cmd6sw_buf, CMD6_BYTES / 2)
+        lines.regHex(@"CMD6SW-HI", @cmd6sw_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+    else
+        emitReadFailed(@"CMD6SW", swSt, FAIL_CMD6SW)
 
 
 PRI emitHsVerifySector() | idx, nDistinct
@@ -724,6 +790,7 @@ PRI emitVerdict() | p_reason, nLen
     nLen := addFailName(nLen, FAIL_SCR, @"SCR")
     nLen := addFailName(nLen, FAIL_SDSTAT, @"SDSTAT")
     nLen := addFailName(nLen, FAIL_CMD6, @"CMD6")
+    nLen := addFailName(nLen, FAIL_CMD6SW, @"CMD6SW")
     if readFailMask <> 0
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"READS-FAILED: %s", @failBuf)
         lines.row()
@@ -835,7 +902,7 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
         lines.regHex(@"SDSTAT-HI", @sdst_buf + 32, 32)
     else
         emitReadFailed(@"SDSTAT", sdstSt, FAIL_SDSTAT)
-    emitSwitchStatus(scrSt, BYTE[@scr][0] & SD_SPEC_MASK)
+    emitSwitchStatus(scrSt, BYTE[@scr][0] & SD_SPEC_MASK, BYTE[@scr][1] & SCR_WIDTHS_MASK)
     emitOcrAndCrc7(ocr, @cid, @csd_buf, cidSt == sd.SUCCESS, csdSt == sd.SUCCESS)
     emitDriverValues()
     emitBootRecords()

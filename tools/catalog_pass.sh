@@ -11,6 +11,10 @@
 #   ./catalog_pass.sh --write-md5-table [FILE]   (container) build every binary and write the expected-md5 table
 #   ./catalog_pass.sh --manifest FILE --manifest-md5 HEX [options] <PSN>   steps 1-7 from sealed binaries, none compiled
 #   ./catalog_pass.sh --seal DIR <PSN>       (container) seal the visit's fifteen binaries, the formatter for <PSN>
+#   ./catalog_pass.sh --identity --position N [options]   the identity pass: the census of the card seated as holder
+#                                            position N (1-35), matched to its catalog entry; nothing written to it
+#   ./catalog_pass.sh --identity-summary     regenerate the identity pass's SUMMARY.md; touches no hardware
+#   ./catalog_pass.sh --seal DIR --identity  (container) seal the identity pass's one binary, the census
 #
 #   <PSN> is the card's product serial number, with or without '$', '_' or 0x: $0000_0F14, 00000F14, f14.
 #
@@ -38,6 +42,32 @@
 #                        formatter's bench build for <PSN>, into the seal DIR (a build it holds is not built again); exit 0
 #                        every build sealed, 1 a build failed, 20 a tree that cannot be sealed (uncommitted source or
 #                        tools/, a seal opened at another commit). Touches no hardware
+#   --identity           the identity pass (below); needs --position, takes no PSN. With --seal DIR it seals the census only
+#   --position N         the holder position of the card seated now, 1 to 35 (--identity only)
+#   --identity-summary   write tools/logs/catalog/_identity/SUMMARY.md again from every position's transcript, and exit
+#
+# THE IDENTITY PASS (plan section 0, "The identity pass, in Stephen's holder order"). Stephen seats the runnable cards
+# one at a time in the order they sit in his holders (10, 10, 10, then 5: positions 1 to 35; catalog_generate.py
+# identity-position owns that layout), and each seating is one call:
+#     ./catalog_pass.sh --identity --position N --manifest FILE --manifest-md5 HEX     (or unsealed, against the md5 table)
+# It pins what a full visit pins before step 1 (pnut-ts or the seal, the source SHA, the judging code, the census's md5),
+# runs the census once (step 4's build: -D CENSUS_ONESHOT -D SD_DBG_HSPEED, read-only: initCardOnly(), never mount(), no
+# format, no write; the census header says so), and hands the transcript to catalog_generate.py identity-record, which
+# reads the CID and names the catalog entry: matched only when catalog_expect.json holds the CID's PSN with that whole CID
+# on record (or, for an entry that records no CID, its MID, PNM, PRV and MDT). No PSN is given, because the pass is how
+# the card's PSN becomes known: the card names itself, and is never placed on a guess. Nothing is formatted, so no
+# never-format refusal is needed: $0000_0E2F is read as any card is and recorded NEVER FORMAT. The folder is
+# tools/logs/catalog/_identity/pos-NN/ (census.log, census.console, record.txt, build.txt, md5.tsv, run.log, pinned/); a
+# position seated again moves the earlier folder to _identity/_superseded/, and a refused or stopped seating goes to
+# _identity/_refused/. Every seating ends by writing _identity/SUMMARY.md again: position | holder.slot | PSN | catalog
+# entry | high-speed indicator | identity, each row derived from that position's transcript. The last line printed is
+# "IDENTITY: position N ...", the line the bench reads back to Stephen.
+#   Exit: 0 matched, the census clean; 10 no identity (the card did not initialize, or no sound CID was read): power-cycle
+#   and seat it again at the same position; 11 matched, but the census did not end clean (the record says why): seat it
+#   again when convenient; 13 a sound CID the catalog does not hold (unmatched), holds with another identity (mismatch),
+#   or another position already read (duplicate): for the desk, the pass goes on; 20 refused before the census ran; 30
+#   an infrastructure fault (run_test.sh exit 1, 2, 6, 64 or one lib_verdict.sh does not define, a checker that failed);
+#   64 a usage error.
 #
 # THE STEPS (plan section 4) and what each reads from the card
 # EXECUTION ORDER (the ids are names and field keys, not the order): 1, 2, 3b, 3d, 3e, 3f, 3g, 3h, 4, 5 (reformat),
@@ -207,6 +237,8 @@
 #       --census-only visit whose census did not end clean (exit 3 with a card whose identify after it is whole, 4, 5, no
 #       'instrument ok', or no answers=1)
 #   12  PARTIAL BY SCOPE: a conditional card without --confirm-conditional got step 1 only. It is not a seating
+#   13  the identity pass only: a card for the desk (THE IDENTITY PASS gives that mode's codes; 0, 10, 11, 20, 30 and 64
+#       mean there what it says)
 #   20  refused before anything wrote: bad PSN, never-format PSN, a never-format marker file missing, card not in scope,
 #       PSN mismatch, build pin failed, judging code or table dirty, the card gate refusing the CID, or a step-1
 #       transcript that is not a whole identify for any cause but a failed read (that is 10). Also: a never-format marker
@@ -338,6 +370,7 @@ EX_DONE=0
 EX_WEDGED=10
 EX_BLOCKED=11
 EX_PARTIAL=12
+EX_DESK=13          # the identity pass: a sound CID the catalog does not hold, holds with another identity, or holds twice
 EX_REFUSED=20
 EX_INFRA=30
 
@@ -367,9 +400,11 @@ DRY_RUN=0; CENSUS_ONLY=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=
 SEAL_MANIFEST=""      # --manifest: the seal the visit downloads from
 SEAL_DIR=""           # --seal: the seal the container builds the visit's binaries into
 MANIFEST_MD5=""       # --manifest-md5: the md5 the sheet gives the manifest (required with --manifest)
+IDENTITY=0            # --identity: the identity pass (THE IDENTITY PASS)
+POSITION=""           # --position: the holder position of the card seated now
 
 usage() {
-    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
     exit 64
 }
 
@@ -389,6 +424,12 @@ while [ $# -gt 0 ]; do
         --seal) [ $# -ge 2 ] || usage; [ "$MODE" = run ] || usage; MODE=seal; SEAL_DIR="$2"; shift 2 ;;
         --list-binaries) [ "$MODE" = run ] || usage; MODE=list; shift ;;
         --write-md5-table) [ "$MODE" = run ] || usage; MODE=writetable; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MD5_OUT="$2"; shift; fi; shift ;;
+        --identity) IDENTITY=1; shift ;;
+        --position)
+            [ $# -ge 2 ] || usage
+            [[ "$2" =~ ^[0-9]{1,2}$ ]] || { echo "catalog_pass.sh: --position needs a holder position, 1 to 35" >&2; usage; }
+            POSITION="$((10#$2))"; shift 2 ;;
+        --identity-summary) [ "$MODE" = run ] || usage; MODE=idsummary; shift ;;
         -h|--help) usage ;;
         -*) echo "catalog_pass.sh: unknown option $1" >&2; usage ;;
         *) [ -z "$PSN_ARG" ] || usage; PSN_ARG="$1"; shift ;;
@@ -450,6 +491,24 @@ prog_bin() {    # tools-relative path of the binary
     local src; src="$(prog_src "$1")"
     echo "../${src%.spin2}.bin"
 }
+# plan_cmd <key> <timeout>: the run_test.sh command a step runs: a compile of the program with its -D set, or under
+# --manifest the download of its sealed row (named by the seal, when the manifest can be read).
+plan_cmd() {
+    local d out syms
+    if [ -n "$SEAL_MANIFEST" ]; then
+        syms=""
+        for d in $(prog_defs "$1"); do syms="$syms${syms:+,}$d"; done
+        if [ -r "$SEAL_MANIFEST" ] && seal_find "$SEAL_MANIFEST" "$(prog_src "$1")" "$syms"; then
+            echo "./run_test.sh --download-only ${SEAL_BIN#"$TOOLS"/} --expect-md5 $SEAL_MD5 --manifest-md5 $MANIFEST_MD5 -t $2"
+        else
+            echo "./run_test.sh --download-only <no row in the seal for $(prog_src "$1")> -t $2"
+        fi
+        return 0
+    fi
+    out="./run_test.sh $(prog_src "$1") -t $2"
+    for d in $(prog_defs "$1"); do out="$out -D $d"; done
+    echo "$out"
+}
 # derive_labels <out file>: the driver methods each program depends on, derived from the sources by catalog_labels.py
 # (see DRIVER PATHS OF EACH FIELD): one line per program key, <key> TAB <method,method,...>. 0 when every program was
 # derived and the file is written; else 1 with LABELS_WHY naming the first program that could not be (nothing is written).
@@ -508,6 +567,22 @@ count_lines() {   # count_lines <pattern> <file>: the number of matching lines, 
     echo "${n:-0}"
 }
 strip_ansi() { tr -d '\033' | sed 's/\[[0-9;]*m//g'; }
+# console_log_path <output of one run_test.sh call>: the log that call names on its last "Log file:" line, or nothing.
+console_log_path() {
+    grep -a 'Log file: ' "$1" 2>/dev/null | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//'
+}
+# board_not_up <log>: 0 when the run_test.sh call that made this log found no P2 and began no download: lib_verdict.sh
+# says the exit 2 is a download that never completed (download-incomplete), and the cleaned text of the log (the raw log
+# is not reliably greppable) holds "No Propeller v2 device found". Nothing reached the card, so the same call may be made
+# again. A call that made no log is not judged by an earlier call's.
+board_not_up() {
+    [ -n "$1" ] && [ -f "$1" ] || return 1
+    [ "$(rv_exit2_cause "$1")" = download-incomplete ] || return 1
+    _rv_clean "$1"
+    [[ "$RV_CLEAN_TEXT" == *"No Propeller v2 device found"* ]]
+}
+BOARD_RETRIES="${CATALOG_BOARD_RETRIES:-3}"     # more calls of a step whose board was not up
+BOARD_PAUSE="${CATALOG_BOARD_PAUSE:-10}"        # seconds between them
 
 norm_psn() {   # '$0000_0F14', '0xf14', 'f14', '0X0000_0f14' -> 8 upper-case hex digits
     local t
@@ -795,7 +870,32 @@ expect_refusals() {   # every refusal the expectation and the marker files make,
 # ---------------------------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------------------------
-if [ "$MODE" = writetable ]; then
+if [ "$MODE" = idsummary ]; then
+    # the identity pass's summary, written again from the transcripts on disk: no hardware, no pins
+    [ "$IDENTITY" -eq 0 ] && [ -z "$PSN_ARG" ] && [ -z "$POSITION" ] && [ "$DRY_RUN" -eq 0 ] || usage
+    py identity-summary --identity-dir "$CATALOG_LOGS/_identity" --expect "$EXPECT"
+    exit $?
+fi
+if [ -n "$POSITION" ] && [ "$IDENTITY" -ne 1 ]; then
+    echo "catalog_pass.sh: --position is the identity pass's (--identity)" >&2
+    usage
+fi
+if [ "$IDENTITY" -eq 1 ]; then
+    # the card names itself in the identity pass: a PSN is never given, and the full visit's options do not apply
+    [ -z "$PSN_ARG" ] || { echo "catalog_pass.sh: --identity takes no PSN: the census reads the card's own" >&2; usage; }
+    [ "$CENSUS_ONLY" -eq 0 ] && [ "$ALLOW_UNLISTED" -eq 0 ] && [ "$CONFIRM_COND" -eq 0 ] \
+        || { echo "catalog_pass.sh: --identity runs the census only and writes nothing: --census-only, --allow-unlisted and --confirm-conditional do not apply" >&2; usage; }
+    case "$MODE" in
+        run) [ -n "$POSITION" ] || { echo "catalog_pass.sh: --identity needs --position N, the card's place in the holder order" >&2; usage; } ;;
+        seal) [ -z "$POSITION" ] || { echo "catalog_pass.sh: --seal --identity seals the census for every position: no --position" >&2; usage; } ;;
+        *) usage ;;
+    esac
+    if [ -n "$POSITION" ]; then
+        ID_POS_FACTS="$(py identity-position --position "$POSITION")" \
+            || { echo "catalog_pass.sh: $(printf '%s' "$ID_POS_FACTS" | tail -1)" >&2; usage; }
+    fi
+    PSN=""
+elif [ "$MODE" = writetable ]; then
     PSN=""
 else
     [ -n "$PSN_ARG" ] || usage
@@ -945,7 +1045,9 @@ if [ "$MODE" = seal ]; then
     mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)" || { echo "REFUSED: cannot make $SEAL_DIR" >&2; exit $EX_REFUSED; }
     seal_open "$SEAL_DIR" "$ROOT" || { echo "REFUSED: $SEAL_WHY" >&2; exit $EX_REFUSED; }
     sealed_bad=0
-    for k in $BUILD_KEYS; do
+    seal_keys="$BUILD_KEYS"
+    [ "$IDENTITY" -eq 0 ] || seal_keys="census"     # the identity pass runs the census and nothing else
+    for k in $seal_keys; do
         dargs=""
         for d in $(prog_defs "$k"); do dargs="$dargs -D $d"; done
         # shellcheck disable=SC2086
@@ -953,11 +1055,275 @@ if [ "$MODE" = seal ]; then
     done
     [ "$sealed_bad" -eq 0 ] || { echo "catalog_pass.sh --seal: some binary is not sealed (above)"; exit 1; }
     seal_close "$SEAL_DIR" "$ROOT" || { echo "catalog_pass.sh --seal: REFUSED at the close -- $SEAL_WHY"; exit 1; }
+    if [ "$IDENTITY" -eq 1 ]; then
+        # an identity seating records no driver-dependent field, so it needs no labels
+        echo "catalog_pass.sh --seal: the identity pass's census is sealed in $SEAL_DIR/manifest.tsv"
+        exit 0
+    fi
     # the driver methods each program depends on (DRIVER PATHS OF EACH FIELD), derived from the sealed tree's sources
     derive_labels "$SEAL_DIR/labels.tsv" || { echo "REFUSED: catalog_pass.sh --seal: the driver labels cannot be derived -- $LABELS_WHY" >&2; exit $EX_REFUSED; }
     echo "catalog_pass.sh --seal: driver labels derived for $(grep -c . "$SEAL_DIR/labels.tsv") programs ($SEAL_DIR/labels.tsv)"
     echo "catalog_pass.sh --seal: the visit of \$$PSN is sealed in $SEAL_DIR/manifest.tsv"
     exit 0
+fi
+
+# ---------------------------------------------------------------------------------------------
+# --identity: one seating of the identity pass (THE IDENTITY PASS). It runs the census and nothing else, and ends here.
+# ---------------------------------------------------------------------------------------------
+if [ "$IDENTITY" -eq 1 ]; then
+    ID_DIR="$CATALOG_LOGS/_identity"
+    ID_HOLDER="$(fact_of holder "$ID_POS_FACTS")"
+    ID_SLOT="$(fact_of slot "$ID_POS_FACTS")"
+    ID_NAME="pos-$(printf '%02d' "$POSITION")"
+    ID_WHERE="position $POSITION (holder $ID_HOLDER, slot $ID_SLOT)"
+
+    # id_pinned_paths: the checker and the table the seating reads, from its pinned/ copies once they exist
+    id_pinned_paths() {
+        if [ -n "$OUT" ] && [ -f "$OUT/pinned/tools/catalog_generate.py" ]; then
+            GEN="$OUT/pinned/tools/catalog_generate.py"
+            EXPECT_RUN="$OUT/pinned/tools/catalog_expect.json"
+        fi
+    }
+    # id_end <exit> <message>: the seating's folder moved to pos-NN/ (an earlier one to _superseded/) for a seating the
+    # census reached the card in, or to _refused/ for any other end; the summary written again; then the message, the
+    # last line printed; then the seating's end in build.txt, wherever the folder is: the exit recorded is the one the
+    # script exits with, so a move or a summary that fails (30) is recorded as 30. A seating that read no identity (10)
+    # never takes the place of a record that read a sound CID (result matched, unmatched or mismatch, a duplicate
+    # included): that pos-NN/ stays, and this seating is filed under _superseded/; when it cannot be filed there the
+    # seating ends 30 and stays at its _work- folder.
+    id_end() {
+        local code="$1" msg="$2" dest="" out earlier="" aside=0
+        if [ -n "$OUT" ] && [ -d "$OUT" ]; then
+            case "$code" in
+                "$EX_WEDGED")
+                    dest="$ID_DIR/$ID_NAME"
+                    [ -f "$dest/record.txt" ] && earlier="$(sed -n 's/^result=//p' "$dest/record.txt" | head -1)"
+                    if [ "$earlier" = matched ] || [ "$earlier" = unmatched ] || [ "$earlier" = mismatch ]; then
+                        aside=1
+                        if ! { mkdir -p "$ID_DIR/_superseded" && dest="$(fresh_path "$ID_DIR/_superseded/$ID_NAME-$VISIT_TS-noidentity")"; }; then
+                            echo "catalog_pass.sh: this seating could not be filed under _superseded/: it stays at $OUT" >&2
+                            dest=""; code=$EX_INFRA
+                        fi
+                    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+                        if ! { mkdir -p "$ID_DIR/_superseded" && mv "$dest" "$(fresh_path "$ID_DIR/_superseded/$ID_NAME-$VISIT_TS")"; }; then
+                            echo "catalog_pass.sh: the earlier $dest could not be moved to _superseded/: this seating stays at $OUT" >&2
+                            dest=""; code=$EX_INFRA
+                        fi
+                    fi ;;
+                "$EX_DONE"|"$EX_BLOCKED"|"$EX_DESK")
+                    dest="$ID_DIR/$ID_NAME"
+                    if [ -e "$dest" ] || [ -L "$dest" ]; then
+                        if ! { mkdir -p "$ID_DIR/_superseded" && mv "$dest" "$(fresh_path "$ID_DIR/_superseded/$ID_NAME-$VISIT_TS")"; }; then
+                            echo "catalog_pass.sh: the earlier $dest could not be moved to _superseded/: this seating stays at $OUT" >&2
+                            dest=""; code=$EX_INFRA
+                        fi
+                    fi ;;
+                *)
+                    mkdir -p "$ID_DIR/_refused" && dest="$(fresh_path "$ID_DIR/_refused/$ID_NAME-$VISIT_TS")" || dest="" ;;
+            esac
+            if [ -n "$dest" ]; then
+                if mv "$OUT" "$dest"; then
+                    OUT="$dest"; id_pinned_paths
+                    [ "$aside" -eq 0 ] || msg="$msg. The earlier record of position $POSITION ($earlier) stands; this seating is kept under _identity/_superseded/"
+                else
+                    echo "catalog_pass.sh: the seating folder $OUT could not be moved to $dest" >&2; code=$EX_INFRA
+                fi
+            fi
+        fi
+        if out="$(py identity-summary --identity-dir "$ID_DIR" --expect "$EXPECT_RUN" 2>&1)"; then
+            echo "$out"
+        else
+            echo "catalog_pass.sh: CHECKER-FAULT: the summary could not be written: $(printf '%s' "$out" | tail -1)" >&2
+            code=$EX_INFRA
+        fi
+        [ "$code" = "$1" ] || say "the seating's exit is $code, not $1: its folder or the summary could not be put in place"
+        say "$msg"
+        if [ -n "$OUT" ] && [ -d "$OUT" ]; then
+            { echo "end_utc=$(now_utc)"; echo "visit_exit=$code"; } >> "$OUT/build.txt"
+        fi
+        exit "$code"
+    }
+    id_refuse() {   # id_refuse <reason>: nothing reached the card
+        if [ -n "$OUT" ] && [ -d "$OUT" ]; then
+            id_end "$EX_REFUSED" "REFUSED: $1"
+        fi
+        echo "REFUSED: $1" >&2
+        exit $EX_REFUSED
+    }
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "IDENTITY PASS PLAN for $ID_WHERE"
+        echo "  the card names itself: no PSN is given. The census's REG-CID is matched to $(basename "$EXPECT"): the whole CID on record, or MID, PNM, PRV and MDT for an entry that records none; any other card is reported as unmatched, mismatched or unidentified, never placed on an entry"
+        if [ -n "$SEAL_MANIFEST" ]; then
+            echo "  pins before the census: the seal $SEAL_MANIFEST (the bench check, compiler v$PINNED_PNUT), the source SHA, the judging code; the census is its sealed row, nothing compiled"
+        else
+            echo "  pins before the census: pnut-ts v$PINNED_PNUT, the source SHA, the judging code and $(basename "$MD5_TABLE") ($([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse")); the census built once and held to the table's md5"
+        fi
+        echo "  census: $(plan_cmd census "$CENSUS_TIMEOUT")   read-only (initCardOnly(), no mount, no format, no write)"
+        echo "  folder: tools/logs/catalog/_identity/_work-$ID_NAME-<time>/ while it runs, then _identity/$ID_NAME/ (an earlier $ID_NAME/ moves to _identity/_superseded/); a refused or stopped seating goes to _identity/_refused/"
+        echo "  then: tools/logs/catalog/_identity/SUMMARY.md written again from every position's transcript"
+        echo "DRY RUN: nothing was executed"
+        exit 0
+    fi
+
+    # --- the pins, as a full visit's before step 1 ---
+    if [ -n "$SEAL_MANIFEST" ]; then
+        [ -f "$SEAL_MANIFEST" ] && SEAL_MANIFEST="$(cd "$(dirname "$SEAL_MANIFEST")" && pwd)/$(basename "$SEAL_MANIFEST")"
+        seal_bench_check "$SEAL_MANIFEST" "$ROOT" "$MANIFEST_MD5" || id_refuse "the seal cannot be run here: $SEAL_WHY"
+        ver="${SEAL_PNUT#v}"
+        [ "$ver" = "$PINNED_PNUT" ] || id_refuse "the seal was built by pnut-ts $SEAL_PNUT; the catalog pins v$PINNED_PNUT"
+    else
+        ver="$(pnut_version)"
+        [ "$ver" = "$PINNED_PNUT" ] || id_refuse "pnut-ts must report v$PINNED_PNUT, found '${ver:-nothing}'"
+    fi
+    command -v pnut-term-ts >/dev/null 2>&1 || id_refuse "pnut-term-ts is not on PATH"
+    source_state
+    if [ -n "$SRC_DIRTY" ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
+        id_refuse "the source scope has uncommitted changes, so no SHA names this build (--allow-dirty overrides): $(printf '%s' "$SRC_DIRTY" | head -1)"
+    fi
+    [ "$SRC_SHA" != unknown ] || id_refuse "the source SHA is unknown: provenance cannot be recorded ($SRC_NOTE)"
+    if [ -z "$SEAL_MANIFEST" ]; then
+        [ -f "$MD5_TABLE" ] || id_refuse "the expected-md5 table $MD5_TABLE is absent: build it in the container with ./catalog_pass.sh --write-md5-table"
+        table_sha="$(md5_table_sha)"
+        [ "$table_sha" = "$SRC_SHA" ] || id_refuse "the md5 table was written for source $table_sha, this tree is $SRC_SHA"
+        [ "$(md5_table_dirty)" = 0 ] || id_refuse "the md5 table $(basename "$MD5_TABLE") was written from a tree with uncommitted changes (dirty=$(md5_table_dirty))"
+        TABLE_PINNED=1
+    else
+        table_sha="not used (--manifest: the expected md5 is the seal's row)"
+        TABLE_PINNED=0
+    fi
+    pin_tools "$TABLE_PINNED"
+    if [ -n "$TOOLS_DIRTY" ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
+        id_refuse "the judging code is not committed and clean, so no commit names what judged this seating (--allow-dirty overrides): $TOOLS_DIRTY"
+    fi
+
+    OUT="$(fresh_path "$ID_DIR/_work-$ID_NAME-$VISIT_TS")"
+    mkdir -p "$OUT" || { OUT=""; id_refuse "cannot create the seating folder under $ID_DIR"; }
+    VISIT_START=$(date +%s)
+    say "identity pass: $ID_WHERE  ($(now_utc))"
+    say "  pnut-ts v$ver  source $SRC_SHA ($SRC_NOTE)"
+    {
+        echo "mode=identity"; echo "position=$POSITION"; echo "holder=$ID_HOLDER"; echo "slot=$ID_SLOT"
+        echo "start_utc=$(now_utc)"; echo "pnut_ts=v$ver"; echo "source_sha=$SRC_SHA"; echo "$SRC_NOTE"
+        echo "dirty_files=$SRC_DIRTY"; echo "md5_table_source_sha=$table_sha"
+        echo "pnut-term-ts: $(pnut-term-ts --version 2>&1 | head -1)"
+        printf '%s\n' "$TOOLS_PIN"
+        scope_conf_pin
+        echo "dirty_tools=$TOOLS_DIRTY"
+        echo "catalog_expect_path=$EXPECT$([ -n "${CATALOG_EXPECT:-}" ] && echo ' (set by CATALOG_EXPECT)')"
+        if [ -n "$SEAL_MANIFEST" ]; then
+            echo "seal_manifest=$SEAL_MANIFEST md5=$(_seal_md5 "$SEAL_MANIFEST") head=$SEAL_HEAD scope=$SEAL_SCOPE pnut=$SEAL_PNUT made=$SEAL_MADE"
+        fi
+    } > "$OUT/build.txt"
+    [ -z "$SRC_DIRTY" ] || say "NOTE: DIRTY-SOURCE: the seating was made on a tree with uncommitted changes in the source scope"
+    [ -z "$TOOLS_DIRTY" ] || say "NOTE: DIRTY-TOOLS: the judging code is not clean and committed: $TOOLS_DIRTY"
+    [ -z "${CATALOG_EXPECT:-}" ] || say "NOTE: OVERRIDE: CATALOG_EXPECT replaces the expectation table with $EXPECT"
+
+    # the checker and the tables the seating reads are copies of what was pinned
+    mkdir -p "$OUT/pinned/tools" || id_refuse "cannot create $OUT/pinned"
+    for f in "$TOOLS/catalog_generate.py:catalog_generate.py" "$EXPECT:catalog_expect.json"; do
+        want="$(pinned_hash "${f%%:*}")"
+        cp "${f%%:*}" "$OUT/pinned/tools/${f##*:}" && [ -n "$want" ] && [ "$(git -C "$ROOT" hash-object "$OUT/pinned/tools/${f##*:}" 2>/dev/null)" = "$want" ] \
+            || id_refuse "the pinned copy of $(basename "${f%%:*}") is not the file that was pinned"
+    done
+    if [ "$TABLE_PINNED" -eq 1 ]; then
+        want="$(pinned_hash "$MD5_TABLE")"
+        cp "$MD5_TABLE" "$OUT/pinned/tools/catalog_md5_expected.md" && [ -n "$want" ] \
+            && [ "$(git -C "$ROOT" hash-object "$OUT/pinned/tools/catalog_md5_expected.md" 2>/dev/null)" = "$want" ] \
+            || id_refuse "the pinned copy of $(basename "$MD5_TABLE") is not the file that was pinned"
+        MD5_TABLE="$OUT/pinned/tools/catalog_md5_expected.md"
+        [ "$(md5_table_sha)" = "$table_sha" ] && [ "$(md5_table_dirty)" = 0 ] || id_refuse "the pinned md5 table is not the one whose source SHA and dirty=0 were checked"
+    fi
+    id_pinned_paths
+
+    # --- the census's binary: built once and held to the table, or the seal's row ---
+    if [ -n "$SEAL_MANIFEST" ]; then
+        seal_all "$OUT" census
+        [ -z "$BUILD_FAIL" ] || id_refuse "the seal cannot supply the census:$BUILD_FAIL"
+        want="$(built_md5 census)"
+        printf 'key\tbinary\tmd5\texpected\n%s\t%s\t%s\t%s\n' census "$(sealed_bin census)" "$want" "the seal's row" > "$OUT/md5.tsv"
+    else
+        build_all "$OUT" census
+        [ -z "$BUILD_FAIL" ] || id_refuse "build failed:$BUILD_FAIL"
+        want="$(md5_table_get "$(prog_bin census)")"
+        printf 'key\tbinary\tmd5\texpected\n%s\t%s\t%s\t%s\n' census "$(prog_bin census)" "$(built_md5 census)" "${want:-none}" > "$OUT/md5.tsv"
+        [ -n "$want" ] && [ "$(built_md5 census)" = "$want" ] || id_refuse "the census's md5 differs from the expected table ($(built_md5 census) vs ${want:-no entry})"
+    fi
+
+    # --- the census, once; a board not yet up after the swap is called again, as run_step does ---
+    for f in "$TOOLS/run_test.sh" "$TOOLS/lib_verdict.sh" "$TOOLS/lib_baton.sh" "$TOOLS/lib_seal.sh"; do
+        [ "$(git -C "$ROOT" hash-object "$f" 2>/dev/null)" = "$(pinned_hash "$f")" ] || id_end $EX_INFRA "JUDGING-CODE-CHANGED: $(basename "$f") changed since the seating pinned it: the census is not run"
+    done
+    if [ -n "$SEAL_MANIFEST" ] && [ "$(_seal_md5 "$SEAL_MANIFEST")" != "$MANIFEST_MD5" ]; then
+        id_end $EX_INFRA "JUDGING-CODE-CHANGED: the manifest is no longer md5 $MANIFEST_MD5: the census is not run"
+    fi
+    console="$OUT/census.console"; callout="$console.call"; : > "$console"
+    calls=0; t0=$(date +%s); logpath=""
+    while :; do
+        calls=$((calls + 1))
+        if [ -n "$SEAL_MANIFEST" ]; then
+            say "  [census] run_test.sh --download-only $(sealed_bin census) --expect-md5 $want --manifest-md5 $MANIFEST_MD5 -t $CENSUS_TIMEOUT"
+            "$TOOLS/run_test.sh" --download-only "$(sealed_bin census)" --expect-md5 "$want" --manifest-md5 "$MANIFEST_MD5" -t "$CENSUS_TIMEOUT" > "$callout" 2>&1
+            ID_EXIT=$?
+        else
+            dargs=""
+            for d in $(prog_defs census); do dargs="$dargs -D $d"; done
+            say "  [census] run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$dargs --expect-md5 $want"
+            # shellcheck disable=SC2086
+            "$TOOLS/run_test.sh" "$ROOT/$(prog_src census)" -t "$CENSUS_TIMEOUT" $dargs --expect-md5 "$want" > "$callout" 2>&1
+            ID_EXIT=$?
+        fi
+        cat "$callout" >> "$console"
+        logpath="$(console_log_path "$callout")"
+        { [ "$ID_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && board_not_up "$logpath"; } || break
+        [ "$calls" -le "$BOARD_RETRIES" ] || break
+        say "  [census] no P2 was found and no download began (call $calls of at most $((BOARD_RETRIES + 1))): nothing reached the card; the same call again in ${BOARD_PAUSE}s"
+        sleep "$BOARD_PAUSE"
+    done
+    rm -f "$callout"
+    if [ "$ID_EXIT" -ne "$RV_EXIT_REFUSED" ] && [ -n "$logpath" ] && [ -f "$logpath" ]; then
+        cp "$logpath" "$OUT/census.log" || id_end $EX_INFRA "the census transcript $logpath could not be kept"
+    fi
+    say "  [census] exit $ID_EXIT in $(( $(date +%s) - t0 ))s"
+    echo "census_exit=$ID_EXIT" >> "$OUT/build.txt"
+
+    # --- what the census read, matched to the catalog ---
+    if ! rec="$(py identity-record --position "$POSITION" --log "$OUT/census.log" --exit "$ID_EXIT" --expect "$EXPECT_RUN" --identity-dir "$ID_DIR" 2>&1)" \
+            || [ -z "$(fact_of result "$rec")" ]; then
+        id_end $EX_INFRA "CHECKER-FAULT: catalog_generate.py identity-record could not read the census transcript: $(printf '%s' "$rec" | tail -1)"
+    fi
+    printf '%s\n' "$rec" > "$OUT/record.txt"
+    case "$ID_EXIT" in
+        "$RV_EXIT_PASS"|"$RV_EXIT_TIMEOUT"|"$RV_EXIT_TERMINAL_ANOMALY"|"$RV_EXIT_NOT_PASSED") ;;
+        *)
+            # the census did not run to an answer the record can stand on: nothing more is read from it
+            id_end $EX_INFRA "INFRASTRUCTURE: run_test.sh exit $ID_EXIT ($(grep -aE 'EXIT 2 CAUSE:|REFUSED:' "$console" 2>/dev/null | tail -1 | strip_ansi | sed 's/^ *//')): the seating of $ID_WHERE stops; its folder goes to _identity/_refused/" ;;
+    esac
+    r_result="$(fact_of result "$rec")"; r_psn="$(fact_of psn "$rec")"; r_entry="$(fact_of entry "$rec")"
+    r_scope="$(fact_of scope "$rec")"; r_why="$(fact_of why "$rec")"; r_hs="$(fact_of hs_indicator "$rec")"
+    r_clean="$(fact_of census_clean "$rec")"; r_cwhy="$(fact_of census_why "$rec")"; r_dup="$(fact_of duplicate_of "$rec")"
+    r_handling="$(fact_of handling "$rec")"; r_basis="$(fact_of basis "$rec")"
+    r_card=""; [ -z "$r_psn" ] || r_card="\$${r_psn:0:4}_${r_psn:4:4}"
+    case "$r_result" in
+        matched)
+            line="IDENTITY: $ID_WHERE: $r_card $r_entry [$r_scope] -- matched by $r_basis; high speed: $r_hs"
+            [ "$r_scope" = full ] || line="$line; $r_handling"
+            if [ -n "$r_dup" ]; then
+                id_end "$EX_DESK" "$line; DUPLICATE: position(s) $r_dup read the same CID: for the desk"
+            elif [ "$r_clean" = 1 ]; then
+                id_end "$EX_DONE" "$line"
+            else
+                id_end "$EX_BLOCKED" "$line; the census did not end clean ($r_cwhy): seat it again at position $POSITION when convenient"
+            fi ;;
+        mismatch|unmatched)
+            line="IDENTITY: $ID_WHERE: $r_card -- $(printf '%s' "$r_result" | tr 'a-z' 'A-Z'): $r_why. It is placed on no entry: for the desk"
+            [ "$r_result" != unmatched ] || line="$line. If it is the Kingston 2 GB, take it out now: it is never seated (it heats)"
+            id_end "$EX_DESK" "$line; high speed: $r_hs" ;;
+        unidentified)
+            id_end "$EX_WEDGED" "IDENTITY: $ID_WHERE: no identity -- $r_why. If it is the Kingston 2 GB, take it out now: it is never seated (it heats). Otherwise power-cycle, seat the same card again, and run position $POSITION again; a second answer like this one leaves the position recorded unidentified" ;;
+        *)
+            id_end $EX_INFRA "CHECKER-FAULT: identity-record gave result '$r_result'" ;;
+    esac
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -972,25 +1338,6 @@ expect_refusals
 # last: a card those suites lose costs only the steps after them. Ids, field names and log names do not move.
 SUITE_LIST="3b:register:$T_REG 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT 3f:lifecycle:$T_LIFE 3g:speed:$T_SPEED"
 FAULT_LIST="3c:multiblock:$T_MB 3a:crc_validation:$T_CRC"
-
-# plan_cmd <key> <timeout>: the run_test.sh command a step runs: a compile of the program with its -D set, or under
-# --manifest the download of its sealed row (named by the seal, when the manifest can be read).
-plan_cmd() {
-    local d out syms
-    if [ -n "$SEAL_MANIFEST" ]; then
-        syms=""
-        for d in $(prog_defs "$1"); do syms="$syms${syms:+,}$d"; done
-        if [ -r "$SEAL_MANIFEST" ] && seal_find "$SEAL_MANIFEST" "$(prog_src "$1")" "$syms"; then
-            echo "./run_test.sh --download-only ${SEAL_BIN#"$TOOLS"/} --expect-md5 $SEAL_MD5 --manifest-md5 $MANIFEST_MD5 -t $2"
-        else
-            echo "./run_test.sh --download-only <no row in the seal for $(prog_src "$1")> -t $2"
-        fi
-        return 0
-    fi
-    out="./run_test.sh $(prog_src "$1") -t $2"
-    for d in $(prog_defs "$1"); do out="$out -D $d"; done
-    echo "$out"
-}
 
 print_plan() {
     local s id key tmo gate
@@ -1394,23 +1741,6 @@ format_permitted() {
 format_reached_card() {
     grep -aqE 'REG-CID:|CID-READ:|FORMAT SUCCESSFUL' "$1" 2>/dev/null
 }
-
-# console_log_path <output of one run_test.sh call>: the log that call names on its last "Log file:" line, or nothing.
-console_log_path() {
-    grep -a 'Log file: ' "$1" 2>/dev/null | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//'
-}
-# board_not_up <log>: 0 when the run_test.sh call that made this log found no P2 and began no download: lib_verdict.sh
-# says the exit 2 is a download that never completed (download-incomplete), and the cleaned text of the log (the raw log
-# is not reliably greppable) holds "No Propeller v2 device found". Nothing reached the card, so the same call may be made
-# again. A call that made no log is not judged by an earlier call's.
-board_not_up() {
-    [ -n "$1" ] && [ -f "$1" ] || return 1
-    [ "$(rv_exit2_cause "$1")" = download-incomplete ] || return 1
-    _rv_clean "$1"
-    [[ "$RV_CLEAN_TEXT" == *"No Propeller v2 device found"* ]]
-}
-BOARD_RETRIES="${CATALOG_BOARD_RETRIES:-3}"     # more calls of a step whose board was not up
-BOARD_PAUSE="${CATALOG_BOARD_PAUSE:-10}"        # seconds between them
 
 run_step() {   # run_step <id> <name> <program key> <timeout>
     local id="$1" name="$2" key="$3" tmo="$4" src dargs d console callout t0 start logpath want clock out

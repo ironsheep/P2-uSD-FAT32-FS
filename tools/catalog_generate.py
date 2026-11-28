@@ -123,6 +123,20 @@ Commands
               outside them that names a clock the old table had and the new one does not, and is refused,
               as generate --write is, unless the archive DOCs/cards/archive/catalog-2026-08-24/ is
               complete.
+  identity-position  --position N: the holder and slot of a place in Stephen's holder order (plan section 0: holders
+              of 10, 10, 10 and 5, so positions 1 to 35), as key=value lines; a position outside them is an error.
+  identity-record  --position N --log <census.log> --exit <run_test.sh exit> [--identity-dir DIR]: one seating of the
+              identity pass as key=value lines (catalog_pass.sh --identity writes them to the position's record.txt):
+              the CID the census read, the catalog entry it names and the high-speed indicator. The entry is matched only
+              when catalog_expect.json holds the CID's PSN and the CID equals the one on record there, all 16 bytes (an
+              entry that records no CID: its MID, PNM, PRV and MDT); a PSN it holds with another CID is a mismatch, one
+              it does not hold is unmatched, and a CID that is absent, unread, damaged or fails its CRC-7 is
+              unidentified. None of them is placed on the nearest entry. With --identity-dir, duplicate_of names the
+              other positions that read the same CID.
+  identity-summary  [--identity-dir DIR]: writes SUMMARY.md in the identity folder (default
+              tools/logs/catalog/_identity/): one row per position, position | holder.slot | PSN | catalog entry |
+              high-speed indicator | identity, each re-derived from that position's census transcript, and the catalog
+              entries no position names.
 
 Every command exits 0 on success. A failure of any kind (a bad argument aside) prints one line,
 "catalog_generate: <ExceptionName>: <text>", to stdout and to stderr and exits 2; the runner records it.
@@ -260,7 +274,7 @@ def reg_bytes(text):
 
 # The byte count of every REG- line whose register has a fixed size (the instruments' lines.regHex() calls).
 REG_LENGTHS = {"CID": 16, "CSD": 16, "SCR": 8, "OCR": 4, "SDSTAT-LO": 32, "SDSTAT-HI": 32, "CMD6-LO": 32, "CMD6-HI": 32,
-               "MBR-P1": 16, "MBR-SIG": 2}
+               "CMD6SW-LO": 32, "CMD6SW-HI": 32, "MBR-P1": 16, "MBR-SIG": 2}
 
 
 def strict_reg(text, count=None):
@@ -570,9 +584,9 @@ def psn_text(raw):
 # The lines an instrument prints once (besides CLOCK, CATALOG-CARD, the two capability and probe rows, every HS-LOAD word but
 # progress and the phases, CAPACITY and the REG- lines, which parse_log() checks where it reads them). CAP-PROGRESS,
 # CAP-PROBE and CAP-ALIAS are printed many times and are not in the list.
-_CENSUS_TAGGED = re.compile(r"^(CLOCK|CARD-DRV|HS-VERIFY-SECTOR|CATALOG-CARD|CATALOG-ROW|STOP):")
+_CENSUS_TAGGED = re.compile(r"^(CLOCK|CENSUS-ARMS|CARD-DRV|HS-VERIFY-SECTOR|CATALOG-CARD|CATALOG-ROW|STOP):")
 _CENSUS_TAG_END = re.compile(r"\scard=\d+\s*$")
-_SINGLE_LINE_KINDS = re.compile(r"^(CAP-(?:PLAN|PREFILL|READBACK|LATTICE|SUMMARY|ERRORS|WITNESS|SELFCHECK|CLOSED)|CARD|STOP|"
+_SINGLE_LINE_KINDS = re.compile(r"^(CAP-(?:PLAN|PREFILL|READBACK|LATTICE|SUMMARY|ERRORS|WITNESS|SELFCHECK|CLOSED)|CARD|STOP|CENSUS-ARMS|"
                                 r"CARD-DRV|MBR-READ|VBR-READ|IDENTIFY-RESULT|ID-READ|HS-VERIFY-SECTOR|CENSUS-NOINIT|L1|L3|L4|"
                                 r"CRC-SCAN|SILICON-KEY|CARD-ID):")
 
@@ -770,11 +784,13 @@ def parse_log(path):
             f["id_read"] = {k: int(v) if _DECIMAL.fullmatch(v) else v for k, v in kv(line).items()}
         elif line.startswith("STOP:"):
             f["stop"] = ints(line)
+        elif line.startswith("CENSUS-ARMS:"):
+            f["census_arms"] = ints(line)            # the questions the census build asks beyond the registers
         elif line.startswith("READS-FAILED:"):
             f["reads_failed_names"] = line.split(":", 1)[1].split()
         elif line.startswith("HS-VERIFY-SECTOR:"):
             f["hs_verify_sector"] = ints(line)
-        elif re.match(r"^(CID|SCR|CSD|SDSTAT|CMD6|OCR)-READ:", line):    # a register read that failed: no REG- line follows
+        elif re.match(r"^(CID|SCR|CSD|SDSTAT|CMD6|CMD6SW|OCR)-READ:", line):    # a register read that failed: no REG- line follows
             f.setdefault("read_failed", {})[line.split("-", 1)[0]] = ints(line).get("status", -1)
         elif re.match(r"^[A-Z][A-Z0-9-]*-TRUNCATED\b", line):      # CENSUS-TRUNCATED, HS-LOAD-TRUNCATED, CAP-TRUNCATED
             f["truncated"] = True
@@ -1858,6 +1874,58 @@ def _identify_differences(cold, closing):
     return diffs
 
 
+# The expected result of the switch the census asks of a card whose check does not offer High-Speed, when the card's
+# expectation entry gives none (a card the table does not hold): the specification's answer, $F (4.3.10.3).
+HS_SWITCH_ANYWAY_DEFAULT = "$F"
+
+
+def switch_anyway_applies(f):
+    """True when the census asks this card the switch anyway (SD_card_census.spin2 emitSwitchStatus()): its SCR is valid
+    (scr_valid()) and says SD_SPEC 1 or above, and its CMD6 check-mode block was read, can be an answer (not one repeated
+    byte, function 0 listed) and does not offer High-Speed (byte 13 bit 1 clear)."""
+    spec = scr_spec(f)
+    lo, hi = f.get("regs", {}).get("CMD6-LO"), f.get("regs", {}).get("CMD6-HI")
+    if spec is None or spec < 1 or not (lo and hi):
+        return False
+    block = list(lo) + list(hi)
+    support = (block[12] << 8) | block[13]
+    return len(set(block)) > 1 and bool(support & 1) and not support & 0x0002
+
+
+def switch_anyway_canary(canary, f, card):
+    """Step 4: the answer to the switch the census asks of a card whose CMD6 check-mode block does not offer High-Speed
+    (REG-CMD6SW-LO / -HI), held to the card's expectation entry, hs_switch_anyway_expected ($F for every card: the
+    selection refused, nothing changed, 4.3.10.3). A result of 1 is a card that switched against its own check; any
+    other result, or a block of one repeated byte, is not the expected answer. A failed read is the CMD6SW-READ
+    CANARY _check_census already raises. A transcript without the lines is a CANARY only when its CENSUS-ARMS line says
+    the build asks the switch (switch_anyway=1) and the card is one it asks (switch_anyway_applies()): the lines were
+    lost. A transcript of a build that does not ask, which prints no such line, raises nothing here."""
+    lo, hi = f.get("regs", {}).get("CMD6SW-LO"), f.get("regs", {}).get("CMD6SW-HI")
+    if not (lo and hi):
+        if (need(f.get("census_arms"), "switch_anyway") == 1 and switch_anyway_applies(f)
+                and "CMD6SW" not in f.get("read_failed", {}) and "CMD6SW-LO" not in f.get("damaged_reg", [])
+                and "CMD6SW-HI" not in f.get("damaged_reg", [])):
+            canary("the census asks the switch of a card whose CMD6 check does not offer High-Speed (CENSUS-ARMS "
+                   "switch_anyway=1), this card is one, and its transcript has neither REG-CMD6SW-LO/-HI nor CMD6SW-READ: "
+                   "the answer's lines are missing")
+        return
+    block = list(lo) + list(hi)
+    want = num((card or {}).get("hs_switch_anyway_expected") or HS_SWITCH_ANYWAY_DEFAULT)
+    if len(set(block)) == 1:
+        canary("the switch asked of a card whose CMD6 check does not offer High-Speed answered a block of one byte value "
+               "($%02X): not a status, and not the expected result $%X" % (block[0], want))
+        return
+    result = block[16] & 0x0F
+    if result == want:
+        return
+    if result == 1:
+        canary("the card's CMD6 check says it does not offer High-Speed, and the switch asked anyway returned result 1: it "
+               "switched against its own check (the driver switched it back); expected $%X" % want)
+    else:
+        canary("the switch asked of a card whose CMD6 check does not offer High-Speed returned result $%X, expected $%X"
+               % (result, want))
+
+
 def _check_census(canary, f, psn, card, ident, cold):
     cap = f.get("capability")
     for name, status in sorted(f.get("read_failed", {}).items()):
@@ -1917,6 +1985,7 @@ def _check_census(canary, f, psn, card, ident, cold):
         expected = None
     if expected and expected != "none" and got and got != expected:
         canary("high-speed result is %s, the August census had %s (%s)" % (got, expected, why))
+    switch_anyway_canary(canary, f, card)
     for key in ("hs_ok", "hs_err", "hs_active"):
         if cap_int(cap, key) is None:
             canary("the capability row's %s=%s is absent or not a number" % (key, cap.get(key, "absent")))
@@ -3642,10 +3711,14 @@ def decode_cmd6_status(status):
     """The CMD6 switch-function status data (check mode), 64 bytes, most significant byte first (Physical Layer Table 4-13,
     page 86): bits [511:496] the maximum current consumption, [415:400] the support bits of function group 1 (bit i set:
     function i supported; function 0, the default access mode, is always supported; function 1 is High-Speed), bits
-    [379:376] the function group 1 selection (0xF is a function set error), bits [375:368] the data structure version.
+    [379:376] the function group 1 selection, bits [375:368] the data structure version. The census asks the check for
+    function 1 (High-Speed), so a card that supports it answers 1 (or the function it is in, when that one is busy), and a
+    card that does not answers $F with a maximum current of 0, the specification's answer to a selection of a function it
+    does not support (4.3.10.2: "0xF if the selected function was invalid"; "If one of the selected functions was wrong,
+    the return value will be 0").
     "invalid" is None for a block that can be an answer and the reason otherwise: a block of one repeated byte (a dead
-    bus reads all $00 or all $FF), function 0 not supported, a selection of $F, or a version and a maximum current that
-    are both 0."""
+    bus reads all $00 or all $FF), function 0 not supported, a selection of $F from a card whose support bits list
+    High-Speed, or, for a selection that is not $F, a version and a maximum current that are both 0."""
     if len(status) != 64:
         raise CardRowsRefused("a CMD6 status is 64 bytes, got %d" % len(status))
     support = (status[12] << 8) | status[13]                 # bit n of 511..0 is byte (511 - n) // 8
@@ -3657,9 +3730,9 @@ def decode_cmd6_status(status):
         invalid = "every byte is $%02X: a dead bus, not a status" % status[0]
     elif not support & 1:
         invalid = "function group 1 does not list function 0 (the default access mode) as supported"
-    elif selected == 0x0F:
-        invalid = "function group 1 selection is $F, a function set error"
-    elif version == 0 and max_current == 0:
+    elif selected == 0x0F and support & 0x0002:
+        invalid = "function group 1 selection is $F, a function set error, from a card whose support bits list High-Speed"
+    elif selected != 0x0F and version == 0 and max_current == 0:
         invalid = "the data structure version and the maximum current are both 0"
     return {"group1_support": support, "high_speed_supported": bool(support & 0x0002), "group1_selected": selected,
             "version": version, "max_current": max_current, "invalid": invalid}
@@ -4211,6 +4284,391 @@ def kept_text(row):
     return text
 
 
+# ---------------------------------------------------------------------------------------------
+# The identity pass (plan section 0, "The identity pass, in Stephen's holder order")
+# ---------------------------------------------------------------------------------------------
+
+# The holders the cards are seated from, in order, and how many cards each holds (plan section 0: "10, 10, 10 and then
+# 5"). A position is the card's place in that order, 1 to IDENTITY_POSITIONS.
+IDENTITY_HOLDERS = (10, 10, 10, 5)
+IDENTITY_POSITIONS = sum(IDENTITY_HOLDERS)
+IDENTITY_DIR = os.path.join(CATALOG_DIR, "_identity")
+IDENTITY_SUMMARY_NAME = "SUMMARY.md"
+_IDENTITY_POS_DIR = re.compile(r"pos-(\d{2})")
+
+# What the plan says of each scope the expectation table gives a card, as the record and the summary print it.
+IDENTITY_SCOPE_HANDLING = {
+    "full": "a full-pass card (plan section 3)",
+    "cannot-run": "cannot run: internal records only, never in a published document (plan section 2)",
+    "read-only-elsewhere": ("NEVER FORMAT: read only; its catalog row waits until after the release (plan section 2). "
+                            "The identity pass wrote nothing to it"),
+    "retired": "a retired unit: internal history only; the unit in service replaces its row (plan section 2)",
+}
+
+
+def identity_slot(position):
+    """(holder, slot), each counted from 1, of a holder-order position; ValueError for a position outside
+    1..IDENTITY_POSITIONS."""
+    if not isinstance(position, int) or not 1 <= position <= IDENTITY_POSITIONS:
+        raise ValueError("a holder position is 1 to %d, not %r" % (IDENTITY_POSITIONS, position))
+    left = position
+    for holder, size in enumerate(IDENTITY_HOLDERS, 1):
+        if left <= size:
+            return holder, left
+        left -= size
+    raise AssertionError("IDENTITY_HOLDERS does not add up to IDENTITY_POSITIONS")
+
+
+def psn_dollar(psn):
+    """'$0000_0F14' from '00000F14'."""
+    return "$%s_%s" % (psn[:4], psn[4:])
+
+
+def census_identity(f, expect=None):
+    """(cid, why): the census transcript's CID as 16 bytes when it can name the card, else None and the reason. A CID is
+    taken only from one undamaged REG-CID line whose CRC-7 and end bit are right (Table 5-2: CRC [7:1], bit 0 always 1)
+    and whose serial number is the one the CATALOG-CARD line prints, when it prints one: a misread is never matched.
+    A CID whose bytes 0-14 are all one value is never taken, whatever its byte 15 and whatever the table records: all
+    zero is a read that never happened, and any other single value a floating or stuck line (the card gate's rule,
+    card_gate.py verdict(): unread, bad-crc, degenerate). The table's entry for the faulty Samsung $0000_0000 records an
+    all-zero CID, and an unread CID must not match it.
+    The one exception to the CRC rule is the card gate's (stored_cid_row()): a CID whose CRC-7 or end bit fails is taken
+    when the expectation table holds its PSN and records that very CID, all 16 bytes, as the card's own. The
+    counterfeits that send a fixed byte 15 are such cards: their recorded CID is what they always send, and no misread
+    is that CID."""
+    if "noinit" in f:
+        return None, "the card did not initialize (CENSUS-NOINIT): no register was read"
+    failed = f.get("read_failed", {})
+    if "CID" in failed:
+        return None, "the CID read failed (CID-READ: status=%s)" % failed["CID"]
+    if "CID" in f.get("damaged_reg", []):
+        return None, "the REG-CID line is damaged (a token that is not $hh, or not 16 of them)"
+    if "REG-CID" in f.get("repeated", []):
+        return None, "the transcript prints two different REG-CID lines"
+    cid = f.get("regs", {}).get("CID")
+    if not cid:
+        return None, "the transcript has no REG-CID line"
+    if len(set(cid[:15])) == 1:
+        return None, ("the CID's bytes 0-14 are all $%02X: %s, not a card's CID, and never matched"
+                      % (cid[0], "a read that did not happen" if not any(cid) else "a floating or stuck line"))
+    d = decode_cid(cid)
+    if (not d["crc7_ok"] or d["end_bit"] != 1) and _recorded_cid(expect, d["psn_hex"]) != list(cid):
+        return None, ("the CID fails its CRC-7 or end bit (CRC $%02X, computed $%02X, end bit %d) and is not the CID the "
+                      "expectation table records for PSN %s: a misread is never matched"
+                      % (d["crc7"], d["crc7_computed"], d["end_bit"], psn_dollar(d["psn_hex"])))
+    if f.get("psn_invalid") is not None:
+        return None, "the CATALOG-CARD psn %r is not 8 hex digits" % f["psn_invalid"]
+    if f.get("psn") and f["psn"] != d["psn_hex"]:
+        return None, "the CATALOG-CARD psn %s is not the CID's %s" % (f["psn"], d["psn_hex"])
+    return cid, None
+
+
+def _recorded_cid(expect, psn):
+    """The 16-byte CID the expectation table records for a PSN, or None (no entry, no CID, or one that is not 16 bytes)."""
+    text = (((expect or {}).get("cards", {}).get(psn) or {}).get("identify") or {}).get("cid") or ""
+    return strict_reg(text.strip(), 16) if text.strip() else None
+
+
+def catalog_match(cid, expect):
+    """The catalog entry a sound CID names: {result, psn, entry, scope, basis, why}. result is matched when the expectation
+    table holds the CID's PSN and the CID equals the one on record there, all 16 bytes (or, for an entry that records no
+    CID, its MID, PNM, PRV and MDT equal the entry's); mismatch when the PSN is held and the rest differs; unmatched when the
+    PSN is not held. Nothing else is tried: a card that is not its entry is reported, never placed on the nearest one."""
+    d = decode_cid(cid)
+    psn = d["psn_hex"]
+    out = {"psn": psn, "entry": "", "scope": "", "basis": "", "why": ""}
+    card = expect.get("cards", {}).get(psn)
+    if card is None:
+        out.update(result="unmatched", why="PSN %s is not in the expectation table" % psn_dollar(psn))
+        return out
+    out["entry"] = card.get("name", "")
+    out["scope"] = card.get("scope", "")
+    ident = card.get("identify") or {}
+    text = (ident.get("cid") or "").strip()
+    recorded = strict_reg(text, 16) if text else None
+    if text and recorded is None:
+        out.update(result="mismatch", why="the entry's recorded CID %r cannot be read as 16 bytes" % text)
+        return out
+    if recorded is not None:
+        if recorded == list(cid):
+            out.update(result="matched", basis="CID")
+        else:
+            differ = [i for i in range(16) if recorded[i] != cid[i]]
+            out.update(result="mismatch", why="PSN %s is %s, and the CID differs from the one on record in byte(s) %s"
+                       % (psn_dollar(psn), out["entry"], ", ".join(map(str, differ))))
+        return out
+    seen = {"mid": d["mid"], "pnm": d["pnm"], "prv": d["prv"], "mdt": "%d/%d" % (d["year"], d["month"])}
+    missing = [k for k in ("mid", "pnm", "prv", "mdt") if ident.get(k) in (None, "")]
+    if missing:
+        out.update(result="mismatch", why="the entry records no CID and no %s, so the PSN alone cannot name the card"
+                   % ", ".join(missing))
+        return out
+    wrong = ["%s %s, not %s" % (k.upper(), seen[k], ident[k]) for k in ("mid", "pnm", "prv", "mdt") if str(seen[k]) != str(ident[k])]
+    if wrong:
+        out.update(result="mismatch", why="PSN %s is %s, and the card's %s" % (psn_dollar(psn), out["entry"], "; ".join(wrong)))
+    else:
+        out.update(result="matched", basis="MID, PNM, PRV and MDT (the entry records no CID)")
+    return out
+
+
+def identity_handling(match, expect):
+    """What the plan says of the matched card, by its scope and the never-format list."""
+    if match.get("result") != "matched":
+        return ""
+    text = IDENTITY_SCOPE_HANDLING.get(match["scope"], "scope %s: not one this pass names" % (match["scope"] or "absent"))
+    card = expect.get("cards", {}).get(match["psn"], {})
+    if (match["psn"] in never_format_floor(expect) or card.get("flags", {}).get("never_format")) and "NEVER FORMAT" not in text:
+        text = "NEVER FORMAT. " + text
+    return text
+
+
+def switch_asked_anyway(f):
+    """What the census's switch asked of a card whose check-mode block does not offer High-Speed shows (its REG-CMD6SW-LO
+    and REG-CMD6SW-HI lines: CMD6 mode 1, function group 1 set to High-Speed, 4.3.10.3). Byte 16 bits [3:0] are the
+    result in function group 1 (Table 4-13 [379:376]): $F, the selection refused and nothing changed; 1, the card switched
+    (and the driver switched it back); any other value, the function the card is in, kept because the one asked is busy.
+    A transcript without those lines (one made before the census asked) says the switch was not sent."""
+    lo, hi = f.get("regs", {}).get("CMD6SW-LO"), f.get("regs", {}).get("CMD6SW-HI")
+    if lo and hi:
+        block = list(lo) + list(hi)
+        if len(set(block)) == 1:
+            return "asked anyway: no answer (every byte $%02X)" % block[0]
+        result = block[16] & 0x0F
+        if result == 0x0F:
+            return "asked anyway: refused (result $F, nothing changed)"
+        if result == 1:
+            return "asked anyway: ACCEPTED against its own check (result 1; switched back)"
+        return "asked anyway: result $%X (the function it is in)" % result
+    if f.get("read_failed", {}).get("CMD6SW") == -7:
+        # E_IO_ERROR: the driver switched the card back and could not confirm it in the default access mode
+        return "asked anyway: switch back NOT confirmed (CMD6SW status -7)"
+    if "CMD6SW" in f.get("read_failed", {}):
+        return "asked anyway: unread (CMD6SW status %s)" % f["read_failed"]["CMD6SW"]
+    return "not sent (the card says no)"
+
+
+def hs_indicator(f):
+    """The high-speed indicator of one census transcript: {claim, switch, verify, vocab, cell}.
+    claim: the card's CMD6 check-mode status (Physical Layer 4.3.10.2 and Table 4-13: bits [415:400], bytes 12 and 13, the
+    function group 1 support bits; bit 1 is High-Speed), yes or no; or why there is none (no CMD6 for an SD_SPEC 0 card,
+    4.3.10.1; the read failed; a block that cannot be a status).
+    switch: what the driver's trace shows of the CMD6 mode 1 switch (4.3.10.3): accepted, refused, or not sent and why;
+    for a card whose check says no, what the switch the census asks anyway answered (switch_asked_anyway()).
+    verify: the single-sector read at the high rate, compared with the one taken before the switch: ok (over a sector that
+    tells a dead link from data), unproven (a sector of one value), read failed, mismatch, or n/a.
+    vocab: hs_vocab(), the generator's own one-word reading."""
+    cap = f.get("capability") or {}
+    ev = f.get("hs_evidence", {})
+    spec = scr_spec(f)
+    lo, hi = f.get("regs", {}).get("CMD6-LO"), f.get("regs", {}).get("CMD6-HI")
+    if lo and hi:
+        block = list(lo) + list(hi)
+        support = (block[12] << 8) | block[13]
+        if len(set(block)) == 1:
+            claim = "unreadable (every byte $%02X)" % block[0]
+        elif not support & 1:
+            claim = "unreadable (function 0 not listed)"
+        else:
+            claim = "yes" if support & 0x0002 else "no"
+    elif "CMD6" in f.get("read_failed", {}):
+        claim = "unread (CMD6 status %s)" % f["read_failed"]["CMD6"]
+    elif spec == 0:
+        claim = "no CMD6 (SD_SPEC 0)"
+    elif spec is None:
+        claim = "unknown (no valid SCR)"
+    else:
+        claim = "not read"
+    hs_ok = cap_int(cap, "hs_ok")
+    if not cap:
+        switch = "unknown (no capability row)"
+    elif cap_int(cap, "hs_traced") != 1:
+        switch = "accepted" if hs_ok == 1 else "not traced (census built without SD_DBG_HSPEED)"
+    elif ev.get("switched"):
+        switch = "accepted"
+    elif ev.get("switch_failed"):
+        switch = "refused"
+    elif ev.get("switch_sent"):
+        switch = "sent, its answer not traced"
+    elif ev.get("baseline_failed"):
+        switch = "not sent (the baseline read failed)"
+    elif ev.get("undetermined"):
+        switch = "not sent (the card could not be asked)"
+    elif ev.get("not_offered") or claim == "no":
+        switch = switch_asked_anyway(f)
+    elif cap_int(cap, "hs_asked") == 0:
+        switch = "not sent (the driver did not ask: hs_asked=0)"
+    elif spec == 0:
+        switch = "not sent (SD_SPEC 0)"
+    else:
+        switch = "not reached"
+    if hs_ok == 1 or ev.get("verified"):
+        verify = "ok" if verify_sector_live(f) else "unproven (the verify sector holds one byte value)"
+    elif ev.get("verify_failed"):
+        verify = "read failed"
+    elif ev.get("mismatch"):
+        verify = "mismatch"
+    else:
+        verify = "n/a"
+    vocab = hs_vocab(f) or "?"
+    cell = "claims %s; switch %s; verify %s [%s]" % (claim, switch, verify, vocab)
+    return {"claim": claim, "switch": switch, "verify": verify, "vocab": vocab, "cell": cell}
+
+
+def identity_record(position, path, run_exit, expect):
+    """One seating's record, as ordered (key, value) pairs: the position, what the census read, the catalog entry it
+    names (catalog_match()) and the high-speed indicator (hs_indicator()). result is matched, mismatch, unmatched or
+    unidentified (no sound CID: census_identity()); census_clean says whether the census ran to a clean end (run_test.sh
+    exit 0 and transcript_unfit() finding nothing), and census_why why not."""
+    holder, slot = identity_slot(position)
+    rec = [("position", position), ("holder", holder), ("slot", slot), ("run_test_exit", run_exit)]
+    if not path or not os.path.isfile(path):
+        return rec + [("result", "unidentified"), ("why", "no census transcript was kept"), ("psn", ""), ("cid", ""),
+                      ("census_clean", 0), ("census_why", "no transcript")]
+    f = parse_log(path)
+    cid, why = census_identity(f, expect)
+    if cid is None:
+        rec += [("result", "unidentified"), ("why", why), ("psn", ""), ("cid", "")]
+        match = {}
+    else:
+        match = catalog_match(cid, expect)
+        rec += [("result", match["result"]), ("why", match["why"]), ("psn", match["psn"]), ("cid", _bytes_line(cid)),
+                ("entry", match["entry"]), ("scope", match["scope"]), ("basis", match["basis"]),
+                ("handling", identity_handling(match, expect))]
+    unfit = transcript_unfit(f, match.get("psn") or f.get("psn") or "", kind="census")
+    if run_exit != 0:
+        unfit = "run_test.sh exit %d%s" % (run_exit, "; " + unfit if unfit else "")
+    rec += [("census_clean", 0 if unfit else 1), ("census_why", unfit or "")]
+    hs = hs_indicator(f)
+    rec += [("hs_claim", hs["claim"]), ("hs_switch", hs["switch"]), ("hs_verify", hs["verify"]), ("hs_vocab", hs["vocab"]),
+            ("hs_indicator", hs["cell"])]
+    return rec
+
+
+def read_record(path):
+    """A record.txt as a dict of its key=value lines (values kept as text)."""
+    out = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            key, sep, value = line.rstrip("\n").partition("=")
+            if sep:
+                out[key] = value
+    return out
+
+
+def identity_seatings(identity_dir, expect):
+    """{position: record dict} for every pos-NN/ folder of the identity directory, each re-derived from its census.log
+    (identity_record()) with the run_test.sh exit its record.txt holds; a folder without a readable exit is recorded as
+    unidentified. Folders with any other name (_work-*, _superseded, _refused) are not read."""
+    out = {}
+    if not os.path.isdir(identity_dir):
+        return out
+    for name in sorted(os.listdir(identity_dir)):
+        m = _IDENTITY_POS_DIR.fullmatch(name)
+        if not m or not 1 <= int(m.group(1)) <= IDENTITY_POSITIONS:
+            continue
+        folder = os.path.join(identity_dir, name)
+        record_path = os.path.join(folder, "record.txt")
+        run_exit = dec(read_record(record_path).get("run_test_exit")) if os.path.isfile(record_path) else None
+        position = int(m.group(1))
+        if run_exit is None:
+            holder, slot = identity_slot(position)
+            out[position] = {"position": str(position), "holder": str(holder), "slot": str(slot), "result": "unidentified",
+                             "why": "record.txt holds no run_test_exit", "psn": "", "cid": "", "census_clean": "0"}
+            continue
+        out[position] = {k: str(v) for k, v in identity_record(position, os.path.join(folder, "census.log"), run_exit, expect)}
+    return out
+
+
+def identity_duplicates(seatings):
+    """{position: [other positions]} for every seated position whose CID another position also read."""
+    by_cid = {}
+    for position, rec in seatings.items():
+        if rec.get("cid"):
+            by_cid.setdefault(rec["cid"], []).append(position)
+    return {p: [q for q in group if q != p] for group in by_cid.values() if len(group) > 1 for p in group}
+
+
+def _md_cell(text):
+    return (text or "").replace("|", "\\|").replace("\n", " ")
+
+
+def identity_summary_text(seatings, expect, stamp):
+    """SUMMARY.md: one row per holder position, 1 to IDENTITY_POSITIONS, and the catalog entries no position names."""
+    dups = identity_duplicates(seatings)
+    matched = [p for p, r in seatings.items() if r.get("result") == "matched" and p not in dups]
+    desk = [p for p in seatings if p not in matched]
+    lines = ["# Identity pass: holder position to catalog card", "",
+             "Generated by `tools/catalog_generate.py identity-summary` at %s from the census transcripts under "
+             "`tools/logs/catalog/_identity/pos-NN/` (plan section 0). Nothing in it is typed." % stamp, "",
+             "Seated: %d of %d. Matched: %d. For the desk (unmatched, mismatched, duplicated or unidentified): %d." %
+             (len(seatings), IDENTITY_POSITIONS, len(matched), len(desk)), "",
+             "| Pos | Holder.slot | PSN | Catalog entry | High-speed indicator | Identity |",
+             "|---|---|---|---|---|---|"]
+    for position in range(1, IDENTITY_POSITIONS + 1):
+        holder, slot = identity_slot(position)
+        rec = seatings.get(position)
+        if rec is None:
+            lines.append("| %d | %d.%d | | | | not seated |" % (position, holder, slot))
+            continue
+        psn = "`%s`" % psn_dollar(rec["psn"]) if rec.get("psn") else ""
+        entry = "%s (%s)" % (rec["entry"], rec["scope"]) if rec.get("entry") else ""
+        ident = rec.get("result", "")
+        if rec.get("basis"):
+            ident += " by %s" % rec["basis"]
+        if rec.get("why"):
+            ident += ": %s" % rec["why"]
+        if position in dups:
+            ident += "; DUPLICATE: the same CID as position %s" % ", ".join(map(str, dups[position]))
+        if rec.get("handling") and rec.get("scope") != "full":
+            ident += "; %s" % rec["handling"]
+        if rec.get("census_clean") != "1":
+            ident += "; census not clean (%s): seat it again" % (rec.get("census_why") or "no reason recorded")
+        lines.append("| %d | %d.%d | %s | %s | %s | %s |" % (position, holder, slot, psn, _md_cell(entry),
+                                                           _md_cell(rec.get("hs_indicator", "")), _md_cell(ident)))
+    placed = {r["psn"] for p, r in seatings.items() if r.get("result") == "matched"}
+    unplaced = [(psn, card) for psn, card in expect.get("cards", {}).items() if psn not in placed]
+    lines += ["", "## Catalog entries no position names", ""]
+    if unplaced:
+        lines += ["- `%s` %s (%s)" % (psn_dollar(psn), _md_cell(card.get("name", "")), card.get("scope", "")) for psn, card in unplaced]
+    else:
+        lines.append("None.")
+    lines += ["", "The high-speed indicator reads: claims (the card's CMD6 check-mode support bit for High-Speed); switch "
+              "(the CMD6 mode 1 switch, from the driver's trace, or for a card whose check says no, the switch the census "
+              "asks it anyway, with its result); verify (one sector read at the high rate, compared with "
+              "the same sector read before the switch); and, in brackets, the generator's one-word reading.", ""]
+    return "\n".join(lines)
+
+
+def cmd_identity_position(args):
+    holder, slot = identity_slot(args.position)
+    print("position=%d" % args.position)
+    print("holder=%d" % holder)
+    print("slot=%d" % slot)
+    print("positions=%d" % IDENTITY_POSITIONS)
+    return 0
+
+
+def cmd_identity_record(args):
+    expect = load_expect(args.expect)
+    seated = identity_seatings(args.identity_dir, expect) if args.identity_dir else {}
+    rec = identity_record(args.position, args.log, args.exit, expect)
+    values = dict(rec)
+    others = [p for p, r in seated.items() if p != args.position and values.get("cid") and r.get("cid") == values["cid"]]
+    rec.append(("duplicate_of", ",".join(map(str, others))))
+    for key, value in rec:
+        print("%s=%s" % (key, str(value).replace("\n", " ")))
+    return 0
+
+
+def cmd_identity_summary(args):
+    expect = load_expect(args.expect)
+    seatings = identity_seatings(args.identity_dir, expect)
+    out = os.path.join(args.identity_dir, IDENTITY_SUMMARY_NAME)
+    write_text(out, identity_summary_text(seatings, expect, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    print("identity-summary: %d of %d positions seated; wrote %s" % (len(seatings), IDENTITY_POSITIONS, out))
+    return 0
+
+
 def cmd_cards_rows(args):
     expect = load_expect(args.expect)
     result = build_rows([(p, cold_log_beside(p)) for p in args.transcripts], expect, args.table, strict=True)
@@ -4439,9 +4897,21 @@ def main(argv=None):
     cr.add_argument("--out", default=CARDS_ROWS_PATH)
     cr.add_argument("--table", default=CARDS_TABLE_PATH, help="isp_rt_cards.spin2, read and never written")
     cr.add_argument("--expect", default=EXPECT_PATH)
+    ip = sub.add_parser("identity-position")
+    ip.add_argument("--position", type=int, required=True)
+    ir = sub.add_parser("identity-record")
+    ir.add_argument("--position", type=int, required=True, help="the card's place in the holder order, 1 to %d" % IDENTITY_POSITIONS)
+    ir.add_argument("--log", required=True, help="the seating's census transcript")
+    ir.add_argument("--exit", type=int, required=True, help="run_test.sh's exit status for the census (required)")
+    ir.add_argument("--expect", default=EXPECT_PATH)
+    ir.add_argument("--identity-dir", default=None, help="the identity pass's folder, read for a CID another position holds")
+    isum = sub.add_parser("identity-summary")
+    isum.add_argument("--identity-dir", default=IDENTITY_DIR)
+    isum.add_argument("--expect", default=EXPECT_PATH)
     args = parser.parse_args(argv)
     handlers = {"cards-rows": cmd_cards_rows, "generate": cmd_generate, "expect-get": cmd_expect_get, "psn-of": cmd_psn_of, "facts": cmd_facts,
-                "check-step": cmd_check_step, "figures": cmd_figures}
+                "check-step": cmd_check_step, "figures": cmd_figures, "identity-position": cmd_identity_position,
+                "identity-record": cmd_identity_record, "identity-summary": cmd_identity_summary}
     try:
         return handlers[args.command](args)
     except Exception as exc:                     # every failure is reported, to both streams, and never swallowed

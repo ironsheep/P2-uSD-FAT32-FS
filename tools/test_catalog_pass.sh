@@ -47,6 +47,11 @@
 # hang (a --census-only one too), or straight before the next write's own run_test.sh call.
 # The pinned copies are what runs, a mid-visit edit to the tree changes nothing or stops the visit, the folder moves
 # only when the visit ends, and run_regression.sh's reformat runs its own gate and the formatter's bench build.
+# The identity pass (--identity --position N): the census alone runs, pinned as a visit's; a matched card, an unmatched
+# one, a held PSN with another CID, a duplicate, a card that does not initialize, a census that hung and an
+# infrastructure exit each end by their own code and folder; a position seated again supersedes its earlier record; the
+# summary is written at every end; its usage errors and refusals run nothing; and --seal --identity seals the census
+# alone, from which a seating runs with nothing compiled.
 #
 # Bash 3.2 clean.
 
@@ -2231,6 +2236,170 @@ PNUT_STUB_VERSION="PNut-TS: v1.55.11" run --seal "$W/seal2" '$00000F14'
 expect_eq "--seal by a compiler that is not the catalog's pin is refused" "$RC" 20
 expect_has "that refusal names the compiler" "$OUTTXT" "pnut-ts must report v1.55.12 to seal"
 rm -rf "$W/seal2"
+
+# --- --identity: the identity pass, one holder position a call, the census only, nothing written ----------------------
+IDD="$T/logs/catalog/_identity"
+mkfix census_yes census_unknown.log --psn 12345678          # a sound CID whose PSN the catalog does not hold
+reset
+run --identity --position 1
+expect_eq "identity: a matched card with a clean census exits 0" "$RC" 0
+expect_eq "identity: the census and nothing else ran (no identify, no format, no suite)" "$(calls)" "$CEN "
+expect_eq "identity: the census passed --expect-md5 with a hash" "$(grep -c -- '^SD_card_census.*--expect-md5 [0-9a-f]\{32\}$' "$STUB/args.txt")" 1
+expect_eq "identity: the last line names the position, the card and its high-speed indicator" "$(printf '%s\n' "$OUTTXT" | tail -1)" \
+    "IDENTITY: position 1 (holder 1, slot 1): \$0000_0F14 Gigastone \"Camera Plus\" 64GB SDXC [full] -- matched by CID; high speed: claims yes; switch accepted; verify ok [yes]"
+expect_has "identity: the summary's line comes before it" "$(printf '%s\n' "$OUTTXT" | tail -2 | head -1)" "identity-summary: 1 of 35 positions seated"
+expect_eq "identity: the seating's folder is pos-01/" "$([ -d "$IDD/pos-01" ] && echo yes || echo no)" yes
+for f in census.log census.console record.txt build.txt md5.tsv run.log pinned/tools/catalog_generate.py; do
+    expect_eq "identity: pos-01/ holds $f" "$([ -f "$IDD/pos-01/$f" ] && echo yes || echo no)" yes
+done
+expect_has "identity: record.txt says matched" "$(cat "$IDD/pos-01/record.txt")" "result=matched"
+expect_has "identity: build.txt records the mode and the position" "$(cat "$IDD/pos-01/build.txt")" "mode=identity
+position=1
+holder=1
+slot=1"
+expect_eq "identity: build.txt ends with the seating's exit" "$(tail -1 "$IDD/pos-01/build.txt")" "visit_exit=0"
+expect_has "identity: the summary is written" "$(cat "$IDD/SUMMARY.md" 2>/dev/null)" '| 1 | 1.1 | `$0000_0F14` |'
+expect_eq "identity: no seating folder of the full pass is made" "$(ls "$T/logs/catalog" | tr '\n' ' ')" "_identity "
+# the same position seated again supersedes the earlier record; another position with the same card is a duplicate
+FAKE_TS=261128-120000 run --identity --position 1
+expect_eq "identity: a position seated again exits by its own result" "$RC" 0
+expect_eq "identity: the earlier seating of the position moves to _superseded/" "$(ls -d "$IDD"/_superseded/pos-01-* 2>/dev/null | wc -l | tr -d ' ')" 1
+# a seating whose earlier record cannot be moved aside ends 30, and its build.txt records 30, the exit it ends with
+touch "$IDD/_superseded.hold"; mv "$IDD/_superseded" "$IDD/_superseded.dir"; mv "$IDD/_superseded.hold" "$IDD/_superseded"
+FAKE_TS=261128-130000 run --identity --position 1
+expect_eq "identity: an earlier record that cannot be moved to _superseded/ ends the seating 30" "$RC" 30
+WD="$(ls -d "$IDD"/_work-pos-01-* 2>/dev/null | tail -1)"
+expect_eq "identity: that seating stays at its _work- folder" "$([ -n "$WD" ] && [ -d "$WD" ] && echo left || echo gone)" left
+expect_eq "identity: its build.txt records the exit it ended with, 30, once" \
+    "$(tail -1 "$WD/build.txt" 2>/dev/null) $(grep -c '^visit_exit=' "$WD/build.txt" 2>/dev/null)" "visit_exit=30 1"
+expect_has "identity: its run.log says why the exit is not the census's" "$(cat "$WD/run.log" 2>/dev/null)" "the seating's exit is 30, not 0"
+expect_has "identity: the earlier record is kept as it was" "$(tail -1 "$IDD/pos-01/build.txt")" "visit_exit=0"
+rm -f "$IDD/_superseded"; mv "$IDD/_superseded.dir" "$IDD/_superseded"; rm -rf "$WD"
+run --identity --position 12
+expect_eq "identity: a CID another position already read exits 13" "$RC" 13
+expect_has "identity: the duplicate is named" "$OUTTXT" "DUPLICATE: position(s) 1 read the same CID"
+expect_has "identity: the summary places position 12 in holder 2, slot 2" "$(grep '^| 12 |' "$IDD/SUMMARY.md")" "| 12 | 2.2 |"
+reset
+queue SD_card_census "0 census_unknown.log"
+run --identity --position 3
+expect_eq "identity: a PSN the catalog does not hold exits 13" "$RC" 13
+expect_has "identity: it is reported unmatched and placed on no entry" "$OUTTXT" "\$1234_5678 -- UNMATCHED: PSN \$1234_5678 is not in the expectation table. It is placed on no entry"
+expect_has "identity: an unmatched card is told to come out if it is the never-seated Kingston" "$OUTTXT" "Kingston 2 GB"
+expect_eq "identity: an unmatched card's seating is still the position's record" "$([ -d "$IDD/pos-03" ] && echo yes || echo no)" yes
+reset
+queue SD_card_census "0 census_decline.log"
+run --identity --position 13
+expect_eq "identity: a card that declines exits 0" "$RC" 0
+expect_has "identity: a decliner's line carries the switch asked anyway, and its refusal" "$OUTTXT" \
+    "high speed: claims no; switch asked anyway: refused (result \$F, nothing changed); verify n/a [decline]"
+reset
+queue SD_card_census "0 census_other.log"          # a PSN the catalog holds, in a CID that is not its card's
+run --identity --position 4
+expect_eq "identity: a held PSN with another CID exits 13" "$RC" 13
+expect_has "identity: it is a MISMATCH, never a match" "$OUTTXT" "MISMATCH: PSN \$0000_01C7 is Gigastone Camera Plus 32GB, and the CID differs"
+reset
+queue SD_card_census "5 census_noinit.log"
+run --identity --position 5
+expect_eq "identity: a card that does not initialize exits 10" "$RC" 10
+expect_has "identity: the operator is told to power-cycle and seat it again" "$OUTTXT" "no identity -- the card did not initialize (CENSUS-NOINIT): no register was read. If it is the Kingston 2 GB, take it out now: it is never seated (it heats). Otherwise power-cycle, seat the same card again, and run position 5 again"
+expect_has "identity: the no-identity line is the last line" "$(printf '%s\n' "$OUTTXT" | tail -1)" "IDENTITY: position 5 (holder 1, slot 5): no identity"
+expect_has "identity: the summary records it unidentified" "$(grep '^| 5 |' "$IDD/SUMMARY.md")" "unidentified"
+# a retry that reads no identity never takes the place of a matched record of the same position
+reset
+run --identity --position 5
+expect_eq "identity: position 5 is matched first" "$RC $(grep -c '^result=matched$' "$IDD/pos-05/record.txt")" "0 1"
+queue SD_card_census "5 census_noinit.log"
+FAKE_TS=261128-140000 run --identity --position 5
+expect_eq "identity: a retry with no identity still exits 10" "$RC" 10
+expect_eq "identity: the matched record stays pos-05/" "$(grep -c '^result=matched$' "$IDD/pos-05/record.txt")" 1
+expect_eq "identity: the retry is kept under _superseded/" "$(ls -d "$IDD"/_superseded/pos-05-*-noidentity 2>/dev/null | wc -l | tr -d ' ')" 1
+expect_has "identity: the retry's line says the earlier match stands" "$(printf '%s\n' "$OUTTXT" | tail -1)" "The earlier record of position 5 (matched) stands"
+expect_has "identity: the summary keeps the match" "$(grep '^| 5 |' "$IDD/SUMMARY.md")" "matched by CID"
+# an earlier record of any sound CID (here unmatched) is protected the same way
+reset
+queue SD_card_census "0 census_unknown.log"
+run --identity --position 6
+expect_eq "identity: position 6 first reads a sound CID the catalog does not hold" "$RC $(grep -c '^result=unmatched$' "$IDD/pos-06/record.txt")" "13 1"
+queue SD_card_census "5 census_noinit.log"
+FAKE_TS=261128-150000 run --identity --position 6
+expect_eq "identity: the no-identity retry exits 10 and leaves the unmatched record pos-06/" \
+    "$RC $(grep -c '^result=unmatched$' "$IDD/pos-06/record.txt")" "10 1"
+expect_has "identity: the retry's line names the record that stands" "$(printf '%s\n' "$OUTTXT" | tail -1)" "The earlier record of position 6 (unmatched) stands"
+# a retry that cannot be filed under _superseded/ ends 30, stays at _work-, and does not claim it was kept
+reset
+run --identity --position 7
+rm -rf "$IDD/_superseded"; touch "$IDD/_superseded"
+queue SD_card_census "5 census_noinit.log"
+FAKE_TS=261128-160000 run --identity --position 7
+expect_eq "identity: a no-identity retry that cannot be filed aside ends 30" "$RC" 30
+WD="$(ls -d "$IDD"/_work-pos-07-* 2>/dev/null | tail -1)"
+expect_eq "identity: that retry stays at its _work- folder and records 30" \
+    "$([ -n "$WD" ] && [ -d "$WD" ] && echo left || echo gone) $(tail -1 "$WD/build.txt" 2>/dev/null)" "left visit_exit=30"
+expect_lacks "identity: that retry's line does not claim it was kept under _superseded/" "$(printf '%s\n' "$OUTTXT" | tail -1)" "is kept under"
+expect_eq "identity: the matched record of position 7 is untouched" "$(grep -c '^result=matched$' "$IDD/pos-07/record.txt")" 1
+rm -f "$IDD/_superseded"
+# an all-zero CID (a read that did not happen) matches no entry, not even the one that records 16 x $00
+reset
+sed -e 's/REG-CID: \(\$[0-9A-F][0-9A-F] *\)\{16\}/REG-CID: $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00/' \
+    -e 's/psn=\$00000F14/psn=$00000000/' "$STUB/fixtures/census_yes.log" > "$STUB/fixtures/census_zero_cid.log"
+expect_has "identity: the all-zero fixture carries the zero CID" "$(cat "$STUB/fixtures/census_zero_cid.log")" "REG-CID: \$00 \$00 \$00 \$00"
+queue SD_card_census "0 census_zero_cid.log"
+run --identity --position 8
+expect_eq "identity: an all-zero CID is no identity (exit 10)" "$RC" 10
+expect_has "identity: the all-zero CID is named as a read that did not happen" "$(printf '%s\n' "$OUTTXT" | tail -1)" "bytes 0-14 are all \$00: a read that did not happen"
+reset
+queue SD_card_census "3 census_yes.log"
+run --identity --position 6
+expect_eq "identity: a matched card whose census hung exits 11" "$RC" 11
+expect_has "identity: the census that did not end clean is named" "$OUTTXT" "the census did not end clean (run_test.sh exit 3"
+reset
+queue SD_card_census "1 census_yes.log"
+run --identity --position 7
+expect_eq "identity: run_test.sh exit 1 stops the seating (infrastructure)" "$RC" 30
+expect_eq "identity: an infrastructure stop files under _identity/_refused/" "$(ls -d "$IDD"/_refused/pos-07-* 2>/dev/null | wc -l | tr -d ' ') $([ -d "$IDD/pos-07" ] && echo kept || echo none)" "1 none"
+reset
+export CATALOG_BOARD_PAUSE=0 STUB_NOCLOCK="SD_card_census"
+queue SD_card_census "2 nodevice.log"
+run --identity --position 8
+unset CATALOG_BOARD_PAUSE STUB_NOCLOCK
+expect_eq "identity: a board not yet up after the swap is called again, then the census runs" "$RC $(calls)" "0 $CEN $CEN "
+# usage and refusals: nothing runs
+reset
+for args in "--identity" "--identity --position 0" "--identity --position 36" "--identity --position x" \
+            "--identity --position 1 \$00000F14" "--position 1" "--identity --position 1 --census-only" \
+            "--identity --position 1 --confirm-conditional" "--identity-summary --position 1"; do
+    # shellcheck disable=SC2086
+    run $args
+    expect_eq "identity: '$args' is a usage error and runs nothing" "$RC $(calls)" "64 "
+done
+run --dry-run --identity --position 12
+expect_eq "identity: a dry run exits 0 and runs nothing" "$RC $(calls)" "0 "
+expect_has "identity: the dry run names the position and its holder" "$OUTTXT" "IDENTITY PASS PLAN for position 12 (holder 2, slot 2)"
+expect_has "identity: the dry run's census is the census build" "$OUTTXT" "census: ./run_test.sh diagnostic-tests/SD_card_census.spin2 -t 120 -D CENSUS_ONESHOT -D SD_DBG_HSPEED"
+tools_edit card_gate.py
+run --identity --position 2
+expect_eq "identity: a dirty judging tool refuses the seating before the census" "$RC $(calls)" "20 "
+tools_restore card_gate.py
+STUB_DRIFT=SD_card_census run --identity --position 2
+expect_eq "identity: a census build that is not the table's stops the seating" "$RC" 30
+reset
+run --identity --position 9
+run --identity-summary
+expect_eq "identity: --identity-summary writes the summary again and runs nothing" "$RC $(calls)" "0 $CEN "
+expect_has "identity: --identity-summary names the seated count" "$OUTTXT" "1 of 35 positions seated"
+# --seal --identity seals the census alone, and a seating runs from it with nothing compiled
+reset
+rm -rf "$W/seal3"
+run --seal "$W/seal3" --identity
+expect_eq "identity: --seal --identity exits 0" "$RC" 0
+expect_eq "identity: --seal --identity seals one program, the census" "$(grep -vc '^#' "$W/seal3/manifest.tsv") $(grep -c 'SD_card_census' "$W/seal3/manifest.tsv")" "1 1"
+run --seal "$W/seal3" --identity --position 2
+expect_eq "identity: --seal --identity takes no position" "$RC" 64
+mrun "$W/seal3/manifest.tsv" --identity --position 10
+expect_eq "identity: a seating from the identity seal exits 0" "$RC" 0
+expect_eq "identity: the sealed census was downloaded, nothing compiled" "$(grep -c -- '--download-only$' "$STUB/args.txt") $(calls)" "1 $CEN "
+expect_has "identity: build.txt records the seal" "$(cat "$IDD/pos-10/build.txt")" "seal_manifest=$W/seal3/manifest.tsv"
+rm -rf "$W/seal3"
 
 # --- the real run_test.sh: --build-only, --expect-md5, a quoted cache directory, a log this run made ----------------------
 reset

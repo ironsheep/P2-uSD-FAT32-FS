@@ -44,7 +44,10 @@
 #                                      card gate's identify (--card-is-scratch, --build-only, --manifest and
 #                                      --manifest-md5 dropped; --list, --judge and --self-test lines build nothing)
 #   ./catalog_pass.sh <options> <PSN>  catalog_pass.sh --seal DIR <PSN>: the visit's fifteen programs, the formatter for
-#                                      that PSN (--dry-run, --list-binaries and --write-md5-table lines build nothing)
+#                                      that PSN (--dry-run, --list-binaries, --write-md5-table and --identity-summary
+#                                      lines build nothing);
+#                                      an identity-pass line (--identity --position N) catalog_pass.sh --seal DIR
+#                                      --identity: the census alone
 #   run_spi_sweep.sh, run_stall_rate.sh, run_prefix_single_sweep.sh, and any other run_*.sh
 #                                      compile on the bench and have no sealed path: a sheet that runs one cannot be
 #                                      sealed (exit 1), so a visit with a bench compile in it is never sent as sealed
@@ -321,25 +324,33 @@ while IFS="$(printf '\t')" read -r kind line; do
             fi
             ;;
         catalog_pass.sh)
-            if _has --dry-run ${args[@]+"${args[@]}"} || _has --list-binaries ${args[@]+"${args[@]}"} || _has --write-md5-table ${args[@]+"${args[@]}"}; then
+            if _has --dry-run ${args[@]+"${args[@]}"} || _has --list-binaries ${args[@]+"${args[@]}"} || _has --write-md5-table ${args[@]+"${args[@]}"} \
+                    || _has --identity-summary ${args[@]+"${args[@]}"}; then
                 echo "  runs nothing on the bench"
                 continue
             fi
-            # The visit's PSN is its one argument that is not an option (its options take no value but --md5-table and
-            # --manifest/--manifest-md5, which are dropped); its seal is the fifteen programs, the formatter for that PSN.
+            # The visit's PSN is its one argument that is not an option (its options take no value but --md5-table,
+            # --position and --manifest/--manifest-md5, which are dropped); its seal is the fifteen programs, the formatter
+            # for that PSN. An identity-pass line (--identity --position N) names no PSN: its seal is the census alone,
+            # the same for every position.
             _keep ${args[@]+"${args[@]}"}
             psn=""
             skip=0
             for w in ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"}; do
                 if [[ $skip -eq 1 ]]; then skip=0; continue; fi
                 case "$w" in
-                    --md5-table) skip=1 ;;
+                    --md5-table|--position) skip=1 ;;
                     -*) ;;
                     *) psn="$w" ;;
                 esac
             done
             psn="${psn//\'/}"
-            ( cd "$TOOLS" && ./catalog_pass.sh --seal "$OUT" "$psn" ) </dev/null 2>&1 \
+            if _has --identity ${args[@]+"${args[@]}"}; then
+                seal_what=(--identity)
+            else
+                seal_what=("$psn")
+            fi
+            ( cd "$TOOLS" && ./catalog_pass.sh --seal "$OUT" "${seal_what[@]}" ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|catalog_pass' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
                 SEALED_LINES="${SEALED_LINES}${trimmed}"$'\t'"./catalog_pass.sh --manifest $MANIFEST_REL --manifest-md5 @MANIFEST_MD5@${ARGS_KEPT[*]:+ ${ARGS_KEPT[*]}}"$'\n'
