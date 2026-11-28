@@ -391,6 +391,11 @@ crcScratchSec   LONG    0
 ' request the gate made succeeded. A failed request is scored at the gate and ends the run there.
 scratchReadStatus LONG  0
 
+' The first call that returned E_CARD_WEDGED, as latchLost() keeps it: the call's name (0 while
+' none has), and the card sector it addressed (-1 for a CMD59). Once set, cardLostBefore() stops the run.
+cardLostCall    LONG    0
+cardLostSector  LONG    0
+
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
@@ -605,7 +610,7 @@ PRI restoreRawSession() : bOk
 
     sd.clearTestErrors()
     if endRawSession()
-        bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: the card initializes again, unforced, for the tests that follow")
+        bOk := utils.requireSetup(latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1) == sd.SUCCESS, @"SETUP: the card initializes again, unforced, for the tests that follow")
     else
         bOk := FALSE
 
@@ -640,9 +645,37 @@ PRI sendCmd59(bRequest) : status, errCode, bBefore, bAfter
 ' @returns bAfter - commandCRCChecking() after the call
 
     bBefore := sd.commandCRCChecking()
-    status := sd.setCommandCRCChecking(bRequest)
+    status := latchLost(sd.setCommandCRCChecking(bRequest), @"a CMD59", -1)
     errCode := sd.ERROR()
     bAfter := sd.commandCRCChecking()
+
+PRI latchLost(status, pCall, sector) : keep
+' Pass a raw read, write or CMD59 call's status through, and keep the first E_CARD_WEDGED one for
+' cardLostBefore(): a card that answered it does not answer the calls after it, and each of those
+' waits out its timeout.
+'
+' @param status - the call's status
+' @param pCall - the call's name, for the line cardLostBefore() prints
+' @param sector - the card sector the call addressed, -1 for a CMD59
+' @returns keep - status, unchanged
+
+    keep := status
+    if status == sd.E_CARD_WEDGED AND cardLostCall == 0
+        cardLostCall := pCall
+        cardLostSector := sector
+
+PRI cardLostBefore(pLastRun, pNext) : bLost
+' Whether a call of the suite has returned E_CARD_WEDGED: if one has, print one line that names it
+' and the test or group that ran last, and the caller ends the run there, so the closing test
+' hands the session back and the run does not wait out the timeout of every call that follows.
+'
+' @param pLastRun - the title of the test or group that has just run, where the card was lost
+' @param pNext - the title of the test or group the run stops before
+' @returns bLost - TRUE when a call returned E_CARD_WEDGED
+
+    bLost := cardLostCall <> 0
+    if bLost
+        utils.noteValues4(@"  [card wedged] the card answered E_CARD_WEDGED (-11) at %s (card sector %d, -1 = none), in or just after: %s; the rest of the suite is not run, from: %s", cardLostCall, cardLostSector, pLastRun, pNext)
 
 PRI driverRefusesCmd59(bRequest) : bRefuses
 ' Whether the setter refuses this request itself and sends nothing: an enable on a card flagged
@@ -828,7 +861,7 @@ PRI guardedRead(sector, pBuf, pGuard, pRef) : status
     else
         poisonAgainst(pBuf, pRef, BUFFER_SIZE)
     utils.initGuard(pGuard)
-    status := sd.readSectorRaw(sector, pBuf)
+    status := latchLost(sd.readSectorRaw(sector, pBuf), @"a raw read", sector)
     utils.checkGuard(pGuard, @"guarded read buffer guard")
 
 PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, readStatus, failPath, probeCode, bNoCmdCrcCard, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, captureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, bReinit, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sectorIdx, bMbRefOk, wrRung, wrLandedBefore, wrFailedBefore, wrLanded, wrFailed, ladderRunsBefore, ladderRunsAfter, rfCause, rfOp, rfValue, rfFaults, recvCrc, indepCrc, calcCrc, sentCrc, bRealMeasured, pClass, pSource, bStep4Reached, bCtrlReached, bCmd59Reached, bCmd59Taken, bEnableRefused, matchStopped, mismatchStopped, retryStopped, matchA, mismatchA, retryA, matchB, mismatchB, retryB, matchRead, unmountA, unmountB, initA, initB, expResend, bFlagSet, mismatchAfter, bPatternOk, bPlaceholder, fixtureRead, fixtureWrite, wretryBefore, wretryStopped, wretryA, wretryB, mbWriteStatus, mbReadStatus, bBrokeSeen, cmd59OnStatus, bCrcOnFirst, cmd59CrcStatus, crcRefusalUsed, bCrcAfterCrcRefusal, cmd59FatalStatus, fatalRefusalUsed, bCrcAfterFatalRefusal, cmd59RestoreStatus, crcRefusalErr, fatalRefusalErr, bCmd59Before, bCmd59After, cmd59OnErr, cmd59OffStatus, cmd59OffErr, bOffBefore, bOffAfter, cmd59EnCrcStatus, enCrcRefusalErr, enCrcRefusalUsed, bCrcAfterEnRefusal, restoreErr, bRestoreBefore, bRestoreAfter, cmd59BothStatus, bothRefusalErr, bothRefusalUsed, bCrcAfterBothRefusal
@@ -840,7 +873,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     debug(zstr_(@cBannerRule))
 
     ' Initialize the card for raw access: no filesystem is mounted at any point in this suite
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
     ifnot utils.requireSetup(status == 0, @"SETUP: initialize SD card for raw access")
         debug(zstr_(@cMountFail))
         return
@@ -860,7 +893,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' unknown.
     bytefill(@cardCid, 0, 16)
     utils.initGuard(@cardCid_guard)
-    status := sd.readCIDRaw(@cardCid)
+    status := latchLost(sd.readCIDRaw(@cardCid), @"a raw CID read", -1)
     utils.checkGuard(@cardCid_guard, @"cardCid guard")
     cardIdx := cards.CARD_UNKNOWN
     if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID for the card table")
@@ -891,7 +924,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' card, and a failed read ends the run, because every later test reads sector 0.
     bytefill(@sector0Buffer, FIRST_POISON, BUFFER_SIZE)
     utils.initGuard(@sector0Buffer_guard)
-    captureStatus := sd.readSectorRaw(0, @sector0Buffer)
+    captureStatus := latchLost(sd.readSectorRaw(0, @sector0Buffer), @"a raw read", 0)
     utils.checkGuard(@sector0Buffer_guard, @"sector0Buffer guard")
     recvCrc := sd.getLastReceivedCRC()
     indepCrc := sd.debugCalcCRC16(@sector0Buffer, BUFFER_SIZE)
@@ -1072,7 +1105,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.initGuard(@writeBuffer_guard)
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_COUNTER_WRITE)
         sd.setTestForceR1(SPEC_CMD_WRITE_BLOCK, SPEC_R1_CRC_ERROR, 1)           ' CRC-error R1 on the next CMD24 only
-        fixtureWrite := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        fixtureWrite := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         sd.setTestForceR1(-1, 0, 0)
         utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
     matchBefore := sd.getCRCMatchCount()
@@ -1084,7 +1117,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     mismatchStopped := sd.getCRCMismatchCount()
     retryStopped := sd.getCRCRetryCount()
     wretryStopped := sd.getWriteCRCRetryCount()
-    initA := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    initA := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
     matchA := sd.getCRCMatchCount()
     mismatchA := sd.getCRCMismatchCount()
     retryA := sd.getCRCRetryCount()
@@ -1092,7 +1125,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
     matchRead := sd.getCRCMatchCount()
     unmountB := sd.unmount()
-    initB := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    initB := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
     matchB := sd.getCRCMatchCount()
     mismatchB := sd.getCRCMismatchCount()
     retryB := sd.getCRCRetryCount()
@@ -1147,6 +1180,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Forced Read CRC Errors
     ' ======================================================================
+    if cardLostBefore(@"CRC Counters on a Healthy Card", @"Forced Read CRC Errors")
+        return
     utils.startTestGroup(@"Forced Read CRC Errors")
 
     ' Every test in this group reads sector 0 through readSectorRaw(): one CMD17 whose status
@@ -1176,6 +1211,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Forced Write CRC Errors
     ' ======================================================================
+    if cardLostBefore(@"Forced Read CRC Errors", @"Forced Write CRC Errors")
+        return
     utils.startTestGroup(@"Forced Write CRC Errors")
 
     ' Test: what the CARD says to a data block whose CRC-16 is wrong -- with its CRC
@@ -1284,7 +1321,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     else
         utils.setCheckCountPerTest(18)
         utils.evaluateSubBool(bCrcInitState, @"ON: the init left the card's CRC checking on, as the card table says it must", true)
-        status := sd.setCommandCRCChecking(true)
+        status := latchLost(sd.setCommandCRCChecking(true), @"a CMD59", -1)
         utils.evaluateSubValue(status, @"ON: setCommandCRCChecking(true) is accepted", sd.SUCCESS)
 
         ' Limb 1: CMD59 ON, ONE corrupted attempt -- the wire error the retry exists for.
@@ -1336,10 +1373,14 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' path, so the test is NOT RUN for the card's state with the read's status as its premise,
     ' never scored as a failure of the path. Then the forced error is armed and consumed by one
     ' raw write, and the re-sends, the recovery ladder's rung and totals, and what the sector
-    ' holds straight after it are printed, none of them scored. The hook is cleared, and the next
+    ' holds straight after it are printed, none of them scored, with the status check rung 1 made
+    ' before the re-send and, for each read-back, the R1 of its CMD17, the byte before its frame
+    ' and its start token. The hook is cleared, and the next
     ' raw write must land: its status, the hook state and the sector's content are all read back.
     ' The first write's own status is not scored: whether a corrupted CRC is refused is the
     ' card's property (the tests above print it).
+    if cardLostBefore(@"With the card's CRC checking on, a forced write CRC error is refused and re-sent, and refused every time leaves the sector unchanged", @"Normal write after forced error succeeds")
+        return
     utils.startTest(@"Normal write after forced error succeeds")
     if bScratchOk
         captureStatus := guardedRead(crcScratchSec, @readBuffer, @readBuffer_guard, 0)
@@ -1357,8 +1398,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         retryBefore := sd.getWriteCRCRetryCount()
         wrLandedBefore, wrFailedBefore := recoveryTotals()
         sd.setTestForceWriteError(1)
-        writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         captureWriteReading(WR_FORCED, writeStatus)
+        noteResendCheck(@"forced write")
         errCount := sd.getTestErrorCount()
         retryDelta := sd.getWriteCRCRetryCount() - retryBefore
         wrRung, _, _, _, _ := sd.getWriteRecovery()
@@ -1373,7 +1415,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         ' delivered can match it.
         poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_FORCED_WRITE)
         utils.initGuard(@readBuffer_guard)
-        readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)
+        readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+        noteReadReading(@"forced write", readStatus)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         matchesNew := 0
         repeat sectorIdx from 0 to BUFFER_SIZE - 1
@@ -1381,14 +1424,15 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
                 matchesNew++
         utils.noteValues2(@"  [write-crc forced] read-back right after the forced write: status %d, %u of 512 bytes hold the forced pattern (not scored)", readStatus, matchesNew)
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_NORMAL_WRITE)
-        writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         captureWriteReading(WR_NORMAL, writeStatus)
         errCount := sd.getTestErrorCount()
         printWriteReading(@"forced write", WR_FORCED)
         printWriteReading(@"normal write", WR_NORMAL)
         poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_NORMAL_WRITE)
         utils.initGuard(@readBuffer_guard)
-        readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)
+        readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+        noteReadReading(@"normal write", readStatus)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
         bPatternOk := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_NORMAL_WRITE)
@@ -1407,6 +1451,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' (and nothing to restore): the test is NOT RUN for the card's state, with the status as its
     ' premise. Where the init left checking on, the limb ends with the CMD59(1) that gives that
     ' choice back, judged the same way.
+    if cardLostBefore(@"Normal write after forced error succeeds", @"A forced write CRC error is counted with the card's CRC checking off after the CMD59(0)")
+        return
     utils.startTest(@"A forced write CRC error is counted with the card's CRC checking off after the CMD59(0)")
     if bScratchOk
         status, errCode, bCmd59Before, bCmd59After := sendCmd59(FALSE)
@@ -1437,6 +1483,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Multi-Block Read CRC (CMD18)
     ' ======================================================================
+    if cardLostBefore(@"Forced Write CRC Errors", @"Multi-Block Read CRC")
+        return
     utils.startTestGroup(@"Multi-Block Read CRC")
 
     ' A CRC mismatch inside a CMD18 stream must not be counted as a read. The fault is reached
@@ -1459,9 +1507,10 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.initGuard(@mbRefBuffer_guard)
     captureStatus := sd.SUCCESS
     repeat sectorIdx from 0 to MB_COUNT - 1
-        status := sd.readSectorRaw(MB_START + sectorIdx, @mbRefBuffer + sectorIdx * BUFFER_SIZE)
-        if status <> sd.SUCCESS AND captureStatus == sd.SUCCESS
-            captureStatus := status
+        status := latchLost(sd.readSectorRaw(MB_START + sectorIdx, @mbRefBuffer + sectorIdx * BUFFER_SIZE), @"a raw read", MB_START + sectorIdx)
+        if status <> sd.SUCCESS
+            captureStatus := status                                             ' the first failure ends the reference: a card that fails one read fails the rest
+            quit
     utils.checkGuard(@mbRefBuffer_guard, @"mbRefBuffer guard")
     ' Every multi-block test compares against this reference, so none runs without it.
     bMbRefOk := utils.requireSetup(captureStatus == sd.SUCCESS, @"SETUP: read the multi-block range one sector at a time, as the reference for its content")
@@ -1475,7 +1524,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.initGuard(@mbBuffer_guard)
         matchBefore := sd.getCRCMatchCount()
         mismatchBefore := sd.getCRCMismatchCount()
-        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer), @"a raw multi-block read", MB_START)
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         matchAfter := sd.getCRCMatchCount()
         mismatchAfter := sd.getCRCMismatchCount()
@@ -1513,7 +1562,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.initGuard(@mbBuffer_guard)
         matchBefore := sd.getCRCMatchCount()
         mismatchBefore := sd.getCRCMismatchCount()
-        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer), @"a raw multi-block read", MB_START)
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         matchAfter := sd.getCRCMatchCount()
         mismatchAfter := sd.getCRCMismatchCount()
@@ -1534,7 +1583,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         poisonAgainst(@mbBuffer, @mbRefBuffer, BUFFER_SIZE)
         sd.setTestFailSector(MB_START, sd.TF_READ)
         utils.initGuard(@mbBuffer_guard)
-        readStatus := sd.readSectorsRaw(MB_START, 1, @mbBuffer)
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, 1, @mbBuffer), @"a raw multi-block read", MB_START)
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         errCount := sd.getTestErrorCount()
         failPath := sd.getLastCMD18FailPath()
@@ -1555,7 +1604,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.initGuard(@mbBuffer_guard)
         matchBefore := sd.getCRCMatchCount()
         mismatchBefore := sd.getCRCMismatchCount()
-        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer), @"a raw multi-block read", MB_START)
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         matchAfter := sd.getCRCMatchCount()
         mismatchAfter := sd.getCRCMismatchCount()
@@ -1573,6 +1622,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: CRC-16 and the Sector Path
     ' ======================================================================
+    if cardLostBefore(@"Multi-Block Read CRC", @"CRC-16 and the Sector Path")
+        return
     utils.startTestGroup(@"CRC-16 and the Sector Path")
 
     ' Pin the general-length CRC routine to vectors whose answers are known independently of any
@@ -1660,7 +1711,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_SENT_CRC)
         utils.initGuard(@writeBuffer_guard)
-        writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         sentCrc := sd.getLastSentCRC()
         utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
         indepCrc := sd.debugCalcCRC16(@writeBuffer, BUFFER_SIZE)
@@ -1678,10 +1729,10 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.fillBufferWithNonce(@mbBuffer, 2 * BUFFER_SIZE, POS_SENT_CRC_MB)
         poisonAgainst(@mbBuffer + 2 * BUFFER_SIZE, @mbBuffer, 2 * BUFFER_SIZE)
         utils.initGuard(@mbBuffer_guard)
-        mbWriteStatus := sd.writeSectorsRaw(crcScratchSec, 2, @mbBuffer)
+        mbWriteStatus := latchLost(sd.writeSectorsRaw(crcScratchSec, 2, @mbBuffer), @"a raw multi-block write", crcScratchSec)
         sentCrc := sd.getLastSentCRC()
         indepCrc := sd.debugCalcCRC16(@mbBuffer + BUFFER_SIZE, BUFFER_SIZE)
-        mbReadStatus := sd.readSectorsRaw(crcScratchSec, 2, @mbBuffer + 2 * BUFFER_SIZE)
+        mbReadStatus := latchLost(sd.readSectorsRaw(crcScratchSec, 2, @mbBuffer + 2 * BUFFER_SIZE), @"a raw multi-block read", crcScratchSec)
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         utils.noteValues5(@"  [sent crc, multi-block] write status %d, the driver sent %w for the second block, the independent CRC-16 is %w, read-back status %d, class %s", mbWriteStatus, sentCrc, indepCrc, mbReadStatus, pClass)
         utils.evaluateSubValue(mbWriteStatus, @"the two-block write succeeds (status SUCCESS)", sd.SUCCESS)
@@ -1698,6 +1749,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Command CRC-7
     ' ======================================================================
+    if cardLostBefore(@"CRC-16 and the Sector Path", @"Command CRC-7")
+        return
     utils.startTestGroup(@"Command CRC-7")
 
     ' Pin the command CRC-7 routine to bytes published outside this project.
@@ -1756,6 +1809,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Command CRC Enable (CMD59)
     ' ======================================================================
+    if cardLostBefore(@"Command CRC-7", @"Command CRC Enable (CMD59)")
+        return
     utils.startTestGroup(@"Command CRC Enable (CMD59)")
 
     ' What THIS card did, unforced. No hook armed. On every card the probe must reach a verdict
@@ -1776,7 +1831,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' those tests are NOT RUN on it with the code printed. On a card the table records as
     ' checking command CRC, this test has already failed when that happens.
     if endRawSession()
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         probeCode := sd.getCommandCRCProbe()
         probeUnforced := probeCode                                              ' what THIS card does, for the one-shot check and the reachability below
         utils.noteValues3(@"  [card] command-CRC probe %u, capabilities %b, warnings %b", probeCode, sd.cardCapabilities(), sd.cardWarnings())
@@ -1827,11 +1882,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' the arm is reachable only through setTestForceCmdCrcR1(), armed before
     ' initCardOnly() because the probe runs inside initCard(). Each forced test checks that its
     ' forced reply was consumed exactly once: a reply the probe never took measures nothing.
+    if cardLostBefore(@"Probe reaches a verdict and leaves a usable card", @"Wrong CRC ACCEPTED is recorded as NO_ENFORCE")
+        return
     if openForced(bStep4Reached, @"Wrong CRC ACCEPTED is recorded as NO_ENFORCE, not as enforcement", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
         utils.setCheckCountPerTest(4)
         sd.clearTestErrors()
         sd.setTestForceCmdCrcR1($00)                                            ' card answers the corrupt frame cleanly
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         probeCode := sd.getCommandCRCProbe()
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
@@ -1846,11 +1903,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' index"). Forced here so both limbs are measured on one card: a
     ' discriminator with only one limb exercised cannot show that it is not
     ' inverted.
+    if cardLostBefore(@"Wrong CRC ACCEPTED is recorded as NO_ENFORCE", @"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES")
+        return
     if openForced(bStep4Reached, @"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
         utils.setCheckCountPerTest(4)
         sd.clearTestErrors()
         sd.setTestForceCmdCrcR1(SPEC_R1_CRC_ERROR)                              ' R1 CRC-error bit
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ENFORCES", sd.CRCP_ENFORCES)
@@ -1862,11 +1921,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' corrupt frame with illegal-command instead of the CRC bit, so something
     ' was refused but CRC checking cannot be claimed. Third distinct outcome,
     ' and it must not be read as either of the two above.
+    if cardLostBefore(@"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES", @"Wrong CRC refused without the CRC bit is ODD_REJECT")
+        return
     if openForced(bStep4Reached, @"Wrong CRC refused without the CRC bit is ODD_REJECT", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
         utils.setCheckCountPerTest(4)
         sd.clearTestErrors()
         sd.setTestForceCmdCrcR1(SPEC_R1_ILLEGAL_CMD)                            ' illegal command, not a CRC error
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ODD_REJECT", sd.CRCP_ODD_REJECT)
@@ -1889,11 +1950,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     '
     ' The flag has a user-visible consequence the test then asserts: the public enable refuses
     ' the card (E_NOT_SUPPORTED, before sending anything) and checking stays off.
+    if cardLostBefore(@"Wrong CRC refused without the CRC bit is ODD_REJECT", @"A control frame rejected under checking is CRCP_BROKE")
+        return
     if openForced(bBrokeSeen, @"A control frame rejected under checking is CRCP_BROKE", @"the unforced probe never sent the control frame this test forces, or its restore failed, which overwrites the BROKE verdict (probe code printed above)")
         utils.setCheckCountPerTest(6)
         sd.clearTestErrors()
         sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)                             ' CRC-error R1 on the frame sent under checking
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says BROKE", sd.CRCP_BROKE)
@@ -1919,11 +1982,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' the card. The capability would say supported while the driver refuses to use it, so
     ' the verdict must withdraw it. The public enable then refuses the card too, and the
     ' unconfirmed ON state it published is left as it was.
+    if cardLostBefore(@"A control frame rejected under checking is CRCP_BROKE", @"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE")
+        return
     if openForced(bCtrlReached AND bCmd59Taken, @"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE, where the card takes the real CMD59(0)", @"the unforced probe never sent the control frame this test forces, or ended at CMD59_REJECT or NO_RESTORE on a card the table does not record as checking, so the probe code cannot tell whether the card takes the real CMD59(0) (probe code above)")
         utils.setCheckCountPerTest(8)
         sd.clearTestErrors()
         sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 3)                             ' CRC-error R1 on the frame sent after CMD59(0)
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_RESTORE", sd.CRCP_NO_RESTORE)
@@ -1965,11 +2030,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' by the fatal mask alone would take the CMD59(1) as accepted: the control frame of step 3 is
     ' accepted by a card that never turned checking on, the wrong CRC of step 4 draws a clean R1
     ' from it, and the probe ends at CRCP_NO_ENFORCE, which fails the probe-code check here.
+    if cardLostBefore(@"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE", @"A CMD59 refused at the probe is CRCP_CMD59_REJECT")
+        return
     if openForced(bCmd59Taken, @"A CMD59 refused at the probe, with a fatal bit or on its CRC-7, is CRCP_CMD59_REJECT, one refused on its CRC-7 whose restore frame is then refused is CRCP_NO_RESTORE, and a refused enable or disable is E_NOT_SUPPORTED with checking left OFF", @"the unforced probe never sent CMD59, or, on a card the table does not record as checking, ended at CMD59_REJECT or NO_RESTORE, so the probe code cannot tell whether the card takes the real CMD59(0) the restore subtests need (probe code printed above)")
         utils.setCheckCountPerTest(30)
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         utils.evaluateSubValue(errCount, @"the forced CMD59 reply was consumed once, by the probe", 1)
@@ -1980,11 +2047,11 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := sd.setCommandCRCChecking(true)
+        status := latchLost(sd.setCommandCRCChecking(true), @"a CMD59", -1)
         utils.evaluateSubValue(status, @"an enable the card refuses returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
         utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking stays OFF", false)
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := sd.setCommandCRCChecking(false)
+        status := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         utils.evaluateSubValue(status, @"a disable the card refuses with a fatal R1 bit returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
@@ -1993,7 +2060,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         status := sd.unmount()                                                  ' ends the RAW session, so the next init runs the probe again
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)            ' the probe's CMD59(1) refused on its CRC-7, the CRC-error bit alone
-        reinitStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         sd.clearTestErrors()
@@ -2018,7 +2085,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
         sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)
-        reinitStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         sd.setTestForceCtrlR1(-1, 0)
@@ -2034,7 +2101,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR | SPEC_R1_ILLEGAL_CMD, 1)   ' $0C: the CRC-error and the illegal-command bit at once
         sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)
-        reinitStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         sd.setTestForceCtrlR1(-1, 0)
@@ -2052,11 +2119,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' refused: the probe sends no CMD59 and concludes nothing about the card, so it records
     ' CRCP_NO_BASELINE, earns no capability and raises no warning. This frame is sent on every
     ' card, so the arm is reachable on every card.
+    if cardLostBefore(@"A CMD59 refused at the probe is CRCP_CMD59_REJECT", @"A baseline control frame refused with checking off is CRCP_NO_BASELINE")
+        return
     if openForced(TRUE, @"A baseline control frame refused with checking off is CRCP_NO_BASELINE, and nothing is concluded about the card", 0)
         utils.setCheckCountPerTest(6)
         sd.clearTestErrors()
         sd.setTestForceCtrlR1(SPEC_R1_ILLEGAL_CMD, 1)                           ' refuse the baseline control frame
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         errCount := sd.getTestErrorCount()
         utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_BASELINE", sd.CRCP_NO_BASELINE)
@@ -2069,10 +2138,12 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' The hook is one-shot, so the init after it reports the card
     ' again rather than the last forced value. Without this, the forced tests above could
     ' leave a forged capability standing for everything downstream.
+    if cardLostBefore(@"A baseline control frame refused with checking off is CRCP_NO_BASELINE", @"Forced probe outcome does not survive the next init")
+        return
     if openForced(TRUE, @"Forced probe outcome does not survive the next init", 0)
         utils.setCheckCountPerTest(3)
         sd.clearTestErrors()
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         utils.evaluateSubValue(status, @"initCardOnly() succeeds", 0)
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe re-ran unforced", probeUnforced)
         utils.evaluateSubValue(sd.getTestErrorCount(), @"and consumed no forced reply", 0)
@@ -2111,6 +2182,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     if sd.getCommandCRCProbe() == sd.CRCP_NO_RESTORE
         bExpectCrcOn := TRUE
     utils.noteValues4(@"  [crc-default] capabilities %b, warnings %b, expected after init %d, reported %d (-1 = on)", sd.cardCapabilities(), sd.cardWarnings(), bExpectCrcOn, sd.commandCRCChecking())
+    if cardLostBefore(@"Forced probe outcome does not survive the next init", @"setCommandCRCChecking honours the default and the per-card refusal")
+        return
     utils.startTest(@"setCommandCRCChecking honours the default and the per-card refusal, and each CMD59 answers as the setter documents")
     utils.setCheckCountPerTest(10)
     utils.evaluateSubBool(sd.commandCRCChecking(), @"after init, checking is ON exactly when the card proved it enforces and has no CW_NO_CMD_CRC / CW_NO_DATA_CRC, or its restore failed", bExpectCrcOn)
@@ -2128,6 +2201,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' the filesystem broken with nothing pointing at the cause. The test above ends by asking for
     ' the init's state again, so on an enforcing card that takes it this read also runs under the
     ' shipping default, checking ON; it runs in whatever state the driver reports otherwise.
+    if cardLostBefore(@"setCommandCRCChecking honours the default and the per-card refusal", @"Card still reads after the CMD59 round trip")
+        return
     utils.startTest(@"Card still reads after the CMD59 round trip")
     utils.setCheckCountPerTest(2)
     readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
@@ -2162,6 +2237,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' as a quiet NOT RUN, so the flag is scored instead and fails.
     bCrcBefore := sd.commandCRCChecking()
     bCrcTarget := NOT bCrcBefore
+    if cardLostBefore(@"Card still reads after the CMD59 round trip", @"A CMD59 the card refuses with a fatal bit")
+        return
     utils.startTest(@"A CMD59 the card refuses with a fatal bit, an enable or a disable, returns E_NOT_SUPPORTED and leaves the checking state as it was")
     if bCrcTarget AND bNoCmdCrcCard
         utils.noteValues3(@"  [cmd59 refused] command-CRC probe %u, warnings %b, CRC checking %d: the card carries CW_NO_CMD_CRC with checking OFF, so no CMD59 the driver sends could change the state", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
@@ -2177,7 +2254,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.setCheckCountPerTest(4)
         sd.clearTestErrors()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := sd.setCommandCRCChecking(bCrcTarget)
+        status := latchLost(sd.setCommandCRCChecking(bCrcTarget), @"a CMD59", -1)
         errCode := sd.ERROR()
         errCount := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
@@ -2228,6 +2305,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' as it was, still meets the premise, and the test runs. On a card the table records as
     ' checking, a refused real enable is a scored failure and the test runs on.
     bCrcBefore := sd.commandCRCChecking()
+    if cardLostBefore(@"A CMD59 the card refuses with a fatal bit", @"A CMD59 the card refuses on its CRC-7")
+        return
     utils.startTest(@"A CMD59 the card refuses on its CRC-7 returns E_CRC_ERROR, a disable and an enable alike, one refused with a fatal bit returns E_NOT_SUPPORTED, and one with both returns E_CRC_ERROR, each leaving checking as it was")
     sd.clearTestErrors()
     cmd59OnStatus, cmd59OnErr, bCmd59Before, bCrcOnFirst := sendCmd59(TRUE)   ' a real CMD59(1), the card checking from here if it takes it; on a CW_NO_CMD_CRC card the driver sends nothing
@@ -2240,7 +2319,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card refused or did not answer the real CMD59(1) (status printed above), and checking stayed OFF, as it was, so it is not ON for a refused disable to leave it on")
     else
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
-        cmd59CrcStatus := sd.setCommandCRCChecking(false)
+        cmd59CrcStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
         crcRefusalErr := sd.ERROR()
         crcRefusalUsed := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
@@ -2248,14 +2327,14 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         bCrcAfterCrcRefusal := sd.commandCRCChecking()
         readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        cmd59FatalStatus := sd.setCommandCRCChecking(false)
+        cmd59FatalStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
         fatalRefusalErr := sd.ERROR()
         fatalRefusalUsed := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
         sd.clearTestErrors()
         bCrcAfterFatalRefusal := sd.commandCRCChecking()
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR | SPEC_R1_ILLEGAL_CMD, 1)   ' $0C: the CRC-error and the illegal-command bit at once
-        cmd59BothStatus := sd.setCommandCRCChecking(false)
+        cmd59BothStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
         bothRefusalErr := sd.ERROR()
         bothRefusalUsed := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
@@ -2266,7 +2345,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         ' CRC-7 to be refused from OFF.
         cmd59OffStatus, cmd59OffErr, bOffBefore, bOffAfter := sendCmd59(FALSE)
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
-        cmd59EnCrcStatus := sd.setCommandCRCChecking(true)
+        cmd59EnCrcStatus := latchLost(sd.setCommandCRCChecking(true), @"a CMD59", -1)
         enCrcRefusalErr := sd.ERROR()
         enCrcRefusalUsed := sd.getTestErrorCount()
         sd.setTestForceR1(-1, 0, 0)
@@ -2321,6 +2400,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' checking is left other than asked, there is no setting to follow: the test is NOT RUN for
     ' the card's state with that status as its premise, before the RAW session is ended, so the
     ' tests after it run on the session as it stands.
+    if cardLostBefore(@"A CMD59 the card refuses on its CRC-7", @"A checking setting holds through traffic until the next init applies the default")
+        return
     bCrcTarget := NOT bExpectCrcOn
     if bCrcTarget AND bEnableRefused
         bCrcTarget := FALSE
@@ -2336,7 +2417,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.startTest(@"A checking setting holds through traffic until the next init applies the default")
         utils.setCheckCountPerTest(8)
         scoreCmd59(@"the setting", bCrcTarget, bCmd59Before, status, errCode, bCmd59After)   ' before the re-init, whose probe may change the flags it reads
-        reinitStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         utils.noteValues5(@"  [crc lifetime] default %d, set to %d, status %d, after a read %d, after the re-init %d", bExpectCrcOn, bCrcTarget, status, bCrcAfterRead, sd.commandCRCChecking())
         utils.evaluateSubValue(readStatus, @"the card reads under it", sd.SUCCESS)
         utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
@@ -2360,6 +2441,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' reach inside probeCommandCrc(), which handles bit 3 correctly by design.
     ' Only setTestForceR1() can put a rejection on an ordinary CMD17 or CMD24.
     ' ======================================================================
+    if cardLostBefore(@"Command CRC Enable (CMD59)", @"Command Rejection (R1 bit 3)")
+        return
     utils.startTestGroup(@"Command Rejection (R1 bit 3)")
 
     ' THE OUTCOME, NOT THE INJECTION. A CMD24 the card refused on its
@@ -2403,18 +2486,18 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         utils.initGuard(@writeBuffer_guard)
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_CMD24_SEED)
-        utils.evaluateSubValue(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"seed pattern written", 0)
+        utils.evaluateSubValue(latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec), @"seed pattern written", 0)
 
         ' Limb 1: every attempt refused
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_CMD24_BLOCK)
         retryBefore := sd.getWriteCRCRetryCount()
         sd.setTestForceR1(SPEC_CMD_WRITE_BLOCK, SPEC_R1_CRC_ERROR, WRITE_CRC_ATTEMPTS_DOC)    ' CRC-error R1 on every CMD24 attempt
-        status := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        status := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         retryAfter := sd.getWriteCRCRetryCount()
         sd.setTestForceR1(-1, 0, 0)                                             ' disarm, in case an attempt never reached it
         poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_CMD24_SEED)
         utils.initGuard(@readBuffer_guard)
-        readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)              ' a raw read re-reads the card -- the tag is invalidated first
+        readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)             ' a raw read re-reads the card -- the tag is invalidated first
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         bPatternOk := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_CMD24_SEED)
         utils.noteValues4(@"  [cmd24-refused every attempt] status %d, re-sends %u, read-back %d, seed kept %d (-1 = yes)", status, retryAfter - retryBefore, readStatus, bPatternOk)
@@ -2427,12 +2510,12 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         retryBefore := sd.getWriteCRCRetryCount()
         sd.setTestForceR1(SPEC_CMD_WRITE_BLOCK, SPEC_R1_CRC_ERROR, 1)           ' CRC-error R1 on the next CMD24 only
-        status := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        status := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
         retryAfter := sd.getWriteCRCRetryCount()
         sd.setTestForceR1(-1, 0, 0)
         poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_CMD24_BLOCK)
         utils.initGuard(@readBuffer_guard)
-        readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)              ' a raw read re-reads the card -- the tag is invalidated first
+        readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)             ' a raw read re-reads the card -- the tag is invalidated first
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
         bPatternOk := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_CMD24_BLOCK)
@@ -2507,6 +2590,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' another, and a wrong recovery contaminates the NEXT operation rather than
     ' losing the current one. These cover recovery.
     ' ======================================================================
+    if cardLostBefore(@"Command Rejection (R1 bit 3)", @"Recovery and Capability Agreement")
+        return
     utils.startTestGroup(@"Recovery and Capability Agreement")
 
     ' AN EARLY ABORT IS OUR DOING, NOT THE CARD'S. When a CRC mismatch
@@ -2545,7 +2630,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         poisonAgainst(@mbBuffer, @mbRefBuffer, MB_COUNT * BUFFER_SIZE)
         sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
         utils.initGuard(@mbBuffer_guard)
-        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)          ' status, not count
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer), @"a raw multi-block read", MB_START)    ' status, not count
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         utils.evaluateSubValue(readStatus, @"the abort happened -- the injected CRC mismatch is reported as E_CRC_ERROR", sd.E_CRC_ERROR)
         utils.evaluateSubBool(sd.getCmd23Supported(), @"CMD23 support still in force after our own abort", true)
@@ -2561,7 +2646,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         poisonAgainst(@mbBuffer, @mbRefBuffer, MB_COUNT * BUFFER_SIZE)
         utils.initGuard(@mbBuffer_guard)
-        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)          ' status, not count
+        readStatus := latchLost(sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer), @"a raw multi-block read", MB_START)    ' status, not count
         utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
         utils.evaluateSubValue(readStatus, @"and the bus was left usable", sd.SUCCESS)
         utils.showSubTestResults()
@@ -2578,6 +2663,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' asserts the CODE, because an init refused for a later, incidental reason is also
     ' "refused". Each ends by initializing the card again, unforced.
     ' ======================================================================
+    if cardLostBefore(@"Recovery and Capability Agreement", @"Card Init Refusals")
+        return
     utils.startTestGroup(@"Card Init Refusals")
 
     ' *** THE DATA-INTEGRITY LIMB. *** Spec 7.3.2 says a card that refuses a
@@ -2593,7 +2680,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     if openForced(TRUE, @"A collapsed CMD58 refuses the init rather than guessing addressing", 0)
         utils.setCheckCountPerTest(2)
         sd.setTestForceR1(SPEC_CMD_READ_OCR, SPEC_R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS)   ' refuse every retry
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         sd.setTestForceR1(-1, 0, 0)                                             ' disarm before anything else inits
         utils.noteValue(@"  [cmd58-collapse] init status %d", status)
         ' *** ASSERT THE INIT FAILED, NOT MERELY THAT SOMETHING HAPPENED. *** An init that
@@ -2615,10 +2702,12 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' misclassified as Ver 1.x, ACMD41 goes out with HCS clear, and the init dies later
     ' for a reason of its own. Non-zero either way. So assert the CODE: E_BAD_RESPONSE is
     ' what initCard's collapsed-CMD8 arm records.
+    if cardLostBefore(@"A collapsed CMD58 refuses the init rather than guessing addressing", @"A collapsed CMD8 refuses the init rather than downgrading the card")
+        return
     if openForced(TRUE, @"A collapsed CMD8 refuses the init rather than downgrading the card", 0)
         utils.setCheckCountPerTest(2)
         sd.setTestForceR1(SPEC_CMD_SEND_IF_COND, SPEC_R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS)
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         sd.setTestForceR1(-1, 0, 0)
         utils.noteValue(@"  [cmd8-collapse] init status %d", status)
         utils.evaluateSubBool(status <> 0, @"init REFUSED -- card was never misclassified", true)
@@ -2782,7 +2871,7 @@ PRI measureWriteCrcLimb(pLimbLabel, seedPos, badPos, badAttempts) : hookFired, w
 
     utils.initGuard(@writeBuffer_guard)
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, seedPos)
-    seedStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+    seedStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
 
     ' Arm IMMEDIATELY before the write it targets: the hook is untargeted, so any write in
     ' between would take it instead.
@@ -2790,7 +2879,7 @@ PRI measureWriteCrcLimb(pLimbLabel, seedPos, badPos, badAttempts) : hookFired, w
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, badPos)
     retryBefore := sd.getWriteCRCRetryCount()
     sd.setTestForceWriteError(badAttempts)
-    writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+    writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
     retryDelta := sd.getWriteCRCRetryCount() - retryBefore
     diagCode, diagR1, diagToken, diagSector := sd.getWriteDiag()
     hookFired := sd.getTestErrorCount()
@@ -2799,7 +2888,7 @@ PRI measureWriteCrcLimb(pLimbLabel, seedPos, badPos, badAttempts) : hookFired, w
 
     poisonAvoiding(@readBuffer, BUFFER_SIZE, seedPos, badPos)
     utils.initGuard(@readBuffer_guard)
-    readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)
+    readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
 
     ' Silent count rather than verifyBufferNonce(), which prints a "mismatch" line that a
@@ -2880,6 +2969,47 @@ PRI printWriteReading(pLabel, slot) | base
     base := slot * WR_FIELDS
     utils.noteValues6(@"  [write-crc %s] status=%d diag=%u R1=%b token=%b sector=%u", pLabel, LONG[@writeReading][base], LONG[@writeReading][base + 1], LONG[@writeReading][base + 2], LONG[@writeReading][base + 3], LONG[@writeReading][base + 4])
     utils.noteValues6(@"  [write-crc %s] pre-select=%b op=%u R1 polls=%u busy ms=%u timed out=%u", pLabel, LONG[@writeReading][base + 5], LONG[@writeReading][base + 6], LONG[@writeReading][base + 7], LONG[@writeReading][base + 8], LONG[@writeReading][base + 9])
+
+PRI noteResendCheck(pLabel) | unverified
+' Print, unscored, the record of the status check (CMD13) that rung 1 of the write's recovery ladder
+' made before its re-send, read straight after the write: whether that check was skipped
+' (SU_WRITE_RESEND set) or made, whether the write's own check after it was skipped
+' (SU_WRITE_SECTOR), the R2 the last CMD13 answered, and the last non-zero R2 any CMD13 answered.
+' The R2 of the rung 1 check itself is replaced by the check of the write that follows it, so
+' the last non-zero R2 is the one that can still show a refusal.
+'
+' @param pLabel - Which write this is, as a zero-terminated string
+' @local unverified - lastStatusUnverified(), the sites whose last status check was skipped
+
+    unverified := sd.lastStatusUnverified()
+    utils.noteValues5(@"  [write-crc %s] status check after the refusal: re-send check skipped %d (-1 = yes), write's own check skipped %d, last CMD13 R2 %x, last non-zero CMD13 R2 %x", pLabel, (unverified & sd.SU_WRITE_RESEND) <> 0, (unverified & sd.SU_WRITE_SECTOR) <> 0, sd.getLastCMD13(), sd.getLastCMD13Error())
+
+PRI noteReadReading(pLabel, readStatus) | r1, r1Op, preByte, preOp, diagSector, diagBufType, diagToken, diagB0, diagB1, diagB2, diagB3, diagPBuf
+' Print, unscored, the driver's record of the raw read just made, read straight after it: the R1
+' of its CMD17, the byte clocked in before the command frame (the pre-select byte), the start token
+' the read saw, and the first four bytes it delivered. Every reading is replaced by the next
+' command, so this is called immediately after the read.
+'
+' @param pLabel - Which read this is, as a zero-terminated string
+' @param readStatus - readSectorRaw()'s status for the read
+' @local r1 - getCmdLastR1() R1, -1 when none arrived
+' @local r1Op - the command that R1 belongs to
+' @local preByte - getCmdPreselectByte() byte
+' @local preOp - the command that byte belongs to
+' @local diagSector - debugGetReadSectorDiag() sector
+' @local diagBufType - debugGetReadSectorDiag() buffer type
+' @local diagToken - debugGetReadSectorDiag() token, $FE on a read that found its start token
+' @local diagB0 - first byte the read delivered
+' @local diagB1 - second byte
+' @local diagB2 - third byte
+' @local diagB3 - fourth byte
+' @local diagPBuf - debugGetReadSectorDiag() buffer pointer (unused)
+
+    r1, r1Op := sd.getCmdLastR1()
+    preByte, preOp := sd.getCmdPreselectByte()
+    sd.debugGetReadSectorDiag(@diagSector, @diagBufType, @diagToken, @diagB0, @diagB1, @diagB2, @diagB3, @diagPBuf)
+    utils.noteValues6(@"  [write-crc %s] read-back reading: status %d, R1 %x (op %u), byte before the frame %x (op %u)", pLabel, readStatus, r1, r1Op, preByte, preOp)
+    utils.noteValues7(@"  [write-crc %s] read-back reading: sector %u, start token %x, first bytes %x %x %x %x", pLabel, diagSector, diagToken, diagB0, diagB1, diagB2, diagB3)
 
 PRI noteCardLine(cardIdx) | hasMask, lacksMask
 ' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a

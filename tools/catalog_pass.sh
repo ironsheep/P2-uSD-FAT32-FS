@@ -133,7 +133,12 @@
 #   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is the
 #                        binary not reaching the P2, --expect-md5 refusing a binary before the download, OR a program
 #                        that started and did not reach END_SESSION (run_test.sh's partial-run), which may have
-#                        written: the step's outcome is unknown, and run_test.sh's EXIT 2 CAUSE line is in the CANARY
+#                        written: the step's outcome is unknown, and run_test.sh's EXIT 2 CAUSE line is in the CANARY.
+#                        One exit 2 is retried, the same call, up to CATALOG_BOARD_RETRIES (3) more times with a
+#                        CATALOG_BOARD_PAUSE (10 s) pause: the one whose own log is a download that never completed
+#                        (lib_verdict.sh's download-incomplete) and whose cleaned text says "No Propeller v2 device
+#                        found", the board not yet up after a swap. Nothing reached the card, so nothing is owed. Every
+#                        attempt is in the step's console; one step row is made
 #   any other exit       (137, 143, 126 ...) the same: the visit STOPS, the step's outcome is unknown. This holds for
 #                        every identify too: an exit lib_verdict.sh does not define is never read as "no answer"
 #   An instrument that prints 'instrument BROKEN' (or no 'instrument ok') is a CANARY and the pass goes on, except
@@ -142,7 +147,7 @@
 #   A format that failed on the card's side (no FORMAT SUCCESSFUL, no FORMAT-REFUSED line: the formatter could not
 #   initialize the card, or failed after it named it) is a CANARY and is retried once behind its own write gate; a second
 #   failure blocks every later write (exit 11). Of a failed format, run_test.sh exit 1, 2, 64 or an undefined code stops
-#   the visit by its exit; a transcript that names another card or prints a damaged CID, one the transcript checks
+#   the visit by its exit (an exit 2 whose download found no P2 only after the board-not-up retry in run_step); a transcript that names another card or prints a damaged CID, one the transcript checks
 #   refuse, and a checker that cannot read its facts stop it as below (exit 30).
 #   Every format transcript that shows the formatter read the card (a REG-CID or CID-READ line, or FORMAT SUCCESSFUL)
 #   and is not a refusal must carry the bench build's "FORMAT-PERMITTED expect=$XXXX_XXXX" line with the visit's PSN:
@@ -1286,7 +1291,7 @@ live_pins_unchanged() {   # live_pins_unchanged <id>: 0 when they are; else a CA
 # instruments "CLOCK: <Hz>", the suites and the benchmark "* CLOCK: clkfreq=<Hz>", the formatter "CLOCK: <Hz>"). A transcript that fails
 # is a harness fault: INFRA, the visit stops before the next write.
 transcript_identity() {   # transcript_identity <id> <program key>: reads STEP_LOG
-    local id="$1" key="${2:-}" sum earlier clockre='CLOCK: *(clkfreq=)?[0-9]' clockwhat="CLOCK: <Hz>"
+    local id="$1" key="${2:-}" sum earlier failure clockre='CLOCK: *(clkfreq=)?[0-9]' clockwhat="CLOCK: <Hz>"
     [ -n "$STEP_LOG" ] || return 0
     sum="$(cksum < "$STEP_LOG" | tr ' ' '_')"
     earlier="$(awk -v s="$sum" '$2 == s { print $1; exit }' "$OUT/cksums.txt" 2>/dev/null)"
@@ -1299,7 +1304,15 @@ transcript_identity() {   # transcript_identity <id> <program key>: reads STEP_L
     # The benchmark prints its CLOCK line first, in the suites' form ("* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz>"), before it
     # touches the card: one that hangs before its CATALOG-CARD line is still this program's transcript.
     if ! grep -aqE "$clockre" "$STEP_LOG"; then
-        record_canary "$id" "TRANSCRIPT-IDENTITY: the transcript has no CLOCK line ($clockwhat), which every program of the visit prints first: it is not proven to be this program's. The visit stops."
+        if [ "$STEP_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && [ "$(rv_exit2_cause "$STEP_LOG")" = download-incomplete ]; then
+            # no program ran: the exit is 2 and the terminal never reported the download complete (judged on the cleaned text,
+            # the raw log is not reliably greppable), so the transcript holds no CLOCK line
+            _rv_clean "$STEP_LOG"
+            failure="$(printf '%s\n' "$RV_CLEAN_TEXT" | grep -a 'Download failed' | head -1)"
+            record_canary "$id" "NO-DOWNLOAD: the log shows no completed download${failure:+ ($failure)} after $STEP_CALLS call(s) of run_test.sh (exit $STEP_EXIT), so the program never ran and the transcript has no CLOCK line: the binary did not reach the P2 and this step wrote nothing. The visit stops."
+        else
+            record_canary "$id" "TRANSCRIPT-IDENTITY: the transcript has no CLOCK line ($clockwhat), which every program of the visit prints first: it is not proven to be this program's. The visit stops."
+        fi
         INFRA=1
     fi
     return 0
@@ -1382,9 +1395,27 @@ format_reached_card() {
     grep -aqE 'REG-CID:|CID-READ:|FORMAT SUCCESSFUL' "$1" 2>/dev/null
 }
 
+# console_log_path <output of one run_test.sh call>: the log that call names on its last "Log file:" line, or nothing.
+console_log_path() {
+    grep -a 'Log file: ' "$1" 2>/dev/null | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//'
+}
+# board_not_up <log>: 0 when the run_test.sh call that made this log found no P2 and began no download: lib_verdict.sh
+# says the exit 2 is a download that never completed (download-incomplete), and the cleaned text of the log (the raw log
+# is not reliably greppable) holds "No Propeller v2 device found". Nothing reached the card, so the same call may be made
+# again. A call that made no log is not judged by an earlier call's.
+board_not_up() {
+    [ -n "$1" ] && [ -f "$1" ] || return 1
+    [ "$(rv_exit2_cause "$1")" = download-incomplete ] || return 1
+    _rv_clean "$1"
+    [[ "$RV_CLEAN_TEXT" == *"No Propeller v2 device found"* ]]
+}
+BOARD_RETRIES="${CATALOG_BOARD_RETRIES:-3}"     # more calls of a step whose board was not up
+BOARD_PAUSE="${CATALOG_BOARD_PAUSE:-10}"        # seconds between them
+
 run_step() {   # run_step <id> <name> <program key> <timeout>
-    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath want clock out
+    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console callout t0 start logpath want clock out
     GATED=0
+    STEP_CALLS=0
     STEP_EXIT=-1; STEP_LOG=""; STEP_FACTS=""; STEP_SECS=0; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
     FORMAT_REFUSAL_SAME=""
     if ! live_pins_unchanged "$id"; then
@@ -1408,22 +1439,36 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
                 finish $EX_REFUSED "REFUSED: a never-format marker file changed during the visit ($out); step $id was not run and nothing more was written"
             fi ;;
     esac
-    if [ -n "$SEAL_MANIFEST" ]; then
-        # The sealed binary, downloaded with nothing compiled; run_test.sh refuses it (exit 6, nothing downloaded) when
-        # the seal fails its bench check, or the binary is not its row's md5 or not the md5 this visit expects.
-        say "  [step $id] $name: run_test.sh --download-only $(sealed_bin "$key") --expect-md5 ${want:-none} --manifest-md5 $MANIFEST_MD5 -t $tmo"
-        "$TOOLS/run_test.sh" --download-only "$(sealed_bin "$key")" --expect-md5 "${want:-none}" --manifest-md5 "$MANIFEST_MD5" -t "$tmo" > "$console" 2>&1
-        STEP_EXIT=$?
-    else
-        say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
-        # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
-        # table's: the binary that reaches the card is the one the table names.
-        # shellcheck disable=SC2086
-        "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs --expect-md5 "${want:-none}" > "$console" 2>&1
-        STEP_EXIT=$?
-    fi
+    # The call is made again, before the step's row is added, only when the board was not up: exit 2, and a log that says
+    # no P2 was found and holds no completed download (board_not_up). Nothing reached the card, so the call is the same.
+    # Each call is captured on its own and judged by its own output and log, then appended to the step's console.
+    : > "$console"
+    callout="$console.call"
+    while :; do
+        STEP_CALLS=$((STEP_CALLS + 1))
+        if [ -n "$SEAL_MANIFEST" ]; then
+            # The sealed binary, downloaded with nothing compiled; run_test.sh refuses it (exit 6, nothing downloaded) when
+            # the seal fails its bench check, or the binary is not its row's md5 or not the md5 this visit expects.
+            say "  [step $id] $name: run_test.sh --download-only $(sealed_bin "$key") --expect-md5 ${want:-none} --manifest-md5 $MANIFEST_MD5 -t $tmo"
+            "$TOOLS/run_test.sh" --download-only "$(sealed_bin "$key")" --expect-md5 "${want:-none}" --manifest-md5 "$MANIFEST_MD5" -t "$tmo" > "$callout" 2>&1
+            STEP_EXIT=$?
+        else
+            say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
+            # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
+            # table's: the binary that reaches the card is the one the table names.
+            # shellcheck disable=SC2086
+            "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs --expect-md5 "${want:-none}" > "$callout" 2>&1
+            STEP_EXIT=$?
+        fi
+        cat "$callout" >> "$console"
+        logpath="$(console_log_path "$callout")"
+        { [ "$STEP_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && board_not_up "$logpath"; } || break
+        [ "$STEP_CALLS" -le "$BOARD_RETRIES" ] || break
+        say "  [step $id] $name: no P2 was found and no download began (call $STEP_CALLS of at most $((BOARD_RETRIES + 1))): nothing reached the card; the same call again in ${BOARD_PAUSE}s"
+        sleep "$BOARD_PAUSE"
+    done
+    rm -f "$callout"
     STEP_SECS=$(( $(date +%s) - t0 ))
-    logpath="$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')"
     if [ "$STEP_EXIT" -eq "$RV_EXIT_REFUSED" ]; then
         # The seal refused the binary: nothing reached the card. Its log is the REFUSED record, kept beside the step's
         # console, and never read as a transcript.

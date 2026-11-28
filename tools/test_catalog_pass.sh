@@ -1698,6 +1698,60 @@ run '$00000F14'
 expect_eq "exit 1 in the format stops the visit" "$RC" 30
 expect_eq "exit 1 in the format: no suite ran" "$(calls)" "$IDN $FMT "
 
+# --- a board that is not up: the same call again, before the step's row, only for a download that never began ----------
+# The terminal's own log of a download that found no P2: no CLOCK line, no completed download. The stub gives it no CLOCK
+# line (STUB_NOCLOCK) and the pause is none, so the cases run at once.
+printf '=== Headless Mode Session Started ===\n[2026-11-27T13:26:16.484] [SYSTEM] Starting download: /tmp/x.bin to RAM\n[2026-11-27T13:26:20.559] [ERROR] Download failed: No Propeller v2 device found - check connection and try again\n[2026-11-27T13:26:20.559] [ERROR] Download failed - aborting\n' \
+    > "$STUB/fixtures/nodevice.log"
+printf '=== Headless Mode Session Started ===\n[2026-11-27T13:26:16.484] [SYSTEM] Starting download: /tmp/x.bin to RAM\n[SYSTEM] Download completed successfully\n[2026-11-27T13:26:20.559] [ERROR] No Propeller v2 device found\n' \
+    > "$STUB/fixtures/nodevice_after_download.log"
+export CATALOG_BOARD_PAUSE=0
+reset
+export STUB_NOCLOCK="$IDN"
+queue SD_card_identify "2 nodevice.log"
+run '$00000F14'
+expect_eq "a board not up at the first attempt, then up: the visit goes on and exits 0" "$RC" 0
+expect_eq "a board not up at the first attempt: the identify ran twice, the visit is the happy path after it" "$(calls)" "$IDN $HAPPY"
+expect_eq "a board not up at the first attempt: one step row for step 1, not two" "$(grep -c '^1	' "$(cdir 00000F14)/steps.tsv")" 1
+expect_has "a board not up: the retry is said" "$OUTTXT" "no P2 was found and no download began (call 1 of at most 4)"
+expect_eq "a board not up: both attempts stay in the step's console (two Log file: lines)" "$(grep -c 'Log file:' "$(cdir 00000F14)/1-identify-cold.console")" 2
+expect_has "a board not up: the first attempt's own log is the one the console names first" "$(grep -a 'Log file:' "$(cdir 00000F14)/1-identify-cold.console" | head -1)" "SD_card_identify_stub1.log"
+expect_lacks "a board not up, then up: no infrastructure CANARY" "$(canary 00000F14)" "INFRASTRUCTURE"
+reset
+export STUB_NOCLOCK="$IDN"
+for i in 1 2 3 4 5; do queue SD_card_identify "2 nodevice.log"; done
+run '$00000F14'
+expect_eq "a board that is never up stops the visit with 30" "$RC" 30
+expect_eq "a board that is never up: the same call was made four times and nothing else ran" "$(calls)" "$IDN $IDN $IDN $IDN "
+expect_has "a board that is never up: the CANARY names the missing download" "$(canary 00000F14)" "NO-DOWNLOAD"
+expect_has "a board that is never up: the CANARY carries the terminal's own line" "$(canary 00000F14)" "No Propeller v2 device found"
+expect_has "a board that is never up: the CANARY says how many calls were made" "$(canary 00000F14)" "after 4 call(s)"
+expect_lacks "a board that is never up: the CANARY does not blame the transcript identity" "$(canary 00000F14)" "TRANSCRIPT-IDENTITY"
+expect_eq "a board that is never up: one step row, not four" "$(grep -c '^1	' "$(cdir 00000F14)/steps.tsv")" 1
+reset
+export STUB_NOCLOCK="$IDN"
+queue SD_card_identify "2 nodevice_after_download.log"
+run '$00000F14'
+expect_eq "an exit 2 whose log holds a completed download is not retried: it stops the visit with 30" "$RC" 30
+expect_eq "a completed download is not a board that is not up: the call was made once" "$(calls)" "$IDN "
+expect_has "a completed download with no CLOCK line is still a TRANSCRIPT-IDENTITY canary" "$(canary 00000F14)" "TRANSCRIPT-IDENTITY"
+expect_lacks "a completed download is not a NO-DOWNLOAD canary" "$(canary 00000F14)" "NO-DOWNLOAD"
+reset
+queue SD_card_identify "2 none"
+run '$00000F14'
+expect_eq "an exit 2 with no log is not retried: it stops the visit with 30" "$RC" 30
+expect_eq "an exit 2 with no log: the call was made once" "$(calls)" "$IDN "
+# the stale log: attempt 1 found no board and left a log, attempt 2 exits 2 and names none; the first attempt's log must not
+# make the second a board that is not up
+reset
+export STUB_NOCLOCK="$IDN"
+queue SD_card_identify "2 nodevice.log"
+queue SD_card_identify "2 none"
+run '$00000F14'
+expect_eq "an exit 2 with no log of its own after a no-device attempt stops the visit with 30" "$RC" 30
+expect_eq "an exit 2 with no log of its own is not judged by the attempt before it: two calls, no third" "$(calls)" "$IDN $IDN "
+unset CATALOG_BOARD_PAUSE STUB_NOCLOCK
+
 # --- a counterfeit -----------------------------------------------------------------------------------------------------
 reset
 lerdisk
@@ -2092,6 +2146,16 @@ STUB_HOOK_AT=2 STUB_HOOK="echo moved >> '$W/seal/0004/SD_RT_register_tests.bin'"
 expect_eq "--manifest: a sealed binary refused at its step stops the visit (infrastructure)" "$RC" 30
 expect_has "--manifest: the refusal is a BINARY-REFUSED canary with run_test.sh's line" "$(canary 00000F14)" "BINARY-REFUSED: === REFUSED: sealed binary md5"
 expect_eq "--manifest: the refused step is not retried" "$(grep -c "^$REG --expect-md5" "$STUB/args.txt")" 1
+# the sealed branch of the board-not-up loop: a download of a sealed binary that found no board is made again
+reset
+mkseal 00000F14
+export CATALOG_BOARD_PAUSE=0 STUB_NOCLOCK="$IDN"
+queue SD_card_identify "2 nodevice.log"
+mrun "$SEALM" '$00000F14'
+unset CATALOG_BOARD_PAUSE STUB_NOCLOCK
+expect_eq "--manifest: a sealed download that found no board, then did, exits 0" "$RC" 0
+expect_eq "--manifest: the sealed identify was downloaded twice, then the happy path" "$(calls)" "$IDN $HAPPY"
+expect_eq "--manifest: every call of the board-not-up loop was a download" "$(grep -c -- '--download-only$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
 # the seal is the one owner of the md5s: a sealed binary the table does not hold, with no table at all, is the visit's
 reset
 mkseal 00000F14

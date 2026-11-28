@@ -1,4 +1,9 @@
-# DRAFT — crossing 160, the visit-2 batch again (bench 2)
+# (WITHDRAWN 2026-11-27) DRAFT — the visit-2 batch again (bench 2)
+
+> **Withdrawn after crossing 159.** Bench 1 lost the Samsung EVO Select, the MAX Endurance, the Lexar Silver Plus
+> and the red Lexar again. Under the one-card-per-family ruling (Stephen, 2026-11-27), re-seating their other members
+> would repeat known results. Crossing 160 is the capture crossing in `ROUND-16-RUN-SHEET.md`. This draft is kept as a
+> record and is never sent.
 
 **Not a sheet yet.** This becomes the body of `ROUND-16-RUN-SHEET.md` only when crossing 159 (the narrow bench) has
 returned and its four tests pass on their cards (Stephen, 2026-11-27: *"the first bench has succeeded before we go to

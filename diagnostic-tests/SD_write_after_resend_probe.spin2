@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 13 NOV 2026
+''   Updated.... 27 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -68,6 +68,242 @@
 '' the selected CMD17 frame's CS fall is held and the frame ends at a CS rise inside the held
 '' window; otherwise it is inconclusive (NOT EXERCISED). Send the full run only after the dry
 '' run's verdict reads ok.
+''
+'' THE WIRE ARMS. Three more builds, one -D symbol each and mutually exclusive: a build that names
+'' two of them, or one of them with RESEND_DRY_RUN, RESEND_NO_WIRE or SD_PINS_EXTERNAL, stops at an
+'' #error. Each takes ONE recorded capture of one card call and ends in a verdict: one short line,
+'' `<NAME> VERDICT: <word>: ...`, then detail lines, `  <NAME> VERDICT, detail: ...`, so that no
+'' line is cut (a line that still loses characters ends in `[CUT!]`). Each begins the same way: the
+'' CID read and the card line; the card guard (THE WIRE ARMS' CARD GUARD); the sectors it needs
+'' (RESEND_READBACK and RESEND_REINIT: the scratch sector chosen as the full run chooses it, reads
+'' only; SHORT_CLOCK_RETRY: sector 0 alone, for the volume boot sector the MBR names); then the dry
+'' run's own DRY_PROOFS instrument proofs on the volume boot sector (dryProof(), its `[dry]` lines,
+'' the same gates), each with one more gate in these builds: the arm's own rate readings
+'' (analyzeFrame()) must read that known full-rate frame as full rate and whole (SCK regular, the
+'' three MISO sample points agreeing and not paired, no half-rate shape, a start token, 512 data
+'' bytes equal to the buffer read and their CRC), else BROKEN; `[dry] proofs that held N of 3,
+'' before anything was armed`; then the rate readings' self-test (rateSelfTest()): CMD17 frames
+'' built sample by sample in the idle recorder ring and put through decodeFrom(), frameSel(),
+'' analyzeFrame() and readingKind(): a half-rate one (each response bit held for two SCK periods)
+'' must read PAIRED and H1; full-rate ones with 2 and with 40 busy poll bytes before the command
+'' must have their command found after them and read whole and not paired; one whose poll run is
+'' longer than the decode must read as a busy run with no command; and two full-rate look-alikes of
+'' the half-rate R1 shape (an R1 $00 then a $00 byte; 16 zeros off the grid then an odd run of 1s
+'' and a start token) must not read H1; else BROKEN. Nothing is armed and nothing is written
+'' unless all of that held. Each needs `-t 130` (ARM_RUN_S, printed at its start): DRY_RUN_S for
+'' the proofs, SELF_TEST_BUDGET_S, ARM_CAPTURE_BUDGET_S for the decode and raw windows,
+'' ARM_CARD_BUDGET_S for the card work (two read calls of READ_ATTEMPTS attempts, each a 1 s R1
+'' wait and a start-token wait of up to 5 s, and the write work) and IDLE_GRACE_MS for the closing
+'' idle poll, rounded up to a multiple of ten: 60 + 15 + 10 + 41 + 3 = 129, so 130.
+''
+'' THE FRAME'S COMMAND OFFSET. cmd() clocks $FF poll bytes with CS low after a pre-select byte with
+'' a busy shape, before the frame, for as long as the busy lasts (judgePreselect(), up to 500 ms).
+'' In these builds frameSel() reads each MOSI stream from byte 1 while its bytes are $FF and takes
+'' the command byte that ends the run, so a command byte inside another frame cannot match, and
+'' keeps where it found it (wireCmdIdx); every index into the frame (the MOSI frame check, the R1
+'' search, the R1 index the driver's poll count gives, the end of the command frame the rate
+'' readings start at) is taken from it. The frame line prints it. A frame whose MOSI is $FF to the
+'' end of the decode, or a decode that reached WIRE_MAX with no command, is a poll run longer than
+'' the decode: the arm and its proofs then read NOT EXERCISED (`busy at select, poll run longer
+'' than the decode`), never BROKEN.
+''
+'' HALF-RATE EVIDENCE. H1 is read from wire_rate.py's pairing rule (at least four MISO transitions
+'' after the command frame, all on one edge parity, every inner run even), judged at S1-1, S1 and
+'' S1+1: points that disagree read NOT EXERCISED with all three printed. One shape of a half-rate
+'' answer counts too, however few the transitions: a run of exactly 16 zero edges where the R1 is
+'' due (a half-rate R1 $00, read by the driver as two bytes), and only where a full-rate answer
+'' cannot give it: the run starts off the byte grid, the bit before it is a 1, and the run of 1s
+'' after it is even and not empty. So the shape makes H1 reachable when the driver quits early
+'' only when the half-rate zeros start off the byte grid; zeros that start on it read NOT
+'' EXERCISED. A half-rate start token ($FF $FC on the driver's grid) is never clocked on this
+'' driver's read path, since the driver ends the read at the first non-$FF byte after its R1, so no
+'' shape for it is looked for. A frame not paired by the rule whose half-rate reading on one phase
+'' shows a start token and at least NEAR_MIN_BYTES (4) data bytes, all equal to the sector, reads
+'' NEAR-PAIRED, never H2. A decode that reached WIRE_MAX without a whole block reads NOT EXERCISED
+'' (decode capped). Fewer than four transitions without the shape is NOT EXERCISED (too quiet to
+'' show a rate), never H2, framed or tail.
+''
+''   RESEND_READBACK. Writes the scratch sector ONCE and nothing else:
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -D RESEND_READBACK -t 130
+''
+''     One forced write, made as the F try makes its first write: clearTestErrors(), the nonce
+''     pattern at patternPosition(0), setTestForceWriteError(1) armed immediately before
+''     writeSectorRaw(). Once it returns, `[readback]` lines print the driver's readings of it (st=
+''     dg= R1= tk= pre24= rs= h= ms= and the rung getWriteRecovery() reports), the ladder's counts,
+''     and rung 1's status check: the driver keeps no getter for that CMD13's own answer, so the line
+''     says whether it was made (lastStatusUnverified() SU_WRITE_RESEND clear), the last CMD13's R2
+''     (the write's closing status check when the re-send landed) and getLastCMD13Error() before and
+''     after the write; then whether the write took the path under study, every fact of it a driver
+''     reading (the write is not recorded): refused on its CRC (rs >= 1, h=1), rung 1 the highest
+''     rung, the re-send answered $05 and landed (st SUCCESS, dg 7). Only then is the recorder
+''     started, so the write's programming busy is not in the ring, for ONE readSectorRaw() of the
+''     scratch sector, frozen at once (the read is made even when the recorder did not start); a
+''     line prints the read's status, the driver's pre-select, R1 and polls, the buffer's bytes equal
+''     to the pattern written, the read retries the driver counted (getCRCRetryCount()) and whether
+''     the driver's card recovery ran across the read call. The decode: the CMD17 frames in a row
+''     from the newest are counted, and with the driver's retries give the attempts the call made
+''     (m); the frames held are numbered by attempt, from m - held + 1 to m, and the line says how
+''     many older attempts are not held; each is read, oldest first, each line (the MOSI lines
+''     included) headed `attempt n of m:` (its place and
+''     command offset, MOSI against the frame the probe computes, a gate; the SCK reading of its
+''     CS-low span: rising edges, the commonest spacing as the bit period, spacings more than one
+''     sample off it that are not gaps, bursts whose edge count is not a multiple of 8, pulses one
+''     sample wide or less; the MISO pairing reading at three sample points from the end of its
+''     command frame; the frame read bit by bit, off the byte grid, at the full rate and at half the
+''     rate on the even and on the odd edges: the R1 (the 8 bits from the first 0 after the command
+''     frame) and where it sits, the start token (a 0 after at least seven 1 bits) and where it
+''     sits, the data bytes held against the pattern written and against the driver's buffer, the
+''     $00 bytes and the CRC; and the half-rate R1 shape). The newest, which the driver's readings
+''     belong to and the verdict judges, is also compared with those readings at each MISO sample
+''     point (a finding), with its first MISO bytes, the bytes around the first non-$FF byte after
+''     the R1 and the raw `head` and `tok` windows (tools/wire_rate.py reads them on the host). A
+''     ring that wrapped over the read's CS fall (a start-token or R1 wait that outlasts the ring)
+''     is read as a tail, from its first held sample with no byte grid: only the SCK reading (its
+''     first, cut, burst not judged) and the pairing reading are made. Verdict lines, each followed
+''     by `the read's wire: <the reading>`, the half-rate phases that show a start token, the
+''     attempts when the driver retried, and `the driver: the read returned st=..., N of 512 ...`:
+''       READBACK VERDICT: H1: the card's transmit ran at half rate[, in attempt m of m (the
+''           newest)]  paired at all three points, or the half-rate R1 shape
+''       READBACK VERDICT: NEAR-PAIRED: a half-rate reading of the sector, not paired by the rule
+''       READBACK VERDICT: H2: MISO at the full rate, and the read failed for another reason
+''           (four or more transitions, not paired); the detail names it: R1 $xx and no start token
+''           | no start token after R1 $00 | the data after the start token are all $00 (a line held
+''           low, or a zero sector with CRC $0000; the capture cannot tell them apart) | the frame
+''           ends N data bytes after the start token | the data differ from the pattern written |
+''           the wire's CRC is not the CRC-16 of the wire's data | the card sent the sector whole and
+''           the driver's read returned st=...
+''       READBACK VERDICT: NEITHER: the read was correct, at the full rate
+''       READBACK VERDICT: NOT EXERCISED: the wire does not show the rate  SCK irregular, cause not
+''           shown; the three sample points disagree; decode capped; too quiet to show a rate; a
+''           tail not paired
+''       READBACK VERDICT: NOT EXERCISED: the driver retried the read, so H2 and NEITHER, which name
+''           the call, are not read from one attempt
+''       READBACK VERDICT: NOT EXERCISED: the forced write did not take the path under study (...)
+''       READBACK VERDICT: NOT EXERCISED: <why>  the CRC checking is off (nothing is written); busy
+''           at select, poll run longer than the decode; the ring wrapped and its first held sample
+''           has CS high; the guard, the setup, the proofs or the self-test stopped it
+''       READBACK VERDICT: BROKEN: <why>  no recorder, no freeze, no segment, no CS fall or no
+''           CMD17 frame in a ring that did not wrap, MOSI at S1 not carrying an attempt's CMD17
+''           frame, or a proof or the self-test that showed the instrument wrong
+''
+''   RESEND_REINIT. Writes the scratch sector ONCE and nothing else:
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -D RESEND_REINIT -t 130
+''
+''     The same forced write and lines, then unmount() and initCardOnly(), as handleRefusal()
+''     re-initialises the card (a step of the test: the driver is not changed), printed with their
+''     statuses and the CRC checking state, then the same recorded read and decode. On every path
+''     that read, the verdict line names the read's outcome, and the detail lines follow as in
+''     RESEND_READBACK (`the read's wire: <reading>`, or `the read's wire: not read: <why>` after a
+''     recorder that did not start, a freeze that failed, a BROKEN decode or a tail whose first
+''     sample has CS high). Verdict lines:
+''       REINIT VERDICT: SUCCEEDED: the read after the re-initialisation returned st=..., 512 of
+''           512 bytes equal to the pattern written
+''       REINIT VERDICT: FAILED: the read after the re-initialisation returned st=..., N of 512
+''           bytes equal to the pattern written
+''       either of them ending `; NOT EXERCISED as a test of the path under study: the forced write
+''           did not take it` when the premise did not hold
+''       REINIT VERDICT: NOT EXERCISED: the re-initialisation after the forced write did not return
+''           SUCCESS, so no read was made (initCardOnly() st=...); the closing idle poll is then
+''           skipped, as after handleRefusal()'s failed re-initialisation
+''       REINIT VERDICT: NOT EXERCISED: <why> and BROKEN: <why>, before any read, for the reasons
+''           RESEND_READBACK's name
+''
+''   SHORT_CLOCK_RETRY. Writes NOTHING:
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -D SHORT_CLOCK_RETRY -t 130
+''
+''     The last proof's buffer (the volume boot sector) is kept as the reference; its CRC was
+''     compared by the driver and the proof unless the card is flagged CW_NO_DATA_CRC, and then the
+''     owed bits' values, which come from the reference's CRC, are not known.
+''     Then the recorder is started, setTestForceShortClock(SHORT_CLOCK_TRANSITIONS = 8) is armed (the
+''     driver's hook: it withholds 8 SCK transitions, 4 clocks, from EVERY attempt's data burst of
+''     the next single-block read; the streamer still finishes on its NCO, so the card is clocked 4
+''     bits fewer than the streamer moved and the CRC read after the burst is misaligned; the read
+''     retries on the CRC mismatch and each retry is short too), ONE readSectorRaw() of the volume
+''     boot sector is made and the recorder frozen. The two newest CMD17 frames are decoded, the
+''     attempt before the last and the last, each at its own command offset: each one's CS fall,
+''     its SCK rising edges in that CS assertion and their count modulo 8, MOSI against the frame
+''     the probe computes (a gate), its first MISO bytes and the SCK reading. For the attempt before
+''     the last: its frame read bit by bit (start token, data against the reference), the SCK edges
+''     after its start token (BLOCK_EDGES, 4112, is the block and its CRC; 4108 leaves the card 4
+''     bits owed; not counted when its decode reached the WIRE_MAX cap of 1024 bytes), the CRC's high
+''     byte on the wire, and the owed bits' values (the reference CRC's last bits). Between the two:
+''     the SCK rising edges sent with CS high, and MISO at the first 32 of them. For the last
+''     attempt: its R1 read bit by bit from its command's last byte on (so an R1 that starts early
+''     is seen as early), where it sits against the command frame's end and the byte grid, and the
+''     R1 on the byte grid (the driver's framing); whether MISO from the CS fall to the R1 (the
+''     whole pre-select byte, any poll bytes, the command and the gap) is all ones; whether the
+''     owed bits appear at a shift of 0 to 8 edges from the CS fall; and its MOSI framed in eights
+''     from the owed edge, as a card that many bits behind would frame the command. Raw windows
+''     `previous tail`, `between` and `last head`. Then one clean raw read of the sector,
+''     unrecorded, prints its status and its bytes equal to the reference. The verdict line is
+''     followed by two detail lines: the R1's place, and the owed bits with what MISO showed.
+''     Verdict lines:
+''       SHORT CLOCK VERDICT: H3: the card's R1 is out of step with the byte grid of a CMD17 sent
+''           on it  the last attempt's R1 has the illegal-command bit and starts before the
+''           command frame ends or off the byte grid
+''       SHORT CLOCK VERDICT: H3: the card drove its owed bits at the last attempt's CS fall  the
+''           owed bits are known and not all ones, and MISO shows them at a shift of 0 to 8 edges
+''       SHORT CLOCK VERDICT: H4: no owed bits seen on MISO; the card's receive framing is not shown
+''           an R1 with the illegal-command bit on the byte grid of a CMD17 MOSI carried
+''           correctly, known owed bits that are not all ones, and MISO all ones from the CS fall to
+''           the R1: MISO alone cannot show that the card received the command in step
+''       SHORT CLOCK VERDICT: NOT EXERCISED: <why>  one CMD17 frame held; the attempt before the
+''           last reached the WIRE_MAX cap; it shows no short clock; the last attempt shows no R1;
+''           its CMD17 was not refused with illegal command (the question does not arise on that
+''           card); the owed bits' values are not known (CW_NO_DATA_CRC); the owed bits are all ones
+''           and the R1 is on the grid; MISO before the R1 holds 0 bits that are not the owed bits;
+''           busy at select, poll run longer than the decode (the last attempt, or the one before
+''           it); the ring wrapped with no CMD17 held; the guard, the setup, the proofs or the self-test
+''           stopped it
+''       SHORT CLOCK VERDICT: BROKEN: <why>  no recorder, no freeze, no segment, no CS fall or no
+''           CMD17 frame in a ring that did not wrap, MOSI at S1 not carrying either frame, or a
+''           proof or the self-test that showed the instrument wrong
+''
+'' THE WIRE ARMS' CARD GUARD. cards.neverFormat() is asked first and its refusal stands whatever
+'' else holds. Then the card must be in the card table, or on the arms' own allow-list (allowKeys),
+'' matched on CID bytes 0..7 (MID, OID, PNM) and 9..12 (PSN) of a CID whose CRC-7 byte checks: MID
+'' $1B PNM GB1QT PSN $5597_6740, MID $03 PNM SH32G PSN $5BFE_CCD8, and MID $AD PNM LX128 PSN
+'' $300E_D10C. The list is this file's, not the card table's, and only the wire arms read it:
+'' the full run still refuses a card the table does not hold. SHORT_CLOCK_RETRY writes nothing and
+'' is guarded the same way, because a short-clocked read can leave a card unreadable until it is
+'' re-initialised. The guard line prints the PSN, the CRC-7 check, never-format, in the table and on
+'' the list; a refusal is a scored setup failure, with nothing written.
+''
+'' THE WIRE ARMS' TOTALS. Two tests: `The wire instrument's known answer holds`, which passes only
+'' when the three proofs and the self-test held and the arm's own capture did not show the
+'' instrument BROKEN (the
+'' H1..H4 verdict is a reading and is not scored), and `unmount() and stop() return SUCCESS`:
+'' `* 2 Tests - Pass: 2, Fail: 0`. A refused card or a failed setup scores the setup test and the
+'' instrument test as failures, as in the dry run, and a card the arm left unreadable can fail the
+'' closing test. The verdict line is printed on every path, after the stop line. The closing idle
+'' poll runs after RESEND_READBACK and RESEND_REINIT, which wrote, and not after SHORT_CLOCK_RETRY.
+''
+'' WHAT CAN MAKE A WIRE-ARM VERDICT WRONG:
+''   - the ring holds about 1.5 ms of bus activity: a read whose token or R1 wait outlasts it loses
+''     its CS fall and is read as a tail, with no byte grid; SHORT_CLOCK_RETRY needs both attempts
+''     whole in the ring, which a card with a long read latency denies (NOT EXERCISED, not a wrong
+''     verdict)
+''   - the recorder closes a segment after 500 us with no SCK or CS edge, and only the newest
+''     segment is decoded, so a pause that long between the two attempts loses the earlier one
+''   - one sample is 2 sysclks, about 7 samples per SCK period here: an SCK pulse narrower than a
+''     sample is not seen, and an edge near a sample instant can land a sample either way
+''   - the pairing reading is made at all three sample points, but the bit-by-bit readings and the
+''     half-rate shapes use MISO at S1 only
+''   - the half-rate R1 shape is read from a frame too short for the pairing rule; its guards (off
+''     the byte grid, a 1 before it, an even run of 1s after it) exclude the full-rate look-alikes
+''     the self-test builds, and a half-rate R1 whose zeros start on the grid is not read as one
+''   - a frame of more than WIRE_MAX (1024) bytes is decoded only that far: a half-rate frame holds
+''     about half its data bytes, and a short-clock count that reached the cap is not used
+''   - data held at one level ($00) after a start token carry no rate, and a line held low cannot
+''     be told from a zero sector with CRC $0000
+''   - the H4 reading rests on MISO only: it shows the card did not drive its owed bits from its
+''     CS fall to its R1, not how the card received the CMD17
+''   - a read the driver retried is judged on its newest attempt held; the earlier attempts are
+''     printed and are not judged
+''   - this file runs at 320 MHz, so the SPI clock is the driver's at 320 MHz, not at another clock
 ''
 '' THE FULL RUN, after the dry run held:
 ''
@@ -374,10 +610,12 @@
 '' p2kbArchSmartPin11101SyncSerialReceive); the monitor's lane delay is not documented, so MISO is
 '' formed at S1-1, S1 and S1+1 and all three streams are printed (S1 is the primary). MOSI changes
 '' about 2 sysclks after the edge, so its primary stream is taken at the last SCK-low sample before
-'' the edge (S1-1); S1 and S1+1 are formed too. Byte 0 is the pre-select byte, bytes 1..6 the
-'' command frame, then the R1 polls (R1 is the first byte with bit 7 clear, at index 6 + the
-'' driver's poll count), then the start token, 512 data bytes and 2 CRC bytes, then the data-response
-'' polls and the busy bytes. The token is looked for from R1 index + 516.
+'' the edge (S1-1); S1 and S1+1 are formed too. Byte 0 is the pre-select byte, the six bytes from
+'' wireCmdIdx the command frame (bytes 1..6, wireCmdIdx 1, in every build but a wire arm, which
+'' looks past poll bytes: THE FRAME'S COMMAND OFFSET), then the R1 polls (R1 is the first byte
+'' with bit 7 clear, at index wireCmdIdx + 5 + the driver's poll count), then the start token, 512
+'' data bytes and 2 CRC bytes, then the data-response polls and the busy bytes. The token is looked
+'' for from R1 index + 516.
 ''
 '' Lines printed per capture, with tag `cap F`, `cap A`, `cap D` or `cap C`:
 ''   [tag] first write deviated | second write deviated | no deviation in N tries; last try shown |
@@ -691,6 +929,40 @@ CON
      SD_SCK  = 61
      WIRE_AVAILABLE = 1
 #endif
+
+     ' The wire arms are separate builds, one -D symbol each, and each needs the recorder and the
+     ' Edge socket's wire view
+#ifdef RESEND_READBACK
+#ifdef RESEND_REINIT
+#error "RESEND_READBACK and RESEND_REINIT are separate arms: build one of them"
+#endif
+#ifdef SHORT_CLOCK_RETRY
+#error "RESEND_READBACK and SHORT_CLOCK_RETRY are separate arms: build one of them"
+#endif
+#endif
+#ifdef RESEND_REINIT
+#ifdef SHORT_CLOCK_RETRY
+#error "RESEND_REINIT and SHORT_CLOCK_RETRY are separate arms: build one of them"
+#endif
+#endif
+#ifdef RESEND_READBACK
+#define RESEND_WIRE_ARM
+#elseifdef RESEND_REINIT
+#define RESEND_WIRE_ARM
+#elseifdef SHORT_CLOCK_RETRY
+#define RESEND_WIRE_ARM
+#endif
+#ifdef RESEND_WIRE_ARM
+#ifdef RESEND_DRY_RUN
+#error "a wire arm runs the dry run's instrument proofs itself: build it without RESEND_DRY_RUN"
+#endif
+#ifdef RESEND_NO_WIRE
+#error "a wire arm needs the bus recorder: build it without RESEND_NO_WIRE"
+#endif
+#ifdef SD_PINS_EXTERNAL
+#error "a wire arm needs the wire view, which watches the Edge module socket only: build it without SD_PINS_EXTERNAL"
+#endif
+#endif
      BUFFER_SIZE = 512
 
      ' Iterations of the three-arm round
@@ -805,6 +1077,74 @@ CON
      FULL_RUN_S = (((ITERATIONS * ARM_WRITE_UNITS + F_WRITE_UNITS + 2 * CAPTURE_TRIES * TRY_WRITE_UNITS + CONTROL_WRITE_UNITS) * WRITE_BUDGET_MS / 1000 + LADDER_WRITES * REINIT_BUDGET_MS / 1000 + DECODE_BUDGET_S + REFUSAL_BUDGET_S + RUN_OVERHEAD_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
      DRY_PROOF_BUDGET_S = 10                                                    ' one dry-run proof: the read, the freeze, the decode and its printing
      DRY_RUN_S = DRY_PROOFS * DRY_PROOF_BUDGET_S + RUN_OVERHEAD_S
+
+#ifdef RESEND_WIRE_ARM
+     ' A wire arm's runner timeout: the dry run's proofs it runs first, one capture, the arm's card
+     ' work and the closing idle wait, rounded up to a multiple of ten
+     ARM_CAPTURE_BUDGET_S = 10                                                  ' one capture: the freeze, the decode of every attempt, the rate readings and the raw windows
+     SELF_TEST_BUDGET_S = 15                                                    ' the synthetic self-test: six frames built in the ring, decoded and read
+     READ_ATTEMPTS = 3                                                          ' the driver's MAX_READ_CRC_RETRIES: attempts one read call can make
+     READ_ATTEMPT_BUDGET_S = 6                                                  ' one attempt: the 1 s R1 wait and a start-token wait of up to 5 s
+     ARM_WRITE_BUDGET_S = 5                                                     ' one forced write with a rung-2 re-initialisation, and the re-init of RESEND_REINIT
+     ARM_CARD_BUDGET_S = 2 * READ_ATTEMPTS * READ_ATTEMPT_BUDGET_S + ARM_WRITE_BUDGET_S  ' two read calls (the recorded read, and SHORT_CLOCK_RETRY's clean one) and the write work
+     ARM_RUN_S = ((DRY_RUN_S + SELF_TEST_BUDGET_S + ARM_CAPTURE_BUDGET_S + ARM_CARD_BUDGET_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
+
+     ' The verdict's kept lines, and the bytes of one
+     ARM_LINES = 6
+     LINE_BYTES = LINE_MAX + LINE_EXTRA
+
+     ' A near-paired reading needs at least this many half-rate data bytes, all equal to the sector
+     NEAR_MIN_BYTES = 4
+
+     ' The synthetic self-test's frames: samples per SCK period, of them SCK high, the poll bytes
+     ' put before the full-rate frames' commands so that the frame search is exercised (a short
+     ' run, a long one, and one longer than the decode), and the response shapes (synthPre)
+     SYNTH_PERIOD = 7
+     SYNTH_HIGH = 3
+     SYNTH_POLLS = 2
+     SYNTH_LONG_POLLS = 40
+     SYNTH_BUSY_POLLS = WIRE_MAX + 76
+     SHAPE_STD = 0                                                              ' $FF, R1 $00, $FF, the start token
+     SHAPE_R1_ZERO = 1                                                          ' $FF, R1 $00, a $00 byte, $FF, the start token: 16 zeros on the byte grid
+     SHAPE_ODD_ONES = 2                                                         ' $FF $F0 $00 $0F $FF, the start token: 16 zeros off the grid, then 19 1s
+     SYNTH_PRE_BYTES = 6                                                        ' a shape's row in synthPre
+
+     ' The short-clocked read: SCK transitions setTestForceShortClock() withholds from every attempt's
+     ' data burst (two per clock, so 4 clocks)
+     SHORT_CLOCK_TRANSITIONS = 8
+
+     ' A single-block read's start token is followed by BLOCK_EDGES edges of data and CRC
+     BLOCK_EDGES = (BUFFER_SIZE + 2) * 8
+
+     ' The MISO stream streamBit() reads: one bit per SCK rising edge, or (phase 0 or 1) one per two
+     RATE_FULL = -1
+
+     ' Rising-edge spacings, in samples, that the SCK reading bins; a longer spacing is a gap
+     SCK_HIST = 32
+
+     ' Cards the wire arms may run on though the card table holds no row for them: rows of
+     ' allowKeys, CID bytes 0..7 and 9..12
+     ALLOW_COUNT = 3
+     ALLOW_KEY_BYTES = 12
+
+     ' What the wire shows of a recorded read (readingKind())
+     RK_NONE = 0                                                                ' nothing either hypothesis can be read from (rkWhy says why)
+     RK_H1 = 1                                                                  ' half-rate evidence: MISO paired, or the half-rate R1 or token shape
+     RK_H2 = 2                                                                  ' MISO at the full rate, and the read failed for another reason
+     RK_GOOD = 3                                                                ' MISO at the full rate, the sector written sent whole, and the driver read it
+     RK_NEAR = 4                                                                ' not paired by the rule, but a half-rate phase shows a start token and the sector's data
+
+     ' Why readingKind() gave RK_NONE
+     RW_IRREGULAR = 1                                                           ' SCK irregular
+     RW_POINTS = 2                                                              ' the three MISO sample points disagree on pairing
+     RW_QUIET = 3                                                               ' fewer than four transitions after the command frame
+     RW_TAIL = 4                                                                ' a tail that is not paired: no framing to read
+     RW_CAPPED = 5                                                              ' the decode stopped at WIRE_MAX before the block was whole
+
+     ' How H1 was read (rkHow)
+     HOW_PAIRED = 1                                                             ' wire_rate.py's pairing rule
+     HOW_R1_RUN = 2                                                             ' a run of exactly 16 zero edges, off the byte grid, where the R1 is due: a half-rate R1 $00
+#endif
 
      ' The monitor's recorder ring is read as a circular buffer of samples; a transaction is
      ' decoded into at most WIRE_MAX bytes. The data-response token is looked for TOKEN_AFTER_R1
@@ -1056,6 +1396,7 @@ wireMosiS       BYTE    0[WIRE_MAX]                                             
 wireMosiP       BYTE    0[WIRE_MAX]                                             ' MOSI read at S1+1
 wirePos         LONG    0[WIRE_MAX]
 wireCount       LONG    0
+wireCmdIdx      LONG    1                                                       ' the byte the command byte was found at (frameSel()): 1, after the pre-select byte, unless poll bytes came first
 wireEdges       LONG    0
 wireLastEdge    LONG    -1                                                      ' held sample index of the last SCK rising edge decoded, -1 if none
 wireCsRise      LONG    0                                                       ' TRUE when the decoded frame ended at a CS rise inside the held samples
@@ -1085,6 +1426,107 @@ repMisoMask     LONG    0                                                       
 repTokS1        LONG    0                                                       ' the masked data-response token the wire shows at S1 (a format-valid one), -1 if none
 mosiCrcKind     LONG    0[3]                                                    ' per MOSI point: WIRE_* of the CRC bytes
 mosiDataBad     LONG    0[3]                                                    ' per MOSI point: data bytes that differ from the buffer, -1 if the frame ended first
+
+#ifdef RESEND_WIRE_ARM
+' The wire arms. The cards they may run on without a card-table row, one row each: CID bytes 0..7
+' (MID, OID, PNM), then bytes 9..12 (PSN)
+allowKeys       BYTE    $1B, "SM", "GB1QT", $55, $97, $67, $40                  ' MID $1B PNM GB1QT PSN $5597_6740
+                BYTE    $03, "SD", "SH32G", $5B, $FE, $CC, $D8                  ' MID $03 PNM SH32G PSN $5BFE_CCD8
+                BYTE    $AD, "LS", "LX128", $30, $0E, $D1, $0C                  ' MID $AD PNM LX128 PSN $300E_D10C
+
+' The self-test's response shapes: each row's bytes before the data, up to and including the
+' start token (SHAPE_*), and how many each row uses
+synthPre        BYTE    $FF, $00, $FF, $FE, $00, $00
+                BYTE    $FF, $00, $00, $FF, $FE, $00
+                BYTE    $FF, $F0, $00, $0F, $FF, $FE
+synthPreLen     BYTE    4, 5, 6, 0
+
+' The arm's verdict, a short line and its detail lines, kept until runSuiteBody() prints them
+armLinesBuf     BYTE    0[ARM_LINES * LINE_BYTES]                               ' a multiple of 4, so the LONG after it stays aligned
+armLineCount    LONG    0
+armDropped      LONG    0                                                       ' TRUE once a verdict line past ARM_LINES was dropped
+frameBusyRun    LONG    0                                                       ' frameSel(): no command, and the frame is a poll run longer than the decode
+selBusyRun      LONG    0                                                       ' selectFrame(): a frame passed over was such a poll run
+lineCut         LONG    0                                                      ' TRUE once lbChar() has dropped a character from the line being built
+
+' One bit-by-bit reading of a MISO stream of a decoded CMD17 frame (parseStream())
+parseBuf        BYTE    0[BUFFER_SIZE]                                          ' the data bytes the reading formed
+prR1Pos         LONG    0                                                       ' stream position of the R1's first bit, -1 if none
+prR1            LONG    0                                                       ' the R1, -1 if its 8 bits are not all held
+prOnes          LONG    0                                                       ' 1 bits between the R1 and the next 0
+prTokPos        LONG    0                                                       ' stream position of the start token's first bit, -1 if none
+prOther         LONG    0                                                       ' with no start token: the 8 bits from the first 0 after the R1, -1 if none
+prDataPos       LONG    0                                                       ' stream position of the first data bit, -1 if none
+prHeld          LONG    0                                                       ' data bytes the stream holds, up to 512
+prMatchExp      LONG    0                                                       ' of those, the bytes equal to the expected sector content
+prMatchDrv      LONG    0                                                       ' ...equal to the driver's buffer
+prZero          LONG    0                                                       ' ...that are $00
+prCrcWire       LONG    0                                                       ' the 16 bits after the data, -1 if not held
+prCrcCalc       LONG    0                                                       ' the CRC-16 of the data formed, -1 if not all 512 held
+
+' The full-rate reading of the frame, kept while the half-rate readings reuse the pr* fields
+frR1Pos         LONG    0
+frR1            LONG    0
+frOnes          LONG    0
+frTokPos        LONG    0
+frOther         LONG    0
+frHeld          LONG    0
+frMatchExp      LONG    0
+frZero          LONG    0
+frCrcOk         LONG    0                                                       ' TRUE when the wire CRC is the CRC-16 of the wire data
+halfOk          LONG    0[2]                                                    ' per half-rate phase: TRUE when the reading found a start token
+halfR1          LONG    0[2]                                                    ' ...its R1
+halfHeld        LONG    0[2]                                                    ' ...its data bytes held
+halfMatch       LONG    0[2]                                                    ' ...of those, the bytes equal to the expected sector content
+
+' wire_rate.py's MISO reading of one frame at one sample point (misoPairingAt()); S1's is kept here
+pairTrans       LONG    0                                                       ' transitions from one rising edge to the next
+pairEven        LONG    0                                                       ' ...landing on an even edge index
+pairOdd         LONG    0                                                       ' ...on an odd one
+pairOddRuns     LONG    0                                                       ' runs between the first and last transition with an odd length
+pairPaired      LONG    0                                                       ' TRUE: at least four transitions, one parity, every inner run even
+pairZeros       LONG    0                                                       ' MISO 0 bits in the frame
+
+' wire_rate.py's SCK reading of one CS-low span (sckMeasure())
+sckHist         LONG    0[SCK_HIST]                                             ' rising-edge spacings, by samples
+sckEdges        LONG    0                                                       ' rising edges
+sckMode         LONG    0                                                       ' the commonest spacing: the bit period, in samples
+sckOdd          LONG    0                                                       ' spacings more than one sample off it and not a gap
+sckBursts       LONG    0                                                       ' runs of edges separated by gaps (a spacing above twice the period)
+sckRagged       LONG    0                                                       ' bursts whose edge count is not a multiple of 8
+sckRaggedLen    LONG    0                                                       ' the first such burst's edge count
+sckNarrow       LONG    0                                                       ' SCK pulses one sample wide or less
+sckRegular      LONG    0                                                       ' TRUE: no narrow pulse, no off-period spacing, no ragged burst
+
+' The pairing reading at each MISO sample point (misoPairing3())
+pairPt          LONG    0[3]                                                    ' per point: TRUE when PAIRED
+pairTransPt     LONG    0[3]                                                    ' per point: transitions
+pairAgree       LONG    0                                                       ' TRUE when the three points agree on PAIRED
+sckCutFirst     LONG    0                                                       ' TRUE while sckMeasure() leaves the first burst unjudged
+frShape         LONG    0                                                       ' halfShape() of the frame analyzeFrame() read last: HOW_R1_RUN or 0
+
+' What readingKind() found, and what the verdict is about
+rkWhy           LONG    0                                                       ' RW_* for RK_NONE
+rkHow           LONG    0                                                       ' HOW_* for RK_H1
+rkPhase         LONG    0                                                       ' the half-rate phase of RK_NEAR
+armWireWhy      LONG    0                                                       ' pointer to why the read's wire was not read, 0 when it was
+wireTail        LONG    0                                                       ' TRUE when only the read's newest part was held
+attNo           LONG    0                                                       ' the attempt a line is about
+attOf           LONG    0                                                       ' the attempts held, 0 when lines carry no attempt number
+attFrames       LONG    0                                                       ' CMD17 frames held in a row from the newest
+attRetries      LONG    0                                                       ' read retries the driver counted across the call
+attCount        LONG    0                                                       ' attempts the call made: the larger of attFrames and attRetries + 1
+
+' The synthetic self-test's frame in the ring
+synthLen        LONG    0                                                       ' samples built
+synthLevel      LONG    0                                                       ' MISO's level
+synthCrc        LONG    0                                                       ' the synthetic sector's CRC-16
+
+' The SCK clocks between two CS assertions (csHighClocks())
+gapEdges        LONG    0                                                       ' rising edges with CS high
+gapBits         LONG    0                                                       ' MISO at the first 32 of them, oldest in the highest bit used
+gapNBits        LONG    0                                                       ' bits held in gapBits
+#endif
 
 ' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
 ' memory, not ours: the sentinel is written one long past the end of the stack.
@@ -1178,6 +1620,36 @@ DAT { text held outside debug() }
     cArmC               BYTE    "C", 0
     cArmF               BYTE    "F", 0
     cInstrTest          BYTE    "The wire instrument's known answer holds", 0
+#ifdef RESEND_READBACK
+    cArmVerdictName     BYTE    "READBACK VERDICT: ", 0
+    cTagArm             BYTE    "readback", 0
+    cArmBanner          BYTE    "  WIRE ARM RESEND_READBACK: the instrument's proofs on a raw read first; then ONE forced write of the scratch sector (its first attempt's data CRC inverted), then ONE recorded raw read of it, decoded at the full rate and at half the rate", 0
+#endif
+#ifdef RESEND_REINIT
+    cArmVerdictName     BYTE    "REINIT VERDICT: ", 0
+    cTagArm             BYTE    "reinit", 0
+    cArmBanner          BYTE    "  WIRE ARM RESEND_REINIT: the instrument's proofs on a raw read first; then ONE forced write of the scratch sector, unmount() and initCardOnly(), then ONE recorded raw read of it", 0
+#endif
+#ifdef SHORT_CLOCK_RETRY
+    cArmVerdictName     BYTE    "SHORT CLOCK VERDICT: ", 0
+    cTagArm             BYTE    "short clock", 0
+    cArmBanner          BYTE    "  WIRE ARM SHORT_CLOCK_RETRY: nothing is written. The instrument's proofs on a raw read first; then ONE recorded raw read of the volume boot sector with setTestForceShortClock(8) armed, and both of its newest CMD17 frames decoded", 0
+#endif
+#ifdef RESEND_WIRE_ARM
+    cArmNeverTouch      BYTE    "  card guard: this card must never be written, and it is checked before the card table and the allow-list: the arm stops here", 0
+    cArmNotAllowed      BYTE    "  card guard: the card is neither in the card table nor in the wire arms' allow-list (with a CID whose CRC-7 checks): the arm stops here", 0
+    cStopNotAllowed     BYTE    "the card is in neither the card table nor the wire arms' allow-list", 0
+    cStopProofs         BYTE    "the instrument's proofs or the rate readings' self-test did not all hold, so nothing was armed", 0
+    cStopNoBoot         BYTE    "sector 0 (the MBR) could not be read, so there is no volume boot sector to read", 0
+    cWhyProofRate       BYTE    "the arm's rate readings did not read a proof's full-rate CMD17 frame right (SCK regular, not paired at three points, no half-rate shape, a start token, 512 data bytes equal to the buffer read and their CRC)", 0
+    cWhySelfTest        BYTE    "the rate readings' self-test failed: a synthetic half-rate frame did not read PAIRED and H1, or a synthetic full-rate frame did not read whole at the full rate", 0
+    cWhyTailCsHigh      BYTE    "the ring wrapped over the read's CS fall, and its first held sample has CS high, so no part of the read's frame is held", 0
+    cWhyBusyRun         BYTE    "busy at select, poll run longer than the decode: the card held MISO busy after CS fell and the driver's $FF polls run past the bytes decoded, so the command frame is not held", 0
+    cStopArmCrcOff      BYTE    "the card's CRC checking is off, so a forced write would not be refused: nothing was written", 0
+    cStopReinitFailed   BYTE    "the re-initialisation after the forced write did not return SUCCESS, so no read was made", 0
+    cArmNoPremise       BYTE    "NOT EXERCISED: the forced write did not take the path under study (refused on its CRC, rung 1, the re-send answered $05 and landed)", 0
+    cArmTailNote        BYTE    "the ring wrapped and the read's CS fall is not held: what follows is the newest part of the frame only, from the first sample held, with no byte grid", 0
+#endif
 
 ' The names of the driver's status codes, printed beside each number by statusName()
     sn_unknown          BYTE    "unknown code", 0
@@ -1246,6 +1718,9 @@ PRI runSuiteBody() | status
 #ifdef RESEND_DRY_RUN
     printDryVerdict()
 #endif
+#ifdef RESEND_WIRE_ARM
+    printArmVerdict()
+#endif
     scoreInstrument()
 #ifdef RESEND_NO_WIRE
 #ifndef RESEND_DRY_RUN
@@ -1301,11 +1776,17 @@ PRI scoreInstrument()
 ' never possible (CRC checking off, the external-pins build) the test is marked NOT RUN, which
 ' scores neither: the instrument was neither shown wrong nor exercised. A RESEND_NO_WIRE build
 ' starts no recorder, so there is no instrument to score: the test is always NOT RUN there, with
-' or without RESEND_DRY_RUN, and scoreTrace() scores the driver's trace in its place.
+' or without RESEND_DRY_RUN, and scoreTrace() scores the driver's trace in its place. A wire arm
+' scores it as the dry run does: ok only when the proofs held before anything was armed and the
+' arm's own capture did not show the instrument wrong.
 
     utils.startTest(@cInstrTest)
 #ifdef RESEND_NO_WIRE
     utils.recordNotRun(@cWhyNoWireBuild)                        ' no recorder in this build: the instrument was neither shown wrong nor exercised
+#elseifdef RESEND_WIRE_ARM
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubBool(instrOutcome == INSTR_OK, @"the instrument's proofs held before anything was armed, and the arm's capture did not show it wrong (anything else, not exercised included, fails)", true)
+    utils.showSubTestResults()
 #elseifdef RESEND_DRY_RUN
     utils.setCheckCountPerTest(1)
     utils.evaluateSubBool(instrOutcome == INSTR_OK, @"the dry run's verdict is ok: the wire's MISO and MOSI carried what the probe holds for a CMD17 frame (anything else, not exercised included, fails)", true)
@@ -1914,6 +2395,9 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
 
 #ifdef RESEND_DRY_RUN
     runDryRun(cardIdx)
+    return
+#elseifdef RESEND_WIRE_ARM
+    runWireArm(cardIdx)
     return
 #else
     ifnot utils.requireSetup(NOT cards.neverFormat(@cardCid), @"SETUP: card must never be written: this probe writes it hundreds of times")
@@ -2893,10 +3377,14 @@ PRI lbReset()
     BYTE[@lineBuf][0] := 0
 #ifdef RESEND_NO_WIRE
     lineCut := false
+#elseifdef RESEND_WIRE_ARM
+    lineCut := false
 #endif
 
 PRI lbChar(ch)
-' Append one character to the line buffer; characters past its end are dropped.
+' Append one character to the line buffer; characters past its end are dropped. In a build that
+' tracks it, a dropped character marks the line cut, and a wire arm's lbFlush() then ends the
+' line in `[CUT!]`.
 '
 ' @param ch - the character
 
@@ -2904,6 +3392,9 @@ PRI lbChar(ch)
         BYTE[@lineBuf][lineLen++] := ch
         BYTE[@lineBuf][lineLen] := 0
 #ifdef RESEND_NO_WIRE
+    else
+        lineCut := true                                         ' the line is no longer whole
+#elseifdef RESEND_WIRE_ARM
     else
         lineCut := true                                         ' the line is no longer whole
 #endif
@@ -3038,8 +3529,13 @@ PRI lbTag(pTag)
     lbStr(@"] ")
 
 PRI lbFlush()
-' Print the line buffer as one debug line and empty it.
+' Print the line buffer as one debug line and empty it. In a wire arm, a line that lost
+' characters ends in `[CUT!]` rather than looking whole.
 
+#ifdef RESEND_WIRE_ARM
+    if lineCut
+        bytemove(@lineBuf + lineLen - 6, @"[CUT!]", 6)
+#endif
     debug(zstr_(@lineBuf))
     lbReset()
 
@@ -3344,25 +3840,66 @@ PRI decodeFrom(j0) | idx, sample, sPrev, prevSck, pend, bits, vMm, vM0, vMp, vXm
         prevSck := sample & sckMask
         sPrev := sample
 
-PRI frameSel(cmdByte) : sel
-' Which MOSI stream of the decoded frame holds a command byte at byte 1 (byte 0 is the pre-select
-' byte): 0 = S1-1, 1 = S1, 2 = S1+1, -1 if none does or the frame is too short.
+PRI frameSel(cmdByte) : sel | idx, point, pArr, bestIdx
+' Which MOSI stream of the decoded frame holds a command byte: 0 = S1-1, 1 = S1, 2 = S1+1, -1 if
+' none does or the frame is too short. Byte 0 is the pre-select byte. The command byte is looked
+' for at byte 1. In a wire arm it is looked for across the whole decode, since cmd() clocks $FF
+' poll bytes with CS low after a pre-select byte with a busy shape, for as long as the busy lasts
+' (judgePreselect()), before the frame: each stream is read from byte 1 while its bytes are $FF,
+' and only a command byte that follows nothing but $FF bytes is taken, so one inside another
+' frame cannot match. The earliest such byte over the three streams wins. Where it was found is
+' kept in wireCmdIdx, which every index into the frame is taken from. A wire arm also sets
+' frameBusyRun when no command was found and the frame is a poll run longer than the decode: MOSI
+' at S1-1 $FF to the decode's end, or a decode that reached WIRE_MAX.
 '
 ' @param cmdByte - the command byte, $40 | the command's number
 ' @returns sel - the stream, or -1
+' @local idx - the byte looked at
+' @local point - the MOSI stream (wire arm)
+' @local pArr - its bytes (wire arm)
+' @local bestIdx - the earliest command byte found so far, -1 if none (wire arm)
 
     sel := -1
+#ifdef RESEND_WIRE_ARM
+    frameBusyRun := false
+    bestIdx := -1
+    if wireCount < 2
+        return
+    repeat point from 0 to 2
+        pArr := mosiArr(point)
+        repeat idx from 1 to wireCount - 1
+            if BYTE[pArr][idx] == cmdByte
+                if bestIdx < 0 OR idx < bestIdx
+                    bestIdx := idx
+                    sel := point
+                quit
+            if BYTE[pArr][idx] <> $FF
+                quit
+            if point == 0 AND idx == wireCount - 1
+                frameBusyRun := true                            ' $FF to the decode's end: a poll run the decode does not reach the end of
+    if sel >= 0
+        wireCmdIdx := bestIdx
+        frameBusyRun := false
+    elseif wireCount >= WIRE_MAX
+        frameBusyRun := true
+#else
     if wireCount > 1
-        if BYTE[@wireMosi][1] == cmdByte
+        idx := 1
+        if BYTE[@wireMosi][idx] == cmdByte
             sel := 0
-        elseif BYTE[@wireMosiS][1] == cmdByte
+        elseif BYTE[@wireMosiS][idx] == cmdByte
             sel := 1
-        elseif BYTE[@wireMosiP][1] == cmdByte
+        elseif BYTE[@wireMosiP][idx] == cmdByte
             sel := 2
+        if sel >= 0
+            wireCmdIdx := idx
+#endif
 
 PRI selectFrame(cmdByte, skipFrames) : j0, sel | fallIdx, matches, streamIdx
 ' Decode the CS falls newest first and stop at the (skipFrames + 1)th whose frame holds the command
-' byte, in any of the three MOSI streams. That frame is left decoded in the wire arrays.
+' byte, in any of the three MOSI streams. That frame is left decoded in the wire arrays. In a wire
+' arm, selBusyRun is set when a frame passed over was a poll run the decode did not reach the end
+' of (frameSel()'s frameBusyRun).
 '
 ' @param cmdByte - the command byte, $40 | the command's number
 ' @param skipFrames - frames of that command newer than the one wanted
@@ -3375,9 +3912,16 @@ PRI selectFrame(cmdByte, skipFrames) : j0, sel | fallIdx, matches, streamIdx
     j0 := -1
     sel := -1
     matches := 0
+#ifdef RESEND_WIRE_ARM
+    selBusyRun := false
+#endif
     repeat fallIdx from 0 to fallCount - 1
         decodeFrom(fallAt[fallIdx])
         streamIdx := frameSel(cmdByte)
+#ifdef RESEND_WIRE_ARM
+        if streamIdx < 0 AND frameBusyRun
+            selBusyRun := true                                  ' a frame whose command the decode did not reach: the card was busy at select
+#endif
         if streamIdx >= 0
             if matches == skipFrames
                 j0 := fallAt[fallIdx]
@@ -3515,16 +4059,16 @@ PRI printDriverVsWire(pTag, mask)
     lbFlush()
 
 PRI firstR1(pArr) : idx | byteIdx
-' The index of the first byte from 7 on with bit 7 clear (a frame's R1: byte 0 is the pre-select
-' byte and bytes 1..6 the command), -1 if none.
+' The index of the first byte after the command frame with bit 7 clear (a frame's R1: byte 0 is
+' the pre-select byte and the six bytes from wireCmdIdx the command), -1 if none.
 '
 ' @param pArr - the stream
 ' @returns idx - the index, or -1
 ' @local byteIdx - byte index
 
     idx := -1
-    if wireCount > 7
-        repeat byteIdx from 7 to wireCount - 1
+    if wireCount > wireCmdIdx + 6
+        repeat byteIdx from wireCmdIdx + 6 to wireCount - 1
             if (BYTE[pArr][byteIdx] & $80) == 0
                 idx := byteIdx
                 quit
@@ -3912,7 +4456,7 @@ PRI mosiWriteLine(pTag, point, rIdx, expected) | crcWire, nBad
 PRI cmpWrite(point) : bad | pM, rIdx, tIdx, tokenApplies
 ' Compare the decoded CMD24 frame's MISO stream at one sample point with the driver's readings of
 ' that write's last attempt: the pre-select byte (getCmd24PreselectByte()), the R1
-' (getWriteDiag()) and its byte index (6 + the driver's poll count), and the masked data-response
+' (getWriteDiag()) and its byte index (wireCmdIdx + 5 + the driver's poll count), and the masked data-response
 ' token. The token is compared for codes 2 to 7 (code 2: the wire shows none); for the other
 ' codes it is a reading of an earlier attempt and is not compared. A write whose R1 never arrived
 ' (code 8) agrees when the wire shows no R1 in the bytes decoded. Sets cmpWirePre, cmpR1Idx,
@@ -3949,7 +4493,7 @@ PRI cmpWrite(point) : bad | pM, rIdx, tIdx, tokenApplies
     cmpWireR1 := BYTE[pM][rIdx]
     if cmpWireR1 <> drvR1
         bad |= BAD_R1
-    if rIdx <> 6 + drvPolls
+    if rIdx <> wireCmdIdx + 5 + drvPolls
         bad |= BAD_IDX
     tokenApplies := drvDiag >= DIAG_TOKEN_TIMEOUT AND drvDiag <= DIAG_RESENT_OK
     ifnot tokenApplies
@@ -3968,7 +4512,7 @@ PRI cmpWrite(point) : bad | pM, rIdx, tIdx, tokenApplies
 PRI cmpRead(point) : bad | pM, rIdx, tIdx, idx
 ' Compare the decoded CMD17 frame's MISO stream at one sample point with the driver's readings of
 ' that read. The finding items (FINDING_BITS) are the pre-select byte (getCmdPreselectByte()), the
-' R1 (getCmdLastR1()) and its byte index (6 + the driver's poll count) against the wire. The gate
+' R1 (getCmdLastR1()) and its byte index (wireCmdIdx + 5 + the driver's poll count) against the wire. The gate
 ' items (GATE_BITS) are judged against what the probe holds: the $FE start token, the 512 data
 ' bytes against the buffer read, and the two CRC bytes against cmpCrcExp (not compared when
 ' cmpCrcSkip). Sets cmpWirePre, cmpR1Idx, cmpWireR1, cmpTokIdx, cmpTokWire, cmpDataBad and
@@ -4002,7 +4546,7 @@ PRI cmpRead(point) : bad | pM, rIdx, tIdx, idx
     cmpWireR1 := BYTE[pM][rIdx]
     if cmpWireR1 <> drvR1
         bad |= BAD_R1
-    if rIdx <> 6 + drvPolls
+    if rIdx <> wireCmdIdx + 5 + drvPolls
         bad |= BAD_IDX
     tIdx := firstNonFF(pM, rIdx + 1)                            ' the wire's own R1 places the token, not the driver's poll count
     cmpTokIdx := tIdx
@@ -4061,7 +4605,7 @@ PRI printCmpPoint(pTag, point, bad, bRead)
     lbStr(@", polls ")
     lbDec(drvPolls)
     lbStr(@" say @")
-    lbDec(6 + drvPolls)
+    lbDec(wireCmdIdx + 5 + drvPolls)
     lbAgree(bad, BAD_R1 | BAD_IDX)
     if bRead
         lbStr(@"; gated: start token @")
@@ -4110,9 +4654,10 @@ PRI printCmpPoint(pTag, point, bad, bRead)
     lbFlush()
 
 PRI framePointsAgree(pTag, cmdByte, arg, bPrint) : mask | point, bad, idx
-' Compare bytes 1..6 of the decoded frame, at each MOSI sample point, with the command frame the
-' probe computes itself from the command byte and the argument (the CRC-7 by crc7Byte(), apart
-' from the driver's routine). Prints one line per point when bPrint.
+' Compare the six command bytes of the decoded frame (from wireCmdIdx: bytes 1..6 unless poll
+' bytes came before the frame), at each MOSI sample point, with the command frame the probe
+' computes itself from the command byte and the argument (the CRC-7 by crc7Byte(), apart from the
+' driver's routine). Prints one line per point when bPrint.
 '
 ' @param pTag - the capture's tag, as a zero-terminated string
 ' @param cmdByte - the command byte, $40 | the command's number
@@ -4133,7 +4678,7 @@ PRI framePointsAgree(pTag, cmdByte, arg, bPrint) : mask | point, bad, idx
     repeat point from 0 to 2
         bad := 0
         repeat idx from 0 to 5
-            if wireCount < 7 OR BYTE[mosiArr(point)][idx + 1] <> BYTE[@expFrame][idx]
+            if wireCount < wireCmdIdx + 6 OR BYTE[mosiArr(point)][idx + wireCmdIdx] <> BYTE[@expFrame][idx]
                 bad++
         if bad == 0
             mask |= 1 << point
@@ -4141,11 +4686,17 @@ PRI framePointsAgree(pTag, cmdByte, arg, bPrint) : mask | point, bad, idx
             next
         lbReset()
         lbTag(pTag)
+#ifdef RESEND_WIRE_ARM
+        lbAttNum()                                              ' a wire arm's attempt, when it reads more than one
+#endif
         lbStr(@"MOSI@")
         lbPoint(point)
-        lbStr(@" bytes 1..6")
-        if wireCount >= 7
-            lbBytes(mosiArr(point), 1, 6)
+        lbStr(@" bytes ")
+        lbDec(wireCmdIdx)
+        lbStr(@"..")
+        lbDec(wireCmdIdx + 5)
+        if wireCount >= wireCmdIdx + 6
+            lbBytes(mosiArr(point), wireCmdIdx, wireCmdIdx + 5)
         lbStr(@" v the frame sent:")
         repeat idx from 0 to 5
             lbStr(@" $")
@@ -4179,6 +4730,9 @@ PRI mosiFrameMask(pTag, cmdByte, sector, bPrint) : mask | otherShift
     if mask <> 0 AND bPrint
         lbReset()
         lbTag(pTag)
+#ifdef RESEND_WIRE_ARM
+        lbAttNum()
+#endif
         lbStr(@"finding: the driver addressed this card as ")
         if otherShift == 9
             lbStr(@"byte")
@@ -5064,6 +5618,10 @@ PRI dryProof(proof) : outcome | status, bFrozen, j0, sel, pWhy, point, bad, miso
     if j0 < 0
         if ringWrapped
             noteInstr(INSTR_INCONCLUSIVE, @cWhyRingWrapped)
+#ifdef RESEND_WIRE_ARM
+        elseif selBusyRun                                       ' the card was busy at select: the command lies past the decode, which is no fault of the instrument
+            noteInstr(INSTR_INCONCLUSIVE, @cWhyBusyRun)
+#endif
         else
             noteInstr(INSTR_BROKEN, @cWhyNoCmd17)
         noteStop(@cStopInstrument)
@@ -5145,11 +5703,2181 @@ PRI dryProof(proof) : outcome | status, bFrozen, j0, sel, pWhy, point, bad, miso
         noteInstr(INSTR_BROKEN, @cWhyNoMosiAgree)
     elseif nDistinct < DRY_MIN_DISTINCT
         noteInstr(INSTR_INCONCLUSIVE, @cWhyLowEntropy)
+#ifdef RESEND_WIRE_ARM
+    elseifnot proofRateHolds(j0, sel)                              ' a wire arm's verdict rests on the rate readings: they must read this known full-rate frame right
+        noteInstr(INSTR_BROKEN, @cWhyProofRate)
+#endif
     else
         noteInstr(INSTR_OK, 0)
         return DRY_HELD
     noteStop(@cStopInstrument)
     outcome := DRY_FAILED
+
+#ifdef RESEND_WIRE_ARM
+PRI printArmVerdict() | slot
+' Print the wire arm's verdict, on every path: the lines the arm kept (a short verdict line, then
+' its detail lines), or, when the arm stopped before it could judge, one line,
+' `<name> VERDICT: BROKEN: <why>` for an instrument shown wrong and
+' `<name> VERDICT: NOT EXERCISED: <why>` otherwise (the instrument's reason when it was
+' inconclusive, else the reason the run stopped).
+'
+' @local slot - a kept line
+
+    if armLineCount > 0
+        repeat slot from 0 to armLineCount - 1
+            lbReset()
+            bytemove(@lineBuf, @armLinesBuf + slot * LINE_BYTES, LINE_BYTES)
+            lineLen := strsize(@lineBuf)
+            lbFlush()
+        return
+    lbReset()
+    lbStr(@cArmVerdictName)
+    if instrOutcome == INSTR_BROKEN
+        lbStr(@"BROKEN: ")
+        lbStr(pInstrWhy)
+    else
+        lbStr(@"NOT EXERCISED: ")
+        if instrOutcome == INSTR_INCONCLUSIVE AND pInstrWhy <> 0
+            lbStr(pInstrWhy)
+        elseif pStop <> 0
+            lbStr(pStop)
+        elseif pInstrWhy <> 0
+            lbStr(pInstrWhy)
+        else
+            lbStr(@cWhyNotExercised)
+    lbFlush()
+
+PRI armKeep() | pLast, lastLen
+' Keep the line being built as the next line of the arm's verdict, for printArmVerdict(), and
+' empty the line. A line that lost characters is kept ending in `[CUT!]`; lines past ARM_LINES are
+' dropped, and the last kept line then ends in `[CUT!]` too, once, at the end of its text (over its
+' last six characters when it has no room left).
+'
+' @local pLast - the last kept line
+' @local lastLen - its length
+
+    if lineCut
+        bytemove(@lineBuf + lineLen - 6, @"[CUT!]", 6)
+    if armLineCount < ARM_LINES
+        bytemove(@armLinesBuf + armLineCount * LINE_BYTES, @lineBuf, lineLen + 1)
+        armLineCount++
+    elseifnot armDropped
+        armDropped := true
+        pLast := @armLinesBuf + (ARM_LINES - 1) * LINE_BYTES
+        lastLen := strsize(pLast)
+        if lastLen + 8 <= LINE_BYTES
+            bytemove(pLast + lastLen, @" [CUT!]", 8)            ' the text, the mark and its terminating zero
+        else
+            bytemove(pLast + lastLen - 6, @"[CUT!]", 6)
+    lbReset()
+
+PRI armDetail()
+' Begin a verdict detail line: `  <name> VERDICT, detail: `.
+
+    lbReset()
+    lbStr(@"  ")
+    lbStr(@cArmVerdictName)
+    lineLen -= 2                                                ' over the `: ` the name ends in
+    BYTE[@lineBuf][lineLen] := 0
+    lbStr(@", detail: ")
+
+PRI cidPsn() : psn
+' The card's product serial number: CID bytes 9..12, most significant first.
+'
+' @returns psn - the serial number
+
+    psn := (BYTE[@cardCid][cards.CID_PSN] << 24) | (BYTE[@cardCid][cards.CID_PSN + 1] << 16) | (BYTE[@cardCid][cards.CID_PSN + 2] << 8) | BYTE[@cardCid][cards.CID_PSN + 3]
+
+PRI allowListed() : bListed | row, idx, bSame, pKey
+' Whether the card is on the wire arms' allow-list: its CID bytes 0..7 (MID, OID, PNM) and 9..12
+' (PSN) equal one row of allowKeys. Only a CID whose CRC-7 byte checks is read, so a misread CID
+' cannot match.
+'
+' @returns bListed - TRUE when it is
+' @local row - the list row
+' @local idx - a key byte
+' @local bSame - TRUE while the row matches
+' @local pKey - the row's first byte
+
+    bListed := false
+    ifnot cards.cidValid(@cardCid)
+        return
+    repeat row from 0 to ALLOW_COUNT - 1
+        pKey := @allowKeys + row * ALLOW_KEY_BYTES
+        bSame := true
+        repeat idx from 0 to cards.CID_PRV - 1
+            if BYTE[pKey][idx] <> BYTE[@cardCid][idx]
+                bSame := false
+        repeat idx from 0 to cards.CID_PSN_BYTES - 1
+            if BYTE[pKey][cards.CID_PRV + idx] <> BYTE[@cardCid][cards.CID_PSN + idx]
+                bSame := false
+        if bSame
+            bListed := true
+
+PRI armGuard(cardIdx) : bOk | bNever, bListed
+' The wire arms' card guard. cards.neverFormat() is asked first and its refusal stands whatever
+' the card table or the allow-list says; then the card must be in the card table or on the
+' allow-list. A refusal is a scored setup failure with the stop reason recorded; nothing has been
+' sent to the card by then but its initialisation and the CID read.
+'
+' @param cardIdx - the card's index in the card table, or cards.CARD_UNKNOWN
+' @returns bOk - TRUE when the arm may run on the card
+' @local bNever - TRUE when the card must never be written
+' @local bListed - TRUE when the card's serial number is on the allow-list
+
+    bOk := false
+    bNever := cards.neverFormat(@cardCid)
+    lbReset()
+    lbStr(@"  card guard: PSN $")
+    lbHex(cidPsn(), 8)
+    lbStr(@", CID CRC-7 checks: ")
+    lbYesNo(cards.cidValid(@cardCid))
+    lbStr(@", never-format: ")
+    lbYesNo(bNever)
+    ifnot utils.requireSetup(NOT bNever, @"SETUP: card must never be written: the wire arms are refused on it")
+        lbFlush()
+        lbStr(@cArmNeverTouch)
+        lbFlush()
+        noteStop(@cStopNeverTouch)
+        return
+    bListed := allowListed()
+    lbStr(@", in the card table: ")
+    lbYesNo(cardIdx <> cards.CARD_UNKNOWN)
+    lbStr(@", on the wire arms' allow-list: ")
+    lbYesNo(bListed)
+    lbFlush()
+    ifnot utils.requireSetup(cardIdx <> cards.CARD_UNKNOWN OR bListed, @"SETUP: card must be in the card table or on the wire arms' allow-list")
+        lbStr(@cArmNotAllowed)
+        lbFlush()
+        noteStop(@cStopNotAllowed)
+        return
+    bOk := true
+
+PRI runWireArm(cardIdx) | proof, held, outcome, status
+' A wire arm: the card guard; the sectors it needs (RESEND_READBACK and RESEND_REINIT: the scratch
+' sector chosen as the full run chooses it, reads only; SHORT_CLOCK_RETRY: the MBR alone, for the
+' volume boot sector it names); the dry run's instrument proofs (DRY_PROOFS raw reads of the
+' volume boot sector, each recorded, decoded and judged by dryProof(), the arm's rate readings of
+' that known full-rate frame included); the synthetic self-test of the rate readings
+' (rateSelfTest()); and only when all of that held, the arm itself. Nothing is armed and nothing is
+' written before then.
+'
+' @param cardIdx - the card's index in the card table, or cards.CARD_UNKNOWN
+' @local proof - the proof
+' @local held - proofs that held
+' @local outcome - how a proof ended
+' @local status - the MBR read's status (SHORT_CLOCK_RETRY)
+
+    lbReset()
+    lbStr(@cArmBanner)
+    lbFlush()
+    lbStr(@"  this run needs the runner timeout -t ")
+    lbDec(ARM_RUN_S)
+    lbStr(@" at least")
+    lbFlush()
+    ifnot armGuard(cardIdx)
+        return
+#ifdef SHORT_CLOCK_RETRY
+    status := sd.readSectorRaw(0, @readBuffer)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read sector 0 (the MBR) for the volume boot sector it names")
+        noteStop(@cStopNoBoot)
+        return
+    scratchBootLba := utils.scratchBootSector(@readBuffer)
+    lbStr(@"  the instrument's proofs and the armed read use the volume boot sector ")
+    lbDec(scratchBootLba)
+    lbStr(@" the MBR names, which this arm only reads")
+    lbFlush()
+#else
+    scratchSec := scratchRegionStart()
+    ifnot utils.requireSetup(scratchSec >= 0, @"SETUP: the scratch sector lies in the data area, inside the volume, on a free cluster")
+        lbStr(@cSkipScratch)
+        lbChar(" ")
+        lbDec(scratchSec)
+        lbStr(@", first data sector ")
+        lbDec(scratchFirstData)
+        lbFlush()
+        noteStop(@cStopNoScratch)
+        return
+    lbStr(@"  scratch sector=")
+    lbDec(scratchSec)
+    lbStr(@" first data sector=")
+    lbDec(scratchFirstData)
+    lbStr(@"; the instrument's proofs read the volume boot sector ")
+    lbDec(scratchBootLba)
+    lbStr(@", which this arm only reads")
+    lbFlush()
+#endif
+    held := 0
+    repeat proof from 1 to DRY_PROOFS
+        outcome := dryProof(proof)
+        if outcome == DRY_HELD
+            held++
+        else
+            quit
+    lbTag(@cTagDry)
+    lbStr(@"proofs that held ")
+    lbDec(held)
+    lbStr(@" of ")
+    lbDec(DRY_PROOFS)
+    lbStr(@", before anything was armed")
+    lbFlush()
+    if held < DRY_PROOFS
+        if instrOutcome == INSTR_OK                             ' a proof stopped before it could judge: an ok from the earlier ones does not stand
+            instrOutcome := INSTR_INCONCLUSIVE
+            pInstrWhy := @cWhyProofsStopped
+        noteStop(@cStopProofs)
+        return
+    ifnot rateSelfTest()
+        noteInstr(INSTR_BROKEN, @cWhySelfTest)
+        noteStop(@cStopProofs)
+        return
+#ifdef SHORT_CLOCK_RETRY
+    runShortClock()
+#else
+    runReadback()
+#endif
+
+PRI lbRungName(rung)
+' Append the name of a recovery rung getWriteRecovery() reports.
+'
+' @param rung - sd.WR_RUNG_*
+
+    case rung
+        sd.WR_RUNG_NONE: lbStr(@"none: no block was refused on its CRC")
+        sd.WR_RUNG_CMD13: lbStr(@"1: CMD13, then the re-send")
+        sd.WR_RUNG_REINIT: lbStr(@"2: re-initialisation, then one more re-send")
+        sd.WR_RUNG_BUSY: lbStr(@"3: rung 2 was due and the card was still busy")
+        other: lbStr(@"unknown")
+
+PRI ladderRuns() : runs | state, reached, recovered, elapsedMs, l2Seen, l5Block
+' How many times the driver's card recovery (getCardRecovery()) has run since the card was started.
+'
+' @returns runs - the run count
+' @local state - the card's state (unused)
+' @local reached - the last run's highest rung (unused)
+' @local recovered - the rung that recovered it (unused)
+' @local elapsedMs - how long it took (unused)
+' @local l2Seen - what its L2 saw (unused)
+' @local l5Block - what its L5 did (unused)
+
+    state, reached, recovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
+
+PRI runReadback() | status, pos, count0, resends, diagV, r1V, tokV, secV, pre24, hooks, rung, landed1, landed2, notLanded, reinits, bChecked, cmd13Last, errBefore, errAfter, busyMs, bPremise, unmountStatus, initStatus
+' RESEND_READBACK and RESEND_REINIT. One forced write of the scratch sector, made exactly as the F
+' try makes its first write: clearTestErrors(), the nonce pattern, setTestForceWriteError(1)
+' armed immediately before writeSectorRaw(). Once it returns, the driver's readings of it are
+' printed. RESEND_REINIT then ends the RAW session and initialises the card again (unmount(),
+' initCardOnly(), as handleRefusal() does). Then the one recorded read (captureReadback()). The
+' recorder starts only after the write has returned, so the write's programming busy is not in
+' the ring. No other write is made: the card may be lost after this one.
+'
+' @local status - writeSectorRaw()'s status
+' @local pos - the nonce-pattern position written
+' @local count0 - getWriteCRCRetryCount() before the write
+' @local resends - re-sends the write took
+' @local diagV - getWriteDiag() code
+' @local r1V - its CMD24 R1
+' @local tokV - its masked data-response token
+' @local secV - its sector (unused)
+' @local pre24 - getCmd24PreselectByte(): the pre-select byte of the last CMD24 (the re-send's)
+' @local hooks - getTestErrorCount(): the errors the hook injected
+' @local rung - getWriteRecovery()'s highest rung for the write
+' @local landed1 - its count of writes that landed with rung 1
+' @local landed2 - ...with rung 2
+' @local notLanded - ...that the ladder ran on and did not land
+' @local reinits - ...re-initialisations rung 2 made
+' @local bChecked - TRUE when the status check before the re-send was made (not skipped)
+' @local cmd13Last - getLastCMD13(): the most recent CMD13's R2
+' @local errBefore - getLastCMD13Error() before the write
+' @local errAfter - getLastCMD13Error() after it
+' @local busyMs - debugGetLastBusyMs() after the write
+' @local bPremise - TRUE when the write took the path under study
+' @local unmountStatus - unmount()'s status (RESEND_REINIT)
+' @local initStatus - initCardOnly()'s status (RESEND_REINIT)
+
+    ifnot sd.commandCRCChecking()
+        lbReset()
+        lbTag(@cTagArm)
+        lbStr(@cStopArmCrcOff)
+        lbFlush()
+        noteStop(@cStopArmCrcOff)
+        return
+    pos := patternPosition(0)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, pos)
+    sd.clearTestErrors()
+    errBefore := sd.getLastCMD13Error()
+    count0 := sd.getWriteCRCRetryCount()
+    sd.setTestForceWriteError(1)                                ' immediately before the write: the hook is untargeted
+    wroteAny := true
+    status := sd.writeSectorRaw(scratchSec, @writeBuffer)
+    resends := sd.getWriteCRCRetryCount() - count0
+    diagV, r1V, tokV, secV := sd.getWriteDiag()
+    pre24 := sd.getCmd24PreselectByte()
+    busyMs := sd.debugGetLastBusyMs()
+    hooks := sd.getTestErrorCount()
+    rung, landed1, landed2, notLanded, reinits := sd.getWriteRecovery()
+    bChecked := (sd.lastStatusUnverified() & sd.SU_WRITE_RESEND) == 0
+    cmd13Last := sd.getLastCMD13()
+    errAfter := sd.getLastCMD13Error()
+    sd.clearTestErrors()
+    bPremise := (status == sd.SUCCESS) AND (diagV == DIAG_RESENT_OK) AND (resends >= 1) AND (rung == sd.WR_RUNG_CMD13) AND (tokV == TOKEN_ACCEPTED) AND (hooks == 1)
+
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@"forced write of scratch sector ")
+    lbDec(scratchSec)
+    lbStr(@" at pattern position ")
+    lbDec(pos)
+    lbStr(@": st=")
+    lbStatus(status)
+    lbStr(@" dg=")
+    lbDec(diagV)
+    lbStr(@" R1=$")
+    lbHex(r1V, 2)
+    lbStr(@" tk=$")
+    lbHex(tokV, 2)
+    lbStr(@" pre24=")
+    lbPre(pre24)
+    lbStr(@" rs=")
+    lbDec(resends)
+    lbStr(@" h=")
+    lbDec(hooks)
+    lbStr(@" ms=")
+    lbDec(busyMs)
+    lbStr(@" rung=")
+    lbRungName(rung)
+    lbFlush()
+    lbTag(@cTagArm)
+    lbStr(@"the driver's ladder counts since the card was started: rung 1 landed=")
+    lbDec(landed1)
+    lbStr(@" rung 2 landed=")
+    lbDec(landed2)
+    lbStr(@" not landed=")
+    lbDec(notLanded)
+    lbStr(@" re-inits=")
+    lbDec(reinits)
+    lbFlush()
+    lbTag(@cTagArm)
+    lbStr(@"rung 1's status check: the driver keeps no reading of its own CMD13 answer; it was made: ")
+    lbYesNo(bChecked)
+    lbStr(@" (no = skipped, CW_CMD13_UNRELIABLE); the last CMD13's R2 $")
+    lbHex(cmd13Last, 4)
+    lbStr(@" (the write's closing status check when the re-send landed); the last non-zero CMD13 R2 $")
+    lbHex(errBefore, 4)
+    lbStr(@" before the write, $")
+    lbHex(errAfter, 4)
+    lbStr(@" after it")
+    lbFlush()
+    lbTag(@cTagArm)
+    lbStr(@"the path under study, from the driver's readings only (the write is not recorded, so none of it is from the wire): ")
+    lbStr(@"refused on its CRC (rs >= 1, h=1), rung 1 the highest rung (getWriteRecovery()), the re-send answered $05 (tk) and landed (st SUCCESS, dg 7): ")
+    if bPremise
+        lbStr(@"taken")
+    else
+        lbStr(@"NOT taken")
+    lbFlush()
+#ifdef RESEND_REINIT
+    unmountStatus := sd.unmount()
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.clearTestErrors()
+    refInitFailed := (initStatus <> sd.SUCCESS)                 ' a card that did not initialise is not waited on at the close
+    lbTag(@cTagArm)
+    lbStr(@"re-init: unmount() st=")
+    lbStatus(unmountStatus)
+    lbStr(@", initCardOnly() st=")
+    lbStatus(initStatus)
+    lbStr(@", CRC checking=")
+    lbDec(sd.commandCRCChecking())
+    lbStr(@" (-1 = on)")
+    lbFlush()
+    if refInitFailed
+        noteStop(@cStopReinitFailed)
+        lbStr(@cArmVerdictName)
+        lbStr(@"NOT EXERCISED: ")
+        lbStr(@cStopReinitFailed)
+        lbStr(@" (initCardOnly() st=")
+        lbStatus(initStatus)
+        lbChar(")")
+        armKeep()
+        return
+#endif
+    captureReadback(pos, bPremise)
+
+PRI captureReadback(pos, bPremise) | status, bRec, bFrozen, runsBefore, runsAfter, retries0, drvMatch, idx
+' The one recorded read of RESEND_READBACK and RESEND_REINIT: start the recorder, one
+' readSectorRaw() of the scratch sector, freeze, print the driver's readings, then decode the
+' frames (decodeReadback()) and keep the verdict (judgeReadback()). The read is made even when the
+' recorder did not start, so the driver's outcome is still reported; the wire reading then says
+' why there is none. The pattern written is still in writeBuffer.
+'
+' @param pos - the nonce-pattern position the forced write wrote
+' @param bPremise - TRUE when the forced write took the path under study
+' @local status - the read's status
+' @local bRec - TRUE if the recorder started
+' @local bFrozen - TRUE if the recorder reported frozen
+' @local runsBefore - the driver's card-recovery runs before the read call
+' @local runsAfter - ...after it
+' @local retries0 - getCRCRetryCount() before the read call
+' @local drvMatch - bytes of the driver's buffer equal to the pattern written
+' @local idx - byte index
+
+    runsBefore := ladderRuns()
+    retries0 := sd.getCRCRetryCount()
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    bRec := startRecorder()
+    ifnot bRec
+        lbReset()
+        lbStr(@cNoRecorder)
+        lbFlush()
+        noteInstr(INSTR_BROKEN, @cWhyNoRecorder)
+    utils.initGuard(@readBuffer_guard)
+    status := sd.readSectorRaw(scratchSec, @readBuffer)
+    snapshotRead(status)
+    bFrozen := false
+    if bRec
+        mon.freeze()
+        bFrozen := mon.waitDone(RECORDER_FREEZE_MS)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    runsAfter := ladderRuns()
+    attRetries := sd.getCRCRetryCount() - retries0
+    drvMatch := 0
+    repeat idx from 0 to BUFFER_SIZE - 1
+        if BYTE[@readBuffer][idx] == utils.nonceByte(pos + idx)
+            drvMatch++
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@"recorded raw read of the scratch sector: st=")
+    lbStatus(status)
+    lbStr(@"; driver pre=")
+    lbPre(drvPre)
+    lbStr(@" op=")
+    lbDec(drvOp)
+    lbStr(@" R1=")
+    if drvR1 < 0
+        lbStr(@"none")
+    else
+        lbChar("$")
+        lbHex(drvR1, 2)
+    lbStr(@" polls=")
+    lbDec(drvPolls)
+    lbStr(@"; buffer bytes equal to the pattern written: ")
+    lbDec(drvMatch)
+    lbStr(@" of 512 (a read that does not return SUCCESS leaves the buffer as filled, $5A); read retries the driver counted: ")
+    lbDec(attRetries)
+    lbStr(@"; the driver's card recovery ran across the read call: ")
+    lbYesNo(runsAfter <> runsBefore)
+    lbFlush()
+    armWireWhy := 0
+    wireTail := false
+    attFrames := 0
+    attCount := attRetries + 1
+    ifnot bRec
+        armWireWhy := @cWhyNoRecorder
+    elseifnot bFrozen
+        lbStr(@cNoFreeze)
+        lbFlush()
+        noteInstr(INSTR_BROKEN, @cWhyNoFreeze)
+        armWireWhy := @cWhyNoFreeze
+    else
+        decodeReadback(drvMatch)
+    judgeReadback(bPremise, drvMatch)
+
+PRI decodeReadback(drvMatch) | pWhy, j0, sel, point, bad, findAgree, rIdx, tIdx, newer, bMosiOk
+' Decode the recorded read's CMD17 frames. The frames in a row from the newest are counted; with
+' the driver's read retries that gives the attempts the call made (attCount). Every attempt the
+' ring holds is read, oldest first (analyzeFrame(): its place, MOSI against the frame the probe
+' computes, the SCK and MISO rate readings at all three sample points, and the frame read bit by
+' bit at the full rate and at half the rate). The newest, the one the driver's readings belong
+' to, is also compared with those readings at each MISO sample point (cmpRead(), a finding) and
+' its raw `head` and `tok` windows dumped; its readings are the ones the verdict judges. MOSI at S1
+' not carrying the command frame of any attempt is BROKEN. A ring that wrapped over the newest
+' frame's CS fall leaves only its newest part, which readTail() reads.
+'
+' @param drvMatch - bytes of the driver's buffer equal to the pattern written
+' @local pWhy - why the ring could not be decoded
+' @local j0 - held sample index of a CMD17 frame's CS fall
+' @local sel - the MOSI stream that held its command byte
+' @local point - the sample point
+' @local bad - a comparison's result
+' @local findAgree - MISO points where the driver's readings agree with the wire
+' @local rIdx - the wire's R1 index on the byte grid at S1
+' @local tIdx - the first non-$FF byte after it
+' @local newer - CMD17 frames newer than the one being read
+' @local bMosiOk - TRUE while every attempt read had its command frame on MOSI at S1
+
+    pWhy := locateRing()
+    if pWhy <> 0
+        noteInstr(INSTR_BROKEN, pWhy)
+        armWireWhy := pWhy
+        return
+    findFalls(@cTagArm)
+    j0 := -1
+    sel := -1
+    if fallCount > 0
+        attFrames := countFrames(CMD17_FRAME_BYTE)
+        j0, sel := selectFrame(CMD17_FRAME_BYTE, 0)
+    if j0 < 0
+        if selBusyRun                                           ' busy at select: the command lies past the decode, which is no fault of the instrument
+            armWireWhy := @cWhyBusyRun
+        elseif ringWrapped
+            readTail()
+        elseif fallCount == 0
+            noteInstr(INSTR_BROKEN, @cWhyNoFall)
+            armWireWhy := @cWhyNoFall
+        else
+            noteInstr(INSTR_BROKEN, @cWhyNoCmd17)
+            armWireWhy := @cWhyNoCmd17
+        return
+    attCount := attFrames #> (attRetries + 1)
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@"attempts: CMD17 frames held in a row ")
+    lbDec(attFrames)
+    lbStr(@", read retries the driver counted ")
+    lbDec(attRetries)
+    lbStr(@": the call made ")
+    lbDec(attCount)
+    lbStr(@" attempt(s), of which ")
+    lbDec(attCount - attFrames)
+    lbStr(@" older ones are not held; the frames held are numbered by attempt and read below, oldest first")
+    lbFlush()
+    bMosiOk := true
+    attOf := attCount
+    if attFrames > 1
+        repeat newer from attFrames - 1 to 1
+            j0, sel := selectFrame(CMD17_FRAME_BYTE, newer)
+            if j0 >= 0
+                attNo := attCount - newer
+                ifnot analyzeFrame(j0, sel, false, scratchSec, @writeBuffer, @"the pattern written")
+                    bMosiOk := false
+    j0, sel := selectFrame(CMD17_FRAME_BYTE, 0)
+    attNo := attCount
+    ifnot analyzeFrame(j0, sel, false, scratchSec, @writeBuffer, @"the pattern written")
+        bMosiOk := false
+
+    cmpCrcExp := crc16(@readBuffer, BUFFER_SIZE)
+    cmpCrcSkip := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+    findAgree := 0
+    repeat point from 0 to 2
+        bad := cmpRead(point)
+        printCmpPoint(@cTagArm, point, bad, true)
+        if (bad & FINDING_BITS) == 0
+            findAgree |= 1 << point
+    printDriverVsWire(@cTagArm, findAgree)
+    misoRuns(@cTagArm, 0, WIRE_HEAD_PRINT - 1)
+    rIdx := firstR1(@wireMiso)
+    tIdx := (rIdx >= 0) ? firstNonFF(@wireMiso, rIdx + 1) : -1
+    dumpRaw(@cTagArm, @"head", j0 - RAW_PRE_SAMPLES, headEnd((tIdx >= 0) ? tIdx + 2 : WIRE_HEAD_PRINT - 1), j0)
+    if tIdx > 0
+        misoRuns(@cTagArm, tIdx - 2, tIdx + 11)
+        dumpRaw(@cTagArm, @"tok", wirePos[tIdx - 1], headEnd(tIdx + 3), j0)
+    attOf := 0
+    ifnot bMosiOk
+        noteInstr(INSTR_BROKEN, @cWhyNoMosiAgree)
+        armWireWhy := @cWhyNoMosiAgree
+
+PRI readTail()
+' The ring wrapped over the read's CS fall (a token or R1 wait that outlasted the ring): read the
+' newest part of the frame, from the first held sample, when CS is low there. It has no byte grid,
+' so only the SCK and MISO rate readings are made (the SCK reading leaves out the first burst,
+' which the wrap cut), and the verdict is judged from them.
+
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@cArmTailNote)
+    lbFlush()
+    if (sampleAt(0) & (1 << mon.CH_CS)) <> 0
+        armWireWhy := @cWhyTailCsHigh
+        return
+    decodeFrom(0)
+    wireTail := true
+    attOf := 0
+    printRun(@cTagArm, @"tail MISO@S1 (no byte grid)", @wireMiso, 0, WIRE_HEAD_PRINT - 1)
+    analyzeFrame(0, 1, true, scratchSec, @writeBuffer, @"the pattern written")
+
+PRI analyzeFrame(j0, sel, bTail, sector, pExpect, pExpName) : bMosiOk | riseAt, phase
+' The readings of the decoded CMD17 frame (left decoded by the caller, wireCmdIdx set): its place
+' and size; MOSI against the frame the probe computes for the sector; wire_rate.py's SCK reading
+' over the CS-low span (bTail: the first burst, which the ring cut, left out of the regularity
+' test); its MISO pairing reading at S1-1, S1 and S1+1 from the end of the command frame (bTail:
+' from the first bit held); and, with a byte grid, the frame read bit by bit (parseStream()) at
+' the full rate, kept in the fr* fields, and at half the rate on the even and on the odd edges,
+' kept in the half* fields, then the half-rate shapes halfShape() looks for. Each line carries the
+' attempt number when attOf is set.
+'
+' @param j0 - held sample index of the frame's CS fall (0 for a tail)
+' @param sel - the MOSI stream that held its command byte
+' @param bTail - TRUE when only the frame's newest part is held
+' @param sector - the sector the frame's command addresses
+' @param pExpect - the sector's expected content, 512 bytes
+' @param pExpName - what that content is, as a zero-terminated string
+' @returns bMosiOk - TRUE when MOSI at S1 carried the command frame (always TRUE for a tail)
+' @local riseAt - held sample index of the frame's CS rise, -1 if none
+' @local phase - the half-rate phase
+
+    bMosiOk := true
+    riseAt := csRiseAfter(j0)
+    ifnot bTail
+        printFrameLine(@"read", j0, sel)
+        bMosiOk := (mosiFrameMask(@cTagArm, CMD17_FRAME_BYTE, sector, true) & %010) <> 0
+    sckMeasure(j0, (riseAt >= 0) ? riseAt : ringHold - 1, bTail)
+    printSck(@"the read's")
+    misoPairing3(bTail ? 0 : cmdEndEdge())
+    printPairing(bTail ? 0 : cmdEndEdge())
+    frR1Pos := -1
+    frR1 := -1
+    frTokPos := -1
+    frHeld := 0
+    frShape := 0
+    halfOk[0] := false
+    halfOk[1] := false
+    if bTail
+        return
+    parseStream(RATE_FULL, pExpect)
+    printParse(@"full rate, one bit per edge", RATE_FULL, pExpName)
+    frR1Pos := prR1Pos
+    frR1 := prR1
+    frOnes := prOnes
+    frTokPos := prTokPos
+    frOther := prOther
+    frHeld := prHeld
+    frMatchExp := prMatchExp
+    frZero := prZero
+    frCrcOk := (prCrcWire >= 0) AND (prCrcWire == prCrcCalc)
+    repeat phase from 0 to 1
+        halfOk[phase] := parseStream(phase, pExpect)
+        halfR1[phase] := prR1
+        halfHeld[phase] := prHeld
+        halfMatch[phase] := prMatchExp
+        if phase == 0
+            printParse(@"half rate, one bit per two edges, the even edges", phase, pExpName)
+        else
+            printParse(@"half rate, one bit per two edges, the odd edges", phase, pExpName)
+    frShape := halfShape()
+    lbAtt()
+    lbStr(@"half-rate shape: a run of exactly 16 zero edges, off the byte grid, where the R1 is due, after a 1 and before an even run of 1s (a half-rate R1 $00): ")
+    lbYesNo(frShape == HOW_R1_RUN)
+    lbFlush()
+
+PRI lbAtt()
+' Begin a wire-arm line: the tag, then `attempt <n> of <m>: ` when attOf is set.
+
+    lbReset()
+    lbTag(@cTagArm)
+    lbAttNum()
+
+PRI lbAttNum()
+' Append `attempt <n> of <m>: ` when attOf is set.
+
+    if attOf > 0
+        lbStr(@"attempt ")
+        lbDec(attNo)
+        lbStr(@" of ")
+        lbDec(attOf)
+        lbStr(@": ")
+
+PRI cmdEndEdge() : edge
+' The SCK rising edge, counted from the CS fall, that follows the decoded frame's command frame:
+' the pre-select byte, any poll bytes, and the six command bytes from wireCmdIdx.
+'
+' @returns edge - the edge's index
+
+    edge := (wireCmdIdx + 6) * 8
+
+PRI halfShape() : how | r1Pos, runLen, onesLen, pos
+' The shape a half-rate R1 $00 leaves when the driver quits before the pairing rule has four
+' transitions to read: a run of exactly 16 zero edges where the R1 is due. It counts only where a
+' full-rate answer cannot give it: the run starts off the byte grid (a full-rate R1 starts on it,
+' and an R1 $00 followed by a $00 byte gives 16 zeros on it), the bit before it is a 1, and the run
+' of 1s after it (to the next 0, or to the decode's end, where the driver stopped) is even and not
+' empty, as two-period bits make every run. (A half-rate start token, $FF $FC on the driver's grid,
+' is never clocked on this driver's read path: the driver ends the read at the first non-$FF byte
+' after its R1, which a half-rate R1 $00 always is, so no shape for it is looked for.)
+'
+' @returns how - HOW_R1_RUN, or 0
+' @local r1Pos - the edge of the first 0 after the command frame
+' @local runLen - the length of the zero run from it
+' @local onesLen - the length of the run of 1s after it
+' @local pos - an edge
+
+    how := 0
+    r1Pos := firstZero(RATE_FULL, cmdEndEdge())
+    if r1Pos < 1 OR (r1Pos & 7) == 0
+        return
+    if streamBit(RATE_FULL, r1Pos - 1) <> 1
+        return
+    runLen := 0
+    pos := r1Pos
+    repeat while streamBit(RATE_FULL, pos) == 0
+        runLen++
+        pos++
+    if runLen <> 16
+        return
+    onesLen := 0
+    repeat while streamBit(RATE_FULL, pos) == 1
+        onesLen++
+        pos++
+    if onesLen > 0 AND (onesLen & 1) == 0
+        how := HOW_R1_RUN
+
+PRI readingKind(drvMatch, bTail) : kind | phase
+' What the wire shows of the frame analyzeFrame() read last, from its rate readings, in this
+' order. SCK irregular, or the three MISO sample points disagreeing on pairing: RK_NONE. MISO
+' paired after the command frame: RK_H1 (rkHow HOW_PAIRED). A tail, not paired: RK_NONE (too
+' quiet, or no framing to read). The half-rate R1 shape (halfShape(): a 16-edge zero run off the
+' byte grid where the R1 is due): RK_H1 however few the transitions. A half-rate phase with a
+' start token and at least NEAR_MIN_BYTES data bytes, all equal to the sector, while the full rate
+' shows no whole sector: RK_NEAR. A decode that reached WIRE_MAX without a whole block: RK_NONE,
+' decode capped. Fewer than four transitions after the command frame: RK_NONE, too quiet to show a
+' rate. Then, at the full rate the transitions show: RK_GOOD when the card sent the sector written
+' whole (its CRC matching, or not compared on a card flagged CW_NO_DATA_CRC) and the driver read
+' it, else RK_H2.
+'
+' @param drvMatch - bytes of the driver's buffer equal to the pattern written
+' @param bTail - TRUE when only the frame's newest part is held (no byte grid, no bit reading)
+' @returns kind - RK_*; rkWhy says why for RK_NONE and rkHow how for RK_H1
+' @local phase - the half-rate phase
+
+    kind := RK_NONE
+    rkWhy := 0
+    rkHow := 0
+    rkPhase := -1
+    ifnot sckRegular
+        rkWhy := RW_IRREGULAR
+        return
+    ifnot pairAgree
+        rkWhy := RW_POINTS
+        return
+    if pairPaired
+        rkHow := HOW_PAIRED
+        return RK_H1
+    if bTail
+        rkWhy := (pairTrans < 4) ? RW_QUIET : RW_TAIL
+        return
+    if frShape <> 0
+        rkHow := frShape
+        return RK_H1
+    ifnot frTokPos >= 0 AND frHeld == BUFFER_SIZE AND frMatchExp == BUFFER_SIZE
+        repeat phase from 0 to 1
+            if halfOk[phase] AND halfHeld[phase] >= NEAR_MIN_BYTES AND halfMatch[phase] == halfHeld[phase]
+                rkPhase := phase
+                return RK_NEAR
+    if wireCount >= WIRE_MAX AND NOT (frTokPos >= 0 AND frHeld == BUFFER_SIZE)
+        rkWhy := RW_CAPPED                                      ' the decode stopped at its cap: a short block there is the decode's, not the card's
+        return
+    if pairTrans < 4
+        rkWhy := RW_QUIET
+        return
+    if (frR1Pos < 0) OR (frR1 < 0) OR (frTokPos < 0) OR (frHeld < BUFFER_SIZE) OR (frMatchExp < BUFFER_SIZE) OR (NOT (frCrcOk OR cmpCrcSkip))
+        return RK_H2
+    if drvStatus == sd.SUCCESS AND drvMatch == BUFFER_SIZE
+        return RK_GOOD
+    kind := RK_H2
+
+PRI lbReading(kind, drvMatch, bTail) | point
+' Append what the wire shows of the read, in words, for the kind readingKind() gave (with rkWhy,
+' rkHow and rkPhase).
+'
+' @param kind - RK_*
+' @param drvMatch - bytes of the driver's buffer equal to the pattern written
+' @param bTail - TRUE when only the frame's newest part is held
+' @local point - a MISO sample point
+
+    case kind
+        RK_H1:
+            case rkHow
+                HOW_PAIRED:
+                    lbStr(@"MISO is PAIRED at all three sample points (")
+                    lbDec(pairTrans)
+                    lbStr(@" transitions at S1, all at one edge parity, every inner run even): the card's transmit ran at half rate")
+                other:
+                    lbStr(@"a run of exactly 16 zero edges, off the byte grid, where the R1 is due, then an even run of 1s: a half-rate R1 $00 (")
+                    lbDec(pairTrans)
+                    lbStr(@" transitions, too few for the pairing rule): the card's transmit ran at half rate")
+            if bTail
+                lbStr(@" (in the frame's newest part; its CS fall is not held)")
+        RK_NEAR:
+            lbStr(@"not paired by the rule (")
+            lbDec(pairTrans)
+            lbStr(@" transitions, ")
+            lbDec(pairOddRuns)
+            lbStr(@" inner runs of odd length), but at half rate on the ")
+            lbStr((rkPhase == 0) ? @"even" : @"odd")
+            lbStr(@" edges the frame shows a start token and ")
+            lbDec(halfHeld[rkPhase #> 0])
+            lbStr(@" of ")
+            lbDec(halfHeld[rkPhase #> 0])
+            lbStr(@" data bytes held equal to the pattern written: a near-paired reading")
+        RK_H2:
+            lbStr(@"MISO at the full rate (")
+            lbDec(pairTrans)
+            lbStr(@" transitions after the command frame, not paired), and ")
+            if frR1Pos < 0 OR frR1 < 0
+                lbStr(@"no R1 after the command frame")
+            elseif frTokPos < 0
+                if frR1 <> 0
+                    lbStr(@"R1 $")
+                    lbHex(frR1, 2)
+                    lbStr(@" (")
+                    lbR1Bits(frR1)
+                    lbStr(@") and no start token")
+                elseif frOther >= 0
+                    lbStr(@"no start token after R1 $00: the first 0 after it follows ")
+                    lbDec(frOnes)
+                    lbStr(@" 1 bits, and the 8 bits from it read $")
+                    lbHex(frOther, 2)
+                else
+                    lbStr(@"no start token after R1 $00 in the bits held")
+            elseif frHeld > 0 AND frZero == frHeld
+                lbStr(@"the data after the start token are all $00 (a line held low, or a zero sector with CRC $0000; the capture cannot tell them apart): ")
+                lbDec(frZero)
+                lbStr(@" of ")
+                lbDec(frHeld)
+                lbStr(@" bytes held")
+            elseif frHeld < BUFFER_SIZE
+                lbStr(@"the frame ends ")
+                lbDec(frHeld)
+                lbStr(@" data bytes after the start token")
+            elseif frMatchExp < BUFFER_SIZE
+                lbStr(@"the data differ from the pattern written: ")
+                lbDec(frMatchExp)
+                lbStr(@" of 512 bytes equal")
+            elseifnot (frCrcOk OR cmpCrcSkip)
+                lbStr(@"the wire's CRC is not the CRC-16 of the wire's data")
+            else
+                lbStr(@"the card sent the sector written, whole and with its CRC, and the driver's read returned st=")
+                lbStatus(drvStatus)
+                lbStr(@" with ")
+                lbDec(drvMatch)
+                lbStr(@" of 512 buffer bytes equal to it")
+        RK_GOOD:
+            lbStr(@"MISO at the full rate, and the card sent the sector written, whole and with its CRC, and the driver read it: neither H1 nor H2 (what a control card gives)")
+        other:
+            case rkWhy
+                RW_IRREGULAR:
+                    lbStr(@"SCK irregular, cause not shown (spacings off the period ")
+                    lbDec(sckOdd)
+                    lbStr(@", bursts not in eights ")
+                    lbDec(sckRagged)
+                    lbStr(@", narrow pulses ")
+                    lbDec(sckNarrow)
+                    lbStr(@"), which neither H1 nor H2 covers")
+                RW_POINTS:
+                    lbStr(@"the three MISO sample points disagree on pairing (")
+                    repeat point from 0 to 2
+                        lbPoint(point)
+                        lbStr(pairPt[point] ? @" paired, " : @" not paired, ")
+                        lbDec(pairTransPt[point])
+                        lbStr((point < 2) ? @" transitions; " : @" transitions)")
+                    lbStr(@", so the rate is not read")
+                RW_QUIET:
+                    lbStr(@"too quiet to show a rate: ")
+                    lbDec(pairTrans)
+                    lbStr(@" MISO transitions after the command frame, fewer than four")
+                    if bTail
+                        lbStr(@" (MISO 0 bits ")
+                        lbDec(pairZeros)
+                        lbStr(@", in the frame's newest part; its CS fall is not held)")
+                    else
+                        lbStr(@"; at the full rate the frame shows ")
+                        if frR1Pos < 0 OR frR1 < 0
+                            lbStr(@"no R1")
+                        else
+                            lbStr(@"R1 $")
+                            lbHex(frR1, 2)
+                            lbStr((frTokPos < 0) ? @" and no start token" : @" and a start token")
+                        lbStr(@", which a half-rate card can give too")
+                RW_CAPPED:
+                    lbStr(@"decode capped: the frame reached the decode's WIRE_MAX of ")
+                    lbDec(WIRE_MAX)
+                    lbStr(@" bytes before a whole block (")
+                    lbDec(frHeld)
+                    lbStr(@" data bytes held at the full rate), so what follows the cap is not read")
+                other:
+                    lbStr(@"the frame's newest part is not paired (")
+                    lbDec(pairTrans)
+                    lbStr(@" transitions, ")
+                    lbDec(pairZeros)
+                    lbStr(@" 0 bits) and has no byte grid (its CS fall is not held), so neither H1 nor H2 can be read")
+
+PRI judgeReadback(bPremise, drvMatch) | kind, bRetried, bOk, phase
+' Keep the arm's verdict: one short line, then detail lines, so that no line is cut.
+' RESEND_READBACK's line: `H1: ...`, `H2: ...`, `NEAR-PAIRED: ...`, `NEITHER: ...` (the full rate,
+' and the read correct), `NOT EXERCISED: ...` or `BROKEN: ...`. A forced write that did not take
+' the path under study makes the line NOT EXERCISED whatever the wire shows. A read the driver
+' retried is never read as H2 or NEITHER: those name the call, and the wire holds one judged
+' attempt. RESEND_REINIT's line always says whether the read after the re-initialisation
+' SUCCEEDED (SUCCESS and all 512 bytes equal to the pattern written) or FAILED, with the status and
+' the bytes. The detail lines: the read's wire (the reading, or why there is none), the half-rate
+' readings when H1 or a near-paired reading stands, the attempts when the driver retried, and the
+' driver's outcome.
+'
+' @param bPremise - TRUE when the forced write took the path under study
+' @param drvMatch - bytes of the driver's buffer equal to the pattern written
+' @local kind - what the wire shows (RK_*)
+' @local bRetried - TRUE when the call made more than one attempt
+' @local bOk - TRUE when the read returned SUCCESS with all 512 bytes equal to the pattern written
+' @local phase - the half-rate phase
+
+    kind := RK_NONE
+    if armWireWhy == 0
+        kind := readingKind(drvMatch, wireTail)
+    bRetried := attCount > 1
+    bOk := (drvStatus == sd.SUCCESS) AND (drvMatch == BUFFER_SIZE)
+    lbReset()
+    lbStr(@cArmVerdictName)
+#ifdef RESEND_REINIT
+    lbStr(bOk ? @"SUCCEEDED: " : @"FAILED: ")
+    lbStr(@"the read after the re-initialisation returned st=")
+    lbStatus(drvStatus)
+    lbStr(@", ")
+    lbDec(drvMatch)
+    lbStr(@" of 512 bytes equal to the pattern written")
+    ifnot bPremise
+        lbStr(@"; NOT EXERCISED as a test of the path under study: the forced write did not take it")
+#else
+    if armWireWhy <> 0
+        lbStr((instrOutcome == INSTR_BROKEN) ? @"BROKEN: " : @"NOT EXERCISED: ")
+        lbStr(armWireWhy)
+    elseifnot bPremise
+        lbStr(@cArmNoPremise)
+    elseif bRetried AND (kind == RK_H2 OR kind == RK_GOOD)
+        lbStr(@"NOT EXERCISED: the driver retried the read, so H2 and NEITHER, which name the call, are not read from one attempt")
+    else
+        case kind
+            RK_H1: lbStr(@"H1: the card's transmit ran at half rate")
+            RK_NEAR: lbStr(@"NEAR-PAIRED: a half-rate reading of the sector, not paired by the rule")
+            RK_H2: lbStr(@"H2: MISO at the full rate, and the read failed for another reason")
+            RK_GOOD: lbStr(@"NEITHER: the read was correct, at the full rate")
+            other: lbStr(@"NOT EXERCISED: the wire does not show the rate")
+        if attOfJudged() > 0
+            lbStr(@", in attempt ")
+            lbDec(attCount)
+            lbStr(@" of ")
+            lbDec(attCount)
+            lbStr(@" (the newest)")
+#endif
+    armKeep()
+
+    armDetail()
+    lbStr(@"the read's wire: ")
+    if armWireWhy <> 0
+        lbStr(@"not read: ")
+        lbStr(armWireWhy)
+    else
+        lbReading(kind, drvMatch, wireTail)
+    armKeep()
+    if armWireWhy == 0 AND NOT wireTail AND (kind == RK_H1 OR kind == RK_NEAR)
+        repeat phase from 0 to 1
+            if halfOk[phase]
+                armDetail()
+                lbStr(@"at half rate on the ")
+                lbStr((phase == 0) ? @"even" : @"odd")
+                lbStr(@" edges: R1 $")
+                lbHex(halfR1[phase], 2)
+                lbStr(@", a start token, and ")
+                lbDec(halfMatch[phase])
+                lbStr(@" of ")
+                lbDec(halfHeld[phase])
+                lbStr(@" data bytes held equal to the pattern written")
+                armKeep()
+    if bRetried
+        armDetail()
+        lbStr(@"the driver retried the read: ")
+        lbDec(attCount)
+        lbStr(@" attempts (CMD17 frames held in a row ")
+        lbDec(attFrames)
+        lbStr(@", read retries ")
+        lbDec(attRetries)
+        lbStr(@"); the wire reading is of attempt ")
+        lbDec(attCount)
+        lbStr(@" of ")
+        lbDec(attCount)
+        lbStr(@", the newest; attempts ")
+        lbDec(attCount - attFrames + 1)
+        lbStr(@" to ")
+        lbDec(attCount)
+        lbStr(@" are held and read above, oldest first; ")
+        lbDec(attCount - attFrames)
+        lbStr(@" older ones are not held")
+        armKeep()
+    armDetail()
+    lbStr(@"the driver: the read returned st=")
+    lbStatus(drvStatus)
+    lbStr(@", ")
+    lbDec(drvMatch)
+    lbStr(@" of 512 buffer bytes equal to the pattern written")
+    armKeep()
+
+PRI attOfJudged() : count
+' How many attempts the judged read made, when it made more than one; 0 otherwise.
+'
+' @returns count - the attempts, or 0
+
+    count := (attCount > 1) ? attCount : 0
+
+PRI misoBit(edge) : bitVal
+' One MISO bit of the decoded frame at S1: the bit formed at its edge'th SCK rising edge from the
+' CS fall (edge 0 is the first bit of the pre-select byte).
+'
+' @param edge - the rising edge's index, below wireCount * 8
+' @returns bitVal - 0 or 1
+
+    bitVal := (BYTE[@wireMiso][edge >> 3] >> (7 - (edge & 7))) & 1
+
+PRI misoBitAt(point, edge) : bitVal
+' One MISO bit of the decoded frame at a sample point, at its edge'th SCK rising edge.
+'
+' @param point - 0 = S1-1, 1 = S1, 2 = S1+1
+' @param edge - the rising edge's index, below wireCount * 8
+' @returns bitVal - 0 or 1
+
+    bitVal := (BYTE[misoArr(point)][edge >> 3] >> (7 - (edge & 7))) & 1
+
+PRI streamEdge(phase, pos) : edge
+' The SCK rising edge a MISO stream's bit is read at.
+'
+' @param phase - RATE_FULL, or 0 or 1 for the half-rate stream on the even or the odd edges
+' @param pos - the bit's position in that stream
+' @returns edge - the rising edge's index from the CS fall
+
+    if phase < 0
+        edge := pos
+    else
+        edge := 2 * pos + phase
+
+PRI streamBit(phase, pos) : bitVal | edge
+' One bit of the decoded frame's MISO stream at S1, at the full rate or at half the rate.
+'
+' @param phase - RATE_FULL, or 0 or 1 for the half-rate stream on the even or the odd edges
+' @param pos - the bit's position in that stream
+' @returns bitVal - 0 or 1, or -1 past the bits the decode formed
+' @local edge - the rising edge the bit is read at
+
+    edge := streamEdge(phase, pos)
+    if pos < 0 OR edge >= wireCount * 8
+        return -1
+    bitVal := misoBit(edge)
+
+PRI streamBits(phase, pos, count) : value | idx, bitVal
+' count bits of a MISO stream from pos, the first in the most significant place.
+'
+' @param phase - RATE_FULL, or 0 or 1
+' @param pos - the first bit's position
+' @param count - bits, 1..16
+' @returns value - the bits, or -1 when any of them is past the bits the decode formed
+' @local idx - the bit
+' @local bitVal - its value
+
+    value := 0
+    repeat idx from 0 to count - 1
+        bitVal := streamBit(phase, pos + idx)
+        if bitVal < 0
+            return -1
+        value := (value << 1) | bitVal
+
+PRI firstZero(phase, pos) : found | bitVal
+' The position of the first 0 bit at or after pos in a MISO stream.
+'
+' @param phase - RATE_FULL, or 0 or 1
+' @param pos - the first position looked at
+' @returns found - the position, or -1 when the bits held end first
+' @local bitVal - a bit
+
+    found := -1
+    repeat
+        bitVal := streamBit(phase, pos)
+        if bitVal < 0
+            return
+        if bitVal == 0
+            return pos
+        pos++
+
+PRI parseStream(phase, pExpect) : bOk | kStart, zeroAt, idx, value
+' Read one MISO stream of the decoded CMD17 frame bit by bit, off the byte grid: the R1 is the 8
+' bits from the first 0 after the command frame; the start token is a 0 that follows at least
+' seven 1 bits after the R1; the data are the 4096 bits after it and the CRC the 16 after them.
+' The data bytes are compared with the expected content and with the driver's buffer, and their
+' CRC-16 computed. Sets the pr* fields.
+'
+' @param phase - RATE_FULL, or 0 or 1 for the half-rate stream on the even or the odd edges
+' @param pExpect - the sector's expected content, 512 bytes
+' @returns bOk - TRUE when a start token was found
+' @local kStart - the stream position of the command frame's end
+' @local zeroAt - the first 0 after the R1
+' @local idx - data byte index
+' @local value - a data byte
+
+    prR1Pos := -1
+    prR1 := -1
+    prOnes := 0
+    prTokPos := -1
+    prOther := -1
+    prDataPos := -1
+    prHeld := 0
+    prMatchExp := 0
+    prMatchDrv := 0
+    prZero := 0
+    prCrcWire := -1
+    prCrcCalc := -1
+    bOk := false
+    if phase < 0
+        kStart := cmdEndEdge()
+    else
+        kStart := (cmdEndEdge() - phase + 1) >> 1
+    prR1Pos := firstZero(phase, kStart)
+    if prR1Pos < 0
+        return
+    prR1 := streamBits(phase, prR1Pos, 8)
+    if prR1 < 0
+        return
+    zeroAt := firstZero(phase, prR1Pos + 8)
+    if zeroAt < 0
+        return
+    prOnes := zeroAt - (prR1Pos + 8)
+    if prOnes < 7
+        prOther := streamBits(phase, zeroAt, 8)
+        return
+    prTokPos := zeroAt - 7
+    prDataPos := zeroAt + 1
+    bOk := true
+    repeat idx from 0 to BUFFER_SIZE - 1
+        value := streamBits(phase, prDataPos + idx * 8, 8)
+        if value < 0
+            quit
+        BYTE[@parseBuf][idx] := value
+        prHeld++
+        if value == BYTE[pExpect][idx]
+            prMatchExp++
+        if value == BYTE[@readBuffer][idx]
+            prMatchDrv++
+        if value == 0
+            prZero++
+    if prHeld == BUFFER_SIZE
+        prCrcWire := streamBits(phase, prDataPos + BUFFER_SIZE * 8, 16)
+        prCrcCalc := crc16(@parseBuf, BUFFER_SIZE)
+
+PRI lbGrid(edge)
+' Append where a bit sits against the byte grid counted from the CS fall.
+'
+' @param edge - the bit's rising edge
+
+    if (edge & 7) == 0
+        lbStr(@" (on the byte grid)")
+    else
+        lbStr(@" (")
+        lbDec(edge & 7)
+        lbStr(@" bits off the byte grid)")
+
+PRI lbBin(value, nBits) | idx
+' Append the low nBits of a value in binary, most significant first, after a `%`.
+'
+' @param value - the value
+' @param nBits - bits to append, 0..32
+' @local idx - the bit
+
+    lbChar("%")
+    if nBits < 1
+        return
+    repeat idx from nBits - 1 to 0
+        lbChar("0" + ((value >> idx) & 1))
+
+PRI printParse(pLabel, phase, pExpName) | edge
+' Print one bit-by-bit reading of the frame (the pr* fields): the R1 and where it sits, the start
+' token and where it sits, the data bytes held and how many equal the expected content and the
+' driver's buffer, and the CRC.
+'
+' @param pLabel - the reading's label, as a zero-terminated string
+' @param phase - the stream read: RATE_FULL, or 0 or 1
+' @param pExpName - what the expected content is, as a zero-terminated string
+' @local edge - a bit's rising edge
+
+    lbAtt()
+    lbStr(pLabel)
+    lbStr(@": ")
+    if prR1Pos < 0
+        lbStr(@"no 0 bit after the command frame, so no R1")
+        lbFlush()
+        return
+    lbStr(@"R1 ")
+    if prR1 < 0
+        lbStr(@"cut short")
+    else
+        lbChar("$")
+        lbHex(prR1, 2)
+        if prR1 <> 0
+            lbStr(@" (")
+            lbR1Bits(prR1)
+            lbChar(")")
+    edge := streamEdge(phase, prR1Pos)
+    lbStr(@" at edge ")
+    lbDec(edge)
+    lbGrid(edge)
+    if prTokPos < 0
+        lbStr(@"; no start token")
+        if prOther >= 0
+            lbStr(@": the first 0 after the R1 follows ")
+            lbDec(prOnes)
+            lbStr(@" 1 bits, and the 8 bits from it read $")
+            lbHex(prOther, 2)
+        lbFlush()
+        return
+    edge := streamEdge(phase, prTokPos)
+    lbStr(@"; start token $FE at edge ")
+    lbDec(edge)
+    lbGrid(edge)
+    lbStr(@"; data bytes held ")
+    lbDec(prHeld)
+    lbStr(@", equal to ")
+    lbStr(pExpName)
+    lbChar(" ")
+    lbDec(prMatchExp)
+    lbStr(@", to the driver's buffer ")
+    lbDec(prMatchDrv)
+    lbStr(@", $00 bytes ")
+    lbDec(prZero)
+    lbStr(@"; crc ")
+    if prCrcWire < 0
+        lbStr(@"not held")
+    else
+        lbChar("$")
+        lbHex(prCrcWire, 4)
+        lbStr(@", of the data $")
+        lbHex(prCrcCalc, 4)
+        if prCrcWire == prCrcCalc
+            lbStr(@" ok")
+        else
+            lbStr(@" DIFFERS")
+    lbFlush()
+
+PRI misoPairing3(firstEdge) | point
+' wire_rate.py's MISO pairing reading at all three sample points: S1-1 and S1+1 first, kept in
+' pairPt and pairTransPt, then S1, whose readings stay in the pair* fields. pairAgree is TRUE when
+' the three agree on PAIRED.
+'
+' @param firstEdge - the first edge read (cmdEndEdge() for a frame, 0 for a tail with no byte grid)
+' @local point - the sample point
+
+    repeat point from 0 to 2
+        if point <> 1
+            misoPairingAt(point, firstEdge)
+            pairPt[point] := pairPaired
+            pairTransPt[point] := pairTrans
+    misoPairingAt(1, firstEdge)
+    pairPt[1] := pairPaired
+    pairTransPt[1] := pairTrans
+    pairAgree := (pairPt[0] == pairPt[1]) AND (pairPt[1] == pairPt[2])
+
+PRI misoPairingAt(point, firstEdge) | lastEdge, edge, bitVal, prevBit, runLen, bFirstRun
+' wire_rate.py's MISO reading of the decoded frame at one sample point, one bit per SCK rising edge
+' from firstEdge on: the transitions from one edge to the next and the parity of the edge each
+' lands on, the lengths of the runs between the first and the last transition, and the 0 bits.
+' PAIRED is at least four transitions, all at one parity, and every inner run even: the card
+' changed its output once per two SCK periods. A frame is read from the end of its command frame,
+' so a stray bit in the pre-select byte cannot decide the card's rate. Sets the pair* fields.
+'
+' @param point - 0 = S1-1, 1 = S1, 2 = S1+1
+' @param firstEdge - the first edge read (cmdEndEdge() for a frame, 0 for a tail with no byte grid)
+' @local lastEdge - the last edge read
+' @local edge - the edge
+' @local bitVal - its bit
+' @local prevBit - the bit before it
+' @local runLen - the length of the run being counted
+' @local bFirstRun - TRUE until the first transition: the first run is not an inner run
+
+    pairTrans := 0
+    pairEven := 0
+    pairOdd := 0
+    pairOddRuns := 0
+    pairZeros := 0
+    pairPaired := false
+    lastEdge := wireCount * 8 - 1
+    if lastEdge <= firstEdge
+        return
+    prevBit := misoBitAt(point, firstEdge)
+    if prevBit == 0
+        pairZeros++
+    runLen := 1
+    bFirstRun := true
+    repeat edge from firstEdge + 1 to lastEdge
+        bitVal := misoBitAt(point, edge)
+        if bitVal == 0
+            pairZeros++
+        if bitVal == prevBit
+            runLen++
+        else
+            pairTrans++
+            if edge & 1
+                pairOdd++
+            else
+                pairEven++
+            if (NOT bFirstRun) AND ((runLen & 1) <> 0)
+                pairOddRuns++
+            bFirstRun := false
+            runLen := 1
+            prevBit := bitVal
+    pairPaired := (pairTrans >= 4) AND ((pairEven == 0) OR (pairOdd == 0)) AND (pairOddRuns == 0)
+
+PRI printPairing(firstEdge) | point
+' Print misoPairing3()'s reading: S1 in full, then whether S1-1 and S1+1 read paired, with their
+' transitions, and whether the three agree.
+'
+' @param firstEdge - the first edge it read
+' @local point - a sample point
+
+    lbAtt()
+    lbStr(@"MISO pairing at S1-1 / S1+1: ")
+    repeat point from 0 to 2
+        if point <> 1
+            lbStr(pairPt[point] ? @"PAIRED" : @"not paired")
+            lbStr(@" (")
+            lbDec(pairTransPt[point])
+            lbStr((point == 0) ? @" transitions) / " : @" transitions)")
+    lbStr(@"; the three sample points agree: ")
+    lbYesNo(pairAgree)
+    lbFlush()
+    lbAtt()
+    lbStr(@"MISO@S1 rate (wire_rate.py's rule) over the ")
+    lbDec((wireCount * 8 - firstEdge) #> 0)
+    lbStr(@" bits from edge ")
+    lbDec(firstEdge)
+    lbStr(@": transitions ")
+    lbDec(pairTrans)
+    lbStr(@" (at even edges ")
+    lbDec(pairEven)
+    lbStr(@", at odd edges ")
+    lbDec(pairOdd)
+    lbStr(@"), inner runs of odd length ")
+    lbDec(pairOddRuns)
+    lbStr(@", 0 bits ")
+    lbDec(pairZeros)
+    lbStr(@": ")
+    if pairPaired
+        lbStr(@"PAIRED: the card changed its output once per two SCK periods")
+    elseif pairTrans < 4
+        lbStr(@"too few transitions to judge the rate")
+    else
+        lbStr(@"the full rate")
+    lbFlush()
+
+PRI closeBurst(burstLen)
+' Count one burst of SCK rising edges for sckMeasure().
+'
+' @param burstLen - its edges
+
+    if burstLen < 1
+        return
+    sckBursts++
+    if sckCutFirst AND sckBursts == 1                           ' the ring cut this burst: its count is not the burst's
+        return
+    if burstLen & 7
+        sckRagged++
+        if sckRaggedLen == 0
+            sckRaggedLen := burstLen
+
+PRI sckMeasure(firstIdx, lastIdx, bCutFirst) | idx, level, prevLevel, lastRise, delta, best, runLen, bFirstRun, burstLen, sckMask
+' wire_rate.py's SCK reading of held samples firstIdx..lastIdx (a CS-low span): the rising edges,
+' the commonest spacing between them (the bit period), the spacings more than one sample off it
+' that are not gaps (a gap is above twice the period), the bursts between gaps and those whose
+' edge count is not a multiple of 8, and the pulses one sample wide or less. Sets the sck* fields.
+' With bCutFirst (a tail whose CS fall the ring did not hold) the first burst is counted but not
+' judged for its edge count, since the ring cut it.
+'
+' @param firstIdx - the first held sample
+' @param lastIdx - the last held sample
+' @param bCutFirst - TRUE when the span's first burst was cut by the ring
+' @local idx - held sample index
+' @local level - SCK at it
+' @local prevLevel - SCK at the sample before
+' @local lastRise - the last rising edge's sample, -1 before the first
+' @local delta - a spacing between rising edges
+' @local best - the commonest spacing's count
+' @local runLen - the length of the SCK level run being counted
+' @local bFirstRun - TRUE until SCK first changes: the first run is cut by the span's start
+' @local burstLen - edges in the burst being counted
+' @local sckMask - the SCK bit in a sample
+
+    longfill(@sckHist, 0, SCK_HIST)
+    sckCutFirst := bCutFirst
+    sckEdges := 0
+    sckMode := 0
+    sckOdd := 0
+    sckBursts := 0
+    sckRagged := 0
+    sckRaggedLen := 0
+    sckNarrow := 0
+    sckRegular := false
+    firstIdx #>= 0
+    lastIdx <#= ringHold - 1
+    if lastIdx <= firstIdx
+        return
+    sckMask := 1 << mon.CH_SCK
+    prevLevel := sampleAt(firstIdx) & sckMask
+    lastRise := -1
+    repeat idx from firstIdx + 1 to lastIdx
+        level := sampleAt(idx) & sckMask
+        if level <> 0 AND prevLevel == 0
+            if lastRise >= 0
+                delta := idx - lastRise
+                if delta < SCK_HIST
+                    sckHist[delta]++
+            lastRise := idx
+        prevLevel := level
+    best := 0
+    repeat idx from 1 to SCK_HIST - 1
+        if sckHist[idx] > best
+            best := sckHist[idx]
+            sckMode := idx
+    prevLevel := sampleAt(firstIdx) & sckMask
+    lastRise := -1
+    runLen := 1
+    bFirstRun := true
+    burstLen := 0
+    repeat idx from firstIdx + 1 to lastIdx
+        level := sampleAt(idx) & sckMask
+        if level == prevLevel
+            runLen++
+        else
+            if (NOT bFirstRun) AND (runLen <= 1)
+                sckNarrow++
+            bFirstRun := false
+            runLen := 1
+            if level <> 0
+                sckEdges++
+                if lastRise >= 0 AND sckMode > 0
+                    delta := idx - lastRise
+                    if delta > 2 * sckMode
+                        closeBurst(burstLen)
+                        burstLen := 0
+                    elseif ABS(delta - sckMode) > 1
+                        sckOdd++
+                burstLen++
+                lastRise := idx
+            prevLevel := level
+    closeBurst(burstLen)
+    sckRegular := (sckEdges > 0) AND (sckNarrow == 0) AND (sckOdd == 0) AND (sckRagged == 0)
+
+PRI printSck(pLabel)
+' Print sckMeasure()'s reading.
+'
+' @param pLabel - what the span is, as a zero-terminated string
+
+    lbAtt()
+    lbStr(pLabel)
+    lbStr(@" SCK (wire_rate.py's rule): rising edges ")
+    lbDec(sckEdges)
+    lbStr(@", bit period ")
+    lbDec(sckMode)
+    lbStr(@" samples, bursts ")
+    lbDec(sckBursts)
+    lbStr(@" (not in eights ")
+    lbDec(sckRagged)
+    if sckRagged > 0
+        lbStr(@", the first of ")
+        lbDec(sckRaggedLen)
+        lbStr(@" edges")
+    lbStr(@"), spacings off the period ")
+    lbDec(sckOdd)
+    lbStr(@", narrow pulses ")
+    lbDec(sckNarrow)
+    if sckCutFirst
+        lbStr(@", the first burst cut by the ring and not judged")
+    lbStr(@": ")
+    if sckRegular
+        lbStr(@"regular")
+    else
+        lbStr(@"irregular, cause not shown")
+    lbFlush()
+
+PRI csRiseAfter(j0) : riseAt | idx
+' The held sample where CS next rises after a CS fall.
+'
+' @param j0 - held sample index of the CS fall
+' @returns riseAt - the first later held sample with CS high, -1 if none is held
+' @local idx - held sample index
+
+    riseAt := -1
+    if j0 >= ringHold - 1
+        return
+    repeat idx from j0 + 1 to ringHold - 1
+        if (sampleAt(idx) & (1 << mon.CH_CS)) <> 0
+            return idx
+
+PRI printFrameLine(pLabel, j0, sel)
+' Print a decoded CMD17 frame's place and size: its CS fall, the MOSI stream that held the command
+' byte, its SCK rising edges (and their count modulo 8), the bytes formed and whether it ended at a
+' CS rise.
+'
+' @param pLabel - which frame, as a zero-terminated string
+' @param j0 - held sample index of its CS fall
+' @param sel - the MOSI stream that held its command byte
+
+    lbAtt()
+    lbStr(pLabel)
+    lbStr(@" CMD17 frame: fall@=")
+    lbDec(j0)
+    lbStr(@" cmd17 in MOSI@S1")
+    if sel == 0
+        lbStr(@"-1")
+    elseif sel == 2
+        lbStr(@"+1")
+    lbStr(@" at byte ")
+    lbDec(wireCmdIdx)
+    lbStr(@" (")
+    lbDec(wireCmdIdx - 1)
+    lbStr(@" poll bytes after the pre-select byte; the command frame ends at edge ")
+    lbDec(cmdEndEdge())
+    lbChar(")")
+    lbStr(@" SCK rising edges=")
+    lbDec(wireEdges)
+    lbStr(@" (modulo 8: ")
+    lbDec(wireEdges & 7)
+    lbStr(@") bytes=")
+    lbDec(wireCount)
+    lbStr(@" ends at a CS rise: ")
+    lbYesNo(wireCsRise)
+    lbFlush()
+
+PRI proofRateHolds(j0, sel) : bOk
+' A proof's check of the readings a wire arm's verdict rests on. The proof's CMD17 frame (left
+' decoded by dryProof(), its gates passed) is a known full-rate read of a sector the driver read
+' with its CRC compared, so analyzeFrame() must read it as such: SCK regular, the three MISO
+' sample points agreeing and not paired, no half-rate shape, and at the full rate a start token
+' and 512 data bytes equal to the buffer read, with their CRC (not compared on a card flagged
+' CW_NO_DATA_CRC, whose CRC is not the data's).
+'
+' @param j0 - held sample index of the proof frame's CS fall
+' @param sel - the MOSI stream that held its command byte (selectFrame())
+' @returns bOk - TRUE when every reading held
+
+    attOf := 0
+    analyzeFrame(j0, sel, false, scratchBootLba, @readBuffer, @"the buffer read")
+    bOk := sckRegular AND pairAgree AND NOT pairPaired AND frShape == 0 AND frTokPos >= 0 AND frHeld == BUFFER_SIZE AND frMatchExp == BUFFER_SIZE AND (frCrcOk OR cmpCrcSkip)
+    lbReset()
+    lbTag(@cTagDry)
+    lbStr(@"the arm's rate readings of this full-rate frame: SCK regular ")
+    lbYesNo(sckRegular)
+    lbStr(@", not paired at all three points ")
+    lbYesNo(pairAgree AND NOT pairPaired)
+    lbStr(@", no half-rate shape ")
+    lbYesNo(frShape == 0)
+    lbStr(@", start token and 512 data bytes equal to the buffer ")
+    lbYesNo(frTokPos >= 0 AND frHeld == BUFFER_SIZE AND frMatchExp == BUFFER_SIZE)
+    lbStr(@", CRC ")
+    if cmpCrcSkip
+        lbStr(@"not compared")
+    else
+        lbYesNo(frCrcOk)
+    lbStr(@": ")
+    lbStr(bOk ? @"they hold" : @"they DO NOT hold")
+    lbFlush()
+
+PRI rateSelfTest() : bOk | j0, sel, kind, bHalfOk, bFullOk, bLongOk, bBusyOk, bNegOk, phase, bHalfData, shape
+' The rate readings' self-test, run before anything is armed or written. CMD17 frames are built
+' sample by sample in the recorder's ring (free while no recorder runs), with SCK of SYNTH_PERIOD
+' samples, MISO changing in its low phase and a sector of a non-uniform pattern, and each goes
+' through decodeFrom(), frameSel() and, but the busy run, analyzeFrame() and readingKind(), the
+' code the arm judges with:
+'   - a frame whose response bits each last two SCK periods (a half-rate card): it must read
+'     PAIRED at all three sample points and RK_H1, with a half-rate phase whose data bytes all
+'     equal the sector
+'   - full-rate frames with SYNTH_POLLS and SYNTH_LONG_POLLS busy-shaped poll bytes before the
+'     command: each must have its command found after its poll bytes, read not paired, and read
+'     RK_GOOD with all 512 bytes and the CRC
+'   - a frame whose poll run, SYNTH_BUSY_POLLS bytes, is longer than the decode: frameSel() must
+'     find no command and report the busy run
+'   - two full-rate frames shaped like the half-rate R1 shape's look-alikes, an R1 $00 then a $00
+'     byte (16 zeros on the byte grid), and 16 zeros off the grid followed by an odd run of 1s and
+'     a start token: neither may read the shape or RK_H1
+'
+' @returns bOk - TRUE when every case held
+' @local j0 - the synthetic frame's CS fall
+' @local sel - the MOSI stream that held its command byte
+' @local kind - readingKind()'s answer
+' @local bHalfOk - TRUE when the half-rate frame read as it must
+' @local bFullOk - TRUE when the full-rate frame with SYNTH_POLLS did
+' @local bLongOk - TRUE when the one with SYNTH_LONG_POLLS did
+' @local bBusyOk - TRUE when the busy run did
+' @local bNegOk - TRUE while the look-alikes read neither the shape nor RK_H1
+' @local phase - a half-rate phase
+' @local bHalfData - TRUE when a half-rate phase's data bytes held all equal the sector
+' @local shape - a look-alike's response shape
+
+    repeat j0 from 0 to BUFFER_SIZE - 1
+        BYTE[@rawWin][j0] := ((j0 * 167 + 29) & $FF) | $11
+    synthCrc := crc16(@rawWin, BUFFER_SIZE)
+    attOf := 0
+    drvStatus := sd.SUCCESS                                     ' readingKind()'s RK_GOOD needs a read the driver reports whole
+
+    j0 := synthFrame(true, 0, SHAPE_STD)
+    decodeFrom(j0)
+    sel := frameSel(CMD17_FRAME_BYTE)
+    analyzeFrame(j0, sel, false, 0, @rawWin, @"the synthetic sector")
+    kind := readingKind(BUFFER_SIZE, false)
+    bHalfData := false
+    repeat phase from 0 to 1
+        if halfOk[phase] AND halfHeld[phase] > 0 AND halfMatch[phase] == halfHeld[phase]
+            bHalfData := true
+    bHalfOk := sel >= 0 AND sckRegular AND pairAgree AND pairPaired AND kind == RK_H1 AND bHalfData
+
+    bFullOk := synthFullOk(SYNTH_POLLS)
+    bLongOk := synthFullOk(SYNTH_LONG_POLLS)
+
+    j0 := synthFrame(false, SYNTH_BUSY_POLLS, SHAPE_STD)
+    decodeFrom(j0)
+    sel := frameSel(CMD17_FRAME_BYTE)
+    bBusyOk := sel < 0 AND frameBusyRun AND wireCount >= WIRE_MAX
+
+    bNegOk := true
+    repeat shape from SHAPE_R1_ZERO to SHAPE_ODD_ONES
+        j0 := synthFrame(false, 0, shape)
+        decodeFrom(j0)
+        sel := frameSel(CMD17_FRAME_BYTE)
+        analyzeFrame(j0, sel, false, 0, @rawWin, @"the synthetic sector")
+        kind := readingKind(BUFFER_SIZE, false)
+        if sel < 0 OR frShape <> 0 OR kind == RK_H1
+            bNegOk := false
+
+    ringHold := 0                                               ' the synthetic samples are not a capture
+    bOk := bHalfOk AND bFullOk AND bLongOk AND bBusyOk AND bNegOk
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@"self-test of the rate readings, before anything is armed: a half-rate frame reads PAIRED and H1: ")
+    lbYesNo(bHalfOk)
+    lbStr(@"; full-rate frames with ")
+    lbDec(SYNTH_POLLS)
+    lbStr(@" and ")
+    lbDec(SYNTH_LONG_POLLS)
+    lbStr(@" poll bytes read their command after them, not paired, whole: ")
+    lbYesNo(bFullOk AND bLongOk)
+    lbStr(@"; a poll run of ")
+    lbDec(SYNTH_BUSY_POLLS)
+    lbStr(@" bytes reads as a busy run, no command: ")
+    lbYesNo(bBusyOk)
+    lbStr(@"; full-rate look-alikes of the half-rate R1 shape do not read H1: ")
+    lbYesNo(bNegOk)
+    lbFlush()
+
+PRI synthFullOk(nPolls) : bOk | j0, sel, kind
+' One full-rate case of rateSelfTest(): a frame with nPolls poll bytes before its command must have
+' its command found at byte nPolls + 1, read not paired at three agreeing points with SCK regular,
+' and read RK_GOOD with all 512 bytes and the CRC.
+'
+' @param nPolls - poll bytes between the pre-select byte and the command
+' @returns bOk - TRUE when it did
+' @local j0 - the frame's CS fall
+' @local sel - the MOSI stream that held its command byte
+' @local kind - readingKind()'s answer
+
+    j0 := synthFrame(false, nPolls, SHAPE_STD)
+    decodeFrom(j0)
+    sel := frameSel(CMD17_FRAME_BYTE)
+    analyzeFrame(j0, sel, false, 0, @rawWin, @"the synthetic sector")
+    kind := readingKind(BUFFER_SIZE, false)
+    bOk := sel >= 0 AND wireCmdIdx == 1 + nPolls AND sckRegular AND pairAgree AND NOT pairPaired AND kind == RK_GOOD AND frMatchExp == BUFFER_SIZE AND frCrcOk
+
+PRI synthFrame(bHalf, nPolls, shape) : j0 | idx, value, preLen
+' Build one synthetic CMD17 frame in the recorder's ring from its first byte, and point the held
+' window at it (ringBase, ringHold), for rateSelfTest(). CS high for four samples; CS low: the
+' pre-select byte and nPolls poll bytes (MOSI $FF; MISO $00 for each but the last, which reads
+' $FF, as a busy that ends), CMD17 for sector 0 with its CRC-7, then the response on MISO with MOSI
+' $FF: the shape's bytes up to and including the start token (synthPre), the 512 bytes of rawWin
+' and their CRC-16; CS high for four samples.
+'
+' @param bHalf - TRUE to hold each response bit for two SCK periods
+' @param nPolls - poll bytes between the pre-select byte and the command
+' @param shape - SHAPE_*: the response's bytes before the data
+' @returns j0 - the frame's CS fall
+' @local idx - a byte of the frame
+' @local value - the response byte
+' @local preLen - the shape's bytes before the data
+
+    synthLen := 0
+    synthLevel := 1
+    repeat 4
+        synthPut((1 << mon.CH_CS) | (1 << mon.CH_MISO) | (1 << mon.CH_MOSI))
+    j0 := synthLen
+    repeat idx from 0 to nPolls
+        synthByte($FF, (idx < nPolls) ? $00 : $FF, false)
+    synthByte(CMD17_FRAME_BYTE, $FF, false)
+    repeat 4
+        synthByte($00, $FF, false)
+    synthByte(crc7Byte(CMD17_FRAME_BYTE, 0), $FF, false)
+    preLen := BYTE[@synthPreLen][shape]
+    repeat idx from 0 to preLen + BUFFER_SIZE + 1
+        if idx < preLen
+            value := BYTE[@synthPre][shape * SYNTH_PRE_BYTES + idx]
+        elseif idx < preLen + BUFFER_SIZE
+            value := BYTE[@rawWin][idx - preLen]
+        elseif idx == preLen + BUFFER_SIZE
+            value := synthCrc >> 8
+        else
+            value := synthCrc & $FF
+        synthByte($FF, value, bHalf)
+    repeat 4
+        synthPut((1 << mon.CH_CS) | (synthLevel << mon.CH_MISO) | (1 << mon.CH_MOSI))
+    ringBase := mon.REC_RING_BYTES                              ' held sample k is ring byte k
+    ringHold := synthLen
+
+PRI synthByte(mosiVal, misoVal, bHalf) | bitIdx, reps
+' Add one byte to the synthetic frame, most significant bit first: one SCK period per bit, two per
+' MISO bit when bHalf.
+'
+' @param mosiVal - the byte on MOSI
+' @param misoVal - the byte on MISO
+' @param bHalf - TRUE to hold each bit for two SCK periods
+' @local bitIdx - the bit
+' @local reps - SCK periods per bit
+
+    reps := bHalf ? 2 : 1
+    repeat bitIdx from 7 to 0
+        repeat reps
+            synthBit((mosiVal >> bitIdx) & 1, (misoVal >> bitIdx) & 1)
+
+PRI synthBit(bitMosi, bitMiso) | idx, sample
+' Add one SCK period with CS low: SYNTH_PERIOD - SYNTH_HIGH samples with SCK low (MISO takes its new
+' level from the second, as a card drives after the falling edge), then SYNTH_HIGH with SCK high.
+'
+' @param bitMosi - MOSI for the period
+' @param bitMiso - MISO's new level
+' @local idx - a sample of the period
+' @local sample - the sample
+
+    repeat idx from 0 to SYNTH_PERIOD - 1
+        if idx == 1
+            synthLevel := bitMiso
+        sample := (synthLevel << mon.CH_MISO) | (bitMosi << mon.CH_MOSI)
+        if idx >= SYNTH_PERIOD - SYNTH_HIGH
+            sample |= 1 << mon.CH_SCK
+        synthPut(sample)
+
+PRI synthPut(sample)
+' Add one sample to the synthetic frame, while the ring has room.
+'
+' @param sample - the sample byte
+
+    if synthLen < mon.REC_RING_BYTES
+        BYTE[mon.REC_RING + synthLen] := sample
+        synthLen++
+
+#ifdef SHORT_CLOCK_RETRY
+PRI runShortClock() | status, bFrozen, refCrc, retries0, retries1, nextStatus, nextMatch, idx
+' SHORT_CLOCK_RETRY. Nothing is written. The last proof read the volume boot sector with its CRC
+' checked, so that buffer is the sector's content and is kept as the reference (in writeBuffer,
+' which this arm never writes to the card). Then: the recorder started, setTestForceShortClock()
+' armed (it withholds SHORT_CLOCK_TRANSITIONS SCK transitions from every attempt's data burst of
+' the next single-block read; the driver computes the shortened count once, ahead of its retry
+' loop), one readSectorRaw() of the same sector, the freeze, and the decode of the two newest
+' CMD17 frames (decodeShortClock()). One clean read of the sector follows, unrecorded, to say
+' whether the card still reads.
+'
+' @local status - the armed read's status
+' @local bFrozen - TRUE if the recorder reported frozen
+' @local refCrc - the reference's CRC-16
+' @local retries0 - getCRCRetryCount() before the armed read
+' @local retries1 - ...after it
+' @local nextStatus - the clean read's status
+' @local nextMatch - its bytes equal to the reference
+' @local idx - byte index
+
+    bytemove(@writeBuffer, @readBuffer, BUFFER_SIZE)
+    refCrc := crc16(@writeBuffer, BUFFER_SIZE)
+    lbReset()
+    lbTag(@cTagArm)
+    lbStr(@"reference: the volume boot sector ")
+    lbDec(scratchBootLba)
+    lbStr(@" as the last proof read it")
+    if cmpCrcSkip
+        lbStr(@" (its CRC NOT compared: the card is flagged CW_NO_DATA_CRC, so the owed bits' values are not known)")
+    else
+        lbStr(@" (its CRC compared by the driver and by the proof)")
+    lbStr(@", CRC-16 of it $")
+    lbHex(refCrc, 4)
+    lbStr(@"; the hook withholds ")
+    lbDec(SHORT_CLOCK_TRANSITIONS)
+    lbStr(@" SCK transitions (")
+    lbDec(SHORT_CLOCK_TRANSITIONS / 2)
+    lbStr(@" clocks) from every attempt's data burst")
+    lbFlush()
+    retries0 := sd.getCRCRetryCount()
+    sd.clearTestErrors()
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    ifnot startRecorder()
+        lbStr(@cNoRecorder)
+        lbFlush()
+        noteInstr(INSTR_BROKEN, @cWhyNoRecorder)
+        noteStop(@cStopNoRecorder)
+        return
+    sd.setTestForceShortClock(SHORT_CLOCK_TRANSITIONS)          ' immediately before the read: the next single-block transfer takes it
+    utils.initGuard(@readBuffer_guard)
+    status := sd.readSectorRaw(scratchBootLba, @readBuffer)
+    snapshotRead(status)
+    mon.freeze()
+    bFrozen := mon.waitDone(RECORDER_FREEZE_MS)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    retries1 := sd.getCRCRetryCount()
+    sd.clearTestErrors()
+    lbTag(@cTagArm)
+    lbStr(@"armed raw read: st=")
+    lbStatus(status)
+    lbStr(@"; driver: last op=")
+    lbDec(drvOp)
+    lbStr(@" R1=")
+    if drvR1 < 0
+        lbStr(@"none")
+    else
+        lbChar("$")
+        lbHex(drvR1, 2)
+    lbStr(@" pre=")
+    lbPre(drvPre)
+    lbStr(@" polls=")
+    lbDec(drvPolls)
+    lbStr(@"; read retries the driver counted: ")
+    lbDec(retries1 - retries0)
+    lbFlush()
+    if bFrozen
+        decodeShortClock(refCrc)
+    else
+        lbStr(@cNoFreeze)
+        lbFlush()
+        noteInstr(INSTR_BROKEN, @cWhyNoFreeze)
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    nextStatus := sd.readSectorRaw(scratchBootLba, @readBuffer)
+    nextMatch := 0
+    repeat idx from 0 to BUFFER_SIZE - 1
+        if BYTE[@readBuffer][idx] == BYTE[@writeBuffer][idx]
+            nextMatch++
+    lbTag(@cTagArm)
+    lbStr(@"the next clean raw read of the sector, unrecorded: st=")
+    lbStatus(nextStatus)
+    lbStr(@", bytes equal to the reference ")
+    lbDec(nextMatch)
+    lbStr(@" of 512")
+    lbFlush()
+
+PRI csHighClocks(fromIdx, toIdx) | idx, sample, prevSck, sckMask, csMask
+' Count the SCK rising edges with CS high between two held samples (from a CS rise to the next CS
+' fall) and keep MISO at the first 32 of them. Sets gapEdges, gapBits and gapNBits.
+'
+' @param fromIdx - the first held sample (a CS rise)
+' @param toIdx - the held sample after the last one counted (the next CS fall)
+' @local idx - held sample index
+' @local sample - the sample
+' @local prevSck - SCK at the sample before
+' @local sckMask - the SCK bit in a sample
+' @local csMask - the CS bit in a sample
+
+    gapEdges := 0
+    gapBits := 0
+    gapNBits := 0
+    if fromIdx < 0 OR toIdx <= fromIdx + 1
+        return
+    sckMask := 1 << mon.CH_SCK
+    csMask := 1 << mon.CH_CS
+    prevSck := sampleAt(fromIdx) & sckMask
+    repeat idx from fromIdx + 1 to toIdx - 1
+        sample := sampleAt(idx)
+        if (sample & sckMask) <> 0 AND prevSck == 0 AND (sample & csMask) <> 0
+            gapEdges++
+            if gapNBits < 32
+                gapBits := (gapBits << 1) | ((sample >> mon.CH_MISO) & 1)
+                gapNBits++
+        prevSck := sample & sckMask
+
+PRI mosiBits(pArr, edge, count) : value | idx, pos
+' count bits of a decoded MOSI stream from a rising edge, the first in the most significant place.
+'
+' @param pArr - the MOSI stream
+' @param edge - the first bit's rising edge
+' @param count - bits, 1..16
+' @returns value - the bits, or -1 when any is past the bits the decode formed
+' @local idx - the bit
+' @local pos - its edge
+
+    value := 0
+    repeat idx from 0 to count - 1
+        pos := edge + idx
+        if pos >= wireCount * 8
+            return -1
+        value := (value << 1) | ((BYTE[pArr][pos >> 3] >> (7 - (pos & 7))) & 1)
+
+PRI decodeShortClock(refCrc) | pWhy, jNew, selNew, jPrev, selPrev, prevBusy, prevRise, newRise, prevMosi, newMosi, afterTok, owedN, owedBits, bOwedKnown, bCapped, leadShift, gapLead, r1Pos, r1Val, gridIdx, idx, onesMask, bEarly, bOffGrid, bQuiet, cmdEnd
+' Decode the short-clocked read's two newest CMD17 frames: the attempt before the last and the
+' last, each at the command offset frameSel() found. For each: its CS fall, its SCK rising edges
+' (and their count modulo 8), MOSI against the frame the probe computes (a gate: BROKEN when S1
+' does not carry it), MISO's first bytes and the SCK reading. For the attempt before the last: its
+' start token, data against the reference, and the SCK edges after its token, which give the bits
+' the card still owes (BLOCK_EDGES less those edges; not counted when the decode reached its
+' WIRE_MAX cap) and, from the reference's CRC, their values (not known when the CRC was not
+' compared). Between the two: the clocks sent with CS high and MISO at them. For the last: its R1
+' read bit by bit from the command's last byte on, where it sits against the command frame's end
+' and the byte grid, whether MISO from the CS fall to the R1 is all ones, whether the owed bits
+' appear at a shift of 0 to 8 edges, and its MOSI framed in eights from the owed edge (as a card
+' that many bits behind frames it). Keeps the verdict, a short line and detail lines.
+'
+' @param refCrc - the reference's CRC-16
+' @local pWhy - why the ring could not be decoded
+' @local jNew - held sample index of the last attempt's CS fall
+' @local selNew - the MOSI stream that held its command byte
+' @local jPrev - the attempt before the last's CS fall, -1 if not held
+' @local selPrev - its MOSI stream
+' @local prevBusy - TRUE when a frame passed over in that search was a poll run longer than the decode
+' @local prevRise - its CS rise, -1 if none
+' @local newRise - the last attempt's CS rise, -1 if none
+' @local prevMosi - TRUE when MOSI at S1 carried the attempt before the last's frame
+' @local newMosi - TRUE when it carried the last attempt's
+' @local afterTok - SCK rising edges after the attempt before the last's start token
+' @local owedN - bits the card still owed after it, -1 when not known
+' @local owedBits - their values: the reference CRC's last owedN bits
+' @local bOwedKnown - TRUE when owedN is 1..15 and the reference's CRC was compared
+' @local bCapped - TRUE when the attempt before the last reached the WIRE_MAX cap
+' @local leadShift - the shift, 0..8 edges from the last attempt's CS fall, the owed bits were found at, -1 if not
+' @local gapLead - MISO at the first owedN clocks with CS high
+' @local r1Pos - the last attempt's R1 on the bit stream: its first edge, -1 if none
+' @local r1Val - that R1, -1 if none
+' @local gridIdx - the R1 on the byte grid (the driver's framing): its byte index, -1 if none
+' @local idx - byte index, or a shift
+' @local onesMask - owedN 1 bits
+' @local bEarly - TRUE when the last attempt's R1 starts before its command frame ends
+' @local bOffGrid - TRUE when it is off the byte grid
+' @local bQuiet - TRUE when MISO from the CS fall to the R1 is all ones
+' @local cmdEnd - the edge after the last attempt's command frame
+
+    pWhy := locateRing()
+    if pWhy <> 0
+        noteInstr(INSTR_BROKEN, pWhy)
+        return
+    findFalls(@cTagArm)
+    if fallCount == 0
+        if ringWrapped
+            noteStop(@cWhyRingWrapped)
+        else
+            noteInstr(INSTR_BROKEN, @cWhyNoFall)
+        return
+    jNew, selNew := selectFrame(CMD17_FRAME_BYTE, 0)
+    if jNew < 0
+        if selBusyRun                                           ' busy at select: the command lies past the decode, which is no fault of the instrument
+            noteStop(@cWhyBusyRun)
+        elseif ringWrapped
+            noteStop(@cWhyRingWrapped)
+        else
+            noteInstr(INSTR_BROKEN, @cWhyNoCmd17)
+        return
+    jPrev, selPrev := selectFrame(CMD17_FRAME_BYTE, 1)
+    prevBusy := selBusyRun
+    attOf := 0
+    owedN := -1
+    owedBits := 0
+    bOwedKnown := false
+    bCapped := false
+    afterTok := -1
+    prevRise := -1
+    prevMosi := true
+    if jPrev >= 0
+        prevRise := csRiseAfter(jPrev)
+        printFrameLine(@"the attempt before the last:", jPrev, selPrev)
+        prevMosi := (mosiFrameMask(@cTagArm, CMD17_FRAME_BYTE, scratchBootLba, true) & %010) <> 0
+        printRun(@cTagArm, @"the attempt before the last, MISO@S1", @wireMiso, 0, WIRE_HEAD_PRINT - 1)
+        parseStream(RATE_FULL, @writeBuffer)
+        printParse(@"the attempt before the last, bit by bit", RATE_FULL, @"the reference")
+        bCapped := wireCount >= WIRE_MAX                        ' the decode stopped at its cap: wireEdges is not the frame's count
+        if prDataPos >= 0 AND NOT bCapped
+            afterTok := wireEdges - prDataPos
+            owedN := BLOCK_EDGES - afterTok
+        if owedN > 0 AND owedN < 16 AND NOT cmpCrcSkip
+            bOwedKnown := true
+            owedBits := refCrc & ((1 << owedN) - 1)
+        lbAtt()
+        lbStr(@"the attempt before the last: SCK rising edges after its start token ")
+        if bCapped
+            lbStr(@"not all counted (the decode reached its WIRE_MAX cap)")
+        else
+            lbDec(afterTok)
+        lbStr(@" (")
+        lbDec(BLOCK_EDGES)
+        lbStr(@" = the block and its CRC); CRC high byte on the wire ")
+        idx := (prDataPos >= 0) ? streamBits(RATE_FULL, prDataPos + BUFFER_SIZE * 8, 8) : -1
+        if idx < 0
+            lbStr(@"not held")
+        else
+            lbChar("$")
+            lbHex(idx, 2)
+        lbStr(@" v the reference's $")
+        lbHex(refCrc >> 8, 2)
+        lbStr(@"; the card owes ")
+        if bOwedKnown
+            lbDec(owedN)
+            lbStr(@" bits: the reference CRC's last ")
+            lbDec(owedN)
+            lbStr(@", ")
+            lbBin(owedBits, owedN)
+        elseif owedN > 0 AND owedN < 16
+            lbDec(owedN)
+            lbStr(@" bits, whose values are not known: the reference's CRC was not compared (CW_NO_DATA_CRC)")
+        else
+            lbStr(@"no bits a short clock explains (")
+            lbDec(owedN)
+            lbChar(")")
+        lbFlush()
+        sckMeasure(jPrev, (prevRise >= 0) ? prevRise : ringHold - 1, false)
+        printSck(@"the attempt before the last:")
+        if prevRise >= 0
+            dumpRaw(@cTagArm, @"previous tail", prevRise - 512, prevRise + 4, jPrev)
+    else
+        lbReset()
+        lbTag(@cTagArm)
+        lbStr(@"only one CMD17 frame is held: the read made one attempt, or the ring wrapped over the earlier one")
+        lbFlush()
+
+    decodeFrom(jNew)
+    frameSel(CMD17_FRAME_BYTE)                                  ' this frame's command offset, for every index below
+    newRise := csRiseAfter(jNew)
+    printFrameLine(@"the last attempt:", jNew, selNew)
+    newMosi := (mosiFrameMask(@cTagArm, CMD17_FRAME_BYTE, scratchBootLba, true) & %010) <> 0
+    misoRuns(@cTagArm, 0, WIRE_HEAD_PRINT - 1)
+    sckMeasure(jNew, (newRise >= 0) ? newRise : ringHold - 1, false)
+    printSck(@"the last attempt:")
+    cmdEnd := cmdEndEdge()
+    gridIdx := firstR1(@wireMiso)
+    r1Pos := firstZero(RATE_FULL, cmdEnd - 8)                   ' from the command's last byte: an R1 that starts early is seen as early, not as shifted
+    r1Val := (r1Pos >= 0) ? streamBits(RATE_FULL, r1Pos, 8) : -1
+    bEarly := (r1Pos >= 0) AND (r1Pos < cmdEnd)
+    bOffGrid := (r1Pos >= 0) AND ((r1Pos & 7) <> 0)
+    bQuiet := (r1Pos > 0) AND (zeroCount(0, r1Pos - 1) == 0)
+    onesMask := (owedN > 0 AND owedN < 16) ? (1 << owedN) - 1 : 0
+    leadShift := -1
+    if bOwedKnown AND owedBits <> onesMask
+        repeat idx from 0 to 8
+            if streamBits(RATE_FULL, idx, owedN) == owedBits
+                leadShift := idx
+                quit
+    gapLead := -1
+    if jPrev >= 0 AND prevRise >= 0
+        csHighClocks(prevRise, jNew)
+        if owedN > 0 AND owedN < 16 AND gapNBits >= owedN
+            gapLead := gapBits >> (gapNBits - owedN)
+        lbAtt()
+        lbStr(@"between the two CS assertions: SCK rising edges with CS high ")
+        lbDec(gapEdges)
+        lbStr(@", MISO at the first ")
+        lbDec(gapNBits)
+        lbStr(@" of them ")
+        lbBin(gapBits, gapNBits)
+        lbStr(@"; the owed bits there: ")
+        lbYesNo(bOwedKnown AND gapLead == owedBits AND owedBits <> onesMask)
+        lbFlush()
+        dumpRaw(@cTagArm, @"between", prevRise, jNew + RAW_PRE_SAMPLES, jNew)
+    if owedN > 0 AND owedN < 16
+        lbAtt()
+        lbStr(@"the last attempt's MOSI framed in eights from edge ")
+        lbDec(owedN)
+        lbStr(@", as a card that many bits behind frames it:")
+        repeat idx from 0 to (wireCmdIdx + 5) <# 13
+            lbStr(@" $")
+            lbHex(mosiBits(mosiArr(selNew), owedN + idx * 8, 8), 2)
+        lbFlush()
+    dumpRaw(@cTagArm, @"last head", jNew - RAW_PRE_SAMPLES, headEnd((gridIdx >= 0) ? gridIdx + 1 : WIRE_HEAD_PRINT - 1), jNew)
+
+    lbReset()
+    lbStr(@cArmVerdictName)
+    if (NOT newMosi) OR (NOT prevMosi)
+        noteInstr(INSTR_BROKEN, @cWhyNoMosiAgree)
+        lbStr(@"BROKEN: ")
+        lbStr(@cWhyNoMosiAgree)
+    elseif jPrev < 0 AND prevBusy
+        lbStr(@"NOT EXERCISED: ")
+        lbStr(@cWhyBusyRun)
+    elseif jPrev < 0
+        lbStr(@"NOT EXERCISED: only one CMD17 frame is held, so the attempt before the last cannot be read")
+    elseif bCapped
+        lbStr(@"NOT EXERCISED: the attempt before the last reached the decode's WIRE_MAX cap, so its SCK edges after the start token are not all counted")
+    elseif owedN < 1 OR owedN > 15
+        lbStr(@"NOT EXERCISED: the attempt before the last shows no short clock")
+    elseif r1Val < 0
+        lbStr(@"NOT EXERCISED: the last attempt shows no R1 on MISO")
+    elseif (r1Val & $04) == 0
+        lbStr(@"NOT EXERCISED: the last attempt's CMD17 was not refused with illegal command, so the question does not arise on this card")
+    elseif bEarly OR bOffGrid
+        lbStr(@"H3: the card's R1 is out of step with the byte grid of a CMD17 sent on it")
+    elseifnot bOwedKnown
+        lbStr(@"NOT EXERCISED: the owed bits' values are not known, because the reference's CRC was not compared (CW_NO_DATA_CRC)")
+    elseif owedBits == onesMask
+        lbStr(@"NOT EXERCISED: the owed bits are all ones, so MISO cannot show whether the card drove them, and the R1 sits on the byte grid")
+    elseif leadShift >= 0
+        lbStr(@"H3: the card drove its owed bits at the last attempt's CS fall")
+    elseif bQuiet
+        lbStr(@"H4: no owed bits seen on MISO; the card's receive framing is not shown")
+    else
+        lbStr(@"NOT EXERCISED: MISO before the R1 holds 0 bits that are not the owed bits")
+    armKeep()
+    armDetail()
+    lbStr(@"the last attempt's R1 read bit by bit: ")
+    if r1Val < 0
+        lbStr(@"none")
+    else
+        lbChar("$")
+        lbHex(r1Val, 2)
+        lbStr(@" (")
+        lbR1Bits(r1Val)
+        lbStr(@") at edge ")
+        lbDec(r1Pos)
+        lbStr(@", ")
+        lbDec(r1Pos - cmdEnd)
+        lbStr(@" edges from the command frame's end at edge ")
+        lbDec(cmdEnd)
+        lbGrid(r1Pos)
+    lbStr(@"; on the byte grid (the driver's framing): ")
+    if gridIdx < 0
+        lbStr(@"none")
+    else
+        lbStr(@"byte ")
+        lbDec(gridIdx)
+        lbStr(@" $")
+        lbHex(BYTE[@wireMiso][gridIdx], 2)
+    armKeep()
+    armDetail()
+    lbStr(@"the attempt before the last: SCK edges after its start token ")
+    lbDec(afterTok)
+    lbStr(@" (")
+    lbDec(BLOCK_EDGES)
+    lbStr(@" = the block and its CRC), owed bits ")
+    if owedN > 0 AND owedN < 16
+        lbDec(owedN)
+        if bOwedKnown
+            lbChar(" ")
+            lbBin(owedBits, owedN)
+        else
+            lbStr(@" of values not known")
+    else
+        lbStr(@"none a short clock explains")
+    lbStr(@"; MISO from the CS fall to the R1 all ones: ")
+    lbYesNo(bQuiet)
+    lbStr(@"; the owed bits found at a shift of 0 to 8 edges: ")
+    if leadShift >= 0
+        lbStr(@"yes, at ")
+        lbDec(leadShift)
+    else
+        lbStr(@"no")
+    lbStr(@"; MISO reads only the card's output, not how it framed the CMD17 it received")
+    armKeep()
+
+PRI zeroCount(firstEdge, lastEdge) : count | edge
+' How many MISO 0 bits at S1 the decoded frame holds from one edge to another.
+'
+' @param firstEdge - the first edge
+' @param lastEdge - the last edge (clipped to the bits formed)
+' @returns count - the 0 bits
+' @local edge - an edge
+
+    count := 0
+    lastEdge <#= wireCount * 8 - 1
+    if lastEdge < firstEdge
+        return
+    repeat edge from firstEdge to lastEdge
+        if misoBit(edge) == 0
+            count++
+#endif
+#endif
 
 PRI scratchRegionStart() : start | lba, status
 ' Choose one scratch sector through utils.scratchRegion() and check its cluster is free. Reads
