@@ -108,7 +108,7 @@ This creates a definitive electrical signal:
 
 The driver sends CMD0 up to 5 times, tracking whether any attempt received a non-timeout response. After the retry loop:
 
-- **All timeouts** (no reply to any CMD0): the driver first runs the card recovery ladder's seven rungs, each ending in a CMD0 (see the Error Handling Guide, *When a card wedges*); a rung's CMD0 answered idle and init continues as if this loop had got it. Otherwise `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
+- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
 - **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The wedge exception applies here too: with the busy-write history of `E_CARD_WEDGED` and no CMD0 answered idle since, this is `E_CARD_WEDGED`
 - **Got $01**: card is present and idle, initialization continues
 
@@ -597,7 +597,7 @@ a driver defect — each is a documented property of the card in the socket.
 | `CW_NO_DATA_CRC` ($04) | Card returns a placeholder data-block CRC | Read-side CRC validation disabled **for this card only**, and the card's own CRC checking is left off at mount |
 | `CC_CRC_SUPPORTED` ($08) | Card rejected a deliberately wrong command CRC-7 | Mount leaves the card's CRC checking **on** (commands and write data), unless `CW_NO_CMD_CRC` or `CW_NO_DATA_CRC` is also set |
 | `CW_NO_CMD_CRC` ($10) | Card failed a known-good frame under CMD59(1), or did not take the probe's CMD59(0) or failed a frame after it | Checking left off at mount, and `setCommandCRCChecking(TRUE)` refused for this card |
-| `CW_SPI_UNVALIDATED` ($20) | A `CW_NO_DATA_CRC` card whose SCK ceiling probe found no rate it could validate (no start token for its reference read, or every rate rejected) | SCK is held at the 400 kHz identification rate instead of a rate nothing vouched for: `attemptHighSpeed()` declines (`ERROR()` stays `SUCCESS`, no command sent), `setSPISpeed()` is limited to 400 kHz, and the re-initialisation after a refused write restores that rate |
+| `CW_SPI_UNVALIDATED` ($20) | A `CW_NO_DATA_CRC` card whose SCK ceiling probe found no rate it could validate (no start token for its reference read, or every rate rejected) | SCK is held at the 400 kHz identification rate instead of a rate nothing vouched for: `attemptHighSpeed()` declines (`ERROR()` stays `SUCCESS`, no command sent), `setSPISpeed()` is limited to 400 kHz |
 
 The `CC_*` half is read with `cardCapabilities()` and the `CW_*` half with
 `cardWarnings()`; the two share one internal store and one bit assignment, so no
@@ -942,9 +942,8 @@ it works whatever the pipeline depth. Then:
   data can disturb the transfer (Physical Layer §7.2.8). The garbled stop reply is recorded
   (`getLastReplyFault()`, `RF_READ_STOP`), and so is the status check the read skipped
   (`lastStatusUnverified()` reports `SU_READ_SECTORS`, on any card).
-- If sectors were missing, the call fails, `lastRawSectorCount()` names the sectors that did
-  validate, and the card's state is in doubt: the state is unknown and the next call runs the
-  recovery ladder first. The failure keeps the cause that cut the stream short -- a data CRC
+- If sectors were missing, the call fails and `lastRawSectorCount()` names the sectors that did
+  validate. The failure keeps the cause that cut the stream short -- a data CRC
   mismatch (path 7, `E_CRC_ERROR`) or a data token that did not come or was an error token
   (path 2) -- and only a
   short stream with no cause of its own is reported as the stop's (path 3, `E_IO_ERROR`).
@@ -976,29 +975,16 @@ safety net for a card that is still inconsistent after the correct scan.
 recorded (`getLastReplyFault()`, `SD_INCLUDE_HEALTH`: `RF_OFF_GRID`, the command, the byte,
 and a count). The record is how the question "does this card send a byte before its R1, and
 on which commands" is answered by measurement; it changes nothing the driver does. The same
-record holds the other unusual things the driver sees, and none of them changes a call's
-result or the card's state by itself:
-- the byte clocked with CS low before a command frame: `$00`, or a busy that ends partway
-  through the byte, is a card still busy, and the command waits for it (bounded, 500 ms; a
-  selected busy card rejects every command, §7.2.4), then goes out; any other value is
-  recorded (`RF_PRESELECT`) and the command goes out; CMD0, the reset, and the CMD12 that
-  stops a read stream or opens init are not looked at, because they are sent precisely when
-  the line may carry anything;
-- the bytes the card sends during a frame or a `$FE`, `$FC` or `$FD` token (`RF_FRAME`);
-- an R1 the card's state cannot explain: the idle bit is plausible only from a CMD0 answered
-  idle until ACMD41 answers `$00`; illegal command is implausible for a command the card has
-  accepted since its last reset, CMD12 excepted (`RF_IMPLAUSIBLE`);
-- bytes passed over on the way to a data response, to a register read's token, or inside a
-  busy wait (`RF_DATA_RESPONSE`, `RF_TOKEN`, `RF_BUSY_FORM`).
+record holds the garbled stop of a read that stands (`RF_READ_STOP`, above) and a CMD23 read's
+stray byte (`RF_CMD23_STRAY`, above); none of them changes a call's result.
 
-**When a record becomes a doubt.** A few outcomes also put the card's state in doubt: a data
-start token that is neither `$FE` nor an error token, a data response that is none of the
-three defined (the write's unknown rejection), a stop of a refused multi-block write block
-the card did not confirm, a status reply that cannot be true (no R1, bit 7 set, or three or
-more error bits at once), and a data command the card did not answer in time. The state
-becomes unknown only if the call that met the doubt **fails**. A call that succeeds -- even
-by its own re-send or fallback -- leaves the card ready, and the recovery ladder runs only
-after a failure.
+**The byte before a command.** The byte clocked with CS low before a command frame is looked
+at: `$00`, or a busy that ends partway through the byte, is a card still busy, and the command
+waits for it (bounded, 500 ms, `PRESELECT_BUSY_MS`; a selected busy card rejects every command,
+§7.2.4), then goes out; any other value is not a busy, and the command goes out at once. The
+waits are counted (`getLastReplyFault()`'s `preselectWaits`). CMD0, the reset, and the CMD12
+that stops a read stream or opens init are not looked at, because they are sent precisely when
+the line may carry anything.
 
 The bit-7 rule and the CS-deassert recovery above are complementary: the first finds R1
 on an idle or settling bus, the second terminates an active stream so the bus becomes
@@ -1039,14 +1025,13 @@ terminates one that failed.
 | path | situation | what the driver sends |
 |---|---|---|
 | 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`), with one exception after a write that ends on the card's last sector (below) |
-| 1 | no data response arrived | no stop at all -- the card's state is in doubt -- straight to `recoverToIdle()`; the call fails, so the recovery ladder runs before the next call |
-| 2 | a block rejected by its data-response token: `$0B` (CRC) or `$0D` (write error) | wait for the card to release busy, then CMD12, listened to (below), its busy, CMD13 |
-| 2 | a block answered with a token that is none of the three defined, or an expired block the card accepted | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
+| 1 | no data response arrived, or a block's streamer burst expired | no stop at all -- straight to `recoverToIdle()`; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10) |
+| 2 | a block rejected by its data-response token: `$0B` (CRC) or `$0D` (write error) | wait for the card to release busy, then CMD12, its R1 and its busy (below), CMD13 |
+| 2 | a block answered with a token that is none of the three defined | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
 | 3 | card stuck busy | no stop (a stop against a busy card is undefined) -- straight to `recoverToIdle()` |
 
-`getLastCMD25Stop()` reports which mechanism ended the last transfer: `WS_STOP_NONE` (paths 1
-and 3), `WS_STOP_FD` (path 0, and path 2 for a block answered with anything but `$0B` or
-`$0D`) or `WS_STOP_CMD12` (path 2 for `$0B` or `$0D`).
+`getTestCmd12StopCount()` (`SD_INCLUDE_TEST_HOOKS`) counts the CMD12 stops sent, the write's
+among them.
 
 **The one status report after path 0 that does not fail the write.** One card has so far been
 seen to end every CMD25 whose last block is the card's last sector the same way: every
@@ -1086,13 +1071,12 @@ refused a block, and cards differ. Both kinds have been measured on hardware:
   while the write is open leaves it unreachable until its power is cycled. CMD12 is the
   command it closes the write with, and it answers with an R1 on the grid.
 
-So CMD12 stops both, where `$FD` stops only the first. The driver keeps the bytes the card
-sends during the frame and in the NCR bytes after it, and decides
-(`getLastCMD25StopCase()`): an R1 on the grid with the line idle during the frame
-(`WSC_R1_ON_GRID`), or the line falling during the frame or just after it and holding busy
-(`WSC_TOKEN_BUSY`), is the stop confirmed; anything else (`WSC_UNCONFIRMED`) is a stop not
-confirmed -- the driver sends the card nothing more, the card's state is in doubt, and because
-the write fails the recovery ladder runs before the next call.
+So CMD12 stops both, where `$FD` stops only the first. The driver takes CMD12 as the R1b
+command it is (§7.3.2.1): the first byte with bit 7 clear in the 16 bytes after the frame
+(`CMD12_R1_POLLS`) is its R1, and the busy after it is waited out with CS still low. The bytes
+are kept (`getLastCMD12Capture()`, and `getLastCMD12Result()` says whether an R1 came and
+whether the busy ended). When no R1 comes, or the busy does not end, the card is deselected
+and clocked with CS high, no CMD13 follows, and the write returns the refused block's error.
 
 **Path 2 waits for busy before the CMD12.** The next block begins only after the current
 block's busy period, and the card holds DataOut low while it programs. A stop sent into
@@ -1256,8 +1240,8 @@ Rationale in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The
 last step of every init sends `CMD59(1)` when the probe below earned
 `CC_CRC_SUPPORTED` and the card carries neither `CW_NO_CMD_CRC` (it broke under
 CMD59, or did not come back from the probe's CMD59(0)) nor `CW_NO_DATA_CRC` (it fabricates the CRC it sends on reads, so whether it
-computes the one it receives is unknown — and in a `SD_INCLUDE_TEST_HOOKS` build such
-a card is sent `$FFFF` filler in the write CRC slot). The cost is one CMD59 frame per
+computes the one it receives is unknown). Every card, in every build, is sent the real
+CRC-16 of each block it is written. The cost is one CMD59 frame per
 mount. It is sent last rather than before ACMD41, as 7.2.2 suggests, because the rule
 needs two findings that exist only after initialization — the probe's wrong-CRC limb
 and the sector-0 read that sets `CW_NO_DATA_CRC`. `setCommandCRCChecking(FALSE)` turns
@@ -1265,31 +1249,11 @@ it off until the next mount.
 
 **A refused block is sent again.** `writeSector()` re-sends a block the card answers
 with `$0B`, after the card's busy period, up to `MAX_WRITE_CRC_RETRIES` (3) attempts in
-all — the mirror of the read path's retry. Before that re-send it climbs a recovery ladder.
-Rung 1: the status check (`CMD13`) an accepted write makes, then the re-send — so a refused
-write takes the same step between its token and the next command that an accepted one does.
-Rung 2: when that re-send gets no data response, or a token whose status the spec does not
-define, the driver waits out the card's busy, re-runs only the card's SPI-mode bring-up
-(`reinitForResend()`: 80 clocks at 400 kHz with CS high, `CMD0`, `CMD8`, `ACMD41` until ready,
-`CMD58` — whose CCS bit must match the addressing already in use — `CMD16` on an SDSC card,
-and `CMD59(1)` when checking was on), and sends the block once more. A `CMD8` echo that does
-not match fails the recovery rather than treating the card as Ver 1.x, as a first init
-would: the card is already known, and for an SDHC card that downgrade would leave `ACMD41`
-never completing. Checking that was on and cannot be turned on again (the card refuses
-`CMD59(1)`, or is flagged `CW_NO_CMD_CRC`) also fails it, so a block is never re-sent to a
-card that will not check its CRC. Rung 2 reads no sector and rediscovers nothing, so
-buffers, cache tags and the card's known properties are untouched. The SPI clock goes back
-to the one in use, a `setSPISpeed()` clock included. A card that was in high-speed mode
-left it at `CMD0`; it is re-sent at the default-mode clock, and switched back to high speed
-(`CMD6`) with its clock when the worker command or idle flush that made the write has
-finished. If rung 2 fails, the write fails. A card that never answered `CMD0` with the idle
-bit may be untouched, with the clock and flags as they were; a card that did is left in
-the idle state, where it refuses reads and writes, with CRC checking and high-speed mode
-recorded as off. The next command may fail, and nothing re-initialises the card until the
-next `mount()` or `initCardOnly()`. When the card is still busy after the unreadable
-re-send, rung 2 is skipped and the write fails without addressing it.
-`getWriteRecovery()` (`SD_INCLUDE_HEALTH`) reports the highest rung the last write ran and
-counts the writes each rung landed. A `CMD24` the card refuses on its own CRC-7
+all — the mirror of the read path's retry. Nothing is sent between the refusal's busy wait
+and the re-send: the specification names no step there (7.3.3.1 names `CMD13` only for a
+write error). A re-send is an attempt like the first: when its own answer is a failure — no
+data response, a token whose status the spec does not define, a write error — the write
+returns that attempt's error, and no other recovery is tried. A `CMD24` the card refuses on its own CRC-7
 (R1 bit 3 — the sector address arrived damaged, and the card wrote nothing) is re-sent
 the same way, after a deselect and recovery clocks, exactly as the read path re-sends a
 refused `CMD17`. Those two CRC events are the only retries: a write error (`$0D`) is the
@@ -1544,7 +1508,7 @@ Nothing counts time. The clock that stamps new and changed directory entries is 
 
 **A clock change.** The driver cannot see the `clkset()` itself. At the next reading after it (every dispatch, and the idle worker's timed duties) the worker re-anchors: the date at that reading is computed with the clocks since the anchor counted at the rate they ran at (`clk_hz`), becomes the anchor's date, and the sub-second remainder is converted to the new rate with `MULDIV64` so nothing is truncated. The clocks from the change to its detection are counted at the old rate, an error of `t × (f_new / f_old − 1)`: with a driver call right after the change `t` is microseconds; while a command runs it is the rest of that command; with **no** call it is the idle worker's sleep in progress, which was counted in clocks of the old rate, so `t` is up to `IDLE_WAKE_MS × f_old / f_new`. A decrease is the bad case: 320 to 100 MHz is detected within 3.2 s and leaves the clock up to 2.2 s slow; 320 to 20 MHz within 16 s, up to 15 s slow. An increase is always under `IDLE_WAKE_MS` fast (100 to 320 MHz up to 0.69 s, 20 to 320 MHz up to 0.94 s). So `clkfreq` is changed only between `unmount()` and `mount()`, with no driver call in between (`setDate()`'s documentation gives the order).
 
-**The bus follows a clock change too.** The SPI half-period is a count of system clocks, so a half-period derived at one `clkfreq` runs the bus at another rate after a change (25 MHz set at 200 MHz is a half-period of 4, which is 40 MHz at 320 MHz). At every dispatch, after the re-anchor and before the recovery ladder or the command, and as the idle flush starts, the worker compares `clkfreq` with the clock the half-period was derived at (`spi_clk_hz`) and, when they differ, derives it again from the same target rate (`spiFollowClock()`, through `applySPISpeed()`), so no exchange that begins after the change runs above that rate. It keeps its own record rather than reading `clk_hz`, because the time base also re-anchors inside a command (a stamp), where the bus is not changed. A worker that has set no rate yet (`spi_clk_hz` 0, its pins not set up) is left alone. The streamer's NCO rate and its phase pads are derived from `spi_period` at each burst, so they follow with it.
+**The bus follows a clock change too.** The SPI half-period is a count of system clocks, so a half-period derived at one `clkfreq` runs the bus at another rate after a change (25 MHz set at 200 MHz is a half-period of 4, which is 40 MHz at 320 MHz). At every dispatch, after the re-anchor and before the command, and as the idle flush starts, the worker compares `clkfreq` with the clock the half-period was derived at (`spi_clk_hz`) and, when they differ, derives it again from the same target rate (`spiFollowClock()`, through `applySPISpeed()`), so no exchange that begins after the change runs above that rate. It keeps its own record rather than reading `clk_hz`, because the time base also re-anchors inside a command (a stamp), where the bus is not changed. A worker that has set no rate yet (`spi_clk_hz` 0, its pins not set up) is left alone. The streamer's NCO rate and its phase pads are derived from `spi_period` at each burst, so they follow with it.
 
 **`setDate()` is exact whatever it waits.** It is a queued command (`CMD_SET_DATE`). The caller takes `GETCT()` at its call and, while it waits, publishes how many times its elapsed count has wrapped and the top bit of its last sample (`cog_age_w`). The worker turns that into the wait in clocks, `{lagWraps, lagCt}`, adds one wrap if the caller's last sample was in the upper half of a wrap and the worker's reading is in the lower half, and anchors the date at its own counter minus that lag: the call instant, on the worker's counter. The caller-side measurement is kept rather than a 64-bit reading on the caller: the caller's own upper long could be whole wraps behind if the caller is in its E3 window, and the wrap count reads only lower longs, which are exact on any cog.
 
@@ -1690,7 +1654,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_CARD_BUSY` | -6 | Card busy timeout |
 | `E_IO_ERROR` | -7 | General I/O error |
 | `E_NO_CARD` | -8 | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
-| `E_CARD_WEDGED` | -11 | The driver could not bring the card back: the recovery ladder that runs before a call to a card whose state became unknown brought no rung's proof to pass, and the call was not run; or, from the session's history, never a pin level, a card that went busy mid-write and has not answered since. Call again (later calls, and `unmount()` then `mount()` or `initCardOnly()`, run the ladder again); if it persists, power-cycle the card (not reseat it), then check the volume |
+| `E_CARD_WEDGED` | -11 | From the session's history, never a pin level: a card that went busy mid-write and has not answered since. `unmount()` then `mount()` or `initCardOnly()` initialises it again; if it persists, power-cycle the card (not reseat it), then check the volume |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
 | `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
@@ -1874,10 +1838,7 @@ diagnosing the wrong thing.
 | `getCRCMismatchCount() : count` | CRC mismatch count |
 | `getCRCRetryCount() : count` | CRC retry count |
 | `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 (`SD_INCLUDE_HEALTH`) |
-| `getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits` | The write recovery ladder after a `$0B` refusal: the highest rung the last write ran (`WR_RUNG_NONE`, `WR_RUNG_CMD13`, `WR_RUNG_REINIT`), the writes that landed with rung 1 or after rung 2, the writes it did not save, and the re-initialisations made (`SD_INCLUDE_HEALTH`) |
-| `getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block` | The card's state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`) and the card recovery ladder's last run: the rung reached and the rung whose proof passed (0 = none), milliseconds, runs since the last init, what rung 2 saw on MISO (`LW_*`), and what rung 5 did (`LB_*`) (`SD_INCLUDE_HEALTH`) |
-| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last thing the driver noted in the card's traffic (`RF_*`: the line not idle before a command, a byte during a frame or token, an R1 off the byte grid or implausible, a start token, data response or busy of an unexpected form, an unconfirmed stop), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent. A note by itself changes neither a call's result nor the card's state (`SD_INCLUDE_HEALTH`) |
-| `getLastCMD25StopCase() : stopCase` | What the card did with the CMD12 that stopped the last multi-block write after a refused block: `WSC_R1_ON_GRID`, `WSC_TOKEN_BUSY`, `WSC_UNCONFIRMED`, or `WSC_NONE` (`SD_INCLUDE_DEBUG`) |
+| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last thing the driver noted in the card's traffic (`RF_OFF_GRID`: a byte with bit 7 set before an R1; `RF_READ_STOP`: a read's garbled CMD12 stop with every sector arrived; `RF_CMD23_STRAY`: a byte after a CMD23-counted read), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent. A note by itself does not change a call's result (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |

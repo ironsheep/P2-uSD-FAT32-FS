@@ -77,7 +77,6 @@
 ''   exactly. L1 and every key line below it are WITHHELD when the CID read failed.
 ''
 ''     IDENTIFY-RESULT: answers=<0|1> init_status=<n>   answers is 1 only when L1 was printed
-''     recovery: state 0 runs 0 rung reached 0 recovered at 0 in 0 ms, L2 saw 0, L5 0
 ''     STOP: status=<n> crc_on_after_stop=<0|1>         what stop() returned, and whether the driver
 ''                                                      still believes the card checks command CRC
 ''     instrument ok                                    or: instrument BROKEN: <reason>
@@ -103,39 +102,11 @@
 ''   drew no reply, or, when checking was recorded on, stop() found the worker already stopped
 ''   and so sent the card nothing. STOP's status never carries the CMD59(0)'s result.
 ''
-''   READ-ONLY, WITH FOUR CAVEATS. Every call this program makes reads: registers, SD Status and
+''   READ-ONLY, WITH THREE CAVEATS. Every call this program makes reads: registers, SD Status and
 ''   two sectors. Inside initCardOnly() the driver does more, and a card in a bad state is
 ''   touched by it. (1) The command-CRC probe sends CMD59 and one deliberately wrong command.
-''   (2) init sends CMD12 first. When no CMD0 draws any reply at all, init runs its recovery
-''   ladder (a card that answers CMD0 with anything, idle or not, is not put through it), whose
-''   rungs send CMD12, a $FD stop token and single clocks. Init's ladder never sends a data
-''   block: before it, init records CRC checking as off, the power-up state, without sending
-''   CMD59 (a card left checking by a session that was never stopped may still be checking),
-''   and the ladder sends its block only when the driver's record says checking is on. (3) If a
-''   read in this program leaves the card's state unknown, the next call runs the driver's
-''   recovery ladder, whose last data rung can send a 512-byte $FF block with a bad CRC. It is
-''   sent only when the ladder saw an idle line and no CMD0 of the run got any reply, and only
-''   to a card the driver records as checking CRC and has not flagged as sending a dummy read
-''   CRC. Init records checking on in two cases. In the first, the command-CRC probe's verdict
-''   is CRCP_ENFORCES (ENFORCES, probe=1, on L4 and CRC-SCAN): the card rejected a command whose
-''   CRC-7 was deliberately wrong, with the CRC-error bit of its reply; the read-CRC probe did
-''   not find the card fabricating its read CRC; and the card then answered CMD59(1) with no
-''   CRC-error, illegal-command, address or parameter bit (a reply carrying only an idle or an
-''   erase bit still counts). A card that rejects the wrong-CRC command with an illegal-command,
-''   address or parameter bit instead, and no CRC-error bit (CRCP_ODD_REJECT, ODD-REJECT,
-''   probe=3), has not shown that it checks CRC and is left off, the safe side; one whose reply
-''   to it carries no error bit, or only an erase bit, took the frame (CRCP_NO_ENFORCE,
-''   IGNORES-cmd59, probe=2) and is left off too. In the second case, the card refused or did
-''   not answer the probe's closing CMD59(0), or refused a correct command after it
-''   (CRCP_NO_RESTORE, NO-RESTORE, probe=7), which the driver takes as checking still on; that
-''   card is flagged CW_NO_CMD_CRC, and the rung's block is not sent to it. The
-''   SD specification (7.2.2) says CMD59 switches the checking of command CRC and says nothing
-''   of write data. That a card with checking on refuses a block whose CRC-16 is wrong is the
-''   driver's own measurement, on cards that honour CMD59 (see the driver's
-''   setCommandCRCChecking()). No probe sends this card a write, so whether this card refuses
-''   the block is untested, and a card that checks command CRC but ignores write-data CRC could
-''   store the block.
-''   (4) stop() sends CMD0 to a card that answered init, which ends any programming the card was
+''   (2) init sends CMD12 first, then its CMD0s.
+''   (3) stop() sends CMD0 to a card that answered init, which ends any programming the card was
 ''   still doing, so a card left mid-write can have the write abandoned.
 ''
 ''   Usage: ./run_test.sh ../src/UTILS/SD_card_identify.spin2
@@ -180,8 +151,8 @@ CON
     ST_NOT_RUN      = -1000
 
 ' Enable register access for CID/SCR/SD Status reads.
-' SD_INCLUDE_HEALTH gates the getters go() calls to show what init and recovery saw:
-' getInitCmdReplies(), getLastInitProbe(), getLastReplyFault() and getCardRecovery(), and
+' SD_INCLUDE_HEALTH gates the getters go() calls to show what init saw:
+' getInitCmdReplies(), getLastInitProbe() and getLastReplyFault(), and
 ' getCommandCRCProbe(). The last carries the CRCP_* verdict that is the whole point of the
 ' CRC scan below -- cardCapabilities() alone cannot distinguish a card that ENFORCES from one
 ' that merely accepted CMD59. Without the define the program does not build.
@@ -283,7 +254,7 @@ DAT
     fsUnknown     BYTE    "???", 0
 
 
-PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits, answers, stopStatus, crcOn
+PUB go() | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits, answers, stopStatus, crcOn
 '' Initialize the SD card (no mount) and display its identification summary.
 
     lines.start(@keyBuf, KEYBUF_LEN, @"IDENTIFY-TRUNCATED: a machine line hit the %d-byte cap -- THE LINE ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED", TRUE)
@@ -315,12 +286,6 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
         answers := displayCardID()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"IDENTIFY-RESULT: answers=%d init_status=%d", (answers <> 0) ? 1 : 0, status)
     lines.row()
-    ' What the driver's recovery ladder did during this init and the reads above: init runs it
-    ' when no CMD0 gets any reply at all, and a call runs it when an earlier reply left the card's
-    ' state unknown, so a card in step shows runs 0. A card that does not come up shows how far
-    ' the ladder got and whether any rung brought it back.
-    state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
-    debug("recovery: state ", udec_(state), " runs ", udec_(runs), " rung reached ", udec_(rungReached), " recovered at ", udec_(rungRecovered), " in ", udec_(elapsedMs), " ms, L2 saw ", udec_(l2Seen), ", L5 ", udec_(l5Block))
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
     ' both paths; stop() is safe when the worker never started. Its status and the CRC mode the
     ' driver records after it are printed: a card left checking command CRC fails the next

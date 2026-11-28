@@ -364,13 +364,12 @@ sed -e 's/REG-CID: .*/CID-READ: status=-7/' -e 's/ID-READ: cid=0/ID-READ: cid=-7
 { echo "[2026-11-20T10:00:00.000] Cog0  CLOCK: 270000000"
   echo "[2026-11-20T10:00:00.000] Cog0  ERROR: Could not initialize SD card"
   echo "[2026-11-20T10:00:00.000] Cog0  FORMAT FAILED!"; } > "$STUB/fixtures/fmt_initfail.log"
-# a gate identify whose card needed the driver's recovery ladder at init
-sed 's/recovery: state 0 runs 0 rung reached 0 recovered at 0/recovery: state 0 runs 1 rung reached 2 recovered at 2/' \
-    "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_ladder.log"
-# a recovery identify whose init drew no reply to any of its five CMD0s, the one case in which init runs its ladder, which
-# brought the card back at rung 2 with every read after it succeeding
+# a gate identify whose card answered only the third CMD0 of init
+sed 's/CMD0 tries 1 replies \$FFFF_FF01 last \$01/CMD0 tries 3 replies $FFFF_FF01 last $01/' \
+    "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_cmd0retry.log"
+# an identify whose init drew no reply to any of its five CMD0s and that still answered (an older driver's transcript)
 sed 's/CMD0 tries 1 replies \$FFFF_FF01 last \$01/CMD0 tries 5 replies $FFFF_FFFF last $FF/' \
-    "$STUB/fixtures/ident_ladder.log" > "$STUB/fixtures/ident_ladder_init.log"
+    "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noreply.log"
 # a census that exited 0 with 'instrument ok' and names the card, and printed no capability row: no answer
 grep -av 'op=capability' "$STUB/fixtures/census_yes.log" > "$STUB/fixtures/census_nocap.log"
 mkfix ident_lerdisk ident_max.log --psn 5BFECCD8
@@ -1114,7 +1113,7 @@ reset
 run '$00000F14'
 F="$T/logs/catalog/00000F14/fields.tsv"
 expect_has "fields.tsv has its header" "$(head -1 "$F")" "field	step	value	driver_paths"
-for f in recovery_rung.cold recovery_rung.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
+for f in init_replies.cold init_replies.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
          lifecycle.outcome speed.outcome benchmark.figures hs.class hs.load_arm benchmark_hs.figures error_injection.outcome capacity.outcome; do
     expect_eq "fields.tsv records $f once, with driver paths" "$(grep -c "^$f	" "$F") $(grep "^$f	" "$F" | cut -f4 | grep -c .)" "1 1"
 done
@@ -1125,16 +1124,16 @@ labelhas() {   # labelhas <field> <method>: yes when that field's label (fields.
     if grep "^$1	" "$F" | cut -f4 | tr ',' '\n' | grep -qx -- "$2"; then echo yes; else echo no; fi
 }
 # the labels are derived (catalog_labels.py), not listed: each field's label holds what its own program reaches
-for m in start stop unmount recoverCard initCardOnly do_unmount; do
+for m in start stop unmount spiFollowClock initCardOnly do_unmount; do
     expect_eq "the lifecycle outcome's label names $m" "$(labelhas lifecycle.outcome $m)" yes
 done
 for f in canary.mount canary.raw_sector; do
     expect_eq "$f's label names the SPI speed methods its suite calls" "$(labelhas $f setSPISpeed)$(labelhas $f getSPIFrequency)" yesyes
 done
 expect_eq "the load arm's label names createFileContiguous and lastStatusUnverified" "$(labelhas hs.load_arm createFileContiguous)$(labelhas hs.load_arm lastStatusUnverified)" yesyes
-for f in recovery_rung.cold recovery_rung.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
+for f in init_replies.cold init_replies.closing canary.crc_validation canary.register canary.multiblock canary.raw_sector canary.mount \
          lifecycle.outcome speed.outcome benchmark.figures hs.class hs.load_arm benchmark_hs.figures error_injection.outcome capacity.outcome; do
-    expect_eq "$f's label holds the ladder the worker runs before any command (recoverCard)" "$(labelhas $f recoverCard)" yes
+    expect_eq "$f's label holds the clock follow the worker runs before any command (spiFollowClock)" "$(labelhas $f spiFollowClock)" yes
     expect_eq "$f's label holds the worker (fs_worker)" "$(labelhas $f fs_worker)" yes
 done
 expect_has "the benchmark field records the figures it measured" "$(grep '^benchmark.figures	' "$F")" "raw_read:512:729"
@@ -1148,8 +1147,8 @@ expect_has "build.txt records the labels tool by its hash" "$(cat "$T/logs/catal
 expect_eq "a field's label is the program's own derivation (the same bytes catalog_labels.py prints for it)" \
     "$(grep '^lifecycle.outcome	' "$F" | cut -f4 | tr ',' '\n' | LC_ALL=C sort -u -f | tr '\n' ' ')" \
     "$(python3 -I "$T/catalog_labels.py" --driver "$P/src/micro_sd_fat32_fs.spin2" --program "$P/src/regression-tests/SD_RT_lifecycle_tests.spin2" --root "$P" | LC_ALL=C sort -u -f | tr '\n' ' ')"
-expect_has "the recovery rung is recorded from the transcript" "$(grep '^recovery_rung.cold	' "$F")" "recovery: state 0 runs 0"
-expect_has "the recovery rung names the ladder" "$(grep '^recovery_rung.cold	' "$F")" "recoverCard"
+expect_has "the init replies are recorded from the transcript" "$(grep '^init_replies.cold	' "$F")" "init replies: CMD12"
+expect_eq "the init replies' label names the card's initialisation" "$(labelhas init_replies.cold initCard)$(labelhas init_replies.closing initCard)" yesyes
 expect_eq "every driver path named in fields.tsv is a method the driver declares" \
     "$(sed 1d "$F" | cut -f4 | tr ',' '\n' | grep -vx -- '-' | grep -vxF -f "$DRVNAMES" | sort -u | tr '\n' ' ')" ""
 # labels that cannot be derived refuse the visit before anything runs: nothing is written on unlabelled fields
@@ -2091,7 +2090,7 @@ mkseal() {
     done
     # the labels --seal derives beside the manifest: a sealed visit reads them and refuses a seal without
     for x in identify format crc_validation register multiblock raw_sector mount lifecycle speed benchmark benchmark_hs error_injection census hs_load capacity; do
-        printf '%s\tstart,stop,recoverCard\n' "$x"
+        printf '%s\tstart,stop,spiFollowClock\n' "$x"
     done > "$W/seal/labels.tsv"
 }
 reset
@@ -2110,7 +2109,7 @@ mv "$W/seal/labels.hold" "$W/seal/labels.tsv"
 reset
 mrun "$SEALM" '$00000F14'
 D="$T/logs/catalog/00000F14"
-expect_has "--manifest: the visit's fields carry the seal's labels" "$(grep '^lifecycle.outcome	' "$D/fields.tsv")" "recoverCard,start,stop"
+expect_has "--manifest: the visit's fields carry the seal's labels" "$(grep '^lifecycle.outcome	' "$D/fields.tsv")" "spiFollowClock,start,stop"
 expect_eq "--manifest: a seal of every program runs the whole seating" "$RC" 0
 expect_eq "--manifest: the steps are the happy path's, in order" "$(calls)" "$HAPPY"
 expect_eq "--manifest: every step is a download" "$(grep -c -- '--download-only$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
@@ -2210,7 +2209,7 @@ run --seal "$W/seal2" '$00000F14'
 expect_eq "--seal seals the visit's binaries" "$RC" 0
 expect_eq "--seal writes a row for each of the fifteen programs" "$(grep -vc '^#' "$W/seal2/manifest.tsv")" 15
 expect_eq "--seal derives the driver labels of the fifteen programs, beside the manifest" "$(grep -c . "$W/seal2/labels.tsv")" 15
-expect_has "--seal's labels hold what the lifecycle suite reaches (unmount, recoverCard)" "$(grep '^lifecycle	' "$W/seal2/labels.tsv")" ",unmount,"
+expect_has "--seal's labels hold what the lifecycle suite reaches (unmount, spiFollowClock)" "$(grep '^lifecycle	' "$W/seal2/labels.tsv")" ",unmount,"
 expect_has "--seal says it derived the labels" "$OUTTXT" "driver labels derived for 15 programs"
 expect_eq "--seal holds the benchmark twice, the second by its -D HIGH_SPEED" "$(grep -c 'SD_performance_benchmark' "$W/seal2/manifest.tsv") $(grep 'SD_performance_benchmark' "$W/seal2/manifest.tsv" | grep -c 'HIGH_SPEED')" "2 1"
 expect_has "--seal seals the formatter for the visit's PSN" "$(grep 'SD_format_card' "$W/seal2/manifest.tsv")" "$(fmt_defs 00000F14 | tr ' ' ',')"
@@ -2628,18 +2627,17 @@ expect_has "the run says why it did not reformat" "$OUTTXT" "the writes are bloc
 # --- a write gate's identify and a recovery identify are judged as identifies ----------------------------------------------
 reset
 idq 2 "0 ident_violet.log"
-queue SD_card_identify "0 ident_ladder.log"      # the gate of 3d: the card needed the recovery ladder at init
+queue SD_card_identify "0 ident_cmd0retry.log"   # the gate of 3d: the card answered only the third CMD0 of init
 run '$00000F14'
-expect_eq "a gate identify that needed the ladder is a canary, and the visit goes on" "$RC" 0
-expect_has "the ladder at the gate of 3d is a CANARY naming that gate" "$(canary 00000F14)" "step pre-3d: recovery ladder ran 1 time"
+expect_eq "a gate identify whose init needed CMD0 retries is a canary, and the visit goes on" "$RC" 0
+expect_has "the retries at the gate of 3d are a CANARY naming that gate" "$(canary 00000F14)" "step pre-3d: init replies not in the well-behaved form: CMD0 tries 3"
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
 idq 4 "0 ident_violet.log"
-queue SD_card_identify "0 ident_ladder_init.log" # the identify after the hang: init ran the ladder to recover the card
+queue SD_card_identify "0 ident_noreply.log"     # the identify after the hang: no CMD0 of its init drew a reply
 run '$00000F14'
-expect_lacks "the ladder of the identify after a hang is the recovery it was run for, not a CANARY" "$(canary 00000F14)" "step R1: recovery ladder"
-expect_has "the rung that recovered the card after a hang is a NOTE naming the recovery identify" "$(cat "$(cdir 00000F14)/NOTES" 2>/dev/null)" "step R1: recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2"
-expect_eq "a hang the identify's ladder recovered: the visit ends 0" "$RC" 0
+expect_has "a recovery identify is judged as any identify: its init replies are a CANARY" "$(canary 00000F14)" "step R1: init replies not in the well-behaved form: CMD0 tries 5"
+expect_lacks "and no NOTE excuses them" "$(cat "$(cdir 00000F14)/NOTES" 2>/dev/null)" "step R1: init"
 
 # --- one definition of a census that ended clean ---------------------------------------------------------------------------
 reset

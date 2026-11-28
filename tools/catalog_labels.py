@@ -21,7 +21,7 @@ HOW A LABEL IS DERIVED
   (c) The worker's dispatch. A PUB that queues a command (`send_command(CMD_X, ...)` or `postRequest(CMD_X, ...)`)
       reaches the handler of that code: the arm of the dispatcher's `case` (fs_worker's `case cur_cmd`) labelled CMD_X.
       And whatever queues any command reaches the dispatcher's always-run text: the part of its body that is outside every
-      arm (recoverCard() before a command, the finalisation after it, the idle duties). A static call to the dispatcher
+      arm (spiFollowClock() and the clock checks before a command, the completion after it, the idle duties). A static call to the dispatcher
       (start() launching it) reaches the same text and no arm.
   Preprocessor conditionals are not evaluated: a call under #ifdef is a call, so a label may name a method that one
   build leaves out. That is the safe side: a label that is too wide re-measures a field it need not, one that is too
@@ -44,6 +44,7 @@ DEFAULT_ROOT = os.path.dirname(HERE)
 DEFAULT_SEARCH = ("src", "src/UTILS", "src/DEMO", "src/regression-tests", "src/regression-tests/apparatus",
                   "diagnostic-tests")
 DISPATCHER = "fs_worker"
+ALWAYS_RUN = "spiFollowClock"   # a method the dispatcher runs before every command: proof its always-run text was read
 SECTION = re.compile(r"^(CON|VAR|OBJ|DAT|PUB|PRI)\b", re.I)
 METHOD = re.compile(r"^(PUB|PRI)\s+([A-Za-z_]\w*)", re.I)
 CALL = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\(")
@@ -172,8 +173,9 @@ class Driver:
 
     def validate(self):
         """Refuse a driver the derivation cannot be trusted on, naming why (each is a LabelError):
-        no dispatcher; a command code queued by some method with no arm in the dispatcher; the recovery ladder not
-        reachable from the dispatcher; a method declared twice with bodies that differ."""
+        no dispatcher; a command code queued by some method with no arm in the dispatcher; the bus's clock follow
+        (spiFollowClock(), which the dispatcher runs before every command) not reachable from the dispatcher, which says
+        its always-run text was not read; a method declared twice with bodies that differ."""
         d = self.names.get(self.dispatcher.lower())
         if d is None:
             raise LabelError("the driver has no %s: the worker's dispatch cannot be read, so a command's handler would be "
@@ -187,11 +189,11 @@ class Driver:
             raise LabelError("a command code is queued and %s has no arm for it: %s" % (d, ", ".join(missing)))
         if not self.arms:
             raise LabelError("%s has no `case` whose arms are CMD_ codes: the dispatch could not be read" % d)
-        if "recoverCard".lower() not in self.names:
-            raise LabelError("the driver has no recoverCard()")
-        if self.names["recovercard"] not in self.closure([d]):
-            raise LabelError("recoverCard() is not reachable from %s: the always-run recovery would be missing from every "
-                             "label" % d)
+        if ALWAYS_RUN.lower() not in self.names:
+            raise LabelError("the driver has no %s()" % ALWAYS_RUN)
+        if self.names[ALWAYS_RUN.lower()] not in self.closure([d]):
+            raise LabelError("%s() is not reachable from %s: the always-run text before a command would be missing from "
+                             "every label" % (ALWAYS_RUN, d))
         dup = sorted(self.names[n] for n in self.unconditional_dups)
         if dup:
             raise LabelError("the driver declares a method twice with bodies that differ, one copy outside every "

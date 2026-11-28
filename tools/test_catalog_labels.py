@@ -8,7 +8,7 @@ make through the driver object under any alias; (b) the closure over the driver'
 command dispatch (a PUB that queues a command code reaches that code's arm of the dispatcher, and the dispatcher's
 always-run text). The real-tree cases hold every program the catalog runs to the same plain grep a reader would make:
 every call the program's OBJ tree makes through the driver object that names a method the driver declares is in the
-program's label, and a program that sends any command has recoverCard in it.
+program's label, and a program that sends any command has spiFollowClock (the worker's always-run text) in it.
 """
 
 import os
@@ -76,8 +76,8 @@ PRI postRequest(op, p0, p1, p2) : s
 
 PRI fs_worker(a) | cur_cmd
   repeat
-    if card_state <> 0
-      recoverCard()
+    if clkfreq <> spi_clk_hz
+      spiFollowClock()
     case cur_cmd
       CMD_NONE:
         s := 0
@@ -99,10 +99,10 @@ PRI fs_worker(a) | cur_cmd
         handlerOther()
     finalize()
 
-PRI recoverCard() : r
-  r := ladder()
+PRI spiFollowClock() : r
+  r := spiApply()
 
-PRI ladder() : r
+PRI spiApply() : r
   r := 0
 
 PRI finalize() : r
@@ -251,7 +251,7 @@ class SyntheticTests(unittest.TestCase):
         labels, _ = label(self.t)
         for name in ("queueA", "send_command", "postRequest", "handlerA", "deepA",       # CMD_A's arm
                      "queueB", "handlerB", "helperB",                                    # CMD_B's arm
-                     "fs_worker", "recoverCard", "ladder", "finalize"):                  # the dispatcher's text outside the arms
+                     "fs_worker", "spiFollowClock", "spiApply", "finalize"):             # the dispatcher's text outside the arms
             self.assertIn(name, labels)
 
     def test_c_an_arm_nothing_queues_is_not_reached(self):
@@ -266,14 +266,14 @@ class SyntheticTests(unittest.TestCase):
         labels, _ = label(t)
         self.assertIn("handlerD", labels)
         self.assertNotIn("handlerA", labels)
-        self.assertIn("recoverCard", labels)
+        self.assertIn("spiFollowClock", labels)
 
     def test_c_launching_the_worker_reaches_its_always_run_text_and_no_arm(self):
         t = Tree({"driver.spin2": DRIVER, "driver_child.spin2": CHILD,
                   "program.spin2": 'OBJ\n  drv : "driver"\nPUB go()\n  drv.start()\n'})
         self.addCleanup(t.close)
         labels, _ = label(t)
-        self.assertEqual(labels, {"start", "fs_worker", "recoverCard", "ladder", "finalize"})
+        self.assertEqual(labels, {"start", "fs_worker", "spiFollowClock", "spiApply", "finalize"})
 
     def test_c_a_program_that_sends_nothing_does_not_reach_the_worker(self):
         t = Tree({"driver.spin2": DRIVER, "driver_child.spin2": CHILD,
@@ -327,10 +327,10 @@ class LoudFailureTests(unittest.TestCase):
         text = DRIVER.replace("PUB queueD()", "PUB queueE() : s\n  s := send_command(CMD_E, 0, 0, 0)\n\nPUB queueD()")
         self.refused(text, "CMD_E (queued by queueE)")
 
-    def test_a_recovery_ladder_the_worker_cannot_reach(self):
-        text = DRIVER.replace("      recoverCard()\n", "      finalize()\n")
+    def test_an_always_run_text_the_worker_cannot_reach(self):
+        text = DRIVER.replace("      spiFollowClock()\n", "      finalize()\n")
         self.assertNotEqual(text, DRIVER)
-        self.refused(text, "recoverCard() is not reachable from fs_worker")
+        self.refused(text, "spiFollowClock() is not reachable from fs_worker")
 
     def test_a_block_comment_left_open(self):
         text = DRIVER.replace("DAT\nstack", "PUB broken() : s\n  s := 0 { never closed\n\nDAT\nstack")
@@ -444,11 +444,11 @@ class RealTreeTests(unittest.TestCase):
 
     def test_the_driver_was_read(self):
         self.assertGreater(len(cls_names(self.driver)), 400)
-        for name in ("attemptHighSpeed", "recoverCard", "unmount", "fs_worker", "send_command", "postRequest"):
+        for name in ("attemptHighSpeed", "spiFollowClock", "unmount", "fs_worker", "send_command", "postRequest"):
             self.assertIn(name.lower(), self.driver.names)
         self.assertIn("cmd_unmount", self.driver.arms)               # the dispatcher's arms were read
         self.assertIn("do_unmount", self.driver.arms["cmd_unmount"])
-        self.assertIn("recoverCard", self.driver.always)             # the always-run text was read
+        self.assertIn("spiFollowClock", self.driver.always)          # the always-run text was read
 
     def test_the_catalog_runs_fourteen_programs(self):
         self.assertEqual(len(self.programs), 14)
@@ -462,14 +462,14 @@ class RealTreeTests(unittest.TestCase):
                 self.assertTrue(want, "the grep found no driver call: the walk is broken")
                 self.assertEqual(sorted(n for n in want if n.lower() not in have), [])
 
-    def test_a_program_that_sends_a_command_has_recoverCard(self):
+    def test_a_program_that_sends_a_command_has_spiFollowClock(self):
         for program in self.programs:
             with self.subTest(program=os.path.relpath(program, ROOT)):
                 labels, seeds, driver = cl.derive(self.driver_path, [program], self.search, self.driver)
                 reached = driver.closure(seeds)
                 sends = [m for m in reached if driver.queues.get(m)]
                 self.assertTrue(sends, "no reached method queues a command")
-                self.assertIn("recoverCard", labels)
+                self.assertIn("spiFollowClock", labels)
                 self.assertIn("fs_worker", labels)
 
     def test_known_dependencies_of_the_steps(self):
@@ -477,10 +477,10 @@ class RealTreeTests(unittest.TestCase):
             labels, _, _ = cl.derive(self.driver_path, [os.path.join(ROOT, rel)], self.search, self.driver)
             return set(labels)
         life = lab("src/regression-tests/SD_RT_lifecycle_tests.spin2")
-        for name in ("start", "stop", "unmount", "initCardOnly", "recoverCard", "do_unmount"):
+        for name in ("start", "stop", "unmount", "initCardOnly", "spiFollowClock", "do_unmount"):
             self.assertIn(name, life)
         bench = lab("src/UTILS/SD_performance_benchmark.spin2")
-        for name in ("attemptHighSpeed", "unmount", "recoverCard", "createFileNew", "freeSpace"):
+        for name in ("attemptHighSpeed", "unmount", "spiFollowClock", "createFileNew", "freeSpace"):
             self.assertIn(name, bench)
         speed = lab("src/regression-tests/SD_RT_speed_tests.spin2")
         for name in ("setSPISpeed", "getSPIFrequency", "attemptHighSpeed"):
@@ -489,7 +489,7 @@ class RealTreeTests(unittest.TestCase):
         for name in ("setSPISpeed", "getSPIFrequency"):
             self.assertIn(name, mount)
         ident = lab("src/UTILS/SD_card_identify.spin2")
-        self.assertIn("recoverCard", ident)
+        self.assertIn("spiFollowClock", ident)
 
     def test_every_queued_command_has_an_arm(self):
         queued = {c for codes in self.driver.queues.values() for c in codes}

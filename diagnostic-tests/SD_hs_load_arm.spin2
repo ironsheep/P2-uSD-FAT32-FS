@@ -102,12 +102,11 @@
 '' (getLastCMD25SectorsWritten(), zeroed when each CMD25 call starts) and of the last CMD18
 '' (getLastCMD18SectorsRead(), cleared only by a refused read). Before each multi-block read the
 '' arm therefore issues a read the driver must refuse (one sector at the card's size), checks that
-'' it returned E_INVALID_PARAM (the read itself is refused before it is sent; when an earlier fault
-'' left the card's state unknown, the driver's recovery ladder runs first and sends its own
-'' commands) and that the record reads 0, then checks after the real read that it equals the run's
-'' length: a count left by an earlier call cannot pass for this one. A call the driver did not
-'' record makes the instrument BROKEN. A refused read answered E_CARD_WEDGED is the ladder finding
-'' the card wedged: the card's result, below, and the real read is not sent.
+'' it returned E_INVALID_PARAM (the read itself is refused before it is sent) and that the record
+'' reads 0, then checks after the real read that it equals the run's length: a count left by an
+'' earlier call cannot pass for this one. A call the driver did not record makes the instrument
+'' BROKEN. A refused read answered E_CARD_WEDGED is taken as the card's result, below, and the real
+'' read is not sent.
 ''
 '' THE CARD'S RESULT OR THE INSTRUMENT'S FAULT. Everything before the switch is the instrument's
 '' ground, so any failure there, E_CARD_WEDGED included, makes the instrument BROKEN: nothing has
@@ -134,7 +133,7 @@
 '' the first E_CARD_WEDGED from any call in a phase (the refused read included), so a card that
 '' fails every transfer costs a few timeouts. A phase that is not run prints skipped=.
 '' Once the first E_CARD_WEDGED has been named, the default-rate re-read and the known answer are not
-'' run either: each driver call on a wedged card runs the recovery ladder again, and the six reads of
+'' run either: each driver call on a wedged card waits out its own timeouts, and the six reads of
 '' the re-read would print nothing between them. Their lines are printed with skipped=wedged.
 ''
 '' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY by the addresses the arm writes to (on a card with
@@ -482,10 +481,8 @@ PRI checkSector(p_buf, lba) | misCount, firstOff
 
 PRI noteWedge(p_at, p_call)
 ' The first E_CARD_WEDGED after the switch, printed once and naming where it came. The driver
-' returns it either when the recovery ladder that runs before a call on a card an earlier fault
-' left in doubt finds no rung whose proof passes, or in place of E_TIMEOUT or E_BAD_RESPONSE from
-' a transfer the card did not answer after a write that stayed busy past its timeout. Either way
-' it is the card's result, never the instrument's.
+' returns it in place of E_TIMEOUT or E_BAD_RESPONSE from a transfer the card did not answer after
+' a write that stayed busy past its timeout. It is the card's result, never the instrument's.
 
     if not bWedgeNoted
         bWedgeNoted := TRUE
@@ -609,7 +606,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
             bytefill(@rbuf, 0, chunk * 512)
             if bMulti
                 status := sd.readSectorsRaw(cardSecs, 1, @rbuf)                     ' refused: past the last sector, and it clears the CMD18 record
-                if status == sd.E_CARD_WEDGED                                       ' the ladder before the call found the card wedged: the card's result
+                if status == sd.E_CARD_WEDGED                                       ' the card's result
                     noteError(status, p_name, @"refused_read")
                     quit
                 if status <> sd.E_INVALID_PARAM                                     ' anything else reached the card, or was refused for another reason
@@ -1111,7 +1108,7 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     elseif backHz <= 0 or backHz > DEFAULT_HZ or backActive
         lines.setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
 
-    if bWedgeNoted                                                              ' each call on a wedged card runs the ladder again: print the lines, run nothing
+    if bWedgeNoted                                                              ' each call on a wedged card waits out its own timeouts: print the lines, run nothing
         fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"HS-LOAD: default_reread mismatch_sectors=0 errors=0 skipped=%s", @"wedged")
         lines.row()
         fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: known_answer write=%d read=%d mismatch_bytes=-1 skipped=%s", sd.E_CARD_WEDGED, sd.E_CARD_WEDGED, @"wedged")

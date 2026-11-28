@@ -23,7 +23,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **File Operations**: Create, open, read, write, seek, rename, delete
 - **Live Timestamps**: `setDate()`/`getDate()`: a clock measured from the system counter, kept for the driver session, for file creation and modification stamps
 - **Auto-Flush**: Dirty handles flushed after 200ms idle — protects against card removal data loss
-- **Card Recovery**: after a fault that leaves the card in a state the driver cannot see, the next call that talks to the card first runs a recovery ladder that brings the card back without power, keeping the session; when it cannot, the call returns `E_CARD_WEDGED` -- call again, and if it persists power-cycle the card (not reseat it), then check the volume. `getCardRecovery()` (`SD_INCLUDE_HEALTH`) reports what it did. See the [Error Handling Guide](DOCs/ERROR-HANDLING-GUIDE.md)
+- **Bounded Card Waits**: every wait the driver makes on the card is bounded, and a call that meets a fault returns its own error; a card that stops answering after a write left it busy returns `E_CARD_WEDGED` -- `unmount()` then `mount()` initialises it again, and if it persists power-cycle the card (not reseat it), then check the volume. See the [Error Handling Guide](DOCs/ERROR-HANDLING-GUIDE.md)
 - **Non-Blocking Async I/O**: Optional `startReadHandle()`/`startWriteHandle()` for overlapping computation with SD I/O (`SD_INCLUDE_ASYNC`)
 - **Defragmentation**: `compactFile()` relocates fragmented files into contiguous clusters; `createFileContiguous()` pre-allocates contiguous space (`SD_INCLUDE_DEFRAG`)
 - **Built-in Card Formatter**: Format any SD card as FAT32 directly from the P2 — no PC required

@@ -526,10 +526,10 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
-| -8 | `E_NO_CARD` | The card did not answer CMD0 -- neither init's own CMD0s nor the CMD0 that ends each rung of the recovery ladder init runs before it gives up -- and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for any other reason |
+| -8 | `E_NO_CARD` | The card did not answer any of init's CMD0s, and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for any other reason |
 | -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart |
 | -10 | `E_NOT_SUPPORTED` | The card was asked and would not do it: it refused the command, or took it and then misbehaved. Distinct from `E_BAD_RESPONSE`, which means the card answered wrongly rather than declined |
-| -11 | `E_CARD_WEDGED` | The driver could not bring the card back. **The recovery ladder ran and did not bring the card back:** after a call failed with the card's state in doubt, the next call that may talk to the card runs the driver's recovery ladder first, and when no rung of it brings the card back that call is not run and returns `E_CARD_WEDGED`. It is also returned from the session's history: `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT`, when this driver session had a card that answered (a mount or `initCardOnly()` succeeded), a write then ended with the card still busy past its timeout, and the card has not answered CMD0 with idle, or delivered a sector, since. **What to do: call again -- every later call that talks to the card runs the ladder again, and `unmount()` then `mount()` or `initCardOnly()` initialises the card again, with the ladder in its init -- and if it still returns `E_CARD_WEDGED`, power-cycle the card (not reseat it); then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it may not have landed. See *When a card wedges* below |
+| -11 | `E_CARD_WEDGED` | The card stopped answering after a write left it busy. It comes from the session's history: `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, when this driver session had a card that answered (a mount or `initCardOnly()` succeeded), a write then ended with the card still busy past its timeout, and the card has not answered CMD0 with idle, or delivered a sector, since. **What to do: `unmount()` then `mount()` or `initCardOnly()`, which initialises the card again, and if it still returns `E_CARD_WEDGED`, power-cycle the card (not reseat it); then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it may not have landed. See *When a card wedges* below |
 
 ### Filesystem level (-20 … -26)
 
@@ -550,87 +550,43 @@ the card failed. Treat them as reasons to stop and investigate, not to retry.
 
 #### When a card wedges (`E_CARD_WEDGED`, -11)
 
-`E_CARD_WEDGED` means the driver tried to bring the card back without power and could not. It
-comes from two places: the recovery ladder, and the session's history of a write that ended with
-the card busy.
+`E_CARD_WEDGED` means the card stopped answering after a write left it busy, and comes from the
+session's history of that write.
 
-**The recovery ladder.** Some faults leave the card in a state the driver cannot see: a write
-whose busy wait ran out, a read or write command the card did not answer in time, a transfer
-burst that could not be closed, a multi-block read whose stop left it short of its sectors, the
-CMD12 stop of a refused multi-block write block that was not confirmed,
-a status reply that cannot be true, or a data response the specification does not define (below).
-The call that met the fault returns its own error, as it always did. If that call failed, the
-driver records the card's state as unknown, and sends that card nothing more on its own (the
-background flush waits). A call that met the same fault and still succeeded, because its own
-re-send or fallback rescued it, leaves the card ready, and no ladder runs. The next call that may
-talk to the card, after a failed one, first
-runs the recovery ladder: seven rungs, each a different way of ending what the card may still be
-in the middle of (clocks with CS high; a watch of the line, with a busy waited out or a read
-stream stopped; the stop token of a multi-block write; CMD12; a deliberately wrong data block,
-only to a card that is checking write CRC; commands sent at each of seven bit offsets; the
-identification-rate reset). Each rung ends with the same proof: CMD0 answered idle, the card's
-SPI-mode bring-up with the session's clock and CRC setting given back, a clean CMD13, and sector 0
-read with its CRC checked.
+**A failed call returns its own error, and the next call starts afresh.** Every wait the driver
+makes on the card is bounded: a command's R1, a read's start token, a write's busy, a streamer
+burst. A call that meets a fault returns that fault's error (`E_TIMEOUT`, `E_BAD_RESPONSE`,
+`E_CRC_ERROR`, `E_IO_ERROR` and so on), raises CS, and the next call talks to the card as it
+would have. The driver runs no recovery of its own between calls. A card that a fault has left
+out of step answers the next call wrongly or not at all, and that call returns its own error in
+turn. `unmount()` then `mount()` (or `initCardOnly()`) initialises the card again from CMD0.
 
-- **When a rung brings the card back**, the call runs as it would have, and the session goes on:
-  the mount, the open handles and any data a handle has not yet written are kept. The driver's
-  shared sector caches are dropped and read again as needed.
-- **When no rung does**, the call is not run and returns `E_CARD_WEDGED`; `error()` agrees, and a
-  `readHandle()` or `writeHandle()` also records it in `handleError()`. Every later call that may
-  talk to the card runs the ladder again, so a card that comes back is used again without you
-  doing anything. `unmount()` and `stop()` are never refused this way: they run the ladder and
-  then end the session either way.
-- **init runs the same rungs.** `mount()` and `initCardOnly()` put a card that answers none of
-  init's CMD0s through the ladder's rungs before they report it, so a card the ladder can reach
-  mounts. Init skips only the busy wait described next: before init there is no write of this
-  driver's that a card could still be programming. An empty socket still returns `E_NO_CARD`. A card that answers CMD0 with a byte that is
-  not idle is reported as it answered (`E_BAD_RESPONSE`) and is not put through the ladder.
-- **During a session, before its first CMD0 the ladder waits out a busy.** A card still programming the write that
-  timed out is not reset in the middle of it: the ladder selects the card and, while the line
-  shows a busy level, waits for it to let go, for up to 500 ms (`LADDER_BUSY_MS`).
-- **What the ladder did** is reported by `getCardRecovery()` (`SD_INCLUDE_HEALTH`): the card's
-  state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`), the rung it reached, the rung that brought the card
-  back (0 for none), how long it took, how many times it has run since the last init, what its
-  watch of the line saw, and whether the data-block rung was sent or skipped and why.
-- **How long it takes.** Every wait in it is bounded, and the ladder stops starting new steps
-  once it has run 25 seconds (`LADDER_BUDGET_MS`). The calling cog waits for it.
-
-**What the driver notes in the card's traffic.** The driver looks at the bytes the card sends
-while the driver sends, and at each reply. It takes the replies by the rules it has always
-used, and records anything unusual without changing what the call returns:
-- the byte before each command: a busy is waited out (up to 500 ms) and the command then sent;
-  any other byte that is not idle is recorded, and the command is sent;
-- the bytes the card sends while a command or a data token goes out are recorded when they are
-  not idle;
+**What the driver notes in the card's traffic.** The driver takes the replies by the rules it
+has always used, and records three unusual ones without changing what the call returns:
 - an R1 is the first byte after the command with bit 7 clear. A byte with bit 7 set before it is
-  passed over, and recorded when it is not `$FF`. A card that sends one such byte before every R1
-  is read correctly and needs no flag;
-- an R1 with the idle bit after the card has left idle, or illegal command for a command the
-  card already accepted, is taken as it came and recorded.
+  passed over, and recorded when it is not `$FF` (`RF_OFF_GRID`). A card that sends one such byte
+  before every R1 is read correctly and needs no flag;
+- the CMD12 stop of a multi-block read whose reply was not a clean R1 while every sector arrived:
+  the read stands (`RF_READ_STOP`);
+- a byte after a read counted with CMD23 that says the card was still sending: CMD23 is not used
+  again in the session (`RF_CMD23_STRAY`).
+
+Before each command the driver also looks at the byte the line gives with CS low: a busy level
+is waited out, for up to 500 ms (specification 7.2.4: a selected busy card rejects every
+command), and the command is then sent in every case.
 
 `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last thing noted: which, the command, the
-byte, and how many since the last init. A note by itself does not change the card's state.
+byte, how many since the last init, and how many commands found the line busy and waited.
 
-**When a note becomes a doubt, and a doubt becomes "unknown".** A few outcomes put the card's
-state in doubt: a data start token that is neither `$FE` nor an error token, a data response that
-is none of the three the specification defines (the write fails `E_IO_ERROR`, as an unknown
-rejection always did), a stop of a refused multi-block write block that the card did not
-confirm, and a status reply that cannot be true. The card's state becomes unknown only when
-the call that met the doubt **fails for a reason that names the card**: no answer, an answer
-that was not usable, a refusal, a CRC failure, a busy that did not end. A call that fails for a
-reason of the filesystem's own (for example `E_DISK_FULL` or `E_FILE_NOT_FOUND`) says nothing
-about the card and leaves it ready. So does a call that succeeded, including one its own re-send
-rescued; in both cases the recovery ladder does not run.
-
-**A multi-block write that ends on a refused block is stopped with CMD12, and the card must
-confirm it.** After a block the card answered `$0B` (CRC error) or `$0D` (write error), the
-driver waits for the card to let go of the line, sends CMD12, and listens: a card that took it
-as a command answers with an R1 on the byte grid, and a card still waiting for a data token
-takes its first bits as the stop token and holds the line busy. Either is the stop confirmed.
-Anything else leaves the card's state in doubt, nothing more is sent to it, and the call fails,
-so the recovery ladder runs before the next call. The write itself returns its own error either
-way. A multi-block write whose every block was accepted ends with the `$FD` stop token, as before,
-and so does one that ends on a block the card answered with anything but `$0B` or `$0D`.
+**A multi-block write that ends on a refused block is stopped with CMD12.** After a block the
+card answered `$0B` (CRC error) or `$0D` (write error), the driver waits for the card to let go
+of the line, sends CMD12, takes the first byte with bit 7 clear in the 16 bytes after it as the
+R1, and waits out the busy that follows (CMD12 is an R1b command). The write returns the refused
+block's error (`E_CRC_ERROR` for `$0B`, `E_WRITE_REJECTED` for `$0D`) either way; when no R1
+comes, or the busy does not end, the card is also deselected and given clocks with CS high, and
+no status check follows. A multi-block write whose every block was accepted ends
+with the `$FD` stop token, and so does one that ends on a block the card answered with anything
+but `$0B` or `$0D`.
 
 **The session's history.** A card that goes busy in the middle of a write and never releases walks
 `-6 E_CARD_BUSY` → `-3 E_BAD_RESPONSE` → `-8 E_NO_CARD` → `-8 …`. The driver recognizes that from
@@ -647,10 +603,8 @@ its own record of the session and says so, as below.
   completes, and nothing else clears it (a retry or a re-init that gets no idle answer does
   not). `stop()` ends it: a new session starts with no history, so an empty socket at power-up
   is never called wedged and a silent card with no write behind it is still `E_NO_CARD`.
-- **What to do, whichever place it came from.** First call again: every later call that may talk
-  to the card runs the recovery ladder again, and `unmount()` followed by `mount()` (or
-  `initCardOnly()`) initialises the card again, with the ladder in its init. If the card still
-  returns `E_CARD_WEDGED`, **power-cycle the card (not reseat it)**. Then treat the volume as
+- **What to do.** First initialise the card again: `unmount()` followed by `mount()` (or
+  `initCardOnly()`) starts it from CMD0. If the card still returns `E_CARD_WEDGED`, **power-cycle the card (not reseat it)**. Then treat the volume as
   possibly inconsistent and check it with the fsck utility, because the write that caused it may
   not have landed.
 - **A card removed during a write reads the same**, and the remedy, power, is the same.
@@ -659,8 +613,7 @@ its own record of the session and says so, as below.
   State are not affected by this command". §6.4.1.5: "Power cycle is also needed for accessing
   cards that are already in Inactive State". Both are SD-bus-mode statements (Inactive State is
   entered by CMD15, which SPI mode does not have), applied here by analogy. The specification
-  does not name this state as Inactive. A card the recovery ladder cannot bring back behaves as an
-  Inactive card does: it ignores CMD0, the only software reset the driver has. So the
+  does not name this state as Inactive. A card in this state behaves as an Inactive card does: it ignores CMD0, the only software reset the driver has. So the
   specification's only remaining reset is a power cycle. That is our reading, and nothing
   stronger is claimed.
 - **A read or write in this state.** While the state stands, a read or write whose card gives no

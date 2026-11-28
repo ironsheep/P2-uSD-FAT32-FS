@@ -149,7 +149,9 @@
 ''     - the driver's reading of one CMD13 answer is held on a real CMD25 write of 2
 ''       sectors in the saved end span, with one forged answer (debugForceCMD13Response(),
 ''       test 28). R1 $40 with status $80 after a run ending on the last sector stands: SUCCESS,
-''       every sector counted, path 0, the card left CS_READY. A second case forges the same
+''       every sector counted, path 0. Four more forged answers (the same after a run ending one
+''       sector short of the end, $40/$81, $00/$80 and $41/$80) are errors: E_IO_ERROR, every
+''       sector still counted, path 7. A last case forges the same
 ''       $40/$80 after a CMD24
 ''       (writeSectorRaw()) of the last sector: the rule is the multi-block write's alone, so the
 ''       write returns E_IO_ERROR with getWriteDiag() at code 7 (block accepted, busy ended). Each
@@ -184,8 +186,8 @@
 ''   names it.
 ''
 ''   A WEDGED CARD. A card-edge call that returns E_CARD_WEDGED sets one flag (edgeWedged), and from
-''   then on every further call would run the recovery ladder again, so the suite's time would go
-''   before the restore:
+''   then on every further call would wait out its own timeouts on a card that does not answer, so
+''   the suite's time would go before the restore:
 ''     - in the setup's reads (saveEdges()), the reading stops; nothing has been written, so
 ''       nothing is owed, the setup fails and no test of the group runs;
 ''     - in tests 25 to 30, the group makes no more calls: the checks the remaining parts would
@@ -210,7 +212,7 @@
 ''   sector that reads back as saved prints "RESTORED lba=<n>". Before each write the saved bytes
 ''   are hashed again: a sector whose saved bytes no longer match its printed lines is not written,
 ''   prints "RESTORE SOURCE CHANGED lba=<n>" and stays owed, its printed lines being the truth.
-''   After an E_CARD_WEDGED no further call is made: each would run the recovery ladder again. A
+''   After an E_CARD_WEDGED no further call is made: each would wait out its own timeouts. A
 ''   sector with no RESTORED line (a failed or refused restore, a timeout, a reset) is owed, and
 ''   run_regression.sh puts it back itself when the suite ends before END_SESSION; otherwise, from
 ''   the repository root:
@@ -347,13 +349,8 @@ CON
 
     ' The time a refusal of a sector past the card's end must return within. readSectorRaw() and
     ' writeSectorRaw() document that refusal as the driver's, made before any command for the
-    ' sector is sent. When the driver holds the card ready (CS_READY, the state every call that
-    ' succeeded leaves) the call sends the card nothing at all and the worker answers it in
-    ' microseconds; this bound holds the call to that. When the state is not CS_READY (an earlier
-    ' fault left it unknown, or a ladder found the card wedged), the recovery ladder runs first and
-    ' sends its own commands, and a failed ladder answers E_CARD_WEDGED instead: a run that
-    ' reaches these tests that way fails their transfer count, and may fail this bound. The bound
-    ' does not tell a refusal the driver made from one the card made. A card may report an
+    ' sector is sent. The call sends the card nothing at all and the worker answers it in
+    ' microseconds; this bound holds the call to that. The bound does not tell a refusal the driver made from one the card made. A card may report an
     ' out-of-range address in the R1 of the read or write command itself (SD Physical Layer
     ' Simplified Specification v9.10, 4.20.3), which also arrives in microseconds, and the 100 ms
     ' read timeout (4.6.2.1) and the 250 ms or 500 ms write busy (4.6.2.2) are the longest a card
@@ -549,13 +546,12 @@ CON
     ' The forged-reply case (testEdgeForged(), forgedCase()), a CMD25 of EDGE_SHORT sectors
     ' with one forged CMD13 answer after it
     FORGE_TOLERATED = 0                         ' $40/$80 after a run ending on the last sector: the write stands
-    ' Disabled: the forged error answers that leave the card in an unknown state are not run.
-    ' FORGE_NOT_END   = 1                         ' $40/$80 after a run ending one sector short of it
-    ' FORGE_LOCKED    = 2                         ' $40/$81 after a run ending on the last sector
-    ' FORGE_NO_PARAM  = 3                         ' $00/$80 after a run ending on the last sector
-    ' FORGE_IDLE      = 4                         ' $41/$80 after a run ending on the last sector
-    FORGED_CASES    = FORGE_TOLERATED + 1
-    FORGE_CMD24     = FORGED_CASES              ' the second case: $40/$80 after a CMD24 of the last sector (testEdgeForgedCmd24())
+    FORGE_NOT_END   = 1                         ' $40/$80 after a run ending one sector short of it
+    FORGE_LOCKED    = 2                         ' $40/$81 after a run ending on the last sector
+    FORGE_NO_PARAM  = 3                         ' $00/$80 after a run ending on the last sector
+    FORGE_IDLE      = 4                         ' $41/$80 after a run ending on the last sector
+    FORGED_CASES    = FORGE_IDLE + 1
+    FORGE_CMD24     = FORGED_CASES              ' the sixth case: $40/$80 after a CMD24 of the last sector (testEdgeForgedCmd24())
 
     ' getWriteDiag()'s code for a CMD24 whose block was accepted and whose busy ended: it stands
     ' when the CMD13 after it reports a fault, which only the call's status carries
@@ -564,24 +560,20 @@ CON
     ' The bits the forged answer carries (SD Physical Layer v9.10, 7.3.2.1 and 7.3.2.3): R1 parameter
     ' error; the status byte's out of range
     R1_PARAMETER    = $40
-    ' Disabled with the forged CMD13 case FORGE_IDLE (forgedCase()), its only user.
-    ' R1_IDLE         = $01
+    R1_IDLE         = $01
     ST_OUT_OF_RANGE = $80
-    ' Disabled with the forged CMD13 case FORGE_LOCKED (forgedCase()), its only user.
-    ' ST_CARD_LOCKED  = $01
+    ST_CARD_LOCKED  = $01
 
     ' getLastCMD25FailPath() value the suite judges: no failure
     CMD25_PATH_NONE  = 0
-    ' Disabled with the forged CMD13 cases FORGE_NOT_END to FORGE_IDLE (forgedCase()), their only user(s).
-    ' CMD25_PATH_CMD13 = 7
+    CMD25_PATH_CMD13 = 7
 
     ' The checks of the card-edge tests, so a skipped part scores as many failures as it would have
     ' run (failWedged())
     SINGLE_CHECKS   = 4                         ' each sector of testEdgeSingle()
     RUN_CHECKS      = 7                         ' each run of testEdgeRuns()
-    TOLERATED_CHECKS = 8                        ' the tolerated forged case
-    ' Disabled with the forged CMD13 cases FORGE_NOT_END to FORGE_IDLE (the path-7 cases), their only user(s).
-    ' FORGED_CHECKS   = 8                         ' each path-7 forged case
+    TOLERATED_CHECKS = 7                        ' the tolerated forged case
+    FORGED_CHECKS   = 7                         ' each path-7 forged case
     CMD24_FORGED_CHECKS = 7                     ' the forged CMD24 case
     FIXTURE_CHECKS  = 3                         ' the CMD24 writes of a CMD18 test
     READ_RUN_CHECKS = 4                         ' each run of a CMD18 test
@@ -693,17 +685,17 @@ CON { suite declaration }
   ' are): 1: 12, 2: 12 probes of 4 = 48, 3: 10, 4: 9, 5: 5, 7: 6, 8: 5, 19: 6, 20: 8,
   ' 21: 6, 22: 9, 23: 8, 24: 9 (141 in all); 25: 2 sectors of SINGLE_CHECKS (4) + 1 = 9; 26: 2
   ' runs of RUN_CHECKS (7) + sector 2 + the far end's re-read = 16; 27: 2 runs of 7 + the far
-  ' end's re-read = 15; 28: TOLERATED_CHECKS (8) +
-  ' CMD24_FORGED_CHECKS (7) = 15; 30: FIXTURE_CHECKS (3) + 4 runs of READ_RUN_CHECKS (4) = 19; 31:
-  ' RESTORE_CHECKS (5); 32: ZEROED_CHECKS (9); 33: 2. 141 + 9 + 16 + 15 + 15 + 19 + 5 + 9 + 2 =
-  ' 231. A part skipped on a wedged card scores as many failing checks as it declares
+  ' end's re-read = 15; 28: TOLERATED_CHECKS (7) + 4 cases of FORGED_CHECKS (7) +
+  ' CMD24_FORGED_CHECKS (7) = 42; 30: FIXTURE_CHECKS (3) + 4 runs of READ_RUN_CHECKS (4) = 19; 31:
+  ' RESTORE_CHECKS (5); 32: ZEROED_CHECKS (9); 33: 2. 141 + 9 + 16 + 15 + 42 + 19 + 5 + 9 + 2 =
+  ' 258. A part skipped on a wedged card scores as many failing checks as it declares
   ' (failWedged()), so no outcome moves either number. The pattern tests score once each and run
   ' no sub-check. No build arm changes either number.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' no test outside the list makes an assertion (test 6's one is on the list); the five pattern
   ' writes and the five re-reads each score once with a bare recordPass() or recordFail(), 10 in all.
   EXPECT_TESTS         = 33
-  EXPECT_FIXED_CHECKS  = 231
+  EXPECT_FIXED_CHECKS  = 258
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 10
 
@@ -2393,12 +2385,12 @@ PRI testStatusCheckSkipped() | sector, bResetW, wStatus, wMask, bResetR, rStatus
     utils.evaluateSubBool(bResetR, @"precondition: with the check made at both sites each returned its status and no site reports a skip (before the read)", true)
     utils.evaluateSubValue(rStatus, @"single-sector read with the check skipped still returns SUCCESS", sd.SUCCESS)
     utils.evaluateSubValueHex(rMask, @"single-sector read reports its skip and no other site's", sd.SU_READ_SECTOR)
-    ' utils.evaluateSubBool(bResetRej, @"precondition: with the check made at all four sites each returned its status and no site reports a skip (before the rejected write)", true)
+    ' utils.evaluateSubBool(bResetRej, @"precondition: with the check made at all three sites each returned its status and no site reports a skip (before the rejected write)", true)
     ' utils.evaluateSubValue(rejStatus, @"a forged write-error token still returns E_WRITE_REJECTED: a skipped check does not change the refusal", sd.E_WRITE_REJECTED)
     ' utils.evaluateSubValueHex(rejMask, @"the refusal reports that the cause was not asked for, and no other site", sd.SU_WRITE_REJECTED)
-    ' utils.evaluateSubBool(bResetSend, @"precondition: with the check made at all four sites each returned its status and no site reports a skip (before the re-sent write)", true)
+    ' utils.evaluateSubBool(bResetSend, @"precondition: with the check made at all three sites each returned its status and no site reports a skip (before the re-sent write)", true)
     ' utils.evaluateSubValue(sendStatus, @"a forged CRC-refusal token is re-sent and the write returns SUCCESS", sd.SUCCESS)
-    ' utils.evaluateSubValueHex(sendMask, @"the re-send reports the check it skipped, and the re-sent block's own post-write check", sd.SU_WRITE_RESEND | sd.SU_WRITE_SECTOR)
+    ' utils.evaluateSubValueHex(sendMask, @"the re-send is preceded by no status check; the re-sent block's own post-write check reports its skip, and no other site", sd.SU_WRITE_SECTOR)
     utils.showSubTestResults()
 
 PRI testVolumeRecords() | rec[VOL_RECORDS], partStart, mbrSt, bootSt, fsiSt, backupSt, copySt, bMbr, bBoot, bNames, bFsi, bBackup, bCopy, bitsSet, nPairs
@@ -2626,10 +2618,8 @@ PRI testReadsPastEnd() | idx, lba, sizeNow, bArmed, bArmedAll, nApplied, nRefuse
 ' is sent, on every card whose size the driver knows; on a card whose CSD could not be read at
 ' init, or whose CSD size decodes to 0 (C_SIZE $3F_FFFF, past the SDXC maximum), the size is not
 ' known and only the card's own refusal stands. This test runs only once the size is verified
-' here against the CSD (verifiedSectors), so it is on the first kind. With the card ready
-' (CS_READY) the call then sends the card nothing at all; with its state not CS_READY the
-' recovery ladder runs first (REFUSAL_MS_MAX says what that does to this test). The driver
-' checks the address itself because cards report an out-of-range address in different ways and
+' here against the CSD (verifiedSectors), so it is on the first kind. The call then sends the
+' card nothing at all (REFUSAL_MS_MAX). The driver checks the address itself because cards report an out-of-range address in different ways and
 ' some not at all: the SD Physical Layer Simplified Specification v9.10 lets a card report it in
 ' the R1 of the command or of the next command (4.20.3, p190), and for a write only after
 ' programming (7.2.4, p290). So the test proves the driver's refusal, not the card's, for each
@@ -3377,10 +3367,12 @@ PRI testEdgeRuns(bEnd) | run, start, count, tag, nSame, wStatus, nWritten, failP
         utils.evaluateSubValue(changedSinceLast(verifiedSectors - EDGE_SHORT, EDGE_SHORT), @"the card's last two sectors, re-read after these runs, hold what the group last left in them (sectors changed or unread)", 0)
     utils.showSubTestResults()
 
-PRI forgedCase() : start, r1, status, expStatus, expPath
-' The run and the forged CMD13 answer of the forged-reply case, and what the write must return
+PRI forgedCase(which) : start, r1, status, expStatus, expPath
+' The run and the forged CMD13 answer of one forged-reply case, and what the write must return
 '
-' @returns start - the run's first sector: EDGE_SHORT sectors ending on the last sector
+' @param which - FORGE_TOLERATED to FORGE_IDLE
+' @returns start - the run's first sector: EDGE_SHORT sectors ending on the last sector, or for
+'                  FORGE_NOT_END ending one sector before it
 ' @returns r1 - the R1 the forged CMD13 answer reports
 ' @returns status - the status byte it reports
 ' @returns expStatus - what writeSectorsRaw() must return
@@ -3389,36 +3381,40 @@ PRI forgedCase() : start, r1, status, expStatus, expPath
     start := verifiedSectors - EDGE_SHORT
     r1 := R1_PARAMETER
     status := ST_OUT_OF_RANGE
-    expStatus := sd.SUCCESS
-    expPath := CMD25_PATH_NONE
-    ' Disabled: a forged error answer after a CMD25 leaves the card in an unknown state and the read-back runs the recovery ladder on a card that is in step; it needs the recovery held off first.
-    ' expStatus := sd.E_IO_ERROR
-    ' expPath := CMD25_PATH_CMD13
-    ' case which
-    '     FORGE_NOT_END:
-    '         start := verifiedSectors - EDGE_SHORT - 1
-    '     FORGE_LOCKED:
-    '         status := ST_OUT_OF_RANGE | ST_CARD_LOCKED
-    '     FORGE_NO_PARAM:
-    '         r1 := 0
-    '     FORGE_IDLE:
-    '         r1 := R1_PARAMETER | R1_IDLE
+    expStatus := sd.E_IO_ERROR
+    expPath := CMD25_PATH_CMD13
+    case which
+        FORGE_TOLERATED:
+            expStatus := sd.SUCCESS
+            expPath := CMD25_PATH_NONE
+        FORGE_NOT_END:
+            start := verifiedSectors - EDGE_SHORT - 1
+        FORGE_LOCKED:
+            status := ST_OUT_OF_RANGE | ST_CARD_LOCKED
+        FORGE_NO_PARAM:
+            r1 := 0
+        FORGE_IDLE:
+            r1 := R1_PARAMETER | R1_IDLE
 
-PRI testEdgeForged() | which, start, r1, st, expStatus, expPath, tag, nSame, wStatus, nWritten, failPath, cmd13, nForged, state, nReadFail, nWrong
+PRI testEdgeForged() | which, start, r1, st, expStatus, expPath, tag, nSame, wStatus, nWritten, failPath, cmd13, nForged, nReadFail, nWrong
 ' The driver reads one CMD13 answer after a CMD25, R1 $40 (parameter error) with status $80 (out
 ' of range) and no other bit, as the card's address counter past its end, but only after a run
-' that ends on the card's last sector, every block accepted and the $FD stop complete. One real
-' CMD25 write of EDGE_SHORT sectors inside the saved end span, of new tagged content and
+' that ends on the card's last sector, every block accepted and the $FD stop complete; every other
+' answer that reports an error is path 7 (getLastCMD25FailPath(), E_IO_ERROR). Five real CMD25
+' writes of EDGE_SHORT sectors inside the saved end span, each of new tagged content and
 ' followed by one forged CMD13 answer (debugForceCMD13Response(), with setForceCmd13() so the
 ' check is made on any card; clearTestErrors() first and after, so nothing stays armed):
-'   - $40/$80 after a run ending on the last sector: SUCCESS, every sector counted, path 0, and
-'     the card left CS_READY (getCardRecovery());
+'   - $40/$80 after a run ending on the last sector: SUCCESS, every sector counted, path 0;
+'   - $40/$80 after a run ending one sector short of it, $40/$81, $00/$80 and $41/$80 after a run
+'     ending on it: E_IO_ERROR, every sector still counted, path 7.
+' Each forges only the answer: the blocks were accepted and programmed, so the card holds them.
 ' getTestErrorCount() reads 1, so the forged answer was the write's own CMD13, and CMD17
-' reads every sector of the run back as written (the blocks reached the card; only the answer is
-' forged). The two sectors just outside the spans are checked after the case. A second case, the
-' same answer after a CMD24 of the last sector, follows (testEdgeForgedCmd24()).
+' reads every sector of the run back as written, which is also the next ordinary command
+' succeeding after a path-7 write. The two sectors just outside the spans are checked after each
+' case. A sixth case, the same answer after a CMD24 of the last sector, follows
+' (testEdgeForgedCmd24()).
 '
-' @local which - the case, FORGE_TOLERATED
+' @local which - the case, FORGE_TOLERATED to FORGE_IDLE
 ' @local start - its run's first sector
 ' @local r1 - the forged R1
 ' @local st - the forged status byte
@@ -3431,16 +3427,15 @@ PRI testEdgeForged() | which, start, r1, st, expStatus, expPath, tag, nSame, wSt
 ' @local failPath - getLastCMD25FailPath() after it
 ' @local cmd13 - getLastCMD13() after it
 ' @local nForged - getTestErrorCount() after it
-' @local state - the card's state after it (getCardRecovery())
 ' @local nReadFail - read-backs that did not return SUCCESS
 ' @local nWrong - sectors that read back otherwise than written
 
-    utils.startTest(@"Writes at the card's end with a forged CMD13 answer: $40/$80 after a CMD25 ending on the last sector stands, and the same after a CMD24 fails")
-    utils.setCheckCountPerTest(TOLERATED_CHECKS + CMD24_FORGED_CHECKS)
+    utils.startTest(@"Writes at the card's end with a forged CMD13 answer: $40/$80 after a CMD25 ending on the last sector stands; every other error answer, and the same after a CMD24, fails")
+    utils.setCheckCountPerTest(TOLERATED_CHECKS + FORGED_CHECKS * (FORGED_CASES - 1) + CMD24_FORGED_CHECKS)
     repeat which from FORGE_TOLERATED to FORGED_CASES - 1
-        start, r1, st, expStatus, expPath := forgedCase()
+        start, r1, st, expStatus, expPath := forgedCase(which)
         if edgeWedged
-            failWedged(TOLERATED_CHECKS)
+            failWedged(which == FORGE_TOLERATED ? TOLERATED_CHECKS : FORGED_CHECKS)
         else
             tag := edgeTag(PASS_FORGED + which)
             sd.clearTestErrors()
@@ -3448,28 +3443,21 @@ PRI testEdgeForged() | which, start, r1, st, expStatus, expPath, tag, nSame, wSt
             sd.debugForceCMD13Response(r1, st, 1)
             nSame, wStatus, nWritten, failPath, cmd13 := writeRunTagged(start, EDGE_SHORT, tag)
             nForged := sd.getTestErrorCount()
-            state, _, _, _, _, _, _ := sd.getCardRecovery()
             sd.clearTestErrors()                                                ' disarms the hook and the CMD13 override before any other call
-            utils.noteValues10(@"  forged CMD13 %b/%b, CMD25 of %u from %u: status %d, count %u, path %d, last CMD13 %w, forged used %u, card state %d", r1, st, EDGE_SHORT, start, wStatus, nWritten, failPath, cmd13, nForged, state)
-            ' Disabled: the forged error answers that leave the card in an unknown state are not run, so the note has no case.
-            ' if state == sd.CS_UNKNOWN
-            '     utils.note(@"  the card is CS_UNKNOWN after this path-7 write, by design: the read-back's ladder runs first, with the forged answer already disarmed")
+            utils.noteValues9(@"  forged CMD13 %b/%b, CMD25 of %u from %u: status %d, count %u, path %d, last CMD13 %w, forged used %u", r1, st, EDGE_SHORT, start, wStatus, nWritten, failPath, cmd13, nForged)
             nReadFail, nWrong := readBackRun(start, EDGE_SHORT, tag)
             utils.noteValues2(@"  its CMD17 read-backs: %u failed, %u differ", nReadFail, nWrong)
             utils.evaluateSubValue(nSame, @"precondition: every sector's new content differs from what it last held, the content of the group's last pass there (sectors whose content equals it)", 0)
             utils.evaluateSubValue(wStatus, @"the forged-answer CMD25 returns what the driver documents for its answer and where the run ends", expStatus)
             utils.evaluateSubValue(nWritten, @"lastRawSectorCount() names every sector of the run", EDGE_SHORT)
-            utils.evaluateSubValue(failPath, @"getLastCMD25FailPath() reads 0 for the tolerated answer", expPath)
+            utils.evaluateSubValue(failPath, @"getLastCMD25FailPath() reads 0 for the tolerated answer, 7 for every other", expPath)
             utils.evaluateSubValue(nForged, @"the forged answer was the write's own CMD13 (getTestErrorCount())", 1)
-            utils.evaluateSubValue(state, @"the tolerated answer leaves the card CS_READY (getCardRecovery())", sd.CS_READY)
-            ' Disabled: the forged error answers that leave the card in an unknown state are not run, so there is no case for this check.
-            ' utils.evaluateSubValue(state, @"a path-7 write leaves the card CS_UNKNOWN, by design (getCardRecovery())", sd.CS_UNKNOWN)
             utils.evaluateSubValue(nReadFail + nWrong, @"every sector of the run reads back as written by CMD17 (sectors that failed or differ)", 0)
             evaluateOutside()
     testEdgeForgedCmd24()
     utils.showSubTestResults()
 
-PRI testEdgeForgedCmd24() | lba, tag, bNew, wStatus, cmd13, nForged, code, r1, dresp, sector, state, rStatus, firstLong
+PRI testEdgeForgedCmd24() | lba, tag, bNew, wStatus, cmd13, nForged, code, r1, dresp, sector, rStatus, firstLong
 ' The second forged case, made inside testEdgeForged()'s open test: the answer the CMD25 rule
 ' tolerates, R1 $40 with status $80, after a CMD24 (writeSectorRaw()) of the card's last sector.
 ' The rule is the multi-block write's alone; writeSector() fails any CMD13 that reports an error
@@ -3489,7 +3477,6 @@ PRI testEdgeForgedCmd24() | lba, tag, bNew, wStatus, cmd13, nForged, code, r1, d
 ' @local r1 - getWriteDiag()'s CMD24 R1
 ' @local dresp - getWriteDiag()'s data-response token
 ' @local sector - getWriteDiag()'s sector
-' @local state - the card's state after it (getCardRecovery())
 ' @local rStatus - the read-back's return
 ' @local firstLong - the first long of it that differs, -1 for none
 
@@ -3507,13 +3494,12 @@ PRI testEdgeForgedCmd24() | lba, tag, bNew, wStatus, cmd13, nForged, code, r1, d
         cmd13 := sd.getLastCMD13()
         nForged := sd.getTestErrorCount()
         code, r1, dresp, sector := sd.getWriteDiag()
-        state, _, _, _, _, _, _ := sd.getCardRecovery()
         sd.clearTestErrors()                                                    ' disarms the hook and the CMD13 override before any other call
         noteWedge(wStatus)
         if wStatus <> sd.E_CARD_WEDGED
             markWritten(lba, tag)
         utils.noteValues9(@"  forged CMD13 %b/%b, CMD24 of %u: status %d, last CMD13 %w, forged used %u, write diag code %u R1 %b dresp %b", R1_PARAMETER, ST_OUT_OF_RANGE, lba, wStatus, cmd13, nForged, code, r1, dresp)
-        utils.noteValues2(@"  write diag sector %u, card state %d", sector, state)
+        utils.noteValue(@"  write diag sector %u", sector)
         rStatus, firstLong := readBackEdge(lba, tag)
         utils.evaluateSubBool(bNew, @"precondition: the CMD24 case's content differs from what the last sector last held, the content of the group's last pass there", true)
         utils.evaluateSubValue(wStatus, @"a CMD24 whose CMD13 answers $40/$80 returns E_IO_ERROR: the multi-block rule does not reach the single-block write", sd.E_IO_ERROR)
@@ -3640,7 +3626,7 @@ PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bW
 ' nothing cannot match; one that does not read back as saved is written once more (EDGE_TRIES
 ' writes in all). A sector that reads back as saved prints its RESTORED line. It runs whatever
 ' edgeWedged says, so a wedged card is given this one more chance; within it, after an
-' E_CARD_WEDGED no further call is made: each would run the recovery ladder again.
+' E_CARD_WEDGED no further call is made: each would wait out its own timeouts.
 '
 ' THE SOURCE IS HELD TO THE RECORD. Before each write the slot is hashed again and compared with
 ' savedHash, the hash of the bytes its RESTORE lines printed. A slot that no longer matches (a
@@ -3846,7 +3832,7 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
 ' read all zero before the first write.
 '
 ' On a card a card-edge call found wedged (edgeWedged, set in testCardEdges() and kept by its
-' restore) the test makes no card call: every one would run the recovery ladder again. It opens,
+' restore) the test makes no card call: every one would wait out its own timeouts. It opens,
 ' and its ZEROED_CHECKS checks are scored as failures (failWedged()).
 '
 ' @local idx - which of the five

@@ -86,10 +86,9 @@
 #
 #   ADVISORY: alters  -- the missing flag ALTERS behaviour (INSTRUMENT) or BREAKS
 #                        (TEST_HOOKS). The write may legitimately describe an
-#                        event only such a build can produce -- `last_busy_timed_out`
-#                        set when an INSTRUMENT-only poll limit fires is the case
-#                        in the tree. A person judges these; the script will not
-#                        guess.
+#                        event only such a build can produce -- a health field set
+#                        only when an INSTRUMENT-only knob fires would be such a
+#                        case. A person judges these; the script will not guess.
 #   ADVISORY: feature -- missing flag is an orthogonal capability (RAW, SPEED...).
 #                        Same argument: no such operation, nothing to record.
 #   ADVISORY: default -- the lowest reader is UNGATED production code. Then the

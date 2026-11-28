@@ -122,7 +122,7 @@
 # POLICY (plan section 4.1; the exit codes are lib_verdict.sh's and are never redefined here)
 #   run_test.sh exit 0   goes on
 #   4, 5                 a CANARY; a writing step is followed by a reformat before the next writing step; goes on
-#   3                    a CANARY; an identify runs (its own ladder is the software recovery). If it is a whole answer
+#   3                    a CANARY; an identify runs (its fresh card init is the software recovery). If it is a whole answer
 #                        that passes the write gate, the hang is recorded, the card is reformatted and the pass goes
 #                        on; if it answers but a read failed (READ-FAILED), the reformat waits on a write gate of its
 #                        own, and where no reformat follows the card's remaining steps are skipped and recorded (10).
@@ -286,11 +286,11 @@
 # src/micro_sd_fat32_fs.spin2 whose behaviour it depends on, so a later driver change re-measures only the fields its
 # diff reaches. THE LABELS ARE DERIVED, NEVER LISTED: tools/catalog_labels.py reads each step's program and follows the
 # calls its OBJ tree makes through the driver object, the driver's own call graph and the worker's command dispatch (a
-# PUB that queues a command reaches that command's arm of fs_worker, and the worker's always-run text, recoverCard()
+# PUB that queues a command reaches that command's arm of fs_worker, and the worker's always-run text, spiFollowClock()
 # included), and the closure is the label. They are derived at --seal (labels.tsv beside the manifest) or, for a visit
 # that is not sealed, at its pre-flight by the pinned copy of the tool; a sealed visit reads the seal's labels.tsv and
 # refuses one that is missing or short (labels.tsv in the visit folder, one line per program). A tree the tool cannot
-# label (it fails loudly: no worker, a command with no arm, a ladder unreachable, unbalanced comments, a method declared
+# label (it fails loudly: no worker, a command with no arm, an always-run text unreachable, unbalanced comments, a method declared
 # twice with different bodies) refuses the seal and the visit: nothing runs on unlabelled fields. field_table() below only says which program or programs each field's step runs: a field that runs two takes the
 # union. A card's own facts (CID, CSD, SCR, OCR, SD Status, capacity, counterfeit) carry no label, because they never
 # move with the driver. A CANARY line is labelled by the step it names. test_catalog_labels.py holds the derivation
@@ -1062,7 +1062,7 @@ print_plan() {
         echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate $(plan_cmd "$key" "$tmo")"
     done
     echo "    6   error_injection      $gate $(plan_cmd error_injection "$T_EI")$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
-    echo "    7   closing identify     $(plan_cmd identify "$IDENTIFY_TIMEOUT")        compared with step 1; recovery 'runs 0' expected"
+    echo "    7   closing identify     $(plan_cmd identify "$IDENTIFY_TIMEOUT")        compared with step 1; init replies 'CMD0 tries 1' expected"
     echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat ($(plan_cmd format "$REFORMAT_TIMEOUT")) before the next writing step;"
     echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits (behind a gate of its own if a read failed), else skip the rest; exit 1/2/6/64 or any other code -> the visit stops (exit $EX_INFRA)"
     echo "    a step skipped by failure ends the visit with exit $EX_BLOCKED, a card that does not answer with exit $EX_WEDGED"
@@ -1666,7 +1666,7 @@ write_gate() {
     return 1
 }
 
-recover_after_timeout() {   # the identify is the software recovery (it runs the driver's ladder itself)
+recover_after_timeout() {   # the identify is the software recovery (it initialises the card afresh)
     local after="$1" id rc
     RECOVER_N=$((RECOVER_N + 1)); id="R$RECOVER_N"
     say "  [step $id] identify after the timeout in step $after"
@@ -1678,7 +1678,7 @@ recover_after_timeout() {   # the identify is the software recovery (it runs the
     # ends the card's seating (exit 10) if a read fails there too. Where no reformat follows (a --census-only visit, or
     # writes already blocked), it ends as a write gate's READ-FAILED does: the card's remaining steps are skipped and
     # recorded, and the next swap is its power cycle (exit 10)
-    whole_answer "$id" "after the hang in step $after (the identify's own ladder ran)"; rc=$?
+    whole_answer "$id" "after the hang in step $after (the identify initialised the card afresh)"; rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || return 0
     if [ "$rc" -eq 2 ] && { [ "$CENSUS_ONLY" -eq 1 ] || [ "$WRITES_BLOCKED" -eq 1 ]; }; then
         WEDGED=1; WRITES_BLOCKED=1
@@ -1930,8 +1930,8 @@ writing_step() {
 # field_table: one line per driver-dependent field: <field>|<step id>|<program keys>. A card's own facts are not in it.
 field_table() {
     cat <<'EOF'
-recovery_rung.cold|1|identify
-recovery_rung.closing|7|identify
+init_replies.cold|1|identify
+init_replies.closing|7|identify
 canary.crc_validation|3a|crc_validation
 canary.register|3b|register
 canary.multiblock|3c|multiblock
@@ -2002,7 +2002,7 @@ emit_field_labels() {
         value="$(step_value "$step")"
         log="$(step_logfile "$step")"
         case "$f" in
-            recovery_rung.*) [ -z "$log" ] || value="$value; $(bench_norm "$log" | sed -n 's/^.*\(recovery: state.*\)$/\1/p' | head -1)" ;;
+            init_replies.*) [ -z "$log" ] || value="$value; $(bench_norm "$log" | sed -n 's/^.*\(init replies: .*\)$/\1/p' | head -1)" ;;
             benchmark*.figures)
                 # the figures of a run the judge did not pass are withheld: a red run's numbers are never read as the card's
                 if [ -z "$log" ]; then :
@@ -2081,7 +2081,7 @@ step1_read_failed() {   # step1_read_failed <the card gate's line>
 # NO ANSWER: a hang (exit 3), an identify that says answers=0, or one with no serial number. Nothing was written.
 if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ] || [ -z "$cold_psn" ]; then
     step1_skips "card did not answer the cold identify"
-    record_canary 1 "the card did not answer the cold identify (its ladder ran inside it): the seating stops; a power cycle and one retry are Stephen's"
+    record_canary 1 "the card did not answer the cold identify (its init's CMD0 retries included): the seating stops; a power cycle and one retry are Stephen's"
     finish $EX_WEDGED "STOPPED: no answer at step 1"
 fi
 # AN INSTRUMENT FAULT: the transcript has an answer but the identify did not end clean (run_test.sh exit 4 or 5). Nothing was written.

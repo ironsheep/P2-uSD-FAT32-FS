@@ -339,9 +339,9 @@ def cog(lines, ts="2026-11-20T10:00:00.000"):
     return "\n".join("[%s] Cog0  %s" % (ts, line) for line in lines) + "\n"
 
 
-def identify_text(psn="00000F14", warnings="$00", caps="$08", tries=1, last="$01", runs=0, notes=0, fs="FAT32",
+def identify_text(psn="00000F14", warnings="$00", caps="$08", tries=1, last="$01", notes=0, fs="FAT32",
                   clock=300000000, cid_status=0, instrument="instrument ok", stop_status=0, crc_on=0, mid_match=1,
-                  csd_status=0, cmd12="$FF", cid=None, replies="$FFFF_FF01", reached=0, recovered=0, scr_status=0,
+                  csd_status=0, cmd12="$FF", cid=None, replies="$FFFF_FF01", scr_status=0,
                   sdstatus=0, sector0=0, vbr="0"):
     """An identify transcript of the shape SD_card_identify.spin2 prints (test_identify_fixture_lines_have_the_programs_own_keys
     holds every machine line of it to the program's format strings and to the order its header lists). cid_status is the CID
@@ -349,8 +349,7 @@ def identify_text(psn="00000F14", warnings="$00", caps="$08", tries=1, last="$01
     scr_status for the SCR (SCR-READ in place of REG-SCR, "SD ?" on L1). sdstatus not 0 prints L2's "(ACMD13 unavailable)"
     form; sector0 not 0 leaves sector 0 unread (LAYOUT lba0=unread, vbr skipped); vbr is the boot sector read's status text
     ("0", "skipped" or a code). cid is the CID's 16 bytes as "$hh ..." text, the violet card's with the PSN given by default.
-    tries, replies and last are the init replies line's; runs, reached and recovered the recovery line's (an init whose CMD0s
-    all drew no reply prints tries 5, replies $FFFF_FFFF, last $FF, and its ladder's runs and rungs)."""
+    tries, replies and last are the init replies line's."""
     # The violet card's own CID for its own serial number. Another serial number gets another card's CID with that serial
     # number: the violet card's first eight bytes are those of the never-format $0000_0E2F row, and a CID that shares them
     # without being a table row is a near miss the card gate refuses.
@@ -401,8 +400,6 @@ def identify_text(psn="00000F14", warnings="$00", caps="$08", tries=1, last="$01
                   % (raw[0], pnm, psn_hex, year, month, clock, oid, "".join("%02X" % x for x in pnm_bytes),
                      59638 * 2048 if csd_ok else 0, csd_status, crc_ok)]
     lines += ["IDENTIFY-RESULT: answers=%d init_status=0" % (1 if cid_status == 0 else 0),
-              "recovery: state 0 runs %d rung reached %d recovered at %d in %d ms, L2 saw 0, L5 0"
-              % (runs, reached, recovered, 40 if runs else 0),
               "STOP: status=%d crc_on_after_stop=%d" % (stop_status, crc_on),
               instrument, "END_SESSION"]
     return cog(lines)
@@ -715,8 +712,20 @@ class Parsing(unittest.TestCase):
         self.assertTrue(f["answers"])
         self.assertEqual(f["warnings"], 4)
         self.assertEqual(f["clock_hz"], 300000000)
-        self.assertEqual(f["recovery"]["runs"], 0)
         self.assertEqual(f["init_replies"]["tries"], 1)
+
+    def test_an_older_drivers_recovery_line_is_accepted_and_not_read(self):
+        # the driver has no recovery ladder now; a transcript from one that had prints its record, which changes nothing
+        new = identify_text()
+        stop = next(l for l in new.splitlines() if "STOP:" in l)
+        old = new.replace(stop, stop.replace("STOP:", "recovery: state 0 runs 1 rung reached 2 recovered at 2 in 40 ms, "
+                                                      "L2 saw 0") + "\n" + stop, 1)
+        self.assertIn("recovery: state", old)
+        f = CG.parse_log(self.write("old.log", old))
+        self.assertTrue(f["answers"])
+        self.assertNotIn("recovery", f)
+        self.assertEqual(CG.check_step("1", "00000F14", self.write("old1.log", old), 0, None),
+                         CG.check_step("1", "00000F14", self.write("new1.log", new), 0, None))
 
     def test_a_card_that_never_answered(self):
         p = self.write("n.log", cog(["initCardOnly() failed: error -3 -- the card is not readable",
@@ -1111,12 +1120,11 @@ class CheckStep(unittest.TestCase):
         self.assertIn("the program printed no CLOCK line (expected 320000000 Hz)", "\n".join(self.check("5b", "00000F14", none)))
 
     def test_identify_deviations_are_flagged(self):
-        out = self.check("1", "00000F14", identify_text(warnings="$40", tries=3, last="$FF", runs=1, notes=2, clock=250000000))
+        out = self.check("1", "00000F14", identify_text(warnings="$40", tries=3, last="$FF", notes=2, clock=250000000))
         text = "\n".join(out)
         self.assertIn("cardWarnings() is $40", text)
         self.assertIn("init replies not in the well-behaved form", text)
         self.assertIn("init notes count 2", text)
-        self.assertIn("recovery ladder ran 1 time", text)
         self.assertIn("250000000 Hz", text)
 
     def test_closing_identify_is_compared_with_the_cold_one(self):
@@ -1256,20 +1264,15 @@ class CheckStep(unittest.TestCase):
             self.assertTrue(any(l.startswith("CANARY") and "prints no CARD: psn= line" in l for l in out), (step, out))
         self.assertEqual(self.check("5", "00000F14", load_text()), [])
 
-    # What a recovery identify prints when init's own ladder brought the card back: init sent its five CMD0s and none drew a
-    # reply (initCard() runs the ladder only then), the ladder recovered the card at a rung, and every read after it succeeded.
-    INIT_LADDER = dict(tries=5, replies="$FFFF_FFFF", last="$FF", runs=1, reached=2, recovered=2)
+    # Init's five CMD0s all unanswered (init replies tries 5, replies $FFFF_FFFF, last $FF). The driver ends init
+    # E_NO_CARD then, so an identify that answered after it is an older driver's transcript.
+    INIT_NO_REPLY = dict(tries=5, replies="$FFFF_FFFF", last="$FF")
 
     def test_a_gate_or_recovery_identify_is_judged_as_an_identify(self):
         for step in ("pre-3b", "pre-rf1", "pre-2-retry", "R1", "R12"):
-            out = "\n".join(self.check(step, "00000F14", identify_text(tries=3, last="$FF", runs=1, notes=2, clock=250000000)))
+            out = "\n".join(self.check(step, "00000F14", identify_text(tries=3, last="$FF", notes=2, clock=250000000)))
             for phrase in ("init replies not in the well-behaved form", "init notes count 2", "250000000 Hz"):
                 self.assertIn(phrase, out, step)
-            # a ladder that is not init's (3 CMD0 tries, one of them answered) is a CANARY of every identify
-            ladder = [l for l in out.splitlines() if "step %s: recovery ladder ran 1 time" % step in l]
-            self.assertEqual(len(ladder), 1, (step, out))
-            self.assertTrue(ladder[0].startswith("CANARY:"), (step, ladder))
-            self.assertEqual("(expected runs 0)" in ladder[0], not step.startswith("R"), (step, ladder))
             self.assertEqual(self.check(step, "00000F14", identify_text()), [], step)
             # the August fields are steps 1 and 7's, and whether it answered is the runner's own CANARY
             self.assertEqual(self.check(step, "00000F14", identify_text(warnings="$40")), [], step)
@@ -1278,58 +1281,13 @@ class CheckStep(unittest.TestCase):
         self.assertFalse(CG.is_gate_identify_step("Rx"))
         self.assertFalse(CG.is_gate_identify_step("rf1"))
 
-    def test_a_recovery_identifys_ladder_is_a_note_only_when_init_ran_it_and_every_read_succeeded(self):
-        # the one NOTE: init drew no reply to any CMD0, ran its ladder, the ladder brought the card back, every read succeeded
-        for step in ("R1", "R12"):
-            out = self.check(step, "00000F14", identify_text(**self.INIT_LADDER))
-            self.assertEqual([l for l in out if l.startswith("CANARY")], [], (step, out))
-            notes = [l for l in out if l.startswith("NOTE")]
-            self.assertEqual(len(notes), 1, (step, out))
-            self.assertIn("recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2", notes[0])
-            self.assertIn("init drew no reply to any of its 5 CMD0s", notes[0])
-        # a gate identify that shows the same is two CANARYs: its init replies and its ladder
-        out = "\n".join(self.check("pre-3b", "00000F14", identify_text(**self.INIT_LADDER)))
-        self.assertIn("CANARY: 00000F14 step pre-3b: init replies not in the well-behaved form: CMD0 tries 5", out)
-        self.assertIn("CANARY: 00000F14 step pre-3b: recovery ladder ran 1 time", out)
-        self.assertNotIn("NOTE:", out)
-        # a failed read withholds the card, whatever the ladder: a ladder after init runs only after a failed read, and a
-        # failed read after init's ladder is a fresh fault on a card just recovered
-        for name, kwargs in (("scr", dict(scr_status=-7)), ("sdstatus", dict(sdstatus=-7)), ("sector0", dict(sector0=-7)),
-                             ("vbr", dict(vbr="-7")), ("csd", dict(csd_status=-7))):
-            for base in (dict(self.INIT_LADDER), dict(runs=1, reached=1, recovered=1)):
-                base.update(kwargs)
-                out = self.check("R1", "00000F14", identify_text(**base))
-                text = "\n".join(out)
-                self.assertIn("CANARY: 00000F14 step R1: a read the identify made failed (ID-READ %s=-7" % name, text, (name, base))
-                self.assertIn("CANARY: 00000F14 step R1: recovery ladder ran 1 time", text, (name, base))
-                self.assertNotIn("NOTE:", text, (name, base))
-        # a ladder that ran after a clean init (one CMD0, answered $01) with every read a success: no driver path prints it,
-        # and it is not the recovery init ran, so it is a CANARY
-        out = "\n".join(self.check("R1", "00000F14", identify_text(runs=1, reached=1, recovered=1)))
-        self.assertIn("CANARY: 00000F14 step R1: recovery ladder ran 1 time", out)
-        self.assertNotIn("NOTE:", out)
-        # init's signature with a ladder that did not bring the card back, or with one CMD0 answered, is no recovery either
-        for changes in (dict(recovered=0), dict(replies="$FFFF_FF01"), dict(tries=4), dict(last="$01")):
-            kwargs = dict(self.INIT_LADDER)
-            kwargs.update(changes)
-            out = "\n".join(self.check("R1", "00000F14", identify_text(**kwargs)))
-            self.assertIn("CANARY: 00000F14 step R1: recovery ladder ran 1 time", out, changes)
-            self.assertNotIn("NOTE:", out, changes)
-        # init runs its ladder once: a record of two runs or more holds a run after init, so it is not init's recovery,
-        # whatever init's replies and the reads say
-        for runs in (2, 3):
-            kwargs = dict(self.INIT_LADDER, runs=runs)
-            out = "\n".join(self.check("R1", "00000F14", identify_text(**kwargs)))
-            self.assertIn("CANARY: 00000F14 step R1: recovery ladder ran %d time" % runs, out, runs)
-            self.assertNotIn("NOTE:", out, runs)
-            self.assertFalse(CG.init_ladder_recovery(CG.parse_log(self.write("r%d.log" % runs, identify_text(**kwargs)))))
-
-    def test_the_init_ladders_cmd0_count_is_the_drivers(self):
-        with open(DRIVER_SOURCE, encoding="utf-8") as handle:
-            text = handle.read()
-        m = re.findall(r"(?m)^\s+CMD0_MAX_RETRIES\s*=\s*(\d+)\b", text)
-        self.assertEqual(m, [str(CG.CMD0_MAX_RETRIES)])
-        self.assertIn("if NOT got_response", text)              # init runs its ladder only when no CMD0 drew a reply
+    def test_init_unanswered_cmd0s_are_a_canary_of_every_identify_the_recovery_identifys_included(self):
+        # no identify is excused its init replies: a recovery identify is judged as any identify
+        for step in ("1", "pre-3b", "R1", "R12"):
+            out = self.check(step, "00000F14", identify_text(**self.INIT_NO_REPLY))
+            text = "\n".join(out)
+            self.assertIn("CANARY: 00000F14 step %s: init replies not in the well-behaved form: CMD0 tries 5" % step, text)
+            self.assertNotIn("NOTE:", text, step)
 
     def test_every_id_read_status_of_an_identify_is_judged(self):
         self.assertEqual(self.check("1", "00000F14", identify_text()), [])
@@ -2509,17 +2467,15 @@ class Generate(unittest.TestCase):
         self.assertEqual(self.run_gen("--write"), 3)
 
     def test_a_gate_or_recovery_identify_canary_the_canary_file_lacks_is_derived_and_blocks_write(self):
-        # the CANARY file says nothing; check_step on a gate identify steps.tsv names does. A recovery identify whose init ran
-        # the ladder (no CMD0 drew a reply) and whose every read then succeeded shows the recovery it was run for: a NOTE,
-        # which withholds nothing. A ladder that ran after init (a read failed, so the next call ran it) withholds the card,
-        # and so does anything else it shows.
-        ladder = CheckStep.INIT_LADDER
+        # the CANARY file says nothing; check_step on a gate identify steps.tsv names does. A recovery identify is judged as
+        # any identify: init replies that are not the well-behaved form, a note, or a failed read withhold the card.
+        no_reply = CheckStep.INIT_NO_REPLY
         self.make_archive()
-        for step, text, rc in (("pre-3b", identify_text(runs=1), 3), ("pre-rf1", identify_text(notes=2), 3),
-                               ("R1", identify_text(**ladder), 0),
-                               ("R1", identify_text(runs=1, reached=1, recovered=1, scr_status=-7), 3),
-                               ("R1", identify_text(runs=1), 3), ("R1", identify_text(notes=2, **ladder), 3),
-                               ("R1", identify_text(sdstatus=-7, **ladder), 3),
+        for step, text, rc in (("pre-3b", identify_text(tries=2), 3), ("pre-rf1", identify_text(notes=2), 3),
+                               ("R1", identify_text(**no_reply), 3),
+                               ("R1", identify_text(scr_status=-7), 3),
+                               ("R1", identify_text(notes=2), 3), ("R1", identify_text(sdstatus=-7), 3),
+                               ("R1", identify_text(), 0),
                                ("R2", identify_text(tries=3, last="$FF"), 3), ("pre-3b", identify_text(), 0)):
             logs = self.base_logs()
             logs[step] = ("%s-identify.log" % step, text)
@@ -3867,10 +3823,11 @@ class IdentifyTranscript(unittest.TestCase):
     def test_the_human_lines_begin_as_the_fixture_does(self):
         for text in ('debug("L1: MID "', 'debug("L2: ", zstr_', 'debug("L2: SPI "', 'debug("L3: CSD claims TRAN_SPEED = "',
                      'debug("L3: CSD unread; cardWarnings() = "', 'debug("L4: command-CRC "', 'debug("init replies: CMD12 "',
-                     'debug("init notes: count "', 'debug("recovery: state "', 'debug("initCardOnly() failed: error "',
+                     'debug("init notes: count "', 'debug("initCardOnly() failed: error "',
                      'debug("instrument ok")', 'debug("instrument BROKEN: "', 'debug("CID unreadable: L1 and the catalog key lines are withheld")',
                      'debug("END_SESSION")'):
             self.assertIn(text, self.src)
+        self.assertNotIn('debug("recovery: ', self.src)       # the driver has no recovery ladder, and no record of one is printed
         l1 = [l for l in self.fixture_lines() if l.startswith("L1:")][0]
         self.assertRegex(l1, r"^L1: MID \$12 \(vendor guess: [^)]+\) ASTC SDXC claimed 58GB \[FAT32\] SD 6\.x rev2\.0 SN:\$0000_0F14 2023/06$")
 
@@ -3879,7 +3836,7 @@ class IdentifyTranscript(unittest.TestCase):
         position = -1
         for prefix in ("CLOCK:", "init replies:", "init notes:", "REG-CID:", "REG-SCR:", "REG-CSD:", "REG-CRC7:", "LAYOUT:",
                        "ID-READ:", "L1:", "L2:", "L3:", "L4:", "CRC-SCAN:", "SILICON-KEY:", "CARD-ID:", "CATALOG-CARD:",
-                       "IDENTIFY-RESULT:", "recovery:", "STOP:", "instrument ok"):
+                       "IDENTIFY-RESULT:", "STOP:", "instrument ok"):
             m = re.search(r"(?m)^''\s+" + re.escape(prefix), header)
             self.assertIsNotNone(m, prefix)
             self.assertGreater(m.start(), position, "%s is out of order in the header" % prefix)
@@ -3988,7 +3945,7 @@ class IdentifyTranscript(unittest.TestCase):
         self.assertEqual(check(identify_text()), "")
         self.assertIn("instrument BROKEN: the CRC", check(identify_text(instrument="instrument BROKEN: the CRC")))
         self.assertIn("no 'instrument ok' line", check(identify_text(instrument="END_SESSION")))
-        self.assertIn("buffer cap", check(identify_text().replace("recovery:", "IDENTIFY-TRUNCATED: x\nrecovery:")))
+        self.assertIn("buffer cap", check(identify_text().replace("STOP:", "IDENTIFY-TRUNCATED: x\n" + cog(["STOP:"]).rstrip("\n"))))
         # mid_match=0 is a different ID or an init that could not read the CID (the driver holds 0); an identify whose own
         # CID read failed prints no L1 and answers=0, so it is never judged here and the line does not name that cause
         out = check(identify_text(mid_match=0))
@@ -4888,8 +4845,7 @@ def emit_fixtures(directory):
         "ident_other.log": identify_text("000001C7"),
         "ident_never.log": identify_text("00000E2F"),
         "ident_none.log": cog(["initCardOnly() failed: error -3 -- the card is not readable",
-                               "IDENTIFY-RESULT: answers=0 init_status=-3",
-                               "recovery: state 0 runs 0 rung reached 0 recovered at 0 in 0 ms, L2 saw 0, L5 0"]),
+                               "IDENTIFY-RESULT: answers=0 init_status=-3"]),
         # the serial number and the answer are right and the CID's CRC-7 byte is wrong: the card gate refuses it
         "ident_badcid.log": identify_text("00000F14").replace(VIOLET["CID"], VIOLET["CID"][:-2] + "4C"),
         # an answer with no REG-CID line at all, as the program did before it printed one: the card gate cannot judge it

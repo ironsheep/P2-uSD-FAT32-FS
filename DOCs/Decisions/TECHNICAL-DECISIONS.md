@@ -1053,8 +1053,8 @@ write data as well as command frames. The driver also did not retry a CRC-reject
 1. **Default ON.** At the end of every card initialization (`mount()` and `initCardOnly()`), the driver sends CMD59(1)
    when, and only when, the card earned `CC_CRC_SUPPORTED` (the init probe sent a deliberately wrong CRC-7 and the card
    rejected it) **and** carries neither `CW_NO_CMD_CRC` (it broke under CMD59 in the probe) nor `CW_NO_DATA_CRC` (it
-   fabricates its read CRC, so whether it computes the one it receives is unproven, and a `SD_INCLUDE_TEST_HOOKS` build
-   sends such a card `$FFFF` filler in the write CRC slot). Every other card is left off, as it powered up.
+   fabricates its read CRC, so whether it computes the one it receives is unproven; it is still sent the real CRC-16
+   of every block, in every build). Every other card is left off, as it powered up.
    `setCommandCRCChecking(FALSE)` still turns it off; `setCommandCRCChecking(TRUE)` is unchanged; `commandCRCChecking()`
    reports the state in force.
 2. **Bounded single-block write retry.** `writeSector()` re-sends a block the card answers with the CRC-error token
@@ -1091,9 +1091,10 @@ eligible card.
 
 ### Multi-block writes are not retried
 
-`writeSectors()` (CMD25) keeps its behaviour: a rejected block ends the transfer with the `$FD` stop, the exact count of
-blocks that landed, and `E_CRC_ERROR` for `$0B`. What a card does after **genuinely** refusing a block mid-stream —
-whether the `$FD` stop still lands, whether a fresh CMD25 is then accepted — has never been run: every measured path-2
+`writeSectors()` (CMD25) does not retry: a block the card answers `$0B` or `$0D` ends the transfer with a CMD12 stop
+(its R1, then its busy, as for any R1b command), the exact count of blocks that landed, and `E_CRC_ERROR` for `$0B`.
+What a card does after **genuinely** refusing a block mid-stream — whether the stop lands, whether a fresh CMD25 is
+then accepted — has never been run: every measured path-2
 run forged the token on a block the card had accepted, and no hook can put a wrong CRC on the wire in that path. A
 retry stacked on an unmeasured termination was judged too risky to land without bench evidence. What it would need: a
 TEST_HOOKS arm that corrupts the CRC of block N inside `writeSectors()`; a bench reading of the card's state after a

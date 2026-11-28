@@ -64,16 +64,13 @@ above. `readHandle()` returns a byte count, so `<= 0` ends the loop at both end 
 file and failure, and `handleError()` says which it was. See
 `DOCs/ERROR-HANDLING-GUIDE.md`.
 
-After a fault that leaves the card in a state the driver cannot see (a write that stayed busy
-past its timeout, a command the card did not answer, a transfer that could not be closed, a data
-response the specification does not define), the call that met it returns its own error, and if
-that call failed, the next call that talks to the card first runs the driver's recovery ladder.
-A call that met such a fault and still succeeded leaves the card ready, and no ladder runs.
-`getLastReplyFault()` records the unusual bytes the driver saw. When the ladder brings the card
-back, the call runs and the session goes on. When it cannot, the call returns `E_CARD_WEDGED`: call again (later calls, and
-`unmount()` then `mount()`, run the ladder again), and if it persists power-cycle the card (not
-reseat it), then check the volume. `getCardRecovery()` (`SD_INCLUDE_HEALTH`) says what the
-ladder did.
+Every wait the driver makes on the card is bounded. A call that meets a fault (a write that
+stayed busy past its timeout, a command the card did not answer, a transfer that did not finish
+in time, a data response the specification does not define) returns its own error, and the next
+call talks to the card as it would have. `getLastReplyFault()` records the unusual replies the
+driver saw. After a write that left the card busy past its timeout, a card that then stops
+answering returns `E_CARD_WEDGED`: `unmount()` then `mount()` initialises it again, and if it
+persists power-cycle the card (not reseat it), then check the volume.
 
 ### Conditional Compilation
 

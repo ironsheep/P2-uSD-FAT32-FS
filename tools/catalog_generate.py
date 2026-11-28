@@ -40,18 +40,12 @@ Commands
               _refused/, which is not read. A step-6 CANARY (error_injection: how the card behaves
               under forced faults) is recorded and withholds nothing. Every identify, a recovery
               identify included, is a CANARY when a read it made failed (a status on its ID-READ line
-              that is not 0, a vbr that is neither 0 nor skipped) or when the driver's recovery ladder
-              ran. One case is a NOTE instead: a recovery identify R<n> (the runner runs it only after
-              a hang) whose init drew no reply to any of its CMD0_MAX_RETRIES CMD0s (init replies
-              tries 5, replies $FFFF_FFFF, last $FF), so that init ran its ladder, whose ladder brought
-              the card back (runs 1, init's one run, and a recovered rung), and whose every ID-READ status is
-              SUCCESS. That ladder is the recovery the identify was run for, and neither it nor the
-              init replies it leaves is a CANARY; every other identify check holds R<n> as any
-              identify. A ladder that runs after init means one of the identify's own reads failed
-              (the driver runs it before the call that follows a failed one), so it is never that
-              case. A hang in a suite (3a-3e) or in step 6 is followed by a recovery identify R<n>, and
-              withholds the card only when that identify shows anything but that case (a CANARY of its
-              own, the runner's included when it did not answer), or when a step whose findings
+              that is not 0, a vbr that is neither 0 nor skipped). A recovery identify R<n> (the runner
+              runs it only after a hang) is judged as any identify: its fresh init is the recovery. A
+              transcript from an older driver may carry a "recovery:" line (that driver's recovery
+              ladder); it is accepted and not read. A hang in a suite (3a-3e) or in step 6 is followed
+              by a recovery identify R<n>, and withholds the card only when that identify shows a
+              CANARY of its own (the runner's included when it did not answer), or when a step whose findings
               withhold the card (4, 5, 6b or 7) was skipped by failure after it: the card stopped
               answering, or the writes were blocked (a reformat after the hang refused, unguarded or
               failed twice), so step 5 or 6b was skipped for what blocked them. A hang in a format
@@ -833,11 +827,8 @@ def parse_log(path):
         if m:
             f["init_notes"] = {"count": num(m.group(1)), "cause": num(m.group(2)), "op": num(m.group(3)),
                                "byte": num("$" + m.group(4)), "waits": num(m.group(5)), "line": line}
-        m = re.match(r"^recovery: state ([0-9_]+) runs ([0-9_]+) rung reached ([0-9_]+) recovered at ([0-9_]+) "
-                     r"in ([0-9_]+) ms, L2 saw ([0-9_]+), L5 ([0-9_]+)", line)
-        if m:
-            f["recovery"] = {"state": num(m.group(1)), "runs": num(m.group(2)), "reached": num(m.group(3)),
-                             "recovered": num(m.group(4)), "ms": num(m.group(5)), "line": line}
+        # An older driver's identify printed a "recovery:" line (its recovery ladder's record); the driver has no
+        # ladder now, and the line is not read.
         m = re.match(r"^initCardOnly\(\) failed: error (-?\d+)", line)
         if m:
             f["init_error"] = int(m.group(1))
@@ -1356,31 +1347,8 @@ def is_gate_identify_step(step):
 
 
 def is_recovery_identify_step(step):
-    """The identify the runner runs after a hang (R<n>): its own ladder is the software recovery."""
+    """The identify the runner runs after a hang (R<n>): its fresh card initialisation is the software recovery."""
     return re.fullmatch(r"R[0-9]+", step) is not None
-
-
-CMD0_MAX_RETRIES = 5        # the CMD0s init sends before its ladder (src/micro_sd_fat32_fs.spin2 CMD0_MAX_RETRIES)
-NO_REPLY = 0xFF             # an init reply byte that is no reply at all (the driver's initReplyByte(): no R1 arrived)
-
-
-def init_ladder_recovery(f):
-    """True when an identify transcript shows the driver's recovery ladder run by init and nothing else: init sent all
-    CMD0_MAX_RETRIES CMD0s and none drew a reply (init replies: tries 5, the first four replies $FFFF_FFFF, last $FF),
-    which is the one case in which init runs its ladder (initCard(): "if NOT got_response"); the ladder ran once, init's
-    one run (recovery: runs 1; initCard() clears the record and initLadder() runs it once), and brought the card back
-    (recovered at a rung 1 or more); and every read the identify made afterwards succeeded (id_read_failures() empty). A
-    ladder that runs after init is run before the call that follows a failed one, so a transcript whose reads all
-    succeeded shows no such run, and runs 2 or more is a run after init, whose record the recovered rung would be. Any
-    other combination is False."""
-    rep, rec = f.get("init_replies"), f.get("recovery")
-    if rep is None or rec is None:
-        return False
-    if rep["tries"] != CMD0_MAX_RETRIES or rep["replies"] != 0xFFFFFFFF or rep["last"] != NO_REPLY:
-        return False
-    if rec["runs"] != 1 or rec["recovered"] < 1:
-        return False
-    return id_read_failures(f) == []
 
 
 def is_format_step(step):
@@ -1501,14 +1469,10 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
             canary("a machine line hit the buffer cap (a *-TRUNCATED line): the transcript is incomplete")
 
     # --- identify steps ---------------------------------------------------------------------
-    # A write gate's identify and a recovery identify are judged as identifies too (their recovery line, init replies and
-    # notes, their read statuses, and the self-check), each under its own step id; the August fields and step 7's
-    # comparison are steps 1 and 7's. Whether a gate identify answered is the runner's own CANARY (catalog_pass.sh
-    # whole_answer). The one NOTE is init_ladder_recovery(): a recovery identify whose init's ladder brought the card back
-    # and whose every read then succeeded.
+    # A write gate's identify and a recovery identify are judged as identifies too (their init replies and notes, their
+    # read statuses, and the self-check), each under its own step id; the August fields and step 7's comparison are
+    # steps 1 and 7's. Whether a gate identify answered is the runner's own CANARY (catalog_pass.sh whole_answer).
     gate = is_gate_identify_step(step)
-    rec = f.get("recovery")
-    recovered_by_init = is_recovery_identify_step(step) and init_ladder_recovery(f)
     if step in IDENTIFY_STEPS or (gate and f.get("answers")):
         if not f.get("answers"):
             reason = "initCardOnly() error %d" % f["init_error"] if "init_error" in f else "no L1 line"
@@ -1517,7 +1481,7 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
             if not gate:
                 _check_identity(canary, f, ident)
             rep = f.get("init_replies")
-            if rep is not None and not recovered_by_init:
+            if rep is not None:
                 if rep["tries"] != 1 or rep["last"] != 0x01:
                     canary("init replies not in the well-behaved form: CMD0 tries %d, last reply %s (a card in step "
                            "answers the first CMD0 with $01)" % (rep["tries"], "none" if rep["last"] is None else "$%02X" % rep["last"]))
@@ -1526,20 +1490,6 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
             if notes is not None and notes["count"] != 0:
                 canary("init notes count %d (cause %d on CMD%d, byte $%02X): a card in step shows none"
                        % (notes["count"], notes["cause"], notes["op"], notes["byte"]))
-        if rec is not None and rec["runs"] != 0:
-            ladder = ("recovery ladder ran %d time(s), rung %d reached, recovered at rung %d in %d ms"
-                      % (rec["runs"], rec["reached"], rec["recovered"], rec["ms"]))
-            if recovered_by_init:
-                # the runner runs R<n> only after a hang: init's ladder brought the card back, and every read after it
-                # succeeded, so the ladder is the recovery the identify was run for
-                lines.append("NOTE: %s step %s: %s; init drew no reply to any of its %d CMD0s, so init ran the ladder, and "
-                             "every read after it succeeded (the identify after a hang; its ladder is the recovery)"
-                             % (psn, step, ladder, CMD0_MAX_RETRIES))
-            elif is_recovery_identify_step(step):
-                canary(ladder + " (a recovery identify's ladder is a NOTE only when init ran it, after no CMD0 drew a reply, "
-                       "and every ID-READ status is SUCCESS)")
-            else:
-                canary(ladder + " (expected runs 0)")
         if step == "7" and cold is not None and cold.get("answers") and f.get("answers"):
             for label, a, b in _identify_differences(cold, f):
                 canary("%s changed since step 1: %s -> %s" % (label, a, b))
@@ -2803,8 +2753,7 @@ def canary_step(line):
 # is withheld from what is written and named in the notes, and every other card is written. They are steps 1 and 7 (the
 # cold and the closing identify, whose findings are the card's identity), the census, the load arm and the capacity
 # check (whose findings are the catalog's), the runner's identifies between the steps (a write gate's pre-<step>, a
-# recovery's R<n>, judged as identifies; an R<n>'s ladder is a NOTE, not a CANARY, only in init_ladder_recovery()'s case),
-# and an identity finding at any step.
+# recovery's R<n>, judged as identifies), and an identity finding at any step.
 # Step 6 (error_injection) is not among them: how a card behaves under forced faults is a behaviour finding the catalog
 # records, not a reason to withhold it; nor are the suites and the formats, except for the identity findings. Every
 # CANARY that blocks takes the card out of the high-speed candidacy too.

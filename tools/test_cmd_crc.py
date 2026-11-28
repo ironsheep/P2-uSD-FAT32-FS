@@ -432,10 +432,10 @@ def main():
           issued == sorted(expected_issued),
           "issued %s" % issued)
 
-    # The roster above is by NAME, and reinitForResend() also names CMD8 and
-    # CMD58 through cmd(). So a readR3R7() call the inventory stopped seeing
-    # would leave the roster unchanged. This check is by SITE: initCard's two
-    # R3/R7 commands must be seen at readR3R7() itself.
+    # The roster above is by NAME: a readR3R7() call the inventory stopped
+    # seeing would leave it unchanged whenever another site names the same
+    # command. This check is by SITE: initCard's two R3/R7 commands must be seen
+    # at readR3R7() itself.
     via_r3r7 = sorted({name for name, _, _, _, site in inventory
                        if site == "readR3R7()"})
     check("initCard's CMD8 and CMD58 are seen at readR3R7()",
@@ -500,7 +500,7 @@ def main():
         "crcByte := calcCommandCRC(op, arg)",
         "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
         "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",
-        "idx &= sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
+        "sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
     check("exactly the known call sites compute a command CRC",
           calls == expected_calls, "found %d calls: %s" % (len(calls), calls))
 

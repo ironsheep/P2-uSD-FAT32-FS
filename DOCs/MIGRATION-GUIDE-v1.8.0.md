@@ -919,19 +919,10 @@ It is read from the driver's own session history and never from a pin level, so 
 with no such history still returns `E_NO_CARD`: an empty socket at power-up is never called wedged.
 The state clears when CMD0 is answered idle or a sector transfer completes, and `stop()` ends it.
 
-**It is also returned when the recovery ladder did not bring the card back.** After a fault that
-leaves the card's state in doubt (a busy timeout, a read or write command not answered in time, a
-transfer that could not be closed, a multi-block stop that was not confirmed, a status reply that
-cannot be true), the call that met it returns its own error, and if that call failed the next
-call that may talk to the card first runs the driver's recovery ladder. A call that met the same
-fault and succeeded leaves the card ready. When a rung brings the card back the call runs
-and the session goes on; when none does, the call is not run and returns `E_CARD_WEDGED`, and
-each later call runs the ladder again. `mount()` and `initCardOnly()` run the same rungs before
-they report a card that answers none of init's CMD0s. `getCardRecovery()` (`SD_INCLUDE_HEALTH`)
-says what the ladder did. See the Error Handling Guide, *When a card wedges*.
+See the Error Handling Guide, *When a card wedges*.
 
-**What to do when you see it: call again** -- later calls, and `unmount()` then `mount()` or
-`initCardOnly()`, run the ladder again -- **and if it persists, power-cycle the card (not reseat it),
+**What to do when you see it: initialise the card again** -- `unmount()` then `mount()` or
+`initCardOnly()` -- **and if it persists, power-cycle the card (not reseat it),
 then treat the volume as possibly inconsistent and check it with the fsck utility**, because the
 write that caused it may not have landed. A card removed during a write produces the same report,
 and the remedy, power, is the same.
@@ -952,27 +943,23 @@ write, also handle `E_CARD_WEDGED` as "try again, then remove power from the car
 
 ### What the driver notes in the card's traffic, and the CMD12 stop after a refused block
 
-**What changed.** The driver records what is unusual in the card's traffic -- the bytes the card
-sends while the driver sends, and replies that are off the byte grid or that the card's state
-cannot explain (Error Handling Guide, *What the driver notes in the card's traffic*) -- and takes
-the replies by the rules it has always used. A record changes neither what a call returns nor the
-card's state. A multi-block write that ends on a block the card answered `$0B` (refused) or `$0D`
-(write error) now stops with CMD12 instead of the `$FD` token, and the card must confirm it; a
-block answered with anything else keeps the `$FD` stop.
+**What changed.** The driver records three unusual replies -- a byte with bit 7 set passed over
+before an R1, a read's CMD12 stop that was garbled while every sector arrived, a byte after a
+CMD23-counted read (Error Handling Guide, *What the driver notes in the card's traffic*) -- and
+takes the replies by the rules it has always used. A record does not change what a call
+returns. A busy line before a command is waited out, bounded, and the command is then sent. A
+multi-block write that ends on a block the card answered `$0B` (refused) or `$0D` (write error)
+now stops with CMD12 instead of the `$FD` token, taken as an R1b command (its R1, then its busy);
+a block answered with anything else keeps the `$FD` stop.
 
 **What you will see.**
-- `getLastCMD25Stop()` reports `WS_STOP_CMD12` after a block answered `$0B` or `$0D`, where it
-  reported `WS_STOP_FD`; the normal end of a multi-block write still reports `WS_STOP_FD`.
 - A write whose block is answered with a token the specification does not define keeps its
-  result: `E_IO_ERROR` and `getWriteDiag()` code 5. The card's state is unknown afterwards only
-  because that write failed, and the next call recovers the card.
+  result: `E_IO_ERROR` and `getWriteDiag()` code 5.
 - A card that sends a leading byte before its R1 needs nothing from you: the driver passes the
   byte over, and `getLastReplyFault()` records it.
-- `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) and `getLastCMD25StopCase()` (`SD_INCLUDE_DEBUG`)
-  are new.
+- `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) is new.
 
-**What to change:** nothing, unless your code compared `getLastCMD25Stop()` against
-`WS_STOP_FD` after a refused block.
+**What to change:** nothing.
 
 ---
 
@@ -1055,9 +1042,8 @@ block answered with anything else keeps the `$FD` stop.
     reported no fault: it can now see `E_IO_ERROR`; see section 22.
 27. Code that treated `E_NO_CARD` from `mount()` or `initCardOnly()` as "check the socket":
     after a write that ended with the card busy past its timeout, in a session whose init had
-    succeeded, the same silence now returns `E_CARD_WEDGED`, and so does any call after a fault
-    the driver's recovery ladder could not bring the card back from; see section 23. Call again,
-    then, if it persists, power-cycle the card (not reseat it).
+    succeeded, the same silence now returns `E_CARD_WEDGED`; see section 23. Initialise the card
+    again, then, if it persists, power-cycle the card (not reseat it).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.
