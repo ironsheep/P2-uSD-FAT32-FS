@@ -414,7 +414,8 @@ CON { suite declaration }
   '   11 the CMD18 status fault (card known or card state: 9)
   '   12 the skipped status check (card known or card state: 15)
   '   13 the short read (card known or card state: 10)
-  '   14 counts that wrap or run past the card (23)      15 the range crossing the end (24)
+  '   14 counts that wrap or run past the card (card state: 23)
+  '   15 the range crossing the end (card state: 24)
   '   16 the write ending on the last sector (card state: 13)
   '   17 reads of 65 to 256 sectors (card state: 28)     18 CMD23 baseline (8)
   '   19 CMD23 is the card table's (cmd23: 3)            20 the read ending on the last sector (card state: 9)
@@ -428,14 +429,14 @@ CON { suite declaration }
   '   29 no read took path 5, on a card the table records as replying clean (card known or card state: 1)
   '   30 the closing test (2)
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests:
-  ' tests 1-10 11+15+10+10+15+15+15+19+42+29 = 181; 14 23; 15 24; 18 8; 22 21; 24 16;
+  ' tests 1-10 11+15+10+10+15+15+15+19+42+29 = 181; 18 8; 22 21; 24 16;
   ' 26 18; 27 8; 28 2; 30 2;
-  ' 181+23+24+8+21+16+18+8+2+2 = 303. No build arm changes either number.
+  ' 181+8+21+16+18+8+2+2 = 256. No build arm changes either number.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to
   ' utils.declareScores(): the suite makes no single assertion and no bare recordPass() or
   ' recordFail() call, so every test scores by records only.
   EXPECT_TESTS         = 30
-  EXPECT_FIXED_CHECKS  = 303
+  EXPECT_FIXED_CHECKS  = 256
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
@@ -456,6 +457,8 @@ DAT { suite declaration }
 '   11  The CMD18 status fault (9 checks): card known or card state, a card whose CMD12 reply is garbled sends no CMD13
 '   12  The skipped status check (15 checks): card known or card state, as 11
 '   13  The short read (10 checks): card known or card state, as 11: its cut-short read's stop may not be confirmed either
+'   14  Counts that wrap or run past the card (23 checks): card-state, the card's last sector is not proven unused (outside every partition, or on clusters free in every FAT) and the write to be refused could reach it
+'   15  The range crossing the card's end (24 checks): card-state, as 14
 '   16  The write ending on the last sector (13 checks): card-state, the card's last sectors lie inside a partition
 '   17  Reads of 65 to 256 sectors (28 checks): card-state, the long range was not written and read back this run
 '   19  CMD23 in SPI mode is the card table's (a card the table holds an answer for; 3 checks): cmd23
@@ -465,7 +468,7 @@ DAT { suite declaration }
 '   25  The demoted read whose CMD12 is confirmed, and the read after it (13 checks): card known or card state, a read's CMD12 reply that is not known to read clean; also card-state where the table's CMD23 column is not NO
 '   29  No read took path 5 (1 check): card known or card state, as 25: path 5 is the card's own only where the table says so
                 ALIGNL
-cardDependentTests LONG 11 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 12 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 13 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 16 + utils.NEEDS_CARD_STATE, 17 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CMD23, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 23 + utils.NEEDS_CMD23, 25 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 0
+cardDependentTests LONG 11 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 12 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 13 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 14 + utils.NEEDS_CARD_STATE, 15 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_CARD_STATE, 17 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CMD23, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 23 + utils.NEEDS_CMD23, 25 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_KNOWN + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 0
 
 CON { suite cog }
 
@@ -567,14 +570,16 @@ PUB go() | suiteCog
     utils.declareListedChecks(11, 9, 9, 0, 0)              ' CMD18 status fault: 7 checks and 2 fences
     utils.declareListedChecks(12, 15, 15, 0, 0)            ' skipped status check
     utils.declareListedChecks(13, 10, 10, 0, 0)            ' read cut short with no recorded cause
-    utils.declareListedChecks(16, 13, 13, 0, 0)            ' write ending on the last sector: writeChecked's 6, readChecked's 5 and 2
+    utils.declareListedChecks(14, 23, 23, 0, 0)            ' counts that wrap or run past the card: refused, with the card's last sector snapshotted and put back
+    utils.declareListedChecks(15, 24, 24, 0, 0)            ' the range crossing the end: refused, with the last two sectors snapshotted and put back
+    utils.declareListedChecks(16, 13, 13, 0, 0)           ' write ending on the last sector: writeChecked's 6, readChecked's 5 and 2
     utils.declareListedChecks(17, 28, 28, 0, 0)            ' reads of 65 to 256 sectors: 4 reads of readChecked's 5 and 2
     utils.declareListedChecks(19, 3, 3, 0, 0)              ' CMD23 is the card table's
     utils.declareListedChecks(20, 9, 9, 0, 0)              ' read ending on the last sector: readChecked's 5 and 4
     utils.declareListedChecks(21, 8, 8, 0, 0)              ' last-block OUT_OF_RANGE
-    utils.declareListedChecks(22, 9, 9, 0, 0)              ' CMD23-honoured read: readChecked's 5 and 4
-    utils.declareListedChecks(24, 13, 13, 0, 0)            ' the demoted read whose CMD12 is confirmed, and the read after it
-    utils.declareListedChecks(28, 1, 1, 0, 0)              ' no read took path 5, on a card the table records as replying clean
+    utils.declareListedChecks(23, 9, 9, 0, 0)              ' CMD23-honoured read: readChecked's 5 and 4
+    utils.declareListedChecks(25, 13, 13, 0, 0)            ' the demoted read whose CMD12 is confirmed, and the read after it
+    utils.declareListedChecks(29, 1, 1, 0, 0)             ' no read took path 5, on a card the table records as replying clean
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -2258,6 +2263,9 @@ PRI testWrapAndHugeCounts(cardSectors) | bSnap, bUnchanged, snapStatus, lastStat
 ' @local bFinal - The last sector holds its snapshot at the end of the test
 
     utils.startTest(@"A count that is huge or wraps past 2^32 is refused whole, before the card is sent anything")
+    ifnot tailProvenUnused(cardSectors - END_SPAN)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's last sectors are not proven unused (inside a partition on sectors that are not on clusters free in every FAT), and the write the driver is to refuse could reach the last one")
+        return
     utils.setCheckCountPerTest(23)
     poisonSectors(@large_read_buf, 0, 1, 0)
     armGuards(BUF_LARGE)
@@ -2341,6 +2349,9 @@ PRI testRangeCrossingEnd(cardSectors) | bSnapshot, bArmedW, callsW, writeStatus,
 ' @local idx - which of those sectors
 
     utils.startTest(@"A range that crosses the card's end is refused whole, before the card is sent anything")
+    ifnot tailProvenUnused(cardSectors - END_SPAN)
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's last sectors are not proven unused (inside a partition on sectors that are not on clusters free in every FAT), and the crossing write the driver is to refuse could reach them")
+        return
     utils.setCheckCountPerTest(24)
     armGuards(BUF_READ)
     poisonSectors(@large_read_buf, 0, END_SPAN / 2, 0)
@@ -2749,6 +2760,26 @@ PRI tailOutsidePartitions(tailStart) : bOutside | status, idx, entry, partType, 
                 elseif partLen +> tailStart - partStart
                     bOutside := false
     checkGuards(BUF_FENCE)
+
+PRI tailProvenUnused(tailStart) : bUnused | bOutside, freeWhy
+' Whether the card's last END_SPAN sectors are proven unused, read raw just now: outside every
+' partition the MBR lists, or on data clusters free in every FAT. A test that sends a write it
+' expects the driver to refuse asks first, because a driver that wrongly accepted it would write
+' there. The two premise lines state what was found, for a NOT RUN the caller then records.
+'
+' @param tailStart - The tail's first sector
+' @returns bUnused - TRUE when the tail is proven unused
+' @local bOutside - The tail lies outside every partition
+' @local freeWhy - tailFreeReason()'s answer, TAIL_FREE_NOT_ASKED when the tail is outside every partition
+
+    bOutside := tailOutsidePartitions(tailStart)
+    freeWhy := TAIL_FREE_NOT_ASKED
+    ifnot bOutside
+        freeWhy := tailFreeReason(tailStart)
+    bUnused := bOutside OR freeWhy == TAIL_FREE
+    ifnot bUnused
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"tail_outside_partitions", bOutside)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"tail_free_clusters_reason", freeWhy)
 
 PRI tailFreeReason(tailStart) : why | idx, sector, dataStart, spc, lastClus, slackStart, partEnd, entry, otherStart, otherLen, clus, cell, status, copy
 ' Whether every one of the END_SPAN tail sectors lies in a data cluster of the FAT32 volume that

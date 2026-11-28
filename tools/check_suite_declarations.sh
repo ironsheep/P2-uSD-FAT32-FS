@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+#
+# check_suite_declarations.sh — check, from the source, that each regression suite's
+# card-dependent declarations agree with its own card-dependent list.
+#
+# WHY THIS EXISTS. A suite declares to isp_rt_utilities.spin2 what it runs: declareSuite() takes the
+# test count and the list of card-dependent tests (a DAT LONG of "N + utils.NEEDS_*" entries), and
+# declareListedChecks(N, ...) then declares the run of each listed test. When a test is inserted
+# or re-enabled, the numbers of every later test move; the list is easy to renumber and the
+# declareListedChecks() calls are easy to miss. The runtime then refuses the run ("CARD-DEPENDENT RUN
+# REFUSED: test #N") and fails the suite's "suite declaration valid" tests, but only on the board,
+# after a flash and a run. This script finds the same mismatch at the desk.
+#
+# THE RULES IT HOLDS, TAKEN FROM THE RUNTIME (declareSuite() and declareListedChecks()):
+#   1. Every declareListedChecks(N, ...) names a test that is on the list passed to declareSuite()
+#      (entryOf(N) must be non-zero), where N is the entry's value masked to its test-number bits,
+#      which is the leading integer of the entry "N + utils.NEEDS_...".
+#   2. No test is declared twice (rowOfListed(N) must be -1).
+#   3. Every N, in the list and in the calls, is between 1 and EXPECT_TESTS (the list's own bound
+#      is declareSuite()'s; a call's is implied by rule 1).
+#   Also taken from declareSuite(): the list's numbers are strictly ascending, and the list is
+#   shorter than EXPECT_TESTS (one test must always run).
+#
+# THE CLAIM IT MAKES, AND NO MORE. "In every SD_RT_*_tests.spin2, the numbers declared match the
+# list by the rules above." It does not say a number names the RIGHT test (that needs the test's
+# own title and the run order), and it does not check the check counts. A number may be a literal,
+# a CON constant (every definition of it is read, so a build arm that defines it twice is
+# covered) or the variable of the enclosing "repeat v from A to B" (read as that whole range,
+# once). Preprocessor arms are all read, never chosen, and EXPECT_TESTS is the largest value any
+# arm gives it. A call number it cannot resolve, or a list it cannot read, FAILS: it is never
+# skipped. A suite with no
+# declareListedChecks() call and no list passes; a call with no list fails.
+#
+# ⛔ EVERY RUN TESTS ITSELF FIRST. Before the suites are read, the same check runs on a scratch
+# suite that is good (must pass; its list spans two lines) and on scratch suites that are bad
+# (a number off the list, a number twice, a number above EXPECT_TESTS, a number below 1, an
+# unreadable call number, and a list out of order; each must fail). A wrong verdict exits 2 and
+# measures nothing.
+#
+# Usage (from anywhere):
+#   ./check_suite_declarations.sh              # self-test, then every suite
+#   ./check_suite_declarations.sh --selftest   # self-test only
+# Exit: 0 all agree, 1 at least one suite disagrees, 2 the self-test failed.
+
+set -u
+
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+SUITE_DIR="$(cd "$TOOLS_DIR/../src/regression-tests" && pwd)"
+
+# check_suite <file>: prints one "FAIL file:line message" per defect and one "ok" line when none.
+# Returns 0 when the suite holds, 1 when not.
+check_suite() {
+    local file="$1" name
+    name="$(basename "$file")"
+    awk -v NAME="$name" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function bad(ln, msg) { printf "FAIL  %s:%d %s\n", NAME, ln, msg; nbad++ }
+    # strip a trailing comment: a single quote outside a string starts one
+    function nocomment(s,    i, c, q, out) {
+        q = 0; out = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "\"") q = !q
+            if (c == "\047" && !q) break
+            out = out c
+        }
+        return out
+    }
+    # split text on commas at parenthesis depth 0 into elem[1..n]
+    function splitTop(s, elem,    i, c, d, n, cur) {
+        d = 0; n = 0; cur = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "(") d++
+            if (c == ")") d--
+            if (c == "," && d == 0) { elem[++n] = trim(cur); cur = "" } else cur = cur c
+        }
+        if (trim(cur) != "") elem[++n] = trim(cur)
+        return n
+    }
+    # the integer values a token can take: a literal, or a CON constant (every definition of it,
+    # since a build arm may define it again); returns the count, values in vals[1..n], 0 when unreadable
+    function valuesOf(tok, vals,    k) {
+        if (tok ~ /^[0-9]+$/) { vals[1] = tok + 0; return 1 }
+        if (tok in symN) { for (k = 1; k <= symN[tok]; k++) vals[k] = symV[tok, k]; return symN[tok] }
+        return 0
+    }
+    BEGIN { nbad = 0; expTests = -1; listName = ""; nCalls = 0; inList = 0; nList = 0; rvar = "" }
+    {
+        line = nocomment($0)
+        # CON constant = <integer>: every one is kept, EXPECT_TESTS among them
+        if (line ~ /^[ \t]*[A-Z][A-Za-z0-9_]*[ \t]*=[ \t]*[0-9]+[ \t]*$/) {
+            v = line; sub(/^[^=]*=/, "", v); v = trim(v)
+            k = line; sub(/[ \t]*=.*$/, "", k); k = trim(k)
+            symV[k, ++symN[k]] = v + 0
+            if (k == "EXPECT_TESTS" && v + 0 > expTests) expTests = v + 0
+        }
+        else if (line ~ /^[ \t]*EXPECT_TESTS[ \t]*=/) bad(NR, "EXPECT_TESTS is not a literal integer: " line)
+        # repeat <var> from <lo> to <hi>: what a variable in a call may stand for
+        if (line ~ /^[ \t]*repeat[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+from[ \t]+[0-9]+[ \t]+to[ \t]+[0-9]+[ \t]*$/) {
+            split(trim(line), rp, /[ \t]+/); rvar = rp[2]; rlo = rp[4] + 0; rhi = rp[6] + 0; rline = NR
+        } else if (line ~ /^[ \t]*(PRI|PUB)[ \t]/) rvar = ""
+        # declareSuite(tests, checks, @list | 0)
+        if (line ~ /utils\.declareSuite[ \t]*\(/ && !/PUB/) {
+            v = line; sub(/^.*declareSuite[ \t]*\(/, "", v); sub(/\)[^)]*$/, "", v)
+            m = splitTop(v, parts)
+            if (m != 3) bad(NR, "declareSuite() does not take three arguments here")
+            else { listName = parts[3]; sub(/^@/, "", listName); suiteLine = NR }
+        }
+        # declareListedChecks(N, ...)
+        if (line ~ /utils\.declareListedChecks[ \t]*\(/) {
+            v = line; sub(/^.*declareListedChecks[ \t]*\(/, "", v)
+            m = splitTop(v, parts)
+            n = parts[1]
+            nCalls++; callN[nCalls] = n; callLine[nCalls] = NR
+            callGroup[nCalls] = (rvar != "" && n == rvar) ? rline : 0
+            if (callGroup[nCalls]) { grpLo[rline] = rlo; grpHi[rline] = rhi }
+        }
+        # the list: the label line, then following lines that start with LONG
+        # (every labelled LONG block is kept, so the list may sit before or after declareSuite())
+        if (line ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]+LONG[ \t]/) {
+            lbl = line; sub(/[ \t].*$/, "", lbl); inList = lbl
+            blkLine[lbl] = NR; text = line; sub(/^[^ \t]+[ \t]+LONG/, "", text); blk[lbl] = text; next
+        }
+        if (inList != 0) {
+            if (line ~ /^#/) next                 # a preprocessor line inside the list: every arm is read
+            if (line ~ /^[ \t]+LONG[ \t]/) { t = line; sub(/^[ \t]+LONG/, "", t); blk[inList] = blk[inList] "," t; next }
+            inList = 0
+        }
+    }
+    END {
+        # parse the accumulated list text
+        acc = blk[listName]; listLine = blkLine[listName]
+        if (listName != "" && listName != "0") {
+            if (acc == "") bad(suiteLine, "the list " listName " passed to declareSuite() was not found as a DAT LONG")
+            else {
+                ne = splitTop(acc, el); prior = 0; terminated = 0
+                for (i = 1; i <= ne; i++) {
+                    e = el[i]
+                    if (e == "0") { terminated = 1; break }
+                    if (e !~ /^[A-Za-z0-9_]+([ \t]*\+|[ \t]*$)/) { bad(listLine, "list element is not N + utils.NEEDS_...: " e); continue }
+                    tok = e; sub(/[ \t]*\+.*$/, "", tok)
+                    nv = valuesOf(tok, vv)
+                    if (nv == 0) { bad(listLine, "list number is not an integer or a CON constant: " tok); continue }
+                    inlistTok[tok] = 1
+                    for (k = 1; k <= nv; k++) {
+                        if (vv[k] < 1 || (expTests > 0 && vv[k] > expTests)) bad(listLine, "list number " vv[k] " is outside 1.." expTests)
+                        inlist[vv[k]] = 1
+                    }
+                    if (nv == 1) {
+                        if (vv[1] <= prior) bad(listLine, "list number " vv[1] " is not above the one before it (" prior ")")
+                        prior = vv[1]
+                    }
+                    nListed++
+                }
+                if (!terminated) bad(listLine, "the list has no 0 terminator")
+                if (expTests > 0 && nListed >= expTests) bad(listLine, "the list holds " nListed " tests of " expTests ": one must always run")
+            }
+        }
+        if (nCalls > 0 && (listName == "" || listName == "0")) bad(callLine[1], "declareListedChecks() is called but declareSuite() was given no list")
+        for (c = 1; c <= nCalls; c++) {
+            n = callN[c]; g = callGroup[c]
+            # the numbers this call may declare: a loop variable stands for its loop range, once per loop
+            if (g) {
+                if (g in grpDone) continue
+                grpDone[g] = 1; nv = 0
+                for (k = grpLo[g]; k <= grpHi[g]; k++) vv[++nv] = k
+            } else {
+                nv = valuesOf(n, vv)
+                if (nv == 0) { bad(callLine[c], "declareListedChecks number is not an integer, a CON constant or a repeat variable: " n); continue }
+            }
+            for (k = 1; k <= nv; k++) {
+                n2 = vv[k]
+                if (n2 < 1 || (expTests > 0 && n2 > expTests)) bad(callLine[c], "declareListedChecks(" n2 ") is outside 1.." expTests)
+                if (!(n2 in inlist)) bad(callLine[c], "declareListedChecks(" n2 ") names a test that is not on the card-dependent list")
+            }
+            if (!g && nv > 1) {                       # a constant a build arm defines twice is one test, by its name
+                if (n in seen) bad(callLine[c], "declareListedChecks(" n ") is declared twice (first at line " seen[n] ")")
+                else seen[n] = callLine[c]
+            }
+            for (k = 1; k <= nv; k++) {
+                if (g || nv == 1) {
+                    if (vv[k] in seenNum && seenNum[vv[k]] != c) bad(callLine[c], "declareListedChecks covers test " vv[k] " already declared at line " callLine[seenNum[vv[k]]])
+                    else seenNum[vv[k]] = c
+                }
+            }
+        }
+        if (nbad == 0) printf "ok    %-36s list %d tests, %d declared, EXPECT_TESTS %d\n", NAME, nListed + 0, nCalls, expTests
+        exit (nbad > 0)
+    }' "$file"
+}
+
+# A scratch suite: $1 = list lines, $2 = declareListedChecks lines, $3 = EXPECT_TESTS
+write_scratch() {
+    printf '  EXPECT_TESTS         = %s\n' "$3" > "$1.spin2"
+    printf '%s\n' "cardDependentTests LONG 3 + utils.NEEDS_CARD_STATE, 5 + utils.NEEDS_CMD23" \
+        "                    LONG ${4:-7 + utils.NEEDS_VOLUME}, 0" >> "$1.spin2"
+    printf '    utils.declareSuite(EXPECT_TESTS, 10, @cardDependentTests)\n' >> "$1.spin2"
+    printf '%s\n' "$2" >> "$1.spin2"
+}
+
+selftest() {
+    local dir rc=0 good bad
+    dir="$(mktemp -d)" || { echo "SELFTEST: cannot make a scratch directory" >&2; return 1; }
+    good='    utils.declareListedChecks(3, 1, 1, 0, 0)   '"' a comment, with a comma, in it"'
+    utils.declareListedChecks(5, 2, 2, 0, 0)
+    utils.declareListedChecks(7, 2, 2, 0, 0)'
+    write_scratch "$dir/good" "$good" 12
+    check_suite "$dir/good.spin2" >/dev/null || { echo "SELFTEST: a good suite (list on two lines) was failed" >&2; rc=1; }
+
+    write_scratch "$dir/off"    '    utils.declareListedChecks(4, 1, 1, 0, 0)' 12
+    check_suite "$dir/off.spin2"  >/dev/null && { echo "SELFTEST: a number off the list was passed" >&2; rc=1; }
+    write_scratch "$dir/twice"  '    utils.declareListedChecks(3, 1, 1, 0, 0)
+    utils.declareListedChecks(3, 1, 1, 0, 0)' 12
+    check_suite "$dir/twice.spin2" >/dev/null && { echo "SELFTEST: a number declared twice was passed" >&2; rc=1; }
+    write_scratch "$dir/above"  '    utils.declareListedChecks(3, 1, 1, 0, 0)' 6
+    check_suite "$dir/above.spin2" >/dev/null && { echo "SELFTEST: a list number above EXPECT_TESTS was passed" >&2; rc=1; }
+    write_scratch "$dir/zero"   '    utils.declareListedChecks(0, 1, 1, 0, 0)' 12
+    check_suite "$dir/zero.spin2" >/dev/null && { echo "SELFTEST: a number below 1 was passed" >&2; rc=1; }
+    write_scratch "$dir/name"   '    utils.declareListedChecks(FIRST, 1, 1, 0, 0)' 12
+    check_suite "$dir/name.spin2" >/dev/null && { echo "SELFTEST: an unreadable number was passed" >&2; rc=1; }
+    write_scratch "$dir/order"  '    utils.declareListedChecks(3, 1, 1, 0, 0)' 12 '4 + utils.NEEDS_VOLUME'
+    check_suite "$dir/order.spin2" >/dev/null && { echo "SELFTEST: a list out of order was passed" >&2; rc=1; }
+    # the second line of the list is the only place the failing number is: it must be read
+    write_scratch "$dir/second" '    utils.declareListedChecks(9, 1, 1, 0, 0)' 12
+    check_suite "$dir/second.spin2" >/dev/null && { echo "SELFTEST: a number on neither list line was passed" >&2; rc=1; }
+
+    rm -rf "$dir"
+    return $rc
+}
+
+if ! selftest; then
+    echo "VERDICT: NO VERDICT — the self-test failed, so this check cannot be trusted to fail." >&2
+    exit 2
+fi
+echo "self-test: good suite passed; off-list, twice, above-bound, below-1, unreadable and out-of-order each failed"
+[ "${1:-}" = "--selftest" ] && exit 0
+
+echo
+fails=0
+count=0
+for f in "$SUITE_DIR"/SD_RT_*_tests.spin2; do
+    [ -f "$f" ] || continue
+    count=$((count + 1))
+    check_suite "$f" || fails=$((fails + 1))
+done
+
+echo
+if [ "$count" -eq 0 ]; then
+    echo "VERDICT: NOT MEASURED — no SD_RT_*_tests.spin2 found in $SUITE_DIR"
+    exit 1
+fi
+if [ "$fails" -eq 0 ]; then
+    echo "VERDICT: every one of $count suites declares only numbers on its own card-dependent list, each once."
+    exit 0
+fi
+echo "VERDICT: $fails of $count suites declare a number the runtime refuses. Renumber the declareListedChecks() calls to the list."
+exit 1

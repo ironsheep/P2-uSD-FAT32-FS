@@ -545,12 +545,13 @@ PRI testNegotiation(setStatus, bHs, hz, hsExpect)
         utils.evaluateSubBool(bHs, @"isHighSpeedActive() after the mount, on a card the table says does not switch", false)
     utils.showSubTestResults()
 
-PRI knownAnswer(pTitle, phase) : bOk | seedFirst, s2, nDiff, idx, flipAt, mExact, mFlip, st1, st2, st3, st4, m1, m2, m2s, pFirst, kaLba
+PRI knownAnswer(pTitle, phase) : bOk | seedFirst, s2, nDiff, idx, flipAt, mExact, mFlip, st1, st2, st3, st4, m1, m2, m2s, pFirst, kaLba, freeSt
 ' Tests 3 and 14: the instrument's own four checks, at the default rate.
 '
 ' @param pTitle - The test's title
 ' @param phase - P_KA_START or P_KA_END: the seeds' phase
 ' @returns bOk - TRUE when all four of the instrument's checks hold ("instrument ok")
+' @local freeSt - 0 when the region's cells read free in both FATs just before the writes, else the framework's status
 
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(KA_CHECKS)
@@ -579,7 +580,12 @@ PRI knownAnswer(pTitle, phase) : bOk | seedFirst, s2, nDiff, idx, flipAt, mExact
 
     ' 3. Media, at the default rate: seed s and then s' on a scratch sector
     pFirst := kaCheck(NOT sd.isHighSpeedActive(), @"the known answer runs at the default rate: isHighSpeedActive() FALSE", pFirst, @txtBrokenMedia)
-    st1 := sd.writeSectorRaw(kaLba, @bigBuf)
+    ' The files the window's tests made were allocated after the region was chosen, so its cells are
+    ' read free again here, at the write: a region that is no longer free is not written
+    freeSt := freeInBothFats()
+    st1 := freeSt
+    if freeSt == 0
+        st1 := sd.writeSectorRaw(kaLba, @bigBuf)
     pFirst := kaCheck(st1 == sd.SUCCESS, @"writeSectorRaw() of seed s to the known-answer sector", pFirst, @txtBrokenMedia)
     bytefill(@cmpBuf, $E7, SECTOR_BYTES)
     st2 := sd.readSectorRaw(kaLba, @cmpBuf)
@@ -587,7 +593,9 @@ PRI knownAnswer(pTitle, phase) : bOk | seedFirst, s2, nDiff, idx, flipAt, mExact
     m1 := utils.firstSeededPatternMismatch(@cmpBuf, SECTOR_BYTES, seedFirst)
     pFirst := kaCheck(m1 == -1, @"it reads back as seed s", pFirst, @txtBrokenMedia)
     utils.fillBufferWithSeededPattern(@bigBuf, SECTOR_BYTES, s2)
-    st3 := sd.writeSectorRaw(kaLba, @bigBuf)
+    st3 := freeSt
+    if freeSt == 0
+        st3 := sd.writeSectorRaw(kaLba, @bigBuf)
     pFirst := kaCheck(st3 == sd.SUCCESS, @"writeSectorRaw() of seed s' over it", pFirst, @txtBrokenMedia)
     bytefill(@cmpBuf, $E7, SECTOR_BYTES)
     st4 := sd.readSectorRaw(kaLba, @cmpBuf)
@@ -1148,6 +1156,9 @@ PRI placeRegion(first, count, phase) : bWrote, bVerified | done, chunk, idx, sta
 
     bWrote := true
     done := 0
+    if freeInBothFats() <> 0                ' the region's cells are read free again at the write; one that is not free is not written
+        bWrote := false
+        count := 0
     repeat while done < count
         chunk := (count - done) <# BIG_SECTORS
         repeat idx from 0 to chunk - 1

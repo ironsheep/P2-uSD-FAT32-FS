@@ -978,6 +978,33 @@ PRI chooseScratch() | status, mbrStatus, bootStatus, bootLba, start, fatLba, fat
                 scratchSec := start
     bScratch := utils.requireSetup(scratchSec >= 0, @"SETUP: two scratch sectors in a free cluster at the top of the volume (raw)")
 
+PRI recheckScratch() | status, fatLba, fatStatus, twinLba, twinStatus
+' Read the region's cells again, in FAT1 and in its FAT2 twin, before a group writes the scratch
+' sectors: the groups between the choice and this one made and grew files, so a region that read
+' free when it was chosen is not taken to be free now. One that is not free ends the scratch
+' groups: bScratch goes FALSE and one failing setup is scored.
+'
+' @local status - sync()'s status, then the region check's
+' @local fatLba - The FAT1 sector holding the region's cells
+' @local fatStatus - Its read's status
+' @local twinLba - The FAT2 sector that mirrors it, 0 when the volume keeps one FAT
+' @local twinStatus - Its read's status
+
+    if bScratch
+        status := sd.sync()
+        if status == sd.SUCCESS
+            fatLba := utils.scratchFatSector()
+            twinLba := utils.scratchFatTwinSector()
+            fatStatus := sd.readSectorRaw(fatLba, @ioBuf)
+            twinStatus := sd.SUCCESS
+            if twinLba > 0
+                twinStatus := sd.readSectorRaw(twinLba, @refBuf)
+            if fatStatus == sd.SUCCESS AND twinStatus == sd.SUCCESS     ' the region check would print after a failed read
+                status := utils.scratchClustersFreeRead(@ioBuf, fatLba, fatStatus, @refBuf, twinLba, twinStatus)
+            else
+                status := -1
+        bScratch := utils.requireSetup(status == 0, @"SETUP: the two scratch sectors' clusters still read free in both FATs (raw), checked before the group writes them")
+
 PRI getterGroup() | status, startMs, suiteSec
 ' The geometry getters and the working-directory getter, each against the boot record and the
 ' directory entry the oracle reads; then the working-directory getter from a second cog.
@@ -1546,6 +1573,7 @@ PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, count
 ' @local readsAfter - The read count right after it
 
     utils.startTestGroup(@"setTestFailWriteAfter() and getTestWriteCallCount()")
+    recheckScratch()
     ifnot bScratch
         return
     sd.setTestFailSector(-1, sd.TF_OFF)
@@ -1688,6 +1716,7 @@ PRI failReadAfterGroup() | status, status2, status3, errBefore, count0, countEnd
 ' @local errFired - Injections the failed search fired
 
     utils.startTestGroup(@"setTestFailReadAfter() and getTestReadCallCount()")
+    recheckScratch()
     ifnot bScratch
         return
     sd.clearTestErrors()
@@ -2725,6 +2754,7 @@ PRI readFailAndClearGroup() | status, mismatchBefore, retryBefore, hook
 ' @local hook - The card-facing hook being armed, HOOK_STALL up to HOOK_PRESELECT
 
     utils.startTestGroup(@"setTestFailSector() on reads, and what clearTestErrors() leaves armed")
+    recheckScratch()
     ifnot bScratch
         return
     sd.clearTestErrors()
@@ -3666,6 +3696,7 @@ PRI busyHoldGroup()
 ' header).
 
     utils.startTestGroup(@"setTestBusyHold() and testBusyHoldLead()")
+    recheckScratch()
     ifnot bScratch
         return
     busyHoldTest()

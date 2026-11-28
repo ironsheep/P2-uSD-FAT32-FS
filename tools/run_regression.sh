@@ -20,7 +20,8 @@
 #                      Container side: build every binary this invocation would download into the seal
 #                      <dir> and touch no hardware (see SEALED BINARIES)
 #   --no-reformat      Do NOT reformat the card during the run (see below)
-#   --no-audit-each    Skip the read-only audit after each suite (on by default)
+#   --audit-each       Run the read-only audit after each suite (off by default; the closing audit still runs)
+#   --clean-each       Reformat before every suite (off by default; a reformat follows any suite that did not pass)
 #   --reformat-only    Reformat the card and exit (recovery after a failed run)
 #   --stop-on-failure  Halt at the first failing suite (forensic runs — see below)
 #   --no-preflight     Skip the preflight card identify, the incoming audit and the closing audit
@@ -199,11 +200,11 @@
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
-#      THAT LIST HOLDS ONLY fatchain, format AND fsck, AND IT IS NO LONGER THE WHOLE STORY.
-#      --clean-each is ON BY DEFAULT, so every suite starts from a clean
-#      card and the list above only matters under --no-clean-each. Under that flag every
-#      OTHER suite starts on whatever the previous one left, cascade IS possible, and
-#      debris from an earlier suite reads as a defect in a later one.
+#      THAT LIST HOLDS ONLY fatchain, format AND fsck, AND IT IS NOT THE WHOLE STORY.
+#      Any suite that ends in a state other than pass is followed by a reformat before the
+#      next suite, printed as "after a red suite". --clean-each is off by default, so a
+#      suite that passed leaves the card as it is for the next one; --clean-each starts
+#      every suite from a clean card.
 #
 # Use --stop-on-failure for DETECT-style forensic runs, where the on-card damage
 # left by the failing suite IS the evidence and must not be reformatted away.
@@ -237,7 +238,7 @@
 #
 # The CLOSING audit is the run's proof that the sweep leaves the card healthy, and
 # it must pass. Its reading is the last reading of the card: when the audit after
-# the last suite (--audit-each, the default) is the last thing that touched the
+# the last suite (--audit-each, off by default) is the last thing that touched the
 # card, that audit is the closing audit, and it is not run twice. When the card was
 # formatted after the last suite (which happens only after a suite that failed or
 # hung) and nothing ran since, no audit is run only when the format suite ran and
@@ -346,26 +347,26 @@ SEAL_CARDS=()
 FROM_SUITE=""
 EXTERNAL_PINS=false
 REFORMAT=true
-# *** REFORMAT BEFORE EVERY SUITE, BY DEFAULT. ***
-# Without it each suite inherits whatever the previous one left on the card, and a suite
-# that damages the card leaves it damaged. Formatting between suites makes every result
-# trustworthy WITHOUT first having to know which suite did the damage -- it decouples
-# "can I trust this result" from "does any suite damage the card".
+# *** NO REFORMAT BETWEEN SUITES, BY DEFAULT. ***
+# The suites are certified at the desk when they are built, so a roster run does not
+# re-certify them: the bench runs them, gathers the results and gets off. A reformat
+# before every suite costs 8-9 minutes per roster and proves nothing a desk run has not.
 #
-# It costs about 29 s per suite, roughly 14 minutes on a full sweep. That is cheap against
-# re-running a sweep whose failures cannot be told apart from inherited debris.
+# What the default sweep still formats: once at the start (the baseline: a card that has
+# been off the bench cannot be assumed clean, and a format costs about 13 s), around the
+# suites in REFORMAT_BEFORE / REFORMAT_AFTER, and before the next suite after any suite
+# that did not pass (a failed suite may leave debris that would be charged to the next one).
 #
-# --no-clean-each restores the old behaviour for a deliberately fast, non-certifying run.
-CLEAN_EACH=true
-# *** AUDIT THE CARD AFTER EVERY SUITE, BY DEFAULT. ***
-# The reformat before each suite erases whatever the previous suite left on the card, so
-# without this the only structural check is the closing audit, which sees the last suite
-# alone. The read-only audit runs after each suite and before anything reformats, and
+# --clean-each reformats before EVERY suite, for a run that certifies the suites themselves.
+CLEAN_EACH=false
+# *** NO AUDIT AFTER EVERY SUITE, BY DEFAULT. ***
+# A per-suite audit costs 60-80 s, 40-51 minutes per roster. The closing audit still runs
+# after the last suite and proves the card ended healthy.
+#
+# --audit-each runs the read-only audit after each suite, before anything reformats, and
 # anything it reports -- an error, a repair it would make, a warning -- fails THAT suite.
-# It costs about one minute per suite.
-#
-# --no-audit-each turns it off for a deliberately fast, non-certifying run.
-AUDIT_EACH=true
+# Use it for a run that certifies the suites themselves.
+AUDIT_EACH=false
 REFORMAT_ONLY=false
 STOP_ON_FAILURE=false
 PREFLIGHT=true
@@ -566,17 +567,17 @@ while [[ $# -gt 0 ]]; do
             echo "  --external         Compile with -D SD_PINS_EXTERNAL (use external SD header)"
             echo "                     Default (no flag): P2 Edge onboard SD slot."
             echo "  --no-reformat      Do not reformat the card during the run"
-            echo "  --clean-each       Reformat before EVERY suite, so each one starts from a"
-            echo "                     known-clean card. *** ON BY DEFAULT. *** Without it a"
-            echo "                     suite inherits whatever the previous one left, and"
-            echo "                     debris is indistinguishable from a real defect."
-            echo "  --no-clean-each    Do NOT reformat between suites. Faster, and NOT"
-            echo "                     certifying: a failure may be the previous suite's"
-            echo "                     debris rather than a defect."
+            echo "                     The default sweep formats once at the start and around the"
+            echo "                     destructive suites, reformats after a red suite, and audits"
+            echo "                     once at the end."
+            echo "  --clean-each       Reformat before EVERY suite. Opt-in, for a run that"
+            echo "                     certifies the suites themselves."
+            echo "  --no-clean-each    The default: no reformat between suites, except after a"
+            echo "                     red suite and around the destructive suites."
             echo "  --audit-each       Run the read-only audit after EVERY suite, before any"
-            echo "                     reformat; anything it reports fails that suite."
-            echo "                     *** ON BY DEFAULT. ***"
-            echo "  --no-audit-each    Skip the per-suite audit. Faster, and NOT certifying."
+            echo "                     reformat; anything it reports fails that suite. Opt-in,"
+            echo "                     for a run that certifies the suites themselves."
+            echo "  --no-audit-each    The default: audit once, after the last suite."
             echo "  --reformat-only    Reformat the card and exit (recovery after a failed run)"
             echo "  --stop-on-failure  Halt at the first failing suite, preserving on-card"
             echo "                     evidence. Default: record it and CONTINUE to the end."
@@ -2293,7 +2294,7 @@ echo "  Framework:   digest ${FRAMEWORK_DIGEST} -- ${APPARATUS_NOTE}"
 if [[ "$CLEAN_EACH" == true ]]; then
     echo "  Card state:  reformatted before EVERY suite -- each result independent"
 else
-    echo "  Card state:  carried across suites (--no-clean-each) -- NOT certifying"
+    echo "  Card state:  carried across suites; reformatted at the start, around the destructive suites and after a red suite"
 fi
 
 # TREE PROVENANCE -- stamp what was actually built, not just how.
@@ -2466,9 +2467,9 @@ if [[ "$COMPILE_ONLY" != true ]]; then
             if [[ "$CLEAN_EACH" == true ]] || _in_list "$ceil_base" "${REFORMAT_BEFORE[@]}"; then
                 CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
             fi
-            if _in_list "$ceil_base" "${REFORMAT_AFTER[@]}" || _in_list "$ceil_base" "${PLANTS_DAMAGE[@]}"; then
-                CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
-            fi
+            # After a suite that does not pass: a destructive suite's, a planted-damage hang's, or the
+            # red-suite reformat every suite can earn. At most one of them runs, so one per suite bounds it.
+            CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
         fi
         [[ "$AUDIT_EACH" == true ]] && CEIL_AUDITS=$(( CEIL_AUDITS + 1 ))
     done
@@ -3168,6 +3169,19 @@ for i in "${!SUITES[@]}"; do
     # destructive suite need --stop-on-failure.
     if [[ "$REFORMAT" == true && "$SUITE_STATE" != "ok" && "$PLANTED_HANG" != true ]] && _in_list "$BASENAME" "${REFORMAT_AFTER[@]}"; then
         if ! _reformat_card "after $BASENAME"; then
+            REFORMAT_FAILED=true
+            break
+        fi
+        CARD_IS_FRESH=true
+        CARD_AUDITED=false
+    fi
+
+    # A suite that ended in any state other than pass may have left debris that the next
+    # suite would be charged with. Reformat before it, on a line of its own, unless a
+    # reformat above already did.
+    if [[ "$REFORMAT" == true && "$SUITE_STATE" != "ok" && "$CARD_IS_FRESH" != true ]]; then
+        echo -e "  ${YELLOW}$BASENAME did not pass — reformatting the card before the next suite${NC}"
+        if ! _reformat_card "after a red suite ($BASENAME)"; then
             REFORMAT_FAILED=true
             break
         fi

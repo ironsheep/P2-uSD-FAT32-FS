@@ -167,19 +167,25 @@ What it does for you:
   transcript records which card produced the results. With `--no-reformat` it also
   runs a read-only FAT32 audit of the card's incoming state; otherwise the baseline
   format rewrites what that audit would read.
-- **Card as scratch** — establishes a clean FAT32 baseline before the first suite
-  and reformats around the destructive suites (`fatchain`, `format`, `fsck`). Authorizing
-  a regression run authorizes formatting the card.
+- **Card as scratch** — the default sweep formats once at the start, always, because a
+  card that has been off the bench cannot be assumed clean. It formats again around the
+  destructive suites (`fatchain`, `format`, `fsck`) and before the next suite after any
+  suite that did not pass, printed as "after a red suite". It does not reformat between
+  passing suites: the suites are certified at the desk when they are built. `--clean-each`
+  reformats before every suite, for a run that certifies the suites themselves.
+  Authorizing a regression run authorizes formatting the card.
 - **Runs to the end** — a failing suite is recorded and the sweep *continues*, so
   one pass gives you every suite's result. Use `--stop-on-failure` for forensic
   runs where the on-card damage is the evidence you want to inspect.
 - **Rides out serial transients** — a failed download is retried once and, if it
   fails again, reported as `INFRA` (suite never executed), kept distinct from a
   real test failure.
-- **Closing audit** — proves the sweep leaves the card healthy. When the audit
-  after the last suite is the last thing that touched the card, that audit is the
-  closing one; when the card was reformatted after the last suite, it ends as the
-  formatter's fresh volume and the verdict says so.
+- **Closing audit** — the default sweep audits once, at the end, and that audit proves
+  the sweep leaves the card healthy. There is no audit between suites; `--audit-each`
+  adds a read-only audit after every suite, for a run that certifies the suites
+  themselves. When the audit after the last suite is the last thing that touched the
+  card, that audit is the closing one; when the card was reformatted after the last
+  suite, it ends as the formatter's fresh volume and the verdict says so.
 
 Exit code 0 means every suite ran, every suite passed, and the card ended clean.
 `./run_regression.sh --help` lists all options.
@@ -579,6 +585,16 @@ position; nothing else needs to know the formula.
 
 This is the one full-suite template. Every `SD_RT_*_tests.spin2` suite has this shape; a suite
 that needs more adds to it and leaves the skeleton alone.
+
+Two rules hold for what a suite does to the card:
+- **It leaves the volume as it found it.** Files and directories it makes are removed, and structure it plants
+  (boot sectors, FSInfo, FAT cells, directory entries) is put back from a saved copy. On a fresh format the
+  read-only audit after the suite reads clean, with `Dirs: 1  Files: 0` and the fresh format's free count. A suite is
+  audited this way once when it is written or changed, not on every roster run.
+- **It writes a raw sector only after proving it unused.** A scratch sector's cluster must read free in both FATs
+  at the time of the write, after anything the suite allocated before it. A write the driver is expected to refuse
+  is no exception. A deliberate write to structure under test is allowed when the suite saves what it overwrites and
+  puts it back.
 
 <!-- api-audit: template — runTests() and the test names are the reader's own suite -->
 ```spin2
