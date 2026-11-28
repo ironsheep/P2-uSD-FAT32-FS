@@ -807,11 +807,13 @@ function census_trace(stage, switched) {
     if (card == "") { orphans++; next }
 
     if (instr == "random_access") {
-        # WHICH ARM PRODUCED THIS ROW. SD_speed_characterize has two arms:
-        # arm=0 CATALOG (no DEBUG/INSTRUMENT -- the driver a user runs) and arm=1
-        # OVERSPEED (-D OVERSPEED_ARM, whose INSTRUMENT pulls DEBUG and adds thirteen
+        # WHICH ARM PRODUCED THIS ROW. SD_speed_characterize builds one arm now:
+        # arm=0 CATALOG (no DEBUG/INSTRUMENT -- the driver a user runs). arm=1 is
+        # OVERSPEED, an arm the program no longer has (it clocked the card above the SD
+        # ceiling of the SD specification); archived logs still carry it. Its build
+        # (-D OVERSPEED_ARM) pulled DEBUG through INSTRUMENT and added thirteen
         # statements to readSector timed windows, measured at several hundred sysclks
-        # per sector). Those two throughputs are NOT the same measurement.
+        # per sector. Those two throughputs are NOT the same measurement.
         #
         # ⛔ A MISSING arm= IS "UNKNOWN", NEVER 0. A log taken before the field existed
         # was the contaminated build -- so defaulting a missing field to 0 would
@@ -828,8 +830,9 @@ function census_trace(stage, switched) {
         if (arm_label == "UNKNOWN") unknown_rows++
 
         # *** CROSS-CHECK arm= AGAINST WHAT THE DRIVER SAYS IT COMPILED. ***
-        # arm= is what the VEHICLE believes it built -- CATALOG_ARM is derived from its own
-        # `#ifdef OVERSPEED_ARM`, a restatement of how the driver was configured. features= is
+        # arm= is what the VEHICLE believes it built -- CATALOG_ARM is a constant 0 now
+        # (the arm=1 value exists only in archived logs), which restates what the vehicle
+        # believes about how the driver was configured. features= is
         # the driver reporting what it ACTUALLY compiled, resolved after its own implication
         # block (sd.compiledFeatures(), core tier). Bit 6 is SD_INCLUDE_DEBUG, and DEBUG is
         # what puts thirteen statements inside the timed windows of readSector.
@@ -1050,8 +1053,8 @@ END {
         print  "      (logged before 2026-09-06). Absent is not the same as clean.\n" > "/dev/stderr"
     }
 
-    # ARM PROVENANCE. Not fatal -- an overspeed sweep is a legitimate thing to
-    # harvest, and the historical archive is worth reading. But a capability table
+    # ARM PROVENANCE. Not fatal -- the archive holds overspeed sweeps from the arm
+    # since removed, and the historical archive is worth reading. But a capability table
     # that silently mixes arms would misreport throughput, so the mixture is named
     # here and in the table itself.
     if (nonclean_rows > 0) {
@@ -1252,7 +1255,8 @@ END {
         print "these figures spread widely across cards."
         print ""
         print "The **Arm** column says which build produced the row. Only `CATALOG` is the"
-        print "shipped driver throughput. `OVERSPEED` compiles SD_INCLUDE_DEBUG into"
+        print "shipped driver throughput. `OVERSPEED` (an arm since removed, found only in"
+        print "archived logs) compiled SD_INCLUDE_DEBUG into"
         print "readSector timed windows, and `UNKNOWN` means the log predates the split"
         print "(2026-09-05) and is therefore also a DEBUG build. Do not quote a non-CATALOG"
         print "row as a card capability."

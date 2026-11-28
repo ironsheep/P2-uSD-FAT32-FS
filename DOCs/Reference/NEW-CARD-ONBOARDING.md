@@ -136,15 +136,15 @@ cd tools/
 - Phase 3: 100 x 8-sector multi-block reads (sustained transfer)
 - Total: 11,800 sector reads per speed level
 
-**SPI speeds tested:** 18, 20, 22, 25, 27, 30, 33, 36, 40, 45, 50 MHz
+**SPI speeds tested:** 18, 20, 22, 25 MHz, all in default speed mode (no CMD6 switch is attempted, and the driver's 25 MHz speed bound stays in force)
 
 **What to capture:**
 - Pass/fail for each speed level and phase
 - Maximum reliable speed (highest speed with 0% failure)
-- CMD6 High Speed mode result
+- CMD6 support as reported by `checkCMD6Support()` (no switch is attempted)
 - Phase 2 duration at max speed (for internal throughput calculation)
 
-**Key insight:** Most cards max out at 25 MHz. The CMD6 High Speed switch typically fails and renders the card unresponsive - this is the normal failure mode, not a gradual degradation.
+**Key insight:** the utility stops at 25 MHz, the default-speed ceiling. It does not attempt the CMD6 High Speed switch, so the card's behaviour under that switch is not measured by this step.
 
 Update the card catalog with the SPI Speed Characterization section.
 

@@ -45,27 +45,29 @@ CON
     _XTLFREQ        = 20_000_000
 
 ' SPI speed override: by default the sweep runs at whatever
-' speed initCardOnly settled, which cannot reach the region where the Lerdisk
-' asdfg card corrupts Path B (onset 29.17-35.0 MHz per the socket shmoo). Select
-' a target with -D SPI_35M / -D SPI_29M / -D SPI_25M; default (no define) keeps
-' the historical init-settled behavior.
-' -D SPI_43M requests 43.75 MHz, which lands on hp=4 (clkfreq / 8, 40 MHz at 320 MHz
-' sysclk) -- the FLOOR CELL. Two production guards have to be lifted to measure it at all: the
-' speed bound (as with the other high arms) and the hp=4 floor-cell rule, which
-' otherwise collapses every positive offset to the same align value and yields a
-' flat, meaningless sweep. This arm lifts both. It is the only arm that does.
+' speed initCardOnly settled. Select a target with -D SPI_25M (25 MHz, the default-speed
+' ceiling); default (no define) keeps the init-settled behavior. No arm sets a clock above
+' the ceiling.
+' -D SPI_43M_HS reaches hp=4 (clkfreq / 8, 40 MHz at 320 MHz sysclk) inside verified
+' high-speed mode, the FLOOR CELL. The hp=4 floor-cell rule has to be lifted to measure it at
+' all, because it otherwise collapses every positive offset to the same align value and yields a
+' flat, meaningless sweep. This arm lifts it, after negotiating.
 #ifdef SPI_43M_HS
     SPI_TARGET_HZ   = 0                         ' negotiated, not set -- see the HS block below
-#elseifdef SPI_43M
-    SPI_TARGET_HZ   = 43_750_000
-#elseifdef SPI_35M
-    SPI_TARGET_HZ   = 35_000_000
-#elseifdef SPI_29M
-    SPI_TARGET_HZ   = 29_170_000
 #elseifdef SPI_25M
     SPI_TARGET_HZ   = 25_000_000
 #else
     SPI_TARGET_HZ   = 0                         ' 0 = leave at init-settled speed
+#endif
+
+#ifdef SPI_43M
+#error "SPI_43M is retired: it clocked or drove the card outside the SD specification"
+#endif
+#ifdef SPI_35M
+#error "SPI_35M is retired: it clocked or drove the card outside the SD specification"
+#endif
+#ifdef SPI_29M
+#error "SPI_29M is retired: it clocked or drove the card outside the SD specification"
 #endif
 
     ' SD card pin assignments
@@ -152,19 +154,6 @@ PUB go() | mode, offset, status
     debug("  READ-ONLY: no writes to the card.")
     debug(" ")
 
-    ' Characterization tool: lift the production speed bound so the SPI_43M /
-    ' SPI_35M / SPI_29M override arms can exceed the card ceiling
-    sd.debugSetOverspeedAllowed(true)
-
-#ifdef SPI_43M
-    ' Floor cell only: lift the hp=4 rule so positive offsets actually take
-    ' effect. Without this the sweep reports every positive offset identically
-    ' and measures nothing. Production keeps the rule -- see the CON note above.
-    sd.debugSetAlignFloorRuleEnabled(false)
-    debug("  FLOOR-CELL ARM: hp=4 rule LIFTED for measurement (production keeps it)")
-#endif
-
-
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("FATAL: initCardOnly failed (", sdec_(status), ")")
@@ -176,12 +165,9 @@ PUB go() | mode, offset, status
 #ifdef SPI_43M_HS
     ' THE READ BAND AT hp=4, INSIDE VERIFIED HIGH-SPEED MODE.
     '
-    ' Why a separate arm from SPI_43M. That arm reaches 43.75 MHz by SETTING the
-    ' clock, which leaves the card in DEFAULT speed mode driven above spec. hp=4
-    ' occurs in production only inside high-speed mode, where the card's own
-    ' output timing is different by definition -- so the band SPI_43M measures
-    ' does not transfer to the case that actually ships, and must not be read as
-    ' deciding the production exemption.
+    ' hp=4 occurs in production only inside high-speed mode, where the card's own
+    ' output timing is different by definition, so this arm negotiates high speed
+    ' rather than setting the clock in default speed mode.
     '
     ' No speed change is needed during this sweep, which is what makes it
     ' possible at all: Path B compares the streamer read against

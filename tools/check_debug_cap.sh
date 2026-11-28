@@ -460,8 +460,9 @@ else
     # listed bare. A bare -D on a symbol whose arm cannot build alone would compile the DEFAULT arm
     # and report it as coverage, which is the failure the comment above this block already warns of.
     #
-    # NOTE: THIS ROSTER IS STILL HAND-MAINTAINED AND STILL INCOMPLETE. The source branches on 34
-    # symbols; this covers thirteen. A hand-maintained scope certifies only the history that built it
+    # NOTE: THIS ROSTER IS STILL HAND-MAINTAINED AND STILL INCOMPLETE. SD_bus_capture branches on
+    # far more symbols (its build flags and its own internal defines) than the fourteen its
+    # entries here name. A hand-maintained scope certifies only the history that built it
     # -- the same defect run_regression.sh's staleness check had to avoid.
     # Deriving it from the source's own #ifdef symbols is the real repair, and it needs the header's
     # mutual-exclusion rules to avoid building combinations the file rejects by design.
@@ -481,21 +482,12 @@ else
         "-D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D MINIMAL" \
         "-D ARM_AT_INIT_CLOCKS" "-D ARM_AT_INIT_CLOCKS -D EXPORT_CAP" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D ARM_AT_INIT_CLOCKS" \
-        "-D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D STOP_FLUSH" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D STOP_CMD12" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D STOP_FD" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D INIT_AFTER_STALL" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D INIT_AFTER_STALL -D SD_TEST_CLK_250" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D DEAD_STATE_RECOVERY" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PATTERN_LBA" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS"
-    # The two wire-view probes: each has a no-write dry-run arm that the bench runs first, so a
-    # mute dry run would end a visit before any measurement.
-    check_file diagnostic-tests/SD_write_after_resend_probe.spin2 "" "-D RESEND_DRY_RUN"
-    check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN" "-D ERASE_HOLD_CS"
+    # The wire-view probe: it has a no-write dry-run arm that the bench runs first, so a mute
+    # dry run would end a visit before any measurement.
+    check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN"
     # The tail-write wire probe: one build. A mute build would end the visit before its first case.
     check_file diagnostic-tests/SD_tail_write_probe.spin2 ""
     # The read-only card-status probe: the bench runs it first on a card, so a mute build would

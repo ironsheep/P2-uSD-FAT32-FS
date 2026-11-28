@@ -201,13 +201,6 @@
 '   ARM_AT_INIT_CLOCKS  trigger on the SD pre-command clock burst while CS is high
 '   ARM_AT_BUSY_RELEASE trigger on the end of a programming busy
 '   ARM_AT_BURST        a fixed delay between the arming CS fall and the window
-'   WRITE_STALL         a fixed delay of the driver's streamer expiry bound after the arming
-'                       CS fall, so the window holds the teardown of a stalled write burst
-'   INIT_AFTER_STALL    with WRITE_STALL: the window is the init that follows a stalled write, armed
-'                       on the second CS fall (the init's first CMD0) with no delay, and the wait
-'                       for that fall is four times as long
-'   DEAD_STATE_RECOVERY with WRITE_STALL: the window is the driver's recovery ladder, armed on the
-'                       first CS fall after the trigger (the ladder's first CMD0) with no delay
 '   ARM_CS2, ARM_CS3    arm on the second or third CS fall instead of the first
 '   BUS_RECORDER        the cog records the bus into a ring until freeze() (THE RECORDER above);
 '                       the one-shot capture and its reducer are not assembled
@@ -361,11 +354,7 @@ CON ' ---- Streamer capture configuration ----
     MON_CLKFREQ    = 320_000_000
 
     ' How many CS falls to let pass before arming. 1 = the first fall.
-    ' INIT_AFTER_STALL: the init's first CS fall carries its CMD12 and the second its first
-    ' CMD0, and cmd() raises CS after each, so the window opens on the second.
-#ifdef INIT_AFTER_STALL
-    CS_ARM_NTH = 2
-#elseifdef ARM_CS2
+#ifdef ARM_CS2
     CS_ARM_NTH = 2
 #elseifdef ARM_CS3
     CS_ARM_NTH = 3
@@ -374,26 +363,8 @@ CON ' ---- Streamer capture configuration ----
 #endif
 
     ' ARM_AT_BURST: sysclks between the arming CS fall and the window.
-    '
-    ' WRITE_STALL: the driver's streamer expiry bound, XFI_POLL_LIMIT polls of 8 sysclks each.
-    ' A stalled write burst starts some tens of microseconds after the CMD25 CS fall and its
-    ' poll loop expires this long after it starts, so a window opened this long after the
-    ' fall opens just BEFORE the expiry and holds what follows it: the CRC that closes the
-    ' block, the data response, the stop token, the busy and the CMD13. A child object cannot
-    ' read the driver's constant, so the vehicle checks this one against it at run time.
-    '
-    ' INIT_AFTER_STALL: none. The window is the init's first CMD0, which the second CS fall opens.
-    '
-    ' DEAD_STATE_RECOVERY: none. The window is the recovery ladder's first CMD0, which the first
-    ' CS fall after the trigger opens: the ladder's first rung raises no CS fall of its own.
-#ifdef INIT_AFTER_STALL
-    ARM_DELAY      = 0
-#elseifdef ARM_AT_BURST
+#ifdef ARM_AT_BURST
     ARM_DELAY      = 96_217
-#elseifdef DEAD_STATE_RECOVERY
-    ARM_DELAY      = 0
-#elseifdef WRITE_STALL
-    ARM_DELAY      = 128_000_000
 #else
     ARM_DELAY      = 0
 #endif
@@ -403,15 +374,8 @@ CON ' ---- Streamer capture configuration ----
     ' TJNZ taken 4 with CS already low; the closing DJNZ taken 4), and 18 on a fall that is not
     ' the Nth. CS_WAIT_SPIN passes are therefore at least 1.4e9 sysclks: 4.375 s at 320 MHz,
     ' 7 s at 200 MHz, and a caller's waitDone() limit must exceed that for STAGE_NO_CS to be read
-    ' instead of a timeout (DONE_BOUND_MS below is that limit's floor). The init after a stall
-    ' reaches its first CMD0 only after the power-on delay, the recovery flush and a CMD12 whose
-    ' R1 a card that answers nothing keeps the driver waiting for up to a second, so the wait is
-    ' four times the usual: at least 17.5 s at 320 MHz.
-#ifdef INIT_AFTER_STALL
-    CS_WAIT_SPIN   = 400_000_000
-#else
+    ' instead of a timeout (DONE_BOUND_MS below is that limit's floor).
     CS_WAIT_SPIN   = 100_000_000
-#endif
 
 CON ' ---- Control block, shared with the capture cog ----
 
@@ -1464,17 +1428,6 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  adds no jitter; T0 is still stamped immediately after XINIT.
               MOV       tmp, ##ARM_DELAY
               WAITX     tmp
-#endif
-#ifdef WRITE_STALL
-#ifndef INIT_AFTER_STALL
-#ifndef DEAD_STATE_RECOVERY
-              '  The same delay mechanism, the stall arm's length: the streamer expiry bound. The
-              '  two flags are mutually exclusive in the one program that sets either. The init
-              '  that follows a stall, and the recovery ladder after one, have no delay.
-              MOV       tmp, ##ARM_DELAY
-              WAITX     tmp
-#endif
-#endif
 #endif
               MOV       remaining, nSamples
               MOV       chunkCnt, remaining

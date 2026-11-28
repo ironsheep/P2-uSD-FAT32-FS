@@ -238,11 +238,14 @@ def _run(tmp):
         for r in rows:
             if r.kind == "rec":
                 by_arm[r.arm] = by_arm.get(r.arm, 0) + 1
-        check("the real table expands to the run table's capture counts, A 48 B 48 C 46 D 28",
+        check("the real table expands to the run table's capture counts, A 48 B 48 C 28 D 28",
               (by_arm.get("A"), by_arm.get("B"), by_arm.get("C"), by_arm.get("D"))
-              == (48, 48, 46, 28), str(by_arm))
-        check("and C plus its extra paths to 56", by_arm.get("C", 0) + by_arm.get("C+", 0) == 56,
-              str(by_arm))
+              == (48, 48, 28, 28), str(by_arm))
+        check("and C plus its extra paths to 28 (every extra row is disabled)",
+              by_arm.get("C", 0) + by_arm.get("C+", 0) == 28, str(by_arm))
+        check("the eight disabled or removed rows are retired, not expected",
+              sorted(i for i, _ in table.retired)
+              == ["RV1", "RV3", "RV4", "RV5", "RV6", "RV7-R", "RV7-W", "RV9"], str(table.retired))
         check("the run table and the rows agree", not ci.check_counts(table, rows),
               str(ci.check_counts(table, rows)))
         check("arm D's SP2 has FULL and FULLB, and its R1, W1 are arm A's definitions",
@@ -427,9 +430,10 @@ def _run(tmp):
     check("a one-shot with the wrong command order is INVALID at the order check",
           r.status == ci.INVALID and r.reason.startswith("order:") and "[24, 13]" in r.reason,
           r.reason)
-    check("a one-shot arm list holds the stall teardown and the init clocks at both clocks",
+    check("a one-shot arm list holds the init clocks at both clocks, and no stalled-write arm",
           {(s.name, c) for s in ci.ONE_SHOT_ARMS for c in s.clocks}
-          >= {("stall teardown", 320), ("stall teardown", 250), ("init clocks", 250)})
+          >= {("init clocks", 320), ("init clocks", 250)}
+          and not any("WRITE_STALL" in s.tokens for s in ci.ONE_SHOT_ARMS))
 
     # --- real one-shot logs ----------------------------------------------------------
     logs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
@@ -444,9 +448,9 @@ def _run(tmp):
         check("crossing-141 logs: write seam, write end and init clocks are VALID at both clocks",
               all(got.get(n) == {ci.VALID} for n in ("write seam", "write end", "init clocks")),
               str(got))
-        check("crossing-141 logs: read seam, high-speed read and stall are MISSING",
+        check("crossing-141 logs: read seam and high-speed read are MISSING",
               all(got.get(n) == {ci.MISSING} for n in
-                  ("read seam", "read seam, high speed", "stall teardown")), str(got))
+                  ("read seam", "read seam, high speed")), str(got))
         check("crossing-141 logs: the four reads without PATTERN_LBA are listed as unmatched",
               len(un) == 4 and all("EXPORT_CAP+NEIGHBOUR_56" in u["what"] for u in un), str(un))
 

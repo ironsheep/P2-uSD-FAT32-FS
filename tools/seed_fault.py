@@ -19,6 +19,11 @@ mutated driver; a suite that stays green against it has a gap. A mutation edits 
 unless it carries a "file" (a path from the repository root, such as a utility library), in
 which case the edit is made in that file of the copy.
 
+--check reads a suite's live code only (live_code()): a test commented out, which is how a test
+is disabled, does not count as one that catches a mutation. A mutation whose every catching test
+is disabled moves to the manifest's "uncovered" list, which no tool runs; its "uncovered_comment"
+says how it comes back.
+
 A mutation may also carry "pending": {"file": <path from the repository root>, "titles": [...]}.
 It names the test that catches the mutation but waits in a file no suite sweep runs yet (a
 src/regression-tests/pending/ file). --check proves the file exists and each title is a
@@ -75,6 +80,44 @@ def load_manifest(path):
 def read_text(path):
     with open(path, "rb") as handle:
         return handle.read().decode("utf-8")
+
+
+def live_code(text):
+    """The Spin2 text with its comments blanked and its strings kept, newlines kept. A `'` outside
+    a string comments to the end of the line; `{` opens a block comment that nests (`{{` too) and
+    closes at its matching `}`. A test commented out in either form is a disabled test, and
+    its startTest() call must not count as a test that catches a mutation."""
+    out = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if depth:
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            out.append("\n" if c == "\n" else " ")
+        elif in_str:
+            in_str = c != '"' and c != "\n"
+            out.append(c)
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif c == "{":
+            depth = 1
+            out.append(" ")
+        elif c == "'":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def title_helpers(suite_text):
@@ -218,7 +261,7 @@ def check_pending(root, mutation, emit):
     if not os.path.exists(path):
         emit("  %-34s %-14s no such file" % (pending["file"], "pending"))
         return 1
-    text = read_text(path)
+    text = live_code(read_text(path))
     for title in pending["titles"]:
         seen = count_start_test(text, title)
         mark = "ok" if seen >= 1 else "MISSING"
@@ -243,7 +286,7 @@ def check(root, data):
                 print("  %s: no such suite file" % suite)
                 problems += 1
                 continue
-            suite_text = read_text(suite_path)
+            suite_text = live_code(read_text(suite_path))
             for kind, titles in groups.items():
                 for title in titles:
                     seen = count_start_test(suite_text, title)
@@ -414,6 +457,25 @@ def selftest():
         expect("a title held in a DAT string that a helper is given by address is found; one given to a non-helper is not",
                count_start_test(suite_text, "held and given to a helper") == 1
                and count_start_test(suite_text, "held and given to a non-helper") == 0)
+        disabled = ('PRI liveTest()\n    utils.startTest(@"live title")\n'
+                    "' Disabled: a test commented out with a quote\n"
+                    "' PRI quotedTest()\n'     utils.startTest(@\"quoted title\")\n"
+                    "' Disabled: a test commented out as a block\n"
+                    '{\nPRI blockTest()\n    utils.startTest(@"block title")\n    { a nested comment }\n'
+                    '    utils.startTest(@"after nested")\n}\n'
+                    'PRI braceInString()\n    utils.startTest(@"a { in a title")\n'
+                    '    utils.startTest(@"live after the string")\n')
+        live = live_code(disabled)
+        expect("a disabled test, commented with a quote or as a nesting block, is not found; a live one is",
+               count_start_test(live, "live title") == 1
+               and count_start_test(live, "quoted title") == 0
+               and count_start_test(live, "block title") == 0
+               and count_start_test(live, "after nested") == 0)
+        expect("a { inside a title string opens no comment",
+               count_start_test(live, "a { in a title") == 1
+               and count_start_test(live, "live after the string") == 1)
+        expect("live_code() keeps every newline, so line numbers hold",
+               live.count("\n") == disabled.count("\n"))
         expect("a title that appears only elsewhere in the file is not found",
                count_start_test(suite_text, "SETUP: named only here") == 0
                and count_start_test(suite_text, "comment title") == 0)

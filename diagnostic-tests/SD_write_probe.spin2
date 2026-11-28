@@ -25,12 +25,14 @@
 ''   Phase 2  EDGE socket, CMD25 only                     (tests the CMD25-safe hypothesis)
 ''   Phase 3  EDGE socket, CMD24 -- THE WEDGE ZONE. Never runs by default. One cell
 ''            per run, selected by a define, one power cycle budgeted per run:
-''              -D P3_SLOW   one CMD24 write at 12.5 MHz (hp=14)
-''              -D P3_PROD   one CMD24 write at 25.0 MHz (hp=7)
-''              -D P3_HIGH   one CMD24 write at 35.0 MHz (hp=5)
-''            The discriminator: a wedge at 12.5 MHz is frequency-INDEPENDENT
+''              -D P3_SLOW   one CMD24 write at hp=14 (11.43 MHz at 320 MHz sysclk)
+''              -D P3_PROD   one CMD24 write at hp=7 (22.86 MHz at 320 MHz sysclk)
+''            The discriminator: a wedge at the slow rate is frequency-INDEPENDENT
 ''            (points at edge-rate/signal quality at the card's inputs); a wedge only
 ''            at speed is timing-domain.
+''
+'' No cell is clocked above the card's speed ceiling: 25 MHz in default speed, and the
+'' high-speed pad sweep runs at hp=4 inside verified high-speed mode.
 ''
 '' On any suspected wedge, an AUTOPSY runs before the session ends: what does the
 '' stuck controller still answer? (slow read attempt, re-init attempt, second read).
@@ -57,12 +59,11 @@ CON
      ADPT_MISO = 18
      ADPT_SCK  = 21
 
-     ' Frequency points (hp values; freq = clkfreq / (2*hp))
-     HP_SLOW          = 14                       ' 12.5 MHz
-     HP_PROD          = 7                        ' 25.0 MHz -- production default
-     HP_HIGH          = 5                        ' 35.0 MHz -- fastest cell both sockets pass on the cmd path
-     NUM_FREQS        = 3                        ' hpTable entries: SLOW, PROD, HIGH
-     HP_HS            = 4                        ' 43.75 MHz -- hp reached ONLY inside CMD6
+     ' Frequency points (hp values; freq = clkfreq / (2*hp)), the rates at 320 MHz sysclk
+     HP_SLOW          = 14                       ' 11.43 MHz
+     HP_PROD          = 7                        ' 22.86 MHz -- production default
+     NUM_FREQS        = 2                        ' hpTable entries: SLOW, PROD
+     HP_HS            = 4                        ' 40 MHz -- hp reached ONLY inside CMD6
                                                  '  high speed, so it is not in hpTable
 
      ' tx_align_delay pad sweep: [2 .. 2+2*hp] covers one full SCK period of phase
@@ -70,7 +71,7 @@ CON
      TX_PAD_DEFAULT   = 4                        ' Driver's characterized default
 
      ' Safe readback configuration (decouples write scoring from read margin)
-     READBACK_HP      = 14                       ' 12.5 MHz -- deep inside every measured read band
+     READBACK_HP      = 14                       ' 11.43 MHz at 320 MHz sysclk -- deep inside every measured read band
 
      WRITE_SECTOR_BASE = 200_100                 ' Scratch area (freq-sweep convention)
      CMD25_COUNT      = 2                        ' Sectors per multi-block write cell
@@ -88,6 +89,10 @@ CON
      R_WRITE_ERR      = 1
      R_READBACK_ERR   = 2
      R_DATA_MISMATCH  = 3
+
+#ifdef P3_HIGH
+#error "P3_HIGH is retired: it clocked or drove the card outside the SD specification"
+#endif
 
 ' Same pragma set as the socket shmoo (known-good binary shape on both pin bases)
 #ifdef __SPINTOOLS__
@@ -122,7 +127,7 @@ OBJ
 
 DAT
 
-hpTable         long    HP_SLOW, HP_PROD, HP_HIGH
+hpTable         long    HP_SLOW, HP_PROD
 
 ' Write pattern + readback buffers (CMD25_COUNT sectors each)
 writeBuffer     byte    0[CMD25_COUNT * sd.SECTOR_SIZE]
@@ -153,10 +158,6 @@ adptName        byte    "ADAPTER (header, base 16)", 0
 PUB go() | status
 '' Entry: phases 1+2 by default; a P3_* define runs ONLY that one wedge-zone cell.
 
-    ' Characterization tool: lift the production speed bound (35 MHz cells are
-    ' deliberately above the ceiling; survives every stop()/re-init within the run)
-    sd.debugSetOverspeedAllowed(true)
-
     debug(" ")
     debug("============================================================")
     debug("  SD Write-Path Probe - socket x freq x tx pad x command")
@@ -171,10 +172,6 @@ PUB go() | status
         debug("  (phase 3 ended by wedge -- see autopsy above)")
 #elseifdef P3_PROD
     status := \runPhase3(HP_PROD)
-    if status < 0
-        debug("  (phase 3 ended by wedge -- see autopsy above)")
-#elseifdef P3_HIGH
-    status := \runPhase3(HP_HIGH)
     if status < 0
         debug("  (phase 3 ended by wedge -- see autopsy above)")
 #elseifdef EDGE_CMD24_SWEEP
@@ -236,7 +233,7 @@ PRI runSafePhases() : status
         debug(" ")
 
     debug("  Phases 1-2 complete. Phase 3 (Edge CMD24 -- wedge zone) does not run")
-    debug("  by default: rebuild with -D P3_SLOW, -D P3_PROD or -D P3_HIGH for ONE")
+    debug("  by default: rebuild with -D P3_SLOW or -D P3_PROD for ONE")
     debug("  cell per run, and budget one power cycle per run.")
 
 
@@ -305,12 +302,10 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
 ' HS_PAD_SWEEP arm: map the tx_align_delay band at hp=4, with
 ' the card in VERIFIED CMD6 HIGH-SPEED MODE.
 '
-' WHY THIS ARM EXISTS. Writes can REGRESS at 43.75 MHz -- PNY -64%,
-' Samsung -55% -- while reads gain up to +47%. 43.75 MHz is hp=4, and the write
-' pad is mapped elsewhere at hp 5, 7 and 14, where at hp=5 the losing pads are 4
-' and 9 -- meaning the shipped default of 4 sits ON the tooth at that frequency.
-' Whether it also does at hp=4 is the difference between "high speed is unusable
-' for writes" and "high speed needs a different pad".
+' WHY THIS ARM EXISTS. High speed clocks the card at hp=4 (40 MHz at 320 MHz
+' sysclk), and the write pad is mapped elsewhere at hp 7 and 14. Whether the
+' shipped default pad of 4 also passes at hp=4 is the difference between "high
+' speed is unusable for writes" and "high speed needs a different pad".
 '
 ' WHY WRITE-ALL-THEN-READ-ALL, and not the usual per-cell write+readback. Two
 ' constraints collide at hp=4:

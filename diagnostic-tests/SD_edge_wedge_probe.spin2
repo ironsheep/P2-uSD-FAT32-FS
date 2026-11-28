@@ -66,8 +66,6 @@
 ''   -D FLOAT_BETWEEN      release all four SD pins to high-Z for FLOAT_MS between cycles
 ''   -D FLOAT_CS_HIGH      as FLOAT_BETWEEN, but CS stays DRIVEN HIGH -- the discriminator
 ''                   for a board-level CS pull-up
-''   -D RECOVERY     NOT a reproducer arm: runs the recovery ladder ONCE on an
-''                   ALREADY-WEDGED card and exits. See runRecoveryLadder().
 ''
 '' WEDGE PROTOCOL: on a wedge the tool stops immediately, prints an autopsy (what the
 '' stuck controller still answers), and asks for a power cycle. It never continues past
@@ -104,6 +102,10 @@ CON
     SPEED_TARGET_HZ = 12_500_000
 #else
     SPEED_TARGET_HZ = 0
+#endif
+
+#ifdef RECOVERY
+#error "RECOVERY is retired: it forced a fault the card's controller does not have"
 #endif
 
     CYCLE_COUNT     = 8                 ' Mount/op/unmount cycles before declaring "no wedge"
@@ -155,12 +157,6 @@ PUB go() | cycle, verdict, wedged_at, bMayWrite
         debug("  WRITE GATE CLOSED: the card's CID was not read, or this card must never be written; nothing was written")
         debug("END_SESSION")
         return
-
-#ifdef RECOVERY
-    runRecoveryLadder()
-    debug("END_SESSION")
-    return
-#endif
 
     wedged_at := -1
     repeat cycle from 1 to CYCLE_COUNT
@@ -350,92 +346,6 @@ PRI runCycle(cycle) : verdict | status, elapsed_ms, start_ms
 #endif
 
     debug("    cycle ", udec_(cycle), " CLEAN")
-
-PRI runRecoveryLadder() | status, attempt, clocks
-' RECOVERY arm: can a WEDGED card be revived by anything short of removing power?
-'
-' RUN THIS ON AN ALREADY-WEDGED CARD -- i.e. immediately after a warm mount_tests
-' has wedged it, with no power cycle in between. It makes no sense on a healthy one.
-'
-' WHY THIS MATTERS MORE THAN THE ROOT CAUSE RIGHT NOW. Rounds 12 and 13 established
-' thoroughly what CAUSES the wedge. Nothing has yet asked what CLEARS it: "only a
-' power cycle" is an observation about the two things anyone happened to try, not a
-' tested claim. If any sequence here revives the card, the user-facing defect becomes
-' something the driver can detect and repair, and the release stops depending on
-' finding the root cause at all.
-'
-' The ladder escalates, and each rung is reported separately so a partial success is
-' visible rather than averaged away:
-'   1. plain re-init, twice -- the baseline the driver already performs
-'   2. a long clocked flush with CS HIGH -- 25x the driver's own recovery flush.
-'      13b showed idle time does not help, but idle is not the same as clocked:
-'      an SD card advances its state machine on SCK, and a card waiting for clocks
-'      it will never receive looks exactly like a card that is dead
-'   3. re-init after that flush
-'   4. a long clocked flush with CS LOW (selected) -- the other half of the space
-'   5. re-init after that
-'
-' @local clocks - Flush clock counter
-
-    debug("======================================================")
-    debug("  RECOVERY LADDER -- expects an ALREADY-WEDGED card")
-    debug("  (run straight after a warm mount_tests, no power cycle)")
-    debug("======================================================")
-
-    repeat attempt from 1 to 2
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        debug("  rung 1.", udec_(attempt), " plain initCardOnly: ", sdec_(status), " (", zstr_(errName(status)), ")")
-        if status >= 0
-            debug("  >>> RECOVERED at rung 1 -- the wedge is not persistent across re-init <<<")
-            reportRecovered()
-            return
-        sd.stop()
-
-    debug("  rung 2: 102_400 clocks with CS HIGH (driver's own flush is 4_096)")
-    pinclear(SD_SCK)
-    pinh(SD_CS)
-    pinl(SD_SCK)
-    repeat clocks from 1 to 102_400
-        pinh(SD_SCK)
-        pinl(SD_SCK)
-
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    debug("  rung 3: initCardOnly after CS-high flush: ", sdec_(status), " (", zstr_(errName(status)), ")")
-    if status >= 0
-        debug("  >>> RECOVERED by clocking with CS HIGH -- this is a DRIVER-FIXABLE defect <<<")
-        reportRecovered()
-        return
-    sd.stop()
-
-    debug("  rung 4: 102_400 clocks with CS LOW (card selected)")
-    pinclear(SD_SCK)
-    pinl(SD_CS)
-    pinl(SD_SCK)
-    repeat clocks from 1 to 102_400
-        pinh(SD_SCK)
-        pinl(SD_SCK)
-    pinh(SD_CS)
-
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    debug("  rung 5: initCardOnly after CS-low flush: ", sdec_(status), " (", zstr_(errName(status)), ")")
-    if status >= 0
-        debug("  >>> RECOVERED by clocking with CS LOW -- DRIVER-FIXABLE <<<")
-        reportRecovered()
-        return
-
-    debug(" ")
-    debug("  NOT RECOVERED by any rung. 'Only a power cycle clears it' is now a")
-    debug("  tested claim rather than an assumption -- report it as the result.")
-
-PRI reportRecovered() | status
-' Prove a claimed recovery actually reads, rather than merely returning a good
-' status from init. A card that inits but cannot read is not recovered.
-
-    status := sd.readSectorRaw(0, @rawBuffer)
-    debug("  post-recovery raw read of sector 0: ", sdec_(status))
-    if status < 0
-        debug("  >>> init succeeded but the READ still fails -- NOT a real recovery <<<")
-    sd.stop()
 
 PRI floatPins(holdCsHigh)
 ' Release the SD pins to high-impedance for FLOAT_MS, reproducing the ONE condition

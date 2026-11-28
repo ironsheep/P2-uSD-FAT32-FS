@@ -73,8 +73,9 @@ What the tier-1 judgement does with the recorder's limits and the driver's own f
     NOT CHECKED, not a FAIL; runs elsewhere are judged strictly;
   * a last rise in a CS-high burst that is off the burst's pitch while other pins change with it
     is the SCK pin floating when the pins are released, and is not a clock;
-  * a CRC the driver corrupts on purpose is EXPECTED, never a FAIL, and only when the wire proves
-    it (crc7_deliberate, crc16_deliberate); any other wrong CRC is a FAIL;
+  * the init command-CRC probe's CRC-7, which the driver corrupts on purpose, is EXPECTED, never a
+    FAIL, and only when the wire proves it (crc7_deliberate); any other wrong CRC, a data CRC-16
+    included, is a FAIL;
   * an envelope whose start the recorder overwrote is a fragment unless its first command frame
     has a valid CRC-7; a fragment names no command, is listed, and feeds no gap statistic;
   * statistics are kept per scenario (a recorder capture's class carries its scenario id), and the
@@ -179,16 +180,12 @@ SLOW_KHZ_STEP = 100
 # samples of it.
 RELEASE_NEIGHBOUR_SAMPLES = 1
 
-# Deliberate wire faults the driver's own test hooks and probes produce. A tier-1 CRC failure is
-# classified EXPECTED only when the wire proves the fault was meant (see crc7_deliberate and
-# crc16_deliberate); the constants name the evidence.
+# The one deliberate wire fault the driver produces: the init command-CRC probe. A tier-1 CRC
+# failure is classified EXPECTED only when the wire proves the fault was meant (see
+# crc7_deliberate); the constants name the evidence. No scenario sends a wrong data CRC.
 CRC7_ONE_BIT_ERROR = 0x02          # the driver's probe flips this bit of the command CRC-7
 CRC_PROBE_COMMAND = 16             # the command the probe sends
 R1_COM_CRC_ERROR = 0x08            # R1 bit 3: the card saw a bad command CRC
-CRC16_FORCED_MASK = 0xFFFF         # the driver's forced write error inverts every bit of the CRC-16
-DATA_RESPONSE_CRC_REJECT = 0b101   # data-response status bits 3:1: data rejected, CRC error
-# Scenarios the scenario table says force a write CRC error.
-FORCED_WRITE_CRC_SCENARIOS = ("RV4",)
 
 HOT_COMMANDS = (17, 18, 24, 25, 13)
 REG_LEN = {9: 16, 10: 16, 51: 8, 13: 64, 6: 64}
@@ -329,16 +326,6 @@ def crc7_deliberate(frame):
     return (not frame["crc7_ok"] and frame["cmd"] == CRC_PROBE_COMMAND
             and frame["crc7_seen"] ^ frame["crc7_expected"] == CRC7_ONE_BIT_ERROR
             and r1 is not None and bool(r1 & R1_COM_CRC_ERROR))
-
-
-def crc16_deliberate(blk, scenario):
-    """True when a write block's bad CRC-16 is the driver's forced error: the sent CRC is the
-    computed one inverted, the card's data response rejected it with a CRC error, and the scenario
-    is one the table says forces a write CRC error."""
-    resp = blk.get("response")
-    return (not blk["crc_ok"] and blk["kind"] == "write" and scenario in FORCED_WRITE_CRC_SCENARIOS
-            and blk["crc_seen"] ^ blk["crc_expected"] == CRC16_FORCED_MASK
-            and resp is not None and (resp >> 1) & 0b111 == DATA_RESPONSE_CRC_REJECT)
 
 
 def _find_valid_frame(b, lo, hi):
@@ -889,25 +876,15 @@ def analyse_envelope(ctx, txn, index, prev_txn):
                    "the envelope's start is cut: no command frame can be named")
     bad = [bl for bl in sh.blocks if not bl["crc_ok"]]
     if bad:
-        wrong = [bl for bl in bad if not crc16_deliberate(bl, ctx.cap.sid)]
-        shown = (wrong or bad)[0]
-        text = "%s block %d: wire $%04X, computed $%04X" % (
-            shown["kind"], shown["blk"], shown["crc_seen"], shown["crc_expected"])
-        if wrong:
-            inst.check("CRC-16 of every data block", FAIL, text)
-        else:
-            inst.check("CRC-16 of every data block", EXPECTED,
-                       "%s: the correct CRC inverted, and the card's data response $%02X rejected "
-                       "it (CRC error), in a scenario that forces a write CRC error" % (
-                           text, shown["response"]))
+        shown = bad[0]
+        inst.check("CRC-16 of every data block", FAIL, "%s block %d: wire $%04X, computed $%04X" % (
+            shown["kind"], shown["blk"], shown["crc_seen"], shown["crc_expected"]))
     elif sh.blocks:
         inst.check("CRC-16 of every data block", PASS, "%d block(s)" % len(sh.blocks))
     # a transaction that carries a deliberate fault takes a different driver path from the
     # ordinary one, so it is not pooled with it
     if any(crc7_deliberate(f) for f in sh.frames):
         inst.kind += " (deliberate bad CRC-7)"
-    if any(crc16_deliberate(bl, ctx.cap.sid) for bl in sh.blocks):
-        inst.kind += " (forced CRC-16 error)"
     # required clocks after a block (read: after the payload; write: after the response)
     if inst.cmd in (17, 18) and sh.blocks:
         after = len(b) - 1 - sh.blocks[-1]["last"]
@@ -1842,10 +1819,8 @@ def render(an, inputs, burst_tol):
     agg = tier1_rows(an)
     w("A CRC that is wrong on the wire is EXPECTED, and not a FAIL, only where the wire itself "
       "shows the fault was meant: a CMD%d whose CRC-7 is the correct one with bit 1 inverted and "
-      "whose R1 carries the CRC-error bit; a write block whose CRC-16 is the computed one "
-      "inverted, whose data response is a CRC rejection, in a scenario the table says forces a "
-      "write CRC error (%s). Any other wrong CRC is a FAIL." % (
-          CRC_PROBE_COMMAND, ", ".join(FORCED_WRITE_CRC_SCENARIOS)))
+      "whose R1 carries the CRC-error bit (the init command-CRC probe). Any other wrong CRC, a "
+      "data CRC-16 included, is a FAIL." % CRC_PROBE_COMMAND)
     w("")
     w("| Class | Transaction | MHz | Check | PASS | FAIL | EXPECTED | NOT CHECKED | N/A | Where |")
     w("|---|---|---|---|---|---|---|---|---|---|")

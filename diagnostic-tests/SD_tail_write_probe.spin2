@@ -70,19 +70,13 @@
 ''        C6  writeSectorsRaw(N - 33, 33)         the formatter's call
 ''      Every write's source is the saved copy of the same sectors. A case whose recorder does not
 ''      start is not sent, and the cases stop there with the reason printed.
-''   6. After each case, the card's state, sent one of three ways, and the `[after Ck]` line says
-''      which: when the driver holds the state CS_READY, one idle CMD13 as shipped; when it does
-''      not and commandCRCChecking() is TRUE, one CMD13 sent without the recovery ladder
-''      (setTestSkipCardCheck()), so it shows the card as the case left it; when it does not and
-''      CRC checking is off, no CMD13 is sent without the ladder, and the first CMD13 runs it. A
-''      card still inside a write block takes that 14-byte frame as more of the block: one owed more
-''      than 14 bytes of it is left waiting for the rest, and one within 14 bytes of the block's end
-''      (as a burst cut short of its clocks can leave it) can take the frame as the rest of the
-''      block, which then fails only if the card checks write-data CRC; commandCRCChecking() TRUE
-''      does not by itself show that it does. The ladder runs, by one more CMD13, when the state is
-''      not CS_READY or the idle CMD13 got no answer (setTestForceCardUnknown() first when the state
-''      read CS_READY), and its record is printed. A card the ladder does not bring back ends the
-''      cases, with the reason printed.
+''   6. After each case, the card's state, sent one of two ways, and the `[after Ck]` line says
+''      which: when the driver holds the state CS_READY, one idle CMD13 as shipped, and the case
+''      is done when it is answered; when it is not answered, a second CMD13 follows. When the
+''      state is not CS_READY, no CMD13 is sent first: the one CMD13 sent is the one that runs the
+''      driver's recovery ladder. The ladder's record (runs, rungs, state after) is printed
+''      after the second or only CMD13. A card that is not CS_READY after it, or whose last CMD13
+''      got no answer, ends the cases, with the reason printed.
 ''   7. The compare: readSectorsRaw(N - 34, 34) again, against the saved copy.
 ''   8. The closing unmount() and stop(), scored as the suite template scores them.
 ''
@@ -190,7 +184,7 @@
 ''                                  block's tail, the stop (with the driver's stop case for a
 ''                                  write's CMD12) and its busy, the tail's MOSI:MISO runs, and
 ''                                  the count of bytes both the wire and the driver hold that agree
-''   `  [after Ck] ...`             the CMD13 after the case and which of the three ways it was
+''   `  [after Ck] ...`             the CMD13 after the case and which of the two ways it was
 ''                                  sent, and the ladder's record when it ran, with what its L2
 ''                                  saw and what its L5 did (the driver's LW_* and LB_* codes)
 ''   `TAIL-CASE: C<k> <key>=<value> ...` one line, its 28 fields in this order:
@@ -242,9 +236,9 @@
 ''        match         <agreeing>/<compared>: every byte both the wire and the driver hold, the
 ''                      CMD13 frame's 14 bytes (and the STATUS byte after the wire's R1 when the
 ''                      driver's capture count is 8) counted once, under the S1-1/S1/S1+1 rule
-''        after         the R2 of the first CMD13 after the case: the idle one, or, when no CMD13
-''                      is sent without the ladder, the one the ladder runs before ($FFFF: no
-''                      answer)
+''        after         the R2 of the first CMD13 after the case: the idle one when the state
+''                      was CS_READY, otherwise the first CMD13, which runs the ladder ($FFFF:
+''                      no answer)
 ''        ladder        none, rung<n> (the rung whose proof passed) or failed
 '' After the cases:
 ''   `  compare: ...`               the compare read's status and the sectors that differ, then the
@@ -1468,13 +1462,10 @@ PRI printTail() | idx
                 lbStr(@" more bytes not listed")
             lbFlush()
 
-PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms, runs1, r2a, r2b, byte0, bAns, bSkip, l2Seen, l5Block
-' The card's state after a case, sent one of three ways: one idle CMD13 as shipped when the
-' driver holds the state CS_READY; one CMD13 without the ladder when it does not and command CRC
-' checking is on (a card still inside a write block takes the frame as more of the block; the
-' header says when that block can complete); and none without the ladder when CRC checking is
-' off, so the first CMD13 runs it.
-' The driver's recovery ladder runs when the state is not CS_READY or the idle CMD13 got no answer.
+PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms, runs1, r2a, r2b, byte0, bAns, l2Seen, l5Block
+' The card's state after a case, sent one of two ways: one idle CMD13 as shipped when the
+' driver holds the state CS_READY (a second CMD13 follows when that one gets no answer), and
+' none without the ladder when it does not, so the first CMD13 runs it.
 '
 ' @param caseNum - the case
 ' @returns bGoOn - FALSE when the card did not come back
@@ -1489,28 +1480,24 @@ PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms,
 ' @local r2b - the R2 of the CMD13 after the ladder
 ' @local byte0 - a CMD13's byte 0
 ' @local bAns - TRUE if a CMD13 got an R1
-' @local bSkip - TRUE when a CMD13 is sent without the ladder
 ' @local l2Seen - what the ladder's L2 saw on MISO before it sent anything (the driver's LW_*)
 ' @local l5Block - what its L5 did with its block (the driver's LB_*)
 
     bGoOn := true
     cLadder := 0
     state0, _, _, _, runs0, _, _ := sd.getCardRecovery()
-    bSkip := state0 <> sd.CS_READY AND sd.commandCRCChecking()
     lbReset()
     lbStr(@"  [after C")
     lbDec(caseNum)
     lbStr(@"] state as the case left it ")
     lbStr(nthString(@nStateNames, state0 <# 2))
-    if state0 == sd.CS_READY OR bSkip
-        if bSkip
-            sd.setTestSkipCardCheck()
+    if state0 == sd.CS_READY
         byte0, bAns := cmd13Read()
         r2a := sd.getLastCMD13()
         if NOT bAns
             r2a := NO_ANSWER
         cAfter := r2a
-        lbStr((bSkip) ? @"; idle CMD13 sent without the ladder (command CRC checking on): R2 $" : @"; idle CMD13 as shipped: R2 $")
+        lbStr(@"; idle CMD13 as shipped: R2 $")
         lbHex(r2a, 4)
         if bAns
             lbBits(r2a & $FF, @nStatusBits)
@@ -1521,17 +1508,18 @@ PRI stateAfter(caseNum) : bGoOn | state0, runs0, state1, reached, recovered, ms,
         lbStr(@", bytes through R1 ")
         lbDec(lastCapCount)
         lbFlush()
-        if state0 == sd.CS_READY AND bAns
+        if bAns
             return
     else
-        lbStr(@"; command CRC checking is off, so no CMD13 is sent without the ladder: the first CMD13 runs it")
+        lbStr(@"; the state is not CS_READY, so no CMD13 is sent without the ladder: the first CMD13 runs it")
         lbFlush()
 
-    if state0 == sd.CS_READY
-        sd.setTestForceCardUnknown()
+    ' Disabled: forcing the card state to unknown makes the driver run its recovery ladder against a card that answered.
+    ' if state0 == sd.CS_READY
+    '     sd.setTestForceCardUnknown()
     byte0, bAns := cmd13Read()
     r2b := (bAns) ? sd.getLastCMD13() : NO_ANSWER
-    if NOT (state0 == sd.CS_READY OR bSkip)
+    if state0 <> sd.CS_READY
         cAfter := r2b
     state1, reached, recovered, ms, runs1, l2Seen, l5Block := sd.getCardRecovery()
     cLadder := (recovered > 0) ? recovered : -1

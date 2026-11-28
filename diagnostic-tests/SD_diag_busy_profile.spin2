@@ -1,40 +1,15 @@
 {{ =================================================================================================
    File....... SD_diag_busy_profile.spin2
-   Purpose.... Answer the programming-wedge mechanism question WITHOUT the specimen card,
-               and without a clean clock.
+   Purpose.... Measure how long a WORKING card actually stays busy after a write, and
+               how that scales with transfer size, without a clean clock.
 
-               Two things this instrument exists for:
-
-               1. THE HEALTHY LIMB. How long does a WORKING card actually
-                  stay busy after a write, and how does that scale with transfer size?
-                  A single data point ("1 ms over 151 polls") is not a distribution, and
-                  no threshold may ship on the pathological limb alone. This builds the
-                  distribution.
-
-               2. *** THE MECHANISM TEST, AND IT IS THE POINT OF THE FILE. ***
-                  The hypothesis is that the wedge is manufactured by OUR OWN RETURN TO
-                  THE BUS: we give up at the ceiling, drop CS, the card keeps programming,
-                  we reselect mid-program, and every command is then rejected. The decisive
-                  measurement would be "how long does a wedged card stay busy" -- BUT A
-                  WEDGED SPECIMEN'S ON-DISK STATE IS EVIDENCE and it must not be seated.
-
-                  So provoke the condition instead of hunting a card that has it.
-                  debugSetBusyPollLimit() abandons the busy wait after a fraction of
-                  THIS card's own median poll count, which reproduces steps 2-6 exactly,
-                  on demand, on a card we are allowed to write to. (The millisecond
-                  ceiling cannot do it -- see the phase 3 note; it floors at 1 ms and
-                  most programs finish inside that.) If the wedge follows, the mechanism
-                  is confirmed and it is OURS. If it does not, the mechanism is
-                  incomplete and the hypothesis needs revisiting.
+               How long does a WORKING card actually stay busy after a write, and how
+               does that scale with transfer size? A single data point is not a
+               distribution. This builds the distribution.
 
    Why it is safe:
      - Writes go ONLY to the scratch LBAs, never to the filesystem. Runs in RAW mode
        (initCardOnly), so no FAT, no directory, no mount state is touched.
-     - Spec 7.2.4: resetting CS during busy DOES NOT TERMINATE THE PROGRAM. The card
-       finishes writing whatever we sent. A premature timeout costs us the status, not
-       the data.
-     - The provoke phase is OPT-IN (-D WEDGE_PROVOKE) and runs LAST, so a wedged card
-       cannot invalidate the measurements above it.
 
    Why the jumper does not matter here:
      Nothing in this file measures phase or margin. It measures DURATIONS in
@@ -65,15 +40,19 @@ CON
     SD_SCK  = 61
 #endif
 
+#ifdef WEDGE_PROVOKE
+#error "WEDGE_PROVOKE is retired: it forced a fault the card's controller does not have"
+#endif
+
     SECTOR_SIZE     = 512
 
     ' Scratch LBAs -- the established convention for this project's write probes.
     ' Far outside any filesystem structure; see SD_cmd25_single_repro.spin2.
     SCRATCH_LBA     = 100_000
 
-    ' *** n=20 IS TOO FEW. *** One run caught a 42 ms / 7_485-poll outlier among 18
-    ' samples at 0-1 ms; a second run on the SAME CARD minutes later caught none at
-    ' all. At n=20 the maximum measures SAMPLING LUCK.
+    ' *** A SMALL N IS TOO FEW. *** At a small sample size the maximum measures
+    ' SAMPLING LUCK: one outlier can appear in one run and be absent from an identical
+    ' run on the same card minutes later.
     N_SAMPLES       = 100                       ' single-sector writes for the distribution
     BURST_SECTORS   = 8                         ' multi-sector write: a longer program time
 
@@ -90,11 +69,11 @@ DAT
     busyPolls   LONG    0[N_SAMPLES]
     busyTicks   LONG    0[N_SAMPLES]                ' the same window read with GETCT
 
-PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, burstPolls, burstTicks, provokePolls, origCeiling, medPolls, wStatus, wPolls, wTO, readStartCt, readEndCt, rStatus, rErr, rStatus2, rErr2
+PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, burstPolls, burstTicks, origCeiling
 
     debug(" ")
     debug("=================================================================")
-    debug("  WRITE BUSY PROFILE -- the healthy limb, and the mechanism test")
+    debug("  WRITE BUSY PROFILE -- how long a working card stays busy after a write")
     debug("=================================================================")
     debug(" ")
 
@@ -113,12 +92,8 @@ PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, bu
         finish()
         return
 
-    ' Capture the CSD-derived ceiling for the transcript, and so phase 3's tidy-up
-    ' restores THIS card's value rather than a hardcoded 500. SDHC lands on 500, but
-    ' SDSC derives it from R2W_FACTOR, and restoring the wrong number would leave the
-    ' card mis-configured for every run after this one on the same power cycle. Phase 3
-    ' now abandons by POLL COUNT and never moves the ceiling, so that restore is
-    ' belt-and-braces rather than a necessity.
+    ' Capture the CSD-derived ceiling for the transcript. SDHC lands on 500, but SDSC
+    ' derives it from R2W_FACTOR.
     origCeiling := sd.getWriteTimeout()
     debug("  card up in RAW mode. write ceiling as configured: ", udec_(origCeiling), " ms")
     debug("  hp=", udec_(sd.debugGetCurrentHp()), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
@@ -167,8 +142,8 @@ PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, bu
             busyMs[jdx]     := busyMs[jdx - 1]
             busyMs[jdx - 1] := swapVal
             ' Sort the poll counts on their OWN key, not carried along with the ms
-            ' key. Phase 3 wants the median POLL COUNT, and ms is too coarse to
-            ' order them meaningfully -- 18 of 20 samples share the same 0-1 ms.
+            ' key: ms is too coarse to order them meaningfully, since most samples
+            ' share the same millisecond.
             jdx--
 
     debug(" ")
@@ -177,11 +152,11 @@ PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, bu
           " ms   mean=", udec_(total / N_SAMPLES), " ms   timeouts=", udec_(nTimedOut))
     ' *** NO HEADROOM FACTOR IS PRINTED, AND THAT IS DELIBERATE. ***
     ' Dividing the ceiling by the run's worst sample and calling it a headroom factor
-    ' misleads: two runs on ONE card can give "~11x" and "~125x" -- an order of magnitude
-    ' apart, same card, same ceiling --
-    ' because at this sample size the maximum is a draw from a long tail, not a
-    ' property of the card. A number that swings 10x between identical runs reads as a
-    ' safety margin and is not one, so it is gone rather than caveated.
+    ' misleads: at a small sample size the maximum is a draw from a long tail, not a
+    ' property of the card. Two runs on the same card and the same ceiling can give
+    ' quotients an order of magnitude apart. A number that swings that much between
+    ' identical runs reads as a safety margin and is not one, so it is gone rather
+    ' than caveated.
     debug("  >>> THE MAXIMUM IS A TAIL SAMPLE, NOT A BOUND. One run of 20 has shown 42 ms")
     debug("  >>> and the next nothing above 4 ms. Quote the median and the")
     debug("  >>> percentiles; quote the max only as 'the largest we happened to draw'.")
@@ -200,12 +175,10 @@ PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, bu
     ' ---------------------------------------------------------------------
     ' PHASE 2 -- does busy scale with transfer size?
     ' ---------------------------------------------------------------------
-    ' *** ANSWERED, SESSION 77, REPRODUCED TWICE: IT DOES NOT. ***
-    ' Eight sectors took 92 and 93 polls -- FEWER than a typical SINGLE-sector write
-    ' at 134-187. Multi-block writes pipeline, so program time is PER-TRANSACTION,
-    ' not per-sector. The original provoke design assumed the opposite and used the
-    ' burst to buy a longer busy window; it bought a shorter one. Kept as a standing
-    ' check, because a card that behaved differently would matter.
+    ' Multi-block writes may pipeline, so program time could be per-transaction rather
+    ' than per-sector. This phase times one BURST_SECTORS-sector write, to compare with
+    ' the single-sector distribution above. Kept as a standing check, because a card
+    ' that behaved differently would matter.
     debug("--- PHASE 2: one ", udec_(BURST_SECTORS), "-sector write ---")
     status := sd.writeSectorsRaw(SCRATCH_LBA, BURST_SECTORS, @buf)
     burstMs    := sd.debugGetLastBusyMs()
@@ -225,149 +198,6 @@ PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, bu
               " (", sdec_(sd.debugGetLastBusyTicksMs()), " ms by GETCT)", ...
               "  (single-sector max was ", udec_(worst), " ms)")
     debug(" ")
-
-    ' ---------------------------------------------------------------------
-    ' PHASE 3 -- provoke the wedge (OPT-IN, and last)
-    ' ---------------------------------------------------------------------
-#ifdef WEDGE_PROVOKE
-    debug("=================================================================")
-    debug("--- PHASE 3: MANUFACTURE A PREMATURE ABANDONMENT (section 4.3) ---")
-    debug("=================================================================")
-    debug(" ")
-
-    ' *** THE MILLISECOND CEILING CANNOT DO THIS. ***
-    ' Setting the ceiling from the observed MAX (4 ms -> 3 ms) and then firing at
-    ' a write that takes 1 ms can never catch it -- and the deeper reason
-    ' is not the choice of statistic, it is the AXIS. 18 of 20 samples were 0-1 ms,
-    ' debugSetWriteTimeout floors at 1 ms, and the deadline only expires AFTER 1 ms
-    ' has elapsed, so a time ceiling can undercut a 2 ms program and NOTHING SHORTER.
-    '
-    ' Poll count is the fine axis: that same 0-1 ms spans 134-187 polls. So abandon
-    ' by POLLS, at a fraction of this card's own median, and the abandonment lands
-    ' mid-program on a typical sample by construction rather than by luck.
-    medPolls := busyPolls[N_SAMPLES / 2]
-    debug("  median poll count for a single-sector write: ", udec_(medPolls))
-    if medPolls < 4
-        debug("  *** CANNOT PROVOKE: median is only ", udec_(medPolls), " polls, so there is")
-        debug("  *** no room to abandon partway. REPORT, NOT RESULT -- untested, not refuted.")
-    else
-        provokePolls := medPolls / 3                       '  abandon about a third of the way in
-        debug("  abandoning after ", udec_(provokePolls), " polls -- roughly a third of the way")
-        debug("  through a typical program, so the card is certainly still busy.")
-        debug(" ")
-        debug("  *** SESSION 78's RESULT WAS AN ARTEFACT OF THIS INSTRUMENT. ***")
-        debug("  It abandoned the write, PRINTED FIVE LINES, and only then reselected.")
-        debug("  At 2 Mbaud those lines are ~1.31 ms of serial output, against a card")
-        debug("  with ~0.6 ms of programming left. THE CARD FINISHED DURING OUR OWN")
-        debug("  TRANSCRIPT, so the read succeeded legitimately and said nothing about")
-        debug("  section 4.3. Print-then-measure, the defect this campaign keeps paying")
-        debug("  for. Both limbs are now run, and the delay is the VARIABLE.")
-        debug(" ")
-
-        ' =============================================================
-        ' ARM A -- PROMPT RESELECT. *** NO debug() UNTIL EVERY STATUS IS CAPTURED. ***
-        ' =============================================================
-        sd.debugSetBusyPollLimit(provokePolls)
-        wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
-        sd.debugSetBusyPollLimit(0)                     '  the read must see an ordinary driver
-        wPolls  := sd.debugGetLastBusyPolls()
-        wTO     := sd.debugGetLastBusyTimedOut()
-        readStartCt := GETCT()
-        rStatus     := sd.readSectorRaw(SCRATCH_LBA, @buf)
-        readEndCt   := GETCT()
-        rErr        := sd.ERROR()
-        ' ---- capture complete; printing is safe again ----
-        debug("  [ARM A] abandoned at ", udec_(wPolls), " polls, timedOut=", udec_(wTO), ...
-              "  write=", sdec_(wStatus))
-        debug("  [ARM A] reselect issued with NOTHING printed in between; whole read took ", ...
-              udec_((readEndCt - readStartCt) / (clkfreq / 1_000_000)), " us")
-        debug("  [ARM A] read returned ", sdec_(rStatus), "  ERROR()=", sdec_(rErr))
-        debug(" ")
-
-        ' =============================================================
-        ' ARM B -- DELAYED RESELECT, reproducing a print-then-reselect sequence.
-        ' The delay IS the experimental variable, not a workaround: it is the same
-        ' five lines of output that sequence prints, so arm B reproduces it by construction.
-        ' =============================================================
-        sd.debugSetBusyPollLimit(provokePolls)
-        wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
-        sd.debugSetBusyPollLimit(0)
-        wPolls  := sd.debugGetLastBusyPolls()
-        wTO     := sd.debugGetLastBusyTimedOut()
-        ' NO hard-coded "[step 2]" line here. One used to sit at this point printing
-        ' a fixed "-6 ... 43 polls ... timedOut=1" beside the real captured values
-        ' below, indistinguishable downstream from measured data. The [ARM B] lines
-        ' print wStatus, wPolls and wTO -- what this run actually observed.
-        debug("  >>> abandoned as intended. The card is still programming and CS has")
-        debug("  >>> been dropped. Steps 4-6 are now armed.")
-        debug(" ")
-        debug("  [step 4/5] reselecting mid-program with an ordinary read...")
-        rStatus2 := sd.readSectorRaw(SCRATCH_LBA, @buf)
-        rErr2    := sd.ERROR()
-        debug("  [ARM B] abandoned at ", udec_(wPolls), " polls, timedOut=", udec_(wTO), ...
-              "  write=", sdec_(wStatus))
-        debug("  [ARM B] read returned ", sdec_(rStatus2), "  ERROR()=", sdec_(rErr2))
-        debug(" ")
-
-        ' There is no arm C. It measured the proposal to leave CS asserted at
-        ' busy-timeout expiry rather than deselecting, against arm A. The answer was NO:
-        ' holding CS asserted still returned -3, so the deselect is not what arms the
-        ' rejection and the proposal's premise is wrong. The driver has no knob for it.
-
-        ' =============================================================
-        ' THE COMPARISON IS THE RESULT. Pre-registered, all four cells.
-        ' =============================================================
-        debug("  ============ VERDICT ============")
-        if rStatus < 0 and rStatus2 >= 0
-            debug("  >>> *** ARM A FAILED, ARM B SUCCEEDED. SECTION 4.3 IS CONFIRMED, ***")
-            debug("  >>> *** AND SESSION 78's RESULT WAS MY INSTRUMENT'S OWN DELAY.  ***")
-            debug("  >>> A prompt reselect IS rejected; a reselect after ~1.3 ms of")
-            debug("  >>> printing is not, because the card had finished by then.")
-        elseif rStatus < 0 and rStatus2 < 0
-            debug("  >>> BOTH ARMS FAILED. The reselect is rejected either way, so the")
-            debug("  >>> delay is not the variable and section 4.3 holds more strongly")
-            debug("  >>> than a timing explanation would allow. Report both status codes.")
-        elseif rStatus >= 0 and rStatus2 >= 0
-            debug("  >>> *** BOTH ARMS SUCCEEDED, INCLUDING THE PROMPT ONE. ***")
-            debug("  >>> The delay is NOT the explanation, and abandonment genuinely does")
-            debug("  >>> not wedge this card. SECTION 4.3 IS INCOMPLETE -- and now on")
-            debug("  >>> evidence that survives the print-then-measure objection.")
-        else
-            debug("  >>> ARM A SUCCEEDED AND ARM B FAILED -- the opposite of the")
-            debug("  >>> hypothesis, and unexplained. Report both codes verbatim and")
-            debug("  >>> do not rationalise it.")
-        ' There is no arm C verdict: the premise of holding CS across the timeout was
-        ' measured and refuted -- staying selected still returned -3.
-        debug(" ")
-
-        ' STEP 6 -- recovery, on whichever state we are now in.
-        debug("  [step 6] attempting re-init...")
-        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        debug("  [step 6] initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
-        if status == -8
-            debug("  >>> -8 E_NO_CARD -- the full wedge, power cycle required.")
-        elseif status < 0
-            debug("  >>> re-init failed with ", sdec_(status), " -- report verbatim.")
-        else
-            debug("  >>> re-init returned 0. If either arm wedged the card, the wedge is")
-            debug("  >>> TRANSIENT -- which is directly actionable: the driver could")
-            debug("  >>> recover instead of returning -6 and stopping.")
-
-        sd.debugSetBusyPollLimit(0)
-        sd.debugSetWriteTimeout(origCeiling)
-        debug(" ")
-        debug("  poll limit cleared; ceiling restored to ", udec_(sd.getWriteTimeout()), " ms")
-
-    debug(" ")
-    debug("  *** IF THE CARD IS WEDGED, POWER-CYCLE BEFORE THE NEXT RUN. ***")
-    debug("  Nothing above this line is invalidated by a wedge at this point --")
-    debug("  phases 1 and 2 completed before the provocation was armed.")
-#else
-    debug("--- PHASE 3 SKIPPED. Build with -D WEDGE_PROVOKE to run the mechanism test. ---")
-    debug("    It manufactures a premature timeout deliberately and MAY WEDGE THE CARD,")
-    debug("    requiring a power cycle. It is opt-in for that reason, and it runs last")
-    debug("    so it cannot invalidate the measurements above it.")
-#endif
 
     finish()
 

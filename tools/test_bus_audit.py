@@ -447,20 +447,21 @@ def _run(tmp):
                                           data_response=response))
         return ba.analyse([ba.cap_from_result(decode_synth(cap), ident="rv", cls="synthetic write",
                                               clk=320, sid=sid)])
-    check("a write block sent with the inverted CRC-16 and rejected as a CRC error, in RV4, is "
-          "EXPECTED and no FAIL",
-          only_check(forced_write("RV4"), "CRC-16")[0]["status"] == ba.EXPECTED
-          and ba.tier1_failures(forced_write("RV4")) == 0)
-    check("and that write is its own kind, not pooled with the ordinary writes",
-          forced_write("RV4").instances[0].kind.endswith("(forced CRC-16 error)"),
-          forced_write("RV4").instances[0].kind)
-    check("the same wire in a scenario the table does not force it in is a FAIL",
-          only_check(forced_write("W1"), "CRC-16")[0]["status"] == ba.FAIL)
-    check("the inverted CRC with an accepting data response is a FAIL, even in RV4",
-          only_check(forced_write("RV4", response=synth.DATA_ACCEPTED), "CRC-16")[0]["status"]
+    # No scenario sends a wrong data CRC (the host never breaks the spec), so an inverted CRC-16
+    # is a FAIL wherever it appears, whatever the card answers, including the scenario id that
+    # once forced one.
+    for sid in ("W1", "RV4"):
+        check("a write block sent with the inverted CRC-16 and rejected as a CRC error, in %s, "
+              "is a FAIL" % sid,
+              only_check(forced_write(sid), "CRC-16")[0]["status"] == ba.FAIL
+              and ba.tier1_failures(forced_write(sid)) > 0)
+    check("the inverted CRC with an accepting data response is a FAIL",
+          only_check(forced_write("W1", response=synth.DATA_ACCEPTED), "CRC-16")[0]["status"]
           == ba.FAIL)
-    check("a CRC that is wrong another way is a FAIL, even in RV4 with a rejection",
-          only_check(forced_write("RV4", crc=0x1234), "CRC-16")[0]["status"] == ba.FAIL)
+    check("a CRC that is wrong another way is a FAIL",
+          only_check(forced_write("W1", crc=0x1234), "CRC-16")[0]["status"] == ba.FAIL)
+    check("a wrong data CRC gives the transaction no kind of its own",
+          "CRC-16" not in forced_write("W1").instances[0].kind, forced_write("W1").instances[0].kind)
 
     # --- an envelope whose start was cut is a fragment, not a command --------------------------
     phantom = synth.synth_write(write_cfg(320, command=63, command_crc=0xFF))
@@ -820,7 +821,7 @@ def _run(tmp):
     wtext = ba.render(ba.analyse(wcaps), ["a.log"], ba.BURST_TOL_SAMPLES)
     check("the report has the EXPECTED column and says what makes a bad CRC expected",
           "| EXPECTED |" in wtext and "Tier-1 checks EXPECTED" in wtext
-          and "forces a write CRC error" in wtext)
+          and "the init command-CRC probe" in wtext and "a data CRC-16 included, is a FAIL" in wtext)
 
     # --- the command line -------------------------------------------------------------------
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

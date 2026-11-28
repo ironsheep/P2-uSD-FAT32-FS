@@ -619,10 +619,10 @@ the catalog conflates "slow card" with "card the driver had to detune."
 - Populates the **card capability (random access)** table.
 - Walks a speed ladder and, at each level that passes, reports random-access
   throughput and latency from 10,000 random single-sector reads.
-- **This tool lifts the production speed bound** (`debugSetOverspeedAllowed`) so
-  it can probe above the card ceiling, and says so unconditionally in its own
-  transcript. It also prints the **LANDED** clock read back from the driver at
-  each level, not a predicted one — a level whose landed clock differs from the
+- **This tool leaves the production speed bound in force** and never clocks the
+  card above its ceiling: its ladder runs from 18 to 25 MHz in default speed
+  mode, and it says so in its own transcript. It prints the **LANDED** clock
+  read back from the driver at each level, not a predicted one — a level whose landed clock differs from the
   request is flagged in place, and its numbers belong to the landed clock.
 - Read the `CATALOG-ROW: instr=random_access` lines, or harvest them.
 

@@ -26,8 +26,7 @@
      The clock a level runs at is read back from the driver after the request,
      never predicted. Two things move it away from the target -- the integer
      half-period divide, and clampUserSpeed(), which since v1.8.0 holds user
-     requests at the card ceiling. This tool lifts that bound deliberately (and
-     says so in its own transcript) because probing above it is the whole point.
+     requests at the card ceiling. This tool leaves that bound in force.
      A level whose landed clock differs from the prediction is flagged in place.
 
    Throughput and latency:
@@ -35,33 +34,19 @@
      reported as KB/s and mean latency. That measurement is the source for the
      catalog's "card capability (random access)" table.
 
-   *** TWO ARMS, AND THE DEFAULT IS THE ONE THE CATALOG USES. ***
+   *** ONE ARM: THE CATALOG ARM, NO -D NEEDED. ***
 
-     CATALOG ARM -- the default, no -D needed. Exports RAW / REGISTERS / SPEED /
-     HEALTH and NOTHING ELSE, so the driver it measures is the driver a user
-     runs. Requests above the card ceiling are CLAMPED by clampUserSpeed(); the
-     row still reports, and its landed_hz differs from its req_hz, which is how
-     a clamped level is told apart from a level that genuinely passed.
+     Exports RAW / REGISTERS / SPEED / HEALTH and NOTHING ELSE, so the driver it
+     measures is the driver a user runs. Requests above the card ceiling are
+     CLAMPED by clampUserSpeed(); the row still reports, and its landed_hz differs
+     from its req_hz, which is how a clamped level is told apart from a level that
+     genuinely passed. The tool never drives the card above its ceiling.
 
-     OVERSPEED ARM -- `-D OVERSPEED_ARM`. Adds SD_INCLUDE_INSTRUMENT so the tool
-     can call debugSetOverspeedAllowed() and drive the card above its declared
-     ceiling. Use it to find where a card actually breaks. ITS THROUGHPUT
-     NUMBERS ARE NOT THE CATALOG'S.
-
-   *** WHY THE SPLIT EXISTS -- do not collapse it back. ***
      SD_INCLUDE_INSTRUMENT FORCE-DEFINES SD_INCLUDE_DEBUG (see the driver at the
      #ifdef SD_INCLUDE_INSTRUMENT block), and SD_INCLUDE_DEBUG compiles thirteen
      diagnostic Spin2 statements INTO readSector's S3 and S5 windows -- the very
      windows this tool times. Measured: removing them moves R6
-     by 734 sysclks and R12 by 952. So a build that can lift the speed bound is,
-     by construction, a build whose throughput is not the shipped driver's.
-     A throughput figure taken on the overspeed arm describes a slower driver
-     than the one we ship, so catalog figures come from the clean arm.
-
-     The two arms cannot be merged by being cleverer about the knob. The knob is
-     behind INSTRUMENT and INSTRUMENT pulls DEBUG; the only other cure is moving
-     those thirteen statements out of the timed windows in the driver itself,
-     which is a driver change, not a change here.
+     by 734 sysclks and R12 by 952. So this tool exports neither.
 
    CRC accounting:
      Per-iteration CRC errors are counted from the driver's own HEALTH counter
@@ -110,7 +95,7 @@ CON
   PHASE3_SECTORS     = 8                                        ' Sectors per multi-sector read
 
   ' Speed test levels -- the frequencies themselves are in the DAT test_speeds table
-  NUM_SPEED_LEVELS   = 11                                       ' Entries in test_speeds
+  NUM_SPEED_LEVELS   = 4                                        ' Entries in test_speeds
 
   ' Line buffer for the machine-readable key lines. Sized for the worst-case
   ' CATALOG-ROW with every field at full width, including the three CRC fields and
@@ -120,35 +105,26 @@ CON
   KEYBUF_LEN         = 320
 
   ' WHICH ARM PRODUCED THIS ROW, as a plain digit for the harvester.
-  ' 0 = CATALOG arm (no DEBUG, no INSTRUMENT -- the driver a user runs).
-  ' 1 = OVERSPEED arm (-D OVERSPEED_ARM; SD_INCLUDE_INSTRUMENT pulls SD_INCLUDE_DEBUG,
-  '     which adds thirteen statements to readSector's timed windows).
-  ' *** THE BANNER IS NOT ENOUGH. A human reading a transcript can see which arm ran;
-  ' harvest_catalog.sh reads CATALOG-ROW lines and cannot, so it would merge
-  ' a clean row and a contaminated row for the same card at the same landed clock into
-  ' one kbps range with nothing looking wrong. The arm has to be IN THE ROW.
-#ifdef OVERSPEED_ARM
-  CATALOG_ARM        = 1
-#else
+  ' 0 = CATALOG arm (no DEBUG, no INSTRUMENT -- the driver a user runs), the only arm.
+  ' harvest_catalog.sh reads CATALOG-ROW lines, so the arm is carried IN THE ROW.
   CATALOG_ARM        = 0
+
+#ifdef OVERSPEED_ARM
+#error "OVERSPEED_ARM is retired: it clocked or drove the card outside the SD specification"
 #endif
 
 ' Enable driver features needed for speed characterization.
 '
-' *** THE DEFAULT ARM DECLARES NO DEBUG AND NO INSTRUMENT, AND THAT IS THE POINT. ***
+' *** THE ARM DECLARES NO DEBUG AND NO INSTRUMENT, AND THAT IS THE POINT. ***
 ' SD_INCLUDE_INSTRUMENT force-defines SD_INCLUDE_DEBUG in the driver, and DEBUG puts
 ' thirteen diagnostic statements inside readSector's timed windows (measured:
 ' R6 -734 sysclks, R12 -952). A catalog number taken on that build is not the shipped
-' driver's. -D OVERSPEED_ARM opts back in, deliberately and visibly, for the one job
-' that needs it: driving a card above its declared ceiling.
+' driver's.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_SPEED
 #define SD_INCLUDE_HEALTH
-#ifdef OVERSPEED_ARM
-#define SD_INCLUDE_INSTRUMENT
-#endif
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
@@ -158,18 +134,11 @@ CON
 #pragma exportdef SD_INCLUDE_SPEED
 #define SD_INCLUDE_HEALTH
 #pragma exportdef SD_INCLUDE_HEALTH
-#ifdef OVERSPEED_ARM
-#define SD_INCLUDE_INSTRUMENT
-#pragma exportdef SD_INCLUDE_INSTRUMENT
-#endif
 #else
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
 #pragma exportdef SD_INCLUDE_HEALTH
-#ifdef OVERSPEED_ARM
-#pragma exportdef SD_INCLUDE_INSTRUMENT
-#endif
 #endif
 
 OBJ
@@ -217,7 +186,6 @@ VAR
   ' Card info
   long  card_capacity_mb
   long  cmd6_supported
-  long  hs_mode_active
 
   ' Line buffer + trimmed PNM for the machine-readable key lines. Built with
   ' sFormatStr, never debug()'s formatters -- see emitCatalogCard.
@@ -230,18 +198,12 @@ VAR
   byte  multi_buf[sd.SECTOR_SIZE * PHASE3_SECTORS]              ' For the Phase 3 multi-sector reads
 
 DAT
-  ' Speed levels to test (Hz) - from 18 MHz to 50 MHz
+  ' Speed levels to test (Hz) - from 18 MHz to 25 MHz. This program never enters verified
+  ' high-speed mode, so every level runs in default speed mode, whose ceiling is 25 MHz.
   test_speeds   long  18_000_000
                 long  20_000_000
                 long  22_000_000
                 long  25_000_000
-                long  27_000_000
-                long  30_000_000
-                long  33_000_000
-                long  36_000_000
-                long  40_000_000
-                long  45_000_000
-                long  50_000_000
 
 PUB main() | status, level, max_passed_level
 '' Run SPI speed characterization tests at various clock speeds to find maximum reliable frequency.
@@ -277,33 +239,10 @@ PUB main() | status, level, max_passed_level
   debug("Card initialized successfully.")
   debug(" ")
 
-  ' LIFT THE PRODUCTION SPEED BOUND -- and announce it, unconditionally.
-  '
-  ' v1.8.0 added clampUserSpeed(), which holds user setSPISpeed() requests at
-  ' min(TRAN_SPEED, 25 MHz) unless verified high-speed mode is active. This tool
-  ' exists to probe ABOVE that bound, so it must lift the guard -- otherwise every
-  ' level from 27 MHz up would silently land at 25 MHz and report a pass that means
-  ' nothing.
-  '
-  ' The print is not conditional and never becomes conditional. Three times this
-  ' campaign a transcript could not prove which build produced it, most recently
-  ' when the CMD12 quiesce arm's own marker was on a debug channel the suite
-  ' compiled out. A run that alters the driver's guards states that in its own
-  ' output or its numbers cannot be attributed.
-  '
-  ' BOTH ARMS ANNOUNCE THEMSELVES. The clean arm's banner matters as much as the
-  ' lifted one: a catalog transcript must be able to prove it came from a build
-  ' with no DEBUG in the timed windows, and the only evidence a log carries is
-  ' what the program printed.
-#ifdef OVERSPEED_ARM
-  sd.debugSetOverspeedAllowed(true)
-  debug(">>> PRODUCTION SPEED BOUND LIFTED (debugSetOverspeedAllowed) <<<")
-  debug("    Requests above the card ceiling reach the hardware in this run.")
-  debug("    ARM: OVERSPEED_ARM -- SD_INCLUDE_INSTRUMENT and therefore")
-  debug("    SD_INCLUDE_DEBUG are compiled in. THROUGHPUT FROM THIS ARM IS NOT")
-  debug("    THE CATALOG'S: DEBUG adds thirteen statements to readSector's")
-  debug("    timed windows (R43: R6 +734 sysclks, R12 +952).")
-#else
+  ' The arm announces itself: a catalog transcript must be able to prove it came from a
+  ' build with no DEBUG in the timed windows, and the only evidence a log carries is what
+  ' the program printed. clampUserSpeed() holds user setSPISpeed() requests at
+  ' min(TRAN_SPEED, 25 MHz) unless verified high-speed mode is active.
   debug(">>> CATALOG ARM -- production speed bound IN FORCE <<<")
   debug("    No SD_INCLUDE_DEBUG, no SD_INCLUDE_INSTRUMENT. The driver timed")
   debug("    here is the driver a user runs, which is what makes these numbers")
@@ -311,8 +250,6 @@ PUB main() | status, level, max_passed_level
   debug("    Requests above the card ceiling are CLAMPED by clampUserSpeed().")
   debug("    A clamped level is NOT a pass at the requested rate -- read its")
   debug("    landed_hz against its req_hz, both of which every CATALOG-ROW carries.")
-  debug("    To probe ABOVE the ceiling, rebuild with -D OVERSPEED_ARM.")
-#endif
   debug(" ")
 
   ' Display card information
@@ -399,8 +336,6 @@ PRI calculateTimingAccuracy() | idx, target, hp, actual, delta
 
     ' Calculate half-period (same formula as driver)
     hp := (clkfreq + (target * 2) - 1) / (target * 2)
-    if hp < 4
-      hp := 4
 
     ' Calculate actual achievable frequency
     actual := clkfreq / (hp * 2)
@@ -491,7 +426,6 @@ PRI checkHighSpeedSupport()
   else
     debug("  CMD6: Not supported")
 
-  hs_mode_active := false
   debug(" ")
 
 PRI displayTestConfig()
@@ -525,8 +459,8 @@ PRI testSpeedLevel(level) : passed | target_hz, ok, crc_err, timeout, delta
   ' the request below what was asked, and the half-period is an integer divide of
   ' sysclk, so the landed clock is rarely exactly the target. Reporting the
   ' locally-predicted figure would make a
-  ' clamped run indistinguishable from an honest one: it would print "45 MHz
-  ' PASSED" over hardware running at 25 MHz.
+  ' clamped run indistinguishable from an honest one: on a card whose declared ceiling is
+  ' below a level, it would print that level PASSED over hardware running at the ceiling.
   sd.setSPISpeed(target_hz)
   landed_hz[level] := sd.getSPIFrequency()
 
@@ -546,15 +480,6 @@ PRI testSpeedLevel(level) : passed | target_hz, ok, crc_err, timeout, delta
   else
     delta := -delta
     debug("  Delta: -", udec_(delta/10), ".", udec_(delta//10), "%")
-
-  ' For speeds > 25 MHz, try High Speed mode
-  if target_hz > 25_000_000 and cmd6_supported and not hs_mode_active
-    debug("  Attempting CMD6 High Speed switch...")
-    if sd.attemptHighSpeed()
-      hs_mode_active := true
-      debug("  High Speed: ACTIVE")
-    else
-      debug("  High Speed: Failed")
 
   passed := false
 
@@ -831,8 +756,8 @@ PRI reportRandomAccess(level, iterations) | total_ms, kbps, mean_us, hundredths,
   nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d req_hz=%d landed_hz=%d", ...
       last_run_max_us, speed_hz[level], landed_hz[level])
   ' *** features= MAKES arm= CHECKABLE, WHICH IS THE POINT. ***
-  ' arm= is what THIS FILE BELIEVES it built -- CATALOG_ARM is derived from its own
-  ' `#ifdef OVERSPEED_ARM`, which is a restatement of what the DRIVER compiles. Two ways
+  ' arm= is what THIS FILE BELIEVES it built -- CATALOG_ARM is a constant, which is a
+  ' restatement of what the DRIVER compiles. Two ways
   ' that goes wrong and arm= cannot see either: a build that passes -D SD_INCLUDE_DEBUG
   ' directly, and a change to the driver's own implication rules. Both would label a
   ' contaminated row arm=0.

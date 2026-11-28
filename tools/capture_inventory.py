@@ -137,6 +137,9 @@ def clean_id(cell):
     return re.sub(r"[`*]", "", cell).strip()
 
 
+RE_RETIRED = re.compile(r"\((DISABLED|REMOVED)\b[^)]*\)")
+
+
 class Tok(object):
     """One command named by an expected-wire-order cell."""
 
@@ -223,6 +226,7 @@ class Table(object):
         self.arms = {}                      # (section, extra) -> [ScenarioDef]
         self.init_windows = {}              # window name -> wire cell text
         self.na_rows = []                   # (id, reason)
+        self.retired = []                   # (id, mark): rows the vehicle no longer captures
         self.run_counts = {}                # arm letter -> captures the run table promises
         self.warnings = []
 
@@ -293,6 +297,12 @@ def parse_scenarios(path):
         for cells in rows:
             if len(cells) < 7:
                 raise TableError("a scenario row has %d cells, not 7: %r" % (len(cells), cells[:1]))
+            # "RV6 (DISABLED in the vehicle)" or "RV7-R (REMOVED from the vehicle)": the vehicle
+            # no longer captures the row, so no log is expected for it and none is MISSING.
+            rm = RE_RETIRED.search(cells[0])
+            if rm:
+                table.retired.append((clean_id(cells[0][:rm.start()]), rm.group(1)))
+                continue
             windows = [w for w in re.split(r"[,\s]+", clean_id(cells[6])) if w]
             ids = [i for i in re.split(r"[,\s]+", clean_id(cells[0])) if i]
             for sid in ids:
@@ -356,8 +366,6 @@ ONE_SHOT_ARMS = (
     # The window opens on the first dummy-clock rise, so the decoder counts 79 of the 80.
     OneShot("init clocks", "-D ARM_AT_INIT_CLOCKS", {"ARM_AT_INIT_CLOCKS"}, (320, 250), [12],
             min_dummy=79),
-    OneShot("stall teardown", "-D PATTERN_LBA -D WRITE_CAPTURE -D WRITE_STALL",
-            {"PATTERN_LBA", "WRITE_CAPTURE", "WRITE_STALL"}, (320, 250), [13]),
 )
 ONE_SHOT_BASE = {"EXPORT_CAP", "NEIGHBOUR_56"}
 CLOCK_250_TOKENS = {"SD_TEST_CLK_250", "SYSCLK_250"}
@@ -582,7 +590,7 @@ def answer_problem(sdef, ans, segments):
                         "aux %s: CW_SPI_UNVALIDATED ($20) is not set" % aux)}
     if sid in aux_rule and not aux_rule[sid][0]:
         return aux_rule[sid][1]
-    if "crc16" in text and sid not in ("RV7-R", "RV7-W"):
+    if "crc16" in text:
         known = {ans.get(k) for k in ("crc16", "crc16_2", "crc16_3") if ans.get(k)}
         for seg in segments:
             if seg.decoded is None:
@@ -1017,7 +1025,7 @@ def main(argv=None):
     parser.add_argument("--scenarios", default=DEFAULT_TABLE, help="the scenario table (markdown)")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--no-extra-paths", action="store_true",
-                        help="do not expect the AUDIT_EXTRA_PATHS captures (RV1, RV4, RV9)")
+                        help="do not expect the AUDIT_EXTRA_PATHS captures (RV1, RV9)")
     parser.add_argument("--oneshot-repeats", type=int, default=2,
                         help="captures expected per one-shot arm and clock (default 2)")
     parser.add_argument("--recorder-only", action="store_true", help="expect no one-shot arms")

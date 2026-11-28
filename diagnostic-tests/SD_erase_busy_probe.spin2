@@ -69,38 +69,31 @@
 '' (a), WIRE BYTE AND CAPTURE BYTE, THE KNOWN ANSWERS and WHAT THE CMD38 CLOCKS SHOW. Steps 1 to 5 apply
 '' with the changes below.
 ''
-'' The sequence after debugEraseBlock() returns is one CMD13 (its byte 0 and pre[0..5] are printed),
-'' then at once the raw read of the seeded sector, whatever that CMD13's byte 0 was. The read's status and byte classes are kept and printed after the polls (the class
-'' count runs before the polls. The whole read, including its start-token wait, lies inside the
-'' ms-to-idle measurement, so it adds to the ms to idle). Then the build polls CMD13
-'' until an answered one reads $FF, as in step 4, and takes a second raw read, only when the card
-'' read idle. The lines per iteration, in order:
+'' The sequence after debugEraseBlock() returns is one CMD13 (its byte 0 and pre[0..5] are printed).
+'' Then the build polls CMD13 until an answered one reads $FF, as in step 4, and takes the raw read
+'' of the seeded sector, only when the card read idle. The read's status and byte classes are printed
+'' after it. The lines per iteration, in order:
 ''
 ''   `[iter N] idle CMD13: byte 0 $XX, answered 1 (expected $FF), pre[0..5] ..., bytes through R1 N;
 ''       this idle answer is the driver's reading, with no wire cross-check`
 ''   `[iter N] debugEraseBlock() status 0/SUCCESS in N us; first CMD13 after it: byte 0 $XX, answered
 ''       1, ...` (the erase duration and the first CMD13's byte 0, as readings)
-''   `[iter N] read right after the erase (raw read of the seeded sector): status N/NAME[; of 512: ...]`
 ''   `[iter N] polls ...; an answered CMD13 read byte 0 $FF after N ms` (the ms to idle), the histogram
 ''   `[iter N] byte 0: $XX xN ...` (the histogram), then `[iter N] the worker wrote N sector(s) between the
 ''       idle CMD13 and the erase` or `no sector write by the worker ...` (the idle-writes line),
 ''   `[iter N] read after the card read idle (raw read of the seeded sector): status N/NAME[; ...]`
 ''   `[iter N] RESULT: erase arm: driver as shipped; erase status N/NAME in N us; first CMD13 after the
-''       erase: byte 0 $XX, answered 1; ms to idle N; read right after the erase: status N/NAME; read
-''       after the card read idle: status N/NAME|not attempted`
+''       erase: byte 0 $XX, answered 1; ms to idle N; read after the card read idle: status
+''       N/NAME|not attempted`
 ''
 '' The scored test of the instrument is marked NOT RUN. The full run adds one scored test, `The raw
-'' read right after the erase and one CMD13 succeeds`, one check: it passes only when the read right
-'' after the erase returned SUCCESS in every iteration that took one, and at least one was taken (NOT RUN
-'' when none was, which is when no erase ran to completion). A second scored test, `The raw read after
-'' the card read idle succeeds`, has one check: it passes when every read after the card read idle
-'' succeeded, and is NOT RUN when none was taken. Both counts print on the verdict count line.
-'' Nothing else is scored beyond the setup and closing tests. The read after the card read idle, the
-'' ms to idle, the erase duration and the first CMD13's byte 0 are readings.
+'' read after the card read idle succeeds`, with one check: it passes when every read after the card
+'' read idle succeeded, and is NOT RUN when none was taken. Its count prints on the verdict count line.
+'' Nothing else is scored beyond the setup and closing tests. The ms to idle, the erase duration and
+'' the first CMD13's byte 0 are readings.
 ''
-'' WHEN THE READ RIGHT AFTER THE ERASE FAILS the iteration still runs its polls and the second read as
-'' readings, then the run stops with a printed reason, so no later iteration seeds or erases on a
-'' card in that state; the closing unmount() and stop() still run. A build with -D SD_PINS_EXTERNAL
+'' WHEN THE READ AFTER THE CARD READ IDLE FAILS the run stops with a printed reason, so no later
+'' iteration seeds or erases on a card in that state; the closing unmount() and stop() still run. A build with -D SD_PINS_EXTERNAL
 '' refuses the full run here as well, before any seed write or erase, as a scored setup failure with the stop reason printed.
 ''
 '' WHAT THE FULL RUN WRITES in these builds: the seed sector in the scratch region and the erase of its
@@ -255,7 +248,7 @@
 ''
 '' THE OUTCOMES. In the builds with a wire view, a run ends in one of three kinds of outcome, and
 '' only the first is "instrument BROKEN". (In -D ERASE_NO_WIRE builds there is no instrument fault (a),
-'' and (b) is the NO-WIRE ARM's rule: a failed read right after the erase, or after the card read idle, stops the run after that
+'' and (b) is the NO-WIRE ARM's rule: a failed read after the card read idle stops the run after that
 '' iteration's readings.)
 ''
 ''   (a) an instrument fault: the probe's own known answers failed. The wire and the driver
@@ -518,10 +511,8 @@ CON
      RESULT_IDLE = 4
 
 #ifdef ERASE_NO_WIRE
-     ' The two raw reads of the seeded sector in an iteration: right after the erase and one CMD13,
-     ' and after the card has read idle
-     READ_AT_ONCE = 0
-     READ_AFTER_IDLE = 1
+     ' The raw read of the seeded sector in an iteration: after the card has read idle
+     READ_AFTER_IDLE = 0
 
 #endif
      ' Stack for the launched probe cog
@@ -598,17 +589,15 @@ framesAgreed    LONG    0                                                       
 graceEndedBusy  LONG    0                                                       ' TRUE when the grace period ended with no idle reading
 #ifdef ERASE_NO_WIRE
 erasesSent      LONG    0                                                       ' iterations in which debugEraseBlock() was called
-readsOk         LONG    0                                                       ' iterations whose raw read right after the erase and one CMD13 returned SUCCESS
-readsTried      LONG    0                                                       ' iterations whose raw read right after the erase and one CMD13 was taken (an erase ran to completion)
 readsAfterIdleTried LONG 0                                                       ' iterations whose raw read after the card read idle was taken
 readsAfterIdleOk LONG 0                                                          ' of those, the reads that returned SUCCESS
 
-' What takeRead() kept of the two raw reads of one iteration, indexed by READ_AT_ONCE and READ_AFTER_IDLE
-rdStatus        LONG    0[2]                                                 ' the read's status
-rdZero          LONG    0[2]                                                    ' bytes of the sector equal to $00
-rdFF            LONG    0[2]                                                    ' bytes equal to $FF
-rdPattern       LONG    0[2]                                                    ' bytes equal to the seed pattern
-rdFirst         BYTE    0[8]                                                    ' the first four bytes of each read
+' What takeRead() kept of the raw read of one iteration, indexed by READ_AFTER_IDLE
+rdStatus        LONG    0[1]                                                 ' the read's status
+rdZero          LONG    0[1]                                                    ' bytes of the sector equal to $00
+rdFF            LONG    0[1]                                                    ' bytes equal to $FF
+rdPattern       LONG    0[1]                                                    ' bytes equal to the seed pattern
+rdFirst         BYTE    0[4]                                                    ' the first four bytes of the read
 #endif
 
 ' Histogram of the pre-capture byte 0 over one iteration's polls
@@ -727,7 +716,6 @@ DAT { text held outside debug() }
     cStopStillBusy      BYTE    "the card did not read idle when the window ended", 0
     cStopReadFailed    BYTE    "the raw read after the erase failed", 0
 #ifdef ERASE_NO_WIRE
-    cStopReadAtOnce     BYTE    "the raw read right after the erase and one CMD13 failed, so nothing more is seeded or erased", 0
     cStopReadAfterIdle  BYTE    "the read after the card read idle failed: nothing more is written or erased", 0
     cStopExternal       BYTE    "the pins are external (SD_PINS_EXTERNAL), and the full run does not seed or erase there", 0
 #endif
@@ -1022,10 +1010,6 @@ PRI printVerdict()
 #ifdef ERASE_NO_WIRE
         lbStr(@"; erases sent ")
         lbDec(erasesSent)
-        lbStr(@"; raw reads right after the erase and one CMD13: tried ")
-        lbDec(readsTried)
-        lbStr(@", succeeded ")
-        lbDec(readsOk)
         lbStr(@"; reads after the card read idle: tried ")
         lbDec(readsAfterIdleTried)
         lbStr(@", succeeded ")
@@ -1052,13 +1036,6 @@ PRI printVerdict()
     utils.startTest(@cInstrTest)
     utils.recordNotRun(@"this build starts no bus recorder (ERASE_NO_WIRE), so the instrument's known answers were not exercised")
     if NOT DRY_RUN_ARM
-        utils.startTest(@"The raw read right after the erase and one CMD13 succeeds")
-        if readsTried == 0
-            utils.recordNotRun(@"no erase ran to completion, so there was no read after one")
-        else
-            utils.setCheckCountPerTest(1)
-            utils.evaluateSubBool(readsTried > 0 AND readsOk == readsTried, @"the raw read of the seeded sector right after the erase and one CMD13 succeeded in every iteration that took one", true)
-            utils.showSubTestResults()
         utils.startTest(@"The raw read after the card read idle succeeds")
         if readsAfterIdleTried == 0
             utils.recordNotRun(@"no read after the card read idle was taken")
@@ -1578,9 +1555,9 @@ PRI readSeed(iter, sec) : status | idx, value, nZero, nFF, nPattern
 PRI takeRead(which, sec) : status | idx, value, nZero, nFF, nPattern
 ' Read the seeded sector raw into a sentinel-filled buffer and keep the status, the byte classes
 ' and the first four bytes in rdStatus, rdZero, rdFF, rdPattern and rdFirst. Prints nothing, so
-' the read can be taken at once; printRead() prints what was kept.
+' the read can be taken straight away; printRead() prints what was kept.
 '
-' @param which - READ_AT_ONCE or READ_AFTER_IDLE
+' @param which - READ_AFTER_IDLE
 ' @param sec - the seed sector
 ' @returns status - the read's status
 ' @local idx - loop index
@@ -1616,14 +1593,14 @@ PRI printRead(iter, which) | idx
 ' bytes and what the sector holds.
 '
 ' @param iter - the iteration
-' @param which - READ_AT_ONCE or READ_AFTER_IDLE
+' @param which - READ_AFTER_IDLE
 ' @local idx - loop index
 
     lbReset()
     lbStr(@"  [iter ")
     lbDec(iter)
     lbStr(@"] ")
-    lbStr((which == READ_AT_ONCE) ? @"read right after the erase" : @"read after the card read idle")
+    lbStr(@"read after the card read idle")
     lbStr(@" (raw read of the seeded sector): status ")
     lbStatus(rdStatus[which])
     if rdStatus[which] <> sd.SUCCESS
@@ -1764,13 +1741,6 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
         return
     itersRun++
 
-#ifdef ERASE_NO_WIRE
-    ' the raw read of the seeded sector at once, after the erase and the one CMD13 above and whatever
-    ' that CMD13 read; its line is printed after the polls
-    readsTried++
-    takeRead(READ_AT_ONCE, sec)
-#endif
-
     ' 4. the polls: nothing is printed until they end
     longfill(@hist, 0, HIST_BINS)
     hist[histBin(firstByte, bFirstAns)]++
@@ -1809,9 +1779,6 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
     lbStr(@" us after the return; ")
     lbPre(@firstPre)
     lbFlush()
-#ifdef ERASE_NO_WIRE
-    printRead(iter, READ_AT_ONCE)
-#endif
     lbReset()
     lbStr(@"  [iter ")
     lbDec(iter)
@@ -1853,12 +1820,8 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
 
 #ifdef ERASE_NO_WIRE
     ' no wire view: the iteration's result is the driver's own readings. The scored read is the one
-    ' taken at once; when it failed the run stops after this iteration, so nothing more is seeded or
-    ' erased on a card in that state (the polls and the second read above were taken as readings).
-    if rdStatus[READ_AT_ONCE] == sd.SUCCESS
-        readsOk++
-    else
-        noteStop(@cStopReadAtOnce, iter)
+    ' taken after the card read idle; when it failed the run stops after this iteration, so nothing
+    ' more is seeded or erased on a card in that state.
     if bRead AND readStatus <> sd.SUCCESS
         noteStop(@cStopReadAfterIdle, iter)
     ifnot bIdleNow
@@ -1876,8 +1839,6 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
     lbByte0(firstByte, bFirstAns)
     lbStr(@"; ms to idle ")
     lbDec(msToIdle)
-    lbStr(@"; read right after the erase: status ")
-    lbStatus(rdStatus[READ_AT_ONCE])
     lbStr(@"; read after the card read idle: ")
     if bRead
         lbStr(@"status ")

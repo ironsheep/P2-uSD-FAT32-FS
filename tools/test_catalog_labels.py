@@ -373,9 +373,38 @@ def step_programs():
     return [os.path.normpath(os.path.join(HERE, b[:-4] + ".spin2")) for b in out]
 
 
+def uncommented(text):
+    """The text with `'` comments and nesting `{ }` block comments blanked, strings kept. Its own few lines, not the tool's
+    strip_code(), so this grep stays independent of what it checks. A call left only inside a commented-out (disabled) test
+    is not one the program makes."""
+    out, depth, in_str, i = [], 0, False, 0
+    while i < len(text):
+        c = text[i]
+        if depth:
+            depth += (c == "{") - (c == "}")
+            out.append("\n" if c == "\n" else " ")
+        elif in_str:
+            in_str = c not in '"\n'
+            out.append(c)
+        elif c == '"':
+            in_str = True
+            out.append(c)
+        elif c == "{":
+            depth = 1
+            out.append(" ")
+        elif c == "'":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def grep_driver_calls(program, driver_path):
-    """A plain grep of the program's OBJ tree: every `alias.name` (or `alias[..].name`) of an alias of the driver, in the raw
-    text of every file the tree names, comments included. Its own tree walk, not the tool's."""
+    """A plain grep of the program's OBJ tree: every `alias.name` (or `alias[..].name`) of an alias of the driver, in the
+    text of every file the tree names, comments left out (uncommented()). Its own tree walk, not the tool's."""
     search = [os.path.join(ROOT, d) for d in cl.DEFAULT_SEARCH]
     driver_real = os.path.realpath(driver_path)
     seen, found = set(), set()
@@ -386,7 +415,7 @@ def grep_driver_calls(program, driver_path):
             continue
         seen.add(path)
         with open(path, encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
+            text = uncommented(handle.read())
         aliases = []
         for m in re.finditer(r'^[ \t]+(\w+)[ \t]*(?:\[[^\]\n]*\])?[ \t]*:[ \t]*"([^"\n]+)"', text, re.M):
             name = m.group(2)
