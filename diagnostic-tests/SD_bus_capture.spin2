@@ -261,6 +261,17 @@
 ''                      that FOLLOWS the stamp write runs ~1.6x long on residual programming
 ''                      busy and its data phase falls outside the window.
 ''   -D PROBE_MBR       read sector 0 instead of the default probe sector. Read-only.
+''   -D PROBE_VBR       capture the read of the FAT32 volume boot sector, which carries far more MISO
+''                      transitions than sector 0. Read-only. After the card is up (and, with
+''                      FSPI_HS, after high speed is entered, at the entry offset) the arm reads
+''                      sector 0, checks the $55AA signature and takes partition 1's starting LBA
+''                      from byte 454. A sector 0 that is itself a volume boot sector selects LBA 0.
+''                      A missing signature, an empty partition entry, an implausible LBA, or a
+''                      named sector that is not itself a FAT32 volume boot sector is reported on
+''                      one line and sector 0 is read instead. The chosen LBA is printed and is the
+''                      one the warm-up and the captured read use. Not with PATTERN_*,
+''                      PROBE_STAMPED, PROBE_MBR, WRITE_CAPTURE, G9_COUNTER, ARM_AT_INIT_CLOCKS,
+''                      CERT_EXPORT, OBS_WIT_CAL, HARNESS_CONTINUITY or NO_WARMUP.
 ''   -D WRITE_CAPTURE   capture the PATTERN WRITE instead of the read-back. Requires a
 ''                      PATTERN_* arm; delivers the W5/W7/W13 write edge pairs.
 ''   -D NEIGHBOUR_56   the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
@@ -329,7 +340,7 @@
 ''                      active, after entry and again before the captured read; after the read it
 ''                      gives the status, the CRC mismatches and CMD17 re-sends that read made, and
 ''                      whether high speed is still active. A failed captured read is flagged: the
-''                      driver re-sends CMD17 up to 3 times inside the window. THIS ARM BUILDS THE
+''                      driver makes up to 3 attempts, so up to 2 re-sends, inside the window. THIS ARM BUILDS THE
 ''                      DRIVER WITH ITS INSTRUMENT, DEBUG AND HEALTH TIERS (the setters live there),
 ''                      so it is the one arm whose captured read is not the shipped driver's.
 ''   -D ARM_CS2 / ARM_CS3      arm on the 2nd / 3rd CS fall instead of the 1st.
@@ -670,6 +681,44 @@
 #ifndef PATTERN_AA
 #error "WRITE_CAPTURE needs a PATTERN_* arm: there is no write transaction to capture unless one is armed."
 #endif
+#endif
+#endif
+
+' PROBE_VBR picks the probe LBA at run time and writes nothing. Each of these names a different
+' fixed LBA or a write, so asked together one of the two selections would be silently discarded.
+#ifdef PROBE_VBR
+#ifdef PATTERN_LBA
+#error "PROBE_VBR and PATTERN_LBA are mutually exclusive: PATTERN_LBA writes and reads a fixed LBA, PROBE_VBR reads a volume boot sector it finds and writes nothing."
+#endif
+#ifdef PATTERN_AA
+#error "PROBE_VBR and PATTERN_AA are mutually exclusive: PATTERN_AA writes a fixed LBA, PROBE_VBR reads a volume boot sector it finds and writes nothing."
+#endif
+#ifdef PROBE_STAMPED
+#error "PROBE_VBR and PROBE_STAMPED are mutually exclusive: each names the one sector the captured read uses."
+#endif
+#ifdef PROBE_MBR
+#error "PROBE_VBR and PROBE_MBR are mutually exclusive: each names the one sector the captured read uses."
+#endif
+#ifdef WRITE_CAPTURE
+#error "PROBE_VBR and WRITE_CAPTURE are mutually exclusive: PROBE_VBR is a read-only arm and the captured transaction on that arm is a write."
+#endif
+#ifdef G9_COUNTER
+#error "PROBE_VBR and G9_COUNTER are mutually exclusive: the G9 arm never resolves the volume boot sector, so it would read sector 0 and the request would be silently discarded."
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+#error "PROBE_VBR and ARM_AT_INIT_CLOCKS are mutually exclusive: that arm ends before any sector is read, so the request would be silently discarded."
+#endif
+#ifdef CERT_EXPORT
+#error "PROBE_VBR and CERT_EXPORT are mutually exclusive: the certification limb reads no card."
+#endif
+#ifdef OBS_WIT_CAL
+#error "PROBE_VBR and OBS_WIT_CAL are mutually exclusive: the calibration limb reads no card."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "PROBE_VBR and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with the socket empty."
+#endif
+#ifdef NO_WARMUP
+#error "PROBE_VBR and NO_WARMUP are mutually exclusive: PROBE_VBR reads sector 0 first, so the captured read is never the first access after init."
 #endif
 #endif
 
@@ -1185,6 +1234,13 @@
 ' print two structural absences as if they were findings.
 #define RPT_WINDOW
 #define RPT_REDUCE
+#elseifdef SD_DBG_HSPEED
+' The driver's high-speed stage trace is compiled into the same program and takes about 2 KB
+' of the DEBUG string budget, which this file's default regions cannot also fit. The census
+' prose is the largest of them and the capture's own numbers reach the host through the .cap
+' export, so it is the one left off; -D RPT_CENSUS puts it back on a build with the room.
+#define RPT_WINDOW
+#define RPT_DECODE
 #else
 #define RPT_CENSUS
 #define RPT_WINDOW
@@ -1970,6 +2026,10 @@ CON ' ---- The probe transaction ----
     PROBE_SECTOR  = 100_000
 #elseifdef PROBE_MBR
     PROBE_SECTOR  = $0000_0000
+#elseifdef PROBE_VBR
+    ' The volume boot sector's LBA is found on the card, so the read path uses probeLba (a DAT
+    ' long). This constant is the fallback the arm uses when it cannot find one: sector 0.
+    PROBE_SECTOR  = $0000_0000
 #else
     PROBE_SECTOR  = $0000_5A5A
 #endif
@@ -2042,7 +2102,7 @@ CON ' ---- The probe transaction ----
     ' Does a known answer exist for the arm THIS build captures?
     '
     ' *** THE ANSWER IS THE SKELETON, SO EVERY CS-FALL WINDOW OVER A PLAIN TRANSACTION HAS ONE. ***
-    ' The default read, PROBE_STAMPED, PROBE_MBR and the write arm all capture one CMD17 or CMD24
+    ' The default read, PROBE_STAMPED, PROBE_MBR, PROBE_VBR and the write arm all capture one CMD17 or CMD24
     ' from its CS fall, and differ only in how long the card took to answer -- which the decode
     ' counts. A selection that outlasts the window, or a skeleton past the bytes kept, is a
     ' per-run NOT-TESTED from g1Verdict(), not an arm-wide one.
@@ -2069,6 +2129,8 @@ CON ' ---- The probe transaction ----
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write before it
 #elseifdef PROBE_MBR
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
+#elseifdef PROBE_VBR
+    G1_ANSWER_KNOWN = 1                         ' CMD17 read of the volume boot sector, same transaction shape
 #elseifdef PATTERN_LBA
     G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured read follows a write, no established count
 #elseifdef PATTERN_AA
@@ -2398,6 +2460,15 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' how a transcript and a capture header come to disagree about the same sector.
     secNonZero  LONG    0                       ' non-zero bytes in the read-back sector
     secTrans    LONG    0                       ' bit transitions across its 4_096 bits
+    ' TRUE when the read that should have filled secBuf failed. The driver copies a sector out
+    ' only on success, so secBuf then holds whatever it held before -- the cleared buffer on a
+    ' read arm, the written pattern on WRITE_CAPTURE -- and not the card's answer. The content
+    ' view must not describe it, and the two counts above are published as -1 (not known).
+    secFailed   LONG    FALSE
+
+    ' The LBA every read of the probe sector uses. It is PROBE_SECTOR, except on -D PROBE_VBR,
+    ' which replaces it with the volume boot sector's LBA once the card is up.
+    probeLba    LONG    PROBE_SECTOR
 
 #ifdef EXPORT_ARM
     ' *** ONE LINE BUFFER, ASSEMBLED IN HUB, EMITTED THROUGH ONE debug() CALL. ***
@@ -2687,6 +2758,13 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     debug(zstr_(@pzcWeld1), "=", udec_(halfPeriod), ".", zstr_(@pzcWeld2))
     debug(" ")
 
+#ifdef PROBE_VBR
+    ' Runs at the speed and read delay the card was brought up at (with FSPI_HS, the entry
+    ' offset: the capture offset is applied below, after the warm-up), so a capture delay at
+    ' which reads fail cannot spoil it.
+    resolveProbeLba()
+#endif
+
     ' *** THE WARM-UP READ. ***
     ' The first transaction after
     ' initCardOnly() stalls on some cards -- a first 512 B read can run ~26x its own next
@@ -2735,9 +2813,15 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #ifdef WRITE_CAPTURE
     status := sd.writeSectorRaw(PROBE_SECTOR, @secBuf)
 #else
-    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+    status := sd.readSectorRaw(probeLba, @secBuf)
 #endif
     rdT1 := GETCT()
+#ifndef WRITE_CAPTURE
+    ' Outside the timed span, so the transaction time and the window-placement test measure the
+    ' read alone.
+    if status < 0
+        secFailed := TRUE
+#endif
     mark(MK_TXN_DONE)
 
     capOk := waitCapture(CAP_WAIT_MS)
@@ -2776,8 +2860,9 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' The read-back is NOT captured on this arm -- the window was spent on the write. It
     ' still runs, because the card's own answer is the content view and it
     ' needs no capture at all.
-    if sd.readSectorRaw(PROBE_SECTOR, @secBuf) < 0
+    if sd.readSectorRaw(probeLba, @secBuf) < 0
         debug("  *** READ-BACK FAILED: ", sdec_(sd.error()), " -- the content view is unavailable ***")
+        secFailed := TRUE
 #endif
     analyseSector()
 
@@ -2932,7 +3017,11 @@ PRI declareBuild()
     debug("  mode word (no count) = ", uhex_long_(busmon.modeFor(CAP_BASE)), ...
           "   xfrq = ", uhex_long_(CAP_XFRQ))
     debug("  window = ", udec_(capSamples()), " sysclks (", udec_(capSamples() / (CLKFREQ / 1_000_000)), " us)")
+#ifdef PROBE_VBR
+    debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = the volume boot sector (found after init)")
+#else
     debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = ", uhex_long_(PROBE_SECTOR))
+#endif
 #ifdef WRONG_BASE
     debug("  *** GATE G4 ARM: the base is DELIBERATELY WRONG (P", udec_(CAP_BASE), "..P", ...
           udec_(CAP_BASE + 7), "). FAILURE IS THE EXPECTED RESULT. ***")
@@ -3597,13 +3686,49 @@ PRI mcEmit()
 ' -------------------------------------------------------------------------------------------
 #ifdef MOUNT_PATH
 
+#ifdef PROBE_VBR
+PRI resolveProbeLba() | rc, lba, jump, tag, pWhy
+' Choose the LBA of the volume boot sector and store it in probeLba, then say which and why on
+' one line. Sector 0 is read first: with a $55AA signature, a partition 1 entry names the
+' volume boot sector by its starting LBA (little-endian long at byte 454). A sector 0 that is
+' itself a volume boot sector (a jump opcode in byte 0 and "FAT32" at byte 82, or a jump
+' opcode with an empty partition entry) selects LBA 0. Anything else -- a failed read, no
+' signature, an empty or implausible entry -- falls back to sector 0. An LBA with bit 31 set
+' is not plausible: it would put the volume past 1 TB of sectors. The sector the entry names is
+' read and must itself carry $55AA and "FAT32" at byte 82, so a GPT protective entry, an
+' extended partition or an LBA past the card's end falls back to sector 0 too.
+
+    probeLba := PROBE_SECTOR
+    pWhy := @pzVbr0
+    rc := sd.readSectorRaw(0, @secBuf)
+    if rc >= 0
+        lba := secBuf[454] | (secBuf[455] << 8) | (secBuf[456] << 16) | (secBuf[457] << 24)
+        jump := (secBuf[0] == $EB) or (secBuf[0] == $E9)
+        tag := (secBuf[82] == "F") and (secBuf[83] == "A") and (secBuf[84] == "T") and (secBuf[85] == "3") and (secBuf[86] == "2")
+        if (secBuf[510] <> $55) or (secBuf[511] <> $AA)
+            pWhy := @pzVbr1
+        elseif jump and (tag or (lba == 0))
+            pWhy := @pzVbr2
+        elseif (secBuf[450] == 0) or (lba == 0) or (lba < 0)
+            pWhy := @pzVbr3
+        elseif sd.readSectorRaw(lba, @secBuf) < 0
+            pWhy := @pzVbr5
+        elseif (secBuf[510] <> $55) or (secBuf[511] <> $AA) or (secBuf[82] <> "F") or (secBuf[83] <> "A") or (secBuf[84] <> "T") or (secBuf[85] <> "3") or (secBuf[86] <> "2")
+            pWhy := @pzVbr5
+        else
+            probeLba := lba
+            pWhy := @pzVbr4
+    debug("  PROBE_VBR: ", zstr_(pWhy), "  probe LBA = ", udec_(probeLba))
+#endif
+
+
 PRI warmUpRead()
 ' Discard one read so the measured transaction is not the first after init.
 
 #ifndef NO_WARMUP
-    if sd.readSectorRaw(PROBE_SECTOR, @secBuf) < 0
+    if sd.readSectorRaw(probeLba, @secBuf) < 0
         debug("  *** WARM-UP READ FAILED: ", sdec_(sd.error()), " -- the card is not")
-        debug("  *** delivering sector ", uhex_long_(PROBE_SECTOR), ". Everything below is moot.")
+        debug("  *** delivering sector ", uhex_long_(probeLba), ". Everything below is moot.")
     else
         debug(zstr_(@pz046))
 #else
@@ -3961,11 +4086,11 @@ PRI reportReduction() | events, endPtr, expected, expectBytes
     '
     ' The tolerance is ONE 64-BYTE BLOCK, which is the real and only slack: GETPTR may lag
     ' the last committed byte by up to one FIFO block. A 7x shortfall is not in that margin.
-    debug("    FIFO endptr  : ", udec_(endPtr), " bytes past the buffer start (asked for ", ...
+    debug(zstr_(@pzTxFifo1), " ", udec_(endPtr), " ", zstr_(@pzTxFifo2), " ", ...
           udec_(expectBytes), " bytes = ", udec_(expected), " samples)")
     if endPtr < (expectBytes - 64)
         debug(zstr_(@pz182))
-        debug("    *** ASKED FOR ", udec_(expectBytes), " BYTES AND THE FIFO WROTE ", ...
+        debug(zstr_(@pzTxAsked1), " ", udec_(expectBytes), " ", zstr_(@pzTxAsked2), " ", ...
               udec_(endPtr), ". ***")
         debug(zstr_(@pz183))
         capDepthShort := TRUE
@@ -4192,7 +4317,7 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
         debug(zstr_(@pz072))
 #endif
 #ifndef NO_CAPTURE
-        debug("    *** so this means the CS channel is not on bit ", udec_(CH_CS), " -- the base is wrong.")
+        debug(zstr_(@pzTxCsBit1), " ", udec_(CH_CS), " ", zstr_(@pzTxCsBit2))
 #endif
     elseif csFallAt == 0
 #ifdef RPT_CENSUS
@@ -4274,7 +4399,7 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
         debug(zstr_(@pz080))
 #endif
 #ifndef NO_CAPTURE
-        debug("      *** Either the window missed the burst or hp is not ", udec_(halfPeriod), ".")
+        debug(zstr_(@pzTxMissed), " ", udec_(halfPeriod), ".")
 #endif
     else
 #ifdef RPT_CENSUS
@@ -4854,13 +4979,13 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 
 PRI buildExpectedCommand(opcode)
 ' The expected command bytes are DERIVED from the sector we chose, never typed into a table
-' that can drift away from PROBE_SECTOR.
+' that can drift away from probeLba.
 
     expCmd[0] := opcode
-    expCmd[1] := (PROBE_SECTOR >> 24) & $FF
-    expCmd[2] := (PROBE_SECTOR >> 16) & $FF
-    expCmd[3] := (PROBE_SECTOR >> 8) & $FF
-    expCmd[4] := PROBE_SECTOR & $FF
+    expCmd[1] := (probeLba >> 24) & $FF
+    expCmd[2] := (probeLba >> 16) & $FF
+    expCmd[3] := (probeLba >> 8) & $FF
+    expCmd[4] := probeLba & $FF
 
 
 PRI findCommandFrame(nBytes) : foundAt | start, offset, limit
@@ -4931,7 +5056,18 @@ PRI analyseSector() | idx
 ' the fixture identity AS READ FROM THE WIRE, and it must stamp the SAME two numbers this
 ' report prints. Recomputing them at the export site would be two walks over one sector with
 ' nothing forcing them to agree.
+'
+' *** A FAILED READ HAS NO CONTENT TO DESCRIBE. *** The driver copies a sector out only on
+' success, so secBuf then still holds what it held before the read -- the cleared buffer on a
+' read arm, the written pattern on WRITE_CAPTURE -- and reporting it would describe a sector the
+' card never sent. Both counts are published as -1, which the header
+' prints as such.
 
+    if secFailed
+        secNonZero := -1
+        secTrans := -1
+        debug(zstr_(@pzSecNone))
+        return
     secNonZero := 0
     repeat idx from 0 to SECTOR_BYTES - 1
         if secBuf[idx] <> 0
@@ -4960,14 +5096,14 @@ PRI analyseSector() | idx
         debug(zstr_(@pz107))
 #endif
 #ifndef NO_CAPTURE
-        debug("    *** phase, so near-zero activity on bit ", udec_(CH_MISO), " is the CORRECT")
+        debug(zstr_(@pzTxNearZero1), " ", udec_(CH_MISO), " ", zstr_(@pzTxNearZero2))
 #endif
 #ifndef NO_CAPTURE
         debug(zstr_(@pz108))
 #endif
     elseif secTrans < 64
 #ifndef NO_CAPTURE
-        debug("    *** SECTOR IS NEARLY UNIFORM. bit ", udec_(CH_MISO), " cannot show activity")
+        debug(zstr_(@pzTxUniform1), " ", udec_(CH_MISO), " ", zstr_(@pzTxUniform2))
 #endif
 #ifndef NO_CAPTURE
         debug(zstr_(@pz109))
@@ -5200,7 +5336,7 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
 
     if halfPeriod < 1
 #ifndef NO_CAPTURE
-        debug("  *** REFUSING TO MEASURE: hp reads ", udec_(halfPeriod), " -- no expected signature ***")
+        debug(zstr_(@pzTxNoSig1), " ", udec_(halfPeriod), " ", zstr_(@pzTxNoSig2))
 #endif
         return
     lo := burstLo
@@ -5401,7 +5537,7 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
     tSamples := 0
     if cellGap > 63
 #ifndef NO_CAPTURE
-        debug("    *** REFUSING TO MEASURE: a bit cell of ", udec_(cellGap), " sysclks exceeds")
+        debug(zstr_(@pzTxCell1), " ", udec_(cellGap), " ", zstr_(@pzTxCell2))
 #endif
 #ifndef NO_CAPTURE
         debug(zstr_(@pz124))
@@ -5713,7 +5849,7 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
 
     observerBefore := RDPIN(G9_OBSERVER)
     controlBefore  := RDPIN(G9_CONTROL)
-    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+    status := sd.readSectorRaw(probeLba, @secBuf)
     observerAfter := RDPIN(G9_OBSERVER)
     controlAfter  := RDPIN(G9_CONTROL)
 
@@ -7031,7 +7167,7 @@ PRI exportHeader(nBytes, halfPeriod, spiHz) | chIdx, pTok, joined
     ' compiles DEBUG in -- the exact case that would report a build backwards.
     ' So the driver is asked. compiledFeatures() is CORE tier and answers in every build.
     capFieldHex(@kvFeatures, sd.compiledFeatures(), 8)
-    capField(@kvSector, PROBE_SECTOR)
+    capField(@kvSector, probeLba)
     capFieldHex(@kvPsn, exportCardPsn(), 8)
     capField(@kvEndptr, capCtl[CTL_ENDPTR])
     capField(@kvStage, capCtl[CTL_STAGE])
@@ -7058,12 +7194,18 @@ PRI exportHeader(nBytes, halfPeriod, spiHz) | chIdx, pTok, joined
     capField(@kvLcgshift, CERT_LCG_SHIFT)
 #else
     capFieldStr(@kvFixture, @fxReadback)
-    capField(@kvFixnz, secNonZero)
-    capField(@kvFixtrans, secTrans)
+    ' SIGNED: -1 means the read failed and no sector content is known.
+    capFieldSigned(@kvFixnz, secNonZero)
+    capFieldSigned(@kvFixtrans, secTrans)
 #ifdef PATTERN_LBA
     ' SIGNED: positionStampShift() returns -1 for "no whole-byte shift explains this",
-    ' which is a real answer and must not print as 4294967295.
-    capFieldSigned(@kvFixstamp, positionStampShift())
+    ' which is a real answer and must not print as 4294967295. A failed read-back has no sector
+    ' to stamp-check, so it is given that same -1 rather than a shift of 0 read off the pattern
+    ' still in the buffer.
+    if secFailed
+        capFieldSigned(@kvFixstamp, -1)
+    else
+        capFieldSigned(@kvFixstamp, positionStampShift())
 #endif
 #endif
     capPutStr(@kvFixhead)
@@ -7147,6 +7289,9 @@ PRI exportArmTokens()
 #endif
 #ifdef PROBE_MBR
     capArmToken(@bsymProbeMbr)
+#endif
+#ifdef PROBE_VBR
+    capArmToken(@bsymProbeVbr)
 #endif
 #ifdef ARM_AT_BURST
     capArmToken(@bsymAtBurst)
@@ -8378,6 +8523,7 @@ DAT ' ---- report strings ----
     bsymPatternAa    BYTE    "PATTERN_AA", 0
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
     bsymProbeMbr     BYTE    "PROBE_MBR", 0
+    bsymProbeVbr     BYTE    "PROBE_VBR", 0
     bsymAtBurst      BYTE    "ARM_AT_BURST", 0
     bsymAtBusyRelease BYTE   "ARM_AT_BUSY_RELEASE", 0
 #ifdef ARM_AT_INIT_CLOCKS
@@ -8791,6 +8937,32 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzInitPre2    BYTE "  expected (the dummy bytes x 8, less the arming rise, plus the CMD12 quiesce's CS-high byte)", 0
     pzInitPre3    BYTE "; rises in the whole window", 0
     pzInitQui     BYTE "    CS falls after the whole train (the CMD12 quiesce), at sample", 0
+#ifdef PROBE_VBR
+    pzVbr0        BYTE "sector 0 could not be read, so the probe reads sector 0.", 0
+    pzVbr1        BYTE "sector 0 has no $55AA signature, so the probe reads sector 0.", 0
+    pzVbr2        BYTE "sector 0 is itself a volume boot sector, so the probe reads sector 0.", 0
+    pzVbr3        BYTE "partition 1 is empty or its start LBA is implausible, so the probe reads sector 0.", 0
+    pzVbr4        BYTE "partition 1 starts at the volume boot sector.", 0
+    pzVbr5        BYTE "partition 1's first sector is not a FAT32 volume boot sector, so the probe reads sector 0.", 0
+#endif
+    ' Report text kept out of the format strings: the DEBUG budget counts a literal's bytes
+    ' but not a zstr_() argument's.
+    pzTxCsBit1    BYTE "    *** so this means the CS channel is not on bit", 0
+    pzTxCsBit2    BYTE "-- the base is wrong.", 0
+    pzTxMissed    BYTE "      *** Either the window missed the burst or hp is not", 0
+    pzTxNearZero1 BYTE "    *** phase, so near-zero activity on bit", 0
+    pzTxNearZero2 BYTE "is the CORRECT", 0
+    pzTxUniform1  BYTE "    *** SECTOR IS NEARLY UNIFORM. bit", 0
+    pzTxUniform2  BYTE "cannot show activity", 0
+    pzTxNoSig1    BYTE "  *** REFUSING TO MEASURE: hp reads", 0
+    pzTxNoSig2    BYTE "-- no expected signature ***", 0
+    pzTxCell1     BYTE "    *** REFUSING TO MEASURE: a bit cell of", 0
+    pzTxCell2     BYTE "sysclks exceeds", 0
+    pzTxFifo1     BYTE "    FIFO endptr  :", 0
+    pzTxFifo2     BYTE "bytes past the buffer start (asked for", 0
+    pzTxAsked1    BYTE "    *** ASKED FOR", 0
+    pzTxAsked2    BYTE "BYTES AND THE FIFO WROTE", 0
+    pzSecNone     BYTE "    the sector was NOT delivered (the read failed): secBuf is not the card's data, so there is no content view.", 0
     pzHsOn        BYTE "  high-speed arm: ACTIVE, spi kHz =", 0
     pzHsOff       BYTE "  high-speed arm: DECLINED, the capture runs at the default speed; error =", 0
 #ifdef HS_CELL_ARM
@@ -8802,7 +8974,7 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzHcRd2       BYTE "data-CRC mismatches in this read =", 0
     pzHcRd3       BYTE "CMD17 re-sends =", 0
     pzHcRd4       BYTE "high speed still active =", 0
-    pzHcFail1     BYTE "  *** THE CAPTURED READ FAILED. The driver re-sends CMD17 up to 3 times and never leaves high speed, so", 0
+    pzHcFail1     BYTE "  *** THE CAPTURED READ FAILED. The driver makes up to 3 attempts (2 re-sends of CMD17) and never leaves high speed, so", 0
     pzHcFail2     BYTE "  *** the window can hold every attempt while the analysis below reads it as one transaction. ***", 0
     pzHcLeft      BYTE "  *** HIGH SPEED WAS LEFT DURING THE CAPTURED READ. The wire does not show the requested cell. ***", 0
 #endif

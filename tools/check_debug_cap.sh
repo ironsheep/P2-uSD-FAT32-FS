@@ -485,9 +485,12 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PATTERN_LBA" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P2" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P0" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P8 -D HS_CAPTURE_M2"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P8 -D HS_CAPTURE_M2" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D SD_DBG_HSPEED" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P0 -D HS_CAPTURE_P0 -D SD_DBG_HSPEED" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P0 -D SD_DBG_HSPEED" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P4 -D SD_DBG_HSPEED"
     # The wire-view probe: it has a no-write dry-run arm that the bench runs first, so a mute
     # dry run would end a visit before any measurement.
     check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN"
@@ -496,6 +499,11 @@ else
     # The read-only card-status probe: the bench runs it first on a card, so a mute build would
     # look like a dead board.
     check_file diagnostic-tests/SD_card_status_probe.spin2 ""
+    # The high-speed align sweep, in the clock arms a sheet runs: a mute build reads as a card that
+    # passes no offset.
+    check_file diagnostic-tests/SD_hs_align_sweep.spin2 \
+        "-D SD_TEST_CLK_320 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_320 -D SD_DBG_HSPEED -D REVERSE" \
+        "-D SD_TEST_CLK_300 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_340 -D SD_DBG_HSPEED"
     # The pad map and the high-speed integrity suite: each has a mutated known-answer arm the dry run
     # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
     check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"
