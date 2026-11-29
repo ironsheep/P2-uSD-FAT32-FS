@@ -484,7 +484,10 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D ARM_AT_INIT_CLOCKS" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PATTERN_LBA" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P2" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P0" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS -D HS_ENTRY_P8 -D HS_CAPTURE_M2"
     # The wire-view probe: it has a no-write dry-run arm that the bench runs first, so a mute
     # dry run would end a visit before any measurement.
     check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN"
