@@ -1317,10 +1317,9 @@ if [ "$IDENTITY" -eq 1 ]; then
             fi ;;
         mismatch|unmatched)
             line="IDENTITY: $ID_WHERE: $r_card -- $(printf '%s' "$r_result" | tr 'a-z' 'A-Z'): $r_why. It is placed on no entry: for the desk"
-            [ "$r_result" != unmatched ] || line="$line. If it is the Kingston 2 GB, take it out now: it is never seated (it heats)"
             id_end "$EX_DESK" "$line; high speed: $r_hs" ;;
         unidentified)
-            id_end "$EX_WEDGED" "IDENTITY: $ID_WHERE: no identity -- $r_why. If it is the Kingston 2 GB, take it out now: it is never seated (it heats). Otherwise power-cycle, seat the same card again, and run position $POSITION again; a second answer like this one leaves the position recorded unidentified" ;;
+            id_end "$EX_WEDGED" "IDENTITY: $ID_WHERE: no identity -- $r_why. Power-cycle, seat the same card again, and run position $POSITION again; a second answer like this one leaves the position recorded unidentified" ;;
         *)
             id_end $EX_INFRA "CHECKER-FAULT: identity-record gave result '$r_result'" ;;
     esac

@@ -2284,7 +2284,7 @@ queue SD_card_census "0 census_unknown.log"
 run --identity --position 3
 expect_eq "identity: a PSN the catalog does not hold exits 13" "$RC" 13
 expect_has "identity: it is reported unmatched and placed on no entry" "$OUTTXT" "\$1234_5678 -- UNMATCHED: PSN \$1234_5678 is not in the expectation table. It is placed on no entry"
-expect_has "identity: an unmatched card is told to come out if it is the never-seated Kingston" "$OUTTXT" "Kingston 2 GB"
+expect_lacks "identity: an unmatched card's line names no card the operator never seats" "$OUTTXT" "Kingston"
 expect_eq "identity: an unmatched card's seating is still the position's record" "$([ -d "$IDD/pos-03" ] && echo yes || echo no)" yes
 reset
 queue SD_card_census "0 census_decline.log"
@@ -2301,7 +2301,8 @@ reset
 queue SD_card_census "5 census_noinit.log"
 run --identity --position 5
 expect_eq "identity: a card that does not initialize exits 10" "$RC" 10
-expect_has "identity: the operator is told to power-cycle and seat it again" "$OUTTXT" "no identity -- the card did not initialize (CENSUS-NOINIT): no register was read. If it is the Kingston 2 GB, take it out now: it is never seated (it heats). Otherwise power-cycle, seat the same card again, and run position 5 again"
+expect_has "identity: the operator is told to power-cycle and seat it again" "$OUTTXT" "no identity -- the card did not initialize (CENSUS-NOINIT): no register was read. Power-cycle, seat the same card again, and run position 5 again"
+expect_lacks "identity: the no-identity line asks the operator to name no card" "$OUTTXT" "Kingston"
 expect_has "identity: the no-identity line is the last line" "$(printf '%s\n' "$OUTTXT" | tail -1)" "IDENTITY: position 5 (holder 1, slot 5): no identity"
 expect_has "identity: the summary records it unidentified" "$(grep '^| 5 |' "$IDD/SUMMARY.md")" "unidentified"
 # a retry that reads no identity never takes the place of a matched record of the same position
