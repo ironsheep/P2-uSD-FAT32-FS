@@ -81,6 +81,9 @@ append a disambiguator when the second one is found.
 ### cloudisk-microsd-2gb-class4
 - **Printed:** microSD 2GB Class 4 — "Cloudisk"
 - **Notes:** Confirmed counterfeit; silicon PNM `"asdfg"`; silicon twin of the Lerdisk 1 GB. Printed text extracted from a field that had mixed transcription with analysis, and has not been re-read under the microscope since.
+- **Two units, told apart by the mark** (Stephen, identity pass 2026-11-29): `$0001_9B39` is the unmarked unit ("#27 is
+  unmarked version - label correct"). The violet-marked unit is `$0000_1680` by elimination: it did not initialize
+  at its seating, so the card never named itself. That match is unconfirmed until it answers.
 
 ### gigastone-camera-plus-64gb
 - **Printed:** Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB
@@ -134,6 +137,9 @@ append a disambiguator when the second one is found.
 ### samsung-evo-select-128gb
 - **Printed:** Samsung EVO Select microSD XC I U3
 - **Notes:** ⚠ **Two readings of this label disagree and it has not been re-read to settle them.** This transcription (2026-08-19, synthesised from the card records) carries no capacity; the bench's live read on 2026-08-24 gave *"Samsung 128GB EVO Select microSD XC I U3"*, with the capacity present. Recorded rather than overwritten — a second reading is not automatically the better one, and the rule here is that `Printed` is a literal transcription. **Needs a microscope pass to settle.** Original note follows: printed text carries no capacity. Serial discrepancy open between the catalog row and the card record; any sweep run settles it.
+- **Two units, told apart by the mark** (Stephen, identity pass 2026-11-29): `$C030_5565` is violet-marked ("violet!
+  lbl"). `$4AC8_5F42` read "lbl good" with no mark named. The violet mark is this pair's only, not the daily violet
+  card `$0000_0F14`.
 
 ### samsung-pro-endurance-128gb
 - **Printed:** Samsung Pro Endurance microSD XC I U3 V30
