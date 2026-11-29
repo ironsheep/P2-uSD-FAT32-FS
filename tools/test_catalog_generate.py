@@ -2256,6 +2256,23 @@ class Generate(unittest.TestCase):
             else:
                 self.assertEqual(card["state"], "census", what)          # a bad cold log does not unmake a good census
 
+    def test_the_terminals_end_marker_line_ends_the_transcript_and_a_programs_copy_does_not(self):
+        # pnut-term-ts writes its own line for the marker and never the program's END_SESSION line (every bench census
+        # to 2026-11-29 has this shape and no bare END_SESSION)
+        cid = cid_with_psn(NEW_PSN)
+        terminal = '[2026-11-20T10:00:01.000] [SYSTEM] End marker "END_SESSION" detected - initiating shutdown\n'
+        for what, tail, used in (("the terminal's line", terminal, True),
+                                 ("a program's copy", cog(['[SYSTEM] End marker "END_SESSION" detected']), False)):
+            shutil.rmtree(os.path.join(self.catalog, NEW_PSN), ignore_errors=True)
+            logs = {"1": ("01-identify-cold.log", identify_text(NEW_PSN, cid=cid)),
+                    "4": ("04-census.log", new_card_census(end=False) + tail)}
+            card = self.census_state(logs=logs)
+            reasons = " ".join(card["excluded"].values())
+            if used:
+                self.assertEqual(card["state"], "census", (what, card["excluded"]))
+            else:
+                self.assertIn("END_SESSION", reasons, what)
+
     def test_a_failed_census_is_named_in_the_notes_and_not_dropped(self):
         card = self.census_state(logs={"4": ("04-census.log", cog(noinit_census()))})
         self.assertEqual(card["state"], "census failed: NOINIT")

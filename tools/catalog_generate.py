@@ -182,6 +182,7 @@ def never_format_floor(expect):
 # read_lines() gives and in the untranslated ones alike, so the two read the same line at the same index.
 _TS = re.compile(r"^\[\d{4}-\d\d-\d\dT[\d:.]+\]\s?", re.ASCII)
 _COG = re.compile(r"^\.?Cog[0-7]\s+", re.ASCII)
+_TERMINAL_END_MARKER = '[SYSTEM] End marker "END_SESSION" detected'
 
 
 # A byte that str.isspace() / re's \s treat as white space and ASCII does not: 0x1C-0x1F, 0x85 and 0xA0 once the
@@ -874,6 +875,11 @@ def parse_log(path):
             f["hang"] = line
         if line == "END_SESSION":
             f["end_session"] = True
+    # pnut-term-ts does not write the program's END_SESSION line to the log: it writes its own line saying it saw the
+    # marker. That line carries no Cog prefix, so a program printing the same text (which arrives as "CogN ...") is not
+    # taken for it.
+    if any(_TS.sub("", raw).startswith(_TERMINAL_END_MARKER) for raw in raw_lines(path)):
+        f["end_session"] = True
     f["hs_stage"] = hs_stage
     if untagged and (f.get("tool") == "card_census" or any(r.get("instr") == "census" for r in f["rows"])):
         f["cut_line"] = untagged[0]
