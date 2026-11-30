@@ -32,11 +32,15 @@ both the label and the silicon key precisely because neither implies the other.*
 
 ## Capability — measured, not claimed
 
-**High speed: **declines CMD6 cleanly** (`ERROR() == 0`) — a real capability difference, not a fault**
+**High speed: switches and verifies at 40 MHz under the v1.8.0 driver.** The August census reading below (`hs_ok`
+0/0) came from a driver that did not ask an SD_SPEC 1 card. The v1.8.0 driver asks any card of version 1.10 or
+later. This card offers High-Speed in its CMD6 check (`$8003`), switches, and passes the verify at 320 MHz
+(`tools/logs/catalog/_identity/pos-27/census.log`, `hs_ok=1 hs_err=0 hs_hz=40000000`). Its read band and its
+anomalies are in `DOCs/Analysis/HIGH-SPEED-TIMING-CHARACTERIZATION.md` §3.4.
 
 | Field | Value | Note |
 |---|---|---|
-| `hs_ok` / `hs_err` | 0 / 0 | |
+| `hs_ok` / `hs_err` | 0 / 0 | August census; superseded by the identity pass (above) |
 | CSD `PERM_WRITE_PROTECT` | 0 | CSD[13:13] |
 | CSD `TMP_WRITE_PROTECT` | 0 | CSD[12:12] |
 | `cardWarnings()` | `$04` | |

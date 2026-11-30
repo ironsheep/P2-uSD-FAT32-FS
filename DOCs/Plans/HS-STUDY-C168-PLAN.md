@@ -38,8 +38,9 @@ That document becomes the full High-Speed study across the catalog (§6 below). 
    `CMD6-SWITCH-BACK-CONFIRM-RULE-UNMEASURED`). This matters to production too: a hand-set clock leaves High-Speed
    through the same switch back.
 5. **Card 27's second passing island, one bit late, and its order dependence** (characterization §3.4).
-6. **Write busy of 4–5 ms against about 1 ms** (cards 5, 9 and 10 at High-Speed). Is it tied to High-Speed, or is it
-   the card programming?
+6. **Write busy of 4–5 ms against about 1 ms** (cards 5, 9 and 10 at High-Speed). The desk reading already points to
+   card programming: every card's busy is flat from 200 to 340 MHz and groups by family (characterization §5.1).
+   The default-speed comparison confirms it.
 7. **Card 17's read capture**, missing because the window closed before its data
    (`BUS-CAPTURE-READ-WINDOW-MISSES-A-SLOW-CARD`).
 8. **Card 34's band**, which has never been read.
