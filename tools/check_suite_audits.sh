@@ -34,6 +34,11 @@
 #                                              with --include-format), so a full-sweep sheet needs every roster suite
 #                                              CLEAN
 #
+# DEBUG-DATA RECORD. Before anything else, --sheet refuses (exit 1, the command to run named) a sheet whose suites have no
+# recorded pass of tools/check_debug_cap.sh for the current source scope, compiler and checker: one record per suite the
+# sheet names, or the --suites record when it names none (tools/lib_cap_record.sh). A green run of that script at a clean
+# source scope writes the record, and the flip to the bench reuses it instead of compiling every suite again.
+#
 # The survey block (charter section 7.5, the certification batches: one survey run of the next batch's
 # uncertified suites comes last in a bench visit, and its reds are evidence, never a verdict). A heading line
 # matching "^#+ .*SURVEY RUN" opens one; it runs to the next heading of the same or a higher level, or to the
@@ -492,12 +497,55 @@ prints_totals_undeclared() {
         END { exit !(totals && !declared) }' "$ROOT/$1"
 }
 
+# sheet_cap_record <sheet>: refuses (exit 1) a sheet whose suites have no recorded pass of the DEBUG-data gate for the
+# current source scope, compiler and checker (tools/lib_cap_record.sh). The suites are the ones the flip hook checks
+# (tools/baton_pre_flip_hook.sh): every SD_RT_*_tests.spin2 name in the sheet, or all of them when it names none.
+# A record is written by a green tools/check_debug_cap.sh run at a clean source scope, which is what a flip then reuses.
+sheet_cap_record() {
+    local sheet="$1" suites suite sha dirty missing=""
+    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; exit 2; }
+    . "$ROOT/tools/lib_cap_record.sh" || { echo "check_suite_audits: cannot source lib_cap_record.sh" >&2; exit 2; }
+    scope_load "$ROOT" || exit 2
+    CAP_ROOT="$ROOT"
+    dirty=$(cap_scope_dirty "${SOURCE_SCOPE[@]}")
+    if [ -n "$dirty" ]; then
+        echo "check_suite_audits: the source scope (${SOURCE_SCOPE_JOINED}) is not clean, so no DEBUG-data gate record holds for it:" >&2
+        printf '%s\n' "$dirty" >&2
+        exit 1
+    fi
+    sha=$(cap_scope_sha "${SOURCE_SCOPE[@]}")
+    if [ -z "$sha" ]; then
+        echo "check_suite_audits: git gave no commit for the source scope" >&2; exit 2
+    fi
+    cap_key "$ROOT/tools" "$sha"
+    if [ -z "$CAP_COMPILER" ]; then
+        echo "check_suite_audits: the compiler version is unreadable (pnut-ts --version), so no DEBUG-data gate record can match" >&2
+        exit 1
+    fi
+    suites=$(grep -o 'SD_RT_[a-z0-9_]*_tests\.spin2' "$sheet" | sort -u || true)
+    if [ -z "$suites" ]; then
+        cap_record_matches "$ROOT/tools" ALL-SUITES || missing="$missing
+  tools/check_debug_cap.sh --suites"
+    else
+        for suite in $suites; do
+            cap_record_matches "$ROOT/tools" "$suite" || missing="$missing
+  tools/check_debug_cap.sh src/regression-tests/$suite"
+        done
+    fi
+    if [ -n "$missing" ]; then
+        echo "check_suite_audits: the sheet has no recorded DEBUG-data gate pass for the current source scope ($sha), compiler (${CAP_COMPILER}) and checker; run, then seal again:" >&2
+        printf '%s\n' "$missing" | grep . >&2
+        exit 1
+    fi
+}
+
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed undeclared
     local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
+    sheet_cap_record "$sheet"
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
     # A line ending in a backslash is joined to the next one (the shell reads them as one command line), except that a

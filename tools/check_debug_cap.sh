@@ -126,6 +126,35 @@ SUITE_WARN_MARGIN=300
 # needs it inherits it instead of re-deriving it -- which is exactly what two of them
 # failed to do. The post-mortem above is kept: it is why the shared file exists.
 . "$TOOLS_DIR/lib_timeout.sh" || { echo "FATAL: cannot source lib_timeout.sh -- refusing rather than scoring every target as failed" >&2; exit 2; }
+# *** A PASS OF THE --suites RUN, OR OF ONE SUITE, IS RECORDED. ***
+# The flip to the bench reuses the record instead of repeating a sweep that takes many minutes
+# (baton_pre_flip_hook.sh), and a run sheet is not sealed without one (check_suite_audits.sh --sheet).
+# lib_cap_record.sh holds the record's name and key, so all three agree on them. A record is written
+# only at a clean source scope (nothing uncommitted or staged in it, before the run and after), since
+# the commit that last changed the scope is the key and must fix every byte compiled; a pass at a
+# dirty scope says so and records nothing.
+. "$TOOLS_DIR/lib_cap_record.sh" || { echo "FATAL: cannot source lib_cap_record.sh" >&2; exit 2; }
+. "$TOOLS_DIR/lib_scope.sh" || { echo "FATAL: cannot source lib_scope.sh" >&2; exit 2; }
+REC_NAME=""; REC_WHY=""
+record_prepare() {                 # record_prepare <record name>: fix the key now, before any compile
+    REC_NAME="$1"
+    scope_load "$(pwd)" || { REC_WHY="the source scope could not be read"; REC_NAME=""; return; }
+    if [ -n "$(cap_scope_dirty "${SOURCE_SCOPE[@]}")" ]; then
+        REC_WHY="the source scope (${SOURCE_SCOPE_JOINED}) is not clean"; REC_NAME=""; return
+    fi
+    REC_SHA=$(cap_scope_sha "${SOURCE_SCOPE[@]}")
+    if [ -z "$REC_SHA" ]; then REC_WHY="git gave no commit for the source scope"; REC_NAME=""; return; fi
+    cap_key "$TOOLS_DIR" "$REC_SHA"
+    if [ -z "$CAP_COMPILER" ]; then REC_WHY="the compiler version is unreadable"; REC_NAME=""; fi
+}
+record_commit() {                  # record_commit: after a pass, write the record if the scope held still
+    [ -n "$REC_NAME" ] || { [ -z "$REC_WHY" ] || echo "Pass not recorded: $REC_WHY."; return; }
+    if [ -n "$(cap_scope_dirty "${SOURCE_SCOPE[@]}")" ] || [ "$(cap_scope_sha "${SOURCE_SCOPE[@]}")" != "$REC_SHA" ]; then
+        echo "Pass not recorded: the source scope changed during the run."; return
+    fi
+    cap_record_write "$TOOLS_DIR" "$REC_NAME"
+    echo "Pass recorded for $REC_NAME: $CAP_KEY"
+}
 WARN_MARGIN=1500          # THIN band widened: the ceiling itself is uncertain to ~2_000
 # ⛔ THERE ARE TWO CEILINGS AND THIS SCRIPT USED TO SEE ONLY ONE.
 # Besides the byte budget, pnut-ts enforces a hard RECORD count -- measured:
@@ -287,6 +316,7 @@ if [ "${1:-}" = "--all" ]; then
 elif [ "${1:-}" = "--suites" ]; then
     # Each suite twice: the default build, held to SUITE_CAP, and the build with every debug
     # channel on, held to the 12_000 gate.
+    record_prepare ALL-SUITES
     for f in src/regression-tests/SD_RT_*_tests.spin2; do
         [ -f "$f" ] || continue
         check_file "$f" "" "-D VERBOSE_DIAG"
@@ -443,6 +473,10 @@ elif [ $# -ge 1 ]; then
         echo "check_debug_cap.sh: $f is not a file from the repo root; give a repo-relative path (e.g. diagnostic-tests/x.spin2)" >&2
         exit 2
     fi
+    # One suite with no arm named is the whole check of that suite; a named arm is a part of it and records nothing.
+    if [ $# -eq 0 ]; then
+        case "$f" in src/regression-tests/SD_RT_*_tests.spin2) record_prepare "$(basename "$f")";; esac
+    fi
     check_file "$f" "$@"
 else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry
@@ -595,4 +629,5 @@ if [ "$fail" -ne 0 ]; then
 fi
 [ "$thin" -ne 0 ] && echo "RESULT: PASS, with thin margins noted above."
 [ "$thin" -eq 0 ] && echo "RESULT: PASS -- every arm has headroom."
+record_commit
 exit 0
