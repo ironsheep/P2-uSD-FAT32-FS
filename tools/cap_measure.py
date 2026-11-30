@@ -68,6 +68,13 @@ Run:  python3 tools/cap_measure.py capture.cap
       python3 tools/cap_measure.py --preregistration        # the table alone
       python3 tools/cap_measure.py --compare A.cap B.cap [--reference v2]
                                                             # baseline vs comparison
+      python3 tools/cap_measure.py capture.cap --eye --expect isp:LBA:SALT
+      python3 tools/cap_measure.py capture.cap --eye --expect ispc:LBA:SALT [--eye-bits]
+      python3 tools/cap_measure.py capture.cap --eye --expect aa55 [--eye-range LO HI]
+      python3 tools/cap_measure.py capture.cap --reply-setup [--reply-edge-offset N]
+                                                            # the eye over a known block, and
+                                                            # the reply-path setup; each is
+                                                            # printed INSTEAD of the 26 rows
 """
 
 import argparse
@@ -1636,7 +1643,8 @@ def compare_results(results_a, results_b, drop_band_applies=False):
 
 
 def report_compare(cap_a, cap_b, header_ok, mismatches, informational, rows,
-                   stream=sys.stdout):
+                   stream=None):
+    stream = stream or sys.stdout
     print("comparison -- baseline vs comparison", file=stream)
     print("  baseline:   %s" % cap_a.path, file=stream)
     print("  comparison: %s" % cap_b.path, file=stream)
@@ -1692,7 +1700,8 @@ def report_compare(cap_a, cap_b, header_ok, mismatches, informational, rows,
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-def print_preregistration(stream=sys.stdout):
+def print_preregistration(stream=None):
+    stream = stream or sys.stdout
     print("THE PRE-REGISTRATION -- stated before any capture is opened\n",
           file=stream)
     for row in PREREGISTRATION:
@@ -1753,7 +1762,8 @@ def capture_inventory(ctx):
     return lines
 
 
-def report(results, ctx, relations, stream=sys.stdout, verbose=False):
+def report(results, ctx, relations, stream=None, verbose=False):
+    stream = stream or sys.stdout
     cap = ctx.capture
     print("measurements over %s" % cap.path, file=stream)
     print("  sysclk %s, hp %s, arm %s" % (cap.sysclk or "?", cap.hp or "?",
@@ -1796,6 +1806,435 @@ def report(results, ctx, relations, stream=sys.stdout, verbose=False):
           file=stream)
 
 
+# ---------------------------------------------------------------------------
+# The eye over a block whose bytes are known, and the reply-path setup figure
+#
+# Neither belongs to the 26-row pre-registration above and neither is judged
+# against an expectation: they are first readings, printed only when asked for
+# (--eye, --reply-setup), so every existing invocation prints what it always did.
+#
+# WHAT IS ASSUMED, AND CANNOT BE CONFIRMED FROM THE CODE OR THE CAPTURE
+#   1. A host sample "d sysclks after the SCK edge" reads samples[rise + d] of the
+#      capture, where `rise` is the capture's first SCK-high sample. That holds only
+#      if the capture's own input path delays SCK and MISO equally. Any common
+#      delay between the two cancels; a difference between them does not.
+#   2. d is in CAPTURE sysclks after the captured SCK rise. Its relation to the
+#      driver's streamer delay (hp + offset, a WAITX before XINIT) is not built
+#      in: the driver's delay is counted from the SCK start inside the cog, and the
+#      pad round trip between that instant and the captured edge is a constant this
+#      tool cannot derive. Calibrate it by running a capture taken at a known driver
+#      delay: the driver delay minus a d inside the passing band is that constant.
+#   3. A sample is correct when the captured level at that sample equals the expected
+#      bit. The real flop's setup and hold are not modelled; a margin of 0 means the
+#      sample sits in the boundary slot beside a transition, not that it is safe.
+# ---------------------------------------------------------------------------
+MASK32 = 0xFFFFFFFF
+LATE_EARLY_FRACTION = 0.98        # the TX sweep's 500-of-510 bytes, as a fraction
+
+
+def isp_pattern_sector(lba, salt):
+    """The 512 bytes isp_sector_pattern.fill() writes for `lba` under `salt`.
+
+    A port, line for line: seed ((lba * $9E3779B1) ^ salt) | 1; each of the 128 longs is
+    one step of a 32-bit xorshift (<<13, >>17 logical, <<5); the longs are stored
+    little-endian; then long 0 is overwritten with the LBA and long 1 with its bitwise
+    complement.
+    """
+    lba &= MASK32
+    state = (((lba * 0x9E3779B1) & MASK32) ^ (salt & MASK32)) | 1
+    longs = []
+    for _ in range(SECTOR_SIZE // 4):
+        state ^= (state << 13) & MASK32
+        state ^= state >> 17
+        state ^= (state << 5) & MASK32
+        longs.append(state)
+    longs[0] = lba
+    longs[1] = (~lba) & MASK32
+    return b"".join(value.to_bytes(4, "little") for value in longs)
+
+
+def _int_arg(text):
+    text = text.strip()
+    if text.startswith("$"):
+        return int(text[1:].replace("_", ""), 16)
+    return int(text.replace("_", ""), 0)
+
+
+def expected_block(spec):
+    """The 512 expected bytes named by --expect: isp:LBA:SALT, ispc:LBA:SALT, aa55, or seq.
+
+    ispc is the isp pattern with every bit inverted, as isp_sector_pattern.fillComplement()
+    makes it: fill(), then each of the 128 longs replaced by its bitwise NOT. Inverting every
+    byte is the same thing, since the NOT is per bit and the long's byte order is irrelevant to it.
+
+    The salt is REQUIRED for isp and ispc. The program draws it per run, so a default here
+    would be a value built in without any capture or code saying so.
+    """
+    if spec == "aa55":
+        return bytes(0xAA if i % 2 == 0 else 0x55 for i in range(SECTOR_SIZE))
+    if spec == "seq":
+        return bytes(i & 0xFF for i in range(SECTOR_SIZE))
+    if spec.startswith("isp:"):
+        parts = spec.split(":")
+        if len(parts) != 3:
+            raise ValueError("--expect isp needs both an LBA and a salt: isp:LBA:SALT")
+        return isp_pattern_sector(_int_arg(parts[1]), _int_arg(parts[2]))
+    if spec.startswith("ispc:"):
+        parts = spec.split(":")
+        if len(parts) != 3:
+            raise ValueError("--expect ispc needs both an LBA and a salt: ispc:LBA:SALT")
+        return bytes(b ^ 0xFF for b in isp_pattern_sector(_int_arg(parts[1]), _int_arg(parts[2])))
+    raise ValueError("--expect %r is not one of isp:LBA:SALT, ispc:LBA:SALT, aa55, seq" % spec)
+
+
+def _bits_msb_first(data):
+    return [(byte >> shift) & 1 for byte in data for shift in range(7, -1, -1)]
+
+
+def _miso_transition_index(ctx):
+    """Every MISO transition in the capture, as the index of the first sample at the new level."""
+    rises, falls = cap_decode.signal_edges(ctx.samples, ctx.chan.miso)
+    return sorted(rises + falls)
+
+
+def _classify_shift(sampled, expected):
+    """CORRECT / SHIFTED-LATE / SHIFTED-EARLY / OTHER, the TX sweep's four verdicts, per bit.
+
+    LATE: the bit read at position i is the expected bit i-1 (the block arrives a bit late
+    relative to where the host samples), exactly the sense of SD_tx_phase_shmoo's classifier.
+    A pattern with a two-bit period reads the same shifted either way, and is named as such.
+    """
+    n = len(expected)
+    if sampled == expected:
+        return "CORRECT"
+    inner = n - 2
+    late = sum(1 for i in range(1, n - 1) if sampled[i] == expected[i - 1])
+    early = sum(1 for i in range(1, n - 1) if sampled[i] == expected[i + 1])
+    is_late = late >= LATE_EARLY_FRACTION * inner
+    is_early = early >= LATE_EARLY_FRACTION * inner
+    if is_late and is_early:
+        return "SHIFTED (late or early: the pattern repeats every two bits)"
+    if is_late:
+        return "SHIFTED-LATE"
+    if is_early:
+        return "SHIFTED-EARLY"
+    return "OTHER"
+
+
+def eye_analysis(ctx, expected, d_lo=None, d_hi=None, bits=False):
+    """Would each of the block's bits sample correctly at each candidate delay?
+
+    For a delay d, bit i is sampled at samples[rise_i + d], rise_i being the SCK rise of the
+    block's bit i. The sample is correct when that level equals the expected bit.
+
+    For a passing d every bit also has a margin, in the sense of the characterization's
+    section 8: how many one-sysclk moves of d toward the nearer transition still read the
+    right level. With t_prev the last MISO transition at or before the sample and t_next the
+    first one after it (each the index of the first sample at the new level):
+        to_prev = s - t_prev          (0: the sample is the first slot of this level)
+        to_next = t_next - s          (1: the sample is the last slot of this level)
+        margin  = min(to_prev, to_next - 1)
+    The worst-bit margin at d is the minimum of that over all 4096 bits.
+
+    With bits=True the result also holds "bits", one entry per data bit at the best d (empty
+    when no delay passes): its index, expected value, to_prev and to_next as defined above
+    (None when no transition lies on that side) and its own margin.
+
+    Returns a dict, or {"error": reason}.
+    """
+    txn = ctx.read
+    if txn is None or txn.phase("payload") is None:
+        return {"error": "no read transaction with a framed 512-byte payload in this capture"}
+    payload = txn.phase("payload")
+    items = txn.bytes[payload.first:payload.last + 1]
+    rises = [r for item in items for r in item.rises]
+    if len(rises) != SECTOR_SIZE * 8 or len(expected) != SECTOR_SIZE:
+        return {"error": "the payload has %d clocks and the expected block %d bytes; the eye "
+                         "needs 4096 clocks and 512 bytes" % (len(rises), len(expected))}
+    exp_bits = _bits_msb_first(expected)
+    samples = ctx.samples
+    miso = ctx.chan.miso
+    hp = ctx.hp
+    trans = _miso_transition_index(ctx)
+
+    support_lo = -min(rises)
+    support_hi = len(samples) - 1 - max(rises)
+    if d_lo is None:
+        d_lo = -hp
+    if d_hi is None:
+        d_hi = 3 * hp - 1
+    d_lo, d_hi = max(d_lo, support_lo), min(d_hi, support_hi)
+    if d_lo > d_hi:
+        return {"error": "the requested delay range lies outside what the capture supports "
+                         "(%d..%d)" % (support_lo, support_hi)}
+
+    rows = []
+    for d in range(d_lo, d_hi + 1):
+        sampled = [(samples[r + d] >> miso) & 1 for r in rises]
+        bad = sum(1 for a, b in zip(sampled, exp_bits) if a != b)
+        row = {"d": d, "ok": bad == 0, "bad_bits": bad}
+        if bad == 0:
+            min_prev = min_next = None
+            margin = None
+            for r in rises:
+                s = r + d
+                pos = bisect.bisect_right(trans, s)
+                if pos > 0:
+                    to_prev = s - trans[pos - 1]
+                    min_prev = to_prev if min_prev is None else min(min_prev, to_prev)
+                    margin = to_prev if margin is None else min(margin, to_prev)
+                if pos < len(trans):
+                    to_next = trans[pos] - s
+                    min_next = to_next if min_next is None else min(min_next, to_next)
+                    margin = to_next - 1 if margin is None else min(margin, to_next - 1)
+            row.update({"min_to_prev": min_prev, "min_to_next": min_next, "margin": margin})
+        else:
+            row["verdict"] = _classify_shift(sampled, exp_bits)
+        rows.append(row)
+
+    bands = []
+    for row in rows:
+        if row["ok"]:
+            if bands and bands[-1][1] == row["d"] - 1:
+                bands[-1][1] = row["d"]
+            else:
+                bands.append([row["d"], row["d"]])
+    result = {"error": None, "d_lo": d_lo, "d_hi": d_hi, "support": [support_lo, support_hi],
+              "rows": rows, "bands": bands,
+              "payload_matches_expected": txn.payload == expected, "spread": None}
+    if bits:
+        result["bits"] = []
+    passing = [row for row in rows if row["ok"]]
+    if not passing:
+        return result
+    # The lowest d on the plateau of the largest worst-bit margin.
+    best_margin = max((row["margin"] for row in passing if row["margin"] is not None),
+                      default=None)
+    best = next(row for row in passing if row["margin"] == best_margin)
+    result["best"] = best
+
+    # The bit-to-bit spread of the transitions that carry the data. Which transition belongs
+    # to which bit is decided at the best d: with every bit sampling right there, exactly one
+    # transition must lie between the sample of bit i-1 and the sample of bit i wherever the
+    # expected bits differ, and none where they agree. Intervals that break that (a glitch,
+    # or a missing edge) are counted, not folded in.
+    d = best["d"]
+    if bits:
+        for i, r in enumerate(rises):
+            s = r + d
+            pos = bisect.bisect_right(trans, s)
+            to_prev = s - trans[pos - 1] if pos > 0 else None
+            to_next = trans[pos] - s if pos < len(trans) else None
+            parts = ([to_prev] if to_prev is not None else []) + \
+                    ([to_next - 1] if to_next is not None else [])
+            result["bits"].append({"bit": i, "expected": exp_bits[i], "d": d,
+                                   "to_prev": to_prev, "to_next": to_next,
+                                   "margin": min(parts) if parts else None})
+    taus, odd = [], 0
+    for i in range(1, len(rises)):
+        if exp_bits[i] == exp_bits[i - 1]:
+            continue
+        lo = bisect.bisect_right(trans, rises[i - 1] + d)
+        hi = bisect.bisect_right(trans, rises[i] + d)
+        if hi - lo == 1:
+            taus.append(trans[lo] - rises[i])
+        else:
+            odd += 1
+    stats = Stats(taus)
+    result["spread"] = {"attributed_at_d": d, "transitions": stats.n,
+                        "unattributable": odd, "stats": stats.as_dict()}
+    return result
+
+
+def report_eye(result, ctx, expected_label, stream=None):
+    stream = stream or sys.stdout
+    cap = ctx.capture
+    print("eye over %s" % cap.path, file=stream)
+    print("  sysclk %s, hp %s, arm %s" % (cap.sysclk or "?", cap.hp or "?",
+                                          ctx.arm or "(none stated)"), file=stream)
+    print("  expected bytes: %s" % expected_label, file=stream)
+    if result.get("error"):
+        print("  REFUSED: %s" % result["error"], file=stream)
+        return
+    ns1 = cap.ns(1)
+    print("  sample for bit i at delay d = samples[SCK rise of bit i + d]; d in capture sysclks "
+          "after the captured rise%s" % ("" if ns1 is None else " (1 sysclk = %.3f ns)" % ns1),
+          file=stream)
+    print("  scan d = %d..%d (the capture supports %d..%d); 4096 bits per d"
+          % (result["d_lo"], result["d_hi"], result["support"][0], result["support"][1]),
+          file=stream)
+    print("  the block as the decoder read it matches the expected bytes: %s"
+          % ("yes" if result["payload_matches_expected"] else "NO"), file=stream)
+    print("", file=stream)
+    print("  %4s  %-6s %-13s %-13s %-13s %s" % ("d", "result", "worst margin",
+                                                 "min to prev", "min to next", "failing bits"),
+          file=stream)
+    for row in result["rows"]:
+        if row["ok"]:
+            print("  %4d  %-6s %-13s %-13s %-13s" % (
+                row["d"], "PASS", row["margin"], row["min_to_prev"], row["min_to_next"]),
+                file=stream)
+        else:
+            print("  %4d  %-6s %-13s %-13s %-13s %d  %s" % (
+                row["d"], "fail", "--", "--", "--", row["bad_bits"], row["verdict"]),
+                file=stream)
+    print("", file=stream)
+    if not result["bands"]:
+        print("  NO PASSING DELAY in d = %d..%d" % (result["d_lo"], result["d_hi"]), file=stream)
+        return
+    for lo, hi in result["bands"]:
+        width = hi - lo + 1
+        clip = []
+        if lo == result["d_lo"]:
+            clip.append("low edge clipped by the scan range")
+        if hi == result["d_hi"]:
+            clip.append("high edge clipped by the scan range")
+        ns = cap.ns(width)
+        print("  passing band: d = %d..%d, %d sysclks wide%s%s" % (
+            lo, hi, width, "" if ns is None else " (%.2f ns)" % ns,
+            "" if not clip else "  [" + "; ".join(clip) + "]"), file=stream)
+    best = result["best"]
+    print("  best d = %d, worst-bit margin there = %s sysclk(s)%s" % (
+        best["d"], best["margin"],
+        "" if ns1 is None or best["margin"] is None
+        else " (%.3f ns)" % cap.ns(best["margin"])), file=stream)
+    spread = result["spread"]
+    stats = spread["stats"]
+    print("  transition times, bit to bit (transition minus the SCK rise of the bit it "
+          "carries, attributed at d = %d):" % spread["attributed_at_d"], file=stream)
+    if not stats["n"]:
+        print("    no data-carrying transition could be attributed", file=stream)
+    else:
+        ns_note = lambda v: "" if ns1 is None else " (%.3f ns)" % cap.ns(v)
+        print("    over %d transitions: min %d, max %d, spread %d sysclk(s)%s"
+              % (stats["n"], stats["min"], stats["max"], stats["spread"],
+                 ns_note(stats["spread"])), file=stream)
+        if spread["unattributable"]:
+            print("    %d expected-change interval(s) did not hold exactly one transition "
+                  "and are left out" % spread["unattributable"], file=stream)
+    if "bits" in result:
+        print("", file=stream)
+        print("  per-bit figures at d = %d: bit, expected value, sysclks from the sample back to "
+              "the previous MISO transition and forward to the next (-- when none)"
+              % best["d"], file=stream)
+        print("  %4s  %-8s %-8s %-8s %s" % ("bit", "expected", "to prev", "to next", "margin"),
+              file=stream)
+        for b in result["bits"]:
+            print("  %4d  %-8d %-8s %-8s %s" % (
+                b["bit"], b["expected"],
+                "--" if b["to_prev"] is None else b["to_prev"],
+                "--" if b["to_next"] is None else b["to_next"],
+                "--" if b["margin"] is None else b["margin"]), file=stream)
+
+
+def reply_setup(ctx, offset=0):
+    """Setup time of every card-driven byte the smart-pin primitives read.
+
+    Those bytes are sampled by a P_SYNC_RX smart pin whose B input is the SCK pin, not
+    inverted, with X[5] = 1: src/micro_sd_fat32_fs.spin2:18814 (the mode word), :19146,
+    :19286, :19404 and :19496 (the X value each primitive loads before every receive). SCK
+    idles low, so the sampling edge is its RISING edge, and X[5] = 1 means "A sampled
+    coincident with the B edge being registered". There is no delay knob.
+
+    For each clock in such a byte whose sampled level differs from the previous clock's,
+    setup = (rise + offset) - (the last MISO transition at or before it). `offset` stands
+    for the unknown number of sysclks between the captured rise and the instant the smart
+    pin registers it, and is 0 unless the caller says otherwise: the code does not fix it.
+    The hold figure is the time from the sampling instant to the next MISO transition.
+
+    Each row names its "driver", the decoder's direction for the phase: a write's data CRC is
+    sent by the host, so it is not a card reply and the reports leave it out of every minimum.
+    """
+    out = []
+    trans = _miso_transition_index(ctx)
+    samples, miso = ctx.samples, ctx.chan.miso
+    for kind, txn in (("read", ctx.read), ("write", ctx.write)):
+        if txn is None:
+            continue
+        labels = {}
+        drivers = {}
+        command, response = txn.phase("command"), txn.phase("response")
+        if command is not None and response is not None:
+            for index in range(command.last + 1, response.first):
+                labels[index] = "ncr-wait"
+        for name in ("response", "token-poll", "data-token", "data-error-token", "data-crc",
+                     "data-response", "busy", "trailing"):
+            phase = txn.phase(name)
+            if phase is not None:
+                for index in range(phase.first, phase.last + 1):
+                    labels[index] = name
+                    drivers[index] = phase.direction
+        all_rises = sorted(r for item in txn.bytes for r in item.rises)
+        for index in sorted(labels):
+            item = txn.bytes[index]
+            changing = []
+            for k, rise in enumerate(item.rises):
+                pos = bisect.bisect_left(all_rises, rise)
+                if pos == 0:
+                    continue
+                s, prior = rise + offset, all_rises[pos - 1] + offset
+                if not (0 <= prior and s < len(samples)):
+                    continue
+                if ((samples[s] >> miso) & 1) == ((samples[prior] >> miso) & 1):
+                    continue
+                at = bisect.bisect_right(trans, s)
+                if at == 0:
+                    continue
+                hold = trans[at] - s if at < len(trans) else None
+                changing.append({"bit": k, "setup": s - trans[at - 1], "hold": hold})
+            out.append({"txn": kind, "byte": index, "phase": labels[index],
+                        "driver": drivers.get(index, "card"),
+                        "value": item.miso, "changing_bits": changing,
+                        "min_setup": min((c["setup"] for c in changing), default=None)})
+    return out
+
+
+def report_reply_setup(rows, ctx, offset, stream=None):
+    stream = stream or sys.stdout
+    cap = ctx.capture
+    ns1 = cap.ns(1)
+    print("reply-path setup over %s" % cap.path, file=stream)
+    print("  sampling point, from the code: a P_SYNC_RX smart pin, B input = the SCK pin, not "
+          "inverted (micro_sd_fat32_fs.spin2:18814), X[5] = 1 loaded before every byte "
+          "(:19146, :19286, :19404, :19496) -> sampled coincident with the RISING edge of SCK; "
+          "no delay knob. transfer() at :24280 is the bit-bang fallback for other widths and is "
+          "not on this path.", file=stream)
+    print("  setup = (captured SCK rise %+d) - last MISO transition before it; the %+d is the "
+          "assumed registration offset and is not fixed by the code" % (offset, offset),
+          file=stream)
+    print("", file=stream)
+    print("  %-5s %4s  %-16s %-5s %-9s %s" % ("txn", "byte", "phase", "value", "min setup",
+                                              "changing bits: bit=setup/hold"), file=stream)
+    for row in rows:
+        bits = " ".join("%d=%d/%s" % (c["bit"], c["setup"],
+                                       "-" if c["hold"] is None else c["hold"])
+                        for c in row["changing_bits"])
+        print("  %-5s %4d  %-16s $%02X   %-9s %s" % (
+            row["txn"], row["byte"],
+            row["phase"] + (" (host)" if row["driver"] == "host" else ""), row["value"],
+            "--" if row["min_setup"] is None else row["min_setup"],
+            bits or "(no changing bit)"), file=stream)
+    if any(row["driver"] == "host" for row in rows):
+        print("  (host): the host drives these bytes; they are not card replies and are left out "
+              "of every minimum below", file=stream)
+    print("", file=stream)
+    seen = [row for row in rows if row["min_setup"] is not None and row["driver"] != "host"]
+    if not seen:
+        print("  no card-driven byte in this capture carried a changing bit", file=stream)
+        return
+    by_phase = {}
+    for row in seen:
+        by_phase[row["phase"]] = min(by_phase.get(row["phase"], row["min_setup"]),
+                                     row["min_setup"])
+    for name in sorted(by_phase):
+        print("  minimum setup, %-16s %d sysclk(s)" % (name, by_phase[name]), file=stream)
+    low = min(seen, key=lambda row: row["min_setup"])
+    ns = cap.ns(low["min_setup"])
+    print("  MINIMUM SETUP overall: %d sysclk(s)%s, on byte %d (%s, $%02X)"
+          % (low["min_setup"], "" if ns is None else " = %.3f ns" % ns, low["byte"],
+             low["phase"], low["value"]), file=stream)
+
+
 def _load_reference(name):
     """*** THE FIXTURE IS KNOWN BY CONSTRUCTION, SO NAMING IT BEATS SUPPLYING A FILE. ***
 
@@ -1831,6 +2270,29 @@ def main(argv=None):
     parser.add_argument("--reference", help="the 512-byte block the transfer "
                                             "should have carried, for the "
                                             "payload limb of R9 and W5")
+    parser.add_argument("--expect", metavar="SPEC",
+                        help="rebuild the expected 512 bytes instead of reading a file: "
+                             "isp:LBA:SALT (isp_sector_pattern.fill, decimal, 0x.. or $..), "
+                             "ispc:LBA:SALT (the same with every bit inverted, "
+                             "isp_sector_pattern.fillComplement), "
+                             "aa55 (even byte $AA), or seq (byte i = i & $FF). Used as the "
+                             "reference; not with --reference")
+    parser.add_argument("--eye", action="store_true",
+                        help="print the offline eye of the CMD17 data block against the "
+                             "expected bytes (--reference or --expect) INSTEAD of the 26 rows")
+    parser.add_argument("--eye-range", nargs=2, type=int, metavar=("LO", "HI"),
+                        help="scan delays LO..HI sysclks after the captured SCK rise "
+                             "(default -hp .. 3*hp-1, clipped to what the capture supports)")
+    parser.add_argument("--reply-setup", action="store_true",
+                        help="print the setup time of the smart-pin-read reply bytes "
+                             "(R1, tokens, data response, busy) INSTEAD of the 26 rows")
+    parser.add_argument("--eye-bits", action="store_true",
+                        help="with --eye: also print, at the best delay, one line per data bit "
+                             "(index, expected value, sysclks to the previous and next MISO "
+                             "transition); --json carries the same list as eye.bits")
+    parser.add_argument("--reply-edge-offset", type=int, default=None, metavar="N",
+                        help="with --reply-setup: sysclks from the captured SCK rise to the "
+                             "instant the smart pin samples (default 0; the code does not fix it)")
     parser.add_argument("--preregistration", action="store_true",
                         help="print the pre-registration table and exit")
     parser.add_argument("--json", action="store_true")
@@ -1838,15 +2300,38 @@ def main(argv=None):
                         help="print every detail field")
     args = parser.parse_args(argv)
 
+    # An option that does nothing in the mode asked for is an error, never silently dropped.
+    if args.eye_range is not None and not args.eye:
+        parser.error("--eye-range only applies to --eye")
+    if args.eye_bits and not args.eye:
+        parser.error("--eye-bits only applies to --eye")
+    if args.reply_edge_offset is not None and not args.reply_setup:
+        parser.error("--reply-edge-offset only applies to --reply-setup")
+    if args.compare and (args.eye or args.reply_setup):
+        parser.error("--compare runs the 26 rows over two captures; it does not combine with "
+                     "--eye or --reply-setup")
+    reply_offset = args.reply_edge_offset or 0
+
     if args.preregistration:
         print_preregistration()
         return 0
+
+    if args.expect and args.reference:
+        parser.error("--expect and --reference both name the expected block; give one")
+    if args.expect:
+        try:
+            args.reference_bytes = expected_block(args.expect)
+        except ValueError as exc:
+            print("  REFUSED: %s" % exc, file=sys.stderr)
+            return 2
+    else:
+        args.reference_bytes = None
 
     if args.compare:
         if args.capture:
             parser.error("--compare takes its own two captures; do not also "
                          "pass a positional capture")
-        reference = None
+        reference = args.reference_bytes
         if args.reference:
             reference = _load_reference(args.reference)
             if len(reference) != SECTOR_SIZE:
@@ -1893,7 +2378,7 @@ def main(argv=None):
         parser.error("a capture is required unless --preregistration or "
                      "--compare is given")
 
-    reference = None
+    reference = args.reference_bytes
     if args.reference:
         reference = _load_reference(args.reference)
         if len(reference) != SECTOR_SIZE:
@@ -1906,6 +2391,35 @@ def main(argv=None):
     except cap_decode.DecodeError as exc:
         print("  REFUSED: %s" % exc, file=sys.stderr)
         return 2
+
+    if args.eye or args.reply_setup:
+        ctx = Context(decoded, reference)
+        code = 0
+        payload = {"capture": args.capture}
+        if args.eye:
+            if reference is None:
+                print("  REFUSED: --eye needs the expected bytes: --reference or --expect",
+                      file=sys.stderr)
+                return 2
+            lo, hi = args.eye_range if args.eye_range else (None, None)
+            eye = eye_analysis(ctx, reference, lo, hi, bits=args.eye_bits)
+            payload["eye"] = eye
+            if not args.json:
+                report_eye(eye, ctx, args.expect or args.reference)
+            if eye.get("error"):
+                code = 2
+            elif not eye["bands"]:
+                code = 1
+        if args.reply_setup:
+            rows = reply_setup(ctx, reply_offset)
+            payload["reply_setup"] = rows
+            if not args.json:
+                if args.eye:
+                    print("")
+                report_reply_setup(rows, ctx, reply_offset)
+        if args.json:
+            print(json.dumps(payload, indent=2, default=str))
+        return code
 
     results, ctx = measure(decoded, reference)
     relations = check_relations(results)

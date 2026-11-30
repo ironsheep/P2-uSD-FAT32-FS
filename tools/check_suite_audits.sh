@@ -44,6 +44,15 @@
 #   - a suite named both in a survey block and outside one is judged as a certification suite (it must be CLEAN)
 #   - the framework and apparatus files are judged exactly as without a survey block (a survey block's suites
 #     bring in neither their framework nor their objects)
+# UNDECLARED PROGRAMS. A sheet is refused (exit 1, each program named) when a program it names, judged or survey, calls
+# ShowTestEndCounts() (prints the totals line) and never calls declareSuite(): tools/lib_verdict.sh fails such a run as
+# "EXPECT: undeclared" and run_test.sh exits 5. An apparatus probe (src/regression-tests/apparatus/RT_apparatus_*) is
+# excepted, as lib_verdict excepts it. The programs are the ones the sheet already resolves (tokens, roster names, a
+# runner's binaries, OBJ closure), and also every diagnostic-tests/*.spin2 whose file stem the sheet holds as a word
+# (a path, a .spin2 name, or a sealed <seal>/NNNN/<stem>.bin); only this rule widens, such a diagnostic is not added to
+# the audit-judged files. A comment is a single-quote line comment or a { } block (a {{ }} doc block included, nested,
+# possibly over many lines); #ifdef arms are not told apart, so a declareSuite() in one arm counts for every arm.
+# tools/check_suite_declarations.sh reports the same programs tree-wide as UNDECLARED lines.
 # The smoke rule: a judged sheet line holding both run_test.sh and SD_RT_smoke_tests, anywhere on the line, is
 # refused, in a survey block or out of one; the smoke suite runs only through run_regression.sh.
 #
@@ -60,6 +69,12 @@
 # restore write-back vehicle, is run_regression.sh's own and never a sheet line. An invocation is found as below (the
 # runner's name as a path, after bash or sh, at the start of a line, or followed by an option); prose naming a runner is
 # not one.
+#
+# SEALED SOURCES. Each "run_test.sh --download-only <seal>/NNNN/<name>.bin" line of the sheet is resolved through
+# <seal>/manifest.tsv (from tools/): the row whose file is NNNN/<name>.bin, column src. That source is judged with the
+# sheet, for the audit state and for the undeclared rule. The sheet is refused (exit 1, the line shown) when the manifest
+# or the row cannot be found, or the source is none of: a suite (SD_RT_*_tests), an apparatus program, a roster file, or
+# a file already in what the sheet is judged on (an object a judged program includes).
 #
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
@@ -450,8 +465,35 @@ sealed_rule_awk() {
         }'
 }
 
+# prints_totals_undeclared <repo-relative file>: status 0 when the file calls ShowTestEndCounts() and never calls
+# declareSuite(). Comments (a single quote outside a string starts one; a { outside a string opens a block comment,
+# which nests and may span lines) and the PUB/PRI definition lines are not calls. #ifdef arms are not told apart.
+prints_totals_undeclared() {
+    [ -f "$ROOT/$1" ] || return 1
+    awk '
+        {
+            s = $0; q = 0; out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (bd > 0) {
+                    if (c == "{") bd++
+                    else if (c == "}") bd--
+                    continue
+                }
+                if (c == "\"") q = !q
+                if (!q && c == "\047") break
+                if (!q && c == "{") { bd++; continue }
+                out = out c
+            }
+            if (out ~ /^[ \t]*(PUB|PRI)[ \t]/) next
+            if (out ~ /ShowTestEndCounts[ \t]*\(/) totals = 1
+            if (out ~ /declareSuite[ \t]*\(/) declared = 1
+        }
+        END { exit !(totals && !declared) }' "$ROOT/$1"
+}
+
 mode_sheet() {
-    local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed
+    local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed undeclared
     local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
@@ -656,6 +698,73 @@ $APPARATUS_DIR/$(basename "$f")"
     # name : "file" (compile_one.sh's rule, matched loosely, so an error only adds a file). The driver is left
     # out, because it is what the programs test, not part of any instrument.
     files=$(obj_closure "$files")
+    # Every sealed download resolves to its source: the line "run_test.sh --download-only <seal>/NNNN/<name>.bin" is
+    # looked up in <seal>/manifest.tsv (from tools/, as the sheet's own commands run), the row whose file is
+    # NNNN/<name>.bin, column src. The source is judged with the sheet. A manifest or row that cannot be found, or a
+    # source that is not a suite, an apparatus program, a roster file or a file already in the judged set, refuses the
+    # sheet: a program the gate cannot place is one it did not judge.
+    dl_bad=""; dl_src=""
+    dl_lines=$(printf '%s\n' "$text" | awk '
+        {
+            line = $0; rest = line
+            while (match(rest, /run_test\.sh/)) {
+                seg = substr(rest, RSTART + RLENGTH); rest = seg
+                cut = length(seg) + 1
+                p = index(seg, "`");  if (p > 0 && p < cut) cut = p
+                p = index(seg, "&&"); if (p > 0 && p < cut) cut = p
+                p = index(seg, ";");  if (p > 0 && p < cut) cut = p
+                p = index(seg, "|");  if (p > 0 && p < cut) cut = p
+                nt = split(substr(seg, 1, cut - 1), tk, /[ \t]+/)
+                build = 0; bin = ""
+                for (j = 1; j <= nt; j++) {
+                    if (tk[j] == "--build-only") build = 1
+                    if (tk[j] == "--download-only" && j < nt) bin = tk[j + 1]
+                }
+                gsub(/[`"\047,.)]+$/, "", bin); gsub(/^[`"\047(]+/, "", bin)
+                if (bin != "" && !build) printf "%s\t%s\n", bin, line
+            }
+        }')
+    roster_list=$(roster_files)
+    while IFS="$TAB" read -r bin dl_line; do
+        [ -n "$bin" ] || continue
+        mfile=$(basename "$bin"); mnum=$(basename "$(dirname "$bin")")
+        mpath="$(dirname "$(dirname "$bin")")/manifest.tsv"
+        case "$mpath" in /*) ;; *) mpath="$ROOT/tools/$mpath" ;; esac
+        if [ "$(dirname "$bin")" = "." ] || [ ! -r "$mpath" ]; then
+            dl_bad="$dl_bad
+  $dl_line   [no manifest at $mpath for $bin]"
+            continue
+        fi
+        src=$(awk -F'\t' -v f="$mnum/$mfile" '/^[ \t]*#/ { next } $1 == f { print $5; exit }' "$mpath")
+        if [ -z "$src" ]; then
+            dl_bad="$dl_bad
+  $dl_line   [$mpath has no row for $mnum/$mfile]"
+            continue
+        fi
+        sbase=$(basename "$src")
+        if printf '%s\n' "$sbase" | grep -q -E '^SD_RT_[A-Za-z0-9_]+_tests\.spin2$' \
+            || printf '%s\n' "$src" | grep -q -E "^$APPARATUS_DIR/RT_apparatus_" \
+            || printf '%s\n' "$roster_list" | grep -qxF -- "$src" \
+            || printf '%s\n' "$files" | grep -qxF -- "$src"; then
+            dl_src="$dl_src
+$src"
+        else
+            dl_bad="$dl_bad
+  $dl_line   [$bin is built from $src, which is not a suite, an apparatus program, a roster file or an object of a judged program]"
+        fi
+    done <<EOF
+$dl_lines
+EOF
+    dl_bad=$(printf '%s\n' "$dl_bad" | grep . || true)
+    if [ -n "$dl_bad" ]; then
+        echo "check_suite_audits: the sheet downloads sealed binaries whose source the gate cannot place (each resolved through its seal's manifest.tsv, column src):" >&2
+        printf '%s\n' "$dl_bad" >&2
+        exit 1
+    fi
+    if [ -n "$dl_src" ]; then
+        files=$(obj_closure "$files
+$dl_src")
+    fi
     # Every suite and apparatus program runs on the framework, so a sheet that names one is judged on it too.
     if printf '%s\n' "$files" | grep -q -E "^($SUITE_DIR|$APPARATUS_DIR)/(SD_RT_|RT_apparatus_)"; then
         for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2; do
@@ -676,6 +785,39 @@ $SUITE_DIR/$tok.spin2"
 $survey_toks
 EOF
     survey_files=$(printf '%s\n' "$survey_files" | grep . || true)
+    # A program the sheet names (judged or survey) that prints the totals line and never declares is refused: the
+    # host's reading scores it "EXPECT: undeclared" and the runner exits 5, whatever it passed.
+    # The rule also covers every diagnostic the sheet names by its file stem as a word (a path, a .spin2 name, or a
+    # sealed <seal>/NNNN/<stem>.bin), whether or not anything above resolved it. Only this rule widens: these programs
+    # are not added to the audit-judged files.
+    named_diag=""
+    for f in "$ROOT/diagnostic-tests"/*.spin2; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f"); stem="${base%.*}"
+        if printf '%s\n' "$text" | grep -q -w -F -- "$stem"; then
+            named_diag="$named_diag
+diagnostic-tests/$base"
+        fi
+    done
+    undeclared=""
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case "$f" in
+            "$APPARATUS_DIR"/RT_apparatus_*.spin2) continue ;;
+        esac
+        if prints_totals_undeclared "$f"; then
+            undeclared="$undeclared
+  $f"
+        fi
+    done <<EOF
+$(printf '%s\n%s\n%s\n' "$files" "$survey_files" "$named_diag" | grep . | sort -u)
+EOF
+    undeclared=$(printf '%s\n' "$undeclared" | grep . || true)
+    if [ -n "$undeclared" ]; then
+        echo "check_suite_audits: the sheet names programs that print the totals line (ShowTestEndCounts) and never call declareSuite(); the host scores such a run \"EXPECT: undeclared\" and run_test.sh exits 5. Make each declare, as a suite does (apparatus probes are excepted):" >&2
+        printf '%s\n' "$undeclared" >&2
+        exit 1
+    fi
     if [ -z "$files" ]; then
         echo "sheet $sheet names no regression suite, no apparatus program and no roster file"
         report_survey "$survey_files"

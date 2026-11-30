@@ -1282,6 +1282,25 @@ class CheckStep(unittest.TestCase):
         line = [l for l in census_text().splitlines() if "CENSUS-ARMS:" in l][0]
         self.assertTrue(line.endswith("CENSUS-ARMS: switch_anyway=1 card=1"), line)
 
+    def test_a_switch_all_census_does_not_judge_the_result_of_a_high_speed_card_but_still_needs_its_lines(self):
+        def switch_all(**kw):
+            text = census_text(**kw)
+            self.assertIn("CENSUS-ARMS: switch_anyway=1 card=1", text)
+            return text.replace("CENSUS-ARMS: switch_anyway=1 card=1", "CENSUS-ARMS: switch_anyway=1 switch_all=1 card=1")
+        # a High-Speed card that switched (result 1) is the expected reading there: no canary
+        answered = "\n".join(self.check("4", "00000F14", switch_all(cmd6sw=1)))
+        self.assertNotIn("switch asked", answered)
+        self.assertNotIn("CMD6SW", answered)
+        self.assertNotIn("lines are missing", answered)
+        # the same card with its REG-CMD6SW lines missing is a canary
+        lost = "\n".join(self.check("4", "00000F14", switch_all(cmd6sw=None)))
+        self.assertIn("lines are missing", lost)
+        # a block of one repeated byte is still a canary for it
+        text = switch_all(cmd6sw=1)
+        for name in ("CMD6SW-LO", "CMD6SW-HI"):
+            text = re.sub(r"(REG-%s:).*" % name, r"\1 " + " ".join(["$AA"] * 32), text)
+        self.assertIn("block of one byte value", "\n".join(self.check("4", "00000F14", text)))
+
     def test_a_census_psn_that_is_not_eight_hex_digits_is_a_canary(self):
         out = "\n".join(self.check("4", "00000F14", census_text(psn="$0F14")))
         self.assertIn("not exactly 8 hex digits", out)

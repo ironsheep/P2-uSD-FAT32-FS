@@ -1885,17 +1885,28 @@ def _identify_differences(cold, closing):
 HS_SWITCH_ANYWAY_DEFAULT = "$F"
 
 
-def switch_anyway_applies(f):
+def switch_anyway_applies(f, asked_all=False):
     """True when the census asks this card the switch anyway (SD_card_census.spin2 emitSwitchStatus()): its SCR is valid
     (scr_valid()) and says SD_SPEC 1 or above, and its CMD6 check-mode block was read, can be an answer (not one repeated
-    byte, function 0 listed) and does not offer High-Speed (byte 13 bit 1 clear)."""
+    byte, function 0 listed) and does not offer High-Speed (byte 13 bit 1 clear). asked_all is the build that asks every
+    card (switch_all=1): a card whose check block offers High-Speed is asked too."""
     spec = scr_spec(f)
     lo, hi = f.get("regs", {}).get("CMD6-LO"), f.get("regs", {}).get("CMD6-HI")
     if spec is None or spec < 1 or not (lo and hi):
         return False
     block = list(lo) + list(hi)
     support = (block[12] << 8) | block[13]
-    return len(set(block)) > 1 and bool(support & 1) and not support & 0x0002
+    return len(set(block)) > 1 and bool(support & 1) and (asked_all or not support & 0x0002)
+
+
+def check_block_offers_high_speed(f):
+    """True when the card's CMD6 check-mode block was read and its function group 1 support bits (bytes 12-13) say it
+    offers High-Speed (byte 13 bit 1 set)."""
+    lo, hi = f.get("regs", {}).get("CMD6-LO"), f.get("regs", {}).get("CMD6-HI")
+    if not (lo and hi):
+        return False
+    block = list(lo) + list(hi)
+    return bool(((block[12] << 8) | block[13]) & 0x0002)
 
 
 def switch_anyway_canary(canary, f, card):
@@ -1905,21 +1916,35 @@ def switch_anyway_canary(canary, f, card):
     other result, or a block of one repeated byte, is not the expected answer. A failed read is the CMD6SW-READ
     CANARY _check_census already raises. A transcript without the lines is a CANARY only when its CENSUS-ARMS line says
     the build asks the switch (switch_anyway=1) and the card is one it asks (switch_anyway_applies()): the lines were
-    lost. A transcript of a build that does not ask, which prints no such line, raises nothing here."""
+    lost. A transcript of a build that does not ask, which prints no such line, raises nothing here. A transcript of the
+    build that asks every card (its CENSUS-ARMS line says switch_all=1) is not judged on the result of a card whose check
+    block offers High-Speed: result 1, the card switched, is the expected reading there. Its missing lines and a block of
+    one repeated byte are still canaries."""
     lo, hi = f.get("regs", {}).get("CMD6SW-LO"), f.get("regs", {}).get("CMD6SW-HI")
+    result_unjudged = need(f.get("census_arms"), "switch_all") == 1 and check_block_offers_high_speed(f)
     if not (lo and hi):
-        if (need(f.get("census_arms"), "switch_anyway") == 1 and switch_anyway_applies(f)
+        if (need(f.get("census_arms"), "switch_anyway") == 1 and switch_anyway_applies(f, need(f.get("census_arms"), "switch_all") == 1)
                 and "CMD6SW" not in f.get("read_failed", {}) and "CMD6SW-LO" not in f.get("damaged_reg", [])
                 and "CMD6SW-HI" not in f.get("damaged_reg", [])):
-            canary("the census asks the switch of a card whose CMD6 check does not offer High-Speed (CENSUS-ARMS "
-                   "switch_anyway=1), this card is one, and its transcript has neither REG-CMD6SW-LO/-HI nor CMD6SW-READ: "
-                   "the answer's lines are missing")
+            if result_unjudged:
+                canary("the census asks the switch of every card (CENSUS-ARMS switch_all=1), and this card's transcript "
+                       "has neither REG-CMD6SW-LO/-HI nor CMD6SW-READ: the answer's lines are missing")
+            else:
+                canary("the census asks the switch of a card whose CMD6 check does not offer High-Speed (CENSUS-ARMS "
+                       "switch_anyway=1), this card is one, and its transcript has neither REG-CMD6SW-LO/-HI nor "
+                       "CMD6SW-READ: the answer's lines are missing")
         return
     block = list(lo) + list(hi)
     want = num((card or {}).get("hs_switch_anyway_expected") or HS_SWITCH_ANYWAY_DEFAULT)
     if len(set(block)) == 1:
-        canary("the switch asked of a card whose CMD6 check does not offer High-Speed answered a block of one byte value "
-               "($%02X): not a status, and not the expected result $%X" % (block[0], want))
+        if result_unjudged:
+            canary("the switch asked of every card (CENSUS-ARMS switch_all=1) answered a block of one byte value "
+                   "($%02X): not a status" % block[0])
+        else:
+            canary("the switch asked of a card whose CMD6 check does not offer High-Speed answered a block of one byte "
+                   "value ($%02X): not a status, and not the expected result $%X" % (block[0], want))
+        return
+    if result_unjudged:
         return
     result = block[16] & 0x0F
     if result == want:

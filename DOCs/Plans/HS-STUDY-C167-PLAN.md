@@ -99,8 +99,12 @@ The read work comes first, because the write work reads back at the card's prove
        `sample_mode_override` notes near `:1739`.
 6. **The write study**, the TX pad sweep (`diagnostic-tests/SD_tx_phase_shmoo.spin2`, the TX_HS arm), at 200, 250, 300,
    320 and 340 MHz:
-   1. Before entry, set the card's working read offset (group A 0, group B +4). Otherwise group B cannot enter
-      High-Speed, and every reply would be read at a failing delay.
+   1. Before entry, set the card's working read offset. Otherwise group B cannot enter High-Speed, and every reply
+      would be read at a failing delay. **Decided at the desk build (2026-11-29):** the offset is the model's, from
+      §1's formula for the card's group at the build's clock (`isp_hs_study.modelOffset()`), not a fixed "group A 0,
+      group B +4". Those two values hold only at 300–340, and this study also runs at 200 and 250, where group B's
+      centre is +2 and +3. The model's delay is the centre of the group's window at every clock; it is the design
+      under test, so the write study's read-back uses the delay the driver change would choose.
    2. Sweep pads 2–9, two full periods of the 4-sysclk sawtooth. At each pad:
       - write pattern A (sequential) and pattern B ($AA/$55) to `SECTOR_A`/`SECTOR_B` (100000, 100001);
       - record the data-response token (accepted, CRC error, write error) and the busy time;
@@ -117,6 +121,12 @@ The read work comes first, because the write work reads back at the card's prove
       - a card-side difference would show as extra losing pads next to them;
       - a clock dependence would show as more pads losing at 340.
 7. **One capture of a write** at the chosen pad, 320 MHz: MOSI setup and hold against SCK, measured directly.
+   **Decided at the desk build (2026-11-29):**
+   - **The pad is the driver's shipped pad, the one users run.** The pad the write sweep would choose is not known
+     until the bench has run it, and the bench compiles nothing, so no sealed binary can carry it.
+   - **The captured write writes the pattern's complement** over the pattern the setup wrote, so a write that was
+     acknowledged and never stored cannot read back correct.
+   - **A capture at another pad is a later visit's step,** if the sweep picks one that is not the shipped pad.
 8. **Cards 25 and 33 only:** read the 64-byte CMD6 status the card returns after the switch, to compare the
    near-twins. A field that separates the groups orders the entry's candidates. It never decides.
 

@@ -36,7 +36,10 @@
 #                                    program that reaches it, so a public-method change
 #                                    cannot pass here and break a shipped consumer, and
 #                                    SD_format_card's bench build when SD_format_card is
-#                                    one of them (below).
+#                                    one of them (below). A shared source that is itself
+#                                    in diagnostic-tests/ (a diagnostic library) also
+#                                    builds every diagnostic-tests program that reaches
+#                                    it, since those are its only consumers.
 #
 # WHY THE GREP IS TRUSTED
 #   This tree uses no preprocessor includes; the only way one file pulls in another is an
@@ -342,6 +345,9 @@ else
                 [[ "$base" == SD_RT_*_tests ]] && TO_BUILD+=("$f") ;;
             "$PROJECT_ROOT/src/EXAMPLES"|"$PROJECT_ROOT/src/DEMO"|"$PROJECT_ROOT/src/UTILS")
                 [[ -z "${REFERENCED[$base]-}" ]] && TO_BUILD+=("$f") ;;   # shared, not a program
+            "$PROJECT_ROOT/diagnostic-tests")
+                # a diagnostic library's consumers are diagnostics: built when the target is one
+                [[ "$(dirname "$ABS")" == "$PROJECT_ROOT/diagnostic-tests" && -z "${REFERENCED[$base]-}" ]] && TO_BUILD+=("$f") ;;
         esac
     done
     echo -e "${CYAN}$REL_ARG is a shared source: compiling the ${#TO_BUILD[@]} program(s) that reach it ($CACHE_NOTE)${NC}"

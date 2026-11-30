@@ -490,7 +490,12 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D SD_DBG_HSPEED" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P0 -D HS_CAPTURE_P0 -D SD_DBG_HSPEED" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P0 -D SD_DBG_HSPEED" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P4 -D SD_DBG_HSPEED"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_VBR -D FSPI_HS -D HS_ENTRY_P2 -D HS_CAPTURE_P4 -D SD_DBG_HSPEED" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE"
+    # (The PATTERN_STUDY arms are built without SD_DBG_HSPEED: with the driver's high-speed trace they measure
+    # 12_069 and 12_157 bytes, over the gate.)
+    check_file diagnostic-tests/SD_card_census.spin2 "-D CENSUS_ONESHOT -D SD_DBG_HSPEED -D CMD6SW_ALL"
     # The wire-view probe: it has a no-write dry-run arm that the bench runs first, so a mute
     # dry run would end a visit before any measurement.
     check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN"
@@ -503,7 +508,18 @@ else
     # passes no offset.
     check_file diagnostic-tests/SD_hs_align_sweep.spin2 \
         "-D SD_TEST_CLK_320 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_320 -D SD_DBG_HSPEED -D REVERSE" \
-        "-D SD_TEST_CLK_300 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_340 -D SD_DBG_HSPEED"
+        "-D SD_TEST_CLK_300 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_340 -D SD_DBG_HSPEED" \
+        "-D SD_TEST_CLK_200 -D SD_DBG_HSPEED" "-D SD_TEST_CLK_250 -D SD_DBG_HSPEED" \
+        "-D SD_TEST_CLK_250 -D SD_DBG_HSPEED -D REVERSE" \
+        "-D SD_TEST_CLK_200 -D SD_DBG_HSPEED -D KNOWN_PATTERN" "-D SD_TEST_CLK_250 -D SD_DBG_HSPEED -D KNOWN_PATTERN" \
+        "-D SD_TEST_CLK_300 -D SD_DBG_HSPEED -D KNOWN_PATTERN" "-D SD_TEST_CLK_320 -D SD_DBG_HSPEED -D KNOWN_PATTERN" \
+        "-D SD_TEST_CLK_340 -D SD_DBG_HSPEED -D KNOWN_PATTERN"
+    # The TX pad sweep's high-speed arm, at every clock the write study runs: a mute build reads as
+    # a card that stores nothing.
+    check_file diagnostic-tests/SD_tx_phase_shmoo.spin2 \
+        "-D TX_HS -D SD_TEST_CLK_200 -D SD_DBG_HSPEED" "-D TX_HS -D SD_TEST_CLK_250 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D SD_TEST_CLK_300 -D SD_DBG_HSPEED" "-D TX_HS -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D SD_TEST_CLK_340 -D SD_DBG_HSPEED"
     # The pad map and the high-speed integrity suite: each has a mutated known-answer arm the dry run
     # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
     check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"

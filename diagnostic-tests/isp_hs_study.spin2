@@ -1,0 +1,200 @@
+'' =================================================================================================
+''
+''   File....... isp_hs_study.spin2
+''   Purpose.... The High-Speed study's shared facts: the cards the study may write, the read-delay
+''               group each belongs to, the read delay the model gives a group at a clock, the
+''               scratch sectors, and the one-bit-shift classifier every study instrument judges a
+''               read-back with
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 29 NOV 2026
+''
+'' =================================================================================================
+''
+''   Not a top level object, and it holds no state: every method is a function of its arguments
+''   and the tables below, so any number of declarations agree.
+''
+''   THE CARDS. A study instrument writes only to a card this table names, and only to SECTOR_A
+''   and SECTOR_B. The card is named by the PSN in its CID (bytes 9..12), the key the card
+''   catalog uses. Each row also carries the card's number in the 1..35 holder order and its
+''   read-delay group.
+''
+''   THE GROUPS. A High-Speed card's controller launches its read data either on time (group A)
+''   or about four sysclks late (group B). No register field tells the two apart, so a card's
+''   group is what it was measured to be.
+''
+''   THE MODEL DELAY. The read sample delay, in sysclks, at the centre of a group's passing
+''   window: d = (K + 16 * clk_MHz + 500) / 1000, with K = K_GROUP_A, K_GROUP_B or K_SHARED.
+''   Group A's delay is never below D_A_MIN. The driver's align offset that gives a delay d at
+''   the High-Speed half-period of 4 is d - 4.
+''
+''   THE CLASSIFIER. A read-back is compared with the bytes that were written. Bytes 1..510 are
+''   each judged against the expected byte, the expected stream moved one bit later (the byte
+''   shifted right, the previous byte's low bit in at the top) and one bit earlier (shifted left,
+''   the next byte's high bit in at the bottom). Bytes 0 and 511 have no neighbour on one side,
+''   so the shift streams are judged on bytes 1..510 alone. All 512 bytes equal is CORRECT; 500 or
+''   more of bytes 1..510 equal to the late stream is SHIFTED-LATE, to the early stream
+''   SHIFTED-EARLY; anything else is OTHER.
+''
+'' =================================================================================================
+
+CON
+
+    ' The scratch sectors, the only sectors a study instrument writes.
+    SECTOR_A        = 100_000
+    SECTOR_B        = 100_001
+
+    ' Read-delay groups.
+    GROUP_NONE      = 0                                         ' not a study card
+    GROUP_A         = 1                                         ' launches on time
+    GROUP_B         = 2                                         ' launches about four sysclks late
+
+    ' The model's constants, in thousandths of a sysclk.
+    K_GROUP_A       = -1450
+    K_GROUP_B       = 3150
+    K_SHARED        = 850
+    SLOPE_PER_MHZ   = 16
+    D_A_MIN         = 3
+
+    ' The High-Speed half-period, in sysclks, that the align offset is relative to.
+    HS_HALF_PERIOD  = 4
+
+    ' Classifier verdicts. WRITE-FAIL and READ-FAIL are named here so every instrument prints
+    ' the same words; the classifier itself returns only the first four.
+    V_CORRECT       = 0
+    V_LATE1         = 1
+    V_EARLY1        = 2
+    V_OTHER         = 3
+    V_WRFAIL        = 4
+    V_RDFAIL        = 5
+
+    STUDY_CARDS     = 10
+
+DAT
+    ' PSN, 1..35 holder number, group. One row per study card.
+    cardPsn     LONG    $3189_9471, $0000_03FB, $0000_01C9, $0000_01C7, $43F6_5DC9
+                LONG    $0000_0F14, $300E_D3B0, $3584_1E2E, $300E_D10C, $3449_0F1E
+    cardNumber  BYTE    25, 4, 9, 10, 17
+                BYTE    5, 1, 2, 6, 33
+    cardGroup   BYTE    GROUP_A, GROUP_A, GROUP_A, GROUP_A, GROUP_A
+                BYTE    GROUP_A, GROUP_B, GROUP_B, GROUP_B, GROUP_B
+
+
+PUB null()
+'' This is not a top level object
+
+
+PUB studyCard(psn) : group, number | idx
+'' The study card a PSN names.
+''
+'' @param psn - The PSN from the card's CID, bytes 9..12, most significant first
+'' @returns group - GROUP_A or GROUP_B, or GROUP_NONE when the PSN is not a study card
+'' @returns number - The card's number in the 1..35 holder order, 0 when it is not a study card
+'' @local idx - Table row
+
+    repeat idx from 0 to STUDY_CARDS - 1
+        if cardPsn[idx] == psn
+            return cardGroup[idx], cardNumber[idx]
+
+
+PUB modelDelay(group, clkHz) : delay | kMilli
+'' The model's read sample delay for a group at a system clock.
+''
+'' @param group - GROUP_A or GROUP_B; any other value gives the shared delay
+'' @param clkHz - The system clock in Hz
+'' @returns delay - The delay in sysclks
+'' @local kMilli - The group's constant, in thousandths of a sysclk
+
+    case group
+        GROUP_A:  kMilli := K_GROUP_A
+        GROUP_B:  kMilli := K_GROUP_B
+        other:    kMilli := K_SHARED
+    delay := (kMilli + SLOPE_PER_MHZ * (clkHz / 1_000_000) + 500) / 1000
+    if group == GROUP_A
+        delay #>= D_A_MIN
+
+
+PUB modelOffset(group, clkHz) : offset
+'' The driver align offset that gives the model delay at the High-Speed half-period.
+''
+'' @param group - GROUP_A or GROUP_B; any other value gives the shared delay's offset
+'' @param clkHz - The system clock in Hz
+'' @returns offset - The offset for debugSetAlignDelayOffset()
+
+    offset := modelDelay(group, clkHz) - HS_HALF_PERIOD
+
+
+PUB classifyShift(p_expected, p_got) : verdict | idx, corr, late, early, nCorr, nLate, nEarly
+'' Judge a 512-byte read-back against the bytes written.
+''
+'' @param p_expected - Pointer to the 512 bytes written
+'' @param p_got - Pointer to the 512 bytes read back
+'' @returns verdict - V_CORRECT, V_LATE1, V_EARLY1 or V_OTHER
+'' @local idx - Byte index, 1..510
+'' @local corr - The expected byte
+'' @local late - The expected stream one bit later
+'' @local early - The expected stream one bit earlier
+'' @local nCorr - Bytes equal to the expected byte
+'' @local nLate - Bytes equal to the late stream
+'' @local nEarly - Bytes equal to the early stream
+
+    repeat idx from 1 to 510
+        corr := BYTE[p_expected][idx]
+        late := ((corr >> 1) | ((BYTE[p_expected][idx - 1] & 1) << 7)) & $FF
+        early := ((corr << 1) | ((BYTE[p_expected][idx + 1] >> 7) & 1)) & $FF
+        if BYTE[p_got][idx] == corr
+            nCorr++
+        elseif BYTE[p_got][idx] == late
+            nLate++
+        elseif BYTE[p_got][idx] == early
+            nEarly++
+
+    if nCorr == 510 and BYTE[p_got][0] == BYTE[p_expected][0] and BYTE[p_got][511] == BYTE[p_expected][511]
+        verdict := V_CORRECT
+    elseif nLate >= 500
+        verdict := V_LATE1
+    elseif nEarly >= 500
+        verdict := V_EARLY1
+    else
+        verdict := V_OTHER
+
+
+PUB verdictName(verdict) : p_str
+'' The printed name of a verdict.
+''
+'' @param verdict - A V_* code
+'' @returns p_str - Pointer to its name
+
+    case verdict
+        V_CORRECT: p_str := @"CORRECT"
+        V_LATE1:   p_str := @"SHIFTED-LATE"
+        V_EARLY1:  p_str := @"SHIFTED-EARLY"
+        V_OTHER:   p_str := @"OTHER"
+        V_WRFAIL:  p_str := @"WRITE-FAIL"
+        other:     p_str := @"READ-FAIL"
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License -- Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

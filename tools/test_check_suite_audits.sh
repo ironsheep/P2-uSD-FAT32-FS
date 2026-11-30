@@ -27,6 +27,11 @@
 #               continuation, and a list that is not a name refuses the sheet; a line with no --only (--flags, a bare
 #               sweep, --include-format) is judged as the whole roster, and --compile-only, --reformat-only and --help
 #               are not
+#   undeclared  a sheet naming a program that prints the totals line and never declares (a diagnostic, or a suite, also
+#               when named in a survey block) is refused, naming it; one that declares, one that only mentions the
+#               call in a comment, and an apparatus probe pass that rule; a diagnostic with no roster row is covered when
+#               the sheet names its stem (a sealed .bin path, a path), and a { }, {{ }} or multi-line block comment
+#               hides a declareSuite() or a ShowTestEndCounts()
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   confirm     a confirm row never changes a state: a pair with or without one is CLEAN, and a confirm with no
 #               pair is PARTIAL
@@ -80,6 +85,22 @@ commit_all() {
 row() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "DOCs/audit-$3.md" "$5" "test row" >> "$1/tools/suite_audit_ledger.tsv"
 }
+# seal_manifest <dir> <sheet>: the manifest of the seal the sheet downloads from (tools/logs/seal/t/manifest.tsv), with a
+# row for every <NNNN>/<name>.bin the sheet names, its src the program of that name that the project holds. Cases that
+# test the manifest itself set MANIFEST_AS_WRITTEN=1 and write their own.
+seal_manifest() {
+    local d="$1" m b f n c s
+    m="$d/tools/logs/seal/t/manifest.tsv"
+    mkdir -p "$(dirname "$m")"
+    printf '# seal head=0 scope=0 pnut=v0 dirty=0 gate=single-driver made=0\n# file\tmd5\tclock_hz\tdefines\tsrc\tcontent\n' > "$m"
+    for b in $(grep -o 'logs/seal/t/[0-9]*/[A-Za-z0-9_]*\.bin' "$2" | sort -u); do
+        f="${b#logs/seal/t/}"; n="${f##*/}"; n="${n%.bin}"; s="$SD/$n.spin2"
+        for c in "$SD/$n.spin2" "$SD/apparatus/$n.spin2" "diagnostic-tests/$n.spin2" "src/UTILS/$n.spin2"; do
+            if [ -f "$d/$c" ]; then s="$c"; break; fi
+        done
+        printf '%s\t%s\t1\t-\t%s\t-\n' "$f" "$SEAL_PIN" "$s" >> "$m"
+    done
+}
 # run_gate <dir> [args...]: prints the output, sets RC
 run_gate() {
     local d="$1"; shift
@@ -88,6 +109,9 @@ run_gate() {
     # set SEAL_AS_WRITTEN=1 and run the sheet as written.
     if [ "${1:-}" = --sheet ] && [ -z "${SEAL_AS_WRITTEN:-}" ] && [ -f "${2:-}" ]; then
         seal_sheet "$2"
+    fi
+    if [ "${1:-}" = --sheet ] && [ -z "${MANIFEST_AS_WRITTEN:-}" ] && [ -f "${2:-}" ]; then
+        seal_manifest "$d" "$2"
     fi
     OUT=$( cd "$d" && ./tools/check_suite_audits.sh "$@" 2>&1 )
     RC=$?
@@ -103,7 +127,8 @@ seal_sheet() {
         printf '| `logs/seal/t/manifest.tsv` | `%s` |\n' "$SEAL_PIN"
         sed -E \
             -e "s#((\\./|tools/)(run_regression|run_apparatus|seed_campaign|catalog_pass|run_shipped_programs)\\.sh)#\\1 --manifest logs/seal/t/manifest.tsv --manifest-md5 $SEAL_PIN#g" \
-            -e "s#((\\./|tools/)run_test\\.sh)#\\1 --download-only logs/seal/t/0001/x.bin --expect-md5 $SEAL_PIN --manifest-md5 $SEAL_PIN#g" \
+            -e "s#((\\./|tools/)run_test\\.sh)(.*[ /])([A-Za-z0-9_]+)\\.spin2#\\1 --download-only logs/seal/t/0001/\\4.bin --expect-md5 $SEAL_PIN --manifest-md5 $SEAL_PIN\\3\\4.spin2#" \
+            -e "/--download-only/!s#((\\./|tools/)run_test\\.sh)#\\1 --download-only logs/seal/t/0001/x.bin --expect-md5 $SEAL_PIN --manifest-md5 $SEAL_PIN#g" \
             "$1"
     } > "$1.sealed" && mv "$1.sealed" "$1"
 }
@@ -614,6 +639,141 @@ expect_has   "confirm: counts" "$OUT" "CLEAN 6   PARTIAL 1   NEVER 0"
 printf '%s\tbogus\t%s\tDOCs/x.md\tclean\tnote\n' "$SD/SD_RT_cfa_tests.spin2" "$Q1" >> "$P10/tools/suite_audit_ledger.tsv"
 run_gate "$P10"
 expect_eq    "confirm: a kind that is not deep, adversarial or confirm is exit 2" "$RC" "2"
+
+# ================================================================================================
+# undeclared programs: a sheet naming a program that prints the totals line and never declares is refused
+# ================================================================================================
+P11="$W/p11"
+new_proj "$P11"
+DG=diagnostic-tests
+put_file "$P11" "$SD/isp_rt_fw.spin2" 5
+mkdir -p "$P11/$DG"
+printf "PUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P11/$DG/SD_undecl.spin2"
+printf "PUB go()\n    utils.declareSuite(3, 4, 0)\n    utils.ShowTestEndCounts(0, 0)\n" > "$P11/$DG/SD_decl.spin2"
+printf "PUB go()\n    ' utils.ShowTestEndCounts(0, 0) is only mentioned\n" > "$P11/$DG/SD_quiet.spin2"
+printf "PUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P11/$SD/apparatus/RT_apparatus_probe.spin2"
+printf "PUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P11/$SD/SD_RT_nodecl_tests.spin2"
+write_roster "$P11" SD_RT_nodecl_tests
+K11=$(commit_all "$P11" undeclared)
+for f in "$DG/SD_undecl.spin2" "$DG/SD_decl.spin2" "$DG/SD_quiet.spin2" "$SD/apparatus/RT_apparatus_probe.spin2" "$SD/SD_RT_nodecl_tests.spin2" "$SD/isp_rt_fw.spin2"; do
+    row "$P11" "$f" deep "$K11" clean
+    row "$P11" "$f" adversarial "$K11" clean
+    printf '#roster\t%s\tt\n' "$f" >> "$P11/tools/suite_audit_ledger.tsv"
+done
+printf 'run SD_undecl.spin2 on the bench\n' > "$W/sheet_undecl.md"
+run_gate "$P11" --sheet "$W/sheet_undecl.md"
+expect_eq    "undeclared: a sheet naming a diagnostic that prints the totals and never declares is refused" "$RC" "1"
+expect_has   "undeclared: and names the program" "$OUT" "diagnostic-tests/SD_undecl.spin2"
+expect_has   "undeclared: and the reason" "$OUT" "never call declareSuite()"
+printf 'run SD_decl.spin2 on the bench\n' > "$W/sheet_decl.md"
+run_gate "$P11" --sheet "$W/sheet_decl.md"
+expect_eq    "undeclared: a sheet naming a diagnostic that declares passes the rule" "$RC" "0"
+expect_lacks "undeclared: and is not refused" "$OUT" "never call declareSuite()"
+printf 'run SD_quiet.spin2 on the bench\n' > "$W/sheet_quiet.md"
+run_gate "$P11" --sheet "$W/sheet_quiet.md"
+expect_eq    "undeclared: a program that only mentions the totals call in a comment passes the rule" "$RC" "0"
+printf 'run RT_apparatus_probe.spin2 on the bench\n' > "$W/sheet_probe.md"
+run_gate "$P11" --sheet "$W/sheet_probe.md"
+expect_eq    "undeclared: an apparatus probe that declares nothing is excepted" "$RC" "0"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_nodecl_tests.spin2\n' > "$W/sheet_nodecl.md"
+run_gate "$P11" --sheet "$W/sheet_nodecl.md"
+expect_eq    "undeclared: a suite that prints the totals and never declares is refused" "$RC" "1"
+printf 'run SD_decl.spin2\n\n#### Block S -- SURVEY RUN (evidence only)\n`./run_regression.sh --only nodecl`\n' > "$W/sheet_survey_nodecl.md"
+run_gate "$P11" --sheet "$W/sheet_survey_nodecl.md"
+expect_eq    "undeclared: a survey line naming an undeclared suite is refused too" "$RC" "1"
+expect_has   "undeclared: naming it" "$OUT" "SD_RT_nodecl_tests.spin2"
+
+# A diagnostic no roster line, token or runner resolves is still covered when the sheet names its file stem: by a
+# sealed <seal>/NNNN/<stem>.bin path, by its path, or by its .spin2 name. No #roster row is added for any of these.
+P12="$W/p12"
+new_proj "$P12"
+write_roster "$P12" SD_RT_other_tests
+mkdir -p "$P12/$DG"
+printf "PUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P12/$DG/SD_loose_undecl.spin2"
+printf "PUB go()\n    utils.declareSuite(3, 4, 0)\n    utils.ShowTestEndCounts(0, 0)\n" > "$P12/$DG/SD_loose_decl.spin2"
+printf "PUB go()\n    { utils.declareSuite(3, 4, 0) }\n    utils.ShowTestEndCounts(0, 0)\n" > "$P12/$DG/SD_blk_one.spin2"
+printf "PUB go()\n    {{ utils.declareSuite(3, 4, 0) }}\n    utils.ShowTestEndCounts(0, 0)\n" > "$P12/$DG/SD_blk_doc.spin2"
+printf "{{ the doc block\n    utils.declareSuite(3, 4, 0)\n  { nested }\n    utils.declareSuite(3, 4, 0)\n}}\nPUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P12/$DG/SD_blk_multi.spin2"
+printf "PUB go()\n    utils.declareSuite(3, 4, 0)\n    {\n    utils.ShowTestEndCounts(0, 0)\n    }\n" > "$P12/$DG/SD_blk_totals.spin2"
+commit_all "$P12" loose >/dev/null
+printf 'download logs/seal/t/0001/SD_loose_undecl.bin to the board\n' > "$W/sheet_loose_undecl.md"
+run_gate "$P12" --sheet "$W/sheet_loose_undecl.md"
+expect_eq    "undeclared: an undeclared diagnostic named only by a sealed .bin path is refused" "$RC" "1"
+expect_has   "undeclared: and named" "$OUT" "diagnostic-tests/SD_loose_undecl.spin2"
+printf 'download logs/seal/t/0001/SD_loose_decl.bin to the board\n' > "$W/sheet_loose_decl.md"
+run_gate "$P12" --sheet "$W/sheet_loose_decl.md"
+expect_eq    "undeclared: a declared diagnostic named only by a sealed .bin path passes the rule" "$RC" "0"
+expect_lacks "undeclared: and is not refused" "$OUT" "never call declareSuite()"
+expect_has   "undeclared: and is not added to the judged files" "$OUT" "names no regression suite"
+printf 'read diagnostic-tests/SD_loose_undecl\n' > "$W/sheet_loose_path.md"
+run_gate "$P12" --sheet "$W/sheet_loose_path.md"
+expect_eq    "undeclared: an undeclared diagnostic named by its path is refused" "$RC" "1"
+printf 'a longer name, SD_loose_undecl_two.bin, is not it\n' > "$W/sheet_loose_word.md"
+run_gate "$P12" --sheet "$W/sheet_loose_word.md"
+expect_eq    "undeclared: a stem that is only part of a longer word does not name the diagnostic" "$RC" "0"
+# block comments: a declareSuite() inside one is not a declaration, a ShowTestEndCounts() inside one is not a call
+printf 'download logs/seal/t/0001/SD_blk_one.bin\n' > "$W/sheet_blk_one.md"
+run_gate "$P12" --sheet "$W/sheet_blk_one.md"
+expect_eq    "undeclared: a declareSuite() inside { } is not a declaration" "$RC" "1"
+printf 'download logs/seal/t/0001/SD_blk_doc.bin\n' > "$W/sheet_blk_doc.md"
+run_gate "$P12" --sheet "$W/sheet_blk_doc.md"
+expect_eq    "undeclared: a declareSuite() inside {{ }} is not a declaration" "$RC" "1"
+printf 'download logs/seal/t/0001/SD_blk_multi.bin\n' > "$W/sheet_blk_multi.md"
+run_gate "$P12" --sheet "$W/sheet_blk_multi.md"
+expect_eq    "undeclared: a declareSuite() inside a multi-line block is not a declaration" "$RC" "1"
+printf 'download logs/seal/t/0001/SD_blk_totals.bin\n' > "$W/sheet_blk_totals.md"
+run_gate "$P12" --sheet "$W/sheet_blk_totals.md"
+expect_eq    "undeclared: a ShowTestEndCounts() inside a multi-line block is not a call" "$RC" "0"
+
+# ================================================================================================
+# sealed sources: each --download-only binary resolves, through its seal's manifest, to a source the gate judges
+# ================================================================================================
+P13="$W/p13"
+new_proj "$P13"
+write_roster "$P13" SD_RT_other_tests
+put_file "$P13" "src/UTILS/SD_roster_tool.spin2" 4
+printf "PUB go()\n    utils.ShowTestEndCounts(0, 0)\n" > "$P13/src/UTILS/SD_roster_bad.spin2"
+mkdir -p "$P13/$DG"
+put_file "$P13" "$DG/SD_nonroster.spin2" 4
+K13=$(commit_all "$P13" sealed)
+for f in src/UTILS/SD_roster_tool.spin2 src/UTILS/SD_roster_bad.spin2; do
+    row "$P13" "$f" deep "$K13" clean
+    row "$P13" "$f" adversarial "$K13" clean
+    printf '#roster\t%s\tt\n' "$f" >> "$P13/tools/suite_audit_ledger.tsv"
+done
+MAN13="$P13/tools/logs/seal/t/manifest.tsv"
+mkdir -p "$(dirname "$MAN13")"
+printf '# seal head=0\n# file\tmd5\tclock_hz\tdefines\tsrc\tcontent\n' > "$MAN13"
+printf '0001/probe_one.bin\t%s\t1\t-\tsrc/UTILS/SD_roster_tool.spin2\t-\n' "$SEAL_PIN" >> "$MAN13"
+printf '0002/probe_two.bin\t%s\t1\t-\t%s/SD_nonroster.spin2\t-\n' "$SEAL_PIN" "$DG" >> "$MAN13"
+printf '0004/probe_four.bin\t%s\t1\t-\tsrc/UTILS/SD_roster_bad.spin2\t-\n' "$SEAL_PIN" >> "$MAN13"
+sealed_sheet() {  # sealed_sheet <file> <seal-relative binary>
+    printf '| `logs/seal/t/manifest.tsv` | `%s` |\nstep 1: `./run_test.sh --download-only logs/seal/t/%s --expect-md5 %s --manifest-md5 %s -t 60`\n' \
+        "$SEAL_PIN" "$2" "$SEAL_PIN" "$SEAL_PIN" > "$1"
+}
+sealed_sheet "$W/sheet_man_roster.md" 0001/probe_one.bin
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_roster.md"
+expect_eq    "manifest: a binary whose source is a roster file is judged and passes when CLEAN" "$RC" "0"
+expect_line  "manifest: the roster file the manifest names is judged" "$OUT" CLEAN "src/UTILS/SD_roster_tool.spin2" "unchanged since"
+sealed_sheet "$W/sheet_man_diag.md" 0002/probe_two.bin
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_diag.md"
+expect_eq    "manifest: a binary built from a diagnostic that is no roster file is refused" "$RC" "1"
+expect_has   "manifest: and names the line" "$OUT" "--download-only logs/seal/t/0002/probe_two.bin"
+expect_has   "manifest: and the source" "$OUT" "diagnostic-tests/SD_nonroster.spin2"
+sealed_sheet "$W/sheet_man_ghost.md" 0003/ghost.bin
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_ghost.md"
+expect_eq    "manifest: a binary with no row in its manifest is refused" "$RC" "1"
+expect_has   "manifest: and says the row is missing" "$OUT" "has no row for 0003/ghost.bin"
+sealed_sheet "$W/sheet_man_four.md" 0004/probe_four.bin
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_four.md"
+expect_eq    "manifest: a roster file that prints the totals and never declares, reached through the manifest, is refused" "$RC" "1"
+expect_has   "manifest: by the undeclared rule" "$OUT" "never call declareSuite()"
+sealed_sheet "$W/sheet_man_nofile.md" 0001/probe_one.bin
+mv "$MAN13" "$MAN13.away"
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_nofile.md"
+mv "$MAN13.away" "$MAN13"
+expect_eq    "manifest: a seal with no manifest is refused" "$RC" "1"
+expect_has   "manifest: and says so" "$OUT" "no manifest at"
 
 # ================================================================================================
 # portability: bash 3.2 lacks these; the gate and this test must hold none

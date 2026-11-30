@@ -214,6 +214,22 @@
 ''                      visible in the payload. *** THIS ARM WRITES TO THE CARD. ***
 ''   -D PATTERN_AA      write $AA x 512 first. Preserves launchDelayAuto()'s certified 2:1
 ''                      forced-signature gate. *** ALSO WRITES. ***
+''   -D PATTERN_STUDY   the High-Speed study's pattern sector. Needs -D NEIGHBOUR_56 and -D FSPI_HS.
+''                      *** THIS ARM WRITES, AND ONLY TO A CARD isp_hs_study NAMES. *** The card's PSN
+''                      (CID bytes 9..12) is looked up first; any other card is refused on one
+''                      line, nothing is written and the session ends. For a study card the arm
+''                      writes isp_sector_pattern.fill(LBA 100_000) with salt 0 at the default speed,
+''                      reads it back and compares it (a mismatch refuses too), then lifts the align
+''                      floor rule, sets the align offset to the model read delay for the card's
+''                      group at the build's clock, and enters High-Speed. The captured transaction
+''                      is the CMD17 read of that sector; with -D WRITE_CAPTURE it is the CMD24 write
+''                      of the pattern's complement (isp_sector_pattern.fillComplement) over it, at
+''                      the driver's own TX pad, which the arm never sets, judged against the complement.
+''                      The transcript names the cell on one "[study] capture=" line and judges the
+''                      sector afterwards on one "[study] readback" line. Not with PATTERN_LBA,
+''                      PATTERN_AA, PROBE_*, HS_ENTRY_*, HS_CAPTURE_*, ARM_AT_INIT_CLOCKS,
+''                      G9_COUNTER, HARNESS_CONTINUITY, CERT_EXPORT or OBS_WIT_CAL. It builds the
+''                      driver with its INSTRUMENT, DEBUG and HEALTH tiers, as the HS_* arms do.
 ''   -D ARM_AT_BURST    delay the window by 96_217 sysclks after the arming CS fall, so a
 ''                      SHORT window lands ON the data burst (samples 104_418..161_748) instead
 ''                      of at the head of the transaction. The placement knob for
@@ -679,7 +695,9 @@
 #ifdef WRITE_CAPTURE
 #ifndef PATTERN_LBA
 #ifndef PATTERN_AA
+#ifndef PATTERN_STUDY
 #error "WRITE_CAPTURE needs a PATTERN_* arm: there is no write transaction to capture unless one is armed."
+#endif
 #endif
 #endif
 #endif
@@ -1018,8 +1036,63 @@
 #define HS_CAPTURE_REQUESTED
 #endif
 
-' HS_CELL_ARM: either symbol was given. It selects the arm's code, its report and the driver
-' tiers it needs (exported further down).
+' *** PATTERN_STUDY: THE STUDY'S PATTERN-SECTOR ARM, AND WHAT IT CANNOT BE BUILT WITH. ***
+' It writes the study pattern to LBA 100_000 at the default speed, enters High-Speed at the card's
+' model read delay and captures one transaction of that sector in High-Speed: the CMD17 read, or
+' with -D WRITE_CAPTURE the CMD24 write. It owns the entry offset, the sector and the pattern,
+' so each symbol below that names one of those would be silently discarded. It is built in the
+' neighbour layout, which needs no harness wire, and in High-Speed.
+#ifdef PATTERN_STUDY
+#ifndef NEIGHBOUR_56
+#error "PATTERN_STUDY needs -D NEIGHBOUR_56: every study capture is taken in the neighbour layout, which needs no harness wire."
+#endif
+#ifndef FSPI_HS
+#error "PATTERN_STUDY needs -D FSPI_HS: the captured transaction runs in High-Speed, and FSPI_HS is what calls attemptHighSpeed()."
+#endif
+#ifdef HS_ENTRY_REQUESTED
+#error "PATTERN_STUDY and HS_ENTRY_* are mutually exclusive: the arm sets the entry offset to the card's model read delay, so a second offset would be silently discarded."
+#endif
+#ifdef HS_CAPTURE_REQUESTED
+#error "PATTERN_STUDY and HS_CAPTURE_* are mutually exclusive: the captured transaction runs at the entry offset, so a second offset would be silently discarded."
+#endif
+#ifdef PATTERN_LBA
+#error "PATTERN_STUDY and PATTERN_LBA are mutually exclusive: both write LBA 100_000, with different bytes, so the last to run would decide the reference."
+#endif
+#ifdef PATTERN_AA
+#error "PATTERN_STUDY and PATTERN_AA are mutually exclusive: both write LBA 100_000, with different bytes, so the last to run would decide the reference."
+#endif
+#ifdef PROBE_STAMPED
+#error "PATTERN_STUDY and PROBE_STAMPED are mutually exclusive: each names the one sector the captured transaction uses."
+#endif
+#ifdef PROBE_MBR
+#error "PATTERN_STUDY and PROBE_MBR are mutually exclusive: each names the one sector the captured transaction uses."
+#endif
+#ifdef PROBE_VBR
+#error "PATTERN_STUDY and PROBE_VBR are mutually exclusive: each names the one sector the captured transaction uses, and PROBE_VBR writes nothing."
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+#error "PATTERN_STUDY and ARM_AT_INIT_CLOCKS are mutually exclusive: that arm returns before the pattern is written and before High-Speed is entered."
+#endif
+#ifdef G9_COUNTER
+#error "PATTERN_STUDY and G9_COUNTER are mutually exclusive: the G9 arm opens no card and takes no capture."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "PATTERN_STUDY and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED."
+#endif
+#ifdef CERT_EXPORT
+#error "PATTERN_STUDY and CERT_EXPORT are mutually exclusive: the certification limb opens no card."
+#endif
+#ifdef OBS_WIT_CAL
+#error "PATTERN_STUDY and OBS_WIT_CAL are mutually exclusive: the witness calibration opens no card."
+#endif
+#endif
+
+' HS_CELL_ARM: either symbol was given, or the study arm, which sets the entry offset itself and
+' reports the cell. It selects the arm's code, its report and the driver tiers it needs
+' (exported further down).
+#ifdef PATTERN_STUDY
+#define HS_CELL_ARM
+#endif
 #ifdef HS_ENTRY_REQUESTED
 #define HS_CELL_ARM
 #endif
@@ -1365,6 +1438,10 @@ OBJ
     sd     : "micro_sd_fat32_fs"
     cards  : "isp_rt_cards"                     ' the write gate: a card that must never be written is refused before the pattern is written
     busmon : "isp_bus_monitor" | MON_CLKFREQ = _CLKFREQ
+#ifdef PATTERN_STUDY
+    study  : "isp_hs_study"                     ' the study cards, the scratch sectors and the model read delay
+    pat    : "isp_sector_pattern"               ' the pattern the arm writes and judges the read-back with
+#endif
 
 CON ' ---- The four-wire harness ----
 
@@ -2007,6 +2084,9 @@ CON ' ---- The probe transaction ----
     PROBE_SECTOR  = 100_000
 #elseifdef PATTERN_AA
     PROBE_SECTOR  = 100_000
+#elseifdef PATTERN_STUDY
+    ' The study's scratch sector A: the only sector this arm writes, and the one it captures.
+    PROBE_SECTOR  = study.SECTOR_A
 #elseifdef PROBE_STAMPED
     ' *** THE SAME SECTOR AS PATTERN_LBA, BUT WITHOUT THE WRITE -- and that IS the point. ***
     ' A read immediately following the stamp write runs about 1.6x longer than a baseline
@@ -2032,6 +2112,15 @@ CON ' ---- The probe transaction ----
     PROBE_SECTOR  = $0000_0000
 #else
     PROBE_SECTOR  = $0000_5A5A
+#endif
+
+#ifdef PATTERN_STUDY
+    ' The nonce handed to isp_sector_pattern.setSalt(): a fixed one, so an offline tool rebuilds
+    ' the expected 512 bytes from the LBA alone.
+    STUDY_SALT    = 0
+
+    ' The driver's shipped read align offset, put back (with the floor rule) when the arm ends.
+    SHIPPED_ALIGN_OFFSET = 5
 #endif
 
     SECTOR_BYTES  = 512
@@ -2107,7 +2196,7 @@ CON ' ---- The probe transaction ----
     ' counts. A selection that outlasts the window, or a skeleton past the bytes kept, is a
     ' per-run NOT-TESTED from g1Verdict(), not an arm-wide one.
     '
-    ' *** PATTERN_LBA AND PATTERN_AA STAY UNANSWERED. *** Their captured read follows the stamp
+    ' *** PATTERN_LBA, PATTERN_AA AND THE PATTERN_STUDY READ ARM STAY UNANSWERED. *** Their captured read follows the stamp
     ' write, and the one count on record for such a read -- 906 rises -- is neither a whole
     ' number of bytes nor explained. Judging it by the skeleton rule would print FAIL for a
     ' cause no one has identified, so it is reported as a reading until it is.
@@ -2135,6 +2224,8 @@ CON ' ---- The probe transaction ----
     G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured read follows a write, no established count
 #elseifdef PATTERN_AA
     G1_ANSWER_KNOWN = 0                         ' likewise a read that follows a write
+#elseifdef PATTERN_STUDY
+    G1_ANSWER_KNOWN = 0                         ' the study pattern is written first: the captured read follows a write, no established count
 #else
     G1_ANSWER_KNOWN = 1                         ' plain build: the CMD17 read the constant was counted from
 #endif
@@ -2445,6 +2536,18 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     hcRetry0    LONG    0
 #endif
 
+#ifdef PATTERN_STUDY
+    ' The study card's read-delay group and 1..35 number, and the align offset set before entry,
+    ' as studyPrepare() decided them, for the report that names the captured cell.
+    studyGroup  LONG    0
+    studyNumber LONG    0
+    studyOffset LONG    0
+    ' The 512 bytes the sector should hold, for the read-back's verdict.
+    studyExp    BYTE    0[SECTOR_BYTES]
+    ' The bytes of a CRC-off re-read, taken only to classify a read the driver refused.
+    studyGot    BYTE    0[SECTOR_BYTES]
+#endif
+
     ' Clocks left over in a partial trailing byte from the last decodeStream(). Published
     ' rather than returned so the walk can hand back both numbers without a second walk.
     decTrailBits LONG   0
@@ -2717,6 +2820,15 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         return
     mark(MK_CARD_UP)
 
+#ifdef PATTERN_STUDY
+    ' A card the study does not name is refused here, before anything is written. The pattern is
+    ' written and verified at the default speed, and the entry offset is set, ahead of the
+    ' High-Speed entry below.
+    ifnot studyPrepare()
+        finish()
+        return
+#endif
+
 #ifdef FSPI_HS
     ' High speed is entered before the warm-up and the captured call, so both run at its clock.
 #ifdef HS_ENTRY_REQUESTED
@@ -2783,6 +2895,9 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
     hsCellReport(@pzHcCapture)
     hsCellSnapshot()
+#ifdef PATTERN_STUDY
+    studyReport()
+#endif
 #endif
 
     if not preparePattern()
@@ -2860,11 +2975,17 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' The read-back is NOT captured on this arm -- the window was spent on the write. It
     ' still runs, because the card's own answer is the content view and it
     ' needs no capture at all.
+#ifdef PATTERN_STUDY
+    bytefill(@secBuf, $5A, SECTOR_BYTES)        ' poisoned, so a read-back that delivers nothing cannot leave the written payload to be judged
+#endif
     if sd.readSectorRaw(probeLba, @secBuf) < 0
         debug("  *** READ-BACK FAILED: ", sdec_(sd.error()), " -- the content view is unavailable ***")
         secFailed := TRUE
 #endif
     analyseSector()
+#ifdef PATTERN_STUDY
+    studyReadback(status)
+#endif
 
     if not captureLanded()
         debug(zstr_(@pz009))
@@ -3044,6 +3165,9 @@ PRI declareBuild()
 #endif
 #ifdef PATTERN_AA
     debug("  *** THIS ARM WRITES: $AA x 512 to LBA ", udec_(PROBE_SECTOR), " ***")
+#endif
+#ifdef PATTERN_STUDY
+    debug(zstr_(@pzStudyArm))
 #endif
 #ifdef HARNESS_CONTINUITY
     debug(zstr_(@pz019))
@@ -3758,22 +3882,35 @@ PRI hsCellSnapshot()
 ' Remember the CRC counters before the captured read, and say what tier the driver is built at.
 
     hcMismatch0 := sd.getCRCMismatchCount()
+#ifdef WRITE_CAPTURE
+    hcRetry0 := sd.getWriteCRCRetryCount()
+#else
     hcRetry0 := sd.getCRCRetryCount()
+#endif
     debug(zstr_(@pzHcTier))
 
 
 PRI hsCellAfterRead(status) | mismatches, resends, hsOn
-' What the captured read did to the state it was meant to capture. A failed read keeps the
+' What the captured transaction did to the state it was meant to capture. A failed read keeps the
 ' driver in high speed (readSector re-sends CMD17 and returns E_CRC_ERROR, with no recovery of
-' its own), and this reports that rather than assuming it.
+' its own), and this reports that rather than assuming it. On the write arm the line is worded
+' for the write: its status, the block re-sends the write took and whether high speed is active.
 
+#ifdef WRITE_CAPTURE
+    resends := sd.getWriteCRCRetryCount() - hcRetry0
+#else
     mismatches := sd.getCRCMismatchCount() - hcMismatch0
     resends := sd.getCRCRetryCount() - hcRetry0
+#endif
     if sd.isHighSpeedActive()
         hsOn := 1
     else
         hsOn := 0
+#ifdef WRITE_CAPTURE
+    debug(zstr_(@pzHcRd1), " ", sdec_(status), "  ", zstr_(@pzHcRd3), " ", udec_(resends), "  ", zstr_(@pzHcRd4), " ", udec_(hsOn))
+#else
     debug(zstr_(@pzHcRd1), " ", sdec_(status), "  ", zstr_(@pzHcRd2), " ", udec_(mismatches), "  ", zstr_(@pzHcRd3), " ", udec_(resends), "  ", zstr_(@pzHcRd4), " ", udec_(hsOn))
+#endif
     if status < 0
         debug(zstr_(@pzHcFail1))
         debug(zstr_(@pzHcFail2))
@@ -3792,6 +3929,14 @@ PRI preparePattern() : ok
 #ifdef PATTERN_AA
     ok := writeAlternating()
 #endif
+#ifdef PATTERN_STUDY
+#ifdef WRITE_CAPTURE
+    ' The payload of the captured write is the complement of the pattern studyPrepare() verified on
+    ' the card, so a write that never lands leaves the sector reading as the pattern and a write
+    ' that does land reads back as the complement.
+    pat.fillComplement(@secBuf, study.SECTOR_A)
+#endif
+#endif
 #ifndef WRITE_CAPTURE
     ' Clear it so a FAILED read-back cannot leave the pattern behind and look like success.
     ' On the write arm secBuf is the payload of the captured write and MUST survive.
@@ -3799,6 +3944,147 @@ PRI preparePattern() : ok
 #endif
     debug(" ")
 
+
+#ifdef PATTERN_STUDY
+PRI studyPrepare() : ok | psn, wstat, rstat, misCount, firstOff, pWhy
+' Everything the study arm does before High-Speed is entered. The card's PSN (CID bytes 9..12,
+' most significant first) must be one the study names, and only then is anything written: the
+' study pattern for scratch sector A, written at the default speed with the driver's production
+' settings and read back and compared. Then the floor rule is lifted and the align offset is set
+' to the card's model read delay, so the entry's verify read, the warm-up and the captured
+' transaction all run at it.
+'
+' @returns ok - TRUE when the card is a study card and the pattern is on it; FALSE when the card
+'               was refused or the pattern could not be verified, with nothing further written
+' @local psn - The card's serial number
+' @local wstat - The pattern write's status
+' @local rstat - The verify read's status, -1 when it was not made
+' @local misCount - Bytes of the read-back that differ from the pattern, -1 when not compared
+' @local firstOff - Offset of the first one
+' @local pWhy - The refusal line
+
+    ok := FALSE
+    psn := (cidBuf[cards.CID_PSN] << 24) | (cidBuf[cards.CID_PSN + 1] << 16) | (cidBuf[cards.CID_PSN + 2] << 8) | cidBuf[cards.CID_PSN + 3]
+    studyGroup, studyNumber := study.studyCard(psn)
+    debug("  [study] card=", udec_(studyNumber), " group=", udec_(studyGroup), " psn=", uhex_long_(psn))
+    if studyGroup == study.GROUP_NONE
+        debug(zstr_(@pzStudyNo))
+        return
+
+    pat.setSalt(STUDY_SALT)
+    pat.fill(@secBuf, study.SECTOR_A)
+    rstat := -1
+    misCount := -1
+    firstOff := -1
+    wstat := sd.writeSectorRaw(study.SECTOR_A, @secBuf)
+    if wstat >= 0
+        bytefill(@secBuf, 0, SECTOR_BYTES)
+        rstat := sd.readSectorRaw(study.SECTOR_A, @secBuf)
+        if rstat >= 0
+            misCount, firstOff := pat.diff(@secBuf, study.SECTOR_A)
+    debug("  [study] pattern lba=", udec_(study.SECTOR_A), " salt=", udec_(STUDY_SALT), " kind=", zstr_(@pzStudyKind), " default-speed write=", sdec_(wstat), " read=", sdec_(rstat), " diffs=", sdec_(misCount), " first=", sdec_(firstOff))
+    if wstat < 0 or rstat < 0 or misCount <> 0
+        debug(zstr_(@pzStudyBad))
+        return
+
+    studyOffset := study.modelOffset(studyGroup, clkfreq)
+    sd.debugSetAlignFloorRuleEnabled(false)
+    sd.debugSetAlignDelayOffset(studyOffset)
+    ok := TRUE
+
+
+PRI studyReport() | hp, delay, model, hsOn, pad, padEff, pWhat, pKind
+' One line naming the transaction about to be captured: what it is, the sector and the pattern
+' kind and salt an offline tool rebuilds the expected 512 bytes from (the complement of the
+' pattern for the captured write), the card, the clock, the
+' align offset and the read delay the model gives and the driver will use, the half-period,
+' whether High-Speed is active, and the write pad as configured and as the burst will use it.
+' The pad is the driver's own: this arm never sets it.
+'
+' @local hp - The half-period the next transaction runs at
+' @local delay - The read sample delay the driver will use, in sysclks
+' @local model - The read delay the model gives this card's group at this clock
+' @local hsOn - 1 when High-Speed is active
+' @local pad - The configured TX pad
+' @local padEff - The TX pad the write burst will use
+' @local pWhat - The captured transaction's name
+' @local pKind - The name of the pattern the captured transaction carries or reads
+
+    hp := sd.debugGetCurrentHp()
+    delay := sd.debugGetEffectiveAlignDelay()
+    pad := sd.debugGetTxAlignDelay()
+    padEff := sd.debugGetEffectiveTxAlignDelay()
+    model := study.modelDelay(studyGroup, clkfreq)
+    if sd.isHighSpeedActive()
+        hsOn := 1
+    else
+        hsOn := 0
+#ifdef WRITE_CAPTURE
+    pWhat := @pzStudyWr
+    pKind := @pzStudyKindC
+#else
+    pWhat := @pzStudyRd
+    pKind := @pzStudyKind
+#endif
+    debug("  [study] capture=", zstr_(pWhat), " lba=", udec_(study.SECTOR_A), " salt=", udec_(STUDY_SALT), " kind=", zstr_(pKind), " group=", udec_(studyGroup), " card=", udec_(studyNumber), " clk_mhz=", udec_(clkfreq / 1_000_000), " offset=", sdec_(studyOffset), " model_delay=", udec_(model), " delay=", udec_(delay), " hp=", udec_(hp), " hs=", udec_(hsOn), " txpad=", udec_(pad), " txpad_eff=", udec_(padEff))
+
+
+PRI studyReadback(status) | verdict, bytesVerdict, misCount, firstOff, bComp, hsOn, pName, pBytes
+' The content view of the study sector after the captured transaction, judged by the study's
+' classifier against the bytes the sector should hold (the pattern; on the write arm the complement
+' that was written): CORRECT, SHIFTED-LATE, SHIFTED-EARLY or OTHER, or WRITE-FAIL when the captured
+' write failed, or READ-FAIL when the read (the captured one, or on the write arm the read-back)
+' did not deliver the sector. The driver checks the read's CRC, so a shifted block is READ-FAIL and
+' delivers no bytes; the sector is then read once more with the CRC check off, only to classify
+' its bytes, and the check is turned back on. Both verdicts are printed, with the read delay the
+' driver uses, in sysclks, and whether High-Speed is active.
+'
+' @param status - The captured transaction's status
+' @local verdict - A study verdict code, from the CRC-checked read
+' @local bytesVerdict - The verdict on the bytes, from the CRC-off re-read when the checked read failed
+' @local misCount - Bytes that differ from the expected bytes, -1 when no bytes were delivered
+' @local firstOff - Offset of the first one
+' @local bComp - TRUE when the expected bytes are the complement of the pattern
+' @local hsOn - 1 when High-Speed is active
+' @local pName - The verdict's name
+' @local pBytes - The bytes verdict's name
+
+#ifdef WRITE_CAPTURE
+    bComp := TRUE
+    pat.fillComplement(@studyExp, study.SECTOR_A)
+#else
+    bComp := FALSE
+    pat.fill(@studyExp, study.SECTOR_A)
+#endif
+    misCount := -1
+    firstOff := -1
+    if secFailed
+        verdict := study.V_RDFAIL
+        bytesVerdict := study.V_RDFAIL
+        sd.setCRCValidation(false)
+        bytefill(@studyGot, $5A, SECTOR_BYTES)
+        if sd.readSectorRaw(probeLba, @studyGot) >= 0
+            misCount, firstOff := pat.diffAgainst(@studyGot, study.SECTOR_A, bComp)
+            bytesVerdict := study.classifyShift(@studyExp, @studyGot)
+        sd.setCRCValidation(true)
+    else
+        misCount, firstOff := pat.diffAgainst(@secBuf, study.SECTOR_A, bComp)
+        verdict := study.classifyShift(@studyExp, @secBuf)
+        bytesVerdict := verdict
+#ifdef WRITE_CAPTURE
+    if status < 0
+        verdict := study.V_WRFAIL
+#endif
+    if sd.isHighSpeedActive()
+        hsOn := 1
+    else
+        hsOn := 0
+    pName := study.verdictName(verdict)
+    pBytes := study.verdictName(bytesVerdict)
+    debug("  [study] readback status=", sdec_(status), " verdict=", zstr_(pName), " bytes=", zstr_(pBytes), " diffs=", sdec_(misCount), " first=", sdec_(firstOff), " delay=", udec_(sd.debugGetEffectiveAlignDelay()), " hs=", udec_(hsOn))
+
+
+#endif
 
 #ifdef PATTERN_LBA
 PRI writePositionStamp() : ok | idx
@@ -7284,6 +7570,9 @@ PRI exportArmTokens()
 #ifdef PATTERN_AA
     capArmToken(@bsymPatternAa)
 #endif
+#ifdef PATTERN_STUDY
+    capArmToken(@bsymPatternStudy)
+#endif
 #ifdef PROBE_STAMPED
     capArmToken(@bsymProbeStamped)
 #endif
@@ -8145,12 +8434,22 @@ PRI finish()
     ' with no END_SESSION. finish() is three statements, so the markers name which one rather
     ' than leaving a guess.
     debug("  [finish] entered, cardOpened=", udec_(cardOpened))
+#ifdef PATTERN_STUDY
+    ' The arm lifted the floor rule and set the entry offset; put the shipped settings back.
+    if cardOpened
+        sd.debugSetAlignFloorRuleEnabled(true)
+        sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+#endif
 #ifdef MOUNT_PATH
     if cardOpened
         debug(zstr_(@pz173))
         sd.unmount()
         debug(zstr_(@pz174))
 #endif
+    ' *** THE DRIVER IS LEFT RUNNING. sd.stop() KILLS THE DEBUG CHANNEL IN THIS PROGRAM. ***
+    ' Output has been seen to die mid-word inside the next debug() after sd.stop(), with no
+    ' [finish] markers and no END_SESSION. The cause is not established. The next download resets
+    ' the P2, which stops the worker and returns its lock.
     debug(zstr_(@pz175))
     waitms(200)
     debug(zstr_(@pz176))
@@ -8521,6 +8820,9 @@ DAT ' ---- report strings ----
     bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
+#ifdef PATTERN_STUDY
+    bsymPatternStudy BYTE    "PATTERN_STUDY", 0
+#endif
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
     bsymProbeMbr     BYTE    "PROBE_MBR", 0
     bsymProbeVbr     BYTE    "PROBE_VBR", 0
@@ -8967,6 +9269,17 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzHsOff       BYTE "  high-speed arm: DECLINED, the capture runs at the default speed; error =", 0
 #ifdef HS_CELL_ARM
     pzHcEntry     BYTE "  hs cell after the entry attempt:", 0
+#ifdef WRITE_CAPTURE
+    pzHcCapture   BYTE "  hs cell the captured write runs at:", 0
+    pzHcNotHs     BYTE "  *** HIGH SPEED IS NOT ACTIVE. The captured write is NOT the requested cell: it runs at the default speed. ***", 0
+    pzHcTier      BYTE "  note: this build carries the driver's INSTRUMENT and DEBUG tiers, so writeSector runs its DEBUG diagnostic statements around the burst. It is not the shipped driver's write.", 0
+    pzHcRd1       BYTE "  captured write: status =", 0
+    pzHcRd3       BYTE "CMD24 block re-sends =", 0
+    pzHcRd4       BYTE "high speed still active =", 0
+    pzHcFail1     BYTE "  *** THE CAPTURED WRITE FAILED. The driver re-sends a block the card refused on its CRC, so", 0
+    pzHcFail2     BYTE "  *** the window can hold every attempt while the analysis below reads it as one transaction. ***", 0
+    pzHcLeft      BYTE "  *** HIGH SPEED WAS LEFT DURING THE CAPTURED WRITE. The wire does not show the requested cell. ***", 0
+#else
     pzHcCapture   BYTE "  hs cell the captured read runs at:", 0
     pzHcNotHs     BYTE "  *** HIGH SPEED IS NOT ACTIVE. The captured read is NOT the requested cell: it runs at the default speed. ***", 0
     pzHcTier      BYTE "  note: this build carries the driver's INSTRUMENT and DEBUG tiers, so readSector runs its DEBUG diagnostic statements before and after the burst. It is not the shipped driver's read.", 0
@@ -8977,6 +9290,16 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzHcFail1     BYTE "  *** THE CAPTURED READ FAILED. The driver makes up to 3 attempts (2 re-sends of CMD17) and never leaves high speed, so", 0
     pzHcFail2     BYTE "  *** the window can hold every attempt while the analysis below reads it as one transaction. ***", 0
     pzHcLeft      BYTE "  *** HIGH SPEED WAS LEFT DURING THE CAPTURED READ. The wire does not show the requested cell. ***", 0
+#endif
+#endif
+#ifdef PATTERN_STUDY
+    pzStudyArm    BYTE "  *** THIS ARM WRITES the study pattern to the study's scratch sector A, and ONLY on a card the study names. Any other card is refused with nothing written. ***", 0
+    pzStudyNo     BYTE "  [study] REFUSED: not a study card, nothing was written and nothing is captured.", 0
+    pzStudyBad    BYTE "  [study] REFUSED: the pattern is not verified on the card at the default speed, nothing further is written and nothing is captured.", 0
+    pzStudyKind   BYTE "isp_sector_pattern.fill", 0
+    pzStudyKindC  BYTE "isp_sector_pattern.fillComplement", 0
+    pzStudyRd     BYTE "read", 0
+    pzStudyWr     BYTE "write", 0
 #endif
     pzcInit27     BYTE "-- INSIDE THE WINDOW. ***", 0
     pzcBr1        BYTE "  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***", 0

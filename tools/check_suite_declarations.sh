@@ -21,8 +21,27 @@
 #   Also taken from declareSuite(): the list's numbers are strictly ascending, and the list is
 #   shorter than EXPECT_TESTS (one test must always run).
 #
-# THE CLAIM IT MAKES, AND NO MORE. "In every SD_RT_*_tests.spin2, the numbers declared match the
-# list by the rules above." It does not say a number names the RIGHT test (that needs the test's
+# WHAT IT READS. Every .spin2 under src/regression-tests/ (apparatus/ and TestCard/ included) and
+# diagnostic-tests/ that calls declareSuite(), plus every SD_RT_*_tests.spin2. The isp_* libraries and
+# the driver's own files (micro_sd_fat32_fs*) are left out: they are not programs. The rules above are
+# applied to each that declares, except that an apparatus probe's disagreements are printed as NOTE and
+# never fail the run: a probe's build arms hand the runtime declarations that break one rule each, on
+# purpose, and tools/run_apparatus.sh judges those refusals against each arm's .expect.
+#
+# UNDECLARED. A program in that set that calls ShowTestEndCounts() (prints the totals line) and never
+# declareSuite() is printed as "UNDECLARED <path>", with a count at the end. It does not fail this run:
+# the host's reading of a transcript scores such a program "EXPECT: undeclared" (tools/lib_verdict.sh),
+# except an apparatus probe, and the hard refusal belongs where a program is sent to the bench, at
+# tools/check_suite_audits.sh --sheet, which refuses a sheet naming one. Most of the diagnostics are
+# one-off probes that no sheet names, so failing the tree-wide run on them would fail every run for a
+# reason nobody can act on; this line keeps the list in view. A call is a line outside a comment that
+# is not a PUB/PRI definition. A comment is a single-quote line comment or a { } block (a {{ }} doc block
+# included), which may span lines and nests; a { or ' inside a string literal opens none. Preprocessor
+# arms (#ifdef) are not told apart, so a declareSuite() in one arm counts for every arm.
+#
+# THE CLAIM IT MAKES, AND NO MORE. "In every program that declares a suite, the numbers declared match
+# the list by the rules above, and every program that prints the totals without declaring is listed."
+# It does not say a number names the RIGHT test (that needs the test's
 # own title and the run order), and it does not check the check counts. A number may be a literal,
 # a CON constant (every definition of it is read, so a build arm that defines it twice is
 # covered) or the variable of the enclosing "repeat v from A to B" (read as that whole range,
@@ -46,6 +65,7 @@ set -u
 
 TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
 SUITE_DIR="$(cd "$TOOLS_DIR/../src/regression-tests" && pwd)"
+DIAG_DIR="$(cd "$TOOLS_DIR/../diagnostic-tests" && pwd)"
 
 # check_suite <file>: prints one "FAIL file:line message" per defect and one "ok" line when none.
 # Returns 0 when the suite holds, 1 when not.
@@ -55,13 +75,21 @@ check_suite() {
     awk -v NAME="$name" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function bad(ln, msg) { printf "FAIL  %s:%d %s\n", NAME, ln, msg; nbad++ }
-    # strip a trailing comment: a single quote outside a string starts one
+    # strip comments: a single quote outside a string starts a line comment; a { outside a string opens a block
+    # comment (a {{ doc block is two levels of it), which nests, may span lines (bd carries the depth to the next
+    # line) and ends at its matching }
     function nocomment(s,    i, c, q, out) {
         q = 0; out = ""
         for (i = 1; i <= length(s); i++) {
             c = substr(s, i, 1)
+            if (bd > 0) {
+                if (c == "{") bd++
+                else if (c == "}") bd--
+                continue
+            }
             if (c == "\"") q = !q
-            if (c == "\047" && !q) break
+            if (!q && c == "\047") break
+            if (!q && c == "{") { bd++; continue }
             out = out c
         }
         return out
@@ -85,7 +113,7 @@ check_suite() {
         if (tok in symN) { for (k = 1; k <= symN[tok]; k++) vals[k] = symV[tok, k]; return symN[tok] }
         return 0
     }
-    BEGIN { nbad = 0; expTests = -1; listName = ""; nCalls = 0; inList = 0; nList = 0; rvar = "" }
+    BEGIN { bd = 0; nbad = 0; expTests = -1; listName = ""; nCalls = 0; inList = 0; nList = 0; rvar = "" }
     {
         line = nocomment($0)
         # CON constant = <integer>: every one is kept, EXPECT_TESTS among them
@@ -190,6 +218,33 @@ check_suite() {
     }' "$file"
 }
 
+# prints_totals <file>: prints "undeclared" when the file calls ShowTestEndCounts() and never declareSuite(),
+# "declared" when it calls declareSuite(), and "none" otherwise. A comment (a single quote outside a string
+# starts one; a { outside a string opens a block comment, which nests and may span lines) and a PUB/PRI definition
+# line are not calls.
+prints_totals() {
+    awk '
+        {
+            s = $0; q = 0; out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (bd > 0) {
+                    if (c == "{") bd++
+                    else if (c == "}") bd--
+                    continue
+                }
+                if (c == "\"") q = !q
+                if (!q && c == "\047") break
+                if (!q && c == "{") { bd++; continue }
+                out = out c
+            }
+            if (out ~ /^[ \t]*(PUB|PRI)[ \t]/) next
+            if (out ~ /ShowTestEndCounts[ \t]*\(/) totals = 1
+            if (out ~ /declareSuite[ \t]*\(/) declared = 1
+        }
+        END { print (declared ? "declared" : (totals ? "undeclared" : "none")) }' "$1"
+}
+
 # A scratch suite: $1 = list lines, $2 = declareListedChecks lines, $3 = EXPECT_TESTS
 write_scratch() {
     printf '  EXPECT_TESTS         = %s\n' "$3" > "$1.spin2"
@@ -225,6 +280,38 @@ selftest() {
     write_scratch "$dir/second" '    utils.declareListedChecks(9, 1, 1, 0, 0)' 12
     check_suite "$dir/second.spin2" >/dev/null && { echo "SELFTEST: a number on neither list line was passed" >&2; rc=1; }
 
+    # the UNDECLARED detection: a program that prints the totals and never declares, one that declares, one
+    # whose only mention is a definition or a comment, and one whose call follows a quote inside a string
+    printf '    utils.ShowTestEndCounts(0, 0)\n' > "$dir/un.spin2"
+    [ "$(prints_totals "$dir/un.spin2")" = undeclared ] || { echo "SELFTEST: a program printing totals with no declareSuite() was not found undeclared" >&2; rc=1; }
+    printf '    utils.declareSuite(3, 5, 0)\n    utils.ShowTestEndCounts(0, 0)\n' > "$dir/de.spin2"
+    [ "$(prints_totals "$dir/de.spin2")" = declared ] || { echo "SELFTEST: a declaring program was not found declared" >&2; rc=1; }
+    printf "PUB ShowTestEndCounts(a, b)\n    ' utils.ShowTestEndCounts(0, 0) in a comment\n" > "$dir/no.spin2"
+    [ "$(prints_totals "$dir/no.spin2")" = none ] || { echo "SELFTEST: a definition and a comment were counted as a call" >&2; rc=1; }
+    printf '    debug("it'"'"'s")\n    utils.ShowTestEndCounts(0, 0)\n' > "$dir/qu.spin2"
+    [ "$(prints_totals "$dir/qu.spin2")" = undeclared ] || { echo "SELFTEST: a call after a quote inside a string was missed" >&2; rc=1; }
+    printf "    ' utils.declareSuite(3, 5, 0)\n    utils.ShowTestEndCounts(0, 0)\n" > "$dir/cm.spin2"
+    [ "$(prints_totals "$dir/cm.spin2")" = undeclared ] || { echo "SELFTEST: a declareSuite() in a comment was counted as a declaration" >&2; rc=1; }
+    # block comments: { }, {{ }} and one spanning lines (nested) hide a declareSuite(); one hiding the only
+    # ShowTestEndCounts() makes the program none; a { inside a string opens nothing
+    printf '    { utils.declareSuite(3, 5, 0) }\n    utils.ShowTestEndCounts(0, 0)\n' > "$dir/b1.spin2"
+    [ "$(prints_totals "$dir/b1.spin2")" = undeclared ] || { echo "SELFTEST: a declareSuite() inside { } was counted as a declaration" >&2; rc=1; }
+    printf '    {{ utils.declareSuite(3, 5, 0) }}\n    utils.ShowTestEndCounts(0, 0)\n' > "$dir/b2.spin2"
+    [ "$(prints_totals "$dir/b2.spin2")" = undeclared ] || { echo "SELFTEST: a declareSuite() inside {{ }} was counted as a declaration" >&2; rc=1; }
+    printf '{{ a doc block\n    utils.declareSuite(3, 5, 0)\n  { nested }\n    utils.declareSuite(3, 5, 0)\n}}\n    utils.ShowTestEndCounts(0, 0)\n' > "$dir/b3.spin2"
+    [ "$(prints_totals "$dir/b3.spin2")" = undeclared ] || { echo "SELFTEST: a declareSuite() inside a multi-line block was counted as a declaration" >&2; rc=1; }
+    printf '{\n    utils.ShowTestEndCounts(0, 0)\n}\n' > "$dir/b4.spin2"
+    [ "$(prints_totals "$dir/b4.spin2")" = none ] || { echo "SELFTEST: a ShowTestEndCounts() inside a multi-line block was counted as a call" >&2; rc=1; }
+    printf '    debug("{")\n    utils.declareSuite(3, 5, 0)\n' > "$dir/b5.spin2"
+    [ "$(prints_totals "$dir/b5.spin2")" = declared ] || { echo "SELFTEST: a { inside a string was read as a block comment" >&2; rc=1; }
+    # the declaration check reads past a block too: a bad call inside one is not a call
+    write_scratch "$dir/blk" '    utils.declareListedChecks(3, 1, 1, 0, 0)
+    {
+    utils.declareListedChecks(4, 1, 1, 0, 0)
+    }
+    {{ utils.declareListedChecks(4, 1, 1, 0, 0) }}' 12
+    check_suite "$dir/blk.spin2" >/dev/null || { echo "SELFTEST: a bad declareListedChecks() inside a block comment was counted" >&2; rc=1; }
+
     rm -rf "$dir"
     return $rc
 }
@@ -233,26 +320,51 @@ if ! selftest; then
     echo "VERDICT: NO VERDICT — the self-test failed, so this check cannot be trusted to fail." >&2
     exit 2
 fi
-echo "self-test: good suite passed; off-list, twice, above-bound, below-1, unreadable and out-of-order each failed"
+echo "self-test: good suite passed; off-list, twice, above-bound, below-1, unreadable and out-of-order each failed; undeclared, declared, definition-or-comment, quote-in-string and block-comment cases each read right"
 [ "${1:-}" = "--selftest" ] && exit 0
 
 echo
 fails=0
 count=0
-for f in "$SUITE_DIR"/SD_RT_*_tests.spin2; do
-    [ -f "$f" ] || continue
-    count=$((count + 1))
-    check_suite "$f" || fails=$((fails + 1))
-done
+undeclared=0
+# every program that declares (or is named SD_RT_*_tests) and every program that prints the totals, anywhere under
+# the regression tests (apparatus and test-card included) and the diagnostics; the isp_* libraries and the driver's
+# own files are not programs
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    kind=$(prints_totals "$f")
+    case "$(basename "$f")" in
+        SD_RT_*_tests.spin2) is_suite=1 ;;
+        *) is_suite=0 ;;
+    esac
+    if [ "$kind" = undeclared ]; then
+        echo "UNDECLARED $f"
+        undeclared=$((undeclared + 1))
+    elif [ "$kind" = declared ] || [ "$is_suite" -eq 1 ]; then
+        case "$f" in
+            "$SUITE_DIR"/apparatus/*)
+                # a probe's build arms hand the runtime declarations that break one rule each, on purpose, and
+                # tools/run_apparatus.sh judges the refusals against the arm's own .expect: a disagreement
+                # here is printed as a NOTE and does not fail the run
+                check_suite "$f" | sed 's/^FAIL /NOTE /' ;;
+            *)
+                count=$((count + 1))
+                check_suite "$f" || fails=$((fails + 1)) ;;
+        esac
+    fi
+done <<EOF
+$(find "$SUITE_DIR" "$DIAG_DIR" -name '*.spin2' ! -name 'isp_*' ! -name 'micro_sd_fat32_fs*' | sort)
+EOF
 
 echo
+echo "UNDECLARED: $undeclared program(s) print the totals line and never call declareSuite()"
 if [ "$count" -eq 0 ]; then
-    echo "VERDICT: NOT MEASURED — no SD_RT_*_tests.spin2 found in $SUITE_DIR"
+    echo "VERDICT: NOT MEASURED — no program that declares a suite found in $SUITE_DIR or $DIAG_DIR"
     exit 1
 fi
 if [ "$fails" -eq 0 ]; then
-    echo "VERDICT: every one of $count suites declares only numbers on its own card-dependent list, each once."
+    echo "VERDICT: every one of $count declaring programs declares only numbers on its own card-dependent list, each once."
     exit 0
 fi
-echo "VERDICT: $fails of $count suites declare a number the runtime refuses. Renumber the declareListedChecks() calls to the list."
+echo "VERDICT: $fails of $count declaring programs declare a number the runtime refuses. Renumber the declareListedChecks() calls to the list."
 exit 1

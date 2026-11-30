@@ -252,6 +252,14 @@ class Config(object):
         self.burst_launch = 3            # card MISO launch, streamer regime
         self.tx_offset = 0               # host MOSI launch, smart-pin regime
         self.burst_tx_offset = 0         # host MOSI launch, streamer regime
+        # Per-run override of the smart-pin card launch, keyed by the builder's run name
+        # ("r1", "token-poll", "crc", ...). A run named here launches its MISO bits `launch`
+        # sysclks after the SCK fall, so the setup to the sampling rise is hp - that value.
+        self.phase_launch = {}
+        # Per-bit extra launch delay on the streamer burst: a callable taking the bit index
+        # (0..4095) and returning sysclks added to burst_launch, or None for none. It is what
+        # gives a capture a known, non-zero bit-to-bit spread of transition times.
+        self.burst_jitter = None
 
         # --- driver-side gaps ------------------------------------------------
         self.byte_gap = 1500             # extra idle between smart-pin bytes
@@ -377,8 +385,12 @@ class _Builder(object):
                     when = mosi_first_at
                 self.wf.set(when, "MOSI", mosi_bits[i])
             if drive_miso and miso_bits is not None:
-                when = rise - hp + cfg.launch if regime == "smartpin" \
-                    else rise - hp + cfg.burst_launch
+                if regime == "smartpin":
+                    when = rise - hp + cfg.phase_launch.get(name, cfg.launch)
+                else:
+                    when = rise - hp + cfg.burst_launch
+                    if cfg.burst_jitter is not None:
+                        when += cfg.burst_jitter(i)
                 if i == 0 and miso_first_at is not None:
                     when = miso_first_at
                 self.wf.set(when, "MISO", miso_bits[i])

@@ -21,6 +21,11 @@
 ''                                     card it applies to that prints neither REG-CMD6SW nor CMD6SW-READ
 ''                                     lost them; a transcript without this line is of a build that did
 ''                                     not ask
+''   CENSUS-ARMS: switch_anyway=1 switch_all=1 card=<n>
+''                                     the same line in a -D CMD6SW_ALL build, which asks the switch of
+''                                     every card whose SCR gives the required bus widths, a card that
+''                                     offers High-Speed included: a card's switch answer there is not
+''                                     the answer to the question the first form names
 ''   REG-<NAME>: $xx $xx ...           raw register or sector bytes, decoded on the desk, never here:
 ''                                     CID, CSD, SCR, OCR, SDSTAT-LO, SDSTAT-HI, CMD6-LO, CMD6-HI,
 ''                                     CMD6SW-LO, CMD6SW-HI, MBR-P1, MBR-SIG, VBR-0, VBR-1, VBR-2
@@ -44,6 +49,9 @@
 ''                                     and must be 0; a card that answers $F there reads as unconfirmed,
 ''                                     the safe direction. One it cannot confirm prints CMD6SW-READ:
 ''                                     status=-7 (E_IO_ERROR). They print on success only
+''   CMD6SW-MODE: ... card=<n>         a -D CMD6SW_ALL build only, after CMD6SW-READ: status=-7: the card's
+''                                     access mode is unconfirmed, and every reading after this line
+''                                     follows it
 ''   REG-CRC7: cid=<-1|0|1> csd=<-1|0|1>
 ''                                     1 when the register's own CRC7 matches the bytes read and its end
 ''                                     bit is 1, 0 when not, -1 when the register was not read
@@ -134,6 +142,10 @@
 ''
 '' The one-shot build (-D CENSUS_ONESHOT) is the form that ends: it prints the verdict, then
 '' END_SESSION. The continuous build prints the verdict after every card and never ends.
+''
+'' -D CMD6SW_ALL asks the switch (REG-CMD6SW, see emitSwitchResult()) of every card whose SCR
+'' gives the required bus widths, a card that offers High-Speed included. Without it the switch is
+'' asked only of a card whose check-mode block says it does not offer High-Speed.
 ''
 '' The catalog pass builds it with -D CENSUS_ONESHOT -D SD_DBG_HSPEED. The second symbol turns on
 '' the driver's high-speed trace (its DEBUG[CH_HSPEED] lines), which is the only way the desk learns
@@ -524,7 +536,11 @@ PRI stopAndReport() | crcFlag, hsFlag
     cardRow()
 
 
+#ifdef CMD6SW_ALL
+PRI emitClock() | nLen
+#else
 PRI emitClock()
+#endif
 ' The card's first line: the system clock this program runs at, and the card's number. Then the
 ' census's arms line, which names the questions this build asks beyond the registers, so a reader can
 ' tell a card that was not asked one from a transcript of a build that does not ask it.
@@ -532,6 +548,11 @@ PRI emitClock()
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
     cardRow()
     fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CENSUS-ARMS: switch_anyway=%d", 1)
+#ifdef CMD6SW_ALL
+    ' This build asks the switch of every card, so its transcript says so (see the header).
+    nLen := strsize(@keyBuf)
+    fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" switch_all=%d", 1)
+#endif
     cardRow()
 
 
@@ -666,9 +687,11 @@ PRI emitSwitchStatus(scrSt, sdSpec, busWidths) | cmd6St
 ' only; a failed read prints CMD6-READ: status=<code> and no bytes, because a zero buffer would
 ' decode as "high speed not supported", a false answer.
 '
-' A card whose check-mode block does not offer High-Speed (byte 13 bit 1 clear) is then asked the
-' switch anyway (emitSwitchResult()), because attemptHighSpeed() asks it only of a card that offers
-' it; and only when its SCR is valid, SD_BUS_WIDTHS (SCR [51:48], the low nibble of byte 1) with
+' In the catalog build, a card whose check-mode block does not offer High-Speed (byte 13 bit 1
+' clear) is then asked the switch anyway (emitSwitchResult()), because attemptHighSpeed() asks it
+' only of a card that offers it. In a -D CMD6SW_ALL build every card is asked, one that offers
+' High-Speed included, and the CENSUS-ARMS line also prints switch_all=1. Either way it is asked
+' only when its SCR is valid, SD_BUS_WIDTHS (SCR [51:48], the low nibble of byte 1) with
 ' bits 0 and 2 set, which every card that meets the specification sets (Physical Layer 5.6): an
 ' SCR without them is not the card's register, so its SD_SPEC does not show that the card has
 ' CMD6. The desk applies the same rule (catalog_generate.py scr_valid()).
@@ -681,21 +704,31 @@ PRI emitSwitchStatus(scrSt, sdSpec, busWidths) | cmd6St
         if cmd6St == sd.SUCCESS
             lines.regHex(@"CMD6-LO", @cmd6_buf, CMD6_BYTES / 2)
             lines.regHex(@"CMD6-HI", @cmd6_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+#ifdef CMD6SW_ALL
+            ' Every card is asked the switch, one that offers High-Speed included, so the blocks two
+            ' High-Speed cards answer with can be compared. The switch back is confirmed as for any card.
+            if (busWidths & SCR_WIDTHS_REQUIRED) == SCR_WIDTHS_REQUIRED
+                emitSwitchResult()
+#else
             if (cmd6_buf[CMD6_SUPPORT_BYTE] & CMD6_HS_SUPPORT_BIT) == 0 and (busWidths & SCR_WIDTHS_REQUIRED) == SCR_WIDTHS_REQUIRED
                 emitSwitchResult()
+#endif
         else
             emitReadFailed(@"CMD6", cmd6St, FAIL_CMD6)
 
 
 PRI emitSwitchResult() | swSt
-' The switch asked of a card whose check-mode block says it does not offer High-Speed: CMD6 mode 1,
-' function group 1 set to High-Speed, read through readSwitchResultRaw(), whose 64-byte answer is
+' The switch asked, in the catalog build, of a card whose check-mode block says it does not offer
+' High-Speed, and in a -D CMD6SW_ALL build of every card whose SCR gives the required bus widths:
+' CMD6 mode 1, function group 1 set to High-Speed, read through readSwitchResultRaw(), whose 64-byte answer is
 ' printed as REG-CMD6SW-LO (bytes 0-31) and REG-CMD6SW-HI (bytes 32-63). Byte 16 bits [3:0] are the
 ' result: $F when the card refused the selection and changed nothing (Physical Layer 4.3.10.3), 1
 ' when it switched. A card that may have switched has been switched back before the call returns,
 ' and the switch back confirmed by a query that changes nothing; one that could not be confirmed
 ' answers E_IO_ERROR, printed as CMD6SW-READ: status=-7. The SPI clock is not raised and no sector
-' is read. A failed read prints CMD6SW-READ: status=<code> and no bytes.
+' is read. A failed read prints CMD6SW-READ: status=<code> and no bytes. In a -D CMD6SW_ALL build
+' a read that answered E_IO_ERROR also prints a CMD6SW-MODE line, which says the card's access mode is
+' unconfirmed and that every reading after it follows it.
 
     bytefill(@cmd6sw_buf, 0, CMD6_BYTES)
     swSt := sd.readSwitchResultRaw(@cmd6sw_buf)
@@ -704,6 +737,13 @@ PRI emitSwitchResult() | swSt
         lines.regHex(@"CMD6SW-HI", @cmd6sw_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
     else
         emitReadFailed(@"CMD6SW", swSt, FAIL_CMD6SW)
+#ifdef CMD6SW_ALL
+        ' The switch back was not confirmed, so a card that offers High-Speed may still be in it: every
+        ' reading the census takes after this line follows the card's access mode, which is unknown.
+        if swSt == sd.E_IO_ERROR
+            fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CMD6SW-MODE: the card's access mode is unconfirmed after the switch (status=%d); every reading after this line follows it", swSt)
+            cardRow()
+#endif
 
 
 PRI emitHsVerifySector() | idx, nDistinct

@@ -627,13 +627,9 @@ def _run():
           str(by_id_grow["R6"].as_dict()))
 
     # -- 8g. CLI-level: exit codes follow the file's convention. -------------
-    # ⚠ report_compare()/report()'s `stream` parameter defaults to sys.stdout,
-    # bound at IMPORT time -- contextlib.redirect_stdout cannot intercept that
-    # default once it has been resolved, only the current sys.stdout NAME. So
-    # exit codes are checked via a plain call (nothing here inspects stray
-    # console output), and TEXT content is checked through --json, whose
-    # `print(json.dumps(...))` is a bare call that resolves sys.stdout fresh
-    # every time and so IS interceptable.
+    # report_compare()/report() resolve their `stream` at call time, so
+    # contextlib.redirect_stdout captures their text. Exit codes are checked via
+    # a plain call, and TEXT content is checked through --json.
     def run_main(argv):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -770,7 +766,413 @@ def _run():
         measure.main([path_a, "--reference", "v2"])
     check("single-capture output is stable/repeatable across runs -- adding "
           "--compare did not perturb the existing path",
-          single_before.getvalue() == single_after.getvalue())
+          single_before.getvalue() != ""
+          and single_before.getvalue() == single_after.getvalue())
+
+    _run_eye()
+    _run_reply()
+
+
+# ===========================================================================
+# THE EYE AND THE REPLY-PATH SETUP -- known answers computed from the fixture's
+# own parameters by arithmetic that does not go through the code under test
+# ===========================================================================
+def _ctx_for(name, cfg, kind="read"):
+    cap = (synth.synth_read if kind == "read" else synth.synth_write)(cfg)
+    path = os.path.join(TMP, name + ".cap")
+    synth.write_cap(path, cap)
+    return measure.Context(decode.decode_file(path), cap.reference), cap, path
+
+
+def _bits(data):
+    return [(b >> s) & 1 for b in data for s in range(7, -1, -1)]
+
+
+def _run_eye():
+    # --- the ported pattern, against values computed another way -----------------------
+    # These sixteen bytes were worked out with a separate formulation (modulus and floor
+    # division, no masks or shifts) for LBA $12345 and salt $A5A5A5A5: long 0 is the LBA,
+    # long 1 its complement, longs 2 and 3 are two xorshift steps from the seed.
+    pat = measure.isp_pattern_sector(0x12345, 0xA5A5A5A5)
+    check("isp pattern: the first sixteen bytes match values computed independently",
+          pat[:16] == bytes.fromhex("45230100" "BADCFEFF" "B241F774" "92B5E804"),
+          pat[:16].hex())
+    check("isp pattern: 512 bytes", len(pat) == 512)
+    check("isp pattern: long 0 is the LBA and long 1 its complement, whatever the stream",
+          measure.isp_pattern_sector(7, 3)[:8] == bytes.fromhex("07000000" "F8FFFFFF"))
+    check("isp pattern: a different salt changes the stream but not the first two longs",
+          measure.isp_pattern_sector(0x12345, 1)[:8] == pat[:8]
+          and measure.isp_pattern_sector(0x12345, 1)[8:] != pat[8:])
+    check("--expect aa55: even byte $AA, odd byte $55",
+          measure.expected_block("aa55")[:4] == b"\xAA\x55\xAA\x55")
+    check("--expect seq: byte i is i & $FF",
+          measure.expected_block("seq")[300] == 300 - 256
+          and measure.expected_block("seq")[255] == 255)
+    check("--expect isp round-trips through its text form, $ and 0x both",
+          measure.expected_block("isp:$12345:0xA5A5A5A5") == pat
+          and measure.expected_block("isp:74565:2779096485") == pat)
+    refused = []
+    for bad in ("isp:5", "isp", "nope"):
+        try:
+            measure.expected_block(bad)
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+    check("--expect refuses isp without a salt, and an unknown name",
+          all(refused), str(refused))
+
+    # --- ispc: every bit of the isp pattern inverted (isp_sector_pattern.fillComplement is a
+    # per-long bitwise NOT of fill()). The literals are the complements of the sixteen bytes
+    # worked out above, byte by byte (45->BA, 23->DC, ..., B2->4D, 41->BE, F7->08, 74->8B,
+    # 92->6D, B5->4A, E8->17, 04->FB), not the output of the function under test.
+    comp = measure.expected_block("ispc:$12345:0xA5A5A5A5")
+    check("ispc: the first sixteen bytes are the complements of the isp bytes, computed by hand",
+          comp[:16] == bytes.fromhex("BADCFEFF" "45230100" "4DBE088B" "6D4A17FB"), comp[:16].hex())
+    check("ispc: 512 bytes, and long 0 and long 1 swap places with the isp pattern's",
+          len(comp) == 512
+          and measure.expected_block("ispc:7:3")[:8] == bytes.fromhex("F8FFFFFF" "07000000"))
+    check("ispc: every byte of it is 255 minus the isp byte, and it differs from isp everywhere",
+          all(c == 255 - p for c, p in zip(comp, pat)) and all(c != p for c, p in zip(comp, pat)))
+    check("ispc: the same text forms as isp, $ and decimal",
+          measure.expected_block("ispc:74565:2779096485") == comp)
+    refused = []
+    for bad in ("ispc:5", "ispc", "ispc:1:2:3"):
+        try:
+            measure.expected_block(bad)
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+    check("--expect refuses ispc without a salt", all(refused), str(refused))
+
+    # --- a healthy block: the band, the margins and the spread are exactly the fixture's ----
+    # Bit i's wire level is set at (rise_i - hp + L) and held until bit i+1's, so a sample at
+    # rise_i + d is right for every bit when L - hp <= d <= L + hp - 1.
+    for hp, launch in ((7, 3), (5, 4), (4, 3)):
+        cfg = synth.Config(hp=hp, launch=launch, burst_launch=launch)
+        ctx, cap, _ = _ctx_for("eye-%d-%d" % (hp, launch), cfg)
+        eye = measure.eye_analysis(ctx, cap.reference)
+        lo, hi = launch - hp, launch + hp - 1
+        check("eye hp=%d L=%d: the passing band is exactly d = %d..%d" % (hp, launch, lo, hi),
+              eye["bands"] == [[lo, hi]], str(eye["bands"]))
+        want = {}
+        for row in eye["rows"]:
+            if lo <= row["d"] <= hi:
+                want[row["d"]] = min(row["d"] - lo, hi - row["d"])
+        got_margin = dict((row["d"], row["margin"]) for row in eye["rows"] if row["ok"])
+        check("eye hp=%d L=%d: the worst-bit margin at every passing d is the distance to the "
+              "nearer band edge" % (hp, launch), got_margin == want, "%s vs %s" % (got_margin, want))
+        check("eye hp=%d L=%d: the delay one sysclk outside each edge fails" % (hp, launch),
+              all(not row["ok"] for row in eye["rows"] if row["d"] in (lo - 1, hi + 1)))
+    ctx, cap, _ = _ctx_for("eye-main", synth.Config())
+    eye = measure.eye_analysis(ctx, cap.reference)
+    changed = sum(1 for i in range(1, 4096)
+                  if _bits(cap.reference)[i] != _bits(cap.reference)[i - 1])
+    check("eye: the best worst-bit margin is 6 sysclks, first reached at d = 2",
+          eye["best"]["margin"] == 6 and eye["best"]["d"] == 2, str(eye["best"]))
+    check("eye: min to previous and to next transition at d = 2 are 6 and 8",
+          eye["best"]["min_to_prev"] == 6 and eye["best"]["min_to_next"] == 8, str(eye["best"]))
+    check("eye: every data-carrying transition sits at L - hp = -4 from its own rise, spread 0",
+          eye["spread"]["stats"]["min"] == -4 and eye["spread"]["stats"]["max"] == -4
+          and eye["spread"]["stats"]["spread"] == 0
+          and eye["spread"]["stats"]["n"] == changed and eye["spread"]["unattributable"] == 0,
+          str(eye["spread"]))
+    check("eye: the decoder's own reading of the block agrees with the expected bytes",
+          eye["payload_matches_expected"] is True)
+
+    # --- a known non-zero bit-to-bit spread, and the band it narrows ---------------------
+    jitter = lambda i: (i * 7) % 3
+    ctx, cap, _ = _ctx_for("eye-jitter", synth.Config(burst_jitter=jitter))
+    eye = measure.eye_analysis(ctx, cap.reference)
+    bits = _bits(cap.reference)
+    L, hp = 3, 7
+    pre = 0                                  # the level the $FE token leaves on the wire
+    left = [i for i in range(4096) if bits[i] != (bits[i - 1] if i else pre)]
+    right = [i for i in range(4095) if bits[i + 1] != bits[i]]
+    lo = max(L - hp + jitter(i) for i in left)
+    hi = min(L + hp + jitter(i + 1) - 1 for i in right)
+    check("eye with jitter: the band is the intersection of every bit's window (%d..%d)"
+          % (lo, hi), eye["bands"] == [[lo, hi]], "%s vs %s" % (eye["bands"], [[lo, hi]]))
+    want = {}
+    for d in range(lo, hi + 1):
+        want[d] = min(min(d - (L - hp + jitter(i)) for i in left),
+                      min((L + hp + jitter(i + 1)) - d - 1 for i in right))
+    got_margin = dict((row["d"], row["margin"]) for row in eye["rows"] if row["ok"])
+    check("eye with jitter: the worst-bit margin at every passing d matches a brute-force "
+          "recount", got_margin == want, "%s vs %s" % (got_margin, want))
+    taus = [L - hp + jitter(i) for i in left if i >= 1]
+    stats = eye["spread"]["stats"]
+    check("eye with jitter: the bit-to-bit spread is the jitter's own range (%d)"
+          % (max(taus) - min(taus)),
+          stats["min"] == min(taus) and stats["max"] == max(taus)
+          and stats["spread"] == max(taus) - min(taus) and stats["n"] == len(taus),
+          str(stats))
+    check("eye with jitter: the spread is non-zero, so 'zero spread' above was not a default",
+          stats["spread"] > 0)
+
+    # --- a block launched one bit late ----------------------------------------------------
+    ctx, cap, _ = _ctx_for("eye-late", synth.Config(burst_launch=3 + 14))
+    eye = measure.eye_analysis(ctx, cap.reference, -7, 30)
+    check("one-bit-late block: the band moves a whole bit cell (2*hp = 14) later: d = 10..23",
+          eye["bands"] == [[10, 23]], str(eye["bands"]))
+    inside = [row for row in eye["rows"] if -4 <= row["d"] <= 9]
+    check("one-bit-late block: at the on-time band every delay fails and reads SHIFTED-LATE",
+          inside and all(not row["ok"] and row["verdict"] == "SHIFTED-LATE" for row in inside),
+          str([(r["d"], r.get("verdict")) for r in inside]))
+    clipped = measure.eye_analysis(ctx, cap.reference)
+    check("one-bit-late block: the default scan clips the band at its high end and says so",
+          clipped["bands"] == [[10, 20]])
+    buf = io.StringIO()
+    capture_path = os.path.join(TMP, "eye-late.cap")
+    with contextlib.redirect_stdout(buf):
+        measure.report_eye(clipped, ctx, "x")
+    check("one-bit-late block: the report names the clipped edge",
+          "high edge clipped by the scan range" in buf.getvalue(), buf.getvalue()[-400:])
+    early_ctx, early_cap, _ = _ctx_for("eye-early", synth.Config(burst_launch=3 - 14))
+    early = measure.eye_analysis(early_ctx, early_cap.reference, -30, 20)
+    check("one-bit-early block: the band moves a whole cell earlier, d = -18..-5",
+          early["bands"] == [[-18, -5]], str(early["bands"]))
+    shifted = [row for row in early["rows"] if -4 <= row["d"] <= 9]
+    check("one-bit-early block: at the on-time band every delay reads SHIFTED-EARLY",
+          shifted and all(row.get("verdict") == "SHIFTED-EARLY" for row in shifted),
+          str([(r["d"], r.get("verdict")) for r in shifted]))
+
+    # --- the wrong expected bytes, and an unframed capture ---------------------------------
+    wrong = measure.eye_analysis(ctx_main := _ctx_for("eye-wrong", synth.Config())[0],
+                                 measure.expected_block("seq"))
+    check("the wrong expected bytes give no passing delay at all",
+          wrong["bands"] == [] and all(not row["ok"] for row in wrong["rows"]))
+    empty_ctx = measure.Context(decode.decode_file(
+        os.path.join(TMP, "inv-empty-plain.cap")), None) \
+        if os.path.exists(os.path.join(TMP, "inv-empty-plain.cap")) else None
+    if empty_ctx is not None:
+        check("a capture with no read block is refused, not scanned",
+              "error" in measure.eye_analysis(empty_ctx, measure.expected_block("seq"))
+              and measure.eye_analysis(empty_ctx, measure.expected_block("seq"))["error"])
+
+    # --- the pattern through the whole path: --expect isp -> eye, on the command line ------
+    iso = measure.isp_pattern_sector(0x12345, 0xA5A5A5A5)
+    ctx, cap, path = _ctx_for("eye-isp", synth.Config(payload=iso))
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = measure.main([path, "--eye", "--expect", "isp:0x12345:0xA5A5A5A5"])
+    text = out.getvalue()
+    check("--eye --expect isp: exits 0 and prints the band and the spread",
+          code == 0 and "passing band: d = -4..9, 14 sysclks wide" in text
+          and "spread 0 sysclk(s)" in text and "best d = 2" in text, text[-900:])
+    check("--eye prints the eye INSTEAD of the 26 rows",
+          "R10 " not in text and "measurements over" not in text)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([path, "--eye", "--expect", "isp:0x12345:0xA5A5A5A6"])
+    check("--eye with the wrong salt: no passing delay, exit 1",
+          code == 1 and "NO PASSING DELAY" in out.getvalue(), out.getvalue()[-300:])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code_a = measure.main([path, "--eye"])
+        code_b = measure.main([path, "--eye", "--expect", "isp:12"])
+    check("--eye with no expected bytes, or isp with no salt, is refused (exit 2)",
+          code_a == 2 and code_b == 2, "%s %s" % (code_a, code_b))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([path, "--eye", "--expect", "isp:0x12345:0xA5A5A5A5",
+                             "--eye-range", "0", "5", "--json"])
+    data = json.loads(out.getvalue())
+    check("--eye --eye-range --json: the scan is exactly 0..5 and the band is 0..5",
+          [row["d"] for row in data["eye"]["rows"]] == list(range(6))
+          and data["eye"]["bands"] == [[0, 5]], str(data["eye"]["bands"]))
+    # report() writes to the stream it is handed (sys.stdout when none), so the 26-row report is
+    # captured here by passing it a StringIO.
+    out = io.StringIO()
+    results, rctx = measure.measure(decode.decode_file(path), measure.expected_block("seq"))
+    measure.report(results, rctx, measure.check_relations(results), stream=out)
+    quiet = io.StringIO()
+    with contextlib.redirect_stdout(quiet):
+        measure.main([path, "--reference", "v2"])
+    check("negative limb: without --eye or --reply-setup the eye and reply text never print, "
+          "and the 26-row report is unchanged in form",
+          "measurements over" in out.getvalue() and "eye over" not in quiet.getvalue()
+          and "reply-path setup" not in quiet.getvalue())
+
+    # --- ispc through the command line: the complement block decodes and passes ------------
+    cpat = measure.expected_block("ispc:0x12345:0xA5A5A5A5")
+    cctx, ccap, cpath = _ctx_for("eye-ispc", synth.Config(payload=cpat))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([cpath, "--eye", "--expect", "ispc:0x12345:0xA5A5A5A5"])
+    check("--eye --expect ispc: a capture carrying the complement passes (exit 0, band d = -4..9)",
+          code == 0 and "passing band: d = -4..9, 14 sysclks wide" in out.getvalue(),
+          out.getvalue()[-500:])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([cpath, "--eye", "--expect", "isp:0x12345:0xA5A5A5A5"])
+    check("--eye --expect isp over the complement block: no passing delay (exit 1)",
+          code == 1 and "NO PASSING DELAY" in out.getvalue())
+
+    # --- options that do nothing in the mode asked for are usage errors (exit 2) ------------
+    def usage_error(argv):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            try:
+                measure.main(argv)
+            except SystemExit as exc:
+                return exc.code, err.getvalue()
+        return None, err.getvalue()
+
+    pa, pb = path, path
+    for argv, word in (([path, "--eye-range", "0", "5"], "--eye-range"),
+                       ([path, "--reply-edge-offset", "1"], "--reply-edge-offset"),
+                       ([path, "--reply-edge-offset", "0"], "--reply-edge-offset"),
+                       ([path, "--eye-bits"], "--eye-bits"),
+                       (["--compare", pa, pb, "--eye", "--expect", "aa55"], "--compare"),
+                       (["--compare", pa, pb, "--reply-setup"], "--compare")):
+        rc, msg = usage_error(argv)
+        check("usage error (exit 2) naming %s: %s" % (word, " ".join(argv[-3:])),
+              rc == 2 and word in msg, "%s %s" % (rc, msg))
+    rc, msg = usage_error([path, "--eye", "--expect", "aa55", "--eye-range", "0", "5"])
+    check("the same options with the mode they belong to are not usage errors",
+          rc is None, "%s %s" % (rc, msg))
+
+    # --- --eye-bits: one line per data bit at the best d, against brute force -------------
+    # hp 7: bit i's rise is 14 sysclks after bit i-1's, and bit i's level is set 4 sysclks before
+    # its own rise (L - hp), so at best d = 2 the sample of bit i sits 6 after the transition
+    # that carries it, and the level changes at bit k where the expected bit differs from bit k-1.
+    ctx, cap, bpath = _ctx_for("eye-bits", synth.Config())
+    eye = measure.eye_analysis(ctx, cap.reference)
+    check("eye without bits=True carries no per-bit list", "bits" not in eye)
+    eye = measure.eye_analysis(ctx, cap.reference, bits=True)
+    ebits = _bits(cap.reference)
+    changing = [k for k in range(4096) if ebits[k] != (ebits[k - 1] if k else 0)]
+    check("eye bits: 4096 entries at the best d = 2, in bit order, with the expected values",
+          len(eye["bits"]) == 4096 and eye["best"]["d"] == 2
+          and [b["bit"] for b in eye["bits"]] == list(range(4096))
+          and [b["expected"] for b in eye["bits"]] == ebits)
+    bad_bits = []
+    for i in range(200, 3800):
+        prev_k = max(k for k in changing if k <= i)
+        next_k = min(k for k in changing if k > i)
+        want_prev = (14 * i + 2) - (14 * prev_k - 4)
+        want_next = (14 * next_k - 4) - (14 * i + 2)
+        got = eye["bits"][i]
+        if (got["to_prev"], got["to_next"], got["margin"]) != (
+                want_prev, want_next, min(want_prev, want_next - 1)):
+            bad_bits.append((i, got, want_prev, want_next))
+    check("eye bits: every bit's distance to the previous and next transition matches a "
+          "recount from the fixture's timing", not bad_bits, str(bad_bits[:3]))
+    check("eye bits: the smallest per-bit margin is the eye's worst-bit margin, 6",
+          min(b["margin"] for b in eye["bits"] if b["margin"] is not None) == 6
+          and eye["best"]["margin"] == 6)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([bpath, "--eye", "--eye-bits", "--expect", "isp:0x12345:0xA5A5A5A5"])
+    check("--eye-bits with the wrong block: no passing delay, so no per-bit table, exit 1",
+          code == 1 and "per-bit" not in out.getvalue(), out.getvalue()[-300:])
+    ctx2, cap2, p2 = _ctx_for("eye-bits-cli", synth.Config(payload=iso))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([p2, "--eye", "--eye-bits", "--expect", "isp:0x12345:0xA5A5A5A5"])
+    lines = out.getvalue().splitlines()
+    start = next(i for i, ln in enumerate(lines) if "per-bit figures" in ln)
+    table = [ln for ln in lines[start + 2:] if ln.split()[:1] and ln.split()[0].isdigit()]
+    first = _bits(iso)[0]
+    check("--eye --eye-bits prints the per-bit header and 4096 bit lines",
+          code == 0 and "per-bit figures at d = 2" in out.getvalue() and len(table) == 4096
+          and table[0].split()[:2] == ["0", str(first)] and table[-1].split()[0] == "4095",
+          "%d lines, %s" % (len(table), table[:1]))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([p2, "--eye", "--eye-bits", "--expect", "isp:0x12345:0xA5A5A5A5",
+                             "--json"])
+    data = json.loads(out.getvalue())
+    check("--eye --eye-bits --json: eye.bits holds the 4096 entries with bit, expected, to_prev, "
+          "to_next", len(data["eye"]["bits"]) == 4096
+          and set(data["eye"]["bits"][0]) >= {"bit", "expected", "to_prev", "to_next"})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        measure.main([p2, "--eye", "--expect", "isp:0x12345:0xA5A5A5A5", "--json"])
+    check("--eye --json without --eye-bits carries no per-bit list",
+          "bits" not in json.loads(out.getvalue())["eye"])
+
+
+def _run_reply():
+    # A byte whose MISO bits launch `launch` sysclks after the SCK fall is stable
+    # hp - launch sysclks before the rising edge that samples it.
+    hp = 7
+    cfg = synth.Config(hp=hp, phase_launch={"r1": 5, "token-poll": 6})
+    ctx, cap, path = _ctx_for("reply-read", cfg)
+    rows = measure.reply_setup(ctx)
+    by_phase = {}
+    for row in rows:
+        if row["min_setup"] is not None:
+            by_phase[row["phase"]] = min(by_phase.get(row["phase"], 99), row["min_setup"])
+    check("reply setup: the R1 byte's setup is hp - launch = 2",
+          by_phase.get("response") == hp - 5, str(by_phase))
+    check("reply setup: the token poll and the start token read hp - launch = 1",
+          by_phase.get("token-poll") == hp - 6 and by_phase.get("data-token") == hp - 6,
+          str(by_phase))
+    check("reply setup: the CRC bytes, at the default launch of 3, read 4",
+          by_phase.get("data-crc") == hp - 3, str(by_phase))
+    check("reply setup: an idle $FF byte after idle carries no changing bit and no figure",
+          any(r["phase"] == "ncr-wait" and r["min_setup"] is None for r in rows), str(rows[:2]))
+    check("reply setup: the overall minimum is the smallest of them, 1",
+          min(v for v in by_phase.values()) == 1)
+    shifted = measure.reply_setup(ctx, 1)
+    sh_phase = {}
+    for row in shifted:
+        if row["min_setup"] is not None:
+            sh_phase[row["phase"]] = min(sh_phase.get(row["phase"], 99), row["min_setup"])
+    check("reply setup: moving the sampling instant one sysclk later adds one to every setup",
+          all(sh_phase[k] == by_phase[k] + 1 for k in by_phase), "%s vs %s" % (sh_phase, by_phase))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = measure.main([path, "--reply-setup"])
+    text = out.getvalue()
+    check("--reply-setup: prints the minimum, names the sampling edge from the code, exits 0",
+          code == 0 and "MINIMUM SETUP overall: 1 sysclk(s)" in text
+          and "RISING edge of SCK" in text and ":18814" in text, text[-700:])
+    check("--reply-setup prints INSTEAD of the 26 rows",
+          "measurements over" not in text and "R10 " not in text)
+
+    # The write path's reply bytes: the data-response token and busy.
+    wcfg = synth.Config(command=synth.CMD24_WRITE_SINGLE, hp=hp,
+                        phase_launch={"data-response": 6})
+    wctx, _, _ = _ctx_for("reply-write", wcfg, "write")
+    wrows = [r for r in measure.reply_setup(wctx) if r["txn"] == "write"]
+    token = [r for r in wrows if r["phase"] == "data-response"]
+    check("reply setup, write: the data-response token reads hp - launch = 1",
+          token and token[0]["min_setup"] == hp - 6, str(token))
+    check("reply setup, write: the busy bytes are reported too",
+          any(r["phase"] == "busy" for r in wrows), str([r["phase"] for r in wrows]))
+    crc_rows = [r for r in wrows if r["phase"] == "data-crc"]
+    check("reply setup, write: the data CRC is host-driven, every card reply is card-driven",
+          crc_rows and all(r["driver"] == "host" for r in crc_rows)
+          and all(r["driver"] != "host" for r in wrows if r["phase"] != "data-crc"),
+          str([(r["phase"], r["driver"]) for r in wrows]))
+    check("reply setup, read: the data CRC is card-driven",
+          all(r["driver"] == "card" for r in rows if r["phase"] == "data-crc") and
+          any(r["phase"] == "data-crc" for r in rows))
+    # A host-driven row with a smaller setup than every card reply must not become the minimum
+    # and must not get a minimum line of its own; it is listed, marked (host).
+    fake = [
+        {"txn": "write", "byte": 10, "phase": "data-response", "driver": "card", "value": 0x05,
+         "changing_bits": [{"bit": 3, "setup": 4, "hold": 9}], "min_setup": 4},
+        {"txn": "write", "byte": 11, "phase": "busy", "driver": "card", "value": 0x00,
+         "changing_bits": [{"bit": 1, "setup": 6, "hold": 8}], "min_setup": 6},
+        {"txn": "write", "byte": 5, "phase": "data-crc", "driver": "host", "value": 0xFF,
+         "changing_bits": [{"bit": 2, "setup": 1, "hold": 3}], "min_setup": 1},
+    ]
+    out = io.StringIO()
+    measure.report_reply_setup(fake, wctx, 0, stream=out)
+    text = out.getvalue()
+    check("reply setup report: the host-driven CRC is marked and left out of every minimum",
+          "data-crc (host)" in text and "MINIMUM SETUP overall: 4 sysclk(s)" in text
+          and "minimum setup, data-crc" not in text
+          and "minimum setup, data-response" in text, text[-600:])
+    only_host = [fake[2]]
+    out = io.StringIO()
+    measure.report_reply_setup(only_host, wctx, 0, stream=out)
+    check("reply setup report: a capture whose only changing byte is host-driven has no card minimum",
+          "MINIMUM SETUP overall" not in out.getvalue()
+          and "no card-driven byte" in out.getvalue())
 
 
 if __name__ == "__main__":

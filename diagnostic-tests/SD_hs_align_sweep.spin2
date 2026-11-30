@@ -6,9 +6,47 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... AUG 2026
-''   Updated.... 25 AUG 2026
+''   Updated.... 29 NOV 2026
 ''
 '' =================================================================================================
+''
+'' THE KNOWN-PATTERN ARM (-D KNOWN_PATTERN)
+''
+'' The high-speed arm below judges a cell by the entry verify alone, and that verify reads a
+'' sector whose bytes may not change when the read is misaligned: a cell can be admitted that
+'' would return wrong data. This arm judges each cell by bytes whose answer is known.
+''
+''   Gate ........ the run is refused, nothing is written, unless the card's PSN is one of
+''                 isp_hs_study's study cards (studyCard() gives a group other than GROUP_NONE).
+''   Setup ....... at default speed, with the shipped offset (+5) and the floor rule on, before
+''                 the floor rule is lifted: SECTOR_A is written with isp_sector_pattern.fill()
+''                 under the nonce 0 (printed), SECTOR_B with $AA at even offsets and $55 at odd
+''                 ones. Both are read back and each must classify CORRECT, or the run ends.
+''   Each cell ... the high-speed arm's flow: setSPISpeed(25_000_000), then attemptHighSpeed().
+''                 When the card entered, SECTOR_A and SECTOR_B are each read from a poisoned
+''                 buffer with the driver's CRC check on, and judged against the bytes written,
+''                 with the CRC retry and mismatch deltas of each read. The cell passes only when
+''                 both reads return status 0 and both verdicts are CORRECT and neither read needed
+''                 a CRC retry or counted a CRC mismatch. A read that returns non-zero is read
+''                 once more with the CRC check off, only to classify its bytes (so a shifted
+''                 block shows as SHIFTED-LATE or SHIFTED-EARLY and not only as READ-FAIL), and
+''                 the check is turned back on. Each sector's read is judged on its own, and the
+''                 labels are independent: a cell can carry both of the first two.
+''                   ENTRY-ADMITTED-READ-FAIL .. either sector's read returned non-zero (any
+''                                               non-zero status, not only a CRC error): the
+''                                               driver caught it;
+''                   ENTRY-ADMITTED-MISREAD ..... either sector's read returned 0 and its bytes
+''                                               were not CORRECT: a silent misread;
+''                   PASS-RETRIED ............... both reads returned 0 and both were CORRECT, but
+''                                               a CRC retry or mismatch was counted on either
+''                                               read: the driver's retry rescued the cell.
+''                 The entry verify admitted a read that was wrong in the first two cases.
+''   Band ........ the clean passing cells only, through the verdict block below as for the other
+''                 arms. A PASS-RETRIED cell is counted and left out of the band.
+''
+'' It takes REVERSE, REINIT, PIN_PREEDGE, PIN_ONEDGE and every SD_TEST_CLK_ arm. It cannot be
+'' combined with STD_SPEED, which never enters high speed. CORRECT needs all 512 bytes equal;
+'' only the shift streams are judged on bytes 1..510. See isp_hs_study.
 ''
 '' *** THIS REACHES A CELL THE CAMPAIGN HAS CALLED UNREACHABLE FOR THREE SESSIONS. ***
 ''
@@ -38,8 +76,10 @@
 ''   No offset passes         -> hp=4 is genuinely unreachable for this card and a lower
 ''                               rung is the only remedy. The ladder earns its place.
 ''
-'' Either answer is decisive, and this is READ-ONLY: attemptHighSpeed() probes, reads a
-'' baseline, switches, and re-reads. No writes, no format, no rested write cell spent.
+'' Either answer is decisive, and the build is READ-ONLY unless it names -D KNOWN_PATTERN:
+'' attemptHighSpeed() probes, reads a baseline, switches, and re-reads. No writes, no format, no
+'' rested write cell spent. The -D KNOWN_PATTERN build writes sectors 100000 and 100001, on a
+'' study card only, and never formats.
 ''
 '' TWO THINGS THAT WILL LOOK LIKE FAILURES AND ARE NOT
 ''
@@ -124,6 +164,12 @@ CON
     SD_SCK  = 61
 #endif
 
+#ifdef KNOWN_PATTERN
+#ifdef STD_SPEED
+#error "KNOWN_PATTERN judges cells that enter high speed; STD_SPEED never enters it"
+#endif
+#endif
+
     DEBUG_MASK      = 0
     DEBUG_BAUD      = 2_000_000
 
@@ -196,11 +242,28 @@ CON
 
 OBJ
     sd    : "micro_sd_fat32_fs"
+#ifdef KNOWN_PATTERN
+    study : "isp_hs_study"                              ' the study cards, the scratch sectors and the shift classifier
+    pat   : "isp_sector_pattern"                        ' the pattern written to the first scratch sector
+    cards : "isp_rt_cards"                              ' the write gate: a card that must never be written is refused before anything is written
+#endif
 
 DAT
     cid_buf       BYTE    0[16]
     refBuf        BYTE    0[512]
     cmpBuf        BYTE    0[512]
+#ifdef KNOWN_PATTERN
+    ' The bytes written to the two scratch sectors, and the buffer each read lands in.
+    expA          LONG    0[128]
+    expB          LONG    0[128]
+    rdBuf         LONG    0[128]
+    nAdmitted     LONG    0                             ' cells the entry check admitted
+    nReadFail     LONG    0                             ' admitted cells where either pattern read returned non-zero (the driver caught it)
+    nMisread      LONG    0                             ' admitted cells where either pattern read returned 0 and its bytes were not CORRECT
+    nRetried      LONG    0                             ' admitted cells with both reads CORRECT whose reads counted a CRC retry or mismatch
+    grpAName      BYTE    "A", 0
+    grpBName      BYTE    "B", 0
+#endif
     passLo        LONG    0
     passHi        LONG    0
     ' The half-period and rate a passing cell ran at. The verdict's sysclk and ns figures are
@@ -215,7 +278,12 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
     debug("==================================================================")
     debug("  HIGH-SPEED ALIGN SWEEP -- does a stage-4 card pass at SOME offset?")
     debug("==================================================================")
+#ifdef KNOWN_PATTERN
+    debug("  KNOWN_PATTERN build: WRITES sectors ", udec_(study.SECTOR_A), " and ", udec_(study.SECTOR_B), ...
+          " on a study card only. attemptHighSpeed() probes, reads, switches, re-reads.")
+#else
     debug("  READ-ONLY. attemptHighSpeed() probes, reads, switches, re-reads.")
+#endif
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  Build with -D SD_DBG_HSPEED or a failure cannot be attributed to a stage.")
     debug(" ")
@@ -233,6 +301,16 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
     debug("  effective align delay as shipped: ", sdec_(sd.debugGetEffectiveAlignDelay()), ...
           "  (offset default is +5; the hp=4 floor rule may be withholding it)")
     debug(" ")
+
+#ifdef KNOWN_PATTERN
+    ' The gate and the setup run at default speed with the shipped settings, before the floor
+    ' rule is lifted.
+    ifnot patternSetup()
+        sd.stop()
+        waitms(500)
+        debug("END_SESSION")
+        return
+#endif
 
     ' The floor rule is lifted for the whole sweep -- see note 1 in the header. Production
     ' keeps it; this tool is characterisation and says so in its own output.
@@ -339,6 +417,11 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
         hp    := sd.debugGetCurrentHp()
 #endif
 
+#ifdef KNOWN_PATTERN
+        ' The cell passes on the pattern reads, not on the entry; the cell's line is printed there.
+        bPass := patternCell(offset, bPass, err, hz, hp)
+#endif
+
         if bPass
             nPass++
             passHp := hp
@@ -353,6 +436,8 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
         else
             debug("  offset=", sdec_(offset), "  fail   rd=", sdec_(err), "  ", udec_(hz / 1000), ...
                   " kHz  hp=", udec_(hp), "  crcRetry+", udec_(dCrc), " mismatch+", udec_(dMis))
+#elseifdef KNOWN_PATTERN
+            ' the cell's line was printed by patternCell()
 #else
             debug("  offset=", sdec_(offset), "  PASS   ", udec_(hz / 1000), " kHz  hp=", udec_(hp))
         else
@@ -366,6 +451,11 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
 
     debug(" ")
     debug("  ---- verdict ----")
+#ifdef KNOWN_PATTERN
+    debug("  KNOWN PATTERN: the entry admitted ", udec_(nAdmitted), " cell(s); ", udec_(nReadFail), ...
+          " READ-FAIL, ", udec_(nMisread), " MISREAD (a cell can be both), ", udec_(nRetried), ...
+          " PASS-RETRIED; ", udec_(nPass), " clean PASS. The band below is the clean passes.")
+#endif
     if nPass == 0
         debug("  NO OFFSET PASSED. hp=4 is unreachable on this card at any phase in")
         debug("  [", sdec_(OFF_MIN), "..", sdec_(OFF_MAX), "]. A lower rung is the only remedy --")
@@ -487,3 +577,196 @@ PRI nsX10(nTicks) : nTenths
 ' ns = sysclks * 1e9 / CLKFREQ, so tenths = sysclks * 10_000 / (CLKFREQ / 1_000_000).
 
     nTenths := nTicks * 10_000 / (CLKFREQ / 1_000_000)
+
+
+#ifdef KNOWN_PATTERN
+PRI patternSetup() : bOk | psn, group, number, salt, idx, status, verdict
+' The known-pattern arm's gate and setup, at default speed with the shipped offset and the floor
+' rule on. Refuses, writing nothing, unless the card is a study card. Writes SECTOR_A with the
+' sector pattern and SECTOR_B with $AA at even offsets and $55 at odd ones, reads both back, and
+' answers TRUE only when both classify CORRECT.
+'
+' @returns bOk - TRUE when the card is a study card and both sectors read back as written
+' @local psn - The PSN from the CID
+' @local group - The card's read-delay group
+' @local number - The card's holder number
+' @local salt - The pattern nonce
+' @local idx - Byte index
+' @local status - A write or read status
+' @local verdict - A read-back's classification
+
+    bOk := FALSE
+    if sd.readCIDRaw(@cid_buf) <> 0
+        debug("  KNOWN-PATTERN REFUSED: the card's CID could not be read; nothing was written")
+        return
+    psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
+    if cards.neverFormat(@cid_buf)
+        debug("  KNOWN-PATTERN REFUSED: PSN=", uhex_long_(psn), " must never be written (", zstr_(cards.refusalToken(@cid_buf)), "); nothing was written")
+        return
+    group, number := study.studyCard(psn)
+    if group == study.GROUP_NONE
+        debug("  KNOWN-PATTERN REFUSED: PSN=", uhex_long_(psn), " is not a study card; nothing was written")
+        return
+    debug("  KNOWN-PATTERN: study card ", udec_(number), ", group ", zstr_(group == study.GROUP_A ? @grpAName : @grpBName), ...
+          ", scratch sectors ", udec_(study.SECTOR_A), " and ", udec_(study.SECTOR_B))
+
+    sd.debugSetAlignFloorRuleEnabled(true)
+    sd.debugSetAlignDelayOffset(5)
+    salt := 0
+    pat.setSalt(salt)
+    pat.fill(@expA, study.SECTOR_A)
+    ' Longs 2 and 3 are the third and fourth longs of the xorshift stream. fill() replaces the first
+    ' two with the LBA and its complement, so these are the first stream values it keeps and an
+    ' offline copy of the pattern can be checked against the bytes this program wrote.
+    debug("  pattern salt=", udec_(salt), " lba=", udec_(study.SECTOR_A), " long2=", uhex_long_(LONG[@expA][2]), ...
+          " long3=", uhex_long_(LONG[@expA][3]))
+    repeat idx from 0 to 511
+        BYTE[@expB][idx] := (idx & 1) ? $55 : $AA
+
+    status := sd.writeSectorRaw(study.SECTOR_A, @expA)
+    if status <> 0
+        debug("  FATAL: writing sector ", udec_(study.SECTOR_A), " at default speed failed: ", sdec_(status))
+        return
+    status := sd.writeSectorRaw(study.SECTOR_B, @expB)
+    if status <> 0
+        debug("  FATAL: writing sector ", udec_(study.SECTOR_B), " at default speed failed: ", sdec_(status))
+        return
+
+    verdict := readJudged(study.SECTOR_A, @expA, @status)
+    if verdict <> study.V_CORRECT
+        debug("  FATAL: sector ", udec_(study.SECTOR_A), " read back at default speed as ", zstr_(study.verdictName(verdict)), ...
+              " (rd=", sdec_(status), ")")
+        return
+    verdict := readJudged(study.SECTOR_B, @expB, @status)
+    if verdict <> study.V_CORRECT
+        debug("  FATAL: sector ", udec_(study.SECTOR_B), " read back at default speed as ", zstr_(study.verdictName(verdict)), ...
+              " (rd=", sdec_(status), ")")
+        return
+    debug("  both scratch sectors written and read back CORRECT at default speed")
+    debug(" ")
+    bOk := TRUE
+
+
+PRI readJudged(sector, p_expected, p_status) : verdict
+' Read one sector into a poisoned buffer and judge it against the bytes written.
+'
+' @param sector - The sector to read
+' @param p_expected - Pointer to the 512 bytes written
+' @param p_status - Pointer to a long that receives the read's status
+' @returns verdict - The classifier's verdict, or V_RDFAIL when the read did not return 0
+
+    bytefill(@rdBuf, $5A, 512)
+    LONG[p_status] := sd.readSectorRaw(sector, @rdBuf)
+    if LONG[p_status] <> 0
+        verdict := study.V_RDFAIL
+    else
+        verdict := study.classifyShift(p_expected, @rdBuf)
+
+
+PRI readPattern(sector, p_expected, p_status, p_bytes) : verdict
+' Read one sector with the driver's CRC check on and judge it against the bytes written; the read's
+' status decides the cell. When that read returns non-zero, read the sector once more with the CRC
+' check off, only to classify its bytes, and turn the check back on.
+'
+' @param sector - The sector to read
+' @param p_expected - Pointer to the 512 bytes written
+' @param p_status - Pointer to a long that receives the CRC-checked read's status
+' @param p_bytes - Pointer to a long that receives the verdict on the bytes: the CRC-off re-read's
+'                  when the checked read failed (V_RDFAIL when that read failed too), else the verdict
+' @returns verdict - The CRC-checked read's verdict, V_RDFAIL when it returned non-zero
+
+    verdict := readJudged(sector, p_expected, p_status)
+    LONG[p_bytes] := verdict
+    if LONG[p_status] <> 0
+        sd.setCRCValidation(false)
+        bytefill(@rdBuf, $5A, 512)
+        if sd.readSectorRaw(sector, @rdBuf) == 0
+            LONG[p_bytes] := study.classifyShift(p_expected, @rdBuf)
+        sd.setCRCValidation(true)
+
+
+PRI patternCell(offset, bEntry, err, hz, hp) : bPass | crc0, mis0, stA, stB, vA, vB, bytesA, bytesB, p_label, p_label2, bFail, bMis, dCrcA, dMisA, dCrcB, dMisB
+' One offset cell of the known-pattern arm, after its entry attempt: when the card entered high
+' speed, read both scratch sectors, judge each against the bytes written, and print the cell's
+' line. The cell passes only when both CRC-checked reads return status 0, both verdicts are CORRECT
+' and neither read counted a CRC retry or mismatch. The two sectors are judged separately:
+' ENTRY-ADMITTED-READ-FAIL when either read returned non-zero (any non-zero status), and
+' ENTRY-ADMITTED-MISREAD when either read returned 0 with a verdict other than CORRECT; a cell can
+' carry both. A cell with both reads at status 0 and CORRECT whose reads counted a CRC retry or
+' mismatch is PASS-RETRIED: counted, and not a pass.
+'
+' @param offset - The align offset of the cell
+' @param bEntry - TRUE when attemptHighSpeed() admitted the card
+' @param err - ERROR() after the entry attempt
+' @param hz - The SPI frequency after the attempt
+' @param hp - The half-period after the attempt
+' @returns bPass - TRUE when the cell passed on the pattern
+' @local crc0 - CRC retry count before a read
+' @local mis0 - CRC mismatch count before a read
+' @local stA - The status of the first sector's read
+' @local stB - The status of the second sector's read
+' @local vA - The first sector's verdict
+' @local vB - The second sector's verdict
+' @local bytesA - The verdict on the first sector's bytes, from a CRC-off re-read when the read failed
+' @local bytesB - The verdict on the second sector's bytes, likewise
+' @local p_label - The cell's closing label
+' @local p_label2 - The cell's second label, an empty string when it carries one
+' @local bFail - TRUE when either read returned non-zero
+' @local bMis - TRUE when either read returned 0 with a verdict other than CORRECT
+' @local dCrcA - CRC retries during the first read
+' @local dMisA - CRC mismatches during the first read
+' @local dCrcB - CRC retries during the second read
+' @local dMisB - CRC mismatches during the second read
+
+    if not bEntry
+        debug("  offset=", sdec_(offset), "  entry fail   ERROR()=", sdec_(err), "  (", udec_(hz / 1000), " kHz)")
+        return FALSE
+
+    nAdmitted++
+    crc0 := sd.getCRCRetryCount()
+    mis0 := sd.getCRCMismatchCount()
+    vA := readPattern(study.SECTOR_A, @expA, @stA, @bytesA)
+    dCrcA := sd.getCRCRetryCount() - crc0
+    dMisA := sd.getCRCMismatchCount() - mis0
+
+    crc0 := sd.getCRCRetryCount()
+    mis0 := sd.getCRCMismatchCount()
+    vB := readPattern(study.SECTOR_B, @expB, @stB, @bytesB)
+    dCrcB := sd.getCRCRetryCount() - crc0
+    dMisB := sd.getCRCMismatchCount() - mis0
+
+    bFail := stA <> 0 or stB <> 0
+    bMis := (stA == 0 and vA <> study.V_CORRECT) or (stB == 0 and vB <> study.V_CORRECT)
+    p_label := @cellNone
+    p_label2 := @cellNone
+    bPass := FALSE
+    if bFail
+        p_label := @cellReadFail
+        nReadFail++
+    if bMis
+        if bFail
+            p_label2 := @cellMisread
+        else
+            p_label := @cellMisread
+        nMisread++
+    ifnot bFail or bMis
+        if dCrcA + dMisA + dCrcB + dMisB == 0
+            p_label := @cellPass
+            bPass := TRUE
+        else
+            p_label := @cellRetried
+            nRetried++
+    debug("  offset=", sdec_(offset), "  entry PASS  ", udec_(hz / 1000), " kHz  hp=", udec_(hp), ...
+          "  A=", zstr_(study.verdictName(vA)), " rd=", sdec_(stA), " bytes=", zstr_(study.verdictName(bytesA)), ...
+          " crcRetry+", udec_(dCrcA), " mismatch+", udec_(dMisA), ...
+          "  B=", zstr_(study.verdictName(vB)), " rd=", sdec_(stB), " bytes=", zstr_(study.verdictName(bytesB)), ...
+          " crcRetry+", udec_(dCrcB), " mismatch+", udec_(dMisB), "  ", zstr_(p_label), " ", zstr_(p_label2))
+
+
+DAT
+    cellNone      BYTE    0
+    cellPass      BYTE    "PASS", 0
+    cellRetried   BYTE    "PASS-RETRIED", 0
+    cellReadFail  BYTE    "ENTRY-ADMITTED-READ-FAIL", 0
+    cellMisread   BYTE    "ENTRY-ADMITTED-MISREAD", 0
+#endif

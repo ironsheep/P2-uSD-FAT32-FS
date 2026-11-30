@@ -4,10 +4,16 @@
 ''   Purpose.... Write-path phase characterization:
 ''               walk debugSetTxAlignDelay() over one full SPI bit period and map the
 ''               write-path passing window. At each pad value: write pattern A
-''               (sequential) and pattern B (AA/55) to the sanctioned scratch sectors,
-''               read back, classify CORRECT / SHIFTED-LATE / SHIFTED-EARLY / OTHER.
+''               (sequential, starting at pad * 37) and pattern B (AA/55, flipped on
+''               each pad) to the sanctioned scratch sectors, so the bytes differ from
+''               what the sector already holds, read back, classify CORRECT /
+''               SHIFTED-LATE / SHIFTED-EARLY / OTHER.
 ''               Output: one line per pad + the passing band. The DAT default ships at
 ''               the band's center (this tool reports it but does not apply it).
+''               Each pad's line also carries, for each pattern, the data-response token of
+''               the write's last attempt, the driver's outcome code, the block re-sends the
+''               write took, and the busy time (the driver holds all four; a CRC-error token is
+''               re-sent, so a write that landed after one reads success with a re-send count).
 ''
 ''   *** hp=4 IS NOT GATED ON A NEGOTIATING CARD. ***
 ''   The TX_HS arm requires a card that NEGOTIATES. That is true of THIS ARM and false of the RUNG. hp=4 is also reached
@@ -22,7 +28,11 @@
 ''               which is how the existing map was made). High speed lands on hp=4 at EVERY practical
 ''               sysclk, so this one map covers every design's high-speed write path -- and
 ''               it is where every high-speed write runs. Requires a card that NEGOTIATES; the arm
-''               refuses to run otherwise, because without hp=4 it measures nothing.
+''               refuses to run otherwise, because without hp=4 it measures nothing. Before the
+''               entry it lifts the align floor rule and sets the read align offset the model in
+''               isp_hs_study gives the card's group at the running clock, and prints the group,
+''               offset and delay; a late-launching card cannot enter high speed at the shipped
+''               offset. The pad walk on this arm is pads 2..9, two full periods at hp=4.
 ''
 ''   Author..... Iron Sheep Productions, LLC
 ''
@@ -34,10 +44,11 @@
 ''      where the card negotiated and hp is checked). Before every pad's writes the landed
 ''      half-period is read back from the driver (sckUnderCeiling()); a pad above the ceiling is
 ''      refused with a SWEEP STOP line.
-''   3. Writes go to the scratch sectors only, and only on a daily card: the card's PSN must be
-''      $0001_B9D5 (the 8 GB card) or $0000_0F14 (the violet card), or a SWEEP REFUSED line names
-''      the PSN and nothing is written. The scratch sectors are SECTOR_A and SECTOR_B; onePoint()
-''      refuses any other sector, and the health check writes SECTOR_A.
+''   3. Writes go to the scratch sectors only, and only on a card the sweep may write: the card's
+''      PSN must be one of the study cards isp_hs_study names, or $0001_B9D5 (the 8 GB daily card),
+''      or a SWEEP REFUSED line names the PSN and nothing is written. The scratch sectors are
+''      isp_hs_study's SECTOR_A and SECTOR_B; onePoint() refuses any other sector, and the health
+''      check writes SECTOR_A.
 ''   4. After each failing pad (either pattern not CORRECT) the safe pad is restored (the driver's
 ''      pad rule on, the shipped pad, the shipped write order), a known pattern is written to
 ''      SECTOR_A at the sweep's own in-spec SCK and read back (healthCheck()). A pass lets the sweep
@@ -59,7 +70,9 @@ CON
     '   -D SD_TEST_CLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung)
     '   -D SD_TEST_CLK_250   hp=5 @ 25.00 MHz   (HS -> hp=4 @ 31.25 MHz)
     '   -D SD_TEST_CLK_300   hp=6 @ 25.00 MHz   (HS -> hp=4 @ 37.50 MHz) -- also the default
-    ' The other symbols of the family (201, 251, 301, 340) are accepted too.
+    '   -D SD_TEST_CLK_320   hp=7 @ 22.86 MHz   (HS -> hp=4 @ 40.00 MHz)
+    '   -D SD_TEST_CLK_340   hp=7 @ 24.29 MHz   (HS -> hp=4 @ 42.50 MHz)
+    ' The other symbols of the family (201, 251, 301) are accepted too.
     '
     ' THIS PROGRAM'S DEFAULT IS 300 MHz, NOT THE CHAIN'S 320. A build that names no SD_TEST_CLK_
     ' symbol is given SD_TEST_CLK_300 here: the row above holds the rate at exactly 25.000 MHz to
@@ -73,7 +86,9 @@ CON
 #ifndef SD_TEST_CLK_300
 #ifndef SD_TEST_CLK_301
 #ifndef SD_TEST_CLK_340
+#ifndef SD_TEST_CLK_320
 #define SD_TEST_CLK_300
+#endif
 #endif
 #endif
 #endif
@@ -110,42 +125,55 @@ CON
     SD_MISO = 58
     SD_SCK  = 61
 
-    ' Sanctioned scratch LBAs (same as SD_RT_raw_sector_tests)
-    SECTOR_A = 100_000
-    SECTOR_B = 100_001
-
-    ' The limit: the only cards the sweep writes to, and the SCK ceiling it holds
+    ' The limit: the only cards the sweep writes to, and the SCK ceiling it holds. The cards are
+    ' the study cards isp_hs_study names, and the 8 GB daily card. The scratch sectors are
+    ' isp_hs_study's SECTOR_A and SECTOR_B.
     PSN_DAILY_8GB     = $0001_B9D5                ' the 8 GB daily card
-    PSN_DAILY_VIOLET  = $0000_0F14                ' the violet daily card
     SCK_CEILING_HZ    = 25_000_000                ' default speed
     SCK_CEILING_HS_HZ = 50_000_000                ' inside verified high-speed mode
 
-    ' Pad sweep: extended to two full bit periods. The pad->phase map is a sawtooth
-    ' with period hp (SCK starts on base-period boundaries; streamer start moves
-    ' continuously), so only hp distinct phases exist; the extended range tests the
-    ' model's prediction that failures recur at pad == 1 (mod 7): 8, 15, 22, 29.
+    ' Pad sweep. The pad->phase map is a sawtooth with period hp (SCK starts on
+    ' base-period boundaries; streamer start moves continuously), so only hp distinct phases
+    ' exist. The high-speed arm runs at hp=4, and pads 2..9 are two full periods of it. The
+    ' other arms are extended to a longer range, which tests the model's prediction that
+    ' failures recur at pad == 1 (mod 7): 8, 15, 22, 29.
     PAD_MIN  = 2
+#ifdef TX_HS
+    PAD_MAX  = 9
+#else
     PAD_MAX  = 30
+#endif
 
-    ' Verdict codes
-    V_CORRECT = 0
-    V_LATE1   = 1
-    V_EARLY1  = 2
-    V_OTHER   = 3
-    V_WRFAIL  = 4
-    V_RDFAIL  = 5
+    ' The pads' write-diagnostic snapshots are kept per pattern: index 0 is pattern A, 1 is B.
+    N_PATTERNS = 2
+
+    ' The health check's pattern seed. Pattern A's byte i is (i + seed * 37) & $FF, and 37 is odd, so
+    ' a seed above PAD_MAX gives bytes no pad of the walk writes.
+    HEALTH_SEED = 99
+
+    ' Room for the pad line's token text ("$xx" or "none", and its terminator), busy-time text (a sign,
+    ' ten digits and a terminator) and ceiling-flag text ("0" or "1", or "--", and a terminator), per
+    ' pattern.
+    TOK_TEXT_LEN  = 5
+    BUSY_TEXT_LEN = 12
+    TO_TEXT_LEN   = 3
+
+    ' The driver's shipped read align offset, put back when the high-speed arm ends.
+    SHIPPED_ALIGN_OFFSET = 5
 
 #pragma exportdef SD_INCLUDE_ALL
 
 OBJ
     sd : "micro_sd_fat32_fs"
     cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the sweep writes
+    study : "isp_hs_study"                      ' the study cards, the scratch sectors, the model's read offset and the shift classifier
 
 DAT
     ' Pattern labels for the progress markers. DAT, not literals at the call sites, so the
     ' marker and the verdict line can never drift apart into naming the same pattern two ways.
     patAName    BYTE    "A", 0
     patBName    BYTE    "B", 0
+    hexDigits   BYTE    "0123456789ABCDEF"
 
 VAR
     BYTE    tx_buf[512]
@@ -156,8 +184,18 @@ VAR
     LONG    verdictB[PAD_MAX + 1]
     LONG    failPad[PAD_MAX + 2]
     LONG    sweepStopped                        ' a SWEEP STOP ended the walk
+    ' What the card and the driver reported for the last write of each pattern, taken by onePoint()
+    ' straight after the write returns
+    LONG    wrToken[N_PATTERNS]                 ' the data-response token of the write's last attempt
+    LONG    wrCode[N_PATTERNS]                  ' the driver's outcome code for the write
+    LONG    wrResends[N_PATTERNS]               ' block re-sends the write took after a CRC-error token
+    LONG    wrBusyUs[N_PATTERNS]                ' microseconds the busy period lasted, -1 when the driver could not represent it
+    LONG    wrBusyTimedOut[N_PATTERNS]          ' 1 when the busy period ended at the driver's ceiling (then wrBusyUs is the ceiling, not the card)
+    BYTE    tokText[N_PATTERNS * TOK_TEXT_LEN]      ' the pad line's token text, "$xx", "none" or "--", per pattern
+    BYTE    busyText[N_PATTERNS * BUSY_TEXT_LEN]    ' the pad line's busy microseconds as text, or "--", per pattern
+    BYTE    toText[N_PATTERNS * TO_TEXT_LEN]        ' the pad line's busy-ceiling flag as text, or "--", per pattern
 
-PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx, bMayWrite, psn
+PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx, bMayWrite, psn, group, number
 
     debug(" ")
     debug("============================================================")
@@ -171,7 +209,8 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("ERROR: initCardOnly failed: ", sdec_(status))
-        waitms(500)
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
 
@@ -190,16 +229,19 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
             "  PNM='", zstr_(@cidPnm), "' <<<")
     ifnot bMayWrite
         debug("  WRITE GATE CLOSED: the card's CID was not read, or this card must never be written; nothing was written")
-        waitms(500)
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
-    if psn <> PSN_DAILY_8GB AND psn <> PSN_DAILY_VIOLET
-        debug("  SWEEP REFUSED: PSN=", uhex_long_(psn), " is not a daily card (the 8 GB $0001_B9D5 or the violet $0000_0F14); nothing was written")
-        waitms(500)
+    group, number := study.studyCard(psn)
+    if group == study.GROUP_NONE AND psn <> PSN_DAILY_8GB
+        debug("  SWEEP REFUSED: PSN=", uhex_long_(psn), " is not a study card or the 8 GB daily card $0001_B9D5; nothing was written")
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
     debug("  HOST-TIMING: the pad walk breaks the card's setup and hold on purpose; what it reports is a host-timing result, never a finding about the card")
-    debug("  scratch sectors: ", udec_(SECTOR_A), " and ", udec_(SECTOR_B), " only")
+    debug("  scratch sectors: ", udec_(study.SECTOR_A), " and ", udec_(study.SECTOR_B), " only")
 
 #ifdef TX_HS
     ' ---- hp=4 ARM, INSIDE VERIFIED HIGH-SPEED MODE ---------------------------------------
@@ -216,25 +258,44 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     ' because the failure is the thing blocking entry. This needs a card that SUCCEEDS at
     ' hp=4, and 18 of the 35 surveyed do. Use one of those.
     '
-    ' ORDER MATTERS -- the same trap that bit SD_phase_sweep_test. NEGOTIATE FIRST, with
-    ' every knob still at its shipped value. Touching the phase knobs before the CMD6 verify
-    ' read puts an untested alignment on the very read that decides whether negotiation
-    ' succeeded, and makes a perfectly good card look like it failed.
+    ' THE READ OFFSET IS SET BEFORE ENTRY, TO THE MODEL'S DELAY FOR THIS CARD'S GROUP.
+    ' The entry's verify read and every read-back in the sweep run at the offset in force, and
+    ' the shipped offset with the floor rule on is a delay a late-launching card cannot be
+    ' read at: it would be refused entry, or every read-back would be misread. So the floor
+    ' rule is lifted and the offset is the one isp_hs_study's model gives the card's group at
+    ' this clock (the shared delay's offset for a card that is not a study card). The offset is
+    ' a read-side knob only; the pad walk below sets the write side.
+    sd.debugSetAlignFloorRuleEnabled(false)
+    sd.debugSetAlignDelayOffset(study.modelOffset(group, clkfreq))
+    debug("  HS ARM: read ", zstr_(groupName(group)), ", align offset ", sdec_(study.modelOffset(group, clkfreq)), ...
+          " = delay ", udec_(study.modelDelay(group, clkfreq)), " sysclks at ", udec_(clkfreq / 1_000_000), " MHz; floor rule lifted")
     if not sd.attemptHighSpeed()
         if sd.error() == 0
             debug("  HS ARM: card DECLINED high speed -- pick a card that negotiates.")
         else
-            debug("  HS ARM: negotiation FAILED, ERROR(): ", sdec_(sd.error()), ...
-                  " -- NOT a decline. This card cannot host the hp=4 arm.")
-        debug("  This arm is MEANINGLESS without hp=4. Not a failure in itself.")
-        waitms(500)
+            debug("  HS ARM: entry FAILED at the model offset ", sdec_(study.modelOffset(group, clkfreq)), ...
+                  " (delay ", udec_(study.modelDelay(group, clkfreq)), " sysclks), ERROR(): ", sdec_(sd.error()), ...
+                  " -- NOT a decline.")
+#ifdef SD_DBG_HSPEED
+            debug("  The driver's high-speed trace above names the stage that failed.")
+#else
+            debug("  The stage that failed is unknown: build with -D SD_DBG_HSPEED to name it.")
+#endif
+        debug("  This arm measures nothing without hp=4, so the pad walk does not run.")
+        sd.debugSetAlignFloorRuleEnabled(true)
+        sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
     debug("  HS ARM: high speed ACTIVE at ", udec_(sd.getSPIFrequency() / 1000), ...
           " kHz, hp=", udec_(sd.debugGetCurrentHp()))
     if sd.debugGetCurrentHp() <> 4
         debug("  *** UNEXPECTED hp -- this arm exists to characterise hp=4. STOP. ***")
-        waitms(500)
+        sd.debugSetAlignFloorRuleEnabled(true)
+        sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
 #endif
@@ -325,12 +386,15 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
             sweepStopped := true
             quit
         sd.debugSetTxAlignDelay(pad)
-        verdictA[pad] := onePoint(SECTOR_A, 0, pad, @patAName)
-        verdictB[pad] := onePoint(SECTOR_B, 1, pad, @patBName)
-        debug("* pad=", udec_(pad), ": A=", zstr_(verdictName(verdictA[pad])), "  B=", zstr_(verdictName(verdictB[pad])))
+        verdictA[pad] := onePoint(study.SECTOR_A, 0, pad, pad, @patAName)
+        verdictB[pad] := onePoint(study.SECTOR_B, 1, pad, pad, @patBName)
+        debug("* pad=", udec_(pad), ": A=", zstr_(study.verdictName(verdictA[pad])), " tok=", zstr_(@tokText), ...
+              " code=", udec_(wrCode[0]), " resend=", udec_(wrResends[0]), " busy=", zstr_(@busyText), "us to=", zstr_(@toText), ...
+              "  B=", zstr_(study.verdictName(verdictB[pad])), " tok=", zstr_(@tokText + TOK_TEXT_LEN), ...
+              " code=", udec_(wrCode[1]), " resend=", udec_(wrResends[1]), " busy=", zstr_(@busyText + BUSY_TEXT_LEN), "us to=", zstr_(@toText + TO_TEXT_LEN))
         if sweepStopped
             quit
-        if verdictA[pad] <> V_CORRECT or verdictB[pad] <> V_CORRECT
+        if verdictA[pad] <> study.V_CORRECT or verdictB[pad] <> study.V_CORRECT
             ifnot healthCheck(pad, prodPad)
                 sweepStopped := true
                 quit
@@ -341,6 +405,12 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
         debug(" ")
         waitms(500)
         sd.debugSetTxPadRuleEnabled(true)                                       ' hygiene: leave the driver in its shipped state
+#ifdef TX_HS
+        sd.debugSetAlignFloorRuleEnabled(true)
+        sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+#endif
+        sd.stop()
+        waitms(300)
         debug("END_SESSION")
         return
 
@@ -362,7 +432,7 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     nFail := 0
     isTooth := false
     repeat pad from PAD_MIN to PAD_MAX
-        if verdictA[pad] <> V_CORRECT or verdictB[pad] <> V_CORRECT
+        if verdictA[pad] <> study.V_CORRECT or verdictB[pad] <> study.V_CORRECT
             failPad[nFail] := pad
             nFail++
 
@@ -434,8 +504,12 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
             debug("* >>> PERIODIC TOOTH -- period ", udec_(period), ", residue ", ...
                   udec_(failPad[0] // period), " mod ", udec_(period), ", ", ...
                   udec_(nFail), " recurrences, NO EXCEPTIONS")
-            debug("*    failing pads: ", udec_(failPad[0]), " ", udec_(failPad[1]), " ", ...
-                  udec_(failPad[2]), " ...  (see per-pad lines for the full set)")
+            ' Only the recorded failures are printed: with two, slot 2 was never written.
+            if nFail > 2
+                debug("*    failing pads: ", udec_(failPad[0]), " ", udec_(failPad[1]), " ", ...
+                      udec_(failPad[2]), "  (the first three; the per-pad lines give the full set)")
+            else
+                debug("*    failing pads: ", udec_(failPad[0]), " ", udec_(failPad[1]))
             debug("*    hp=", udec_(sd.debugGetCurrentHp()), " -- period ", ...
                   zstr_(period == sd.debugGetCurrentHp() ? @eqHp : @neHp))
             debug("*    SAFE CENTRE = midway between consecutive teeth = pad ", ...
@@ -469,7 +543,7 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
         bandHi := -1
         inBand := false
         repeat pad from PAD_MIN to PAD_MAX
-            if verdictA[pad] == V_CORRECT and verdictB[pad] == V_CORRECT
+            if verdictA[pad] == study.V_CORRECT and verdictB[pad] == study.V_CORRECT
                 if not inBand
                     bandLo := pad
                     inBand := true
@@ -573,6 +647,12 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     debug(" ")
     waitms(500)
     sd.debugSetTxPadRuleEnabled(true)                                           ' hygiene: leave the driver in its shipped state
+#ifdef TX_HS
+    sd.debugSetAlignFloorRuleEnabled(true)
+    sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+#endif
+    sd.stop()
+    waitms(300)
     debug("END_SESSION")
 
 
@@ -609,12 +689,12 @@ PRI sckUnderCeiling() : bOk | hp
 PRI isScratchSector(sector) : bScratch
 ' The only sectors this sweep writes.
 
-    bScratch := sector == SECTOR_A OR sector == SECTOR_B
+    bScratch := sector == study.SECTOR_A OR sector == study.SECTOR_B
 
 
 PRI healthCheck(padNum, shippedPad) : bOk
 ' After a failing pad: the safe pad is restored (the driver's pad rule on, the shipped pad, the
-' shipped write order), pattern A is written to SECTOR_A at the sweep's own SCK and read back. A
+' shipped write order), pattern A at HEALTH_SEED's bytes (which no pad writes) is written to SECTOR_A at the sweep's own SCK and read back. A
 ' pass answers TRUE and puts the sweep's own settings back. A fail prints a SWEEP STOP line naming
 ' the pad.
 '
@@ -627,7 +707,7 @@ PRI healthCheck(padNum, shippedPad) : bOk
     sd.debugSetTxWypinEarly(false)
 #endif
     sd.debugSetTxAlignDelay(shippedPad)
-    bOk := onePoint(SECTOR_A, 0, padNum, @patAName) == V_CORRECT
+    bOk := onePoint(study.SECTOR_A, 0, padNum, HEALTH_SEED, @patAName) == study.V_CORRECT
     if bOk
         debug("* HOST-TIMING: safe pad ", udec_(shippedPad), " stored and read back a known block after pad ", udec_(padNum), " -- the sweep goes on")
     else
@@ -640,25 +720,40 @@ PRI healthCheck(padNum, shippedPad) : bOk
 #endif
 
 
-PRI onePoint(sector, patSel, padNum, p_patName) : verdict | idx, status, corr, prev, nxt, late, early, nCorr, nLate, nEarly
+PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status, resends0, ticks
 ' Write the selected pattern to sector, read it back, classify.
 '
-' padNum and p_patName are carried ONLY so the read marker can name where a stall sits. They
-' take no part in the measurement and nothing branches on them.
+' patSeed selects the bytes (see patByte()): the pad's own number for a pad of the walk, and
+' HEALTH_SEED for the health check, so the health check never writes the bytes a pad just left.
+' padNum and p_patName name where a stall sits in the markers. Nothing else branches on them.
+'
+' Straight after the write returns, what the driver holds about that write is copied into the
+' wr* snapshot for the pattern: the data-response token of its last attempt (getWriteDiag()), the
+' outcome code, the block re-sends it took (a CRC-error token is re-sent by the driver, so a
+' write that landed after one still returns success), and the busy period. The code says whether
+' the token and the busy time belong to this write: after a code of 1, 2, 8, 9 or 10 either may be
+' left over from an earlier write. renderWriteFields() prints "--" for the one that does not belong.
 
     ifnot isScratchSector(sector)
         debug("  SWEEP STOP: sector ", udec_(sector), " is not a scratch sector -- no write is made")
         sweepStopped := true
-        return V_WRFAIL
+        return study.V_WRFAIL
 
     repeat idx from 0 to 511
-        tx_buf[idx] := patByte(patSel, idx)
+        tx_buf[idx] := patByte(patSel, idx, patSeed)
 
     debug(". pad=", udec_(padNum), " ", zstr_(p_patName), " write")
 
+    resends0 := sd.getWriteCRCRetryCount()
     status := sd.writeSectorRaw(sector, @tx_buf)
+    wrCode[patSel], _, wrToken[patSel], _ := sd.getWriteDiag()
+    wrResends[patSel] := sd.getWriteCRCRetryCount() - resends0
+    ticks := sd.debugGetLastBusyTicks()
+    wrBusyUs[patSel] := ticks < 0 ? -1 : ticks / (clkfreq / 1_000_000)
+    wrBusyTimedOut[patSel] := sd.debugGetLastBusyTimedOut()
+    renderWriteFields(patSel)
     if status < 0
-        return V_WRFAIL
+        return study.V_WRFAIL
 
     ' Printed BETWEEN the write and the read, so the two halves of a pad are distinguishable
     ' in a transcript that stops. A write that never returns leaves the "<pat> write" marker
@@ -668,48 +763,105 @@ PRI onePoint(sector, patSel, padNum, p_patName) : verdict | idx, status, corr, p
     bytefill(@rx_buf, $5A, 512)
     status := sd.readSectorRaw(sector, @rx_buf)
     if status < 0
-        return V_RDFAIL
+        return study.V_RDFAIL
 
-    nCorr := 0
-    nLate := 0
-    nEarly := 0
-    repeat idx from 1 to 510
-        corr := patByte(patSel, idx)
-        prev := patByte(patSel, idx - 1)
-        nxt := patByte(patSel, idx + 1)
-        late := ((corr >> 1) | ((prev & 1) << 7)) & $FF
-        early := ((corr << 1) | ((nxt >> 7) & 1)) & $FF
-        if rx_buf[idx] == corr
-            nCorr++
-        elseif rx_buf[idx] == late
-            nLate++
-        elseif rx_buf[idx] == early
-            nEarly++
-
-    if nCorr == 510
-        return V_CORRECT
-    if nLate >= 500
-        return V_LATE1
-    if nEarly >= 500
-        return V_EARLY1
-    return V_OTHER
+    verdict := study.classifyShift(@tx_buf, @rx_buf)
 
 
-PRI patByte(patSel, idx) : patternByte
-    if patSel == 0
-        patternByte := idx & $FF                      ' pattern A: sequential
+PRI renderWriteFields(patSel) | code, p_dst, value, nDigits, idx
+' Render the pattern's token, busy time and busy-ceiling flag as text for the pad line. The driver
+' does not reset the data-response token at the start of a write, and sets the busy time only when a
+' busy wait runs, so each is printed only when the write's outcome code says it belongs to this
+' write: the token for codes 3 to 7 (a token arrived), the busy time and the ceiling flag for codes
+' 3 to 7 as well (a rejected block's busy wait runs, as does an accepted one's). Otherwise the text
+' is "--". Code 2 is the data-response timeout: the driver sets the token to $FF for it, which is no
+' token, so the token text is "none".
+'
+' @param patSel - 0 for pattern A, 1 for pattern B
+' @local code - The write's outcome code
+' @local p_dst - Where the text goes
+' @local value - The number being rendered
+' @local nDigits - Decimal digits in the value
+' @local idx - Position while the digits are written
+
+    code := wrCode[patSel]
+    p_dst := @tokText + patSel * TOK_TEXT_LEN
+    if code >= 3 and code <= 7
+        BYTE[p_dst][0] := "$"
+        BYTE[p_dst][1] := BYTE[@hexDigits][(wrToken[patSel] >> 4) & $F]
+        BYTE[p_dst][2] := BYTE[@hexDigits][wrToken[patSel] & $F]
+        BYTE[p_dst][3] := 0
+    elseif code == 2
+        BYTE[p_dst][0] := "n"
+        BYTE[p_dst][1] := "o"
+        BYTE[p_dst][2] := "n"
+        BYTE[p_dst][3] := "e"
+        BYTE[p_dst][4] := 0
     else
-        patternByte := (idx & 1) ? $55 : $AA          ' pattern B: alternating
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+
+    p_dst := @toText + patSel * TO_TEXT_LEN
+    if code >= 3 and code <= 7
+        BYTE[p_dst][0] := wrBusyTimedOut[patSel] ? "1" : "0"
+        BYTE[p_dst][1] := 0
+    else
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+
+    p_dst := @busyText + patSel * BUSY_TEXT_LEN
+    if code >= 3 and code <= 7
+        value := wrBusyUs[patSel]
+        if value < 0
+            BYTE[p_dst++] := "-"
+            value := -value
+        nDigits := 1
+        idx := value
+        repeat while idx >= 10
+            idx /= 10
+            nDigits++
+        BYTE[p_dst][nDigits] := 0
+        repeat idx from nDigits - 1 to 0
+            BYTE[p_dst][idx] := "0" + value // 10
+            value /= 10
+    else
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
 
 
-PRI verdictName(verdict) : p_str
-    case verdict
-        V_CORRECT: p_str := @"CORRECT"
-        V_LATE1:   p_str := @"SHIFTED-LATE"
-        V_EARLY1:  p_str := @"SHIFTED-EARLY"
-        V_OTHER:   p_str := @"OTHER"
-        V_WRFAIL:  p_str := @"WRITE-FAIL"
-        other:     p_str := @"READ-FAIL"
+PRI patByte(patSel, idx, padNum) : patternByte
+' One byte of a pad's pattern. Within one run, each pad writes bytes that differ from what the
+' sector already holds (the pad before it wrote the other values), so a write the card acknowledged
+' but did not store cannot read back CORRECT. Across runs on one card, pattern A always differs; B's
+' first pad (2, even) differs from the last run's last pad only when that pad was odd, as the
+' high-speed arm's 9 is and the other arms' 30 is not.
+'   Pattern A: byte idx is (idx + padNum * 37) & $FF, a sequential run that starts elsewhere for each pad.
+'   Pattern B: alternating $AA and $55, flipped from one pad to the next: on an odd pad $AA sits at
+'              even offsets, on an even pad $55 does.
+'
+' @param patSel - 0 for pattern A, 1 for pattern B
+' @param idx - The byte offset in the sector
+' @param padNum - The pad the write is made at
+' @returns patternByte - The byte at idx
+
+    if patSel == 0
+        patternByte := (idx + padNum * 37) & $FF
+    elseif (padNum & 1) <> (idx & 1)
+        patternByte := $AA
+    else
+        patternByte := $55
+
+
+PRI groupName(group) : p_str
+' The printed name of a read-delay group.
+
+    case group
+        study.GROUP_A: p_str := @"group A (on time)"
+        study.GROUP_B: p_str := @"group B (late)"
+        other:         p_str := @"shared delay (not a study card)"
 
 
 PRI nsX10(nTicks) : nTenths
