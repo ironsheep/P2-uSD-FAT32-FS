@@ -1,13 +1,16 @@
 {{ =================================================================================================
    File....... SD_dump_mbr_vbr.spin2
-   Purpose.... Forensic capture: full 512-byte hex dumps of the four FAT32 ground-truth
-               structures of the as-received counterfeit Cloudisk 2GB card --
-               MBR (sector 0), VBR/BPB (partition LBA start), first FAT sector, and the
-               first root-directory sector -- with the BPB decoded so the FAT and
-               root-dir sector numbers are computed from the card itself.
+   Purpose.... Capture a card's on-card layout for comparison across formatters: the card's
+               identity and size, sector 0, and the volume's boot sector, each as a 512-byte hex
+               dump, with the boot sector decoded as exFAT, FAT32 or FAT12/16 by its own content.
+               For FAT32 it also dumps the first FAT sector, the backup boot sector and the first
+               root-directory sector. The last lines are one LAYOUT line and one RESULT line, on
+               every path, so a card that cannot be read still leaves a line.
+               No sector is written. initCardOnly() and stop() change and restore the card's
+               volatile state (CRC checking, the idle state); everything else is readSectorRaw().
    Author..... Stephen M Moraco
    Started.... 18 MAY 2026
-   Updated.... 18 MAY 2026 -- extended to FAT + root dir; added serial-flush guard
+   Updated.... 30 NOV 2026
 ================================================================================================= }}
 
 CON
@@ -28,8 +31,62 @@ CON
     SD_MISO = 58
     SD_SCK  = 61
 #endif
-    VBR_SECTOR      = 8192
-    BPB_BK_BOOT_SEC = $32                                                       ' BPB offset of the backup boot sector number                                                      ' partition 1 LBA start (from the MBR)
+
+    ' MBR (sector 0): four 16-byte partition entries from offset 446
+    MBR_ENTRY0      = 446
+    MBR_ENTRY_SIZE  = 16
+    MBR_OFF_STATUS  = 0                                                         ' within an entry: $00 or $80
+    MBR_OFF_TYPE    = 4                                                         ' within an entry: partition type
+    MBR_OFF_LBA     = 8                                                         ' within an entry: first sector, little-endian long
+    MBR_OFF_SIZE    = 12                                                        ' within an entry: sectors, little-endian long
+    PART_TYPE_GPT   = $EE                                                       ' a GPT protective entry
+
+    ' FAT boot sector (BPB) offsets
+    BPB_BYTS_PER_SEC = 11
+    BPB_SEC_PER_CLUS = 13
+    BPB_RSVD_SEC_CNT = 14
+    BPB_NUM_FATS     = 16
+    BPB_ROOT_ENT_CNT = 17
+    BPB_TOT_SEC16    = 19
+    BPB_FAT_SZ16     = 22
+    BPB_HIDD_SEC     = 28
+    BPB_TOT_SEC32    = 32
+    BPB_FAT_SZ32     = 36
+    BPB_ROOT_CLUS    = 44
+    BPB_FS_INFO      = 48
+    BPB_BK_BOOT_SEC  = 50
+    BPB_FS_TYPE16    = 54                                                       ' FAT12/16 BS_FilSysType
+    BPB_FS_TYPE32    = 82                                                       ' FAT32 BS_FilSysType
+
+    ' exFAT Main Boot Sector offsets (Microsoft exFAT specification)
+    EXF_PART_OFFSET = 64                                                        ' sectors before the volume (8 bytes; the low long is printed)
+    EXF_VOL_LENGTH  = 72                                                        ' sectors in the volume (8 bytes; the low long is printed)
+    EXF_FAT_OFFSET  = 80                                                        ' sectors from the volume start to the first FAT
+    EXF_FAT_LENGTH  = 84                                                        ' sectors in each FAT
+    EXF_HEAP_OFFSET = 88                                                        ' sectors from the volume start to the cluster heap
+    EXF_CLUS_COUNT  = 92                                                        ' clusters in the cluster heap
+    EXF_ROOT_CLUS   = 96                                                        ' first cluster of the root directory
+    EXF_SEC_SHIFT   = 108                                                       ' log2(bytes per sector)
+    EXF_CLUS_SHIFT  = 109                                                       ' log2(sectors per cluster)
+    EXF_NUM_FATS    = 110                                                       ' number of FATs
+
+    ' What the LAYOUT line reports
+    FS_UNREADABLE   = 0                                                         ' a read failed before the boot sector was decoded
+    FS_EXFAT        = 1
+    FS_FAT32        = 2
+    FS_FAT16        = 3                                                         ' FAT12 or FAT16
+    FS_INVALID      = 4                                                         ' a boot sector whose fields describe no usable volume
+    FS_GPT          = 5                                                         ' a GPT disk: not decoded
+    FS_UNKNOWN      = 6                                                         ' sector 0 is neither an MBR nor a boot sector
+
+    ' The bpbRefusals() bits that make the FAT32 geometry unusable for a layout reading
+    BPB_GEOMETRY_BAD = sd.BPB_BAD_SECTOR_SIZE_LEGAL | sd.BPB_BAD_SECTOR_SIZE | sd.BPB_BAD_SEC_PER_CLUS | sd.BPB_BAD_RESERVED | sd.BPB_BAD_NUM_FATS | sd.BPB_BAD_ROOT_ENT_CNT | sd.BPB_BAD_TOT_SEC16 | sd.BPB_BAD_FAT_SZ16 | sd.BPB_BAD_TOT_SEC32_PART | sd.BPB_BAD_ZERO_GEOMETRY | sd.BPB_BAD_FAT_SZ32_HUGE | sd.BPB_BAD_ROOT_CLUSTER | sd.BPB_NO_DATA_CLUSTER | sd.BPB_TOO_MANY_CLUSTERS
+
+    ' Why a decoded boot sector was judged unusable, for the LAYOUT line
+    WHY_NONE        = 0
+    WHY_REFUSED     = 1                                                         ' bpbRefusals() named a geometry bit
+    WHY_EXFAT_RANGE = 2                                                         ' an exFAT shift or FAT count out of range
+    WHY_FAT16_RANGE = 3                                                         ' a FAT12/16 field out of range
 
 #pragma exportdef SD_INCLUDE_ALL
 
@@ -37,128 +94,386 @@ OBJ
     sd : "micro_sd_fat32_fs"
 
 DAT
-    buf     BYTE    0[512]
+    buf         BYTE    0[512]
+    cid         BYTE    0[16]
+    exfName     BYTE    "EXFAT   ", 0
+    fat32Name   BYTE    "FAT32   ", 0
+    fatName     BYTE    "FAT", 0
 
-PUB go() | status, bytsPerSec, secPerClus, rsvdSecCnt, numFATs, fatSz32, rootClus, fatStartSec, dataStartSec, rootDirSec, bkBootSec
+    ' The LAYOUT line's values, filled as the run goes and printed once, last
+    lyFs        LONG    FS_UNREADABLE
+    lyStatus    LONG    0                                                       ' the driver status of the read that failed, for FS_UNREADABLE
+    lyPsn       LONG    0
+    lyPsnOk     LONG    FALSE
+    lyCard      LONG    0                                                       ' card sectors; 0 = unknown
+    lyPartType  LONG    -1                                                      ' -1 = no partition table
+    lyPartStart LONG    0
+    lyPartSize  LONG    0
+    lyVolSize   LONG    0                                                       ' the boot sector's own volume size
+    lyHidden    LONG    0                                                       ' the boot sector's own record of sectors before it
+    lyRsvd      LONG    0
+    lyFatStart  LONG    0
+    lyFatSize   LONG    0
+    lyNumFats   LONG    0
+    lyRootEnt   LONG    0                                                       ' FAT12/16 root directory entries
+    lyDataStart LONG    0
+    lySpc       LONG    0
+    lyRefusals  LONG    0                                                       ' bpbRefusals() mask for a FAT32 boot sector
+    lyWhy       LONG    WHY_NONE                                                ' why FS_INVALID was reported
+    readsFailed LONG    0
+
+PUB go() | status, partEntry, isBoot0, isMbr
 
     debug(" ")
-    debug("=== SD MBR/VBR/FAT/ROOTDIR FORENSIC DUMP (as-received) ===")
+    debug("=== SD LAYOUT DUMP ===")
     debug(" ")
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
-        debug("FATAL: initCardOnly failed (", sdec_(status), ")")
-        flushAndEnd()
+        debug("ERROR: initCardOnly failed (", sdec_(status), ")")
+        lyStatus := status
+        readsFailed++
+        finish()
         return
     debug("  initCardOnly OK")
 
-    ' ---- MBR (sector 0) ----
-    debug(" ")
-    debug("================ MBR  (sector 0) ================")
-    status := sd.readSectorRaw(0, @buf)
+    ' ---- identity and size ----
+    status := sd.readCIDRaw(@cid)
     if status < 0
-        debug("  ERROR reading sector 0  (status ", sdec_(status), ")")
-        flushAndEnd()
+        debug("ERROR: CID read failed (status ", sdec_(status), "): psn is reported as unknown")
+        readsFailed++
+    else
+        debug("  CID = ", uhex_byte_array_(@cid, 16))
+        lyPsn := (cid[9] << 24) | (cid[10] << 16) | (cid[11] << 8) | cid[12]
+        lyPsnOk := TRUE
+    lyCard := sd.cardSizeSectors()
+    if lyCard == 0
+        debug("  card size unknown (status ", sdec_(sd.ERROR()), ")")
+    else
+        debug("  card size = ", udec_(lyCard), " sectors")
+
+    ' ---- sector 0 ----
+    debug(" ")
+    debug("================ SECTOR 0 ================")
+    if not readInto(0)
+        finish()
         return
     dumpSector()
-    debug("  signature[510..511] = ", uhex_byte_(buf[510]), " ", uhex_byte_(buf[511]), "  (expect 55 AA)")
-    debug("  part1 type (off 450) = ", uhex_byte_(buf[450]), "  LBA start (off 454) = ", udec_(buf[454] | (buf[455] << 8) | (buf[456] << 16) | (buf[457] << 24)))
+    debug("  signature[510..511] = ", uhex_byte_(buf[510]), " ", uhex_byte_(buf[511]))
+    repeat partEntry from 0 to 3
+        debug("  MBR entry ", udec_(partEntry + 1), ": status ", uhex_byte_(buf[MBR_ENTRY0 + partEntry * MBR_ENTRY_SIZE + MBR_OFF_STATUS]), "  type ", uhex_byte_(buf[MBR_ENTRY0 + partEntry * MBR_ENTRY_SIZE + MBR_OFF_TYPE]), "  start ", udec_(le32(@buf + MBR_ENTRY0 + partEntry * MBR_ENTRY_SIZE + MBR_OFF_LBA)), "  sectors ", udec_(le32(@buf + MBR_ENTRY0 + partEntry * MBR_ENTRY_SIZE + MBR_OFF_SIZE)))
 
-    ' ---- VBR (partition LBA start) ----
-    debug(" ")
-    debug("================ VBR  (sector ", udec_(VBR_SECTOR), ") ================")
-    status := sd.readSectorRaw(VBR_SECTOR, @buf)
-    if status < 0
-        debug("  ERROR reading sector ", udec_(VBR_SECTOR), "  (status ", sdec_(status), ")")
-        flushAndEnd()
+    ' Sector 0 is a boot sector when its own content says so; it is an MBR only when entry 1
+    ' is a well-formed partition inside the card. Entry 1's bytes lie inside a boot sector's
+    ' boot code, so a boot sector is never read as an MBR.
+    isBoot0 := looksLikeBootSector()
+    lyPartType  := buf[MBR_ENTRY0 + MBR_OFF_TYPE]
+    lyPartStart := le32(@buf + MBR_ENTRY0 + MBR_OFF_LBA)
+    lyPartSize  := le32(@buf + MBR_ENTRY0 + MBR_OFF_SIZE)
+    isMbr := FALSE
+    if not isBoot0 and buf[510] == $55 and buf[511] == $AA
+        if (buf[MBR_ENTRY0 + MBR_OFF_STATUS] == $00 or buf[MBR_ENTRY0 + MBR_OFF_STATUS] == $80) and lyPartType <> 0 and lyPartStart <> 0 and lyPartSize <> 0
+            ' Inside the card: the start below the card's size and the end not past it
+            ' (compared as lyPartSize <= lyCard - lyPartStart, which cannot wrap).
+            if lyCard == 0
+                isMbr := TRUE
+            elseif lyPartStart +< lyCard
+                if lyPartSize +<= lyCard - lyPartStart
+                    isMbr := TRUE
+
+    if isMbr and lyPartType == PART_TYPE_GPT
+        debug("  a GPT protective MBR: the GPT is not decoded")
+        lyFs := FS_GPT
+        finish()
         return
-    dumpSector()
+    if not isMbr
+        lyPartType := -1
+        lyPartStart := 0
+        lyPartSize := lyCard
+        if not isBoot0
+            debug("  sector 0 is neither an MBR with a partition inside the card nor a boot sector")
+            lyFs := FS_UNKNOWN
+            finish()
+            return
+        debug("  no partition table: sector 0 is the boot sector")
 
-    bytsPerSec := buf[11] | (buf[12] << 8)
-    secPerClus := buf[13]
-    rsvdSecCnt := buf[14] | (buf[15] << 8)
-    numFATs    := buf[16]
-    fatSz32    := buf[36] | (buf[37] << 8) | (buf[38] << 16) | (buf[39] << 24)
-    rootClus   := buf[44] | (buf[45] << 8) | (buf[46] << 16) | (buf[47] << 24)
+    ' ---- boot sector ----
+    debug(" ")
+    debug("================ BOOT SECTOR  (sector ", udec_(lyPartStart), ") ================")
+    if lyPartStart <> 0
+        if not readInto(lyPartStart)
+            finish()
+            return
+        dumpSector()
+    else
+        debug("  (sector 0, dumped above)")
+
+    if bytesEqual(@buf + 3, @exfName, 8)
+        decodeExfat()
+    elseif wordAt(BPB_BYTS_PER_SEC) == 512 and (wordAt(BPB_FAT_SZ16) <> 0 or wordAt(BPB_ROOT_ENT_CNT) <> 0) and not bytesEqual(@buf + BPB_FS_TYPE32, @fat32Name, 8)
+        decodeFat16()
+    else
+        decodeFat32()
+
+    finish()
+
+
+PRI decodeExfat() | secShift, clusShift
+
+' Decode an exFAT Main Boot Sector already in buf. Its offsets are sectors from the volume start.
+
+    secShift  := buf[EXF_SEC_SHIFT]
+    clusShift := buf[EXF_CLUS_SHIFT]
+    lyHidden  := le32(@buf + EXF_PART_OFFSET)
+    lyVolSize := le32(@buf + EXF_VOL_LENGTH)
+    lyFatSize := le32(@buf + EXF_FAT_LENGTH)
+    lyNumFats := buf[EXF_NUM_FATS]
+    lyRsvd    := le32(@buf + EXF_FAT_OFFSET)
 
     debug(" ")
-    debug("  -- BPB decode --")
-    debug("    BytsPerSec  (off 11) = ", udec_(bytsPerSec), "   (expect 512)")
-    debug("    SecPerClus  (off 13) = ", udec_(secPerClus))
-    debug("    RsvdSecCnt  (off 14) = ", udec_(rsvdSecCnt))
-    debug("    NumFATs     (off 16) = ", udec_(numFATs))
-    debug("    FATSz32     (off 36) = ", udec_(fatSz32))
+    debug("  -- exFAT boot sector decode --")
+    debug("    PartitionOffset    (off 64, low long) = ", udec_(lyHidden))
+    debug("    VolumeLength       (off 72, low long) = ", udec_(lyVolSize))
+    debug("    FatOffset          (off 80)  = ", udec_(lyRsvd))
+    debug("    FatLength          (off 84)  = ", udec_(lyFatSize))
+    debug("    ClusterHeapOffset  (off 88)  = ", udec_(le32(@buf + EXF_HEAP_OFFSET)))
+    debug("    ClusterCount       (off 92)  = ", udec_(le32(@buf + EXF_CLUS_COUNT)))
+    debug("    FirstClusterOfRoot (off 96)  = ", udec_(le32(@buf + EXF_ROOT_CLUS)))
+    debug("    BytesPerSectorShift(off 108) = ", udec_(secShift))
+    debug("    SectorsPerClusShift(off 109) = ", udec_(clusShift))
+    debug("    NumberOfFats       (off 110) = ", udec_(lyNumFats))
+
+    ' 512-byte sectors are what every offset above is counted in here. The specification bounds
+    ' BytesPerSectorShift + SectorsPerClusterShift at 25, so at 512 bytes the cluster shift is
+    ' at most 16 (32 MB clusters).
+    if secShift <> 9 or clusShift > 16 or lyNumFats == 0 or lyNumFats > 2
+        debug("  exFAT fields out of range: no layout numbers are reported")
+        lyFs := FS_INVALID
+        lyWhy := WHY_EXFAT_RANGE
+        return
+    lyFs        := FS_EXFAT
+    lyFatStart  := lyPartStart + lyRsvd
+    lyDataStart := lyPartStart + le32(@buf + EXF_HEAP_OFFSET)
+    lySpc       := 1 << clusShift
+
+
+PRI decodeFat16() | totSec, fatSz, rootDirSecs
+
+' Decode a FAT12/16 BPB already in buf: a fixed root directory sits between the FATs and the data.
+
+    lyFs      := FS_FAT16
+    lySpc     := buf[BPB_SEC_PER_CLUS]
+    lyRsvd    := wordAt(BPB_RSVD_SEC_CNT)
+    lyNumFats := buf[BPB_NUM_FATS]
+    lyRootEnt := wordAt(BPB_ROOT_ENT_CNT)
+    fatSz     := wordAt(BPB_FAT_SZ16)
+    totSec    := wordAt(BPB_TOT_SEC16)
+    if totSec == 0
+        totSec := le32(@buf + BPB_TOT_SEC32)
+    lyVolSize := totSec
+    lyHidden  := le32(@buf + BPB_HIDD_SEC)
+    lyFatSize := fatSz
+
+    debug(" ")
+    debug("  -- FAT12/16 BPB decode --")
+    debug("    BytsPerSec  (off 11) = ", udec_(wordAt(BPB_BYTS_PER_SEC)))
+    debug("    SecPerClus  (off 13) = ", udec_(lySpc))
+    debug("    RsvdSecCnt  (off 14) = ", udec_(lyRsvd))
+    debug("    NumFATs     (off 16) = ", udec_(lyNumFats))
+    debug("    RootEntCnt  (off 17) = ", udec_(lyRootEnt))
+    debug("    FATSz16     (off 22) = ", udec_(fatSz))
+    debug("    HiddSec     (off 28) = ", udec_(lyHidden))
+    debug("    TotSec (16 or 32)    = ", udec_(totSec))
+    debug("    fstype @54 (hex)     = ", uhex_byte_array_(@buf + BPB_FS_TYPE16, 8))
+
+    if lySpc == 0 or lyRsvd == 0 or lyNumFats == 0 or fatSz == 0
+        debug("  FAT12/16 fields out of range: no layout numbers are reported")
+        lyFs := FS_INVALID
+        lyWhy := WHY_FAT16_RANGE
+        return
+    rootDirSecs := (lyRootEnt * 32 + 511) / 512
+    lyFatStart  := lyPartStart + lyRsvd
+    lyDataStart := lyFatStart + lyNumFats * fatSz + rootDirSecs
+
+
+PRI decodeFat32() | rootClus, bkBootSec, rootDirSec, judgeSize
+
+' Decode a FAT32 BPB already in buf, judged by the driver's own bpbRefusals(), then read the
+' first FAT sector, the backup boot sector and the first root-directory sector it names.
+
+    lySpc      := buf[BPB_SEC_PER_CLUS]
+    lyRsvd     := wordAt(BPB_RSVD_SEC_CNT)
+    lyNumFats  := buf[BPB_NUM_FATS]
+    lyFatSize  := le32(@buf + BPB_FAT_SZ32)
+    lyVolSize  := le32(@buf + BPB_TOT_SEC32)
+    lyHidden   := le32(@buf + BPB_HIDD_SEC)
+    rootClus   := le32(@buf + BPB_ROOT_CLUS)
+    ' Taken while the boot sector is still in buf: buf is reused for the sectors read below.
+    bkBootSec  := wordAt(BPB_BK_BOOT_SEC)
+    ' An unknown size (no MBR and an unreadable card size) is judged as the largest, so the volume
+    ' is not refused for exceeding a size nobody knows.
+    judgeSize := lyPartSize
+    if judgeSize == 0
+        judgeSize := $FFFF_FFFF
+    lyRefusals := sd.bpbRefusals(@buf, judgeSize)
+
+    debug(" ")
+    debug("  -- FAT32 BPB decode --")
+    debug("    BytsPerSec  (off 11) = ", udec_(wordAt(BPB_BYTS_PER_SEC)))
+    debug("    SecPerClus  (off 13) = ", udec_(lySpc))
+    debug("    RsvdSecCnt  (off 14) = ", udec_(lyRsvd))
+    debug("    NumFATs     (off 16) = ", udec_(lyNumFats))
+    debug("    HiddSec     (off 28) = ", udec_(lyHidden))
+    debug("    TotSec32    (off 32) = ", udec_(lyVolSize))
+    debug("    FATSz32     (off 36) = ", udec_(lyFatSize))
     debug("    RootClus    (off 44) = ", udec_(rootClus))
-    debug("    fstype @82           = '", lstr_(@buf + 82, 8), "'")
-    debug("    signature[510..511]  = ", uhex_byte_(buf[510]), " ", uhex_byte_(buf[511]))
-    ' Captured HERE, while the VBR is still in buf -- buf is reused for the FAT and root
-    ' sectors below, so reading it later would report FAT bytes as a sector number.
-    bkBootSec := buf[BPB_BK_BOOT_SEC] | (buf[BPB_BK_BOOT_SEC + 1] << 8)
-    debug("    BkBootSec   (off 50) = ", udec_(bkBootSec), "   (expect 6)")
+    debug("    FSInfo      (off 48) = ", udec_(wordAt(BPB_FS_INFO)))
+    debug("    BkBootSec   (off 50) = ", udec_(bkBootSec))
+    debug("    fstype @82 (hex)     = ", uhex_byte_array_(@buf + BPB_FS_TYPE32, 8))
+    debug("    bpbRefusals()        = ", uhex_long_(lyRefusals))
 
-    ' ---- derived geometry (computed from the card's own BPB) ----
-    fatStartSec  := VBR_SECTOR + rsvdSecCnt
-    dataStartSec := VBR_SECTOR + rsvdSecCnt + (numFATs * fatSz32)
-    rootDirSec   := dataStartSec + ((rootClus - 2) * secPerClus)
-    debug(" ")
-    debug("  -- derived geometry (absolute LBAs) --")
-    debug("    FAT[0] start sector  = ", udec_(fatStartSec))
-    debug("    data region start    = ", udec_(dataStartSec))
-    debug("    root dir start sector= ", udec_(rootDirSec))
+    if lyRefusals & BPB_GEOMETRY_BAD
+        debug("  the BPB describes no usable FAT32 volume: no derived sectors are read")
+        lyFs := FS_INVALID
+        lyWhy := WHY_REFUSED
+        return
+
+    lyFs        := FS_FAT32
+    lyFatStart  := lyPartStart + lyRsvd
+    lyDataStart := lyFatStart + lyNumFats * lyFatSize
+    rootDirSec  := lyDataStart + (rootClus - 2) * lySpc
 
     ' ---- first FAT sector ----
     debug(" ")
-    debug("================ FAT[0]  (sector ", udec_(fatStartSec), ") ================")
-    status := sd.readSectorRaw(fatStartSec, @buf)
-    if status < 0
-        debug("  ERROR reading FAT sector  (status ", sdec_(status), ")")
-    else
+    debug("================ FAT[0]  (sector ", udec_(lyFatStart), ") ================")
+    if readInto(lyFatStart)
         dumpSector()
-        debug("  FAT[0] (media+EOC) = ", uhex_long_(buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)))
-        debug("  FAT[1] (EOC)       = ", uhex_long_(buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)))
-        debug("  FAT[2] (root clus) = ", uhex_long_(buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24)))
+        debug("  FAT[0] = ", uhex_long_(le32(@buf)), "   FAT[1] = ", uhex_long_(le32(@buf + 4)), "   FAT[2] = ", uhex_long_(le32(@buf + 8)))
 
-    ' ---- BACKUP VBR ----
-    ' A fixed sector set that omitted the backup could not reach it. FAT32 keeps a copy of the boot sector at
-    ' BPB_BkBootSec (offset $32, almost always 6) sectors into the volume, and it is the
-    ' thing that says whether damage is confined to the primary or spans the reserved area.
-    ' Read the offset from the VBR we already parsed rather than assuming 6.
+    ' ---- backup boot sector ----
+    ' The copy of the boot sector at BPB_BkBootSec (almost always 6) sectors into the volume; it
+    ' says whether damage is confined to the primary or spans the reserved area.
     debug(" ")
-    if bkBootSec == 0 or bkBootSec +>= rsvdSecCnt
-        debug("================ BACKUP VBR -- NOT PRESENT ================")
-        debug("  BPB_BkBootSec = ", udec_(bkBootSec), " (0 = none; must be < reserved count ", udec_(rsvdSecCnt), ")")
+    if bkBootSec == 0 or bkBootSec +>= lyRsvd
+        debug("================ BACKUP BOOT SECTOR -- NOT PRESENT ================")
+        debug("  BPB_BkBootSec = ", udec_(bkBootSec), " (0 = none; must be < reserved count ", udec_(lyRsvd), ")")
     else
-        debug("================ BACKUP VBR  (sector ", udec_(VBR_SECTOR + bkBootSec), ") ================")
-        status := sd.readSectorRaw(VBR_SECTOR + bkBootSec, @buf)
-        if status < 0
-            debug("  ERROR reading backup VBR  (status ", sdec_(status), ")")
-        else
+        debug("================ BACKUP BOOT SECTOR  (sector ", udec_(lyPartStart + bkBootSec), ") ================")
+        if readInto(lyPartStart + bkBootSec)
             dumpSector()
-            debug("  boot signature = ", uhex_word_(buf[510] | (buf[511] << 8)), "  (expect $AA55)")
+            debug("  boot signature = ", uhex_word_(wordAt(510)), "  (expect $AA55)")
 
     ' ---- first root-directory sector ----
     debug(" ")
     debug("================ ROOT DIR  (sector ", udec_(rootDirSec), ") ================")
-    status := sd.readSectorRaw(rootDirSec, @buf)
-    if status < 0
-        debug("  ERROR reading root dir sector  (status ", sdec_(status), ")")
-    else
+    if readInto(rootDirSec)
         dumpSector()
 
-    flushAndEnd()
+
+PRI looksLikeBootSector() : bIsBoot
+
+' TRUE when the sector in buf is a volume boot sector by its own content: the exFAT name, or a
+' jump instruction, 512-byte sectors and a FAT name where FAT32 or FAT12/16 keeps it.
+
+    if bytesEqual(@buf + 3, @exfName, 8)
+        return TRUE
+    if (buf[0] == $EB or buf[0] == $E9) and wordAt(BPB_BYTS_PER_SEC) == 512
+        if bytesEqual(@buf + BPB_FS_TYPE32, @fat32Name, 8) or bytesEqual(@buf + BPB_FS_TYPE16, @fatName, 3)
+            return TRUE
+    return FALSE
+
+
+PRI readInto(sector) : bOk | status
+
+' Read sector into buf. A failure is printed as an ERROR line, counted, and kept as the LAYOUT
+' status when nothing has been decoded yet.
+
+    status := sd.readSectorRaw(sector, @buf)
+    if status < 0
+        debug("ERROR: reading sector ", udec_(sector), " failed (status ", sdec_(status), ")")
+        readsFailed++
+        if lyFs == FS_UNREADABLE
+            lyStatus := status
+        return FALSE
+    return TRUE
+
+
+PRI finish() | status
+
+' Stop the driver, then print the LAYOUT and RESULT lines as the last lines of the run, and
+' give the headless terminal time to drain before END_SESSION triggers its shutdown.
+
+    status := sd.stop()
+    debug(" ")
+    if status < 0
+        debug("ERROR: stop() returned ", sdec_(status))
+    else
+        debug("  stop() status = ", sdec_(status))
+    printLayout()
+    debug("RESULT: layout=", zstr_(lyFs <> FS_UNREADABLE and lyFs <> FS_UNKNOWN and lyFs <> FS_INVALID ? @"yes" : @"no"), " reads_failed=", udec_(readsFailed))
+    waitms(500)
+    debug(" ")
+    debug("END_SESSION")
+
+
+PRI printLayout()
+
+' One line per card: who it is, where its volume is, and the volume's own numbers.
+
+    if lyPsnOk
+        debug("LAYOUT-ID: psn=", uhex_long_(lyPsn), " card=", udec_(lyCard), " part_type=", sdec_(lyPartType), " part_start=", udec_(lyPartStart), " part_sectors=", udec_(lyPartSize))
+    else
+        debug("LAYOUT-ID: psn=unknown card=", udec_(lyCard), " part_type=", sdec_(lyPartType), " part_start=", udec_(lyPartStart), " part_sectors=", udec_(lyPartSize))
+    case lyFs
+        FS_EXFAT:
+            debug("LAYOUT: fs=exFAT vol_sectors=", udec_(lyVolSize), " hidden=", udec_(lyHidden), " rsvd=", udec_(lyRsvd), " fat_start=", udec_(lyFatStart), " fat_sectors=", udec_(lyFatSize), " nfats=", udec_(lyNumFats), " data_start=", udec_(lyDataStart), " spc=", udec_(lySpc))
+        FS_FAT32:
+            debug("LAYOUT: fs=FAT32 vol_sectors=", udec_(lyVolSize), " hidden=", udec_(lyHidden), " rsvd=", udec_(lyRsvd), " fat_start=", udec_(lyFatStart), " fat_sectors=", udec_(lyFatSize), " nfats=", udec_(lyNumFats), " data_start=", udec_(lyDataStart), " spc=", udec_(lySpc), " refusals=", uhex_long_(lyRefusals))
+        FS_FAT16:
+            debug("LAYOUT: fs=FAT12/16 vol_sectors=", udec_(lyVolSize), " hidden=", udec_(lyHidden), " rsvd=", udec_(lyRsvd), " fat_start=", udec_(lyFatStart), " fat_sectors=", udec_(lyFatSize), " nfats=", udec_(lyNumFats), " root_entries=", udec_(lyRootEnt), " data_start=", udec_(lyDataStart), " spc=", udec_(lySpc))
+        FS_INVALID:
+            case lyWhy
+                WHY_REFUSED:
+                    debug("LAYOUT: fs=invalid why=bpbRefusals refusals=", uhex_long_(lyRefusals))
+                WHY_EXFAT_RANGE:
+                    debug("LAYOUT: fs=invalid why=exfat-field-range")
+                other:
+                    debug("LAYOUT: fs=invalid why=fat16-field-range")
+        FS_GPT:
+            debug("LAYOUT: fs=gpt-not-decoded")
+        FS_UNKNOWN:
+            debug("LAYOUT: fs=unknown-sector0")
+        other:
+            debug("LAYOUT: fs=unreadable status=", sdec_(lyStatus))
+
+
+PRI wordAt(offset) : value
+
+' Little-endian word at offset in buf.
+
+    value := buf[offset] | (buf[offset + 1] << 8)
+
+
+PRI le32(pBytes) : value
+
+' Little-endian long at hub address pBytes, byte by byte (pBytes need not be long-aligned).
+
+    value := BYTE[pBytes] | (BYTE[pBytes + 1] << 8) | (BYTE[pBytes + 2] << 16) | (BYTE[pBytes + 3] << 24)
+
+
+PRI bytesEqual(pLeft, pRight, count) : same | idx
+
+' TRUE when the count bytes at pLeft and pRight are equal.
+
+    same := TRUE
+    repeat idx from 0 to count - 1
+        if BYTE[pLeft + idx] <> BYTE[pRight + idx]
+            return FALSE
 
 
 PRI dumpSector() | off
+
 ' Hex-dump the 512-byte buffer, 16 bytes per line, with the offset prefix.
 
     repeat off from 0 to 511 step 16
         debug("  ", uhex_word_(off), ": ", uhex_byte_array_(@buf + off, 16))
-
-
-PRI flushAndEnd()
-' Give the headless terminal time to drain its log backlog before END_SESSION
-' triggers shutdown, otherwise the burst of dump lines is lost.
-
-    waitms(500)
-    debug(" ")
-    debug("END_SESSION")
