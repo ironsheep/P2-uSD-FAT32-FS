@@ -1,0 +1,543 @@
+'' =================================================================================================
+''
+''   File....... SD_hs_switchback.spin2
+''   Purpose.... What a card answers when it is switched to High-Speed (CMD6) and back, at the default
+''               SPI clock: one status-block query after every step, in the default access mode and
+''               after each switch, switch back, wait and re-initialisation
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+'' THIS PROGRAM WRITES NOTHING TO THE CARD, EVER. It runs in RAW mode (initCardOnly(), never mount())
+'' and sends the card CMD6, CMD13 and single-block reads of sectors 0 and 1. No write method is called
+'' anywhere in it, so it may run on any card, a never-format card included.
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_hs_switchback.spin2 -t 120
+''
+'' THE CLOCK IS NEVER RAISED. attemptHighSpeed() is never called and the SPI clock stays where
+'' initCardOnly() settles it (22.857 MHz at the default 320 MHz system clock). The card is told to
+'' switch with CMD6 sent through sd.debugCMD6Raw() [SD_INCLUDE_INSTRUMENT], which sends any CMD6
+'' argument, reads the 64-byte status block and touches neither the driver's high-speed flag nor the
+'' clock. The question is the card's own: after a switch to High-Speed and a switch back, does it
+'' answer in the default access mode?
+''
+'' THE QUERY. Mode 0, every group $F ($00FFFFFF): it switches nothing, and for a group asked $F a card
+'' reports the function it is in. Function group 1 is byte 16 bits [3:0] of the block (0 default speed,
+'' 1 High-Speed, $F no function); byte 17 is the status block's structure version.
+''
+'' THE STEPS, in order. Every step sends its command or does its work, then asks the query and
+'' CMD13 (sd.testCMD13()) and prints ONE line (S9 asks the query first and reads the sector after it).
+''   S0   control: no command, only the query
+''   S1   switch to High-Speed: debugCMD6Raw($80FFFFF1). Its own byte 16 and first 32 bytes are printed
+''   S1b  the query again, so the transcript shows whether the switch TO High-Speed took effect
+''   S2   sector 0 read with readSectorRaw(). A raw read is always made at the card: the driver forces a
+''        fresh read for every raw call and keeps no copy a second call could be served from
+''   S3   switch back as the driver does: debugCMD6Raw($80FFFFF0). Its byte 16 and first 32 bytes are printed
+''   S4   waitms(100), then the query
+''   S5   sector 1 read with readSectorRaw() (a different sector from S2)
+''   S6   the switch back again: debugCMD6Raw($80FFFFF0)
+''   S7   the switch back with every group set to function 0, debugCMD6Raw($80000000): function 0 is the
+''        mandatory default of every group, so it is within the specification. Read S7's answer against
+''        S6's: S6 is the same switch back in the form the driver sends it, and the S7 query is the
+''        first one after the all-groups form
+''   S8   a mode-0 query that names function 0 of group 1, debugCMD6Raw($00FFFFF0). Its byte 16 is printed.
+''        A mode-0 query that names a function reports, for that group, the function the card WOULD
+''        select for the request (Physical Layer Part 1 section 4.3.10.2), not the function it is in:
+''        function 0 here, whatever the card's current mode. It is not a second view of the current
+''        mode, and its answer is not to be read against the S0 or S4 query
+''   S9   the card is re-initialised (sd.stop() and sd.initCardOnly(); a repeat initCardOnly() in raw mode
+''        sends the card nothing), then the query, then sector 0 is read. THE WHOLE SEQUENCE IS WHAT IS
+''        TESTED, not CMD0 alone. stop() sends CMD59(0) when the card's CRC checking is on, waits out the
+''        card's busy with CS low, sends CMD0, clocks 16 bytes with CS high and floats the pins;
+''        initCardOnly() then starts the worker and initCard() runs: the clock flush, the smart-pin set-up
+''        at 400 kHz, CMD12 (unjudged) and CMD0 (up to 5 tries), then CMD8, ACMD41, CMD58 and the
+''        identification and probe commands that follow. A query after S9 that reads function 0 is the
+''        card's answer to that sequence, and is not attributable to a CMD0
+''   S10  the driver's own path: sd.readSwitchResultRaw() with sd.debugSetSwitchControl(TRUE), and what
+''        sd.debugGetLastSwitchConfirm() and sd.debugGetLastSwitchBack() kept of it. Its block is shown
+''        whenever byte 16 left the fill, E_IO_ERROR included: the driver documents that the buffer then
+''        may hold the card's answer
+''
+'' THE BLOCK FILL. blk is filled with $5A before every CMD6 step and before S10, so a block the card
+'' did not send reads as the fill. A step's g1 and ver, and its block line, show the block only when
+'' the status is SUCCESS or byte 16 is no longer $5A; otherwise g1 and ver read "--" and the block line
+'' says "not read".
+''
+'' -D SB_TAIL_CLOCKS  The switches and switch backs of S1, S3, S6 and S7 clock 2 bytes of $FF (16 clocks)
+''        with CS still low after the block and its CRC, before CS rises (debugCMD6Raw's third argument;
+''        the specification gives the function switch 8 clocks after the end bit of the status data).
+''        Every query is sent with none. Without the symbol every CMD6 raises CS straight after the CRC,
+''        as the driver's own do. S8 and S10 never use a tail.
+''
+'' -D SB_NO_READS  NO BUS TRANSACTION BETWEEN THE SWITCH TO HIGH-SPEED AND THE SWITCH BACK, AND NO SECTOR
+''        READS. S2, S5 and S9 read no sector (rd=--); and S1's, S1b's and S2's lines send no query and no
+''        CMD13: they print q=-- qfn=-- qver=-- r2=---- (S1's block line, which is printed from the buffer,
+''        is unaffected). The CMD6 of S1 is followed by nothing on the bus until S3's switch back. S3's own
+''        query and CMD13 and everything after S3 run as in the default build, except that S5 and S9 read no
+''        sector (S9 then runs only its re-init and its query). The default build reads sector 0 in S2 and S9
+''        and sector 1 in S5, and asks every step's query. A line says so: "SB reads: SB_NO_READS -- no bus
+''        transaction between the switch to High-Speed and the switch back; no sector reads (rd=--)".
+''
+'' -D SD_TEST_CLK_200 / _250 / _300 / _340  the system clock (default 320 MHz). The chain's other symbols
+''        (201, 251, 301) are accepted.
+''
+'' LINE FORMATS
+''   >>> SERIAL PSN=$hhhhhhhh  PNM='<5 characters>' <<<
+''   spi_hz=<n> warnings=$hh card_crc=<0|1>
+''     printed after the serial line, from sd.getSPIFrequency() (the SPI clock the whole sequence runs at),
+''     sd.cardWarnings() (the CW_ flags the init found, low byte) and sd.commandCRCChecking() (1 when CMD59(1)
+''     is in force: the card is checking command and write-data CRCs). The driver's CRC validation of
+''     register and sector READS (sd.setCRCValidation(), on by default) has no getter, so it is not reported;
+''     it is on unless this program turned it off, which it never does.
+''   SB reads: <text>  one line after it, which says whether the sector reads are made (see SB_NO_READS)
+''   SB <id> <name>: op=<status> g1=$h ver=<n> tail=<n> q=<status> qfn=$h qver=<n> r2=$hhhh rd=<status>
+''     id is 0, 1, 1b, 2 ... 10. op is the status of the step's own CMD6 (S1, S3, S6, S7, S8), of
+''     initCardOnly() (S9) or of readSwitchResultRaw() (S10), and "--" for a step with none. g1 and ver are
+''     function group 1 (byte 16 bits [3:0]) and byte 17 of that command's own block, "--" when it has none
+''     or could not be read. tail is the bytes of $FF clocked with CS low after it (0 for a step without
+''     a CMD6, "--" when the step's status is one of the refusals E_NOT_MOUNTED, E_ASYNC_BUSY,
+''     E_STACK_OVERFLOW or E_CARD_WEDGED: for a CMD6 step the CMD6 never reached the worker, and for S9
+''     it is the re-init's own status). q is the status of the query asked after the step,
+''     qfn and qver its group 1 and byte 17 ("--" when it could not be read, and q "--" too when no query was
+''     asked, see SB_NO_READS). r2 is testCMD13()'s R1 << 8 | STATUS ($FFFF no answer; "----" when none was
+''     asked, see SB_NO_READS). rd is the
+''     status of the sector read of S2, S5 and S9, "--" for the rest.
+''   SB <id> block: tail=<n> byte16=$hh first32=<32 bytes, hex, space separated>
+''   SB <id> block: tail=<n> not read, status=<s>
+''     after S1, S3, S6, S7, S8 and S10 (S8's is the query's own block): that command's own block, or, when
+''     the block was not read (a status other than SUCCESS with byte 16 still the $5A fill), the second
+''     form with the status.
+''   SB 10 detail: confirm_fn=<n> confirm_status=<n> control_fn=<n> control_status=<n> back_fn=<n> back_status=<n>
+''     debugGetLastSwitchConfirm() and debugGetLastSwitchBack(): -1 the block could not be read, -2 not asked
+''     (back_fn -2: readSwitchResultRaw() sent no switch back).
+''   SB tail: <text>  one line after the banner saying which form ran
+''   SB-RESULT: control=<S0 qfn> after_switch=<S1b qfn> after_back_now=<S3 qfn> after_back=<S4 qfn> after_back2=<S6 qfn> after_alt=<S7 qfn> after_cmd0=<S9 qfn>
+''     after_switch is the query of S1b, after_back_now the query asked straight after S3's switch back,
+''     after_back the one asked 100 ms after it and after_back2 the one after S6's second switch back; each
+''     is "$h", or "--" when that query was not asked or could not be read.
+''   THE FAILURE PATHS. A card that does not initialise prints, after the banner and the SB tail line,
+''       ERROR: initCardOnly failed: <status>
+''     then an SB-RESULT line with every field "--", then END_SESSION. A CID that cannot be read prints
+''       >>> CID could not be read <<<
+''     in place of the serial line, and the sequence goes on. The banner is a rule of equals signs, the
+''     line "  HS switch and switch back (read-only)", the rule again, and "  SYSCLK = <n> MHz".
+''
+'' Build: SD_INCLUDE_ALL (readSectorRaw(), initCardOnly(), readCIDRaw(), testCMD13(), the CMD6 instruments).
+''
+'' =================================================================================================
+
+CON
+
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+    DEBUG_BAUD  = 2_000_000
+
+    ' P2 Edge onboard SD slot
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+
+    ' The CMD6 arguments.
+    ARG_QUERY       = $00FFFFFF                 ' mode 0, every group $F: switches nothing
+    ARG_TO_HS       = $80FFFFF1                 ' mode 1, group 1 to High-Speed
+    ARG_BACK        = $80FFFFF0                 ' mode 1, group 1 to default: the driver's switch back
+    ARG_ALL_ZERO    = $80000000                 ' mode 1, every group to function 0
+    ARG_QUERY_FN0   = $00FFFFF0                 ' mode 0, group 1 asked about function 0
+
+    ' Bytes of $FF clocked with CS low after a switch's block (SB_TAIL_CLOCKS).
+#ifdef SB_TAIL_CLOCKS
+    SWITCH_TAIL     = 2
+#else
+    SWITCH_TAIL     = 0
+#endif
+
+    NONE            = $7FFF_FFFF                ' "no value": printed as "--"
+    NO_SECTOR       = -1                        ' a step that reads no sector
+
+    ' When a step's own block is shown (blockShown())
+    BLOCK_NONE        = 0
+    BLOCK_IF_OK       = 1                       ' shown when the status is 0 or the buffer no longer holds the fill
+    BLOCK_FILL        = $5A                     ' the buffer is filled with this before every CMD6, so a block the card did not send reads as the fill
+
+    BLOCK_BYTES     = 64
+    DUMP_BYTES      = 32
+    SECTOR_SIZE     = 512
+    READ_SECTOR_A   = 0                         ' S2, S9
+    READ_SECTOR_B   = 1                         ' S5
+
+    ' Text slots
+    NUM_TEXT_LEN    = 12
+    DUMP_TEXT_LEN   = DUMP_BYTES * 3 + 1
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd : "micro_sd_fat32_fs"
+
+DAT
+    hexDigits   BYTE    "0123456789ABCDEF"
+    quietR2     BYTE    "----", 0
+
+VAR
+    BYTE    blk[BLOCK_BYTES]                    ' the step's own CMD6 block
+    BYTE    qblk[BLOCK_BYTES]                   ' the query's block
+    BYTE    rx_buf[SECTOR_SIZE]
+    BYTE    cid_buf[16]
+    BYTE    cidPnm[8]                           ' NUL-terminated PNM
+    BYTE    opText[NUM_TEXT_LEN]
+    BYTE    g1Text[NUM_TEXT_LEN]
+    BYTE    verText[NUM_TEXT_LEN]
+    BYTE    qfnText[NUM_TEXT_LEN]
+    BYTE    qverText[NUM_TEXT_LEN]
+    BYTE    rdText[NUM_TEXT_LEN]
+    BYTE    qText[NUM_TEXT_LEN]
+    BYTE    tailText[NUM_TEXT_LEN]
+    BYTE    r2Text[NUM_TEXT_LEN]
+    LONG    bBusQuiet                           ' SB_NO_READS: between S1 and S3 no query and no CMD13 is sent
+    BYTE    dumpText[DUMP_TEXT_LEN]
+    LONG    lastQfn                             ' the last step's query: group 1, NONE when unread
+    LONG    qfnControl                          ' S0
+    LONG    qfnSwitch                           ' S1b
+    LONG    qfnBackNow                          ' S3's own query
+    LONG    qfnBack2                            ' S6's own query
+    LONG    qfnBack                             ' S4
+    LONG    qfnAlt                              ' S7
+    LONG    qfnCmd0                             ' S9
+
+
+PUB go() | status, psn, idx, fn, st, cfn, cst, bfn, bst
+
+    debug(" ")
+    debug("============================================================")
+    debug("  HS switch and switch back (read-only)")
+    debug("============================================================")
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz")
+#ifdef SB_TAIL_CLOCKS
+    debug("SB tail: SB_TAIL_CLOCKS -- S1, S3, S6 and S7 clock 2 bytes of $FF (16 clocks) with CS low after the block; queries clock none")
+#else
+    debug("SB tail: none -- every CMD6 raises CS straight after the block's CRC, as the driver's own do")
+#endif
+
+    qfnControl := NONE                          ' every query is unread until it is asked
+    qfnSwitch := NONE
+    qfnBackNow := NONE
+    qfnBack := NONE
+    qfnBack2 := NONE
+    qfnAlt := NONE
+    qfnCmd0 := NONE
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("ERROR: initCardOnly failed: ", sdec_(status))
+        resultLine()                            ' every field "--"
+        finish()
+        return
+
+    if sd.readCIDRaw(@cid_buf) == 0
+        psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
+        repeat idx from 0 to 4
+            cidPnm[idx] := cid_buf[3 + idx]
+        cidPnm[5] := 0
+        debug("  >>> SERIAL PSN=", uhex_long_(psn), "  PNM='", zstr_(@cidPnm), "' <<<")
+    else
+        debug("  >>> CID could not be read <<<")
+    debug("  spi_hz=", udec_(sd.getSPIFrequency()), " warnings=", uhex_byte_(sd.cardWarnings() & $FF), " card_crc=", udec_(sd.commandCRCChecking() ? 1 : 0))
+#ifdef SB_NO_READS
+    debug("SB reads: SB_NO_READS -- no bus transaction between the switch to High-Speed and the switch back; no sector reads (rd=--)")
+#else
+    debug("SB reads: S2 and S9 read sector 0, S5 reads sector 1")
+#endif
+
+    ' S0: the control, the query alone
+    stepLine(@"0", @"control", NONE, BLOCK_NONE, 0, NO_SECTOR, FALSE)
+    qfnControl := lastQfn
+
+    ' S1: the switch to High-Speed, then the query again (S1b). With SB_NO_READS nothing at all goes on
+    ' the bus between this switch and S3's switch back: no query, no CMD13, no read
+    bBusQuiet := FALSE
+#ifdef SB_NO_READS
+    bBusQuiet := TRUE
+#endif
+    status := cmd6(ARG_TO_HS, SWITCH_TAIL)
+    stepLine(@"1", @"to_high_speed", status, BLOCK_IF_OK, SWITCH_TAIL, NO_SECTOR, FALSE)
+    blockLine(@"1", status, SWITCH_TAIL, BLOCK_IF_OK)
+    stepLine(@"1b", @"query_after_switch", NONE, BLOCK_NONE, 0, NO_SECTOR, FALSE)
+    qfnSwitch := lastQfn
+
+    ' S2: sector 0, read at the card, then the query
+    stepLine(@"2", @"read_sector_0", NONE, BLOCK_NONE, 0, READ_SECTOR_A, FALSE)
+
+    ' S3: the switch back as the driver sends it
+    status := cmd6(ARG_BACK, SWITCH_TAIL)
+    bBusQuiet := FALSE                                                          ' the switch back is sent: S3's own query and everything after it run as in the default build
+    stepLine(@"3", @"switch_back", status, BLOCK_IF_OK, SWITCH_TAIL, NO_SECTOR, FALSE)
+    qfnBackNow := lastQfn
+    blockLine(@"3", status, SWITCH_TAIL, BLOCK_IF_OK)
+
+    ' S4: the query after 100 ms
+    waitms(100)
+    stepLine(@"4", @"query_after_100ms", NONE, BLOCK_NONE, 0, NO_SECTOR, FALSE)
+    qfnBack := lastQfn
+
+    ' S5: a different sector
+    stepLine(@"5", @"read_sector_1", NONE, BLOCK_NONE, 0, READ_SECTOR_B, FALSE)
+
+    ' S6: the switch back again
+    status := cmd6(ARG_BACK, SWITCH_TAIL)
+    stepLine(@"6", @"switch_back_again", status, BLOCK_IF_OK, SWITCH_TAIL, NO_SECTOR, FALSE)
+    qfnBack2 := lastQfn
+    blockLine(@"6", status, SWITCH_TAIL, BLOCK_IF_OK)
+
+    ' S7: every group to function 0
+    status := cmd6(ARG_ALL_ZERO, SWITCH_TAIL)
+    stepLine(@"7", @"switch_all_groups_to_fn0", status, BLOCK_IF_OK, SWITCH_TAIL, NO_SECTOR, FALSE)
+    qfnAlt := lastQfn
+    blockLine(@"7", status, SWITCH_TAIL, BLOCK_IF_OK)
+
+    ' S8: a query that asks about function 0
+    status := cmd6(ARG_QUERY_FN0, 0)
+    stepLine(@"8", @"query_fn0", status, BLOCK_IF_OK, 0, NO_SECTOR, FALSE)
+    blockLine(@"8", status, 0, BLOCK_IF_OK)
+
+    ' S9: CMD0, then the query, then the read
+    sd.stop()                                   ' a repeat initCardOnly() in raw mode sends the card nothing
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    stepLine(@"9", @"after_cmd0", status, BLOCK_NONE, 0, READ_SECTOR_A, TRUE)
+    qfnCmd0 := lastQfn
+
+    ' S10: the driver's own path. Its block is shown whenever byte 16 left the fill, E_IO_ERROR
+    ' included: the driver leaves the card's answer in it when a switch back could not be confirmed
+    sd.debugSetSwitchControl(TRUE)
+    bytefill(@blk, BLOCK_FILL, BLOCK_BYTES)
+    status := sd.readSwitchResultRaw(@blk)
+    sd.debugSetSwitchControl(FALSE)
+    stepLine(@"10", @"driver_path", status, BLOCK_IF_OK, 0, NO_SECTOR, FALSE)
+    blockLine(@"10", status, 0, BLOCK_IF_OK)
+    fn, st, cfn, cst := sd.debugGetLastSwitchConfirm()
+    bfn, bst := sd.debugGetLastSwitchBack()
+    debug("SB 10 detail: confirm_fn=", sdec_(fn), " confirm_status=", sdec_(st), " control_fn=", sdec_(cfn), ...
+          " control_status=", sdec_(cst), " back_fn=", sdec_(bfn), " back_status=", sdec_(bst))
+
+    resultLine()
+    finish()
+
+
+PRI resultLine()
+' The closing SB-RESULT line: each step's query, "--" for one that was not asked or could not be read
+' (all of them when the card did not initialise).
+
+    fmtHex(@opText, qfnControl, 1)
+    fmtHex(@g1Text, qfnSwitch, 1)
+    fmtHex(@verText, qfnBackNow, 1)
+    fmtHex(@qfnText, qfnBack, 1)
+    fmtHex(@qverText, qfnBack2, 1)
+    fmtHex(@rdText, qfnAlt, 1)
+    fmtHex(@dumpText, qfnCmd0, 1)
+    debug("SB-RESULT: control=", zstr_(@opText), " after_switch=", zstr_(@g1Text), " after_back_now=", zstr_(@verText), ...
+          " after_back=", zstr_(@qfnText), " after_back2=", zstr_(@qverText), " after_alt=", zstr_(@rdText), ...
+          " after_cmd0=", zstr_(@dumpText))
+
+
+PRI finish()
+' End the session as every diagnostic's does.
+
+    debug(" ")
+    sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+
+
+PRI readSector(sector) : status
+' One raw read, always at the card. The buffer is filled with a sentinel first so a failed read
+' leaves nothing stale.
+'
+' @param sector - The sector to read
+' @returns status - readSectorRaw()'s status
+
+    bytefill(@rx_buf, $5A, SECTOR_SIZE)
+    status := sd.readSectorRaw(sector, @rx_buf)
+
+
+PRI stepLine(pId, pName, opStatus, blockRule, tail, rdSector, bReadAfterQuery) | qStatus, r2, rdStatus
+' Ask the query and CMD13 after a step and print the step's line. A step with a sector read does it
+' before the query (S2, S5) or after it (S9, bReadAfterQuery), and the CMD13 is last.
+'
+' @param pId - The step's id text
+' @param pName - The step's name text
+' @param opStatus - The step's own command status, NONE when it has none
+' @param blockRule - When the command's block in blk is shown: BLOCK_NONE or BLOCK_IF_OK
+' @param tail - The bytes of $FF the step clocked with CS low after its block
+' @param rdSector - The sector the step reads, NO_SECTOR when it reads none
+' @param bReadAfterQuery - TRUE to read after the query, FALSE before it
+' @local qStatus - The query's status
+' @local r2 - The CMD13 answer
+' @local rdStatus - The read's status, NONE when none was made
+
+#ifdef SB_NO_READS
+    rdSector := NO_SECTOR                       ' no sector read in this build: rd stays "--"
+#endif
+    rdStatus := NONE
+    fmtNum(@opText, opStatus)
+    if blockShown(opStatus, blockRule)
+        fmtHex(@g1Text, blk[16] & $F, 1)
+        fmtNum(@verText, blk[17])
+    else
+        fmtNum(@g1Text, NONE)
+        fmtNum(@verText, NONE)
+    if rdSector <> NO_SECTOR AND NOT bReadAfterQuery
+        rdStatus := readSector(rdSector)
+
+    ' tail is "--" when the CMD6 never reached the worker (no worker, an async operation in flight, a stack
+    ' fault or a wedged card refused it before anything was sent)
+    if opStatus == sd.E_NOT_MOUNTED or opStatus == sd.E_ASYNC_BUSY or opStatus == sd.E_STACK_OVERFLOW or opStatus == sd.E_CARD_WEDGED
+        fmtNum(@tailText, NONE)
+    else
+        fmtNum(@tailText, tail)
+
+    lastQfn := NONE
+    if bBusQuiet
+        ' SB_NO_READS between the switch to High-Speed and the switch back: no query and no CMD13
+        fmtNum(@qText, NONE)
+        fmtNum(@qfnText, NONE)
+        fmtNum(@qverText, NONE)
+        bytemove(@r2Text, @quietR2, 5)
+    else
+        bytefill(@qblk, BLOCK_FILL, BLOCK_BYTES)
+        qStatus := sd.debugCMD6Raw(ARG_QUERY, @qblk, 0)
+        fmtNum(@qText, qStatus)
+        if qStatus == 0
+            lastQfn := qblk[16] & $F
+            fmtHex(@qfnText, lastQfn, 1)
+            fmtNum(@qverText, qblk[17])
+        else
+            fmtNum(@qfnText, NONE)
+            fmtNum(@qverText, NONE)
+    if rdSector <> NO_SECTOR AND bReadAfterQuery
+        rdStatus := readSector(rdSector)
+    fmtNum(@rdText, rdStatus)
+    ifnot bBusQuiet
+        r2 := sd.testCMD13()
+        fmtHex(@r2Text, r2, 4)
+
+    debug("SB ", zstr_(pId), " ", zstr_(pName), ": op=", zstr_(@opText), " g1=", zstr_(@g1Text), " ver=", zstr_(@verText), ...
+          " tail=", zstr_(@tailText), " q=", zstr_(@qText), " qfn=", zstr_(@qfnText), " qver=", zstr_(@qverText), ...
+          " r2=", zstr_(@r2Text), " rd=", zstr_(@rdText))
+
+
+PRI blockShown(opStatus, blockRule) : bShown
+' Whether the command's block in blk is printed: never for BLOCK_NONE; otherwise when the command
+' succeeded, or when byte 16 is no longer the fill the buffer was given before the command (the
+' card's answer reached it: readSwitchResultRaw() leaves the answer in the buffer when its switch
+' back could not be confirmed, E_IO_ERROR). A block whose status failed and whose byte 16 is still the
+' fill was not read.
+'
+' @param opStatus - The command's status
+' @param blockRule - BLOCK_NONE or BLOCK_IF_OK
+' @returns bShown - TRUE when the block is shown
+
+    bShown := blockRule <> BLOCK_NONE AND (opStatus == 0 OR blk[16] <> BLOCK_FILL)
+
+
+PRI cmd6(arg, tail) : status
+' One CMD6 into blk, which is filled first so a block the card did not send reads as the fill.
+'
+' @param arg - The CMD6 argument
+' @param tail - Bytes of $FF clocked with CS low after the block
+' @returns status - sd.debugCMD6Raw()'s status
+
+    bytefill(@blk, BLOCK_FILL, BLOCK_BYTES)
+    status := sd.debugCMD6Raw(arg, @blk, tail)
+
+
+PRI blockLine(pId, opStatus, tail, blockRule)
+' The command's own block: its byte 16 and its first 32 bytes.
+'
+' @param pId - The step's id text
+' @param opStatus - The command's status; nothing is printed of a block that was not read
+' @param tail - The tail the command used
+' @param blockRule - BLOCK_IF_OK (see blockShown())
+
+    ifnot blockShown(opStatus, blockRule)
+        debug("SB ", zstr_(pId), " block: tail=", udec_(tail), " not read, status=", sdec_(opStatus))
+        return
+    fmtBytes(@dumpText, @blk, DUMP_BYTES)
+    debug("SB ", zstr_(pId), " block: tail=", udec_(tail), " byte16=", uhex_byte_(blk[16]), " first32=", zstr_(@dumpText))
+
+
+PRI fmtNum(p_dst, value) | nDigits, idx, rest
+' Signed decimal text, or "--" for NONE.
+'
+' @param p_dst - Where the text goes (NUM_TEXT_LEN bytes)
+' @param value - The number
+' @local nDigits - Decimal digits in the value
+' @local idx - Position while the digits are written
+' @local rest - The number being counted
+
+    if value == NONE
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+        return
+    if value < 0
+        BYTE[p_dst++] := "-"
+        value := -value
+    nDigits := 1
+    rest := value
+    repeat while rest >= 10
+        rest /= 10
+        nDigits++
+    BYTE[p_dst][nDigits] := 0
+    repeat idx from nDigits - 1 to 0
+        BYTE[p_dst][idx] := "0" + value // 10
+        value /= 10
+
+
+PRI fmtHex(p_dst, value, nDigits) | idx
+' "$" and nDigits hex digits, or "--" for NONE or a negative value.
+'
+' @param p_dst - Where the text goes (NUM_TEXT_LEN bytes)
+' @param value - The number
+' @param nDigits - Hex digits to print
+' @local idx - Digit position
+
+    if value == NONE OR value < 0
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+        return
+    BYTE[p_dst][0] := "$"
+    repeat idx from 0 to nDigits - 1
+        BYTE[p_dst][1 + idx] := BYTE[@hexDigits][(value >> (4 * (nDigits - 1 - idx))) & $F]
+    BYTE[p_dst][1 + nDigits] := 0
+
+
+PRI fmtBytes(p_dst, p_src, count) | idx
+' Hex text of count bytes, two digits each, a space between.
+'
+' @param p_dst - Where the text goes (3 * count bytes)
+' @param p_src - The bytes
+' @param count - How many
+' @local idx - Byte position
+
+    repeat idx from 0 to count - 1
+        BYTE[p_dst][idx * 3] := BYTE[@hexDigits][(BYTE[p_src][idx] >> 4) & $F]
+        BYTE[p_dst][idx * 3 + 1] := BYTE[@hexDigits][BYTE[p_src][idx] & $F]
+        BYTE[p_dst][idx * 3 + 2] := " "
+    BYTE[p_dst][count * 3 - 1] := 0

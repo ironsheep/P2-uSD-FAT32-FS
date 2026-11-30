@@ -34,7 +34,8 @@
 ''               offset and delay; a late-launching card cannot enter high speed at the shipped
 ''               offset. The pad walk on this arm is pads 2..9, two full periods at hp=4.
 ''
-''   -D RECOVERY . Valid only with -D TX_HS (any other build stops at compile time). It enters high
+''   -D RECOVERY . Valid with -D TX_HS, or without it when a REC_FORCED_ knob below is given (any
+''               other build stops at compile time). With TX_HS it enters high
 ''               speed exactly as the TX_HS arm does, at the same model read offset, passes the same
 ''               card checks (the never-format gate and the study-card allowlist), and then runs ONE
 ''               sequence in place of the pad walk, on scratch sector A and B only. It asks what a
@@ -50,13 +51,104 @@
 ''                 step 3  one more write at the shipped pad, rule on: pattern A to sector A with a
 ''                         fresh seed, read back
 ''                 step 4  read sector B
-''                 step 5  the baseline, now last: pattern A to sector A with another fresh seed at
-''                         the shipped pad, rule on, read back, so the transcript ends on a write the
-''                         card took cleanly
-''               After each of steps 2 to 5 the card's status is read with CMD13 (sd.testCMD13()) and
-''               printed on its own line:
+''                 step 5  the baseline, last of the writes: pattern A to sector A with another fresh seed
+''                         at the shipped pad, rule on, read back. Whether the card took it is the step's
+''                         own line, not an assumption of the sequence: the last write of the transcript
+''                         may be rejected or fail its read-back like any other
+''                 step 6  sd.debugRawCommand(12, 0): a CMD12 sent unjudged (the byte before its frame is
+''                         clocked and not looked at, as init's CMD12 ahead of its first CMD0 is), then the
+''                         stuff byte and the reply wait of the driver's own stop (the probe of a card that
+''                         has stopped answering, with no CMD0); then the card's status, then sector B read.
+''                         It reads where the sequence ran: on a TX_HS build inside high speed, at the model
+''                         read offset with the floor rule still lifted (the shipped offset cannot read a
+''                         group B card there). A notice says so. With TX_HS:
+''                           "  RECOVERY: step 6 reads at <group name>, delay <n> sysclks; step 7
+''                            re-initialises and reads at the shipped read settings"
+''                         (printed as one line; the group name is the one the HS ARM line prints and the
+''                         delay is isp_hs_study's model delay for it at this clock). Without TX_HS:
+''                           "  RECOVERY: step 6 reads at the shipped read settings (default speed); step 7
+''                            re-initialises and reads at the shipped read settings"
+''                         The shipped read offset and the floor rule (sd.debugSetAlignFloorRuleEnabled(TRUE),
+''                         sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)) go back after step 7's stop(), see
+''                         step 7. Step 6 prints
+''                           * recovery step 6: CMD12 r1=$hh answered=<0|1> pre=$<14 hex digits> cap=$<32 hex digits> stuff=$hh r1_in_stuff=<0|1> error=<sd.ERROR()>
+''                         r1 is the reply byte ($FF when none), answered is 1 when a reply arrived, pre is the 7
+''                         bytes the card gave while the frame and stuff byte went out (sd.getLastCMD12PreCapture():
+''                         the command byte, the four argument bytes, the CRC byte, the stuff byte) and cap the 16
+''                         bytes after them (sd.getLastCMD12Capture(): the $FF bytes before the reply, the reply,
+''                         then what followed), each as one run of hex. stuff is the last byte of pre, the one the
+''                         driver's stop clocks and discards; r1_in_stuff is 1 when it has bit 7 clear, which is
+''                         a card that answered in the first byte after the frame, before the driver looked.
+''                         error is sd.ERROR() straight after the call: 0 when the command reached the card
+''                         (a card that gave no reply is r1=$FF answered=0 with error=0), otherwise the driver's
+''                         refusal. When r1 is -1 with an error other than 0 the command never reached the card
+''                         and the driver's captures are an earlier stop's, so pre, cap, stuff and r1_in_stuff
+''                         print "--"
+''                 step 7  the card is re-initialised: sd.stop() and sd.initCardOnly() (a repeat
+''                         initCardOnly() in raw mode sends the card nothing, so the session is ended
+''                         first). THE WHOLE SEQUENCE IS WHAT IS TESTED, not CMD0 alone. stop() sends CMD59(0)
+''                         when the card's CRC checking is on, waits out the card's busy with CS low, sends
+''                         CMD0, clocks 16 bytes with CS high and floats the pins; initCardOnly() then starts
+''                         the worker and initCard() runs: the clock flush, the smart-pin set-up at 400 kHz,
+''                         CMD12 (unjudged) and CMD0 (up to 5 tries), then CMD8, ACMD41, CMD58 and the
+''                         identification and probe commands that follow. A card that answers after step 7
+''                         has been put through all of that; the transcript cannot attribute it to a CMD0.
+''                         Then sector B read, the card's status and the detail line, in that order, so the
+''                         detail's cmd13 is step 7's own status read. stop() runs at the clock and the read
+''                         settings in force (with TX_HS: high speed, the model read offset, floor rule lifted);
+''                         the shipped read offset and floor rule go back after stop() and before
+''                         initCardOnly(), so the re-init and the read run at DEFAULT SPEED and the shipped read
+''                         settings. One line says so, by build. With TX_HS:
+''                           "  RECOVERY: step 7 ends the session with stop() at the clock in force (high speed,
+''                            the model read settings), then re-initialises the card; the re-init and the read
+''                            run at DEFAULT SPEED and the shipped read settings"
+''                         and without it:
+''                           "  RECOVERY: step 7 ends the session with stop() at the clock in force (default
+''                            speed), then re-initialises the card; the re-init and the read run at DEFAULT
+''                            SPEED and the shipped read settings"
+''                         (each printed as one line)
+''                         then
+''                           * recovery step 7: re-init status=<s> error=<e>
+''                         When the re-init failed (status below 0) its read, card status and detail are
+''                         not made, and one line says so instead of printing stale values:
+''                           "* recovery step 7: read, card status and detail skipped: the re-init failed"
+''                 Steps 6 and 7 write nothing and run in every build. When a write step was refused above
+''                 the SCK ceiling (a SWEEP STOP line) they are skipped, and one line says so:
+''                   "  RECOVERY: steps 6 and 7 skipped: the sequence stopped at a SWEEP STOP"
+''               After each of steps 2 to 7 the card's status is read with CMD13 (sd.testCMD13()) and
+''               printed on its own line, and after it, on a line of its own, the eight bytes of
+''               that CMD13's reply stream (sd.getLastCMD13Capture(): the NCR gap of $FF bytes, the R1,
+''               the STATUS byte, then what followed) and the count of bytes through R1:
 ''                 * recovery step <n>: card status R1=$hh STATUS=$hh R2=$hhhh error=<sd.ERROR()>
-''               The R2 word is R1 << 8 | STATUS, as the driver documents it; $FFFF is no answer.
+''                 * recovery step <n>: cmd13 bytes $hh $hh $hh $hh $hh $hh $hh $hh through_r1=<count|none>
+''               The R2 word is R1 << 8 | STATUS, as the driver documents it; $FFFF is no answer. The eight
+''               bytes are printed in every case, an answer or not. through_r1 counts the printed bytes up to
+''               and including the first with bit 7 clear (the R1), and is "none" when the eight hold none
+''               and always when the R2 is $FFFF.
+''               After every write step's line (step 1's two included) and after the read in steps 4, 6
+''               and 7, one detail line says what the driver last saw of the command bus:
+''                 * recovery step <n><suffix> detail: op=<last cmd() op> r1=$hh r1_ms=<ms> polls=<n>
+''                   presel=$hh token=<$hh|--> cmd13=<$hhhh|none>
+''                 * recovery step <n><suffix> detail: no command sent
+''               (the first printed as one line; the second after a write the driver reports as outcome
+''               code 0, where no CMD24 went out and there is nothing to report). op, r1, r1_ms and polls are
+''               sd.getCmdLastR1() and sd.getCmdR1Diag() for the last command sent through cmd() (the write's
+''               CMD24, or the read-back's CMD17 when one followed): r1 $FF is no R1 (a real R1 has bit 7
+''               clear), r1_ms is -1 when none arrived in 1 s. presel is the byte clocked with CS low before
+''               that command's frame (sd.getCmdPreselectByte(); $00 is a busy card, $FF idle). token is the
+''               start token of this step's read (sd.debugGetReadSectorDiag(); $FE a good one, $FF a card that
+''               stayed silent, a data error token as sent). It is "--" unless the step made a read, its last
+''               command was the CMD17 and the card's R1 was one the driver goes on from (none of bits 2, 3, 5
+''               or 6: the read then reached the token wait, which records the byte it ended on). A read that
+''               failed with E_TIMEOUT and a token of $FE is also "--": the token wait cannot end on $FE with a
+''               timeout, so the streamer burst expired after the token and the driver's record is left over.
+''               The driver (SD_INCLUDE_INSTRUMENT builds) clears its token record to -1 at the start of every
+''               read, so a read that never reached the token wait leaves -1, shown as "--"; that also
+''               settles a streamer expiry that would otherwise sit over an earlier read's $FF.
+''               cmd13 is sd.getLastCMD13(), R1 << 8 | STATUS of the last CMD13 of any kind, and is "none" when its
+''               R1 half is $FF (no answer: the STATUS half is then left over). Step 4, 6 and 7's reads print
+''                 * recovery step <n>: read of sector <n> status=<s> error=<e>
+''               before the detail line.
 ''               Step 1 prints two write lines, "<n>A" for pattern A and "<n>B" for pattern B.
 ''               When both were accepted (outcome code 7) with no re-send, one line says
 ''                 "  RECOVERY: INCONCLUSIVE on this card -- pad 2 was not rejected (both writes were
@@ -80,9 +172,101 @@
 ''               pad walk could not show is what the card does after a failed health check: whether
 ''               step 3's write at the shipped pad lands, whether step 4's read of the other sector
 ''               still answers, and whether step 5's baseline lands. A failed step 2 prints the line
-''                 "  RECOVERY: after pad 2 the safe pad <n> did not store a known block and read it
+''                 "  RECOVERY: after <lead> the safe pad <n> did not store a known block and read it
 ''                  back -- steps 3, 4 and 5 still run"
-''               (printed as one line) and steps 3, 4 and 5 run.
+''               (printed as one line) and steps 3, 4 and 5 run. The lead names what step 1 was in this
+''               build: "pad 2" in the plain build (the line it always printed), "no rejected write" with
+''               REC_NO_REJECT, and "<n> forced CRC error(s) at the shipped pad" with REC_FORCED_<n>.
+''               Step 2's seed (the byte pattern it writes) is HEALTH_SEED in the plain build. A build that
+''               names a knob writes its own, HEALTH_SEED + 10 + a build index (0..127: step 1's variant,
+''               REC_NO_REJECT 1, REC_FORCED_1 2 or REC_FORCED_3 3; plus REC_CMD13_AFTER_REJECT 4,
+''               REC_RESEND_CMD13 8, REC_STOP_AFTER_TIMEOUT 16, REC_RESEND_GAP 32 and TX_HS 64, so a build
+''               with and without TX_HS differ), within 110..236, so no earlier run on the same card, of any
+''               build, can have left that block in sector A. One limit stays: a REC_FORCED_<n> step 1
+''               writes seed 2 at the shipped pad, the bytes plain RC's step 1A writes at pad 2, so on a card
+''               that a plain RC run left holding them, step 1's own read-back cannot show a write that was
+''               acknowledged and not stored (steps 2, 3 and 5 can). A line after the knob lines says which:
+''                 "  RECOVERY: step 2 seed=<n>"
+''               Every knob below needs -D RECOVERY (any other build stops at compile time). Each one that
+''               is given prints a line after the RECOVERY ARM line, in the format shown, and no step
+''               or line above changes its format:
+''                 -D REC_NO_REJECT  step 1 is skipped: the control, the shipped pad on a freshly
+''                         entered card with no rejection before it. Not with REC_FORCED_ or
+''                         REC_CMD13_AFTER_REJECT. The sequence then starts at step 2, and the
+''                         inconclusive check is not made. Prints
+''                           "  RECOVERY: REC_NO_REJECT -- step 1 is skipped: step 2 is the shipped pad
+''                            on a freshly entered card, with no rejection before it"
+''                 -D REC_FORCED_1  step 1 is replaced by ONE write of pattern A to sector A at the shipped
+''                 -D REC_FORCED_3  pad, rule on, with sd.setTestForceWriteError(1) or (3) armed just before
+''                         it: one rejection and the re-send lands (1), or every attempt rejected, as pad 2
+''                         does on a card that rejects it (3). The two are mutually exclusive and exclusive
+''                         with REC_NO_REJECT. The build then needs the driver's SD_INCLUDE_TEST_HOOKS
+''                         tier, which the file exports only when one of them is given. It may run WITH
+''                         TX_HS (inside verified high speed) or WITHOUT it. Without TX_HS the sequence runs
+''                         at the default-speed arm (attemptHighSpeed is not called) and the RECOVERY ARM
+''                         line reads "  RECOVERY ARM: default speed (attemptHighSpeed is not called), one
+''                         CRC-rejection sequence in place of the pad walk -- see the header for the
+''                         steps"; with TX_HS it reads "  RECOVERY ARM: one CRC-rejection sequence in place
+''                         of the pad walk -- see the header for the steps". Either way it prints the
+''                         knob line below. Step 1 prints one write
+''                         line, "1A", at the shipped pad; the INCONCLUSIVE line reads "  RECOVERY:
+''                         INCONCLUSIVE on this card -- the forced CRC error was not rejected (the write was
+''                         accepted with no re-send), so what follows does not reproduce a rejected write".
+''                         The injection is disarmed after step 1. Prints
+''                           "  RECOVERY: REC_FORCED_<n> -- step 1 is one write at the shipped pad, rule on,
+''                            with <n> forced CRC error(s)"
+''                 -D REC_CMD13_AFTER_REJECT  a card-status line (printCardStatus()) follows step 1, before
+''                         step 2, in the format of every other: "* recovery step 1: card status ..." and its
+''                         cmd13 bytes line. Not with REC_NO_REJECT. Prints
+''                           "  RECOVERY: REC_CMD13_AFTER_REJECT -- a card status is read after step 1"
+''                 -D REC_RESEND_CMD13  sd.debugSetCmd13BeforeResend(TRUE) for the whole sequence: a write
+''                         the card answers with the CRC-error token asks ONE CMD13 immediately before it
+''                         sends the block again, and only when that re-send will follow (the card's busy
+''                         ended and attempts remain). A rejection that is not re-sent asks nothing. After
+''                         each write step a line reports the driver's record, and the driver is put back
+''                         to off before the run ends:
+''                           * recovery step <n><suffix> resend-cmd13: r2=$hhhh count=<total asked> us=<n>
+''                           * recovery step <n><suffix> resend-cmd13: none this step
+''                         r2 is the last answer ($FFFF none, $0000 before the first), count the CMD13s asked
+''                         since the program started, us the microseconds the last insert took, measured with
+''                         GETCT() around the whole CMD13 transaction (sd.debugGetResendInsertTicks()). The
+''                         second form is printed when the count did not change in this step (no re-send
+''                         followed a rejection in it), so the first form's r2 and us are always this step's
+''                         own. Prints
+''                           "  RECOVERY: REC_RESEND_CMD13 -- a CMD13 is asked before each re-send of a
+''                            CRC-rejected write"
+''                 -D REC_RESEND_GAP  the control for REC_RESEND_CMD13, exclusive with it: sd.debugSetGapBeforeResend(16)
+''                         for the whole sequence. At exactly the moment and under exactly the condition of the
+''                         resend CMD13 (after the busy wait, CS high, immediately before a re-send that will
+''                         follow) the driver clocks 16 bytes of $FF and sends NO command, in the chip-select
+''                         pattern of the CMD13 transaction: 2 bytes with CS high, then CS low for 14, then CS
+''                         high as that transaction ends (the all-ones MOSI carries no start bit, so the card
+''                         sees no command). 16 is the byte count a sendCmd13Transaction() puts on the bus,
+''                         counted from the code: 2 bytes clocked with CS high before the frame, 6 for the frame
+''                         (the command byte, the four argument bytes, the CRC byte), and 8 for the reply (the NCR
+''                         gap and the R1 byte by byte, then the rest of the 8-byte capture in one go: 8 in all
+''                         while R1 arrives inside them, 9 when R1 is the eighth byte). 16 is the typical
+''                         transaction. What still differs from the CMD13: the Spin2 between that transaction's
+''                         primitive calls, and a CMD13 to a silent card polls for up to its 100 ms timeout where
+''                         the gap is always the same length. After each write step a line reports the driver's
+''                         record (the driver is put back to 0 before the run ends):
+''                           * recovery step <n><suffix> resend-gap: bytes=16 count=<total gaps clocked> us=<n|-->
+''                         count is since the program started, us the microseconds the last insert took (GETCT()
+''                         around it), "--" when no gap was clocked in this step. Prints
+''                           "  RECOVERY: REC_RESEND_GAP -- 16 bytes of $FF are clocked, and no command sent, in
+''                            a CMD13's chip-select pattern (2 with CS high, 14 with CS low), before each
+''                            re-send of a CRC-rejected write"
+''                 -D REC_STOP_AFTER_TIMEOUT  when the read-back of a write step (1A, 1B, 2, 3 or 5) or the
+''                         read of step 4 fails (a status below 0), sd.debugRawCommand(12, 0) is sent
+''                         IMMEDIATELY after that read, before any CMD13 or other command. The step's own lines
+''                         (which send nothing) print first, then, in the format of step 6's line:
+''                           * recovery step <n><suffix>: stop after failed read r1=$hh answered=<0|1> pre=$<14 hex digits> cap=$<32 hex digits> stuff=$hh r1_in_stuff=<0|1> error=<sd.ERROR()>
+''                         (the suffix is the write step's, "1A" or "1B" for step 1, nothing for the others)
+''                         (r1 $FF is no reply; pre, cap, stuff and r1_in_stuff as step 6 defines them), and the sequence goes on as
+''                         normal. A write that failed before its read-back made no read and sends no stop. It
+''                         combines with every other knob. Prints
+''                           "  RECOVERY: REC_STOP_AFTER_TIMEOUT -- after a failed read in step 1, 2, 3, 4 or 5 a
+''                            CMD12 is sent before any other command"
 ''
 ''   -D REPLY_PREEDGE  Valid only with -D TX_HS and not with -D RECOVERY (any other build stops at
 ''               compile time). The pad walk runs with the driver's byte primitives sampling MISO
@@ -178,15 +362,63 @@ CON
 #ifdef TX_HP5
 #error "TX_HP5 is retired: it clocked or drove the card outside the SD specification"
 #endif
+#ifdef REC_FORCED_1
+#define STEP1_FORCED
+#endif
+#ifdef REC_FORCED_3
+#define STEP1_FORCED
+#endif
+#ifdef REC_FORCED_1
+#ifdef REC_FORCED_3
+#error "REC_FORCED_1 and REC_FORCED_3 are mutually exclusive: each replaces step 1 with a write that has its own number of forced CRC errors."
+#endif
+#endif
+#ifdef STEP1_FORCED
+#ifdef REC_NO_REJECT
+#error "REC_FORCED_ and REC_NO_REJECT are mutually exclusive: one replaces step 1 and the other skips it."
+#endif
+#endif
+#ifdef REC_NO_REJECT
+#ifdef REC_CMD13_AFTER_REJECT
+#error "REC_NO_REJECT and REC_CMD13_AFTER_REJECT are mutually exclusive: step 1 is skipped, so there is no rejection for a status read to follow."
+#endif
+#endif
+#ifndef RECOVERY
+#ifdef STEP1_FORCED
+#error "REC_FORCED_ needs -D RECOVERY: it replaces a step of the recovery sequence."
+#endif
+#ifdef REC_NO_REJECT
+#error "REC_NO_REJECT needs -D RECOVERY: it skips a step of the recovery sequence."
+#endif
+#ifdef REC_CMD13_AFTER_REJECT
+#error "REC_CMD13_AFTER_REJECT needs -D RECOVERY: it adds a line to the recovery sequence."
+#endif
+#ifdef REC_RESEND_CMD13
+#error "REC_RESEND_CMD13 needs -D RECOVERY: it arms the driver for the recovery sequence."
+#endif
+#ifdef REC_STOP_AFTER_TIMEOUT
+#error "REC_STOP_AFTER_TIMEOUT needs -D RECOVERY: it adds a command to the recovery sequence."
+#endif
+#ifdef REC_RESEND_GAP
+#error "REC_RESEND_GAP needs -D RECOVERY: it arms the driver for the recovery sequence."
+#endif
+#endif
+#ifdef REC_RESEND_GAP
+#ifdef REC_RESEND_CMD13
+#error "REC_RESEND_GAP and REC_RESEND_CMD13 are mutually exclusive: the gap is the control for the CMD13, and a build runs one or the other."
+#endif
+#endif
 #ifdef RECOVERY
 #ifndef TX_HS
-#error "RECOVERY needs -D TX_HS: the sequence runs inside verified high-speed mode at hp=4, and without TX_HS it would run at the standard clock and measure nothing it names."
+#ifndef STEP1_FORCED
+#error "RECOVERY needs -D TX_HS unless REC_FORCED_1 or REC_FORCED_3 is given: the sequence runs inside verified high-speed mode at hp=4, and without TX_HS it would run at the standard clock and a pad-2 step 1 would measure nothing it names. The forced-error knobs do not depend on the pad."
+#endif
 #endif
 #ifdef TX_WYPIN_EARLY
 #error "RECOVERY and TX_WYPIN_EARLY are mutually exclusive: the sequence returns before the order-B arm, so the symbol would be silently discarded."
 #endif
 #ifdef RULE_ON
-#error "RECOVERY and RULE_ON are mutually exclusive: the sequence sets the pad rule itself, off for step 2 and on for the others, so the symbol would be silently discarded."
+#error "RECOVERY and RULE_ON are mutually exclusive: the sequence sets the pad rule itself (off for step 1 in the plain build, on for every other step, and on throughout in the builds that skip or replace step 1), so the symbol would be silently discarded."
 #endif
 #endif
 #ifdef REPLY_PREEDGE
@@ -235,13 +467,98 @@ CON
     ' The recovery sequence's seeds for its two writes that are not the walk's or the health check's, each
     ' above PAD_MAX so that no pad of the walk writes them. They differ from each other and from
     ' HEALTH_SEED, so a write the card acknowledged but did not store cannot read back as the write
-    ' before it. Step 1 uses the pad number as the seed, as the walk does, and step 2 HEALTH_SEED.
+    ' before it. In the plain build step 1 uses the pad number as the seed, as the walk does (the
+    ' REC_FORCED_ builds write step 1 at the shipped pad with the seed REC_LOSING_PAD, a seed no other
+    ' step uses), and step 2 HEALTH_SEED.
     REC_SEED_1 = HEALTH_SEED + 1                ' step 5, the baseline
     REC_SEED_4 = HEALTH_SEED + 2                ' step 3
+
+    ' Step 2's seed. The plain build keeps HEALTH_SEED, which is what the earlier plain runs wrote and
+    ' keeps their transcripts comparable. A knob build gets its own, HEALTH_SEED + 10 + a build index of
+    ' 0..127 (below: step 1's variant 1 REC_NO_REJECT, 2 REC_FORCED_1 or 3 REC_FORCED_3, those three being
+    ' exclusive; then REC_CMD13_AFTER_REJECT 4, REC_RESEND_CMD13 8, REC_STOP_AFTER_TIMEOUT 16,
+    ' REC_RESEND_GAP 32, and TX_HS 64). Every combination has its own index, so the block step 2 writes can
+    ' never be the block an earlier run of another build left in sector A, and the seeds lie within 110..236:
+    ' above the walk's seeds and different from REC_SEED_1, REC_SEED_4 and HEALTH_SEED, and from each other
+    ' (the byte pattern repeats only every 256 seeds, as 37 is odd).
+#ifdef REC_NO_REJECT
+    KNOB_NR = 1
+#else
+    KNOB_NR = 0
+#endif
+#ifdef REC_FORCED_1
+    KNOB_F1 = 2
+#else
+    KNOB_F1 = 0
+#endif
+#ifdef REC_FORCED_3
+    KNOB_F3 = 3
+#else
+    KNOB_F3 = 0
+#endif
+#ifdef REC_CMD13_AFTER_REJECT
+    KNOB_CA = 4
+#else
+    KNOB_CA = 0
+#endif
+#ifdef REC_RESEND_CMD13
+    KNOB_RC = 8
+#else
+    KNOB_RC = 0
+#endif
+#ifdef REC_STOP_AFTER_TIMEOUT
+    KNOB_ST = 16
+#else
+    KNOB_ST = 0
+#endif
+#ifdef REC_RESEND_GAP
+    KNOB_RG = 32
+#else
+    KNOB_RG = 0
+#endif
+#ifdef TX_HS
+    KNOB_HS = 64
+#else
+    KNOB_HS = 0
+#endif
+    KNOB_MASK = KNOB_NR + KNOB_F1 + KNOB_F3 + KNOB_CA + KNOB_RC + KNOB_ST + KNOB_RG + KNOB_HS
+#ifdef REC_NO_REJECT
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#elseifdef STEP1_FORCED
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#elseifdef REC_CMD13_AFTER_REJECT
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#elseifdef REC_RESEND_CMD13
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#elseifdef REC_STOP_AFTER_TIMEOUT
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#elseifdef REC_RESEND_GAP
+    REC_STEP2_SEED = HEALTH_SEED + 10 + KNOB_MASK
+#else
+    REC_STEP2_SEED = HEALTH_SEED
+#endif
 
     ' The pad of the sequence's second step: the pad predicted to lose on some cards, and the first
     ' pad of the walk.
     REC_LOSING_PAD = 2
+
+#ifdef REC_RESEND_GAP
+    ' The bytes clocked before a re-send by REC_RESEND_GAP: the bytes a sendCmd13Transaction() puts on
+    ' the bus, counted from the code: 2 (the clocks with CS high ahead of the frame, sp_read_ff(0, 2)) +
+    ' 6 (the frame: command byte, the argument as one 32-bit transfer of four bytes, the CRC byte) + 8 (the
+    ' reply: the NCR gap and R1 found byte by byte, then the rest of the 8-byte capture read in one go,
+    ' so the reply is 8 bytes whenever R1 arrives inside them, 9 when R1 is the eighth, since the STATUS
+    ' byte is then clocked on its own). The typical transaction is 16 bytes.
+    GAP_BYTES = 2 + 6 + 8
+#endif
+
+    ' The number of CRC errors the forced step 1 arms (sd.setTestForceWriteError()).
+#ifdef REC_FORCED_1
+    FORCED_ERRORS = 1
+#endif
+#ifdef REC_FORCED_3
+    FORCED_ERRORS = 3
+#endif
 #endif
 
     ' Room for the pad line's token text ("$xx" or "none", and its terminator), busy-time text (a sign,
@@ -255,6 +572,9 @@ CON
     SHIPPED_ALIGN_OFFSET = 5
 
 #pragma exportdef SD_INCLUDE_ALL
+#ifdef STEP1_FORCED
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
 
 OBJ
     sd : "micro_sd_fat32_fs"
@@ -294,6 +614,30 @@ VAR
     BYTE    r1Text[N_PATTERNS * TOK_TEXT_LEN]       ' the step line's R1 text, "$xx" or "--", per pattern
     BYTE    busyText[N_PATTERNS * BUSY_TEXT_LEN]    ' the pad line's busy microseconds as text, or "--", per pattern
     BYTE    toText[N_PATTERNS * TO_TEXT_LEN]        ' the pad line's busy-ceiling flag as text, or "--", per pattern
+#ifdef RECOVERY
+    ' The driver's record of the last sector read, for the detail line (sd.debugGetReadSectorDiag())
+    LONG    dgSector
+    LONG    dgBufType
+    LONG    dgToken                             ' the start token of the last sector read
+    LONG    dgByte0
+    LONG    dgByte1
+    LONG    dgByte2
+    LONG    dgByte3
+    LONG    dgPBuf
+    BYTE    cmd13Cap[8]                         ' the last CMD13's reply stream (sd.getLastCMD13Capture())
+    BYTE    detTokText[6]                       ' the detail line's token: "$hh" or "--"
+    BYTE    detCmd13Text[8]                     ' the detail line's cmd13: "$hhhh" or "none"
+    BYTE    thruText[8]                         ' the cmd13 bytes line's through_r1: a digit or "none"
+    BYTE    bytesText[36]                       ' the cmd13 bytes line's bytes: "$hh $hh ..." or "--"
+    BYTE    stopPre[8]                          ' the CMD12 frame's reply bytes (sd.getLastCMD12PreCapture(): 7)
+    BYTE    stopCap[16]                         ' the CMD12 reply stream (sd.getLastCMD12Capture(): 16)
+    BYTE    stopPreText[16]                     ' stopPre as "$" and 14 hex digits
+    BYTE    stopCapText[36]                     ' stopCap as "$" and 32 hex digits
+    BYTE    stuffText[6]                        ' the stop line's stuff byte: "$hh" or "--"
+    BYTE    inStuffText[4]                      ' the stop line's r1_in_stuff: "0", "1" or "--"
+    LONG    prevResendCount                     ' REC_RESEND_CMD13 or REC_RESEND_GAP: the driver's count of inserts at the last step line
+    BYTE    usText[12]                          ' the resend-gap line's us: decimal or "--"
+#endif
 
 PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx, bMayWrite, psn, group, number
 
@@ -404,12 +748,40 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
 #endif
 
 #ifdef RECOVERY
-    ' ---- RECOVERY ARM, INSIDE VERIFIED HIGH-SPEED MODE ------------------------------------
+    ' ---- RECOVERY ARM -- INSIDE VERIFIED HIGH-SPEED MODE WITH TX_HS, AT DEFAULT SPEED WITHOUT IT ---
     ' The card passed the same gates as the pad walk above (the write gate and the study-card
-    ' allowlist) and entered high speed at the model read offset. One sequence runs here in place
-    ' of the walk, then the shipped settings go back and the session ends as every arm's does.
-    debug("  RECOVERY ARM: one CRC-rejection sequence in place of the pad walk -- see the header for the five steps")
-    runRecovery(prodPad)
+    ' allowlist). With TX_HS it entered high speed at the model read offset; without it (the REC_FORCED_
+    ' builds) no speed change was asked and the sequence runs at the default clock. One sequence runs here
+    ' in place of the walk, then the shipped settings go back and the session ends as every arm's does.
+#ifdef TX_HS
+    say(@"  RECOVERY ARM: one CRC-rejection sequence in place of the pad walk -- see the header for the steps")
+#else
+    say(@"  RECOVERY ARM: default speed (attemptHighSpeed is not called), one CRC-rejection sequence in place of the pad walk -- see the header for the steps")
+#endif
+#ifdef REC_NO_REJECT
+    say(@"  RECOVERY: REC_NO_REJECT -- step 1 is skipped: step 2 is the shipped pad on a freshly entered card, with no rejection before it")
+#endif
+#ifdef STEP1_FORCED
+#ifdef REC_FORCED_1
+    say(@"  RECOVERY: REC_FORCED_1 -- step 1 is one write at the shipped pad, rule on, with 1 forced CRC error(s)")
+#else
+    say(@"  RECOVERY: REC_FORCED_3 -- step 1 is one write at the shipped pad, rule on, with 3 forced CRC error(s)")
+#endif
+#endif
+#ifdef REC_CMD13_AFTER_REJECT
+    say(@"  RECOVERY: REC_CMD13_AFTER_REJECT -- a card status is read after step 1")
+#endif
+#ifdef REC_RESEND_CMD13
+    say(@"  RECOVERY: REC_RESEND_CMD13 -- a CMD13 is asked before each re-send of a CRC-rejected write")
+#endif
+#ifdef REC_STOP_AFTER_TIMEOUT
+    say(@"  RECOVERY: REC_STOP_AFTER_TIMEOUT -- after a failed read in step 1, 2, 3, 4 or 5 a CMD12 is sent before any other command")
+#endif
+#ifdef REC_RESEND_GAP
+    say(@"  RECOVERY: REC_RESEND_GAP -- 16 bytes of $FF are clocked, and no command sent, in a CMD13's chip-select pattern (2 with CS high, 14 with CS low), before each re-send of a CRC-rejected write")
+#endif
+    debug("  RECOVERY: step 2 seed=", udec_(REC_STEP2_SEED))
+    runRecovery(prodPad, group)
     sd.debugSetAlignFloorRuleEnabled(true)
     sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
     sd.stop()
@@ -857,18 +1229,24 @@ PRI healthCheck(padNum, shippedPad) : bOk | verdict
 
 
 #ifdef RECOVERY
-PRI runRecovery(shippedPad) | status, verdict
+PRI runRecovery(shippedPad, group) | status, verdict, resendR2
 ' The recovery sequence: what a write the card rejects for its CRC leaves behind, and whether the
 ' next write at the shipped pad lands. Each write step prints its write lines (printStepFields())
 ' and every step but the first then prints the card's status (printCardStatus()).
 '   1  at pad REC_LOSING_PAD with the driver's pad rule off, so the pad is the raw one, what the pad
 '      walk's point at that pad does: pattern A to sector A and pattern B to sector B, both seeded
 '      with the pad number, each read back; no card-status read follows, as none does in the walk
-'   2  the health check's write: pattern A to sector A with HEALTH_SEED at the shipped pad, rule on;
-'      read back
+'   2  the health check's write: pattern A to sector A with REC_STEP2_SEED (HEALTH_SEED in the plain
+'      build) at the shipped pad, rule on; read back
 '   3  one more write at the shipped pad, rule on: pattern A to sector A with REC_SEED_4; read back
 '   4  sector B, read
 '   5  the baseline: pattern A to sector A with REC_SEED_1 at the shipped pad, rule on; read back
+'   6  debugRawCommand(12, 0), its R1, the card's status and sector B read
+'   7  stop() at the clock in force, then initCardOnly() (CMD0) at default speed and the shipped read
+'      settings, then sector B read, the card's status and the detail line
+' REC_NO_REJECT skips step 1, REC_FORCED_ replaces it with one forced-error write at the shipped pad,
+' REC_CMD13_AFTER_REJECT reads the card's status after it and REC_RESEND_CMD13 has the driver ask
+' CMD13 before each re-send (see the file header).
 ' When both step-1 writes were accepted without a re-send, a line says the reproduction is
 ' inconclusive on this card, and the sequence runs on. A step 2 that did not store the block prints
 ' a line saying so and the sequence goes on (the health check ends a walk there), so the transcript
@@ -877,22 +1255,59 @@ PRI runRecovery(shippedPad) | status, verdict
 ' sectors. The pad and the rule are put back at the end.
 '
 ' @param shippedPad - The write pad as the driver shipped it, captured before the sequence
-' @local status - The step-5 read's status
+' @param group - The card's read-delay group (study.studyCard()), named on step 6's notice in a TX_HS build
+' @local status - A step's init or read status
 ' @local verdict - What a step's onePoint() answered
+' @local resendR2 - REC_RESEND_CMD13 only: the answer half of the count read at the start, unused
 
     sweepStopped := false
+#ifdef REC_RESEND_CMD13
+    sd.debugSetCmd13BeforeResend(TRUE)
+    resendR2, prevResendCount := sd.debugGetResendCmd13()                       ' the count this sequence starts from
+#endif
+#ifdef REC_RESEND_GAP
+    sd.debugSetGapBeforeResend(GAP_BYTES)
+    prevResendCount := sd.debugGetResendGap()                                   ' the count this sequence starts from
+#endif
+#ifdef REC_NO_REJECT
+    sd.debugSetTxPadRuleEnabled(true)
+#else
+#ifdef STEP1_FORCED
+    sd.debugSetTxPadRuleEnabled(true)
+    sd.setTestForceWriteError(FORCED_ERRORS)                                     ' armed just before the one write
+    recoveryStep(1, shippedPad, REC_LOSING_PAD, @patAName, 0)
+    sd.setTestForceWriteError(0)
+    ifnot sweepStopped
+        if wrCode[0] == 7 and wrResends[0] == 0
+            say(@"  RECOVERY: INCONCLUSIVE on this card -- the forced CRC error was not rejected (the write was accepted with no re-send), so what follows does not reproduce a rejected write")
+#else
     sd.debugSetTxPadRuleEnabled(false)
     recoveryStep(1, REC_LOSING_PAD, REC_LOSING_PAD, @patAName, 0)
     recoveryStep(1, REC_LOSING_PAD, REC_LOSING_PAD, @patBName, 1)
     sd.debugSetTxPadRuleEnabled(true)
     ifnot sweepStopped
         if wrCode[0] == 7 and wrCode[1] == 7 and wrResends[0] == 0 and wrResends[1] == 0
-            debug("  RECOVERY: INCONCLUSIVE on this card -- pad ", udec_(REC_LOSING_PAD), " was not rejected (both writes were accepted with no re-send), so what follows does not reproduce a rejected write")
+            say(@"  RECOVERY: INCONCLUSIVE on this card -- pad 2 was not rejected (both writes were accepted with no re-send), so what follows does not reproduce a rejected write")
+#endif
+#ifdef REC_CMD13_AFTER_REJECT
+    ifnot sweepStopped
+        printCardStatus(1)
+#endif
+#endif
 
     ifnot sweepStopped
-        verdict := recoveryStep(2, shippedPad, HEALTH_SEED, @noSuffix, 0)
+        verdict := recoveryStep(2, shippedPad, REC_STEP2_SEED, @noSuffix, 0)
         if verdict <> study.V_CORRECT and sweepStopped == 0
+            ' The lead names what step 1 was in this build; the plain build's line is the one it always printed.
+#ifdef REC_NO_REJECT
+            debug("  RECOVERY: after ", zstr_(@"no rejected write"), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- steps 3, 4 and 5 still run")
+#elseifdef REC_FORCED_1
+            debug("  RECOVERY: after ", zstr_(@"1 forced CRC error(s) at the shipped pad"), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- steps 3, 4 and 5 still run")
+#elseifdef REC_FORCED_3
+            debug("  RECOVERY: after ", zstr_(@"3 forced CRC error(s) at the shipped pad"), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- steps 3, 4 and 5 still run")
+#else
             debug("  RECOVERY: after pad ", udec_(REC_LOSING_PAD), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- steps 3, 4 and 5 still run")
+#endif
         printCardStatus(2)
 
     ifnot sweepStopped
@@ -900,19 +1315,220 @@ PRI runRecovery(shippedPad) | status, verdict
         printCardStatus(3)
 
     ifnot sweepStopped
-        bytefill(@rx_buf, $5A, 512)
-        status := sd.readSectorRaw(study.SECTOR_B, @rx_buf)
-        debug("* recovery step 4: read of sector ", udec_(study.SECTOR_B), " status=", sdec_(status), " error=", sdec_(sd.error()))
+        readSectorB(4, FALSE)
         printCardStatus(4)
 
     ifnot sweepStopped
         recoveryStep(5, shippedPad, REC_SEED_1, @noSuffix, 0)
         printCardStatus(5)
 
+    ' Steps 6 and 7 write nothing. They are skipped when a write step was refused above the SCK
+    ' ceiling. Step 6 reads where the sequence ran: inside high speed on a TX_HS build, at the model
+    ' read offset with the floor rule lifted, since the shipped offset cannot read a late-launching
+    ' card there. They stay through step 7's stop(), which runs at the clock in force, and the shipped
+    ' offset and the floor rule go back after it and before the re-init, which is at default speed.
+    if sweepStopped
+        say(@"  RECOVERY: steps 6 and 7 skipped: the sequence stopped at a SWEEP STOP")
+    else
+#ifdef TX_HS
+        debug("  RECOVERY: step 6 reads at ", zstr_(groupName(group)), ", delay ", udec_(study.modelDelay(group, clkfreq)), " sysclks; step 7 re-initialises and reads at the shipped read settings")
+#else
+        say(@"  RECOVERY: step 6 reads at the shipped read settings (default speed); step 7 re-initialises and reads at the shipped read settings")
+#endif
+        printStopLine(6, @noSuffix, @"CMD12")
+        printCardStatus(6)
+        readSectorB(6, FALSE)
+
+#ifdef TX_HS
+        say(@"  RECOVERY: step 7 ends the session with stop() at the clock in force (high speed, the model read settings), then re-initialises the card; the re-init and the read run at DEFAULT SPEED and the shipped read settings")
+#else
+        say(@"  RECOVERY: step 7 ends the session with stop() at the clock in force (default speed), then re-initialises the card; the re-init and the read run at DEFAULT SPEED and the shipped read settings")
+#endif
+        sd.stop()                                                               ' a repeat initCardOnly() in raw mode sends the card nothing
+        sd.debugSetAlignFloorRuleEnabled(true)                                  ' the shipped read settings, for the re-init and its read
+        sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        debug("* recovery step 7: re-init status=", sdec_(status), " error=", sdec_(sd.error()))
+        if status < 0
+            say(@"* recovery step 7: read, card status and detail skipped: the re-init failed")
+        else
+            readSectorB(7, TRUE)                                                ' its card status comes before its detail line
+
+#ifdef REC_RESEND_CMD13
+    sd.debugSetCmd13BeforeResend(FALSE)
+#endif
+#ifdef REC_RESEND_GAP
+    sd.debugSetGapBeforeResend(0)
+#endif
     restoreShipped(shippedPad)
 
 
-PRI recoveryStep(stepNum, padNum, patSeed, pSuffix, patSel) : verdict
+PRI say(pText)
+' One line of fixed text. The text is data at the call site and the record is shared, so a line
+' written through here costs no DEBUG format string of its own.
+'
+' @param pText - The zero-terminated text
+
+    debug(zstr_(pText))
+
+
+PRI readSectorB(stepNum, bStatusFirst) | status
+' Read scratch sector B, print the step's read line and its detail line. The raw read goes to the
+' card: the driver forces a fresh read for every raw call. With bStatusFirst the card's status is read
+' and printed between the two, so the detail line's cmd13 is that step's own status read.
+'
+' @param stepNum - The step the read belongs to
+' @param bStatusFirst - TRUE to print the card's status before the detail line
+' @local status - The read's status
+
+    bytefill(@rx_buf, $5A, 512)
+    status := sd.readSectorRaw(study.SECTOR_B, @rx_buf)
+    lastRdMade := 1                                                             ' printDetail() reads these two: this step made a read
+    lastRdStatus := status
+    debug("* recovery step ", udec_(stepNum), ": read of sector ", udec_(study.SECTOR_B), " status=", sdec_(status), " error=", sdec_(sd.error()))
+    if bStatusFirst
+        printCardStatus(stepNum)
+    printDetail(stepNum, @noSuffix, -1)
+#ifdef REC_STOP_AFTER_TIMEOUT
+    if stepNum == 4 and status < 0
+        printStopLine(stepNum, @noSuffix, @"stop after failed read")
+#endif
+
+
+PRI printDetail(stepNum, pSuffix, patSel) | r1, op, r1ms, polls, presel, r2, bTokenFresh
+' The detail line: what the driver last saw of the command bus (see the file header for the fields).
+' After a write the driver reports as code 0 (no CMD24 was sent) it says so instead.
+'
+' @param stepNum - The step the line follows
+' @param pSuffix - Text printed straight after the step number: "" or the pattern letter
+' @param patSel - The write's pattern (0 or 1), or -1 for a step that made no write
+' @local bTokenFresh - TRUE when the start token is this step's own read's
+' @local r1 - R1 of the last cmd(), -1 when none arrived
+' @local op - The command that was
+' @local r1ms - Whole milliseconds the R1 poll took, -1 when it timed out
+' @local polls - Bytes polled before the R1
+' @local presel - The byte clocked with CS low before the frame
+' @local r2 - The last CMD13's R1 << 8 | STATUS
+
+    if patSel >= 0                                                              ' nested: AND does not short-circuit, and wrCode[-1] must not be read
+        if wrCode[patSel] == 0
+            debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), " detail: no command sent")
+            return
+    r1, op := sd.getCmdLastR1()
+    r1ms, polls, _ := sd.getCmdR1Diag()
+    presel, _ := sd.getCmdPreselectByte()
+    sd.debugGetReadSectorDiag(@dgSector, @dgBufType, @dgToken, @dgByte0, @dgByte1, @dgByte2, @dgByte3, @dgPBuf)
+    r2 := sd.getLastCMD13()
+    ' The token is the driver's start token for THIS step's read, and is shown only when it is: the
+    ' step made a read, its last command was the CMD17, and the card's R1 was one the driver goes on
+    ' from (no illegal command, address, parameter or CRC bit: bits $6C), so the read reached the
+    ' token wait, which records the byte it ended on ($FF a silent card, a data error token, or $FE).
+    ' A streamer that expired after the token leaves the driver's record as it was; the case it can
+    ' be told by is a read that failed with E_TIMEOUT and a token of $FE (the token wait does not end
+    ' on $FE with a timeout of its own), shown as "--". The CMD13 answer's STATUS half is left over
+    ' when its R1 half is $FF.
+    bTokenFresh := lastRdMade and op == 17 and r1 >= 0 and (r1 & $6C) == 0
+    if bTokenFresh and lastRdStatus == sd.E_TIMEOUT and (dgToken & $FF) == $FE
+        bTokenFresh := FALSE
+    if dgToken == -1                                                            ' this read never reached its token wait: the driver clears the record at the start of every read
+        bTokenFresh := FALSE
+    if bTokenFresh
+        putHex(@detTokText, dgToken, 2)
+    else
+        bytemove(@detTokText, @dashText, 3)
+    if (r2 >> 8) & $FF == $FF
+        bytemove(@detCmd13Text, @noneText, 5)
+    else
+        putHex(@detCmd13Text, r2, 4)
+    debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), " detail: op=", udec_(op), " r1=", uhex_byte_(r1 & $FF), ...
+          " r1_ms=", sdec_(r1ms), " polls=", udec_(polls), " presel=", uhex_byte_(presel & $FF), ...
+          " token=", zstr_(@detTokText), " cmd13=", zstr_(@detCmd13Text))
+
+
+PRI putHex(p_dst, value, nDigits) | idx
+' "$" and nDigits hex digits of value as text.
+'
+' @param p_dst - Where the text goes (nDigits + 2 bytes)
+' @param value - The number
+' @param nDigits - Hex digits to print
+' @local idx - Digit position
+
+    BYTE[p_dst][0] := "$"
+    repeat idx from 0 to nDigits - 1
+        BYTE[p_dst][1 + idx] := BYTE[@hexDigits][(value >> (4 * (nDigits - 1 - idx))) & $F]
+    BYTE[p_dst][1 + nDigits] := 0
+
+
+PRI putDec(p_dst, value) | nDigits, idx, rest
+' value (0 or more) as decimal text.
+'
+' @param p_dst - Where the text goes (at most 11 bytes)
+' @param value - The number
+' @local nDigits - Digits in the value
+' @local idx - Digit position
+' @local rest - The number being counted
+
+    nDigits := 1
+    rest := value
+    repeat while rest >= 10
+        rest /= 10
+        nDigits++
+    BYTE[p_dst][nDigits] := 0
+    repeat idx from nDigits - 1 to 0
+        BYTE[p_dst][idx] := "0" + value // 10
+        value /= 10
+
+
+PRI putHexRun(p_dst, p_src, count) | idx
+' "$" and the count bytes at p_src as one run of hex digits.
+'
+' @param p_dst - Where the text goes (2 * count + 2 bytes)
+' @param p_src - The bytes
+' @param count - How many
+' @local idx - Byte position
+
+    BYTE[p_dst][0] := "$"
+    repeat idx from 0 to count - 1
+        BYTE[p_dst][1 + idx * 2] := BYTE[@hexDigits][(BYTE[p_src][idx] >> 4) & $F]
+        BYTE[p_dst][2 + idx * 2] := BYTE[@hexDigits][BYTE[p_src][idx] & $F]
+    BYTE[p_dst][1 + count * 2] := 0
+
+
+PRI printStopLine(stepNum, pSuffix, pLead) | r1, err
+' Send CMD12 through sd.debugRawCommand() and print its line: the reply byte ($FF none), whether one
+' arrived, the call's error, and what the driver kept of the stop's bytes: the 7 bytes clocked in during
+' the frame and stuff byte (sd.getLastCMD12PreCapture()) and the 16 after them
+' (sd.getLastCMD12Capture()), each as one run of hex. When the call returned -1 with an error other than
+' 0 the command never reached the card (the worker was not running, or refused it), the driver's
+' captures are an earlier stop's, and pre, cap, stuff and r1_in_stuff print "--".
+'
+' @param stepNum - The step the line belongs to
+' @param pSuffix - Text printed straight after the step number: "" or the pattern letter
+' @param pLead - Text after the step number: "CMD12" (step 6) or "stop after failed read"
+' @local r1 - The CMD12 reply, -1 when none
+' @local err - sd.error() straight after the call
+
+    r1 := sd.debugRawCommand(12, 0)
+    err := sd.error()
+    if r1 < 0 and err <> 0
+        bytemove(@stopPreText, @dashText, 3)
+        bytemove(@stopCapText, @dashText, 3)
+        bytemove(@stuffText, @dashText, 3)
+        bytemove(@inStuffText, @dashText, 3)
+    else
+        sd.getLastCMD12PreCapture(@stopPre)
+        sd.getLastCMD12Capture(@stopCap)
+        putHexRun(@stopPreText, @stopPre, 7)
+        putHexRun(@stopCapText, @stopCap, 16)
+        putHex(@stuffText, stopPre[6], 2)
+        inStuffText[0] := (stopPre[6] & $80) ? "0" : "1"
+        inStuffText[1] := 0
+    debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), ": ", zstr_(pLead), " r1=", uhex_byte_(r1 & $FF), " answered=", udec_((r1 >= 0) ? 1 : 0), ...
+          " pre=", zstr_(@stopPreText), " cap=", zstr_(@stopCapText), " stuff=", zstr_(@stuffText), ...
+          " r1_in_stuff=", zstr_(@inStuffText), " error=", sdec_(err))
+
+
+PRI recoveryStep(stepNum, padNum, patSeed, pSuffix, patSel) : verdict | resendR2, resendCount
 ' One write and read-back of the recovery sequence, at padNum: pattern A on scratch sector A, or
 ' pattern B on scratch sector B. The SCK ceiling is checked first: above it a SWEEP STOP line is
 ' printed, nothing is written and sweepStopped is set. The step's line is printed through
@@ -924,6 +1540,8 @@ PRI recoveryStep(stepNum, padNum, patSeed, pSuffix, patSel) : verdict
 ' @param pSuffix - Text printed straight after the step number: "" or the pattern letter
 ' @param patSel - 0 for pattern A on sector A, 1 for pattern B on sector B
 ' @returns verdict - What onePoint() answered, V_WRFAIL when the ceiling stopped the step
+' @local resendR2 - REC_RESEND_CMD13 only: the driver's last CMD13 answer before a re-send
+' @local resendCount - REC_RESEND_CMD13 only: how many it has asked; REC_RESEND_GAP only: how many gaps it has clocked
 
     ifnot sckUnderCeiling()
         debug("  SWEEP STOP: step=", udec_(stepNum), " hp=", udec_(sd.debugGetCurrentHp()), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling of ", udec_(ceilingHz()), " Hz; no write is made")
@@ -935,18 +1553,61 @@ PRI recoveryStep(stepNum, padNum, patSeed, pSuffix, patSel) : verdict
     else
         verdict := onePoint(study.SECTOR_B, 1, padNum, patSeed, @patBName)
     printStepFields(@recLabel, stepNum, pSuffix, padNum, patSel, verdict)
+    printDetail(stepNum, pSuffix, patSel)
+#ifdef REC_RESEND_CMD13
+    resendR2, resendCount := sd.debugGetResendCmd13()
+    if resendCount == prevResendCount                                           ' no re-send followed a rejection in this step: the record is an earlier step's
+        debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), " resend-cmd13: none this step")
+    else
+        debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), " resend-cmd13: r2=", uhex_word_(resendR2), " count=", udec_(resendCount), ...
+              " us=", udec_(sd.debugGetResendInsertTicks() / (clkfreq / 1_000_000)))
+    prevResendCount := resendCount
+#endif
+#ifdef REC_RESEND_GAP
+    resendCount := sd.debugGetResendGap()
+    if resendCount == prevResendCount                                           ' no gap was clocked in this step: the time is an earlier step's
+        bytemove(@usText, @dashText, 3)
+    else
+        putDec(@usText, sd.debugGetResendInsertTicks() / (clkfreq / 1_000_000))
+    prevResendCount := resendCount
+    debug("* recovery step ", udec_(stepNum), zstr_(pSuffix), " resend-gap: bytes=", udec_(GAP_BYTES), " count=", udec_(resendCount), " us=", zstr_(@usText))
+#endif
+#ifdef REC_STOP_AFTER_TIMEOUT
+    if lastRdMade and lastRdStatus < 0                                          ' the read-back of step 1A, 1B, 2, 3 or 5 failed
+        printStopLine(stepNum, pSuffix, @"stop after failed read")
+#endif
 
 
-PRI printCardStatus(stepNum) | r2
+PRI printCardStatus(stepNum) | r2, nThrough, idx
 ' The card's status after a step, read with CMD13 through the driver: the R2 word is
 ' R1 << 8 | STATUS, and $FFFF is no answer (a timeout, or no worker).
 '
 ' @param stepNum - The step the status follows
 ' @local r2 - The R2 word sd.testCMD13() returned
+' @local nThrough - Bytes of the CMD13's reply capture up to and including its R1, 0 when it holds none
+' @local idx - Capture byte position
 
     r2 := sd.testCMD13()
     debug("* recovery step ", udec_(stepNum), ": card status R1=", uhex_byte_(r2 >> 8), " STATUS=", uhex_byte_(r2 & $FF), ...
           " R2=", uhex_word_(r2), " error=", sdec_(sd.error()))
+    sd.getLastCMD13Capture(@cmd13Cap)
+    ' The eight captured bytes are always printed, an answer or not (with no answer they are the idle
+    ' line or whatever the card sent). through_r1 is counted from them as printed: the position of the
+    ' first one with bit 7 clear (the R1), "none" when the eight hold none, and always "none" for an R2
+    ' of $FFFF, which says no R1 was accepted.
+    nThrough := 0
+    repeat idx from 0 to 7
+        putHex(@bytesText + idx * 4, cmd13Cap[idx], 2)
+        BYTE[@bytesText][idx * 4 + 3] := " "
+        if nThrough == 0 and (cmd13Cap[idx] & $80) == 0
+            nThrough := idx + 1
+    BYTE[@bytesText][31] := 0
+    if nThrough == 0 or r2 == $FFFF
+        bytemove(@thruText, @noneText, 5)
+    else
+        thruText[0] := "0" + nThrough
+        thruText[1] := 0
+    debug("* recovery step ", udec_(stepNum), ": cmd13 bytes ", zstr_(@bytesText), " through_r1=", zstr_(@thruText))
 
 
 PRI restoreShipped(shippedPad)
@@ -1161,4 +1822,6 @@ DAT
     noSuffix    BYTE    0
 #ifdef RECOVERY
     recLabel    BYTE    "recovery step", 0
+    noneText    BYTE    "none", 0
+    dashText    BYTE    "--", 0
 #endif

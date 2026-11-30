@@ -501,7 +501,11 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE -D CAP_TXPAD_6" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE -D CAP_TXPAD_7" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE -D CAP_TXPAD_8" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE -D CAP_TXPAD_9"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D WRITE_CAPTURE -D CAP_TXPAD_9" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D CAP_AFTER_REJECT" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D CAP_AFTER_REJECT -D WRITE_CAPTURE -D ARM_AT_BUSY_RELEASE" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D CAP_AFTER_SWITCHBACK -D PROBE_VBR" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D CAP_AFTER_SWITCHBACK -D SB_SKIP_SWITCH -D PROBE_VBR"
     # (The PATTERN_STUDY arms are built without SD_DBG_HSPEED: with the driver's high-speed trace they measure
     # 12_069 and 12_157 bytes, over the gate.)
     check_file diagnostic-tests/SD_card_census.spin2 "-D CENSUS_ONESHOT -D SD_DBG_HSPEED -D CMD6SW_ALL"
@@ -538,7 +542,24 @@ else
         "-D TX_HS -D RECOVERY -D SD_TEST_CLK_300 -D SD_DBG_HSPEED" "-D TX_HS -D RECOVERY -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
         "-D TX_HS -D RECOVERY -D SD_TEST_CLK_340 -D SD_DBG_HSPEED" \
         "-D TX_HS -D REPLY_PREEDGE -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
-        "-D TX_HS -D REPLY_PREEDGE -D SD_TEST_CLK_340 -D SD_DBG_HSPEED"
+        "-D TX_HS -D REPLY_PREEDGE -D SD_TEST_CLK_340 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_NO_REJECT -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_FORCED_1 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_FORCED_3 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D RECOVERY -D REC_FORCED_1 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D RECOVERY -D REC_FORCED_3 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_CMD13_AFTER_REJECT -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_RESEND_CMD13 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D RECOVERY -D REC_FORCED_3 -D SD_TEST_CLK_320" \
+        "-D RECOVERY -D REC_FORCED_3 -D REC_CMD13_AFTER_REJECT -D REC_RESEND_CMD13 -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_RESEND_GAP -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_STOP_AFTER_TIMEOUT -D SD_TEST_CLK_320 -D SD_DBG_HSPEED" \
+        "-D TX_HS -D RECOVERY -D REC_FORCED_3 -D REC_CMD13_AFTER_REJECT -D REC_RESEND_CMD13 -D REC_STOP_AFTER_TIMEOUT -D SD_TEST_CLK_320 -D SD_DBG_HSPEED"
+    # The CMD6 switch and switch-back study: the default build and the build with the trailing clocks.
+    check_file diagnostic-tests/SD_hs_switchback.spin2 "" "-D SB_TAIL_CLOCKS" "-D SB_NO_READS" "-D SB_TAIL_CLOCKS -D SB_NO_READS"
+    # Two programs the run sheets name by file, each built as shipped.
+    check_file diagnostic-tests/SD_recorder_window_proof.spin2 ""
+    check_file src/UTILS/SD_card_identify.spin2 ""
     # The pad map and the high-speed integrity suite: each has a mutated known-answer arm the dry run
     # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
     check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"

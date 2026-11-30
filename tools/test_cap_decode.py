@@ -127,6 +127,57 @@ def _run():
           txn.phase("busy").detail["whole_busy_bytes"] == 3,
           str(txn.phase("busy").detail))
 
+    # --- the byte where the start token was awaited --------------------------
+    # Only 0000_xxxx with a low bit set is a data error token; a start token shifted by a bit
+    # ($7F for $FE) is a misframe and is recorded as one, not named as an error token.
+    class _Stub(object):
+        def __init__(self, miso):
+            self.miso = miso
+            self.mosi = 0xFF
+            self.first_rise = 0
+            self.last_rise = 0
+
+    def _read_after_r1(token_byte):
+        txn = decode.Transaction(None, [_Stub(0xFF), _Stub(token_byte)], 0)
+        return decode._frame_read(txn, 0)
+
+    shifted = _read_after_r1(0x7F)
+    check("a shifted start token ($7F) is recorded as a misframe, not as an error token",
+          shifted.phase("data-error-token") is None and len(shifted.failures) == 1
+          and "misframed or unknown byte $7F" in str(shifted.failures[0]),
+          str([str(f) for f in shifted.failures]))
+    check("a misframed byte leaves the transaction decodable as far as it went",
+          shifted.phase("data-token") is None and shifted.phase("payload") is None)
+    errtok = _read_after_r1(0x08)
+    check("a real data error token ($08, out of range) is named as one with no parse failure",
+          errtok.phase("data-error-token") is not None and not errtok.failures
+          and errtok.phase("data-error-token").detail["out_of_range"] == 1,
+          str(errtok.phase("data-error-token").detail if errtok.phase("data-error-token") else None))
+    check("a byte with no low bit set ($70) is not an error token",
+          _read_after_r1(0x70).phase("data-error-token") is None)
+    for stray in (0x00, 0xFC, 0xFD, 0x7F):
+        t = _read_after_r1(stray)
+        check("$%02X where a read's start token was awaited is a labelled misframe, not a block"
+              % stray,
+              t.phase("misframed-token") is not None
+              and t.phase("misframed-token").detail["token"] == stray
+              and t.phase("data-token") is None and t.phase("data-error-token") is None
+              and len(t.failures) == 1,
+              str([p.name for p in t.phases]))
+    # A stray byte, then a $FE and a whole block: both are recorded, and the block is decoded.
+    good = synth.synth_read()
+    good_txn = decode.decode_file(write("stray-read.cap", good)).read_transactions()[0]
+    body = good_txn.bytes
+    token_at = good_txn.phase("data-token").first
+    stray_list = list(body[:token_at]) + [_Stub(0x7F)] + list(body[token_at:])
+    stray_txn = decode.Transaction(good_txn.envelope, stray_list, 0)
+    stray_txn = decode._frame_read(stray_txn, good_txn.phase("response").last + 1)
+    check("a stray byte before a good $FE leaves the block decoded and both recorded",
+          stray_txn.phase("misframed-token") is not None
+          and stray_txn.phase("data-token") is not None
+          and stray_txn.payload == good.reference and len(stray_txn.failures) == 1,
+          str([p.name for p in stray_txn.phases]))
+
     # --- the second envelope: a two-byte R2 response -----------------------
     others = [t for t in result.transactions if t.command == 13]
     check("the follow-up CMD13 envelope is decoded as its own transaction",

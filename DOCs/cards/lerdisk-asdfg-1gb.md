@@ -7,6 +7,11 @@
 **External Re-characterization:** 2026-05-27 (External SD header, P2 Edge module)
 **Reporter:** stephen@ironsheep.biz
 **Status:** Characterized. **Edge-socket restriction WITHDRAWN 2026-08-20** — runs clean in both sockets on v1.8.0.
+**Open (2026-11-30):** at the 2026-11-30 bench visit the first identify read no registers until a power cycle, and a
+default-speed write at sector 100,000 then timed out. That contradicts the clean v1.8.0 record above and is
+unexplained (punch `LERDISK-DEFAULT-SPEED-WRITE-TIMEOUT-C168`). One failed sector does not rule the card out: the next
+check writes several free-space sectors far apart. Its High-Speed timing is not measured
+(`DOCs/Analysis/HIGH-SPEED-TIMING-CHARACTERIZATION.md` §8.6 item 6).
 
 ### Support Restriction — WITHDRAWN (raised 2026-05-27, withdrawn 2026-08-20)
 

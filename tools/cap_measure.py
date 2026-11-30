@@ -2157,7 +2157,7 @@ def reply_setup(ctx, offset=0):
         if command is not None and response is not None:
             for index in range(command.last + 1, response.first):
                 labels[index] = "ncr-wait"
-        for name in ("response", "token-poll", "data-token", "data-error-token", "data-crc",
+        for name in ("response", "token-poll", "data-token", "data-error-token", "misframed-token", "data-crc",
                      "data-response", "busy", "trailing"):
             phase = txn.phase(name)
             if phase is not None:

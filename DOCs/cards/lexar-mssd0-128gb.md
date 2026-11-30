@@ -3,6 +3,10 @@
 **Label:** [`lexar-play-a2-128gb`](CARD-LABELS.md#lexar-play-a2-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$C9_MSSD0_6.1_34490F1E_202504`
+**High-Speed status (2026-11-30), card 33 of the identity pass:** group B. It launches its read data about half a bit
+later than group A, so the shipped driver's read delay fails its High-Speed verify. The per-group delay of the
+coming change fixes that (`DOCs/Analysis/HIGH-SPEED-TIMING-CHARACTERIZATION.md` §3.2, §8.3). Open: after the CMD6
+switch back from High-Speed it answers function 1 (§8.6 item 4; punch `CMD6-SWITCH-BACK-CONFIRM-RULE-UNMEASURED`).
 
 > **Corrected 2026-08-24.** This line read `Unknown_MSSD0_6.1_…` — using the *decoded
 > vendor name* where the MID was not in our decode table. **The measured value was in this

@@ -763,16 +763,47 @@ def _frame_read(transaction, cursor):
                          "envelope", at_byte=poll_first))
         return transaction
     token = byte_list[scan].miso
-    if token not in (TOKEN_START_BLOCK, TOKEN_START_MULTI):
-        # A data error token is a real card answer, not a parse failure -- the
-        # card is saying why it could not deliver. Named, and the phase walk
-        # stops because there is no payload to walk.
-        transaction.phases.append(Phase(
-            "data-error-token", "card", scan, scan,
-            {"token": token,
-             "error": token & 1, "cc_error": (token >> 1) & 1,
-             "ecc_failed": (token >> 2) & 1, "out_of_range": (token >> 3) & 1}))
-        return transaction
+    if token != TOKEN_START_BLOCK:
+        # A single or multiple block READ (CMD17, CMD18) starts every data block with $FE and
+        # only $FE. $FC is the start token of a multiple block WRITE, and a start token that
+        # arrives a bit late reads as $FC or $FD, so accepting either here would decode a
+        # shifted $FE as a block.
+        if (token & 0xF0) == 0 and (token & 0x0F) != 0:
+            # A data error token is 0000_xxxx. Requiring at least one of the four low bits to be
+            # set is OUR rule, not the text of Physical Layer 7.3.3.3: it keeps $00 (a stuck-low
+            # byte) from being named an error token with no error bit. A real card answer, not a
+            # parse failure -- the card is saying why it could not deliver. Named, and the phase
+            # walk stops because there is no payload to walk.
+            if scan > poll_first:
+                transaction.phases.append(Phase(
+                    "token-poll", "card", poll_first, scan - 1,
+                    {"poll_bytes": scan - poll_first}))
+            transaction.phases.append(Phase(
+                "data-error-token", "card", scan, scan,
+                {"token": token,
+                 "error": token & 1, "cc_error": (token >> 1) & 1,
+                 "ecc_failed": (token >> 2) & 1, "out_of_range": (token >> 3) & 1}))
+            return transaction
+        # Not a start token and not an error token: a start token shifted by a bit ($7F for $FE),
+        # $FC/$FD, $00, or a byte nothing defines. It is labelled and recorded as a failure. If a
+        # $FE follows later in the envelope the block behind it is still decoded, so a stray byte
+        # does not hide a good block; both are kept.
+        if scan > poll_first:
+            transaction.phases.append(Phase(
+                "token-poll", "card", poll_first, scan - 1,
+                {"poll_bytes": scan - poll_first}))
+        transaction.phases.append(Phase("misframed-token", "card", scan, scan,
+                                        {"token": token}))
+        transaction.failures.append(
+            ParseFailure("misframed or unknown byte $%02X where the start token was "
+                         "awaited" % token, at_byte=scan,
+                         at_sample=byte_list[scan].first_rise))
+        later = _skip_while(byte_list, scan + 1, "miso", 0xFF)
+        if later >= len(byte_list) or byte_list[later].miso != TOKEN_START_BLOCK:
+            return transaction
+        poll_first = scan + 1
+        scan = later
+        token = TOKEN_START_BLOCK
     if scan > poll_first:
         transaction.phases.append(Phase(
             "token-poll", "card", poll_first, scan - 1,

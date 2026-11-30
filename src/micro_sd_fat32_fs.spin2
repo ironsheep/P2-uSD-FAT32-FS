@@ -479,6 +479,10 @@ CON ' command codes for worker cog
   ' Apply sysclk- and sample-mode-dependent state to SCK and MISO. Sent by debugOnClockChange()
   ' and debugSetSampleMode(): they run on the CALLER's cog, and the pins belong to the worker.
   CMD_APPLY_CLOCK_STATE    = 86                                               ' Recompute clock state and apply it to SCK/MISO on the worker
+  CMD_DEBUG_RAW_COMMAND    = 99                                               ' DIAGNOSTIC: send CMD12 or CMD13 and read its reply: param0=command number; returns data0=the reply byte (-1 when none arrived)
+#ifdef SD_INCLUDE_SPEED
+  CMD_DEBUG_CMD6_RAW       = 98                                               ' DIAGNOSTIC: send CMD6 with any argument and read its 64-byte block: param0=argument, param1=buffer ptr (64 bytes), param2=bytes of $FF clocked with CS low after the block's CRC
+#endif
 #endif
 
   ' Handle-Based File Commands (multi-file support)
@@ -1753,6 +1757,24 @@ DAT  ' ---- Singleton Control ----
         ' $27 samples on-edge (X[5] = 1), as every other build does; $07 samples pre-edge, one sysclk
         ' earlier. The 32-bit primitive loads the same edge bit with a 32-bit count.
         byte_rx_x8                              LONG    $27
+        ' debugCMD6Raw(): bytes of $FF clocked with CS low after a register block's CRC, before CS
+        ' is raised. Zero except while that command runs.
+        cmd6_tail_bytes                         LONG    0
+        ' debugSetCmd13BeforeResend(): writeSector() asks the card its status between a CRC-error
+        ' rejection and the re-send. The last answer (R1 << 8 | STATUS, $FFFF when none) and how
+        ' many were asked; neither changes what the write does.
+        resend_cmd13_enabled                    LONG    FALSE
+        resend_cmd13_r2                         LONG    0
+        resend_cmd13_count                      LONG    0
+        resend_cmd13_r1                         LONG    0                        ' the transaction's R1 (-1 none) and STATUS, before they are joined into resend_cmd13_r2
+        resend_cmd13_st                         LONG    0
+        ' debugSetGapBeforeResend(): writeSector() clocks this many bytes of $FF in a CMD13's
+        ' chip-select pattern (the first 2 with CS high, the rest with CS low, then CS high again) and
+        ' sends no command, at the point and under the condition the resend CMD13 above has; the
+        ' count is how many times it did.
+        resend_gap_bytes                        LONG    0
+        resend_gap_count                        LONG    0
+        resend_insert_ticks                     LONG    0                        ' GETCT() ticks the last resend CMD13 or gap took (debugGetResendInsertTicks())
 #endif
 #ifdef SD_INCLUDE_SPEED
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -1765,6 +1787,12 @@ DAT  ' ---- Singleton Control ----
         switch_control_fn                       LONG    -2
         switch_control_status                   LONG    0
         switch_control_enabled                  LONG    FALSE                    ' debugSetSwitchControl(): ask the control at all
+        ' What the last switch back (applyDefaultSpeedMode()) was answered (debugGetLastSwitchBack()):
+        ' its status block's function group 1 result, -1 when the block could not be read, -2 when
+        ' no switch back has been sent (readSwitchResultRaw() sets it at its start), and the
+        ' command's status.
+        switch_back_fn                          LONG    -2
+        switch_back_status                      LONG    0
 #endif
 #endif
 
@@ -6718,6 +6746,55 @@ PUB debugSetSwitchControl(bOn)
 '' @param bOn - TRUE to ask the control, FALSE (the default) not to
 
   switch_control_enabled := bOn
+
+PUB debugGetLastSwitchBack() : fn, status
+'' DIAGNOSTIC ONLY: what the card answered to the last switch back the driver sent it (CMD6 with
+'' every group set to $F except group 1 set to function 0, which readSwitchResultRaw() and a failed
+'' High-Speed entry send, and a speed change and unmount send only while High-Speed is active).
+'' The answer is the switch back's own status block, which the driver does not otherwise look at.
+'' Each readSwitchResultRaw() sets it to -2 with status SUCCESS after its control query (see
+'' debugSetSwitchControl()) and before its mode 1 switch, so -2 after the call means that call sent
+'' no switch back: the card refused the switch or refused CMD6, answered a function other than 1,
+'' or was already in verified High-Speed (which is left in it). The same value stands before any
+'' switch back has run, and a call refused before it reached the worker (no worker, an async
+'' operation in flight, a wedged card) leaves the previous values. Production applications must
+'' NOT call this.
+''
+'' @returns fn - the block's function group 1 result (byte 16 bits [3:0]), -1 when the block could not be read, -2 when no switch back was sent
+'' @returns status - the switch back command's status
+
+  fn := switch_back_fn
+  status := switch_back_status
+
+PUB debugCMD6Raw(arg, p_buf, tailBytes) : status
+'' DIAGNOSTIC ONLY: send CMD6 with ANY argument and read its 64-byte status block into p_buf.
+'' Routes through the worker cog, which owns the SPI pins. It touches neither isHighSpeedActive()
+'' nor the clock: a switch sent through it leaves the driver believing the card is in the mode it
+'' was in before, so it is for a study that reads the card's own answers, never for a program
+'' that goes on to use the card. The block's CRC-16 is checked and the read retried as
+'' readCIDRaw() describes, and a retry sends the command again. Production applications must NOT
+'' call this.
+''
+'' tailBytes is how many bytes of $FF are clocked with CS still low at the end of the register
+'' read, before CS is raised (the card's function switch takes effect within 8 clocks after the
+'' end bit of the status data). It is held to 0..8. 0 raises CS straight after the CRC, which is
+'' what every other CMD6 the driver sends does. The tail is clocked on EVERY exit of the register
+'' read, a failed attempt (no R1, no token, an error R1, a bad CRC) and each retry's attempt
+'' included, not only after a block that was read.
+''
+'' @param arg - the CMD6 argument word (bit 31 the mode, the six function groups below it)
+'' @param p_buf - pointer to a 64-byte buffer for the status block
+'' @param tailBytes - bytes of $FF clocked with CS low after the read, 0 for none, held to 0..8
+'' @returns status - SUCCESS, or the read's own failure as readSwitchResultRaw() gives for its mode 1 read: E_CRC_ERROR
+''                   when the CRC was wrong on every attempt, E_TIMEOUT when no R1 or no data token arrived, E_BAD_RESPONSE
+''                   when the card refused CMD6 with an error R1; and, with nothing sent to the card: E_NOT_MOUNTED when
+''                   the worker cog is not running, E_ASYNC_BUSY when the calling cog's own async operation is in flight
+''                   (a build with SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was found
+''                   overwritten, E_CARD_WEDGED when a write left the card busy past its timeout and it has not
+''                   answered since
+
+  tailBytes := 0 #> tailBytes <# 8
+  status, _ := send_command(CMD_DEBUG_CMD6_RAW, arg, p_buf, tailBytes)
 #endif
 
 PUB setSPISpeed(freq) : actual_hz | status, data
@@ -8159,6 +8236,97 @@ PUB debugSetAlignFloorRuleEnabled(enabled)
 '' @param enabled - nonzero keeps the production rule; 0 lifts it for measurement
 
   floor_rule_disabled := (enabled <> 0) ? 0 : 1
+
+PUB debugRawCommand(op, arg) : r1 | status
+'' DIAGNOSTIC ONLY: send ONE of two commands to a card that may have stopped answering, read its
+'' reply, raise CS and clock the 8 recovery clocks. Routes through the worker cog, which owns the
+'' SPI pins. It is a probe, not a write path: ONLY CMD12 and CMD13 are accepted. Any other op
+'' returns -1 and nothing is sent to the card, and the worker refuses it too. Nothing about the
+'' driver's state is changed by the command's answer: the clock, isHighSpeedActive() and the
+'' caches stay as they were. Production applications must NOT call this.
+''
+'' WHAT CMD12 PUTS ON THE WIRE, in order: CS high, then one $FF byte (as cmd() clocks it before
+'' every frame); CS low; one byte clocked and NOT looked at (no wait for a busy level, as init's
+'' CMD12 ahead of its first CMD0 is sent); the
+'' frame $4C, a zero argument and its CRC-7 (the argument is not sent as given: a stop has none);
+'' the stuff byte; then up to 100 ms of clocked bytes until one is not $FF, which is the R1 returned
+'' (a byte that is not an R1 if the card is still sending data: the first such byte is taken as the
+'' driver's own stop takes it); 16 bytes of the reply stream are captured, and a card that answers
+'' $00 is then waited out while it is busy with CS low (getLastCMD12R1(), getLastCMD12Capture() and,
+'' in a SD_INCLUDE_DEBUG build, getLastCMD12PreCapture() show what the driver kept of it; that busy
+'' wait is the driver's own and REWRITES the last-busy figures, debugGetLastBusyMs() and its
+'' siblings, so a CMD12 answered $00 replaces the last write's); then CS
+'' high and the 8 recovery clocks. CMD13 is the status transaction testCMD13() sends (clocks with
+'' CS high, the frame, the reply), and its reply is the R1 alone (the STATUS byte is
+'' getLastCMD13()'s low byte).
+''
+'' @param op - the command number: 12 or 13
+'' @param arg - ignored: neither command sends one
+'' @returns r1 - the reply byte, or -1 when no reply arrived, the op is not one of the two, or the call did not reach the worker
+
+  if op <> CMD12 AND op <> CMD13
+    return -1
+  status, r1 := send_command(CMD_DEBUG_RAW_COMMAND, op, arg, 0)
+  if status <> SUCCESS
+    r1 := -1
+
+PUB debugSetCmd13BeforeResend(bOn)
+'' DIAGNOSTIC ONLY: TRUE makes a single-block write that is answered with the CRC-error token ($0B)
+'' ask the card for its status (CMD13, the transaction testCMD13() sends) after the busy wait and
+'' with CS high, immediately before it sends the block again, and ONLY when that re-send will
+'' follow: the busy wait ended and attempts remain. A rejection that is not re-sent asks nothing.
+'' The answer is kept for debugGetResendCmd13(). The write's status and its decision to re-send
+'' are not changed by it. Off by default. Production applications must NOT call this.
+''
+'' @param bOn - TRUE to ask, FALSE (the default) not to
+
+  resend_cmd13_enabled := bOn
+
+PUB debugSetGapBeforeResend(nBytes)
+'' DIAGNOSTIC ONLY: the control for debugSetCmd13BeforeResend(). A value above 0 makes a
+'' single-block write answered with the CRC-error token ($0B) clock nBytes of $FF and send NO
+'' command, at exactly the point and under exactly the condition the resend CMD13 has: after the
+'' busy wait, immediately before the re-send, and only when that re-send will follow (the busy wait
+'' ended and attempts remain). The chip select follows the pattern of sendCmd13Transaction(): 2
+'' bytes with CS high, then CS low for the remaining nBytes - 2, then CS high as that transaction
+'' ends (nBytes of 2 or less is all with CS high). MOSI is held high throughout, which carries no
+'' start bit, so the card sees no command. The bytes the card sends meanwhile are discarded. The
+'' time it took is kept for debugGetResendInsertTicks(). What still differs from the CMD13: the Spin2
+'' between that transaction's primitive calls, and a CMD13 to a silent card polls for up to its
+'' timeout where the gap is always the same length. The write's status and its decision to re-send are
+'' not changed by it. 0, the default, does nothing. Production applications must NOT call this.
+''
+'' @param nBytes - bytes of $FF to clock, 0 for none
+
+  resend_gap_bytes := 0 #> nBytes
+
+PUB debugGetResendGap() : count
+'' DIAGNOSTIC ONLY: how many times debugSetGapBeforeResend()'s clocks were sent since the program
+'' started. Production applications must NOT call this.
+''
+'' @returns count - the gaps clocked
+
+  count := resend_gap_count
+
+PUB debugGetResendInsertTicks() : ticks
+'' DIAGNOSTIC ONLY: the system clocks the last resend insert took, measured with GETCT() around the
+'' whole insert: the CMD13 of debugSetCmd13BeforeResend() or the gap of debugSetGapBeforeResend(),
+'' whichever ran last. 0 before either has run. Production applications must NOT call this.
+''
+'' @returns ticks - system clocks, divide by CLKFREQ / 1_000_000 for microseconds
+
+  ticks := resend_insert_ticks
+
+PUB debugGetResendCmd13() : r2, count
+'' DIAGNOSTIC ONLY: the last status the card gave to the CMD13 that debugSetCmd13BeforeResend()
+'' asks before a re-send, and how many have been asked since the program started. Production
+'' applications must NOT call this.
+''
+'' @returns r2 - the last answer, R1 << 8 | STATUS as testCMD13() gives it ($FFFF when none arrived, 0 before the first)
+'' @returns count - the CMD13s asked
+
+  r2 := resend_cmd13_r2
+  count := resend_cmd13_count
 
 #endif                                                  ' SD_INCLUDE_INSTRUMENT (characterization knobs)
 
@@ -10924,6 +11092,8 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
           switch_control_status := switch_confirm_status
         switch_confirm_fn := -2
         switch_confirm_status := SUCCESS
+        switch_back_fn := -2                            ' no switch back sent yet by this call
+        switch_back_status := SUCCESS
 #endif
         wk_status := issueCMD6($80FFFFF1, cmd_param0)
         if NOT hs_mode_active AND wk_status <> E_BAD_RESPONSE
@@ -10931,6 +11101,17 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
             applyDefaultSpeedMode()
             if NOT defaultSpeedConfirmed()
               wk_status := E_IO_ERROR
+
+#ifdef SD_INCLUDE_INSTRUMENT
+      CMD_DEBUG_CMD6_RAW:
+        ' Any CMD6 argument, the card's answer in the caller's buffer, and nothing decided from it:
+        ' hs_mode_active and the clock are not touched. The tail count reaches the register read
+        ' through cmd6_tail_bytes and is cleared when the read ends, so no other register read
+        ' sees it.
+        cmd6_tail_bytes := cmd_param2
+        wk_status := issueCMD6(cmd_param0, cmd_param1)
+        cmd6_tail_bytes := 0
+#endif
 
       CMD_SET_SPI_SPEED:
         ' A hand-set clock takes the card OUT of high-speed mode first. The CMD6
@@ -10956,6 +11137,9 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         recompute_clock_state()
         WXPIN(sck, spi_period)
         WXPIN(miso, miso_wxpin)
+
+      CMD_DEBUG_RAW_COMMAND:
+        wk_data := do_debug_raw_command(cmd_param0, cmd_param1)
 #endif
 
 #ifdef SD_INCLUDE_REGISTERS
@@ -20275,6 +20459,9 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 #endif
 #ifdef SD_INCLUDE_INSTRUMENT
     cmd13_check_override := 0                                                   ' diagnostic knob never survives an init
+    cmd6_tail_bytes := 0                                                        '  nor do these three
+    resend_cmd13_enabled := FALSE
+    resend_gap_bytes := 0
 #endif
     probeCmd13()
 
@@ -20739,6 +20926,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     ' garbage -- and a CRC-retry success would leave the sector uncached (the retry
     ' path invalidates, nothing recommits).
     LONG[p_cache] := -1
+#ifdef SD_INCLUDE_INSTRUMENT
+    diag_last_token := -1                                                       ' a read that never reaches its token wait leaves -1, not an earlier read's token
+#endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
     ' TEST HOOK: fail the nth card read (cache misses only -- a cache hit never
@@ -21824,7 +22014,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' A block answered with the CRC-error token ($0B), or a CMD24 refused on its own CRC-7
 ' (R1 bit 3), is re-sent from step 1 once the card is idle again, up to
 ' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop. Nothing is sent between a
-' $0B refusal's busy wait and its re-send, and a re-send that fails returns its own error.
+' $0B refusal's busy wait and its re-send (an SD_INCLUDE_INSTRUMENT build can be told to send one
+' CMD13 there, or to clock the chip-select pattern of one with no command, only when the re-send
+' will follow: debugSetCmd13BeforeResend(), debugSetGapBeforeResend()), and a re-send that fails
+' returns its own error.
 '
 ' *** THE LOCAL LIST ORDER IS LOAD-BEARING. *** Inline PASM reaches only a method's first
 ' 16 longs (parameters, result, locals). Every name the ORG blocks touch sits inside
@@ -22321,10 +22514,42 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
             post_status := noteStatusCheck(SU_WRITE_REJECTED, checkCardStatus(@"writeSector rejected")) ' CSTAT_NOT_CHECKED reads 1 below: the cause was not asked for
             DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
+#ifdef SD_INCLUDE_INSTRUMENT
+          ' debugSetCmd13BeforeResend(): the card's status, asked only when the re-send below will
+          ' follow (the same test) and before it. The transaction testCMD13() sends; its answer is
+          ' recorded and nothing below reads it. How long it took is kept in resend_insert_ticks.
+          if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES AND resend_cmd13_enabled
+            resend_insert_ticks := GETCT()
+            resend_cmd13_r1, resend_cmd13_st := sendCmd13Transaction()
+            resend_insert_ticks := GETCT() - resend_insert_ticks
+            if resend_cmd13_r1 < 0                                              ' no R1 arrived
+              resend_cmd13_r2 := $FFFF
+            else
+              resend_cmd13_r2 := (resend_cmd13_r1 << 8) | resend_cmd13_st
+            resend_cmd13_count++
+          ' debugSetGapBeforeResend(): the same moment and the same test, and the chip-select pattern
+          ' of sendCmd13Transaction() with no command in it: the control for the CMD13 above. Two bytes
+          ' of $FF with CS high, then CS low for the rest, then CS high as that transaction ends. A
+          ' MOSI held high carries no start bit, so the card sees no command.
+          if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES AND resend_gap_bytes > 0
+            resend_insert_ticks := GETCT()
+            if resend_gap_bytes > 2
+              sp_read_ff(0, 2)
+              pinl(cs)
+              sp_read_ff(0, resend_gap_bytes - 2)
+              pinh(cs)
+            else
+              sp_read_ff(0, resend_gap_bytes)                                   ' no room for a selected part: CS stays high
+            resend_insert_ticks := GETCT() - resend_insert_ticks
+            resend_gap_count++
+#endif
+
           ' THE RE-SEND. The card discarded the block, it is idle (its busy wait ended above,
           ' and CS is high), and attempts remain: send the same block again under a new
-          ' CMD24, with nothing between. A card still busy is not re-addressed --
-          ' E_WRITE_REJECTED stands.
+          ' CMD24, with nothing between (an SD_INCLUDE_INSTRUMENT build asked with
+          ' debugSetCmd13BeforeResend() sends one CMD13 first, and one asked with
+          ' debugSetGapBeforeResend() clocks the same chip-select pattern with no command). A card
+          ' still busy is not re-addressed -- E_WRITE_REJECTED stands.
           if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES
             DEBUG[CH_SECTOR]("  [writeSector] re-sending sector ", udec_(sector), " after a CRC rejection")
             next
@@ -23416,6 +23641,38 @@ PRI sendStopTransmission() : status | resp, idx, timeout
         last_cmd12_busy := 0                            ' Success
 #ifdef SD_INCLUDE_TEST_HOOKS
   test_cmd12_stops_sent++                               ' the stop has gone out and been answered or timed out: counted for getTestCmd12StopCount()
+#endif
+
+#ifdef SD_INCLUDE_INSTRUMENT
+PRI do_debug_raw_command(op, arg) : r1 | st
+' Worker side of debugRawCommand(): one command frame, its reply, CS high and 8 recovery clocks.
+' CMD12 goes out as init's CMD12 ahead of its first CMD0 does: the byte before the frame is clocked
+' as cmd() clocks it and NOT judged (no wait for a busy level), then sendStopTransmission(): stuff
+' byte, the first non-$FF byte as R1, and the busy wait after a $00. CMD13 is
+' sendCmd13Transaction(). Any other op sends nothing.
+'
+' @param op - Command number: CMD12 or CMD13
+' @param arg - Ignored
+' @returns r1 - The reply, -1 when no reply arrived or the op is refused
+' @local st - The CMD13 STATUS byte
+
+  if op <> CMD12 AND op <> CMD13
+    return -1                                           ' not a probe command: nothing is sent
+  if op == CMD13
+    r1, st := sendCmd13Transaction()                    ' -1 when no R1 arrived; CS is already high
+  else
+    pinh(cs)                                            ' deselected for the byte before the frame, whatever came before
+    sp_transfer(-1, 8)                                  ' as cmd() does before every frame
+    pinl(cs)
+    sp_transfer_8($FF)                                  ' the byte before the frame: clocked, not looked at
+    sendStopTransmission()
+    if last_cmd12_busy == 1                             ' no R1 came
+      r1 := -1
+    else
+      r1 := last_cmd12_r1
+  pinh(cs)
+  sp_transfer_8($FF)                                    ' 8 recovery clocks with CS high
+
 #endif
 
 #ifdef SD_INCLUDE_DEBUG
@@ -24674,6 +24931,13 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
     status := (test_force_register_r1_now & $80) ? E_TIMEOUT : E_BAD_RESPONSE
 #endif
 
+#ifdef SD_INCLUDE_INSTRUMENT
+  ' debugCMD6Raw(): clocks after the block's CRC with CS still low. Zero for every other read.
+  if cmd6_tail_bytes > 0
+    repeat cmd6_tail_bytes
+      sp_transfer_8($FF)
+#endif
+
   pinh(cs)                                              '  CS HIGH = deselected
 
 PRI fetchCSD(p_csd) : status
@@ -25155,7 +25419,8 @@ PRI applyDefaultSpeedMode() | cmd6_status[16]
 ' output-timing mode, so the switch takes effect even when its RESPONSE cannot
 ' be read cleanly -- issueCMD6's status is deliberately not consulted here;
 ' there is no recovery decision to make on it, and the caller has already
-' recorded the failure that brought us here.
+' recorded the failure that brought us here. An SD_INCLUDE_INSTRUMENT build stores the status and the
+' answer's function group 1 for debugGetLastSwitchBack(); nothing is decided from either.
 '
 ' This is the one place a CMD6 takes the card out of high-speed mode. Every exit from
 ' high speed by command routes here -- the three failed-switch/failed-verify paths, a user
@@ -25163,7 +25428,14 @@ PRI applyDefaultSpeedMode() | cmd6_status[16]
 ' it asked for. A CMD0 also returns the card to default mode (spec 4.3.10), and
 ' the one method that sends one in a session, initCard(), clears hs_mode_active itself.
 
+#ifdef SD_INCLUDE_INSTRUMENT
+  ' The switch back's own answer is kept for debugGetLastSwitchBack(); nothing is decided from it.
+  switch_back_fn := -1
+  if (switch_back_status := issueCMD6($80FFFFF0, @cmd6_status)) == SUCCESS
+    switch_back_fn := cmd6_status.BYTE[16] & $0F
+#else
   issueCMD6($80FFFFF0, @cmd6_status)
+#endif
   hs_mode_active := false
 
 PRI defaultSpeedConfirmed() : bConfirmed | cmd6_status[16]

@@ -4,6 +4,12 @@
 **Disposition:** `retained`
 **Unit status:** the unit in service is PSN `$31899471` (back in service 2026-10-29); it has no census row yet and owes one. Unit PSN `$33549024` is **RETIRED** as of 2026-10-29 (unreadable, `initCardOnly()` error -1; see the note under the designator). The designator and the registers on this page were read from the retired `$33549024` unit (per the note under the designator).
 **Unique ID:** `Longsys/Lexar_MSSD0_6.1_31899471_202411`
+**High-Speed status (2026-11-30), unit `$31899471`, card 25 of the identity pass:** read group A, the tightest band
+(−8..+3). Two open symptoms, both measured at the 2026-11-30 visits and worked in the High-Speed study
+(`DOCs/Analysis/HIGH-SPEED-TIMING-CHARACTERIZATION.md` §8.6 items 3 and 4):
+- after a CRC-rejected write the card is stranded until re-init (punch `TX-SWEEP-HEALTH-CHECK-STOPS-CARD-25`);
+- after the CMD6 switch back from High-Speed it answers function 1 (punch `CMD6-SWITCH-BACK-CONFIRM-RULE-UNMEASURED`).
+Its identity-pass registers are `tools/logs/catalog/_identity/pos-25/census.log`.
 **Test Date:** 2026-02-17 (full re-characterization)
 
 ### Card Designator

@@ -137,6 +137,12 @@ Commands
               tools/logs/catalog/_identity/): one row per position, position | holder.slot | PSN | catalog entry |
               high-speed indicator | identity, each re-derived from that position's census transcript, and the catalog
               entries no position names.
+  identity-registers  [--identity-dir DIR] [--out FILE]: prints (or writes) a Markdown section of the raw registers of
+              all 35 cards from the identity pass's census transcripts (pos-NN/census.log): PSN, MID, PNM, PRV, MDT, the
+              CID, CSD, SCR and OCR as hex, the CMD6 check's maximum current and group 1 support word, the census's
+              capability row (hs_ok, hs_err), and in a collapsible table the 64-byte SD Status and CMD6 block. A card
+              that did not initialize prints "not read at this seating" and the reason. A missing log, a damaged or
+              repeated REG- line, a cut transcript or a missing register is refused (exit 2).
 
 Every command exits 0 on success. A failure of any kind (a bad argument aside) prints one line,
 "catalog_generate: <ExceptionName>: <text>", to stdout and to stderr and exits 2; the runner records it.
@@ -4670,6 +4676,120 @@ def identity_summary_text(seatings, expect, stamp):
     return "\n".join(lines)
 
 
+IDENTITY_REGISTER_NEEDED = ("CID", "CSD", "SCR", "OCR")        # a seated card's log must hold these, whole
+IDENTITY_REGISTER_PAIRS = (("SDSTAT-LO", "SDSTAT-HI", "SDSTAT"), ("CMD6-LO", "CMD6-HI", "CMD6"))
+
+
+def _hex_run(reg):
+    """The bytes of a register as one run of hex digits, no spaces and no $, exactly as the log printed them."""
+    return "".join("%02X" % b for b in reg)
+
+
+def identity_register_facts(position, path):
+    """What one identity census log holds of the registers, for identity-registers: {position, psn, mid, pnm, prv, mdt,
+    cid, csd, scr, ocr, crc7, max_current, support, hs, sdstat, cmd6, why}. why is the reason for a card whose registers were
+    not read (CENSUS-NOINIT or a failed CID read), and every other field is then empty. A log that is absent, that holds a
+    REG- line with a damaged token or a wrong byte count, that prints two different lines of one register, that is cut
+    (a -TRUNCATED line), or that lacks a register the card answered for, is refused: CardRowsRefused."""
+    where = "position %d (%s)" % (position, path)
+    if not os.path.isfile(path):
+        raise CardRowsRefused("%s: no census transcript" % where)
+    f = parse_log(path)
+    if f.get("damaged_reg"):
+        raise CardRowsRefused("%s: damaged REG- line(s): %s" % (where, ", ".join(sorted(set(f["damaged_reg"])))))
+    if f.get("repeated"):
+        raise CardRowsRefused("%s: two different lines of one kind: %s" % (where, ", ".join(f["repeated"])))
+    if f.get("truncated"):
+        raise CardRowsRefused("%s: the transcript was cut (a -TRUNCATED line)" % where)
+    out = {"position": position, "why": ""}
+    if "noinit" in f:
+        out["why"] = "the card did not initialize at this seating (CENSUS-NOINIT %s): no register was read" % (
+            " ".join("%s=%s" % kv_ for kv_ in sorted(f["noinit"].items())))
+        return out
+    regs = f["regs"]
+    failed = f.get("read_failed", {})
+    if "CID" in failed:
+        out["why"] = "the CID read failed (CID-READ status %s): no register was kept" % failed["CID"]
+        return out
+    for name in IDENTITY_REGISTER_NEEDED:
+        if name not in regs:
+            raise CardRowsRefused("%s: no REG-%s line and no %s-READ failure line" % (where, name, name))
+    cid = regs["CID"]
+    d = decode_cid(cid)
+    out.update(psn=psn_dollar(d["psn_hex"]), mid="$%02X" % d["mid"], pnm=d["pnm"], prv=d["prv"],
+               mdt="%d/%d" % (d["year"], d["month"]), cid=_hex_run(cid), csd=_hex_run(regs["CSD"]),
+               scr=_hex_run(regs["SCR"]), ocr=_hex_run(regs["OCR"]))
+    crc = f.get("reg_crc7") or {}
+    if "cid" not in crc or "csd" not in crc:
+        raise CardRowsRefused("%s: no REG-CRC7 line with cid= and csd=" % where)
+    out["crc7"] = "cid %s, csd %s" % ("ok" if crc["cid"] == 1 else "BAD", "ok" if crc["csd"] == 1 else "BAD")
+    for lo, hi, name in IDENTITY_REGISTER_PAIRS:
+        if lo in regs and hi in regs:
+            out[name.lower()] = _hex_run(regs[lo] + regs[hi])
+        elif name in failed:
+            out[name.lower()] = "not read (%s-READ status %s)" % (name, failed[name])
+        else:
+            raise CardRowsRefused("%s: REG-%s and REG-%s are not both present and no %s-READ failure line says why"
+                                  % (where, lo, hi, name))
+    if regs.get("CMD6-LO") and regs.get("CMD6-HI"):
+        st = decode_cmd6_status(regs["CMD6-LO"] + regs["CMD6-HI"])
+        out["max_current"] = "%d mA" % st["max_current"]
+        out["support"] = "$%04X" % st["group1_support"]
+    else:
+        out["max_current"] = out["support"] = "n/a"
+    cap = f.get("capability")
+    out["hs"] = ("hs_ok=%s hs_err=%s" % (cap.get("hs_ok", "?"), cap.get("hs_err", "?"))) if cap else "no capability row"
+    return out
+
+
+def identity_registers_text(identity_dir, stamp):
+    """The Markdown section identity-registers prints: one row per holder position (registers as hex) and a second, collapsible
+    table of the SD Status and CMD6 check blocks. Refused (CardRowsRefused) when any of the 35 logs is."""
+    facts = {}
+    for position in range(1, IDENTITY_POSITIONS + 1):
+        rel = "pos-%02d/census.log" % position
+        facts[position] = identity_register_facts(position, os.path.join(identity_dir, rel))
+    read = [p for p in facts if not facts[p]["why"]]
+    lines = ["## Registers of all %d cards (identity pass, driver v1.8.0, 2026-11-29)" % IDENTITY_POSITIONS, "",
+             "Generated by `tools/catalog_generate.py identity-registers` at %s from the census transcripts "
+             "`tools/logs/catalog/_identity/pos-NN/census.log` (NN = the card number, 01 to %d, its place in the holder order). "
+             "Nothing in these two tables is typed. To regenerate: run that command and paste its output over this section. "
+             "These values supersede the August 2026 census values for the same cards; the per-card pages below keep their "
+             "history." % (stamp, IDENTITY_POSITIONS), "",
+             "Registers read: %d of %d. Not read at this seating: %d. Every register is the raw bytes the log printed, most "
+             "significant byte first, with no spaces and no `$`." % (len(read), IDENTITY_POSITIONS, len(facts) - len(read)), "",
+             "### Identity and registers", "",
+             "| Card | PSN | MID | PNM | PRV | MDT | CID | CSD | SCR | OCR | CRC-7 | CMD6 max current | CMD6 group 1 support | Census capability row |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for position, r in facts.items():
+        if r["why"]:
+            lines.append("| %d | not read at this seating: %s |||||||||||||" % (position, _md_cell(r["why"])))
+            continue
+        lines.append("| %d | `%s` | %s | %s | %s | %s | `%s` | `%s` | `%s` | `%s` | %s | %s | %s | %s |" % (
+            position, r["psn"], r["mid"], _md_cell(r["pnm"]), r["prv"], r["mdt"], r["cid"], r["csd"], r["scr"], r["ocr"],
+            r["crc7"], r["max_current"], r["support"], r["hs"]))
+    lines += ["", "### SD Status and CMD6 check block", "",
+              "<details><summary>SD Status (64 bytes) and CMD6 check-mode block (64 bytes), per card</summary>", "",
+              "| Card | SD Status | CMD6 check block |", "|---|---|---|"]
+    for position, r in facts.items():
+        if r["why"]:
+            lines.append("| %d | not read at this seating | not read at this seating |" % position)
+        else:
+            lines.append("| %d | `%s` | `%s` |" % (position, r["sdstat"], r["cmd6"]))
+    lines += ["", "</details>", ""]
+    return "\n".join(lines)
+
+
+def cmd_identity_registers(args):
+    text = identity_registers_text(args.identity_dir, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    if args.out:
+        write_text(args.out, text)
+        print("identity-registers: wrote %s" % args.out)
+    else:
+        print(text)
+    return 0
+
+
 def cmd_identity_position(args):
     holder, slot = identity_slot(args.position)
     print("position=%d" % args.position)
@@ -4939,10 +5059,14 @@ def main(argv=None):
     isum = sub.add_parser("identity-summary")
     isum.add_argument("--identity-dir", default=IDENTITY_DIR)
     isum.add_argument("--expect", default=EXPECT_PATH)
+    ireg = sub.add_parser("identity-registers")
+    ireg.add_argument("--identity-dir", default=IDENTITY_DIR)
+    ireg.add_argument("--out", default=None, help="write the section to this file instead of printing it")
     args = parser.parse_args(argv)
     handlers = {"cards-rows": cmd_cards_rows, "generate": cmd_generate, "expect-get": cmd_expect_get, "psn-of": cmd_psn_of, "facts": cmd_facts,
                 "check-step": cmd_check_step, "figures": cmd_figures, "identity-position": cmd_identity_position,
-                "identity-record": cmd_identity_record, "identity-summary": cmd_identity_summary}
+                "identity-record": cmd_identity_record, "identity-summary": cmd_identity_summary,
+                "identity-registers": cmd_identity_registers}
     try:
         return handlers[args.command](args)
     except Exception as exc:                     # every failure is reported, to both streams, and never swallowed

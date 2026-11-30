@@ -243,6 +243,123 @@
 ''                      the build stops on CAP_TXPAD, CAP_TXPAD_0, _1 and _10 .. _16, but any other
 ''                      spelling (CAP_TXPAD_17 and up, CAP_TXPAD_02, CAP_TXPAD_A) names a symbol
 ''                      nothing tests, and the build runs as if it had not been given.
+''   -D CAP_AFTER_REJECT  Capture the transaction that follows a write the card rejected. Needs
+''                      -D PATTERN_STUDY; not with CAP_TXPAD_<n>, because this knob sets the pads
+''                      itself. After the High-Speed entry and the warm-up, and BEFORE the window is
+''                      armed (so the pad-2 writes, and without WRITE_CAPTURE the second write,
+''                      are not captured), the arm turns the driver's hp-aware pad rule off, sets
+''                      pad 2 and writes the study's sector A and then sector B, each followed by a
+''                      read of that sector and each with its own line (the recovery sequence's
+''                      first step, with the bytes the pad sweep's seed 2 makes: pattern A byte
+''                      idx = (idx + 2*37) & $FF to sector A, pattern B -- alternating $AA and
+''                      $55, $55 at the even offsets on an even pad -- to sector B); then it puts
+''                      the shipped pad and the rule back. THIS ARM THEREFORE WRITES SECTORS A AND
+''                      B, at pad 2 with the rule off. When High-Speed is not active only those
+''                      pad-2 writes are skipped, and one line says so. The order of writes:
+''                        without WRITE_CAPTURE   1. at pad 2, pattern A to sector A and pattern B
+''                                                   to sector B, each read back (the writes some
+''                                                   cards reject on every attempt);
+''                                                2. the study PATTERN (isp_sector_pattern.fill)
+''                                                   to sector A at the shipped pad, made before
+''                                                   the window opens (sector A held pattern A);
+''                                                3. captured: the CMD17 read of sector A, judged
+''                                                   against the study pattern. It shows the
+''                                                   CMD17, its R1 and what the card sends in the
+''                                                   window when the read after a rejection times
+''                                                   out.
+''                        with WRITE_CAPTURE      1. the same two pad-2 writes and read-backs;
+''                                                2. captured: the COMPLEMENT of the study
+''                                                   pattern at the shipped pad, judged against
+''                                                   the complement. No write is made between
+''                                                   step 1 and the window. Normally built with
+''                                                   ARM_AT_BUSY_RELEASE, to see the accepted
+''                                                   write's busy release and the driver's CMD13
+''                                                   after it.
+''                      Lines. status is the call's return; read is the read-back's status ("--"
+''                      when the write failed and no read was made); code, r1 and tok are
+''                      getWriteDiag()'s result_code, R1 and data response byte (the call's LAST
+''                      attempt); diag is "stale", with code, r1, tok, busy_us and to all "--",
+''                      when getWriteDiag()'s sector is not the sector written (the record is an
+''                      earlier write's), else "ok"; pad is the effective TX pad
+''                      (debugGetEffectiveTxAlignDelay()); resend is
+''                      the getWriteCRCRetryCount() delta over that one call, so it counts RE-SENDS
+''                      (a block rejected on all 3 attempts prints resend=2); busy_us is
+''                      debugGetLastBusyTicks() in microseconds (-1 when the driver declined to
+''                      measure) and to is debugGetLastBusyTimedOut(): WHEN to=1 busy_us IS THE
+''                      CEILING THE WAIT ENDED AT, not the card's busy time. hs is 1 when
+''                      High-Speed was active as the line was made. The masking is the shmoo's
+''                      renderWriteFields(): tok, busy_us and to print only for result codes 3 to
+''                      7 (a data response was read and a busy wait ran in THIS write), tok prints
+''                      "none" for code 2 (the data-response timeout, which sets the byte to $FF:
+''                      no token), and r1 prints "--" for codes 0 (no CMD24 sent) and 8 (no R1
+''                      arrived; the driver's R1 is then a placeholder that reads clean). Any other
+''                      value would be from an earlier write:
+''                        "  [study] AFTER_REJECT pre-write lba=<n> pad=<p> hs=<0|1> status=<s> read=<s|--> diag=<ok|stale> code=<c|--> r1=<$hh|--> tok=<$hh|none|--> resend=<n>"
+''                        "  [study] AFTER_REJECT INCONCLUSIVE: pad 2 was not rejected, so what follows is not after a rejected write"
+''                        "  [study] AFTER_REJECT skipped: High-Speed is not active"
+''                        "  [study] AFTER_REJECT second write pad=<p> hs=<0|1> status=<s> diag=<ok|stale> code=<c|--> r1=<$hh|--> tok=<$hh|none|--> resend=<n> busy_us=<n|--> to=<0|1|-->"
+''                        "  [study] AFTER_REJECT the second write failed: the captured read is not of an accepted write"
+''                        "  [study] AFTER_REJECT captured write pad=<p> hs=<0|1> status=<s> diag=<ok|stale> code=<c|--> r1=<$hh|--> tok=<$hh|none|--> resend=<n> busy_us=<n|--> to=<0|1|-->"
+''                      One pre-write line per sector. INCONCLUSIVE is printed when every pad-2
+''                      write returned success on its first attempt (code 7, resend 0, diag ok),
+''                      after the pre-write lines. The "second write" line, and the "failed" line
+''                      when that write returned negative (it follows the second line, before the
+''                      capture), are made without WRITE_CAPTURE only. The "captured
+''                      write" line is made with WRITE_CAPTURE only, after the window and before the
+''                      guard check; it reports the captured write itself (resend counts from before
+''                      the window).
+''                      On either build, AFTER the guard check and the study read-back (so the CMD13
+''                      can disturb neither; a guard failure ends the run before it), one more line:
+''                        "  [study] AFTER_REJECT after: cmd13=$hhhh"
+''                      is sd.testCMD13()'s R2 word (R1 << 8 | status); cmd13=$FFFF means no answer
+''                      (or no worker). finish() puts the shipped pad and the rule back.
+''   -D CAP_AFTER_SWITCHBACK
+''                      A READ-ONLY, DEFAULT-SPEED capture of a read made after the card was
+''                      switched to High-Speed and back. Needs -D NEIGHBOUR_56; not with FSPI_HS,
+''                      PATTERN_STUDY, PATTERN_LBA, PATTERN_AA, WRITE_CAPTURE or any HS_*, because
+''                      the captured read is a default-speed read of a sector this arm does not
+''                      write. After the card is up and before the warm-up read, the arm calls
+''                      sd.debugSetSwitchControl(TRUE) and sd.readSwitchResultRaw() (the driver's
+''                      own path: switch to High-Speed, switch back, confirm), then sets the
+''                      control off again. The 64-byte block is filled with $5A first. One line:
+''                        "  [switchback] status=<s> delivered=<0|1> crc_bad=<0|1> byte16=$hh confirm_fn=<n> confirm_status=<n> control_fn=<n> ctl_status=<n> back_fn=<n> back_status=<n>"
+''                      delivered is 1 when the status is 0, or is E_IO_ERROR (-7) with byte 16
+''                      changed from its $5A fill; crc_bad is 1 when the status is E_CRC_ERROR (-4),
+''                      a block that arrived with a bad CRC on every attempt. byte16 IS THE CMD6
+''                      RESULT BLOCK'S BYTE 16 AND MEANS SOMETHING ONLY WHEN delivered=1 AND
+''                      crc_bad=0; it is UNTRUSTED at crc_bad=1 and at status -7 (there it can be the
+''                      mode-1 block with a bad CRC); otherwise it is the fill. The confirm_*,
+''                      control_fn and ctl_status fields are
+''                      sd.debugGetLastSwitchConfirm() (confirm_fn, confirm_status, control_fn,
+''                      ctl_status) and back_fn, back_status are sd.debugGetLastSwitchBack(). For
+''                      the *_fn fields -1 is "asked, block could not be read" and -2 is "not
+''                      asked"; back_fn=-2 means no switch back was sent. WHEN A *_fn IS -2 ITS
+''                      *_status IS A PLACEHOLDER 0, not an answer. One more line, before it, says
+''                      the build carries the driver's INSTRUMENT, DEBUG and HEALTH tiers. Needs -D
+''                      PROBE_VBR (the volume boot sector carries the MISO transitions; the default
+''                      sector and sector 0 are blank and give MISO nothing to change on); not with
+''                      FSPI_12M5, FSPI_6M25 or FSPI_400K. The warm-up and the captured read follow
+''                      as in the plain build, of the volume boot sector. G1 has no known answer for
+''                      this arm (G1_ANSWER_KNOWN is 0): the switched card is the unknown, so the
+''                      ledger reports it NOT-TESTED. With SB_SKIP_SWITCH, the control, the answer
+''                      is known and G1 is judged.
+''                      THE PREMISE. Bus timing in SPI mode is that of SD mode (Physical Layer
+''                      Part 1, 7.8 "Bus Timing": "Bus timing is identical to SD mode"), so the SD
+''                      Physical Layer Simplified Specification 9.10 applies, Figures 6-11 and 6-13
+''                      (PDF pages 307-308): in default speed the card's output is valid at most
+''                      14 ns after the FALLING SCK edge and held 0 ns past the next fall; in
+''                      High-Speed it is valid at most 14 ns after the RISING edge and held 2.5 ns
+''                      past the next rise. So a card whose High-Speed output is still in force
+''                      after the switch back shows in the capture as MISO changing on the rise;
+''                      a card back in default speed changes it on the fall.
+''   -D SB_SKIP_SWITCH  The control for CAP_AFTER_SWITCHBACK (needs it). The same build and the same
+''                      driver tiers, with no switch: readSwitchResultRaw() is not called and one
+''                      line is printed:
+''                        "  [switchback] skipped: the control (same build, no switch)"
+''                      The warm-up and the captured read are as for the switch-back build. The
+''                      INSTRUMENT tier the knob needs is built either way, so the two captures
+''                      differ only by the switch. (Without CAP_AFTER_SWITCHBACK the plain build
+''                      is a control with a different driver tier.)
 ''   -D ARM_AT_BURST    delay the window by 96_217 sysclks after the arming CS fall, so a
 ''                      SHORT window lands ON the data burst (samples 104_418..161_748) instead
 ''                      of at the head of the transaction. The placement knob for
@@ -371,7 +488,9 @@
 ''                      whether high speed is still active. A failed captured read is flagged: the
 ''                      driver makes up to 3 attempts, so up to 2 re-sends, inside the window. THIS ARM BUILDS THE
 ''                      DRIVER WITH ITS INSTRUMENT, DEBUG AND HEALTH TIERS (the setters live there),
-''                      so it is the one arm whose captured read is not the shipped driver's.
+''                      so the captured read is not the shipped driver's. Every PATTERN_STUDY build
+''                      is such a build (it carries these tiers through this same symbol), and so is
+''                      -D CAP_AFTER_SWITCHBACK, which builds the INSTRUMENT tier alone.
 ''   -D ARM_CS2 / ARM_CS3      arm on the 2nd / 3rd CS fall instead of the 1st.
 ''   -D NO_WARMUP       do not discard a first read after init (reproduces the first-access
 ''                      stall: the first read after init runs many times longer than the next).
@@ -1189,6 +1308,88 @@
 #endif
 #endif
 
+#ifdef SB_SKIP_SWITCH
+#ifndef CAP_AFTER_SWITCHBACK
+#error "SB_SKIP_SWITCH needs -D CAP_AFTER_SWITCHBACK: it is that arm's control, and alone it would be silently discarded."
+#endif
+#endif
+
+' *** CAP_AFTER_REJECT AND CAP_AFTER_SWITCHBACK: WHAT EACH NEEDS AND WHAT EACH REFUSES. ***
+' CAP_AFTER_REJECT writes the study's pattern sector before the window, so it is a PATTERN_STUDY
+' knob, and it sets the write pad itself, so a second pad knob would be silently discarded.
+' CAP_AFTER_SWITCHBACK is a read at the default speed of a sector the arm does not write: every
+' symbol that writes, enters High-Speed or ends the run before the main flow would be discarded.
+#ifdef CAP_AFTER_REJECT
+#ifndef PATTERN_STUDY
+#error "CAP_AFTER_REJECT needs -D PATTERN_STUDY: the writes it makes are the study's pattern writes, to the study's scratch sector, on a study card only."
+#endif
+#ifdef CAP_TXPAD_REQUESTED
+#error "CAP_AFTER_REJECT and CAP_TXPAD_<n> are mutually exclusive: CAP_AFTER_REJECT sets the pads of its own writes, so the second pad would be silently discarded."
+#endif
+#endif
+#ifdef CAP_AFTER_SWITCHBACK
+#ifndef NEIGHBOUR_56
+#error "CAP_AFTER_SWITCHBACK needs -D NEIGHBOUR_56: the capture is taken in the neighbour layout, which needs no harness wire."
+#endif
+#ifndef PROBE_VBR
+#error "CAP_AFTER_SWITCHBACK needs -D PROBE_VBR: the volume boot sector carries the MISO transitions the capture reads, and the default sector and sector 0 are blank."
+#endif
+#ifdef FSPI_12M5
+#error "CAP_AFTER_SWITCHBACK and FSPI_12M5 are mutually exclusive: the captured read is at the default speed the card comes up at."
+#endif
+#ifdef FSPI_6M25
+#error "CAP_AFTER_SWITCHBACK and FSPI_6M25 are mutually exclusive: the captured read is at the default speed the card comes up at."
+#endif
+#ifdef FSPI_400K
+#error "CAP_AFTER_SWITCHBACK and FSPI_400K are mutually exclusive: the captured read is at the default speed the card comes up at."
+#endif
+#ifdef FSPI_HS
+#error "CAP_AFTER_SWITCHBACK and FSPI_HS are mutually exclusive: the captured read is at the default speed, after the switch back, and FSPI_HS would enter High-Speed again."
+#endif
+#ifdef PATTERN_STUDY
+#error "CAP_AFTER_SWITCHBACK and PATTERN_STUDY are mutually exclusive: the study enters High-Speed and writes, and this arm is a default-speed read."
+#endif
+#ifdef PATTERN_LBA
+#error "CAP_AFTER_SWITCHBACK and PATTERN_LBA are mutually exclusive: this arm is a read and writes nothing."
+#endif
+#ifdef PATTERN_AA
+#error "CAP_AFTER_SWITCHBACK and PATTERN_AA are mutually exclusive: this arm is a read and writes nothing."
+#endif
+#ifdef WRITE_CAPTURE
+#error "CAP_AFTER_SWITCHBACK and WRITE_CAPTURE are mutually exclusive: this arm captures a read."
+#endif
+#ifdef HS_ENTRY_REQUESTED
+#error "CAP_AFTER_SWITCHBACK and HS_ENTRY_* are mutually exclusive: this arm runs at the default speed."
+#endif
+#ifdef HS_CAPTURE_REQUESTED
+#error "CAP_AFTER_SWITCHBACK and HS_CAPTURE_* are mutually exclusive: this arm runs at the default speed."
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+#error "CAP_AFTER_SWITCHBACK and ARM_AT_INIT_CLOCKS are mutually exclusive: that arm returns before the switch is made."
+#endif
+#ifdef G9_COUNTER
+#error "CAP_AFTER_SWITCHBACK and G9_COUNTER are mutually exclusive: the G9 arm opens no card and takes no capture."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "CAP_AFTER_SWITCHBACK and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED."
+#endif
+#ifdef CERT_EXPORT
+#error "CAP_AFTER_SWITCHBACK and CERT_EXPORT are mutually exclusive: the certification limb opens no card."
+#endif
+#ifdef OBS_WIT_CAL
+#error "CAP_AFTER_SWITCHBACK and OBS_WIT_CAL are mutually exclusive: the witness calibration opens no card."
+#endif
+#endif
+
+' The study's pad bookkeeping (the shipped pad held for finish() to put back) is needed by either
+' knob that replaces the write pad.
+#ifdef CAP_TXPAD_REQUESTED
+#define STUDY_PAD_TOUCHED
+#endif
+#ifdef CAP_AFTER_REJECT
+#define STUDY_PAD_TOUCHED
+#endif
+
 ' HS_CELL_ARM: either symbol was given, or the study arm, which sets the entry offset itself and
 ' reports the cell. It selects the arm's code, its report and the driver tiers it needs
 ' (exported further down).
@@ -1257,7 +1458,7 @@
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
-' *** THE HIGH-SPEED CELL ARM IS THE ONE EXCEPTION TO THE NO-DEBUG-GATE RULE ABOVE. ***
+' *** THE HIGH-SPEED CELL ARM IS THE FIRST EXCEPTION TO THE NO-DEBUG-GATE RULE ABOVE. ***
 ' The align-delay and floor-rule setters, and the hp and delay getters, exist only in the
 ' INSTRUMENT tier (which implies DEBUG), so this arm cannot be built without it; HEALTH adds the
 ' CRC counters the report reads. The captured read then runs through a readSector() that carries
@@ -1266,6 +1467,13 @@
 #ifdef HS_CELL_ARM
 #pragma exportdef SD_INCLUDE_INSTRUMENT
 #pragma exportdef SD_INCLUDE_HEALTH
+#endif
+' CAP_AFTER_SWITCHBACK reads the switch confirmation and switch-back answers, which exist in the
+' INSTRUMENT tier only. It is the second exception to the rule above, and for the same reason: the
+' getters cannot be had without the tier. Nothing else of the tier is called. SB_SKIP_SWITCH, its
+' control, builds the same tier so that the two captures differ only by the switch.
+#ifdef CAP_AFTER_SWITCHBACK
+#pragma exportdef SD_INCLUDE_INSTRUMENT
 #endif
 ' The shared monitor object defaults to the neighbour layout. Every build that is not
 ' -D NEIGHBOUR_56 captures through the landed pads, so it exports the flag that selects them.
@@ -2187,7 +2395,9 @@ CON ' ---- The probe transaction ----
 #elseifdef PATTERN_AA
     PROBE_SECTOR  = 100_000
 #elseifdef PATTERN_STUDY
-    ' The study's scratch sector A: the only sector this arm writes, and the one it captures.
+    ' The study's scratch sector A: the sector this arm captures, and the only one it writes -- except
+    ' under -D CAP_AFTER_REJECT, which also writes the study's scratch sector B, and writes both at
+    ' TX pad 2 with the pad rule off.
     PROBE_SECTOR  = study.SECTOR_A
 #elseifdef PROBE_STAMPED
     ' *** THE SAME SECTOR AS PATTERN_LBA, BUT WITHOUT THE WRITE -- and that IS the point. ***
@@ -2227,6 +2437,10 @@ CON ' ---- The probe transaction ----
     ' Stands in studyShippedTxPad until the arm has replaced the shipped write pad, so finish()
     ' puts back a pad only when one was replaced. No pad is negative.
     STUDY_PAD_UNSET = -1
+#ifdef CAP_AFTER_REJECT
+    ' The TX pad of the write that some cards reject, which -D CAP_AFTER_REJECT makes first.
+    REJECT_PAD = 2
+#endif
 #ifdef CAP_TXPAD_2
     STUDY_TXPAD = 2
 #elseifdef CAP_TXPAD_3
@@ -2337,6 +2551,12 @@ CON ' ---- The probe transaction ----
     G1_ANSWER_KNOWN = 0                         ' window relocated to the busy release: no skeleton in it
 #elseifdef WRITE_CAPTURE
     G1_ANSWER_KNOWN = 1                         ' the CMD24 write, judged on the write skeleton
+#elseifdef CAP_AFTER_SWITCHBACK
+#ifdef SB_SKIP_SWITCH
+    G1_ANSWER_KNOWN = 1                         ' the control: a CMD17 read of the volume boot sector, no switch made
+#else
+    G1_ANSWER_KNOWN = 0                         ' the read follows a switch to High-Speed and back: the switched card is what is unknown
+#endif
 #elseifdef PROBE_STAMPED
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write before it
 #elseifdef PROBE_MBR
@@ -2665,15 +2885,31 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     studyGroup  LONG    0
     studyNumber LONG    0
     studyOffset LONG    0
-#ifdef CAP_TXPAD_REQUESTED
-    ' The write pad the driver shipped, held while -D CAP_TXPAD_<n> has another in force, for
-    ' finish() to put back. STUDY_PAD_UNSET when no pad was replaced.
+#ifdef STUDY_PAD_TOUCHED
+    ' The write pad the driver shipped, held while -D CAP_TXPAD_<n> or -D CAP_AFTER_REJECT has
+    ' another in force, for finish() to put back. STUDY_PAD_UNSET when no pad was replaced.
     studyShippedTxPad LONG STUDY_PAD_UNSET
+#endif
+#ifdef CAP_AFTER_REJECT
+    ' The text of a write line's tok= and busy_us= fields: a value, or "--" when the driver's
+    ' record for it is not from the write being reported.
+    rjR1        BYTE    0[4]
+    rjTok       BYTE    0[5]
+    rjBusy      BYTE    0[12]
+    rjTo        BYTE    0[3]
+    rjCode      BYTE    0[4]
+    rjDiag      BYTE    0[6]
+    rjRd        BYTE    0[12]
 #endif
     ' The 512 bytes the sector should hold, for the read-back's verdict.
     studyExp    BYTE    0[SECTOR_BYTES]
     ' The bytes of a CRC-off re-read, taken only to classify a read the driver refused.
     studyGot    BYTE    0[SECTOR_BYTES]
+#endif
+
+#ifdef CAP_AFTER_SWITCHBACK
+    ' The 64-byte status block readSwitchResultRaw() fills.
+    swBuf       BYTE    0[64]
 #endif
 
     ' Clocks left over in a partial trailing byte from the last decodeStream(). Published
@@ -3005,6 +3241,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     resolveProbeLba()
 #endif
 
+#ifdef CAP_AFTER_SWITCHBACK
+    ' The card is switched to High-Speed and back before anything is captured, so the warm-up and
+    ' the captured read run at the default speed on a card that has made the round trip.
+    switchBackProbe()
+#endif
+
     ' *** THE WARM-UP READ. ***
     ' The first transaction after
     ' initCardOnly() stalls on some cards -- a first 512 B read can run ~26x its own next
@@ -3012,6 +3254,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' asymmetry.
     warmUpRead()
     mark(MK_WARMUP_DONE)
+
+#ifdef CAP_AFTER_REJECT
+    ' Before the CRC counters are snapshotted and before the window is armed, so neither write
+    ' is captured and neither is counted into the captured transaction's re-sends.
+    studyAfterReject()
+#endif
 
 #ifdef HS_CELL_ARM
 #ifdef HS_CAPTURE_REQUESTED
@@ -3086,6 +3334,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #ifdef HS_CELL_ARM
     hsCellAfterRead(status)
 #endif
+#ifdef CAP_AFTER_REJECT
+#ifdef WRITE_CAPTURE
+    ' The captured write's own diagnostics, read before anything else touches the card.
+    studyCapturedWriteLine(status)
+#endif
+#endif
 
     ' *** GUARD CHECK AND ABORT. ***
     ' A streamer that overran once has already written into the
@@ -3116,6 +3370,10 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     analyseSector()
 #ifdef PATTERN_STUDY
     studyReadback(status)
+#ifdef CAP_AFTER_REJECT
+    ' After the guard check and the read-back, so the CMD13 can disturb neither.
+    studyAfterCmd13()
+#endif
 #endif
 
     if not captureLanded()
@@ -4050,6 +4308,47 @@ PRI hsCellAfterRead(status) | mismatches, resends, hsOn
 #endif
 
 
+#ifdef CAP_AFTER_SWITCHBACK
+PRI switchBackProbe() | status, delivered, crcBad, confFn, confStatus, ctlFn, ctlStatus, backFn, backStatus
+' Switch the card to High-Speed and back through the driver's own path and say what the card
+' answered. The control query is asked too, so the confirmation can be read against a card that
+' had not switched. The SPI clock is never raised, and the control is turned off again.
+'
+' @local status - The call's return
+' @local delivered - 1 when swBuf holds a block to read byte 16 from: the status is 0, or it is
+'                    E_IO_ERROR with byte 16 changed from its $5A fill (then the block may be the
+'                    mode-1 block with a bad CRC, and byte 16 is untrusted)
+' @local crcBad - 1 when the status is E_CRC_ERROR: a block arrived but its CRC was wrong on every
+'                 attempt, so byte 16 is untrusted
+' @local confFn - Function group 1 the confirmation query reported
+' @local confStatus - The confirmation query's status
+' @local ctlFn - Function group 1 the control query reported
+' @local ctlStatus - The control query's status
+' @local backFn - Function group 1 the switch back's own status block reported
+' @local backStatus - The switch back command's status
+
+    debug(zstr_(@pzSbTier))
+#ifdef SB_SKIP_SWITCH
+    ' The control: the same build and the same tiers, with no switch made.
+    debug(zstr_(@pzSbSkipped))
+#else
+    bytefill(@swBuf, $5A, 64)                   ' a block the call never filled reads $5A, not the last call's bytes
+    sd.debugSetSwitchControl(TRUE)
+    status := sd.readSwitchResultRaw(@swBuf)
+    sd.debugSetSwitchControl(false)
+    confFn, confStatus, ctlFn, ctlStatus := sd.debugGetLastSwitchConfirm()
+    backFn, backStatus := sd.debugGetLastSwitchBack()
+    delivered := 0
+    crcBad := 0
+    if status == 0 or (status == sd.E_IO_ERROR and swBuf[16] <> $5A)
+        delivered := 1
+    if status == sd.E_CRC_ERROR
+        crcBad := 1
+    debug("  [switchback] status=", sdec_(status), " delivered=", udec_(delivered), " crc_bad=", udec_(crcBad), " byte16=", uhex_byte_(swBuf[16]), " confirm_fn=", sdec_(confFn), " confirm_status=", sdec_(confStatus), " control_fn=", sdec_(ctlFn), " ctl_status=", sdec_(ctlStatus), " back_fn=", sdec_(backFn), " back_status=", sdec_(backStatus))
+#endif
+#endif
+
+
 PRI preparePattern() : ok
 ' Write the armed reference pattern, if any, and leave secBuf in the state the arm needs.
 
@@ -4136,6 +4435,323 @@ PRI studyApplyTxPad()
     sd.debugSetTxPadRuleEnabled(false)
     sd.debugSetTxAlignDelay(STUDY_TXPAD)
     debug("  [study] CAP_TXPAD: the captured write is made at pad ", udec_(STUDY_TXPAD), " with the pad rule off; the shipped pad is ", udec_(studyShippedTxPad))
+#endif
+
+
+#ifdef CAP_AFTER_REJECT
+PRI studyAfterReject() | status, code, r1, tok, sector, resend0, resends, busyTicks, timedOut, pad, cleanA, cleanB
+' The writes made before the window, so a card that rejected the pad-2 writes is photographed on
+' the transaction that follows. The pad-2 writes are made only when High-Speed is active. The pad rule is
+' turned off and pad REJECT_PAD is set for the two pad-2 writes (sector A, then sector B, each
+' with its own line, as the recovery sequence's first step does); the shipped pad (kept for
+' finish()) and the rule are put back before anything else runs. When both were accepted with no
+' re-send the card did not reject, and a line says so. Without High-Speed only those pad-2 writes
+' are skipped (one line says so); the second write below is still made.
+'
+' The two pad-2 writes are the recovery sequence's first step: pattern A (byte idx is
+' (idx + REJECT_PAD * 37) & $FF) to sector A and pattern B (alternating $AA and $55, $55 at the
+' even offsets on an even pad) to sector B, each read back at once, and the same on either build.
+' Without WRITE_CAPTURE: then the study pattern at the shipped pad to sector A, and the captured
+' transaction is the read of sector A, which the readback judges against the study pattern. With
+' WRITE_CAPTURE: the captured transaction is the write of the complement of the study pattern at
+' the shipped pad, which preparePattern() has put in secBuf.
+'
+' @local status - The write's return
+' @local code - getWriteDiag() result_code of the write
+' @local r1 - getWriteDiag() R1 of the write
+' @local tok - getWriteDiag() data response byte of the write
+' @local sector - getWriteDiag() sector of the write
+' @local resend0 - The write re-send count before the write
+' @local resends - Block re-sends the write took
+' @local busyTicks - The write's busy period, in sysclks
+' @local timedOut - TRUE when the busy wait ended at its ceiling
+' @local pad - The shipped pad
+' @local cleanA - TRUE when the pad-2 write to sector A was accepted with no re-send
+' @local cleanB - TRUE when the pad-2 write to sector B was accepted with no re-send
+
+    if sd.isHighSpeedActive()
+        studyShippedTxPad := sd.debugGetTxAlignDelay()
+        pad := studyShippedTxPad
+        sd.debugSetTxPadRuleEnabled(false)
+        sd.debugSetTxAlignDelay(REJECT_PAD)
+        cleanA := rejectPreWrite(study.SECTOR_A, 0)
+        cleanB := rejectPreWrite(study.SECTOR_B, 1)
+        sd.debugSetTxAlignDelay(pad)
+        sd.debugSetTxPadRuleEnabled(true)
+        if cleanA and cleanB
+            debug(zstr_(@pzRjInconclusive))
+    else
+        debug(zstr_(@pzRjNoHs))
+#ifndef WRITE_CAPTURE
+    pat.fill(@secBuf, study.SECTOR_A)
+    resend0 := sd.getWriteCRCRetryCount()
+    status := sd.writeSectorRaw(study.SECTOR_A, @secBuf)
+    code, r1, tok, sector := sd.getWriteDiag()
+    busyTicks := sd.debugGetLastBusyTicks()
+    timedOut := sd.debugGetLastBusyTimedOut()
+    rejectFields(code, r1, tok, sector, study.SECTOR_A, busyTicks, timedOut)
+    resends := sd.getWriteCRCRetryCount() - resend0
+    rejectWriteLine(@pzRjSecond, status, resends)
+    if status < 0
+        debug(zstr_(@pzRjSecondFail))
+#endif
+
+
+PRI rejectPreWrite(lba, patSel) : clean | status, code, r1, tok, sector, resend0, resends, hs, idx, rstat, pad
+' One pad-2 write, its read-back and its line. patSel 0 writes pattern A, 1 pattern B, byte for
+' byte what the pad sweep's seed for pad REJECT_PAD writes (see rejectPatByte()). The sector is
+' read back into studyGot straight after a write that returned success, and the read's status is
+' printed (the bytes are not compared).
+'
+' @param lba - The sector written
+' @param patSel - 0 for pattern A, 1 for pattern B
+' @returns clean - TRUE when the write returned success on its first attempt (code 7, no re-send)
+'                  and the driver's record is this write's
+' @local status - The write's return
+' @local code - getWriteDiag() result_code of the write
+' @local r1 - getWriteDiag() R1 of the write
+' @local tok - getWriteDiag() data response byte of the write
+' @local sector - getWriteDiag() sector of the write
+' @local resend0 - The write re-send count before the write
+' @local resends - Block re-sends the write took
+' @local hs - 1 when High-Speed is active
+' @local idx - Byte offset while the pattern is built
+' @local rstat - The read-back's status
+' @local pad - The TX pad in effect
+
+    repeat idx from 0 to SECTOR_BYTES - 1
+        secBuf[idx] := rejectPatByte(patSel, idx)
+    resend0 := sd.getWriteCRCRetryCount()
+    status := sd.writeSectorRaw(lba, @secBuf)
+    code, r1, tok, sector := sd.getWriteDiag()
+    rejectFields(code, r1, tok, sector, lba, -1, false)
+    resends := sd.getWriteCRCRetryCount() - resend0
+    if status >= 0
+        bytefill(@studyGot, $5A, SECTOR_BYTES)
+        rstat := sd.readSectorRaw(lba, @studyGot)
+        rejectDec(@rjRd, rstat)
+    else
+        rjRd[0] := "-"
+        rjRd[1] := "-"
+        rjRd[2] := 0
+    pad := sd.debugGetEffectiveTxAlignDelay()
+    if sd.isHighSpeedActive()
+        hs := 1
+    else
+        hs := 0
+    debug("  [study] AFTER_REJECT pre-write lba=", udec_(lba), " pad=", udec_(pad), " hs=", udec_(hs), " status=", sdec_(status), " read=", zstr_(@rjRd), " diag=", zstr_(@rjDiag), " code=", zstr_(@rjCode), " r1=", zstr_(@rjR1), " tok=", zstr_(@rjTok), " resend=", udec_(resends))
+    clean := status >= 0 and code == 7 and resends == 0 and sector == lba
+
+
+PRI rejectPatByte(patSel, idx) : value
+' One byte of the pad-2 pre-write patterns, the rule the pad sweep's patByte() applies at pad
+' REJECT_PAD. Pattern A is (idx + REJECT_PAD * 37) & $FF. Pattern B alternates $AA and $55: on an
+' odd pad $AA sits at even offsets, on an even pad $55 does.
+'
+' @param patSel - 0 for pattern A, 1 for pattern B
+' @param idx - The byte offset in the sector
+' @returns value - The byte
+
+    if patSel == 0
+        value := (idx + REJECT_PAD * 37) & $FF
+    elseif (REJECT_PAD & 1) <> (idx & 1)
+        value := $AA
+    else
+        value := $55
+
+
+PRI rejectDec(p_dst, value) | pos, first, work, probe
+' Write a signed decimal and a terminator at p_dst.
+'
+' @param p_dst - Where the text goes
+' @param value - The number
+' @local pos - Write position
+' @local first - Position of the first digit
+' @local work - The magnitude as it is divided down
+' @local probe - Scratch for counting digits
+
+    pos := 0
+    work := value
+    if work < 0
+        BYTE[p_dst][0] := "-"
+        pos := 1
+        work := -work
+    first := pos
+    probe := work
+    repeat while probe >= 10
+        probe /= 10
+        pos++
+    pos++
+    BYTE[p_dst][pos] := 0
+    repeat while pos > first
+        pos--
+        BYTE[p_dst][pos] := "0" + (work // 10)
+        work /= 10
+
+
+PRI rejectHex(p_dst, value) | nib
+' Write "$hh" and a terminator at p_dst.
+'
+' @param p_dst - Where the text goes
+' @param value - The byte
+' @local nib - One hex digit
+
+    BYTE[p_dst][0] := "$"
+    nib := (value >> 4) & $F
+    if nib < 10
+        BYTE[p_dst][1] := "0" + nib
+    else
+        BYTE[p_dst][1] := "A" + nib - 10
+    nib := value & $F
+    if nib < 10
+        BYTE[p_dst][2] := "0" + nib
+    else
+        BYTE[p_dst][2] := "A" + nib - 10
+    BYTE[p_dst][3] := 0
+
+
+PRI rejectFields(code, r1, tok, sector, lba, busyTicks, timedOut) | us
+' Text for the diagnostics of one write, under the masking the shmoo's renderWriteFields() applies.
+' FIRST the driver's record is checked to be this write's: getWriteDiag() names the sector of the
+' last write call, and when that is not the sector written (the call never reached the write
+' path) every field is "--" and rjDiag reads "stale"; otherwise it reads "ok".
+' The driver sets the data response byte on every data-response read and sets the busy time and
+' the ceiling flag only when a busy wait runs, so each is printed only when the result code says it
+' belongs to THIS write: the data response byte for codes 3 to 7 (a token arrived) and, for code 2
+' (the data-response timeout, which sets the byte to $FF), the text "none"; the busy time and
+' the ceiling flag for codes 3 to 7 (a rejected block's busy wait runs, as does an accepted one's).
+' Any other code leaves them from an earlier write and they print as "--". The R1 is the last
+' CMD24's, printed for every code but 0 (no CMD24 was sent) and 8 (no R1 arrived and the driver's
+' capture is a placeholder that reads as a clean R1), which print "--".
+' rjR1 and rjTok get the text, rjBusy the busy period in microseconds (-1 when the driver declined
+' to measure), rjTo "0" or "1". A caller with no busy period to report does not print rjBusy and
+' rjTo.
+'
+' @param code - getWriteDiag() result_code of the write
+' @param r1 - getWriteDiag() R1 of the write
+' @param tok - getWriteDiag() data response byte of the write
+' @param sector - getWriteDiag() sector of the write
+' @param lba - The sector the write was made to
+' @param busyTicks - The write's busy period in sysclks, negative when not measured
+' @param timedOut - TRUE when the busy wait ended at its ceiling
+' @local us - The busy period in microseconds
+
+    if sector <> lba
+        rjDiag[0] := "s"
+        rjDiag[1] := "t"
+        rjDiag[2] := "a"
+        rjDiag[3] := "l"
+        rjDiag[4] := "e"
+        rjDiag[5] := 0
+        rjCode[0] := "-"
+        rjCode[1] := "-"
+        rjCode[2] := 0
+        rjR1[0] := "-"
+        rjR1[1] := "-"
+        rjR1[2] := 0
+        rjTok[0] := "-"
+        rjTok[1] := "-"
+        rjTok[2] := 0
+        rjTo[0] := "-"
+        rjTo[1] := "-"
+        rjTo[2] := 0
+        rjBusy[0] := "-"
+        rjBusy[1] := "-"
+        rjBusy[2] := 0
+        return
+    rjDiag[0] := "o"
+    rjDiag[1] := "k"
+    rjDiag[2] := 0
+    rejectDec(@rjCode, code)
+    if code == 0 or code == 8
+        rjR1[0] := "-"
+        rjR1[1] := "-"
+        rjR1[2] := 0
+    else
+        rejectHex(@rjR1, r1)
+    if code == 2
+        rjTok[0] := "n"
+        rjTok[1] := "o"
+        rjTok[2] := "n"
+        rjTok[3] := "e"
+        rjTok[4] := 0
+    elseif code >= 3 and code <= 7
+        rejectHex(@rjTok, tok)
+    else
+        rjTok[0] := "-"
+        rjTok[1] := "-"
+        rjTok[2] := 0
+    if code >= 3 and code <= 7
+        if timedOut
+            rjTo[0] := "1"
+        else
+            rjTo[0] := "0"
+        rjTo[1] := 0
+        if busyTicks < 0
+            rejectDec(@rjBusy, -1)
+        else
+            us := busyTicks / (clkfreq / 1_000_000)
+            rejectDec(@rjBusy, us)
+    else
+        rjTo[0] := "-"
+        rjTo[1] := "-"
+        rjTo[2] := 0
+        rjBusy[0] := "-"
+        rjBusy[1] := "-"
+        rjBusy[2] := 0
+
+
+PRI rejectWriteLine(pTag, status, resends) | hs, pad
+' One AFTER_REJECT write line, the tag naming which write. rejectFields() has already filled the
+' diag, code, r1, tok, busy and ceiling text. The pad printed is the one in effect, which the pad
+' rule can move from the configured one.
+'
+' @param pTag - The write's name
+' @param status - The write's return
+' @param resends - Block re-sends the write took (3 rejected attempts are 2)
+' @local hs - 1 when High-Speed is active
+' @local pad - The TX pad in effect
+
+    pad := sd.debugGetEffectiveTxAlignDelay()
+    if sd.isHighSpeedActive()
+        hs := 1
+    else
+        hs := 0
+    debug("  [study] AFTER_REJECT ", zstr_(pTag), " pad=", udec_(pad), " hs=", udec_(hs), " status=", sdec_(status), " diag=", zstr_(@rjDiag), " code=", zstr_(@rjCode), " r1=", zstr_(@rjR1), " tok=", zstr_(@rjTok), " resend=", udec_(resends), " busy_us=", zstr_(@rjBusy), " to=", zstr_(@rjTo))
+
+
+#ifdef WRITE_CAPTURE
+PRI studyCapturedWriteLine(status) | code, r1, tok, sector, busyTicks, timedOut, resends
+' The captured write's own diagnostics, after the window: the driver's last-write record is still
+' that write's, because nothing has written since.
+'
+' @param status - The captured write's return
+' @local code - getWriteDiag() result_code of the write
+' @local r1 - getWriteDiag() R1 of the write
+' @local tok - getWriteDiag() data response byte of the write
+' @local sector - getWriteDiag() sector of the write
+' @local busyTicks - The write's busy period, in sysclks
+' @local timedOut - TRUE when the busy wait ended at its ceiling
+' @local resends - Block re-sends the write took
+
+    code, r1, tok, sector := sd.getWriteDiag()
+    busyTicks := sd.debugGetLastBusyTicks()
+    timedOut := sd.debugGetLastBusyTimedOut()
+    resends := sd.getWriteCRCRetryCount() - hcRetry0
+    rejectFields(code, r1, tok, sector, study.SECTOR_A, busyTicks, timedOut)
+    rejectWriteLine(@pzRjCaptured, status, resends)
+#endif
+
+
+PRI studyAfterCmd13() | r2
+' The card's status after the captured transaction, as sd.testCMD13() answers it: R1 << 8 | status.
+' It is made after the guard check and the read-back, so a guard failure ends the run before it and
+' it can disturb neither.
+'
+' @local r2 - The R2 word
+
+    r2 := sd.testCMD13()
+    debug("  [study] AFTER_REJECT after: cmd13=", uhex_word_(r2))
 #endif
 
 
@@ -7719,6 +8335,15 @@ PRI exportArmTokens()
 #ifdef PATTERN_STUDY
     capArmToken(@bsymPatternStudy)
 #endif
+#ifdef CAP_AFTER_REJECT
+    capArmToken(@bsymCapAfterReject)
+#endif
+#ifdef CAP_AFTER_SWITCHBACK
+    capArmToken(@bsymCapAfterSwitchback)
+#endif
+#ifdef SB_SKIP_SWITCH
+    capArmToken(@bsymSbSkipSwitch)
+#endif
 #ifdef CAP_TXPAD_2
     capArmToken(@bsymCapTxpad2)
 #endif
@@ -8609,8 +9234,9 @@ PRI finish()
     if cardOpened
         sd.debugSetAlignFloorRuleEnabled(true)
         sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
-#ifdef CAP_TXPAD_REQUESTED
-        ' -D CAP_TXPAD_<n> replaced the write pad and turned the pad rule off; put both back.
+#ifdef STUDY_PAD_TOUCHED
+        ' -D CAP_TXPAD_<n> or -D CAP_AFTER_REJECT replaced the write pad and turned the pad rule
+        ' off; put both back.
         if studyShippedTxPad <> STUDY_PAD_UNSET
             sd.debugSetTxAlignDelay(studyShippedTxPad)
             sd.debugSetTxPadRuleEnabled(true)
@@ -8998,6 +9624,15 @@ DAT ' ---- report strings ----
     bsymPatternAa    BYTE    "PATTERN_AA", 0
 #ifdef PATTERN_STUDY
     bsymPatternStudy BYTE    "PATTERN_STUDY", 0
+#endif
+#ifdef CAP_AFTER_REJECT
+    bsymCapAfterReject BYTE  "CAP_AFTER_REJECT", 0
+#endif
+#ifdef CAP_AFTER_SWITCHBACK
+    bsymCapAfterSwitchback BYTE "CAP_AFTER_SWITCHBACK", 0
+#endif
+#ifdef SB_SKIP_SWITCH
+    bsymSbSkipSwitch BYTE "SB_SKIP_SWITCH", 0
 #endif
 #ifdef CAP_TXPAD_2
     bsymCapTxpad2    BYTE    "CAP_TXPAD_2", 0
@@ -9493,13 +10128,28 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
 #endif
 #endif
 #ifdef PATTERN_STUDY
+#ifdef CAP_AFTER_REJECT
+    pzStudyArm    BYTE "  *** THIS ARM WRITES the study's scratch sectors A and B (the study pattern to A, and patterns A and B to A and B at TX pad 2 with the pad rule off), and ONLY on a card the study names. Any other card is refused with nothing written. ***", 0
+#else
     pzStudyArm    BYTE "  *** THIS ARM WRITES the study pattern to the study's scratch sector A, and ONLY on a card the study names. Any other card is refused with nothing written. ***", 0
+#endif
     pzStudyNo     BYTE "  [study] REFUSED: not a study card, nothing was written and nothing is captured.", 0
     pzStudyBad    BYTE "  [study] REFUSED: the pattern is not verified on the card at the default speed, nothing further is written and nothing is captured.", 0
     pzStudyKind   BYTE "isp_sector_pattern.fill", 0
     pzStudyKindC  BYTE "isp_sector_pattern.fillComplement", 0
     pzStudyRd     BYTE "read", 0
     pzStudyWr     BYTE "write", 0
+#ifdef CAP_AFTER_REJECT
+    pzRjNoHs      BYTE "  [study] AFTER_REJECT skipped: High-Speed is not active", 0
+    pzRjInconclusive BYTE "  [study] AFTER_REJECT INCONCLUSIVE: pad 2 was not rejected, so what follows is not after a rejected write", 0
+    pzRjSecond    BYTE "second write", 0
+    pzRjCaptured  BYTE "captured write", 0
+    pzRjSecondFail BYTE "  [study] AFTER_REJECT the second write failed: the captured read is not of an accepted write", 0
+#endif
+#endif
+#ifdef CAP_AFTER_SWITCHBACK
+    pzSbTier      BYTE "  note: this build carries the driver's INSTRUMENT, DEBUG and HEALTH tiers, so readSector runs its DEBUG diagnostic statements before and after the burst. It is not the shipped driver's read.", 0
+    pzSbSkipped  BYTE "  [switchback] skipped: the control (same build, no switch)", 0
 #endif
     pzcInit27     BYTE "-- INSIDE THE WINDOW. ***", 0
     pzcBr1        BYTE "  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***", 0
