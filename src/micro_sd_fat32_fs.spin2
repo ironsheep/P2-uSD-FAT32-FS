@@ -1743,11 +1743,29 @@ DAT  ' ---- Singleton Control ----
         ' initSPIPins, the clock-state command and the pin rebuild after each streamer
         ' burst. But every byte primitive (sp_transfer_8, sp_read_ff, sp_poll_ff,
         ' sp_transfer_32) loads its own on-edge X value before it receives, so every byte
-        ' is sampled on-edge at every half-period. Streamer bursts read MISO with its
-        ' smart pin cleared, so this value does not reach them either.
+        ' is sampled on-edge at every half-period (in an SD_INCLUDE_INSTRUMENT build,
+        ' unless debugSetByteSampleEdge() chose pre-edge). Streamer bursts read MISO with
+        ' its smart pin cleared, so this value does not reach them either.
         miso_wxpin                              LONG    %1_00111                 ' X value for MISO WXPIN (default on-edge)
 #ifdef SD_INCLUDE_INSTRUMENT
         sample_mode_override                    LONG    -1                       ' -1 = auto-by-hp, 0 = pre-edge, 1 = on-edge
+        ' The 8-bit MISO X value the byte primitives load before they receive (debugSetByteSampleEdge()):
+        ' $27 samples on-edge (X[5] = 1), as every other build does; $07 samples pre-edge, one sysclk
+        ' earlier. The 32-bit primitive loads the same edge bit with a 32-bit count.
+        byte_rx_x8                              LONG    $27
+#endif
+#ifdef SD_INCLUDE_SPEED
+#ifdef SD_INCLUDE_INSTRUMENT
+        ' What the last readSwitchResultRaw() saw of the card's access mode
+        ' (debugGetLastSwitchConfirm()): function group 1 as the card reported it to the mode-0
+        ' query, and the query's status, once after the switch back (the confirmation) and once
+        ' before the switch (the control). -2 when that query was not asked.
+        switch_confirm_fn                       LONG    -2
+        switch_confirm_status                   LONG    0
+        switch_control_fn                       LONG    -2
+        switch_control_status                   LONG    0
+        switch_control_enabled                  LONG    FALSE                    ' debugSetSwitchControl(): ask the control at all
+#endif
 #endif
 
         ' Cached target SPI rate: the rate the half-period is derived again from after a
@@ -6627,7 +6645,9 @@ PUB readSwitchResultRaw(p_buf) : status
 '' $F) and requires function group 1 to report function 0. The confirmation rests on Physical Layer
 '' Table 4-15, which gives the status of a supported group asked $F as "current selected function"
 '' (section 4.3.10.2's prose reads otherwise for a selection the card does not support); a card
-'' that answers $F there reads as unconfirmed, which is the safe direction. When the switch back
+'' that answers $F there reads as unconfirmed, which is the safe direction. In an
+'' SD_INCLUDE_INSTRUMENT build, debugSetSwitchControl(TRUE) also asks that query once before the
+'' switch, as its control; the answers are kept for debugGetLastSwitchConfirm(). When the switch back
 '' cannot be confirmed, the call returns E_IO_ERROR, never SUCCESS, and the card's mode is unknown:
 '' stop() or the next init's CMD0 returns every function to the default (Physical Layer
 '' 4.3.10.1). isHighSpeedActive() stays FALSE and the clock where it was. A card already in
@@ -6663,6 +6683,42 @@ PUB readSwitchResultRaw(p_buf) : status
     DEBUG[CH_HSPEED]("  [readSwitchResultRaw] CMD6 switch result read, group 1 result=", uhex_byte_(BYTE[p_buf][16] & $0F))
   else
     DEBUG[CH_HSPEED]("  [readSwitchResultRaw] CMD6 switch result read FAILED")
+
+#ifdef SD_INCLUDE_INSTRUMENT
+PUB debugGetLastSwitchConfirm() : fn, status, controlFn, controlStatus
+'' DIAGNOSTIC ONLY: what the card answered, during the last readSwitchResultRaw() the worker
+'' carried out, to the mode-0 CMD6 query with every group $F, which changes nothing. It is asked
+'' after the switch back (the confirmation) and, once debugSetSwitchControl(TRUE) is set, also
+'' before the mode 1 switch (the control: the same query on a card that has not switched).
+'' A call refused before it reached the worker (no worker, an async operation in flight, a wedged
+'' card) leaves the previous call's values. Production applications must NOT call this.
+''
+'' Function group 1 is byte 16 bits [3:0]: 0 reads as default speed, 1 as High-Speed, $F as "no
+'' function". -1 means the query was asked and its block could not be read (its status says why);
+'' -2 means it was not asked, and its status is then meaningless: no control unless it is enabled,
+'' or on a card already in verified High-Speed; no confirmation when no switch back was sent (a
+'' card that refused the switch, or refused CMD6).
+''
+'' @returns fn - group 1 at the confirmation, -1 or -2 as above
+'' @returns status - the confirmation query's status
+'' @returns controlFn - group 1 at the control, -1 or -2 as above
+'' @returns controlStatus - the control query's status
+
+  fn := switch_confirm_fn
+  status := switch_confirm_status
+  controlFn := switch_control_fn
+  controlStatus := switch_control_status
+
+PUB debugSetSwitchControl(bOn)
+'' DIAGNOSTIC ONLY: TRUE makes every later readSwitchResultRaw() ask the mode-0 confirmation query
+'' once before its mode 1 switch, as the control debugGetLastSwitchConfirm() reports. Off by
+'' default, so readSwitchResultRaw() sends what every other build sends. Production applications
+'' must NOT call this.
+''
+'' @param bOn - TRUE to ask the control, FALSE (the default) not to
+
+  switch_control_enabled := bOn
+#endif
 
 PUB setSPISpeed(freq) : actual_hz | status, data
 '' Set SPI clock frequency. Routes through worker cog which owns the SPI pins.
@@ -6839,8 +6895,9 @@ PUB debugOnClockChange() : status
 ''   - spi_period (smart-pin half-period, derived from new clkfreq)
 ''   - WXPIN(sck, spi_period) so the smart pin uses the new period (worker only)
 ''   - miso_wxpin, from the new hp
-''   - WXPIN(miso, miso_wxpin) (worker only). The byte primitives load their own on-edge
-''     value before each receive, so this does not change how a byte is sampled
+''   - WXPIN(miso, miso_wxpin) (worker only). The byte primitives load their own value
+''     before each receive (on-edge, unless debugSetByteSampleEdge() chose pre-edge), so
+''     this does not change how a byte is sampled
 ''   - idle_flush_clocks (auto-flush threshold in new sysclks)
 ''   - the clock: re-anchored at the change, the clocks before it counted at the old rate (worker
 ''     only; with no worker there is no session clock to follow the change)
@@ -7659,7 +7716,7 @@ PUB debugGetEffectiveSampleMode() : mode
 '' DIAGNOSTIC ONLY: return miso_wxpin, the MISO X value the driver computes from the
 '' half-period and the sample-mode override. %1_00111 means on-edge, %0_00111 means
 '' pre-edge. It is NOT the edge bytes are sampled on: every byte primitive loads its own
-'' on-edge value before it receives, so bytes are sampled on-edge at every half-period,
+'' value before it receives, on-edge unless debugSetByteSampleEdge() chose pre-edge,
 '' whatever this returns. Production applications must NOT call this.
 ''
 '' @returns mode - the current miso_wxpin value (one of %1_00111 or %0_00111)
@@ -7863,13 +7920,41 @@ PUB setCmd23SupportOverride(mode)
 
   cmd23_support_override := mode
 
+PUB debugSetByteSampleEdge(bOnEdge)
+'' DIAGNOSTIC ONLY: choose where the byte primitives (sp_transfer_8, sp_transfer_32, sp_read_ff,
+'' sp_poll_ff) sample MISO. Every command response, data token, register block, data CRC and
+'' data-response token is read through them; the streamer's sector bursts are not.
+''
+'' TRUE (the default, and the only edge any other build has) loads X[5] = 1: MISO is sampled
+'' coincident with the SCK rising edge being registered. FALSE loads X[5] = 0: MISO is sampled just
+'' before that edge was registered, one sysclk earlier. Sampling earlier removes one sysclk of a
+'' reply's setup and adds one to its hold, so the clock at which a card's replies begin to fail
+'' under FALSE brackets where the on-edge sample sits against that card's launch.
+''
+'' Taken up by the next byte the worker receives; set it between commands. Production
+'' applications must NOT call this.
+''
+'' @param bOnEdge - TRUE for on-edge sampling (default), FALSE for pre-edge
+
+  if bOnEdge
+    byte_rx_x8 := $27
+  else
+    byte_rx_x8 := $07
+
+PUB debugGetByteSampleEdge() : bOnEdge
+'' DIAGNOSTIC ONLY: TRUE when the byte primitives sample MISO on-edge (debugSetByteSampleEdge()).
+''
+'' @returns bOnEdge - TRUE for on-edge, FALSE for pre-edge
+
+  bOnEdge := byte_rx_x8 == $27
+
 PUB debugSetSampleMode(mode)
 '' DIAGNOSTIC ONLY: set the sample-mode override that miso_wxpin is computed from.
 ''
 '' *** IT DOES NOT CHANGE HOW BYTES ARE SAMPLED. *** Every byte primitive
-'' (sp_transfer_8, sp_read_ff, sp_poll_ff, sp_transfer_32) loads its own on-edge X
-'' value into MISO before it receives, so bytes are sampled on-edge at every
-'' half-period whatever mode is set here; the streamer bulk path reads MISO with its
+'' (sp_transfer_8, sp_read_ff, sp_poll_ff, sp_transfer_32) loads its own X value into
+'' MISO before it receives, on-edge unless debugSetByteSampleEdge() chose pre-edge,
+'' whatever mode is set here; the streamer bulk path reads MISO with its
 '' smart pin cleared and is tuned by debugSetAlignDelayOffset instead. What this
 '' changes is the value miso_wxpin holds, which debugGetEffectiveSampleMode reports.
 ''
@@ -7901,7 +7986,8 @@ PUB debugSetAlignDelayOffset(offset)
 '' to compute the streamer-DMA align_delay at every streamer-burst site.
 ''
 '' This affects ONLY streamer-driven 512-byte sector transfers (Path B). It
-'' does NOT affect byte transfers, which are sampled on-edge at every half-period.
+'' does NOT affect byte transfers, which are sampled on-edge at every half-period
+'' (pre-edge only when debugSetByteSampleEdge() chose it).
 '' Production applications must NOT call this. The driver bakes in the
 '' characterized default (DAT align_delay_offset, 5).
 ''
@@ -10826,6 +10912,19 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         ' confirmed by defaultSpeedConfirmed(). One that cannot be confirmed answers E_IO_ERROR,
         ' never SUCCESS; one that is confirmed keeps the mode 1 read's own status. The SPI clock is
         ' not touched, and hs_query_error is left alone, as for the check-mode read.
+#ifdef SD_INCLUDE_INSTRUMENT
+        ' The control for the confirmation below, when debugSetSwitchControl() enabled it: the
+        ' same query, asked before anything is switched, so its answer on this card is known
+        ' when nothing has changed.
+        switch_control_fn := -2
+        switch_control_status := SUCCESS
+        if switch_control_enabled AND NOT hs_mode_active
+          defaultSpeedConfirmed()
+          switch_control_fn := switch_confirm_fn
+          switch_control_status := switch_confirm_status
+        switch_confirm_fn := -2
+        switch_confirm_status := SUCCESS
+#endif
         wk_status := issueCMD6($80FFFFF1, cmd_param0)
         if NOT hs_mode_active AND wk_status <> E_BAD_RESPONSE
           if wk_status <> SUCCESS OR (BYTE[cmd_param0][16] & $0F) == 1
@@ -18920,8 +19019,8 @@ PRI applySPISpeed(freq) | half_period, actual_freq, clk
 
   ' Compute MISO's smart-pin X value from hp and sample_mode_override. It is what the
   ' WXPIN(_miso, miso_wxpin) sites write, and the byte primitives replace it with their
-  ' own on-edge value before each receive, so it does not change how a byte is sampled
-  ' (see miso_wxpin in DAT).
+  ' own value before each receive (on-edge, unless debugSetByteSampleEdge() chose
+  ' pre-edge), so it does not change how a byte is sampled (see miso_wxpin in DAT).
 #ifdef SD_INCLUDE_INSTRUMENT
   case sample_mode_override
     0:                                                  ' Force pre-edge
@@ -19092,10 +19191,18 @@ PRI sp_transfer(txData, bits) : rxData | rxExpired
     ' Fallback to bit-bang for unsupported sizes
     rxData := transfer(txData, bits)
 
+#ifdef SD_INCLUDE_INSTRUMENT
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z, rx_x
+#else
+PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late, rx_x
+#endif
+#else
 #ifdef SD_INCLUDE_DEBUG
 PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
 #else
 PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late
+#endif
 #endif
 ' 8-bit smart pin SPI transfer - full-duplex 8-bit SPI transfer using smart pins.
 ' Reference: ManAtWork SpiFlash.spin2 (OBEX 2872)
@@ -19112,11 +19219,15 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 ' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
 ' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
 ' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
+' @local rx_x - SD_INCLUDE_INSTRUMENT only: the MISO X value, on-edge or pre-edge (debugSetByteSampleEdge())
 
   _sck := sck
   _mosi := mosi
   _miso := miso
   tx_data := txByte
+#ifdef SD_INCLUDE_INSTRUMENT
+  rx_x := byte_rx_x8
+#endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: this transfer is to expire (setTestForceRxExpiry()). raw_result is free until the
   ' receive completes, so it carries the decision into the PASM below.
@@ -19143,7 +19254,11 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
               ' The pin's mode (WRPIN) was set once by initSPIPins and is not rewritten per
               ' transfer: DIRL resets the pin's state but leaves the mode in place (only
               ' WRPIN #0 clears it), so only the bit count is loaded here.
+#ifdef SD_INCLUDE_INSTRUMENT
+              WXPIN     rx_x, _miso                     ' 8 bits, on-edge unless debugSetByteSampleEdge() chose pre-edge
+#else
               WXPIN     #$27, _miso                    ' 8 bits, on-edge sample (%1_00111) at every half-period
+#endif
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
 
@@ -19241,10 +19356,18 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 #endif
 #endif
 
+#ifdef SD_INCLUDE_INSTRUMENT
+#ifdef SD_INCLUDE_TEST_HOOKS
+PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, rx_force, rx_x
+#else
+PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, rx_x
+#endif
+#else
 #ifdef SD_INCLUDE_TEST_HOOKS
 PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, rx_force
 #else
 PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
+#endif
 #endif
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
 '
@@ -19258,11 +19381,15 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
 ' @local _miso - Local copy of MISO pin number
 ' @local tx_data - Prepared transmit data
 ' @local rx_force - SD_INCLUDE_TEST_HOOKS only: nonzero when this transfer is to expire (setTestForceRxExpiry())
+' @local rx_x - SD_INCLUDE_INSTRUMENT only: the 32-bit MISO X value, on-edge or pre-edge (debugSetByteSampleEdge())
 
   _sck := sck
   _mosi := mosi
   _miso := miso
   tx_data := txLong
+#ifdef SD_INCLUDE_INSTRUMENT
+  rx_x := byte_rx_x8 | $18                              ' the same edge bit, 32 bits
+#endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   rx_force := 0
   if test_force_rx_width == 32
@@ -19283,7 +19410,11 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
               DRVL      _mosi                           ' Enable TX smart pin
 
               ' Configure MISO for 32-bit receive
+#ifdef SD_INCLUDE_INSTRUMENT
+              WXPIN     rx_x, _miso                     ' 32 bits, on-edge unless debugSetByteSampleEdge() chose pre-edge
+#else
               WXPIN     #$3F, _miso                     ' 32 bits, on-edge sample (%1_11111) at every half-period
+#endif
               DRVL      _miso                           ' Enable RX smart pin
 
               ' Start clock: 64 transitions = 32 clock cycles
@@ -19338,10 +19469,18 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
 #endif
 #endif
 
+#ifdef SD_INCLUDE_INSTRUMENT
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z, rx_x
+#else
+PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late, rx_x
+#endif
+#else
 #ifdef SD_INCLUDE_DEBUG
 PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
 #else
 PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late
+#endif
 #endif
 ' Clock `count` bytes of $FF and keep what arrives: count calls of sp_transfer_8($FF) done in
 ' one inline-PASM block. Each received byte is stored at p_dst + i, or discarded when p_dst is 0.
@@ -19385,10 +19524,14 @@ PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wa
 ' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
 ' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
 ' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
+' @local rx_x - SD_INCLUDE_INSTRUMENT only: the MISO X value, on-edge or pre-edge (debugSetByteSampleEdge())
 
   _sck := sck
   _mosi := mosi
   _miso := miso
+#ifdef SD_INCLUDE_INSTRUMENT
+  rx_x := byte_rx_x8
+#endif
   ORG
               MOV       got, #0
               MOV       rx_late, #0
@@ -19401,7 +19544,11 @@ PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wa
               WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
               WYPIN     tx_data, _mosi
               DRVL      _mosi                           ' Enable TX smart pin
+#ifdef SD_INCLUDE_INSTRUMENT
+              WXPIN     rx_x, _miso                     ' 8 bits, on-edge unless debugSetByteSampleEdge() chose pre-edge
+#else
               WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
+#endif
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
               WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
@@ -19451,10 +19598,18 @@ PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wa
 #endif
 #endif
 
+#ifdef SD_INCLUDE_INSTRUMENT
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z, rx_x
+#else
+PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, rx_x
+#endif
+#else
 #ifdef SD_INCLUDE_DEBUG
 PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
 #else
 PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
+#endif
 #endif
 ' Clock up to `max_bytes` bytes of $FF and stop at the first received byte that is not $FF:
 ' a poll of up to max_bytes calls of sp_transfer_8($FF), done in one inline-PASM block.
@@ -19476,10 +19631,14 @@ PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wa
 ' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
 ' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
 ' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
+' @local rx_x - SD_INCLUDE_INSTRUMENT only: the MISO X value, on-edge or pre-edge (debugSetByteSampleEdge())
 
   _sck := sck
   _mosi := mosi
   _miso := miso
+#ifdef SD_INCLUDE_INSTRUMENT
+  rx_x := byte_rx_x8
+#endif
   ORG
               MOV       polled, #0
               MOV       rx_late, #0
@@ -19493,7 +19652,11 @@ PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wa
               WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
               WYPIN     tx_data, _mosi
               DRVL      _mosi                           ' Enable TX smart pin
+#ifdef SD_INCLUDE_INSTRUMENT
+              WXPIN     rx_x, _miso                     ' 8 bits, on-edge unless debugSetByteSampleEdge() chose pre-edge
+#else
               WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
+#endif
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
               WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
@@ -25009,13 +25172,21 @@ PRI defaultSpeedConfirmed() : bConfirmed | cmd6_status[16]
 ' selected function (Physical Layer Table 4-15: "Fh ... current selected function"), so function
 ' group 1 (bits [379:376], byte 16 bits [3:0]) reports 0 when the card is in default speed mode. A
 ' card that reports $F there instead is read as unconfirmed, the safe direction. Read at the clock
-' and timing the card was switched back to.
+' and timing the card was switched back to. In an SD_INCLUDE_INSTRUMENT build the answer and the
+' query's status are kept for debugGetLastSwitchConfirm().
 '
 ' @returns bConfirmed - TRUE when the query was read and function group 1 reports function 0
 ' @local cmd6_status - CMD6 status structure (16 longs = 64 bytes)
 
+#ifdef SD_INCLUDE_INSTRUMENT
+  switch_confirm_fn := -1
+  if (switch_confirm_status := issueCMD6($00FFFFFF, @cmd6_status)) == SUCCESS
+    switch_confirm_fn := cmd6_status.BYTE[16] & $0F
+    bConfirmed := switch_confirm_fn == 0
+#else
   if issueCMD6($00FFFFFF, @cmd6_status) == SUCCESS
     bConfirmed := (cmd6_status.BYTE[16] & $0F) == 0
+#endif
   DEBUG[CH_HSPEED]("  [defaultSpeedConfirmed] default access mode confirmed=", udec_(bConfirmed & 1))
 
 #endif

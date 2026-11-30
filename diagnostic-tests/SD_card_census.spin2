@@ -52,6 +52,17 @@
 ''   CMD6SW-MODE: ... card=<n>         a -D CMD6SW_ALL build only, after CMD6SW-READ: status=-7: the card's
 ''                                     access mode is unconfirmed, and every reading after this line
 ''                                     follows it
+''   REG-CMD6SW-UNCONF-LO / -HI: $hh ... a -D CMD6SW_ALL build only, after CMD6SW-MODE: the mode 1 block
+''                                     as the buffer holds it when the switch back was not confirmed;
+''                                     it may be the card's answer, and it is not a confirmed read
+''   CMD6SW-CONTROL: fn=<n> status=<n> card=<n>
+''   CMD6SW-CONFIRM: fn=<n> status=<n> card=<n>
+''                                     a -D CMD6SW_ALL build only, after every switch asked: group 1 as
+''                                     the card answered the mode-0 query that changes nothing, before
+''                                     the switch (CONTROL) and after the switch back (CONFIRM): 0
+''                                     default speed, 1 High-Speed, 15 no function; -1 when the query's
+''                                     block was not read, -2 when it was not asked. A CMD6SW-READ of -7
+''                                     with CONFIRM fn=0 came from the mode 1 read, not the confirmation
 ''   REG-CRC7: cid=<-1|0|1> csd=<-1|0|1>
 ''                                     1 when the register's own CRC7 matches the bytes read and its end
 ''                                     bit is 1, 0 when not, -1 when the register was not read
@@ -728,9 +739,14 @@ PRI emitSwitchResult() | swSt
 ' answers E_IO_ERROR, printed as CMD6SW-READ: status=-7. The SPI clock is not raised and no sector
 ' is read. A failed read prints CMD6SW-READ: status=<code> and no bytes. In a -D CMD6SW_ALL build
 ' a read that answered E_IO_ERROR also prints a CMD6SW-MODE line, which says the card's access mode is
-' unconfirmed and that every reading after it follows it.
+' unconfirmed and that every reading after it follows it, and the block as the buffer holds it
+' (REG-CMD6SW-UNCONF-LO/HI); every switch asked there is followed by CMD6SW-CONTROL and CMD6SW-CONFIRM
+' (emitSwitchConfirm()).
 
     bytefill(@cmd6sw_buf, 0, CMD6_BYTES)
+#ifdef CMD6SW_ALL
+    sd.debugSetSwitchControl(TRUE)                      ' the mode-0 query once before the switch, as the control
+#endif
     swSt := sd.readSwitchResultRaw(@cmd6sw_buf)
     if swSt == sd.SUCCESS
         lines.regHex(@"CMD6SW-LO", @cmd6sw_buf, CMD6_BYTES / 2)
@@ -743,6 +759,28 @@ PRI emitSwitchResult() | swSt
         if swSt == sd.E_IO_ERROR
             fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CMD6SW-MODE: the card's access mode is unconfirmed after the switch (status=%d); every reading after this line follows it", swSt)
             cardRow()
+            ' On this status the mode 1 block may still be the card's answer: it is printed under its own
+            ' key, so no reader takes it for a block that was read and confirmed.
+            lines.regHex(@"CMD6SW-UNCONF-LO", @cmd6sw_buf, CMD6_BYTES / 2)
+            lines.regHex(@"CMD6SW-UNCONF-HI", @cmd6sw_buf + CMD6_BYTES / 2, CMD6_BYTES / 2)
+#endif
+#ifdef CMD6SW_ALL
+    emitSwitchConfirm()
+
+
+PRI emitSwitchConfirm() | fn, confirmSt, ctlFn, ctlSt
+' What the card answered, during the switch just asked, to the mode-0 CMD6 query with every group
+' $F (debugGetLastSwitchConfirm()): before the switch, as the control, and after the switch back, as
+' the confirmation. CMD6SW-CONTROL: fn=<group 1> status=<query status>, then CMD6SW-CONFIRM: the same
+' fields. fn 0 reads as default speed, 1 as High-Speed, 15 as "no function"; -1 when the query was
+' asked and its block could not be read; -2 when it was not asked (no confirmation is asked of a card
+' that refused the switch).
+
+    fn, confirmSt, ctlFn, ctlSt := sd.debugGetLastSwitchConfirm()
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CMD6SW-CONTROL: fn=%d status=%d", ctlFn, ctlSt)
+    cardRow()
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CMD6SW-CONFIRM: fn=%d status=%d", fn, confirmSt)
+    cardRow()
 #endif
 
 

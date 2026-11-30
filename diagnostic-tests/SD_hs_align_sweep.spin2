@@ -48,6 +48,26 @@
 '' combined with STD_SPEED, which never enters high speed. CORRECT needs all 512 bytes equal;
 '' only the shift streams are judged on bytes 1..510. See isp_hs_study.
 ''
+'' THE REPLY-EDGE ARM (-D REPLY_PREEDGE, with KNOWN_PATTERN)
+''   Every byte the byte primitives receive is sampled on-edge in every other build: the R1, the
+''   data token and the data CRC of a read among them (the sector's 512 bytes come through the
+''   streamer, at the align delay, and are not moved). In this arm, each admitted cell's two pattern
+''   reads sample those bytes pre-edge, one sysclk earlier (debugSetByteSampleEdge()); the entry
+''   before them, and everything outside the cell, stays on-edge.
+''   What it measures: less setup on every reply byte. A card whose replies arrive close to the
+''   on-edge sample shows it as a cell that fails here and passes in the KNOWN_PATTERN arm at the
+''   same clock. The cell line tells the reply bytes apart only through the read's status (rd=) and
+''   its counters:
+''     rd=-4 bytes=CORRECT ........... the data CRC was mis-read on every attempt, the data was not
+''     rd=<other> bytes=CORRECT ...... the R1 or the data token failed once and the CRC-off re-read
+''                                     (a fresh read, also pre-edge) got through: an intermittent
+''                                     reply failure; rd= says which (-1 no token, -3 a wrong R1)
+''     rd=<error> bytes=READ-FAIL .... the R1 or the data token failed on the re-read too
+''     PASS-RETRIED .................. a CRC mis-read the driver's retry rescued
+''   The clock where a card's cells start failing brackets where its replies arrive against the
+''   sample, because a card launches a fixed time after its SCK edge and the setup that time leaves
+''   shrinks, in sysclks, as the clock rises.
+''
 '' *** THIS REACHES A CELL THE CAMPAIGN HAS CALLED UNREACHABLE FOR THREE SESSIONS. ***
 ''
 '' The open question is whether the hp=4 read band exists INSIDE verified high-speed mode on
@@ -167,6 +187,11 @@ CON
 #ifdef KNOWN_PATTERN
 #ifdef STD_SPEED
 #error "KNOWN_PATTERN judges cells that enter high speed; STD_SPEED never enters it"
+#endif
+#endif
+#ifdef REPLY_PREEDGE
+#ifndef KNOWN_PATTERN
+#error "REPLY_PREEDGE moves the sample of the known-pattern reads; it needs KNOWN_PATTERN"
 #endif
 #endif
 
@@ -345,6 +370,10 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
     debug("  *** At hp<=5 that is PRE-edge, at hp>=6 ON-edge. Comparing arms across")
     debug("  *** that boundary CONFOUNDS hp with sample mode. Use -D PIN_PREEDGE or")
     debug("  *** -D PIN_ONEDGE for any cross-hp comparison.")
+#endif
+#ifdef REPLY_PREEDGE
+    debug("  REPLY_PREEDGE: each admitted cell's two pattern reads take their R1, data token and data CRC")
+    debug("  PRE-edge, one sysclk earlier than any other build; the entry before them samples on-edge")
 #endif
     debug(" ")
 
@@ -723,6 +752,10 @@ PRI patternCell(offset, bEntry, err, hz, hp) : bPass | crc0, mis0, stA, stB, vA,
         return FALSE
 
     nAdmitted++
+#ifdef REPLY_PREEDGE
+    ' Only the cell's High-Speed reads sample pre-edge; the entry before them ran on-edge.
+    sd.debugSetByteSampleEdge(false)
+#endif
     crc0 := sd.getCRCRetryCount()
     mis0 := sd.getCRCMismatchCount()
     vA := readPattern(study.SECTOR_A, @expA, @stA, @bytesA)
@@ -734,6 +767,9 @@ PRI patternCell(offset, bEntry, err, hz, hp) : bPass | crc0, mis0, stA, stB, vA,
     vB := readPattern(study.SECTOR_B, @expB, @stB, @bytesB)
     dCrcB := sd.getCRCRetryCount() - crc0
     dMisB := sd.getCRCMismatchCount() - mis0
+#ifdef REPLY_PREEDGE
+    sd.debugSetByteSampleEdge(true)
+#endif
 
     bFail := stA <> 0 or stB <> 0
     bMis := (stA == 0 and vA <> study.V_CORRECT) or (stB == 0 and vB <> study.V_CORRECT)

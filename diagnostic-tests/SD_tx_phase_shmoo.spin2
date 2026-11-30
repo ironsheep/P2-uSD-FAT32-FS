@@ -34,6 +34,67 @@
 ''               offset and delay; a late-launching card cannot enter high speed at the shipped
 ''               offset. The pad walk on this arm is pads 2..9, two full periods at hp=4.
 ''
+''   -D RECOVERY . Valid only with -D TX_HS (any other build stops at compile time). It enters high
+''               speed exactly as the TX_HS arm does, at the same model read offset, passes the same
+''               card checks (the never-format gate and the study-card allowlist), and then runs ONE
+''               sequence in place of the pad walk, on scratch sector A and B only. It asks what a
+''               CRC-rejected write leaves behind: whether the next write at the shipped pad lands.
+''                 step 1  what the pad walk's first point does, exactly: at pad 2, rule off, write
+''                         pattern A to sector A and pattern B to sector B, both with seed 2 (the
+''                         walk's seed at pad 2), each read back. Pad 2 is the pad predicted to lose
+''                         on some cards, so the card may reject either block. NO card-status read
+''                         follows, because the walk made none and a CMD13 here could clear a state
+''                         the walk left standing
+''                 step 2  the health check's own write: pattern A to sector A with HEALTH_SEED, at
+''                         the shipped pad, rule on, read back; then the first card-status read
+''                 step 3  one more write at the shipped pad, rule on: pattern A to sector A with a
+''                         fresh seed, read back
+''                 step 4  read sector B
+''                 step 5  the baseline, now last: pattern A to sector A with another fresh seed at
+''                         the shipped pad, rule on, read back, so the transcript ends on a write the
+''                         card took cleanly
+''               After each of steps 2 to 5 the card's status is read with CMD13 (sd.testCMD13()) and
+''               printed on its own line:
+''                 * recovery step <n>: card status R1=$hh STATUS=$hh R2=$hhhh error=<sd.ERROR()>
+''               The R2 word is R1 << 8 | STATUS, as the driver documents it; $FFFF is no answer.
+''               Step 1 prints two write lines, "<n>A" for pattern A and "<n>B" for pattern B.
+''               When both were accepted (outcome code 7) with no re-send, one line says
+''                 "  RECOVERY: INCONCLUSIVE on this card -- pad 2 was not rejected (both writes were
+''                  accepted with no re-send), so what follows does not reproduce a rejected write"
+''               and the sequence still runs. Every write and read-back line is in the format the
+''               health check prints:
+''                 * <label> <n>[A|B]: pad=<pad> write=<status> r1=<R1> tok=<token> code=<code>
+''                   resend=<n> busy=<us>us to=<0|1> read_made=<0|1> read=<status> verdict=<name>
+''                   error=<sd.ERROR()>
+''               r1 is the R1 of the write's last CMD24, "$hh". tok, code, resend, busy and to are the
+''               pad line's fields under the same masking rules (renderWriteFields()): "--" where the
+''               write's outcome code says the field is not this write's. r1 is "--" for code 0 (no
+''               CMD24 was sent) and code 8 (no R1 arrived, so the driver holds a placeholder), and
+''               is this write's R1 for every other code. read_made is 0 when the write failed and no
+''               read was made, and read is then 0. Step 4 prints "* recovery step 4: read of sector
+''               <n> status=<s> error=<e>".
+''               The five bounds below hold except bound 4: the ceiling is checked before every
+''               write, only the scratch sectors are written, and step 1 is the one pad that breaks
+''               setup and hold on purpose. Step 2 is the health check's write, and where bound 4
+''               ends the sweep on its failure, here the sequence DELIBERATELY CONTINUES. What the
+''               pad walk could not show is what the card does after a failed health check: whether
+''               step 3's write at the shipped pad lands, whether step 4's read of the other sector
+''               still answers, and whether step 5's baseline lands. A failed step 2 prints the line
+''                 "  RECOVERY: after pad 2 the safe pad <n> did not store a known block and read it
+''                  back -- steps 3, 4 and 5 still run"
+''               (printed as one line) and steps 3, 4 and 5 run.
+''
+''   -D REPLY_PREEDGE  Valid only with -D TX_HS and not with -D RECOVERY (any other build stops at
+''               compile time). The pad walk runs with the driver's byte primitives sampling MISO
+''               pre-edge (sd.debugSetByteSampleEdge(FALSE)), one sysclk earlier than every other
+''               build, so the R1, the data-response token, the busy poll and the read-back's reply
+''               bytes are all read pre-edge. The edge is set after the high-speed entry and every
+''               check before the walk, so the entry samples on-edge. The health check samples
+''               on-edge (it is the trusted check of the safe pad), the walk's edge is set again
+''               after a passing health check, and on-edge is put back before every exit. A line
+''               beginning "  REPLY_PREEDGE:" says so; it prints after the banner, the SYSCLK line and
+''               the shipped-pad line, before the card is initialised.
+''
 ''   Author..... Iron Sheep Productions, LLC
 ''
 '' THE LIMIT THIS SWEEP RUNS UNDER. It steps the write pad across whole SCK periods, so some of
@@ -117,6 +178,25 @@ CON
 #ifdef TX_HP5
 #error "TX_HP5 is retired: it clocked or drove the card outside the SD specification"
 #endif
+#ifdef RECOVERY
+#ifndef TX_HS
+#error "RECOVERY needs -D TX_HS: the sequence runs inside verified high-speed mode at hp=4, and without TX_HS it would run at the standard clock and measure nothing it names."
+#endif
+#ifdef TX_WYPIN_EARLY
+#error "RECOVERY and TX_WYPIN_EARLY are mutually exclusive: the sequence returns before the order-B arm, so the symbol would be silently discarded."
+#endif
+#ifdef RULE_ON
+#error "RECOVERY and RULE_ON are mutually exclusive: the sequence sets the pad rule itself, off for step 2 and on for the others, so the symbol would be silently discarded."
+#endif
+#endif
+#ifdef REPLY_PREEDGE
+#ifndef TX_HS
+#error "REPLY_PREEDGE needs -D TX_HS: the walk it moves the reply sample of is the high-speed pad walk, and without TX_HS it would move the sample of a different measurement."
+#endif
+#ifdef RECOVERY
+#error "REPLY_PREEDGE and RECOVERY are mutually exclusive: the recovery sequence returns before the pad walk, so the symbol would be silently discarded."
+#endif
+#endif
     DEBUG_BAUD  = 2_000_000
 
     ' P2 Edge onboard SD slot
@@ -150,6 +230,19 @@ CON
     ' The health check's pattern seed. Pattern A's byte i is (i + seed * 37) & $FF, and 37 is odd, so
     ' a seed above PAD_MAX gives bytes no pad of the walk writes.
     HEALTH_SEED = 99
+
+#ifdef RECOVERY
+    ' The recovery sequence's seeds for its two writes that are not the walk's or the health check's, each
+    ' above PAD_MAX so that no pad of the walk writes them. They differ from each other and from
+    ' HEALTH_SEED, so a write the card acknowledged but did not store cannot read back as the write
+    ' before it. Step 1 uses the pad number as the seed, as the walk does, and step 2 HEALTH_SEED.
+    REC_SEED_1 = HEALTH_SEED + 1                ' step 5, the baseline
+    REC_SEED_4 = HEALTH_SEED + 2                ' step 3
+
+    ' The pad of the sequence's second step: the pad predicted to lose on some cards, and the first
+    ' pad of the walk.
+    REC_LOSING_PAD = 2
+#endif
 
     ' Room for the pad line's token text ("$xx" or "none", and its terminator), busy-time text (a sign,
     ' ten digits and a terminator) and ceiling-flag text ("0" or "1", or "--", and a terminator), per
@@ -187,11 +280,18 @@ VAR
     ' What the card and the driver reported for the last write of each pattern, taken by onePoint()
     ' straight after the write returns
     LONG    wrToken[N_PATTERNS]                 ' the data-response token of the write's last attempt
+    LONG    wrR1[N_PATTERNS]                    ' the R1 of the write's last CMD24
     LONG    wrCode[N_PATTERNS]                  ' the driver's outcome code for the write
     LONG    wrResends[N_PATTERNS]               ' block re-sends the write took after a CRC-error token
     LONG    wrBusyUs[N_PATTERNS]                ' microseconds the busy period lasted, -1 when the driver could not represent it
     LONG    wrBusyTimedOut[N_PATTERNS]          ' 1 when the busy period ended at the driver's ceiling (then wrBusyUs is the ceiling, not the card)
+    ' What onePoint() saw of the last write and read-back, for the health check's and the recovery
+    ' sequence's lines
+    LONG    lastWrStatus                        ' the write's status
+    LONG    lastRdMade                          ' 1 when the read-back was made, 0 when the write failed first
+    LONG    lastRdStatus                        ' the read-back's status, 0 when none was made
     BYTE    tokText[N_PATTERNS * TOK_TEXT_LEN]      ' the pad line's token text, "$xx", "none" or "--", per pattern
+    BYTE    r1Text[N_PATTERNS * TOK_TEXT_LEN]       ' the step line's R1 text, "$xx" or "--", per pattern
     BYTE    busyText[N_PATTERNS * BUSY_TEXT_LEN]    ' the pad line's busy microseconds as text, or "--", per pattern
     BYTE    toText[N_PATTERNS * TO_TEXT_LEN]        ' the pad line's busy-ceiling flag as text, or "--", per pattern
 
@@ -204,6 +304,9 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     prodPad := sd.debugGetTxAlignDelay()        ' capture BEFORE the sweep overwrites it
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  default tx_align_delay (shipped): ", udec_(prodPad))
+#ifdef REPLY_PREEDGE
+    debug("  REPLY_PREEDGE: the walk's reply bytes (R1, data-response token, busy, read-back token and CRC) are sampled PRE-edge, one step earlier than any other build; the entry and the health check sample on-edge")
+#endif
     debug(" ")
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -300,6 +403,21 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
         return
 #endif
 
+#ifdef RECOVERY
+    ' ---- RECOVERY ARM, INSIDE VERIFIED HIGH-SPEED MODE ------------------------------------
+    ' The card passed the same gates as the pad walk above (the write gate and the study-card
+    ' allowlist) and entered high speed at the model read offset. One sequence runs here in place
+    ' of the walk, then the shipped settings go back and the session ends as every arm's does.
+    debug("  RECOVERY ARM: one CRC-rejection sequence in place of the pad walk -- see the header for the five steps")
+    runRecovery(prodPad)
+    sd.debugSetAlignFloorRuleEnabled(true)
+    sd.debugSetAlignDelayOffset(SHIPPED_ALIGN_OFFSET)
+    sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+    return
+#endif
+
 #ifdef TX_WYPIN_EARLY
     ' ---- ORDER-B ARM -- the A/B for the hp=4 write band --------------------------------
     '
@@ -380,6 +498,9 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     ' and four short lines at 2 Mbaud add well under a millisecond -- but the reason they are
     ' safe is their POSITION, not their cost.
     sweepStopped := false
+#ifdef REPLY_PREEDGE
+    sd.debugSetByteSampleEdge(FALSE)                                            ' the walk's reply bytes are sampled pre-edge from here
+#endif
     repeat pad from PAD_MIN to PAD_MAX
         ifnot sckUnderCeiling()
             debug("  SWEEP STOP: pad=", udec_(pad), " hp=", udec_(sd.debugGetCurrentHp()), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling of ", udec_(ceilingHz()), " Hz; no write is made")
@@ -399,6 +520,9 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
                 sweepStopped := true
                 quit
 
+#ifdef REPLY_PREEDGE
+    sd.debugSetByteSampleEdge(TRUE)                                             ' on-edge back, before any exit
+#endif
     if sweepStopped
         ' No shape or band is reported from a part-walked sweep: the pads after the stop hold no verdict
         debug("* HOST-TIMING: the sweep ended early at the SWEEP STOP above; no shape is reported")
@@ -692,22 +816,30 @@ PRI isScratchSector(sector) : bScratch
     bScratch := sector == study.SECTOR_A OR sector == study.SECTOR_B
 
 
-PRI healthCheck(padNum, shippedPad) : bOk
+PRI healthCheck(padNum, shippedPad) : bOk | verdict
 ' After a failing pad: the safe pad is restored (the driver's pad rule on, the shipped pad, the
-' shipped write order), pattern A at HEALTH_SEED's bytes (which no pad writes) is written to SECTOR_A at the sweep's own SCK and read back. A
-' pass answers TRUE and puts the sweep's own settings back. A fail prints a SWEEP STOP line naming
-' the pad.
+' shipped write order), pattern A at HEALTH_SEED's bytes (which no pad writes) is written to SECTOR_A at the sweep's own SCK and read back. The
+' write and the read-back are printed on one line, on a pass and on a fail alike, in the format of
+' printStepFields(). A pass answers TRUE and puts the sweep's own settings back. A fail prints a
+' SWEEP STOP line naming the pad. Under REPLY_PREEDGE the check samples on-edge, and a pass puts
+' the walk's pre-edge sample back.
 '
 ' @param padNum - The pad whose point failed
 ' @param shippedPad - The write pad as the driver shipped it, captured before the sweep
 ' @returns bOk - TRUE when the pattern was stored and read back intact
+' @local verdict - The classified read-back, or the write or read failure
 
+#ifdef REPLY_PREEDGE
+    sd.debugSetByteSampleEdge(TRUE)                                             ' the health check is the trusted on-edge check
+#endif
     sd.debugSetTxPadRuleEnabled(true)
 #ifdef TX_WYPIN_EARLY
     sd.debugSetTxWypinEarly(false)
 #endif
     sd.debugSetTxAlignDelay(shippedPad)
-    bOk := onePoint(study.SECTOR_A, 0, padNum, HEALTH_SEED, @patAName) == study.V_CORRECT
+    verdict := onePoint(study.SECTOR_A, 0, padNum, HEALTH_SEED, @patAName)
+    printStepFields(@hcLabel, padNum, @noSuffix, shippedPad, 0, verdict)
+    bOk := verdict == study.V_CORRECT
     if bOk
         debug("* HOST-TIMING: safe pad ", udec_(shippedPad), " stored and read back a known block after pad ", udec_(padNum), " -- the sweep goes on")
     else
@@ -718,6 +850,136 @@ PRI healthCheck(padNum, shippedPad) : bOk
 #ifdef TX_WYPIN_EARLY
     sd.debugSetTxWypinEarly(true)
 #endif
+#ifdef REPLY_PREEDGE
+    if bOk
+        sd.debugSetByteSampleEdge(FALSE)                                        ' the walk goes on pre-edge
+#endif
+
+
+#ifdef RECOVERY
+PRI runRecovery(shippedPad) | status, verdict
+' The recovery sequence: what a write the card rejects for its CRC leaves behind, and whether the
+' next write at the shipped pad lands. Each write step prints its write lines (printStepFields())
+' and every step but the first then prints the card's status (printCardStatus()).
+'   1  at pad REC_LOSING_PAD with the driver's pad rule off, so the pad is the raw one, what the pad
+'      walk's point at that pad does: pattern A to sector A and pattern B to sector B, both seeded
+'      with the pad number, each read back; no card-status read follows, as none does in the walk
+'   2  the health check's write: pattern A to sector A with HEALTH_SEED at the shipped pad, rule on;
+'      read back
+'   3  one more write at the shipped pad, rule on: pattern A to sector A with REC_SEED_4; read back
+'   4  sector B, read
+'   5  the baseline: pattern A to sector A with REC_SEED_1 at the shipped pad, rule on; read back
+' When both step-1 writes were accepted without a re-send, a line says the reproduction is
+' inconclusive on this card, and the sequence runs on. A step 2 that did not store the block prints
+' a line saying so and the sequence goes on (the health check ends a walk there), so the transcript
+' shows whether step 3 lands, step 4 reads and step 5 lands.
+' The ceiling is checked before every write (recoveryStep()), and onePoint() writes only the scratch
+' sectors. The pad and the rule are put back at the end.
+'
+' @param shippedPad - The write pad as the driver shipped it, captured before the sequence
+' @local status - The step-5 read's status
+' @local verdict - What a step's onePoint() answered
+
+    sweepStopped := false
+    sd.debugSetTxPadRuleEnabled(false)
+    recoveryStep(1, REC_LOSING_PAD, REC_LOSING_PAD, @patAName, 0)
+    recoveryStep(1, REC_LOSING_PAD, REC_LOSING_PAD, @patBName, 1)
+    sd.debugSetTxPadRuleEnabled(true)
+    ifnot sweepStopped
+        if wrCode[0] == 7 and wrCode[1] == 7 and wrResends[0] == 0 and wrResends[1] == 0
+            debug("  RECOVERY: INCONCLUSIVE on this card -- pad ", udec_(REC_LOSING_PAD), " was not rejected (both writes were accepted with no re-send), so what follows does not reproduce a rejected write")
+
+    ifnot sweepStopped
+        verdict := recoveryStep(2, shippedPad, HEALTH_SEED, @noSuffix, 0)
+        if verdict <> study.V_CORRECT and sweepStopped == 0
+            debug("  RECOVERY: after pad ", udec_(REC_LOSING_PAD), " the safe pad ", udec_(shippedPad), " did not store a known block and read it back -- steps 3, 4 and 5 still run")
+        printCardStatus(2)
+
+    ifnot sweepStopped
+        recoveryStep(3, shippedPad, REC_SEED_4, @noSuffix, 0)
+        printCardStatus(3)
+
+    ifnot sweepStopped
+        bytefill(@rx_buf, $5A, 512)
+        status := sd.readSectorRaw(study.SECTOR_B, @rx_buf)
+        debug("* recovery step 4: read of sector ", udec_(study.SECTOR_B), " status=", sdec_(status), " error=", sdec_(sd.error()))
+        printCardStatus(4)
+
+    ifnot sweepStopped
+        recoveryStep(5, shippedPad, REC_SEED_1, @noSuffix, 0)
+        printCardStatus(5)
+
+    restoreShipped(shippedPad)
+
+
+PRI recoveryStep(stepNum, padNum, patSeed, pSuffix, patSel) : verdict
+' One write and read-back of the recovery sequence, at padNum: pattern A on scratch sector A, or
+' pattern B on scratch sector B. The SCK ceiling is checked first: above it a SWEEP STOP line is
+' printed, nothing is written and sweepStopped is set. The step's line is printed through
+' printStepFields().
+'
+' @param stepNum - The step's number
+' @param padNum - The write pad for this step
+' @param patSeed - The pattern seed (see patByte())
+' @param pSuffix - Text printed straight after the step number: "" or the pattern letter
+' @param patSel - 0 for pattern A on sector A, 1 for pattern B on sector B
+' @returns verdict - What onePoint() answered, V_WRFAIL when the ceiling stopped the step
+
+    ifnot sckUnderCeiling()
+        debug("  SWEEP STOP: step=", udec_(stepNum), " hp=", udec_(sd.debugGetCurrentHp()), " lands SCK at ", udec_(sd.getSPIFrequency()), " Hz, above the ceiling of ", udec_(ceilingHz()), " Hz; no write is made")
+        sweepStopped := true
+        return study.V_WRFAIL
+    sd.debugSetTxAlignDelay(padNum)
+    if patSel == 0
+        verdict := onePoint(study.SECTOR_A, 0, padNum, patSeed, @patAName)
+    else
+        verdict := onePoint(study.SECTOR_B, 1, padNum, patSeed, @patBName)
+    printStepFields(@recLabel, stepNum, pSuffix, padNum, patSel, verdict)
+
+
+PRI printCardStatus(stepNum) | r2
+' The card's status after a step, read with CMD13 through the driver: the R2 word is
+' R1 << 8 | STATUS, and $FFFF is no answer (a timeout, or no worker).
+'
+' @param stepNum - The step the status follows
+' @local r2 - The R2 word sd.testCMD13() returned
+
+    r2 := sd.testCMD13()
+    debug("* recovery step ", udec_(stepNum), ": card status R1=", uhex_byte_(r2 >> 8), " STATUS=", uhex_byte_(r2 & $FF), ...
+          " R2=", uhex_word_(r2), " error=", sdec_(sd.error()))
+
+
+PRI restoreShipped(shippedPad)
+' Put the driver's write pad and pad rule back as they shipped.
+'
+' @param shippedPad - The write pad as the driver shipped it
+
+    sd.debugSetTxAlignDelay(shippedPad)
+    sd.debugSetTxPadRuleEnabled(true)
+
+#endif
+
+PRI printStepFields(pLabel, num, pSuffix, padNum, patSel, verdict)
+' One line for a write and its read-back: the write's status, the R1 of its CMD24, data-response
+' token, outcome code, block re-sends and busy time, under the masking renderWriteFields() applies
+' to the pad line, then whether the read-back was made, its status, the verdict and the driver's last
+' error. It reads the snapshot onePoint() left, so it is called straight after onePoint(). Both the
+' health check and the recovery sequence print through it, so the two never differ in format.
+'
+' @param pLabel - Text that names the line
+' @param num - The number printed after the label (a pad, or a step)
+' @param pSuffix - Text printed straight after the number: "" or a pattern letter
+' @param padNum - The write pad the point ran at
+' @param patSel - 0 for pattern A, 1 for pattern B
+' @param verdict - What onePoint() answered
+
+    debug("* ", zstr_(pLabel), " ", udec_(num), zstr_(pSuffix), ": pad=", udec_(padNum), " write=", sdec_(lastWrStatus), ...
+          " r1=", zstr_(@r1Text + patSel * TOK_TEXT_LEN), ...
+          " tok=", zstr_(@tokText + patSel * TOK_TEXT_LEN), " code=", udec_(wrCode[patSel]), ...
+          " resend=", udec_(wrResends[patSel]), " busy=", zstr_(@busyText + patSel * BUSY_TEXT_LEN), ...
+          "us to=", zstr_(@toText + patSel * TO_TEXT_LEN), " read_made=", udec_(lastRdMade), ...
+          " read=", sdec_(lastRdStatus), " verdict=", zstr_(study.verdictName(verdict)), ...
+          " error=", sdec_(sd.error()))
 
 
 PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status, resends0, ticks
@@ -730,9 +992,10 @@ PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status
 ' Straight after the write returns, what the driver holds about that write is copied into the
 ' wr* snapshot for the pattern: the data-response token of its last attempt (getWriteDiag()), the
 ' outcome code, the block re-sends it took (a CRC-error token is re-sent by the driver, so a
-' write that landed after one still returns success), and the busy period. The code says whether
-' the token and the busy time belong to this write: after a code of 1, 2, 8, 9 or 10 either may be
-' left over from an earlier write. renderWriteFields() prints "--" for the one that does not belong.
+' write that landed after one still returns success), the busy period, and the R1 of the write's
+' last CMD24. The code says whether the token, the busy time and the R1 belong to this write: after a
+' code of 1, 2, 8, 9 or 10 the token or the busy time may be left over from an earlier write, and
+' after a code of 0 or 8 the R1 is. renderWriteFields() prints "--" for the one that does not belong.
 
     ifnot isScratchSector(sector)
         debug("  SWEEP STOP: sector ", udec_(sector), " is not a scratch sector -- no write is made")
@@ -744,9 +1007,12 @@ PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status
 
     debug(". pad=", udec_(padNum), " ", zstr_(p_patName), " write")
 
+    lastRdMade := 0
+    lastRdStatus := 0
     resends0 := sd.getWriteCRCRetryCount()
     status := sd.writeSectorRaw(sector, @tx_buf)
-    wrCode[patSel], _, wrToken[patSel], _ := sd.getWriteDiag()
+    lastWrStatus := status
+    wrCode[patSel], wrR1[patSel], wrToken[patSel], _ := sd.getWriteDiag()
     wrResends[patSel] := sd.getWriteCRCRetryCount() - resends0
     ticks := sd.debugGetLastBusyTicks()
     wrBusyUs[patSel] := ticks < 0 ? -1 : ticks / (clkfreq / 1_000_000)
@@ -762,6 +1028,8 @@ PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status
 
     bytefill(@rx_buf, $5A, 512)
     status := sd.readSectorRaw(sector, @rx_buf)
+    lastRdMade := 1
+    lastRdStatus := status
     if status < 0
         return study.V_RDFAIL
 
@@ -769,13 +1037,15 @@ PRI onePoint(sector, patSel, padNum, patSeed, p_patName) : verdict | idx, status
 
 
 PRI renderWriteFields(patSel) | code, p_dst, value, nDigits, idx
-' Render the pattern's token, busy time and busy-ceiling flag as text for the pad line. The driver
-' does not reset the data-response token at the start of a write, and sets the busy time only when a
-' busy wait runs, so each is printed only when the write's outcome code says it belongs to this
-' write: the token for codes 3 to 7 (a token arrived), the busy time and the ceiling flag for codes
-' 3 to 7 as well (a rejected block's busy wait runs, as does an accepted one's). Otherwise the text
-' is "--". Code 2 is the data-response timeout: the driver sets the token to $FF for it, which is no
-' token, so the token text is "none".
+' Render the pattern's R1, token, busy time and busy-ceiling flag as text for the step and pad lines.
+' The driver does not reset the data-response token at the start of a write, and sets the busy time
+' only when a busy wait runs, so each is printed only when the write's outcome code says it belongs
+' to this write: the token for codes 3 to 7 (a token arrived), the busy time and the ceiling flag for
+' codes 3 to 7 as well (a rejected block's busy wait runs, as does an accepted one's). Otherwise the
+' text is "--". Code 2 is the data-response timeout: the driver sets the token to $FF for it, which is
+' no token, so the token text is "none". The R1 is the last CMD24's, captured for every attempt that
+' sent one, so it is printed for every code but 0 (no CMD24 was sent) and 8 (no R1 arrived, and the
+' driver's capture is then a placeholder that reads as a clean R1).
 '
 ' @param patSel - 0 for pattern A, 1 for pattern B
 ' @local code - The write's outcome code
@@ -785,6 +1055,17 @@ PRI renderWriteFields(patSel) | code, p_dst, value, nDigits, idx
 ' @local idx - Position while the digits are written
 
     code := wrCode[patSel]
+    p_dst := @r1Text + patSel * TOK_TEXT_LEN
+    if code == 0 or code == 8
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+    else
+        BYTE[p_dst][0] := "$"
+        BYTE[p_dst][1] := BYTE[@hexDigits][(wrR1[patSel] >> 4) & $F]
+        BYTE[p_dst][2] := BYTE[@hexDigits][wrR1[patSel] & $F]
+        BYTE[p_dst][3] := 0
+
     p_dst := @tokText + patSel * TOK_TEXT_LEN
     if code >= 3 and code <= 7
         BYTE[p_dst][0] := "$"
@@ -876,3 +1157,8 @@ DAT
     neHp        BYTE    "DOES NOT equal hp -- period is set by something else", 0
     onTooth     BYTE    "ON A TOOTH -- production is on a losing phase", 0
     offTooth    BYTE    "clear of the teeth", 0
+    hcLabel     BYTE    "health check after pad", 0
+    noSuffix    BYTE    0
+#ifdef RECOVERY
+    recLabel    BYTE    "recovery step", 0
+#endif
