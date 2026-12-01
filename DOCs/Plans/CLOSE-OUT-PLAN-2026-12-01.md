@@ -40,6 +40,14 @@ ladder and needs its text brought current; which shipped-configuration rows the 
 
 ## 3. Proposed order
 
+> **Revised 2026-12-01, crossing 176 (Stephen):** *"I think you're doing things that keep us from learning changes and
+> which changes need to be made in the driver before we certify it."* Discovery comes first and certification runs
+> once. **The order now:** Phase C becomes discovery on the golden cards (crossing 176's block G is that run). Then
+> Phase D, the burn-down, as discovery visits, with block C's configuration builds run overnight as discovery too. Then
+> Phase E, one fix set. Then **one certification**: the full regression with the stack report on both golden cards,
+> the configurations and the shipped programs, at the final seal. Then Phase F and Phase G as below. Below,
+> "certify" in C means "discover".
+
 **Principle:** everything that can change code comes before the run that certifies it; the bench never waits on the
 desk; each visit's sheet is sealed, gated and DEBUG-checked before Stephen sits down.
 

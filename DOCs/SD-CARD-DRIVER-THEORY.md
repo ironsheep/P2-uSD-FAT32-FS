@@ -1392,9 +1392,11 @@ the worker cog stops, sends `CMD59(0)` when checking is on. Its failure is logge
 never fails `stop()`; `commandCRCChecking()` then reads `FALSE` if the card took it and
 stays `TRUE` if it did not. `unmount()` does not do this — the card is still the
 driver's, and the next `mount()` re-probes it. A P2 reset or power loss **without**
-`stop()` leaves the card in CRC ON until power-off, and whether `CMD0` alone returns it
-to CRC OFF is **unmeasured**. Firmware that runs next and sends placeholder command CRCs
-would have its commands refused; this driver's own next mount is unaffected.
+`stop()` leaves the card in CRC ON until power-off. On the cards measured, `CMD0` alone
+returned the card to CRC OFF, but the spec does not promise it (it says only that checking
+follows `CMD59` after SPI entry, `CMD0` included), so firmware that runs next and sends
+placeholder command CRCs may have its commands refused on another card; this driver's own
+next mount is unaffected.
 
 **Handing the card back idle.** The CRC restore is followed, in the same
 worker command sequence and before the worker cog stops, by a second hand-back
