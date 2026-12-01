@@ -143,8 +143,8 @@
       "name": "seek-keeps-finished-sector",
       "helper": "do_seek_h (a seek back into the sector the old position had finished)",
       "edit": "the handle's buffer is kept on a seek back into the sector the old position had finished, instead of being read from the card again",
-      "target": "if h_buf_sector[handle] <> h_sector[handle] OR bFinishedSector OR",
-      "replacement": "if h_buf_sector[handle] <> h_sector[handle] OR",
+      "target": "OR bFinishedSector OR (bOnBoundary",
+      "replacement": "OR (bOnBoundary",
       "note": "On a read handle whose copy matches the card the bytes are the same either way, so the boundary-state test's seek back to 100 survives the edit. The catching test makes that sector unreadable after the read that finished it: the correct driver reads it again and the next read returns E_CRC_ERROR; under the edit the read is served from the handle's copy and returns 64 bytes, so the read's check fails, and the close, with no failed read to report, returns SUCCESS where the test requires E_CRC_ERROR.",
       "suites": {
         "SD_RT_seek_tests": {
@@ -158,7 +158,7 @@
       "name": "seek-rereads-held-last-sector",
       "helper": "do_seek_h (a seek to a size on a sector boundary)",
       "edit": "a seek to a size on a sector boundary reads the last sector even when the handle already holds it",
-      "target": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER AND h_buf_sector[handle] <> target_sector",
+      "target": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER AND NOT handleBufferHolds(handle, target_sector)",
       "replacement": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER",
       "note": "The bytes read are the same, so only an unreadable last sector shows the extra read. The catching tests read inside the last sector, make it unreadable, and seek to the size: the correct driver reads nothing and returns SUCCESS; under the edit the seek reads the sector and returns E_CRC_ERROR with the position unchanged. The test on a size of a cluster and a sector is NOT RUN at 512-byte clusters, where no such size exists; hence also_expected.",
       "suites": {
@@ -2069,8 +2069,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "noteUnsupported",
       "edit": "a legal feature this driver refuses is counted as an error as well",
-      "target": "    fifo.putFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++",
-      "replacement": "    fifo.putFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++\n    v_errorCount++",
+      "target": "    outFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++",
+      "replacement": "    outFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++\n    v_errorCount++",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": [
@@ -2116,7 +2116,7 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "auditVBR (BPB_HiddSec)",
       "edit": "hidden sectors other than 0 and the partition start are a failed check again",
-      "target": "        fifo.putFmt1(@\"  [NOTE] Hidden sectors is %u, neither 0 nor the partition start; it is informational\", vbrField)",
+      "target": "        outFmt1(@\"  [NOTE] Hidden sectors is %u, neither 0 nor the partition start; it is informational\", vbrField)",
       "replacement": "        auditDamageTest(@\"Hidden sectors valid (0 or partition start)\", false)",
       "suites": {
         "SD_RT_fsck_tests": {
@@ -2283,8 +2283,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "enterableDir (a directory entry with first cluster 0)",
       "edit": "a directory entry with first cluster 0 is not reported or counted",
-      "target": "        if walkReports\n            fifo.putFmt1(@\"  ERROR: Directory %s has no first cluster\"",
-      "replacement": "        if FALSE\n            fifo.putFmt1(@\"  ERROR: Directory %s has no first cluster\"",
+      "target": "        if walkReports\n            outFmt1(@\"  ERROR: Directory %s has no first cluster\"",
+      "replacement": "        if FALSE\n            outFmt1(@\"  ERROR: Directory %s has no first cluster\"",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"]
@@ -3128,10 +3128,10 @@
     {
       "name": "format-fat-cells-two-bytes",
       "file": "src/UTILS/isp_format_utility.spin2",
-      "helper": "calculateParameters (the FAT size)",
+      "helper": "layoutVolume (the FAT size)",
       "edit": "the FAT is sized for 2-byte cells, so it has cells for half the clusters",
-      "target": "sectorsPerFat := (totalClusters * 4 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE",
-      "replacement": "sectorsPerFat := (totalClusters * 2 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE",
+      "target": "sectorsPerFat := (totalClusters + 2 + sd.SECTOR_SIZE / 4 - 1) +/ (sd.SECTOR_SIZE / 4)",
+      "replacement": "sectorsPerFat := (totalClusters + 2 + sd.SECTOR_SIZE / 2 - 1) +/ (sd.SECTOR_SIZE / 2)",
       "suites": {
         "SD_RT_format_tests": {
           "must_fail": [
@@ -3183,14 +3183,14 @@
     {
       "name": "format-data-area-not-aligned",
       "file": "src/UTILS/isp_format_utility.spin2",
-      "helper": "calculateParameters (the reserved sector count)",
+      "helper": "layoutVolume (the reserved sector count)",
       "edit": "the reserved area is left at 32 sectors, so the data area starts wherever the FATs end",
-      "target": "    reservedSectors := RESERVED_SECTORS + ((sectorsPerCluster - ((RESERVED_SECTORS + 2 * sectorsPerFat) +// sectorsPerCluster)) +// sectorsPerCluster)",
+      "target": "    reservedSectors := padded - 2 * sectorsPerFat",
       "replacement": "    reservedSectors := RESERVED_SECTORS",
       "suites": {
         "SD_RT_format_tests": {
           "must_fail": ["A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area"],
-          "also_expected": ["Reserved sectors are 32 plus the padding that aligns the data area to the cluster size"]
+          "also_expected": ["Reserved sectors pad the data area onto the alignment boundary"]
         }
       }
     },
@@ -3270,8 +3270,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "fsckValidateChain (a cluster two chains reach)",
       "edit": "a cluster already marked by another chain, or by this one, ends the walk but is not reported or counted",
-      "target": "            if xlinkReports\n                fifo.putFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
-      "replacement": "            if FALSE\n                fifo.putFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
+      "target": "            if xlinkReports\n                outFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
+      "replacement": "            if FALSE\n                outFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["fsck ends a chain whose next link is 1 or past the last cluster, writes nothing for a file whose first cell is free, and reports a cycle and a cross-link as errors"]
@@ -3311,8 +3311,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "runFsck (the verdict of a run whose geometry cannot be read)",
       "edit": "a run that cannot read the boot record ends without its STATUS line, as it did before the verdict was added",
-      "target": "        fifo.put(@\"STATUS: ERRORS REMAIN\")",
-      "replacement": "        if volumeChecked\n            fifo.put(@\"STATUS: ERRORS REMAIN\")",
+      "target": "        outStatus(@\"STATUS: ERRORS REMAIN\")",
+      "replacement": "        if volumeChecked\n            outStatus(@\"STATUS: ERRORS REMAIN\")",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": [
@@ -3328,8 +3328,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "readGeometry (the MBR read failure)",
       "edit": "a failed read of the MBR is reported but not counted as an error, so the run can read as clean on its own count",
-      "target": "fifo.putFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)\n        v_errorCount++",
-      "replacement": "fifo.putFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)",
+      "target": "outFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)\n        v_errorCount++",
+      "replacement": "outFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["The audit ends a run whose MBR cannot be read with the verdict ERRORS REMAIN, and writes nothing"]
@@ -3341,8 +3341,8 @@
       "file": "src/UTILS/isp_fsck_utility.spin2",
       "helper": "readGeometry (the VBR read failure)",
       "edit": "a failed read of the VBR is reported but not counted as an error, so the run can read as clean on its own count",
-      "target": "fifo.putFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)\n            v_errorCount++",
-      "replacement": "fifo.putFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)",
+      "target": "outFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)\n            v_errorCount++",
+      "replacement": "outFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["The audit ends a run whose VBR cannot be read with the verdict ERRORS REMAIN, and writes nothing"]
@@ -3991,8 +3991,8 @@
       "name": "dead-stop-skips-reclaim",
       "helper": "stop (the worker stopped some other way)",
       "edit": "stop() on a dead worker does not reclaim the session",
-      "target": "    DEBUG[CH_API](\"  [stop] The worker had been stopped some other way\")\n    reclaimDeadSession()\n",
-      "replacement": "    DEBUG[CH_API](\"  [stop] The worker had been stopped some other way\")\n",
+      "target": "        reclaimDeadSession()\n        LONG[@cog_async][me] := 0\n",
+      "replacement": "        LONG[@cog_async][me] := 0\n",
       "note": "cog_id stays set, returnPair(TRUE) returns at once: the free lock count at the first stop()'s return is 2 short.",
       "suites": {
         "SD_RT_session_tests": {
@@ -4043,7 +4043,7 @@
       "name": "no-session-stop-skips-returnpair",
       "helper": "stop (no session)",
       "edit": "stop() with no session does not return a pair left allocated",
-      "target": "    returnPair(FALSE)                                   ' a pair a stopper that died, or an unpublished worker, left: back now\n",
+      "target": "      returnPair(FALSE)                                 ' a pair a stopper that died, or an unpublished worker, left: back now\n",
       "replacement": "",
       "note": "The pair a stopper left when it died after its answer stays allocated: the count is 2 short.",
       "suites": {
@@ -4825,8 +4825,8 @@
       "helper": "fsckValidateChain (the unreadable-FAT-sector arm)",
       "edit": "a chain walk over a FAT sector it could not read does not take the unjudged path, so the substituted cell is judged as read",
       "file": "src/UTILS/isp_fsck_utility.spin2",
-      "target": "            if fatBufUnknown\n                if walkReports\n                    fifo.putFmt2(@\"  ERROR: chain at cluster %u cannot be judged",
-      "replacement": "            if FALSE\n                if walkReports\n                    fifo.putFmt2(@\"  ERROR: chain at cluster %u cannot be judged",
+      "target": "            if fatBufUnknown\n                if walkReports\n                    outFmt2(@\"  ERROR: chain at cluster %u cannot be judged",
+      "replacement": "            if FALSE\n                if walkReports\n                    outFmt2(@\"  ERROR: chain at cluster %u cannot be judged",
       "note": "S1 of the fsck table, the same edit made without the 'cannot be judged' line as a neighbour, is an EQUIVALENT mutant (another guard ends the walk the same way) and is not listed; S1b is the pair's catching form.",
       "suites": {
         "SD_RT_fsck_tests": {
@@ -5025,8 +5025,8 @@
       "helper": "fsckValidateChain (a directory's chain breaks)",
       "edit": "a directory whose chain breaks is treated as a file: its chain is ended at the break",
       "file": "src/UTILS/isp_fsck_utility.spin2",
-      "target": "            if isDir\n                if walkReports\n                    fifo.putFmt3(@\"  ERROR: directory %s's chain breaks at cluster %u",
-      "replacement": "            if FALSE\n                if walkReports\n                    fifo.putFmt3(@\"  ERROR: directory %s's chain breaks at cluster %u",
+      "target": "            if isDir\n                if walkReports\n                    outFmt3(@\"  ERROR: directory %s's chain breaks at cluster %u",
+      "replacement": "            if FALSE\n                if walkReports\n                    outFmt3(@\"  ERROR: directory %s's chain breaks at cluster %u",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["fsck frees nothing and writes no cell when a three-cluster directory's chain breaks after its second cluster"]
@@ -5038,8 +5038,8 @@
       "helper": "fsckValidateChain (a directory's chain leaves the volume)",
       "edit": "a directory whose chain leaves the volume is treated as a file: its chain is ended there",
       "file": "src/UTILS/isp_fsck_utility.spin2",
-      "target": "            if isDir\n                if walkReports\n                    fifo.putFmt3(@\"  ERROR: directory %s's chain leaves the volume at cluster %u",
-      "replacement": "            if FALSE\n                if walkReports\n                    fifo.putFmt3(@\"  ERROR: directory %s's chain leaves the volume at cluster %u",
+      "target": "            if isDir\n                if walkReports\n                    outFmt3(@\"  ERROR: directory %s's chain leaves the volume at cluster %u",
+      "replacement": "            if FALSE\n                if walkReports\n                    outFmt3(@\"  ERROR: directory %s's chain leaves the volume at cluster %u",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["fsck frees nothing and writes no cell when a directory's link names a cluster past the volume"]
@@ -5051,8 +5051,8 @@
       "helper": "the directory entry's owned chain (a first cluster past the volume)",
       "edit": "a directory whose first cluster is past the volume is reported but the scan is not marked incomplete",
       "file": "src/UTILS/isp_fsck_utility.spin2",
-      "target": "fifo.putFmt1(@\"  ERROR: Bad dir start cluster %u\", startClus)\n            v_errorCount++\n        scanIncomplete := true\n",
-      "replacement": "fifo.putFmt1(@\"  ERROR: Bad dir start cluster %u\", startClus)\n            v_errorCount++\n",
+      "target": "outFmt1(@\"  ERROR: Bad dir start cluster %u\", startClus)\n            v_errorCount++\n        scanIncomplete := true\n",
+      "replacement": "outFmt1(@\"  ERROR: Bad dir start cluster %u\", startClus)\n            v_errorCount++\n",
       "suites": {
         "SD_RT_fsck_tests": {
           "must_fail": ["fsck frees nothing under a directory whose entry names a first cluster past the volume"]
