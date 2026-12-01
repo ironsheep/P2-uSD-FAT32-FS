@@ -395,6 +395,7 @@ if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
         {
             echo "[SYSTEM] run_test.sh REFUSED: $1 -- nothing was downloaded"
             echo "[SYSTEM] run_test.sh REFUSED binary=$ABS_BIN manifest=$SEAL_MANIFEST expect_md5=$EXPECT_MD5 manifest_md5=$MANIFEST_MD5"
+            echo "[SYSTEM] run_test.sh VERDICT refused exit=$RV_EXIT_REFUSED"
         } > "$rlog" 2>/dev/null && echo -e "${CYAN}Log file: $rlog${NC}"
         exit $RV_EXIT_REFUSED
     }
@@ -635,8 +636,20 @@ if [[ -z "$PRIV_DIR" || ! -d "$PRIV_DIR" ]]; then
     exit 1
 fi
 trap 'rm -rf "$PRIV_DIR"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# _record_verdict <word> <exit>: the runner's own final verdict, once, last in the run's log (when it has one), so a
+# reader of the artifact has the code this script exits with and not only the terminal's (the TERMINAL line).
+# An INT or TERM that arrives while the terminal runs, before this script has found and copied the run's log
+# (LOG_FILE is still unset), writes no VERDICT line: there is no log of this script's own to write it into, and the
+# terminal's headless log it leaves behind is incomplete (no END_SESSION), so an operator abort reads as an
+# unfinished run, never as a verdict.
+VERDICT_WRITTEN=0
+_record_verdict() {
+    [[ "$VERDICT_WRITTEN" -eq 0 && -n "${LOG_FILE:-}" && -f "$LOG_FILE" ]] || return 0
+    VERDICT_WRITTEN=1
+    echo "[SYSTEM] run_test.sh VERDICT $1 exit=$2" >> "$LOG_FILE"
+}
+trap '_record_verdict interrupted 130; exit 130' INT
+trap '_record_verdict interrupted 143; exit 143' TERM
 PRIV_BIN="$PRIV_DIR/$BIN_FILE"
 if ! cp "$BIN_FILE" "$PRIV_BIN"; then
     echo -e "${RED}Error: cannot copy $BIN_FILE to the private directory${NC}"
@@ -1097,6 +1110,23 @@ if [[ $PNUT_EXIT_CODE -ne 0 && $PNUT_EXIT_CODE -ne 124 && "$RV_RAN_TO_COMPLETION
             _show_markers
         fi
     fi
+fi
+
+# The runner's own final verdict and exit code, last in the log (_record_verdict). Exit 2 is worded by its cause,
+# as rv_rt_exit names it (no-log, download-incomplete or partial-run).
+if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
+    case $RV_EXIT in
+        "$RV_EXIT_PASS")             _verdict_word=pass ;;
+        "$RV_EXIT_COMPILE")          _verdict_word=compile-failed ;;
+        "$RV_EXIT_NO_DOWNLOAD")      _verdict_word="${RV_EXIT2_CAUSE:-no-download}" ;;
+        "$RV_EXIT_TIMEOUT")          _verdict_word=timeout ;;
+        "$RV_EXIT_TERMINAL_ANOMALY") _verdict_word=terminal-anomaly ;;
+        "$RV_EXIT_NOT_PASSED")       _verdict_word=not-passed ;;
+        "$RV_EXIT_REFUSED")          _verdict_word=refused ;;
+        "$RV_EXIT_USAGE")            _verdict_word=usage ;;
+        *)                           _verdict_word=unknown ;;
+    esac
+    _record_verdict "$_verdict_word" "$RV_EXIT"
 fi
 
 exit $RV_EXIT

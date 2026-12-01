@@ -128,7 +128,8 @@ CON
      NIB_RUN_FIRST        = $C000_0000          ' reserved high 4 bits planted on the first of the three free cells
      NIB_RUN_SECOND       = $3000_0000          ' ... on the second
      NIB_RUN_THIRD        = $9000_0000          ' ... on the third
-     FAT_IMG_SECTORS      = 2                   ' FAT sectors a four-cluster run can touch
+     FAT_IMG_SECTORS      = 2                   ' FAT sectors a four-cluster run can touch, and the link-fault run
+     LINK_CLUSTERS        = 129                 ' the link-fault run: one cell past a FAT sector's 128, so it touches exactly two FAT sectors wherever it starts
      CK_WORK_LONGS        = map.SELF_CHECK_WORK_BYTES / 4    ' the scratch the oracle's self-check needs
 
      WIN_MAX              = 4                   ' disjoint runs of FAT sectors the free counts follow at once (winAdd())
@@ -284,6 +285,7 @@ ttlFaultWrite   BYTE    "compactFile() whose first copy write is refused returns
 ttlFaultEntry   BYTE    "compactFile() whose directory entry write is refused returns E_WRITE_REJECTED and leaves the file as it was", 0
 ' ttlFaultIo      BYTE    "compactFile() whose first copy write is forged an undefined data response (the card stored the block) returns an error, and the entry, the chain and the bytes of the file are as they were", 0
 ttlFaultFat     BYTE    "compactFile() whose new run's FAT sector write is refused returns an error, leaves the file as it was and links nothing", 0
+ttlLinkFault    BYTE    "createFileContiguous() whose run's second FAT sector write is refused, in FAT2 and then in FAT1, takes back what it linked: both FATs as before, the free count as before, no lost chain", 0
 ttlRestore      BYTE    "FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)", 0
 
                 ALIGNL
@@ -347,20 +349,21 @@ CON { suite declaration }
   ' removed from one of those tests, changes the run's count and fails the run until the number
   ' here is counted again. The numbers are a count of this source, confirmed by the first
   ' transcript of a run on a card that runs everything. A build that takes its flags from the build
-  ' line without TEST_HOOKS (DFR_HOOKS undefined) marks tests 17 and 34 to 38 NOT RUN, so it lists
+  ' line without TEST_HOOKS (DFR_HOOKS undefined) marks tests 17 and 34 to 39 NOT RUN, so it lists
   ' them and counts the checks of the others. A build without the register tier (RT_CID_GATE
-  ' undefined) marks test 39, the FAT[1] write-back, NOT RUN, so it lists that test and counts its
+  ' undefined) marks test 40, the FAT[1] write-back, NOT RUN, so it lists that test and counts its
   ' assertion out of the scores.
   '
   ' The count by test, in run order (worker 1, the oracle's self-check 2):
   '   3: 1   4: 1   5: 3   6: 17   7: 3   8: 11   9: 1   10: 7   11: 4   12: 5   13: 4   14: 2
   '   15: 8   16: 8   17: 4 (hooks)   18: 8   19: 11   20: 6   21: 7   22-25: 7 each   26-27: 7 each
   '   28: 8   29: 6   30: 10   31: 7   32: 6   33: 5   34-36: 7 each (hooks)   37: 8 (hooks)
-  '   38: 7 (hooks)   39: the FAT[1] write-back, one assertion and no sub-check   40: 2
-  '   without the hooks 193; with them 193 + 4 + (7 + 7 + 7 + 8 + 7) = 193 + 40 = 233
-  EXPECT_TESTS         = 40
+  '   38: 7 (hooks)   39: 10 (hooks)   40: the FAT[1] write-back, one assertion and no sub-check
+  '   41: 2
+  '   without the hooks 193; with them 193 + 4 + (7 + 7 + 7 + 8 + 7 + 10) = 193 + 50 = 243
+  EXPECT_TESTS         = 41
 #ifdef DFR_HOOKS
-  EXPECT_FIXED_CHECKS  = 233
+  EXPECT_FIXED_CHECKS  = 243
 #else
   EXPECT_FIXED_CHECKS  = 193
 #endif
@@ -388,20 +391,21 @@ DAT { suite declaration }
 '   36  compactFile() whose first copy write is refused (7 checks; the hook that fails the nth write)
 '   37  compactFile() whose directory entry write is refused (8 checks; the hook that fails a named sector)
 '   38  compactFile() whose new run's FAT sector write is refused (7 checks; the hook that fails a named sector)
-' Tests 17 and 34 to 38 need SD_INCLUDE_TEST_HOOKS. Test 39, the FAT[1] write-back, needs
+'   39  createFileContiguous() whose run's second FAT sector write is refused (10 checks; the same hook)
+' Tests 17 and 34 to 39 need SD_INCLUDE_TEST_HOOKS. Test 40, the FAT[1] write-back, needs
 ' SD_INCLUDE_REGISTERS: the oracle asks the card gate, which reads the CID, before it writes.
                 ALIGNL
 #ifdef DFR_HOOKS
 #ifdef RT_CID_GATE
 cardDependentTests LONG 0
 #else
-cardDependentTests LONG 39 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 40 + utils.NEEDS_BUILD, 0
 #endif
 #else
 #ifdef RT_CID_GATE
-cardDependentTests LONG 17 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 0
-#else
 cardDependentTests LONG 17 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 39 + utils.NEEDS_BUILD, 0
+#else
+cardDependentTests LONG 17 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 39 + utils.NEEDS_BUILD, 40 + utils.NEEDS_BUILD, 0
 #endif
 #endif
 
@@ -688,6 +692,7 @@ PRI runTests() | status, secPerClus, clstrBytes, freeSec, freeClus, needClus
     ' Disabled: the forged undefined data response leaves the block stored on the card and sets off the driver's recovery against a healthy card; it needs the sector prepared first and a way to tell the driver the fault is forged.
     ' compactFaultCase(MF_IO)
     compactFaultCase(MF_FAT)
+    linkFaultCase()
 #else
     utils.skipTestForBuild(@ttlFaultSpace, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to limit the FAT's clusters")
     utils.skipTestForBuild(@ttlFaultRead, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail a named sector")
@@ -695,6 +700,7 @@ PRI runTests() | status, secPerClus, clstrBytes, freeSec, freeClus, needClus
     utils.skipTestForBuild(@ttlFaultEntry, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail a named sector")
     ' utils.skipTestForBuild(@ttlFaultIo, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force a data response")
     utils.skipTestForBuild(@ttlFaultFat, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail a named sector")
+    utils.skipTestForBuild(@ttlLinkFault, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail a named sector")
 #endif
 
     ' =========================================================================
@@ -1605,6 +1611,70 @@ PRI compactFaultCase(mode) | pTitle, wantStatus, bExact, status, entStatus, list
     utils.showSubTestResults()
 
     dropFragmented()
+
+PRI linkFaultCase() | spc, runStart, sec2, freeBefore, heldSectors, limb, failLba, handle, bSame, bRestored, freeNow, freeSpaceNow
+' createFileContiguous() of LINK_CLUSTERS clusters, a run that touches exactly two FAT sectors,
+' with the write of its SECOND FAT sector refused: first the FAT2 write (FAT1 has taken the
+' sector, and counted its cells in use), then the FAT1 write (which may have landed, so the
+' driver's free count becomes unknown). In each the first sector is already linked in both FATs.
+' The call must return the refused write's code, E_WRITE_REJECTED, and take back everything it
+' linked: both FAT sectors read raw as they were before the call, in both FATs (no cell of the
+' run is left in use, so there is no lost chain); the free clusters of those sectors, counted
+' raw, are as many as before; and freeSpace() is the count the driver held before the call --
+' restored from the count in the FAT2 limb, counted again from the FAT in the FAT1 limb. The
+' run is where the driver's first-fit search puts it (firstFreeRun()); the refused sector is
+' named by its LBA (setTestFailSector(), one-shot, so the undo's own write of it lands). A
+' sector left changed is put back raw, so it cannot reach the tests after this one, and the
+' put-back is scored.
+'
+' @local spc - Sectors per cluster
+' @local runStart - The run's first cluster
+' @local sec2 - Its second FAT sector, from the start of a FAT
+' @local freeBefore - Free clusters of the two FAT sectors before the call (raw)
+' @local heldSectors - freeSpace() before the call
+' @local limb - 1 for the FAT2 refusal, 0 for the FAT1 one: the FAT whose write is refused
+' @local failLba - The refused sector's LBA
+' @local handle - createFileContiguous()'s result
+' @local bSame - The two FAT sectors read as saved, in both FATs
+' @local bRestored - They were as saved, or were written back and read as saved
+' @local freeNow - Free clusters of the two sectors after the call (raw)
+' @local freeSpaceNow - freeSpace() after the call
+
+    removeFile(@spanFile)
+    spc := map.secPerClus()
+    runStart := firstFreeRun(LINK_CLUSTERS)
+    winClear()
+    if runStart > 0
+        winAdd(runStart, runStart + LINK_CLUSTERS - 1)
+    freeBefore := rawFree()
+    heldSectors := sd.freeSpace()
+    ifnot utils.requireSetup(runStart > 0 AND freeBefore <> map.FREE_COUNT_UNKNOWN AND sd.ERROR() == sd.SUCCESS AND imagesSave(runStart, LINK_CLUSTERS), @"SETUP: a free run of LINK_CLUSTERS cells is found, its two FAT sectors saved raw from both FATs and their free clusters counted, and the driver's free count read")
+        return
+    sec2 := runStart / map.CELLS_PER_SECTOR + 1
+
+    utils.startTest(@ttlLinkFault)
+    utils.setCheckCountPerTest(10)
+    repeat limb from 1 to 0
+        failLba := map.fatStart(limb) + sec2
+        sd.setTestFailSector(failLba, sd.TF_WRITE)
+        handle := sd.createFileContiguous(@spanFile, LINK_CLUSTERS * spc * map.SECTOR_BYTES)
+        sd.setTestFailSector(-1, sd.TF_OFF)
+        if handle >= 0                                                          ' the refusal never fired: the run is a file, and goes
+            sd.closeFileHandle(handle)
+            sd.deleteFile(@spanFile)
+        bSame := imagesSame()
+        freeNow := rawFree()                                                    ' read before any put-back, so a lost chain shows
+        freeSpaceNow := sd.freeSpace()
+        bRestored := TRUE
+        ifnot bSame
+            bRestored := imagesRestore()
+        utils.noteValues6(@"   FAT%u refused at LBA %u: result %d, sectors as saved %d, raw free %u, freeSpace() %u", limb + 1, failLba, handle, bSame & 1, freeNow, freeSpaceNow)
+        utils.evaluateSubValue(handle, @"createFileContiguous() returns the refused write's code", sd.E_WRITE_REJECTED)
+        utils.evaluateSubBool(bSame, @"the run's two FAT sectors read as they were in both FATs, with nothing put back: no cell left in use (raw)", TRUE)
+        utils.evaluateSubBool(bRestored, @"the FAT sectors are as saved: nothing needed putting back, or the put-back landed and reads as saved (raw)", TRUE)
+        utils.evaluateSubValue(freeNow, @"the free clusters of the two FAT sectors are as many as before (raw)", freeBefore)
+        utils.evaluateSubValue(freeSpaceNow, @"freeSpace() is the count the driver held before the call", heldSectors)
+    utils.showSubTestResults()
 #endif
 
 ' =================================================================================================

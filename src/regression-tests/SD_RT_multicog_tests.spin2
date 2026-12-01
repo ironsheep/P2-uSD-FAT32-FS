@@ -142,6 +142,11 @@ CON
      ACT_READ_BYTES     = 11                    ' readHandle(p0, p1, p2)
      ACT_CLOSE          = 12                    ' closeFileHandle(p0)
      ACT_DELETE         = 13                    ' deleteFile(p0)
+     ACT_START          = 14                    ' start(), at the tick p0 (waitct), every caller given the same tick (aux: GETCT() as the wait ended)
+
+     START_RACE_ROUNDS  = 10                    ' rounds of the racing-start test: each releases every caller's start() on one tick, with no driver running
+     START_RACE_LEAD_MS = 20                    ' how far ahead of the posts the release tick is set, so every caller is waiting on it
+     START_RACE_SPREAD  = 100_000               ' 1 / this of a second: the most the callers' wakes may spread and still count as one release (10 us)
 
      NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
      BAD_HANDLE         = $FF                   ' a token for slot 255, past the handle table (MAX_OPEN_FILES is below 256), so tellHandle() of it is refused by the worker with no card I/O
@@ -357,18 +362,18 @@ CON { suite declaration }
   ' (1 to 3), start() from other cogs (4 to 6), the concurrent reads (7), the stress test (8),
   ' the per-cog results (9) and their handles (10), the enumeration (11), the error slots (12 to 14),
   ' the concurrent writers (15), the cross-cog file (16, 17), the two-cog mount (18), stop() under
-  ' load (19), ten arrival-queue tests (20 to 29), the cleanup (30), the FAT[1] write-back (31) and
-  ' the closing test (32). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
-  ' cardDependentTests: test 2 has 2, tests 6 to 30 in order 2, 2, 5, 6, 1, 4, 6, 6, 7, 7, 8, 6, 6, 6,
-  ' 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the single-score tests 1, 3, 4, 5 and
-  ' 31 have none). A build with -D RT_USER_BUILD has no worker queue block, so four arrival-queue tests
-  ' (21 to 24: 8, 5, 10 and 6 checks) are NOT RUN there and are listed. The numbers are a count of the
-  ' source.
-  EXPECT_TESTS         = 32
+  ' load (19), the racing start() calls (20), ten arrival-queue tests (21 to 30), the cleanup (31),
+  ' the FAT[1] write-back (32) and the closing test (33). EXPECT_FIXED_CHECKS is the sub-checks of
+  ' the tests not in cardDependentTests: test 2 has 2, tests 6 to 31 in order 2, 2, 5, 6, 1, 4, 6, 6,
+  ' 7, 7, 8, 6, 6, 6, 6, 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the
+  ' single-score tests 1, 3, 4, 5 and 32 have none). A build with -D RT_USER_BUILD has no worker
+  ' queue block, so four arrival-queue tests (22 to 25: 8, 5, 10 and 6 checks) are NOT RUN there and
+  ' are listed. The numbers are a count of the source.
+  EXPECT_TESTS         = 33
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 110
+  EXPECT_FIXED_CHECKS  = 116
 #else
-  EXPECT_FIXED_CHECKS  = 139
+  EXPECT_FIXED_CHECKS  = 145
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
@@ -384,11 +389,11 @@ DAT { suite declaration }
 ' SD_INCLUDE_STACK_CHECK). The list exists only in a build with -D RT_USER_BUILD, which has no
 ' worker queue block and where the four never run, so no run of them is declared
 ' (utils.declareListedChecks()); in any other build they are fixed tests:
-'   21 to 24  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
+'   22 to 25  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
 '             stop() with cogs queued, the answer order)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -847,6 +852,12 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
     showWorkerFailure(0)
     utils.showSubTestResults()
     stopWorkerCogs()
+
+    ' ----------------------------------
+    ' TEST GROUP: Racing start() calls, with no driver running
+    ' ----------------------------------
+    utils.startTestGroup(@"start() From Several Cogs at Once")
+    runStartRace()
 
     ' The cleanup below needs the volume again
     ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after stop()")
@@ -2902,6 +2913,84 @@ PRI showServiceLogUnless(bOk) | logLength
         debug("   service log: ", udec_long_array_(@svc_log, logLength))
         utils.noteValues6(@"   compared against: entries %u, callers' cogs %d %d %d %d %d", logLength, act_cog[0], act_cog[1], act_cog[2], act_cog[3], act_cog[4])
 
+PRI runStartRace() | roundNo, idx, release, freeBase, bStaged, bOneCog, bOneSession, bAsked, bStopped, bBack, spread, freeRunning, stopStatus, askCog, worst
+' Every caller cog calls start() on the same system-clock tick (each waits on the one release
+' tick with waitct()), with no driver running, START_RACE_ROUNDS times. Each round must start
+' exactly one worker: every call returns the same cog, the worker cog this suite maps; exactly
+' one session's two hardware locks are taken (a second worker would take a second pair); and a
+' start() from this cog afterwards finds that worker. Then stop() ends the round's session:
+' SUCCESS, and every lock is free again. The staging check is that the callers' wakes, read as
+' each waitct() ended, lie within 1/START_RACE_SPREAD of a second of one another in every round,
+' far less than one start() takes, so the calls overlapped. The driver is left stopped, as the
+' stop() test before this one leaves it.
+'
+' @local roundNo - The round
+' @local idx - A caller
+' @local release - The round's release tick
+' @local freeBase - Free hardware locks with no driver running, before the first round
+' @local bStaged - Every round's wakes were within the spread
+' @local bOneCog - Every call of every round returned the mapped worker cog
+' @local bOneSession - Every round took exactly one pair of locks
+' @local bAsked - start() from this cog found that worker in every round
+' @local bStopped - Every round's stop() returned SUCCESS
+' @local bBack - Every lock was free after every round's stop()
+' @local spread - A round's wakes: the widest distance from the first caller's, in clocks
+' @local freeRunning - Free locks while the round's worker runs
+' @local stopStatus - The round's stop()
+' @local askCog - start() from this cog
+' @local worst - The widest spread seen, in clocks
+
+    freeBase := freeLockCount()
+    ifnot startActors(ACTOR_COUNT)
+        return
+    bStaged := TRUE
+    bOneCog := TRUE
+    bOneSession := TRUE
+    bAsked := TRUE
+    bStopped := TRUE
+    bBack := TRUE
+    worst := 0
+    repeat roundNo from 1 to START_RACE_ROUNDS
+        release := getct() + clkfreq / 1000 * START_RACE_LEAD_MS
+        repeat idx from 0 to ACTOR_COUNT - 1
+            post(idx, ACT_START, release)
+        repeat idx from 0 to ACTOR_COUNT - 1
+            waitDone(idx, WAIT_CALL_MS)
+        spread := 0
+        repeat idx from 1 to ACTOR_COUNT - 1
+            spread #>= ABS(act_aux[idx] - act_aux[0])
+        worst #>= spread
+        if spread > clkfreq / START_RACE_SPREAD
+            bStaged := FALSE
+        repeat idx from 0 to ACTOR_COUNT - 1
+            if act_result[idx] <> utils.COG_WORKER
+                bOneCog := FALSE
+        freeRunning := freeLockCount()
+        if freeRunning <> freeBase - 2
+            bOneSession := FALSE
+        askCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if askCog <> utils.COG_WORKER
+            bAsked := FALSE
+        stopStatus := sd.stop()
+        if stopStatus <> sd.SUCCESS
+            bStopped := FALSE
+        if freeLockCount() <> freeBase
+            bBack := FALSE
+        utils.noteValues7(@"   round %u: results %d %d %d %d %d, free locks while running %u", roundNo, act_result[0], act_result[1], act_result[2], act_result[3], act_result[4], freeRunning)
+        utils.noteValues5(@"   round %u: wakes spread %u clocks, start() from this cog %d, stop() %d, free locks after %u", roundNo, spread, askCog, stopStatus, freeLockCount())
+    repeat idx from 0 to ACTOR_COUNT - 1
+        endActor(idx)
+    utils.startTest(@"Five cogs call start() on the same tick, ten times: each time one worker starts, every call returns its cog, and stop() returns both locks")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(bStaged, @"STAGING: in every round the callers woke within 10 us of one another", TRUE)
+    utils.evaluateSubBool(bOneCog, @"every call of every round returned the worker's mapped cog", TRUE)
+    utils.evaluateSubBool(bOneSession, @"every round took exactly one pair of hardware locks: one worker", TRUE)
+    utils.evaluateSubBool(bAsked, @"start() from the suite's cog then found that worker", TRUE)
+    utils.evaluateSubBool(bStopped, @"every round's stop() returned SUCCESS", TRUE)
+    utils.evaluateSubBool(bBack, @"every lock was free again after every round's stop()", TRUE)
+    utils.noteValue(@"   widest wake spread %u clocks", worst)
+    utils.showSubTestResults()
+
 ' ---- The arrival-queue group's callers ----
 
 PRI actor(idx) | cmd
@@ -2964,6 +3053,10 @@ PRI actorCall(idx, cmd) : callResult | t0, r2
         ACT_READ_BYTES:     callResult := sd.readHandle(act_p0[idx], act_p1[idx], act_p2[idx])
         ACT_CLOSE:          callResult := sd.closeFileHandle(act_p0[idx])
         ACT_DELETE:         callResult := sd.deleteFile(act_p0[idx])
+        ACT_START:
+            waitct(act_p0[idx])
+            act_aux[idx] := getct()
+            callResult := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         other:              callResult := NO_RESULT
 
 PRI startActor(idx, cog) : bOk

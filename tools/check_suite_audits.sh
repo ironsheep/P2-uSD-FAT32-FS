@@ -539,12 +539,36 @@ sheet_cap_record() {
     fi
 }
 
+# sheet_retrospective <sheet>: refuses (exit 1) a sheet whose heading "# CROSSING <N> ..." names a crossing whose
+# predecessor, N-1, has no "## Retrospective <dash> crossing <N-1>" heading in the process-velocity audit (the dash a
+# hyphen, an en dash or an em dash; text after the number is allowed, a longer number is not the same crossing). Only
+# the visit being sent is read: the sheet up to its first "# DONE" or "# (WITHDRAWN" line. The first "#" or "##"
+# heading of that text holding the word crossing (any case) must be the "# CROSSING <N>" form, or the sheet is refused
+# as a crossing it cannot read. A sheet with no such heading is not judged by this rule.
+sheet_retrospective() {
+    local sheet="$1" visit first n prev audit="$ROOT/DOCs/Analysis/PROCESS-VELOCITY-AUDIT-2026-11-12.md"
+    visit=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet")
+    first=$(printf '%s\n' "$visit" | grep -iE '^##? .*crossing' | head -1 || true)
+    [ -n "$first" ] || return 0
+    if ! printf '%s\n' "$first" | grep -qE '^# CROSSING [0-9]+([^0-9].*)?$'; then
+        echo "check_suite_audits: the sheet has a heading naming a crossing that is not the form '# CROSSING <number> ...', so its previous crossing cannot be read: $first" >&2
+        exit 1
+    fi
+    n=$(printf '%s\n' "$first" | sed -E 's/^# CROSSING ([0-9]+).*$/\1/')
+    prev=$((10#$n - 1))
+    if [ ! -r "$audit" ] || ! LC_ALL=C grep -qE "^## Retrospective (-|–|—) crossing $prev([^0-9].*)?\$" "$audit"; then
+        echo "check_suite_audits: the sheet is crossing $n, and crossing $prev has no retrospective ('## Retrospective — crossing $prev' in ${audit#"$ROOT"/}); write it before this sheet is sent" >&2
+        exit 1
+    fi
+}
+
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed undeclared
     local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
+    sheet_retrospective "$sheet"
     sheet_cap_record "$sheet"
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.

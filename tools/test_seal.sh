@@ -78,6 +78,8 @@ for k in src/UTILS/SD_card_identify src/UTILS/SD_FAT32_audit src/UTILS/SD_format
          src/regression-tests/SD_RT_defrag_tests src/regression-tests/SD_RT_mount_tests diagnostic-tests/SD_card_census; do
     echo "' placeholder for $k" > "$P/$k.spin2"
 done
+# a program that holds the formatter's object, without being the formatter
+printf "' placeholder\n    fmt : \"isp_format_utility\"\n" > "$P/src/UTILS/SD_format_probe.spin2"
 # the apparatus: its .expect files and probe sources, and the framework sources its static checks read
 cp "$REAL_ROOT"/src/regression-tests/apparatus/*.expect "$REAL_ROOT"/src/regression-tests/apparatus/*.spin2 \
     "$P/src/regression-tests/apparatus/" || { echo "test_seal: cannot copy the apparatus"; exit 2; }
@@ -317,6 +319,15 @@ expect_has "the kept log records the binary by the row's md5 and source" "$(cat 
 expect_has "the BINARY line names the row's source" "$(grep -a 'run_test.sh BINARY' "$KEPT" 2>/dev/null)" "src=src/regression-tests/SD_RT_mount_tests.spin2"
 expect_has "the kept log records the row's build: its clock and -D set" "$(cat "$KEPT" 2>/dev/null)" \
     "[SYSTEM] run_test.sh BUILD clock_hz=300000000 defines=SD_TEST_CLK_300,FOO"
+# the runner's own verdict is the last line of its log, its exit= is the code the script returned, and the line changes
+# no verdict: the log read by the verdict functions with the line and without it gives that same code
+expect_eq "the kept log ends with the runner's VERDICT line" "$(tail -1 "$KEPT" | grep -ao 'run_test.sh VERDICT .*')" "run_test.sh VERDICT pass exit=$OKRC"
+grep -av 'run_test.sh VERDICT' "$KEPT" > "$W/kept_noverdict.log"
+verdict_of() {   # verdict_of <log>: the exit code the verdict functions give the log, for a terminal that exited 0
+    ( . "$T/lib_verdict.sh"; rv_scan_markers "$1"; rv_completion "$1"; rv_rt_exit 0; echo "$RV_EXIT" )
+}
+expect_eq "the VERDICT line changes no verdict: the log with it reads as the exit code returned" "$(verdict_of "$KEPT")" "$OKRC"
+expect_eq "and the log without it reads the same" "$(verdict_of "$W/kept_noverdict.log")" "$OKRC"
 # refused_case <title> <args...>: run_test.sh --download-only with those args must refuse with exit 6 before the
 # terminal, and its log must hold the REFUSED line
 refused_case() {
@@ -328,6 +339,7 @@ refused_case() {
     expect_eq "$title: never reaches the terminal" "$(termed)" never
     log="$(logof "$out")"
     expect_has "$title: its log holds the REFUSED line" "$(cat "$log" 2>/dev/null)" "[SYSTEM] run_test.sh REFUSED:"
+    expect_has "$title: its log ends with the VERDICT line" "$(tail -1 "$log" 2>/dev/null)" "[SYSTEM] run_test.sh VERDICT refused exit=6"
     pair "--download-only: $title against the row's own" "$rc" "$OKRC"
     REFUSED_OUT="$out"
 }
@@ -397,6 +409,38 @@ expect_has "seal_build says an --identity-summary line runs nothing on the bench
 expect_eq "seal_build seals nothing for an --identity-summary line" "$(grep -vc '^#' "$W/seal_sum/manifest.tsv" 2>/dev/null || true)" 0
 pair "seal_build: an --identity-summary line against an identity-pass line" \
     "$(grep -vc '^#' "$W/seal_sum/manifest.tsv" 2>/dev/null || true)" "$(grep -vc '^#' "$W/seal_id/manifest.tsv" 2>/dev/null)"
+# --card is needed only by a sheet line that builds a formatter: a sheet of run_test.sh lines seals without one
+printf '# a sheet with no formatter\n| C1 | identify | `./run_test.sh ../src/UTILS/SD_card_identify.spin2 -t 40` |\n' > "$W/sheet_nocard.md"
+rm -rf "$W/seal_nocard"
+OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_nocard.md" --out "$W/seal_nocard" 2>&1)"; R1=$?
+expect_eq "seal_build seals a sheet that runs no formatter without --card" "$R1" 0
+expect_eq "seal_build: that seal holds the one program" "$(grep -vc '^#' "$W/seal_nocard/manifest.tsv" 2>/dev/null)" 1
+# a run_test.sh step on the formatter is refused with no card identity in its -D words, and sealed with them; a
+# program that only holds isp_format_utility is not the formatter and is sealed as any program is
+FMT_D="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
+fmt_case() {   # fmt_case <title> <source> <-D words> <expected rc>
+    printf '# a formatter sheet\n| F1 | format | `./run_test.sh ../%s %s -t 40` |\n' "$2" "$3" > "$W/sheet_fmt.md"
+    rm -rf "$W/seal_fmt"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_fmt.md" --out "$W/seal_fmt" 2>&1)"; FMT_RC=$?
+    expect_eq "seal_build: $1: exit" "$FMT_RC" "$4"
+}
+fmt_case "the formatter with no card identity is refused" src/UTILS/SD_format_card.spin2 "" 1
+expect_has "seal_build: and says the step carries no card identity" "$OUT" "carries no card identity"
+fmt_case "a program that only holds isp_format_utility (its own card gate) is sealed without card identity" src/UTILS/SD_format_probe.spin2 "-D SD_PINS_EXTERNAL" 0
+fmt_case "the formatter with only some of the identity is refused" src/UTILS/SD_format_card.spin2 "-D FORMAT_EXPECT_CID" 1
+fmt_case "the formatter with its card identity is sealed" src/UTILS/SD_format_card.spin2 "$FMT_D" 0
+# a run_regression.sh line that formats is refused when no --card names a formatter to seal (its own refusal)
+printf '# a regression sheet\n| F2 | sweep | `./run_regression.sh --only defrag --include-format` |\n' > "$W/sheet_rrfmt.md"
+rm -rf "$W/seal_rrfmt"
+OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rrfmt.md" --out "$W/seal_rrfmt" 2>&1)"; R1=$?
+expect_eq "seal_build refuses a formatting run_regression.sh line without --card" "$R1" 1
+expect_has "seal_build: and the refusal is run_regression.sh's own NOT SEALED line" "$OUT" "no --seal-card names one"
+# a campaign line always reformats, so it is not sealed without a card
+printf '# a campaign sheet\n| C2 | campaign | `./seed_campaign.sh --only x` |\n' > "$W/sheet_nocard_sc.md"
+rm -rf "$W/seal_nocard_sc"
+OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_nocard_sc.md" --out "$W/seal_nocard_sc" 2>&1)"; R1=$?
+expect_eq "seal_build refuses a seed_campaign.sh line without --card" "$R1" 1
+expect_has "seal_build says the campaign needs --card" "$OUT" "give --card for each card it may run on"
 # the parser fails closed: each variant, appended to the clean sheet, is refused as NOT CONSUMED and named
 parse_case() {   # parse_case <title> <text appended to the clean sheet> <what the refusal names> [<its word>]
     local out rc word="${4:-NOT CONSUMED}"

@@ -557,14 +557,23 @@ _HS_EVIDENCE = (
     ("switched", "[applyHighSpeed] Successfully switched to high-speed mode"),
     ("switch_failed", "[do_attempt_high_speed] Failed to switch to high-speed"),
     ("verify_reached", "[do_attempt_high_speed] SPI set to 50 MHz, verifying"),
-    ("verify_failed", "[do_attempt_high_speed] Verify read FAILED at 50 MHz"),
-    ("mismatch", "[do_attempt_high_speed] VERIFICATION FAILED"),
+    ("verify_unusable", "[do_attempt_high_speed] Verify sector holds one byte value"),
     ("verified", "[do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE"),
+)
+# The driver's one verify-failure line carries its status: HS_VERIFY_MISMATCH (1) is a read that passed and differed
+# from the baseline; any other status is a failed read.
+_HS_VERIFY_FAILED = re.compile(r"\[do_attempt_high_speed\] VERIFICATION FAILED \((-?\d+)\)")
+_HS_VERIFY_MISMATCH = 1
+# Phrases of the driver before its High-Speed entry chose a read delay per card group: archived census logs carry
+# them. They are read, but are not phrases the current driver prints.
+_HS_EVIDENCE_LEGACY = (
+    ("verify_failed", "[do_attempt_high_speed] Verify read FAILED at 50 MHz"),
+    ("mismatch", "[do_attempt_high_speed] VERIFICATION FAILED - "),
 )
 # Where a failed attempt stopped, from the evidence: 1 the card was not asked or declined, 2 the baseline read
 # failed, 3 the switch failed, 4 the card switched and the verify read or comparison failed.
-_HS_STAGE_OF = {"not_offered": 1, "undetermined": 1, "baseline_failed": 2, "switch_failed": 3, "verify_failed": 4,
-                "mismatch": 4}
+_HS_STAGE_OF = {"not_offered": 1, "undetermined": 1, "baseline_failed": 2, "verify_unusable": 2, "switch_failed": 3,
+                "verify_failed": 4, "mismatch": 4}
 
 
 # The crc_hs value every card of the D1 set showed (plan section 4.2's stage-4 cards; the stage-4 rows of the August
@@ -675,10 +684,15 @@ def parse_log(path):
         m = _SINGLE_LINE_KINDS.match(line)
         if m:
             once(m.group(1), line)
-        for name, text in _HS_EVIDENCE:
+        for name, text in _HS_EVIDENCE + _HS_EVIDENCE_LEGACY:
             if text in line:
                 f["hs_evidence"][name] = True
                 hs_stage = max(hs_stage, _HS_STAGE_OF.get(name, 0))
+        vm = _HS_VERIFY_FAILED.search(line)
+        if vm:
+            name = "mismatch" if int(vm.group(1)) == _HS_VERIFY_MISMATCH else "verify_failed"
+            f["hs_evidence"][name] = True
+            hs_stage = max(hs_stage, _HS_STAGE_OF[name])
         if line.startswith("HS-LOAD:"):
             body = line[len("HS-LOAD:"):].strip()
             word = body.split(" ", 1)[0]
@@ -803,8 +817,10 @@ def parse_log(path):
             f["truncated"] = True
         m = re.match(r"^C1: (\S+) ([0-9_]+)MB SN:\$([0-9A-Fa-f_]+)\s+probe miso=(\d) resp=(\d) flush=([0-9_]+)", line)
         if m:
+            # flush= is the init busy wait's microseconds in a census of the current driver and the recovery flush
+            # clocks in an archived one; the field is kept as read and named once the probe row says which (below)
             f["c1"] = {"pnm": m.group(1), "mb": num(m.group(2)), "sn": num("$" + m.group(3)),
-                       "miso": int(m.group(4)), "resp": int(m.group(5)), "flush": num(m.group(6))}
+                       "miso": int(m.group(4)), "resp": int(m.group(5)), "flush_field": num(m.group(6))}
         m = re.match(r"^L1: (.*) SN:\$([0-9A-Fa-f_]+) (\d{4}/\d\d)\s*$", line)
         if m:
             f["l1"] = line
@@ -895,6 +911,16 @@ def parse_log(path):
     result = f.get("identify_result")
     if result is not None and result.get("answers") != 1:
         f["answers"] = False
+    # The C1 line's flush= field, named by the measure the transcript's probe row carries: busy_us (current driver) or
+    # flush_clocks (an archived transcript, whose flush_extra row says so). With no probe row it stays unnamed.
+    if "c1" in f:
+        field = f["c1"].pop("flush_field")
+        if "busy_us" in f.get("probe", {}):
+            f["c1"]["busy_us"] = field
+        elif "flush_extra" in f.get("probe", {}):
+            f["c1"]["flush_clocks"] = field
+        else:
+            f["c1"]["flush_field"] = field
     return f
 
 
@@ -1007,6 +1033,33 @@ def cap_int(cap, key):
     """A capability- or probe-row field as an int, or None when it is absent or not a decimal number: an absent field
     is never read as 0."""
     return dec(cap.get(key)) if cap else None
+
+
+BUSY_CEILING_US = 500000    # the init busy wait's ceiling: a busy_us at or above it is censored, "at least this"
+FLUSH_SATURATED = 65536     # the old recovery flush's saturation: a flush_extra at or above it is censored
+
+
+def probe_busy(probe):
+    """(value, legacy) from a census probe row. value is busy_us, the microseconds the init's busy wait ran (0 when no
+    wait ran; BUSY_CEILING_US and above is censored), with legacy False. An archived transcript carries flush_extra
+    instead, the recovery flush clocks of an earlier driver: a different measure in a different unit, returned with
+    legacy True so it is never mixed with busy_us. (None, False) when the row holds neither."""
+    value = cap_int(probe, "busy_us")
+    if value is not None:
+        return value, False
+    value = cap_int(probe, "flush_extra")
+    return value, value is not None
+
+
+def busy_cell(probe):
+    """The table cell for a probe row's busy figure: '?' when absent, '**500000+**' when censored, and an archived
+    transcript's flush clocks labelled as such."""
+    value, legacy = probe_busy(probe)
+    if value is None:
+        return "?"
+    if legacy:
+        return ("**65536+**" if value >= FLUSH_SATURATED else str(value)) + " flush clks (old)"
+    return "**500000+**" if value >= BUSY_CEILING_US else str(value)
 
 
 SCR_BUS_WIDTHS_REQUIRED = 0b0101    # SD_BUS_WIDTHS bits 0 (1 bit) and 2 (4 bit): "any SD Card shall set at least bits 0 and 2"
@@ -1321,6 +1374,9 @@ def classify_hs(census, load, expect_card=None):
         return "declines cleanly", "asked, the card said no, ERROR() 0"
     if not traced:
         return "unclassified", "high-speed error %d and the census was built without SD_DBG_HSPEED: the stage is not traced" % hs_err
+    if evidence.get("verify_unusable"):
+        return "unclassified", ("the verify sector holds one byte value, so the driver did not switch (error %d): the "
+                                "card was not tried at High-Speed" % hs_err)
     if evidence.get("switch_failed"):
         return "claims and fails", "claims high speed and could not switch (stage 3, error %d)" % hs_err
     if evidence.get("verify_failed") or evidence.get("mismatch"):
@@ -2097,11 +2153,14 @@ def _check_census(canary, f, psn, card, ident, cold):
                    % (drv["sectors"], decoded["csd"]["capacity_sectors"]))
     if not (f["regs"].get("SDSTAT-LO") and f["regs"].get("SDSTAT-HI")):
         canary("no SD Status (ACMD13) was captured")
+    # The August row holds recovery flush clocks, so it is compared only with an archived transcript's flush_extra;
+    # busy_us is another measure and has no August figure to disagree with.
     flush = None
     if "probe" in f:
-        flush = cap_int(f["probe"], "flush_extra")
+        value, legacy = probe_busy(f["probe"])
+        flush = value if legacy else None
     a_flush = (card or {}).get("august", {}).get("flush")
-    if flush is not None and a_flush is not None and (flush >= 65536) != (a_flush >= 65536):
+    if flush is not None and a_flush is not None and (flush >= FLUSH_SATURATED) != (a_flush >= FLUSH_SATURATED):
         canary("recovery flush %s, the August row had %s (the 65536 saturation changed)" % (flush, a_flush))
 
 
@@ -2622,7 +2681,6 @@ def state_row(summary):
     dec = summary["decoded"]
     cap = census.get("capability", {})
     probe = census.get("probe", {})
-    flush = cap_int(probe, "flush_extra")
     cid = dec.get("cid")
     wp = "%s/%s" % (cap.get("perm_wp", "?"), cap.get("tmp_wp", "?"))
     warn, caps = cap_int(cap, "warnings"), cap_int(cap, "caps")
@@ -2635,7 +2693,7 @@ def state_row(summary):
         name += " (%s visit %s)" % (summary["provenance"], summary["visit"])
     return "| %s | %s | `$%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
         name, key, summary["psn"], mdt_text(cid), hs_cell(summary["hs_vocab"]),
-        cap.get("hs_err", "?"), "?" if flush is None else ("**65536+**" if flush >= 65536 else flush), wp, wc,
+        cap.get("hs_err", "?"), busy_cell(probe), wp, wc,
         probe.get("crc_std", "?"), probe.get("crc_hs", "?"), summary["hs_class"], summary.get("load_cell", "-"),
         summary.get("capacity_cell", "-"))
 
@@ -2682,7 +2740,7 @@ def write_text(path, text):
 
 def build_state_doc(summaries, august, drivers, notes_text):
     n = len(summaries)
-    tallies = {"yes": 0, "decline": 0, "pre": 0, "stage4": 0, "other": 0, "sat": 0}
+    tallies = {"yes": 0, "decline": 0, "pre": 0, "stage4": 0, "other": 0, "sat": 0, "sat_old": 0}
     for s in summaries:
         v = s["hs_vocab"]
         if v == "yes":
@@ -2695,8 +2753,9 @@ def build_state_doc(summaries, august, drivers, notes_text):
             tallies["stage4"] += 1
         else:
             tallies["other"] += 1
-        if (cap_int(s["census"].get("probe", {}), "flush_extra") or 0) >= 65536:
-            tallies["sat"] += 1
+        busy, legacy = probe_busy(s["census"].get("probe", {}))
+        if busy is not None and busy >= (FLUSH_SATURATED if legacy else BUSY_CEILING_US):
+            tallies["sat_old" if legacy else "sat"] += 1
     out = []
     out.append("# Card State — what we know about every card\n")
     out.append("**Generated** from `tools/logs/catalog/*/` by `tools/catalog_generate.py`. **Do not hand-edit.**\n")
@@ -2718,7 +2777,8 @@ def build_state_doc(summaries, august, drivers, notes_text):
     out.append("| **No CMD6** — `SD_SPEC == 0` (SD 1.0x), never asked | %d |" % tallies["pre"])
     out.append("| **Stage 4** — switched, our verify read failed | **%d** |" % tallies["stage4"])
     out.append("| Other | %d |" % tallies["other"])
-    out.append("| Recovery flush **saturated** (≥65_536) | %d |\n" % tallies["sat"])
+    out.append("| Init busy wait **censored** (busy µs ≥500_000, the ceiling) | %d |" % tallies["sat"])
+    out.append("| Recovery flush **saturated** (≥65_536 clocks, an archived transcript's old measure) | %d |\n" % tallies["sat_old"])
     out.append("## Every card\n")
     out.append("`HS` keeps the August vocabulary (yes · decline · no-cmd6 · stageN; August's pre-2.0 label survives only in quoted archived rows), "
                "with `unverified` for a card that negotiated over a verify sector that cannot tell a dead link from data, or "
@@ -2740,7 +2800,7 @@ def build_state_doc(summaries, august, drivers, notes_text):
                "verified (every modular wrap excluded and every point held), UNPROVEN with the reason, **FAKE** (the claimed "
                "range wraps), unusable, or `-` (it did not run). A card the expectation table flags counterfeit is marked "
                "**(counterfeit)**: its registers state what the card claims.\n")
-    out.append("| Card | Silicon key | PSN | MDT | HS | err | flush | WP p/t | warn/caps | CRC std | CRC hs | class | load | capacity |")
+    out.append("| Card | Silicon key | PSN | MDT | HS | err | busy µs | WP p/t | warn/caps | CRC std | CRC hs | class | load | capacity |")
     out.append("|---|---|---|---|---|---:|---|---|---|---|---|---|---|---|")
     for s in summaries:
         out.append(state_row(s))
@@ -2805,7 +2865,7 @@ def build_notes(summaries, august, notes_rows, expect, partial=(), withheld=()):
         part = partial_by_psn.get(psn)
         why = ("A folder exists and its state is **%s**: no new transcript could be used. " % part["state"]) if part else "No new transcript. "
         status = ("**August row, not re-run.** Taken on driver `v%s` from `%s`, 2026-08-24. %sIt is "
-                  "kept here and not in the regenerated table. %s: HS %s, err %s, flush %s, WP %s, warn/caps %s, "
+                  "kept here and not in the regenerated table. %s: HS %s, err %s, flush clocks (August's measure) %s, WP %s, warn/caps %s, "
                   "CRC std %s, CRC hs %s." % (drv, log, why, cells[0], cells[4], cells[5], cells[6], cells[7], cells[8],
                                               cells[9], cells[10]))
         card = expect.get("cards", {}).get(psn, {})
@@ -4528,6 +4588,8 @@ def hs_indicator(f):
         switch = "sent, its answer not traced"
     elif ev.get("baseline_failed"):
         switch = "not sent (the baseline read failed)"
+    elif ev.get("verify_unusable"):
+        switch = "not sent (the verify sector holds one byte value)"
     elif ev.get("undetermined"):
         switch = "not sent (the card could not be asked)"
     elif ev.get("not_offered") or claim == "no":

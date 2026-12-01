@@ -274,8 +274,8 @@ CON { suite declaration }
   ' (26, 27), the count following a cluster given back (28) and the three counts left alone, one
   ' above the volume's clusters, one with a trail signature of 0 and one of $FFFF_FFFE (29, 30,
   ' 31)), seventeen label tests (32 to 48), six failing-step tests (49 to 54), the root-growth
-  ' group with its clean-up (55 to 63), eight FAT[1] tests (64 to 71), two clean-up tests (72, 73),
-  ' the closing test (74) and the calls with no worker after stop() (75).
+  ' group with its clean-up (55 to 63), nine FAT[1] tests (64 to 72), two clean-up tests (73, 74),
+  ' the closing test (75) and the calls with no worker after stop() (76).
   ' EXPECT_FIXED_CHECKS is the sub-checks of every test but the free-count re-seed's, which is
   ' listed (2 checks), by group: the normalizer tests and the unmounted volume 4 + 44 (eleven
   ' cases of 4) + 6 (calls with no worker) + 6 = 60; the FSInfo tests 150 (the unclean-count test
@@ -286,15 +286,15 @@ CON { suite declaration }
   ' counts-left-alone tests 5 + 6 + 5, the trail-signature one holding the check of its file
   ' created and deleted); the label tests 121 (7 + 4 + 7 + 7 + 7 + 7 + 8 + 8 + 11 + 6 + 8 + 6
   ' + 9 + 4 + 7 + 11 + 4); the six failing-step tests 42; the root-growth group 59 (7 + 4 + 4 + 11
-  ' + 8 + 6 + 6 + 8 + 5); the FAT[1] tests 52 (7 + 11 + 5 + 6 + 3 * 5 + 8); the two clean-up tests
-  ' 8; the closing test 2; the calls with no worker after stop() 6. That is 60 + 150 + 121 + 42
-  ' + 59 + 52 + 8 + 2 + 6 = 500. The NOT RUN stubs here (no FSInfo sector, no backup boot sector, no
+  ' + 8 + 6 + 6 + 8 + 5); the FAT[1] tests 60 (7 + 11 + 5 + 6 + 3 * 5 + 8 + 8); the two clean-up
+  ' tests 8; the closing test 2; the calls with no worker after stop() 6. That is 60 + 150 + 121 +
+  ' 42 + 59 + 60 + 8 + 2 + 6 = 508. The NOT RUN stubs here (no FSInfo sector, no backup boot sector, no
   ' BS_BootSig $29 label field, a root the fixture cannot fill and give back) all describe the
   ' volume's content, which the formatter writes and the procedure controls, so the run accepts
   ' none but the re-seed's (see cardDependentTests): an unprepared card fails the run loudly. No
   ' cluster-size stub is in this suite. No build arm changes either number.
-  EXPECT_TESTS         = 75
-  EXPECT_FIXED_CHECKS  = 500
+  EXPECT_TESTS         = 76
+  EXPECT_FIXED_CHECKS  = 508
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Three assertions: the unmounted normalizer's
@@ -3593,6 +3593,81 @@ PRI volumeFlagsGroup()
     volumeFlagsCase(@"volumeFlagsAtMount() reports a hard-error bit of 0 as VF_DISK_ERROR, and a read-only session leaves FAT[1] as found", FAT1_ALL_CLEAR & !sd.FAT1_NO_DISK_ERROR, sd.VF_DISK_ERROR)
     volumeFlagsCase(@"volumeFlagsAtMount() reports both bits at 0 as VF_NOT_CLEAN | VF_DISK_ERROR, and a read-only session leaves FAT[1] as found", FAT1_ALL_CLEAR & !sd.FAT1_CLEAN_SHUTDOWN & !sd.FAT1_NO_DISK_ERROR, sd.VF_NOT_CLEAN | sd.VF_DISK_ERROR)
     negativeCountLeavesVolumeClean()
+    mountReadFailCase()
+
+PRI mountReadFailCase() | bSetup, bootSig, mStatusA, flagsA, mStatusB, flagsB, bBootLabel, mStatusC, flagsC
+' One test, on the two reads a mount makes and can do without. Three sessions, each from raw mode
+' with FAT[1] planted clean in both FATs. In the first the FSInfo sector's read fails on every
+' attempt across the mount; in the second the root's first sector's does, so the scan for the
+' volume label fails. Each mount succeeds and volumeFlagsAtMount() reports that read
+' (VF_FSINFO_UNREAD, VF_LABEL_UNREAD), and the second's volumeLabel() is the boot sector's: its
+' field when BS_BootSig is $29, else NO NAME. The third mounts with nothing armed and reports
+' VF_NONE. A failed read of the volume is latched for FAT[1] as any is, so each failing session's
+' unmount clears the hard-error bit; the next plant puts it back. Entered and left in raw mode.
+'
+' @local bSetup - FSInfo is named, the boot sector was read raw, and every plant landed
+' @local bootSig - The boot sector's BS_BootSig, read raw
+' @local mStatusA - The mount with FSInfo's read failing
+' @local flagsA - Its volumeFlagsAtMount()
+' @local mStatusB - The mount with the root's first sector's read failing
+' @local flagsB - Its volumeFlagsAtMount()
+' @local bBootLabel - Its volumeLabel() is the boot sector's
+' @local mStatusC - The mount with nothing armed
+' @local flagsC - Its volumeFlagsAtMount()
+
+    bSetup := fsiSec <> -1 AND readSec(vbrSec, @wrBuf)
+    bootSig := BYTE[@wrBuf][BS_BOOT_SIG]
+    if bootSig == EXT_BOOT_SIG
+        bytemove(@expBuf, @wrBuf + BS_VOL_LABEL, NAME_BYTES)
+    else
+        bytemove(@expBuf, @noNameText, NAME_BYTES)
+    expBuf[NAME_BYTES] := 0
+
+    flagsA := -1
+    mStatusA := sd.E_NOT_MOUNTED
+    if bSetup                                               ' its own if: Spin2's AND evaluates both sides
+        bSetup := plantFat1(cleanCell[0], cleanCell[1])
+    if bSetup
+        sd.setTestFailSector(fsiSec, sd.TF_READ | sd.TF_STICKY)
+        mStatusA := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        sd.setTestFailSector(-1, sd.TF_OFF)
+        flagsA := sd.volumeFlagsAtMount()
+        endSession()
+        bSetup := bRawNow
+    flagsB := -1
+    mStatusB := sd.E_NOT_MOUNTED
+    bBootLabel := FALSE
+    if bSetup
+        bSetup := plantFat1(cleanCell[0], cleanCell[1])
+    if bSetup
+        sd.setTestFailSector(rootFirstSec, sd.TF_READ | sd.TF_STICKY)
+        mStatusB := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        sd.setTestFailSector(-1, sd.TF_OFF)
+        flagsB := sd.volumeFlagsAtMount()
+        bBootLabel := labelIs(@expBuf)
+        endSession()
+        bSetup := bRawNow
+    flagsC := -1
+    mStatusC := sd.E_NOT_MOUNTED
+    if bSetup
+        bSetup := plantFat1(cleanCell[0], cleanCell[1])
+    if bSetup
+        mStatusC := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        flagsC := sd.volumeFlagsAtMount()
+        endSession()
+        bSetup := bRawNow AND plantFat1(cleanCell[0], cleanCell[1])
+    utils.noteValues4(@"   flags at mount: FSInfo failing %x, root failing %x, nothing armed %x; BS_BootSig %x", flagsA, flagsB, flagsC, bootSig)
+    utils.startTest(@"A mount whose FSInfo read fails reports VF_FSINFO_UNREAD, one whose label scan fails reports VF_LABEL_UNREAD with the boot sector's label, and both mount (raw)")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(bSetup, @"FSInfo named, FAT[1] planted clean before each session and after the last, raw mode after each (precondition)", TRUE)
+    utils.evaluateSubValue(mStatusA, @"mount() with FSInfo's read failing every attempt", sd.SUCCESS)
+    utils.evaluateSubValueHex(flagsA, @"its volumeFlagsAtMount()", sd.VF_FSINFO_UNREAD)
+    utils.evaluateSubValue(mStatusB, @"mount() with the root's first sector's read failing every attempt", sd.SUCCESS)
+    utils.evaluateSubValueHex(flagsB, @"its volumeFlagsAtMount()", sd.VF_LABEL_UNREAD)
+    utils.evaluateSubBool(bBootLabel, @"its volumeLabel(): the boot sector's field when BS_BootSig is $29, else NO NAME", TRUE)
+    utils.evaluateSubValue(mStatusC, @"mount() with nothing armed", sd.SUCCESS)
+    utils.evaluateSubValueHex(flagsC, @"its volumeFlagsAtMount()", sd.VF_NONE)
+    utils.showSubTestResults()
 
 PRI volumeFlagsCase(pTitle, plantedValue, expectedFlags) | bPlant, mStatus, flags, uStatus, cellOne, cellTwo, bCells
 ' One test: FAT[1] planted in both FATs, then a mount and an unmount with nothing written in

@@ -70,7 +70,7 @@ CON
     DEBUG_DISABLE = 0   ' Enable debug output
 
     ' FAT32 formatting parameters (values NOT exported by driver)
-    RESERVED_SECTORS    = 32              ' The least reserved area the formatter writes; the volume pads it so the data area starts on a cluster boundary
+    RESERVED_SECTORS    = 32              ' The least reserved area the formatter writes; the volume pads it so the data area starts on the alignment boundary
     FAT32_MEDIA_TYPE    = $0FFFFFF8       ' Media descriptor in FAT[0]
 
     ' Multi-sector write batch size for initFAT/initRootDirectory
@@ -124,7 +124,16 @@ CON
     CID_BYTES               = 16          ' the card's CID register, as readCIDRaw() delivers it
 
     ' Geometry constants
-    PARTITION_ALIGN_SECTOR  = 8192
+    ' The alignment boundary, in sectors: the larger of the card's allocation unit (SD Status) and
+    ' the boundary of the card's capacity class. A card that reports no allocation unit, or whose
+    ' SD Status could not be read, counts as the 4 MB class boundary.
+    BOUNDARY_SDHC_SECTORS   = 8192        ' 4 MB: cards of up to 32 GB
+    BOUNDARY_SDXC_SECTORS   = 32768       ' 16 MB: cards above 32 GB
+    SDHC_MAX_SECTORS        = 67_108_864  ' 32 GB
+    SD_STATUS_BYTES         = 64          ' the SD Status register, as the driver reads it
+    SD_STATUS_AU_BYTE       = 10          ' the byte whose high nibble is AU_SIZE (register bits 431:428)
+    AU_STATE_NO_TIER        = 1           ' auState: this build has no register tier, so the allocation unit is not read
+    MAX_RESERVED_SECTORS    = 65_535      ' BPB_RsvdSecCnt is 16 bits
     BACKUP_VBR_OFFSET       = 6
     FSINFO_SECTOR_OFFSET    = 1
     BOOT_EXTRA_SECTOR_OFFSET = 2          ' the boot record's third sector (boot signature only)
@@ -139,11 +148,7 @@ CON
     ' The 255-head, 63-sector geometry the BPB states and the MBR's CHS start is computed under
     CHS_SECTORS_PER_TRACK   = 63
     CHS_HEADS               = 255
-    START_TRACK             = PARTITION_ALIGN_SECTOR / CHS_SECTORS_PER_TRACK
-    START_CHS_HEAD          = START_TRACK // CHS_HEADS                                                  ' $82
-    START_CHS_CYLINDER      = START_TRACK / CHS_HEADS                                                   ' 0
-    START_CHS_SECTOR_BYTE   = ((PARTITION_ALIGN_SECTOR // CHS_SECTORS_PER_TRACK) + 1) | ((START_CHS_CYLINDER >> 8) << 6)   ' $03: sector 3, cylinder bits 8-9 in bits 6-7
-    START_CHS_CYLINDER_BYTE = START_CHS_CYLINDER & $FF
+    CHS_MAX_CYLINDER        = 1023        ' the largest cylinder a CHS address holds
 
     ' The sectors the format builds, by kind (buildSector())
     SK_ZERO         = 0
@@ -170,6 +175,13 @@ CON
 ' reach the driver it declares. A program that declares the driver itself as well
 ' builds the image the two share with its top-level set, which must then export SD_INCLUDE_RAW
 ' and SD_INCLUDE_HEALTH (see PRECONDITIONS).
+' SD_INCLUDE_ALL, which the driver turns into every tier, includes the register tier this
+' object reads the card's allocation unit through, so it is resolved here as the driver does.
+#ifdef SD_INCLUDE_ALL
+#ifndef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_REGISTERS
+#endif
+#endif
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_HEALTH
@@ -1209,6 +1221,7 @@ VAR
     BYTE    zeroBuf[ZERO_BUF_BYTES]                     ' 32 KB zero buffer for CMD25 batches, cleared at the start of each format
 #ifdef SD_INCLUDE_REGISTERS
     BYTE    cidBuf[CID_BYTES]                           ' the card's raw CID, read once before the first write (sayCardId())
+    BYTE    sdStatusBuf[SD_STATUS_BYTES]                ' the card's SD Status register, read once for its allocation unit (readBoundary())
 #endif
 
     ' Card geometry
@@ -1217,9 +1230,14 @@ VAR
     LONG    volumeSectorsWanted ' size of the volume to make, in sectors; 0 = the whole card after the partition start
     LONG    sectorsPerCluster
     LONG    sectorsPerFat
-    LONG    reservedSectors     ' BPB_RsvdSecCnt: RESERVED_SECTORS plus the padding that aligns the data area to the cluster size
+    LONG    reservedSectors     ' BPB_RsvdSecCnt: the padded count that puts the data area on the boundary
     LONG    dataSectors
     LONG    totalClusters
+    LONG    auSectors           ' the card's allocation unit in sectors from its SD Status, 0 when none is reported or it could not be read
+    LONG    auState             ' how the allocation unit was got: AU_STATE_NO_TIER, or the driver's status for the SD Status read (SUCCESS, or the failure of the second try)
+    LONG    classBoundary       ' the boundary of the card's capacity class
+    LONG    boundarySectors     ' the alignment boundary: the partition starts on it and so does the data area
+    LONG    spcOverride         ' sectors per cluster layoutFor() imposes, 0 = the table's (or FORMAT_SPC_<n>'s) choice
     LONG    partitionStart      ' LBA of partition start (VBR)
     LONG    fat1Start           ' LBA of first FAT
     LONG    fat2Start           ' LBA of second FAT
@@ -1272,33 +1290,59 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' one; only the label, and for formatVolume() the volume's size, differ):
 ''
 ''   MBR (sector 0). One partition entry, at $1BE: boot indicator $00 (not bootable), CHS start
-''     $82 $03 $00 (the CHS of sector 8192 under 255 heads and 63 sectors per track: head 130,
-''     sector 3, cylinder 0) and CHS end $FE $FF $FF (beyond CHS addressing; the LBA fields are
-''     the ones that count), type $0C (FAT32, LBA), start sector 8192, size the volume's sectors.
-''     The disk signature at bytes 440-443 is the volume serial below (never 0), so two cards
+''     the CHS of the partition start under 255 heads and 63 sectors per track (for a start of
+''     sector 8192: $82 $03 $00, head 130, sector 3, cylinder 0; $FE $FF $FF when the start is
+''     past cylinder 1023) and CHS end $FE $FF $FF (beyond CHS addressing; the LBA fields are
+''     the ones that count), type $0C (FAT32, LBA), start sector the partition start below, size
+''     the volume's sectors. The disk signature at bytes 440-443 is the volume serial below (never 0), so two cards
 ''     formatted by this utility carry different signatures. The other three entries and every
 ''     other byte are 0, and bytes 510-511 are $55 $AA.
-''   PARTITION START: sector 8192 (4 MB), a multiple of every cluster size below, so a data area
-''     aligned to the cluster within the partition is aligned on the card too. The volume runs
-''     from there to the card's last sector (format(), formatWithLabel()).
+''   ALIGNMENT BOUNDARY B: the card's allocation unit when that is a multiple of the boundary of
+''     its capacity class, and the class boundary otherwise. The allocation unit is AU_SIZE of
+''     the card's SD Status register, which a build with the driver's register tier
+''     (SD_INCLUDE_REGISTERS) reads, trying twice. The class boundary is 4 MB (8,192 sectors) for
+''     a card of up to 32 GB (67,108,864 sectors) and 16 MB (32,768 sectors) above. B is the
+''     class boundary when the card reports no unit, when SD Status could not be read, in a build
+''     without the tier, when the unit is smaller than the class boundary, when it is not a
+''     multiple of it (the 12 MB and 24 MB units, 24,576 and 49,152 sectors, on a card above
+''     32 GB, where the class boundary is 32,768; on a card of up to 32 GB they are multiples of
+''     8,192 and are B), and when a layout on the unit's boundary succeeds but has a reserved
+''     count over 65,535 (BPB_RsvdSecCnt is 16 bits; that can happen with a 32 or 64 MB unit; a
+''     layout that is refused is not tried again). B is a multiple of every
+''     cluster size below. The SD Association's formatter lays a card out the same way: both the
+''     partition and the data area start on a boundary of this size.
+''   PARTITION START: sector B. The volume runs from there to the card's last sector (format(),
+''     formatWithLabel()).
 ''   CLUSTER SIZE, by the volume's sector count V: V up to 16,777,216 (8 GB) gives 8 sectors per
 ''     cluster, up to 33,554,432 (16 GB) 16, up to 67,108,864 (32 GB) 32, and above that 64. A
 ''     build symbol FORMAT_SPC_<n> (n = 1, 2, 4, 8, 16, 32 or 64) replaces the table with n; at
 ''     most one may be defined, and a second one stops the build.
-''   FAT SIZE: one cell of 4 bytes for each cluster that fits after the least reserved area,
-''     rounded up to whole sectors: ((V - 32) / spc * 4 + 511) / 512 sectors, in unsigned integer
-''     arithmetic, spc being the sectors per cluster. That is at least one cell for every cluster
-''     of the volume and the two reserved cells in front of them. Two FATs.
-''   RESERVED SECTORS: 32, plus the padding (0 to spc - 1 sectors) that makes 32 + padding +
-''     2 x FAT size a multiple of spc, so the first data sector is a multiple of the cluster size
-''     counted from the partition start.
+''     The trade of the table's smaller clusters: more clusters mean a bigger FAT (on a card of
+''     15,351,808 sectors, 8 GB, a FAT is 14,953 sectors at 4 KB clusters and 1,873 at 32 KB),
+''     so a scan of the whole FAT (a free-space count, a check) reads more, and a file's chain is
+''     followed one cell per cluster, so a large file takes more chain hops. In return a small
+''     file wastes less of its last cluster, and the volume holds many more small files (1,913,856
+''     clusters, so as many one-cluster files, at 4 KB against 239,616 at 32 KB, on that card). FORMAT_SPC_64
+''     gives 32 KB clusters on any size of card, the SD Association formatter's choice.
+''   DISTANCE D, from the partition start to the data area: the least multiple of B (B, 2 B, ...)
+''     that holds the reserved sectors and both FATs, so the data area's card sector is a
+''     multiple of B. The clusters are the whole clusters of V - D, and
+''   FAT SIZE: one cell of 4 bytes for each cluster and the two reserved cells in front of them,
+''     rounded up to whole sectors: (clusters + 2 + 127) / 128 sectors, in unsigned integer
+''     arithmetic. Two FATs. D is tried from B upward: each D fixes the clusters and so the FAT
+''     size, and the first D with 32 + 2 x FAT size no more than D is the one used.
+''   RESERVED SECTORS: D less both FATs (at least 32). For a 32 GB card of 62,333,952 sectors
+''     (B 8,192, 64 sectors per cluster set by FORMAT_SPC_64) that is the SD Association
+''     formatter's own layout: a reserved count of 1,170, two FATs of 7,607 and a data area at
+''     sector 24,576. The same holds at 15,351,808 sectors (4,446, 1,873, data at 16,384) and
+''     31,116,288 sectors (598, 3,797, data at 16,384).
 ''   CLUSTER COUNT: the data area's whole clusters. A volume with fewer than 65,541 (16 above the
 ''     FAT32 minimum of 65,525) or more than $0FFFFFE5 (16 below the driver's limit of $0FFFFFF5)
 ''     is refused, and nothing is written. The refusal names which rule failed.
 ''   BOOT SECTOR (partition start + 0): jump EB 58 90; OEM name "P2FMTER "; 512 bytes per
 ''     sector; the cluster size, reserved count and FAT size above; 2 FATs; root entry count,
 ''     16-bit total and 16-bit FAT size 0; media $F8; 63 sectors per track and 255 heads (CHS
-''     geometry hints only); hidden sectors 8192; 32-bit total the volume's sectors; ExtFlags 0
+''     geometry hints only); hidden sectors the partition start; 32-bit total the volume's sectors; ExtFlags 0
 ''     (FATs mirrored); version 0:0; root cluster 2; FSInfo at sector 1; backup boot record at
 ''     sector 6; the 12 reserved bytes 0; drive number $80; BS_Reserved1 0; BS_BootSig $29; a
 ''     volume serial taken from the system counter; the label (11 bytes); "FAT32   "; $55 $AA.
@@ -1329,7 +1373,7 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' power loss or a reset, leaves a card with no partition table -- no volume -- and never one
 '' that points at half-written structures. Format the card again.
 ''
-'' Every other sector is left as it was: sectors 34 to 8191, and every data sector after the
+'' Every other sector is left as it was: sectors 34 up to the partition start, and every data sector after the
 '' root's cluster. This is why the format is quick, and why old file contents can still be found
 '' on the card by a tool that reads sectors directly.
 ''
@@ -1342,13 +1386,22 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' makes the format FALSE and names the sector, and the utility then clears sector 0 again and
 '' says whether that worked. A format that verifies leaves sector 0 as written.
 ''
-'' ALLOCATION-UNIT ALIGNMENT: the partition starts on a 4 MB boundary, but the data area starts
-'' after the reserved sectors and both FATs, padded only to a multiple of the cluster size. On
-'' a 64 GB card (122,138,624 sectors, 64 sectors per cluster) it starts at sector 38,080, a
-'' multiple of 64 but not of 8,192 (the 4 MB boundaries are 32,768 and 40,960). The SD Physical Layer specification defines
-'' allocation units of up to 64 MB (4.13.3.1.2), and no allocation unit of the card is read or
-'' honoured, so clusters can straddle the card's allocation-unit boundaries. That can cost
-'' write speed on some cards. It does not affect correctness, and the layout is unchanged here.
+'' ALLOCATION-UNIT ALIGNMENT: the partition and the data area both start on the boundary B
+'' (see the layout above), so with a boundary that is a multiple of the card's allocation unit
+'' no cluster straddles an allocation-unit boundary and a write of whole clusters lands on
+'' whole units. The SD Physical Layer specification defines allocation units of up to 64 MB
+'' (4.13.3.1.2). The rule, exactly: B is the card's allocation unit when that unit is a multiple
+'' of the class boundary (4 MB up to 32 GB, 16 MB above), and the class boundary otherwise. So
+'' a unit below the class boundary, a unit that is not a multiple of it (the 12 MB and 24 MB
+'' units, 24,576 and 49,152 sectors, on a card above 32 GB; on a card of up to 32 GB they are
+'' multiples of 8,192 and are B), no reported unit, an unreadable SD Status (read twice) and a
+'' build without the register tier all give the class boundary, and in those cases a cluster
+'' may straddle a unit boundary. When a layout on the unit's B succeeds but its reserved count is
+'' more than 65,535, which BPB_RsvdSecCnt cannot hold (possible with a 32 or 64 MB unit), B is
+'' the class boundary instead, which always fits; only that overflow starts the second layout, and
+'' a layout that is refused stays refused. The reserved
+'' sectors absorb the padding, so up to a few boundaries' worth of sectors in front of the data
+'' area are reserved and unused.
 ''
 '' On failure the lines printed carry the driver's status code and its name; E_CARD_WEDGED adds
 '' the instruction to power cycle the card, and each failed write adds the driver's write
@@ -1417,9 +1470,9 @@ PUB formatVolume(cs, mosi, miso, sck, pLabel, volumeSectors) : bSuccess
 '' that its cluster count be at least 16 clear of the FAT16 boundary of 65,525: with fewer than
 '' 65,541 clusters the format is refused (FALSE) and nothing is written. At the cluster size
 '' the formatter picks for a volume of up to 8 GB (8 sectors), 1,048,576 sectors (512 MB) give
-'' about 130,800 clusters. The reserved area is padded (never below 32 sectors) so that the
-'' first data sector is a multiple of the cluster size, counted from the partition start and as
-'' a card sector. Everything else is laid out, written and verified as format() describes, with
+'' 130,048 clusters at a boundary of 8,192 sectors (126,976 at 32,768). The reserved area is
+'' padded (never below 32 sectors) so that the first data sector is a multiple of the
+'' alignment boundary, counted from the partition start and as a card sector. Everything else is laid out, written and verified as format() describes, with
 '' V the volumeSectors the volume is given, and the same preconditions hold.
 ''
 '' @param cs - Chip Select pin number
@@ -1541,6 +1594,60 @@ PUB getResult() : bFormatOk
 ''                      succeeded, FALSE if any failed
 
     bFormatOk := fmt_op_result
+
+
+PUB getAlignmentSectors() : sectors
+'' The alignment boundary the last format used, in sectors: the partition start, and the sector
+'' multiple the data area starts on (see format()). Call after the format has finished.
+''
+'' @returns sectors - The boundary; 0 before any format has read a card
+
+    sectors := boundarySectors
+
+
+PUB getReservedSectors() : sectors
+'' The reserved-sector count the last format computed, before it was written into the 16-bit
+'' BPB_RsvdSecCnt. Call after the format has finished.
+''
+'' @returns sectors - The count; 0 before any format has laid a volume out
+
+    sectors := reservedSectors
+
+
+PUB layoutFor(cardSectorCount, sectorsPerClus, boundary) : bFits, partStart, reserved, fatSectors, dataAt
+'' Compute the layout a whole-card format would write for a card of this many sectors, with the
+'' given cluster size and alignment boundary, without touching a card: the same calculation
+'' format() makes, with the cluster size and boundary handed in instead of chosen. For testing
+'' the layout rules against known layouts. It changes the state a later format overwrites, so it
+'' refuses (bFits FALSE) while a format cog runs.
+''
+'' @param cardSectorCount - The card's sectors
+'' @param sectorsPerClus - Sectors per cluster
+'' @param boundary - The alignment boundary in sectors, which is also taken as the card's class boundary
+'' @returns bFits - TRUE if the card can hold a FAT32 volume of that layout
+'' @returns partStart - Partition start sector
+'' @returns reserved - BPB_RsvdSecCnt
+'' @returns fatSectors - Sectors per FAT
+'' @returns dataAt - First data sector, as a card sector
+
+    bFits := false
+    partStart := 0
+    reserved := 0
+    fatSectors := 0
+    dataAt := 0
+    if not cogRunning()
+        cardSectors := cardSectorCount
+        totalSectors := cardSectorCount
+        volumeSectorsWanted := 0
+        classBoundary := boundary
+        boundarySectors := boundary
+        spcOverride := sectorsPerClus
+        bFits := calculateParameters()
+        spcOverride := 0
+        partStart := partitionStart
+        reserved := reservedSectors
+        fatSectors := sectorsPerFat
+        dataAt := dataStart
 
 
 PUB stopCog() : status | bDone
@@ -1717,6 +1824,10 @@ PRI doFormat() : bSuccess | ok
     bWriteBegun := false
     bSector0Cleared := false
     cardSectors := 0
+    boundarySectors := 0                                        ' getAlignmentSectors() says 0 when this format never read a card
+    classBoundary := 0
+    auSectors := 0
+    auState := AU_STATE_NO_TIER
     bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
     bytefill(@verifyBuf, 0, sd.SECTOR_SIZE)
 
@@ -1735,6 +1846,7 @@ PRI doFormat() : bSuccess | ok
         sayFmt2(@"  Card: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
         say(@"* Calculating filesystem parameters...")
         ok := calculateParameters()
+        sayAlignment()
         if not ok
             reportRefusal()
 
@@ -1815,7 +1927,81 @@ PRI openCard() : bOpened | status
                 statusLine(status, false)
         else
             totalSectors := cardSectors
+            readBoundary()
             bOpened := true
+
+PRI readBoundary() | status
+' Set the alignment boundary the volume is laid out on. The card's capacity class gives the
+' class boundary (4 MB up to 32 GB, 16 MB above). The allocation unit is read from the SD Status
+' register (AU_SIZE, register bits 431:428), tried twice, in a build with the driver's register
+' tier (SD_INCLUDE_REGISTERS). The boundary is the allocation unit when that is a multiple of the
+' class boundary, and the class boundary otherwise: when the unit is below it, not a multiple of
+' it (the 12 MB and 24 MB units on a card above 32 GB: 24,576 and 49,152 sectors against 32,768),
+' not reported (code 0), unreadable, or not read at all (a build without the tier).
+' calculateParameters() falls back to the class boundary too when a layout on the unit's
+' boundary succeeds but has a reserved count too large for BPB_RsvdSecCnt. A read that
+' fails is not an error: it leaves the class boundary and auState holds its status. Uses
+' cardSectors; sets auSectors, auState, classBoundary and boundarySectors.
+'
+' @local status - The driver's status for the SD Status read
+
+    auSectors := 0
+    auState := AU_STATE_NO_TIER
+#ifdef SD_INCLUDE_REGISTERS
+    repeat 2
+        bytefill(@sdStatusBuf, 0, SD_STATUS_BYTES)
+        status := sd.readSDStatusRaw(@sdStatusBuf)
+        if status == sd.SUCCESS
+            quit
+    auState := status
+    if status == sd.SUCCESS
+        auSectors := auCodeSectors(sdStatusBuf[SD_STATUS_AU_BYTE] >> 4)
+#endif
+    classBoundary := BOUNDARY_SDHC_SECTORS
+    if cardSectors +> SDHC_MAX_SECTORS
+        classBoundary := BOUNDARY_SDXC_SECTORS
+    boundarySectors := classBoundary
+    if auSectors +> classBoundary and auSectors +// classBoundary == 0
+        boundarySectors := auSectors
+
+PRI sayAlignment()
+' Print the alignment boundary in use and how the card's allocation unit stood: read, reported
+' as none, unreadable (with the driver's status), or not read by this build.
+
+    case auState
+        AU_STATE_NO_TIER:
+            sayFmt1(@"  Alignment: %u sectors (allocation unit not read: no register tier)", boundarySectors)
+        sd.SUCCESS:
+            if auSectors == 0
+                sayFmt1(@"  Alignment: %u sectors (the card reports no allocation unit)", boundarySectors)
+            else
+                sayFmt2(@"  Alignment: %u sectors (card allocation unit %u sectors)", boundarySectors, auSectors)
+        other:
+            sayFmt2(@"  Alignment: %u sectors (SD Status read failed, status %d)", boundarySectors, auState)
+
+PRI auCodeSectors(code) : sectors
+' The sectors of the allocation unit an SD Status AU_SIZE code names (SD Physical Layer
+' Specification, AU_SIZE: 16 KB doubling to 8 MB for codes 1 to 10, then 12, 16, 24, 32 and
+' 64 MB for codes 11 to 15).
+'
+' @param code - AU_SIZE, 0 to 15
+' @returns sectors - The allocation unit in sectors; 0 for code 0 (not reported)
+
+    case code
+        1..10:
+            sectors := 32 << (code - 1)
+        11:
+            sectors := 24576
+        12:
+            sectors := 32768
+        13:
+            sectors := 49152
+        14:
+            sectors := 65536
+        15:
+            sectors := 131072
+        other:
+            sectors := 0
 
 #ifdef SD_INCLUDE_REGISTERS
 
@@ -1942,16 +2128,36 @@ PRI cidPsn() : psn
 
 #endif
 
-PRI calculateParameters() : bFitsFat32
-' Calculate filesystem parameters based on card size. A refusal sets refuseReason.
+PRI calculateParameters() : bFitsFat32 | volumeEnd
+' Calculate filesystem parameters based on card size and the alignment boundary readBoundary()
+' chose. A layout that succeeds but whose reserved count does not fit BPB_RsvdSecCnt (16 bits,
+' at most 65,535) is laid out again on the class boundary when the first used a larger one (a
+' card allocation unit): the class boundary always fits. Only that overflow starts the second
+' layout: a layout that is refused stays refused, whatever the boundary. A refusal sets
+' refuseReason.
 '
 ' @returns bFitsFat32 - TRUE if the card or volume can hold a FAT32 volume, FALSE otherwise
+' @local volumeEnd - totalSectors as it was before the first layout, which may shorten it
+
+    volumeEnd := totalSectors
+    bFitsFat32 := layoutVolume()
+    if bFitsFat32 and reservedSectors +> MAX_RESERVED_SECTORS and boundarySectors <> classBoundary
+        totalSectors := volumeEnd
+        boundarySectors := classBoundary
+        bFitsFat32 := layoutVolume()
+
+PRI layoutVolume() : bFitsFat32 | padded
+' Lay a volume out on boundarySectors. A refusal sets refuseReason.
+'
+' @returns bFitsFat32 - TRUE if the card or volume can hold a FAT32 volume, FALSE otherwise
+' @local padded - The sectors from the partition start to the data area: a multiple of the boundary
 
     bFitsFat32 := false
+    reservedSectors := 0
     refuseReason := REFUSE_NONE
 
-    ' Partition starts at sector 8192 (4MB aligned for modern cards)
-    partitionStart := PARTITION_ALIGN_SECTOR
+    ' The partition starts on the alignment boundary
+    partitionStart := boundarySectors
     if totalSectors +<= partitionStart + RESERVED_SECTORS
         refuseReason := REFUSE_CARD_TOO_SMALL                   ' the card ends inside the reserved area: nothing to lay out
         return
@@ -1994,36 +2200,37 @@ PRI calculateParameters() : bFitsFat32
 #ifdef FMT_SPC_CHOSEN
     sectorsPerCluster := FORMAT_SPC_VALUE
 #endif
+    if spcOverride <> 0
+        sectorsPerCluster := spcOverride
 
-    ' Calculate sectors per FAT. The FAT is sized for the clusters that would fit after the
-    ' smallest reserved area, which is more than the layout below holds, so a cell exists for
-    ' every cluster whatever the reserved area grows to.
-    totalClusters := (dataSectors - RESERVED_SECTORS) +/ sectorsPerCluster
-    sectorsPerFat := (totalClusters * 4 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE
+    ' The reserved area is the one place the volume can be padded so that the data area starts
+    ' on the boundary (BPB_RsvdSecCnt, in the FAT specification, is how a formatter aligns the
+    ' data area; BPB_HiddSec is not for that). The data area's distance from the partition start
+    ' is a whole number of boundaries, and the partition start is one, so the data area's card
+    ' sector is a multiple of the boundary and of every cluster size (the boundary is a multiple
+    ' of 8,192 sectors). The FAT must hold a cell for each cluster and the two reserved cells in
+    ' front of them, and the clusters are those left after the reserved area and both FATs, so
+    ' reserved count and FAT size depend on each other. Each candidate distance is tried in turn,
+    ' smallest first: it fixes the clusters and so the FAT size, and it is taken when the least
+    ' reserved area and both FATs fit inside it; the reserved count is then what the distance
+    ' leaves after the FATs. A distance that reaches the volume's end leaves no data area.
+    padded := boundarySectors
+    repeat
+        if padded +>= dataSectors
+            dataStart := partitionStart + padded
+            totalClusters := 0
+            refuseReason := REFUSE_VOLUME_NO_DATA
+            return
+        totalClusters := (dataSectors - padded) +/ sectorsPerCluster
+        sectorsPerFat := (totalClusters + 2 + sd.SECTOR_SIZE / 4 - 1) +/ (sd.SECTOR_SIZE / 4)
+        if RESERVED_SECTORS + 2 * sectorsPerFat +<= padded
+            quit
+        padded += boundarySectors
+    reservedSectors := padded - 2 * sectorsPerFat
 
-    ' The reserved area is the one place the volume can be padded so that the data area
-    ' starts on a cluster boundary (BPB_RsvdSecCnt, in the FAT specification, is how a
-    ' formatter aligns the data area to the cluster size; BPB_HiddSec is not for that).
-    ' The first data sector, counted from the partition start, must be a multiple of the
-    ' cluster size in sectors. The partition start is a multiple of every cluster size, so
-    ' the sector's absolute address is then a multiple of it too. The padding is below one
-    ' cluster, and the FAT size above does not depend on it, so a single pass settles both.
-    reservedSectors := RESERVED_SECTORS + ((sectorsPerCluster - ((RESERVED_SECTORS + 2 * sectorsPerFat) +// sectorsPerCluster)) +// sectorsPerCluster)
-
-    ' Recalculate actual data area
     fat1Start := partitionStart + reservedSectors
     fat2Start := fat1Start + sectorsPerFat
     dataStart := fat2Start + sectorsPerFat
-
-    ' Recalculate total clusters with actual layout. The unsigned difference wraps when the card
-    ' ends before the data region starts, so that case is a volume with no data area, never a
-    ' huge volume.
-    if totalSectors +<= dataStart
-        totalClusters := 0
-        refuseReason := REFUSE_VOLUME_NO_DATA
-        return
-    dataSectors := totalSectors - dataStart
-    totalClusters := dataSectors +/ sectorsPerCluster
 
     ' The FAT type is decided by the cluster count alone, and an implementation that decides
     ' it by a different arithmetic must still agree, so a volume is kept at least 16 clusters
@@ -2043,7 +2250,7 @@ PRI reportRefusal()
 
     case refuseReason
         REFUSE_CARD_TOO_SMALL:
-            sayFmt2(@"ERROR: Card too small: %u sectors; the volume needs more than %u", totalSectors, PARTITION_ALIGN_SECTOR + RESERVED_SECTORS)
+            sayFmt2(@"ERROR: Card too small: %u sectors; the volume needs more than %u", totalSectors, partitionStart + RESERVED_SECTORS)
         REFUSE_VOLUME_NO_DATA:
             sayFmt2(@"ERROR: The volume ends at sector %u, before its data area would start at sector %u", totalSectors, dataStart)
         REFUSE_TOO_FEW_CLUSTERS:
@@ -2178,6 +2385,27 @@ PRI clearSectorZero() : bCleared | status
     if not bCleared
         sayFmt1(@"ERROR: Sector 0 could not be cleared (status %d)", status)
 
+PRI putChsStart(pChs) | track, cylinder
+' Write the CHS address of the partition start under 255 heads and 63 sectors per track into
+' three bytes: the head, then the sector (1 to 63) with the cylinder's bits 8 and 9 in its top
+' two bits, then the cylinder's low byte. A start beyond cylinder 1023 is written as the
+' largest address, $FE $FF $FF, as the CHS end is: the LBA field is the one that counts.
+'
+' @param pChs - Address of the three bytes
+' @local track - The track the partition start falls on
+' @local cylinder - The cylinder it falls on
+
+    track := partitionStart +/ CHS_SECTORS_PER_TRACK
+    cylinder := track +/ CHS_HEADS
+    if cylinder +> CHS_MAX_CYLINDER
+        BYTE[pChs] := $FE
+        BYTE[pChs + 1] := $FF
+        BYTE[pChs + 2] := $FF
+    else
+        BYTE[pChs] := track +// CHS_HEADS
+        BYTE[pChs + 1] := ((partitionStart +// CHS_SECTORS_PER_TRACK) + 1) | ((cylinder >> 8) << 6)
+        BYTE[pChs + 2] := cylinder & $FF
+
 PRI buildSector(kind) | pEntry
 ' Build the content of one kind of sector in buf. The writer and the verification both call this,
 ' so what is written and what is expected are the same bytes.
@@ -2191,9 +2419,7 @@ PRI buildSector(kind) | pEntry
             LONG[@buf + MBR_DISK_SIG_OFFSET] := volumeSerial
             pEntry := @buf + sd.MBR_PARTITION_OFFSET
             BYTE[pEntry] := $00                                      ' Boot indicator (not bootable)
-            BYTE[pEntry + 1] := START_CHS_HEAD                       ' CHS start of the partition under 255 heads, 63 sectors
-            BYTE[pEntry + 2] := START_CHS_SECTOR_BYTE
-            BYTE[pEntry + 3] := START_CHS_CYLINDER_BYTE
+            putChsStart(pEntry + 1)                                  ' CHS start of the partition under 255 heads, 63 sectors
             buf[sd.MBR_PART_TYPE_OFFSET] := sd.PART_TYPE_FAT32_LBA   ' Partition type
             buf[sd.MBR_PART_TYPE_OFFSET + 1] := $FE                  ' CHS end: beyond CHS addressing
             buf[sd.MBR_PART_TYPE_OFFSET + 2] := $FF
@@ -2527,7 +2753,7 @@ PRI multiPathName(path) : pName
         1:
             pName := @"CMD25 R1 never arrived"
         2:
-            pName := @"CMD25 refused (R1 not $00); nothing was transferred"
+            pName := @"CMD25 refused (R1 not $00); none of its blocks was sent, but earlier blocks of the call may have landed"
         3:
             pName := @"no data response for a block"
         4:

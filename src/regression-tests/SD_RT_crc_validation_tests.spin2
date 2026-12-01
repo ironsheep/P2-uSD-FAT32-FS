@@ -132,7 +132,9 @@
 ''     an enable or a disable, and a disable refused with both at once, whose status the CRC-7
 ''     bit decides, each of which leaves the checking state as it was)
 ''   - Command Rejection (a command the card refuses on its CRC-7 or with a fatal R1)
-''   - Recovery and Capability Agreement (an aborted CMD18 stream leaves CMD23 support alone)
+''   - Recovery and Capability Agreement (an aborted CMD18 stream leaves CMD23 support alone; the
+''     read after a write refused on every attempt is not left stranded; the init's busy check
+''     waits on a held-low line only, up to its ceiling)
 ''   - Card Init Refusals (a collapsed CMD58 or CMD8)
 ''   - the closing test, run from runSuiteBody() outside every group: the CMD59(0) that hands CRC
 ''     checking back off, judged against the setter's contract, and unmount() and stop() scored
@@ -276,6 +278,16 @@ CON
      POS_SENT_CRC     = 5120                                                    ' sent-CRC test: the block whose CRC-16 the write sends
      POS_SENT_CRC_MB  = 5632                                                    ' sent-CRC test: the two blocks of the multi-block write, 5632 and 6144
      POS_COUNTER_WRITE = 6656                                                   ' counter test: the write whose CMD24 is refused once
+     POS_STRAND_REFUSED = 7168                                                  ' stranded-read test: the block every attempt of whose write is refused
+     POS_STRAND_BLOCK = 7680                                                    ' stranded-read test: the block the write after it stores
+     POS_INIT_BUSY    = 8192                                                    ' init busy-check test: the write whose busy wait is made to run out
+
+     ' The init busy-check test (initBusyCheckTest()): how long the forged held-low line lasts in the
+     ' limb that releases before the driver's ceiling and in the one that outlasts it, and the byte
+     ' a card streaming data could send, which is no held-low line
+     INIT_HELD_MS      = 40
+     INIT_PAST_MS      = 700
+     INIT_STREAM_BYTE  = $3C
 
 ' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this suite
 ' uses fault injection, so it asks for the hooks by name.
@@ -369,11 +381,11 @@ CON { suite declaration }
   ' source; the first transcript after a change, of a run on a card that runs everything (one
   ' the card table holds, with a scratch sector in the data area), confirms them. Test by test:
   ' 2: 2, 3: 2, 4: 3, 6: 6, 7: 5, 8: 2, 9: 7, 10: 11, 11: 5, 12: 4, 15: 17, 23: 6, 24: 3, 25: 10,
-  ' 26: 2, 31: 4, 32: 6, 34: 2, 35: 2 and the closing test 36: 5 -- 104.
+  ' 26: 2, 31: 4, 32: 6, 36: 2, 37: 2 and the closing test 38: 5 -- 104.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
   ' to utils.declareScores(): every test of this suite that is not on the list scores by
   ' sub-check records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 36
+  EXPECT_TESTS         = 38
   EXPECT_FIXED_CHECKS  = 104
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
@@ -390,7 +402,7 @@ DAT { suite declaration }
 '     could not read or a card-size query the driver failed (before test 5), a failed re-init
 '     after test 5, and a failed restoreRawSession() in the command-rejection and init-refusal
 '     groups each end the run. No test but the closing test opens after it, and the closing test
-'     then opens at a number other than 36;
+'     then opens at a number other than 38;
 '   - a failed read of the card's CID is one scored test before test 1, and the run goes on with
 '     the card unknown to the table, so every test after it opens one number later than listed;
 '   - a failed multi-block reference read is one scored test in place of tests 9, 10 and 11, and
@@ -413,8 +425,10 @@ DAT { suite declaration }
 '   29  A checking setting holds through traffic until the next init applies the default (NOT RUN, on a card the table does not record as checking, where the card refuses or does not answer the CMD59 that sets it and checking is left other than asked; 8 checks otherwise): card-state
 '   30  A CMD24 refused on its CRC is re-sent (writes): card-state
 '   33  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
+'   34  A read after a write refused on every attempt is not left stranded (writes: card-state)
+'   35  The init's busy check waits on a held-low line only, up to its ceiling, and a re-init right after a write whose busy wait ran out works (writes: card-state)
                 ALIGNL
-cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 13 + utils.NEEDS_DATA_CRC, 14 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_CMD_CRC, 17 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CARD_STATE, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 27 + utils.NEEDS_CMD_CRC, 28 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CMD23, 0
+cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 13 + utils.NEEDS_DATA_CRC, 14 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_CMD_CRC, 17 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CARD_STATE, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 27 + utils.NEEDS_CMD_CRC, 28 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CMD23, 34 + utils.NEEDS_CARD_STATE, 35 + utils.NEEDS_CARD_STATE, 0
 
 CON { suite cog }
 
@@ -478,6 +492,8 @@ PUB go() | suiteCog
     utils.declareListedChecks(29, 8, 8, 0, 0)              ' the setting (3), the read (2), the setting held, the re-init, the default
     utils.declareListedChecks(30, 9, 9, 0, 0)
     utils.declareListedChecks(33, 4, 4, 0, 0)
+    utils.declareListedChecks(34, 13, 13, 0, 0)            ' the refused write, the write that lands, the first read and its stops, the second read and its content (6); the forced token timeout (7)
+    utils.declareListedChecks(35, 11, 11, 0, 0)            ' the busy write's re-init (3), the hold (2), past the ceiling (2), data (2), nothing armed (2)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -2299,6 +2315,12 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.noteValues3(@"  [cmd23] the init found no working CMD23: getCmd23Supported() %d, capabilities %b, card-table answer %s; the demotion limb is not provable on this card", sd.getCmd23Supported(), sd.cardCapabilities(), cards.expectText(expCmd23))
         utils.recordNotRunFor(utils.NEEDS_CMD23, @"the init found no working CMD23 on this card (the readings above), so there is no support to demote")
     sd.clearTestErrors()
+    readNotStrandedTest(bScratchOk)
+    if cardLostBefore(@"the read after a refused write", @"the init's busy check")
+        return
+    initBusyCheckTest(bScratchOk)
+    ifnot restoreRawSession()
+        return
 
     ' ======================================================================
     ' TEST GROUP: Card Init Refusals
@@ -2367,6 +2389,192 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     sd.clearTestErrors()
 
     debug(" ")
+
+PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firstStatus, stopsBefore, stops, secondStatus, forcedStatus, bNoAnswer, stopR1, fired, thirdStatus
+' One test: the read that follows a write refused on every attempt is not left stranded. Some
+' cards, after a write whose data CRC they refused on every attempt, accept the next write and
+' then the CMD17 after it, but send no start token; a card left in that read's data state answers
+' every later command as illegal until a CMD12 ends the read. The driver stops a single-block
+' read whose start token never comes with CMD12 (Physical Layer 4.3), and the read still returns
+' E_TIMEOUT. So: a write refused on every attempt (setTestForceWriteError(), a wrong CRC-16 on
+' the wire), a write that lands, a first read that either delivers the sector or times out with
+' exactly one CMD12 stop sent for it (getTestCmd12StopCount()), and a second read that delivers
+' the sector the second write stored. On a card that is not stranded the first read delivers and
+' no stop is sent; on one that is, the first read times out and the second shows the stop worked.
+' A card that stores the corrupt-CRC block (its CRC checking is off) is not refused at all; the
+' rest of the test holds for it the same way.
+'
+' Because that first read may deliver, the stop is also forced on any card: the next read's
+' start-token wait is made to run to its deadline (setTestForceTokenTimeout()), by which time the
+' card has sent its block and waits for a command. That read returns E_TIMEOUT with exactly one
+' CMD12 sent, the stop's R1 recorded and the card not marked as having given no answer, and the
+' read after it delivers the sector.
+'
+' @param bScratchOk - TRUE when the write gate chose a scratch sector
+' @local refusedStatus - The refused write's status, printed (E_WRITE_REJECTED on a card that checks the data CRC, SUCCESS on one that does not)
+' @local injected - Write attempts whose CRC-16 the hook corrupted
+' @local writeStatus - The unarmed write's status
+' @local firstStatus - The first read's status
+' @local stopsBefore - getTestCmd12StopCount() before the first read
+' @local stops - CMD12 stops the first read sent
+' @local secondStatus - The second read's status
+' @local forcedStatus - The forced read's status
+' @local bNoAnswer - getTestNoAnswer() after the forced read
+' @local stopR1 - getLastCMD12R1() after it
+' @local fired - Times the forced token wait ran out
+' @local thirdStatus - The read after the forced one
+
+    utils.startTest(@"A read after a write refused on every attempt is not left stranded: a read whose start token never comes is stopped with CMD12, and the read after it delivers the sector")
+    ifnot bScratchOk
+        notRunWriter()
+        return
+    utils.setCheckCountPerTest(13)
+    sd.clearTestErrors()
+    utils.initGuard(@writeBuffer_guard)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STRAND_REFUSED)
+    sd.setTestForceWriteError(WRITE_CRC_ATTEMPTS_DOC)                           ' every attempt of the next write goes out with a wrong CRC-16
+    refusedStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.evaluateSubBool(injected >= 1, @"precondition: the write went out with a wrong CRC-16", true)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
+    writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
+    utils.evaluateSubValue(writeStatus, @"the write after it, unarmed, lands", sd.SUCCESS)
+    stopsBefore := sd.getTestCmd12StopCount()
+    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
+    utils.initGuard(@readBuffer_guard)
+    firstStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+    stops := sd.getTestCmd12StopCount() - stopsBefore
+    utils.noteValues5(@"  [strand] refused write: status %d, %u corrupted attempt(s); next write %d; first read %d, CMD12 stops it sent %d", refusedStatus, injected, writeStatus, firstStatus, stops)
+    utils.evaluateSubBool(firstStatus == sd.SUCCESS OR firstStatus == sd.E_TIMEOUT, @"the first read delivers, or times out waiting for its start token (a stranded card)", true)
+    utils.evaluateSubValue(stops, @"a CMD12 stop was sent exactly when the start token never came", (firstStatus == sd.E_TIMEOUT) ? 1 : 0)
+    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
+    secondStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
+    utils.evaluateSubValue(secondStatus, @"the read after it delivers: the card was not left in the read", sd.SUCCESS)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK), @"and the sector holds the block the second write stored", true)
+
+    ' The forced limb, on any card: the next read's start-token wait is made to run to its
+    ' deadline (setTestForceTokenTimeout()), so the stop path runs whether or not this card strands
+    sd.clearTestErrors()
+    sd.setTestInvalidateCaches()                                                ' the read must reach the card
+    stopsBefore := sd.getTestCmd12StopCount()
+    sd.setTestForceTokenTimeout()
+    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
+    forcedStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+    bNoAnswer := sd.getTestNoAnswer()                                           ' read straight after the call: the next command clears it
+    stops := sd.getTestCmd12StopCount() - stopsBefore
+    stopR1 := sd.getLastCMD12R1()
+    fired := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
+    thirdStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.noteValues6(@"  [strand forced] hook fired %u: read %d, CMD12 stops %u, stop R1 %d, no-answer mark %d; read after %d", fired, forcedStatus, stops, stopR1, bNoAnswer & 1, thirdStatus)
+    utils.evaluateSubValue(fired, @"forced: the token wait was made to run out exactly once", 1)
+    utils.evaluateSubValue(forcedStatus, @"forced: the read returns E_TIMEOUT", sd.E_TIMEOUT)
+    utils.evaluateSubValue(stops, @"forced: exactly one CMD12 stop was sent", 1)
+    utils.evaluateSubBool(stopR1 >= 0 AND stopR1 < $80, @"forced: the stop's R1 was recorded (a byte with bit 7 clear)", true)
+    utils.evaluateSubBool(bNoAnswer, @"forced: the card is not marked as having given no answer", false)
+    utils.evaluateSubValue(thirdStatus, @"forced: the read after it delivers", sd.SUCCESS)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK), @"forced: and the sector holds the block stored before", true)
+    utils.showSubTestResults()
+
+PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs, bStored
+' One test of the init's busy check, which runs with the card selected only when the init's first
+' CMD0 drew an R1 of $00 (a card still programming an earlier write holds the line there): it
+' waits while the line reads $00, up to sd.INIT_BUSY_CEILING_MS, and never on any other byte (a
+' card left streaming data is stopped by the init's CMD12); the CMD0 retries follow.
+' getLastInitProbe() bits [31..8] report what it waited, in microseconds, counted from the
+' card's selection, the instant setTestInitLine()'s window starts too.
+'   1. A write whose busy wait is made to run out at once (setTestForceBusyTimeout()), so it
+'      returns while the card may still be programming, then a re-init straight away: the init
+'      succeeds and the write is stored. The init's own power-on wait and start-up clocks come
+'      first, so a card programming for a millisecond or so has finished by its CMD0; the limbs
+'      after it force what the init sees.
+'   2. The line held low for INIT_HELD_MS (setTestInitLine($00, ...), which also makes the first
+'      CMD0 read as a busy card's): the init succeeds, and the check waited at least that long
+'      and less than its ceiling.
+'   3. Held low for INIT_PAST_MS, past the ceiling: the init succeeds, and the check stopped at
+'      its ceiling, not at the end of the forged hold.
+'   4. A data byte for INIT_PAST_MS: the init succeeds, and the check waited for nothing.
+'   5. Nothing armed: the init succeeds and waits for nothing, as an init whose first CMD0 is
+'      not answered $00 does.
+' Each re-init ends the raw session first, so it runs in full. A card the write gate refuses
+' runs none of it: the first limb writes.
+'
+' @param bScratchOk - TRUE when the write gate chose a scratch sector
+' @local writeStatus - The armed write's status
+' @local initStatus - The latest initCardOnly()'s status
+' @local readStatus - The read-back's status
+' @local busyUs - The latest init's busy-check wait, in microseconds
+' @local bStored - The read-back holds the armed write's block
+
+    utils.startTest(@"The init's busy check waits while the line is held low, up to its ceiling, and never on data; a re-init straight after a write whose busy wait ran out succeeds and keeps the write")
+    ifnot bScratchOk
+        notRunWriter()
+        return
+    utils.setCheckCountPerTest(11)
+
+    ' 1. A re-init straight after a write whose busy wait ran out
+    sd.clearTestErrors()
+    utils.initGuard(@writeBuffer_guard)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_INIT_BUSY)
+    sd.setTestForceBusyTimeout(1)
+    writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
+    sd.setTestForceBusyTimeout(0)
+    sd.unmount()                                                                ' ends the raw session; writes nothing
+    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
+    busyUs := sd.getLastInitProbe() >> 8
+    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_INIT_BUSY)
+    utils.initGuard(@readBuffer_guard)
+    readStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
+    bStored := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_INIT_BUSY)
+    utils.noteValues4(@"  [init busy] after the write whose busy wait ran out (status %d): init %d, busy check waited %u us, read-back %d", writeStatus, initStatus, busyUs, readStatus)
+    utils.evaluateSubValue(writeStatus, @"armed: the write's busy wait runs out at once: E_CARD_BUSY", sd.E_CARD_BUSY)
+    utils.evaluateSubValue(initStatus, @"the re-init straight after it succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(bStored, @"and the write is stored (read back raw)", true)
+
+    ' 2. The line held low, released before the ceiling
+    sd.unmount()
+    sd.setTestInitLine($00, INIT_HELD_MS)
+    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
+    busyUs := sd.getLastInitProbe() >> 8
+    utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_HELD_MS, initStatus, busyUs)
+    utils.evaluateSubValue(initStatus, @"held low, then released: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(busyUs >= INIT_HELD_MS * 1000 AND busyUs < sd.INIT_BUSY_CEILING_MS * 1000, @"and the check waited out the hold, short of its ceiling", true)
+
+    ' 3. The line held low past the ceiling
+    sd.unmount()
+    sd.setTestInitLine($00, INIT_PAST_MS)
+    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
+    busyUs := sd.getLastInitProbe() >> 8
+    utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_PAST_MS, initStatus, busyUs)
+    utils.evaluateSubValue(initStatus, @"held low past the ceiling: the init goes on and succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(busyUs >= sd.INIT_BUSY_CEILING_MS * 1000 AND busyUs < INIT_PAST_MS * 1000, @"and the check stopped at its ceiling, not at the end of the hold", true)
+
+    ' 4. Data on the line, which is no held-low line
+    sd.unmount()
+    sd.setTestInitLine(INIT_STREAM_BYTE, INIT_PAST_MS)
+    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
+    busyUs := sd.getLastInitProbe() >> 8
+    utils.noteValues3(@"  [init busy] data byte %b on the line for %u ms: init %d", INIT_STREAM_BYTE, INIT_PAST_MS, initStatus)
+    utils.evaluateSubValue(initStatus, @"data on the line: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(busyUs, @"and the check waited for nothing (us)", 0)
+
+    ' 5. Nothing armed: no wait
+    sd.unmount()
+    sd.clearTestErrors()
+    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
+    busyUs := sd.getLastInitProbe() >> 8
+    utils.noteValues2(@"  [init busy] nothing armed: init %d, busy check waited %u us", initStatus, busyUs)
+    utils.evaluateSubValue(initStatus, @"nothing armed: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(busyUs, @"and waited for nothing (us)", 0)
+    sd.clearTestErrors()
+    utils.showSubTestResults()
 
 PRI forcedReadRetry(bDummyCrcCard) | retryBefore, retryAfter, readStatus, errCount, mismatchBefore, mismatchAfter, matchBefore, matchAfter
 ' The checks of the single forced read-CRC mismatch test: one forced read-CRC mismatch on a raw

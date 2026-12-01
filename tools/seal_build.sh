@@ -4,11 +4,13 @@
 # into one seal (tools/lib_seal.sh), so the bench compiles nothing.
 #
 # Usage (from tools/, or by absolute path):
-#   ./seal_build.sh --sheet FILE --card PSN [--card PSN]... [--out DIR] [--allow-dirty]
+#   ./seal_build.sh --sheet FILE [--card PSN]... [--out DIR] [--allow-dirty]
 #     --sheet FILE   the run sheet. Only the visit being sent is read: the sheet up to its first "# DONE" or
 #                    "# (WITHDRAWN" heading, as check_suite_audits.sh --sheet reads it
 #     --card PSN     a card the visit may format, as 8 hex digits (0000_0F14 is 00000F14); repeatable. The
-#                    formatter's bench build carries the card's serial number, so one is sealed per card
+#                    formatter's bench build carries the card's serial number, so one is sealed per card. Needed only
+#                    by a sheet line that builds a formatter: a seed_campaign.sh line always, a run_regression.sh line
+#                    that formats (it refuses itself without one); a catalog_pass.sh line takes its PSN from the line
 #     --out DIR      the seal (default tools/logs/seal/<HEAD, 7 hex>); a seal that exists is added to when its header
 #                    is this tree's (a build it holds is not built again, once its binary is found at the row's md5),
 #                    and refused otherwise
@@ -31,7 +33,10 @@
 # The commands:
 #   ./run_test.sh <source> <options>   the source, built with the options' build words (-D, --external,
 #                                      --stack-report), through run_test.sh --build-only. A step already written as
-#                                      ./run_test.sh --download-only names a sealed binary and is not built again
+#                                      ./run_test.sh --download-only names a sealed binary and is not built again. A
+#                                      step on the formatter (SD_format_card.spin2) is refused
+#                                      unless it carries -D FORMAT_EXPECT_CID and the eight -D FORMAT_PSN_<n>_<digit>
+#                                      symbols; whether they name the card seated is not checked here
 #   ./run_regression.sh <options>      run_regression.sh <options> --seal DIR --seal-card PSN...: every suite, identify,
 #                                      audit and formatter that invocation downloads (--log, --manifest and
 #                                      --manifest-md5 dropped; --help and --compile-only lines build nothing)
@@ -95,7 +100,6 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$SHEET" ]] || usage
 [[ -r "$SHEET" ]] || { echo "seal_build: cannot read the sheet $SHEET" >&2; exit 2; }
-[[ ${#CARDS[@]} -gt 0 ]] || { echo "seal_build: give --card for each card the visit may format" >&2; exit 2; }
 
 if [[ -z "$OUT" ]]; then
     OUT="$TOOLS/logs/seal/$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
@@ -154,7 +158,7 @@ UNSEALABLE=0
 UNCONSUMED=0
 SEALED_LINES=""     # one per runner line: "<the sheet's line>\t<the line the bench runs>", for the closing list
 CARD_WORDS=()
-for c in "${CARDS[@]}"; do
+for c in ${CARDS[@]+"${CARDS[@]}"}; do
     CARD_WORDS+=(--seal-card "$c")
 done
 
@@ -244,6 +248,20 @@ while IFS="$(printf '\t')" read -r kind line; do
                     *) _unconsumed "$kind" "$trimmed" "run_test.sh option '${args[$i]}' is not one a sealed step can carry"; continue 2 ;;
                 esac
             done
+            # The formatter (SD_format_card.spin2) is built for a card by its bench build: -D FORMAT_EXPECT_CID and the
+            # eight -D FORMAT_PSN_<position>_<digit> symbols. Without them the build formats whatever card is seated, so
+            # the step is not sealed. Other programs that hold isp_format_utility carry their own card gates.
+            if [[ "$(basename "$src")" == SD_format_card.spin2 ]]; then
+                fmt_missing=""
+                _has FORMAT_EXPECT_CID ${build[@]+"${build[@]}"} || fmt_missing=" FORMAT_EXPECT_CID"
+                for i in 0 1 2 3 4 5 6 7; do
+                    printf '%s\n' ${build[@]+"${build[@]}"} | LC_ALL=C grep -qE "^FORMAT_PSN_${i}_[0-9A-Fa-f]$" || fmt_missing="$fmt_missing FORMAT_PSN_${i}_<digit>"
+                done
+                if [[ -n "$fmt_missing" ]]; then
+                    _unconsumed "$kind" "$trimmed" "the program formats the card, and the step carries no card identity (-D$fmt_missing): its build would format whatever card is seated"
+                    continue
+                fi
+            fi
             if seal_add "$OUT" "$ROOT" "$TOOLS/run_test.sh" "$src" - ${build[@]+"${build[@]}"}; then
                 rel="$(seal_src_rel "$ROOT" "$src")"
                 seal_find_words "$MANIFEST" "$rel" "${build[*]:-}"
@@ -261,7 +279,7 @@ while IFS="$(printf '\t')" read -r kind line; do
             _keep ${args[@]+"${args[@]}"}
             rr=()
             while IFS= read -r w; do [[ -n "$w" ]] && rr+=("$w"); done < <(_drop --log ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"})
-            ( cd "$TOOLS" && ./run_regression.sh ${rr[@]+"${rr[@]}"} --seal "$OUT" "${CARD_WORDS[@]}" ) </dev/null 2>&1 \
+            ( cd "$TOOLS" && ./run_regression.sh ${rr[@]+"${rr[@]}"} --seal "$OUT" ${CARD_WORDS[@]+"${CARD_WORDS[@]}"} ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|Error|--seal:' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
                 SEALED_LINES="${SEALED_LINES}${trimmed}"$'\t'"./run_regression.sh ${ARGS_KEPT[*]:-} --manifest $MANIFEST_REL --manifest-md5 @MANIFEST_MD5@"$'\n'
@@ -290,6 +308,11 @@ while IFS="$(printf '\t')" read -r kind line; do
         seed_campaign.sh)
             if _has --summary ${args[@]+"${args[@]}"} || _has --selftest ${args[@]+"${args[@]}"} || _has --dry-run ${args[@]+"${args[@]}"}; then
                 echo "  runs nothing on the bench"
+                continue
+            fi
+            if [[ ${#CARDS[@]} -eq 0 ]]; then
+                echo "  NOT SEALED: a campaign reformats the card between its pairs, so its formatter is sealed per card: give --card for each card it may run on"
+                FAILED=$((FAILED + 1))
                 continue
             fi
             _keep ${args[@]+"${args[@]}"}

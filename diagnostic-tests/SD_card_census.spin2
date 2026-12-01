@@ -107,9 +107,13 @@
 ''                                     unknown, and catalog_generate.py refuses that transcript. An SCR the
 ''                                     census could not read makes its verdict BROKEN, so neither tool
 ''                                     tabulates the card)
-''   CATALOG-ROW: instr=census op=probe miso_held=<n> cmd0_resp=<n> flush_extra=<n> crc_std=<r>/<m> crc_hs=<r>/<m> crc_post=<r>/<m> card=<n>
+''   CATALOG-ROW: instr=census op=probe miso_held=<n> cmd0_resp=<n> busy_us=<n> crc_std=<r>/<m> crc_hs=<r>/<m> crc_post=<r>/<m> card=<n>
+''                                     busy_us is getLastInitProbe() >> 8: the microseconds the
+''                                     init's busy check waited for a held-low line, which it looks
+''                                     for only after a CMD0 not answered idle (0 on a card that
+''                                     answers its first CMD0)
 ''   CATALOG-ROW: instr=census op=raw_read range=<A|B|C> bytes=<512|32768> us=<n> ok=<0|1> card=<n>
-''   CENSUS-NOINIT: status=<code> miso_held=<n> cmd0_resp=<n> flush_extra=<n>
+''   CENSUS-NOINIT: status=<code> miso_held=<n> cmd0_resp=<n> busy_us=<n>
 ''                                     a card that would not initialize, with what the init observed
 ''   CENSUS-NOINIT: status=<code> probe=stale
 ''                                     the init failed before it touched the card, so the probe fields
@@ -315,7 +319,7 @@ CON
     '
     ' *** AND THE LENGTH IS CHECKED, NOT TRUSTED. *** A row near the cap silently loses its
     ' last field mid-number. The truncation moves THE WRONG WAY: a row grows on a card that
-    ' never releases MISO (flush_extra reaches 65_536) and where warnings/caps are non-zero --
+    ' holds the line low at init (busy_us reaches six digits) and where warnings/caps are non-zero --
     ' exactly the cards worth cataloguing.
     ' *** THE CARDS THAT WOULD TRUNCATE MOST ARE THE ONES THE CENSUS EXISTS TO FIND *** --
     ' and a half-written number renders as a WRONG value, not an absent one.
@@ -474,7 +478,7 @@ PUB go() | status, nCards, tries, noInitSaid
         ' So after NOINIT_TRIES consecutive failures we emit the probe row ONCE and say what
         ' it does and does not mean, then keep polling. If a card comes up later it is
         ' censused normally. An empty socket costs one clearly-labelled row; a dead card
-        ' gets its miso_held / cmd0_resp / flush_extra captured.
+        ' gets its miso_held / cmd0_resp / busy_us captured.
         tries := 0
         noInitSaid := FALSE
         repeat until cardPresent()
@@ -911,7 +915,7 @@ PRI emitProbeOnly(status) | probe, nLen
     case status
         sd.E_NO_CARD, sd.E_CARD_WEDGED, sd.E_BAD_RESPONSE, sd.E_TIMEOUT:
             probe := sd.getLastInitProbe()
-            nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+            nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d busy_us=%d", ...
                 status, probe & 1, (probe >> 1) & 1, probe >> 8)
         other:
             nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d probe=stale", status)
@@ -1062,9 +1066,9 @@ PRI emitHuman(p_pnm, cidRead, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsAsked, 
 ' whose SCR was read and says SD_SPEC 0: the driver sends it no CMD6, so it never said no.
 
     if cidRead
-        debug("C1: ", zstr_(p_pnm), " ", udec_(sizeMB), "MB SN:", uhex_long_(psn), "  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
+        debug("C1: ", zstr_(p_pnm), " ", udec_(sizeMB), "MB SN:", uhex_long_(psn), "  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " busy_us=", udec_(probe >> 8))
     else
-        debug("C1: CID UNREAD ", udec_(sizeMB), "MB  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
+        debug("C1: CID UNREAD ", udec_(sizeMB), "MB  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " busy_us=", udec_(probe >> 8))
     debug("C2: write-protect perm=", sdec_(permWP), " tmp=", sdec_(tmpWP), "   warnings=", uhex_byte_(sd.cardWarnings()), " caps=", uhex_byte_(sd.cardCapabilities()))
     if hsOk
         debug("C3: HIGH SPEED NEGOTIATED -- ", udec_(spiStd / 1_000), " kHz -> ", udec_(spiHs / 1_000), " kHz, active=", udec_(hsActive))
@@ -1134,15 +1138,15 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, cidRead, spiStd, spi
     ' *** TWO ROWS, NOT ONE -- and the split is the fix, not the bigger buffer. ***
     ' A single row carrying all of this sits near the cap with its NARROWEST values, and
     ' growing the buffer alone would only move the cliff to the next field somebody adds.
-    ' Split, each line is roughly half the cap even at worst-case widths (flush_extra
-    ' 65_536, warnings/caps $FF, hs_hz 43_750_000).
+    ' Split, each line is roughly half the cap even at worst-case widths (busy_us
+    ' 500_000 and over, warnings/caps $FF, hs_hz 43_750_000).
     nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_asked=%d hs_err=%d hs_active=%d hs_traced=%d", ...
         hsFlag, hsAsked, hsErr, hsActive, traced)
     fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
         spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
     cardRow()
 
-    nLen := fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=probe miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+    nLen := fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=probe miso_held=%d cmd0_resp=%d busy_us=%d", ...
         probe & 1, (probe >> 1) & 1, probe >> 8)
     fmt.sFormatStr6(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...
         crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)

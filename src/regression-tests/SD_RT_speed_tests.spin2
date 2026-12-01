@@ -129,6 +129,11 @@ CON
      SPEED_INIT          = 400_000          ' the card-initialization clock
      SPEED_HIGH_TARGET   = 50_000_000       ' attemptHighSpeed(): the clock is the highest achievable at or below this
 
+     ' The read delays one attemptHighSpeed() tries. With setTestForceHighSpeedMismatch() armed,
+     ' every delay's first verify read fails, so its neighbours are not read: the attempt makes
+     ' exactly this many verify reads, and arming the hook for this many fails every one.
+     HS_VERIFY_READS_MAX = 3
+
      ' setSPISpeed()'s rule: the half-period is never below this many system clocks
      HALF_PERIOD_MIN     = 4
 
@@ -976,7 +981,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     negotiationNeverNotAsked(computedSpeed)
 #else
     utils.skipTestForBuild(@"attemptHighSpeed() returns the read's code, not a decline, when the baseline read fails, and sends no switch", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the baseline read")
-    utils.skipTestForBuild(@"attemptHighSpeed() returns the read's code, not a decline, when the 50 MHz verify read fails, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read")
+    utils.skipTestForBuild(@"attemptHighSpeed() goes on to its next read delay when a 50 MHz verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read")
     utils.skipTestForBuild(@"readSwitchStatusRaw() returns E_BAD_RESPONSE when the card refuses CMD6 with an error R1", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD6")
     utils.skipTestForBuild(@"HS_NEVER makes attemptHighSpeed() decline without asking the card", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
 #endif
@@ -1268,8 +1273,10 @@ PRI attemptCannotAsk(computedSpeed) | spiFreq, hsResult, errCode, writeStatus, r
     utils.showSubTestResults()
 
 PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
-' One test, on a card the card table records as switching to high speed: when the 50 MHz verify
-' read comes back with a wrong long (setTestForceHighSpeedMismatch()), attemptHighSpeed() returns
+' One test, on a card the card table records as switching to high speed: when every 50 MHz verify
+' read fails (setTestForceHighSpeedMismatch(), armed for the three read delays: a read that passes
+' its CRC comes back with a wrong long), the verify fails at every read delay, all three are tried
+' (the hook fires exactly three times), and attemptHighSpeed() returns
 ' FALSE with E_IO_ERROR in ERROR() -- a corrupting link is not a card that said no -- leaves
 ' high speed inactive, the clock back at the card's own default-mode rate (setOptimalSpeed():
 ' the CSD's TRAN_SPEED ceiling, capped at the standard 25 MHz) and the card in default speed
@@ -1282,7 +1289,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
 ' @param cardIdx - The card's index in the table
 ' @local hsResult - attemptHighSpeed()'s answer
 ' @local errCode - ERROR() right after the armed attempt
-' @local hookCount - Verify reads the hook corrupted
+' @local hookCount - Verify reads the hook failed: one per read delay tried
 ' @local bActive - isHighSpeedActive() after the armed attempt
 ' @local hz - The clock after the armed attempt
 ' @local tranSpeed - The CSD's TRAN_SPEED after it
@@ -1300,7 +1307,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     utils.setCheckCountPerTest(bScratchOk ? 11 : 9)
     sd.setSPISpeed(computedSpeed)
     sd.clearTestErrors()
-    sd.setTestForceHighSpeedMismatch(1)
+    sd.setTestForceHighSpeedMismatch(HS_VERIFY_READS_MAX)
     hsResult := sd.attemptHighSpeed()
     errCode := sd.ERROR()
     hookCount := sd.getTestErrorCount()
@@ -1309,7 +1316,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     hz := sd.getSPIFrequency()
     tranSpeed := readTranSpeed()
     debug[utils.CH_DETAIL]("   attemptHighSpeed() with a wrong verify read: ", sdec_(hsResult), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s), clock ", udec_(hz), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed))
-    utils.evaluateSubValue(hookCount, @"the verify read was corrupted (precondition)", 1)
+    utils.evaluateSubValue(hookCount, @"all three read delays were tried: one failed verify read each (hook fired)", HS_VERIFY_READS_MAX)
     utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
     utils.evaluateSubValue(errCode, @"ERROR(): the link did not carry the bytes", sd.E_IO_ERROR)
     utils.evaluateSubBool(bActive, @"high speed active", false)
@@ -1394,10 +1401,14 @@ PRI attemptBaselineReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, e
     utils.showSubTestResults()
 
 PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, readCalls, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
-' One test, on a card the card table records as switching to high speed: when the 50 MHz verify
-' read fails (setTestFailReadAfter(2): the baseline is the attempt's first card read, the verify
-' read its second), attemptHighSpeed() returns FALSE with the read's code, E_CRC_ERROR, in
-' ERROR() -- not the SUCCESS of a decline -- leaves high speed inactive, the clock back at the
+' One test, on a card the card table records as switching to high speed: a 50 MHz verify read
+' that fails its CRC (setTestFailReadAfter(2): the baseline is the attempt's first card read, the
+' first verify read its second) is a read delay that does not carry the bytes, not the end of the
+' attempt, so the attempt goes on to its next delay (the card reads more than twice). With every
+' later verify read that passes its CRC made to differ (setTestForceHighSpeedMismatch(), armed for
+' the most verify reads an attempt makes), no delay verifies, and attemptHighSpeed() returns FALSE
+' with E_IO_ERROR in ERROR() -- not the SUCCESS of a decline, and not the first read's
+' E_CRC_ERROR -- leaves high speed inactive, the clock back at the
 ' card's default-mode rate (setOptimalSpeed(): the CSD's TRAN_SPEED ceiling, capped at the
 ' standard 25 MHz) and the card in default speed mode (TRAN_SPEED $32), and the link then
 ' carries a raw round trip (only when the scratch sector was chosen). A second attempt, unarmed,
@@ -1418,7 +1429,7 @@ PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, err
 ' @local readStatus - The round trip's raw read status
 ' @local bMatch - The round trip read back what it wrote
 
-    utils.startTest(@"attemptHighSpeed() returns the read's code, not a decline, when the 50 MHz verify read fails, and puts the card back in default speed mode")
+    utils.startTest(@"attemptHighSpeed() goes on to its next read delay when a 50 MHz verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode")
     if cards.isNo(expHighSpeed)
         utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches the verify read")
         return
@@ -1430,6 +1441,7 @@ PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, err
     sd.clearTestErrors()
     sd.setTestInvalidateCaches()
     sd.setTestFailReadAfter(2)
+    sd.setTestForceHighSpeedMismatch(HS_VERIFY_READS_MAX)
     hsResult := sd.attemptHighSpeed()
     errCode := sd.ERROR()
     hookCount := sd.getTestErrorCount()
@@ -1439,10 +1451,10 @@ PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, err
     hz := sd.getSPIFrequency()
     tranSpeed := readTranSpeed()
     debug[utils.CH_DETAIL]("   attemptHighSpeed() with the verify read failed: ", sdec_(hsResult), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s) in ", udec_(readCalls), " card read(s), clock ", udec_(hz), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed))
-    utils.evaluateSubValue(hookCount, @"the verify read was failed once (precondition)", 1)
-    utils.evaluateSubValue(readCalls, @"the failed read was the attempt's second card read (precondition)", 2)
+    utils.evaluateSubBool(hookCount >= 1, @"the first verify read was failed (precondition)", true)
+    utils.evaluateSubBool(readCalls > 2, @"the attempt read the card again after the failed verify read: it went on to its next read delay", true)
     utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
-    utils.evaluateSubValue(errCode, @"ERROR(): the read's code", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(errCode, @"ERROR(): no read delay verified", sd.E_IO_ERROR)
     utils.evaluateSubBool(bActive, @"high speed active", false)
     utils.evaluateSubValue(hz, @"clock back at the card's default-mode rate: its TRAN_SPEED ceiling, capped at the standard speed (Hz)", achievableHz(sd.getCardMaxSpeed() <# SPEED_STANDARD))
     utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card is back in default speed mode", TRAN_SPEED_DEFAULT)

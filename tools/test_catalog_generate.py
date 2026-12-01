@@ -442,12 +442,18 @@ def hs_trace(kind):
     switched = switching + ["  [applyHighSpeed] Successfully switched to high-speed mode",
                             "  [do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)..."]
     if kind == "verify_failed":
-        return switched + ["  [do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to the default-mode rate"]
+        return switched + ["  [do_attempt_high_speed] VERIFICATION FAILED (-4) - falling back to the default-mode rate"]
     if kind == "mismatch":
+        return switched + ["  [do_attempt_high_speed] VERIFICATION FAILED (1) - falling back to the default-mode rate"]
+    if kind == "verify_unusable":
+        return supported + ["  [do_attempt_high_speed] Verify sector holds one byte value -- it cannot show a misaligned read"]
+    if kind == "legacy_verify_failed":
+        return switched + ["  [do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to the default-mode rate"]
+    if kind == "legacy_mismatch":
         return switched + ["  [do_attempt_high_speed] VERIFICATION FAILED - 3 long mismatches",
                            "  [do_attempt_high_speed] Falling back to the default-mode rate"]
     if kind == "verified":
-        return switched + ["  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE"]
+        return switched + ["  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE, read delay 4"]
     raise ValueError(kind)
 
 
@@ -496,7 +502,7 @@ def dict_with(status, changes):
 
 def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", flush=0, instrument="instrument ok", clock=320000000,
                 trace="auto", traced=1, psn="$00000F14", cmd6="auto", asked=1, distinct="auto", csd_parsed=1, vbr="ok",
-                omit=(), end=True, extra=(), stop=(0, 0, 0), cmd6sw="auto", arms=True):
+                omit=(), end=True, extra=(), stop=(0, 0, 0), cmd6sw="auto", arms=True, busy_field="busy_us"):
     """A census transcript of the shape SD_card_census.spin2 prints (extra: lines added before the verdict). trace names the driver's high-speed trace (hs_trace kinds;
     "auto" is verified for a card that switched and declined for one that did not; None prints no trace lines, as a build
     without SD_DBG_HSPEED). cmd6 is the card's own CMD6 status the instrument printed as REG-CMD6-LO / REG-CMD6-HI:
@@ -555,7 +561,7 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
         "CATALOG-CARD: tool=card_census drv=1.8.0 mid=$12 pnm=ASTC prv=2.0 psn=%s mdt=2023/6 sysclk=%d spi_hz=25000000" % (psn, clock),
         instrument_parts(CENSUS_SOURCE, ("CATALOG-ROW: instr=census op=capability", " hs_hz="),
                          hs_ok, asked, hs_err, active, traced, 43750000, 0, 0, warnings, caps),
-        "CATALOG-ROW: instr=census op=probe miso_held=0 cmd0_resp=1 flush_extra=%d crc_std=0/0 crc_hs=%s crc_post=0/0" % (flush, crc_hs),
+        "CATALOG-ROW: instr=census op=probe miso_held=0 cmd0_resp=1 %s=%d crc_std=0/0 crc_hs=%s crc_post=0/0" % (busy_field, flush, crc_hs),
         "C4: read us  A(512/32K)=900/13_900  B=480/13_800  C=640/11_500"] + list(extra) + [
         instrument_line(CENSUS_SOURCE, "STOP:", *stop),
         instrument]
@@ -788,6 +794,23 @@ class Parsing(unittest.TestCase):
     def failed(self, name, trace, crc_hs="0/0", err=-7, traced=1):
         return CG.parse_log(self.write(name, census_text(hs_ok=0, hs_err=err, active=0, crc_hs=crc_hs, trace=trace,
                                                          traced=traced)))
+
+    def test_the_verify_failure_line_is_read_by_its_status_and_old_logs_still_read(self):
+        # the driver's one failure line names its status: 1 is a mismatch, any other status a failed read
+        self.assertTrue(self.failed("vf.log", "verify_failed")["hs_evidence"].get("verify_failed"))
+        self.assertFalse(self.failed("vf2.log", "verify_failed")["hs_evidence"].get("mismatch"))
+        self.assertTrue(self.failed("mm.log", "mismatch")["hs_evidence"].get("mismatch"))
+        self.assertFalse(self.failed("mm2.log", "mismatch")["hs_evidence"].get("verify_failed"))
+        self.assertEqual(CG.hs_vocab(self.failed("vf3.log", "verify_failed")), "stage4")
+        # a verify sector of one byte value stops the attempt before the switch: stage 2, and no verdict on the card
+        u = self.failed("u.log", "verify_unusable")
+        self.assertTrue(u["hs_evidence"].get("verify_unusable"))
+        self.assertEqual(CG.hs_vocab(u), "stage2")
+        self.assertEqual(CG.classify_hs(u, None, None)[0], "unclassified")
+        # archived census logs carry the earlier driver's phrases, and are read as before
+        self.assertTrue(self.failed("lv.log", "legacy_verify_failed")["hs_evidence"].get("verify_failed"))
+        self.assertTrue(self.failed("lm.log", "legacy_mismatch")["hs_evidence"].get("mismatch"))
+        self.assertEqual(CG.hs_vocab(self.failed("lm2.log", "legacy_mismatch")), "stage4")
 
     def test_a_failed_negotiation_is_classed_from_the_traced_stage_and_never_from_the_august_label(self):
         # The card switched and our verify read failed: the D1 fingerprint (crc_hs 2/3) is pending D1, whatever August said.
@@ -2420,7 +2443,7 @@ class Generate(unittest.TestCase):
         august = CG.parse_card_state(os.path.join(self.cards, "CARD-STATE.md"))
         cells = august["rows"]["300ED3B0"]["cells"]
         line = [l for l in self.generated("CARD-STATE-NOTES.generated.md").splitlines() if l.startswith("| `$300ED3B0`")][0]
-        self.assertIn("%s: HS %s, err %s, flush %s, WP %s, warn/caps %s, CRC std %s, CRC hs %s." % (
+        self.assertIn("%s: HS %s, err %s, flush clocks (August's measure) %s, WP %s, warn/caps %s, CRC std %s, CRC hs %s." % (
             cells[0], cells[4], cells[5], cells[6], cells[7], cells[8], cells[9], cells[10]), line)
         self.assertTrue(line.startswith("| `$300ED3B0` | %s | %s |" % (cells[1], cells[3])), line)
 
@@ -2874,6 +2897,30 @@ class Generate(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(self.generated("CARD-STATE.generated.md"), before)
         self.assertEqual([n for n in os.listdir(self.catalog) if n.startswith("_generated.")], [])
+
+    def busy_cell_of(self, **census_args):
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text(**census_args))})
+        self.assertEqual(self.run_gen(), 0)
+        row = [l for l in self.generated("CARD-STATE.generated.md").splitlines() if l.startswith("| Gigastone \"Camera Plus\" 64GB SDXC")][0]
+        return [c.strip() for c in row.strip("|").split("|")][6]
+
+    def test_the_busy_figure_is_microseconds_and_an_archived_flush_is_labelled_as_the_old_measure(self):
+        self.assertEqual(self.busy_cell_of(flush=1234), "1234")
+        self.assertEqual(self.busy_cell_of(flush=0), "0")
+        self.assertEqual(self.busy_cell_of(flush=500000), "**500000+**")
+        self.assertEqual(self.busy_cell_of(flush=65536, busy_field="flush_extra"), "**65536+** flush clks (old)")
+        self.assertEqual(self.busy_cell_of(flush=7, busy_field="flush_extra"), "7 flush clks (old)")
+
+    def test_the_c1_flush_field_is_named_by_the_probe_row_that_says_which_measure_it_is(self):
+        c1 = "C1: ASTC 61056MB SN:$00000F14  probe miso=0 resp=1 flush=%d"
+        for field, key, other in (("busy_us", "busy_us", "flush_clocks"), ("flush_extra", "flush_clocks", "busy_us")):
+            path = os.path.join(self.tmp, "c1_%s.log" % field)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(census_text(flush=42, busy_field=field, extra=(c1 % 42,)))
+            parsed = CG.parse_log(path)
+            self.assertEqual(parsed["c1"].get(key), 42, parsed.get("c1"))
+            self.assertNotIn(other, parsed["c1"])
+            self.assertNotIn("flush_field", parsed["c1"])
 
     def test_absent_fields_print_a_question_mark_and_a_bad_cid_crc_is_marked(self):
         census = census_text(omit=("CATALOG-ROW: instr=census op=probe",)).replace("warnings=0 caps=8", "caps=8")

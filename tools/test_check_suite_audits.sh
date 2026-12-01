@@ -67,6 +67,11 @@ new_proj() {
     mkdir -p "$p/tools" "$p/$SD/apparatus" "$p/DOCs"
     cp "$REAL_ROOT/tools/check_suite_audits.sh" "$p/tools/check_suite_audits.sh"
     chmod +x "$p/tools/check_suite_audits.sh"
+    # --sheet sources the scope and cap-record libs, which read the scope conf and cksum the gate's checker and its lib
+    cp "$REAL_ROOT/tools/lib_scope.sh" "$REAL_ROOT/tools/lib_cap_record.sh" \
+       "$REAL_ROOT/tools/check_debug_cap.sh" "$REAL_ROOT/tools/lib_timeout.sh" "$p/tools/"
+    mkdir -p "$p/.claude"
+    echo "SOURCE_SHA_SCOPE=src/ diagnostic-tests/" > "$p/.claude/baton-flip.conf"
     : > "$p/tools/suite_audit_ledger.tsv"
     ( cd "$p" && git init -q . )
 }
@@ -101,9 +106,31 @@ seal_manifest() {
         printf '%s\t%s\t1\t-\t%s\t-\n' "$f" "$SEAL_PIN" "$s" >> "$m"
     done
 }
+# cap_fixture <dir> <sheet>: the recorded DEBUG-data gate pass a --sheet run needs, written with the lib's own cap_key at
+# the scratch repository's scope commit, as the gate computes it: ALL-SUITES, and one record per suite file the sheet
+# names. CAP_MODE=none writes none; CAP_MODE=stale writes them keyed at another scope commit.
+cap_fixture() {
+    local d="$1" sheet="$2" sha s
+    rm -rf "$d/tools/logs/pre_flip_debug_cap"
+    # a pass is only recorded at a clean scope: whatever the case left in the scope is committed first
+    ( cd "$d" && git add -A src; [ ! -d diagnostic-tests ] || git add -A diagnostic-tests; git diff --cached --quiet || git commit -q -m "scope for the cap record" )
+    [ "${CAP_MODE:-}" = none ] && return 0
+    sha=$( . "$d/tools/lib_cap_record.sh"; CAP_ROOT="$d"; cap_scope_sha src/ diagnostic-tests/ )
+    [ "${CAP_MODE:-}" = stale ] && sha=0000000000000000000000000000000000000000
+    (
+        . "$d/tools/lib_cap_record.sh"
+        CAP_ROOT="$d"
+        cap_key "$d/tools" "$sha"
+        cap_record_write "$d/tools" ALL-SUITES
+        for s in $(grep -o 'SD_RT_[a-z0-9_]*_tests\.spin2' "$sheet" | sort -u); do cap_record_write "$d/tools" "$s"; done
+    )
+}
 # run_gate <dir> [args...]: prints the output, sets RC
 run_gate() {
     local d="$1"; shift
+    if [ "${1:-}" = --sheet ] && [ -f "${2:-}" ]; then
+        cap_fixture "$d" "$2"
+    fi
     # A --sheet case written to test what the gate judges (suites, surveys, --only lists) is run with its bench runner
     # lines sealed, as every sendable sheet's are: seal_sheet rewrites the file in place. The sealed rule's own cases
     # set SEAL_AS_WRITTEN=1 and run the sheet as written.
@@ -280,6 +307,61 @@ expect_line  "sheet: a sheet naming a suite is judged on the framework too" "$OU
 
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
+
+# the DEBUG-data gate record: a sheet is refused with none, and with one keyed at another scope commit
+CAP_MODE=none run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_eq    "cap record: a sheet with no recorded gate pass is refused" "$RC" "1"
+expect_has   "cap record: and says no pass is recorded" "$OUT" "no recorded DEBUG-data gate pass"
+CAP_MODE=stale run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_eq    "cap record: a pass keyed at another scope commit is refused" "$RC" "1"
+expect_has   "cap record: and says no pass is recorded" "$OUT" "no recorded DEBUG-data gate pass"
+run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_eq    "cap record: a pass keyed as the gate keys it is accepted" "$RC" "0"
+
+# the retrospective rule: a sheet of crossing N needs the heading of crossing N-1 in the process-velocity audit
+RETRO="$P1/DOCs/Analysis/PROCESS-VELOCITY-AUDIT-2026-11-12.md"
+mkdir -p "$P1/DOCs/Analysis"
+{ printf '# CROSSING 300 -- A TEST CROSSING\n'; cat "$W/sheet_clean.md"; } > "$W/sheet_cross.md"
+printf '# Audit\n\n## Retrospective %s crossing 298\n' "—" > "$RETRO"
+run_gate "$P1" --sheet "$W/sheet_cross.md"
+expect_eq    "retrospective: a sheet whose previous crossing has none is refused" "$RC" "1"
+expect_has   "retrospective: and names the crossing" "$OUT" "crossing 299 has no retrospective"
+rm -f "$RETRO"
+run_gate "$P1" --sheet "$W/sheet_cross.md"
+expect_eq    "retrospective: an audit file that is absent refuses it too" "$RC" "1"
+expect_has   "retrospective: and names the crossing" "$OUT" "crossing 299 has no retrospective"
+printf '# Audit\n\n## Retrospective %s crossing 299\n' "—" > "$RETRO"
+run_gate "$P1" --sheet "$W/sheet_cross.md"
+expect_eq    "retrospective: a sheet whose previous crossing has one passes" "$RC" "0"
+# the heading's dash is a hyphen, an en dash or an em dash, and text may follow the number; the number is exact
+for dash in "-" "–"; do
+    printf '# Audit\n\n## Retrospective %s crossing 299\n' "$dash" > "$RETRO"
+    run_gate "$P1" --sheet "$W/sheet_cross.md"
+    expect_eq "retrospective: the dash [$dash] is accepted" "$RC" "0"
+done
+printf '# Audit\n\n## Retrospective %s crossing 299 (the cards)\n' "—" > "$RETRO"
+run_gate "$P1" --sheet "$W/sheet_cross.md"
+expect_eq    "retrospective: text after the number is accepted" "$RC" "0"
+printf '# Audit\n\n## Retrospective %s crossing 2990\n## Retrospective %s crossing 29\n' "—" "—" > "$RETRO"
+run_gate "$P1" --sheet "$W/sheet_cross.md"
+expect_eq    "retrospective: a longer or shorter number is not the crossing" "$RC" "1"
+rm -f "$RETRO"
+# a heading that names a crossing in another form is refused; no heading at all is not judged by this rule
+for head in "# Crossing 300 -- lower case" "## CROSSING 300" "# CROSSING THREE HUNDRED" "# Round 16, crossing 300"; do
+    { printf '%s\n' "$head"; cat "$W/sheet_clean.md"; } > "$W/sheet_badhead.md"
+    run_gate "$P1" --sheet "$W/sheet_badhead.md"
+    expect_eq  "retrospective: the heading [$head] is refused" "$RC" "1"
+    expect_has "retrospective: and says it cannot be read" "$OUT" "not the form '# CROSSING <number> ...'"
+done
+run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_eq    "retrospective: a sheet with no crossing heading is not judged by the rule" "$RC" "0"
+# only the visit being sent is read: a crossing heading below the first DONE block is not
+{ cat "$W/sheet_clean.md"; printf '# DONE -- an earlier visit\n# CROSSING 300 -- old\n'; } > "$W/sheet_cross_done.md"
+run_gate "$P1" --sheet "$W/sheet_cross_done.md"
+expect_eq    "retrospective: a crossing heading below the first DONE block is not read" "$RC" "0"
+{ cat "$W/sheet_clean.md"; printf '# (WITHDRAWN -- a plan\n# Crossing notes\n'; } > "$W/sheet_cross_wd.md"
+run_gate "$P1" --sheet "$W/sheet_cross_wd.md"
+expect_eq    "retrospective: nor one below a WITHDRAWN block" "$RC" "0"
 
 # the sealed rule: every bench runner line runs from a seal whose md5 is the sheet's own preflight row. Each refusal is
 # paired with the accepted sheet that differs from it by the one fault.

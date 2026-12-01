@@ -1341,14 +1341,17 @@ _run_audit() {   # _run_audit <label>
     clean=$(_clean_log "$AUDIT_LOG")
     # The v1.6.0 audit runs the shared four-pass engine, which emits
     # "FSCK COMPLETE"; the pre-consolidation shallow audit emitted
-    # "AUDIT COMPLETE". Accept either so archived logs still parse.
+    # "AUDIT COMPLETE". Either completion line is accepted as a finished audit, but only the
+    # deep engine's summary carries the errors, repairs and warnings fields judged below: a
+    # shallow audit's log is read as UNPARSEABLE, never as a clean card.
     if ! echo "$clean" | grep -qaE "AUDIT COMPLETE|FSCK COMPLETE"; then
         printf "${RED}INCOMPLETE${NC} [%3ds]\n" "$elapsed"
         AUDIT_OUTCOME="incomplete"
         return 1
     fi
 
-    # Two output vintages. Deep engine (v1.6.0):
+    # Two output vintages are read (the shallow one reaches the UNPARSEABLE check below, since
+    # it has no errors, repairs or warnings fields). Deep engine (v1.6.0):
     #   Errors: 0  Repairs: 0
     #   Structural checks: 23 pass, 0 fail
     # Shallow audit (pre-v1.6.0):
@@ -1384,9 +1387,13 @@ _run_audit() {   # _run_audit <label>
         AUDIT_OUTCOME="unparseable"
         return 1
     fi
-    [[ "$AUDIT_ERRORS" =~ ^[0-9]+$ ]] || AUDIT_ERRORS=0
-    [[ "$AUDIT_REPAIRS" =~ ^[0-9]+$ ]] || AUDIT_REPAIRS=0
-    [[ "$AUDIT_WARNINGS" =~ ^[0-9]+$ ]] || AUDIT_WARNINGS=0
+    # The three pass fields are judged the same way: a field missing from the summary is not a zero.
+    if ! [[ "$AUDIT_ERRORS" =~ ^[0-9]+$ && "$AUDIT_REPAIRS" =~ ^[0-9]+$ && "$AUDIT_WARNINGS" =~ ^[0-9]+$ ]]; then
+        printf "${RED}UNPARSEABLE${NC} [%3ds]\n" "$elapsed"
+        AUDIT_ERRORS=0; AUDIT_REPAIRS=0; AUDIT_WARNINGS=0
+        AUDIT_OUTCOME="unparseable"
+        return 1
+    fi
 
     # The "structural checks" count is the audit's boot-sector header checks only. The FAT,
     # chain, directory and FSInfo passes report through the errors, repairs and warnings.
@@ -1943,15 +1950,17 @@ SUITES+=(
 # --include-format. Format: 420 s. 76 s was measured on the 64 GB card for the suite's three
 # whole-card formats (about 25 s each); the suite now makes three more, so six at that rate are
 # 152 s, before the wider poison pass, which is not measured. 420 s is 2.8 times the 152 s.
-# fsck: 900 s. The last survey run measured 119 s on the 8 GB with 32 tests; the suite now has
-# 48, about 274 s expected and a worst case of about 778 s with every full audit or fsck pass at
-# its 20 s limit (the arithmetic is in SD_RT_fsck_tests.spin2 beside AUDIT_LIMIT_MS); 900 is
+# fsck: 1000 s. The last survey run measured 119 s on the 8 GB with 32 tests. Before the output-drop
+# test the suite had 48 tests, about 274 s expected and a worst case of about 778 s with every full
+# audit or fsck pass at its 20 s limit (the arithmetic is in SD_RT_fsck_tests.spin2 beside
+# AUDIT_LIMIT_MS). The suite now adds one more full pass (20 s at its limit) and the output-drop
+# test's waits (DROP_TEST_LIMIT_MS, 60 s), so the worst case is about 778 + 20 + 60 = 858 s; 1000 is
 # that worst case with 16% margin. The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_format_tests.spin2:420")
-    SUITES+=("SD_RT_fsck_tests.spin2:900")
+    SUITES+=("SD_RT_fsck_tests.spin2:1000")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}

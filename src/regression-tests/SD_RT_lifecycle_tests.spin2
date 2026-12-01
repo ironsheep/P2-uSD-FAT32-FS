@@ -1172,7 +1172,7 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 '
 ' @returns bOk - The card is initialized raw with a worker running, for the tests that follow
 ' @local status - The most recent driver return
-' @local cmd12R1 - The R1 CMD12 drew in the last init, -1 if the init never reached it
+' @local cmd12R1 - The R1 CMD12 drew in the last init, in bits [7..0] (the driver's off-grid flag and bytes above them), -1 if the init never reached it
 ' @local cmd0Tries - CMD0 attempts of the last init
 ' @local cmd0R1s - Each attempt's R1, attempt 1 lowest
 ' @local cmd0Last - The final CMD0 attempt's R1
@@ -1186,8 +1186,11 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
     utils.evaluateSubValue(status, @"initCardOnly() initializes the card again", sd.SUCCESS)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
     debug[utils.CH_DETAIL]("   after unmount() only: CMD12 R1 ", sdec_(cmd12R1), ", CMD0 tries ", udec_(cmd0Tries), ", CMD0 last R1 ", sdec_(cmd0Last))
-    utils.evaluateSubBool(cmd12R1 >= 0 AND cmd12R1 <> $FF, @"CMD12 drew an R1 (precondition)", true)
-    utils.evaluateSubBool((cmd12R1 & sd.R1_IN_IDLE) == 0, @"that R1 has the idle bit clear", true)
+    utils.evaluateSubBool(cmd12R1 >= 0 AND (cmd12R1 & $FF) <> $FF, @"CMD12 drew an R1 (precondition)", true)
+    if cmd12R1 >= 0 AND (cmd12R1 & sd.INIT_CMD12_OFF_GRID)
+        offGridChecked(cmd12R1)
+    else
+        utils.evaluateSubBool((cmd12R1 & sd.R1_IN_IDLE) == 0, @"that R1 has the idle bit clear", true)
     utils.evaluateSubValue(cmd0Last, @"the CMD0 that follows answers idle whatever came before", sd.R1_IN_IDLE)
     utils.showSubTestResults()
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card initialized raw again after the unmount")
@@ -1202,11 +1205,26 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
     utils.evaluateSubValue(status, @"initCardOnly() after the stop()", sd.SUCCESS)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
     debug[utils.CH_DETAIL]("   after stop(): CMD12 R1 ", sdec_(cmd12R1), ", CMD0 tries ", udec_(cmd0Tries), ", CMD0 last R1 ", sdec_(cmd0Last))
-    utils.evaluateSubBool(cmd12R1 >= 0 AND cmd12R1 <> $FF, @"CMD12 drew an R1 (precondition)", true)
-    utils.evaluateSubBool((cmd12R1 & sd.R1_IN_IDLE) == sd.R1_IN_IDLE, @"that R1 has the idle bit set", true)
+    utils.evaluateSubBool(cmd12R1 >= 0 AND (cmd12R1 & $FF) <> $FF, @"CMD12 drew an R1 (precondition)", true)
+    if cmd12R1 >= 0 AND (cmd12R1 & sd.INIT_CMD12_OFF_GRID)
+        offGridChecked(cmd12R1)
+    else
+        utils.evaluateSubBool((cmd12R1 & sd.R1_IN_IDLE) == sd.R1_IN_IDLE, @"that R1 has the idle bit set", true)
     utils.evaluateSubValue(cmd0Last, @"the CMD0 that follows answers idle whatever came before", sd.R1_IN_IDLE)
     utils.showSubTestResults()
     bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card initialized raw after the stop")
+
+PRI offGridChecked(cmd12R1)
+' The idle-bit check's place when the init's CMD12 reply started off the byte grid
+' (sd.INIT_CMD12_OFF_GRID): the byte the driver took is the tail of a misframed reply, not the
+' card's R1, so its idle bit says nothing and is not judged (some cards answer that CMD12 off the
+' grid). What is checked instead is that the driver's record is whole: at least one byte passed
+' over (bits [30..24]). The reading is printed.
+'
+' @param cmd12R1 - getInitCmdReplies()'s cmd12R1, with INIT_CMD12_OFF_GRID set
+
+    utils.noteValues3(@"   CMD12 reply off the byte grid: %u byte(s) passed over, last $%x, then $%x taken: its idle bit is not judged", (cmd12R1 >> 24) & $7F, (cmd12R1 >> 16) & $FF, cmd12R1 & $FF)
+    utils.evaluateSubBool(((cmd12R1 >> 24) & $7F) >= 1, @"the CMD12 reply started off the byte grid, and the record names the byte(s) passed over: its idle bit is not judged", true)
 
 PRI checkingOnForStop(pTitle) : bOn | setStatus, setErr, bAfter, bDriverRefuses
 ' Make sure the card's CRC checking is on before a stop() test, turning it on where the init left

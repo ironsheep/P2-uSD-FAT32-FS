@@ -943,15 +943,21 @@ function census_trace(stage, switched) {
         } else if (op == "probe") {
             # SPLIT OFF THE CAPABILITY ROW. Carried together they measured 199
             # of 200 characters and the last field was cut off mid-value -- and the
-            # truncation moved the wrong way, since flush_extra reaches 65_536 and
+            # truncation moved the wrong way, since busy_us reaches six digits and
             # warnings/caps are non-zero on exactly the cards worth cataloguing.
             blk_val["miso"] = numfield($0, "miso_held")
             blk_val["resp"] = numfield($0, "cmd0_resp")
-            # *** 65536 IS A CENSORED VALUE, NOT A MEASUREMENT. *** It is
-            # RECOVERY_BUSY_TIMEOUT_CLKS -- the loop gave up, so the true figure is
-            # "at least this", and rendering a bare number invites reading it as one.
-            _fl = numfield($0, "flush_extra")
-            blk_val["flush"] = (_fl != "" && _fl >= 65536) ? "65536+" : _fl
+            # busy_us: getLastInitProbe() >> 8, the microseconds the busy check in init waited
+            # with the card selected and the line held at $00. The check runs only after a CMD0
+            # that was not answered idle, so a card that answers its first CMD0 reads 0.
+            # *** 500000 IS A CENSORED VALUE, NOT A MEASUREMENT. *** It is the
+            # driver INIT_BUSY_CEILING_MS (500 ms) -- the wait gave up, so the true figure is "at least
+            # this", and rendering a bare number invites reading it as one.
+            # A log from a driver before the busy check carries flush_extra= instead: recovery
+            # flush clocks, a different measure in a different unit. It is not read into this
+            # column, which then renders "-" for that log.
+            _fl = numfield($0, "busy_us")
+            blk_val["flush"] = (_fl != "" && _fl >= 500000) ? "500000+" : _fl
             # A crc_std, crc_hs or crc_post the row lacks, or half of one, is held as missing and
             # renders as "-" rather than a bare "/", which reads like a measured zero.
             crc_pair("crc_std",  "crcRstd",  "crcMstd")
@@ -1171,7 +1177,10 @@ END {
         print "card at the same clock. std = ranges A and B at 25 MHz. hs = the high-speed"
         print "attempt itself. post = range C afterwards."
         print ""
-        print "| Card | Silicon key | Card ID | HS | at | err | WP perm/tmp | warn/caps | miso/resp/flush | CRC std | CRC hs | CRC post |"
+        print "busy us = microseconds the busy check in init waited for a held-low line (it runs only"
+        print "after a CMD0 not answered idle); **500000+** is censored, the wait reached its ceiling."
+        print ""
+        print "| Card | Silicon key | Card ID | HS | at | err | WP perm/tmp | warn/caps | miso/resp/busy us | CRC std | CRC hs | CRC post |"
         print "|---|---|---|---|---|---|---|---|---|---|---|---|"
         for (i = 1; i <= cen_n; i++) {
             k = cen_order[i]

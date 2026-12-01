@@ -110,7 +110,10 @@ function fld(l, k,   t) { t = l; if (match(t, k "=[^ ]*")) { t = substr(t, RSTAR
     next
 }
 /op=probe/ {
-    o_flush[psn] = fld($0, "flush_extra")
+    # busy_us: microseconds of the init busy wait (500000+ is censored at the ceiling; 0 when no wait ran). A log from
+    # an earlier driver carries flush_extra, the recovery flush clocks: another measure, kept apart (o_old = 1).
+    o_flush[psn] = fld($0, "busy_us"); o_old[psn] = 0
+    if (o_flush[psn] == "") { o_flush[psn] = fld($0, "flush_extra"); o_old[psn] = (o_flush[psn] != "") }
     o_crcstd[psn] = fld($0, "crc_std"); o_crchs[psn] = fld($0, "crc_hs")
     next
 }
@@ -143,7 +146,8 @@ END {
         else if (o_hserr[p] + 0 != 0) { if (o_stage[p] + 0 == 4) s4++; else oth++ }
         else if (o_spec[p] + 0 < 2) { pre++ }
         else { dec++ }
-        if (o_flush[p] + 0 >= 65536) sat++
+        if (o_old[p]) { if (o_flush[p] + 0 >= 65536) satold++ }
+        else if (o_flush[p] != "" && o_flush[p] + 0 >= 500000) sat++
         if (nameof(p) == "") noname++
     }
     print "## Headline"
@@ -154,7 +158,8 @@ END {
     printf "| **Pre-2.0** — `SD_SPEC < 2`, so CMD6 does not exist and it was never asked | %d |\n", pre
     printf "| **Stage 4 — the card switched and OUR verify read failed** | **%d** |\n", s4
     printf "| Other failure | %d |\n", oth
-    printf "| Recovery flush **saturated** (≥65_536, ~1.31 s on every mount) | %d |\n", sat
+    printf "| Init busy wait **censored** (busy µs ≥500_000, the ceiling) | %d |\n", sat
+    printf "| Recovery flush **saturated** (≥65_536 clocks, ~1.31 s on every mount; the measure of an earlier driver) | %d |\n", satold
     printf "| **No card record yet** (name shows blank) | %d |\n", noname
     print ""
     print "*** THERE IS NO CARD-SIDE HIGH-SPEED FAILURE IN THIS DRAWER. *** Every failure is"
@@ -187,10 +192,11 @@ END {
     print "and nothing went wrong. But calling a 2010-era SD 1.x card a *decline* claims a"
     print "refusal that never happened: the command it supposedly refused post-dates it."
     print "Split here from the SCR, which the census captures for every card."
-    print "`flush` = recovery-flush clocks; **`65536+` is censored**, the loop gave up."
+    print "`busy µs` = microseconds the busy wait in init ran (0: no wait); **`500000+` is censored**, the wait gave up."
+    print "A log from an earlier driver prints the recovery flush clocks instead, shown as `N flush clks (old)`; **`65536+` is censored** there."
     print "`CRC std` is ranges A+B at 25 MHz; `CRC hs` is the high-speed attempt itself."
     print ""
-    print "| Card | Silicon key | PSN | MDT | HS | err | flush | WP p/t | warn/caps | CRC std | CRC hs |"
+    print "| Card | Silicon key | PSN | MDT | HS | err | busy µs | WP p/t | warn/caps | CRC std | CRC hs |"
     print "|---|---|---|---|---|---:|---|---|---|---|---|"
     for (i = 1; i <= n; i++) {
         p = order[i]
@@ -198,7 +204,9 @@ END {
         else if (o_hserr[p] + 0 != 0)      v = (o_stage[p] + 0 > 0) ? sprintf("**stage%d**", o_stage[p]) : "**-7 ?**"
         else if (o_spec[p] + 0 < 2)        v = "pre-2.0"
         else                               v = "decline"
-        fl = (o_flush[p] + 0 >= 65536) ? "**65536+**" : o_flush[p]
+        if (o_flush[p] == "")              fl = "?"
+        else if (o_old[p])                 fl = ((o_flush[p] + 0 >= 65536) ? "**65536+**" : o_flush[p]) " flush clks (old)"
+        else                               fl = (o_flush[p] + 0 >= 500000) ? "**500000+**" : o_flush[p]
         printf "| %s | `$%s` | `$%s` | %s | %s | %s | %s | %s | $%02x/$%02x | %s | %s |\n", \
             (nameof(p) == "" ? "*(record owed)*" : nameof(p)), o_key[p], p, o_mdt[p], \
             v, o_hserr[p], fl, o_wp[p], o_warn[p], o_caps[p], o_crcstd[p], o_crchs[p]
