@@ -77,8 +77,7 @@ CON { FAT32 / bench constants }
   CONFIRM_SUFFIX_LEN        = 8
 
   ' Bench test parameters
-  BENCH_SECTOR_BASE         = 1_000_000                                       ' Safe area past filesystem
-  BENCH_SECTOR_RANGE        = 10_000                                          ' Range of test sectors
+  BENCH_SECTOR_BASE         = 1_000_000                                       ' First sector the benchmark reads (it only reads; on a card of fewer sectors those reads fail and are reported)
   BENCH_BUF_LONGS           = 8192                                            ' 32 KB for multi-sector reads
 
 CON { parser }
@@ -360,6 +359,8 @@ PUB do_mount() | status
       show_card_summary()
     ELSE
       serial.fstr1(@"Mount failed, error: %d\r\n", sd.error())
+      if status == sd.E_NO_CARD
+        serial.fstr0(@"No card, or a card that does not respond. If a card is inserted, power-cycle it.\r\n")
 
 PUB do_unmount()
 '' Unmount the SD card filesystem and release the driver.
@@ -465,8 +466,8 @@ PUB do_stats() | total_sectors, total_mb, free_sectors, free_mb, free_err
 
     serial.fstr2(@"Total:  %u sectors (%u MB)\r\n", total_sectors, total_mb)
     ' freeSpace() returning 0 is ambiguous: a genuinely full card and a failed
-    ' query look identical. Printing "Free: 0 sectors" as fact reported a query
-    ' failure as a disk-full condition. ERROR() is what separates them.
+    ' query look identical. ERROR() separates them, so a failed query prints
+    ' "unknown" and not "0 sectors".
     if (free_sectors == 0 and free_err <> 0)
       serial.fstr1(@"Free:   unknown (query failed, error %d)\r\n", free_err)
     ELSE
@@ -576,7 +577,7 @@ PUB do_dir() | dh, entryCnt, total_kb, total_rem, attrib, size, p_name, p_path, 
 
       serial.fstr0(@"\r\n")
       ' Kilobytes, rounded up: a directory of small files never reads as 0 KB
-      serial.fstr2(@"  %d file(s), %u KB\r\n", entryCnt, total_kb + (total_rem > 0 ? 1 : 0))
+      serial.fstr3(@"  %d %s (files and directories), %u KB in files\r\n", entryCnt, (entryCnt == 1 ? @"entry" : @"entries"), total_kb + (total_rem > 0 ? 1 : 0))
 
 PUB do_cd() | p_path
 '' Change the current working directory. Supports "/", "..", and named subdirectories.
@@ -689,10 +690,8 @@ PUB do_type() | p_path, p_leaf, has_path, handle, bytes_read, total, ch, idx
           total += bytes_read
 
         sd.closeFileHandle(handle)
-        ' The loop exits on bytes_read <= 0, which folds two very different
-        ' outcomes together: 0 is a clean end of file, negative is a read failure.
-        ' Reporting only the byte count made a file truncated by a dying card look
-        ' like a complete one.
+        ' The loop exits on bytes_read <= 0: 0 is a clean end of file, negative is a
+        ' read failure, which is reported with the bytes shown before it.
         if (bytes_read < 0)
           serial.fstr2(@"\r\n\r\n[%u bytes, then READ FAILED: %d]\r\n", total, bytes_read)
         ELSE
@@ -761,15 +760,18 @@ PUB do_hexdump() | p_path, p_leaf, has_path, handle, bytes_read, offset, idx, ch
           serial.fstr0(@"|\r\n")
           offset += bytes_read
 
-          ' Limit output to first 512 bytes
+          ' Limit output to the first 512 bytes; say so only when the file has more (a size past
+          ' MAX_FILE_SIZE is an error code, not a size)
           if (offset >= SECTOR_SIZE)
-            serial.fstr0(@"... (truncated at 512 bytes)\r\n")
+            fileSize := sd.fileSizeHandle(handle)
+            if (fileSize +<= sd.MAX_FILE_SIZE) and (fileSize +> offset)
+              serial.fstr0(@"... (truncated at 512 bytes)\r\n")
             quit
 
         fileSize := sd.fileSizeHandle(handle)
         sd.closeFileHandle(handle)
-        ' Same swallow as do_type: the loop exits on bytes_read <= 0, so a read
-        ' FAILURE printed a normal-looking total. Say so instead.
+        ' As do_type: the loop exits on bytes_read <= 0, and a negative value is a read
+        ' failure, reported as one.
         if (bytes_read < 0)
           serial.fstr1(@"\r\n[READ FAILED: %d]\r\n", bytes_read)
         ELSE
@@ -858,7 +860,7 @@ PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, status
       if has_path
         nav_back(p_src)
 
-PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path, dst_is_dir, dh, srcHndl, dstHndl, bytes_read, bytes_written, total, src_open, dst_open, ok
+PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path, dst_is_dir, dh, srcHndl, dstHndl, bytes_read, bytes_written, total, src_open, dst_open, ok, short_write
 '' Copy a file. Supports paths and "copy file dir" (keeps source name).
 '' Examples: copy a.txt b.txt, copy a.txt work, copy work/a.txt backup/b.txt
 ''
@@ -949,18 +951,23 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
 
     if (ok)
       ' Copy data (both handles are open and CWD-independent)
-      ' The write return was discarded and "Copied %d bytes" reported the READ
-      ' total, so a copy whose writes were refused or short still announced
-      ' success with the full source size. Every write is now checked, and the
-      ' count reported is what actually LANDED.
+      ' Every write is checked, and the count reported is the bytes the writes
+      ' accepted, not the bytes read: a refused or short write ends the copy.
+      ' short_write is set only where the loop leaves on a write that took fewer bytes than
+      ' it was given; a loop that leaves at end of file (bytes_read 0) still holds the last
+      ' chunk's count in bytes_written, so that count alone cannot say why the loop ended.
       total := 0
       bytes_written := 0
+      short_write := FALSE
       repeat
         bytes_read := sd.readHandle(srcHndl, @buffer, BUFFER_SIZE)
         if (bytes_read <= 0)
           quit
         bytes_written := sd.writeHandle(dstHndl, @buffer, bytes_read)
         if (bytes_written <> bytes_read)
+          if (bytes_written > 0)
+            total += bytes_written                      ' the part of the chunk that landed
+          short_write := (bytes_written >= 0)
           quit
         total += bytes_written
 
@@ -975,7 +982,7 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
         serial.fstr2(@"Copy INCOMPLETE: read failed after %u bytes (error %d)\r\n", total, bytes_read)
       elseif (bytes_written < 0)
         serial.fstr2(@"Copy INCOMPLETE: write failed after %u bytes (error %d)\r\n", total, bytes_written)
-      elseif (bytes_written <> 0 and bytes_written <> bytes_read)
+      elseif (short_write)
         serial.fstr1(@"Copy INCOMPLETE: short write, only %u bytes landed\r\n", total)
       ELSE
         serial.fstr2(@"Copied %u bytes to %s\r\n", total, p_dst_leaf)
@@ -1118,7 +1125,7 @@ PUB do_card_info() | wasMounted, card_ok,               ...
 
     if (card_ok)
       serial.fstr0(@"card ready...\r\n")
-      ' Read card registers into struct locals
+      ' Read the CID and SCR registers into the cid and scr structs
       sd.readCIDRaw(@cid)
       sd.readSCRRaw(@scr)
       ocr := sd.getOCR()
@@ -2250,7 +2257,7 @@ DAT { demo FILE content }
                         BYTE    "======================", 13, 10
                         BYTE    13, 10
                         BYTE    "This SD card filesystem driver provides:", 13, 10
-                        BYTE    "- FAT32 support for cards up to 32GB", 13, 10
+                        BYTE    "- FAT32 support for SD, SDHC and SDXC cards", 13, 10
                         BYTE    "- Multiple simultaneous file handles", 13, 10
                         BYTE    "- High-speed SPI transfers with CRC", 13, 10
                         BYTE    "- Smart pin hardware acceleration", 13, 10
@@ -2368,6 +2375,7 @@ DAT { self-test script: zero-ended lines, ended by an empty one }
                   BYTE    "demo", 0
                   BYTE    "dir", 0
                   BYTE    "type HELLO.TXT", 0
+                  BYTE    "hexdump HELLO.TXT", 0
                   BYTE    "copy HELLO.TXT COPY.TXT", 0
                   BYTE    "type COPY.TXT", 0
                   BYTE    "ren COPY.TXT MOVED.TXT", 0

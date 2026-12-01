@@ -43,6 +43,14 @@
      - Every repaired sector is read back and compared. FAT2 is written only after FAT1's
        write landed. A repair is counted, and said to be made, only once it read back as
        written.
+     - A FAT sector whose FAT1 write landed and FAT2 write did not is said so ("FAT1 repaired;
+       FAT2 retried later"), and its failure is one error however often FAT2's write fails. The
+       repairs made in it are counted, one per repair line printed as made (a freed cluster
+       counting one), and the error taken back, when a later write lands both FATs for the sector
+       or pass 4 writes FAT2 from FAT1 or finds it equal (the line says so); a run that ends
+       before either leaves the error standing, and so does a sector past OWED_FAT2_MAX of them.
+       A sector whose FAT1 write failed is never written to FAT2 from FAT1, whose copy of it
+       is not known, and stays an error.
 
    MODE_FSCK writes nothing at all, runs on as the audit does and says so in one REPAIRS
    WITHHELD line, when the primary boot sector fails a damage check, when it and its backup
@@ -167,6 +175,15 @@ CON { FAT32 structure constants }
   ' FAT sectors named when FAT1 and FAT2 differ; the rest are counted
   MAX_DIFF_LISTED     = 8
 
+  ' FAT sectors whose FAT1 write landed and FAT2 write did not, held until a later write lands
+  ' both (writeFatPair()) or pass 4 writes FAT2 from FAT1 (scanFats()). A failure past the last
+  ' place stays counted as an error and is never cleared.
+  OWED_FAT2_MAX       = 32
+  OWED_ADD            = 0
+  OWED_DROP           = 1
+  OWED_CLEAR          = 2
+  OWED_EQUAL          = 3                 ' as OWED_CLEAR, for a sector pass 4 found equal and did not write
+
   ' How long stop() waits for a run to reach a safe point before it halts the cog
   STOP_WAIT_MS        = 2_000
 
@@ -258,6 +275,13 @@ VAR
   LONG    fatBufDirty           ' TRUE if fatBuf needs writing
   LONG    fatBufUnknown         ' TRUE if the cached sector could NOT be read -- see readFAT
   LONG    pendingLost           ' clusters freed in the cached sector, counted once it is written
+  LONG    fatPairPartial        ' TRUE when the last FAT sector pair landed in FAT1 and not in FAT2, and the sector is held (writeFatPair())
+  LONG    partialFat            ' that sector's index within a FAT
+  LONG    owedCount             ' FAT sectors held in owedFat2[]
+  LONG    owedFat2[OWED_FAT2_MAX]  ' their indexes within a FAT: FAT1 holds the sector, FAT2 does not yet, one error is counted for each
+  BYTE    owedRepairs[OWED_FAT2_MAX]  ' for each: the chain repairs made in it, counted once FAT2 holds it too (a FAT sector holds 128 cells, so at most 128)
+  BYTE    owedLost[OWED_FAT2_MAX]     ' for each: the clusters freed in it, counted once FAT2 holds it too (at most 128)
+  LONG    lostLine              ' TRUE once pass 2 has printed its lost-cluster line: clusters counted after it go straight to the repairs
 
   ' Filesystem geometry (populated by readGeometry)
   LONG    partitionStart
@@ -370,7 +394,15 @@ cog_guard   LONG    0[STACK_GUARD_LONGS]  ' STAYS IMMEDIATELY AFTER cog_stack: a
 tagRepair   BYTE    "repaired", 0
 tagWould    BYTE    "needs repair", 0
 tagFailed   BYTE    "NOT repaired", 0    ' a repair whose write failed (the failure is the line above)
-nameRoot    BYTE    "(root)", 0          ' entryName while the root chain is validated
+tagPartial  BYTE    "FAT1 repaired; FAT2 retried later", 0   ' a repair that landed in FAT1 only (writeFatPair())
+nameRoot    BYTE    "(root)", 0          ' entryName while the root chain is validated' Names of the structural checks that name a refusal as well (noteBpbRefusal()), kept once for both uses
+nameBytesSec BYTE   "Bytes/sector = 512", 0
+nameSecPerClus BYTE "Sectors/cluster power of 2", 0
+nameReserved BYTE   "Reserved sectors > 0", 0
+nameRootEnt BYTE    "Root entry count = 0 (FAT32)", 0
+nameTotal16 BYTE    "Total sectors 16-bit = 0", 0
+nameFatSz16 BYTE    "FAT size 16-bit = 0", 0
+namePartType BYTE   "Partition type FAT32 ($0B or $0C)", 0
 fat32TypeText BYTE  "FAT32   ", 0        ' BS_FilSysType as the specification gives it
 nameRootTest BYTE   "Root cluster is a cluster of the volume with a link or end-of-chain", 0   ' auditRootCluster()'s structural check
 textWithheldBoot BYTE "  REPAIRS WITHHELD: the boot sector failed a check or disagrees with its backup -- this run writes nothing", 0   ' fsckPass1()'s withholdRepairs() line
@@ -771,6 +803,9 @@ PRI resetRun()
     fatBufUnknown := false
     fatBufDirty := false
     pendingLost := 0
+    fatPairPartial := false
+    owedCount := 0
+    lostLine := false
     fsInfoAccepted := false
     volumeChecked := false
     walkReports := true
@@ -1005,7 +1040,7 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus, fatCapacity, partSectors, 
         ' record, whose byte at this offset is not a FAT32 type). The same rule is applied here,
         ' before the VBR is read, so no pass runs and nothing is written.
         outFmt1(@"  ERROR: Partition 1 type is $%x; only $0B or $0C (FAT32) is checked -- nothing is checked or repaired", buf[sd.MBR_PART_TYPE_OFFSET])
-        auditRunTest(@"Partition type FAT32 ($0B or $0C)", false)
+        auditRunTest(@namePartType, false)
         v_errorCount++
     elseif LONG[@buf + sd.MBR_PART_LBA_OFFSET] == 0
         out(@"  ERROR: Partition start is 0")
@@ -1136,17 +1171,17 @@ PRI refuseBpbFields(bpbBad, partSectors) : nRefused | bpbValue
         nRefused++
     elseif bpbBad & sd.BPB_BAD_SECTOR_SIZE
         outFmt1(@"  ERROR: Bytes per sector is %u; the specification allows only 512, 1024, 2048 or 4096", bpbValue)
-        noteBpbRefusal(@"Bytes/sector = 512")
+        noteBpbRefusal(@nameBytesSec)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_SEC_PER_CLUS
         outFmt1(@"  ERROR: Sectors per cluster is %u; it must be a power of 2", buf[BPB_SEC_PER_CLUS])
-        noteBpbRefusal(@"Sectors/cluster power of 2")
+        noteBpbRefusal(@nameSecPerClus)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_RESERVED
         out(@"  ERROR: Reserved sector count is 0; the boot record is in the reserved area")
-        noteBpbRefusal(@"Reserved sectors > 0")
+        noteBpbRefusal(@nameReserved)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_FS_VERSION
@@ -1156,17 +1191,17 @@ PRI refuseBpbFields(bpbBad, partSectors) : nRefused | bpbValue
 
     if bpbBad & sd.BPB_BAD_ROOT_ENT_CNT
         outFmt1(@"  ERROR: Root entry count is %u; FAT32 requires 0", WORD[@buf + BPB_ROOT_ENTRY_CT])
-        noteBpbRefusal(@"Root entry count = 0 (FAT32)")
+        noteBpbRefusal(@nameRootEnt)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_TOT_SEC16
         outFmt1(@"  ERROR: 16-bit total sectors is %u; FAT32 requires 0", WORD[@buf + BPB_TOTAL_SEC_16])
-        noteBpbRefusal(@"Total sectors 16-bit = 0")
+        noteBpbRefusal(@nameTotal16)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_FAT_SZ16
         outFmt1(@"  ERROR: 16-bit FAT size is %u; FAT32 requires 0", WORD[@buf + BPB_FAT_SIZE_16])
-        noteBpbRefusal(@"FAT size 16-bit = 0")
+        noteBpbRefusal(@nameFatSz16)
         nRefused++
 
     if bpbBad & sd.BPB_BAD_EXT_FLAGS
@@ -1268,6 +1303,7 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 ' @param pBuf - Pointer to 512-byte buffer to write
 ' @returns bWritten - TRUE if the sector was written and read back equal (or the write skipped under dryRun)
 
+    fatPairPartial := false                                                     '  only writeFatPair() says a write was half a pair
     if dryRun
         return true                                                             '  MODE_AUDIT, or repairs withheld -- detection only, no writes
     op_progress++
@@ -1291,16 +1327,22 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 
 PRI writeFatPair(fatIndex, pBuf) : bWritten
 ' Write one FAT sector to both FATs: FAT1 first, and FAT2 only once FAT1's write landed (read
-' back equal, see doRepairWrite()). A FAT1 write that failed leaves FAT2 as it was, and says that
-' FAT1's sector is not known; a FAT2 write that failed after FAT1 landed leaves the two FATs
-' different in this sector, and says so. While the pair is in flight stop() does not halt the
-' cog until its FAT_PAIR_WAIT_MS has run out, and once stop() has run out of patience no pair is
-' begun. A run that writes nothing returns TRUE and writes nothing.
+' back equal, see doRepairWrite()). A FAT1 write that failed leaves FAT2 as it was; the sector's
+' FAT1 contents are not known, so pass 4 never writes FAT2 from it, and its error stays counted.
+' A FAT2 write that failed after FAT1 landed leaves the two FATs different in this sector:
+' the failure is counted as one error for the sector, and the sector is held as owed (owedNote()),
+' fatPairPartial is set so the repair line says FAT1 holds the repair, and the error is cleared
+' when a later write lands both FATs for the sector or pass 4 finds or makes FAT2 equal to FAT1.
+' A sector that could not be held (the table is full) is a plain failure: no partial line, and
+' the error stays. While the pair is in flight stop() does not halt the cog until its
+' FAT_PAIR_WAIT_MS has run out, and once stop() has run out of patience no pair is begun. A run
+' that writes nothing returns TRUE and writes nothing.
 '
 ' @param fatIndex - The sector's index within a FAT (0 = the FAT's first sector)
 ' @param pBuf - Pointer to the 512-byte sector
 ' @returns bWritten - TRUE when both FATs hold the sector (or the writes were suppressed under dryRun)
 
+    fatPairPartial := false
     if dryRun
         return true
     op_fatPair := true
@@ -1311,9 +1353,93 @@ PRI writeFatPair(fatIndex, pBuf) : bWritten
     bWritten := doRepairWrite(fat1Start + fatIndex, pBuf)
     if bWritten
         bWritten := doRepairWrite(fat2Start + fatIndex, pBuf)
-        if not bWritten
-            outFmt1(@"  ERROR: FAT sector %u: FAT1 landed, FAT2 did not -- the FATs now differ", fatIndex)
+        if bWritten
+            owedNote(fatIndex, OWED_CLEAR)
+        else
+            fatPairPartial := owedNote(fatIndex, OWED_ADD)
+            partialFat := fatIndex
+            outFmt1(@"  [--] FAT sector %u: FAT1 landed, FAT2 did not", fatIndex)
+    else
+        owedNote(fatIndex, OWED_DROP)                                           '  FAT1's sector is not known now: never synced from
     op_fatPair := false
+
+
+PRI owedFind(fatIndex) : idx
+' Where a FAT sector is held in owedFat2[].
+'
+' @param fatIndex - The sector's index within a FAT
+' @returns idx - Its place, or -1 when it is not held
+
+    idx := 0
+    repeat while idx < owedCount
+        if owedFat2[idx] == fatIndex
+            return
+        idx++
+    idx := -1
+
+
+PRI owedNote(fatIndex, how) : bHeld | idx
+' Keep the held FAT sectors (owedFat2[]) as a write of one sector has left them. The write's own
+' failure has already been counted as an error (doRepairWrite()).
+'   OWED_ADD    FAT2's write failed after FAT1 landed: the sector is held. A sector already held was
+'               counted when it was added, so this failure's error is taken back and the sector stays
+'               one error. A failure with no place left is not held: it stays counted and is never
+'               cleared.
+'   OWED_DROP   FAT1's write failed: what FAT1 holds is no longer known to be what FAT2 should be
+'               given, so the sector stops being held, the repairs held for it are not counted, and
+'               its earlier error stays counted beside the new one.
+'   OWED_CLEAR  both FATs hold the sector now: its held error is taken back, the repairs held for
+'               it are counted (one per repair line printed as made in FAT1 only), and the line
+'               says so, so the errors printed above and the error count agree.
+'
+' @param fatIndex - The sector's index within a FAT
+' @param how - OWED_ADD, OWED_DROP, OWED_CLEAR or OWED_EQUAL (OWED_CLEAR for a sector pass 4 found equal)
+' @returns bHeld - TRUE when OWED_ADD left the sector held
+' @local idx - The sector's place among the held ones; -1 when it is not held
+
+    idx := owedFind(fatIndex)
+    if how == OWED_ADD
+        if idx >= 0
+            v_errorCount--
+            bHeld := true
+        elseif owedCount < OWED_FAT2_MAX
+            owedFat2[owedCount] := fatIndex
+            owedLost[owedCount] := 0
+            owedRepairs[owedCount++] := 0
+            bHeld := true
+    elseif idx >= 0
+        if how >= OWED_CLEAR
+            v_repairCount += owedRepairs[idx]
+            countFreed(owedLost[idx])
+            v_errorCount--
+            outFmt2(@"  [OK] FAT sector %u: FAT2 %s, its error is cleared", fatIndex, (how == OWED_EQUAL) ? @"holds it" : @"written")
+        owedCount--
+        owedFat2[idx] := owedFat2[owedCount]
+        owedRepairs[idx] := owedRepairs[owedCount]
+        owedLost[idx] := owedLost[owedCount]
+
+
+PRI countFreed(nClusters)
+' Count clusters freed and now in both FATs: with the lost clusters pass 2 has yet to report, or, once its
+' line is printed, straight into the repairs.
+'
+' @param nClusters - Clusters freed
+
+    if lostLine
+        v_repairCount += nClusters
+    else
+        v_lostCount += nClusters
+
+
+PRI owedLostTotal() : nClusters | idx
+' The clusters freed in held sectors, which FAT1 holds and FAT2 does not yet.
+'
+' @returns nClusters - Their number
+' @local idx - Held sector being added
+
+    idx := 0
+    repeat while idx < owedCount
+        nClusters += owedLost[idx++]
 
 
 PRI withholdRepairs(pLine)
@@ -1350,13 +1476,17 @@ PRI stopRequested() : bStop
 
 PRI writtenTag(bWritten) : pStr
 ' The tag for a repair line, once its write has been tried: repairTag()'s voice when the write
-' landed (or was suppressed under dryRun), and "NOT repaired" when it failed.
+' landed (or was suppressed under dryRun), and "NOT repaired" when it failed. A FAT sector pair
+' that landed in FAT1 and not in FAT2 says so instead (tagPartial): the repair is in FAT1, and
+' it is counted when FAT2 has it too (flushFAT(), scanFats()).
 '
 ' @param bWritten - What the write returned
 ' @returns pStr - Pointer to the tag
 
     if bWritten
         pStr := repairTag()
+    elseif fatPairPartial
+        pStr := @tagPartial
     else
         pStr := @tagFailed
 
@@ -1364,7 +1494,9 @@ PRI writtenTag(bWritten) : pStr
 PRI repaired(bWritten) : pStr
 ' The tag for a one-repair line, once its write has been tried, counting the repair only when
 ' the write landed (see writtenTag()). Called as an argument of the line's own putFmt, so the
-' write is tried before the line is printed.
+' write is tried before the line is printed. A repair that landed in FAT1 only is held with its
+' sector and counted when owedNote() clears the sector: the unit counted is one per repair line
+' printed as made, whichever way FAT2 gets it.
 '
 ' @param bWritten - What the write returned
 ' @returns pStr - Pointer to the tag
@@ -1372,6 +1504,8 @@ PRI repaired(bWritten) : pStr
     pStr := writtenTag(bWritten)
     if bWritten
         v_repairCount++
+    elseif fatPairPartial
+        owedRepairs[owedFind(partialFat)]++
 
 
 ' =========================================================================
@@ -1444,7 +1578,7 @@ PRI auditMBR() | mbrField
     auditDamageTest(@"Partition 1 boot flag ($00/$80)", mbrField == $00 OR mbrField == $80)
 
     mbrField := buf[sd.MBR_PART_TYPE_OFFSET]
-    auditDamageTest(@"Partition type FAT32 ($0B or $0C)", mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
+    auditDamageTest(@namePartType, mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
 
     ' Both LBA fields are unsigned: a partition of 1 TB or more has a size of 2^31 sectors or
     ' more, negative as a signed long, so the tests are <> 0
@@ -1487,18 +1621,18 @@ PRI auditVBR() | vbrField
     ' DAMAGE/UNSUPPORTED: only 512, 1024, 2048, 4096 are legal (BPB_BytsPerSec row); 512 is the
     ' one supported, and the others never get here (refuseBpbFields())
     vbrField := WORD[@buf + BPB_BYTES_PER_SEC]
-    auditDamageTest(@"Bytes/sector = 512", vbrField == sd.SECTOR_SIZE)
+    auditDamageTest(@nameBytesSec, vbrField == sd.SECTOR_SIZE)
 
     ' DAMAGE: a power of 2 from 1 to 128 (BPB_SecPerClus row)
     vbrField := buf[BPB_SEC_PER_CLUS]
-    auditDamageTest(@"Sectors/cluster power of 2", vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
+    auditDamageTest(@nameSecPerClus, vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
     outFmt1(@"    Sectors/cluster: %u", vbrField)
 
     ' DAMAGE for 0 (the field "must not be 0"); any other count is legal, ADVISORY, and only
     ' reported -- the field is how a formatter aligns the data area, so no value is the
     ' right one (BPB_RsvdSecCnt row)
     vbrField := WORD[@buf + BPB_RESERVED_SECS]
-    auditDamageTest(@"Reserved sectors > 0", vbrField <> 0)
+    auditDamageTest(@nameReserved, vbrField <> 0)
     outFmt1(@"    Reserved sectors: %u", vbrField)
 
     ' DAMAGE for 0 or more than 2; 2 is recommended and 1 is acceptable but UNSUPPORTED here
@@ -1508,10 +1642,10 @@ PRI auditVBR() | vbrField
 
     ' DAMAGE: "must be set to 0" for FAT32 (BPB_RootEntCnt, BPB_TotSec16 and BPB_FATSz16 rows)
     vbrField := WORD[@buf + BPB_ROOT_ENTRY_CT]
-    auditDamageTest(@"Root entry count = 0 (FAT32)", vbrField == 0)
+    auditDamageTest(@nameRootEnt, vbrField == 0)
 
     vbrField := WORD[@buf + BPB_TOTAL_SEC_16]
-    auditDamageTest(@"Total sectors 16-bit = 0", vbrField == 0)
+    auditDamageTest(@nameTotal16, vbrField == 0)
 
     ' DAMAGE: the legal values are $F0 and $F8 through $FF (BPB_Media row). Any of them but the
     ' $F8 of fixed media is ADVISORY: a note, and pass 1 holds FAT[0]'s low byte to whichever
@@ -1523,7 +1657,7 @@ PRI auditVBR() | vbrField
         outFmt1(@"  [NOTE] Media byte $%x is legal; $F8 is the standard value for fixed media", vbrField)
 
     vbrField := WORD[@buf + BPB_FAT_SIZE_16]
-    auditDamageTest(@"FAT size 16-bit = 0", vbrField == 0)
+    auditDamageTest(@nameFatSz16, vbrField == 0)
 
     ' ADVISORY: what BPB_HiddSec holds is the partitioning scheme's business ("generally only
     ' relevant for media visible on interrupt 0x13"); a value other than 0 and the partition
@@ -1839,8 +1973,8 @@ PRI fsckPass1(bVbrDamaged) | sigWrong, nSigs, pTag, startRepairs, rootSector, bR
                     overlaySet(rootCluster, sd.FAT32_EOC_MARK)
                 LONG[pRootCell] := sd.FAT32_EOC_MARK | (LONG[pRootCell] & $F0000000)
                 bRootFixed := writeFatPair(rootSector - fat1Start, @buf)
-                if bRootFixed and rootCheckFree
-                    v_failRepaired++                                            '  the root check auditRootCluster() failed on this free cell
+                if (bRootFixed or fatPairPartial) and rootCheckFree
+                    v_failRepaired++                                            '  the root check auditRootCluster() failed on this free cell; a FAT1-only write still carries the error it counted
                 outFmt2(@"  %s: root cluster %u marked free", repaired(bRootFixed), rootCluster)
             elseif rootCell == FAT_BAD
                 outFmt1(@"  [--] Root cluster %u FAT cell is the bad-cluster mark (an error, reported above)", rootCluster)
@@ -1879,25 +2013,32 @@ PRI compareFats()
         withholdRepairs(@"  REPAIRS WITHHELD: FAT1 and FAT2 differ -- this run writes nothing")
 
 
-PRI scanFats(bSync) : bComplete | fatSector, entIdx, clus, nSynced
+PRI scanFats(bSync) : bComplete | fatSector, entIdx, clus, nSynced, nSkipped
 ' Read both FATs sector by sector: count FAT1's free cells for clusters 2 .. totalClusters + 1
 ' into fatFreeCount, and the sectors in which FAT2 differs from FAT1 into fatDiffCount
 ' (fatSectorsDiffer()). Before pass 1 (bSync FALSE) each differing sector is named, up to
 ' MAX_DIFF_LISTED. In pass 4, after this run's own FAT writes (bSync TRUE), FAT1 holds what
 ' the run wrote and read back, so a FAT2 sector that differs is one whose write did not land,
-' and it is written from FAT1. readGeometry() refused a FAT of 0 sectors, so the loop's bound
-' is never below its start.
+' and it is written from FAT1 -- when it is one the run held as owed (owedFat2[]: FAT1's write of
+' it landed and FAT2's did not), which clears its error and counts the repairs held with it. A held
+' sector whose FAT2 reads equal to FAT1 needs no write and is cleared the same way. A held sector
+' whose sync write is refused stays the one error it was. A differing sector not held (its FAT1
+' write failed, so what FAT1 holds is not known to be the good copy) is not written, and is counted
+' in one line; its error was counted when the write failed.
+' readGeometry() refused a FAT of 0 sectors, so the loop's bound is never below its start.
 '
-' @param bSync - TRUE to write each differing FAT2 sector from FAT1
+' @param bSync - TRUE to write each owed differing FAT2 sector from FAT1
 ' @returns bComplete - TRUE when every sector of both FATs was read
 ' @local fatSector - Sector index within a FAT
 ' @local entIdx - Cell index within the sector
 ' @local clus - Cluster whose cell is being counted
 ' @local nSynced - FAT2 sectors written from FAT1
+' @local nSkipped - Differing sectors left alone
 
     fatFreeCount := 0
     fatDiffCount := 0
     nSynced := 0
+    nSkipped := 0
     clus := 0
     bComplete := true
     repeat fatSector from 0 to sectorsPerFat - 1
@@ -1918,13 +2059,21 @@ PRI scanFats(bSync) : bComplete | fatSector, entIdx, clus, nSynced
         if fatSectorsDiffer(fatSector)
             fatDiffCount++
             if bSync
-                if doRepairWrite(fat2Start + fatSector, @buf)
+                if owedFind(fatSector) < 0
+                    nSkipped++                                                  '  FAT1's copy is not known to be the good one
+                elseif doRepairWrite(fat2Start + fatSector, @buf)
                     nSynced++
+                    owedNote(fatSector, OWED_CLEAR)
+                else
+                    v_errorCount--                                              '  the held sector stays the one error it was
             elseif fatDiffCount <= MAX_DIFF_LISTED
                 outFmt1(@"    FAT1 and FAT2 differ in FAT sector %u", fatSector)
+        elseif bSync
+            owedNote(fatSector, OWED_EQUAL)                                     '  a held sector whose FAT2 now reads as FAT1 does not need a write
     if nSynced > 0
         outFmt2(@"  %s: %u FAT2 sectors did not match FAT1 after this run's FAT writes", repairTag(), nSynced)
-        v_repairCount += nSynced
+    if nSkipped > 0
+        outFmt1(@"  [--] FAT2 not synced from FAT1 in %u sectors (FAT1 not proven, or not held)", nSkipped)
 
 
 PRI fatSectorsDiffer(fatSector) : bDiffer | idx, cell1, cell2
@@ -2020,7 +2169,7 @@ PRI bootGeometryDiffers() : bDiffers
 ' FSCK Pass 2: Directory walk + chain validation
 ' =========================================================================
 
-PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned
+PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned, nOwedLost
 ' Walk directory tree and validate all cluster chains using windowed bitmap.
 ' For cards >64GB, processes cluster space in 2M-cluster windows,
 ' re-walking the directory tree for each window.
@@ -2042,6 +2191,7 @@ PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned
 ' @local rounds - Rounds of windows walked: 1, or 2 when the volume needs more than one window
 ' @local roundNo - The round being walked
 ' @local rootOwned - Clusters of the root's chain its validation accepted (fsckValidateChain())
+' @local nOwedLost - Clusters freed in FAT1 whose sector FAT2 does not hold yet
 
     out(@"--- Pass 2: Directory & Chain Validation ---")
     startRepairs := v_repairCount
@@ -2112,10 +2262,16 @@ PRI fsckPass2() | startRepairs, rounds, roundNo, rootOwned
     xlinkReports := true
 
     outFmt2(@"  Dirs: %d  Files: %d", v_dirCount, v_fileCount)
+    nOwedLost := owedLostTotal()
+    lostLine := true
     if v_lostCount > 0
         outFmt2(@"  %s: %u lost clusters", repairTag(), v_lostCount)
         v_repairCount += v_lostCount
-    elseif v_lostHeld == 0
+    if nOwedLost > 0
+        outFmt2(@"  %s: %u lost clusters", @tagPartial, nOwedLost)               '  freed in FAT1; each is counted when FAT2 has its sector
+    elseif pendingLost > 0
+        outFmt1(@"  [--] %u freed clusters not yet confirmed written", pendingLost)   '  counted if a later flush lands them
+    elseif v_lostCount == 0 and v_lostHeld == 0
         ' "No lost clusters" is said only when pass 3 ran to the end of every window and read every
         ' FAT sector it needed: a stop, or a sector it could not read, leaves the question open
         if stopNoted or pass3Unread
@@ -2519,7 +2675,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
 '     bitmap cannot see across windows) stops there, with an error and the walk incomplete. A
 '     file's chain longer than the volume's cluster count is a cycle, never a long file.
 ' Every repair is written at once (endChainAt()), and counted and printed only once it read
-' back as written.
+' back as written; one that landed in FAT1 alone is printed as such and counted when FAT2 has it.
 '
 ' @param startClus - First cluster of the chain; a cluster of the volume (the callers check)
 ' @param fSize - Expected file size (0 for directories)
@@ -2634,7 +2790,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
                 quit
             if walkReports
                 outFmt3(@"  %s: chain unterminated at cluster %u -- next ref %u is a free/reserved entry", repaired(endChainAt(clus)), clus, nextClus)
-                outFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
+                outChainOwner(startClus, fSize)
             quit
 
         if nextClus +>= (totalClusters + 2)
@@ -2646,7 +2802,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
                 quit
             if walkReports
                 outFmt3(@"  %s: chain leaves the volume at cluster %u -- next ref %u is past the last cluster", repaired(endChainAt(clus)), clus, nextClus)
-                outFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
+                outChainOwner(startClus, fSize)
             quit
 
         ' Detect fragment transitions (non-contiguous cluster)
@@ -2692,15 +2848,30 @@ PRI fsckValidateChain(startClus, fSize, isDir) : chainLen | clus, nextClus, expe
             outFmt3(@"  [NOTE] Chain of %s is %u clusters, more than its size needs (%u); legal", @entryName, chainLen, expectedLen)
 
 
+PRI outChainOwner(startClus, fSize)
+' Say which entry a chain repair line is about: the name, the chain's first cluster and the entry's size.
+'
+' @param startClus - First cluster of the chain
+' @param fSize - The entry's size (0 for a directory)
+
+    outFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
+
+
 PRI endChainAt(cluster) : bWritten
 ' End a file's chain at a cluster: write the end-of-chain mark into its cell, and write the FAT
 ' sector out at once, to FAT1 and then FAT2, so the repair is known to have landed before it is
 ' counted. In a run that writes nothing the change is held as simulated (writeFAT()).
 '
+' When FAT1 took the sector and FAT2 did not, the repair is in FAT1 only: it is returned as not
+' written (the caller's line says FAT1 holds it, writtenTag(), and repaired() holds the repair with
+' its sector), to be counted when the sector is written again (flushFAT()) or pass 4 makes FAT2
+' equal to FAT1.
+'
 ' @param cluster - The chain's new last cluster
 ' @returns bWritten - TRUE when the cell was changed and its sector written to both FATs (or simulated)
 
     bWritten := writeFAT(cluster, sd.FAT32_EOC_MARK)
+    fatPairPartial := false                                                     '  what writeFAT()'s own flush of another sector left says nothing of this repair
     if bWritten
         bWritten := flushFAT()
 
@@ -3042,7 +3213,8 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
 ' nothing was written, and no copy is synced or counted from here. When they agreed and this
 ' run wrote no FAT sector, that comparison's free count stands. When this run wrote FAT
 ' sectors, both FATs are read again (scanFats()): FAT1 holds what the run wrote and read back,
-' and a FAT2 sector that differs is one whose write did not land, which is written from FAT1.
+' and a FAT2 sector that differs is one whose write did not land, which is written from FAT1
+' when FAT1's write of it landed (scanFats()).
 ' In a run that writes nothing, the free count is the card's plus what the simulated repairs
 ' would change (pass 3's frees and overlayFreeDelta()), so the audit predicts the fsck run.
 '
@@ -3089,8 +3261,7 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
 
     if fatsDiffer
         out(@"  [--] FAT1 and FAT2 differ (see pass 1): neither is synced, and no free count is judged")
-        outFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
-        out(@" ")
+        endPass4(startRepairs)
         return
 
     if fatWritten
@@ -3108,8 +3279,7 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
             out(@"  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD")
         out(@"       Free cluster count is UNMEASURED, so it is neither reported nor written.")
         out(@"       FSInfo left untouched: a count from an unfinished scan would overwrite a correct one.")
-        outFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
-        out(@" ")
+        endPass4(startRepairs)
         return
 
     freeCount := fatFreeCount
@@ -3127,8 +3297,7 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
         out(@"  [--] Free count not judged: the sector BPB_FSInfo names holds no FSInfo (see pass 1)")
     else
         if not readOrFail(partitionStart + fsInfoSector, @buf)
-            outFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
-            out(@" ")
+            endPass4(startRepairs)
             return
 
         stored := LONG[@buf + FSINFO_FREE_COUNT_OFFSET]
@@ -3160,6 +3329,14 @@ PRI fsckPass4() | freeCount, bComplete, stored, hint, bFixCount, bFixHint, bFill
             outFmt1(@"  [NOTE] FSInfo free count is $FFFFFFFF (not known); fsck writes the count, %u", freeCount)
         else
             out(@"  [OK] FSInfo free count correct")
+
+    endPass4(startRepairs)
+
+
+PRI endPass4(startRepairs)
+' End pass 4's output: the repairs it made, and a blank line.
+'
+' @param startRepairs - Repair count at the start of the pass
 
     outFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
     out(@" ")
@@ -3327,12 +3504,15 @@ PRI writeFAT(cluster, newEntry) : bChanged | sector, offset
     bChanged := true
 
 
-PRI flushFAT() : bWritten
+PRI flushFAT() : bWritten | idx
 ' Write the cached FAT sector, when it holds changes, to FAT1 and then FAT2 (writeFatPair()).
 ' A sector whose write failed STAYS DIRTY, so a later flush tries it again; the clusters freed in
-' it are counted only once it is written.
+' it are counted only once it is written to both FATs, and so are the chain repairs held with it
+' (owedRepairs, counted when writeFatPair() lands the pair). A pair that landed in FAT1 only moves
+' the freed clusters to the held sector (owedLost), counted when FAT2 has it too.
 '
 ' @returns bWritten - TRUE when nothing was waiting, or the sector reached both FATs
+' @local idx - The held sector's place among the held ones
 
     bWritten := true
     ' -1 is the "nothing cached" sentinel, and it is tested for itself rather than as "< 0": a
@@ -3341,20 +3521,30 @@ PRI flushFAT() : bWritten
     if fatBufDirty and fatBufSector <> -1
         if writeFatPair(fatBufSector - fat1Start, @fatBuf)
             fatBufDirty := false
-            v_lostCount += pendingLost
+            countFreed(pendingLost)
             pendingLost := 0
         else
             bWritten := false
+            if fatPairPartial
+                idx := owedFind(fatBufSector - fat1Start)
+                owedLost[idx] += pendingLost
+                pendingLost := 0
 
 
 PRI evictFAT()
 ' Make the FAT cache free for another sector: flush it, and if its write fails again, give its
 ' changes up -- the cache holds one sector, and the walk must go on. The failed write has been
 ' reported and counted; what the card now holds in those cells is not known (a write that failed
-' may have landed in part, and FAT2's copy may differ from FAT1's).
+' may have landed in part, and FAT2's copy may differ from FAT1's). A sector held as owed
+' (owedFat2[], fatPairPartial still set by the failed flush) is not given up: pass 4 makes FAT2
+' equal to it, and counts the repairs and freed clusters flushFAT() moved to it when it clears it,
+' so the line says it is held. A sector not held (its FAT1 write failed) gives its repairs up.
 
     if not flushFAT()
-        outFmt1(@"  [--] The repairs held for FAT sector %u are given up: its write failed (above)", fatBufSector - fat1Start)
+        if fatPairPartial
+            outFmt1(@"  [--] FAT sector %u is held: FAT2 is retried by pass 4", fatBufSector - fat1Start)
+        else
+            outFmt1(@"  [--] The repairs held for FAT sector %u are given up: its write failed (above)", fatBufSector - fat1Start)
         fatBufDirty := false
         pendingLost := 0
 

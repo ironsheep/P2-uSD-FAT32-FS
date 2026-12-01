@@ -139,6 +139,17 @@ CON
     BOOT_EXTRA_SECTOR_OFFSET = 2          ' the boot record's third sector (boot signature only)
     FAT_TYPE_MARGIN         = 16          ' clusters kept clear of a FAT-type boundary value
 
+    ' The capacity check (proveCapacity()): the sectors it writes a pattern to and reads back are
+    ' sector PROBE_LOW_SECTOR, the sector PROBE_LOW_SECTOR above each power of two from
+    ' 2^PROBE_FIRST_BIT while it lies below the card's last sector, and the card's last sector
+    PROBE_LOW_SECTOR        = 3
+    PROBE_FIRST_BIT         = 13          ' 2^13 = 8,192 sectors: the smallest alignment boundary
+    PROBE_LAST_BIT          = 31
+    PROBE_MAX               = PROBE_LAST_BIT - PROBE_FIRST_BIT + 3
+    PROBE_MULTIPLIER        = $0100_0193  ' the pattern of probe n: ((n + 1) x this) xor (long index x PROBE_STEP) xor PROBE_SALT
+    PROBE_STEP              = $9E37_79B1
+    PROBE_SALT              = $5AC3_A55A
+
     ' Sectors cleared to remove stale partitioning metadata: LBA 1 to GAP_CLEAR_SECTORS (a GPT
     ' header at LBA 1 and its 32 sectors of entries) and the card's last GPT_TAIL_SECTORS (the
     ' backup entries and the backup header)
@@ -1218,7 +1229,7 @@ VAR
     ' Sector buffers
     BYTE    buf[sd.SECTOR_SIZE]                         ' the sector being built and written, or the expected content of one being verified
     BYTE    verifyBuf[sd.SECTOR_SIZE]                   ' a sector as read back from the card
-    BYTE    zeroBuf[ZERO_BUF_BYTES]                     ' 32 KB zero buffer for CMD25 batches, cleared at the start of each format
+    BYTE    zeroBuf[ZERO_BUF_BYTES]                     ' 32 KB zero buffer for CMD25 batches, cleared at the start of each format; the capacity check's save area for its sectors (up to PROBE_MAX), zeroed again after
 #ifdef SD_INCLUDE_REGISTERS
     BYTE    cidBuf[CID_BYTES]                           ' the card's raw CID, read once before the first write (sayCardId())
     BYTE    sdStatusBuf[SD_STATUS_BYTES]                ' the card's SD Status register, read once for its allocation unit (readBoundary())
@@ -1257,6 +1268,11 @@ VAR
     LONG    bSector0Cleared     ' TRUE while sector 0 is known to hold no partition table because the format cleared it
     LONG    bToFifo             ' TRUE when the lines go to the output FIFO (format cog), FALSE when they go to debug()
     LONG    bOutputStalled      ' TRUE once the FIFO's reader took no line within FIFO_WAIT_SECONDS: lines are dropped and the format stops
+    LONG    nProbes             ' sectors the capacity check uses on this card (countProbes())
+    LONG    probesProven        ' sectors the last capacity check wrote, read back and restored; 0 when it did not pass or has not run
+    LONG    bProbeDirty         ' TRUE when a sector the capacity check wrote could not be put back
+    LONG    bProbeWritten       ' TRUE once the capacity check has attempted a write to a probe sector
+    LONG    bProbeMismatch      ' TRUE when a capacity check sector read back another pattern than the one written to it (the card wraps)
 
 DAT { singleton cog state for async format }
 
@@ -1309,8 +1325,9 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''     8,192 and are B), and when a layout on the unit's boundary succeeds but has a reserved
 ''     count over 65,535 (BPB_RsvdSecCnt is 16 bits; that can happen with a 32 or 64 MB unit; a
 ''     layout that is refused is not tried again). B is a multiple of every
-''     cluster size below. The SD Association's formatter lays a card out the same way: both the
-''     partition and the data area start on a boundary of this size.
+''     cluster size below. On the 8, 16 and 32 GB cards it was measured on, the SD Association's
+''     formatter lays a card out the same way: both the partition and the data area start on a
+''     boundary of this size.
 ''   PARTITION START: sector B. The volume runs from there to the card's last sector (format(),
 ''     formatWithLabel()).
 ''   CLUSTER SIZE, by the volume's sector count V: V up to 16,777,216 (8 GB) gives 8 sectors per
@@ -1322,7 +1339,8 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''     so a scan of the whole FAT (a free-space count, a check) reads more, and a file's chain is
 ''     followed one cell per cluster, so a large file takes more chain hops. In return a small
 ''     file wastes less of its last cluster, and the volume holds many more small files (1,913,856
-''     clusters, so as many one-cluster files, at 4 KB against 239,616 at 32 KB, on that card). FORMAT_SPC_64
+''     clusters, the root directory using one, so 1,913,855 one-cluster files at 4 KB against
+''     239,615 at 32 KB, on that card). FORMAT_SPC_64
 ''     gives 32 KB clusters on any size of card, the SD Association formatter's choice.
 ''   DISTANCE D, from the partition start to the data area: the least multiple of B (B, 2 B, ...)
 ''     that holds the reserved sectors and both FATs, so the data area's card sector is a
@@ -1358,6 +1376,21 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''     label has no entry, and its boot sectors hold "NO NAME    ".
 ''
 '' WHAT THE FORMAT WRITES, in this order, and no other sector of the card:
+''   0. The capacity check, once the layout is accepted and before any step below. A card whose
+''      real capacity is smaller than the one it reports can wrap, so that a high sector reads and
+''      writes a low one, and a format would then lay its FATs over its own data area and report
+''      success. The check reads and keeps 2 + n sectors (sector 3, the sector 3 above each power
+''      of two from 8,192 that lies below the card's last sector, and the last sector), writes each
+''      a pattern of its own, reads every one back and compares all 512 bytes, and then puts the
+''      kept contents back, last first. A card that fails it is refused and nothing else is
+''      written: a sector that wraps reads another probe's pattern. The check proves the sectors
+''      it uses and no others: a card that wraps at a size that is not a power of two, or one that
+''      fails only between the sectors it tries, is not caught. A card refused for wrapping may
+''      also have lost a sector: a write to a high sector that lands on a low one overwrites it, and
+''      the check saved only what the high sector read (on a card that reads high sectors as filler,
+''      the filler), so that low sector's own contents are gone unless it is one of the sectors the
+''      check saved. It leaves sector 0 and the card's partition table alone. getCapacityProbes()
+''      says how many sectors the last check proved: all it used when it passed, 0 when it did not.
 ''   1. Sector 0, zeroed. From here the card holds no partition table until step 7.
 ''   2. Sectors 1 to 33, zeroed: the space before the partition where a GPT header and its
 ''      entries live.
@@ -1371,7 +1404,9 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''   7. The real MBR, in sector 0.
 '' The MBR is the commit point. A format that stops before step 7, by a write failure, a
 '' power loss or a reset, leaves a card with no partition table -- no volume -- and never one
-'' that points at half-written structures. Format the card again.
+'' that points at half-written structures. Format the card again. A stop, reset or power loss
+'' during the capacity check (step 0) leaves the old partition table in place, and possibly some
+'' of the check's sectors holding its test patterns: their saved contents, held in RAM, are lost.
 ''
 '' Every other sector is left as it was: sectors 34 up to the partition start, and every data sector after the
 '' root's cluster. This is why the format is quick, and why old file contents can still be found
@@ -1650,6 +1685,66 @@ PUB layoutFor(cardSectorCount, sectorsPerClus, boundary) : bFits, partStart, res
         dataAt := dataStart
 
 
+PUB layoutForUnit(cardSectorCount, sectorsPerClus, unitSectors) : bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+'' Compute the layout a whole-card format would write for a card of this many sectors whose
+'' allocation unit is unitSectors, without touching a card: the calculation format() makes after
+'' it has read the card's size and SD Status, with the allocation unit handed in. The alignment
+'' boundary is chosen as format() chooses it (the unit when it is larger than the card's class
+'' boundary and a multiple of it, the class boundary otherwise, and the class boundary again when
+'' a layout on the unit has a reserved count over 65,535). For testing the boundary rules and the
+'' cluster-size table. It changes the state a later format overwrites, so it refuses (bFits FALSE,
+'' every other value 0) while a format cog runs.
+''
+'' @param cardSectorCount - The card's sectors
+'' @param sectorsPerClus - Sectors per cluster, or 0 for the cluster size the table gives
+'' @param unitSectors - The card's allocation unit in sectors, 0 for a card that reports none
+'' @returns bFits - TRUE if the card can hold a FAT32 volume of that layout
+'' @returns partStart - Partition start sector
+'' @returns reserved - BPB_RsvdSecCnt
+'' @returns fatSectors - Sectors per FAT
+'' @returns dataAt - First data sector, as a card sector
+'' @returns boundary - The alignment boundary the layout used
+'' @returns spc - Sectors per cluster the layout used
+'' @returns refusal - Why the layout was refused: REFUSE_NONE, or one of the REFUSE_ values
+
+    bFits := false
+    partStart := 0
+    reserved := 0
+    fatSectors := 0
+    dataAt := 0
+    boundary := 0
+    spc := 0
+    refusal := REFUSE_NONE
+    if not cogRunning()
+        cardSectors := cardSectorCount
+        totalSectors := cardSectorCount
+        volumeSectorsWanted := 0
+        auSectors := unitSectors
+        chooseBoundary()
+        spcOverride := sectorsPerClus
+        sectorsPerCluster := 0
+        bFits := calculateParameters()
+        spcOverride := 0
+        partStart := partitionStart
+        reserved := reservedSectors
+        fatSectors := sectorsPerFat
+        dataAt := dataStart
+        boundary := boundarySectors
+        spc := sectorsPerCluster
+        refusal := refuseReason
+
+
+PUB getCapacityProbes() : count
+'' The number of sectors the last format's capacity check proved: wrote a pattern to, read back
+'' and put back (see format(), step 0). Call after the format has finished.
+''
+'' @returns count - The sectors proved; 0 before any format has run the check, and for a format
+''                  that stopped before it or whose check did not pass, even when it had
+''                  written some sectors
+
+    count := probesProven
+
+
 PUB stopCog() : status | bDone
 '' Stop the format cog and clean up SD driver
 '' Safe to call even if cog already finished. The cog is stopped only while the format has
@@ -1665,7 +1760,9 @@ PUB stopCog() : status | bDone
 '' A format cog stopped while it waits on a driver call leaves that call to the driver's
 '' worker, which runs every command to its end; the driver's stop() below is queued behind it.
 '' The card is left as a format stopped part way leaves it (see format(): before the MBR is
-'' written it holds no partition table). Format it again.
+'' written it holds no partition table; a stop during the capacity check, step 0, leaves the old
+'' partition table and possibly some of the check's sectors holding its test patterns, their
+'' saved contents lost). Format it again.
 ''
 '' @returns status - the driver's stop() status
 '' @local bDone - The done flag, read once
@@ -1828,6 +1925,11 @@ PRI doFormat() : bSuccess | ok
     classBoundary := 0
     auSectors := 0
     auState := AU_STATE_NO_TIER
+    nProbes := 0
+    probesProven := 0
+    bProbeDirty := false
+    bProbeWritten := false
+    bProbeMismatch := false
     bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
     bytefill(@verifyBuf, 0, sd.SECTOR_SIZE)
 
@@ -1859,6 +1961,9 @@ PRI doFormat() : bSuccess | ok
         sayFmt1(@"  FAT2 start: %u", fat2Start)
         sayFmt1(@"  Data start: %u", dataStart)
         say(@" ")
+        ok := proveCapacity()
+
+    if ok
         ok := writeVolume()
 
     if ok
@@ -1957,6 +2062,13 @@ PRI readBoundary() | status
     if status == sd.SUCCESS
         auSectors := auCodeSectors(sdStatusBuf[SD_STATUS_AU_BYTE] >> 4)
 #endif
+    chooseBoundary()
+
+PRI chooseBoundary()
+' Set classBoundary and boundarySectors from cardSectors and auSectors: the class boundary is
+' 4 MB up to 32 GB and 16 MB above, and the boundary is the allocation unit when that is larger
+' than the class boundary and a multiple of it, the class boundary otherwise.
+
     classBoundary := BOUNDARY_SDHC_SECTORS
     if cardSectors +> SDHC_MAX_SECTORS
         classBoundary := BOUNDARY_SDXC_SECTORS
@@ -2264,13 +2376,142 @@ PRI reportRefusal()
 PRI reportFailure()
 ' Print what a failed format left on the card.
 
-    if not bWriteBegun
-        say(@"Nothing was written to the card.")
+    if bProbeDirty
+        say(@"The card's state is unknown: a sector the capacity check wrote could not be put back. Format the card again.")
+    elseif not bWriteBegun
+        if bProbeMismatch
+            say(@"The capacity check's sectors were put back; a sector the card's wrap overwrote may be lost.")
+        elseif bProbeWritten
+            say(@"Nothing was changed on the card: the capacity check's sectors were put back.")
+        else
+            say(@"Nothing was written to the card.")
     elseif bSector0Cleared
         say(@"The card is left WITHOUT A VOLUME: sector 0 holds no partition table.")
         say(@"Format the card again.")
     else
         say(@"The card's state is unknown: sector 0 could not be cleared. Format the card again.")
+
+PRI proveCapacity() : bProven | probe, lba, status, nWritten, bOk, bRestored, diff
+' Prove that the card holds the sectors it reports, before anything is laid down on it. A card
+' whose real capacity is smaller than its reported one can wrap, so that a high sector reads and
+' writes a low one: a format would then write its FATs over its own data area and report
+' success. The check saves the sectors countProbes() names (a low one, one above each power of
+' two below the last sector, and the last sector), writes each a pattern of its own, reads
+' every one back and compares all 512 bytes, then writes the saved contents back, last probe
+' first. A sector that wraps onto another reads the pattern that was written last, which is not
+' its own. The saved sectors are held in zeroBuf, which is zeroed again afterwards. No probe is
+' sector 0, so a card that is refused keeps its partition table. A refusal names the sector, and
+' the card is left as it was unless a sector could not be put back (bProbeDirty) or the card
+' wrapped (bProbeMismatch): a write that landed on another sector overwrote it, and only the
+' sectors the check saved are put back.
+'
+' @returns bProven - TRUE if every probe sector read back its own pattern and every sector was put back
+' @local probe - The probe under the cursor
+' @local lba - Its sector
+' @local status - The driver's status for a call
+' @local nWritten - Probes whose write was attempted, and so are to be put back
+' @local bOk - TRUE while no step has failed
+' @local bRestored - TRUE while every sector put back was written
+' @local diff - The first byte that differs
+
+    bProven := false
+    nProbes := countProbes()
+    sayFmt1(@"* Proving the card holds its %u sectors (write, read back, put back)...", cardSectors)
+
+    repeat probe from 0 to nProbes - 1
+        lba := probeSector(probe)
+        status := sd.readSectorRaw(lba, @zeroBuf + probe * sd.SECTOR_SIZE)
+        if status <> sd.SUCCESS
+            sayFmt2(@"ERROR: Reading sector %u to prove the card's capacity failed (status %d)", lba, status)
+            statusLine(status, false)
+            bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
+            return
+
+    bOk := true
+    nWritten := 0
+    repeat probe from 0 to nProbes - 1
+        fillProbePattern(probe)
+        nWritten := probe + 1
+        bProbeWritten := true
+        if not writeSector(probeSector(probe), @"a capacity check sector")
+            bOk := false
+            quit
+
+    if bOk
+        repeat probe from 0 to nProbes - 1
+            lba := probeSector(probe)
+            fillProbePattern(probe)
+            fillUnlike()
+            status := sd.readSectorRaw(lba, @verifyBuf)
+            if status <> sd.SUCCESS
+                sayFmt2(@"ERROR: Reading back sector %u to prove the card's capacity failed (status %d)", lba, status)
+                statusLine(status, false)
+                bOk := false
+                quit
+            diff := firstDifference(@buf, @verifyBuf, sd.SECTOR_SIZE)
+            if diff >= 0
+                sayFmt1(@"ERROR: The card does not hold the %u sectors it reports", cardSectors)
+                sayFmt2(@"  sector %u does not read back the pattern written to it: byte %u differs", lba, diff)
+                bProbeMismatch := true
+                bOk := false
+                quit
+
+    bRestored := true
+    repeat probe from nWritten - 1 to 0
+        lba := probeSector(probe)
+        status := sd.writeSectorRaw(lba, @zeroBuf + probe * sd.SECTOR_SIZE)
+        if status <> sd.SUCCESS
+            bRestored := false
+            sayFmt2(@"ERROR: Putting back sector %u failed (status %d)", lba, status)
+            statusLine(status, false)
+    bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
+    if not bRestored
+        bProbeDirty := true
+        bOk := false
+
+    if bOk
+        probesProven := nProbes
+        sayFmt1(@"  %u sectors written, read back and put back", nProbes)
+    bProven := bOk
+
+PRI countProbes() : count | bit
+' How many sectors the capacity check uses on this card: the low one, the sectors above each
+' power of two from 2^PROBE_FIRST_BIT that lie below the card's last sector, and the last sector.
+'
+' @returns count - The probes, at least 2 and at most PROBE_MAX
+' @local bit - The power of two under test
+
+    count := 2
+    repeat bit from PROBE_FIRST_BIT to PROBE_LAST_BIT
+        if (1 << bit) + PROBE_LOW_SECTOR +< cardSectors - 1
+            count++
+        else
+            quit
+
+PRI probeSector(probe) : lba
+' The sector of a probe: probe 0 is PROBE_LOW_SECTOR, probe 1 and on are PROBE_LOW_SECTOR above
+' 2^PROBE_FIRST_BIT, 2^(PROBE_FIRST_BIT + 1) and so on, and the last probe is the card's last sector.
+' None is sector 0 or a sector the format's own tests name (partition start and its few sectors).
+'
+' @param probe - The probe, 0 to nProbes - 1
+' @returns lba - Its sector
+
+    if probe == 0
+        lba := PROBE_LOW_SECTOR
+    elseif probe == nProbes - 1
+        lba := cardSectors - 1
+    else
+        lba := (1 << (PROBE_FIRST_BIT + probe - 1)) + PROBE_LOW_SECTOR
+
+PRI fillProbePattern(probe) | idx
+' Fill buf with the pattern of a probe: every long differs from probe to probe, and from long to
+' long within a sector.
+'
+' @param probe - The probe
+' @local idx - Long index
+
+    repeat idx from 0 to sd.SECTOR_SIZE / 4 - 1
+        LONG[@buf][idx] := ((probe + 1) * PROBE_MULTIPLIER) ^ (idx * PROBE_STEP) ^ PROBE_SALT
 
 PRI writeVolume() : bWritten
 ' Write the volume in commit order, so that a format that stops part way leaves no partition
