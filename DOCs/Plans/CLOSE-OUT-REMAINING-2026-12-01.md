@@ -135,6 +135,20 @@ OPEN measurements:
 
 ## 7. Rulings Stephen must make
 
+**Filtered 2026-12-01 against every standing decision** (doctrine overlay *Only two kinds reach him*; the charter;
+rulings in force; the final-pass answers; written acceptances on the entries). Of 36 items: **15 DECIDED** (an
+existing ruling answers them), **12 ENGINEERING** (decided here, reason recorded), **9 STEPHEN**. Stephen's, in order:
+1. Charter D10, the out-of-scope list (§6) — adopt as written, Maxell row corrected to the *Settled* recheck.
+2. SDSC: ship the SDSC mount path unrun (no genuine SDSC card held) and answer the SU01G user from the code — accept.
+3. Card aging and thermal (D9): disclose, not study — the text is written.
+4. The singleton shape (final-pass 6f): keep shape and guard, document the dependency.
+5. One release-time acceptance packet: SWALLOWED place 2, the compaction entry settle on a failing card, the
+   preallocated chain dropped on open-for-write, the debug channel after `stop()`.
+6. After certification and the burn-down: close as not reproduced — the 4 KB-cluster stall, C79, AUDIT-READS,
+   FORMAT-68, DEFECT 2, the board-1-era symptoms (precedent: the stack-guard false positive closed that way, charter
+   :276; if that precedent is taken, this item needs no ruling).
+The DECIDED and ENGINEERING items are worked without asking; the original list below is kept for the record.
+
 User-affecting items recommended **ACCEPT** (written acceptance on the entry):
 - Not reproduced at certification (crossing 174 green on both golden cards): *⛔⛔ FOUR SUITES STALL INTERMITTENTLY ON A 4 KB-CLUSTER VOLUME…*,
   `C79-MULTIHANDLE-SYNC-HANG`, `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` (unless the red-Lexar seating reproduces it),
