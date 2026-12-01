@@ -1,0 +1,506 @@
+'' =================================================================================================
+''
+''   File....... SD_cmd0_crc_probe.spin2
+''   Purpose.... Whether a CMD0 alone returns a card to CRC OFF: CRC checking is turned on with
+''               CMD59(1), CMD0 is sent with its valid CRC, and a command whose CRC-7 is deliberately
+''               wrong then asks the card whether it is still checking
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+'' THE QUESTION. A card keeps the CRC mode CMD59 last gave it until it loses power. The Physical Layer
+'' specification (7.2.2) says that after the card enters SPI mode "CRC check for all commands
+'' including CMD0 will be done according to CMD59 setting", and says nothing about CMD0 itself
+'' clearing that setting. So whether a software reset (CMD0, no power cycle, no CMD59(0)) returns a
+'' card to CRC OFF is asked of the card here.
+''
+'' NO OPERATOR ACTION. THIS PROGRAM WRITES NOTHING TO THE CARD, EVER. It runs in RAW mode
+'' (initCardOnly(), never mount()), sends the card CMD0, CMD58 and CMD59 frames through
+'' sd.debugRawFrame() [SD_INCLUDE_INSTRUMENT], and reads sector 0 once at the end. No write method
+'' is called anywhere in it, so a never-format card may be seated. A card the driver's own init found
+'' unable to take CMD59(1) -- CW_NO_CMD_CRC in cardWarnings(), or getCommandCRCProbe() reading
+'' CRCP_BROKE or CRCP_NO_RESTORE -- is sent no frame: the run prints "inconclusive (the driver
+'' proved this card cannot take CMD59(1))" and hands the card back.
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_cmd0_crc_probe.spin2 -t 60
+''
+'' DURATION: about 10 s (two card initialisations, two stop() hand-backs and fourteen frames).
+''
+'' THE DISCRIMINATING FRAME. CMD58 (READ_OCR) with argument 0 and its CRC byte XOR $02: one CRC bit
+'' flipped, the end bit kept, so the only thing wrong with the frame is its CRC-7 (the driver's own
+'' probe, probeCommandCrc(), flips the same bit). CMD58 is used because it moves no data, changes no
+'' card state, and is accepted in the idle state and in the transfer state alike. A card that is
+'' checking refuses it with R1 bit 3 (com CRC error): $08 in the transfer state, $09 in the idle
+'' state. A card that is not checking takes it: $00 or $01, followed by the OCR. CMD8 is not used:
+'' a card checks CMD8's CRC whatever CMD59 says.
+''
+'' THE CLOCK. Every frame is sent at 400 kHz (sd.setSPISpeed(400_000) after the init, which also
+'' takes a card out of High-Speed mode): after CMD0 the card is in the idle state and is spoken to
+'' at the identification rate the driver's own init uses.
+''
+'' THE STEPS, in order, each one frame and one line. Steps 1-4 are the transfer-state CONTROL, steps
+'' 5-7 the TEST, steps 8-11 the idle-state CONTROL, steps 12-13 a SECOND SAMPLE of the test, and
+'' step 14 leaves the card in CRC OFF.
+''    1  CMD59(1)           CRC checking on                           expect $00
+''    2  CMD58, bad CRC     checked: refused                          expect $08
+''    3  CMD59(0)           CRC checking off                          expect $00
+''    4  CMD58, bad CRC     not checked: taken                        expect $00
+''    5  CMD59(1)           CRC checking on again                     expect $00
+''    6  CMD0               reset to idle, valid CRC $95              expect $01
+''    7  CMD58, bad CRC     THE TEST: $09 still on, $01 off
+''    8  CMD59(0)           off, in the idle state                    expect $01
+''    9  CMD58, bad CRC     not checked: taken                        expect $01
+''   10  CMD59(1)           on, in the idle state                     expect $01
+''   11  CMD58, bad CRC     checked: refused                          expect $09
+''   12  CMD0               reset again, this time from the idle state with checking on   expect $01
+''   13  CMD58, bad CRC     SECOND SAMPLE: $09 still on, $01 off
+''   14  CMD59(0)           leave the card in CRC OFF                 expect $01
+'' The card is then handed back and initialised again through the driver (RESTORE below), so it
+'' ends as any program finds it: the final sd.stop() sends CMD59(0) when the driver left checking
+'' on, then CMD0.
+''
+'' THE VERDICT. Step 7 decides it; step 5 must have been taken ($00) and step 6 answered idle ($01).
+''   - Step 7 REFUSED on bit 3 is still-on when step 9 was TAKEN: bit 3 is the card saying it
+''     checked the CRC-7 of a frame sent after the CMD0, which a card in CRC OFF does not do (7.2.2),
+''     and step 9 shows this card honours CMD59(0) in the idle state, the state step 7 runs in, by
+''     taking a bad CRC there. A card that refuses step 9 would refuse step 7 whatever CMD0 did:
+''     "inconclusive (card refuses a bad CRC in the idle state under CMD59(0))"; a step 9 with no
+''     usable answer is inconclusive too. Step 4 (the transfer-state control) does not decide it.
+''   - Step 7 TAKEN is also what a card that never checks answers, so it reads off only when the
+''     controls show this card does check: step 2 refused (CMD59(1) turned checking on in the
+''     transfer state, where step 5 sends it) and steps 9 and 11 read "taken" and "refused" (the
+''     probe tells off from on in the idle state, where step 7 runs). Steps 2 and 4 together show
+''     the same in the transfer state.
+''   - Step 13 is a second sample. It is usable when step 10 was taken, step 11 refused (checking
+''     was on before the CMD0 of step 12), step 12 answered idle and step 13 drew a refused or taken
+''     reply; a usable second sample that disagrees with step 7 makes the verdict inconclusive. A
+''     line says whether it was used, and why not.
+''
+'' -D SD_PINS_EXTERNAL  the external SD header (base pin 16) in place of the P2 Edge socket.
+''
+'' LINE FORMATS
+''   >>> SERIAL PSN=$hhhhhhhh  PNM='<5 characters>' <<<      (or ">>> CID could not be read <<<")
+''   C0 init: spi_hz=<n> card_crc=<0|1> crc_probe=<n> warnings=$hh
+''     after initCardOnly() and before the clock is lowered: the operating SPI clock,
+''     sd.commandCRCChecking() (1 when the driver left CMD59(1) in force), sd.getCommandCRCProbe()
+''     (1 CRCP_ENFORCES: the init proved the card refuses a wrong CRC-7; any other code means the
+''     card may not be able to answer this question, and the controls will show it) and the low
+''     byte of sd.cardWarnings()
+''   C0 clock: spi_hz=<n>        the clock every frame below runs at: setSPISpeed()'s return. 0 means
+''                               the clock was not set; no frame is sent, and the verdict is
+''                               "inconclusive (the 400 kHz clock was not set)"
+''   C0 <nn> <name>: CMD<op> arg=$hhhhhhhh crc=$hh <good|BAD> r1=$hh class=<class> expect=<text>
+''     one per step. crc is the trailing byte sent; good is the frame's own CRC-7, BAD that byte
+''     XOR $02. r1 is the card's reply, "--" when none arrived. class reads the reply: refused (bit 3
+''     set: the CRC was checked), taken (no error bit), odd (another error bit, no bit 3), none (no
+''     reply). expect is what a card that follows the specification answers
+''   C0 second sample: used | unavailable (<why>)
+''     whether step 13 counts (see THE VERDICT); <why> is the first missing condition: step 10
+''     CMD59(1) not taken, step 11 did not show checking on, step 12 CMD0 not answered idle, step 13
+''     not answered, step 13 refused for another reason
+''   CMD0-CRC: <verdict> test=$hh test2=$hh cmd0=$hh cmd0_idle=$hh ctl_on=$hh ctl_off=$hh idle_on=$hh idle_off=$hh
+''     the verdict, then the raw R1 of steps 7, 13, 6, 12, 2, 4, 11 and 9 ("--" none or not asked).
+''     <verdict> is one of:
+''       still-on                 step 7 refused on bit 3, with step 9 taken: CMD0 did NOT turn
+''                                CRC checking off
+''       off                      step 7 taken, with the controls showing the card checks: CMD0
+''                                turned CRC checking off
+''       inconclusive (<why>)     the probe could not decide; <why> names the first missing condition:
+''                                init failed, the driver proved this card cannot take CMD59(1), the
+''                                400 kHz clock was not set, CMD59(1) not taken, CMD0 not answered
+''                                idle, test frame not answered, test frame refused for another
+''                                reason, samples disagree, or (step 7 refused) card refuses a bad
+''                                CRC under CMD59(0), or (step 7 taken) step 2 did not show CMD59(1)
+''                                turning checking on, or steps 9 and 11 did not tell off from on in
+''                                the idle state
+''   RESTORE: stop=<status> init=<status> read0=<status> card_crc=<0|1>
+''     the hand-back and re-initialisation through the driver: sd.stop()'s status, initCardOnly()'s,
+''     a read of sector 0, and sd.commandCRCChecking() afterwards. init=0 and read0=0 mean the card
+''     was left in a normal state
+''
+'' Build: SD_INCLUDE_ALL (initCardOnly(), readCIDRaw(), readSectorRaw(), setSPISpeed(),
+'' getCommandCRCProbe(), debugCalcCommandCRC() and the instrument debugRawFrame()).
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS           = 20
+    SD_MOSI         = 19
+    SD_MISO         = 18
+    SD_SCK          = 21
+#else
+    ' P2 Edge onboard SD slot
+    SD_CS           = 60
+    SD_MOSI         = 59
+    SD_MISO         = 58
+    SD_SCK          = 61
+#endif
+
+    PROBE_SPI_HZ    = 400_000                   ' every frame runs at the identification rate
+
+    ' The commands
+    OP_CMD0         = 0
+    OP_CMD58        = 58
+    OP_CMD59        = 59
+    CRC_ON          = 1
+    CRC_OFF         = 0
+
+    BAD_CRC_XOR     = $02                       ' one CRC-7 bit flipped, the end bit (bit 0) kept
+
+    ' R1 bits
+    R1_IDLE         = $01
+    R1_CRC_ERR      = $08
+    R1_ERROR_BITS   = $64                       ' illegal command, address and parameter errors
+
+    ' What a reply says (classify())
+    CL_NONE         = 0                         ' no reply
+    CL_REFUSED      = 1                         ' bit 3: the CRC was checked
+    CL_TAKEN        = 2                         ' no error bit
+    CL_ODD          = 3                         ' another error bit, no bit 3
+
+    NOT_ASKED       = -2                        ' a step that did not run, printed as "--"
+
+    SECTOR_SIZE     = 512
+    NUM_TEXT_LEN    = 12
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd : "micro_sd_fat32_fs"
+
+DAT
+    hexDigits       BYTE    "0123456789ABCDEF"
+    txtNone         BYTE    "none", 0
+    txtRefused      BYTE    "refused", 0
+    txtTaken        BYTE    "taken", 0
+    txtOdd          BYTE    "odd", 0
+
+VAR
+    BYTE    rx_buf[SECTOR_SIZE]
+    BYTE    cid_buf[16]
+    BYTE    cidPnm[8]
+    BYTE    r1Text[NUM_TEXT_LEN]
+    BYTE    t1[NUM_TEXT_LEN]
+    BYTE    t2[NUM_TEXT_LEN]
+    BYTE    t3[NUM_TEXT_LEN]
+    BYTE    t4[NUM_TEXT_LEN]
+    BYTE    t5[NUM_TEXT_LEN]
+    BYTE    t6[NUM_TEXT_LEN]
+    BYTE    t7[NUM_TEXT_LEN]
+    BYTE    t8[NUM_TEXT_LEN]
+    LONG    r1CtlOn, r1CtlOnBad, r1CtlOff, r1CtlOffBad      ' steps 1-4
+    LONG    r1ArmOn, r1Cmd0, r1Test                         ' steps 5-7
+    LONG    r1IdleOff, r1IdleOffBad, r1IdleOn, r1IdleOnBad  ' steps 8-11
+    LONG    r1Cmd0Idle, r1Test2, r1Leave                    ' steps 12-14
+    LONG    crcProbe                                        ' sd.getCommandCRCProbe() after the first init
+
+
+PUB go() | status, psn, idx, initHz, cardCrc, warnings, probeHz
+
+    debug(" ")
+    debug("============================================================")
+    debug("  CMD0 and CRC OFF (writes nothing)")
+    debug("============================================================")
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz")
+
+    clearReplies()
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("ERROR: initCardOnly failed: ", sdec_(status))
+        verdictLine(@"inconclusive (init failed)")
+        finish()
+        return
+
+    if sd.readCIDRaw(@cid_buf) == 0
+        psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
+        repeat idx from 0 to 4
+            cidPnm[idx] := cid_buf[3 + idx]
+        cidPnm[5] := 0
+        debug("  >>> SERIAL PSN=", uhex_long_(psn), "  PNM='", zstr_(@cidPnm), "' <<<")
+    else
+        debug("  >>> CID could not be read <<<")
+
+    ' Every driver call is made in a statement of its own, never inside a debug() argument: a
+    ' build without debug output drops the debug() statement and everything in it.
+    crcProbe := sd.getCommandCRCProbe()
+    initHz := sd.getSPIFrequency()
+    cardCrc := sd.commandCRCChecking() ? 1 : 0
+    warnings := sd.cardWarnings() & $FF
+    debug("C0 init: spi_hz=", udec_(initHz), " card_crc=", udec_(cardCrc), " crc_probe=", sdec_(crcProbe), ...
+          " warnings=", uhex_byte_(warnings))
+    if (warnings & sd.CW_NO_CMD_CRC) OR crcProbe == sd.CRCP_BROKE OR crcProbe == sd.CRCP_NO_RESTORE
+        ' The init's own probe saw this card break under CMD59(1), or not come back from the
+        ' CMD59(0) after it (warnings is the low byte, which holds CW_NO_CMD_CRC): no frame is sent
+        verdictLine(@"inconclusive (the driver proved this card cannot take CMD59(1))")
+        finish()
+        return
+    probeHz := sd.setSPISpeed(PROBE_SPI_HZ)
+    debug("C0 clock: spi_hz=", udec_(probeHz))
+    if probeHz == 0
+        ' setSPISpeed() returns 0 when it set nothing: no frame is sent at a clock not chosen here
+        verdictLine(@"inconclusive (the 400 kHz clock was not set)")
+        finish()
+        return
+
+    ' The transfer-state control
+    r1CtlOn     := sendFrame(@"01", @"ctl_on",        OP_CMD59, CRC_ON,  FALSE, @"$00")
+    r1CtlOnBad  := sendFrame(@"02", @"ctl_on_bad",    OP_CMD58, 0,       TRUE,  @"$08 refused")
+    r1CtlOff    := sendFrame(@"03", @"ctl_off",       OP_CMD59, CRC_OFF, FALSE, @"$00")
+    r1CtlOffBad := sendFrame(@"04", @"ctl_off_bad",   OP_CMD58, 0,       TRUE,  @"$00 taken")
+
+    ' The test
+    r1ArmOn     := sendFrame(@"05", @"arm_on",        OP_CMD59, CRC_ON,  FALSE, @"$00")
+    r1Cmd0      := sendFrame(@"06", @"cmd0",          OP_CMD0,  0,       FALSE, @"$01 idle")
+    r1Test      := sendFrame(@"07", @"test",          OP_CMD58, 0,       TRUE,  @"$09 still on | $01 off")
+
+    ' The idle-state control
+    r1IdleOff    := sendFrame(@"08", @"idle_off",     OP_CMD59, CRC_OFF, FALSE, @"$01")
+    r1IdleOffBad := sendFrame(@"09", @"idle_off_bad", OP_CMD58, 0,       TRUE,  @"$01 taken")
+    r1IdleOn     := sendFrame(@"10", @"idle_on",      OP_CMD59, CRC_ON,  FALSE, @"$01")
+    r1IdleOnBad  := sendFrame(@"11", @"idle_on_bad",  OP_CMD58, 0,       TRUE,  @"$09 refused")
+
+    ' The second sample, then CRC OFF
+    r1Cmd0Idle  := sendFrame(@"12", @"cmd0_idle",     OP_CMD0,  0,       FALSE, @"$01 idle")
+    r1Test2     := sendFrame(@"13", @"test2",         OP_CMD58, 0,       TRUE,  @"$09 still on | $01 off")
+    r1Leave     := sendFrame(@"14", @"leave_off",     OP_CMD59, CRC_OFF, FALSE, @"$01")
+
+    sample2Line()
+    verdictLine(verdict())
+    restore()
+    finish()
+
+
+PRI clearReplies()
+' Every step reads as not asked until it runs.
+
+    r1CtlOn := r1CtlOnBad := r1CtlOff := r1CtlOffBad := NOT_ASKED
+    r1ArmOn := r1Cmd0 := r1Test := NOT_ASKED
+    r1IdleOff := r1IdleOffBad := r1IdleOn := r1IdleOnBad := NOT_ASKED
+    r1Cmd0Idle := r1Test2 := r1Leave := NOT_ASKED
+    crcProbe := NOT_ASKED
+
+
+PRI sendFrame(pId, pName, op, arg, bBad, pExpect) : r1 | crc, pKind, pClass
+' Send one frame through sd.debugRawFrame() and print its line.
+'
+' @param pId - The step number text
+' @param pName - The step name text
+' @param op - The command: 0, 58 or 59
+' @param arg - Its argument
+' @param bBad - TRUE to send the frame's CRC byte XOR BAD_CRC_XOR
+' @param pExpect - What a card that follows the specification answers
+' @returns r1 - The R1, -1 when none arrived
+' @local crc - The trailing byte sent
+' @local pKind - "good" or "BAD"
+' @local pClass - The reply's class, as text
+
+    crc := sd.debugCalcCommandCRC(op, arg)
+    pKind := @"good"
+    if bBad
+        crc ^= BAD_CRC_XOR
+        pKind := @"BAD"
+    r1 := sd.debugRawFrame(op, arg, crc)
+    fmtR1(@r1Text, r1)
+    pClass := className(classify(r1))
+    debug("C0 ", zstr_(pId), " ", zstr_(pName), ": CMD", udec_(op), " arg=", uhex_long_(arg), " crc=", uhex_byte_(crc), ...
+          " ", zstr_(pKind), " r1=", zstr_(@r1Text), " class=", zstr_(pClass), " expect=", zstr_(pExpect))
+
+
+PRI classify(r1) : cls
+' What a reply says about CRC checking.
+'
+' @param r1 - The R1, -1 when none arrived (or NOT_ASKED)
+' @returns cls - CL_NONE, CL_REFUSED, CL_TAKEN or CL_ODD
+
+    if r1 < 0
+        cls := CL_NONE
+    elseif r1 & R1_CRC_ERR
+        cls := CL_REFUSED
+    elseif r1 & R1_ERROR_BITS
+        cls := CL_ODD
+    else
+        cls := CL_TAKEN
+
+
+PRI className(cls) : pText
+' The word for a class.
+'
+' @param cls - A CL_ value
+' @returns pText - Its text
+
+    case cls
+        CL_REFUSED: pText := @txtRefused
+        CL_TAKEN:   pText := @txtTaken
+        CL_ODD:     pText := @txtOdd
+        other:      pText := @txtNone
+
+
+PRI verdict() : pText | bIdleDisc, cls1, cls2
+' The verdict text, from the replies the steps recorded. The first condition that fails names it.
+'
+' *** EACH ANSWER NEEDS THE CONTROL THAT COULD FAKE IT. *** Step 7 refused on bit 3 is the card
+' saying, in the bit the specification gives for it, that it checked the CRC-7 of a frame sent
+' after the CMD0; it reads still-on only when the card has also been seen to TAKE a bad CRC under
+' CMD59(0) in the idle state step 7 runs in (step 9), because a card that refuses a bad CRC there
+' whatever CMD59 says would answer step 7 the same way. Step 7 taken is also what a card that never checks would answer, so
+' off is given only when the controls show this card does check: step 2 refused (CMD59(1) turns
+' checking on in the transfer state, as step 5 did before the CMD0) and steps 9 and 11 told off
+' from on in the idle state, where step 7 runs.
+'
+' @returns pText - "still-on", "off" or "inconclusive (<why>)"
+' @local bIdleDisc - TRUE when steps 9 and 11 tell CRC off from CRC on in the idle state
+' @local cls1 - Step 7's class
+' @local cls2 - Step 13's class
+
+    bIdleDisc := classify(r1IdleOffBad) == CL_TAKEN AND classify(r1IdleOnBad) == CL_REFUSED
+    cls1 := classify(r1Test)
+    cls2 := classify(r1Test2)
+
+    if r1ArmOn <> $00
+        return @"inconclusive (CMD59(1) not taken)"
+    if r1Cmd0 <> R1_IDLE
+        return @"inconclusive (CMD0 not answered idle)"
+    if cls1 == CL_NONE
+        return @"inconclusive (test frame not answered)"
+    if cls1 == CL_ODD
+        return @"inconclusive (test frame refused for another reason)"
+    if sample2Why() == 0 AND cls2 <> cls1
+        return @"inconclusive (samples disagree)"
+    if cls1 == CL_REFUSED
+        case classify(r1IdleOffBad)
+            CL_TAKEN:   return @"still-on"
+            CL_REFUSED: return @"inconclusive (card refuses a bad CRC in the idle state under CMD59(0))"
+            other:      return @"inconclusive (step 9, the idle-state CMD59(0) control, was not answered)"
+    if classify(r1CtlOnBad) <> CL_REFUSED
+        return @"inconclusive (test frame taken, but step 2 did not show CMD59(1) turning checking on)"
+    ifnot bIdleDisc
+        return @"inconclusive (test frame taken, but steps 9 and 11 did not tell off from on in the idle state)"
+    return @"off"
+
+
+PRI sample2Why() : pWhy
+' Whether step 13 is a second sample of the question step 7 asks: the card was checking before
+' the CMD0 of step 12 (step 10 taken and step 11 refused on bit 3), the CMD0 was answered idle,
+' and step 13 drew a reply that is refused on bit 3 or taken.
+'
+' @returns pWhy - 0 when the sample is usable, else the first reason it is not
+
+    if r1IdleOn <> R1_IDLE
+        return @"step 10 CMD59(1) not taken"
+    if classify(r1IdleOnBad) <> CL_REFUSED
+        return @"step 11 did not show checking on"
+    if r1Cmd0Idle <> R1_IDLE
+        return @"step 12 CMD0 not answered idle"
+    if classify(r1Test2) == CL_NONE
+        return @"step 13 not answered"
+    if classify(r1Test2) == CL_ODD
+        return @"step 13 refused for another reason"
+    pWhy := 0
+
+
+PRI sample2Line() | pWhy
+' The line that says whether the second sample was used, and if not, why.
+'
+' @local pWhy - sample2Why()'s answer
+
+    pWhy := sample2Why()
+    if pWhy == 0
+        debug("C0 second sample: used")
+    else
+        debug("C0 second sample: unavailable (", zstr_(pWhy), ")")
+
+
+PRI verdictLine(pVerdict)
+' The CMD0-CRC line: the verdict, then the raw R1 of the steps it was read from.
+'
+' @param pVerdict - The verdict text
+
+    fmtR1(@t1, r1Test)
+    fmtR1(@t2, r1Test2)
+    fmtR1(@t3, r1Cmd0)
+    fmtR1(@t4, r1Cmd0Idle)
+    fmtR1(@t5, r1CtlOnBad)
+    fmtR1(@t6, r1CtlOffBad)
+    fmtR1(@t7, r1IdleOnBad)
+    fmtR1(@t8, r1IdleOffBad)
+    debug("CMD0-CRC: ", zstr_(pVerdict), " test=", zstr_(@t1), " test2=", zstr_(@t2), " cmd0=", zstr_(@t3), ...
+          " cmd0_idle=", zstr_(@t4), " ctl_on=", zstr_(@t5), " ctl_off=", zstr_(@t6), " idle_on=", zstr_(@t7), ...
+          " idle_off=", zstr_(@t8))
+
+
+PRI restore() | stopStatus, initStatus, readStatus, cardCrc
+' Hand the card back and initialise it again through the driver: stop() (CMD59(0) when the driver
+' left checking on, then CMD0), initCardOnly() (a full init), and one read of sector 0. A repeat
+' initCardOnly() in raw mode without the stop() would send the card nothing.
+'
+' @local stopStatus - sd.stop()'s status
+' @local initStatus - initCardOnly()'s status
+' @local readStatus - The sector-0 read's status, or NOT_ASKED when the init failed
+' @local cardCrc - 1 when sd.commandCRCChecking() reads TRUE afterwards
+
+    stopStatus := sd.stop()
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    readStatus := NOT_ASKED
+    if initStatus == 0
+        readStatus := sd.readSectorRaw(0, @rx_buf)
+    cardCrc := sd.commandCRCChecking() ? 1 : 0
+    debug("RESTORE: stop=", sdec_(stopStatus), " init=", sdec_(initStatus), " read0=", sdec_(readStatus), ...
+          " card_crc=", udec_(cardCrc))
+
+
+PRI finish()
+' End the session as every diagnostic's does: the driver hands the card back and stops.
+
+    debug(" ")
+    sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+
+
+PRI fmtR1(p_dst, value)
+' "$hh", or "--" for no reply or a step not asked.
+'
+' @param p_dst - Where the text goes (NUM_TEXT_LEN bytes)
+' @param value - The R1, negative for none
+
+    if value < 0
+        BYTE[p_dst][0] := "-"
+        BYTE[p_dst][1] := "-"
+        BYTE[p_dst][2] := 0
+        return
+    BYTE[p_dst][0] := "$"
+    BYTE[p_dst][1] := BYTE[@hexDigits][(value >> 4) & $F]
+    BYTE[p_dst][2] := BYTE[@hexDigits][value & $F]
+    BYTE[p_dst][3] := 0
+
+CON { license }
+
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

@@ -1,0 +1,663 @@
+'' =================================================================================================
+''
+''   File....... SD_expiry_pull_probe.spin2
+''   Purpose.... What the driver returns when a transfer has failed (a stalled or short-clocked read,
+''               or a write's busy timeout) and the card is then pulled: the failure is forced, the
+''               operator pulls the card at a prompt, and the next read, multi-block read, write,
+''               unmount() and mount() are made and each status printed by name
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+'' THE QUESTION. After a short-clocked or stalled read (or a write whose busy wait timed out), when
+'' the card is then removed, what do the next calls return? The claim measured: each read or write
+'' returns a failure -- E_NO_CARD or E_TIMEOUT, or E_CARD_WEDGED after a write's busy timeout -- and
+'' never SUCCESS or a short count, and no call hangs.
+''
+'' THE OPERATOR PULLS THE CARD. After the forced failure the program prints
+''     >>> PULL THE CARD NOW (you have 30 s) <<<
+'' and then a countdown line every 5 s. Pull the card out of the socket within the 30 s and leave it
+'' out. The program cannot see whether a card is present (no card-detect line), so it does not wait
+'' for the pull: when the window closes the next calls run whether or not the card was pulled, and
+'' the closing mount() says which (a card that is still there mounts). When the program ends it prints
+''     >>> RE-SEAT THE CARD; power-cycle it if the next run cannot mount it <<<
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_expiry_pull_probe.spin2 -t 360 --silence 180
+''
+'' DURATION: about 60 s in practice (the 30 s window and the calls against an empty socket). THE
+'' BOUND is longer: every wait the driver makes against a card that does not answer is taken at its
+'' own ceiling. Per wait: a command frame through cmd() 1.5 s (the byte before it, PRESELECT_BUSY_MS
+'' 500 ms, then the 1 s R1 wait); a start token 5 s (the SDSC ceiling; 100 ms on SDHC/SDXC); a
+'' CMD12 stop 1.1 s (its R1, 100 ms, then a 1 s busy wait); a CMD13 status check 0.1 s (its R1,
+'' 100 ms); a data response 0.1 s; a busy wait 1 s (WRITE_TIMEOUT_MS). An R1 or start-token timeout
+'' ends a single-block read's retry loop; only a CRC event retries a read or a write, up to 3
+'' attempts in all. So, after the pull:
+''     the window                                                                     30.0 s
+''     call 1, one read:      two CRC-retried attempts 2 x (frame 1.5 + token 5.0), then
+''                            one whose token times out (1.5 + 5.0 + stop 1.1)           20.6 s
+''     call 2, two blocks:    CMD23 1.5 + CMD18 1.5 + 2 tokens 10.0 + stop 1.1 + CMD13 0.1 14.2 s
+''     call 3, one write:     the volume mark (a FAT sector read 20.6 + two FAT writes
+''                            2 x 8.1) + the sector write 8.1, where one write is
+''                            3 x (frame 1.5 + response 0.1 + busy 1.0 + CMD13 0.1)      44.9 s
+''     call 4, unmount():     the volume state (20.6 + 2 x 8.1) + FSInfo (20.6 + 8.1)     65.5 s
+''     call 5, mount():       power-on 0.1 + CMD12 R1 1.0 + 0.01 + busy check 0.5
+''                            + 5 x (CMD0 R1 1.0 + 0.01)                                  6.7 s
+''     stop():                CMD59(0) 1.5 + busy 2.0 (RELEASE_BUSY_MAX_MS) + CMD0 1.0
+''                            + the lifecycle waits 0.8                                  5.3 s
+''     the closing pause                                                                0.3 s
+''                                                                               sum 187.5 s
+'' and before the pull (two initialisations, three reads, a stop, the forced call) under 20 s:
+'' about 208 s in all, so -t is 360. The longest silent stretch is one call (65.5 s at most, the
+'' unmount); the silence budget is set to 180 s.
+''
+'' THE CLOCK. Every figure in milliseconds, the pull window's deadline included, is counted by a
+'' second cog that adds up whole milliseconds from lower-long GETCT() differences (each far under a
+'' counter wrap), scaled by clkfreq. GETMS() is not used: it reads the counter's upper long, which
+'' the P2's erratum E3 can leave whole wraps behind in some cog layouts.
+''
+'' THE ARMS, one per build (one pull per run, so arms are separate runs). Each uses a test hook
+'' [SD_INCLUDE_TEST_HOOKS] on a healthy card: the failure is forged on the P2's side, the card's
+'' own answers are real. The hooks are cleared (sd.clearTestErrors()) before the pull, so nothing
+'' after it is forged. Each arm names the code its call is expected to return (from the hook's own
+'' documentation and the driver path it takes); a call that returns another code ends the run
+'' inconclusive before the prompt.
+''   (none)                    READ-STALL, an expiry: sd.setTestForceStreamerStall(), then
+''                             readSectorRaw(100000): the read's streamer burst cannot finish and the
+''                             bounded wait expires. Expected: E_TIMEOUT
+''   -D EP_READ_SHORT_CLOCK    READ-SHORT-CLOCK, not an expiry (the hook never reaches the streamer's
+''                             expiry path): sd.setTestForceShortClock(8), then readSectorRaw(100000):
+''                             every burst of the read is clocked half a byte short, so its CRC check
+''                             fails on every attempt. Expected: E_CRC_ERROR
+''   -D EP_WRITE_BUSY_TIMEOUT  WRITE-BUSY-TIMEOUT: sd.setTestForceBusyTimeout(1), then
+''                             writeSectorRaw(100000) of the bytes read from it at the start: the write
+''                             lands, and its busy wait runs out at once as if the card were still
+''                             programming. Expected: E_CARD_BUSY
+''
+'' THE GATE, BEFORE ANY MOUNT. The card is first initialised in raw mode (initCardOnly()) and its
+'' CID read; the run ends there, with nothing written and no volume mounted, for
+''   - a card whose CID cannot be read, or that must never be written (isp_rt_cards.neverFormat());
+''   - a card that sends no data CRC (CW_NO_DATA_CRC in cardWarnings()): the driver cannot check
+''     its reads, so the baseline below, which a write puts back, could be a misread;
+''   - a baseline that is not two clean reads of LBA 100000..100001 that agree byte for byte.
+'' Only then is the raw session stopped and the volume mounted.
+''
+'' THE SECTORS IT TOUCHES. The scratch sectors SD_diag_busy_profile and the High-Speed study
+'' instruments use: LBA 100_000 and 100_001.
+''   - Reads: both, twice, for the baseline; 100_000 for a forced read; both again after the pull.
+''   - Writes: 100_000 only, and only with the 512 bytes the baseline read there, so a write that
+''     lands leaves the sector as it was: call 3 after the pull, and, in the write arm, the forced
+''     write before it.
+''   - The volume's own state in FAT[1] of both FATs, as the driver keeps it: a mounted session's
+''     first raw write marks the volume in use, and unmount() writes the session's verdict there (a
+''     disk error, when a read or write of the session failed, which the forced failure is).
+'' *** IN ANY ARM, A CARD STILL IN THE SOCKET AT CALLS 3 AND 4 IS WRITTEN *** -- the operator did not
+'' pull it, or reseated it: call 3 marks the volume in use in FAT[1] and writes LBA 100_000 with its
+'' own bytes, and call 4's unmount() records a disk error in FAT[1], so the volume is left flagged
+'' for the fsck utility. A card that was pulled receives none of it; after the write arm the volume
+'' then reads as not cleanly unmounted at its next mount (the forced write marked it in use).
+'' *** AN INCONCLUSIVE RUN CAN LEAVE IT FLAGGED TOO. *** When the forced call does not return its
+'' expected code the run ends before the prompt with the card still mounted; a forced read that
+'' failed has latched a failure for the session, and the final unmount inside stop() writes it into
+'' FAT[1] as a disk error. Whatever the outcome, run the fsck utility or format the card before using
+'' it for anything else.
+''
+'' -D SD_PINS_EXTERNAL  the external SD header (base pin 16) in place of the P2 Edge socket.
+''
+'' LINE FORMATS
+''   EP arm: <READ-STALL | READ-SHORT-CLOCK | WRITE-BUSY-TIMEOUT>   the build's arm
+''   EP sectors: read 100000..100001, write 100000 with its own bytes   (fixed text)
+''   EP identify: status=<n> (<NAME>)                     the raw-mode initCardOnly() of the gate
+''   >>> SERIAL PSN=$hhhhhhhh  PNM='<5 characters>' <<<  (or ">>> CID could not be read <<<")
+''   EP warnings: $hh                                     the low byte of cardWarnings()
+''   EP baseline: read1=<NAME> read2=<NAME> same=<0|1>    the two readSectorsRaw(100000, 2) and
+''                                                        whether their 1024 bytes agree
+''   EP gate: closed (<why>); nothing was written and no volume was mounted
+''     instead of everything below, when the gate refuses (see THE GATE)
+''   EP mount: status=<n> (<NAME>)                        the opening mount()
+''   EP forced failure: call=<call> status=<n> (<NAME>) ms=<n> expect=<NAME> match=<yes|no>
+''   >>> PULL THE CARD NOW (you have 30 s) <<<
+''   EP pull window: <n> s left                           every 5 s
+''   EP pull window closed after <n> ms: the next calls run now
+''   EP call <k> -> <call>                                printed BEFORE each call, so a call that
+''                                                        never returns is named
+''   EP call <k> <call>: status=<n> (<NAME>) ms=<n> [count=<n>] [cmd0_tries=<n> cmd0_last=$hh]
+''     after each call; count is lastRawSectorCount() for the multi-block read; cmd0_tries and
+''     cmd0_last are getInitCmdReplies() after the closing mount: the CMD0 attempts it made and the
+''     last one's reply ($FF none, $01 idle)
+''     k = 1 readSectorRaw(100000), 2 readSectorsRaw(100000, 2), 3 writeSectorRaw(100000),
+''         4 unmount(), 5 mount()
+''   EXPIRY-PULL: <verdict> read=<NAME> reads=<NAME> count=<n> write=<NAME> unmount=<NAME> mount=<NAME> slowest_ms=<n>
+''     THE CARD COUNTS AS PULLED only when the closing mount failed at its CMD0, the one step a card
+''     that is not there can fail at: initCard() returns E_NO_CARD when no CMD0 drew a reply,
+''     E_BAD_RESPONSE when a reply came that was not idle (a line nothing drives can read low), and
+''     E_CARD_WEDGED in place of either after a write's busy timeout. So the mount's code must be one
+''     of those three AND no CMD0 attempt may have been answered idle (cmd0_last not $01). E_TIMEOUT
+''     and every other init failure come after an idle CMD0, from a card that is there.
+''     <verdict> reads calls 1-3 (the reads and the write) once the card counts as pulled:
+''       success-after-pull     a read or the write returned SUCCESS with the card pulled: the failure
+''                              this program looks for
+''       short-count            the multi-block read counted sectors (count above 0) with the card gone
+''       as-predicted           every one returned E_NO_CARD or E_TIMEOUT (E_CARD_WEDGED too, in the
+''                              write arm)
+''       other-code             every one failed, and at least one with a code outside that set: no
+''                              success, but not the predicted code
+''       inconclusive (<why>)   the forced call did not return its expected code (printed before the
+''                              prompt, which is then not shown); the closing mount succeeded (the
+''                              card was not pulled, or was reseated); or it failed in a way that does
+''                              not show the card gone (another code, or a CMD0 answered idle)
+''     unmount and mount are reported, not judged: unmount() always completes and may have nothing to
+''     write. slowest_ms is the longest of calls 1-5. "not-asked" (count -1) for a call that did not run.
+''   THE FAILURE PATHS. An identify that fails or an opening mount that fails prints an ERROR line,
+''   and a closed gate its EP gate line, then END_SESSION, with no EXPIRY-PULL line and no prompt.
+''
+'' Build: SD_INCLUDE_ALL and SD_INCLUDE_TEST_HOOKS (initCardOnly(), readSectorsRaw(), readCIDRaw(),
+'' the hooks).
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS           = 20
+    SD_MOSI         = 19
+    SD_MISO         = 18
+    SD_SCK          = 21
+#else
+    ' P2 Edge onboard SD slot
+    SD_CS           = 60
+    SD_MOSI         = 59
+    SD_MISO         = 58
+    SD_SCK          = 61
+#endif
+
+    ' The arms
+    ARM_READ_STALL  = 0
+    ARM_READ_SHORT  = 1
+    ARM_WRITE_BUSY  = 2
+#ifdef EP_WRITE_BUSY_TIMEOUT
+    ARM             = ARM_WRITE_BUSY
+#elseifdef EP_READ_SHORT_CLOCK
+    ARM             = ARM_READ_SHORT
+#else
+    ARM             = ARM_READ_STALL
+#endif
+
+    SHORT_CLOCK_EDGES = 8                       ' SCK transitions withheld per burst: half a byte
+
+    ' The scratch sectors
+    SECTOR          = 100_000
+    SECTOR_COUNT    = 2                         ' SECTOR and SECTOR + 1
+
+    ' The pull window: a fixed count of short waits, each far under waitms()'s range, with a
+    ' deadline on the millisecond count inside it
+    PULL_WINDOW_MS  = 30_000
+    POLL_MS         = 250
+    TICK_MS         = 5_000
+    POLLS_MAX       = PULL_WINDOW_MS / POLL_MS + 4    ' the bound the loop never passes, whatever the count reads
+
+    MS_STACK_LONGS  = 64                        ' the millisecond counter's stack: it needs about 15 longs (a call frame, three locals, a short expression stack); 64 is a margin, not a measurement
+
+    R1_IDLE         = $01                       ' CMD0's answer from a card that is there
+    NOT_ASKED       = $7FFF_FFFF                ' a call that did not run
+
+    SECTOR_SIZE     = 512
+    BASE_BYTES      = SECTOR_SIZE * SECTOR_COUNT
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any mount
+
+DAT
+    txtSuccess      BYTE    "SUCCESS", 0
+    txtTimeout      BYTE    "E_TIMEOUT", 0
+    txtBadResponse  BYTE    "E_BAD_RESPONSE", 0
+    txtCrcError     BYTE    "E_CRC_ERROR", 0
+    txtWriteRej     BYTE    "E_WRITE_REJECTED", 0
+    txtCardBusy     BYTE    "E_CARD_BUSY", 0
+    txtIoError      BYTE    "E_IO_ERROR", 0
+    txtNoCard       BYTE    "E_NO_CARD", 0
+    txtBadPin       BYTE    "E_BAD_PIN_CONFIG", 0
+    txtNotSupported BYTE    "E_NOT_SUPPORTED", 0
+    txtWedged       BYTE    "E_CARD_WEDGED", 0
+    txtNotMounted   BYTE    "E_NOT_MOUNTED", 0
+    txtNotFat32     BYTE    "E_NOT_FAT32", 0
+    txtBadSecSize   BYTE    "E_BAD_SECTOR_SIZE", 0
+    txtBadFsinfo    BYTE    "E_BAD_FSINFO", 0
+    txtStack        BYTE    "E_STACK_OVERFLOW", 0
+    txtMetaProt     BYTE    "E_METADATA_PROTECTED", 0
+    txtNoLock       BYTE    "E_NO_LOCK", 0
+    txtNoCog        BYTE    "E_NO_COG", 0
+    txtDrvBusy      BYTE    "E_DRIVER_BUSY", 0
+    txtInvalid      BYTE    "E_INVALID_PARAM", 0
+    txtAsyncBusy    BYTE    "E_ASYNC_BUSY", 0
+    txtNotAsked     BYTE    "not-asked", 0
+    txtOther        BYTE    "other", 0
+
+VAR
+    BYTE    ownBuf[BASE_BYTES]                  ' the scratch sectors as the first baseline read gave them: what a write puts back
+    BYTE    rxBuf[BASE_BYTES]                   ' the second baseline read, and every later read
+    BYTE    cid_buf[16]
+    BYTE    cidPnm[8]
+    LONG    callMs                              ' the last call's length, from noteMs()
+    LONG    slowestMs                           ' the longest of calls 1-5
+    LONG    msNow                               ' whole milliseconds since msCounter() started, written by its cog alone
+    LONG    msCog                               ' the counter's cog, -1 when it is not running
+    LONG    msStack[MS_STACK_LONGS]
+
+
+PUB go() | status, psn, idx, warnings, sBase1, sBase2, bSame, sRead, sReads, nCount, sWrite, sUnmount, sMount, cmd0Tries, cmd0Last, t0
+
+    debug(" ")
+    debug("============================================================")
+    debug("  Forced failure, then card removal (operator pulls the card)")
+    debug("============================================================")
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz")
+    msNow := 0
+    msCog := -1
+    COGSPIN(NEWCOG, msCounter(), @msStack)              ' the counter writes its own cog number into msCog as its first act
+    t0 := GETCT()
+    repeat while msCog < 0 AND (GETCT() - t0) < clkfreq / 10
+    if msCog < 0
+        debug("ERROR: no cog for the millisecond counter; nothing was done")
+        finish()
+        return
+    case ARM
+        ARM_READ_SHORT: debug("EP arm: READ-SHORT-CLOCK")
+        ARM_WRITE_BUSY: debug("EP arm: WRITE-BUSY-TIMEOUT")
+        other:          debug("EP arm: READ-STALL")
+    debug("EP sectors: read 100000..100001, write 100000 with its own bytes")
+
+    ' THE GATE, in raw mode, before any mount: nothing below writes until it has passed.
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("EP identify: status=", sdec_(status), " (", zstr_(statusName(status)), ")")
+    if status < 0
+        debug("ERROR: the card did not initialise; nothing was done")
+        finish()
+        return
+    if sd.readCIDRaw(@cid_buf) <> 0
+        debug("  >>> CID could not be read <<<")
+        gateClosed(@"the CID could not be read")
+        return
+    psn := (cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]
+    repeat idx from 0 to 4
+        cidPnm[idx] := cid_buf[3 + idx]
+    cidPnm[5] := 0
+    debug("  >>> SERIAL PSN=", uhex_long_(psn), "  PNM='", zstr_(@cidPnm), "' <<<")
+    if cards.neverFormat(@cid_buf)
+        gateClosed(@"this card must never be written")
+        return
+    warnings := sd.cardWarnings()
+    debug("EP warnings: ", uhex_byte_(warnings & $FF))
+    if warnings & sd.CW_NO_DATA_CRC
+        gateClosed(@"the card sends no data CRC (CW_NO_DATA_CRC): its reads cannot be checked, so the baseline a write puts back could be a misread")
+        return
+
+    ' The baseline: the bytes any write of SECTOR puts back, read twice and compared
+    sBase1 := sd.readSectorsRaw(SECTOR, SECTOR_COUNT, @ownBuf)
+    sBase2 := sd.readSectorsRaw(SECTOR, SECTOR_COUNT, @rxBuf)
+    bSame := sBase1 == 0 AND sBase2 == 0 AND bytesSame(@ownBuf, @rxBuf, BASE_BYTES)
+    debug("EP baseline: read1=", zstr_(statusName(sBase1)), " read2=", zstr_(statusName(sBase2)), " same=", udec_(bSame ? 1 : 0))
+    ifnot bSame
+        gateClosed(@"the two baseline reads did not both succeed and agree")
+        return
+
+    ' The gate has passed: end the raw session and mount the volume
+    sd.stop()
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("EP mount: status=", sdec_(status), " (", zstr_(statusName(status)), ")")
+    if status < 0
+        debug("ERROR: the opening mount failed; nothing was written")
+        finish()
+        return
+
+    ifnot forceFailure()
+        ' stop() in finish() makes the final unmount: a forced read that failed is then recorded
+        ' in FAT[1] as a disk error (see the header)
+        resultLine(@"inconclusive (the forced call did not return its expected code)", NOT_ASKED, NOT_ASKED, NOT_ASKED, NOT_ASKED, NOT_ASKED, NOT_ASKED)
+        finish()
+        return
+
+    pullWindow()
+
+    ' The next calls, each timed and each named before it is made
+    slowestMs := 0
+    debug("EP call 1 -> readSectorRaw(100000)")
+    sRead := timedRead()
+    debug("EP call 1 readSectorRaw(100000): status=", sdec_(sRead), " (", zstr_(statusName(sRead)), ") ms=", udec_(callMs))
+
+    debug("EP call 2 -> readSectorsRaw(100000, 2)")
+    sReads := timedReads()
+    nCount := sd.lastRawSectorCount()
+    debug("EP call 2 readSectorsRaw(100000, 2): status=", sdec_(sReads), " (", zstr_(statusName(sReads)), ") ms=", udec_(callMs), ...
+          " count=", sdec_(nCount))
+
+    debug("EP call 3 -> writeSectorRaw(100000)")
+    sWrite := timedWrite()
+    debug("EP call 3 writeSectorRaw(100000): status=", sdec_(sWrite), " (", zstr_(statusName(sWrite)), ") ms=", udec_(callMs))
+
+    debug("EP call 4 -> unmount()")
+    sUnmount := timedUnmount()
+    debug("EP call 4 unmount(): status=", sdec_(sUnmount), " (", zstr_(statusName(sUnmount)), ") ms=", udec_(callMs))
+
+    debug("EP call 5 -> mount()")
+    sMount := timedMount()
+    _, cmd0Tries, _, cmd0Last := sd.getInitCmdReplies()
+    debug("EP call 5 mount(): status=", sdec_(sMount), " (", zstr_(statusName(sMount)), ") ms=", udec_(callMs), ...
+          " cmd0_tries=", udec_(cmd0Tries), " cmd0_last=", uhex_byte_(cmd0Last & $FF))
+
+    resultLine(verdict(sRead, sReads, nCount, sWrite, sMount, cmd0Last), sRead, sReads, nCount, sWrite, sUnmount, sMount)
+    debug(">>> RE-SEAT THE CARD; power-cycle it if the next run cannot mount it <<<")
+    finish()
+
+
+PRI forceFailure() : bMatched | status, expected, t0, ms, pCall, pMatch
+' Arm the build's hook and make the one call it is for, then clear every hook. The call must
+' return the code its hook gives: the hook's own documentation names it.
+'
+' @returns bMatched - TRUE when the call returned the expected code
+' @local status - The call's status
+' @local expected - The code the arm's call is expected to return
+' @local t0 - msNow before the call
+' @local ms - The call's length
+' @local pCall - The call, as text
+' @local pMatch - "yes" or "no"
+
+    t0 := msNow
+    case ARM
+        ARM_READ_SHORT:
+            pCall := @"readSectorRaw(100000)"
+            expected := sd.E_CRC_ERROR
+            sd.setTestForceShortClock(SHORT_CLOCK_EDGES)
+            status := sd.readSectorRaw(SECTOR, @rxBuf)
+        ARM_WRITE_BUSY:
+            pCall := @"writeSectorRaw(100000)"
+            expected := sd.E_CARD_BUSY
+            sd.setTestForceBusyTimeout(1)
+            status := sd.writeSectorRaw(SECTOR, @ownBuf)
+        other:
+            pCall := @"readSectorRaw(100000)"
+            expected := sd.E_TIMEOUT
+            sd.setTestForceStreamerStall()
+            status := sd.readSectorRaw(SECTOR, @rxBuf)
+    ms := msNow - t0
+    sd.clearTestErrors()                                    ' nothing after this point is forged
+    bMatched := status == expected
+    pMatch := bMatched ? @"yes" : @"no"
+    debug("EP forced failure: call=", zstr_(pCall), " status=", sdec_(status), " (", zstr_(statusName(status)), ") ms=", ...
+          udec_(ms), " expect=", zstr_(statusName(expected)), " match=", zstr_(pMatch))
+
+
+PRI pullWindow() | t0, elapsed, polls, nextTick
+' The prompt, then PULL_WINDOW_MS of short waits with a countdown line every TICK_MS. The window
+' ends at the deadline on msNow, and in any case after POLLS_MAX waits.
+'
+' @local t0 - msNow at the prompt
+' @local elapsed - ms since the prompt
+' @local polls - Waits made
+' @local nextTick - The elapsed time of the next countdown line
+
+    debug(">>> PULL THE CARD NOW (you have 30 s) <<<")
+    t0 := msNow
+    nextTick := TICK_MS
+    polls := 0
+    repeat
+        waitms(POLL_MS)
+        polls++
+        elapsed := msNow - t0
+        if elapsed >= PULL_WINDOW_MS OR polls >= POLLS_MAX
+            quit
+        if elapsed >= nextTick
+            debug("EP pull window: ", udec_((PULL_WINDOW_MS - nextTick) / 1000), " s left")
+            nextTick += TICK_MS
+    elapsed := msNow - t0
+    debug("EP pull window closed after ", udec_(elapsed), " ms: the next calls run now")
+
+
+PRI timedRead() : status | t0
+' Call 1: one sector, after the pull.
+'
+' @returns status - readSectorRaw()'s status
+' @local t0 - msNow before the call
+
+    t0 := msNow
+    status := sd.readSectorRaw(SECTOR, @rxBuf)
+    noteMs(t0)
+
+
+PRI timedReads() : status | t0
+' Call 2: both scratch sectors in one multi-block read, after the pull.
+'
+' @returns status - readSectorsRaw()'s status
+' @local t0 - msNow before the call
+
+    t0 := msNow
+    status := sd.readSectorsRaw(SECTOR, SECTOR_COUNT, @rxBuf)
+    noteMs(t0)
+
+
+PRI timedWrite() : status | t0
+' Call 3: SECTOR, written with the bytes the baseline read there.
+'
+' @returns status - writeSectorRaw()'s status
+' @local t0 - msNow before the call
+
+    t0 := msNow
+    status := sd.writeSectorRaw(SECTOR, @ownBuf)
+    noteMs(t0)
+
+
+PRI timedUnmount() : status | t0
+' Call 4: the unmount.
+'
+' @returns status - unmount()'s status
+' @local t0 - msNow before the call
+
+    t0 := msNow
+    status := sd.unmount()
+    noteMs(t0)
+
+
+PRI timedMount() : status | t0
+' Call 5: the closing mount, which also says whether a card is in the socket.
+'
+' @returns status - mount()'s status
+' @local t0 - msNow before the call
+
+    t0 := msNow
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    noteMs(t0)
+
+
+PRI noteMs(t0)
+' Record the call's length in callMs and keep the longest in slowestMs.
+'
+' @param t0 - msNow before the call
+
+    callMs := msNow - t0
+    slowestMs #>= callMs
+
+
+PRI msCounter() | msClk, last, whole
+' The millisecond count, on a cog of its own: msNow takes every whole millisecond that has passed,
+' measured as a lower-long GETCT() difference scaled by clkfreq. Each difference read is a few
+' microseconds of this loop, far under a counter wrap, so no reading of the counter's upper long
+' (GETMS()) is needed. last moves on by the clocks counted, so no fraction is lost.
+'
+' @local msClk - Clocks in one millisecond
+' @local last - The counter value counted up to
+' @local whole - Whole milliseconds since last
+
+    msCog := COGID()                                    ' its own cog, which finish() stops: a launch's return can misreport the cog
+    msClk := clkfreq / 1000
+    last := GETCT()
+    repeat
+        whole := (GETCT() - last) +/ msClk
+        if whole > 0
+            msNow += whole
+            last += whole * msClk
+
+
+PRI bytesSame(pFirst, pSecond, nBytes) : bEqual | idx
+' Whether two buffers hold the same bytes.
+'
+' @param pFirst - The first buffer
+' @param pSecond - The second buffer
+' @param nBytes - Bytes to compare
+' @returns bEqual - TRUE when every byte agrees
+' @local idx - Byte position
+
+    bEqual := TRUE
+    repeat idx from 0 to nBytes - 1
+        if BYTE[pFirst][idx] <> BYTE[pSecond][idx]
+            return FALSE
+
+
+PRI verdict(sRead, sReads, nCount, sWrite, sMount, cmd0Last) : pText
+' The verdict, from calls 1-3, once the closing mount shows the card gone.
+'
+' THE CARD COUNTS AS PULLED only when the closing mount failed at its CMD0. initCard() returns
+' E_NO_CARD when no CMD0 drew a reply, E_BAD_RESPONSE when a reply came that was not idle, and
+' E_CARD_WEDGED in place of either after a write's busy timeout; every later step of the init, and
+' E_TIMEOUT with it, runs only after a CMD0 answered idle, which a card that is not there cannot
+' give. So the code must be one of the three, and the last CMD0 must not have been answered idle.
+'
+' @param sRead - Call 1's status
+' @param sReads - Call 2's status
+' @param nCount - Call 2's validated count
+' @param sWrite - Call 3's status
+' @param sMount - Call 5's status
+' @param cmd0Last - The closing mount's last CMD0 reply (getInitCmdReplies())
+' @returns pText - The verdict text
+
+    if sMount == 0
+        return @"inconclusive (the closing mount found a card: it was not pulled, or was reseated)"
+    if sMount <> sd.E_NO_CARD AND sMount <> sd.E_BAD_RESPONSE AND sMount <> sd.E_CARD_WEDGED
+        return @"inconclusive (the closing mount failed after its CMD0: a card may be in the socket)"
+    if (cmd0Last & $FF) == R1_IDLE
+        return @"inconclusive (the closing mount's CMD0 was answered idle: a card is in the socket)"
+    if sRead == 0 OR sReads == 0 OR sWrite == 0
+        return @"success-after-pull"
+    if nCount > 0
+        return @"short-count"
+    if predicted(sRead) AND predicted(sReads) AND predicted(sWrite)
+        return @"as-predicted"
+    return @"other-code"
+
+
+PRI predicted(status) : bPredicted
+' Whether a call's failure is one the claim names: E_NO_CARD or E_TIMEOUT, and E_CARD_WEDGED in the
+' write arm, where a busy timeout precedes the pull.
+'
+' @param status - The call's status
+' @returns bPredicted - TRUE when it is
+
+    bPredicted := status == sd.E_NO_CARD OR status == sd.E_TIMEOUT
+    if ARM == ARM_WRITE_BUSY AND status == sd.E_CARD_WEDGED
+        bPredicted := TRUE
+
+
+PRI resultLine(pVerdict, sRead, sReads, nCount, sWrite, sUnmount, sMount)
+' The EXPIRY-PULL line.
+'
+' @param pVerdict - The verdict text
+' @param sRead - Call 1's status, NOT_ASKED when it did not run (and likewise below)
+' @param sReads - Call 2's status
+' @param nCount - Call 2's validated count
+' @param sWrite - Call 3's status
+' @param sUnmount - Call 4's status
+' @param sMount - Call 5's status
+
+    if nCount == NOT_ASKED
+        nCount := -1
+    debug("EXPIRY-PULL: ", zstr_(pVerdict), " read=", zstr_(statusName(sRead)), " reads=", zstr_(statusName(sReads)), ...
+          " count=", sdec_(nCount), " write=", zstr_(statusName(sWrite)), " unmount=", zstr_(statusName(sUnmount)), ...
+          " mount=", zstr_(statusName(sMount)), " slowest_ms=", udec_(slowestMs))
+
+
+PRI gateClosed(pWhy)
+' The gate refused the card. Only a raw session has run and it has only read, so nothing was
+' written and no volume was mounted; the run ends before any failure is forced.
+'
+' @param pWhy - Why the gate is closed
+
+    debug("EP gate: closed (", zstr_(pWhy), "); nothing was written and no volume was mounted")
+    finish()
+
+
+PRI finish()
+' End the session as every diagnostic's does: the driver hands the card back and stops (its final
+' unmount included), and the millisecond counter's cog is stopped. Every wait in stop() is bounded
+' by the driver's own card timeouts.
+
+    debug(" ")
+    sd.stop()
+    if msCog >= 0
+        COGSTOP(msCog)
+        msCog := -1
+    waitms(300)
+    debug("END_SESSION")
+
+
+PRI statusName(status) : pName
+' The name of a driver status, so the transcript reads without a lookup.
+'
+' @param status - A driver status, or NOT_ASKED
+' @returns pName - Pointer to its name
+
+    case status
+        0:                      pName := @txtSuccess
+        sd.E_TIMEOUT:           pName := @txtTimeout
+        sd.E_BAD_RESPONSE:      pName := @txtBadResponse
+        sd.E_CRC_ERROR:         pName := @txtCrcError
+        sd.E_WRITE_REJECTED:    pName := @txtWriteRej
+        sd.E_CARD_BUSY:         pName := @txtCardBusy
+        sd.E_IO_ERROR:          pName := @txtIoError
+        sd.E_NO_CARD:           pName := @txtNoCard
+        sd.E_BAD_PIN_CONFIG:    pName := @txtBadPin
+        sd.E_NOT_SUPPORTED:     pName := @txtNotSupported
+        sd.E_CARD_WEDGED:       pName := @txtWedged
+        sd.E_NOT_MOUNTED:       pName := @txtNotMounted
+        sd.E_NOT_FAT32:         pName := @txtNotFat32
+        sd.E_BAD_SECTOR_SIZE:   pName := @txtBadSecSize
+        sd.E_BAD_FSINFO:        pName := @txtBadFsinfo
+        sd.E_STACK_OVERFLOW:    pName := @txtStack
+        sd.E_METADATA_PROTECTED: pName := @txtMetaProt
+        sd.E_NO_LOCK:           pName := @txtNoLock
+        sd.E_NO_COG:            pName := @txtNoCog
+        sd.E_DRIVER_BUSY:       pName := @txtDrvBusy
+        sd.E_INVALID_PARAM:     pName := @txtInvalid
+        sd.E_ASYNC_BUSY:        pName := @txtAsyncBusy
+        NOT_ASKED:              pName := @txtNotAsked
+        other:                  pName := @txtOther
+
+CON { license }
+
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

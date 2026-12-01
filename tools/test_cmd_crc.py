@@ -496,7 +496,11 @@ def main():
     calls = sorted(line.strip() for line in strip_comments(source).splitlines()
                    if re.search(r"(?<![A-Za-z_])calcCommandCRC\(", line)
                    and not line.startswith("PRI "))
+    # Two lines read "crcByte := calcCommandCRC(op, arg)": debugCalcCRC(), and the instrument
+    # tier's debugRawFrame() worker (do_debug_raw_frame), whose default byte is the frame's
+    # own CRC and whose caller-chosen byte, like probeCommandCrc()'s, is wrong on purpose.
     expected_calls = sorted([
+        "crcByte := calcCommandCRC(op, arg)",
         "crcByte := calcCommandCRC(op, arg)",
         "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
         "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",

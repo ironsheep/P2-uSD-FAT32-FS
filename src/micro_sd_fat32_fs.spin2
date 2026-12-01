@@ -199,7 +199,6 @@ CON ' ---- Compiled feature set ----
   ' differ threefold in those rows with nothing saying why.
   '
   ' *** A CONSUMER CANNOT WORK THIS OUT, AND THE THREE REASONS ARE COMPILER BEHAVIOUR. ***
-  ' (DOCs/Research/SD-CAP-FORMAT.md records them in full.)
   '   1. `#pragma exportdef X` is NOT visible to `#ifdef X` in the file that declares it, so a
   '      vehicle cannot test its own exports. Only a hand-written literal is available there,
   '      and a literal is an assertion the code never checks.
@@ -211,9 +210,8 @@ CON ' ---- Compiled feature set ----
   '      this file is compiling DEBUG in -- the answer comes back backwards.
   '
   ' So the mask is built HERE, after the implication block, where the implications have already
-  ' been resolved. SD-CAP-FORMAT.md's own closing rule requires it: "implications must be
-  ' resolved the way the driver resolves them, not restated in the consumer -- a second copy of
-  ' the implication rules is a second thing to go stale."
+  ' been resolved: implications are resolved the way the driver resolves them, not restated in
+  ' the consumer, because a second copy of the implication rules is a second thing to go stale.
   '
   ' CORE, deliberately, and for the same reason DRIVER_VERSION_* is: a core-only build must
   ' still be able to identify itself, and the builds whose identity matters most are exactly the
@@ -480,6 +478,7 @@ CON ' command codes for worker cog
   ' and debugSetSampleMode(): they run on the CALLER's cog, and the pins belong to the worker.
   CMD_APPLY_CLOCK_STATE    = 86                                               ' Recompute clock state and apply it to SCK/MISO on the worker
   CMD_DEBUG_RAW_COMMAND    = 99                                               ' DIAGNOSTIC: send CMD12 or CMD13 and read its reply: param0=command number; returns data0=the reply byte (-1 when none arrived)
+  CMD_DEBUG_RAW_FRAME      = 100                                              ' DIAGNOSTIC: send CMD0, CMD8, CMD58 or CMD59 with a chosen trailing byte and read its R1: param0=command number, param1=argument, param2=trailing byte (-1 for the frame's own CRC-7); returns data0=the R1 (-1 when none arrived)
 #ifdef SD_INCLUDE_SPEED
   CMD_DEBUG_CMD6_RAW       = 98                                               ' DIAGNOSTIC: send CMD6 with any argument and read its 64-byte block: param0=argument, param1=buffer ptr (64 bytes), param2=bytes of $FF clocked with CS low after the block's CRC
 #endif
@@ -524,12 +523,12 @@ CON ' error codes
   E_WRITE_REJECTED         = -5                                               ' Card rejected write operation
   E_CARD_BUSY              = -6                                               ' Card busy
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
-  E_NO_CARD                = -8                                               ' The card did not answer CMD0 and this driver session has no history of it answering and then going busy mid-write: an empty socket reads this way, and so does a card that has stopped answering for another reason
+  E_NO_CARD                = -8                                               ' The card did not answer CMD0 and this driver session has no history of it answering and then going busy mid-write: an empty socket reads this way, and so does a card that has stopped answering for another reason, a wedge this session did not witness included. The driver cannot tell the two apart (on the P2 Edge module's socket P60 is both the microSD chip select and the flash clock, so no card-detect line is readable): no card, or a card that does not respond; if a card is inserted, power-cycle it
   E_CARD_WEDGED            = -11                                              ' Returned INSTEAD of E_NO_CARD by mount() and initCardOnly() (and of the E_BAD_RESPONSE a CMD0 answered with anything but idle gets), and INSTEAD of E_TIMEOUT or E_BAD_RESPONSE by a read or write whose card gave no usable answer, in one state: a write ended with the card still busy past its timeout, and the card has not answered CMD0 with idle or completed a sector transfer since. The remedy is to call again (a card that has finished its write answers, and unmount() then mount() or initCardOnly() sends it CMD0 again), and if it persists to POWER CYCLE the card (not to reseat it); treat the volume as possibly inconsistent and check it. Read from the driver's own session history, never from a pin level, so a card REMOVED during a write reads the same, and the remedy, power, is the same. The spec does not name this state: the card behaves as an Inactive card does (it ignores CMD0, the only software reset), and Physical Layer 4.2.1 and 6.4.1.5 (SD-bus-mode statements, applied by analogy: SPI mode has no CMD15) give a power cycle as the only way to a card in that condition. stop() ends the history
   E_BAD_PIN_CONFIG         = -9                                               ' A pin above 63, or SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
-  E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_CARD_WEDGED, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. The specific causes replace it -- see DOCs/Reference/CARD-PRESENCE-DETECTION.md. The code and its meaning stand; do not document it as a possible return
+  E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_CARD_WEDGED, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. The specific causes replace it. The code and its meaning stand; do not document it as a possible return
   E_NOT_FAT32              = -22                                              ' Card not formatted as FAT32
   E_BAD_SECTOR_SIZE        = -23                                              ' Sector size not 512 bytes
   E_BAD_FSINFO             = -24                                              ' FSInfo sector signatures invalid (free-space hint cannot be updated)
@@ -1627,7 +1626,8 @@ DAT  ' ---- Singleton Control ----
         test_return_hold_sess_flag              LONG    0                        ' ... until the long at this address is non-zero
         test_return_pause_cog                   LONG    NO_COG                   ' That cog's returnPair() pauses after a passed re-check, holding the queue lock, ...
         test_return_pause_ms                    LONG    0                        ' ... this many milliseconds
-        test_start_pause_spawn_ms        LONG    0                        ' start() pauses after it writes the lock numbers, before its launch
+        test_start_pause_sess_ms         LONG    0                        ' start() pauses after it writes the session number, before it writes the lock numbers
+        test_start_pause_spawn_ms        LONG    0                       ' start() pauses after it writes the lock numbers, before its launch
         test_start_pause_launch_ms        LONG    0                        ' start() pauses after its handshake, before it publishes
         test_start_orphan                       LONG    0                        ' start() returns the launched cog's id after its handshake, unpublished
         test_skip_alive_take                    LONG    0                        ' The next worker spins without taking its alive lock
@@ -1647,12 +1647,14 @@ DAT  ' ---- Singleton Control ----
         test_alive_read_ms                      LONG    0                        ' ... this many milliseconds
         test_stop_read_cog                      LONG    NO_COG                   ' That cog's stop() pauses between its liveness read and its cog_id read ...
         test_stop_read_ms                       LONG    0                        ' ... this many milliseconds
-        test_hook_expiries                      LONG    0                        ' How many flag waits ran out
+        test_outside_section_cog                LONG    NO_COG                   ' The first stop() by that cog that reaches the tail ends its session's tail (finishStopped()) without entering the lifecycle section
+        test_hook_expiries                      LONG    0                       ' How many flag waits ran out
         ' Flags the driver sets, for a suite to wait on (testFlagAddr())
         test_close_seen                         LONG    0                        ' Set by CMD_STOP right after its close's LOCKREL
         test_scan_started                       LONG    0                        ' Set by returnPair() as its appender scan begins
         test_pub_seen                           LONG    0                        ' Set by start() at its publish
         test_vars_written                       LONG    0                        ' Set by start() right after it writes the lock numbers
+        test_session_written                    LONG    0                        ' Set by start() right after it writes the session number, before the lock numbers
         test_return_checked                     LONG    0                        ' Set by returnPair() after a passed re-check
         test_orphan_paused                      LONG    0                        ' Set by the idle orphan check for its pause
         test_tail_active                        LONG    0                        ' 1 while the worker runs its tail after worker_done
@@ -2208,6 +2210,8 @@ DAT  ' ---- Singleton Control ----
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
         test_force_spi_ceiling_fail             BYTE    0                        ' Flag: make probeSpiCeiling RUN on any card and reject every sample, so the exhausted-ladder exit is reachable (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
+        test_force_register_crc_cmd             LONG    -1                       ' The command whose register reads the counter above applies to (-1 = every register read)
+        test_force_register_crc_skip            LONG    0                        ' Attempts of that command to let through before the counter starts
         test_force_register_r1                  LONG    -1                       ' Forged R1 a register read takes in place of the card's: non-zero reports its status, $00 goes on to the data token (-1 = disarmed)
         test_force_register_r1_count            LONG    0                        ' How many more register-read attempts to substitute on
         test_force_register_r1_now              LONG    -1                       ' The forged R1 the register read in progress takes, set at its R1 (-1 = none)
@@ -2448,7 +2452,7 @@ PUB compiledFeatures() : featureMask
 '' indistinguishable from "no features", which is itself a valid mask.
 ''
 '' Characterization tools stamp this into their transcripts and captures so a table or a
-'' .cap file can state which build produced it. See DOCs/Research/SD-CAP-FORMAT.md.
+'' .cap file can state which build produced it.
 ''
 '' @returns featureMask - OR of the SD_FEAT_* bits actually compiled into this build
 
@@ -2740,6 +2744,15 @@ PUB stop() : status | me, bAlive, data, sess
       status := E_NOT_MOUNTED
   else
     return set_error(status)                            ' E_ASYNC_BUSY: the driver did not stop; its locks stay with the live session
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK (testFinishOutsideSection()): this one tail runs outside the lifecycle section, so
+  ' that returnPair()'s own re-check is the only guard against a start() that has moved on.
+  if test_outside_section_cog == me
+    test_outside_section_cog := NO_COG
+    if drv_session == sess
+      finishStopped()
+    return set_error(status)
+#endif
   bakeryEnter()
   if drv_session == sess                                ' read inside: no start() has ended this session and launched another, so cog_id and stack_cog are still this session's
     finishStopped()                                     ' this session's tail; a start() that came first has done it
@@ -2884,6 +2897,12 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 ''
 '' A mount with no such history is unchanged: a silent card at power-up, with no write behind
 '' it, still returns E_NO_CARD, so an empty socket is never called wedged.
+''
+'' E_NO_CARD MEANS NO CARD, OR A CARD THAT DOES NOT RESPOND. The driver cannot tell them apart:
+'' it has no card-detect line to read (on the P2 Edge module's socket P60 is both the microSD
+'' chip select and the flash clock), and a card that wedged before this session, or in a way
+'' this session did not see, answers CMD0 as an empty socket does. If a card is inserted,
+'' power-cycle it.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
@@ -3009,6 +3028,8 @@ PUB unmount() : status
 ''
 '' With no worker running -- before the first mount() or initCardOnly(), or after stop() --
 '' there is no session to end: unmount() returns E_NOT_MOUNTED and sends nothing to the card.
+'' A second unmount() while the worker still runs is a different case: no volume is mounted and
+'' no handle is open, so there is nothing to flush and it returns SUCCESS.
 ''
 '' AN UNMOUNT THAT LEAVES HIGH-SPEED MODE brings the SPI clock down to the card's default-mode
 '' rate, never above the card's own CSD ceiling.
@@ -3176,9 +3197,9 @@ PUB openFileWrite(p_path) : handle | status
 
 PUB createFileNew(p_path) : handle | status
 '' Create new file for writing - creates and opens for writing.
-'' Returns E_FILE_EXISTS, and changes nothing, when the directory already holds the name, in
-'' any case (names are matched in upper case, as they are stored), whether it is a file or a
-'' directory.
+'' Returns E_FILE_EXISTS, and changes nothing, when the directory already holds a file or a
+'' directory of that name, in any case (names are matched in upper case, as they are stored).
+'' A volume-label entry with the same 11 bytes is not a file or a directory and is skipped.
 '' Use closeFileHandle() when done to flush data and finalize size.
 ''
 '' A path whose last component is not a file name returns E_INVALID_PARAM (-94) and creates
@@ -4583,8 +4604,12 @@ PUB compactFile(p_path) : status
 ''    neither cluster, both chains are left allocated rather than risk an entry naming free
 ''    clusters, the write's code is returned, and fsck reports the unnamed one as a lost
 ''    chain;
-''  - a FAT write that fails while the run is being linked can leave the part of the run
-''    already linked allocated and reached by no entry, also a lost chain for fsck.
+''  - a FAT read or write that fails while the run is being linked takes back the part already
+''    linked: its cells are freed in both FATs and counted free again (a count that a failed
+''    FAT1 write made unknown stays unknown), the next-free hint is not moved, and the
+''    failure's code is returned. Only if that undo itself fails is the
+''    rest of the run left allocated and reached by no entry, a lost chain, and the volume
+''    marked for repair (the next mount reports VF_NOT_CLEAN, and fsck frees the chain).
 '' A failure of the old chain's free, after the entry names the run, leaves the file whole on
 '' its new run and the old chain partly allocated (E_BAD_CHAIN or the write's code).
 ''
@@ -5434,11 +5459,13 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' MAX_WRITE_CRC_RETRIES attempts; each re-send is counted by getWriteCRCRetryCount()).
 '' A CMD24 whose own CRC-7 arrived damaged is refused (R1 bit 3) instead of executed as
 '' a write to whatever sector the damaged argument named, and is re-sent the same way.
-'' Multi-block writes (writeSectorsRaw) are not re-sent: a refused block ends the transfer
-'' with E_CRC_ERROR and an exact count.
+'' A multi-block write (writeSectorsRaw) sends a block refused on CRC again: it stops the
+'' transfer with CMD12, writes that one block again as a single block, and starts a new CMD25
+'' at the next block. A block that stays refused, or a stop or status check that fails, ends
+'' the call with E_CRC_ERROR and a count that stops before that block; a block answered as a
+'' write error ($0D) is never sent again.
 ''
-'' DEFAULT: ON FOR A CARD THAT PROVED IT ENFORCES, OFF FOR EVERY OTHER CARD. Rationale in
-'' DOCs/Decisions/TECHNICAL-DECISIONS.md. The SPI interface
+'' DEFAULT: ON FOR A CARD THAT PROVED IT ENFORCES, OFF FOR EVERY OTHER CARD. The SPI interface
 '' powers up with checking OFF (7.2.2: "The SPI interface is initialized in the CRC OFF
 '' mode in default"); at the end of every mount() and initCardOnly() the driver sends
 '' CMD59(1) when, and only when:
@@ -5751,6 +5778,12 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 ''
 '' An init with no such history is unchanged: a silent card at power-up, with no write behind
 '' it, still returns E_NO_CARD, so an empty socket is never called wedged.
+''
+'' E_NO_CARD MEANS NO CARD, OR A CARD THAT DOES NOT RESPOND. The driver cannot tell them apart:
+'' it has no card-detect line to read (on the P2 Edge module's socket P60 is both the microSD
+'' chip select and the flash clock), and a card that wedged before this session, or in a way
+'' this session did not see, answers CMD0 as an empty socket does. If a card is inserted,
+'' power-cycle it.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
@@ -5858,7 +5891,14 @@ PUB testCMD13() : r2_response | r1, status, cmd_status, data
 '' E_NOT_MOUNTED. The worker reports SUCCESS in ERROR() for every R2 it receives, an error R2
 '' included: the R2 is the result.
 ''
-'' @returns r2_response - R2 response word ($0000=OK, $FFFF=timeout, other=error)
+'' *** $0000 IS NOT PROOF THAT THE CARD ANSWERED OK. *** A line held low reads as an R1 of $00
+'' followed by a STATUS of $00, the same two bytes a healthy ready card sends, so a card that is
+'' still busy (it holds the line low while it programs) and a line stuck low both read $0000. The
+'' data-response and busy waits of the read and write paths catch that case first; this word
+'' alone cannot.
+''
+'' @returns r2_response - R2 response word ($0000=OK, or a line held low, a card still busy included;
+''                        $FFFF=timeout, other=error)
 ' @local r1 - R1 response byte (decoded from R2 for debug output)
 ' @local status - Status byte (decoded from R2 for debug output)
 ' @local cmd_status - The command's status
@@ -7606,7 +7646,8 @@ PUB getWriteCRCRetryCount() : count
 '' busy wait, with nothing sent between them; a re-send whose own answer cannot be read ends
 '' the write with its own error and is not followed by another. A multi-block write
 '' (writeSectorsRaw()) counts here too: a block it had refused on CRC ($0B) is written again
-'' as a single block, which adds one, and that write's own re-sends add theirs.
+'' as a single block, which adds one only when that write lands, and that write's own re-sends
+'' add theirs whether it lands or not.
 ''
 '' Counts one card's session, and clears as getCRCMatchCount() describes.
 ''
@@ -7995,7 +8036,7 @@ PUB debugGetByteSampleEdge() : bOnEdge
 
   bOnEdge := byte_rx_x8 == $27
 
-PUB debugSetSampleMode(mode)
+PUB debugSetSampleMode(mode) : status
 '' DIAGNOSTIC ONLY: set the sample-mode override that miso_wxpin is computed from.
 ''
 '' *** IT DOES NOT CHANGE HOW BYTES ARE SAMPLED. *** Every byte primitive
@@ -8015,18 +8056,24 @@ PUB debugSetSampleMode(mode)
 ''    1 = force on-edge (%1_00111): sample ~2 sysclks past SCK rising edge.
 ''        Optimal for modern fast cards.
 ''
-'' Out-of-range modes are silently ignored. The new mode is applied to MISO by the
-'' worker cog, which owns the pin, before this method returns -- between commands,
-'' never mid-transfer. With no worker running it is taken up when one starts.
+'' An out-of-range mode changes nothing and returns E_INVALID_PARAM. The new mode is applied
+'' to MISO by the worker cog, which owns the pin, before this method returns -- between
+'' commands, never mid-transfer. With no worker running it is taken up when one starts.
 ''
 '' @param mode - -1 (auto), 0 (pre-edge), or 1 (on-edge)
+'' @returns status - SUCCESS (0); E_INVALID_PARAM for an out-of-range mode; or the refusal
+''                   of the request that applies it (E_ASYNC_BUSY while this cog's own async
+''                   operation is in flight, E_NOT_MOUNTED when no session accepts requests,
+''                   E_STACK_OVERFLOW when the worker's stack guard was found overwritten),
+''                   in which case the override is set but not yet written to MISO
 
+  status := SUCCESS
   if mode < -1 or mode > 1
-    return                                                                  '  silently ignore invalid input
+    return set_error(E_INVALID_PARAM)                                       '  nothing is changed
   sample_mode_override := mode
   ' The worker recomputes miso_wxpin against the current half-period and writes it to MISO.
   if cog_id <> -1
-    send_command(CMD_APPLY_CLOCK_STATE, 0, 0, 0)
+    status, _ := send_command(CMD_APPLY_CLOCK_STATE, 0, 0, 0)
 
 PUB debugSetAlignDelayOffset(offset)
 '' DIAGNOSTIC ONLY: set the signed integer offset added to spi_period (= hp)
@@ -8237,6 +8284,52 @@ PUB debugRawCommand(op, arg) : r1 | status
   if op <> CMD12 AND op <> CMD13
     return -1
   status, r1 := send_command(CMD_DEBUG_RAW_COMMAND, op, arg, 0)
+  if status <> SUCCESS
+    r1 := -1
+
+PUB debugRawFrame(op, arg, crcByte) : r1 | status
+'' DIAGNOSTIC ONLY: send ONE command frame of four -- CMD0, CMD8, CMD58 or CMD59 -- with the
+'' argument given and either its own CRC-7 or a trailing byte the caller chooses, and return the
+'' card's R1. Routes through the worker cog, which owns the SPI pins. It exists to ask a card
+'' whether it is checking command CRCs: a frame whose CRC-7 is deliberately wrong is refused
+'' with R1 bit 3 (R1_CRC_ERROR, $08) by a card that checks and taken by one that does not
+'' (Physical Layer 7.2.2). None of the four moves data: CMD0 resets the card to the idle state,
+'' CMD8 and CMD58 read a register in their R7/R3 reply, CMD59 turns CRC checking on or off.
+'' Any other op returns -1 and nothing is sent, and the worker refuses it too. Production
+'' applications must NOT call this.
+''
+'' THE DRIVER IS NOT TOLD WHAT THE FRAME DID. Its state stays as it was whatever the card
+'' answers: a CMD59 sent here changes the card's CRC mode and NOT commandCRCChecking(), and a
+'' CMD0 puts the card in the idle state while the driver still holds it initialised, in the
+'' mode, clock and speed mode it had (a CMD0 also takes the card out of High-Speed mode, which
+'' isHighSpeedActive() does not show). After a CMD0 sent here, sector commands fail until the
+'' card is initialised again: stop(), then initCardOnly() or mount(). Leave the card's CRC mode
+'' as commandCRCChecking() reads before that stop(): stop() sends its CMD59(0) only while that
+'' reads TRUE.
+''
+'' WHAT GOES ON THE WIRE is what every command of the driver's sends (see cmdWithCRC()): $FF
+'' clocked with CS high, CS low, the byte before the frame (a busy level there is waited out,
+'' bounded, except before CMD0), the command byte, the four argument bytes and the trailing
+'' byte, then up to 1 s of clocked bytes for the R1, the first byte with bit 7 clear; for CMD8
+'' and CMD58 the four reply bytes after an R1 that has neither the CRC nor the illegal-command
+'' bit (7.3.2: a card that refuses either sends the R1 alone). Then CS high and 8 recovery clocks.
+''
+'' @param op - the command number: 0, 8, 58 or 59
+'' @param arg - the 32-bit argument (CMD0: 0; CMD8: $1AA as the driver sends it; CMD58: 0;
+''              CMD59: 1 for on, 0 for off)
+'' @param crcByte - -1 for the frame's own CRC-7 (the byte debugCalcCommandCRC() gives), or the
+''                  trailing byte to send in its place, $01..$FF with bit 0 (the end bit) set. A
+''                  byte with the end bit clear is refused (-1, nothing sent): the card would see
+''                  a badly framed command, not one with a wrong CRC
+'' @returns r1 - the R1 byte (for CMD8 and CMD58 the R1, not the register that follows it), or -1
+''               when no R1 arrived, the op or the byte is refused, or the call did not reach the
+''               worker
+
+  if op <> CMD0 AND op <> CMD8 AND op <> CMD58 AND op <> CMD59
+    return -1
+  if crcByte <> -1 AND (crcByte < $01 OR crcByte > $FF OR (crcByte & 1) == 0)
+    return -1
+  status, r1 := send_command(CMD_DEBUG_RAW_FRAME, op, arg, crcByte)
   if status <> SUCCESS
     r1 := -1
 
@@ -8660,7 +8753,9 @@ PUB setTestForceCtrlR1(r1Value, callIndex)
 ''
 '' ARM THIS BEFORE mount(). probeCommandCrc() runs inside initCard(), inside mount(),
 '' so nothing armed afterwards can be seen by it. The arming is consumed by the frame it
-'' names, so exactly one mount is affected.
+'' names. When that frame never runs (index 3 where CMD59(1) was refused, or a probe that
+'' ends before it), the arming is not consumed and survives into the next mount: disarm it
+'' with an r1Value of -1 once the mount under test has returned.
 ''
 '' @param r1Value - R1 byte to substitute (0..255), or -1 to disarm and use the card's own
 '' @param callIndex - which control frame to substitute on (1, 2 or 3)
@@ -8834,11 +8929,50 @@ PUB setTestForceRegisterCrcError(count)
 '' and the substituted value is never a $0000/$FFFF placeholder - so it is not
 '' swallowed by the non-computing-card tolerance.
 ''
+'' THE CORRUPTION HAS NO EFFECT WHERE THE CRC IS NOT COMPARED. The register's CRC check returns
+'' before it compares when CRC validation is off (crc_enabled 0, setCRCValidation()) or the card
+'' carries CW_NO_DATA_CRC, so then the forced error is counted and spent on the attempt but the
+'' read still succeeds.
+''
 '' An attempt that setTestForceRegisterR1() gives a non-zero substitute is not corrupted and
 '' spends none of this count: its outcome is the substitute's.
 ''
+'' This form applies to every register read from the next one on; setTestForceRegisterCrcErrorOn()
+'' names one register and lets earlier reads of it through.
+''
 '' @param count - Number of register CRCs to corrupt (0 disarms)
 
+  test_force_register_crc_cmd := -1
+  test_force_register_crc_skip := 0
+  test_force_register_crc_error := (count > 0) ? count : 0
+
+PUB setTestForceRegisterCrcErrorOn(cmdNum, passFirst, count)
+'' Corrupt the CRC received with `count` attempts of one register's reads, after letting the
+'' first `passFirst` attempts of that register through. A register is named by the command
+'' that reads it: CMD9 (CSD), CMD10 (CID), CMD6 (the switch-function status), ACMD51 (SCR, as 51)
+'' or ACMD13 (SD Status, as 13). Attempts of any other command neither spend the count nor
+'' the pass count. The corruption is the one setTestForceRegisterCrcError() applies, and
+'' MAX_REG_CRC_ATTEMPTS corrupted attempts make one read report E_CRC_ERROR. As there, the
+'' corruption has no effect where the CRC is not compared: with CRC validation off (crc_enabled 0,
+'' setCRCValidation()) or on a card that carries CW_NO_DATA_CRC the attempts are counted and
+'' spent and the read still succeeds.
+''
+'' Its use is to fail a register read that comes after another read of the same register.
+'' The mount or initCardOnly() before it reads the CID once (a CRC mismatch is retried, so a
+'' read that fails costs more attempts), so cmdNum CMD10 with passFirst 1 lets the card's
+'' initialisation through on a card that answers it and fails the first CID read made
+'' after it, whatever the card's other registers do. A suite arms it before the call that
+'' initialises and reads: it does not depend on how many other registers the initialisation
+'' reads, which differs between cards.
+''
+'' clearTestErrors() and setTestForceRegisterCrcError() disarm it.
+''
+'' @param cmdNum - The command of the register to corrupt (CMD9, CMD10, CMD6, 51 or 13)
+'' @param passFirst - Attempts of that register to let through first (0 corrupts from the first)
+'' @param count - Number of that register's attempts to corrupt after them (0 disarms)
+
+  test_force_register_crc_cmd := cmdNum
+  test_force_register_crc_skip := passFirst #> 0
   test_force_register_crc_error := (count > 0) ? count : 0
 
 PUB setTestForceRegisterR1(r1Value, count)
@@ -8936,6 +9070,23 @@ PUB getTestReadCallCount() : count
 '' @returns count - card reads seen since the last reset
 
   count := test_read_call_count
+
+PUB setTestCardSizeSectors(sectors) : previous
+'' Replace the card size the driver refuses sectors against, in sectors, and return the one it held.
+'' It is the size init learned from the CSD, and the driver's range check reads it (cardSizeSectors()
+'' reads the CSD afresh and is not affected): a size of 0 is "init learned no size", for which the
+'' driver refuses no sector (the card's own checks are then the only ones), so this reaches the
+'' paths that case alone reaches -- a raw read of sector $FFFF_FFFF, which no size above 0 lets
+'' through. Hand back the value it returned to restore the size. initCardOnly(), and a mount() that
+'' initializes the card, learn it again whatever was set; a mount() that takes over a session
+'' initCardOnly() started does not initialize the card, so it keeps the size set here. It writes driver state directly and needs no worker cog, so call it
+'' between driver calls, never while another cog's call is in flight.
+''
+'' @param sectors - The card size to hold, in sectors; 0 for "not known"
+'' @returns previous - The size the driver held before this call
+
+  previous := card_sector_count
+  card_sector_count := sectors
 
 PUB getTestCmd12StopCount() : count
 '' Get the number of CMD12 stops the driver has sent since it was loaded: one for each stop of
@@ -9170,6 +9321,8 @@ PUB clearTestErrors()
   test_force_wcrc_after := 0
   test_force_token_timeout := 0
   test_force_register_crc_error := 0
+  test_force_register_crc_cmd := -1
+  test_force_register_crc_skip := 0
   test_force_register_r1 := -1
   test_force_register_r1_count := 0
   test_force_register_r1_now := -1
@@ -9202,6 +9355,8 @@ PUB clearTestErrors()
   test_force_rx_skip := 0
   test_force_cmd23_stray := -1
   test_force_cmd23_stop_fail := 0
+  test_outside_section_cog := NO_COG
+  test_start_pause_sess_ms := 0
 
 PUB setTestBusyHold(ms)
 '' TEST HOOK: the next write busy wait reads busy for ms milliseconds, counted from its first
@@ -9394,6 +9549,7 @@ CON ' ---- Request-protocol and lifecycle test hooks [SD_INCLUDE_TEST_HOOKS] ---
   TF_TAIL_ACTIVE           = 6                                                ' the worker is in its test tail after worker_done
   TF_IDLE_GAP              = 7                                                ' the idle worker is in its pause between its tail test and its wait
   TF_IDLE_HELD             = 8                                                ' the idle worker is in its idle-hold pause
+  TF_SESSION_WRITTEN       = 9                                                ' start() has written the session number and not yet the lock numbers
 
   ' debugLockLog() events: (sequence, event, number, cog | repeats << 8)
   LK_AP_TRY_OK             = 1                                                ' appendSelf(): a LOCKTRY that took the queue lock
@@ -9549,6 +9705,16 @@ PUB testReturnPauseAfterCheck(cog, ms)
 
   test_return_pause_ms := ms
   test_return_pause_cog := cog
+
+PUB testStartPauseAfterSessionMs(ms)
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: start() sets the TF_SESSION_WRITTEN flag right after it
+'' writes the session number, and pauses ms before it writes the two lock numbers. A cog
+'' that testReturnHoldSess() holds on that flag resumes inside the pause, with the new
+'' session read and the lock numbers of the session before still in place.
+''
+'' @param ms - Pause in milliseconds; 0 for no pause (the flag is still set)
+
+  test_start_pause_sess_ms := ms
 
 PUB testStartPauseBeforeSpawnMs(ms)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: start() sets the TF_VARS_WRITTEN flag right after it
@@ -9735,6 +9901,22 @@ PUB testStopReadGap(cog, ms)
   test_stop_read_ms := ms
   test_stop_read_cog := cog
 
+PUB testFinishOutsideSection(cog)
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The first stop() by that cog that reaches its session's tail
+'' runs that tail (all of finishStopped(): the wait for the worker, the return of the lock pair,
+'' and the stack release) without entering the lifecycle section that
+'' stop() and start() otherwise run it in. Inside the section a stopper cannot be between its reads
+'' of the session and the lock numbers while a start() writes new ones, so returnPair()'s own
+'' re-check of the session, and start()'s order of writing the session before the numbers, are
+'' covered by the section alone; this hook runs one tail outside it, so those two guards stand
+'' by themselves. Every other stop() is unchanged, and the hook disarms itself when it fires. A
+'' stop() that returns before the tail (no driver running, a dead worker, E_ASYNC_BUSY) does not
+'' fire it, and the hook stays armed for that cog's next stop(); clearTestErrors() turns it off.
+''
+'' @param cog - The cog whose stop() runs its tail outside the section, or NO_COG to turn the hook off
+
+  test_outside_section_cog := cog
+
 PUB testRateFollowOff(bOff)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: While set, the clock does not follow a clkfreq change:
 '' it keeps its anchor and its old rate, so every later interval is still divided by the rate in
@@ -9908,7 +10090,8 @@ PUB testFlagAddr(id) : pFlag
 '' waits on a flag, or a suite that watches one.
 ''
 '' @param id - TF_CLOSE_SEEN, TF_SCAN_STARTED, TF_PUB_SEEN, TF_VARS_WRITTEN,
-''             TF_RETURN_CHECKED, TF_ORPHAN_PAUSED, TF_TAIL_ACTIVE, TF_IDLE_GAP or TF_IDLE_HELD
+''             TF_RETURN_CHECKED, TF_ORPHAN_PAUSED, TF_TAIL_ACTIVE, TF_IDLE_GAP, TF_IDLE_HELD
+''             or TF_SESSION_WRITTEN
 '' @returns pFlag - Address of that flag's long, or 0 for an unknown id
 
   case id
@@ -9921,12 +10104,13 @@ PUB testFlagAddr(id) : pFlag
     TF_TAIL_ACTIVE:     pFlag := @test_tail_active
     TF_IDLE_GAP:        pFlag := @test_idle_gap_on
     TF_IDLE_HELD:       pFlag := @test_idle_held
+    TF_SESSION_WRITTEN: pFlag := @test_session_written
     other:              pFlag := 0
 
 PUB testFlagsClear()
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Clear the six flags the driver sets and leaves set
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Clear the seven flags the driver sets and leaves set
 '' (testFlagAddr(): TF_CLOSE_SEEN, TF_SCAN_STARTED, TF_PUB_SEEN, TF_VARS_WRITTEN,
-'' TF_RETURN_CHECKED, TF_ORPHAN_PAUSED), the hook-expiry count, the service log, the answer
+'' TF_RETURN_CHECKED, TF_ORPHAN_PAUSED, TF_SESSION_WRITTEN), the hook-expiry count, the service log, the answer
 '' counts, the lock log and the date-request count (debugDateWrapFixes()). TF_TAIL_ACTIVE,
 '' TF_IDLE_GAP and TF_IDLE_HELD are left as they are: the worker sets and clears each around
 '' the operation it reports, so each reads that operation's live state.
@@ -9935,6 +10119,7 @@ PUB testFlagsClear()
   test_scan_started := 0
   test_pub_seen := 0
   test_vars_written := 0
+  test_session_written := 0
   test_return_checked := 0
   test_orphan_paused := 0
   test_hook_expiries := 0
@@ -10580,8 +10765,8 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
 ' THE QUEUE. Callers queue their cog ids in fifo_ring, in the order they asked. The worker
 ' takes the cog at the front, runs the request in that cog's slot, publishes the answer into
 ' that slot (status, then data, then the counter, always in that order) and wakes the cog
-' with COGATN. A worker that finds it is no longer the published one (a later start() broke
-' the start rule) releases its lock and leaves at its next wake: an append wakes only the
+' with COGATN. A worker that finds it is no longer the published one (a later start() has
+' published another worker in its place) releases its lock and leaves at its next wake: an append wakes only the
 ' published worker, so it is within IDLE_WAKE_MS.
 '
 ' THE IDLE WORKER SLEEPS. With nothing queued it runs the timed duties that are due, then
@@ -11189,6 +11374,9 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
 
       CMD_DEBUG_RAW_COMMAND:
         wk_data := do_debug_raw_command(cmd_param0, cmd_param1)
+
+      CMD_DEBUG_RAW_FRAME:
+        wk_data := do_debug_raw_frame(cmd_param0, cmd_param1, cmd_param2)
 #endif
 
 #ifdef SD_INCLUDE_REGISTERS
@@ -11744,6 +11932,13 @@ PRI spiFollowClock()
 ' and as the idle flush starts. A worker that has set no bus rate yet
 ' (spi_clk_hz 0: its pins are not set up) is left alone. Worker cog only: it writes SCK's smart pin.
 ' The streamer's rate and phase pads are derived from spi_period at every burst, so they follow too.
+'
+' *** ON A CARD THAT RETURNS A DUMMY DATA CRC (CW_NO_DATA_CRC) THE NEW HALF-PERIOD IS ONE THE
+' CEILING PROBE NEVER TESTED. *** probeSpiCeiling() validated the half-period the old clock
+' gave for the target; the new clock gives a different count of system clocks for the same
+' target, and such a card has no read CRC to show a failure at it. The SCK rate cannot rise
+' above the validated one (the divide rounds up), but the half-period count and where MISO is
+' sampled within it are untested until the next card initialization probes the ceiling again.
 
   if spi_clk_hz <> 0
     applySPISpeed(current_spi_target_hz)
@@ -12294,7 +12489,7 @@ PRI returnPair(bStopped) : bDone | sess, lq, la, t0, cogIdx, me
 '
 ' *** THE LOCKRET IS WHAT RECLAIMS A NUMBER. *** Lock STATE and lock ALLOCATION are different
 ' things. A lock reads free the moment its holder stops, for any cause (the hold is a
-' standing hardware term on the holder cog's enable; see DOCs/Reference/P2-LOCK-SEMANTICS.md),
+' standing hardware term on the holder cog's enable),
 ' but its number stays allocated until LOCKRET: sixteen leaks and every LOCKNEW fails for
 ' the rest of the run. So a pair is never left for a stopped cog to reclaim.
 '
@@ -12489,6 +12684,10 @@ PRI startSection(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotC
 #endif
   sess := (drv_session + 1) & $FF
   drv_session := sess                                   ' before the lock variables: a returnPair() that read the old session cannot pass its re-check
+#ifdef SD_INCLUDE_TEST_HOOKS
+  test_session_written := 1
+  testPause(test_start_pause_sess_ms)
+#endif
   queue_lock := lq
   alive_lock := la
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -21599,7 +21798,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
       ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
       ' under one counter wrap at 320 MHz.
-      ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
+      ' card_read_timeout_ms is 100 ms for SDHC/SDXC, and 100 x TAAC clamped to 100 ms - 5 s for SDSC (parseTimeouts()).
       timeout := GETCT()                                                        ' the wait's start
       span := clkfreq / 1000 * card_read_timeout_ms                             ' CSD-based timeout (ms), in clocks
       loop_ctr := 0
@@ -23935,7 +24134,7 @@ PRI waitDataToken() : status | timeout, resp, span
 ' Wait for data start token ($FE) - polls for data token before sector data.
 ' Error tokens: $01-$0F indicate read errors. The first byte that is not $FF decides: a byte
 ' that is neither $FE nor an error token (high nibble set) still returns E_BAD_RESPONSE.
-' Timeout: Uses card_read_timeout_ms from CSD (minimum 100ms, with 10x safety factor)
+' Timeout: Uses card_read_timeout_ms from the CSD (100 ms for SDHC/SDXC; for SDSC 100 x TAAC, clamped to 100 ms - 5 s; see parseTimeouts())
 '
 ' @returns status - 0 on success (got $FE), negative error code on timeout or error token
 ' @local timeout - GETCT() at the start of the wait
@@ -23945,7 +24144,7 @@ PRI waitDataToken() : status | timeout, resp, span
   ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
   ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
   ' under one counter wrap at 320 MHz.
-  ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
+  ' card_read_timeout_ms is 100 ms for SDHC/SDXC, and 100 x TAAC clamped to 100 ms - 5 s for SDSC (parseTimeouts()).
   status := E_TIMEOUT                                                           '  default: timeout
   last_cmd18_token := $FF                                                       ' Default: no token received
   last_cmd18_result := 1                                                        ' Default: timeout
@@ -24380,6 +24579,30 @@ PRI do_debug_raw_command(op, arg) : r1 | st
       r1 := -1
     else
       r1 := last_cmd12_r1
+  pinh(cs)
+  sp_transfer_8($FF)                                    ' 8 recovery clocks with CS high
+
+PRI do_debug_raw_frame(op, arg, crcByte) : r1
+' Worker side of debugRawFrame(): one frame through cmdWithCRC(), the one frame builder, carrying
+' the frame's own CRC-7 or the caller's byte; its R1; CS high and 8 recovery clocks. cmdWithCRC()
+' raises CS itself for all four commands. Its return is the R3/R7 register for CMD8 and CMD58,
+' so the R1 is taken from diag_cmd_last_r1, which it latches for every command before that tail
+' (an SD_INCLUDE_DEBUG field; SD_INCLUDE_INSTRUMENT implies SD_INCLUDE_DEBUG). Any other op, or a
+' byte with its end bit clear, sends nothing.
+'
+' @param op - Command number: CMD0, CMD8, CMD58 or CMD59
+' @param arg - The 32-bit argument
+' @param crcByte - -1 for the frame's own CRC-7, else the trailing byte to send ($01..$FF, bit 0 set)
+' @returns r1 - The R1, -1 when no R1 arrived or the request is refused
+
+  if op <> CMD0 AND op <> CMD8 AND op <> CMD58 AND op <> CMD59
+    return -1                                           ' not one of the four: nothing is sent
+  if crcByte == -1
+    crcByte := calcCommandCRC(op, arg)
+  elseif crcByte < $01 OR crcByte > $FF OR (crcByte & 1) == 0
+    return -1                                           ' no end bit: nothing is sent
+  cmdWithCRC(op, arg, crcByte)
+  r1 := diag_cmd_last_r1                                ' the R1 itself; -1 when its wait timed out
   pinh(cs)
   sp_transfer_8($FF)                                    ' 8 recovery clocks with CS high
 
@@ -25013,7 +25236,7 @@ PRI enableCrcByDefault() | status
 ' Init step 13: leave the card's CRC checking ON -- command CRC-7 and write-data CRC-16 --
 ' on a card that proved it enforces, and OFF on every other card.
 '
-' Rationale in DOCs/Decisions/TECHNICAL-DECISIONS.md. The rule and the
+' The rule and the
 ' reasons for each exclusion are on setCommandCRCChecking(); in short, ON when and only
 ' when:
 '   CC_CRC_SUPPORTED  -- probeCommandCrc() saw the card reject a deliberately wrong CRC-7
@@ -25465,6 +25688,16 @@ PRI fetchDataRegister(cmd_num, arg, p_buf, byte_count) : status | attempt
 '     leaves the card at default speed. Proceeding on mis-decoded register bytes
 '     is the outcome worth avoiding; proceeding conservatively is not.
 '
+'     *** THE CMD6 STATUS BLOCK IS WHERE THIS DEPARTS FROM THE SPECIFICATION. *** Physical
+'     Layer 4.3.10 says the host should power-cycle the card when the CRC of the switch
+'     function status data is wrong, and SPI mode carries that section over with no exception
+'     for the CRC rule. The driver cannot cut the card's power, so it does what it does for
+'     every register: it sends the same CMD6 again (the check form changes nothing on the
+'     card, and the switch form asks for the function the card has already been asked for)
+'     and, when the attempts are used up, returns E_CRC_ERROR for the caller's policy above to
+'     handle; the card is not power-cycled. A caller that wants the specification's recovery
+'     has to remove the card's power itself.
+'
 '  3. PLACEHOLDERS ARE TOLERATED, matching probeDataCrc's judgement about data
 '     blocks. A card that does not compute register CRCs sends $0000 or $FFFF,
 '     and treating that as corruption would fail exactly the card population
@@ -25625,12 +25858,15 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
         ' TEST HOOK: corrupt the CRC the card sent. Substituted value is never a
         ' $0000/$FFFF placeholder, so it is not absorbed by the tolerance that
         ' exists for cards which do not compute register CRCs.
-        if test_force_register_crc_error > 0
-          recv_crc ^= $5A5A
-          if recv_crc == $0000 OR recv_crc == $FFFF
-            recv_crc := $1234
-          test_force_register_crc_error--
-          test_error_count++
+        if test_force_register_crc_error > 0 AND (test_force_register_crc_cmd < 0 OR test_force_register_crc_cmd == cmd_num)
+          if test_force_register_crc_skip > 0
+            test_force_register_crc_skip--
+          else
+            recv_crc ^= $5A5A
+            if recv_crc == $0000 OR recv_crc == $FFFF
+              recv_crc := $1234
+            test_force_register_crc_error--
+            test_error_count++
         ' TEST HOOK: replace the received CRC with an exact value, on every attempt until disarmed.
         if test_force_register_crc >= 0
           recv_crc := test_force_register_crc & $FFFF
@@ -26298,7 +26534,7 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout, span
   ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
   ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
   ' under one counter wrap at 320 MHz.
-  ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
+  ' card_read_timeout_ms is 100 ms for SDHC/SDXC, and 100 x TAAC clamped to 100 ms - 5 s for SDSC (parseTimeouts()).
   status := E_TIMEOUT                                   '  assume failure
   timeout := GETCT()                                    '  the wait's start
   span := clkfreq / 1000 * card_read_timeout_ms         '  in clocks
