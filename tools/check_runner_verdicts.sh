@@ -35,6 +35,9 @@
 #               no key passes no listing) as the build's listing, giving hz= (empty for none); the line
 #               rv_record_build_clock then appends to a scratch log is build_line= ("none" when it
 #               writes none); and rv_build_record reads back clock_hz= and defines= from it.
+#   kind=noworker  whether a suite declares it has no driver (rv_suite_declares_no_worker): suite=
+#               names a suite-shaped source file beside the case, and declares= (yes | no) is the
+#               answer the stack report must take from it.
 #
 # Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
 #   log  pnut_exit  rt_exit  rt_exit2_cause  rt_markers  rt_hang  rt_not_run  vehicle_ok  rr_state
@@ -43,7 +46,7 @@
 #   kind  args  usage_says (text the console must hold)  |  total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies
 #   not_run_lines  undeclared_lines  roster_suites  selection_note  apparatus_state  apparatus_note
 #   planted_reformats  reformat_failed  closing_audit_fail  closing_audit_note  preflight_fsck_fail  final_exit
-#   final_says  final_lacks  |  status  digest  stamp  |  compare (match | mismatch) and the probe
+#   final_says  final_lacks  |  status  digest  stamp  |  suite  declares  |  compare (match | mismatch) and the probe
 #   keys above, plus oracle (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for
 #   the log's NOT RUN tests (rv_not_run_phrase), empty for none. rr_run_exit is the exit code
 #   handed to the sweep's row instead of run_test.sh's own, to show the sweep's reading apart.
@@ -76,7 +79,7 @@
 # A kind=probe fixture is proven harder, because the compare function is what it certifies:
 # its compare is flipped, and when it states a match, every probe key it states is changed in
 # turn to a value its log does not hold; each change must make the compare report a mismatch.
-# A kind=apparatus fixture has its status= flipped.
+# A kind=apparatus fixture has its status= flipped, and a kind=noworker fixture its declares=.
 #
 # Nothing here compiles, downloads or touches a card: run_test.sh is only ever started with
 # arguments it refuses before its compile step. Every command it runs is echoed in its line.
@@ -425,6 +428,17 @@ check_one() (
             want status "$RV_APP_STATE"
             summary="framework proof $RV_APP_STATE"
             ;;
+        noworker)
+            # Whether a suite declares it has no driver (rv_suite_declares_no_worker): the suite is
+            # the fixture source named by suite=, and the answer must be the declares= key.
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local nw_src nw_got
+            nw_src="$(get_key "$exp" suite)" || { echo "FAIL $name: no suite="; exit 1; }
+            [[ -r "$FIXTURES/$nw_src" ]] || { echo "FAIL $name: fixture suite $nw_src missing"; exit 1; }
+            if rv_suite_declares_no_worker "$FIXTURES/$nw_src"; then nw_got=yes; else nw_got=no; fi
+            want declares "$nw_got"
+            summary="$nw_src declares no worker: $nw_got"
+            ;;
         *)
             echo "FAIL $name: unknown kind $kind"; exit 1 ;;
     esac
@@ -575,6 +589,19 @@ prove_one() {
             return 1
         fi
         echo "a missing line caught"
+        return 0
+    fi
+    if [[ "$(get_key "$exp" kind)" == "noworker" ]]; then
+        value="$(get_key "$exp" declares)" || { echo "no declares to flip"; return 1; }
+        if [[ "$value" == "yes" ]]; then flipped=no; else flipped=yes; fi
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" declares "$flipped" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "declares $value->$flipped NOT caught"
+            return 1
+        fi
+        echo "declares $value->$flipped caught"
         return 0
     fi
     if [[ "$(get_key "$exp" kind)" == "apparatus" ]]; then

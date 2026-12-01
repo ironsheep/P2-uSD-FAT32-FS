@@ -97,6 +97,13 @@
 # runner's name as a path, after bash or sh, at the start of a line, or followed by an option); prose naming a runner is
 # not one.
 #
+# FRAMEWORK PROOF. A visit's results stand on the framework (the files rv_framework_files in tools/lib_verdict.sh lists:
+# the test objects, the driver, the apparatus and the host verdict code), and the apparatus is what proves it can pass
+# and fail. --sheet refuses (exit 1) a visit that has a bench runner line (as the sealed rule finds them) when
+# tools/logs/apparatus_green.txt does not record a green apparatus run for the framework digest of the tree as it is
+# now, unless the visit's first bench runner line is run_apparatus.sh with no --only (a full run, the only kind that
+# writes the stamp). Every later line then runs on a framework the same visit proved first.
+#
 # SEALED SOURCES. Each "run_test.sh --download-only <seal>/NNNN/<name>.bin" line of the sheet is resolved through
 # <seal>/manifest.tsv (from tools/): the row whose file is NNNN/<name>.bin, column src. That source is judged with the
 # sheet, for the audit state and for the undeclared rule. The sheet is refused (exit 1, the line shown) when the manifest
@@ -445,8 +452,11 @@ EOF
 # from a seal the sheet pins (SEALED LINES in the header); nothing when every one does. An invocation is found as the
 # --sheet survey reading finds one: the runner's name written as a path (./ or tools/), after bash or sh, at the start of
 # a line, or followed by an option; its words run to the end of the line or the first backtick, &&, ; or |.
+# sealed_rule_awk list: instead, prints every bench runner invocation, in sheet order, as
+# "<runner name><TAB><1 when it carries --only, else 0><TAB><the line>", whether or not it is sealed. sheet_apparatus
+# reads the first one, so the two rules agree on what a bench line is.
 sealed_rule_awk() {
-    awk '
+    awk -v mode="${1:-}" '
         function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         function has(w,   j) { for (j = 1; j <= nt; j++) if (tk[j] == w) return 1; return 0 }
         function after(w,   j) { for (j = 1; j < nt; j++) if (tk[j] == w) return tk[j + 1]; return "" }
@@ -482,6 +492,7 @@ sealed_rule_awk() {
                     if (name == "seed_campaign.sh" && (has("--summary") || has("--selftest") || has("--dry-run") || has("--prebuild"))) continue
                     if (name == "catalog_pass.sh" && (has("--dry-run") || has("--list-binaries") || has("--write-md5-table") || has("--seal"))) continue
                     if (name == "run_shipped_programs.sh" && (has("--list") || has("--judge") || has("--self-test") || has("--build-only") || has("--seal"))) continue
+                    if (mode == "list") { print name "\t" has("--only") "\t" line; continue }
                     known = (name == "run_test.sh" || name == "run_regression.sh" || name == "run_apparatus.sh" || name == "seed_campaign.sh" || name == "catalog_pass.sh" || name == "run_shipped_programs.sh")
                     if (!known) { print name ": no sealed path: it compiles on the bench: " line; continue }
                     md = after("--manifest-md5")
@@ -591,6 +602,28 @@ sheet_retrospective() {
         echo "check_suite_audits: the sheet is crossing $n, and crossing $prev has no retrospective ('## Retrospective — crossing $prev' in ${audit#"$ROOT"/}); write it before this sheet is sent" >&2
         exit 1
     fi
+}
+
+# sheet_apparatus <visit text>: refuses (exit 1) a visit whose bench runs would stand on a framework the apparatus has not
+# proven (FRAMEWORK PROOF in the header). The framework digest and the stamp's state come from tools/lib_verdict.sh
+# (rv_framework_digest, rv_apparatus_status), the same functions the sweep prints its "framework NOT PROVEN" line from,
+# read on the stamp run_apparatus.sh writes (tools/logs/apparatus_green.txt). A visit with no bench runner line runs
+# nothing on the framework and is not judged; exit 2 when lib_verdict.sh cannot be read.
+sheet_apparatus() {
+    local first name only state note
+    first=$(printf '%s\n' "$1" | sealed_rule_awk list | head -1)
+    [ -n "$first" ] || return 0
+    [ -r "$ROOT/tools/lib_verdict.sh" ] || { echo "check_suite_audits: cannot read tools/lib_verdict.sh, so the framework's proof cannot be read" >&2; exit 2; }
+    state=$( . "$ROOT/tools/lib_verdict.sh" >/dev/null 2>&1 || exit 2
+             rv_apparatus_status "$ROOT/tools/logs/apparatus_green.txt" "$(rv_framework_digest "$ROOT")"
+             printf '%s\t%s' "$RV_APP_STATE" "$RV_APP_NOTE" ) || { echo "check_suite_audits: cannot source tools/lib_verdict.sh" >&2; exit 2; }
+    note="${state#*"$TAB"}"; state="${state%%"$TAB"*}"
+    [ "$state" = green ] && return 0
+    name=$(printf '%s\n' "$first" | cut -f1); only=$(printf '%s\n' "$first" | cut -f2)
+    [ "$name" = run_apparatus.sh ] && [ "$only" = 0 ] && return 0
+    echo "check_suite_audits: the framework is not proven ($state: $note), and the visit's first bench run is not a full run_apparatus.sh (one with no --only, which is what writes the stamp). Put the apparatus run first:" >&2
+    printf '  first bench line: %s\n' "$(printf '%s\n' "$first" | cut -f3-)" >&2
+    exit 1
 }
 
 # sheet_lookalikes <sheet>: refuses (exit 1) a sheet whose visit names a look-alike card without the mark that tells it
@@ -835,6 +868,7 @@ mode_sheet() {
         printf '%s\n' "$unsealed" | sed 's/^/  /' >&2
         exit 1
     fi
+    sheet_apparatus "$text"
     # A survey block ("^#+ .*SURVEY RUN" heading, to the next heading of the same or a higher level) holds suites run
     # for evidence only. Each line is marked S (inside one) or M (outside), and the two texts are split apart.
     # A run_regression.sh line names its suites by their short names after --only (--only smoke,fsck): each is

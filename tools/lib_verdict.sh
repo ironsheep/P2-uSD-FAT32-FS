@@ -2084,6 +2084,31 @@ rr_final_verdict() {
     return 0
 }
 
+# rv_suite_declares_no_worker <suite .spin2> -- returns 0 when the suite declares that it has no
+# driver, so it can never report a worker-stack watermark; 1 otherwise, an unreadable file included.
+#
+# THE DECLARATION IS THE SUITE'S OWN CALL, NOT A LIST HERE. A suite closes with
+# ShowTestEndCounts(<depth>, <stack size>), and the framework prints the watermark line only when the
+# size is not 0 (isp_rt_utilities.spin2, reportStackWatermark()). A suite with no driver passes
+# (0, 0), so a "-" in its worker column is the only reading it can give, not a collapse. A list kept
+# here would be a second copy of what the suite already states, and would go stale when a suite
+# gained a driver.
+#
+# Read from code only: everything after a ' is cut first, so a doc line or a trailing comment that
+# shows the call is not the call. Every call in the code must pass a literal 0 as the size, there
+# must be at least one, and the code must not name the driver object (micro_sd_fat32_fs). Any doubt
+# answers 1, and a "-" from that suite still withholds the stack suggestion: the error this can make
+# is to withhold when it need not, never to suggest from an incomplete set.
+rv_suite_declares_no_worker() {
+    local code calls zero
+    [[ -r "$1" ]] || return 1
+    code="$(LC_ALL=C sed "s/'.*//" "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$code" | LC_ALL=C grep -aq 'micro_sd_fat32_fs' && return 1
+    calls="$(printf '%s\n' "$code" | LC_ALL=C grep -ac '\bShowTestEndCounts[[:space:]]*(')"
+    zero="$(printf '%s\n' "$code" | LC_ALL=C grep -acE '\bShowTestEndCounts[[:space:]]*\([^,]*,[[:space:]]*0[[:space:]]*\)')"
+    [[ "$calls" -gt 0 && "$calls" -eq "$zero" ]]
+}
+
 # ---------------------------------------------------------------------------------------
 # THE FRAMEWORK'S PROOF (run_apparatus.sh writes it, run_regression.sh reads it)
 # ---------------------------------------------------------------------------------------

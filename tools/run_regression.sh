@@ -2813,7 +2813,7 @@ declare -a RESULT_FAIL=()
 declare -a RESULT_TIME=()
 declare -a RESULT_STATE=()   # ok | fail | infra
 declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch | card audit: ...
-declare -a RESULT_STACK=()   # worker cog: "<used>/<size>" | "n/a" | "-" -- EVERY sweep
+declare -a RESULT_STACK=()   # worker cog: "<used>/<size>" | "n/a" | "-" | "none" (no driver) -- EVERY sweep
 declare -a RESULT_SUITE_STACK=()  # suite cog: "<used>/<size>" | "-" -- EVERY sweep
 declare -a RESULT_MD5=()     # the md5 of the binary each suite ran from, as its log records it | unrecorded
 SUITE_STACK_MAX=0
@@ -3069,6 +3069,12 @@ for i in "${!SUITES[@]}"; do
             fi
         fi
     fi
+    # A suite that declares it has no driver (rv_suite_declares_no_worker reads its own
+    # ShowTestEndCounts(0, 0)) can only read "-"; it is marked "none" so the withhold rule below
+    # does not take it for a suite that collapsed before reporting.
+    if [[ "$SUITE_STACK" == "-" ]] && rv_suite_declares_no_worker "$REGTEST_DIR/$FILE"; then
+        SUITE_STACK="none"
+    fi
     RESULT_STACK+=("$SUITE_STACK")
 
     # The suite cog's own stack -- the one the TEST BODY runs on. A suite running on
@@ -3317,10 +3323,17 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
             # number is adopted far more readily than a caveat is obeyed, and a suggestion
             # that can be lower than what is known to be needed is a trap rather than an
             # instrument. A max over an incomplete set is a FLOOR, not a maximum.
+            # A "none" (a suite that declares no driver) has no watermark to give, so it is not
+            # missing; it is named on the report so the reader sees it was left out and why.
             MISSING_WM=0
+            NO_WORKER_NAMES=""
             for j in "${!RESULT_STACK[@]}"; do
                 [[ "${RESULT_STACK[$j]}" == "-" ]] && MISSING_WM=$((MISSING_WM + 1))
+                [[ "${RESULT_STACK[$j]}" == "none" ]] && NO_WORKER_NAMES="${NO_WORKER_NAMES}${NO_WORKER_NAMES:+, }${RESULT_NAMES[$j]}"
             done
+            if [[ -n "$NO_WORKER_NAMES" ]]; then
+                echo    "  Not counted (the suite declares no driver, ShowTestEndCounts(0, 0)): ${NO_WORKER_NAMES}"
+            fi
             # ⚠ STRIP THE TRAILING COMMENT BEFORE READING THE NUMBER. The shipping line is
             # `STACK_SIZE = 192   ' 192 longs = 768 bytes (CERTIFIED: ...)` -- a naive number
             # grab returns "192 768" and every later arithmetic test then dies with a syntax

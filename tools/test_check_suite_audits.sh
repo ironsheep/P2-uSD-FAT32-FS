@@ -35,6 +35,9 @@
 #               call in a comment, and an apparatus probe pass that rule; a diagnostic with no roster row is covered when
 #               the sheet names its stem (a sealed .bin path, a path), and a { }, {{ }} or multi-line block comment
 #               hides a declareSuite() or a ShowTestEndCounts()
+#   apparatus   a visit with a bench line and no green apparatus stamp for the framework as it is now (none, stale, red)
+#               is refused, naming the state and its first bench line, unless that line is run_apparatus.sh with no
+#               --only; run_apparatus.sh second, or with --only, is refused; a visit with no bench line is not judged
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   confirm     a confirm row never changes a state: a pair with or without one is CLEAN, and a confirm with no
 #               pair is PARTIAL
@@ -76,6 +79,8 @@ new_proj() {
     # --sheet sources the scope and cap-record libs, which read the scope conf and cksum the gate's checker and its lib
     cp "$REAL_ROOT/tools/lib_scope.sh" "$REAL_ROOT/tools/lib_cap_record.sh" \
        "$REAL_ROOT/tools/check_debug_cap.sh" "$REAL_ROOT/tools/lib_timeout.sh" "$p/tools/"
+    # --sheet reads the framework's proof through the verdict library (rv_framework_digest, rv_apparatus_status)
+    cp "$REAL_ROOT/tools/lib_verdict.sh" "$p/tools/"
     mkdir -p "$p/.claude" "$p/DOCs/Plans"
     # the look-alike table --sheet reads (the same shape as DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md section 3)
     printf '%s\n' '| Look-alikes | Card | Mark | Source |' '|---|---|---|---|' \
@@ -137,11 +142,24 @@ cap_fixture() {
         for s in $(grep -o 'SD_RT_[a-z0-9_]*_tests\.spin2' "$sheet" | sort -u); do cap_record_write "$d/tools" "$s"; done
     )
 }
+# app_fixture <dir>: the apparatus stamp a --sheet run reads (tools/logs/apparatus_green.txt), written with the verdict
+# library's own functions for the scratch project's framework digest as it is now: green. APP_MODE=none writes none,
+# APP_MODE=stale writes a green stamp for another digest, APP_MODE=red a red one for this digest.
+app_fixture() {
+    local d="$1" dg
+    rm -f "$d/tools/logs/apparatus_green.txt"
+    [ "${APP_MODE:-}" = none ] && return 0
+    mkdir -p "$d/tools/logs"
+    dg=$( . "$d/tools/lib_verdict.sh"; rv_framework_digest "$d" )
+    [ "${APP_MODE:-}" = stale ] && dg=00000000000000000000000000000000
+    ( . "$d/tools/lib_verdict.sh"; rv_apparatus_write_stamp "$d/tools/logs/apparatus_green.txt" "$dg" "$([ "${APP_MODE:-}" = red ] && echo red || echo green)" )
+}
 # run_gate <dir> [args...]: prints the output, sets RC
 run_gate() {
     local d="$1"; shift
     if [ "${1:-}" = --sheet ] && [ -f "${2:-}" ]; then
         cap_fixture "$d" "$2"
+        app_fixture "$d"
     fi
     # A --sheet case written to test what the gate judges (suites, surveys, --only lists) is run with its bench runner
     # lines sealed, as every sendable sheet's are: seal_sheet rewrites the file in place. The sealed rule's own cases
@@ -521,6 +539,29 @@ expect_lacks "sealed: container and no-hardware forms, and prose, are not bench 
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_has   "sheet: one suite named once however often the sheet says it, plus the framework" "$OUT" "names 2 suite"
 expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
+
+# the framework's proof: a visit with a bench line needs a green apparatus stamp for the framework as it is now, or a full
+# run_apparatus.sh as its first bench line. The clean sheet passes above on a green stamp (the run_gate default).
+for m in none stale red; do
+    APP_MODE=$m run_gate "$P1" --sheet "$W/sheet_clean.md"
+    expect_eq    "apparatus: no green stamp ($m) and a suite first is refused" "$RC" "1"
+    expect_has   "apparatus: and says why ($m)" "$OUT" "the framework is not proven ($m:"
+    expect_has   "apparatus: and shows the first bench line ($m)" "$OUT" "first bench line:"
+done
+printf 'step 1: `./run_apparatus.sh`\nstep 2: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n' > "$W/sheet_app_first.md"
+APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_first.md"
+expect_lacks "apparatus: a full run_apparatus.sh first is accepted with no stamp" "$OUT" "the framework is not proven"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nstep 2: `./run_apparatus.sh`\n' > "$W/sheet_app_second.md"
+APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_second.md"
+expect_eq    "apparatus: run_apparatus.sh after a suite is refused" "$RC" "1"
+expect_has   "apparatus: and the suite is the line shown" "$OUT" "first bench line: step 1: tools/run_test.sh"
+printf 'step 1: `./run_apparatus.sh --only RT_apparatus_app`\nstep 2: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n' > "$W/sheet_app_only.md"
+APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_only.md"
+expect_eq    "apparatus: a run_apparatus.sh --only first is refused (it writes no stamp)" "$RC" "1"
+expect_has   "apparatus: and says why" "$OUT" "the framework is not proven (none:"
+printf 'step 1: `./run_regression.sh --compile-only`\nnote: run_regression.sh is the runner\n' > "$W/sheet_app_container.md"
+SEAL_AS_WRITTEN=1 APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_container.md"
+expect_lacks "apparatus: a visit with no bench line is not judged" "$OUT" "the framework is not proven"
 
 # the smoke suite runs only through run_regression.sh: a build without the register tier has no
 # target-side card gate, so a sheet step that runs it through run_test.sh alone is refused
