@@ -171,7 +171,10 @@ Other rulings:
 
 **Conflicts with the project's settled rules:**
 - *Maxell NCard 4GB…*: the charter (§6) lists it as a standing deferral; CLAUDE.md *Settled* gives it one format recheck on the new formatter («#289»).
-- *Recovery attempt on Gigastone `$0000_0E2F` — SD Association formatter*: the entry proposes formatting it; CLAUDE.md *Settled* says `$0000_0E2F` may be seated and read, **never formatted**.
+- ~~*Recovery attempt on Gigastone `$0000_0E2F`*~~ — **not a conflict (corrected 2026-12-01):** the card is the
+  mid-write-busy specimen kept unformatted on purpose as the reproducer for a study with the bus recorder (Stephen
+  11-19), placed post-release (11-20). Its entry still names the removed recovery ladder; bring the text current. The
+  log study Stephen ordered 2026-12-01 (`$0000_0E2F` first, then the MAX Endurance, then the overlap) is a desk item.
 - Line-versus-body class disagreements — reconciled by the close-out audit: *`sd.stop()` KILLS THE DEBUG CHANNEL…* → UA
   yes, ruling (body: possibly UA on a public method); the read/write speed policy (PARKED), *Samsung 00000 8GB…* and
   *Maxell NCard…* keep `no`, each body now saying why (a product decision with no v1.8 defect; card-specific, which the

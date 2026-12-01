@@ -33,7 +33,10 @@ its punch entry, is `DOCs/Plans/CLOSE-OUT-REMAINING-2026-12-01.md`.
 | Bench, FIXED awaiting proof | 15 user-affecting FIXED entries block the tag until a run proves them: HS entry/exit on cards 25 and 33, card 25's strand, off-grid identify, mount time on the saturating cards, the `\13.5` print, the stack-report sweep, the read-only benchmark, the census per card | yes |
 | Bench, measurements | CMD0 alone and CRC OFF; expiry then card pull; the TX pad rule at 200/250/300 MHz (or rule c167 is the pad map); red Lexar, PNY 16 GB, MAX Endurance seatings; a byte ≥ $80 into the demo shell; the bus re-capture of the hot paths the final pass changed | yes |
 | Bench, never run | shipped configurations (user build, each flag alone, MAX_OPEN_FILES 1 and 8, debug channels); shipped programs (characterize, demo shell, four examples, `SD_FAT32_fsck`) | yes |
-| Rulings | about 15 user-affecting items recommended for written acceptance (not reproduced at crossing 174, or no card exists to measure); two conflicts with the settled rules (Maxell NCard deferral vs one recheck; a proposal to format `$0000_0E2F`); which shipped-configuration rows the 11-28 path dropped | Stephen |
+| Rulings | about 15 user-affecting items recommended for written acceptance (not reproduced at crossing 174, or no card exists to measure); one conflict with the settled rules (Maxell NCard deferral vs one recheck). *Not a conflict, corrected
+2026-12-01:* `$0000_0E2F` is the mid-write-busy specimen kept unformatted on purpose as the reproducer for a study
+with the bus recorder (Stephen 11-19), placed post-release (11-20); its entry still names the removed recovery
+ladder and needs its text brought current; which shipped-configuration rows the 11-28 path dropped | Stephen |
 
 ## 3. Proposed order
 
@@ -73,6 +76,21 @@ final transcripts; Stephen's one review of the voiced docs and changelog.
 **Phase G — the external socket, the final check.** Sealed in advance at the final commit; the two golden cards.
 Then close-out and the tag.
 
-## 4. What Stephen is asked tonight
+## 4. Where the remaining items land in the plan
+
+Counted from `CLOSE-OUT-REMAINING-2026-12-01.md` (its section numbers in brackets).
+
+| Phase | Items | What they are |
+|---|---|---|
+| **A — rulings** | about 25 | 13 acceptance groups for user-affecting items not reproduced or not measurable [7]; the configuration rows the 11-28 path dropped; the stop() CMD59 hand-back, the debug channel after stop(), the compaction entry settle, the preallocated chain; whether restated session #4's one allowed hold is design; the TX pad rungs (rule c167 is the pad map, or run them); the Maxell deferral conflict; owner-close candidates. **Several decide whether a Phase B fix or a Phase C/D measurement exists at all.** |
+| **B — desk** | about 45 | Code: 2 now (`RX_POLL_LIMIT` re-survey, wrapping capacity), the demo-shell message, up to 5 more if rulings say fix [1, 2]. Tests: 21 entries — the fsck headroom measurement first, 7 fsck groups, 2 formatter, identify, compactFile, clock-rate write-flush, the raw `$FFFF_FFFF` hook, the re-check hook [3]. Docs: 16 of the 22 doc entries [4]. Tools: 3 (flexspin is a host measurement) [5]. **New:** the `$0000_0E2F` and MAX Endurance log study (Stephen 2026-12-01). |
+| **C — bench 1, golden cards** | about 25 | The full regression with the new tests and `--stack-report`, which proves `START-IS-NOT-LOCKED`, the empty-tag and `$FFFF_FFFF` entries and every DONE [8]; shipped configurations and shipped programs [8]; FIXED proofs on any card: the `\13.5` print, the read-only benchmark, the stack sweep, the clock-rate write-flush, the compactFile link failure [6]; attended measurements: CMD0 and CRC OFF, expiry then card pull, a byte ≥ $80, the R1-timeout late answer [6]; the hot-path re-capture and the bus-audit open items on violet [6]; flexspin on the host. |
+| **D — burn-down** | about 20 | HS FIXED proofs: baseline delay and verify sector on every HS card, card 25's strand, switch-back on 25 and 33 [6]; off-grid identify (SanDisk Ultra or MAX Endurance); mount time on the eight saturating cards; the census per card (characterize fix, the leading-byte check on every card); red Lexar ×2, PNY 16 GB, SP Elite from cold, MAX Endurance, Lerdisk, the init-note card, the Maxell recheck; the TX pad rungs if ruled; the formatter's AU-larger branch if a card shows it; the sheet card-mark tool first. |
+| **E — fixes** | unknown | Whatever C and D find; any code change re-runs C. |
+| **F — numbers and review** | 6 | Footprint, performance doc, test counts, release notes and known issues, internal records, the final CHANGELOG [4]. |
+| **G — external and tag** | 2 | The external-socket row of the shipped configurations; CHANGELOG "unreleased" → the date. |
+| **Not this release** | 13 + 1 | The holdoff group; the `$0000_0E2F` card study itself (post-release, 11-20) — its log review is in B. |
+
+## 5. What Stephen is asked tonight
 
 The order above, and the go to start Phase A's rulings in the morning and Phase B's desk work tonight.
