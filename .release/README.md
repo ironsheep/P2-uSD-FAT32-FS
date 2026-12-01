@@ -17,10 +17,11 @@ sd-card-driver/
 │   ├── CONDITIONAL-COMPILATION-GUIDE.md   Feature flags and what each adds
 │   ├── SD-CARD-PERFORMANCE.md             Card selection and performance rankings
 │   ├── SD-CARD-UTILITIES.md               Format, audit, fsck, characterize, benchmark
-│   ├── MIGRATION-GUIDE-v1.7.0.md          Upgrading from v1.6.x
+│   ├── MIGRATION-GUIDE-v1.8.0.md          Upgrading to v1.8.0 (read this first)
+│   ├── MIGRATION-GUIDE-v1.7.0.md          Upgrading from v1.6.x (v1.7.0 was not released; read before the v1.8.0 guide)
 │   ├── MIGRATION-GUIDE-v1.2.0.md          Upgrading from v1.0/v1.1
 │   ├── SPI-PHASE-MARGIN-API.md            Diagnostic timing knobs
-│   ├── DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md  What was wrong, and what fixed it
+│   ├── DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md  What was wrong, and what fixed it (v1.7.0 was not released)
 │   ├── Research/                          Findings that outlive this driver
 │   │   ├── SD-CARD-WEDGE-CASE-STUDY.md    Root-cause study: cards wedged by boot-time bus traffic
 │   │   └── SD-SOCKET-TIMING-CASE-STUDY.md Socket timing characterization: read/write phase maps
@@ -45,6 +46,9 @@ sd-card-driver/
     │   ├── SD_format_card.spin2              FAT32 card formatter
     │   ├── isp_format_utility.spin2          FAT32 format library
     │   ├── SD_card_identify.spin2            Card identification summary and catalog lines
+    │   ├── isp_card_ids.spin2                Card register CRC-7 and vendor table (identify library)
+    │   ├── isp_machine_lines.spin2           Machine-readable line formatter (identify library)
+    │   ├── isp_boot_records.spin2            Boot-record readers (identify library)
     │   ├── SD_card_characterize.spin2        Card register reader
     │   ├── SD_performance_benchmark.spin2    Throughput measurement
     │   ├── SD_FAT32_audit.spin2              Filesystem validator (read-only)
@@ -55,6 +59,10 @@ sd-card-driver/
         ├── README.md                         Test infrastructure guide
         ├── SD_RT_*_tests.spin2               30 test suites (635 tests)
         ├── isp_rt_utilities.spin2            Shared test framework
+        ├── isp_rt_filemap.spin2              Raw file-map oracle the suites judge by
+        ├── isp_rt_cards.spin2                What each catalog card is known to support, and the write gate
+        ├── isp_rt_watch.spin2                Hub-memory write watch the framework uses
+        ├── isp_rt_clockprobe.spin2           Holder and sampler cogs the clock suites probe with
         └── isp_bus_monitor.spin2             SD-bus capture cog (cog 7), compiled idle into every suite
 ```
 
@@ -167,10 +175,11 @@ The default configuration uses base pin 56 (P2 Edge Module), giving pins P58-P61
 | [Conditional Compilation](DOCs/CONDITIONAL-COMPILATION-GUIDE.md) | Feature flags and what each one adds |
 | [Card Performance](DOCs/SD-CARD-PERFORMANCE.md) | Card selection, identification, and performance rankings |
 | [Utilities](DOCs/SD-CARD-UTILITIES.md) | Format, audit, fsck, characterize, benchmark |
-| [Migration to v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md) | Moving from v1.6.x — read this first when upgrading |
+| [Migration to v1.8.0](DOCs/MIGRATION-GUIDE-v1.8.0.md) | Moving to v1.8.0 — read this first when upgrading. From v1.6.1, read the v1.7.0 guide below first |
+| [Migration to v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md) | Moving from v1.6.x (v1.7.0 was not released; v1.6.1 code reads this, then the v1.8.0 guide) |
 | [Migration to v1.2.0](DOCs/MIGRATION-GUIDE-v1.2.0.md) | Moving from v1.0/v1.1 error-code patterns |
 | [SPI Phase-Margin API](DOCs/SPI-PHASE-MARGIN-API.md) | Diagnostic timing knobs for unfamiliar boards and sockets |
-| [Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md) | Technical account of the defects fixed across three releases |
+| [Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md) | Technical account of the defects fixed across three releases (v1.7.0 was not released; its fixes ship in v1.8.0) |
 | [Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md) | Root-cause study of cards wedged by boot-time traffic on shared pins, and the one-command fix |
 | [Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md) | Measuring two microSD sockets against each other: the read and write phase maps, and the defaults they set |
 

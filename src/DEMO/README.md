@@ -93,7 +93,7 @@ SD:/> dir
   ----  2026-03-17 14:30      1234  README.TXT
   ----  2026-03-15 09:15     65536  DATA.BIN
 
-  3 file(s), 66 KB
+  3 entries (files and directories), 66 KB in files
 
 SD:/> cd MYDIR
 SD:/MYDIR> dir
@@ -103,7 +103,7 @@ SD:/MYDIR> dir
   ----  ----------------  --------  --------------------------------
   ----  2026-03-17 14:30       512  NOTES.TXT
 
-  1 file(s), 1 KB
+  1 entry (files and directories), 1 KB in files
 
 SD:/MYDIR> cd /
 SD:/>

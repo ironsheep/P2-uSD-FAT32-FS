@@ -4,6 +4,26 @@ Our P2 Edge module's onboard microSD socket and an external header-wired adapter
 
 **Campaign:** 17–19 August 2026.
 
+> **Update for the final v1.8.0 driver.** This study is a record of the August campaign, and four of its statements
+> about High-Speed mode were overtaken before release. The text below is left as it was written; read these four as
+> corrected:
+> - **hp = 4 inside High-Speed no longer uses the floor-cell rule.** In High-Speed mode the driver does not apply
+>   `ALIGN_OFFSET_DEFAULT` or the floor-cell rule at all. At entry it chooses a read delay per card from the system
+>   clock: three candidates (two for the two times cards launch their read data, one between them), each verified with
+>   the delay one system clock either side of it, and the first that passes all three is kept for as long as High-Speed
+>   stays active (`hsSelectDelay()`, `effectiveAlignDelay()`). §3.7's rule and §6.2's "floor-cell" row describe the
+>   default-speed cell only, where hp = 4 still keeps `align = hp` and positive offsets are still withheld.
+> - **Mount-time calibration is still not built** (§6.5), but High-Speed entry now does the part of it that the
+>   August data called for: the baseline sector is read at the default-speed delay and the High-Speed delay is picked
+>   by reading it back, so the delay is no longer one global default.
+> - **High-Speed was swept across system clocks of 200 to 340 MHz** after this study, on the project's card catalog; the
+>   delay model and its candidates come from that sweep, not from this study's 350 MHz grid.
+> - **The default-speed hp = 4 cell at 200 MHz** (§8's "never measured" item) is the one cell this note does not change:
+>   it keeps the rule stated in §3.7 and has not been re-swept here.
+>
+> What the driver does today is in the comments of `do_attempt_high_speed()`, `hsSelectDelay()` and
+> `effectiveAlignDelay()` in `micro_sd_fat32_fs.spin2`.
+
 ---
 
 ## 1. Applicability
@@ -51,7 +71,7 @@ One sysclk tick at 350 MHz is **2.857 ns**. hp = 4 is a hardware floor: `applySP
 
 **The dummy-CRC card class.** A conforming card computes a CRC-16 over every data block it returns, and the host validates the read against it. Some cards do not: they return a fixed constant in the CRC position, so the check always passes and a corrupted payload is indistinguishable from a good one. Our driver detects this and raises `CW_NO_DATA_CRC` (`cardWarnings() = $04`). Two of the twenty-six cards in our catalog are in this class — both counterfeit SDSC parts, and both appear in the measurements below. §3.5 is where it changes what the data can prove.
 
-That is a separate gap from the one in §4.4, which affects **every** card and the other direction: in SPI mode a card does not check the CRC the host sends with a write unless CMD59 has enabled it, and at the time of these measurements our driver never sent CMD59. Reads from a conforming card are CRC-protected. Writes were not protected on any card. *(Updated 2026-10-05: the driver now leaves CMD59 on at mount for every card that proves it enforces it, and on such a card a block with a bad CRC is refused and re-sent — measured on the RED Lexar; see `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The measurements below were all taken with it off.)*
+That is a separate gap from the one in §4.4, which affects **every** card and the other direction: in SPI mode a card does not check the CRC the host sends with a write unless CMD59 has enabled it, and at the time of these measurements our driver never sent CMD59. Reads from a conforming card are CRC-protected. Writes were not protected on any card. *(Updated 2026-10-05: the driver now leaves CMD59 on at mount for every card that proves it enforces it, and on such a card a block with a bad CRC is refused and re-sent — measured on the RED Lexar; the decision record, TD-011 in `DOCs/Decisions/TECHNICAL-DECISIONS.md`, is in the source repository github.com/ironsheep/P2-uSD-FAT32-FS and not in the release package. The measurements below were all taken with it off.)*
 
 ---
 

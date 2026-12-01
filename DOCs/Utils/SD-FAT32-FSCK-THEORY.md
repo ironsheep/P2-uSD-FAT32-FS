@@ -17,7 +17,7 @@ The FSCK (Filesystem Check) utility detects and repairs FAT32 filesystem corrupt
 - **A directory chain is never cut.** A break in it (a free or reserved link, a link past the volume, a bad cluster) is reported as an error and the cell is left as it is. Cutting it would free the directory's later clusters and every file they list.
 - **An entry whose own first cell is free is an error, and nothing is written.** An empty file owns no chain, so adopting the cluster with an end-of-chain mark would leak it; and whatever chain the entry had may now lie in unreferenced clusters, so the walk is incomplete.
 - **FAT1 and FAT2 are compared before anything is written.** When they differ, either may be the good copy: the differing sectors are named, the difference is an error, and the run writes nothing.
-- **Every repair is proved.** Each repaired sector is read back and compared byte for byte; a FAT sector is written to FAT2 only after its FAT1 write read back equal. A repair is counted and said to be made (`repaired:`) only once it read back as written; one whose write failed reads `NOT repaired:` beside the failure.
+- **Every repair is proved.** Each repaired sector is read back and compared byte for byte; a FAT sector is written to FAT2 only after its FAT1 write read back equal. A repair is counted and said to be made (`repaired:`) only once it read back as written; one whose write failed reads `NOT repaired:` beside the failure. A repair that landed in FAT1 and not in FAT2 reads `FAT1 repaired; FAT2 retried later:`, is held as one error for its FAT sector, and is counted (the error taken back) when a later write or pass 4 gives FAT2 the sector; if the run ends first, or the sector found no place among the 32 a run holds, the error stays and the run ends `ERRORS REMAIN`.
 
 ## Architecture: Four-Pass Design
 
@@ -150,7 +150,7 @@ Identifies "lost" clusters -- those marked as allocated in the FAT but not refer
 - If the FAT entry is not free (`$00000000`) and not bad (`$0FFFFFF7`), the cluster is unreferenced
 - After a complete walk, frees unreferenced clusters by writing `$00000000` to their FAT entry; after an incomplete one, counts them as held and frees none
 - A FAT sector it cannot read leaves its cells unknown: they are skipped, the walk becomes incomplete, and the run does not say `No lost clusters`
-- Flushes the FAT cache after processing the window's clusters; the freed clusters are counted once their FAT sector reached both FATs
+- Flushes the FAT cache after processing the window's clusters; the freed clusters are counted once their FAT sector reached both FATs. Clusters freed in a sector whose FAT2 write failed are held with that sector: pass 2 says `FAT1 repaired; FAT2 retried later: N lost clusters` for them, and they are counted as repairs when a later flush or pass 4 gives FAT2 the sector.
 
 ### Pass 4: FAT Sync & Free Count
 
@@ -159,7 +159,7 @@ Confirms FAT1 and FAT2 agree after this run's writes and that the FSInfo fields 
 **FAT synchronization:**
 - When the comparison before pass 1 found the FATs different, nothing was written, and nothing is synced here.
 - When it found them equal and this run wrote no FAT sector, that comparison stands, with its free count.
-- When this run wrote FAT sectors, both FATs are read again. FAT1 holds what the run wrote and read back, so a FAT2 sector that differs is one whose write did not land, and it is written from FAT1.
+- When this run wrote FAT sectors, both FATs are read again. FAT1 holds what the run wrote and read back, so a FAT2 sector that differs is one whose write did not land, and it is written from FAT1 — but only a sector the run held as owed: one whose FAT1 write landed and whose FAT2 write failed. A held sector whose FAT2 now reads equal to FAT1 needs no write. Either way its one counted error is taken back (`FAT sector N: FAT2 written, its error is cleared`, or `FAT sector N: FAT2 holds it, its error is cleared` when nothing was written) and the repairs made in it are counted, one per repair line printed as made. A differing sector the run did not hold (its FAT1 write failed, so what FAT1 holds is not known to be the good copy) is never written from FAT1: it stays an error and is counted in `FAT2 not synced from FAT1 in N sectors (FAT1 not proven, or not held)`. The same line and the same standing error cover a FAT1-landed sector the 32-place table could not hold. A held sector whose sync write is refused stays the one error it was.
 
 **Free count and hint** (fatgen103, the `FSI_Free_Count` and `FSI_Nxt_Free` rows):
 - The free count is FAT1's free cells for clusters 2 to total + 1.
@@ -203,7 +203,7 @@ The FAT cache holds one sector at a time. When a different sector is needed, the
 
 **Writing**: `writeFAT(cluster, value)` loads the sector if needed, then modifies the entry. The upper 4 reserved bits of existing FAT entries are always preserved: `(value & $0FFFFFFF) | (existing & $F0000000)`.
 
-**Flushing**: `flushFAT()` writes the dirty sector to FAT1, and to FAT2 (`fat2sector = fatBufSector - fat1Start + fat2Start`) only once the FAT1 write read back equal. A sector whose write failed stays dirty and is tried again at the next flush; when the cache must hold another sector, its changes are given up, and what the card now holds in those cells is not known (a write that failed may have landed in part; a FAT1 write that landed beside a FAT2 write that did not is reported as `the FATs now differ`).
+**Flushing**: `flushFAT()` writes the dirty sector to FAT1, and to FAT2 (`fat2sector = fatBufSector - fat1Start + fat2Start`) only once the FAT1 write read back equal. A sector whose write failed stays dirty and is tried again at the next flush; when the cache must hold another sector, its changes are given up, and what the card now holds in those cells is not known (a write that failed may have landed in part; a FAT1 write that landed beside a FAT2 write that did not is reported as `FAT sector N: FAT1 landed, FAT2 did not`, the repair line says `FAT1 repaired; FAT2 retried later`, and the sector is held as one error until a later write lands both FATs or pass 4 makes FAT2 equal to FAT1, when the error is taken back and the repairs held with the sector are counted; such a held sector is not given up when the cache moves on: the run says `FAT sector N is held: FAT2 is retried by pass 4`, and the repairs made in it and the clusters freed in it, one each, stay with the sector and are counted when it clears. Only a sector whose FAT1 write failed is given up (`The repairs held for FAT sector N are given up`), and its repairs are not counted even if a later write lands it, which leaves the error standing: a conservative undercount). Pass 2 does not say there are no lost clusters while freed clusters wait unconfirmed: it says `N freed clusters not yet confirmed written`, and a later flush that lands them counts them.
 
 ### Simulated FAT Changes (audit)
 

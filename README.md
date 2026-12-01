@@ -17,7 +17,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Multi-File Handles**: Up to 6 simultaneous file and directory handles (configurable)
 - **Cross-OS Compatibility**: Works with cards formatted on Windows, macOS, and Linux
 - **SDHC/SDXC Support**: Block-addressed cards tested up to 128GB (reformatted as FAT32)
-- **CRC Validation**: CRC-16 computed and checked on every sector read and every card-register read. Single-block reads retry, then report `E_CRC_ERROR`; multi-block reads stop and return a short count; register reads retry once, then report. Write CRCs are computed and sent, and only the card can verify them -- which it does when its CRC checking is on (next item). A single-block write the card refuses for a bad CRC is sent again, then reported as `E_WRITE_REJECTED`; a multi-block write stops and reports `E_CRC_ERROR` with the count that landed. Cards that return a placeholder CRC instead of computing one are detected at mount and have read-CRC checking disabled for that card.
+- **CRC Validation**: CRC-16 computed and checked on every sector read and every card-register read. Single-block reads retry, then report `E_CRC_ERROR`; multi-block reads stop and return a short count; register reads retry once, then report. Write CRCs are computed and sent, and only the card can verify them -- which it does when its CRC checking is on (next item). A single-block write the card refuses for a bad CRC is sent again, then reported as `E_WRITE_REJECTED`; a multi-block write that meets a block the card refuses on CRC stops the transfer, writes that block again as a single block and carries on with the rest, and reports `E_CRC_ERROR` with the count that landed only when the block cannot be written. Cards that return a placeholder CRC instead of computing one are detected at mount and have read-CRC checking disabled for that card.
 - **Card-side CRC checking (CMD59)**: every command frame carries its own CRC-7. Mount probes each card with a deliberately wrong CRC and reports through `cardCapabilities()` whether it actually enforces. **On a card that does, mount leaves the card's CRC checking on**, and that covers write data as well as commands: measured on a card in the test rig, a block sent with a wrong CRC is stored silently with checking off and refused with it on. Cards that do not prove enforcement, that misbehave under it, or that fake their read CRC are left with checking off -- the state the SPI interface powers up in. `setCommandCRCChecking()` turns it on or off by hand and `commandCRCChecking()` reports which is in force. `stop()` turns it back off, handing the card back as it powered up.
 - **Directory Operations**: Create, navigate, and enumerate directories (index-based and handle-based)
 - **File Operations**: Create, open, read, write, seek, rename, delete
@@ -40,11 +40,12 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 | **[Driver Theory of Operations](DOCs/SD-CARD-DRIVER-THEORY.md)** | Architecture, handle system, SPI engine, and internals |
 | **[Error Handling Guide](DOCs/ERROR-HANDLING-GUIDE.md)** | Detecting and responding to every error the driver reports |
 | **[Conditional Compilation Guide](DOCs/CONDITIONAL-COMPILATION-GUIDE.md)** | Feature flags and what each one adds |
-| **[Migration Guide v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md)** | Moving from v1.6.x |
+| **[Migration Guide v1.8.0](DOCs/MIGRATION-GUIDE-v1.8.0.md)** | Moving to v1.8.0 — read this when upgrading. From v1.6.1, read the v1.7.0 guide below first |
+| **[Migration Guide v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md)** | Moving from v1.6.x (v1.7.0 was not released; v1.6.1 code reads this, then the v1.8.0 guide) |
 | **[Migration Guide v1.2.0](DOCs/MIGRATION-GUIDE-v1.2.0.md)** | Moving from v1.0/v1.1 error-code patterns |
 | **[SPI Phase-Margin API](DOCs/SPI-PHASE-MARGIN-API.md)** | Diagnostic timing knobs for unfamiliar boards and sockets |
 | **[Changelog](CHANGELOG.md)** | Release history |
-| **[Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md)** | Technical account of the defects fixed across three releases, and why the obvious guards missed them |
+| **[Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md)** | Technical account of the defects fixed across three releases (v1.7.0 was not released; its fixes ship in v1.8.0), and why the obvious guards missed them |
 | **[Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md)** | Full root-cause study of cards wedged by boot-time traffic on shared pins — evidence, the theories that were wrong, and the one-command fix |
 | **[Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md)** | How two microSD sockets on one board were measured against each other — the read and write phase maps that came out of it, and the driver defaults they changed |
 | **[Card Performance](DOCs/SD-CARD-PERFORMANCE.md)** | SD card selection guide and ranked performance comparisons |
@@ -154,6 +155,9 @@ P2-uSD-FAT32-FS/
 │   │   ├── SD_FAT32_fsck.spin2            # Filesystem check & repair
 │   │   ├── isp_format_utility.spin2       # FAT32 format library
 │   │   ├── isp_fsck_utility.spin2         # Combined FSCK + Audit library
+│   │   ├── isp_card_ids.spin2             # Card register CRC-7 and vendor table (identify library)
+│   │   ├── isp_machine_lines.spin2        # Machine-readable line formatter (identify library)
+│   │   ├── isp_boot_records.spin2         # Boot-record readers (identify library)
 │   │   └── isp_string_fifo.spin2          # Inter-cog string FIFO
 │   ├── EXAMPLES/                    # Compilable example programs
 │   │   ├── SD_example_read_write.spin2    # Basic file read/write
@@ -166,6 +170,10 @@ P2-uSD-FAT32-FS/
 │   └── regression-tests/          # Regression test suite (635 tests as of v1.8.0)
 │       ├── SD_RT_*_tests.spin2        # 30 test files (mount, file ops, seek, fatchain, write integrity, async, defrag, guard limbs, etc.)
 │       ├── isp_rt_utilities.spin2     # Shared test framework
+│       ├── isp_rt_filemap.spin2       # Raw file-map oracle the suites judge by
+│       ├── isp_rt_cards.spin2         # What each catalog card is known to support, and the write gate
+│       ├── isp_rt_watch.spin2         # Hub-memory write watch the framework uses
+│       ├── isp_rt_clockprobe.spin2    # Holder and sampler cogs the clock suites probe with
 │       ├── isp_bus_monitor.spin2      # SD-bus capture cog (cog 7), compiled idle into every suite
 │       └── TestCard/                  # Test card setup and validation
 │

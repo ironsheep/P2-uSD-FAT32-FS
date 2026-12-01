@@ -332,7 +332,7 @@ Two methodological notes worth keeping:
 
 **Measured 2026-08-13 on the Gigastone 64GB (`$0000_0F14`), release configuration. All 32 points CORRECT — layout invariance holds.**
 
-`writeSectorsRaw()`/`readSectorsRaw()` pass the caller's buffer pointer through to `RDFAST #0, p_buf` / `WRFAST #0, p_buf`, so the streamer's hub address can be swept at runtime. `diagnostic-tests/SD_buffer_alignment_sweep.spin2` walks byte offsets 0,4,8..28 — eight long-aligned positions, one full 32-byte period, addresses `$0000_93F4` through `$0000_9410` — in two phases: write buffer swept to isolate `RDFAST`, read buffer swept to isolate `WRFAST`. Two patterns at each point, classified by the same bit-shift classifier `SD_tx_phase_shmoo` uses.
+`writeSectorsRaw()`/`readSectorsRaw()` pass the caller's buffer pointer through to `RDFAST #0, p_buf` / `WRFAST #0, p_buf`, so the streamer's hub address can be swept at runtime. `SD_buffer_alignment_sweep.spin2` (in the `diagnostic-tests` folder of the source repository github.com/ironsheep/P2-uSD-FAT32-FS, not in the release package) walks byte offsets 0,4,8..28 — eight long-aligned positions, one full 32-byte period, addresses `$0000_93F4` through `$0000_9410` — in two phases: write buffer swept to isolate `RDFAST`, read buffer swept to isolate `WRFAST`. Two patterns at each point, classified by the same bit-shift classifier `SD_tx_phase_shmoo` uses.
 
 Every one of the 32 points returned `CORRECT`, measured by a buffer-alignment sweep on 2026-08-13.
 

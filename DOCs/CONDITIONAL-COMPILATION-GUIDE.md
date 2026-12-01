@@ -196,6 +196,8 @@ With no feature flags, the driver provides all standard filesystem operations:
 - `cardWarnings()` / `cardCapabilities()` — what the init-time probes found out about this card
 - `lastStatusUnverified()` — which transfers ended without the card's status being checked (core: the sites that skip the check record it in every build)
 - `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send with every command **and of the CRC-16 we send with every block of write data**. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes, and every build leaves the checking **on** at mount for a card that proves it enforces it. The single-block write retry that a refused block triggers is core for the same reason; only its reading, `getWriteCRCRetryCount()`, is `SD_INCLUDE_HEALTH`
+- `volumeFlagsAtMount()` — what the mount found about the volume: `VF_NOT_CLEAN` ($01) and `VF_DISK_ERROR` ($02), the volume's own state flags and the answer to "should my application run fsck on this card?", and `VF_LABEL_UNREAD` ($04) and `VF_FSINFO_UNREAD` ($08), which say a read the mount made failed (the root directory's scan for the volume label; the FSInfo sector). Core rather than `SD_INCLUDE_HEALTH` because what a mount found is part of its outcome, not telemetry about the card: a shipped program that checks for a dirty volume needs it in every build. It returns `E_NOT_MOUNTED` when no volume is mounted
+- `reportStackDepth()` — compiled in every build. Without `SD_INCLUDE_STACK_CHECK` it returns `-2` (this build carries no stack instrumentation), where v1.7.0 had it only in a `STACK_CHECK` build; `-1` still means "instrumented, and the worker has not run yet", so the two answers stay different
 - `driverVersion()` / `driverVersionString()` — present in every build, including this one, so a core-only driver can still identify itself
 
 This is sufficient for the vast majority of applications. The example programs (`src/EXAMPLES/`) use no feature flags at all.
@@ -220,6 +222,9 @@ OBJ
 ```spin2
 PUB data_logger() | handle, status, bytes
     handle := sd.createFileNew(@"LOG.CSV")
+    if handle < 0
+        report_error(handle)                ' no file: nothing to log to
+        return
 
     repeat
         acquire_sensor_data()
@@ -236,8 +241,10 @@ PUB data_logger() | handle, status, bytes
             update_display()
         until sd.isComplete()
 
-        ' Retrieve the result and release the SD bus
+        ' Collect the result: this ends the operation and frees this cog to call the driver again
         bytes := sd.getResult()
+        if bytes < 512
+            report_error(bytes)             ' a negative error code, or a short count
 ```
 
 **The 5 async methods:**
@@ -247,10 +254,10 @@ PUB data_logger() | handle, status, bytes
 | `startReadHandle(handle, buffer, count)` | Begin async read, returns `PENDING` (1) |
 | `startWriteHandle(handle, buffer, count)` | Begin async write, returns `PENDING` (1) |
 | `isComplete()` | Non-blocking poll — returns TRUE when done |
-| `getResult()` | Get byte count (or error), releases the SD bus lock |
-| `cancelAsync()` | Discard result, release lock |
+| `getResult()` | Get byte count (or error) and end the operation |
+| `cancelAsync()` | Discard the result and end the operation |
 
-**Key rule:** Always call `getResult()` or `cancelAsync()` after starting an async operation. The SD bus lock is held until you do — other cogs cannot issue SD commands while an async operation is in flight.
+**Key rule:** Always call `getResult()` or `cancelAsync()` after starting an async operation. The driver holds no lock for it and one cog's operation never blocks another cog's call: each cog has its own slot, so several cogs can have an operation outstanding at once. But the operation belongs to the cog that started it, and until that cog collects or cancels it, every other call *from that cog* (a read, a close, `unmount()`, a second start) returns `E_ASYNC_BUSY` at once; only `isComplete()`, `getResult()`, `cancelAsync()` and `stop()` are exempt. An operation a cog leaves uncollected ends when that cog stops.
 
 ### SD_INCLUDE_DEFRAG — File Defragmentation
 
@@ -351,6 +358,20 @@ The rule is simple:
 
 If your application code doesn't use `#ifdef` blocks for the flag (the common case), you only need `#pragma exportdef`.
 
+### One Driver, Declared More Than Once
+
+`micro_sd_fat32_fs` is a `DAT` singleton: one arrival queue, two hardware locks, one worker cog and one set of SPI pins. Yet a program that uses the driver *and* a utility object declares it more than once, because each utility declares the driver itself. The demo shell (`src/DEMO/SD_demo_shell.spin2`) is the shipped example: it declares the driver directly, and `isp_fsck_utility` and `isp_format_utility` declare it again, so one binary holds **three** declarations of it.
+
+That shape works only because the compiler **merges byte-identical objects into a single copy**. Two declarations are byte-identical when the object is the same and every constant they override and every feature flag in force are the same. The flags you export with `#pragma exportdef` from the top-level file reach every declaration alike, so the usual case merges. Merging is a property of the compiler, not a guarantee of the language, and when it fails the binary holds **two drivers**: two queues, two sets of locks, two worker cogs, and only one of them can own the pins. That is fatal, and nothing at build time says so.
+
+The rule for a program of your own that declares the driver and a utility together:
+
+- Export your feature flags from the top-level file with `#pragma exportdef`, and the utility's required ones too (the format utility needs `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH`; see `SD-CARD-UTILITIES.md`). Do not define a flag in only one of the declaring files.
+- Do not override a driver constant (such as `MAX_OPEN_FILES`) on one declaration and not on the others. If you override one, override it identically on every declaration of the driver.
+- Check the result in the compiler's map file: in a pnut-ts build, the driver should appear as **one** image in the memory layout's image table, with an instance path for each declaration. Two rows for it is the failure. The project's source repository carries a script that checks this for every top-level program it ships (`tools/check_single_driver.sh`).
+
+The demo shell keeps this shape as it is: the driver's design is one instance per program, and the merge is what lets the utilities declare it beside your own declaration.
+
 ---
 
 ## Multi-Compiler Support
@@ -365,11 +386,7 @@ The project supports three Spin2 compilers. Each handles flag propagation differ
 | **flexspin** | `__FLEXSPIN__` | Requires both `#define` and `#pragma exportdef` |
 | **pnut-ts** | *(neither defined)* | `#pragma exportdef` alone propagates; add `#define` only if the file itself tests the flag (case insensitive) |
 
-> **DRAFT for the 1.8 release notes (charter §7.5 step 10; rewrite when the sealed build is known):** v1.8.0 is
-> certified on hardware with pnut-ts. flexspin is compile-checked and not run on hardware. *(Holds only once the
-> flexspin compile check of §7.5 step 8 has run.)* Spin Tools is not verified for 1.8: it is an IDE and does not run
-> as a command-line compiler, so no scripted check covers it. Everything this guide says about Spin Tools is how the
-> IDE is documented to behave, not something this release exercised.
+**What v1.8.0 verified.** v1.8.0 is certified on hardware with pnut-ts. flexspin: *«TBD: burn-down — whether a flexspin compile check was made; if none was, this sentence reads "flexspin is neither compile-checked nor run on hardware for 1.8", and the guide's flexspin rows describe how that compiler is documented to behave».* Spin Tools is not verified for 1.8: it is an IDE and does not run as a command-line compiler, so no scripted check covers it. Everything this guide says about Spin Tools is how the IDE is documented to behave, not something this release exercised.
 
 All three compilers accept lowercase directives. The project uses lowercase throughout for consistency with standard preprocessor conventions.
 

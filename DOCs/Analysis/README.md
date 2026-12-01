@@ -1,13 +1,15 @@
 # Analysis
 
-Analyses of predecessor drivers and of multi-cog interface design. These are
-background to the design of this driver, not a record of its own investigations.
+Analyses of predecessor drivers and of multi-cog interface design, and this
+project's own analysis documents. The OB4269 documents analyse a predecessor
+driver. The multi-cog pattern document is historical: it records the earlier
+shared-mailbox design this driver has since replaced.
 
 ## Contents
 
 | Document | Description |
 |----------|-------------|
-| [MULTI-COG-INTERFACE-PATTERN.md](MULTI-COG-INTERFACE-PATTERN.md) | Multi-cog interface pattern for P2 drivers |
+| [MULTI-COG-INTERFACE-PATTERN.md](MULTI-COG-INTERFACE-PATTERN.md) | Historical: the earlier shared-mailbox multi-cog pattern (the current design is in `SD-CARD-DRIVER-THEORY.md`) |
 | [OB4269-FAT32-COMPLIANCE-ANALYSIS.md](OB4269-FAT32-COMPLIANCE-ANALYSIS.md) | OB4269 FAT32 driver specification compliance analysis |
 | [OB4269-PERFORMANCE-STUDY.md](OB4269-PERFORMANCE-STUDY.md) | OB4269 FAT32 driver performance study |
 

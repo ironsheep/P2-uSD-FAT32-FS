@@ -507,12 +507,16 @@ anything is queued.
 
 ## Lifecycle calls that find the driver busy
 
-`start()` waits, for a bounded time, for a `stop()` still under way or for the recovery of a
-worker stopped some other way. When that wait runs out it returns `E_DRIVER_BUSY` (-66), having
+`start()` waits, for a bounded time, for a `stop()` whose worker has closed its queue or for the
+recovery of a worker stopped some other way. A `start()` that arrives before that close finds the
+worker alive and returns `SUCCESS` with its cog; the next request is answered `E_NOT_MOUNTED` once
+the worker stops, so start and stop from one place or call `start()` again after the `stop()`
+completes. When that wait runs out it returns `E_DRIVER_BUSY` (-66), having
 started no worker: retry, the condition clears by itself. `mount()` and `initCardOnly()` return
-it too when they start the worker. `stop()` never returns it. Within the start/stop rule (start the driver from one cog, and call
-none of these while another cog is inside `stop()`) it takes a cog halted by an interactive
-debugger to cause it.
+it too when they start the worker. `stop()` never returns it. Any cog may start the driver, and
+several may at once: `start()`, a first `mount()` and `initCardOnly()` go through one guarded
+launch section that one cog enters at a time, so concurrent starts launch one worker. In normal use
+it takes a cog halted by an interactive debugger to cause `E_DRIVER_BUSY`.
 
 ---
 
@@ -527,12 +531,12 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
 | -2 | `E_NO_RESPONSE` | **Reserved** — never produced; a card that does not answer reports `E_TIMEOUT` (-1) or `E_BAD_RESPONSE` (-3) |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
-| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()` returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC mid-stream, and `lastRawSectorCount()` says how many landed |
+| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()` returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC and the block could not be written again (see *A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written again*, below), and `lastRawSectorCount()` says how many landed |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
-| -8 | `E_NO_CARD` | The card did not answer any of init's CMD0s, and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for any other reason |
-| -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart |
+| -8 | `E_NO_CARD` | **No card, or a card that does not respond: if a card is inserted, power-cycle it.** The card did not answer any of init's CMD0s, and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for another reason, including a card that was wedged before this session started or in a way this session did not witness. The driver cannot tell these apart: on the P2 Edge's microSD socket the chip-select pin (P60) is also the on-board flash's clock, so there is no card-detect line to read, and a pin-level test of the data line reads an empty socket and a wedged card alike |
+| -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart: SCK must be within 3 pins of both MOSI and MISO (the smart pins take their inputs from a neighbour up to 3 pins away) |
 | -10 | `E_NOT_SUPPORTED` | The card was asked and would not do it: it refused the command, or took it and then misbehaved. Distinct from `E_BAD_RESPONSE`, which means the card answered wrongly rather than declined |
 | -11 | `E_CARD_WEDGED` | The card stopped answering after a write left it busy. It comes from the session's history: `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, when this driver session had a card that answered (a mount or `initCardOnly()` succeeded), a write then ended with the card still busy past its timeout, and the card has not answered CMD0 with idle, or delivered a sector, since. **What to do: `unmount()` then `mount()` or `initCardOnly()`, which initialises the card again, and if it still returns `E_CARD_WEDGED`, power-cycle the card (not reseat it); then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it may not have landed. See *When a card wedges* below |
 
@@ -583,15 +587,22 @@ command), and the command is then sent in every case.
 `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last thing noted: which, the command, the
 byte, how many since the last init, and how many commands found the line busy and waited.
 
-**A multi-block write that ends on a refused block is stopped with CMD12.** After a block the
-card answered `$0B` (CRC error) or `$0D` (write error), the driver waits for the card to let go
-of the line, sends CMD12, takes the first byte with bit 7 clear in the 16 bytes after it as the
-R1, and waits out the busy that follows (CMD12 is an R1b command). The write returns the refused
-block's error (`E_CRC_ERROR` for `$0B`, `E_WRITE_REJECTED` for `$0D`) either way; when no R1
-comes, or the busy does not end, the card is also deselected and given clocks with CS high, and
-no status check follows. A multi-block write whose every block was accepted ends
-with the `$FD` stop token, and so does one that ends on a block the card answered with anything
-but `$0B` or `$0D`.
+**A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written
+again.** After a block the card answered `$0B` (CRC error) or `$0D` (write error), the driver waits
+for the card to let go of the line, sends CMD12, takes the first byte with bit 7 clear in the 16
+bytes after it as the R1, and waits out the busy that follows (CMD12 is an R1b command). A block
+refused on CRC (`$0B`) is a wire error: the driver then writes that one block again through the
+single-block write (up to three attempts, each counted by `getWriteCRCRetryCount()`), starts CMD25
+again at the next block and goes on, so the call returns `SUCCESS` when the block lands and
+`lastRawSectorCount()` counts it once. When the block cannot be written again, or the stop or
+the status check after it fails, the call returns `E_CRC_ERROR` (the failure path stays 4,
+as `cmd25FailStatus()` reads it) and `lastRawSectorCount()` stops before that block. Only a
+resumed `CMD25` that fails returns its own code (`E_TIMEOUT`, or `E_WRITE_REJECTED` when the
+card refuses it), with the count including the block that landed. A block answered `$0D` (a write error, the card's own
+fault) is never sent again: the write returns `E_WRITE_REJECTED`. When no R1 comes after the CMD12,
+or the busy does not end, the card is also deselected and given clocks with CS high, and no
+status check follows. A multi-block write whose every block was accepted ends with the `$FD` stop
+token, and so does one that ends on a block the card answered with anything but `$0B` or `$0D`.
 
 **The session's history.** A card that goes busy in the middle of a write and never releases walks
 `-6 E_CARD_BUSY` → `-3 E_BAD_RESPONSE` → `-8 E_NO_CARD` → `-8 …`. The driver recognizes that from

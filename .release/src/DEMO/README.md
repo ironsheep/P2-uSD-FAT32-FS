@@ -81,24 +81,23 @@ SD:/>
 SD:/> dir
  Directory of /
 
-  Attr    Name          Size
-  ----    --------      ----------
-  D---    MYDIR/
-  -A--    README.TXT    1,234
-  -A--    DATA.BIN      65,536
+  Attr  Modified              Size  Name
+  ----  ----------------  --------  --------------------------------
+  D---  2026-03-17 10:00    <DIR>   MYDIR
+  ----  2026-03-17 14:30      1234  README.TXT
+  ----  2026-03-15 09:15     65536  DATA.BIN
 
-       2 File(s)     66,770 bytes
-       1 Dir(s)
+  3 entries (files and directories), 66 KB in files
 
 SD:/> cd MYDIR
 SD:/MYDIR> dir
  Directory of /MYDIR
 
-  Attr    Name          Size
-  ----    --------      ----------
-  -A--    NOTES.TXT     512
+  Attr  Modified              Size  Name
+  ----  ----------------  --------  --------------------------------
+  ----  2026-03-17 14:30       512  NOTES.TXT
 
-       1 File(s)     512 bytes
+  1 entry (files and directories), 1 KB in files
 
 SD:/MYDIR> cd /
 SD:/>

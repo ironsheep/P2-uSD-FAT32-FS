@@ -108,7 +108,7 @@ This creates a definitive electrical signal:
 
 The driver sends CMD0 up to 5 times, tracking whether any attempt received a non-timeout response. After the retry loop:
 
-- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
+- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- no card, or a card that does not respond: if a card is inserted, power-cycle it. An empty socket reads this way, and so does a card that stopped answering for another reason, including a wedge this session did not witness; the P2 Edge's socket has no card-detect line (its chip-select pin, P60, is also the on-board flash's clock), so the two cannot be told apart. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
 - **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The wedge exception applies here too: with the busy-write history of `E_CARD_WEDGED` and no CMD0 answered idle since, this is `E_CARD_WEDGED`
 - **Got $01**: card is present and idle, initialization continues
 
@@ -118,7 +118,7 @@ The pull-up is automatically cleared when the SPI smart pins are configured for 
 
 Every P2 I/O pin has configurable internal pull resistors. The 15K pull-up (`P_HIGH_15K`) is ideal: strong enough for reliable $FF reads with no card, weak enough that any SD card (output impedance under 100 ohms) easily overpowers it. This makes detection self-contained -- no external pull-up resistors are needed on any board design.
 
-For full electrical analysis and SD specification research, see `DOCs/Reference/CARD-PRESENCE-DETECTION.md`.
+The full electrical analysis and the SD specification research behind this are in the project's source repository (`DOCs/Reference/CARD-PRESENCE-DETECTION.md`), which this release does not include.
 
 ## Conditional Compilation
 
@@ -252,7 +252,9 @@ locks into locals, writes them to `queue_lock` and `alive_lock` only once both a
 - The **alive lock** is taken by the worker as its first act (bounded, and re-checked against
   its number and its session) and released with `LOCKREL` as its last act. It therefore reads
   held exactly while a driver worker runs, whatever stops it: a `COGSTOP` or a `COGINIT` over the
-  cog frees it at once (see `DOCs/Reference/P2-LOCK-SEMANTICS.md`).
+  cog frees it at once (a measured property of the P2: the hub frees a lock whose owner cog stops;
+  the study is in the project's source repository, `DOCs/Reference/P2-LOCK-SEMANTICS.md`, which this
+  release does not include).
 
 `start()` waits up to 100 ms for its worker to take the alive lock, then publishes it in
 `cog_id`. The worker touches the pins, the queue and the card only once published; an
@@ -289,9 +291,22 @@ block a restart. When `start()`'s bounded wait runs out it returns `E_DRIVER_BUS
 in flight with no queue entry. The idle worker, in its timed duties about once a second (`IDLE_WAKE_MS`), and the close at
 `CMD_STOP` answer such a slot under the queue lock, reading the tail only once the lock is held.
 
-**The start rule.** `start()`, `mount()` and `initCardOnly()` are not serialized with each other
-or with `stop()`. Start the driver from one cog, let that call return before another cog calls
-the driver, and do not call any of them while another cog is inside `stop()`.
+**The launch section.** `start()`, a first `mount()` and `initCardOnly()` all reach one launch
+section (`startSection()`), and the steps of `stop()` that end a session run in it too. One cog at
+a time enters it, guarded by Lamport's bakery algorithm in hub memory (`bakeryEnter()` and
+`bakeryLeave()`: a choosing flag and a ticket for each cog, 16 longs in all, and no hardware lock,
+because a lock belongs to a session and the guard must work before one exists). Any cog may
+therefore start the driver, and several may at once: the first cog through launches the worker,
+and each cog after it finds the worker running and gets its cog. A `start()` waits for a `stop()`
+only once the stopping worker has closed its queue (`fifo_closed`): it then waits for the session
+to end, up to `STOP_TAIL_MS`, then `E_DRIVER_BUSY`. A `start()` that arrives before the close finds
+the worker alive with its queue open and returns `SUCCESS` with that worker's cog; the caller's
+next request is answered `E_NOT_MOUNTED` once the worker has stopped. A program that may race a
+start against a stop starts and stops the driver from one place, or calls `start()` again after
+the `stop()` has completed. The wait to enter the section has no time bound
+(a bound could let two cogs in when the holder's own bounded waits run past it). A cog that is
+stopped inside the section leaves its ticket behind, and a waiting cog passes over the ticket of
+a cog that is no longer running.
 
 ### Command Opcodes
 
@@ -611,7 +626,8 @@ validation. Because such cards are also often timing-marginal, a per-card SCK
 ceiling probe (`probeSpiCeiling`, `PROBE_SCK_SAMPLES` clean reads required per
 candidate half-period, derating on the first mismatch) picks a safe clock rate.
 How to recognise such cards, and the known examples, are in
-[COUNTERFEIT-CARDS.md](cards/COUNTERFEIT-CARDS.md).
+`DOCs/cards/COUNTERFEIT-CARDS.md` in the source repository (github.com/ironsheep/P2-uSD-FAT32-FS), which the
+release package does not carry.
 
 **SDSC block length (CMD16).** SDHC/SDXC hardwire a 512-byte block; SDSC does
 not, and a macOS-formatted SDSC card may arrive with a different block length.
@@ -713,6 +729,18 @@ State."*
 and returns an error bit the driver ignores; there is no state to get wrong. The
 cost is one command plus a short settle delay, once per start.
 
+**A card still programming is waited for, with the card selected.** A card that was
+writing when the reset came holds MISO low (`$00`) while it is selected and busy.
+When the init's first CMD0 draws `$00`, the init selects the card and, while the
+line reads `$00`, keeps clocking `$FF` and waiting, up to 500 ms
+(`INIT_BUSY_CEILING_MS`, the write-busy ceiling of an SDXC card in Physical Layer
+4.6.2.2; the card's class is not known before the init). Only `$00` is waited on: a
+card left in a read's data state sends data bytes, not a held-low line, and the
+init's CMD12 is what stops it, so a wait for `$FF` would hold exactly that card to
+the ceiling. The check never runs before CMD0, because a cold card is still in SD
+mode then and the line reads 0 with CS low whether or not a card is there. The time
+waited is in `getLastInitProbe()` (`SD_INCLUDE_HEALTH`).
+
 **Scope of the original defect:** it required a card that had been used before the
 reset, and appeared most readily on marginal or counterfeit silicon. Mainstream
 cards were not observed to wedge — but the exposure is a property of the board's
@@ -735,6 +763,22 @@ actual **40 MHz**. `isHighSpeedActive()` therefore reports the card's *mode*, no
 a clock threshold — a frequency comparison would answer FALSE at this project's own
 sysclk while high-speed mode was genuinely active. Use `getSPIFrequency()` for the
 clock and `isHighSpeedActive()` for the mode; they answer different questions.
+
+**The high-speed read delay is chosen at entry.** Cards launch their read data at one of
+two times after the clock edge, a property of the controller that no register shows. So
+`attemptHighSpeed()` does not use the default-speed `align_delay` rule: after the switch it
+computes three candidate delays from the system clock (`hsReadDelay()`: a fixed part in
+system clocks plus 16 ns, for cards that launch early, cards that launch about half a bit
+later, and one between the two), verifies the boot sector read at each candidate and at the
+delay one system clock either side of it, and keeps the first candidate whose three reads
+all pass, for as long as high speed stays active (`hs_read_delay`). The baseline sector is
+read first, at the default-mode delay, because the card is still in default mode then. The
+verify sector is the volume's boot sector, not a root-directory sector that might be one
+repeated value (which reads the same at every alignment); a baseline of one repeated byte
+is refused and nothing is switched. A candidate fails on a CRC failure or a mismatch and the
+next is tried; any other failure of a verify read (no start token, an error token, the
+card's status) ends the selection with that read's status. When no candidate passes, the card
+is switched back and stays at the default clock.
 
 **Leaving high-speed mode is explicit.** The CMD6 switch is sticky at the card: a
 host that drops its clock without switching the card back strands the link, and
@@ -837,13 +881,14 @@ The read path's `align_delay` (the `WAITX` phase pad in the streamer read block 
 sweeps — two card families, both sockets, three frequencies — all centred on **+5**,
 and a later survey across four further controller families (SanDisk, Samsung,
 Longsys, Phison) found every one of them centred there too. The offset default moved
-to +5 in v1.8.0. One exception is carried: at hp=4 the positive offset is withheld,
-because +5 exceeds the whole bit period there and that cell's band has not been
-characterized in the card state where it actually occurs.
+to +5 in v1.8.0. One exception is carried: at hp=4 in default speed the positive offset is withheld
+(`align_delay = hp`), because +5 exceeds the whole bit period there. In verified high-speed
+mode the offset does not apply at all: the delay is the one chosen at entry (see the
+high-speed read delay above).
 
 **Two physical sockets on the same board differ measurably.** On the reference setup (P2 Edge module), the module's onboard microSD socket and an external header-wired adapter socket were characterized against each other with cards swapped between them to separate card effects from socket effects. The adapter's extra wiring consumes one additional alignment tick at 350 MHz sysclk — as a physical quantity, **between 0 and ~5.7 ns of additional round-trip delay, most likely ~3 ns** (the method quantizes to one 2.857 ns sysclk tick; state this number in nanoseconds, since the tick count it costs depends on sysclk). The same extra delay lowers the adapter's command-response ceiling: R1 responses arrive bit-slipped above ~37 MHz on the adapter (out-of-spec territory — production 25 MHz carries wide margin), while the onboard socket is clean at every frequency the driver can generate at 350 MHz sysclk.
 
-**CRC does not referee this failure on every card.** Cards in the dummy-data-CRC quirk class (`CW_NO_DATA_CRC`) return a constant in the CRC position, so a one-bit-shifted payload from such a card raises no CRC error — the corruption is silent. Detecting misalignment on these cards requires comparing a streamer read against a byte-by-byte smart-pin read of the same sector, which is how the characterization instruments (`diagnostic-tests/SD_socket_shmoo.spin2`, `SD_phase_sweep_test.spin2`) score them. This is why any alignment mitigation must be proactive (measure the band, sit inside it) rather than reactive to CRC errors.
+**CRC does not referee this failure on every card.** Cards in the dummy-data-CRC quirk class (`CW_NO_DATA_CRC`) return a constant in the CRC position, so a one-bit-shifted payload from such a card raises no CRC error — the corruption is silent. Detecting misalignment on these cards requires comparing a streamer read against a byte-by-byte smart-pin read of the same sector, which is how the characterization instruments (`SD_socket_shmoo.spin2` and `SD_phase_sweep_test.spin2`, in the `diagnostic-tests` folder of the source repository github.com/ironsheep/P2-uSD-FAT32-FS, not in the release package) score them. This is why any alignment mitigation must be proactive (measure the band, sit inside it) rather than reactive to CRC errors.
 
 Measurement conditions for all numbers above: 350 MHz sysclk except where noted, sector reads scored by CRC compare and byte-compare against a low-speed reference, ±1 sysclk tick resolution. The full account, including the method and its limits, is in [Socket Timing Characterization](Research/SD-SOCKET-TIMING-CASE-STUDY.md).
 
@@ -860,22 +905,36 @@ After card initialization completes (CMD0/CMD8/ACMD41/CMD58), the driver reads t
 | CSD Field | Location | What It Tells Us |
 |-----------|----------|-----------------|
 | TRAN_SPEED | Byte 3 | Maximum SPI clock frequency the card supports |
-| TAAC + NSAC | Bytes 1-2 | Read access time (how long a read operation may take) |
-| R2W_FACTOR | Byte 12, bits [4:2] | Write-to-read timeout ratio (writes take longer than reads) |
+| TAAC (+ NSAC) | Bytes 1-2 | Read access time (how long a read operation may take). Only TAAC sets a timeout; NSAC is read for diagnostics |
+| R2W_FACTOR | Byte 12, bits [4:2] | Write-to-read timeout ratio (writes take longer than reads). Read for diagnostics; no timeout uses it |
 
 ### How the Driver Uses This Data
 
 **SPI clock speed** (`card_max_speed_hz`): TRAN_SPEED is a two-part encoded field -- a time value multiplier (bits [6:3]) and a rate unit (bits [2:0]). The driver decodes this to get the card's maximum transfer rate in Hz. Most SDHC/SDXC cards report 25 MHz. The SPI clock is set to the lesser of the card's reported maximum and 25 MHz (the SD SPI mode ceiling).
 
-**Read timeouts** (`card_read_timeout_ms`): Used by `readSector()` and `waitDataToken()` when waiting for the card to deliver data. If the card doesn't respond within this window, the operation returns `E_TIMEOUT`.
+**Read timeouts** (`card_read_timeout_ms`): Used by `readSector()` and the multi-block read's start-token waits when waiting for the card to deliver data. If the card doesn't respond within this window, the operation returns `E_TIMEOUT`.
 
 - SDHC/SDXC (CSD v2.0): Fixed at 100ms per specification
-- SDSC (CSD v1.0): Calculated from TAAC and NSAC with a 100x safety factor, minimum 100ms
+- SDSC (CSD v1.0): 100 times TAAC, clamped to 100 ms - 5 s. NSAC is not used
 
 **Write timeouts** (`card_write_timeout_ms`): Used by `writeSector()` and `waitBusyComplete()` when waiting for the card to finish programming flash. Write timeouts are longer than read timeouts because flash programming is inherently slower than reading.
 
-- SDHC/SDXC: Fixed at 500ms (2x the 250ms spec value, for margin on cold writes and sector 0)
-- SDSC: Read timeout multiplied by 2^R2W_FACTOR, clamped to 250ms-1000ms
+- Every card class: one fixed ceiling of 1000 ms (`WRITE_TIMEOUT_MS`). It clears the 250 ms of the specification and every 500 ms scenario in Physical Layer 4.6.2.2, and is bounded on purpose: an SDSC card's R2W_FACTOR-derived timeout could reach 30 s, and the worker would sit that long on one command.
+
+**The SDSC timeouts are conservative.** The specification (Physical Layer 4.6.2.1, 4.6.2.2) gives an SDSC card's read timeout as 100 times its read access time (TAAC plus NSAC), or 100 ms, whichever is lower, and its write timeout as 100 times its typical program time (the read access time times R2W_FACTOR), or 250 ms, whichever is lower. Both ceilings are therefore never above 100 ms and 250 ms. The driver's read timeout is never below 100 ms and its write timeout is 1000 ms, so neither is ever shorter than the specification allows, for any CSD a card can carry. TAAC has 16 time values (the value 0 is reserved) and 8 units, 128 codes in all. The read timeout the driver applies to each, in milliseconds (100 times TAAC, clamped to 100 ms - 5 s; the reserved value 0 reads as 0 and so as 100):
+
+| TAAC unit \ time value | 0 (reserved) | 1.0 | 1.2 | 1.3 | 1.5 | 2.0 | 2.5 | 3.0 | 3.5 | 4.0 | 4.5 | 5.0 | 5.5 | 6.0 | 7.0 | 8.0 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 ns | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 10 ns | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 100 ns | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 1 µs | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 10 µs | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 100 µs | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 1 ms | 100 | 100 | 120 | 130 | 150 | 200 | 250 | 300 | 350 | 400 | 450 | 500 | 550 | 600 | 700 | 800 |
+| 10 ms | 100 | 1000 | 1200 | 1300 | 1500 | 2000 | 2500 | 3000 | 3500 | 4000 | 4500 | 5000 | 5000 | 5000 | 5000 | 5000 |
+
+The smallest of the 128 values is 100 ms. The write timeout is 1000 ms in every cell, because no write timeout reads TAAC or R2W_FACTOR. A real SDSC card's CSD has not been measured on the bench (the SDSC-sized cards the project holds are counterfeits that report SDHC constants), so this table is what the arithmetic gives for every CSD the specification can encode, not a measurement of a card.
 
 Both are measured on the worker as differences of the counter's lower long, never with `GETMS()` (see the Clock section, *the card deadlines*).
 
@@ -887,7 +946,7 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
 |-----------|---------|-----------|
 | `card_max_speed_hz` | 25 MHz | SD SPI mode maximum |
 | `card_read_timeout_ms` | 100 ms | SDHC spec value |
-| `card_write_timeout_ms` | 500 ms | Conservative margin |
+| `card_write_timeout_ms` | 1000 ms | Above every ceiling in the specification |
 
 ## Multi-Sector Operations
 
@@ -1003,7 +1062,9 @@ Multi-sector operations are significantly faster than single-sector loops becaus
 
 #### Stopping a multi-block write: `$FD` normally, CMD12 after a refused block
 
-Step 3 above is the **normal** termination. The error path is different, and the
+Step 3 above is the **normal** termination. (A block the card refuses on its CRC is
+stopped with CMD12 and then written again; see *A multi-block write sends a refused block
+again* under the CRC section.) The error path is different, and the
 specification's wording around it is easy to misread, so the reasoning is recorded here.
 
 Three passages appear to be in tension:
@@ -1026,7 +1087,8 @@ terminates one that failed.
 |---|---|---|
 | 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`), with one exception after a write that ends on the card's last sector (below) |
 | 1 | no data response arrived, or a block's streamer burst expired | no stop at all -- straight to `recoverToIdle()`; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10) |
-| 2 | a block rejected by its data-response token: `$0B` (CRC) or `$0D` (write error) | wait for the card to release busy, then CMD12, its R1 and its busy (below), CMD13 |
+| 2 | a block rejected by its data-response token: `$0D` (write error); a `$0B` (CRC) whose busy ended is path 4 (next row) | wait for the card to release busy, then CMD12, its R1 and its busy (below), CMD13 |
+| 4 | a block refused with `$0B` (CRC) whose busy ended: the loop stops and resumes the transfer itself, so the stop after the loop sends nothing | CMD12, its R1 and its busy, CMD13, then the refused block through the single-block write and a new `CMD25` for the rest. The call returns `SUCCESS` when the block lands; otherwise the refusal stays recorded as path 4 and the call returns `E_CRC_ERROR` (a failed resumed `CMD25` returns its own code) |
 | 2 | a block answered with a token that is none of the three defined | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
 | 3 | card stuck busy | no stop (a stop against a busy card is undefined) -- straight to `recoverToIdle()` |
 
@@ -1076,7 +1138,8 @@ command it is (§7.3.2.1): the first byte with bit 7 clear in the 16 bytes after
 (`CMD12_R1_POLLS`) is its R1, and the busy after it is waited out with CS still low. The bytes
 are kept (`getLastCMD12Capture()`, and `getLastCMD12Result()` says whether an R1 came and
 whether the busy ended). When no R1 comes, or the busy does not end, the card is deselected
-and clocked with CS high, no CMD13 follows, and the write returns the refused block's error.
+and clocked with CS high, no CMD13 follows, and the write returns the refused block's error
+(for a `$0B` that means the block is not written again).
 
 **Path 2 waits for busy before the CMD12.** The next block begins only after the current
 block's busy period, and the card holds DataOut low while it programs. A stop sent into
@@ -1225,7 +1288,7 @@ powers up with checking **off**, and says a CRC error is reported in R1
 **It covers write data, not only commands — measured, not read.** The spec text
 names only the command CRC bits. A block was written to the RED Lexar
 (`$3354_9024`) with its CRC-16 deliberately inverted (`SD_RT_crc_validation_tests`;
-the measurement is recorded in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011):
+the measurement was made with that suite, and its record is in the project's source repository):
 
 | card CRC checking | data-response token | what the card did |
 |---|---|---|
@@ -1236,7 +1299,8 @@ So with checking off, a bit flipped on MOSI during a write is stored, and every 
 read returns it under a CRC that matches — invisible to the read path's own check.
 
 **The default: on for a card that proves it enforces, off for every other card.**
-Rationale in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The
+The rationale is the table above: a card with checking on discards a corrupt block, and one with
+it off stores it. The
 last step of every init sends `CMD59(1)` when the probe below earned
 `CC_CRC_SUPPORTED` and the card carries neither `CW_NO_CMD_CRC` (it broke under
 CMD59, or did not come back from the probe's CMD59(0)) nor `CW_NO_DATA_CRC` (it fabricates the CRC it sends on reads, so whether it
@@ -1259,9 +1323,26 @@ the same way, after a deselect and recovery clocks, exactly as the read path re-
 refused `CMD17`. Those two CRC events are the only retries: a write error (`$0D`) is the
 card reporting a fault of its own. A write refused on every attempt returns
 `E_WRITE_REJECTED`. `getWriteCRCRetryCount()` (`SD_INCLUDE_HEALTH`) counts the
-re-sends of both kinds. A multi-block write is **not** retried: a mid-stream `$0B` ends it with
-`E_CRC_ERROR` and the exact count of blocks that landed, because what a card does
-after genuinely refusing a block mid-stream has not been measured.
+re-sends of both kinds.
+
+**A multi-block write sends a refused block again.** A block that a `CMD25` transfer sends and the
+card answers with `$0B` is a wire error, as it is for a single block. The driver (1) stops the
+transfer with `CMD12` (Physical Layer 7.3.3.1), taken as the R1b command it is: its R1 is the
+first byte with bit 7 clear after the frame, and the busy after it is waited out; (2) writes the
+refused block again through `writeSector()`, with its three attempts and its busy waits, as above;
+and (3) starts `CMD25` again at the next block, so the rest of the range goes in a new
+multi-block transfer. The call returns `SUCCESS` when the block lands, `lastRawSectorCount()`
+counts the block once however many sends it took, and `getWriteCRCRetryCount()` counts each
+re-send of that single-block write, and counts the re-send of the refused block itself only
+when it lands. When the block cannot be written again, or the stop or the status check after
+it fails, the call returns `E_CRC_ERROR` (the refusal stays recorded as failure path 4) and
+`lastRawSectorCount()` stops before that block. Only a resumed `CMD25` that fails returns its
+own code: `E_TIMEOUT` when its R1 never arrives, `E_WRITE_REJECTED` when the card refuses it;
+the count then includes the block that landed. A block answered `$0D` (a write error, the card's own fault) is never sent
+again: the transfer ends and the call returns `E_WRITE_REJECTED`. The stop after a block
+answered `$0B` or `$0D` is `CMD12`, and after any other end of the transfer is the `$FD` Stop
+Tran token, because a card that leaves a write's data phase by itself after refusing a block
+reads the `$FD` as the start of a command and its write stays open.
 
 What the command half is worth: a command frame carries the opcode and a 32-bit
 argument, and on a read or a write that argument is the LBA. With checking off, a
@@ -1653,7 +1734,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_WRITE_REJECTED` | -5 | Card rejected write operation |
 | `E_CARD_BUSY` | -6 | Card busy timeout |
 | `E_IO_ERROR` | -7 | General I/O error |
-| `E_NO_CARD` | -8 | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
+| `E_NO_CARD` | -8 | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way, and so does a card wedged before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
 | `E_CARD_WEDGED` | -11 | From the session's history, never a pin level: a card that went busy mid-write and has not answered since. `unmount()` then `mount()` or `initCardOnly()` initialises it again; if it persists, power-cycle the card (not reseat it), then check the volume |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
@@ -1903,8 +1984,8 @@ behind `SD_INCLUDE_DEBUG` until v1.8.0.
 | `startReadHandle(handle, pBuf, count) : status` | Begin non-blocking read, returns PENDING |
 | `startWriteHandle(handle, pBuf, count) : status` | Begin non-blocking write, returns PENDING |
 | `isComplete() : bool` | Poll whether async operation has finished |
-| `getResult() : result` | Get result and release lock (bytes read/written or error) |
-| `cancelAsync() : result` | Wait for completion, discard result, release lock |
+| `getResult() : result` | Get the result (bytes read/written or error) and end the calling cog's operation |
+| `cancelAsync() : result` | Wait for completion, discard the result and end the calling cog's operation |
 
 ---
 

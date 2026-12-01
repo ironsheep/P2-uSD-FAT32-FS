@@ -55,25 +55,33 @@ The layout is computed by `calculateParameters()`. All sector arithmetic is unsi
 
 ```
 Sector 0:               MBR (zeroed first, the real MBR written last)
-Sectors 1-8191:         Gap before the partition (1-33 zeroed, 34-8191 left as they were)
-Sector 8192:            Boot sector (VBR / BPB)            = partition start P
+Sectors 1 to P-1:       Gap before the partition (1-33 zeroed, 34 up to P-1 left as they were)
+Sector P:               Boot sector (VBR / BPB)            = partition start P = the alignment boundary B
 Sector P+1:             FSInfo
 Sector P+2:             Boot record third sector (zeros and the $55 $AA signature)
 Sector P+6, P+7, P+8:   Backup of the three boot record sectors
 Sector P+reserved:      FAT1 start
 FAT1 + S:               FAT2 start        (S = sectors per FAT)
-FAT2 + S:               Data region start (root directory cluster 2)
+FAT2 + S:               Data region start (root directory cluster 2), a multiple of B
 ```
 
-`reserved` is 32 plus a padding of 0 to `spc - 1` sectors, so that the first data sector is a multiple of the cluster
-size counted from the partition start. Since P = 8192 is a multiple of every cluster size, the data area is also a
-multiple of the cluster size as a card sector.
+**The alignment boundary B** is the card's allocation unit (AU_SIZE of its SD Status register) when that is a multiple
+of the boundary of the card's capacity class, and the class boundary otherwise: 4 MB (8,192 sectors) up to 32 GB
+(67,108,864 sectors), 16 MB (32,768 sectors) above. The partition start is B. The data area starts a whole number of
+boundaries after it, so its card sector is also a multiple of B and of every cluster size (B is a multiple of 8,192
+sectors). `reserved` is the padding that makes that so: it is at least 32, and is the distance from P to the data area
+less the two FATs. The distance D is found by trying B, 2 B, 3 B and so on: each D fixes the clusters, `(V − D) / spc`,
+and so the FAT size, and the first D with 32 + 2 × (FAT size) no more than D is taken. Reserved = D − 2 × (FAT size).
+Because `BPB_RsvdSecCnt` is 16 bits, a layout on a larger unit whose reserved count would pass 65,535 (possible with a
+32 or 64 MB unit) is made again on the class boundary.
 
 ### Worked example
 
-A card of 122,138,624 sectors (a 64 GB card: 62.5 GB, 58 GiB): volume = 122,138,624 − 8,192 sectors, which is more than 32 GB, so 64 sectors
-per cluster. The FAT size is 14,909 sectors; reserved = 70; FAT1 starts at sector 8,262, FAT2 at 23,171, and the data
-area at 38,080 with 1,907,821 clusters.
+A card of 122,138,624 sectors (a 64 GB card: 62.5 GB, 58 GiB) whose allocation unit is no larger than 16 MB: B = 32,768, so
+P = 32,768 and the volume is 122,138,624 − 32,768 = 122,105,856 sectors, which is more than 32 GB, so 64 sectors per
+cluster. D = 32,768 is the first distance that holds the reserved area and the FATs: 1,907,392 clusters, a FAT of
+14,902 sectors, reserved = 32,768 − 2 × 14,902 = 2,964. FAT1 starts at sector 35,732, FAT2 at 50,634, and the data area
+at 65,536, a multiple of 32,768.
 
 ### Cluster size
 
@@ -93,12 +101,21 @@ a second one stops the build with an error, as do a few likely misspellings (`FO
 ### FAT size
 
 ```
-totalClusters = (V - 32) / spc
-sectorsPerFat = (totalClusters * 4 + 511) / 512
+totalClusters = (V - D) / spc            D = the distance from the partition start to the data area
+sectorsPerFat = (totalClusters + 2 + 127) / 128
 ```
 
-Each cell is 4 bytes. The FAT is sized for the clusters that fit after the least reserved area (32 sectors), which is
-at least one cell for every cluster the finished layout holds plus the two reserved cells. There are two FATs.
+Each cell is 4 bytes, so 128 fit a sector, and the FAT holds a cell for each cluster and the two reserved cells in front
+of them. The clusters depend on D and D depends on the FAT size, so D is tried from B upward (see Layout) until
+32 sectors and both FATs fit inside it. There are two FATs.
+
+**Cluster size, the trade.** The table above gives smaller clusters than the SD Association's formatter, which uses 32 KB
+at 8 GB and at 32 GB. An embedded program tends to hold many small files: on an 8 GB card (15,351,808 sectors) 4 KB
+clusters (1,913,856) hold 1,913,855 one-cluster files, the root using one, against 239,615 at 32 KB, and a small file wastes less of its last cluster.
+The cost is a larger FAT (14,953 sectors at 4 KB against 1,873 at 32 KB on that card), so a scan of the whole FAT (a
+free-space count, the audit, fsck) reads more, and a large file's chain is followed one cell per cluster, so it takes
+more hops. A user who wants the SD Association's size defines `FORMAT_SPC_64` when building the format program, which
+gives 32 KB clusters on any card.
 
 ### Cluster count limits
 
@@ -109,7 +126,7 @@ rule failed:
 
 | Reason | Meaning |
 |--------|---------|
-| Card too small | The card ends inside the partition start plus the 32 reserved sectors (8,224 sectors) |
+| Card too small | The card ends inside the partition start plus the 32 least reserved sectors (8,224 sectors with a 4 MB boundary) |
 | Volume ends before its data area | The volume is too small to hold its own reserved area and FATs |
 | Too few clusters | Fewer than 65,541. The size-based table never chooses fewer than 8 sectors per cluster, so a volume below about 525,400 sectors (about 256 MB) is refused at the default; the refusal says that a build with a smaller `FORMAT_SPC_` value gives more clusters |
 | Too many clusters | More than `$0FFFFFE5`, which a `FORMAT_SPC_` symbol that is too small can cause |
@@ -124,6 +141,7 @@ partition table, never one with a partition that points at half-written structur
 
 | Step | Sectors | Content |
 |------|---------|---------|
+| 0 | Sector 3, the sector 3 above each power of two from 8,192 that lies below the card's last sector, and the card's last sector | The capacity check, before any step below: each sector is saved, written with a test pattern of its own, read back and compared, and then the saved contents are put back, last first. A mismatch refuses the format. Sector 0 is not used. |
 | 1 | 0 | Zeros. The card now holds no partition table. |
 | 2 | 1-33 | Zeros (where a GPT header and its entries live). |
 | 3 | The card's last 33 | Zeros (where a GPT's backup entries and header live). On a volume that spans the card these are the last sectors of its data area, which the new filesystem holds free. |
@@ -132,8 +150,11 @@ partition table, never one with a partition that points at half-written structur
 | 6 | P | The boot sector. |
 | 7 | 0 | The real MBR. |
 
-No other sector is written. Sectors 34-8191, and every data sector after the root cluster, keep their bytes. This is why
-the format is quick, and why a tool that reads sectors directly can still find old file contents.
+The capacity check proves the sectors it uses and no others: it catches a card that wraps at a power-of-two size, so that
+a high sector reads and writes a low one, but not a card that wraps at another size or fails only between the sectors it
+tries. The check puts every sector it used back before step 1, so apart from the check and steps 1-7 no sector is written.
+Sectors 34-8191, and every data sector after the root cluster, keep their bytes. This is why the format is quick, and why
+a tool that reads sectors directly can still find old file contents.
 
 The FATs are written in 64-sector CMD25 batches from a 32 KB zero buffer, cleared at the start of each format. Progress
 is reported every 16 batches (512 KB).
@@ -148,10 +169,10 @@ is reported every 16 batches (512 KB).
 | $1B8 (440) | 4 | Disk signature = the volume serial, never 0 |
 | 444-445 | 2 | 0 |
 | $1BE | 1 | $00 (not bootable) |
-| $1BF | 3 | CHS start `$82 $03 $00`: LBA 8192 under 255 heads and 63 sectors per track is head 130, sector 3, cylinder 0 |
+| $1BF | 3 | CHS start of the partition start under 255 heads and 63 sectors per track: for a start of 8192, `$82 $03 $00` (head 130, sector 3, cylinder 0); `$FE $FF $FF` when the start is past cylinder 1023 |
 | $1C2 | 1 | $0C (FAT32, LBA) |
 | $1C3 | 3 | CHS end `$FE $FF $FF` (beyond CHS addressing) |
-| $1C6 | 4 | Partition start, 8192 |
+| $1C6 | 4 | Partition start, the boundary B (8192 on a card of up to 32 GB) |
 | $1CA | 4 | Partition size, the volume's sectors |
 | $1CE-$1FD | 48 | Entries 2-4, zero |
 | $1FE | 2 | $55 $AA |
@@ -166,7 +187,7 @@ Jump `$EB $58 $90`, OEM name `"P2FMTER "`, then:
 |--------|-------|-------|
 | $0B | Bytes/sector | 512 |
 | $0D | Sectors/cluster | calculated |
-| $0E | Reserved sectors | 32 plus the padding |
+| $0E | Reserved sectors | at least 32: the padding that puts the data area on the boundary (Layout) |
 | $10 | Number of FATs | 2 |
 | $11 | Root entries (16-bit) | 0 |
 | $13 | Total sectors (16-bit) | 0 |
@@ -247,8 +268,8 @@ differing byte). The utility then clears sector 0 again, so that the card holds 
 worked.
 
 The verification reads what the card returns after the writes were acknowledged, so a card that accepts writes and drops
-them fails here. It checks only the sectors listed. A card whose capacity is overstated can still alias data onto the
-FATs; the capacity check utility is the tool for that.
+them fails here. It checks only the sectors listed. A card whose capacity is overstated is caught earlier, by the capacity
+check (step 0), when it wraps at a power-of-two size; one that wraps at another size can still alias data onto the FATs.
 
 ## Failure reports
 
@@ -268,17 +289,24 @@ when the card stopped answering or the driver stopped mid-call. `E_CARD_WEDGED` 
 instruction to power cycle the card (not to reseat it). A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
 failure the utility says what the card is left holding:
 
-- nothing written, if the format stopped before the first write;
+- nothing written, if the format stopped before the first write (this includes a refused capacity check, which puts its
+  sectors back; if one could not be put back the utility says the card's state is unknown, format again);
 - no volume (sector 0 holds no partition table), format again;
 - an unknown state, if sector 0 itself could not be cleared, format again.
 
 ## Allocation-unit alignment
 
-The partition starts on a 4 MB boundary, but the data area starts after the reserved sectors and both FATs, padded only
-to a multiple of the cluster size. On the 64 GB example it starts at sector 38,080, which is not a multiple of 8,192.
-The SD Physical Layer specification defines allocation units of up to 64 MB (4.13.3.1.2), and the utility reads and
-honours none, so clusters can straddle a card's allocation-unit boundaries. That can cost write speed on some cards. It
-does not affect correctness. The layout is unchanged; aligning it is recorded separately as a performance item.
+The partition and the data area both start on the boundary B (see Layout), so with a boundary that is a multiple of
+the card's allocation unit no cluster straddles an allocation-unit boundary and a write of whole clusters lands on whole
+units. The SD Physical Layer specification defines allocation units of up to 64 MB (4.13.3.1.2). The rule, exactly: B is
+the card's allocation unit when that unit is a multiple of the class boundary (4 MB up to 32 GB, 16 MB above), and the
+class boundary otherwise. A unit below the class boundary, a unit that is not a multiple of it (the 12 MB and 24 MB
+units on a card above 32 GB), no reported unit, an unreadable SD Status (read twice) and a build without the driver's
+register tier (`SD_INCLUDE_REGISTERS`) all give the class boundary, and in those cases a cluster may straddle a unit
+boundary. The reserved sectors absorb the padding, so up to a few boundaries' worth of sectors in front of the data
+area are reserved and unused. The SD Association's formatter, run on cards of 8, 16 and 32 GB (FAT32) and 128 GB (which
+it formats exFAT), also starts the partition and the data area on the class boundary; it does not read the allocation unit, and our rule
+is the larger of the two.
 
 ## The runner
 

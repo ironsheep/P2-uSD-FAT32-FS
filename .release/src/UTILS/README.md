@@ -62,8 +62,8 @@ data area becomes inaccessible through the new filesystem, but it is **not overw
 program does not check which card is seated. It prints the card's CID (a `REG-CID:` line) before
 the first write, and says so, with a `WARNING:` line, when the CID cannot be read. The project's
 own test runners build it with `-D FORMAT_EXPECT_CID`, which adds a refusal before the first
-write; a build you make yourself has none (see `DOCs/Utils/SD-FORMAT-UTILITY-THEORY.md`, "The
-bench build").
+write; a build you make yourself has none (see "BENCH BUILD" in the leading comment of
+`isp_format_utility.spin2`).
 
 **Preconditions:** the driver is unmounted, and (if its worker already runs) on the same pins. A
 program of your own that declares the driver itself (`micro_sd_fat32_fs`) as well as
@@ -77,12 +77,13 @@ and reaches neither the utility nor the driver: the format then prints no `REG-C
 error says so.
 
 **Writes, in this order (and no other sector):**
+0. The capacity check, before any step below: sector 3, the sector 3 above each power of two from 8,192 that lies below the card's last sector, and the card's last sector are each saved, written with a test pattern, read back and compared, and then put back as they were. A mismatch refuses the format. It catches a card that wraps at a power-of-two size, so that a high sector reads and writes a low one; it proves only the sectors it uses. Sector 0 is not used.
 1. Sector 0, zeroed - from here the card has no partition table until the last step
 2. Sectors 1-33 zeroed (where a GPT header and entries live)
 3. The card's last 33 sectors zeroed (where a GPT's backup lives)
 4. FAT1 and FAT2 (every sector), then the root directory's cluster, with the volume label entry
-5. FSInfo (sector 1 of the partition), the boot record's third sector (sector 2 of the partition: zeros and the boot signature), and the backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8 of the partition (absolute sectors 8193, 8194 and 8198-8200)
-6. VBR (Volume Boot Record) with standard BPB, at the 4 MB-aligned partition start (sector 8192)
+5. FSInfo (sector 1 of the partition), the boot record's third sector (sector 2 of the partition: zeros and the boot signature), and the backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8 of the partition (absolute sectors 8193, 8194 and 8198-8200 when the partition starts at sector 8192)
+6. VBR (Volume Boot Record) with standard BPB, at the partition start: sector 8192 (4 MB) on a card of up to 32 GB, sector 32,768 (16 MB) above that, or the card's allocation unit when that is larger (see below)
 7. The real MBR: single FAT32 LBA partition (type $0C), CHS start `82 03 00`, and a non-zero disk signature (the volume serial) at bytes 440-443
 
 The MBR is the commit point: a format that stops early (a failed write, a power loss) leaves a
@@ -97,10 +98,31 @@ sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds t
 power cycle the card. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
 `stop()` to succeed.**
 
-**Allocation-unit alignment:** the partition start is 4 MB-aligned, but the data area starts
-after the reserved sectors and both FATs, aligned to the cluster only (sector 38,080 on a 64 GB
-card), not to the card's allocation unit (up to 64 MB). That can cost write speed on some cards;
-correctness is not affected.
+**Allocation-unit alignment:** the partition start and the data area both start on one boundary
+B, so a cluster does not straddle an allocation-unit boundary of the card and a write of whole
+clusters lands on whole units. B is the card's allocation unit (AU_SIZE in its SD Status
+register, read in a build with the driver's register tier, `SD_INCLUDE_REGISTERS`) when that unit
+is a multiple of the boundary of the card's capacity class, and the class boundary otherwise: 4 MB
+(sector 8192) for a card of up to 32 GB, 16 MB (sector 32,768) above that. The class boundary
+also applies when the card reports no unit, when its SD Status cannot be read, when the unit is
+smaller than the class boundary, and when a layout on the unit's boundary would need more than
+65,535 reserved sectors (the BPB field is 16 bits). The reserved sectors take up the padding, so
+up to a few boundaries' worth of sectors in front of the data area are reserved and unused. On a
+64 GB card, for example, the data area starts on a multiple of 16 MB. The SD Association's
+formatter, run on cards of 8, 16 and 32 GB, also starts the partition and the data area on the 4 MB
+class boundary (it does not read the allocation unit). `DOCs/SD-CARD-UTILITIES.md` has the rule and a worked
+layout; the leading comment of `format()` in `isp_format_utility.spin2` has it exactly.
+
+**Cluster size:** by the volume's size: 4 KB clusters (8 sectors) up to 8 GB, 8 KB up to 16 GB,
+16 KB up to 32 GB and 32 KB above. These are smaller than the 32 KB the SD Association formatter
+used on the 8 and 32 GB cards it was run on, on purpose: an embedded logger tends to hold many small
+files, and on an 8 GB card 4 KB clusters hold about 1.9 million one-cluster files (the clusters less
+the root directory's one) against about 240,000 at 32 KB.
+The price is a larger FAT (14,953 sectors against 1,873 on that card), so a scan of the whole FAT
+(a free-space count, `SD_FAT32_fsck`) reads more, and a large file's chain takes more hops. To
+choose, define one build symbol `FORMAT_SPC_<n>` (n = 1, 2, 4, 8, 16, 32 or 64 sectors per
+cluster) when you build the format program: `FORMAT_SPC_64` gives 32 KB clusters on any card.
+Defining more than one stops the build.
 
 The volume label is stored as the driver's `setVolumeLabel()` stores one: upper case, cut or
 space-padded to 11 characters. A label that starts with `$E5` is written to the root entry as
@@ -109,8 +131,8 @@ space-padded to 11 characters. A label that starts with `$E5` is written to the 
 refused with nothing written. The same 11 bytes go to the root entry and to both boot sectors,
 except that a first byte of `$E5` is `$05` in the root entry, and a volume with no label has no
 root entry. An empty label, or one of spaces only, means no label: the root gets no label entry and the boot
-sectors hold `NO NAME`. The reserved area is 32 sectors plus the few that start the data area on
-a cluster boundary, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
+sectors hold `NO NAME`. The reserved area is at least 32 sectors, padded so that the data area
+starts on the boundary above, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
 divides FAT16 from FAT32).
 
 **Specification and other systems:** the layout follows the Microsoft FAT32 specification

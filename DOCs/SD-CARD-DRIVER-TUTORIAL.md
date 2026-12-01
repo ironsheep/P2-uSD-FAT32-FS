@@ -6,8 +6,6 @@
 
 This tutorial shows how to perform common filesystem operations using the SD card driver. If you're familiar with standard FAT32 APIs (FatFs, POSIX file I/O), this guide maps those concepts to our driver's interface.
 
-> **Reference:** For background on FAT32 internals and standard API concepts, see [FAT32-API-CONCEPTS-REFERENCE.md](Reference/FAT32-API-CONCEPTS-REFERENCE.md)
-
 ---
 
 ## Table of Contents
@@ -699,9 +697,9 @@ PUB seekHandle(handle, position) : result
 | Parameter | Description |
 |-----------|-------------|
 | `handle` | File handle |
-| `pos` | Byte offset from start of file |
+| `position` | Byte offset from start of file, unsigned, 0 to the file's size |
 
-**Returns:** `SUCCESS` (0) on success, or a negative error code: `E_END_OF_FILE` if the position is beyond the end of the file, `E_BAD_CHAIN` if the file's cluster chain links to a cluster the volume cannot have or ends before a position inside the file's size, or a card-level code if a sector could not be read
+**Returns:** `SUCCESS` (0) on success, or a negative error code: `E_END_OF_FILE` if the position is beyond the end of the file, `E_BAD_CHAIN` if the file's cluster chain links to a cluster the volume cannot have or ends before a position inside the file's size, `E_WRONG_HANDLE_KIND` for a directory handle, `E_INVALID_HANDLE` for a handle that is not a live handle, or a card-level code if a FAT or data sector could not be read or the handle's pending write could not be flushed. Every refusal or failure leaves the position where it was
 
 ### Seeking Examples
 
@@ -937,16 +935,16 @@ PUB readerTask() | handle, buf[128], bytes_read
 
 ### Rules for Multi-Cog Access
 
-1. **Start the driver from one cog.** Let `start()`, the first `mount()` or `initCardOnly()` return before another cog calls the driver, and do not call any of them while another cog is inside `stop()`. Calls that break this rule can start two workers and corrupt a card command. Call `mount()` before starting other cogs that use the driver. Once the worker runs, a `mount()` from another cog is safe: the worker checks on the worker whether the volume is already mounted, and a second mount returns `SUCCESS` and changes nothing.
+1. **Any cog may start the driver, and several may at once.** `start()`, the first `mount()` and `initCardOnly()` all go through one guarded launch section that one cog enters at a time: the first starts the worker, and every other finds it running. A `start()` waits for a `stop()` only once the stopping worker has closed its queue (returning `E_DRIVER_BUSY` if the session does not end in time; retry). A `start()` that arrives earlier finds the worker alive with its queue open and returns `SUCCESS` with that worker's cog, and the caller's next request is answered `E_NOT_MOUNTED` once the worker stops: start and stop the driver from one place, or call `start()` again after a `stop()` has completed. It is still simplest to `mount()` before starting other cogs that use the driver. Once the worker runs, a `mount()` from another cog is safe: the worker checks on the worker whether the volume is already mounted, and a second mount returns `SUCCESS` and changes nothing.
 2. **One writer per file.** Only one write handle per file is allowed across all cogs. Different files can be open for writing simultaneously.
 3. **Close handles when done.** Handles are a shared resource (default 6 total).
-4. **`stop()` and `unmount()` end the session for every cog.** `stop()` is queued like any call: the calls other cogs made before it are served first, and it never stops the worker inside a command. Every cog queued behind it is answered `E_NOT_MOUNTED`. It never waits for another cog's async result to be collected: that result was answered before `stop()`'s turn and stays collectable, so the other cog's `getResult()` still returns it. `stop()` cancels its own cog's async operation first. A second `stop()` made meanwhile returns `SUCCESS`. After `stop()`, every call from any cog that needs the worker returns `E_NOT_MOUNTED` until `mount()`, `initCardOnly()` or `start()` starts the driver again (and `stop()` itself returns `SUCCESS`); none of those three may be called while another cog's `stop()` is under way. `unmount()` releases every cog's open handles. Finish the other cogs' use of the driver first.
+4. **`stop()` and `unmount()` end the session for every cog.** `stop()` is queued like any call: the calls other cogs made before it are served first, and it never stops the worker inside a command. Every cog queued behind it is answered `E_NOT_MOUNTED`. It never waits for another cog's async result to be collected: that result was answered before `stop()`'s turn and stays collectable, so the other cog's `getResult()` still returns it. `stop()` cancels its own cog's async operation first. A second `stop()` made meanwhile returns `SUCCESS`. After `stop()`, every call from any cog that needs the worker returns `E_NOT_MOUNTED` until `mount()`, `initCardOnly()` or `start()` starts the driver again (and `stop()` itself returns `SUCCESS`); a `start()` made after the stopping worker has closed its queue waits for the session to end, and one made earlier finds the worker alive and returns `SUCCESS` with its cog (call `start()` again after the `stop()` has completed). `unmount()` releases every cog's open handles. Finish the other cogs' use of the driver first.
 5. **The driver uses two hardware locks.** It allocates them at `start()` and returns them at `stop()`. After a worker stopped some other way (a `COGSTOP`, or a `COGINIT` over its cog), every cog waiting on it gets `E_NOT_MOUNTED` within about a millisecond, and the next `stop()` or `start()` returns the locks. If another program starts on the driver's worker cog after that worker was stopped some other way than `stop()`, the next `start()` or `stop()` can take up to 0.7 s longer. `start()` returns `E_DRIVER_BUSY` when a stop or that recovery is still under way when its wait runs out (`mount()` and `initCardOnly()` return it through `start()`); `stop()` never does. Retry.
 6. **Attention.** While a cog waits inside a driver call, the driver consumes that cog's attention flag (`COGATN` to it).
 7. **Tasks.** The cooperative tasks of one cog share that cog's slot: a blocking call holds every task on the cog, an async start makes the slot busy for all of them, and one task's `getResult()` collects another task's result. Use the driver from one task per cog.
 8. **A command that never finishes holds everyone.** In a build with `SD_INCLUDE_STACK_CHECK` (never a shipping tier), a worker-stack overflow halts the worker while it still holds its alive lock; the caller being served, every cog queued behind it, and a later `stop()` then wait for ever.
 
-> **See also:** [SD_example_multicog.spin2](../src/EXAMPLES/SD_example_multicog.spin2) for a complete working example.
+> **See also:** `src/EXAMPLES/SD_example_multicog.spin2` for a complete working example.
 
 ---
 
@@ -1215,7 +1213,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
-| -8 | `E_NO_CARD` | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
+| -8 | `E_NO_CARD` | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way, and so does a card wedged before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
 | -11 | `E_CARD_WEDGED` | The card stopped answering after a write left it busy. It comes from the session's history: a card that went busy mid-write and has not answered since makes `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer return it instead of `E_TIMEOUT`. `unmount()` then `mount()` or `initCardOnly()` initialises the card again; if it persists, power-cycle the card (not reseat it), then check the volume |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
 | -49 | `E_DIR_FULL` | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
@@ -1453,12 +1451,12 @@ The `src/EXAMPLES/` directory contains compilable, self-contained programs you c
 
 | Program | What It Teaches |
 |---------|-----------------|
-| [SD_example_read_write.spin2](../src/EXAMPLES/SD_example_read_write.spin2) | Complete file lifecycle: create, write, close, re-open, read back |
-| [SD_example_data_logger.spin2](../src/EXAMPLES/SD_example_data_logger.spin2) | Append-mode logging with `syncHandle()` for power-fail safety |
-| [SD_example_directory_walk.spin2](../src/EXAMPLES/SD_example_directory_walk.spin2) | Directory listing (both APIs), file delete, rename, subdirectory creation |
-| [SD_example_multicog.spin2](../src/EXAMPLES/SD_example_multicog.spin2) | Two cogs accessing different files concurrently |
+| `SD_example_read_write.spin2` | Complete file lifecycle: create, write, close, re-open, read back |
+| `SD_example_data_logger.spin2` | Append-mode logging with `syncHandle()` for power-fail safety |
+| `SD_example_directory_walk.spin2` | Directory listing (both APIs), file delete, rename, subdirectory creation |
+| `SD_example_multicog.spin2` | Two cogs accessing different files concurrently |
 
-See the [Examples README](../src/EXAMPLES/README.md) for build instructions and detailed descriptions.
+See `src/EXAMPLES/README.md` for build instructions and detailed descriptions.
 
 ---
 
@@ -1659,11 +1657,11 @@ For card characterization and identification. Provides raw access to CID, CSD, S
 
 ### SD_INCLUDE_SPEED - High-Speed Mode Control
 
-For testing and enabling 50 MHz high-speed mode via CMD6.
+For testing and enabling high-speed mode via CMD6. The driver requests a 50 MHz bus clock; the bus runs at the highest rate the system clock divides to at or under it (SPI clock = system clock / (2 x half-period), half-period a whole number of at least 4), which is 40 MHz at a 320 MHz system clock.
 
 | Method | Description |
 |--------|-------------|
-| `attemptHighSpeed()` | Switch to 50 MHz with verification, falls back on failure |
+| `attemptHighSpeed()` | Switch the card to high speed and request a 50 MHz bus clock (the highest rate at or under it that the system clock gives), with verification; falls back on failure |
 | `setHighSpeedNegotiation(mode)` | Choose `HS_AUTO`, `HS_ALWAYS` or `HS_NEVER` for the next mount (see below) |
 | `highSpeedNegotiation()` | Read the current setting |
 | `checkCMD6Support()` | Check if card supports CMD6 (SD version 1.10 and later) |
@@ -1685,28 +1683,35 @@ status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 ```
 
 **Heat and card wear at high speed are not characterized.** High speed is opt-in because a card
-running at 50 MHz does more work per second, a thermal cost to your whole system that only your
+running at the high-speed clock does more work per second, a thermal cost to your whole system that only your
 application can weigh. The verification `attemptHighSpeed()` runs proves the data is correct at
 the high clock. It does not show whether a card holds that clock as it warms under sustained
 traffic, or whether the card's life is shortened; neither has been measured for any card. Before
 shipping a product that uses high speed, run a sustained workload on the cards you will ship (see
 `SD-CARD-PERFORMANCE.md`, Key Observations).
 
-> **DRAFT of the 1.8 high-speed envelope and thermal note (charter §7.5 step 10; replace this block, and the
-> paragraph above if it disagrees, from the sealed build's transcripts).**
-> - **Opt-in.** The driver never chooses high speed. Call `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)`
->   before `mount()`.
-> - **What was proven.** The verified switch, the speed suite, and the full regression sweep a second time with
->   `HS_ALWAYS` set on the certification cards that negotiate. *[Fill in from step 9: the cards it held on.]*
-> - **What it gains.** *[Fill in from step 9's generated performance tables: the measured gain per card.]*
-> - **What it costs.** A card at 50 MHz does more work per second, which is a thermal cost to your whole system. The
->   P2 cannot read a card's temperature, so none was measured. *[Add only what the sustained-load runs of step 7
->   show.]*
-> - **What is not known.** Whether a card holds the high clock as it warms, and whether its life is shortened.
->   *[Wording of the aging disposition waits on Stephen's decision D9: disclose with the opt-in documentation, or
->   study.]*
-> - **Clocks.** Formal support is any system clock that supports the 25 MHz SPI rate, up to 320 MHz; internal testing
->   went to 340 MHz.
+**The high-speed envelope in 1.8**
+- **Opt-in.** The driver never chooses high speed. Call `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)`
+  before `mount()`.
+- **How the switch is checked.** The driver reads a baseline of the volume's boot sector at the current speed, switches
+  the card with CMD6, requests a 50 MHz clock (the bus runs at the highest rate the system clock divides to at or
+  under it: 40 MHz at 320 MHz) and reads the same sector
+  again, comparing every byte and the CRC. The read of a high-speed card is timed by a delay that the driver computes
+  from the system clock and chooses at entry: it tries each of three candidates with the delay one system clock either
+  side of it, and keeps the first that passes all three, for as long as high speed stays active. If none passes, the
+  card is switched back and stays at the default clock, and `attemptHighSpeed()` returns `FALSE`. A card that
+  does not support high speed, or whose clock was not validated at mount, is not asked.
+- **What was proven.** The verified switch, the speed suite, and the high-speed integrity suite, on the cards that
+  negotiate. *«TBD: burn-down — which cards the high-speed runs covered.»*
+- **What it gains.** The "CMD6 High Speed mode" observation in `SD-CARD-PERFORMANCE.md` (Key Observations) says what
+  the high clock gained across the cards tested, for sequential reads, single-sector reads and writes; it has no
+  per-card table. *«TBD: burn-down — the measured gain per card.»*
+- **What it costs.** A card at the high-speed clock does more work per second, which is a thermal cost to your whole system. The
+  P2 cannot read a card's temperature, so none was measured.
+- **What is not known.** Whether a card holds the high clock as it warms, and whether its life is shortened. Neither
+  has been measured for any card; this release discloses that and does not study it.
+- **Clocks.** Formal support is any system clock that supports the 25 MHz SPI rate, up to 320 MHz; internal testing
+  went to 340 MHz.
 
 ### SD_INCLUDE_DEBUG - Diagnostic Methods
 

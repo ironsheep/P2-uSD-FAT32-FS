@@ -69,7 +69,7 @@ seated; it prints the card's CID (a `REG-CID:` line) before the first write, and
 be read. The project's own test runners build it with `-D FORMAT_EXPECT_CID`, which refuses, before anything is
 written, a card whose CID it cannot read (or reads as a stuck line, bytes 0-14 all equal), a card their card table
 refuses, or a card other than the one they identified; a build you make yourself has no such check. The bench build is described
-in [the format utility's theory of operations](Utils/SD-FORMAT-UTILITY-THEORY.md#the-bench-build).
+under "BENCH BUILD" in the leading comment of `isp_format_utility.spin2`.
 
 A program of your own that declares the driver itself (`micro_sd_fat32_fs`) as well as `isp_format_utility.spin2` must
 export `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH` from its top-level file with `#pragma exportdef`
@@ -81,10 +81,11 @@ it and reaches neither the utility nor the driver: the format then prints no `RE
 
 **Creates:**
 - MBR with single FAT32 LBA partition (type $0C)
-- 4MB-aligned partition start (sector 8192)
+- A partition start on the alignment boundary: sector 8192 (4 MB) on a card of up to 32 GB, sector 32,768 (16 MB)
+  above that, or the card's allocation unit when that is larger (below)
 - VBR (Volume Boot Record) with standard BPB
-- The boot record's third sector (sector 2 of the partition, absolute 8194: zeros and the boot signature)
-- Backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8 of the partition (absolute 8198-8200)
+- The boot record's third sector (sector 2 of the partition: zeros and the boot signature)
+- Backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8 of the partition
 - FSInfo sector with free cluster tracking
 - Dual FAT tables (FAT1 and FAT2)
 - Root directory with volume label entry
@@ -96,12 +97,41 @@ space-padded to 11 characters. A label that starts with `$E5` is written to the 
 refused with nothing written. The same 11 bytes go to the root entry and to both boot sectors,
 except that a first byte of `$E5` is `$05` in the root entry, and a volume with no label has no
 root entry. An empty label, or one of spaces only, means no label: the root gets no label entry and the boot
-sectors hold `NO NAME`. The reserved area is 32 sectors plus the few that start the data area on
-a cluster boundary, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
+sectors hold `NO NAME`. The reserved area is at least 32 sectors, padded so that the data area starts on the
+alignment boundary (below), and a volume needs at least 65,541 clusters (16 more than the 65,525 that
 divides FAT16 from FAT32).
+
+**Allocation-unit alignment.** The partition start and the data area both start on one boundary B, so a cluster does
+not straddle an allocation-unit boundary of the card and a write of whole clusters lands on whole units. B is the
+card's allocation unit (AU_SIZE in its SD Status register, which a build with the driver's register tier,
+`SD_INCLUDE_REGISTERS`, reads) when that unit is a multiple of the boundary of the card's capacity class, and the class
+boundary otherwise. The class boundary is 4 MB (8,192 sectors) for a card of up to 32 GB and 16 MB (32,768 sectors)
+above that. B is the class boundary when the card reports no unit, when its SD Status cannot be read, when the unit is
+smaller than the class boundary or not a multiple of it (the 12 MB and 24 MB units on a card above 32 GB), and when a
+layout on the unit's boundary would need more than 65,535 reserved sectors (a 32 or 64 MB unit can); the BPB's
+reserved-sector field is 16 bits. The reserved sectors take up the padding, so up to a few boundaries' worth of sectors
+in front of the data area are reserved and unused. The SD Association's formatter, run on cards of 8, 16 and 32 GB,
+also starts the partition and the data area on the 4 MB class boundary, and does not read the allocation unit. The
+layout the sample below shows (a 7 GB card with a unit of 4 MB or less) has its data area at sector 40,960, a
+multiple of 8,192.
+
+**Cluster size.** The volume's size picks it: 4 KB clusters (8 sectors) up to 8 GB, 8 KB up to 16 GB, 16 KB up to 32 GB
+and 32 KB above. The SD Association's formatter used 32 KB at 8 GB and 32 GB when measured, so these are smaller on purpose: an
+embedded program tends to hold many small files, and on an 8 GB card (15,351,808 sectors) 4 KB clusters (1,913,856 of them)
+hold 1,913,855 one-cluster files, the root directory using one, against 239,615 at 32 KB (239,616 clusters). The price is a larger FAT (14,953 sectors at 4 KB against 1,873 at 32 KB),
+so a whole-FAT scan (a free-space count, the audit, fsck) reads more, and a large file's chain takes more hops, one
+FAT cell per cluster. To choose the size, define one build symbol `FORMAT_SPC_<n>` (n = 1, 2, 4, 8, 16, 32 or 64
+sectors per cluster) when you build the format program (`pnut-ts -d -D FORMAT_SPC_64 ...`); `FORMAT_SPC_64` gives 32 KB
+clusters on any card. More than one symbol stops the build.
 
 **Compatibility:** the volume follows the Microsoft FAT32 specification (fatgen103) with standard sector sizes.
 Mounting it on Windows, macOS and Linux has not been verified.
+
+**Capacity check:** before the layout is written, the utility saves sector 3, the sector 3 above each power of two from
+8,192 that lies below the card's last sector, and the card's last sector, writes each a test pattern, reads each back and
+compares all 512 bytes, and puts the saved contents back. A card that wraps at a power-of-two size (a high sector reads
+and writes a low one) fails this and the format is refused. It proves only the sectors it uses: a card that wraps at
+another size, or fails only between those sectors, is not caught. Sector 0 and the partition table are not used.
 
 **Safety:** the MBR is written last, so a format that stops partway leaves the card with no partition, never with a
 wrong one. After the last write, 12 structure sectors are read back and compared byte for byte, and a mismatch fails
@@ -448,10 +478,10 @@ Card: 15218688 sectors (7431 MB)
   Geometry:
     Partition start:  8192
     Sectors/cluster:  8
-    Sectors/FAT:      14854
-    Total clusters:   1897594
+    Sectors/FAT:      14823
+    Total clusters:   1897216
     Root cluster:     2
-    Data start:       37936
+    Data start:       40960
 
 
 --- Pass 1: Structural Integrity ---
@@ -472,7 +502,7 @@ Card: 15218688 sectors (7431 MB)
 
 --- Pass 4: FAT Sync & Free Count ---
   [OK] FAT1 and FAT2 in sync
-  Free clusters: 1897593
+  Free clusters: 1897215
   [OK] FSInfo free count correct
   Pass 4: 0 repairs
 
@@ -684,10 +714,10 @@ Card: 15218688 sectors (7431 MB)
   Geometry:
     Partition start:  8192
     Sectors/cluster:  8
-    Sectors/FAT:      14854
-    Total clusters:   1897594
+    Sectors/FAT:      14823
+    Total clusters:   1897216
     Root cluster:     2
-    Data start:       37936
+    Data start:       40960
 
 
 Checking MBR (sector 0)...
@@ -706,7 +736,7 @@ Checking VBR (boot sector)...
   [PASS] Sectors/cluster power of 2
     Sectors/cluster: 8
   [PASS] Reserved sectors > 0
-    Reserved sectors: 36
+    Reserved sectors: 3122
   [PASS] Number of FATs = 2
   [PASS] Root entry count = 0 (FAT32)
   [PASS] Total sectors 16-bit = 0
@@ -718,7 +748,7 @@ Checking VBR (boot sector)...
   [PASS] Total sectors 32-bit > 0
     Total sectors: 15210496
   [PASS] Sectors per FAT > 0
-    Sectors/FAT: 14854
+    Sectors/FAT: 14823
   [PASS] Root cluster is a cluster of the volume with a link or end-of-chain
     Root cluster: 2
   [PASS] FSInfo sector in the reserved area, not the boot sector or the backup boot record
@@ -746,7 +776,7 @@ Checking VBR (boot sector)...
 
 --- Pass 4: FAT Sync & Free Count ---
   [OK] FAT1 and FAT2 in sync
-  Free clusters: 1897593
+  Free clusters: 1897215
   [OK] FSInfo free count correct
   Pass 4: 0 repairs
 

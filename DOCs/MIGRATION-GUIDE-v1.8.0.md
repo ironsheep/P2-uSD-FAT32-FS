@@ -13,22 +13,24 @@ growing when a create needs room. Section 17 covers `stop()` handing the card ba
 Section 19 covers damaged chains: an empty file's delete, a seek on a short chain, an empty
 file's fragment count, and opening a cyclic chain for writing. Section 20 covers several cogs
 calling the driver at once. Section 21 covers the clock: measured from the system counter,
-owned by the driver session, and set by a queued `setDate()`.
+owned by the driver session, and set by a queued `setDate()`. Section 24 covers the last driver
+changes: starting the driver from several cogs, a refused block in a multi-block write written
+again, the formatter's alignment, `volumeFlagsAtMount()` in every build, and the smaller
+changes that followed.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
 
-> **DRAFT: moving from v1.6.1 (charter §7.5 step 10; replace this block with the single guide from v1.6.1 once the
-> sealed build is known).**
-> - v1.7.0 was tagged but never shipped, so code written for v1.6.1 moves straight to v1.8.0. Read
->   [MIGRATION-GUIDE-v1.7.0.md](MIGRATION-GUIDE-v1.7.0.md) first, which covers v1.6.x to v1.7.0, then this guide. A
->   "Before" in this guide describes v1.7.x; where v1.6.1 differed, the v1.7.0 guide says so.
-> - High speed needs no change. It stays opt-in: nothing happens unless you call `attemptHighSpeed()` or set
->   `setHighSpeedNegotiation(HS_ALWAYS)` before `mount()`. `attemptHighSpeed()` now verifies the switch and returns
->   `FALSE` for a card that fails it; v1.6.1's check could not fail (CHANGELOG, v1.7.0). `unmount()` puts the
->   negotiation mode back to `HS_AUTO`.
-> - *[Fill in at step 10: the known-issues dispositions of charter §4.4 (decision D12), and any item the sealed build
->   changes.]*
+**Moving from v1.6.1.** v1.7.0 was tagged but never shipped, so code written for v1.6.1 moves straight to v1.8.0.
+Read [MIGRATION-GUIDE-v1.7.0.md](MIGRATION-GUIDE-v1.7.0.md) first, which covers v1.6.x to v1.7.0, then this guide.
+A "Before" in this guide describes v1.7.x; where v1.6.1 differed, the v1.7.0 guide says so.
+
+- **High speed needs no change.** It stays opt-in: nothing happens unless you call `attemptHighSpeed()` or set
+  `setHighSpeedNegotiation(HS_ALWAYS)` before `mount()`. `attemptHighSpeed()` now verifies the switch and returns
+  `FALSE` for a card that fails it; v1.6.1's check could not fail (CHANGELOG, v1.7.0). `unmount()` puts the
+  negotiation mode back to `HS_AUTO`. What 1.8.0 changes inside it is in section 24.
+- **Known issues.** *«TBD: burn-down — the known-issues dispositions of the release, each stated as what a user
+  sees and what to do, and any item the certified build changes.»*
 
 ---
 
@@ -318,9 +320,12 @@ starts with a space and has more after it, is refused with nothing written (`for
 returns FALSE). `formatVolume()` is the same call with a volume size in sectors (0 for the whole
 card); it refuses a volume of fewer than 65,541 clusters, 16 more than the FAT16/FAT32 boundary.
 
-**The formatter pads the reserved area so the data area starts on a cluster boundary.** The
-reserved sector count is 32 plus up to one cluster of padding instead of always 32. Code that
-assumed the FATs start at partition + 32 must read `BPB_RsvdSecCnt` from the boot sector.
+**The formatter aligns the partition and the data area to the card's allocation unit.** The
+partition starts on a boundary (4 MB, sector 8192, up to 32 GB; 16 MB, sector 32,768, above; or
+the card's allocation unit when that is larger), and the reserved area is padded so the data area
+starts on the same boundary. The reserved sector count is at least 32 and is no longer always 32.
+Code that assumed the FATs start at partition + 32, or the partition at sector 8192, must read
+`BPB_RsvdSecCnt` and the MBR (section 24 has the rule).
 
 **`setVolumeLabel()` follows the same rules.** A label with a character a FAT name may not hold,
 or one that starts with a space and has more after it, now returns `E_INVALID_PARAM` (-94) with
@@ -759,9 +764,10 @@ expected `fileFragments()` to count an empty file's chain gets 0.
   the stopped cog left queued can still run, with its buffer pointers.
 - Once the worker runs, two cogs calling `mount()` at once mount the volume once; the second
   returns `SUCCESS` and changes nothing.
-- Start the driver from one cog: let `start()`, the first `mount()` or `initCardOnly()` return
-  before another cog calls the driver, and do not call any of them while another cog is inside
-  `stop()`.
+- Any cog may start the driver, and several may at once. `start()`, a first `mount()` and
+  `initCardOnly()` go through one guarded launch section that one cog enters at a time (section
+  24), so two cogs that start together launch one worker. v1.7.0 asked you to start the driver
+  from one cog and could start two workers otherwise; that rule is gone.
 - A new error code, `E_DRIVER_BUSY` (-66): `start()` found a stop or a recovery still under way
   when its bound ran out (`mount()` and `initCardOnly()` return it through `start()`). Retry.
   `stop()` never returns it: a `stop()` failure is the final unmount's status, and it is not
@@ -861,7 +867,8 @@ raised write ceiling exceeds `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)` millisecond
 diagnostics to the millisecond. A program that uses `GETMS()` or `GETSEC()` for its own
 deadlines in a cog of a group that may have missed a wrap has the same exposure: time those with
 a `GETCT()` difference (exact for under one wrap, 13.4 s at 320 MHz), as
-`DOCs/P2-HAZARD-REGISTER.md` (TIM-9) says.
+the hazard register (entry TIM-9, `DOCs/P2-HAZARD-REGISTER.md` in the source repository
+github.com/ironsheep/P2-uSD-FAT32-FS, not in the release package) says.
 
 ---
 
@@ -963,6 +970,87 @@ a block answered with anything else keeps the `$FD` stop.
 
 ---
 
+## 24. The last driver changes: concurrent starts, a refused block written again, the init, high speed, the formatter, `volumeFlagsAtMount()`
+
+**Several cogs may start the driver at once.** In v1.7.x, and in the sections above, `start()`,
+the first `mount()` and `initCardOnly()` were not serialized, and the rule was to start the driver
+from one cog. They now go through one launch section that one cog enters at a time, guarded by
+Lamport's bakery algorithm in hub memory (16 longs, no hardware lock): the first cog through
+starts the worker, and every cog after it finds the worker running and gets its cog. A `start()`
+waits for a `stop()` only once the stopping worker has closed its queue, up to its bound, then
+returns `E_DRIVER_BUSY`. A `start()` that arrives earlier finds the worker alive with its queue
+open and returns `SUCCESS` with that worker's cog; the caller's next request is then answered
+`E_NOT_MOUNTED` once the worker has stopped.
+*What to change:* you may delete code that kept the start to one cog, but start and stop the
+driver from one place, or call `start()` again after a `stop()` has completed.
+
+**A multi-block write sends a refused block again.** A block that a `CMD25` transfer sends and the
+card answers `$0B` (CRC error) used to end the write with `E_CRC_ERROR`. The driver now stops the
+transfer with `CMD12`, writes that block again through `writeSector()` (its three attempts), and
+carries on with the rest of the range in a new multi-block transfer. The call returns `SUCCESS`
+when the block lands, `lastRawSectorCount()` counts the block once, and `getWriteCRCRetryCount()`
+counts each re-send. `E_CRC_ERROR` now means the block could not be written again. A block
+answered `$0D` (a write error) is still never sent again (`E_WRITE_REJECTED`).
+*What to change:* nothing; code that treated `E_CRC_ERROR` from `writeSectorsRaw()` as "retry the
+range" still works, and now sees it less.
+
+**A read that gets no start token stops the card's read.** When `readSector()` waits out its
+start-token timeout, the driver now sends `CMD12`, so a card left in the read's data state (where
+it answers every later command as illegal) goes back to the transfer state. The call still returns
+`E_TIMEOUT`. Only a stop the card does not answer, or one whose busy never ends, feeds the
+`E_CARD_WEDGED` history, so a card the stop recovered is not reported wedged. *What to change:* nothing.
+
+**The init waits out a busy card instead of flushing for 1.31 seconds.** v1.7.x's init could spend
+up to 1.31 s clocking the line with chip select high, which measured nothing. The init now runs a
+real busy check, with the card selected, only after its first `CMD0` was answered `$00` (a card
+still programming holds the line there), and ends it when the line releases or at 500 ms, the
+write-busy ceiling of an SDXC card. `getLastInitProbe()` (`SD_INCLUDE_HEALTH`) reports the microseconds waited. A card
+whose reply to the init's `CMD12` comes off the byte grid has `INIT_CMD12_OFF_GRID` set in
+`getInitCmdReplies()`'s (`SD_INCLUDE_HEALTH`) `cmd12R1`, with the byte passed over and a count of them. *What to change:*
+nothing; a mount that waited the full flush now finishes sooner.
+
+**High speed picks its read delay at entry, per card.** A card that switches to high speed
+launches its read data at one of two times after the clock edge, which no register shows. At
+entry, `attemptHighSpeed()` computes three candidate read delays from the system clock, verifies
+each with the delay one system clock either side of it, and keeps the first that passes all
+three for as long as high speed stays active; if none passes, the card is switched back to the
+default clock and `attemptHighSpeed()` returns `FALSE`. The check reads the volume's boot sector
+(a sector of one repeated byte value would pass at any alignment, and the entry refuses such a
+baseline). The baseline itself is read at the default-speed delay. Opt-in and the call
+sequence are unchanged. *What to change:* nothing.
+
+**The formatter aligns the partition and the data area.** See section 8 and `SD-CARD-UTILITIES.md`.
+`FORMAT_SPC_<n>` is a new build option for the format program that picks the cluster size (`n`
+sectors per cluster) in place of the size-based table.
+
+**The formatter proves the card's capacity first.** Before it writes the layout it saves sector
+3, the sector 3 above each power of two from 8,192 that lies below the card's last sector, and the
+card's last sector, writes each a test pattern, reads each back and puts the saved contents back.
+A mismatch refuses the format. It catches a card that wraps at a power-of-two size (a high sector
+reads and writes a low one) and proves only the sectors it uses. *What to change:* nothing.
+
+**`compactFile()` and `createFileContiguous()` take back a failed link.** If a FAT write fails
+while the new run is being linked, the driver frees exactly the cells it marked, in both FATs, and
+gives the free count back, where v1.7.x left the part already linked allocated and reached by no
+entry. If the take-back itself fails, that part stays allocated and the volume is marked for
+repair, so fsck reports it as a lost chain. *What to change:* nothing.
+
+**`volumeFlagsAtMount()` is in every build.** It was behind `SD_INCLUDE_HEALTH`. It also gains
+`VF_LABEL_UNREAD` ($04, the root directory's scan for the volume label failed and the boot
+sector's label is the one `volumeLabel()` reports) and `VF_FSINFO_UNREAD` ($08, the FSInfo sector
+could not be read, so the free count and the next-free hint are unknown). Those two mean a read
+failed at this mount; the volume is mounted and usable without what that sector holds.
+*What to change:* nothing; a program that tested `volumeFlagsAtMount()` against a mask of
+`VF_NOT_CLEAN | VF_DISK_ERROR` is unaffected, and one that tested it for equal to zero should now
+mask.
+
+**`reportStackDepth()` is in every build.** Without `SD_INCLUDE_STACK_CHECK` it returns -2 (this
+build carries no stack instrumentation); with it, -1 still means the worker has not run yet.
+*What to change:* nothing, unless you counted a build without `SD_INCLUDE_STACK_CHECK` as having
+no such method.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -1043,7 +1131,14 @@ a block answered with anything else keeps the `$FD` stop.
 27. Code that treated `E_NO_CARD` from `mount()` or `initCardOnly()` as "check the socket":
     after a write that ended with the card busy past its timeout, in a session whose init had
     succeeded, the same silence now returns `E_CARD_WEDGED`; see section 23. Initialise the card
-    again, then, if it persists, power-cycle the card (not reseat it).
+    again, then, if it persists, power-cycle the card (not reseat it). `E_NO_CARD` itself means
+    "no card, or a card that does not respond: if a card is inserted, power-cycle it": a wedge
+    this session did not witness still reads `E_NO_CARD`.
+28. Code that kept the driver's start to one cog (section 24): that is no longer needed. Code that
+    treated `E_CRC_ERROR` from `writeSectorsRaw()` as a block lost: the driver now writes a
+    refused block again first. Code that tested `volumeFlagsAtMount()` for exactly zero: mask it
+    (two new bits, section 24). A program that assumed the formatter puts the partition at sector
+    8192 and the FATs 32 sectors in: read the MBR and `BPB_RsvdSecCnt` (sections 8 and 24).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

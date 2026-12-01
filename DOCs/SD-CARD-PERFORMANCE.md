@@ -489,7 +489,7 @@ What this means in practice:
   onboard socket. A card that misbehaves in one socket and not the other is
   reporting *its own* thin margin plus the socket delta — see the mechanism
   section in `SD-CARD-DRIVER-THEORY.md` (Receive Alignment and Socket Timing)
-  and the per-card records in `DOCs/cards/`.
+  and the per-card records in the project's source repository (`DOCs/cards/`, not part of this release).
 
 Measurement conditions: 350 MHz sysclk (plus a 290–336 MHz sysclk ladder to
 place cells between the 350 MHz frequency grid points), sector reads scored by

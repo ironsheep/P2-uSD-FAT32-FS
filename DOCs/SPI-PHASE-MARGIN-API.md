@@ -47,7 +47,7 @@ Set the override that `miso_wxpin` is computed from. **It does not change how by
 | `0` | Force pre-edge (`%0_00111`): sample ~1 sysclk before SCK rising edge |
 | `1` | Force on-edge (`%1_00111`): sample ~2 sysclks past SCK rising edge |
 
-Out-of-range values are silently ignored. The worker writes the new value to MISO between commands, and the next byte transfer replaces it with on-edge.
+An out-of-range value changes nothing and returns `E_INVALID_PARAM`. The worker writes the new value to MISO between commands, and the next byte transfer replaces it with on-edge.
 
 ### `debugSetPreEdgeThreshold(hp_thresh)` — REMOVED in v1.8.0
 
@@ -82,7 +82,16 @@ Affects ONLY streamer-driven 512-byte sector transfers (Path B). Does NOT affect
 
 Returns the streamer-DMA `align_delay` value that will be used on the next streamer-driven sector transfer — the shared computation, including the floor-cell rule and the `WAITX` minimum of 2.
 
-**The hp=4 floor-cell rule.** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment, and that cell has since been characterized in the state it actually ships in -- see immediately below.
+> **Correction: this section describes default speed only.** While the card is in verified High
+> Speed, the read delay is not `align_delay` at all: it is `hs_read_delay`, which `hsSelectDelay()`
+> chooses per card at entry, from the system clock, as the first of three candidates that also
+> verifies one sysclk either side of it. `effectiveAlignDelay()` returns that delay whenever it
+> is set, and the floor-cell rule below, the offset and the sweeps' bands apply to the
+> default-mode read only (and to the entry's baseline read). The band measurements in the table
+> below were taken inside High Speed with the pad set by the instrument; they show why the rule
+> keeps `align = hp` at hp=4 in default mode, not what a High-Speed read uses today.
+
+**The hp=4 floor-cell rule (default speed).** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment, and that cell has since been characterized in the state it actually ships in -- see immediately below.
 
 > **The floor-cell rule is load-bearing, and measurement proved it.**
 > An earlier sweep found a band of `[+2..+8]` centred +5 at hp=4 and was read as
@@ -174,7 +183,7 @@ Does NOT re-initialize the card. The card's internal state and register caches a
 
 The worker cog must be idle (no command queued or running) when this is called. If the worker is busy, returns `E_BAD_RESPONSE` without modifying state.
 
-Used by `diagnostic-tests/SD_frequency_characterize.spin2` Mode C to isolate host-side runtime timing from card-init state for marginal-card triage.
+Used by `SD_frequency_characterize.spin2` (in the `diagnostic-tests` folder of the source repository, not in the release package) Mode C to isolate host-side runtime timing from card-init state for marginal-card triage.
 
 **Production guidance after a `clkset()`:** call `unmount()` then `mount()` again. Do not call `debugOnClockChange()` in production.
 
@@ -201,7 +210,7 @@ PUB go() | result
     result := test_path_b()
 ```
 
-For full per-cell + margin-summary output, see `diagnostic-tests/SD_phase_sweep_test.spin2`, which walks the 2 × 12 grid (mode × offset) and reports the largest contiguous passing-band per mode.
+For full per-cell + margin-summary output, see `SD_phase_sweep_test.spin2` in the `diagnostic-tests` folder of the source repository (github.com/ironsheep/P2-uSD-FAT32-FS; not in the release package), which walks the 2 × 12 grid (mode × offset) and reports the largest contiguous passing-band per mode.
 
 ---
 
@@ -210,7 +219,7 @@ For full per-cell + margin-summary output, see `diagnostic-tests/SD_phase_sweep_
 At default settings (consumer does NOT export `SD_INCLUDE_INSTRUMENT`, or does export it but does not call any `debug*` setters):
 
 - Path A: every byte is sampled on-edge, at every hp
-- Path B reads: `align_delay = spi_period + 5` (offset=+5, the measured band centre) — **except at hp=4**, where the floor-cell rule keeps `align_delay = spi_period`
+- Path B reads, default speed: `align_delay = spi_period + 5` (offset=+5, the measured band centre) — **except at hp=4**, where the floor-cell rule keeps `align_delay = spi_period`. In verified High Speed the delay is `hs_read_delay`, chosen per card at entry by `hsSelectDelay()`, and neither the offset nor the floor-cell rule applies
 - Path B writes: `tx_align_delay = 4` — **characterized, not a floor value.** See below.
 
 These defaults are validated against the regression suite (530/530 at 350 MHz sysclk on the certification card, and 532/532 on a second 119GB / 64-sectors-per-cluster geometry). <!-- doc-count: historical --> Those two figures are the rosters AS THEY STOOD AT THAT CERTIFICATION and are deliberately not renumbered as the suite grows: they record what validated these defaults, not the current inventory. Re-running a larger suite does not change what the smaller one proved, and rewriting the number would claim a validation that never happened. Note that the read offset default changed in v1.8.0 from 0 to +5, so byte-on-the-wire output is **no longer identical** to pre-Phase-2/3 behaviour — that equivalence was a v1.7.0 property, deliberately given up in exchange for centring the read alignment on its measured band. The production driver does not expose any tunable surface for these — the right values are hardcoded internally.

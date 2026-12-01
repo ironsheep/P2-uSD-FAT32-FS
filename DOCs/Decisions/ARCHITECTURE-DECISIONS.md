@@ -151,31 +151,42 @@ Application.spin2                    ┌─────────────�
                                      │   (one shared copy)      │
 DataLogger.spin2                     │                          │
   OBJ fs : "SD_FileSystem"  ────────►│   cog_id = 3             │
-                                     │   api_lock = 2           │
-SensorManager.spin2                  │   param_block[...]       │
+                                     │   queue_lock, alive_lock │
+SensorManager.spin2                  │   per-cog slots, queue   │
   OBJ fs : "SD_FileSystem"  ────────►│   buf[512]               │
                                      └──────────────────────────┘
 ```
 
 ### The Singleton Guard
 
-```spin2
-PUB start(cs, mosi, miso, sck) : result
-  ' ─── SINGLETON GUARD ───
-  if cog_id <> -1
-    return true                 ' Already running - instant success
+`start()`, a first `mount()` and `initCardOnly()` all reach one launch section that one cog enters
+at a time, guarded by Lamport's bakery algorithm in hub memory (`bakeryEnter()`, `bakeryLeave()`).
+Inside it the driver decides whether a worker runs:
 
-  ' First caller proceeds to start worker cog...
+```spin2
+  bakeryEnter()                 ' one cog at a time decides whether a worker runs, and launches it
+  workerCogId := startSection(_cs, _mosi, _miso, _sck)
+  bakeryLeave()
 ```
 
-The first `start()` call initializes the worker cog. Subsequent calls see `cog_id <> -1` and return immediately. All callers share the same worker, buffer, and state.
+The first call through the section launches the worker and publishes its cog in `cog_id`. Every
+call after it finds the worker running (`cog_id` names a cog that holds the alive lock) and gets
+that cog back at once. All callers share the same worker, buffer, and state, and any number of
+cogs may start the driver at the same time.
+
+A start that arrives while a `stop()` is under way is not always held back. Once the stopping
+worker has closed its queue, `start()` waits for the session to end (up to `STOP_TAIL_MS`, then
+`E_DRIVER_BUSY`). Before that close the worker is alive with its queue open, so `start()` returns
+`SUCCESS` with that worker's cog and the caller's next request is answered `E_NOT_MOUNTED` once the
+worker stops. Start and stop the driver from one place, or call `start()` again after a `stop()`
+has completed.
 
 ### Decision
-**Use DAT block for all shared state.** Initialize `cog_id` to `-1` at declaration. The singleton guard ensures exactly one worker cog regardless of how many objects are instantiated.
+**Use DAT block for all shared state.** `cog_id` is `-1` while no worker runs. The guarded launch section ensures exactly one worker cog regardless of how many objects are instantiated and how many cogs start the driver at once.
 
 ---
 
-## Decision 4: Parameter Block + COGATN Signaling
+## Decision 4: Per-Cog Slots + COGATN Signaling
 
 ### The Question
 How do caller cogs communicate with the worker cog?
@@ -202,22 +213,28 @@ How do caller cogs communicate with the worker cog?
 ```
 Caller Cog                              Worker Cog
 ───────────────────────────────────────────────────────────────
-1. Acquire api_lock
-2. pb_caller := COGID()
-3. pb_param0..3 := parameters
-4. pb_cmd := CMD_xxx  ─────────────────► 5. See cmd != 0
-5. WAITATN (sleep)                       6. Execute operation
-   │                                     7. pb_status := result
-   │                                     8. pb_cmd := 0
-   │                                     9. COGATN(1 << pb_caller)
-   ▼                                         │
-6. Wake instantly ◄──────────────────────────┘
-7. Read pb_status, pb_data0
-8. Release api_lock
+1. Check its own slot (idle?)
+2. Write cmd and parameters into
+   its OWN slot (indexed by COGID())
+3. Take the queue lock for a few
+   statements: write its cog id at
+   the queue's tail, release  ─────────► 4. Take the cog at the queue's head
+5. WAITATN (sleep, in slices)             5. Execute operation
+   │                                      6. Write status, data, then cog_done
+   │                                         into the caller's own slot
+   │                                      7. COGATN(1 << caller)
+   ▼                                          │
+8. Wake instantly ◄───────────────────────────┘
+9. Read its own slot's status and data
 ```
 
+No caller waits for another caller's lock: each cog has its own slot, and the worker serves the
+arrival queue strictly in the order the cogs asked. The queue lock is held only for the few
+statements of an append and never across a command or a wait. `DOCs/SD-CARD-DRIVER-THEORY.md`
+(*Worker Cog and Command Protocol*) is the full account.
+
 ### Decision
-**Use COGATN for completion signaling.** The parameter block lives in hub DAT. Callers sleep efficiently via `WAITATN`. A hardware lock serializes API access.
+**Use COGATN for completion signaling.** Each cog's slot lives in hub DAT. Callers sleep efficiently via `WAITATN`. A short-lived queue lock orders arrivals; no lock is held across a command.
 
 ---
 
@@ -403,7 +420,7 @@ Only the caller has context to make these decisions.
 
 ### Critical Bug Fix (RESOLVED)
 
-The original `readSector()` had an infinite loop waiting for the start token. **This has been fixed** — `waitDataToken()` (line 5649) now uses a CSD-based timeout with 10x safety factor. The cog independence principle makes this especially critical: a timeout-less loop in the worker hangs not just the worker cog, but every caller cog blocked on `api_lock` or `WAITATN`. One missing card would brick all filesystem access across all cogs permanently.
+The original `readSector()` had an infinite loop waiting for the start token. **This has been fixed** — the start-token wait is now bounded by a deadline (100 ms for an SDHC or SDXC card, and 100 times the card's TAAC, clamped to 100 ms - 5 s, for an SDSC card) and ends with an error, never a hang. The cog independence principle makes this especially critical: a timeout-less loop in the worker hangs not just the worker cog, but every caller cog waiting in `WAITATN` for its answer. One missing card would brick all filesystem access across all cogs permanently.
 
 Original bug for reference:
 
@@ -990,14 +1007,14 @@ CURRENT DESIGN — Busy-wait at end of write:
 ──────────────────────────────────────────────────────────────────────────────
 Time(ms):   0         0.5        5.5    6.0    6.1              8.1
             │          │          │      │      │                │
-Worker:     [SPI data ][wait busy ][CMD13][COGATN][poll pb_cmd...]
-Caller:     [WAITATN - sleeping - - - - - - - - ][wake][compute ][pb_cmd→]
+Worker:     [SPI data ][wait busy ][CMD13][COGATN][wait for next request...]
+Caller:     [WAITATN - sleeping - - - - - - - - ][wake][compute ][request→]
                                                         2ms work
 ```
 
 The caller is sleeping for the ENTIRE duration: SPI transfer (0.5ms) + card busy (5ms) + CMD13 (0.5ms) = **6ms blocked**. That's **1.9 million wasted cycles** on the calling cog at 320 MHz — a fully independent processor doing absolutely nothing while the worker waits for the card to finish programming. Only after the worker signals COGATN does the caller wake and do its 2ms of computation. Then it issues the next command.
 
-**Total cycle time: 8.1ms** (6ms blocked + 2ms compute + 0.1ms lock/param overhead)
+**Total cycle time: 8.1ms** (6ms blocked + 2ms compute + 0.1ms queue/slot overhead)
 
 For a data logger doing 100 writes/second, the current design wastes **210 million cycles/second** on the calling cog — 60% of its capacity — just sleeping during card-busy periods.
 
@@ -1008,8 +1025,8 @@ HYPOTHETICAL DEFERRED — Busy-wait at start of NEXT command:
 ──────────────────────────────────────────────────────────────────────────────
 Time(ms):   0         0.5  0.6              2.6     5.5    6.0    6.1
             │          │    │                │       │      │      │
-Worker:     [SPI data ][COGATN][poll pb_cmd...][wait busy][CMD13][SPI data→]
-Caller:     [WAITATN -][wake ][compute 2ms  ][pb_cmd→][WAITATN...]
+Worker:     [SPI data ][COGATN][wait for next request...][wait busy][CMD13][SPI data→]
+Caller:     [WAITATN -][wake ][compute 2ms  ][request→][WAITATN...]
                               ↑                      ↑
                               Caller works here      Next command starts
                               Card still busy!       remaining busy: 3ms

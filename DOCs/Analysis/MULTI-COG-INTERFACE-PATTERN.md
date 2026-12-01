@@ -1,6 +1,8 @@
 # Multi-Cog Interface Pattern for P2 Drivers
 
-This document describes the multi-cog safe interface pattern used by the SD card driver. Other drivers (Flash, PSRAM) should follow this same pattern to enable future consolidation into unified multi-filesystem drivers.
+> **HISTORICAL. This document does not describe the current driver.** It records an earlier design: one shared mailbox (`pb_cmd`, `pb_param`, `pb_caller`) serialized by a hardware `api_lock`. None of those exist in this driver now. It gives each cog its own mailbox slot, and the worker serves an arrival queue first come, first served; an async operation holds no lock and never blocks another cog. For the design as it stands, see `DOCs/SD-CARD-DRIVER-THEORY.md`, "Worker Cog and Command Protocol". The text below is kept as the record of the earlier pattern.
+
+This document describes the multi-cog interface pattern an earlier version of the SD card driver used. Other drivers (Flash, PSRAM) were meant to follow this same pattern to enable future consolidation into unified multi-filesystem drivers.
 
 ---
 

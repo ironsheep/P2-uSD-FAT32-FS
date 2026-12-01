@@ -47,7 +47,12 @@ behave alike, and high-speed mode can be left without stranding the card.
   behaves as an Inactive card does (it ignores CMD0), and §4.2.1 and §6.4.1.5 of the Physical Layer
   Simplified Specification 9.10, which are SD-bus-mode statements (Inactive State is entered by
   CMD15, which SPI mode does not have) applied here by analogy, give a power cycle as the only
-  way to reach such a card.
+  way to reach such a card. A wedge this session did not witness (a card wedged before the
+  session started, or in a way the driver's history does not record) still reads `E_NO_CARD`,
+  because the P2 Edge's microSD socket has no card-detect line (its chip-select pin, P60, is
+  also the on-board flash's clock) and a pin-level test cannot tell it from an empty socket.
+  `E_NO_CARD` is therefore documented as "no card, or a card that does not respond: if a card is
+  inserted, power-cycle it", and the demo shell's mount-failure message says the same.
 - **A multi-block write stopped by a refused block could leave some cards' write open, and the
   first read after it made the card unreachable until power was cycled.** The stop after a
   refused block or a write error was the `$FD` Stop Tran token. A card that leaves the write's
@@ -167,10 +172,18 @@ behave alike, and high-speed mode can be left without stranding the card.
     handle the first cog had opened since. The worker now checks again, on the worker, whether
     the volume is mounted: the second call returns `SUCCESS` and changes nothing. A concurrent
     `initCardOnly()` is checked the same way.
-  - **Start the driver from one cog.** Let `start()`, the first `mount()` or `initCardOnly()`
-    return before another cog calls the driver, and do not call any of them while another cog is
-    inside `stop()`. Calls that break this rule can start two workers and corrupt a card command,
-    as in earlier releases.
+  - **Any cog may start the driver, and several may at once.** `start()`, the first `mount()`
+    and `initCardOnly()` used to be unserialized, so two cogs starting together could launch two
+    workers and corrupt a card command; the rule was to start the driver from one cog. They now
+    reach one launch section that one cog enters at a time, guarded by Lamport's bakery
+    algorithm in hub memory (a choosing flag and a ticket for each cog, 16 longs, no hardware
+    lock). The first cog through starts the worker and every cog after it gets its cog. The steps
+    of `stop()` that end a session run in the same section. A `start()` waits for a `stop()`
+    only once the stopping worker has closed its queue (it returns `E_DRIVER_BUSY` when its bound
+    runs out). A `start()` that arrives before that finds the worker alive with its queue open
+    and returns `SUCCESS` with that worker's cog; the caller's next request is then answered
+    `E_NOT_MOUNTED` once the worker has stopped. Start and stop the driver from one place, or
+    call `start()` again after a `stop()` has completed.
   - **New error code `E_DRIVER_BUSY` (-66).** `start()` returns it, and so do `mount()` and
     `initCardOnly()` through it, when a stop still under way, or the recovery of a worker
     stopped some other way, did not finish within its bound. `stop()` never returns it. Retry:
@@ -663,7 +676,9 @@ behave alike, and high-speed mode can be left without stranding the card.
   that make the first data sector, counted from the start of the partition and as a card
   sector, a multiple of the cluster size (the partition starts at sector 8192, which is a
   multiple of every cluster size). Readers of the boot sector need no change; code that
-  assumed the FATs start at partition + 32 must read `BPB_RsvdSecCnt`.
+  assumed the FATs start at partition + 32 must read `BPB_RsvdSecCnt`. The final driver pass
+  widened this to the card's allocation unit: see the entry "The formatter aligns the partition
+  and the data area to the card's allocation unit", under Bug Fixes.
 
 - **`createFileContiguous()` no longer leaves a file of size 0 with a cluster.** The
   specification gives an empty file first cluster 0, but the entry written at the create
@@ -827,6 +842,69 @@ behave alike, and high-speed mode can be left without stranding the card.
   `freeClusterChain()` writes a FAT sector each time the walk leaves it, not once;
   `readNextSector()` states where `n_sec` stands on each result; `openFileRead()` states
   which first clusters of an empty file it refuses.
+
+- **A block a multi-block write sends and the card refuses on CRC is written again.** A `$0B`
+  data response in a `CMD25` transfer used to end the write with `E_CRC_ERROR`. The driver now
+  stops the transfer with `CMD12`, writes that block again through `writeSector()` (its three
+  attempts), and carries on with the rest of the range in a new multi-block transfer. The call
+  returns `SUCCESS` when the block lands; `lastRawSectorCount()` counts the block once and
+  `getWriteCRCRetryCount()` counts each re-send. `E_CRC_ERROR` now means the block could not be
+  written again, and `lastRawSectorCount()` stops before it. A block answered `$0D` is never
+  sent again (`E_WRITE_REJECTED`).
+
+- **A read that gets no start token stops the card's read.** `readSector()` now sends `CMD12`
+  when the start-token wait times out, so a card left in the read's data state, which answers
+  every later command as illegal, returns to the transfer state. The call still returns
+  `E_TIMEOUT`. Only a stop the card does not answer, or one whose busy never ends, feeds the
+  `E_CARD_WEDGED` history.
+
+- **The init no longer flushes for up to 1.31 seconds.** The extended flush clocked the line
+  with chip select high and measured nothing. The init now runs a busy check with the card
+  selected, only after its first `CMD0` was answered `$00` (the byte a card still programming
+  holds the line at), and ends it when the line releases or at 500 ms, the write-busy ceiling
+  of an SDXC card. `getLastInitProbe()` reports the microseconds waited, and a `CMD12` reply
+  that comes off the byte grid is recorded in `getInitCmdReplies()` (`INIT_CMD12_OFF_GRID`).
+
+- **High-Speed read timing is chosen per card at entry.** Cards launch their read data at one
+  of two times after the clock edge. `attemptHighSpeed()` now computes three candidate read
+  delays from the system clock, verifies each with the delay one system clock either side of
+  it, and keeps the first that passes all three; if none passes the card is switched back and
+  the call returns `FALSE`. The verify sector is the volume boot sector, which can show a
+  misaligned read, and the baseline is read at the default-speed delay. The default-speed rule
+  for a half-period of 4 system clocks is unchanged.
+
+- **A contiguous-chain allocation that fails part-way is taken back.** `compactFile()` and
+  `createFileContiguous()` used to leave the part of the new run already linked allocated and
+  reached by no entry when a FAT write failed. The driver now frees exactly the cells it marked,
+  in both FATs, and gives the free count back; if that take-back also fails, the part stays
+  allocated, the volume is marked for repair and fsck reports a lost chain.
+
+- **`volumeFlagsAtMount()` is in every build, and reports two more things.** It was behind
+  `SD_INCLUDE_HEALTH`. `VF_LABEL_UNREAD` ($04) says the root directory's scan for the volume
+  label failed and `volumeLabel()` reports the boot sector's copy; `VF_FSINFO_UNREAD` ($08)
+  says the FSInfo sector could not be read, so the free count and the next-free hint are unknown.
+
+- **`reportStackDepth()` is in every build.** Without `SD_INCLUDE_STACK_CHECK` it returns -2
+  (no stack instrumentation); v1.7.0 had it only in a `STACK_CHECK` build. -1 still means the
+  worker has not run yet.
+
+- **The formatter aligns the partition and the data area to the card's allocation unit.** Both
+  start on a boundary B: the card's allocation unit (its SD Status register's AU_SIZE) when that
+  is a multiple of the capacity class's boundary, and the class boundary otherwise (4 MB, sector
+  8192, up to 32 GB; 16 MB, sector 32,768, above), by padding the reserved sectors; the reserved
+  count and the FAT size are solved together. v1.7.0 aligned the partition start only. The
+  formatter's cluster sizes are unchanged (4 KB up to 8 GB, 8 KB up to 16 GB, 16 KB up to
+  32 GB, 32 KB above), smaller than the SD Association formatter's 32 KB at 8 GB and 32 GB on
+  purpose; the build option `FORMAT_SPC_<n>` (n = 1, 2, 4, 8, 16, 32 or 64 sectors per
+  cluster) chooses another, and `FORMAT_SPC_64` gives 32 KB.
+
+- **The formatter proves the card's capacity before it writes the layout.** A card whose real
+  capacity is smaller than the one it reports can wrap, so that a high sector reads and writes a
+  low one, and a format would lay its FATs over its own data area and report success. The
+  formatter now saves sector 3, the sector 3 above each power of two from 8,192 that lies below
+  the card's last sector, and the card's last sector, writes each a test pattern, reads each back
+  and puts the saved contents back; a mismatch refuses the format. It catches a card that wraps
+  at a power-of-two size and proves only the sectors it uses.
 
 ### Changes
 
