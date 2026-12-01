@@ -28,8 +28,8 @@ spec.loader.exec_module(CG)
 sys.path.insert(0, HERE)
 import gen_card_vectors as GV  # noqa: E402
 
-# A card from the August census whose CID no table row holds (valid CRC-7).
-UNKNOWN = "$AD $4C $53 $55 $53 $44 $30 $30 $20 $35 $84 $1E $2E $A1 $97 $27"
+# A catalog card whose CID no table row holds (valid CRC-7): the PNY 16 GB $01CD_5CF5, whose candidate row is withheld.
+UNKNOWN = "$27 $50 $48 $53 $44 $31 $36 $47 $30 $01 $CD $5C $F5 $01 $28 $1F"
 # The $0000_0E2F row's key (CID bytes 0-14, from isp_rt_cards.spin2) before its CRC-7 byte.
 E2F_KEY = [0x12, 0x34, 0x56, 0x41, 0x53, 0x54, 0x43, 0x00, 0x20, 0x00, 0x00, 0x0E, 0x2F, 0x01, 0x76]
 
@@ -75,7 +75,7 @@ class CardGate(unittest.TestCase):
         code, out = self.gate(log_text(UNKNOWN))
         self.assertEqual(code, 0, out)
         self.assertIn("PERMITTED", out)
-        self.assertIn("MID $AD", out)
+        self.assertIn("MID $27", out)
 
     def test_e2f_row_is_refused(self):
         code, out = self.gate(log_text(hexline(with_crc(E2F_KEY))))
@@ -173,7 +173,7 @@ class CardGate(unittest.TestCase):
         code, out = self.gate(self.identify_log(UNKNOWN))
         self.assertEqual(code, 0, out)
         self.assertIn("PERMITTED", out)
-        self.assertIn("MID $AD", out)
+        self.assertIn("MID $27", out)
 
     def test_an_identify_transcript_with_a_failed_cid_read_cannot_be_judged(self):
         code, out = self.gate(self.identify_log(cid_status=-7))
@@ -273,6 +273,7 @@ class CardGate(unittest.TestCase):
         names = {v[0] for v in self.vectors}
         for needed in ("row_violet_0F14", "row_gigastone_8gb", "row_unmarked_0E2F", "row_lexar_red",
                        "row_lerdisk_01F4", "row_cloudisk_1680", "row_cloudisk_19B39",
+                       "row_lexar_silver_D3B0", "row_amazon_35841E2E", "row_lexar_blue_0F1E",
                        "near_0E2F_byte8", "near_0E2F_byte13", "near_0E2F_byte14", "flip_0E2F_byte0", "flip_0E2F_byte7",
                        "all_ff", "zeros_then_one", "zero_byte_row", "zero_byte_psn", "dup_may_above_never",
                        "empty_table_valid", "short_table_may_row", "no_never_row", "share_may_row",
@@ -412,6 +413,12 @@ class CardGate(unittest.TestCase):
         keys = [key[:15] for key, _, _ in CG.cg.parse_cards_table(CG.cg.CARDS_TABLE_PATH)]
         self.assertNotIn(tuple(raw[:15]), keys)
         self.assertIn(tuple(E2F_KEY), keys)
+        # the vector file's own unknown card: a MAY_FORMAT row would PERMIT it too, so only this check notices
+        # when its card joins the table
+        self.setUp_vectors()
+        unknown_vec = [v for v in self.vectors if v[0] == "valid_unknown_card"]
+        self.assertEqual(len(unknown_vec), 1)
+        self.assertNotIn(tuple(unknown_vec[0][3][:15]), keys)
 
     # --- the manufacturer-ID rule ------------------------------------------------------------------------------------------
 

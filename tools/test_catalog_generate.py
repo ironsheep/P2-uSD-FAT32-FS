@@ -52,7 +52,7 @@ CLOUDISK = {   # CSD version 1.0, SDSC, SD_SPEC 1
     "CSD": "$00 $0E $00 $32 $5B $5A $83 $BF $DD $FF $FF $9F $0A $80 $40 $00",
     "SCR": "$01 $85 $00 $00 $00 $00 $00 $00",
 }
-IDENTIFY_OTHER_CID = "$AD $4C $53 $55 $53 $44 $30 $30 $20 $35 $84 $1E $2E $A1 $97 $27"   # an August card no table row holds
+IDENTIFY_OTHER_CID = "$AD $4C $53 $55 $53 $44 $30 $30 $20 $35 $84 $1E $2E $A1 $97 $27"   # an August card's CID (the Amazon Basics, table row 9 since 2026-12-01); every use replaces its PSN, so table membership does not matter here
 VIOLET_SDSTAT_LO = ("$00 $00 $00 $00 $08 $00 $00 $00 $04 $04 $90 $00 $08 $0A $39 $1E $00 $08 $00 $00 $00 $01 $00 $00 "
                     "$00 $00 $00 $00 $00 $00 $00 $00")
 
