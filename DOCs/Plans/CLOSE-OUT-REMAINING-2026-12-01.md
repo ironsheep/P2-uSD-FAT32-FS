@@ -5,8 +5,8 @@ Checker after the close-out audit pass (2026-12-01): 255 items · open 165 · fi
 user-affecting (19 fix · 21 measurement · 13 ruling · 0 unknown) · 19 user-affecting FIXED entries block the tag until DONE.
 (Before the audit pass: 246 · open 156 · fixed 30 · done 33 · 46 open UA, 16/20/10 · 15 UA FIXED.)
 
-**`DOCs/Plans/FINAL-DRIVER-PASS-PLAN.md` is UNTRACKED** and is the source of the §2 doc deliverables now named on four
-entries (E_NO_CARD Q6c, the 128-TAAC table, THEORY's E2 retry, the compilation-guide text): commit it or carry its text.
+**`DOCs/Plans/FINAL-DRIVER-PASS-PLAN.md` is tracked** (checked 2026-12-01) and is the source of the §2 doc deliverables
+named on four entries (E_NO_CARD Q6c, the 128-TAAC table, THEORY's E2 retry, the compilation-guide text).
 
 ## 1. Driver code fixes (container)
 
