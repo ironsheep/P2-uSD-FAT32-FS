@@ -221,7 +221,12 @@ Both stop at `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256):
   `handleError()` reports `E_FILE_TOO_LARGE`. At the cap itself, nothing is accepted and the
   return is `E_FILE_TOO_LARGE`.
 - Opening a file whose directory entry gives a size above the cap (only another system can
-  write one) is refused with `E_FILE_TOO_LARGE`.
+  write one) is refused with `E_FILE_TOO_LARGE`. FAT32 itself allows 4 GB − 1, so a file a
+  desktop wrote at 4 GB − 255 to 4 GB − 1 bytes cannot be read or written here. Tools that
+  split large files for FAT32 can cut every piece at exactly 4 GB − 1, so split to a smaller
+  size for a card the P2 will read. Such a file still lists, and `deleteFile()`, `rename()`
+  and `moveFile()` work on it. To find one while listing a directory, compare `fileSize()`,
+  which is unsigned, with the cap: `sd.fileSize() +> sd.MAX_FILE_SIZE`.
 - `createFileContiguous()` with a size above the cap is refused with `E_FILE_TOO_LARGE`
   before anything is allocated.
 - `seekHandle()` refuses any position above the file's size with `E_END_OF_FILE`, as

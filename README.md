@@ -196,6 +196,7 @@ P2-uSD-FAT32-FS/
 
 - **8.3 filenames only** — no long filename (LFN) support
 - **SDXC cards need reformatting** — cards >32 GB ship as exFAT; use the included format utility (no PC needed)
+- **Files up to 4 GB − 256 bytes** — FAT32 allows 4 GB − 1, but the driver keeps the top 255 sizes for its error codes, so `isHandleError()` is always exact. A file another system wrote at 4 GB − 255 to 4 GB − 1 bytes cannot be opened (`E_FILE_TOO_LARGE`); it still lists and can be deleted or renamed. When splitting large files for a card the P2 will read, use a piece size below 4 GB − 256. See [Sizes and positions](DOCs/ERROR-HANDLING-GUIDE.md#sizes-and-positions-are-unsigned-up-to-4-gb--256)
 - **SPI mode only** — no SD native 4-bit bus mode
 - **25 MHz SPI by default** — the SD specification's SPI-mode ceiling, and where the driver clamps. CMD6 High Speed mode does work on many cards (three of four modern cards retested negotiate it, reaching 43.75 MHz at 350 MHz sysclk, with sequential reads gaining up to 47%), but it is opt-in via `attemptHighSpeed()` and the driver never negotiates it automatically — write behaviour at that clock varies by card and is under investigation. See [Key Observations](DOCs/SD-CARD-PERFORMANCE.md#7-key-observations).
 
