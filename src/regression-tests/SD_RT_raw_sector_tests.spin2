@@ -102,6 +102,15 @@
 ''   scratchBase on a cluster boundary) delivers one pattern where another is expected and fails
 ''   that check.
 ''
+''   SECTOR $FFFF_FFFF WHEN INIT LEARNED NO CARD SIZE (test 33). A buffer that holds no sector is
+''   tagged -1, the value of sector $FFFF_FFFF, so a read of that sector must never count as a
+''   cache hit. The driver refuses a sector past the card's end only when it holds a size, and a
+''   card whose CSD could not be read leaves none, so the test makes the driver forget its size
+''   (setTestCardSizeSectors(0)), reads $FFFF_FFFF raw into a filled buffer and requires that the
+''   card was sent the read (getTestReadCallCount() moved by one), that the read did not return
+''   SUCCESS, that the buffer is as given, and, after the size is put back, that sector 0 reads
+''   and a sector past the end is refused again. The test writes nothing.
+''
 ''   WHERE THE VOLUME'S RECORDS ARE (test 21). The suite reads five sectors whose content the
 ''   volume itself fixes and writes none: the MBR at 0, the boot sector at the partition's start,
 ''   the FSInfo sector the boot sector names, the backup boot sector at the start + 6 and its
@@ -579,6 +588,7 @@ CON
     READ_RUN_CHECKS = 4                         ' each run of a CMD18 test
     RESTORE_CHECKS  = 5                         ' testEdgeRestore()
     ZEROED_CHECKS   = 9                         ' testScratchZeroed()
+    NO_SIZE_CHECKS  = 5                        ' testReadOfLastLbaWithNoSize()
 
     ' readBackEdge()'s first differing long when no read was made
     NOT_READ        = -2
@@ -680,22 +690,22 @@ CON { suite declaration }
   ' and last sectors, 26 the CMD25 runs from sector 0, 27 the CMD25 runs ending on the last
   ' sector, 28 the CMD25 runs and the CMD24 with a forged CMD13 answer, 29 the CMD18 runs by the CMD23 path, 30
   ' the CMD18 runs by the CMD12 path, 31 the card's first and last sectors put back, 32 the scratch
-  ' sectors zeroed and 33 the closing test.
+  ' sectors zeroed, 33 the read of sector $FFFF_FFFF when no card size is held and 34 the closing test.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests (tests 6 and 29
   ' are): 1: 12, 2: 12 probes of 4 = 48, 3: 10, 4: 9, 5: 5, 7: 6, 8: 5, 19: 6, 20: 8,
   ' 21: 6, 22: 9, 23: 8, 24: 9 (141 in all); 25: 2 sectors of SINGLE_CHECKS (4) + 1 = 9; 26: 2
   ' runs of RUN_CHECKS (7) + sector 2 + the far end's re-read = 16; 27: 2 runs of 7 + the far
   ' end's re-read = 15; 28: TOLERATED_CHECKS (7) + 4 cases of FORGED_CHECKS (7) +
   ' CMD24_FORGED_CHECKS (7) = 42; 30: FIXTURE_CHECKS (3) + 4 runs of READ_RUN_CHECKS (4) = 19; 31:
-  ' RESTORE_CHECKS (5); 32: ZEROED_CHECKS (9); 33: 2. 141 + 9 + 16 + 15 + 42 + 19 + 5 + 9 + 2 =
-  ' 258. A part skipped on a wedged card scores as many failing checks as it declares
+  ' RESTORE_CHECKS (5); 32: ZEROED_CHECKS (9); 33: NO_SIZE_CHECKS (5); 34: 2. 141 + 9 + 16 + 15 +
+  ' 42 + 19 + 5 + 9 + 5 + 2 = 263. A part skipped on a wedged card scores as many failing checks as it declares
   ' (failWedged()), so no outcome moves either number. The pattern tests score once each and run
   ' no sub-check. No build arm changes either number.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' no test outside the list makes an assertion (test 6's one is on the list); the five pattern
   ' writes and the five re-reads each score once with a bare recordPass() or recordFail(), 10 in all.
-  EXPECT_TESTS         = 33
-  EXPECT_FIXED_CHECKS  = 258
+  EXPECT_TESTS         = 34
+  EXPECT_FIXED_CHECKS  = 263
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 10
 
@@ -1021,6 +1031,12 @@ PRI runTests() | status, cardIdx, cardHas, cardLacks, bWriteOk, bSnapped, bAllWr
     if bWriteOk
         utils.startTestGroup(@"Scratch Sectors Zeroed")
         testScratchZeroed()
+
+    if verifiedSectors > 0
+        utils.startTestGroup(@"Sector $FFFF_FFFF When Init Learned No Card Size")
+        testReadOfLastLbaWithNoSize()
+    else
+        utils.note(@"  the read of sector $FFFF_FFFF with no card size is skipped: the card's size is not verified (see the Card Size test above)")
 
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
@@ -3880,6 +3896,57 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
         utils.evaluateSubValue(aliasChanged, @"every sector one address bit away holds what it held before the first write (sectors changed)", 0)
         utils.evaluateSubValue(nHits, @"no sector one address bit away holds this run's markers (sectors that do)", 0)
         utils.evaluateSubBool(bMulti, @"the five sectors read by CMD18 hold zeros", true)
+    utils.showSubTestResults()
+
+PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgrees, bStillReads, stPast
+' Sector $FFFF_FFFF has the same 32-bit value as the tag -1 of a buffer that holds no sector, so
+' a read of it must reach the card. The driver refuses a sector past the card's end only while it
+' holds the card's size; a card whose CSD could not be read at init leaves none, and refuses
+' nothing. setTestCardSizeSectors(0) makes the driver forget the size init learned, a raw read of
+' sector $FFFF_FFFF follows into a buffer filled with a value the card's data is not expected to
+' hold, and the size is put back. A read that counted as a cache hit would have returned SUCCESS
+' with whatever the driver's buffer held and sent nothing. The checks:
+'   - the size the driver held is the verified one, so the hook has something to forget and give
+'     back;
+'   - the read was a card read: getTestReadCallCount() moved by exactly one, counted at the
+'     point a cache miss sends the command (the check that a cache hit fails);
+'   - the status and the buffer agree, whatever the card answers: a card that has no such sector
+'     refuses the read and the buffer is as it was given, and a card that answers delivers a
+'     sector and the buffer is no longer the fill. The read's guard zone is whole;
+'   - the size is back: a sector past the card's end is refused with E_INVALID_PARAM again;
+'   - the card still reads afterwards.
+' On a card a card-edge call found wedged (edgeWedged) the test makes no card call and scores its
+' checks as failures (failWedged()).
+'
+' @local sizeHeld - the size the driver held before the hook
+' @local reads0 - getTestReadCallCount() before the read
+' @local reads1 - the same after it
+' @local st - the read's return
+' @local bAsGiven - the buffer holds the fill it was given
+' @local bAgrees - the buffer is as given when the read was refused, and changed when it returned SUCCESS
+' @local bStillReads - sector 0 read afterwards
+' @local stPast - a read of the first sector past the end, after the size is back
+
+    utils.startTest(@"A raw read of sector $FFFF_FFFF, with no card size held, is sent to the card and does not count as a cache hit")
+    utils.setCheckCountPerTest(NO_SIZE_CHECKS)
+    if edgeWedged
+        failWedged(NO_SIZE_CHECKS)
+    else
+        sizeHeld := sd.setTestCardSizeSectors(0)
+        reads0 := sd.getTestReadCallCount()
+        st := readPoisoned($FFFF_FFFF, READ_POISON_A)
+        reads1 := sd.getTestReadCallCount()
+        bAsGiven := bufferIsFill(@read_buf, READ_POISON_A)
+        sd.setTestCardSizeSectors(sizeHeld)
+        bAgrees := (st == sd.SUCCESS) ? NOT bAsGiven : bAsGiven
+        bStillReads := readPoisoned(0, READ_POISON_B) == sd.SUCCESS
+        stPast := readPoisoned(verifiedSectors, READ_POISON_B)
+        utils.noteValues4(@"  read of $FFFF_FFFF with no size held: status %d, %u card reads counted, size held before %u; past-the-end read %d once it is back", st, reads1 - reads0, sizeHeld, stPast)
+        utils.evaluateSubValue(sizeHeld, @"the size the driver held before the hook is the verified one (sectors)", verifiedSectors)
+        utils.evaluateSubValue(reads1 - reads0, @"the read was a card read: the driver's count of card reads moved by one", 1)
+        utils.evaluateSubBool(bAgrees, @"the status and the buffer agree: a refused read left the buffer as it was given, and a read that returned SUCCESS delivered a sector over it", true)
+        utils.evaluateSubValue(stPast, @"with the size put back, the first sector past the card's end is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+        utils.evaluateSubBool(bStillReads, @"the card still reads sector 0 afterwards", true)
     utils.showSubTestResults()
 
 PRI dumpWriteFailDiag() | code, r1, dresp, sec, cmd13, r1_ms, r1_polls, last_op

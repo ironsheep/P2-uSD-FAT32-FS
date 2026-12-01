@@ -195,8 +195,8 @@ What a desk program does not prove, and why:
 | # | Test File | Tests | Focus Area | Driver API Category |
 |---|-----------|:-----:|------------|---------------------|
 | 1 | `SD_RT_mount_tests.spin2` | 43 | Mount/unmount lifecycle, card detection, post-unmount error states, double-mount, structural corruption (raw-patched MBR/VBR/FSInfo), RAW-mode gate | Lifecycle |
-| 2 | `SD_RT_file_ops_tests.spin2` | 35 | File create, open, close, delete, rename, move, filename edge cases, cluster-0 lazy-allocation fixtures | File Operations |
-| 3 | `SD_RT_read_write_tests.spin2` | 49 | Read/write data integrity, boundaries, constant patterns, tellHandle/EOF, large multi-cluster | Data I/O |
+| 2 | `SD_RT_file_ops_tests.spin2` | 35 | The delete, rename and move silo: what `deleteFile()`, `rename()` and `moveFile()` do to a directory entry, its long-name pieces, its chain and the free count, and the name rules `rename()` holds. Create, open and close belong to the file-write suite | File Operations |
+| 3 | `SD_RT_read_write_tests.spin2` | 49 | The file-read silo (§4.3): read data integrity, reads across every sector and cluster boundary, constant patterns, tellHandle/EOF, planted chain links. Large-file writes are not in this suite (§4.11) | Data I/O |
 | 4 | `SD_RT_directory_tests.spin2` | 33 | Directory create, navigate, enumerate, nesting, many-file stress, stale cluster, cluster-0 chdir rejection | Directory Operations |
 | 5 | `SD_RT_seek_tests.spin2` | 38 | Seek, tell, position tracking, cross-sector seeks | File Positioning |
 | 6 | `SD_RT_multicog_tests.spin2` | 15 | Multi-cog singleton, concurrent access, first-come, first-served worker queue | Multi-Cog Safety |
@@ -206,7 +206,7 @@ What a desk program does not prove, and why:
 | 10 | `SD_RT_format_tests.spin2` | 57 | FAT32 format validation, MBR/VBR/FSInfo/FAT structure | Format Utility |
 | 11 | `SD_RT_coherence_tests.spin2` | - | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw rewrite, that the file layer's next call must see | Cache Coherence |
 | 12 | `SD_RT_dirhandle_tests.spin2` | 25 | Directory handle enumeration, E_NOT_A_DIR_HANDLE, pool interaction | Directory Handle API |
-| 13 | `SD_RT_volume_tests.spin2` | 38 | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | Volume Operations |
+| 13 | `SD_RT_volume_tests.spin2` | 38 | The volume silo: `setVolumeLabel()`, `volumeLabel()`, `normalizeVolumeLabel()`, `freeSpace()`, `sync()`, the FSInfo sector the driver keeps and FAT[1]'s volume bits, judged raw. `readVBRRaw()` is the mount suite's, `syncAllHandles()` the file-write suite's, `setDate()` the timestamp and clock-start suites' | Volume Operations |
 | 14 | `SD_RT_register_tests.spin2` | 17 | CSD, CID, SCR, SD Status and OCR access, timeout values, capacity cross-check, RAW-mode repeat | Register Access |
 | 15 | `SD_RT_speed_tests.spin2` | 15 | SPI frequency, CMD6, high-speed mode, speed boundaries | Speed/CMD6 API |
 | 17 | `SD_RT_error_handling_tests.spin2` | 19 | ERROR() across the tiers: read, cleared by a success, left by the accessors, reached by each tier's codes | Error Handling |
@@ -231,6 +231,11 @@ What a desk program does not prove, and why:
 | 36 | `SD_RT_guard_limb_tests.spin2` | - | The failing limb of the safety guards (metadata-region floor, ROOT_CLUSTER floor, below-ROOT_CLUSTER link and loop cap), each provoked through its real path with a paired disarmed control | Safety Guards |
 | 37 | `SD_RT_clock_rate_tests.spin2` | - | The driver's clock and bus rate across a clkfreq change the suite makes and declares: followed at the next call, at the idle worker's timed wake, and not with the follow hook off; the build's clock set back before it scores | Timestamps |
 | 38 | `SD_RT_fsck_tests.spin2` | - | The read-only audit and fsck engine over a volume the suite formats for itself and over damaged copies of it; runs only with `--include-format` (erases the card) | Audit and Repair |
+| 39 | `SD_RT_clock_start_tests.spin2` | - | The clock-only silo: `setDate()` and `getDate()`, the calendar carries and the clamp at 2107, the clock as session state, `getDate()` as a request the worker serves, the clock's start under simulated and real erratum E3 | Timestamps |
+| 40 | `SD_RT_idle_worker_tests.spin2` | - | The idle worker: its sleep and about-once-a-second wake, a call waking it at any phase, a COGATN to its cog only waking it early, and a busy-wait deadline armed before a rollover of an idle cog group not expiring early | Idle Worker |
+| 41 | `SD_RT_fsck_guards_tests.spin2` | - | The guards of the audit and fsck engine, each over a 512 MB volume the suite formats with one fault planted at a time (rejected repair writes, FAT1 against FAT2, FSInfo and backup boot sector, walk limits, long names, refused boot records); erases the card | Audit and Repair |
+| 42 | `SD_RT_fsck_windows_tests.spin2` | - | The windowed directory walk of fsck over a volume of 2,097,252 one-sector clusters written raw; erases the card | Audit and Repair |
+| 43 | `SD_RT_identify_tests.spin2` | - | What the card-identify program stands on: the register CRC-7 and accept rule, the vendor table, the boot-record readers, its line forms, its register reads on the card, and a call sequence that makes no single-sector write; read-only | Card Identify |
 | | **Total** | **574** | | |
 
 A count cell of `-` is a suite whose count has not been taken; the total, the verification date and the suite count in this section are those of the sweep named in the heading and move at closeout.
@@ -705,12 +710,14 @@ A lower-case label starting `$E5` is formatted upper case, 11 bytes, `$E5` in th
 **Group 12: Whole-Card Format Restored, Through The Asynchronous API**
 The card is formatted again with the default label through `startFormat()` so it is left holding the volume the first format made: `isDone()` reads FALSE and then TRUE and `getResult()` is TRUE; the partition spans the card again; the default label is in both boot sectors and the root entry.
 
+**The formatter's guards and the capacity check's failure paths.** Started through `startFormat()` with its lines read from the output FIFO: a format while a volume is mounted is refused with `E_NOT_MOUNTED` and one on other pins with `E_BAD_PIN_CONFIG`, each saying nothing was written and leaving the card's first sectors as they were; a format whose own CID read fails every attempt (the card's initialisation read of it is let through) goes on and says the CID could not be read; and the capacity check meets, at its second sector (8,195), a write the card rejects once (the format is refused and says nothing on the card was changed), a write rejected again at its put-back (the format is refused and says the card's state is unknown) and a read the card rejects (the format is refused before any single-sector write). The last three judge sector 0 and three of the check's sectors by a hash read before and after.
+
 **Group 13: Mount and Usability**
 Mount the freshly formatted card, read the volume label, check the free space reported — confirms the formatted card is immediately usable. The suite lists no card-dependent test: it marks none NOT RUN and no check count changes with the card.
 
 ---
 
-### 4.11 SD_RT_read_write_tests.spin2 — Large File Multi-Cluster Addition (+9 tests)
+### 4.11 SD_RT_read_write_tests.spin2 — Large File Multi-Cluster Group (retired)
 
 **Purpose:** This heading describes a large-file group (128KB and 256KB files) that `SD_RT_read_write_tests.spin2` no longer holds: the suite is the file-read silo described in §4.3 and contains no test that writes or deletes a file of that size. Multi-cluster chain traversal is covered there by the 300-byte reads across every sector and cluster boundary of a file of two clusters and one byte, and by the planted-link tests; the seek across a long chain is the seek suite's (§4.5) and the FAT-chain rules of a delete the FAT-chain suite's. The 128KB buffer in the multi-block suite (§4.8) is a read buffer, not a file test.
 
@@ -1086,6 +1093,160 @@ Certification test for struct-based register access — verifies that `sd.cid_t`
 
 ---
 
+### 4.19 Suites that have no section above
+
+These suites were added or reshaped after chapter 4's per-suite sections were written. Each is
+named here with what it proves and how it judges; §3.1 is the authority for any count, and no count
+is repeated below.
+
+**SD_RT_lifecycle_tests.spin2.** The driver's lifecycle and identity, the lowest suite in the sweep because
+every other suite starts and stops the driver. Before any call both session lock variables read -1; the version
+and the compiled-feature reports are pure and name exactly what the build compiled; `start()` refuses each
+clause of a bad pin geometry (a data pin exactly 3 from SCK is accepted, 4 is refused), a lock pool with no free
+lock or only one (the one is given back), and a chip with no free cog, each with its own code and with no
+worker launched; a worker that never takes its lock fails `start()` with `E_NO_COG` and leaks no lock; a worker
+waits at its publish gate and leaves by itself when `start()` never publishes it; `start()` on a running
+driver returns the worker's cog without checking the pins again; `stop()` with nothing started returns
+`SUCCESS`, halts the worker, gives its locks back and clears the state, and a raw session's `stop()` does not
+return the CMD59(0) result; a CMD0 reaches the card at `stop()` (the first reply after the next init carries
+the idle bit, which `unmount()` alone does not give); `unmount()` in RAW mode writes nothing and leaves the
+worker running; and the demo's serial object holds one hardware lock for as long as any start is outstanding.
+
+**SD_RT_session_tests.spin2.** The driver session through the paths one cog cannot reach: a `stop()` with other
+cogs queued behind it or racing it, a worker stopped by `COGSTOP` or by a `COGINIT` over its cog, a caller that
+stops inside its own append, and a caller on a stopped worker's id. Up to five helper cogs each run the one driver call the
+suite posts in their slot and record what it returned and when; every wait the suite makes is bounded by its own
+clock, so a hang under a broken driver is a failed bound, not a hung suite; a staged situation that never
+arrived is a counted miss and a failed check. The test hooks hold each path at the instant a test needs, and
+the lock log says what happened, in order. Every test ends with the driver mounted and every hook off. The
+suite counts the free hardware locks before anything starts and compares at every end of a session, so a lock
+left allocated reads short. FAT[1] of both FATs is saved before the first write and written back after the last
+unmount.
+
+**SD_RT_file_write_tests.spin2.** The file-write silo: `createFileNew()`, `openFileWrite()`, `writeHandle()`,
+`syncHandle()`, `syncAllHandles()` and `closeFileHandle()` on a written file, judged only by raw reads through
+the oracle (no driver read call is made): the directory entry field by field, the chain in both FATs, every
+byte against the run's position pattern, nothing else changed (a CRC snapshot of the neighbouring sectors), and
+FSInfo's free count and hint after `sync()`. Where the allocator goes next is read from the raw FAT before
+each call. The calls under test and the raw reads of what the idle flush could still change follow each other with no
+output between them, so the worker's idle flush cannot run first; a gap that long is a failed setup, never a
+verdict. The groups cover creates and their refusals (names, paths, a planted volume-label entry, a directory
+with no free slot growing by a zeroed cluster or refused with `E_DISK_FULL` or `E_DIR_FULL`), writes across
+sector and cluster boundaries, what a write leaves unsynced, `syncHandle()` and `syncAllHandles()`,
+`openFileWrite()` and its refusals (including entries planted raw with a field the driver must refuse and
+chains that cycle), writes that cannot take a cluster, card failures in a flush, a sync or a close (a failed
+close keeps the handle for a retry), the `MAX_FILE_SIZE` cap, and the idle flush publishing a written file by
+itself.
+
+**SD_RT_fatchain_tests.spin2.** The FAT-maintenance silo: what `deleteFile()`, the allocator and a directory's
+growth do to the FAT and to FSInfo's count and hint, judged by raw reads: a FAT cell in all 32 bits in both
+FATs, a chain walked raw with FAT2 equal along it, a CRC snapshot proving nothing else changed, and FSInfo
+against what was planted at the mount. Each session plants FAT[1] clean and FSInfo valid, and the fixture file
+is written under a hint that puts its chain on a run of four free clusters, crossing from one FAT sector into
+the next when the card has such a run. `deleteFile()` refuses, before any write and with `E_BAD_CHAIN`, a chain
+with a link of 0, 1, the bad-cluster mark or past the last cluster at its first, a middle or its last cell, a
+cycle, and a file entry or an empty directory whose first cluster is one the volume cannot have. The cross-boundary
+overwrite and the mid-sector append, which must follow the existing chain and keep the bytes before the append,
+are in this suite.
+
+**SD_RT_defrag_tests.spin2.** The defragmentation API judged against the card read raw: `fileFragments()`,
+`isFileContiguous()`, `compactFile()` (its result, its failures part-way, its refusals, and its effect on the
+bytes, both chains and FATs, the entry, the free count and a neighbouring file), `createFileContiguous()` (its
+run, the clusters a size takes, its refusals, the reservation released at close, sync and unmount) and the
+placement of sequential creates. A fragmented fixture is four clusters, written as two, a spacer of two and
+two more, so it fragments at every cluster size. Not tested, and said so in the suite: `compactFile()`
+returning `E_VERIFY_FAILED` (it needs a write that reports success and reads back different) and a failure of
+the old chain's free alone.
+
+**SD_RT_guard_limb_tests.spin2.** The failing limb of each safety guard in the driver's write and chain-free
+paths, provoked through the guard's own real code path, each paired with a control that runs the identical
+operation with the injection disarmed. A guard is not verified until its negative case is measured. The forced
+sectors are the ones just below the volume's boot sector (which hold nothing) and one in the reserved area
+before FAT1; each refused write is proved to have written nothing by reading the forced sector, and the sector
+its FAT2 mirror write would have reached, raw before and after. The guards are the metadata-region floor of
+`storeSector()` (reached through the raw write calls and, at the filesystem tier, through a chain-walked sector
+computed by `freeClusterChain()`, where every caller must propagate the refusal and not turn it into
+`E_IO_ERROR`), its twin in the handle write path (`do_write_h()`'s data-region floor), and `freeClusterChain()`'s
+floor below `ROOT_CLUSTER` and its loop cap at the volume's cluster count.
+
+**SD_RT_test_hooks_tests.spin2.** Each test hook the other suites use as a fixture does what its documentation
+says, read back raw or judged against the suite's own counter. Its groups prove the oracle's own known answers
+first; the debug geometry getters against the boot record; `setTestInvalidateCaches()` (no transfer, each cache
+tier read once after the drop, an open handle's buffer untouched); `setTestFailSector()` one-shot and sticky,
+read, write and both, and the two disarms; `setTestFailWriteAfter()` and `setTestFailReadAfter()` with their
+call counts; `setTestMaxClusters()` and `setTestMaxDirEntries()`; `debugFreeLostCluster()` and `debugEraseBlock()`;
+the CMD13-capture and forced-receive-expiry hooks; what `clearTestErrors()` leaves armed (each hook is shown to
+act armed alone, then all are armed, cleared and a plain read and write must succeed); and the clock
+getters and the date arithmetic. A counter is trusted only where a known answer on both sides holds it to
+account: no card read with a sector cached, exactly one once the cache is dropped, and an armed one-shot
+read failure at that sector firing exactly then. The tests that count against the cache policy say so in
+their titles; the policy is the driver's, not a hook's contract.
+
+**SD_RT_crc_validation_tests.spin2.** The CRC error-injection hooks and the driver's retry and failure behaviour
+(the counters' own group is §4.16). It forces N read CRC mismatches (`setTestForceReadError()`), fails one named
+LBA on a single- or multi-block read, forces each verdict arm of the command-CRC probe and its control frames,
+forges the R1 of an ordinary or init command (CMD59, CMD17, CMD24, CMD58, CMD8), and checks the command CRC-7
+routine and the general-length CRC-16 against known answers, including the constant CRC bytes CMD12 and CMD13
+are sent with. What a card is known to do (whether it checks command CRC-7, whether its data CRC is real or a
+dummy, whether CMD23 works in SPI mode) comes from the card table, keyed by CID; a test whose expectation is the
+table's is NOT RUN on a card the table does not find. The data-CRC class is measured on every card from the raw
+read of sector 0 straight after the init, and the measurement is checked against the table where the table
+has the answer. Every real CMD59 the suite scores is held to the setter's contract.
+
+**SD_RT_recovery_tests.spin2.** What a call of one group finds after a fault met by a call of another, judged
+by raw reads through the oracle: a file read that failed with an exhausted CRC retry can be sought back and
+read again; a close whose flush is refused keeps the file open (a delete is refused), leaves its entry and FAT
+cells as they were, and the retried close lands every byte and releases the handle; a file read that failed
+then an unmount and mount, after which the file reads on; and disk full, a delete and a create, where the new
+file takes the cluster the delete freed, every cluster of the limit being free again at the clean-up in both FATs
+and in FSInfo.
+
+**SD_RT_fsck_tests.spin2.** The FAT32 audit and fsck engine (`isp_fsck_utility`). The suite formats a volume of
+a chosen size (512 MB, on a card of at least about 578 MB), runs the read-only audit and fsck over it as it is,
+and over copies whose boot sectors, FATs and directories are changed raw and put back, and verifies what each run
+reports and writes. A few cases build the volume with the driver (files and directories written, renamed and
+deleted) before the audit reads it, and mount a volume fsck repaired. The card is formatted again, whole, at the
+end, so the planted clusters of the volume the groups ran on stay in the data area: it erases the card, and
+runs only with `--include-format`.
+
+**SD_RT_fsck_guards_tests.spin2.** The guards of the same engine, one fault planted at a time over a 512 MB volume
+the suite formats (on a card of at least 1,183,744 sectors), every changed sector put back. Each case names the line
+the engine must print, the verdict it must end with, the counts it must report and what a raw read of the card must
+find afterwards: repair writes the card rejects (the driver's test hook for one sector, so the suite builds with the
+test hooks), FAT1 against FAT2, the FSInfo and backup boot sector guards, the limits and stops of the directory walk,
+long names, and the boot records the engine refuses. The card is formatted again, whole, at the end, so it erases
+the card.
+
+**SD_RT_fsck_windows_tests.spin2.** The windowed directory walk of the same engine, which a volume of more than
+2,097,152 clusters takes. The suite writes, raw and over the card's start, a volume of 2,097,252 clusters of one
+sector each (a boot sector and its backup, an FSInfo, both FATs of 16,385 sectors and a root holding one file whose
+chain of four clusters crosses the boundary between the two bitmap windows, with an unreached chain in each window).
+fsck must say it uses two windows, walk the tree in both, free the two lost chains only after every window has
+been walked, leave the file's chain alone and count four repairs. It needs a card of at least 2,138,247 sectors and
+erases it: the planted volume is not put back, and the card is formatted again, whole, at the end.
+
+**SD_RT_identify_tests.spin2.** What the card-identify program (`src/UTILS/SD_card_identify`) stands on, since the
+program prints with `debug()` and its decoding is private to it, so its output is not read: the register CRC-7
+routine of `isp_card_ids` against the check bytes of known commands, and the register accept rule on registers the
+suite builds; the vendor table; the boot-record readers behind the LAYOUT line, on sectors built by the suite; the
+program's line forms through the formatter it uses (`isp_mem_strings`), with known values; the register reads the
+program makes, on the card in the socket, against the driver's own reads, each register's CRC-7 verdict and the
+capacity the CSD claims; and that the program's sequence of driver calls makes no single-sector write (the driver
+counts those; a multi-block write is not counted) and leaves sector 0 and partition 1's start sector as they were.
+It writes nothing to the card, so it may run on any card.
+
+**SD_RT_fifo_tests.spin2.** The string FIFO `isp_string_fifo` and one conversion of `isp_mem_strings`. One cog
+drives both ends, so the suite holds the sequential contract: the empty and full states, `init()`, the order and
+content of what comes out, the wrap of the head and tail indices, the bounded wait of `putWithin()` on a full
+FIFO, the cut at SLOT_SIZE - 1 characters for `put()` and `putFmt0()` to `putFmt3()`, and the arguments those pass
+on, a `%s` string pointer among them. The documented sizes (16 slots, 15 usable, 127 characters) are held as
+literals, so a changed constant fails a check. The `%x` conversion is asserted in a group of its own; what the
+formatter prints for each other conversion is its own and is not asserted. The claims that need a second cog (a
+`put()` that waits for a consumer, a `putWithin()` that waits and then succeeds, the head published only after
+the copy) are not asserted here.
+
+---
+
 ## 5. API Coverage Matrix
 
 This matrix maps every public driver API method to the test file(s) that exercise it.
@@ -1133,7 +1294,7 @@ This matrix maps every public driver API method to the test file(s) that exercis
 | `eofHandle()` | | | **Y** | | | | EOF detection |
 | `fileSizeHandle()` | | **Y** | **Y** | | | | Size via handle |
 | `syncHandle()` | | | **Y** | | | | Flush without close |
-| `syncAllHandles()` | | | | | **Y** | | Bulk flush all write handles |
+| `syncAllHandles()` | | | | | | | Bulk flush all write handles; judged raw by the file-write suite (`SD_RT_file_write_tests`, §4.19), which is not a column of this table |
 
 ### 5.4 Directory Operations
 
@@ -1166,7 +1327,7 @@ This matrix maps every public driver API method to the test file(s) that exercis
 | `readCSDRaw()` | | **Y** | | CSD register access |
 | `readSCRRaw()` | **Y** | | | SCR into struct |
 | `readSDStatusRaw()` | **Y** | | | ACMD13 64-byte status |
-| `readVBRRaw()` | | | **Y** | Volume Boot Record read |
+| `readVBRRaw()` | | | | Volume Boot Record read; held by the mount suite's RAW-mode group (§4.1), which is not a column of this table |
 
 ### 5.7 Raw Sector Operations [SD_INCLUDE_RAW]
 
@@ -1197,7 +1358,7 @@ This matrix maps every public driver API method to the test file(s) that exercis
 
 | API Method | vol | Notes |
 |------------|:---:|-------|
-| `setDate()` | **Y** | Timestamp on files and directories |
+| `setDate()` | | Timestamp on files and directories; held by the timestamp suite (§4.18) and the clock-start suite, which are not columns of this table |
 | `sync()` | **Y** | Legacy flush API |
 | `syncDirCache()` | **Y** | Used implicitly in file_ops, dir tests |
 

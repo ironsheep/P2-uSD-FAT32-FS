@@ -1,0 +1,553 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_identify_tests.spin2
+''   Purpose.... Regression tests for what the card-identify program (src/UTILS/SD_card_identify)
+''               decodes and prints: the shared objects its decode is built from, the forms of its
+''               lines, the register reads it makes, and that its sequence of calls makes no
+''               single-sector write and leaves two sectors as they were
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 01 DEC 2026
+''
+'' =================================================================================================
+''
+''  The identify program prints its lines with debug(), and its decoding is private to it, so this
+''  suite cannot run the program and read its output. It tests what the program stands on:
+''    - the register CRC-7 routine (isp_card_ids), against the check bytes of commands the
+''      SD specification fixes, and the register accept rule, on registers built here
+''    - the vendor table (isp_card_ids vendorGuess())
+''    - the boot-record readers the LAYOUT line is built from (isp_boot_records), on sectors built here
+''    - the line forms: the program's format strings through the formatter it uses
+''      (isp_mem_strings), with known values, so a conversion that groups digits, drops a zero pad
+''      or changes the case of a hex digit is seen
+''    - the register reads the program makes, on the card in the socket, against the driver's own
+''      reads and against the register CRC-7 and the capacity the CSD claims
+''    - that the program's sequence of driver calls issues no single-sector write: the driver
+''      counts every single-sector write it makes (a multi-block write is not counted), and sector 0
+''      and partition 1's start sector (sector 1 when that starts at sector 0 or outside the card) read the same
+''      before and after
+''
+''  NOT TESTED: the program's own output. The text of its L1 to L4 lines, CRC-SCAN, the init lines,
+''  the catalog keys, the name sanitizer and the "instrument ok" verdict are not asserted here
+''  against any card's known values: the program prints them with debug(), and this suite reads
+''  none of it.
+''
+''  READ-ONLY: this suite writes nothing to the card. It may be run on any card, the never-format
+''  ones included.
+''
+''  BUILD: this suite has no RT_USER_BUILD or RT_FLAGS_FROM_BUILD arm. A clock symbol
+''  (-D SD_TEST_CLK_<MHz>) changes the system clock and SD_PINS_EXTERNAL the pins; neither changes
+''  a test or a declared count.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+    ' Per-cog debug-INTERRUPT enable, one bit per cog: the observer (cog 0) and the suite (cog 1)
+    ' print; the driver's worker (cog 2) is never in the mask.
+    DEBUG_COGS      = %0000_0011
+
+    DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+    ' The debugger's receive pin, off P63 (the bus monitor's SCK lane)
+    DEBUG_PIN_RX    = 54
+
+    ' SD card pin assignments
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+    ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = mon.SD_CS                         ' the Edge socket's pins belong to the bus monitor
+    SD_MOSI = mon.SD_MOSI
+    SD_MISO = mon.SD_MISO
+    SD_SCK  = mon.SD_SCK
+#endif
+
+    SECTOR_BYTES     = 512
+    CID_BYTES        = 16
+    SCR_BYTES        = 8
+    CSD_BYTES        = 16
+    SD_STATUS_BYTES  = 64
+    LINE_BYTES       = 256
+
+    ' The check bytes of commands with a known argument, as the host sends them (CRC-7 << 1, then
+    ' the end bit): CMD0 $95, CMD8 with $1AA $87, CMD17 of sector 0 $55, CMD55 $65 and ACMD41 with
+    ' the HCS bit $77. The SD Physical Layer Specification fixes the bytes of CMD0 and of CMD17
+    ' (in its own examples); the other three are the values every SPI host sends, published
+    ' widely, and follow from the CRC-7 definition. The CRC-7 is that byte >> 1.
+    CRC7_CMD0        = $4A
+    CRC7_CMD8        = $43
+    CRC7_CMD17       = $2A
+    CRC7_CMD55       = $32
+    CRC7_ACMD41      = $3B
+    COMMAND_BYTES    = 5                        ' a command: the command byte, then the 4 argument bytes
+
+    ' An MBR and a boot sector built here
+    MBR_SIG_AT       = $1FE
+    MBR_ENTRY_AT     = $1BE
+    MBR_TYPE_AT      = MBR_ENTRY_AT + 4
+    MBR_START_AT     = MBR_ENTRY_AT + 8
+    MBR_SIZE_AT      = MBR_ENTRY_AT + 12
+    BUILT_START      = $2000
+    BUILT_SIZE       = $1000
+    PART_TYPE_FAT32_LBA = $0C
+    PART_TYPE_EXFAT  = $07
+    VBR_FSTYPE_AT    = 82
+
+    ' The register a test builds: its first 15 bytes, then its CRC-7 and end bit
+    REG_BYTES        = 16
+
+    ' The CSD's structure field and the C_SIZE of a version 2.0 CSD that the driver reads as no size
+    CSD_V2_NO_SIZE   = $3F_FFFF
+
+    ' The sectors the no-write test keeps (sector 0, then partition 1's start or sector 1)
+    KEPT_SECTORS     = 2
+
+    SUITE_STACK_LONGS = 1024
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+
+    utils : "isp_rt_utilities"
+    sd    : "micro_sd_fat32_fs"
+    ids   : "isp_card_ids"                      ' the register CRC-7 and vendor table the identify program uses
+    boot  : "isp_boot_records"                  ' the boot-record readers its LAYOUT line is built from
+    fmt   : "isp_mem_strings"                   ' the formatter its machine lines go through
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+VAR
+
+    BYTE    sector[SECTOR_BYTES]
+    BYTE    regBuf[REG_BYTES]
+    BYTE    cidBuf[CID_BYTES]
+    BYTE    scrBuf[SCR_BYTES]
+    BYTE    csdBuf[CSD_BYTES]
+    BYTE    sdStatusBuf[SD_STATUS_BYTES]
+    BYTE    line[LINE_BYTES]
+    BYTE    kept[KEPT_SECTORS * SECTOR_BYTES]
+    LONG    keptLba[KEPT_SECTORS]
+
+DAT
+
+' The commands whose check bytes the specification fixes: the command byte, then the argument
+cmd0Frame       BYTE    $40, $00, $00, $00, $00
+cmd8Frame       BYTE    $48, $00, $00, $01, $AA
+cmd17Frame      BYTE    $51, $00, $00, $00, $00
+cmd55Frame      BYTE    $77, $00, $00, $00, $00
+acmd41Frame     BYTE    $69, $40, $00, $00, $00
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(): every test the suite opens and the
+  ' sub-checks of each. No test is card-dependent. The numbers are a count of the source path by
+  ' path; a test or check added or removed changes the run's count and fails it until the number
+  ' here is counted again.
+  '
+  ' The 8 tests, each of which scores by sub-checks: 1 the CRC-7 against the specification's check
+  ' bytes 7; 2 the register accept rule 4; 3 the vendor table 6; 4 the boot-record readers on built
+  ' sectors 11; 5 the line forms 9; 6 the register reads on the card 8; 7 the program's call sequence
+  ' makes no single-sector write 5; 8 the closing test 2.
+  ' Together 52.
+  EXPECT_TESTS         = 8
+  EXPECT_FIXED_CHECKS  = 52
+
+  ' What the suite declares to utils.declareScores(): no test scores one evaluate*() call or a bare
+  ' recordPass() or recordFail(); all eight score by sub-checks.
+  SCORES_ASSERTS       = 0
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+                ALIGNL
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather than
+'' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
+'' hardware, so the observer cannot be the thing that fails.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, 0)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed init, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog
+' just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop()
+' halts the worker and returns the status of its own final unmount; the cog is read again just
+' before stop(), and no expectation comes from stop()'s own status.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - The driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - The worker's cog was running just before stop()
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | idx
+' The tests without a card first (they need no driver), then the two that read it.
+'
+' @local idx - Byte index
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD_RT_identify_tests - card-identify decode")
+    debug("==============================================")
+    debug(" ")
+
+    utils.startTestGroup(@"What The Identify Program Stands On, Known Answers")
+
+    utils.startTest(@"The register CRC-7 gives the check bytes the specification fixes for CMD0, CMD8, CMD17, CMD55 and ACMD41, its self-check passes, and no bytes give 0")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValueHex(ids.crc7(@cmd0Frame, COMMAND_BYTES), @"CRC-7 of CMD0 (check byte $95)", CRC7_CMD0)
+    utils.evaluateSubValueHex(ids.crc7(@cmd8Frame, COMMAND_BYTES), @"CRC-7 of CMD8 with $1AA (check byte $87)", CRC7_CMD8)
+    utils.evaluateSubValueHex(ids.crc7(@cmd17Frame, COMMAND_BYTES), @"CRC-7 of CMD17 of sector 0 (check byte $55)", CRC7_CMD17)
+    utils.evaluateSubValueHex(ids.crc7(@cmd55Frame, COMMAND_BYTES), @"CRC-7 of CMD55 (check byte $65)", CRC7_CMD55)
+    utils.evaluateSubValueHex(ids.crc7(@acmd41Frame, COMMAND_BYTES), @"CRC-7 of ACMD41 with HCS (check byte $77)", CRC7_ACMD41)
+    utils.evaluateSubBool(ids.crc7Works(), @"crc7Works() reproduces its known answers", true)
+    utils.evaluateSubValue(ids.crc7(@cmd0Frame, 0), @"CRC-7 over no bytes", 0)
+    utils.showSubTestResults()
+
+    utils.startTest(@"registerCrcOk() accepts a register whose byte 15 holds its CRC-7 and an end bit of 1, and refuses a cleared end bit, a changed CRC-7 and a changed data byte")
+    utils.setCheckCountPerTest(4)
+    repeat idx from 0 to REG_BYTES - 2
+        regBuf[idx] := idx * 17 + 3
+    regBuf[REG_BYTES - 1] := (ids.crc7(@regBuf, REG_BYTES - 1) << 1) | 1
+    utils.evaluateSubBool(ids.registerCrcOk(@regBuf), @"a register with its CRC-7 and end bit", true)
+    regBuf[REG_BYTES - 1] ^= 1
+    utils.evaluateSubBool(ids.registerCrcOk(@regBuf), @"the same with the end bit cleared", false)
+    regBuf[REG_BYTES - 1] ^= 3
+    utils.evaluateSubBool(ids.registerCrcOk(@regBuf), @"the same with the end bit set and the CRC-7 changed", false)
+    regBuf[REG_BYTES - 1] ^= 2
+    regBuf[4] ^= $10
+    utils.evaluateSubBool(ids.registerCrcOk(@regBuf), @"the CRC-7 and end bit as they were, with a data byte changed", false)
+    utils.showSubTestResults()
+
+    utils.startTest(@"vendorGuess() names SanDisk ($03), Samsung ($1B), the budget OEM ($00) and Gigastone ($74), and Unknown for an ID not in its table ($7E) and for the table's end marker ($FF)")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($03), @"SanDisk"), @"manufacturer ID $03", true)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($1B), @"Samsung"), @"manufacturer ID $1B", true)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($00), @"Budget OEM/Gigastone"), @"manufacturer ID $00", true)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($74), @"Gigastone/Transcend"), @"manufacturer ID $74", true)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($7E), @"Unknown"), @"manufacturer ID $7E, not in the table", true)
+    utils.evaluateSubBool(strcomp(ids.vendorGuess($FF), @"Unknown"), @"manufacturer ID $FF, the table's end marker", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The boot-record readers the LAYOUT line is built from read a built MBR (type, start, size, signature, no boot jump) and a built FAT32 boot sector (boot jump, file system name), and see a missing signature")
+    utils.setCheckCountPerTest(11)
+    buildMbr()
+    utils.evaluateSubBool(boot.signatureOk(@sector), @"the built MBR ends $55 $AA", true)
+    utils.evaluateSubBool(boot.hasBootJump(@sector), @"the built MBR has no boot jump", false)
+    utils.evaluateSubValueHex(boot.partitionType(@sector, 0), @"partition 1's type", PART_TYPE_FAT32_LBA)
+    utils.evaluateSubValueHex(boot.partitionStart(@sector, 0), @"partition 1's start", BUILT_START)
+    utils.evaluateSubValueHex(boot.partitionSize(@sector, 0), @"partition 1's size", BUILT_SIZE)
+    utils.evaluateSubBool(boot.isFat32Type(PART_TYPE_FAT32_LBA), @"type $0C names FAT32", true)
+    utils.evaluateSubBool(boot.isFat32Type(PART_TYPE_EXFAT), @"type $07 does not", false)
+    buildVbr()
+    utils.evaluateSubBool(boot.hasBootJump(@sector), @"the built boot sector starts EB 58 90", true)
+    utils.evaluateSubBool(boot.bytesAt(@sector, VBR_FSTYPE_AT, @"FAT32", 5), @"it names FAT32 at byte 82", true)
+    utils.evaluateSubBool(boot.bytesAt(@sector, 3, @"NTFS", 4), @"it does not name NTFS at byte 3", false)
+    sector[MBR_SIG_AT] := 0
+    utils.evaluateSubBool(boot.signatureOk(@sector), @"a sector with $55 cleared has no signature", false)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The identify program's line forms come out as documented through its formatter: LAYOUT, ID-READ, IDENTIFY-RESULT (answered and not), STOP, REG-CRC7 and CARD-ID, and decimals are not grouped")
+    utils.setCheckCountPerTest(9)
+    fmt.sFormatStr4(@line, LINE_BYTES, @"LAYOUT: lba0=%s p1_type=$%.2x p1_start=$%.8x p1_start_ok=%d", @"mbr", PART_TYPE_FAT32_LBA, BUILT_START, 1)
+    utils.evaluateSubBool(strcomp(@line, @"LAYOUT: lba0=mbr p1_type=$0C p1_start=$00002000 p1_start_ok=1"), @"LAYOUT line", true)
+    fmt.sFormatStr7(@line, LINE_BYTES, @"ID-READ: cid=%d scr=%d csd=%d sdstatus=%d sector0=%d vbr=%s mid_match=%d", 0, 0, 0, 0, 0, @"skipped", 1)
+    utils.evaluateSubBool(strcomp(@line, @"ID-READ: cid=0 scr=0 csd=0 sdstatus=0 sector0=0 vbr=skipped mid_match=1"), @"ID-READ line", true)
+    fmt.sFormatStr2(@line, LINE_BYTES, @"IDENTIFY-RESULT: answers=%d init_status=%d", 1, 0)
+    utils.evaluateSubBool(strcomp(@line, @"IDENTIFY-RESULT: answers=1 init_status=0"), @"IDENTIFY-RESULT line, a card that answered", true)
+    fmt.sFormatStr2(@line, LINE_BYTES, @"IDENTIFY-RESULT: answers=%d init_status=%d", 0, -8)
+    utils.evaluateSubBool(strcomp(@line, @"IDENTIFY-RESULT: answers=0 init_status=-8"), @"IDENTIFY-RESULT line, a card that did not", true)
+    fmt.sFormatStr2(@line, LINE_BYTES, @"STOP: status=%d crc_on_after_stop=%d", 0, 0)
+    utils.evaluateSubBool(strcomp(@line, @"STOP: status=0 crc_on_after_stop=0"), @"STOP line", true)
+    fmt.sFormatStr2(@line, LINE_BYTES, @"REG-CRC7: cid=%d csd=%d", 1, -1)
+    utils.evaluateSubBool(strcomp(@line, @"REG-CRC7: cid=1 csd=-1"), @"REG-CRC7 line with the CSD unread", true)
+    idx := fmt.sFormatStr4(@line, LINE_BYTES, @"  CARD-ID: $%.2x_%s_%d.%d", $03, @"SE16G", 1, 0)
+    fmt.sFormatStr3(@BYTE[@line][idx], LINE_BYTES - idx, @"_%.8x_%d%.2d", $4E33_00C4, 2018, 7)
+    utils.evaluateSubBool(strcomp(@line, @"  CARD-ID: $03_SE16G_1.0_4E3300C4_201807"), @"CARD-ID key, whose date has a zero-padded month", true)
+    fmt.sFormatStr1(@line, LINE_BYTES, @"%d", 25000)
+    utils.evaluateSubBool(strcomp(@line, @"25000"), @"a decimal of five digits has no group mark", true)
+    fmt.sFormatStr1(@line, LINE_BYTES, @"%u", $EE6B_2800)
+    utils.evaluateSubBool(strcomp(@line, @"4000000000"), @"an unsigned decimal of 4,000,000,000 has no group mark", true)
+    utils.showSubTestResults()
+
+    utils.startTestGroup(@"The Identify Program's Reads, On The Card In The Socket")
+    registersTest()
+    callSequenceTest()
+
+PRI buildMbr()
+' A 512-byte MBR in sector[]: partition 1 of type $0C starting at BUILT_START, BUILT_SIZE sectors
+' long, and the boot signature. Everything else is zero.
+
+    bytefill(@sector, 0, SECTOR_BYTES)
+    sector[MBR_TYPE_AT] := PART_TYPE_FAT32_LBA
+    LONG[@sector + MBR_START_AT] := BUILT_START
+    LONG[@sector + MBR_SIZE_AT] := BUILT_SIZE
+    sector[MBR_SIG_AT] := $55
+    sector[MBR_SIG_AT + 1] := $AA
+
+PRI buildVbr()
+' A 512-byte FAT32 boot sector in sector[]: the jump EB 58 90, "FAT32   " at byte 82, and the boot
+' signature. Everything else is zero.
+
+    bytefill(@sector, 0, SECTOR_BYTES)
+    sector[0] := $EB
+    sector[1] := $58
+    sector[2] := $90
+    bytemove(@sector + VBR_FSTYPE_AT, @"FAT32   ", 8)
+    sector[MBR_SIG_AT] := $55
+    sector[MBR_SIG_AT + 1] := $AA
+
+PRI registersTest() | status, bRead, ownCid, ownCsd
+' The reads the identify program makes after its init: the CID, SCR, CSD and SD Status, each into
+' a zeroed buffer. Each read succeeds; the manufacturer ID the driver holds is the CID's first byte
+' (the program's mid_match); each register's CRC-7 verdict from the program's routine agrees with
+' one computed here; and the capacity the CSD claims, decoded here from the specification's
+' fields, is the driver's cardSizeSectors().
+'
+' @local status - initCardOnly()'s status
+' @local bRead - TRUE while every read has succeeded
+' @local ownCid - The CID's CRC-7 and end bit match, computed here
+' @local ownCsd - The CSD's CRC-7 and end bit match, computed here
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card for the identify reads")
+        return
+    bytefill(@cidBuf, 0, CID_BYTES)
+    bytefill(@scrBuf, 0, SCR_BYTES)
+    bytefill(@csdBuf, 0, CSD_BYTES)
+    bytefill(@sdStatusBuf, 0, SD_STATUS_BYTES)
+    utils.startTest(@"The CID, SCR, CSD and SD Status read; the driver holds the CID's manufacturer ID; each register's CRC-7 verdict and the capacity the CSD claims agree with what is computed here from the specification")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(sd.readCIDRaw(@cidBuf), @"readCIDRaw()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.readSCRRaw(@scrBuf), @"readSCRRaw()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.readCSDRaw(@csdBuf), @"readCSDRaw()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.readSDStatusRaw(@sdStatusBuf), @"readSDStatusRaw()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getManufacturerID(), @"the driver's manufacturer ID is the CID's byte 0 (mid_match)", cidBuf[0])
+    ownCid := ownRegisterCrcOk(@cidBuf)
+    ownCsd := ownRegisterCrcOk(@csdBuf)
+    utils.evaluateSubBool(ids.registerCrcOk(@cidBuf), @"the program's CRC-7 verdict on the CID is the one computed here", ownCid)
+    utils.evaluateSubBool(ids.registerCrcOk(@csdBuf), @"the program's CRC-7 verdict on the CSD is the one computed here", ownCsd)
+    utils.evaluateSubValue(ownCsdSectors(@csdBuf), @"the capacity the CSD claims, decoded here, is cardSizeSectors()", sd.cardSizeSectors())
+    utils.showSubTestResults()
+
+PRI callSequenceTest() | idx, bOk, writes, startLba, sectors
+' The identify program's calls, in its order, with the driver's write counter cleared first: the
+' init, the four register reads, a read of sector 0, a read of partition 1's start sector (sector
+' 1 when partition 1 starts at sector 0 or outside the card), and stop(). Every call succeeds, the driver
+' counted no single-sector write, and sectors 0 and 1 (or partition 1's start) read as they did
+' before the sequence.
+'
+' @local idx - Sector slot
+' @local bOk - TRUE while every call in the sequence has succeeded
+' @local writes - The driver's count of single-sector writes after the sequence's reads
+' @local startLba - Partition 1's start sector, or 1
+' @local sectors - The card's size in sectors
+
+    sectors := sd.cardSizeSectors()
+    ifnot utils.requireSetup(sd.readSectorRaw(0, @sector) == sd.SUCCESS, @"SETUP: read sector 0 before the identify sequence")
+        return
+    startLba := boot.partitionStart(@sector, 0)
+    if startLba == 0 OR startLba +>= sectors
+        startLba := 1
+    keptLba[0] := 0
+    keptLba[1] := startLba
+    repeat idx from 0 to KEPT_SECTORS - 1
+        ifnot utils.requireSetup(sd.readSectorRaw(keptLba[idx], @kept + idx * SECTOR_BYTES) == sd.SUCCESS, @"SETUP: read the sectors the identify sequence must leave as they are")
+            return
+
+    utils.startTest(@"The identify program's call sequence (init, four register reads, two sector reads, stop) succeeds, issues no single-sector write, and leaves sector 0 and partition 1's start sector as they were")
+    utils.setCheckCountPerTest(5)
+    sd.stop()
+    sd.clearTestErrors()
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    bOk := sd.readCIDRaw(@cidBuf) == sd.SUCCESS AND bOk
+    bOk := sd.readSCRRaw(@scrBuf) == sd.SUCCESS AND bOk
+    bOk := sd.readCSDRaw(@csdBuf) == sd.SUCCESS AND bOk
+    bOk := sd.readSDStatusRaw(@sdStatusBuf) == sd.SUCCESS AND bOk
+    bOk := sd.readSectorRaw(0, @sector) == sd.SUCCESS AND bOk
+    bOk := sd.readSectorRaw(startLba, @sector) == sd.SUCCESS AND bOk
+    writes := sd.getTestWriteCallCount()
+    utils.evaluateSubBool(bOk, @"init, the four register reads and both sector reads returned SUCCESS", true)
+    utils.evaluateSubValue(sd.stop(), @"stop() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(writes, @"single-sector writes the driver counted over the sequence", 0)
+    ifnot utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: initialize the card again to read the sectors back")
+        return
+    utils.evaluateSubBool(sectorUnchanged(0), @"sector 0 reads as before", true)
+    utils.evaluateSubBool(sectorUnchanged(1), @"partition 1's start sector reads as before", true)
+    utils.showSubTestResults()
+
+PRI sectorUnchanged(slot) : bSame
+' Whether the sector kept in this slot still reads as it did.
+'
+' @param slot - 0 for sector 0, 1 for the other kept sector
+' @returns bSame - TRUE when the read succeeded and every byte is the same
+
+    bSame := FALSE
+    bytefill(@sector, $5A, SECTOR_BYTES)
+    if sd.readSectorRaw(keptLba[slot], @sector) == sd.SUCCESS
+        bSame := utils.bytesEqual(@sector, @kept + slot * SECTOR_BYTES, SECTOR_BYTES)
+
+PRI ownRegisterCrcOk(pReg) : bOk | crc, idx, bitIdx, feedback
+' Whether a 16-byte register's byte 15 holds the CRC-7 of its first 15 bytes (polynomial
+' x^7 + x^3 + 1, most significant bit first) and an end bit of 1, computed here without the
+' identify program's routine.
+'
+' @param pReg - The register's 16 bytes
+' @returns bOk - TRUE when both hold
+' @local crc - The CRC-7 being accumulated
+' @local idx - Byte index
+' @local bitIdx - Bit index
+' @local feedback - The bit shifted out, combined with the data bit
+
+    crc := 0
+    repeat idx from 0 to REG_BYTES - 2
+        repeat bitIdx from 7 to 0
+            feedback := ((crc >> 6) & 1) ^ ((BYTE[pReg][idx] >> bitIdx) & 1)
+            crc := (crc << 1) & $7F
+            if feedback
+                crc ^= $09
+    bOk := (BYTE[pReg][REG_BYTES - 1] == ((crc << 1) | 1))
+
+PRI ownCsdSectors(pCsd) : sectors | cSize, cMult, readBlLen
+' The capacity in 512-byte sectors a CSD claims, from the specification's fields: version 2.0
+' (C_SIZE + 1) x 1024, version 1.0 (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN bytes. A
+' C_SIZE past the SDXC maximum, the claim of 2^32 sectors, is 0: the driver reads no size there.
+'
+' @param pCsd - The CSD's 16 bytes
+' @returns sectors - The sectors claimed, 0 when no size is claimed or it is not 32 bits
+' @local cSize - C_SIZE
+' @local cMult - C_SIZE_MULT
+' @local readBlLen - READ_BL_LEN
+
+    sectors := 0
+    if (BYTE[pCsd] >> 6) == 1
+        cSize := ((BYTE[pCsd + 7] & $3F) << 16) | (BYTE[pCsd + 8] << 8) | BYTE[pCsd + 9]
+        if cSize <> CSD_V2_NO_SIZE
+            sectors := (cSize + 1) << 10
+    elseif (BYTE[pCsd] >> 6) == 0
+        cSize := ((BYTE[pCsd + 6] & $03) << 10) | (BYTE[pCsd + 7] << 2) | (BYTE[pCsd + 8] >> 6)
+        cMult := ((BYTE[pCsd + 9] & $03) << 1) | (BYTE[pCsd + 10] >> 7)
+        readBlLen := BYTE[pCsd + 5] & $0F
+        if readBlLen >= 9 AND readBlLen <= 11
+            sectors := (cSize + 1) << (cMult + 2 + readBlLen - 9)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

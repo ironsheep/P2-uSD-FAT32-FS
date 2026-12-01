@@ -45,6 +45,17 @@
 '' test that stages this way scores the count as a check of its own, so a post that never reached
 '' the queue is a failed staging and not a pass.
 ''
+'' THE LIFECYCLE SECTION. stop() ends a session, and start() takes its new locks, inside one
+'' section that one cog at a time may be in. Two stoppers, and a stopper and a start(), therefore
+'' take turns, and tests 7 and 8 hold a stopper and show that a new start() takes its locks only
+'' after the stopper has finished. The section alone then covers a stopper held between its
+'' reads while a start() writes new locks, so returnPair()'s own re-check of the session, and the
+'' order start() writes its session and its numbers in, would pass unseen. Tests 24 and 25 run one
+'' stopper's tail outside the section (testFinishOutsideSection()) and show that it does not return
+'' the new session's pair: test 24 holds it until start() has written both, and test 25 until
+'' start() has written the session and not yet the numbers, where a stopper that reads the lock
+'' variables must find them still unset (start() writes the session first).
+''
 '' THE CARD. The suite saves FAT[1] of both FATs before its first write and writes it back after
 '' the last unmount, in raw mode: the driver marks the volume in use at the session's first write
 '' and the worker of the suite is stopped by COGSTOP with no unmount in several tests, so the
@@ -219,22 +230,23 @@ CON { suite declaration }
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: two on the lock pair of a start() and a stop() (1 and 2),
   ' nine on a stop() and the cogs around it (3 to 11), eleven on a worker stopped some other way
-  ' (12 to 22), the bounded waits (23), the FAT[1] write-back (24) and the closing test (25).
+  ' (12 to 22), the bounded waits (23), the two stoppers that return the pair outside the lifecycle
+  ' section (24 and 25), the FAT[1] write-back (26) and the closing test (27).
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, by test number
-  ' (test 24 is one assertion and has none):
+  ' (test 26 is one assertion and has none):
   '   1 (5), 2 (7), 3 (6), 4 (7), 5 (7), 6 (7), 7 (7), 8 (7), 9 (5), 10 (6), 11 (5),
   '   12 (13), 13 (6), 14 (7), 15 (4), 16 (12), 17 (5), 18 (5), 19 (4), 20 (11), 21 (5),
-  '   22 (4), 23 (12), 25 (2)
-  ' The checks of every test add up to 159. In a build with -D RT_USER_BUILD the tests that read
-  ' the worker queue block are NOT RUN, and the fixed checks are 159, less the 13 of the two
-  ' listed tests (7 and 10), less the 77 of the other tests it lists (4, 5, 8, 12 to 17, 19 and
-  ' 21: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5) = 69. Every other build lists test 10 alone,
-  ' and has 159 less its 6 = 153.
-  EXPECT_TESTS         = 25
+  '   22 (4), 23 (12), 24 (9), 25 (10), 27 (2)
+  ' The checks of every test add up to 178. In a build with -D RT_USER_BUILD the tests that read
+  ' the worker queue block are NOT RUN, and the fixed checks are 178, less the 13 of the two
+  ' listed tests (7 and 10), less the 96 of the other tests it lists (4, 5, 8, 12 to 17, 19, 21,
+  ' 24 and 25: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5 + 9 + 10) = 69. Every other build lists
+  ' test 10 alone, and has 178 less its 6 = 172.
+  EXPECT_TESTS         = 27
 #ifdef RT_USER_BUILD
   EXPECT_FIXED_CHECKS  = 69
 #else
-  EXPECT_FIXED_CHECKS  = 153
+  EXPECT_FIXED_CHECKS  = 172
 #endif
 
 DAT { suite declaration }
@@ -245,10 +257,10 @@ DAT { suite declaration }
 '       queue-lock number was not issued to the suite again)
 ' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN
 ' for the build (noQueue() opens each and marks it NOT RUN before it stages anything):
-'   4, 5, 7, 8, 12 to 17, 19, 21  The tests that read the queue block
+'   4, 5, 7, 8, 12 to 17, 19, 21, 24, 25  The tests that read the queue block
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 4 + utils.NEEDS_BUILD, 5 + utils.NEEDS_BUILD, 7 + utils.NEEDS_BUILD, 8 + utils.NEEDS_BUILD, 10 + utils.NEEDS_TIMING, 12 + utils.NEEDS_BUILD, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 21 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 4 + utils.NEEDS_BUILD, 5 + utils.NEEDS_BUILD, 7 + utils.NEEDS_BUILD, 8 + utils.NEEDS_BUILD, 10 + utils.NEEDS_TIMING, 12 + utils.NEEDS_BUILD, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 21 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 10 + utils.NEEDS_TIMING, 0
 #endif
@@ -454,6 +466,16 @@ PRI runTests() | status
     ifnot endTest()
         return
 
+    utils.startTestGroup(@"A stopper that returns the pair outside the lifecycle section")
+    ifnot noQueue(@"A stopper outside the lifecycle section, held inside its return while start() writes new locks, does not return the new session's pair")
+        stopperOutsideInNewStart()
+    ifnot endTest()
+        return
+    ifnot noQueue(@"A stopper outside the lifecycle section, held between its session read and its lock reads while start() writes new locks, does not return the new session's pair")
+        varsBeforeSessionOutside()
+    ifnot endTest()
+        return
+
     debug(" ")
     debug("* Session Tests Complete")
 
@@ -589,14 +611,19 @@ PRI stopPauseBeforeAnswer() | t0, status, ms, lq, la, count, sessBefore, sessAft
     utils.evaluateSubBool(sessAfter <> sessBefore, @"that mount() opened a new session", true)
     utils.showSubTestResults()
 
-PRI pairReturnedOnce() | lq, la
+PRI pairReturnedOnce() | lq, la, bS2Returned
 ' S1 is the served stopper and S2 the drained one. S2 is held after reading its locals until
 ' S1 has passed its re-check (testReturnHold on TF_RETURN_CHECKED); S1 pauses 50 ms there,
 ' holding lq (testReturnPauseAfterCheck). Both stoppers return the pair inside the lifecycle
 ' section, so they take turns: when S1 enters first, S2 enters after S1 has cleared the
-' variables and finds nothing to return; when S2 enters first, S1 waits at the section, S2's
-' hold runs out (the one hook wait allowed to), and S2 returns the pair. Fails if two returns
-' overlap: the log shows two RP_RET for a number.
+' variables and finds nothing to return, and its hold, whose flag S1 has set, does not wait;
+' when S2 enters first, S1 cannot pass its re-check while S2 holds the section, so S2's hold
+' runs out (the one hook wait that the section makes a staging artefact, bounded by the hook's
+' own limit), and S2 returns the pair. The order is read from the log (which cog logged the
+' RP_RET), and the expiries must be exactly the one S2-first order makes and none otherwise.
+' Fails if two returns overlap: the log shows two RP_RET for a number.
+'
+' @local bS2Returned - the pair was returned by S2, which entered the section first
 
     lq, la, _, _ := sd.debugPairState()
     startActors(3)                                      ' 0: the holder, 1: S1, 2: S2
@@ -605,6 +632,7 @@ PRI pairReturnedOnce() | lq, la
     sd.testReturnHold(act_cog[2], sd.testFlagAddr(sd.TF_RETURN_CHECKED))
     stopPairBehindHold()
     readLockLog()
+    bS2Returned := logFind(sd.LK_RP_RET, lq, act_cog[2], 0) >= 0
     utils.startTest(@"Two stoppers return the pair once: one RP_RET for each number")
     utils.setCheckCountPerTest(7)
     utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
@@ -612,7 +640,7 @@ PRI pairReturnedOnce() | lq, la
     utils.evaluateSubValue(act_result[2], @"S2's stop() (drained)", sd.SUCCESS)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, lq, ANY), @"RP_RET entries for the queue lock", 1)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, la, ANY), @"RP_RET entries for the alive lock", 1)
-    utils.evaluateSubBool(sd.debugHookExpiries() <= 1, @"hook waits that ran out: at most S2's hold", true)
+    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out: S2's hold when S2 entered the section first, none when S1 did", bS2Returned ? 1 : 0)
     utils.evaluateSubValue(freeLockCount(), @"free locks after both stops", lock_boot)
     utils.showSubTestResults()
     showLockLogUnless(logCount(sd.LK_RP_RET, lq, ANY) == 1 and logCount(sd.LK_RP_RET, la, ANY) == 1)
@@ -784,6 +812,128 @@ PRI varsBeforeSession() | startedCog, wkCog, chk, la, lqOld, laOld, bOrdered
     utils.evaluateSubBool(bOrdered, @"the old pair returned before start()'s first LOCKNEW", true)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, lqOld, ANY), @"RP_RET entries for the old queue lock", 1)
     utils.evaluateSubValue(logCount(sd.LK_RP_RET, laOld, ANY), @"RP_RET entries for the old alive lock", 1)
+    utils.evaluateSubBool(startedCog >= 0, @"start() launched and published a worker", true)
+    utils.evaluateSubValue(wkCog, @"the published worker", startedCog)
+    utils.evaluateSubValueHex(chk, @"LOCKCHK of the new alive lock (held by the worker)", sd.LOCK_HELD | startedCog)
+    utils.showSubTestResults()
+    showLockLogUnless(bOrdered)
+
+PRI stopperOutsideInNewStart() | startedCog, lqOld, laOld, la, wkCog, chk, bOrdered
+' The stopper's own re-check, with the lifecycle section out of the way. S2's tail runs OUTSIDE
+' the section (testFinishOutsideSection()), so it is not kept out by start()'s section and
+' returnPair()'s re-check of the session is the only guard. S2 is drained and held after
+' reading its locals (the old session and numbers) until start() has written new ones
+' (testReturnHold on TF_VARS_WRITTEN); S1 returns the old pair first, and start() pauses 200 ms
+' before it launches. A new start() gets the old numbers back from LOCKNEW, so when S2 resumes
+' the queue-lock and alive-lock variables read what it read: only the session tells the pair
+' is no longer its own. Fails if S2 returns the new session's pair: an old number is returned
+' twice, or the new session does not publish. With the section in place this interleaving is
+' unreachable, which is why the hook is needed to cover the re-check.
+'
+' @local startedCog - the cog start() returned
+' @local lqOld - the queue-lock number before the stops
+' @local laOld - the alive-lock number before the stops
+' @local la - the alive-lock number after the new start()
+' @local wkCog - the published worker's cog
+' @local chk - LOCKCHK of the new alive lock
+' @local bOrdered - the old pair came back before start()'s first LOCKNEW
+
+    lqOld, laOld, _, _ := sd.debugPairState()
+    startActors(3)
+    sd.testFlagsClear()
+    sd.testReturnHold(act_cog[2], sd.testFlagAddr(sd.TF_VARS_WRITTEN))
+    sd.testFinishOutsideSection(act_cog[2])
+    post(0, ACT_HOLD, SHORT_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    post(2, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[2], WAIT_QUEUE_MS)
+    waitDone(1, WAIT_CALL_MS)                           ' S1 has returned the pair; S2 is held
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    sd.testStartPauseBeforeSpawnMs(200)
+    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testStartPauseBeforeSpawnMs(0)
+    waitDone(2, WAIT_CALL_MS)
+    wkCog := workerCog()
+    _, la, _, _ := sd.debugPairState()
+    chk := (la >= 0) ? lockchk(la) : 0
+    readLockLog()
+    bOrdered := oldPairBeforeNew(lqOld, laOld)
+    utils.startTest(@"A stopper outside the lifecycle section, held inside its return while start() writes new locks, does not return the new session's pair")
+    utils.setCheckCountPerTest(9)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
+    utils.evaluateSubBool(bOrdered, @"the old pair returned before start()'s first LOCKNEW", true)
+    utils.evaluateSubValue(logCount(sd.LK_RP_RET, lqOld, ANY), @"RP_RET entries for the queue lock number (the old session's, issued again to the new one)", 1)
+    utils.evaluateSubValue(logCount(sd.LK_RP_RET, laOld, ANY), @"RP_RET entries for the alive lock number (the old session's, issued again to the new one)", 1)
+    utils.evaluateSubBool(logFind(sd.LK_RP_CHECK_FAIL, ANY, act_cog[2], 0) >= 0, @"S2's returnPair() reached its re-check, and it failed", true)
+    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out (S2's hold ended on its flag)", 0)
+    utils.evaluateSubBool(startedCog >= 0, @"start() launched and published a worker", true)
+    utils.evaluateSubValue(wkCog, @"the published worker", startedCog)
+    utils.evaluateSubValueHex(chk, @"LOCKCHK of the new alive lock (held by the worker)", sd.LOCK_HELD | startedCog)
+    utils.showSubTestResults()
+    showLockLogUnless(bOrdered)
+
+PRI varsBeforeSessionOutside() | startedCog, wkCog, chk, la, lqOld, laOld, bOrdered, bHeld
+' As stopperOutsideInNewStart(), with S2 held between its session read and its lock-number
+' reads (testReturnHoldSess on TF_SESSION_WRITTEN). S1 returns the old pair first, so the lock
+' variables read -1 until start() writes new numbers. start() sets TF_SESSION_WRITTEN right after
+' it writes the session and pauses 100 ms (testStartPauseAfterSessionMs()) before it writes the
+' numbers, so S2, which read the OLD session before its hold, resumes inside that pause and reads
+' the lock variables while start() has written the session and not the numbers. S2's tail runs
+' outside the section, so nothing but the order start() writes in decides what S2 reads: with the
+' session written first S2 reads -1 and -1, finds nothing allocated and returns at once, and it
+' logs no LOCKTRY, no re-check and no RP_RET. Fails if start() writes its numbers before the
+' session: they are already the new session's when S2 resumes, S2 reads them, takes the new
+' queue lock and logs a re-check (which fails on the session, but only the order let it start).
+' The test also requires S2 to be held when start() is called, so a hold that never engaged
+' cannot pass it.
+'
+' @local startedCog - the cog start() returned
+' @local wkCog - the published worker's cog
+' @local chk - LOCKCHK of the new alive lock
+' @local la - the alive-lock number after the new start()
+' @local lqOld - the queue-lock number before the stops
+' @local laOld - the alive-lock number before the stops
+' @local bOrdered - the old pair came back before start()'s first LOCKNEW
+' @local bHeld - S2's stop() had not returned when start() was called: its hold was engaged
+
+    lqOld, laOld, _, _ := sd.debugPairState()
+    startActors(3)
+    sd.testFlagsClear()
+    sd.testReturnHoldSess(act_cog[2], sd.testFlagAddr(sd.TF_SESSION_WRITTEN))
+    sd.testFinishOutsideSection(act_cog[2])
+    post(0, ACT_HOLD, SHORT_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    post(2, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[2], WAIT_QUEUE_MS)
+    waitDone(1, WAIT_CALL_MS)
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    bHeld := act_seq[2] == act_posted[2]
+    sd.testStartPauseAfterSessionMs(100)
+    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.testStartPauseAfterSessionMs(0)
+    waitDone(2, WAIT_CALL_MS)
+    wkCog := workerCog()
+    _, la, _, _ := sd.debugPairState()
+    chk := (la >= 0) ? lockchk(la) : 0
+    readLockLog()
+    bOrdered := oldPairBeforeNew(lqOld, laOld)
+    utils.startTest(@"A stopper outside the lifecycle section, held between its session read and its lock reads while start() writes new locks, does not return the new session's pair")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
+    utils.evaluateSubBool(bHeld, @"STAGING: S2's stop() was held in its return when start() was called", true)
+    utils.evaluateSubBool(bOrdered, @"the old pair returned before start()'s first LOCKNEW", true)
+    utils.evaluateSubValue(logCount(sd.LK_RP_RET, lqOld, ANY), @"RP_RET entries for the queue lock number (the old session's, issued again to the new one)", 1)
+    utils.evaluateSubValue(logCount(sd.LK_RP_RET, laOld, ANY), @"RP_RET entries for the alive lock number (the old session's, issued again to the new one)", 1)
+    utils.evaluateSubValue(logCount(sd.LK_RP_TRY_OK, ANY, act_cog[2]) + logCount(sd.LK_RP_TRY_FAIL, ANY, act_cog[2]) + logCount(sd.LK_RP_CHECK_PASS, ANY, act_cog[2]) + logCount(sd.LK_RP_CHECK_FAIL, ANY, act_cog[2]) + logCount(sd.LK_RP_RET, ANY, act_cog[2]), @"lock-log entries of S2's returnPair() (it read -1 for both numbers, start() not having written the new ones, and returned at once)", 0)
+    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out (S2's hold ended on its flag)", 0)
     utils.evaluateSubBool(startedCog >= 0, @"start() launched and published a worker", true)
     utils.evaluateSubValue(wkCog, @"the published worker", startedCog)
     utils.evaluateSubValueHex(chk, @"LOCKCHK of the new alive lock (held by the worker)", sd.LOCK_HELD | startedCog)
@@ -1732,6 +1882,7 @@ PRI hooksOff()
     sd.testReturnPauseAfterCheck(sd.NO_COG, 0)
     sd.testStartPauseBeforeSpawnMs(0)
     sd.testStartPauseAfterLaunchMs(0)
+    sd.testStartPauseAfterSessionMs(0)
     sd.testStartOrphan(0)
     sd.testSkipAliveTake(0)
     sd.testNoSelfExit(0)
@@ -1742,6 +1893,7 @@ PRI hooksOff()
     sd.testIdleHoldMs(0)
     sd.testAliveReadPause(sd.NO_COG, 0)
     sd.testStopReadGap(sd.NO_COG, 0)
+    sd.testFinishOutsideSection(sd.NO_COG)
     sd.testFlagsClear()
 
 ' ═══════════════════════════════════════════════════════════════════════════

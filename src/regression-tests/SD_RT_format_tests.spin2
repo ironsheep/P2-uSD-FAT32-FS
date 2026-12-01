@@ -28,7 +28,7 @@
 ''
 ''  BUILD: this suite has no RT_USER_BUILD or RT_FLAGS_FROM_BUILD arm. The one flag that changes
 ''  the tests is -D RT_WATCH: the write watch holds cog 6, so the test that parks every free cog
-''  (test 72) is NOT RUN and the declared fixed checks are 7 fewer. A clock symbol
+''  (test 73) is NOT RUN and the declared fixed checks are 7 fewer. A clock symbol
 ''  (-D SD_TEST_CLK_<MHz>) changes the system clock and SD_PINS_EXTERNAL the pins; neither
 ''  changes a test or a declared count.
 ''
@@ -41,14 +41,21 @@
 ''    - the order of the format's writes, but for three facts: sector 0 is zeroed first, the backup
 ''      boot sector is written before the boot sector, and a format whose boot sector write fails
 ''      leaves sector 0 zero
-''    - a format whose write of the MBR fails: the hooks name one LBA, and sector 0 is written
-''      before it as well, so the first write of sector 0 fails and the MBR's never comes
+''    - a format whose write of the MBR fails and whose sector 0 then cannot be cleared either
+''      ("the card's state is unknown"): the hook that fails the MBR's write is one-shot, so the
+''      clearing write succeeds; the failed MBR write itself is tested
 ''    - a read-back whose bytes differ from what was written: the hooks fail a read, and none
 ''      alters the bytes a read returns
-''    - the refusal for a card too small to hold a volume: the card's size is what the card
-''      reports, no hook changes it, and a card of fewer than 8,225 sectors is not in hand
-''    - the refusal of a volume of more than $0FFFFFE5 clusters (no card reaches that size)
-''    - a reader of the asynchronous output FIFO that stalls, which fails the format
+''    - a card whose capacity wraps, which the capacity check refuses on a read-back that differs:
+''      no hook makes a card alias its sectors or alters the bytes a read returns. The check's use
+''      of the documented sectors, its put-back, and its three failure paths through the hooks
+''      that reject a write or a read of one of its sectors (a write rejected once, a write
+''      rejected again at the put-back, a read rejected) are tested
+''    - a multi-block (CMD25) write that fails, a card that reports no size, and a card that
+''      does not answer: no hook forges them
+''    - the refusal lines' text for a card too small, a volume with no data area, too few or too
+''      many clusters: the layout rule that makes each refusal is tested through layoutForUnit(),
+''      and the text goes to the formatter's output only on a card of that size
 ''
 ''  IDENTITY GATE: before anything is written the card's CID is read raw and checked
 ''  (isp_rt_cards neverFormat()). The suite refuses a card the card table marks never-format, a
@@ -89,8 +96,7 @@ CON
     ' progress lines come through the utility's FIFO and the suite cog prints them).
     ' noCogTest() parks up to six PASM cogs (cogs 2 to 7) with a bare coginit and stops each
     ' before the card is read; cog 7 is free for it because the bus monitor is declared idle. In
-    ' a build with -D RT_WATCH cog 6 is the write watch's, so that test is NOT RUN.
-    DEBUG_COGS      = %0000_0011
+    ' a build with -D RT_WATCH cog 6 is the write watch's, so that test is NOT RUN.    DEBUG_COGS      = %0000_0011
 
     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
@@ -321,6 +327,40 @@ CON
     ' stop() status, then wholeCardChecks()
     WHOLE_CARD_VOLUME_CHECKS = 2 + WITH_LABEL_LAYOUT_CHECKS + LABEL_CHECKS
 
+    ' The capacity check the formatter makes before it writes (the formatter's format(), step 0):
+    ' it saves, writes a pattern to, reads back and puts back sector 3, the sector 3 above each
+    ' power of two from 2^13 that lies below the card's last sector, and the last sector.
+    ' probeCount() counts them the way the formatter documents.
+    PROBE_LOW_SECTOR         = 3
+    PROBE_FIRST_BIT          = 13
+    PROBE_LAST_BIT           = 31
+
+    ' The lines the format cog's output is searched for (noteFormatLine()), at most this many
+    LINE_NEEDLES             = 3
+
+    ' The sectors a refused or guarded format must leave as they were (keepFingerprint()): the MBR,
+    ' the boot sector, its FSInfo sector and the backup boot sector
+    FINGERPRINT_SECTORS      = 4
+
+    ' The capacity-check failure tests hook the check's second sector, the sector PROBE_LOW_SECTOR
+    ' above 2^PROBE_FIRST_BIT (a probe on every card the suite runs on: the card holds more than
+    ' that), and watch it, the check's first sector, the one above 2^(PROBE_FIRST_BIT + 1), and
+    ' sector 0 (keepWatch()). None is a sector another test of this suite arms a hook on: those
+    ' are the partition start and its seventh sector, and the sectors near them.
+    CAP_PROBE_HOOKED         = (1 << PROBE_FIRST_BIT) + PROBE_LOW_SECTOR
+    CAP_PROBE_NEXT           = (1 << (PROBE_FIRST_BIT + 1)) + PROBE_LOW_SECTOR
+    WATCH_SECTORS            = 4                         ' the sectors keepWatch() keeps: sector 0 and the three above
+    WATCH_FIRST_PROBE        = 1                         ' the first slot of a capacity-check sector
+    HASH_SEED                = $811C_9DC5                ' the 32-bit FNV-1a offset basis and prime, for sectorHash()
+    HASH_PRIME               = $0100_0193
+
+    ' The layout refusals layoutForUnit() reports (the formatter's REFUSE_ values)
+    FMT_REFUSE_NONE          = 0
+    FMT_REFUSE_CARD_TOO_SMALL = 1
+    FMT_REFUSE_VOLUME_NO_DATA = 2
+    FMT_REFUSE_TOO_FEW        = 3
+    FMT_REFUSE_TOO_MANY       = 4
+
 ' Enable full driver features for format testing.
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
 ' SD_INCLUDE_TEST_HOOKS is what the failing-format group arms: SD_INCLUDE_ALL does not imply it.
@@ -386,10 +426,18 @@ VAR
     LONG    bFirstWrite                         ' the run reached its first write: the card's volume is the suite's to put back
     LONG    bRestoreRan                         ' the closing whole-card format group has run
     LONG    cardSectorsRun                      ' the card's sector count, measured before the first write
+    LONG    bNoDataCrc                          ' the card's initialisation flagged it as sending a dummy data CRC, so the driver skips every register CRC compare
     LONG    bigBuf[BATCH_SECTORS * SECTOR_LONGS]    ' pre-flight poison and the whole-FAT read-back, 64 sectors at a time
     BYTE    bigBuf_guard[16]
     BYTE    cidBuf[CID_BYTES]                   ' the card's CID, read raw before anything is written
     BYTE    cidBuf_guard[16]
+    LONG    needlePtr[LINE_NEEDLES]             ' the line prefixes noteFormatLine() looks for
+    LONG    seenLines                           ' bit n set when a line began with needlePtr[n]
+    LONG    probesChecked                       ' capacity-check sectors putBackProblems() found outside the format's writes
+    LONG    fingerprintLba[FINGERPRINT_SECTORS] ' where each fingerprint sector was read from
+    BYTE    fingerprint[FINGERPRINT_SECTORS * SECTOR_BYTES]
+    LONG    watchLba[WATCH_SECTORS]             ' where each watched sector was read from
+    LONG    watchHash[WATCH_SECTORS]            ' the hash of each watched sector as it was
 
 DAT { text the label group compares against }
 
@@ -412,63 +460,79 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens on a card that passes the pre-flight gates (a card that may be written, of
-  ' the alignment boundary plus SMALL_VOLUME_SECTORS or more), a NOT RUN one included. The suite marks no test NOT RUN for the
-  ' card and no check count changes with the card. A build with -D RT_WATCH marks test 72 NOT RUN (the write watch holds cog 6,
-  ' which the cog-parking test needs), so only that build lists a card-dependent test, and its
-  ' EXPECT_FIXED_CHECKS is the sub-checks of every other test. The numbers are a count of the
+  ' the alignment boundary plus SMALL_VOLUME_SECTORS or more), a NOT RUN one included. Test 86 is the one test the card
+  ' decides: on a card whose initialisation flagged a dummy data CRC (CW_NO_DATA_CRC) the driver compares no register CRC, so
+  ' the forced CID CRC error has no effect and the test is NOT RUN for data-crc; on any other card it runs its 9 checks, which
+  ' go to utils.declareListedChecks() and not to EXPECT_FIXED_CHECKS. A build with -D RT_WATCH also marks test 73 NOT RUN (the
+  ' write watch holds cog 6, which the cog-parking test needs) and lists it. EXPECT_FIXED_CHECKS is the sub-checks of every
+  ' other test. The numbers are a count of the
   ' source path by path. A test added or removed, or a check added to or removed from one,
   ' changes the run's count and fails the run until the number here is counted again.
   '
-  ' The 82 tests: 1 the whole-card format; 2 to 8 the MBR; 9 to 22 the boot sector; 23 to 25 the
-  ' backup boot records; 26 to 29 FSInfo; 30 to 36 the FATs; 37 to 39 the root; 40 to 42 the
-  ' sectors outside the volume's structures; 43 to 47 the boot sector and FSInfo fields
-  ' (geometryTest() opens test 47 here and test 52 below); 48 to 53 the volume of a chosen size;
-  ' 54 to 62 the label group; 63 to 65 formatWithLabel(); 66 and 67 formatVolume() of the whole
-  ' card; 68 to 70 startFormatWithLabel(); 71 to 75 the formats that are refused or fail; 76 to 79
-  ' the asynchronous startFormat(); 80 the volume it made mounts; 81 the layout vectors (three official layouts, 5
-  ' checks each); 82 the closing test.
+  ' The 94 tests: 1 the whole-card format; 2 to 8 the MBR; 9 to 22 the boot sector; 23 to 25 the
+  ' backup boot records; 26 to 29 FSInfo; 30 to 36 the FATs; 37 to 39 the root; 40 to 43 the
+  ' sectors outside the volume's structures (43 the capacity check's put-back); 44 to 48 the boot
+  ' sector and FSInfo fields (geometryTest() opens test 48 here and test 53 below); 49 to 54 the
+  ' volume of a chosen size; 55 to 63 the label group; 64 to 66 formatWithLabel(); 67 and 68
+  ' formatVolume() of the whole card; 69 to 71 startFormatWithLabel(); 72 to 78 the formats that
+  ' are refused or fail (77 the MBR's write rejected, 78 a reader that takes no line); 79 to 83
+  ' the asynchronous startFormat() and its volume; 84 to 89 the guards (a mounted volume, other
+  ' pins, a CID that cannot be read) and the capacity check's failure paths (87 a write rejected
+  ' once, 88 a write rejected again at the put-back, 89 a read rejected); 90 the layout vectors
+  ' (three official layouts, 5 checks each); 91 to 93 the layout branches (cluster-size bands,
+  ' refusals, the alignment boundary); 94 the closing test.
   '
-  ' The fixed checks, by test (the others score with a single result and run none): 1 format 2; 4 CHS 3;
+  ' The fixed checks, by test (the others score with a single result and run none): 1 format 3; 4 CHS 3;
   ' 11 reserved sectors 6; 36 both FATs 2; 37 default label LABEL_CHECKS 10; 39 root cluster 2; 42
-  ' unwritten sectors 3; 43 boot sector start 2; 44 geometry hints 7; 45 FSInfo 4; 46 serial 5; 47
-  ' geometry 4; 48 refused volume 3; 49 boundary 8; 50 mount MOUNT_CHECKS 2; 51 small volume 9; 52
-  ' geometry 4; 53 mount 2; 54 format 2; 55 label LABEL_CHECKS 10; 56 mount and label MOUNT_LABEL_CHECKS 3;
-  ' 57 refused label 3; 58 format 2; 59 no label NO_LABEL_CHECKS 6; 60 format 2; 61 no label 6; 62
-  ' refused label 3; 63 format 2; 64 formatWithLabel() layout 5 + LABEL_CHECKS = 15; 65 mount 2; 66
-  ' and 67 WHOLE_CARD_VOLUME_CHECKS 17 each; 68 startFormatWithLabel() 10; 69 layout 15; 70
-  ' refused 5; 71 volume with no data area 3; 72 no cog free 7 (NOT RUN under
-  ' RT_WATCH); 73 write rejected 6; 74 read-back failing 6; 75 stopCog() 7; 76 startFormat() 5; 78
-  ' label LABEL_CHECKS 10; 79 serial 4; 80 mount 2; 81 layout vectors 15; 82 closing 2.
-  ' Together 265, and 258 with test 72 NOT RUN.
-  EXPECT_TESTS         = 82
+  ' unwritten sectors 3; 43 capacity check put back 2; 44 boot sector start 2; 45 geometry hints 7;
+  ' 46 FSInfo 4; 47 serial 5; 48 geometry 4; 49 refused volume 3; 50 boundary 8; 51 mount
+  ' MOUNT_CHECKS 2; 52 small volume 9; 53 geometry 4; 54 mount 2; 55 format 2; 56 label LABEL_CHECKS
+  ' 10; 57 mount and label MOUNT_LABEL_CHECKS 3; 58 refused label 3; 59 format 2; 60 no label
+  ' NO_LABEL_CHECKS 6; 61 format 2; 62 no label 6; 63 refused label 3; 64 format 2; 65
+  ' formatWithLabel() layout 5 + LABEL_CHECKS = 15; 66 mount 2; 67 and 68 WHOLE_CARD_VOLUME_CHECKS 17
+  ' each; 69 startFormatWithLabel() 10; 70 layout 15; 71 refused 5; 72 volume with no data area 3;
+  ' 73 no cog free 7 (NOT RUN under RT_WATCH); 74 write rejected 6; 75 read-back failing 6; 76
+  ' stopCog() 7; 77 MBR write rejected 11; 78 reader takes no line 5; 79 startFormat() 5; 81 label
+  ' LABEL_CHECKS 10; 82 serial 4; 83 mount 2; 84 mounted volume 8; 85 other pins 8; 86 CID read fails
+  ' 9; 87 capacity write rejected 11; 88 capacity put-back rejected 11; 89 capacity read rejected
+  ' 12; 90 layout vectors 15; 91 cluster-size bands 18; 92 refusals 10; 93 alignment boundary 28; 94
+  ' closing 2.
+  ' Together 399 with test 86's 9 checks in them: 390 without them (test 86 is listed), and 383 with test 73 NOT RUN too
+  ' (390 - 7).
+  EXPECT_TESTS         = 94
 #ifdef RT_WATCH
-  EXPECT_FIXED_CHECKS  = 258
+  EXPECT_FIXED_CHECKS  = 383
 #else
-  EXPECT_FIXED_CHECKS  = 265
+  EXPECT_FIXED_CHECKS  = 390
 #endif
 
-  ' What the suite declares to utils.declareScores() in go(): the other 36 of the 82 tests, each of
+  ' What the suite declares to utils.declareScores() in go(): the other 36 of the 94 tests, each of
   ' which scores one evaluate*() call (the suite makes no recordPass() or recordFail() call). Counted
-  ' from the source: 82 tests, less the 46 above that score by sub-checks (45 in a build with
-  ' RT_WATCH, where test 72 is listed: it scores no single result either way).
+  ' from the source: 94 tests, less the 58 that score by sub-checks, less test 86, listed, which
+  ' scores by sub-checks too (57 and 1; in a build with RT_WATCH test 73 is listed as well: 56, 2
+  ' and the same 36, since test 73 scores no single result either way).
   SCORES_ASSERTS       = 36
 
 DAT { suite declaration }
 
+' The tests whose run depends on the card in the socket or the build, by number, ascending,
+' zero-ended:
+'   86   A format whose own CID read fails every attempt (9 checks when it runs, declared through
+'        utils.declareListedChecks()): NOT RUN for data-crc on a card whose initialisation flagged a
+'        dummy data CRC, for which the driver skips the register CRC compare the forced error
+'        needs. The card's own code, so the card line judges it
 #ifdef RT_WATCH
-' The tests whose run depends on the build, by number. Test 72 parks every free cog with a bare
-' coginit, and the write watch holds cog 6, so it is NOT RUN for the cog the build holds
-' (utils.NEEDS_HELD_COG, through utils.skipTestForHeldCog() naming the watch's cog; the framework
-' names RT_WATCH as the symbol that holds it). The list exists only in the build that has the
-' watch, where the test never runs, so no run of it is declared (utils.declareListedChecks()); in
-' any other build it is a fixed test of 7 checks:
-'   72   startFormat() with every cog busy
+'   73   startFormat() with every cog busy. It parks every free cog with a bare coginit, and the
+'        write watch holds cog 6, so it is NOT RUN for the cog the build holds
+'        (utils.NEEDS_HELD_COG, through utils.skipTestForHeldCog() naming the watch's cog; the
+'        framework names RT_WATCH as the symbol that holds it). It is listed only in the build
+'        that has the watch, where the test never runs, so no run of it is declared; in any other
+'        build it is a fixed test of 7 checks
                 ALIGNL
-cardDependentTests LONG 72 + utils.NEEDS_HELD_COG, 0
+cardDependentTests LONG 73 + utils.NEEDS_HELD_COG, 86 + utils.NEEDS_DATA_CRC, 0
 #else
-' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG 86 + utils.NEEDS_DATA_CRC, 0
 #endif
 
 CON { suite cog }
@@ -559,6 +623,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
+    utils.declareListedChecks(86, 9, 9, 0, 0)           ' the CID read that fails every attempt: 9 sub-checks when the card lets it run
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -666,6 +731,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
         debug(zstr_(@fNeverFormat))
         return
     noteTheCard()
+    bNoDataCrc := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
 
     cardSectors := sd.cardSizeSectors()
     utils.noteValues2(@"  Card size: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
@@ -713,13 +779,16 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     ' ----------------------------------------
     utils.startTestGroup(@"Format Operation")
     utils.startTest(@"Format card with default label")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
 
     result := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubBool(result, @"format() returns true", true)
 
     ' Release format utility's worker cog before using sd driver for verification
     utils.evaluateSubValue(fmt.stop(), @"stop() returns SUCCESS", sd.SUCCESS)
+
+    ' The capacity check ran: it used the sectors the formatter documents for a card of this size
+    utils.evaluateSubValue(fmt.getCapacityProbes(), @"sectors the capacity check wrote, read back and put back", probeCount(cardSectors))
     utils.showSubTestResults()
 
     ' Re-initialize card for raw-access verification of what the format wrote
@@ -1040,10 +1109,18 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     runWholeCardRestoreGroup(cardSectors)
 
     ' ========================================
-    ' THE FORMATTER'S LAYOUT AGAINST THREE LAYOUTS THE SD ASSOCIATION'S FORMATTER MADE. It runs
-    ' last, so no test number before it moves: it is test 81, and the closing test 82.
+    ' THE FORMATTER'S GUARDS, on the volume the group above left: a format while a volume is mounted,
+    ' a format on other pins while the worker runs, and a format whose CID cannot be read
+    ' ========================================
+    runGuardsGroup()
+
+    ' ========================================
+    ' THE FORMATTER'S LAYOUT AGAINST THREE LAYOUTS THE SD ASSOCIATION'S FORMATTER MADE, and the
+    ' layout branches no card in hand reaches. They run after the tests that use the card and touch
+    ' none: the vectors are test 90, the branches 91 to 93, and the closing test 94.
     ' ========================================
     runLayoutVectorGroup()
+    runLayoutBranchGroup()
 
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
@@ -1247,7 +1324,81 @@ PRI poisonFormatSectors(cardSectors) : bPoisoned | idx, lba, runSectors, batch
     bPoisoned := sd.writeSectorRaw(GAP_UNWRITTEN_FIRST, @buf) == sd.SUCCESS AND bPoisoned
     bPoisoned := sd.writeSectorRaw(expBoundary - 1, @buf) == sd.SUCCESS AND bPoisoned
     bPoisoned := sd.writeSectorRaw(firstSectorPastRoot(), @buf) == sd.SUCCESS AND bPoisoned
+    bPoisoned := poisonProbeSectors(cardSectors) AND bPoisoned
     utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+
+PRI probeCount(cardSectors) : count | bit
+' How many sectors the formatter's capacity check uses on a card of this size, counted from its
+' documented rule: sector PROBE_LOW_SECTOR, the sector PROBE_LOW_SECTOR above each power of two
+' from 2^PROBE_FIRST_BIT that lies below the card's last sector, and the last sector.
+'
+' @param cardSectors - The card's sector count
+' @returns count - The sectors the check uses
+' @local bit - The power of two under test
+
+    count := 2
+    repeat bit from PROBE_FIRST_BIT to PROBE_LAST_BIT
+        if (1 << bit) + PROBE_LOW_SECTOR +< cardSectors - 1
+            count++
+        else
+            quit
+
+PRI writtenByFormat(lba, cardSectors) : bWritten
+' Whether the whole-card format writes this sector, or may: sector 0 and the sectors it zeroes
+' after it, the boot record and its backup (partition start to its eighth sector after), the run
+' from the first FAT through the root's cluster, and the card's last 33 sectors. Any other sector
+' it leaves alone.
+'
+' @param lba - The sector
+' @param cardSectors - The card's sector count
+' @returns bWritten - TRUE when the format writes it or may
+
+    bWritten := lba +< GAP_ZEROED_FIRST + GAP_ZEROED_SECTORS
+    if lba +>= expBoundary AND lba +<= expBoundary + BACKUP_BOOT_REL + BOOT_TAIL_REL
+        bWritten := TRUE
+    if lba +>= expBoundary + expReserved AND lba +< expBoundary + expReserved + NUM_FATS * expFatSectors + expSpc
+        bWritten := TRUE
+    if lba +>= cardSectors - TAIL_ZEROED_SECTORS
+        bWritten := TRUE
+
+PRI poisonProbeSectors(cardSectors) : bOk | bit, lba
+' Fill with POISON_BYTE every sector the capacity check uses that the format otherwise leaves
+' alone, so that a check that did not put a sector back is seen afterwards. Uses buf, which holds
+' the poison.
+'
+' @param cardSectors - The card's sector count
+' @returns bOk - TRUE when every write returned SUCCESS
+' @local bit - The power of two under test
+' @local lba - Its probe sector
+
+    bOk := TRUE
+    repeat bit from PROBE_FIRST_BIT to PROBE_LAST_BIT
+        lba := (1 << bit) + PROBE_LOW_SECTOR
+        if lba +>= cardSectors - 1
+            quit
+        ifnot writtenByFormat(lba, cardSectors)
+            bOk := sd.writeSectorRaw(lba, @buf) == sd.SUCCESS AND bOk
+
+PRI putBackProblems(cardSectors) : nBad | bit, lba
+' Of the capacity-check sectors the format otherwise leaves alone (poisonProbeSectors()), how many
+' no longer read as POISON_BYTE throughout: the check did not put them back. Sets probesChecked
+' to how many such sectors there are.
+'
+' @param cardSectors - The card's sector count
+' @returns nBad - Sectors that read differently or could not be read
+' @local bit - The power of two under test
+' @local lba - Its probe sector
+
+    nBad := 0
+    probesChecked := 0
+    repeat bit from PROBE_FIRST_BIT to PROBE_LAST_BIT
+        lba := (1 << bit) + PROBE_LOW_SECTOR
+        if lba +>= cardSectors - 1
+            quit
+        ifnot writtenByFormat(lba, cardSectors)
+            probesChecked++
+            if unwrittenSectorProblem(lba) <> -1
+                nBad++
 
 PRI runOutsideSectorsGroup(cardSectors)
 ' One test group over the whole-card format: the sectors it zeroes outside its structures read
@@ -1270,6 +1421,12 @@ PRI runOutsideSectorsGroup(cardSectors)
     utils.evaluateSubValue(unwrittenSectorProblem(GAP_UNWRITTEN_FIRST), @"sector 34: first byte that is not as left (-1 = none, -2 = the read failed)", -1)
     utils.evaluateSubValue(unwrittenSectorProblem(expBoundary - 1), @"the sector before the partition start: first byte that is not as left (-1 = none, -2 = the read failed)", -1)
     utils.evaluateSubValue(unwrittenSectorProblem(firstSectorPastRoot()), @"the first sector after the root's cluster: first byte that is not as left (-1 = none, -2 = the read failed)", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The capacity check put back every sector it used that the format never writes: each still holds what was left there")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(putBackProblems(cardSectors), @"capacity-check sectors outside the format's writes that do not read as left", 0)
+    utils.evaluateSubBool(probesChecked > 0, @"at least one capacity-check sector lies outside the format's writes, so the check above compared something", true)
     utils.showSubTestResults()
 
 PRI runLayoutVectorGroup()
@@ -1309,6 +1466,499 @@ PRI layoutVector(card, wantReserved, wantFat, wantData) | bFits, partStart, rese
     utils.evaluateSubValue(reserved, @"reserved sectors", wantReserved)
     utils.evaluateSubValue(fatSectors, @"sectors per FAT", wantFat)
     utils.evaluateSubValue(dataAt, @"first data sector", wantData)
+
+PRI runLayoutBranchGroup()
+' Three tests of the formatter's layout rules that no card in hand reaches, each through
+' fmt.layoutForUnit(), which runs the calculation format() runs with the card's size and
+' allocation unit handed in: the cluster-size table's bands, the refusals, and the choice of the
+' alignment boundary. Nothing is read from or written to the card.
+
+    utils.startTestGroup(@"Layout Branches Of The Formatter, By Its Own Calculation")
+
+    utils.startTest(@"The cluster size follows the table at each band edge: 8 sectors up to 8 GB, 16 up to 16 GB, 32 up to 32 GB, 64 above")
+    utils.setCheckCountPerTest(18)
+    bandCase(16_785_408, 8, 8192)                                   ' a volume of 16,777,216 sectors after the partition start
+    bandCase(16_785_409, 16, 8192)
+    bandCase(33_562_624, 16, 8192)
+    bandCase(33_562_625, 32, 8192)
+    bandCase(67_141_632, 32, 32768)                                 ' a card above 32 GB starts on 32,768: a volume of 67,108,864 sectors
+    bandCase(67_141_633, 64, 32768)
+    utils.showSubTestResults()
+
+    utils.startTest(@"A layout the formatter refuses is refused for the rule it names: too many clusters, a card ending in the reserved area, a volume with no data area, too few clusters; one cluster more is made")
+    utils.setCheckCountPerTest(10)
+    refusalCase($EE6B_2800, 1, FALSE, FMT_REFUSE_TOO_MANY)         ' 4,000,000,000 sectors at one sector per cluster
+    refusalCase(8224, 0, FALSE, FMT_REFUSE_CARD_TOO_SMALL)         ' the partition start 8,192 and the 32 least reserved sectors
+    refusalCase(8225, 0, FALSE, FMT_REFUSE_VOLUME_NO_DATA)
+    refusalCase(540_711, 0, FALSE, FMT_REFUSE_TOO_FEW)             ' 65,540 clusters of 8 sectors
+    refusalCase(540_712, 0, TRUE, FMT_REFUSE_NONE)                 ' 65,541
+    utils.showSubTestResults()
+
+    utils.startTest(@"The alignment boundary is the allocation unit when it is larger than the class boundary and a multiple of it, else the class boundary; a reserved count over 65,535 falls back to the class boundary, and a refused layout is not tried again")
+    utils.setCheckCountPerTest(28)
+    boundaryCase(125_000_000, 0, 32768)                             ' a card that reports no unit
+    boundaryCase(125_000_000, 65536, 65536)                         ' a unit that is a multiple of the class boundary
+    boundaryCase(125_000_000, 24576, 32768)                         ' not a multiple of it
+    boundaryCase(125_000_000, 16384, 32768)                         ' below it
+    boundaryCase(125_000_000, 32768, 32768)                         ' equal to it
+    boundaryCase(15_351_808, 24576, 24576)                          ' a card of up to 32 GB: 24,576 is three class boundaries of 8,192
+    boundaryCase(15_351_808, 0, 8192)
+    boundaryFallbackCase(125_000_000, 131072, 32768)                ' a 64 MB unit gives a reserved count over 65,535
+    refusedStaysRefusedCase(540_712, 131072)
+    utils.showSubTestResults()
+
+PRI bandCase(card, wantSpc, wantStart) | bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+' Three checks of the layout of a card the cluster-size table decides: it fits, and its cluster
+' size and partition start are the expected ones.
+'
+' @param card - The card's sectors
+' @param wantSpc - The sectors per cluster the table gives
+' @param wantStart - The partition start, the class boundary of the card
+' @local bFits - TRUE when the formatter laid the volume out
+' @local partStart - The partition start it computed
+' @local reserved - The reserved count it computed
+' @local fatSectors - The sectors per FAT it computed
+' @local dataAt - The first data sector it computed
+' @local boundary - The boundary it used
+' @local spc - The sectors per cluster it used
+' @local refusal - Its refusal code
+
+    debug("  band: card of ", udec_(card), " sectors, no allocation unit")
+    bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal := fmt.layoutForUnit(card, 0, 0)
+    utils.evaluateSubBool(bFits, @"the formatter lays the card out as FAT32", true)
+    utils.evaluateSubValue(spc, @"sectors per cluster", wantSpc)
+    utils.evaluateSubValue(partStart, @"partition start", wantStart)
+
+PRI refusalCase(card, spcIn, wantFits, wantRefusal) | bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+' Two checks of a layout the formatter may refuse: whether it fits, and the rule that refused it.
+'
+' @param card - The card's sectors
+' @param spcIn - The sectors per cluster handed in, 0 for the table's
+' @param wantFits - TRUE when the layout fits
+' @param wantRefusal - The refusal code expected, FMT_REFUSE_NONE when it fits
+' @local bFits - TRUE when the formatter laid the volume out
+' @local partStart - The partition start it computed
+' @local reserved - The reserved count it computed
+' @local fatSectors - The sectors per FAT it computed
+' @local dataAt - The first data sector it computed
+' @local boundary - The boundary it used
+' @local spc - The sectors per cluster it used
+' @local refusal - Its refusal code
+
+    debug("  refusal: card of ", udec_(card), " sectors, sectors per cluster handed in ", udec_(spcIn))
+    bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal := fmt.layoutForUnit(card, spcIn, 0)
+    utils.evaluateSubBool(bFits, @"whether the layout fits", wantFits)
+    utils.evaluateSubValue(refusal, @"the refusal code (0 = none, 1 card too small, 2 no data area, 3 too few clusters, 4 too many)", wantRefusal)
+
+PRI boundaryCase(card, unit, wantBoundary) | bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+' Three checks of the alignment boundary for a card and an allocation unit: the layout fits, the
+' boundary is the expected one, and the partition starts on it.
+'
+' @param card - The card's sectors
+' @param unit - The allocation unit in sectors, 0 for none
+' @param wantBoundary - The boundary expected
+' @local bFits - TRUE when the formatter laid the volume out
+' @local partStart - The partition start it computed
+' @local reserved - The reserved count it computed
+' @local fatSectors - The sectors per FAT it computed
+' @local dataAt - The first data sector it computed
+' @local boundary - The boundary it used
+' @local spc - The sectors per cluster it used
+' @local refusal - Its refusal code
+
+    debug("  boundary: card of ", udec_(card), " sectors, allocation unit ", udec_(unit), " sectors")
+    bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal := fmt.layoutForUnit(card, 0, unit)
+    utils.evaluateSubBool(bFits, @"the formatter lays the card out as FAT32", true)
+    utils.evaluateSubValue(boundary, @"alignment boundary", wantBoundary)
+    utils.evaluateSubValue(partStart, @"partition start is the boundary", wantBoundary)
+
+PRI boundaryFallbackCase(card, unit, wantBoundary) | bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+' Four checks of a unit whose own layout has a reserved count over 65,535: the formatter lays the
+' card out again on the class boundary, which fits, with a reserved count that fits 16 bits.
+'
+' @param card - The card's sectors
+' @param unit - The allocation unit in sectors
+' @param wantBoundary - The class boundary expected
+' @local bFits - TRUE when the formatter laid the volume out
+' @local partStart - The partition start it computed
+' @local reserved - The reserved count it computed
+' @local fatSectors - The sectors per FAT it computed
+' @local dataAt - The first data sector it computed
+' @local boundary - The boundary it used
+' @local spc - The sectors per cluster it used
+' @local refusal - Its refusal code
+
+    debug("  fallback: card of ", udec_(card), " sectors, allocation unit ", udec_(unit), " sectors")
+    bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal := fmt.layoutForUnit(card, 0, unit)
+    utils.evaluateSubBool(bFits, @"the formatter lays the card out as FAT32", true)
+    utils.evaluateSubValue(boundary, @"alignment boundary falls back to the class boundary", wantBoundary)
+    utils.evaluateSubValue(partStart, @"partition start is the class boundary", wantBoundary)
+    utils.evaluateSubBool(reserved +<= MAX_RESERVED_SECTORS, @"reserved count fits BPB_RsvdSecCnt", true)
+
+PRI refusedStaysRefusedCase(card, unit) | bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal
+' Three checks of a layout on a unit that is refused: it is not tried again on the class boundary,
+' where the card would fit.
+'
+' @param card - The card's sectors
+' @param unit - The allocation unit in sectors
+' @local bFits - TRUE when the formatter laid the volume out
+' @local partStart - The partition start it computed
+' @local reserved - The reserved count it computed
+' @local fatSectors - The sectors per FAT it computed
+' @local dataAt - The first data sector it computed
+' @local boundary - The boundary it used
+' @local spc - The sectors per cluster it used
+' @local refusal - Its refusal code
+
+    debug("  refused: card of ", udec_(card), " sectors, allocation unit ", udec_(unit), " sectors")
+    bFits, partStart, reserved, fatSectors, dataAt, boundary, spc, refusal := fmt.layoutForUnit(card, 0, unit)
+    utils.evaluateSubBool(bFits, @"the layout on the unit is refused", false)
+    utils.evaluateSubValue(boundary, @"alignment boundary stays the unit's", unit)
+    utils.evaluateSubValue(refusal, @"the refusal is too few clusters", FMT_REFUSE_TOO_FEW)
+
+PRI runGuardsGroup()
+' Six tests of what the formatter does where it must not format or must stop: a volume is
+' mounted, the driver's worker runs on other pins, the card's CID cannot be read, and the capacity
+' check meets a write rejected once, a write rejected again where it puts the sector back, and a
+' read rejected. Each runs the format cog and reads its lines from the output FIFO. They start from
+' the volume the closing format group left, in RAW mode. The first two judge "nothing written" by
+' four sectors read before and after (keepFingerprint()). The third formats the whole card again
+' and leaves a volume; the last three refuse before the format writes anything, and are judged by
+' the card's sector 0 and three of the capacity check's sectors (keepWatch()).
+
+    utils.startTestGroup(@"The Formatter's Guards, A Card Whose CID Cannot Be Read, And The Capacity Check's Failures")
+    mountedGuardTest()
+    pinsGuardTest()
+    cidReadFailsTest()
+    capacityWriteRejectedTest()
+    capacityPutBackRejectedTest()
+    capacityReadRejectedTest()
+
+PRI mountedGuardTest() | bStarted, started, bDone, bResult, status
+' startFormat() while the volume is mounted: the format cog's card initialisation is refused with
+' E_NOT_MOUNTED, it says so and says nothing was written, getResult() is FALSE, and the card's
+' first sectors are as they were. stopCog() stops the suite's mounted worker, whose closing
+' unmount rewrites the FSInfo sector only when the free count or the hint changed since the mount
+' read them; this session allocates nothing, so the fingerprint, which holds that sector, stands.
+'
+' @local bStarted - startFormat()'s return
+' @local started - getms() at the launch
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(keepFingerprint(), @"SETUP: the MBR, boot sector, FSInfo and backup boot sector are read before the guarded formats")
+        return
+    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: the volume the last format made is mounted")
+        return
+    utils.startTest(@"A format started while a volume is mounted is refused with E_NOT_MOUNTED, says nothing was written, and leaves the card's first sectors as they were")
+    utils.setCheckCountPerTest(8)
+    setNeedles(@"ERROR: Could not initialize SD card", @"  status -20: E_NOT_MOUNTED", @"Nothing was written to the card.")
+    bStarted := fmt.startFormat(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    bDone := FALSE
+    if bStarted
+        bDone := drainFormatLines(started)
+    bResult := fmt.getResult()
+    status := fmt.stopCog()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the line that the card could not be initialised was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the status line names E_NOT_MOUNTED (-20)", true)
+    utils.evaluateSubBool((seenLines & 4) <> 0, @"the line that nothing was written to the card was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubBool(fingerprintUnchanged(), @"the MBR, boot sector, FSInfo and backup boot sector read as before", true)
+    utils.showSubTestResults()
+
+PRI pinsGuardTest() | bStarted, started, bDone, bResult, status
+' startFormat() on other pins while the driver's worker runs on the suite's: the format cog's card
+' initialisation is refused with E_BAD_PIN_CONFIG, nothing is sent to the card, getResult() is
+' FALSE, and the card's first sectors are as they were. The chip-select pin differs by its lowest
+' bit; the refusal comes before any pin is touched.
+'
+' @local bStarted - startFormat()'s return
+' @local started - getms() at the launch
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(keepFingerprint(), @"SETUP: the MBR, boot sector, FSInfo and backup boot sector are read before the format on other pins")
+        return
+    utils.startTest(@"A format started on other pins while the worker runs on the suite's is refused with E_BAD_PIN_CONFIG, says nothing was written, and leaves the card's first sectors as they were")
+    utils.setCheckCountPerTest(8)
+    setNeedles(@"ERROR: Could not initialize SD card", @"  status -9: E_BAD_PIN_CONFIG", @"Nothing was written to the card.")
+    bStarted := fmt.startFormat(SD_CS ^ 1, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    bDone := FALSE
+    if bStarted
+        bDone := drainFormatLines(started)
+    bResult := fmt.getResult()
+    status := fmt.stopCog()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the line that the card could not be initialised was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the status line names E_BAD_PIN_CONFIG (-9)", true)
+    utils.evaluateSubBool((seenLines & 4) <> 0, @"the line that nothing was written to the card was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubBool(fingerprintUnchanged(), @"the MBR, boot sector, FSInfo and backup boot sector read as before", true)
+    utils.showSubTestResults()
+
+PRI cidReadFailsTest() | bStarted, started, bDone, bResult, status, bFits, partStart, reserved, fatSectors, dataAt
+' startFormat() of the whole card while every attempt to read the CID after the card's
+' initialisation fails its CRC (the initialisation's own CID read is let through, so the failed
+' read is the formatter's). The format goes on and succeeds, and says in place of its REG-CID line
+' that the CID could not be read and that the transcript does not name the card. While the cog
+' runs, layoutFor() refuses and returns nothing. The card is left holding the volume the format made.
+'
+' @local bStarted - startFormat()'s return
+' @local started - getms() at the launch
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local status - stopCog()'s return
+' @local bFits - layoutFor()'s refusal while the cog runs
+' @local partStart - Its partition start
+' @local reserved - Its reserved count
+' @local fatSectors - Its FAT size
+' @local dataAt - Its first data sector
+'
+' The forced corruption reaches the CID read only where the driver compares register CRCs. A card
+' whose initialisation flagged it as sending a dummy data CRC is compared against nothing, so the
+' read never fails and the test is NOT RUN for it, with the worker left as the test found it.
+
+    if bNoDataCrc
+        utils.skipTestFor(@"A format whose own CID read fails every attempt, after the card's initialisation read it, goes on: it says the CID could not be read in place of REG-CID, getResult() is TRUE, and layoutFor() refuses while the cog runs", utils.NEEDS_DATA_CRC, @"the card's initialisation flagged a dummy data CRC: the driver skips the register CRC compare, so the forced CID CRC error has no effect")
+        return
+    sd.stop()
+    utils.startTest(@"A format whose own CID read fails every attempt, after the card's initialisation read it, goes on: it says the CID could not be read in place of REG-CID, getResult() is TRUE, and layoutFor() refuses while the cog runs")
+    utils.setCheckCountPerTest(9)
+    setNeedles(@"  CID-READ: status=", @"WARNING: the card's CID could not be read", @"  REG-CID:")
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD10, 1, sd.MAX_REG_CRC_ATTEMPTS)
+    bStarted := fmt.startFormat(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    bFits, partStart, reserved, fatSectors, dataAt := fmt.layoutFor(15_351_808, 64, 8192)
+    bDone := FALSE
+    if bStarted
+        bDone := drainFormatLines(started)
+    bResult := fmt.getResult()
+    status := fmt.stopCog()
+    sd.clearTestErrors()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bFits, @"layoutFor() while the format cog runs returns FALSE", false)
+    utils.evaluateSubValue(partStart, @"layoutFor() while the format cog runs returns a partition start of 0", 0)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads TRUE: the format goes on without the CID", true)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the CID-READ status line was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the warning that the transcript does not name the card was put out", true)
+    utils.evaluateSubBool((seenLines & 4) == 0, @"no REG-CID line was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    ifnot restoreInitCard()
+        return
+    utils.showSubTestResults()
+
+PRI capacityWriteRejectedTest() | bStarted, bDone, bResult, nErrors, nWrites, nProbes, status
+' startFormat() of the whole card while the write of the capacity check's second sector is
+' rejected once. The check stops there and puts back the sectors it had written, that sector
+' among them (the hook is spent by then), and refuses the format: the format cog names the
+' sector, says nothing on the card was changed, and says nothing of a put-back that failed.
+' getResult() is FALSE, the check proved no sector, and sector 0 and the check's sectors read as
+' they did before. The suite's raw-access driver is up when the test starts, as the test before
+' it leaves it, and is stopped before the format cog starts.
+'
+' @local bStarted - startFormat()'s return
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local nErrors - Failures the hook injected
+' @local nWrites - Single-sector writes counted
+' @local nProbes - getCapacityProbes() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(keepWatch(), @"SETUP: sector 0 and the capacity check's sectors are read before the capacity check meets a rejected write")
+        return
+    sd.stop()
+    utils.startTest(@"A write the card rejects at a capacity-check sector refuses the format, which says nothing on the card was changed: getResult() is FALSE, no sector is proved, and sector 0 and the check's sectors read as before")
+    utils.setCheckCountPerTest(11)
+    setNeedles(@"ERROR: Writing a capacity check sector failed at sector 8195 (status", @"Nothing was changed on the card", @"ERROR: Putting back")
+    sd.clearTestErrors()
+    sd.setTestFailSector(CAP_PROBE_HOOKED, sd.TF_WRITE)
+    bStarted, bDone, bResult, nErrors, nWrites, nProbes, status := runAsyncFormatToEnd()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the line naming the rejected write of sector 8195 was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the line that nothing on the card was changed was put out", true)
+    utils.evaluateSubBool((seenLines & 4) == 0, @"no line that a sector could not be put back was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(nErrors, @"write failures the hook injected", 1)
+    utils.evaluateSubValue(nProbes, @"sectors the capacity check proved", 0)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubBool(watchUnchanged(0, 0), @"sector 0 reads as before", true)
+    utils.evaluateSubBool(watchUnchanged(WATCH_FIRST_PROBE, WATCH_SECTORS - 1), @"the capacity check's sectors 3, 8195 and 16387 read as before", true)
+    utils.showSubTestResults()
+
+PRI capacityPutBackRejectedTest() | bStarted, bDone, bResult, nErrors, nWrites, nProbes, status
+' startFormat() of the whole card while every write of the capacity check's second sector is
+' rejected. The check stops at the write, then fails to put that sector back, and the format cog
+' says so, and that the card's state is unknown. getResult() is FALSE, the check proved no
+' sector, and sector 0 and the sectors the check put back read as before.
+'
+' @local bStarted - startFormat()'s return
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local nErrors - Failures the hook injected
+' @local nWrites - Single-sector writes counted
+' @local nProbes - getCapacityProbes() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(keepWatch(), @"SETUP: sector 0 and the capacity check's sectors are read before the capacity check meets a write rejected again at its put-back")
+        return
+    sd.stop()
+    utils.startTest(@"A write the card rejects at a capacity-check sector and again at its put-back refuses the format, which says the card's state is unknown: getResult() is FALSE, no sector is proved, and sector 0 and the sectors put back read as before")
+    utils.setCheckCountPerTest(11)
+    setNeedles(@"ERROR: Writing a capacity check sector failed at sector 8195 (status", @"ERROR: Putting back sector 8195 failed (status", @"The card's state is unknown: a sector the capacity check wrote")
+    sd.clearTestErrors()
+    sd.setTestFailSector(CAP_PROBE_HOOKED, sd.TF_WRITE | sd.TF_STICKY)
+    bStarted, bDone, bResult, nErrors, nWrites, nProbes, status := runAsyncFormatToEnd()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the line naming the rejected write of sector 8195 was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the line naming the sector 8195 that could not be put back was put out", true)
+    utils.evaluateSubBool((seenLines & 4) <> 0, @"the line that the card's state is unknown was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(nErrors, @"write failures the hook injected: the write and the put-back", 2)
+    utils.evaluateSubValue(nProbes, @"sectors the capacity check proved", 0)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubBool(watchUnchanged(0, 0), @"sector 0 reads as before", true)
+    utils.evaluateSubBool(watchUnchanged(WATCH_FIRST_PROBE, WATCH_SECTORS - 2), @"the capacity check's sectors 3 and 16387 read as before", true)
+    utils.showSubTestResults()
+
+PRI capacityReadRejectedTest() | bStarted, bDone, bResult, nErrors, nWrites, nProbes, status
+' startFormat() of the whole card while every read of the capacity check's second sector is
+' rejected (the hook is sticky: a one-shot failure would fail the first attempt only and the
+' driver's read retry would succeed). The driver makes MAX_READ_CRC_RETRIES attempts, each
+' counted as one injected failure, and the read fails. The check saves the sectors before it
+' writes any, so it stops before a write:
+' the format cog names the sector and says nothing was written, getResult() is FALSE, the format
+' cog made no single-sector write and put out no line of the writes that follow the check, and
+' sector 0 and the check's sectors read as before.
+'
+' @local bStarted - startFormat()'s return
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local nErrors - Failures the hook injected
+' @local nWrites - Single-sector writes counted
+' @local nProbes - getCapacityProbes() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(keepWatch(), @"SETUP: sector 0 and the capacity check's sectors are read before the capacity check meets a rejected read")
+        return
+    sd.stop()
+    utils.startTest(@"A read the card rejects at a capacity-check sector refuses the format before it writes: the format cog says nothing was written, makes no single-sector write, getResult() is FALSE, and sector 0 and the check's sectors read as before")
+    utils.setCheckCountPerTest(12)
+    setNeedles(@"ERROR: Reading sector 8195 to prove the card's capacity failed (status", @"Nothing was written to the card.", @"* Clearing sector 0")
+    sd.clearTestErrors()
+    sd.setTestFailSector(CAP_PROBE_HOOKED, sd.TF_READ | sd.TF_STICKY)
+    bStarted, bDone, bResult, nErrors, nWrites, nProbes, status := runAsyncFormatToEnd()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubBool((seenLines & 1) <> 0, @"the line naming the rejected read of sector 8195 was put out", true)
+    utils.evaluateSubBool((seenLines & 2) <> 0, @"the line that nothing was written to the card was put out", true)
+    utils.evaluateSubBool((seenLines & 4) == 0, @"no line that sector 0 is being cleared was put out", true)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(nErrors, @"read failures the hook injected: every attempt of the driver's read, MAX_READ_CRC_RETRIES of them", sd.MAX_READ_CRC_RETRIES)
+    utils.evaluateSubValue(nWrites, @"single-sector writes the format cog made", 0)
+    utils.evaluateSubValue(nProbes, @"sectors the capacity check proved", 0)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubBool(watchUnchanged(0, 0), @"sector 0 reads as before", true)
+    utils.evaluateSubBool(watchUnchanged(WATCH_FIRST_PROBE, WATCH_SECTORS - 1), @"the capacity check's sectors 3, 8195 and 16387 read as before", true)
+    utils.showSubTestResults()
+
+PRI runAsyncFormatToEnd() : bStarted, bDone, bResult, nErrors, nWrites, nProbes, status | started
+' Run startFormat() of the whole card until the cog is done, taking its lines through
+' noteFormatLine(), then read the driver's hook counts and the capacity check's result before
+' stopCog() and clear the hooks. The caller has armed what it tests and named its needles.
+'
+' @returns bStarted - startFormat()'s return
+' @returns bDone - isDone() when the polling ended
+' @returns bResult - getResult() after it
+' @returns nErrors - getTestErrorCount() after the cog was done
+' @returns nWrites - getTestWriteCallCount() after the cog was done
+' @returns nProbes - getCapacityProbes() after the cog was done
+' @returns status - stopCog()'s return
+' @local started - getms() at the launch
+
+    bStarted := fmt.startFormat(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    bDone := FALSE
+    if bStarted
+        bDone := drainFormatLines(started)
+    bResult := fmt.getResult()
+    nErrors := sd.getTestErrorCount()
+    nWrites := sd.getTestWriteCallCount()
+    nProbes := fmt.getCapacityProbes()
+    status := fmt.stopCog()
+    sd.clearTestErrors()
+
+PRI keepWatch() : bKept | slot
+' Read the WATCH_SECTORS sectors the capacity-check failure tests watch and keep a hash of each:
+' sector 0, then the capacity check's sectors PROBE_LOW_SECTOR, CAP_PROBE_NEXT and
+' CAP_PROBE_HOOKED. Raw mode must be up.
+'
+' @returns bKept - TRUE when every sector was read
+' @local slot - The slot being filled
+
+    watchLba[0] := 0
+    watchLba[1] := PROBE_LOW_SECTOR
+    watchLba[2] := CAP_PROBE_NEXT
+    watchLba[3] := CAP_PROBE_HOOKED
+    bKept := TRUE
+    repeat slot from 0 to WATCH_SECTORS - 1
+        if readVerifySector(watchLba[slot], @buf, @buf_guard)
+            watchHash[slot] := sectorHash(@buf)
+        else
+            bKept := FALSE
+
+PRI watchUnchanged(firstSlot, lastSlot) : bSame | slot
+' Whether the watched sectors of slots firstSlot to lastSlot (keepWatch()) still read, and hash as
+' they did. Prints the sector of each that does not.
+'
+' @param firstSlot - The first slot to compare
+' @param lastSlot - The last slot to compare
+' @returns bSame - TRUE when every one of them does
+' @local slot - The slot being compared
+
+    bSame := TRUE
+    repeat slot from firstSlot to lastSlot
+        if readVerifySector(watchLba[slot], @buf, @buf_guard)
+            if sectorHash(@buf) <> watchHash[slot]
+                bSame := FALSE
+                utils.noteValues2(@"  watched sector %u (slot %u) changed", watchLba[slot], slot)
+        else
+            bSame := FALSE
+            utils.noteValues2(@"  watched sector %u (slot %u) could not be read", watchLba[slot], slot)
+
+PRI sectorHash(pSector) : hash | idx
+' A 32-bit FNV-1a hash of one sector's 512 bytes, to tell whether a sector read again is the one
+' read before.
+'
+' @param pSector - The sector's 512 bytes
+' @returns hash - The hash
+' @local idx - Byte index
+
+    hash := HASH_SEED
+    repeat idx from 0 to SECTOR_BYTES - 1
+        hash := (hash ^ BYTE[pSector][idx]) * HASH_PRIME
 
 PRI unwrittenSectorProblem(lba) : offset | idx
 ' The first byte of a sector that is not POISON_BYTE, the fill the pre-flight left in it. The
@@ -1909,11 +2559,11 @@ PRI runFailedFormatGroup() | bSnapshot
 ' The first two tests write nothing and are judged against one snapshot of the card's 16
 ' sampled sectors (snapshotCard()): a volume of NO_DATA_VOLUME_SECTORS sectors, which ends where
 ' its data area would start; and every cog busy, so the format cog cannot be launched. The other
-' three write: a write the card rejects at
-' the boot sector, a read-back that fails at the backup FSInfo sector, and the format cog stopped
-' while it runs. Each of those starts from the MBR the snapshot kept, written back, so sector 0
-' reads zero afterwards only if the format zeroed it. The card is left without a partition table;
-' the whole-card format that follows makes it a volume again.
+' five write: a write the card rejects at the boot sector, a read-back that fails at the backup
+' FSInfo sector, the format cog stopped while it runs, a write the card rejects at the MBR, and a
+' format whose output nobody takes. Each of those starts from the MBR the snapshot kept, written
+' back, so sector 0 reads zero afterwards only if the format zeroed it. The card is left without
+' a partition table; the whole-card format that follows makes it a volume again.
 '
 ' @local bSnapshot - TRUE when the snapshot the two refusals are judged against was taken
 
@@ -1928,6 +2578,8 @@ PRI runFailedFormatGroup() | bSnapshot
         writeFailsTest()
         readBackFailsTest()
         stopCogTest()
+        mbrCommitFailsTest()
+        stalledReaderTest()
 
 PRI noDataVolumeTest() | result
 ' formatVolume() of NO_DATA_VOLUME_SECTORS sectors. The volume's 32 reserved sectors are all it
@@ -2138,6 +2790,179 @@ PRI stopCogTest() | bStarted, started, bAtStep, bRunning, status, bDone, bResult
         return
     utils.evaluateSubValue(firstNonZeroSector(0, 1), @"sector 0: index of the first sector that is not all zero, -1 for none", -1)
     utils.showSubTestResults()
+
+PRI mbrCommitFailsTest() | result, nWrites, nWrites2, nProbes, nErrors, oldId
+' formatVolume() of SMALL_VOLUME_SECTORS sectors while the write of the MBR, the commit, is
+' rejected. A first format of that volume counts the single-sector writes it makes (the MBR's is
+' the last; the capacity check's two writes of each of its sectors are among them), and the same
+' format is repeated with the write of that number armed to fail. The format returns FALSE, writes
+' sector 0 zero again (one more single-sector write, so the count after it is the rejected write's
+' number plus one), and leaves the boot sector, written before the MBR, as the new volume's: a
+' half-made volume has no partition table.
+'
+' @local result - formatVolume()'s return
+' @local nWrites - Single-sector writes the unarmed format made
+' @local nWrites2 - Single-sector writes the format with the MBR's write rejected made
+' @local nProbes - Sectors the unarmed format's capacity check proved
+' @local nErrors - Failures the hook injected
+' @local oldId - The BS_VolID of the boot sector the snapshot kept
+
+    ifnot utils.requireSetup(putBackMbr(), @"SETUP: the MBR the snapshot kept is written back to sector 0 and reads back as it was (raw)")
+        return
+    sd.stop()
+    utils.startTest(@"A write the card rejects at the MBR makes formatVolume() return false, clears sector 0 again and leaves the boot sector the new volume's")
+    utils.setCheckCountPerTest(11)
+    sd.clearTestErrors()
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", SMALL_VOLUME_SECTORS)
+    nWrites := sd.getTestWriteCallCount()
+    nProbes := fmt.getCapacityProbes()
+    utils.evaluateSubBool(result, @"the format that counts the writes returns true", true)
+    utils.evaluateSubBool(nWrites > 0, @"that format made single-sector writes the driver counted", true)
+    utils.evaluateSubBool(nProbes >= 2, @"its capacity check proved at least two sectors", true)
+    utils.evaluateSubBool(nWrites >= 2 * nProbes, @"the writes it counted include the capacity check's two single-sector writes of each sector it proved", true)
+    utils.evaluateSubValue(fmt.stop(), @"stop() after it returns SUCCESS", sd.SUCCESS)
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(nWrites)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", SMALL_VOLUME_SECTORS)
+    nErrors := sd.getTestErrorCount()
+    nWrites2 := sd.getTestWriteCallCount()
+    utils.evaluateSubBool(result, @"the format whose last single-sector write is rejected returns false", false)
+    utils.evaluateSubValue(nWrites2, @"single-sector writes that format made: the rejected one's number, and one more to clear sector 0 again", nWrites + 1)
+    utils.evaluateSubValue(fmt.stop(), @"stop() after it returns SUCCESS", sd.SUCCESS)
+    sd.clearTestErrors()
+    ifnot restoreInitCard()
+        return
+    oldId := LONG[@snapshot + SECTOR_BYTES + BPB_VOL_ID_OFFSET]
+    utils.evaluateSubValue(nErrors, @"write failures the hook injected", 1)
+    utils.evaluateSubValue(firstNonZeroSector(0, 1), @"sector 0: index of the first sector that is not all zero, -1 for none", -1)
+    utils.evaluateSubBool(newVolumeId(expBoundary, oldId), @"the boot sector holds a volume serial that is not the old boot sector's", true)
+    utils.showSubTestResults()
+
+PRI stalledReaderTest() | bStarted, started, bDone, bResult, status
+' startFormat() of the whole card, with nobody taking a line from its output FIFO. The FIFO fills,
+' the format cog waits its few seconds, marks its output stalled and stops before it writes the
+' MBR: isDone() reads TRUE, getResult() FALSE, and sector 0, zeroed by the format and put back
+' from the snapshot first, reads zero.
+'
+' @local bStarted - startFormat()'s return
+' @local started - getms() at the launch
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after it
+' @local status - stopCog()'s return
+
+    ifnot utils.requireSetup(putBackMbr(), @"SETUP: the MBR the snapshot kept is written back to sector 0 and reads back as it was (raw)")
+        return
+    sd.stop()
+    utils.startTest(@"An asynchronous format whose output nobody takes fails without writing the MBR: isDone() TRUE, getResult() FALSE, sector 0 zero")
+    utils.setCheckCountPerTest(5)
+    bStarted := fmt.startFormat(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    bDone := FALSE
+    if bStarted
+        repeat until bDone OR getms() - started > ASYNC_FORMAT_TIMEOUT_MS
+            bDone := fmt.isDone()
+    bResult := fmt.getResult()
+    status := fmt.stopCog()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s of a format nobody reads", true)
+    utils.evaluateSubBool(bResult, @"getResult() reads FALSE", false)
+    utils.evaluateSubValue(status, @"stopCog() returns SUCCESS", sd.SUCCESS)
+    ifnot restoreInitCard()
+        return
+    utils.evaluateSubValue(firstNonZeroSector(0, 1), @"sector 0: index of the first sector that is not all zero, -1 for none", -1)
+    utils.showSubTestResults()
+
+PRI noteFormatLine(pText) | idx
+' Print one line the format cog put in its output FIFO, and set the bit of seenLines of each
+' needle (setNeedles()) the line begins with.
+'
+' @param pText - The line
+' @local idx - Needle index
+
+    debug(zstr_(@fAsyncLine), " ", zstr_(pText))
+    repeat idx from 0 to LINE_NEEDLES - 1
+        if needlePtr[idx] <> 0 AND startsWith(pText, needlePtr[idx])
+            seenLines |= 1 << idx
+
+PRI startsWith(pText, pPrefix) : bYes | idx
+' Whether the text begins with the prefix.
+'
+' @param pText - The zero-ended text
+' @param pPrefix - The zero-ended prefix
+' @returns bYes - TRUE when it does
+' @local idx - Byte index
+
+    bYes := TRUE
+    idx := 0
+    repeat while BYTE[pPrefix][idx] <> 0
+        if BYTE[pText][idx] <> BYTE[pPrefix][idx]
+            bYes := FALSE
+            quit
+        idx++
+
+PRI setNeedles(pFirst, pSecond, pThird)
+' Name up to three line prefixes for the next drainFormatLines(), and forget the lines seen.
+'
+' @param pFirst - The first prefix, or 0
+' @param pSecond - The second prefix, or 0
+' @param pThird - The third prefix, or 0
+
+    needlePtr[0] := pFirst
+    needlePtr[1] := pSecond
+    needlePtr[2] := pThird
+    seenLines := 0
+
+PRI drainFormatLines(started) : bDone | waited
+' Poll isDone() until it reads TRUE or ASYNC_FORMAT_TIMEOUT_MS has passed since started, taking
+' every line from the output FIFO through noteFormatLine().
+'
+' @param started - getms() at the launch
+' @returns bDone - isDone() when the polling ended
+' @local waited - Milliseconds from the launch
+
+    bDone := FALSE
+    waited := 0
+    repeat until bDone OR waited > ASYNC_FORMAT_TIMEOUT_MS
+        repeat while fmt.hasOutput()
+            noteFormatLine(fmt.getOutput())
+        bDone := fmt.isDone()
+        waited := getms() - started
+    repeat while fmt.hasOutput()
+        noteFormatLine(fmt.getOutput())
+
+PRI keepFingerprint() : bKept | slot
+' Read and keep the sectors a guarded format must not touch: the MBR, the boot sector, its
+' FSInfo sector and its backup boot sector, at the places the formatter's documented layout puts
+' them (the partition start is expBoundary). Raw mode must be up.
+'
+' @returns bKept - TRUE when all FINGERPRINT_SECTORS were read
+' @local slot - The slot being filled
+
+    fingerprintLba[0] := 0
+    fingerprintLba[1] := expBoundary
+    fingerprintLba[2] := expBoundary + FSINFO_SECTOR_REL
+    fingerprintLba[3] := expBoundary + BACKUP_BOOT_REL
+    bKept := TRUE
+    repeat slot from 0 to FINGERPRINT_SECTORS - 1
+        if readVerifySector(fingerprintLba[slot], @buf, @buf_guard)
+            bytemove(@fingerprint + slot * SECTOR_BYTES, @buf, SECTOR_BYTES)
+        else
+            bKept := FALSE
+
+PRI fingerprintUnchanged() : bSame | slot
+' Whether every sector keepFingerprint() kept still reads back byte for byte as it was.
+'
+' @returns bSame - TRUE when it does
+' @local slot - The slot being compared
+
+    bSame := TRUE
+    repeat slot from 0 to FINGERPRINT_SECTORS - 1
+        if readVerifySector(fingerprintLba[slot], @buf, @buf_guard)
+            ifnot utils.bytesEqual(@buf, @fingerprint + slot * SECTOR_BYTES, SECTOR_BYTES)
+                bSame := FALSE
+                utils.noteValues2(@"  fingerprint: sector %u (slot %u) changed", fingerprintLba[slot], slot)
+        else
+            bSame := FALSE
 
 PRI awaitFormatLine(pLine, started) : bFound | waited, pText
 ' Take each line the format cog puts in its output FIFO, printing it, until the line pLine

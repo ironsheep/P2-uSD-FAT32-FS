@@ -1,0 +1,945 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_fsck_windows_tests.spin2
+''   Purpose.... Regression test for the windowed directory walk of the FAT32 fsck utility, which
+''               a volume of more than 2,097,152 clusters takes
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 1 DEC 2026
+''
+'' =================================================================================================
+''
+''  This test writes a volume of 2,097,252 clusters of one sector each, raw, over the start of the
+''  card: a boot sector, its backup, an FSInfo, both FATs of 16,385 sectors (the zero stretches of
+''  them in multi-block writes), and a root with three files: one whose chain of four clusters
+''  crosses the boundary between the two bitmap windows, and two whose chains meet in a cluster of
+''  the second window, where only the second window's walk can see it. The FATs also hold a chain no
+''  entry reaches in each window. fsck is run over it twice:
+''    - as planted: it must say it uses two windows, report the cross-link, and free nothing,
+''      the chain no entry reaches in the first window included, which the first window's walk
+''      alone would have freed, since a fault the second window sees makes the walk incomplete
+''    - with the cross-link cut: it must free the two lost chains, only after every window has been
+''      walked, leave the file's chain alone, and count four repairs
+''  The planted volume is not put back: the whole card is formatted again at the end.
+''
+''  REQUIREMENTS:
+''    - An SD card of at least 2,138,247 sectors, about 1.02 GB (a partition at 4 MB, the volume's
+''      2,130,054 sectors, and one more)
+''
+''  WARNING: This test ERASES ALL DATA on the card! The card is formatted again, whole, at the end.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+    ' Per-cog debug-INTERRUPT enable, one bit per cog. This suite's printing cogs are the observer
+    ' (cog 0) and the suite (cog 1); the engine's cog prints nothing itself and the driver's worker
+    ' is never in the mask.
+    DEBUG_COGS      = %0000_0011
+
+    ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities share
+    DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+    ' The debugger's receive pin, off the bus monitor's clock lane (P63) and outside its reach
+    DEBUG_PIN_RX    = 54
+
+    ' SD card pin assignments
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+    ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = mon.SD_CS                         ' the Edge socket's pins belong to the bus monitor
+    SD_MOSI = mon.SD_MOSI
+    SD_MISO = mon.SD_MISO
+    SD_SCK  = mon.SD_SCK
+#endif
+
+    ' The volume: a partition at 4 MB, 32 reserved sectors, two FATs of 16,385 sectors, and 2,097,252
+    ' clusters of one sector. 2,097,152 clusters fill one bitmap window, so the volume takes two. The
+    ' FATs hold cells for 2,097,280 clusters, more than the volume's, so the volume is not clamped.
+    PART_START               = 8192
+    RESERVED_SECTORS         = 32
+    VOLUME_CLUSTERS          = 2_097_252
+    FAT_SECTORS              = 16_385
+    VOLUME_SECTORS           = RESERVED_SECTORS + 2 * FAT_SECTORS + VOLUME_CLUSTERS
+    WINDOW_CLUSTERS          = 2_097_152
+    BACKUP_SECTOR            = 6
+    FSINFO_SECTOR            = 1
+    CELLS_SHIFT              = 7                         ' 128 cells to a FAT sector
+    FAT_CELL_BYTES           = 4
+
+    ' What the FATs hold, besides cells 0 to 2: a chain no entry reaches in each window, and a file whose chain crosses the boundary
+    LOST_LOW_FIRST           = 50                        ' 50 -> 51, in window 0
+    LOST_HIGH_FIRST          = 2_097_200                 ' 2,097,200 -> 2,097,201, in window 1
+    SPAN_FIRST               = 2_097_150                 ' 2,097,150 -> 151 -> 152 -> 153, the last two in window 1
+    SPAN_CLUSTERS            = 4
+    SPAN_SIZE                = 2048                      ' four sectors
+    LOST_CLUSTERS            = 4
+    XLINK_A                  = 2_097_210                 ' a file of this one cluster, in window 1
+    XLINK_B                  = 2_097_211                 ' a file 2,097,211 -> 2,097,210: it ends in XLINK_A's cluster, which only window 1 sees
+    XLINK_A_SIZE             = 512                       ' one sector
+    XLINK_B_SIZE             = 1024                      ' two sectors while the chains meet, one sector once the link is cut
+    PLANTED_ALLOCATED        = 1 + SPAN_CLUSTERS + LOST_CLUSTERS + 2   ' cells in use as planted: the root, the span file, both lost chains, the two small files
+    CUT_ALLOCATED            = 1 + SPAN_CLUSTERS + 2     ' cells in use once the lost chains are freed
+
+    ' The sectors of a FAT the case writes singly; the stretches between them are zero and are written in runs of
+    ' ZERO_RUN_SECTORS sectors by one multi-block write
+    SPAN_SECTOR              = SPAN_FIRST >> CELLS_SHIFT
+    WINDOW_SECTOR            = WINDOW_CLUSTERS >> CELLS_SHIFT
+    ZERO_RUN_SECTORS         = 32
+
+    ' The longest a run may take: the first compares the FATs and reads FAT1 again for the lost clusters
+    ' (about 49,000 reads), the second also reads both FATs again at its end (about 82,000 reads), at about
+    ' 1.5 ms a read with the work on them, so they take about 110 s and about 180 s
+    RUN_LIMIT_MS             = 450_000
+    NEEDLE_BYTES             = 64
+    AUDIT_LINE_MAX           = 160                       ' longest audit line printed whole
+    MAX_WANT                 = 8                         ' lines one run looks for
+
+    V_NONE                   = 0
+    V_REPAIRED               = 2
+    V_ERRORS                 = 4
+
+    FSINFO_UNKNOWN           = $FFFF_FFFF
+    FSINFO_FREE_COUNT_OFFSET = 488
+    FSINFO_NEXT_FREE_OFFSET  = 492
+    FSINFO_SIG2_OFFSET       = 484
+    FSINFO_TRAIL_OFFSET      = $1FC
+
+' Enable full driver features for fsck testing
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+
+    utils : "isp_rt_utilities"
+    fmt   : "isp_format_utility"                ' formats the whole card again at the end
+    fsck  : "isp_fsck_utility"                  ' the audit and fsck engine under test
+    cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
+    sd    : "micro_sd_fat32_fs"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+VAR
+
+    BYTE    cidBuf[cards.CID_BYTES]             ' the card's CID, read raw before anything is written
+    BYTE    cidBuf_guard[16]
+    BYTE    cidNow[cards.CID_BYTES]             ' the card's CID read again before the whole-card format
+    BYTE    cidNow_guard[16]
+    BYTE    buf[sd.SECTOR_SIZE]                 ' scratch for a raw read
+    BYTE    buf_guard[16]
+    BYTE    wk[sd.SECTOR_SIZE]                  ' the sector image being built
+    BYTE    wk_guard[16]
+    BYTE    needleA[NEEDLE_BYTES]               ' a line looked for whose text holds a number
+    BYTE    needleB[NEEDLE_BYTES]
+    LONG    zeroRun[ZERO_RUN_SECTORS * sd.SECTOR_SIZE / 4]   ' ZERO_RUN_SECTORS sectors of zeros, for the multi-block writes
+    LONG    xlinked                             ' TRUE while the two small files' chains meet in cluster XLINK_A
+    LONG    wantPtr[MAX_WANT]                   ' the lines the run looks for
+    LONG    nWant
+    LONG    seenMask                            ' bit n: the line wantPtr[n] was printed
+    LONG    rVerdict
+    LONG    rPass
+    LONG    rFail
+    LONG    rRepairs
+    LONG    rErrors
+    LONG    rWarnings
+    LONG    rDirs
+    LONG    rFiles
+    LONG    fat1Lba
+    LONG    fat2Lba
+    LONG    dataLba
+
+DAT { texts }
+
+msgFsckFinished BYTE    "fsck finished inside its time limit", 0
+auditCopy       BYTE    0[AUDIT_LINE_MAX]                   ' the audit line as printed, with the runner's failure words in lower case
+
+DAT { identity gate }
+
+fCidUnread      BYTE    "ERROR: the card's CID could not be read, so its identity is unknown. Nothing was erased.", 0
+fNeverFormat    BYTE    "ERROR: the card table marks this card never-format, or it is a near miss of one or its CID fails its CRC-7. Nothing was erased.", 0
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(): the two runs, and the closing unmount and stop.
+  '   a cross-link only the second window sees          1 test,  15 checks
+  '   the windowed walk with the link cut               1 test,  11 checks
+  '   the closing unmount and stop                      1 test,  2 checks
+  '   tests:  1 + 1 + 1 = 3
+  '   checks: 15 + 11 + 2 = 28
+  EXPECT_TESTS         = 3
+  EXPECT_FIXED_CHECKS  = 28
+
+  ' What the suite declares to utils.declareScores(): every test scores by sub-checks
+  SCORES_ASSERTS       = 0
+  SCORES_BARE          = 0
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
+
+CON { suite cog }
+
+  SUITE_STACK_LONGS = 256
+
+  ' How long the observer waits for this suite: twenty per cent over the 1,950 s the runner gives it,
+  ' which is longer than the harness timeout, so the harness always ends a stuck run first. A run whose
+  ' timeouts are scaled (RT_SUITE_TIMEOUT_SCALED) takes the framework's lifted limit, so the harness
+  ' timeout stays the only guard. The suite's time, in seconds:
+  '   planting the FATs: 32,770 sectors in multi-block writes, at about 1 ms a sector    about 33
+  '   the first run (about 49,000 reads at 1.5 ms with the work on them)               about 110
+  '   the second run (about 82,000 reads)                                              about 180
+  '   the whole-card format, the card initialisations and the single sector writes     about 25
+  '   expected                                                                         about 350
+  ' On a card that wrote every FAT sector singly at 10 ms, the planting alone would take 330 s and the
+  ' suite about 650 s; the runner's 1,950 s is three times that.
+#ifdef RT_SUITE_TIMEOUT_SCALED
+  SUITE_LIMIT_MS = utils.SUITE_TIMEOUT_MS
+#else
+  SUITE_LIMIT_MS = 2_340_000
+#endif
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather than
+'' silent corruption. Cog 0 stays shallow and touches no SD hardware.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    utils.declareScores(SCORES_ASSERTS, SCORES_BARE)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, SUITE_LIMIT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body still tells the observer the suite finished.
+'
+' It is also the one place the driver session ends: unmount() returns SUCCESS on a volume that
+' is already unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the
+' worker's cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none
+' does. stop() halts the worker and returns the status of its own final unmount; the cog is read
+' again just before it, and E_NOT_MOUNTED is expected only for a worker that ran before the
+' closing unmount() and is gone by the call.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local bWorkerNow - the worker's cog was running just before stop()
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI noteTheCard() | cardIdx, has, lacks
+' State what the card table holds of the card whose CID is in cidBuf, once the identity gate has passed.
+'
+' @local cardIdx - The card's entry in the card table
+' @local has - noteCard()'s mask of what the table says the card has
+' @local lacks - noteCard()'s mask of what the table says the card lacks
+
+    cardIdx := cards.findCard(@cidBuf)
+    has, lacks := cards.needsMasks(cardIdx)
+    utils.noteCard(cards.cardName(cardIdx), has, lacks)
+
+PRI runTests() | result, cardSectors
+'' Main entry point for the windowed walk test
+''
+'' WARNING: This test ERASES ALL DATA on the card!
+'' Writes the volume raw, runs fsck over it, then formats the whole card again
+
+    debug("==============================================")
+    debug("  SD_RT_fsck_windows_tests - FAT32 fsck Windowed Walk Test")
+    debug("==============================================")
+    debug(" ")
+    debug("WARNING: This test will ERASE ALL DATA on the card!")
+    debug(" ")
+
+    utils.startTestGroup(@"Fixture (a volume of more than one bitmap window)")
+
+    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card for size pre-flight")
+        debug("ERROR: Cannot initialize card! Nothing was erased.")
+        return
+
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.COG_WORKER, @"SETUP: driver worker runs on its mapped cog")
+        return
+
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
+    ' the table marks never-format is refused, and so is a near miss of one and a CID that fails its
+    ' CRC-7; a valid CID the table does not know passes. A CID that could not be read names no card.
+    ' Each refusal leaves the worker running in RAW mode with nothing written, for the session end
+    ' in runSuiteBody().
+    bytefill(@cidBuf, 0, cards.CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    result := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        debug(zstr_(@fCidUnread), " readCIDRaw() ", sdec_(result))
+        return
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be formatted")
+        debug(zstr_(@fNeverFormat))
+        return
+    noteTheCard()
+
+    cardSectors := sd.cardSizeSectors()
+    debug("  Card size: ", udec(cardSectors), " sectors (", udec(cardSectors / 2048), " MB)")
+
+    ifnot utils.requireSetup(cardSectors +>= PART_START + VOLUME_SECTORS + 1, @"SETUP: card holds the volume of more than one bitmap window")
+        debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, the volume needs >= ", udec_(PART_START + VOLUME_SECTORS + 1), " -- NOTHING WAS ERASED, the windowed walk is NOT run ***")
+        return
+
+    fat1Lba := PART_START + RESERVED_SECTORS
+    fat2Lba := fat1Lba + FAT_SECTORS
+    dataLba := fat2Lba + FAT_SECTORS
+
+    runWindowedWalkCases()
+
+    ' ========================================
+    ' THE WHOLE CARD IS FORMATTED AGAIN with the default label: the planted volume is not put back
+    ' ========================================
+    restoreWholeCard(cardSectors)
+
+PRI cardUnchanged() : bSame | status
+' Whether the card in the socket is still the one the identity gate passed: its CID, read raw
+' again, equals the CID read before anything was written, and the card table does not mark it
+' never-format. The driver is left stopped. The suite's format utility has no gate of its own;
+' this is the check that stands before the format.
+'
+' @returns bSame - TRUE when the CID was read and is the gated card's, and that card may be formatted
+' @local status - What the CID read returned
+
+    bSame := false
+    sd.stop()
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        bytefill(@cidNow, 0, cards.CID_BYTES)
+        utils.initGuard(@cidNow_guard)
+        status := sd.readCIDRaw(@cidNow)
+        utils.checkGuard(@cidNow_guard, @"cidNow guard")
+        if status == sd.SUCCESS
+            bSame := utils.bytesEqual(@cidNow, @cidBuf, cards.CID_BYTES) AND NOT cards.neverFormat(@cidNow)
+        sd.stop()
+
+PRI restoreWholeCard(cardSectors) | bOk, partSectors
+' Format the whole card again with the default label, so the card is left as the runner's own
+' format leaves it, and check that the partition spans the card. The card's identity is read
+' again first: a card swapped since the gate is not formatted. The driver is left running in
+' raw mode when this succeeds.
+'
+' @param cardSectors - The card's sector count measured before the volume was planted
+' @local bOk - TRUE while every step has held
+' @local partSectors - The partition size in the MBR
+
+    utils.startTestGroup(@"Whole-Card Format Restored")
+
+    bOk := utils.requireSetup(cardUnchanged(), @"SETUP: the card in the socket is the card the identity gate passed, and may be formatted")
+    if bOk
+        bOk := utils.requireSetup(fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"SETUP: format the whole card again with the default label")
+        fmt.stop()
+    if bOk
+        bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the whole-card format")
+    if bOk
+        partSectors := -1
+        if readVerifySector(0, @buf, @buf_guard)
+            partSectors := LONG[@buf + sd.MBR_PART_SIZE_OFFSET] + LONG[@buf + sd.MBR_PART_LBA_OFFSET]
+        utils.requireSetup(partSectors == cardSectors, @"SETUP: the partition spans the card again")
+
+PRI runWindowedWalkCases() | bPlanted
+' The volume is planted, and fsck is run over it twice: with the two small files' chains meeting in a cluster of the second
+' window (a fault only that window sees), and with that link cut.
+'
+' @local bPlanted - TRUE when the whole volume was written
+
+    utils.startTestGroup(@"fsck Windowed Walk Of A Volume Of More Than 2,097,152 Clusters")
+    xlinked := true
+    bytefill(@zeroRun, 0, ZERO_RUN_SECTORS * sd.SECTOR_SIZE)
+    bPlanted := plantVolume()
+    testCrossLinkOfSecondWindow(bPlanted)
+    testLostChainsFreedAfterWalk(bPlanted)
+
+PRI testCrossLinkOfSecondWindow(bPlanted) | bFin, iWindows, iXlink, iHeld, iFreed
+' With the chain of XB.BIN ending in the cluster of XA.BIN, which only the second window's walk can see, fsck reports the one cross-link
+' and frees nothing: the chain no entry reaches in the first window, which that window's own walk found no fault to hold back, is
+' kept, and so is the one in the second. The two lost chains are counted as held, no repair is made, and the run ends ERRORS REMAIN.
+'
+' @param bPlanted - TRUE when the whole volume was written
+' @local bFin - TRUE when the run finished inside its time limit
+' @local iWindows - The line that two windows are used
+' @local iXlink - The line that names the cross-linked cluster
+' @local iHeld - The line that four clusters look lost and none is freed
+' @local iFreed - The line that lost clusters were repaired, which must not appear
+
+    utils.startTest(@"A cross-link only the second bitmap window sees is reported, and no lost chain of either window is freed")
+    utils.setCheckCountPerTest(15)
+    utils.evaluateSubBool(bPlanted, @"the volume of 2,097,252 clusters, both FATs, a file across the window boundary, two files whose chains meet in window 1 and a lost chain in each window are planted", true)
+    resetWants()
+    buildNeedle(@needleA, @"Using 2 bitmap windows for ", VOLUME_CLUSTERS + 2, 0)
+    iWindows := want(@needleA)
+    buildNeedle(@needleB, @"Cross-linked cluster ", XLINK_A, 0)
+    iXlink := want(@needleB)
+    iHeld := want(@"4 clusters look lost, but the directory walk was incomplete")
+    iFreed := want(@" lost clusters")
+    bFin := false
+    if bPlanted
+        bFin := runCapture()
+    utils.evaluateSubBool(bFin, @msgFsckFinished, true)
+    utils.evaluateSubBool(saw(iWindows), @"fsck says it uses two bitmap windows for the volume's clusters", true)
+    utils.evaluateSubBool(saw(iXlink), @"fsck reports the cluster the two chains meet in", true)
+    utils.evaluateSubBool(saw(iHeld), @"fsck says the four clusters of both lost chains look lost and none is freed", true)
+    utils.evaluateSubBool(saw(iFreed), @"no line says lost clusters were repaired or that there are none", false)
+    utils.evaluateSubBool(rVerdict == V_ERRORS, @"the verdict is STATUS: ERRORS REMAIN", true)
+    utils.evaluateSubValue(rErrors, @"errors counted: the cross-link", 1)
+    utils.evaluateSubValue(rWarnings, @"warnings counted: the lost clusters held", 1)
+    utils.evaluateSubValue(rRepairs, @"repairs counted: none", 0)
+    utils.evaluateSubValue(rDirs * 100 + rFiles, @"directories and files counted: the root and the three files, once, not once a window", 103)
+    utils.evaluateSubBool(lostChainKept(fat1Lba, LOST_LOW_FIRST) AND lostChainKept(fat2Lba, LOST_LOW_FIRST), @"the lost chain of window 0 still links in both FATs: it was not freed when that window's walk ended", true)
+    utils.evaluateSubBool(lostChainKept(fat1Lba, LOST_HIGH_FIRST) AND lostChainKept(fat2Lba, LOST_HIGH_FIRST), @"the lost chain of window 1 still links in both FATs", true)
+    utils.evaluateSubBool(cellAt(fat1Lba, XLINK_B) == XLINK_A AND cellAt(fat2Lba, XLINK_B) == XLINK_A, @"the cross-linked chains are as planted in both FATs: nothing was cut", true)
+    utils.evaluateSubBool(spanChainIntact(fat1Lba) AND spanChainIntact(fat2Lba), @"the file's chain across the window boundary is as planted in both FATs", true)
+    utils.showSubTestResults()
+
+PRI testLostChainsFreedAfterWalk(bPlanted) | bFixed, bFin, iWindows, iLost
+' The link is cut (XB.BIN ends in its own cluster, its size and the FSInfo count made to match) and fsck is run again. It says it uses
+' two bitmap windows for 2,097,254 clusters, frees the chain no entry reaches in each window once both have been walked (four repairs,
+' REPAIRED), counts the one directory and the three files, and leaves the file's chain, which crosses from one window to the next, as planted.
+'
+' @param bPlanted - TRUE when the whole volume was written
+' @local bFixed - TRUE when the link was cut
+' @local bFin - TRUE when the run finished inside its time limit
+' @local iWindows - The line that two windows are used
+' @local iLost - The line that the lost clusters were repaired
+
+    utils.startTest(@"A volume of two bitmap windows is walked in both, the lost chains of both are freed after the walk, and a chain across the boundary is kept")
+    utils.setCheckCountPerTest(11)
+    bFixed := false
+    if bPlanted
+        bFixed := cutXlink()
+    utils.evaluateSubBool(bFixed, @"the chain of XB.BIN is ended in its own cluster, with its size and the FSInfo count to match", true)
+    resetWants()
+    buildNeedle(@needleA, @"Using 2 bitmap windows for ", VOLUME_CLUSTERS + 2, 0)
+    iWindows := want(@needleA)
+    iLost := want(@"repaired: 4 lost clusters")
+    bFin := false
+    if bFixed
+        bFin := runCapture()
+    utils.evaluateSubBool(bFin, @msgFsckFinished, true)
+    utils.evaluateSubBool(saw(iWindows), @"fsck says it uses two bitmap windows for the volume's clusters", true)
+    utils.evaluateSubBool(saw(iLost), @"fsck reports the four lost clusters of both windows as repaired", true)
+    utils.evaluateSubBool(rVerdict == V_REPAIRED, @"the verdict is STATUS: REPAIRED", true)
+    utils.evaluateSubValue(rErrors, @"errors counted: none", 0)
+    utils.evaluateSubValue(rRepairs, @"repairs counted: the four lost clusters", LOST_CLUSTERS)
+    utils.evaluateSubValue(rDirs * 100 + rFiles, @"directories and files counted: the root and the three files, once, not once a window", 103)
+    utils.evaluateSubBool(cellAt(fat1Lba, LOST_LOW_FIRST) == 0 AND cellAt(fat1Lba, LOST_LOW_FIRST + 1) == 0 AND cellAt(fat2Lba, LOST_LOW_FIRST) == 0 AND cellAt(fat2Lba, LOST_LOW_FIRST + 1) == 0, @"the lost chain of window 0 is free in both FATs", true)
+    utils.evaluateSubBool(cellAt(fat1Lba, LOST_HIGH_FIRST) == 0 AND cellAt(fat1Lba, LOST_HIGH_FIRST + 1) == 0 AND cellAt(fat2Lba, LOST_HIGH_FIRST) == 0 AND cellAt(fat2Lba, LOST_HIGH_FIRST + 1) == 0, @"the lost chain of window 1 is free in both FATs", true)
+    utils.evaluateSubBool(spanChainIntact(fat1Lba) AND spanChainIntact(fat2Lba), @"the file's chain across the window boundary is as planted in both FATs", true)
+    utils.showSubTestResults()
+
+PRI lostChainKept(fatLba, firstClus) : bKept
+' Whether a lost chain of two clusters still links as planted in one FAT.
+'
+' @param fatLba - First sector of the FAT
+' @param firstClus - The chain's first cluster
+' @returns bKept - TRUE when the first cell links to the second and the second ends the chain
+
+    bKept := cellAt(fatLba, firstClus) == firstClus + 1
+    bKept := cellAt(fatLba, firstClus + 1) == sd.FAT32_EOC_MARK AND bKept
+
+PRI cutXlink() : bOk
+' Cut the link between the two small files' chains: XB.BIN's cluster ends its chain in both FATs, its entry names one sector, and the
+' FSInfo count is the one the volume has once fsck has freed the lost chains.
+'
+' @returns bOk - TRUE when every sector was written
+
+    xlinked := false
+    buildFatSector(WINDOW_SECTOR)
+    bOk := wrSec(fat1Lba + WINDOW_SECTOR, @wk)
+    if bOk
+        bOk := wrSec(fat2Lba + WINDOW_SECTOR, @wk)
+    if bOk
+        bOk := plantRoot()
+    if bOk
+        bOk := plantFsInfo(VOLUME_CLUSTERS - CUT_ALLOCATED)
+
+PRI spanChainIntact(fatLba) : bIntact | idx
+' Whether the file's chain of four clusters, which crosses the boundary between the windows, still links as planted in one FAT.
+'
+' @param fatLba - First sector of the FAT
+' @returns bIntact - TRUE when cells 2,097,150 to 2,097,152 link on and cell 2,097,153 ends the chain
+' @local idx - Cell being checked
+
+    bIntact := true
+    repeat idx from 0 to SPAN_CLUSTERS - 2
+        bIntact := cellAt(fatLba, SPAN_FIRST + idx) == SPAN_FIRST + idx + 1 AND bIntact
+    bIntact := cellAt(fatLba, SPAN_FIRST + SPAN_CLUSTERS - 1) == sd.FAT32_EOC_MARK AND bIntact
+
+PRI plantVolume() : bOk
+' Write the volume raw: the MBR, the boot sector and its backup, the FSInfo and its backup, both FATs (zero but for the cells the case plants),
+' and the root's one sector.
+'
+' @returns bOk - TRUE when every sector was written
+
+    bOk := plantMbr()
+    if bOk
+        bOk := plantBootSectors()
+    if bOk
+        bOk := plantFsInfo(VOLUME_CLUSTERS - PLANTED_ALLOCATED)
+    if bOk
+        bOk := plantFat(fat1Lba)
+    if bOk
+        bOk := plantFat(fat2Lba)
+    if bOk
+        bOk := plantRoot()
+
+PRI plantFat(fatLba) : bOk | sec, nRun
+' Write one FAT: the sectors that hold planted cells one at a time, and the zero stretches between them in multi-block writes.
+'
+' @param fatLba - First sector of the FAT
+' @returns bOk - TRUE when every sector was written
+' @local sec - FAT sector being written
+' @local nRun - Zero sectors written together
+
+    bOk := true
+    sec := 0
+    repeat while sec < FAT_SECTORS and bOk
+        if sec == 0 or sec == SPAN_SECTOR or sec == WINDOW_SECTOR
+            buildFatSector(sec)
+            bOk := wrSec(fatLba + sec, @wk)
+            sec++
+        else
+            nRun := (SPAN_SECTOR - sec) #> 1
+            bOk := writeZeroRun(fatLba + sec, nRun)
+            sec += nRun
+
+PRI writeZeroRun(lba, nSectors) : bOk | nNow
+' Write a stretch of zero sectors in as few multi-block writes as the zero buffer allows.
+'
+' @param lba - First sector
+' @param nSectors - How many
+' @returns bOk - TRUE when every write was accepted
+' @local nNow - Sectors of the write being made
+
+    bOk := true
+    repeat while nSectors > 0 and bOk
+        nNow := nSectors <# ZERO_RUN_SECTORS
+        bOk := sd.writeSectorsRaw(lba, nNow, @zeroRun) == sd.SUCCESS
+        lba += nNow
+        nSectors -= nNow
+
+PRI plantMbr() : bOk
+' Write the MBR: one partition of type $0C at PART_START holding the volume.
+'
+' @returns bOk - TRUE when the sector was written
+
+    bytefill(@wk, 0, sd.SECTOR_SIZE)
+    BYTE[@wk + sd.MBR_PART_TYPE_OFFSET] := sd.PART_TYPE_FAT32_LBA
+    LONG[@wk + sd.MBR_PART_LBA_OFFSET] := PART_START
+    LONG[@wk + sd.MBR_PART_SIZE_OFFSET] := VOLUME_SECTORS
+    WORD[@wk + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
+    bOk := wrSec(0, @wk)
+
+PRI plantBootSectors() : bOk
+' Write the boot sector and its backup, the same in both: 512 bytes a sector, one sector a cluster, 32 reserved sectors, two FATs of 16,385
+' sectors, the root at cluster 2, the FSInfo at sector 1 and the backup at sector 6.
+'
+' @returns bOk - TRUE when both sectors were written
+
+    bytefill(@wk, 0, sd.SECTOR_SIZE)
+    BYTE[@wk] := $EB
+    BYTE[@wk + 1] := $58
+    BYTE[@wk + 2] := $90
+    bytemove(@wk + 3, @"MSWIN4.1", 8)
+    WORD[@wk + $0B] := sd.SECTOR_SIZE
+    BYTE[@wk + $0D] := 1
+    WORD[@wk + $0E] := RESERVED_SECTORS
+    BYTE[@wk + $10] := 2
+    BYTE[@wk + $15] := $F8
+    LONG[@wk + $1C] := PART_START
+    LONG[@wk + $20] := VOLUME_SECTORS
+    LONG[@wk + $24] := FAT_SECTORS
+    LONG[@wk + $2C] := sd.ROOT_CLUSTER
+    WORD[@wk + $30] := FSINFO_SECTOR
+    WORD[@wk + $32] := BACKUP_SECTOR
+    BYTE[@wk + $42] := sd.EXT_BOOT_SIGNATURE
+    LONG[@wk + $43] := $1234_5678
+    bytemove(@wk + $47, @"NO NAME    ", 11)
+    bytemove(@wk + $52, @"FAT32   ", 8)
+    WORD[@wk + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
+    bOk := wrSec(PART_START, @wk)
+    if bOk
+        bOk := wrSec(PART_START + BACKUP_SECTOR, @wk)
+
+PRI plantFsInfo(freeCount) : bOk
+' Write the FSInfo and its backup: the three signatures, the free count the run over the volume ends with, and no next-free hint.
+'
+' @param freeCount - The free count: every cluster of the volume but those in use when the run ends
+' @returns bOk - TRUE when both sectors were written
+
+    bytefill(@wk, 0, sd.SECTOR_SIZE)
+    LONG[@wk] := sd.FSINFO_LEAD_SIG
+    LONG[@wk + FSINFO_SIG2_OFFSET] := sd.FSINFO_STRUCT_SIG
+    LONG[@wk + FSINFO_FREE_COUNT_OFFSET] := freeCount
+    LONG[@wk + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
+    LONG[@wk + FSINFO_TRAIL_OFFSET] := sd.FSINFO_TRAIL_SIG
+    bOk := wrSec(PART_START + FSINFO_SECTOR, @wk)
+    if bOk
+        bOk := wrSec(PART_START + BACKUP_SECTOR + FSINFO_SECTOR, @wk)
+
+PRI buildFatSector(sec)
+' Build FAT sector sec in wk: zero but for what the case plants. Sector 0 holds cells 0 to 2 (the media byte, the end-of-chain mark and the root's
+' end of chain) and the lost chain of window 0; the sector before the boundary the first two cells of the file's chain; the sector after the
+' boundary the rest of it, the lost chain of window 1 and the two small files' cells: XLINK_A's cluster ends its chain, and XLINK_B's links to
+' it while xlinked is set and ends its own chain once it is not.
+'
+' @param sec - The sector's index within a FAT
+
+    bytefill(@wk, 0, sd.SECTOR_SIZE)
+    if sec == 0
+        LONG[@wk] := $0FFF_FFF8
+        LONG[@wk + FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        LONG[@wk + 2 * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        LONG[@wk + LOST_LOW_FIRST * FAT_CELL_BYTES] := LOST_LOW_FIRST + 1
+        LONG[@wk + (LOST_LOW_FIRST + 1) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    elseif sec == SPAN_FIRST >> CELLS_SHIFT
+        LONG[@wk + (SPAN_FIRST & 127) * FAT_CELL_BYTES] := SPAN_FIRST + 1
+        LONG[@wk + ((SPAN_FIRST + 1) & 127) * FAT_CELL_BYTES] := SPAN_FIRST + 2
+    elseif sec == WINDOW_CLUSTERS >> CELLS_SHIFT
+        LONG[@wk + (WINDOW_CLUSTERS & 127) * FAT_CELL_BYTES] := SPAN_FIRST + 3
+        LONG[@wk + ((WINDOW_CLUSTERS + 1) & 127) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        LONG[@wk + (LOST_HIGH_FIRST & 127) * FAT_CELL_BYTES] := LOST_HIGH_FIRST + 1
+        LONG[@wk + ((LOST_HIGH_FIRST + 1) & 127) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        LONG[@wk + (XLINK_A & 127) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        if xlinked
+            LONG[@wk + (XLINK_B & 127) * FAT_CELL_BYTES] := XLINK_A
+        else
+            LONG[@wk + (XLINK_B & 127) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+
+PRI plantRoot() : bOk
+' Write the root's one sector: the volume label, SPAN.BIN, a file of four sectors whose chain starts at SPAN_FIRST, and XA.BIN and XB.BIN,
+' whose chains are one cluster each and, while xlinked is set, meet in XA's cluster (XB's size then needs both).
+'
+' @returns bOk - TRUE when the sector was written
+
+    bytefill(@wk, 0, sd.SECTOR_SIZE)
+    putEntry(@wk, @"P2-WINDOWS ", sd.ATTR_VOLUME_ID, 0, 0)
+    putEntry(@wk + sd.DIR_ENTRY_SIZE, @"SPAN    BIN", sd.ATTR_ARCHIVE, SPAN_FIRST, SPAN_SIZE)
+    putEntry(@wk + 2 * sd.DIR_ENTRY_SIZE, @"XA      BIN", sd.ATTR_ARCHIVE, XLINK_A, XLINK_A_SIZE)
+    putEntry(@wk + 3 * sd.DIR_ENTRY_SIZE, @"XB      BIN", sd.ATTR_ARCHIVE, XLINK_B, xlinked ? XLINK_B_SIZE : XLINK_A_SIZE)
+    bOk := wrSec(dataLba, @wk)
+
+PRI putEntry(pEntry, pName, attr, firstClus, size)
+' Fill one 32-byte directory entry.
+'
+' @param pEntry - Pointer to the entry
+' @param pName - Pointer to its 11-byte name
+' @param attr - Attribute byte
+' @param firstClus - First cluster
+' @param size - File size
+
+    bytefill(pEntry, 0, sd.DIR_ENTRY_SIZE)
+    bytemove(pEntry, pName, sd.SFN_TOTAL_LEN)
+    BYTE[pEntry + sd.DE_ATTR_OFFSET] := attr
+    WORD[pEntry + sd.DE_CLUS_HI_OFFSET] := firstClus >> 16
+    WORD[pEntry + sd.DE_CLUS_LO_OFFSET] := firstClus & $FFFF
+    LONG[pEntry + sd.DE_FILESIZE_OFFSET] := size
+
+PRI readVerifySector(lba, pBuf, pGuard) : bOk
+' Read one sector for structural verification, poisoning the buffer first.
+'
+' @param lba - absolute sector to read
+' @param pBuf - 512-byte destination buffer
+' @param pGuard - that buffer's 16-byte guard zone
+' @returns bOk - TRUE only when readSectorRaw reported SUCCESS
+'
+' The poison fill is the point: a FAILED read would leave the PREVIOUS sector's contents in place and
+' let the next content check pass on them. $A5 matches nothing this suite looks for.
+
+    bytefill(pBuf, $A5, sd.SECTOR_SIZE)
+    utils.initGuard(pGuard)
+    bOk := (sd.readSectorRaw(lba, pBuf) == sd.SUCCESS)
+    utils.checkGuard(pGuard, @"sector buffer guard")
+
+PRI wrSec(lba, pBuf) : bOk
+' Write one sector raw.
+'
+' @param lba - The sector
+' @param pBuf - What to write
+' @returns bOk - TRUE when the write was accepted
+
+    bOk := (sd.writeSectorRaw(lba, pBuf) == sd.SUCCESS)
+
+PRI cellAt(fatLba, cell) : cellValue
+' One cell of a FAT, read from the card, without its reserved high 4 bits.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cluster whose cell it is
+' @returns cellValue - The cell's low 28 bits; -1 when the sector could not be read
+
+    cellValue := -1
+    if readVerifySector(fatLba + (cell >> CELLS_SHIFT), @buf, @buf_guard)
+        cellValue := LONG[@buf + (cell & 127) * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK
+
+PRI restoreInitCard()
+' Bring the suite's own raw-access driver back after a run, which stopped it.
+
+    utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the run")
+
+PRI resetWants()
+' Forget the lines the last run looked for.
+
+    nWant := 0
+
+PRI want(pNeedle) : idx
+' Name a line the next run is to look for.
+'
+' @param pNeedle - Text a line of the run holds
+' @returns idx - The line's number, for saw()
+
+    idx := nWant
+    if nWant < MAX_WANT
+        wantPtr[nWant] := pNeedle
+        nWant++
+
+PRI saw(idx) : bSeen
+' Whether the last run printed a line that held a wanted text.
+'
+' @param idx - The number want() gave
+' @returns bSeen - TRUE when it did
+
+    bSeen := ((seenMask >> idx) & 1) <> 0
+
+PRI runCapture() : bFinished | startMs, pLine, bStarted
+' Run fsck in its own cog, collect its output, and note which wanted lines it printed and how it ended; keep its counts in rRepairs, rErrors, rDirs and
+' rFiles (-1 when it did not finish) and bring the suite's raw driver back. The suite's driver is stopped for the run, because the engine starts its own.
+'
+' @returns bFinished - TRUE when the engine's cog reported done inside RUN_LIMIT_MS; on a timeout it is stopped and FALSE is returned
+' @local startMs - Time the engine started, in milliseconds
+' @local pLine - Pointer to one output line
+' @local bStarted - The engine's cog launched
+
+    seenMask := 0
+    rVerdict := V_NONE
+    rRepairs := -1
+    rErrors := -1
+    rDirs := -1
+    rFiles := -1
+    bFinished := false
+    sd.stop()
+    bStarted := fsck.startFsck(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if bStarted
+        startMs := getms()
+        repeat
+            pLine := fsck.getOutput()
+            if pLine
+                noteLine(pLine)
+            elseif fsck.isDone()
+                repeat while (pLine := fsck.getOutput())
+                    noteLine(pLine)
+                bFinished := true
+                quit
+            if getms() - startMs > RUN_LIMIT_MS
+                quit
+        fsck.stop()
+    if bFinished
+        fsck.getResults(@rPass, @rFail, @rRepairs, @rErrors, @rWarnings, @rDirs, @rFiles)
+    restoreInitCard()
+
+PRI noteLine(pLine) | idx
+' Print one engine line, note which wanted texts it holds, and note the verdict when it is the STATUS line.
+'
+' @param pLine - Pointer to the null-terminated line
+' @local idx - Wanted line index
+
+    debug("    audit: ", zstr_(printableAuditLine(pLine)))
+    idx := 0
+    repeat while idx < nWant
+        if lineHas(pLine, wantPtr[idx])
+            seenMask |= 1 << idx
+        idx++
+    if lineHas(pLine, @"STATUS: REPAIRED")
+        rVerdict := V_REPAIRED
+    elseif lineHas(pLine, @"STATUS: ERRORS REMAIN")
+        rVerdict := V_ERRORS
+
+PRI buildNeedle(pDest, pPrefix, value, pSuffix) | nLen
+' Build a text to look for: a fixed text, a number in decimal, and a fixed text after it.
+'
+' @param pDest - The buffer, NEEDLE_BYTES long
+' @param pPrefix - Pointer to the zero-ended text that comes first
+' @param value - The unsigned number that follows it
+' @param pSuffix - Pointer to the zero-ended text that follows the number, 0 for none
+' @local nLen - Length of the text so far
+
+    bytefill(pDest, 0, NEEDLE_BYTES)
+    nLen := strsize(pPrefix) <# (NEEDLE_BYTES - 24)
+    bytemove(pDest, pPrefix, nLen)
+    nLen += appendDecimal(pDest + nLen, value)
+    if pSuffix
+        bytemove(pDest + nLen, pSuffix, strsize(pSuffix) <# (NEEDLE_BYTES - 1 - nLen))
+
+PRI appendDecimal(pDest, value) : nWritten | divisor, digit
+' Write an unsigned number in decimal at pDest.
+'
+' @param pDest - Where the first digit goes
+' @param value - The unsigned number
+' @returns nWritten - Digits written
+' @local divisor - The power of ten being taken off
+' @local digit - The digit under it
+
+    nWritten := 0
+    divisor := 1_000_000_000
+    repeat while divisor > 0
+        digit := value +/ divisor
+        value := value +// divisor
+        if digit > 0 or nWritten > 0 or divisor == 1
+            BYTE[pDest + nWritten] := "0" + digit
+            nWritten++
+        divisor := divisor / 10
+
+PRI printableAuditLine(pLine) : pCopy
+' A copy of an audit line with the words the test runner treats as a failure written in lower case. Only the copy is changed: the checks read the
+' original line.
+'
+' @param pLine - Pointer to the null-terminated audit output line
+' @returns pCopy - Pointer to the copy, valid until the next call
+
+    bytefill(@auditCopy, 0, AUDIT_LINE_MAX)
+    bytemove(@auditCopy, pLine, strsize(pLine) <# (AUDIT_LINE_MAX - 1))
+    lowerWord(@"ERROR:")
+    lowerWord(@"FATAL")
+    lowerWord(@"MISMATCH")
+    lowerWord(@"FAIL")
+    pCopy := @auditCopy
+
+PRI lowerWord(pWord) | wordLen, idx, jdx, kdx
+' Write every occurrence of a word in the audit line copy with its capitals in lower case.
+'
+' @param pWord - Pointer to the word
+' @local wordLen - Length of the word
+' @local idx - Offset in the copy where the comparison starts
+' @local jdx - Count of bytes matched at that offset
+' @local kdx - Index of the letter being lowered
+
+    wordLen := strsize(pWord)
+    idx := 0
+    repeat while auditCopy[idx] <> 0
+        jdx := 0
+        repeat while jdx < wordLen and auditCopy[idx + jdx] == BYTE[pWord + jdx]
+            jdx++
+        if jdx == wordLen
+            repeat kdx from 0 to wordLen - 1
+                if BYTE[pWord + kdx] >= "A" AND BYTE[pWord + kdx] <= "Z"
+                    auditCopy[idx + kdx] |= $20
+            idx += wordLen
+        else
+            idx++
+
+PRI lineHas(pLine, pNeedle) : bFound | needleLen, lineLen, idx, jdx
+' Find a string inside another.
+'
+' @param pLine - Pointer to the string searched
+' @param pNeedle - Pointer to the string looked for
+' @returns bFound - TRUE when pNeedle occurs inside pLine
+' @local needleLen - Length of the string looked for
+' @local lineLen - Length of the string searched
+' @local idx - Offset in pLine where the comparison starts
+' @local jdx - Count of bytes matched at that offset
+
+    bFound := false
+    needleLen := strsize(pNeedle)
+    lineLen := strsize(pLine)
+    if lineLen >= needleLen
+        repeat idx from 0 to lineLen - needleLen
+            jdx := 0
+            repeat while jdx < needleLen and BYTE[pLine + idx + jdx] == BYTE[pNeedle + jdx]
+                jdx++
+            if jdx == needleLen
+                bFound := true
+                quit
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
