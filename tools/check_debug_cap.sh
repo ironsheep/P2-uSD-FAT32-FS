@@ -14,6 +14,16 @@
 # at load, so the program prints NOTHING -- not even a banner that precedes every other
 # statement.  pnut-ts emits no error and no warning.
 #
+# ⚠ WHAT "16_384" IS, AND WHAT THE REAL ROOM IS. The compiler admits 15_872 bytes of DEBUG data, but the
+# debugger's register save buffer starts 10_752 bytes into the same area ($FEA00 against the data at $FC000), and
+# it is written on every message: a record above offset $2A00 is overwritten by the interrupted cog's registers.
+# So the room for DEBUG RECORD bytes is 10_752, not 16_384 (DOCs/Analysis/DEBUG-PRINT-FREEZE-STUDY-2026-11-03.md,
+# F9). This script does not measure that quantity: it subtracts a plain build's size from a -d build's, which also
+# holds about 4 KB of debugger and debug bytecode, so its figure runs about 4 KB above the record bytes (a suite
+# measured 9_529 by subtraction for 5_343 bytes of data). The 12_000 and 6_000 gates below are in the
+# subtraction's terms. The "DEBUG data:" figure of `pnut-ts -d -l` (debug_listing()) is the record-byte count; a
+# gate on it against 10_752 is a decision the study leaves open.
+#
 # That is expensive to diagnose.  Checking that the define reached the compiler, that the
 # arms built differently, that the clock and baud were right, and that the file was clean
 # and committed all come back fine, and none of those can see this.
@@ -175,15 +185,34 @@ rel_inc() {                        # rel_inc <dir-of-vehicle>
 }
 fail=0; thin=0; broke=0
 
+# pnut_compile <dir> <label> <pnut-ts arguments...>: compiles in <dir>. A failure is never swallowed: the compiler's
+# exit status and its last lines go to stderr under <label> (measure()'s stdout is the figure, so stderr is the only
+# place a reason can go), and the status is returned. A COMPILE_FAIL with no reason beside it was once reported for
+# an arm that compiled when built by hand; the reason is what tells a real failure from the race this script's
+# banner warns of.
+pnut_compile() {
+    local d="$1" label="$2" log rc
+    shift 2
+    log="$(mktemp "${TMPDIR:-/tmp}/check_debug_cap.XXXXXX")" || return 1
+    ( cd "$d" && $TMO pnut-ts "$@" ) >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "  pnut-ts failed (exit $rc) for $label:" >&2
+        tail -n 8 "$log" | sed 's/^/    /' >&2
+    fi
+    rm -f "$log"
+    return "$rc"
+}
+
 measure() {                        # measure <file> <arm-defines...>
     local f="$1"; shift
     local arm="$*"
     local base n d inc
     base="${f%.spin2}"
     inc="$(rel_inc "$(dirname "$f")")"
-    ( cd "$(dirname "$f")" && $TMO pnut-ts -q $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    pnut_compile "$(dirname "$f")" "$f [$arm] (plain build)" -q $arm $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
     n=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
-    ( cd "$(dirname "$f")" && $TMO pnut-ts -q -d $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    pnut_compile "$(dirname "$f")" "$f [$arm] (-d build)" -q -d $arm $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
     d=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
     echo $(( d - n ))
 }
@@ -196,7 +225,8 @@ debug_listing() {                  # debug_listing <file> <arm-defines...> -> "<
     local f="$1"; shift
     local d base inc lst bytes recs
     d="$(dirname "$f")"; base="$(basename "${f%.spin2}")"; inc="$(rel_inc "$d")"
-    ( cd "$d" && rm -f "${base}.lst" && $TMO pnut-ts -q -d -l $* $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    ( cd "$d" && rm -f "${base}.lst" )
+    pnut_compile "$d" "$f [$*] (listing build)" -q -d -l $* $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
     lst="$d/${base}.lst"
     [ -f "$lst" ] || { echo "COMPILE_FAIL"; return; }
     bytes=$(grep -m1 -E '^DEBUG data:' "$lst" | sed -E 's/^DEBUG data:[[:space:]]*([0-9_,]+).*/\1/' | tr -d '_,')

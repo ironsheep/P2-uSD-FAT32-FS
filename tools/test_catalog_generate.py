@@ -1352,8 +1352,9 @@ class CheckStep(unittest.TestCase):
             "hs_ok and hs_active differ": (census_text(active=0), "hs_ok=1 but hs_active=0"),
             "hs_ok=1 with no verify sector": (census_text(distinct=None), "no HS-VERIFY-SECTOR line"),
             "stop() failed": (census_text(stop=(-20, 0, 0)), "handed the card back badly: status -20"),
-            "stop() left CRC on": (census_text(stop=(0, 1, 0)), "command CRC checking still on 1"),
-            "stop() left high speed on": (census_text(stop=(0, 0, 1)), "left the card in high speed (hs_active_after_stop=1)"),
+            "stop() left CRC on": (census_text(stop=(0, 1, 0)), "the driver's record of command CRC checking after it crc_on_after_stop=1 (1 means the card may still be checking)"),
+            "stop() left high speed on": (census_text(stop=(0, 0, 1)), "the driver still records the card in high speed (hs_active_after_stop=1): its CMD0 was not answered idle, "
+                                          "or stop() found the worker already stopped and sent the card no CMD0"),
             "no hs_active_after_stop": (census_text().replace(" hs_active_after_stop=0", ""), "has no hs_active_after_stop"),
             "no STOP line": (census_text(omit=("STOP:",)), "no STOP line"),
             "NOINIT": (cog(noinit_census()), "could not initialize"),
@@ -2581,7 +2582,7 @@ class Generate(unittest.TestCase):
             handle.write(census_text(stop=(0, 1, 0)))
         self.assertEqual(self.run_gen("--write"), 3)
         summary, _ = CG.summarise_card("00000F14", self.folder, CG.load_expect(self.expect))
-        self.assertTrue(any("step 4" in c and "CRC checking still on" in c for c in summary["canaries"]), summary["canaries"])
+        self.assertTrue(any("step 4" in c and "crc_on_after_stop=1 (1 means the card may still be checking)" in c for c in summary["canaries"]), summary["canaries"])
 
     def test_an_identify_canary_the_canary_file_lacks_is_derived_and_blocks_write(self):
         # the closing identify's L3 line moved since step 1: check_step on the step 7 transcript says so, the file does not
@@ -4114,6 +4115,8 @@ class IdentifyTranscript(unittest.TestCase):
             self.assertIn("ID-READ says the SCR read succeeded and its bytes (%s) are not a valid SCR" % bad,
                           check(identify_text().replace(VIOLET["SCR"], bad)), bad)
         self.assertNotIn("not a valid SCR", check(identify_text().replace(VIOLET["SCR"], "$01 $85 $00 $00 $00 $00 $00 $00")))
+        self.assertIn("the driver's record of command CRC checking after it crc_on_after_stop=1 (1 means the card may still be checking)",
+                      check(identify_text(crc_on=1)))
         self.assertIn("handed the card back badly", check(identify_text(crc_on=1)))
         self.assertIn("handed the card back badly", check(identify_text(stop_status=-20)))
         self.assertIn("own CRC7 does not match", check(identify_text().replace("REG-CRC7: cid=1", "REG-CRC7: cid=0")))

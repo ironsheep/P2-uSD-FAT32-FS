@@ -30,8 +30,8 @@
 #                                              punctuation are stripped, and a list element that is not a plain name
 #                                              refuses the sheet (exit 1, the line shown). A line with no --only,
 #                                              other than --compile-only, --reformat-only and --help, is judged as
-#                                              the runner's whole roster (its SUITES array, plus format and fsck
-#                                              with --include-format), so a full-sweep sheet needs every roster suite
+#                                              the runner's whole roster (its SUITES array, plus the SUITES+= lines
+#                                              of its --include-format block), so a full-sweep sheet needs every roster suite
 #                                              CLEAN
 #
 # DEBUG-DATA RECORD. Before anything else, --sheet refuses (exit 1, the command to run named) a sheet whose suites have no
@@ -58,6 +58,28 @@
 # the audit-judged files. A comment is a single-quote line comment or a { } block (a {{ }} doc block included, nested,
 # possibly over many lines); #ifdef arms are not told apart, so a declareSuite() in one arm counts for every arm.
 # tools/check_suite_declarations.sh reports the same programs tree-wide as UNDECLARED lines.
+# LOOK-ALIKES. A sheet names a card by what can be seen (brand, model, capacity and the mark that tells it from its
+# look-alike), then the PSN. --sheet reads the look-alike table of DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md ("Telling the
+# look-alikes apart"; the self-test alone can point the rule at another plan) and refuses the sheet (exit 1, each line
+# shown) when
+#   - a line names a look-alike's PSN and its mark ("violet" or "unmarked", any case) does not stand next to that PSN: in
+#     the same clause (no ; and no sentence stop between) within six words of it, nearer to it than to any other PSN of
+#     the line, and not negated; in a table row that names one look-alike PSN, a mark in any cell of the row is that
+#     PSN's; when both marks stand near one PSN, the nearer one counts if the other only describes another card ("the
+#     unmarked card") ("not violet", "no ...", "non-violet", "un-violet" are not the mark). A PSN is 8 hex
+#     digits with or without the $ and the underscore, also as 0x..., PSN$..., PSN 300ED10C, or split by a hyphen or a
+#     space (300E-D10C, 300E D10C); a 4-digit tail alone (D10C, $1680, ...D10C, "ending 1680") names the card whose PSN
+#     ends in it (a tail of digits only needs the $, the dots or "ending"), or
+#   - a line names a card whose row says "mark not recorded": it goes on no sheet until Stephen gives its mark, or
+#   - a ``` or ~~~ fence is opened and never closed (the lines after it would go unread).
+# A line that excludes the card from the visit is not a naming line: the PSN followed directly by "is not in this
+# visit", "never seated", "is not seated", "not on this sheet", "is excluded", "is left out", or led into, within a few
+# words and a clause, by "do not seat", "never use", "excluding", "omitting". A bare "skip", "except", "not used" or "never
+# formatted" excludes nothing.
+# Not judged: lines inside a ``` or ~~~ fence and lines that start as a command (./ tools/ bash sh cd $), where a PSN is a
+# path or an argument; a hex run touching a letter, a digit or a slash is a word or a path, not a PSN. A line indented four
+# spaces is judged as prose (a nested list item is not a code block). A plan or table that cannot be read is exit 2, never
+# a pass. Only the visit being sent is read.
 # The smoke rule: a judged sheet line holding both run_test.sh and SD_RT_smoke_tests, anywhere on the line, is
 # refused, in a survey block or out of one; the smoke suite runs only through run_regression.sh.
 #
@@ -112,6 +134,7 @@ SUITE_DIR="src/regression-tests"
 APPARATUS_DIR="src/regression-tests/apparatus"
 TAB="$(printf '\t')"
 
+CRLF_COPY=""
 N_CLEAN=0; N_PARTIAL=0; N_NEVER=0
 LEDGER_FAULT=0
 
@@ -285,6 +308,14 @@ roster_suites() {
         | sed -E 's/^[[:space:]]*(SUITES\+=\()?"([A-Za-z0-9_]+\.spin2):[0-9]+".*/\2/'
 }
 
+# roster_optin -> the suites (file name without .spin2) the runner adds only under --include-format: the SUITES+= lines
+# inside its 'if [[ "$INCLUDE_FORMAT" == true ]]; then ... fi' block, one per line
+roster_optin() {
+    awk '/^[[:space:]]*if \[\[ "\$INCLUDE_FORMAT" == true \]\]; then/ { on = 1; next } on && /^fi([[:space:]]|$)/ { on = 0 } on' "$ROSTER" \
+        | grep -E '^[[:space:]]*SUITES\+=\(?"[A-Za-z0-9_]+\.spin2:[0-9]+"' \
+        | sed -E 's/^[[:space:]]*SUITES\+=\(?"([A-Za-z0-9_]+)\.spin2:[0-9]+".*/\1/'
+}
+
 # roster_files -> the repo-relative files the ledger's #roster lines name, one per line, in ledger order
 roster_files() {
     awk -F'\t' '$1 == "#roster" && $2 != "" { print $2 }' "$LEDGER"
@@ -441,7 +472,7 @@ sealed_rule_awk() {
                     seg = trimsp(substr(seg, 1, cut - 1))
                     nt = split(seg, tk, /[ \t]+/)
                     isinv = 0
-                    if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
+                    if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)([ \t]+(--|--?[A-Za-z][A-Za-z0-9_-]*|[-+]o[ \t]+[A-Za-z]+))*[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
                     for (j = 1; j <= nt; j++) if (tk[j] ~ /^--?[A-Za-z]/) isinv = 1
                     if (!isinv) continue
                     # the container-side and no-hardware forms
@@ -562,13 +593,216 @@ sheet_retrospective() {
     fi
 }
 
+# sheet_lookalikes <sheet>: refuses (exit 1) a sheet whose visit names a look-alike card without the mark that tells it
+# from its twin, or a card whose mark is not recorded; exit 2 when the look-alike table cannot be read (LOOK-ALIKES in the
+# header). The table is the rows after "| Look-alikes | Card | Mark | Source |": the card cell holds one or more `$PSN`,
+# the mark cell begins VIOLET or UNMARKED, or says "mark not recorded".
+# The plan is read from the project; only tools/test_check_suite_audits.sh, which sets both variables, may point the rule
+# at another file, so no ordinary environment redirects a gate to a table of its own.
+LOOKALIKE_PLAN="$ROOT/DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md"
+if [ "${CHECK_SUITE_AUDITS_SELFTEST:-}" = "1" ] && [ -n "${CHECK_SUITE_AUDITS_TEST_PLAN:-}" ]; then
+    LOOKALIKE_PLAN="$CHECK_SUITE_AUDITS_TEST_PLAN"
+fi
+sheet_lookalikes() {
+    local sheet="$1" table found
+    if [ ! -r "$LOOKALIKE_PLAN" ]; then
+        echo "check_suite_audits: cannot read the look-alike table's plan '$LOOKALIKE_PLAN'" >&2; exit 2
+    fi
+    table=$(awk -F'|' '
+        /^\| Look-alikes \|/ { on = 1; next }
+        on && !/^\|/ { exit }
+        on && /^\|[-: |]+\|$/ { next }
+        on {
+            low = tolower($4); mark = "none"
+            if (low ~ /^ *violet/) mark = "violet"
+            else if (low ~ /^ *unmarked/) mark = "unmarked"
+            s = $3
+            while (match(s, /[$][0-9A-Fa-f_]+/)) {
+                psn = substr(s, RSTART + 1, RLENGTH - 1); gsub(/_/, "", psn)
+                print toupper(psn) ":" mark
+                s = substr(s, RSTART + RLENGTH)
+            }
+        }' "$LOOKALIKE_PLAN" | tr '\n' ' ')
+    if [ -z "$table" ]; then
+        echo "check_suite_audits: no look-alike table (a row '| Look-alikes | Card | Mark | Source |' and its rows) in $LOOKALIKE_PLAN" >&2; exit 2
+    fi
+    found=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet" | awk -v tbl="$table" '
+        # ntok: the words in txt (the separators of a table row, the quotes and the brackets are not words)
+        function ntok(txt,   n, parts, k, c) {
+            n = split(txt, parts, /[ \t|,()`"*<>]+/); c = 0
+            for (k = 1; k <= n; k++) if (parts[k] != "") c++
+            return c
+        }
+        function clausebreak(txt) { return (txt ~ /;/ || txt ~ /[.!?]([ \t]|$)/) }
+        # gapdist: the words between a mark [a1,a2) and a PSN [b1,b2) of the line, 999 across a clause break
+        function gapdist(a1, a2, b1, b2,   between) {
+            if (a2 <= b1) between = substr(L2, a2, b1 - a2)
+            else if (b2 <= a1) between = substr(L2, b2, a1 - b2)
+            else return 0
+            if (clausebreak(between)) return 999
+            return ntok(between)
+        }
+        # ncell: the number of table cell separators before position pos of the line
+        function ncell(pos,   t, c) {
+            t = substr(L2, 1, pos - 1); c = gsub(/[|]/, "", t)
+            return c
+        }
+        function addpsn(s, e, p) { np++; PS[np] = s; PE[np] = e; PV[np] = p }
+        # lastrest: the text after the last match of re in txt, or "\001" when there is none
+        function lastrest(txt, re,   rest, found) {
+            found = 0; rest = txt
+            while (match(rest, re)) { found = 1; rest = substr(rest, RSTART + RLENGTH) }
+            return found ? rest : "\001"
+        }
+        # excluded: the line says PSN number p is not in the visit. The phrase must apply to that PSN: it follows the
+        # PSN directly ("<PSN> is not in this visit", "<PSN>, which is not seated") or it leads into the PSN within a
+        # few words with nothing between that starts another thought ("never seat the Lexar <PSN>").
+        function excluded(p,   nxt, fol, pre, cs, k, rest) {
+            nxt = (p < np) ? PS[p + 1] : length(L2) + 1
+            fol = tolower(substr(L2, PE[p], nxt - PE[p]))
+            if (fol ~ /^[`"),(: -]*((which|that)[ ]+)?(is|are|stays|stay|remains)?[ ]*(not|never)[ ]+(in[ ]+(this|the|that)[ ]+(visit|sheet|run|pass|crossing)|seated|seat|on[ ]+(this|the)[ ]+sheet|part[ ]+of[ ]+this[ ]+visit)/) return 1
+            if (fol ~ /^[`"),(: -]*((which|that)[ ]+)?(is|are|stays|stay|remains)[ ]+(excluded|left out|omitted|skipped)/) return 1
+            pre = tolower(substr(L2, 1, PS[p] - 1))
+            if (p > 1) pre = tolower(substr(L2, PE[p - 1], PS[p] - PE[p - 1]))
+            cs = 0
+            for (k = length(pre); k >= 1; k--) if (substr(pre, k, 1) == ";") { cs = k; break }
+            pre = substr(pre, cs + 1)
+            rest = lastrest(pre, "(do not|dont|never|must not|will not|not to|cannot|can.t|does not)[ ]+(seat|use|include|install|load)[ ]+")
+            if (rest != "\001" && !clausebreak(rest) && ntok(rest) <= 7 && rest !~ /(^|[ ])(but|except|only|and|then|before|after|unless)([ ]|$)/) return 1
+            rest = lastrest(pre, "(excluding|omitting|leaving out)[ ]+")
+            if (rest != "\001" && !clausebreak(rest) && ntok(rest) <= 7 && rest !~ /(^|[ ])(but|except|only|and|then|before|after|unless)([ ]|$)/) return 1
+            if (pre ~ /^[ \t>*-]*(not seated|excluded|not in this visit|left out|not on this sheet)[: -]*[^;.]*$/) return 1
+            return 0
+        }
+        function judge(line, nr,   rest, off, s, e, len, tokraw, hex, i, j, h, gap, dollar, nt, kind, prev, neg, m, p, d, best, bi, tie, need, wrong, a, ok, ell, ok2, cand, isrow, distinct, nounmod, key, hv, hu, hneed, hwrong) {
+            L2 = line
+            gsub(/0[xX]/, "$", L2)
+            gsub(/[Pp][Ss][Nn][:#= ]*/, " ", L2)
+            LOW = tolower(L2)
+            np = 0; nm = 0; nt = 0
+            delete PS; delete PE; delete PV; delete MS; delete ME; delete MK; delete MN; delete AD; delete AM; delete SEEN
+            delete TS; delete TE; delete TH; delete TD
+            rest = L2; off = 0
+            while (match(rest, /[$]?[0-9A-Fa-f_]+/)) {
+                s = off + RSTART; len = RLENGTH; e = s + len
+                tokraw = substr(rest, RSTART, RLENGTH)
+                off += RSTART + RLENGTH - 1
+                rest = substr(rest, RSTART + RLENGTH)
+                if ((s > 1 && substr(L2, s - 1, 1) ~ /[A-Za-z0-9\/]/) || substr(L2, e, 1) ~ /[A-Za-z0-9\/]/) continue
+                hex = tokraw; gsub(/[$_]/, "", hex); hex = toupper(hex)
+                if (hex == "") continue
+                dollar = (substr(tokraw, 1, 1) == "$")
+                if (s > 3 && (substr(L2, s - 3, 3) == "..." || substr(L2, s - 3, 3) == "\342\200\246")) dollar = 1
+                if (s > 7 && substr(LOW, s - 7, 7) == "ending ") dollar = 1
+                nt++; TS[nt] = s; TE[nt] = e; TH[nt] = hex; TD[nt] = dollar
+            }
+            i = 1
+            while (i <= nt) {
+                h = TH[i]
+                if (length(h) == 8) {
+                    if (h in mark) addpsn(TS[i], TE[i], h)
+                    i++; continue
+                }
+                if (length(h) == 4 && i < nt && length(TH[i + 1]) == 4 && substr(L2, TS[i + 1], 1) != "$") {
+                    gap = substr(L2, TE[i], TS[i + 1] - TE[i])
+                    if (gap ~ /^[ -]+$/ && length(gap) <= 3 && ((h TH[i + 1]) in mark)) {
+                        addpsn(TS[i], TE[i + 1], h TH[i + 1])
+                        i += 2; continue
+                    }
+                }
+                if (length(h) == 4 && (h ~ /[A-F]/ || TD[i])) {
+                    for (cand in mark) if (substr(cand, 5) == h) addpsn(TS[i], TE[i], cand)
+                }
+                i++
+            }
+            if (np == 0) return
+            rest = LOW; off = 0
+            while (match(rest, /un-?marked|violet/)) {
+                s = off + RSTART; len = RLENGTH
+                kind = (substr(rest, RSTART, 2) == "un") ? "unmarked" : "violet"
+                off += RSTART + RLENGTH - 1
+                rest = substr(rest, RSTART + RLENGTH)
+                if (s > 1 && substr(LOW, s - 1, 1) ~ /[a-z]/) continue
+                prev = substr(LOW, 1, s - 1)
+                neg = (prev ~ /(^|[^a-z])(not|no|non|never|without|nor|isn.t|aren.t|wasn.t)[ -]+((a|an|the|really|quite|any)[ ]+)?$/ || prev ~ /(^|[^a-z])(un|non)-?$/)
+                nm++; MS[nm] = s; ME[nm] = s + len; MK[nm] = kind; MN[nm] = neg
+            }
+            # a table row naming one look-alike PSN is judged by its cells: every mark of the row is for that PSN
+            isrow = (line ~ /^[ \t]*\|/); distinct = 0
+            for (p = 1; p <= np; p++) if (!(PV[p] in SEEN)) { SEEN[PV[p]] = 1; distinct++ }
+            for (m = 1; m <= nm; m++) {
+                if (MN[m]) continue
+                nounmod = (substr(LOW, ME[m]) ~ /^[ ]+(card|one|sd|microsd|sample|specimen|twin|unit|copy|sibling|pair)([^a-z]|$)/)
+                if (isrow && distinct == 1) {
+                    for (p = 1; p <= np; p++) { key = p SUBSEP MK[m]; AD[key] = 0; AM[key] = 0 }
+                    continue
+                }
+                best = 999; bi = 0; tie = 0
+                for (p = 1; p <= np; p++) {
+                    d = gapdist(MS[m], ME[m], PS[p], PE[p])
+                    # in a row naming several PSNs a mark of the same cell as a PSN is nearer to it than one of another cell
+                    if (isrow && d < 999 && ncell(MS[m]) != ncell(PS[p])) d += 0.5
+                    if (d < best) { best = d; bi = p; tie = 0 }
+                    else if (d == best && d < 999) tie = 1
+                }
+                if (bi > 0 && best <= 6.5 && !tie) {
+                    key = bi SUBSEP MK[m]
+                    if (!(key in AD)) { AD[key] = best; AM[key] = nounmod }
+                    else { if (best < AD[key]) AD[key] = best; AM[key] = (AM[key] && nounmod) }
+                }
+            }
+            for (p = 1; p <= np; p++) {
+                if (excluded(p)) continue
+                if (mark[PV[p]] == "none") {
+                    printf "  line %d: $%s has no mark recorded, so it goes on no sheet: %s\n", nr, PV[p], line
+                    continue
+                }
+                need = mark[PV[p]]; wrong = (need == "violet") ? "unmarked" : "violet"
+                hv = ((p SUBSEP "violet") in AD); hu = ((p SUBSEP "unmarked") in AD)
+                # both marks near one PSN: the nearer one is the one for it when the farther one only describes
+                # another card ("the unmarked card")
+                if (hv && hu) {
+                    if (AD[p SUBSEP "violet"] < AD[p SUBSEP "unmarked"] && AM[p SUBSEP "unmarked"]) hu = 0
+                    else if (AD[p SUBSEP "unmarked"] < AD[p SUBSEP "violet"] && AM[p SUBSEP "violet"]) hv = 0
+                }
+                hneed = (need == "violet") ? hv : hu; hwrong = (need == "violet") ? hu : hv
+                if (!hneed || hwrong)
+                    printf "  line %d: $%s is %s and the line does not say so next to it (the mark stands in the same clause within six words, or in the same table row, not negated): %s\n", nr, PV[p], toupper(need), line
+            }
+        }
+        BEGIN { n = split(tbl, t, " "); for (i = 1; i <= n; i++) { split(t[i], kv, ":"); mark[kv[1]] = kv[2] } }
+        /^[ \t]*(```|~~~)/ {
+            kind = ($0 ~ /^[ \t]*```/) ? "`" : "~"
+            if (fence == "") { fence = kind; fline = NR } else if (fence == kind) fence = ""
+            next
+        }
+        fence != "" { next }
+        /^[ \t]*(\.\/|tools\/|bash |sh |cd |[$] )/ { next }
+        { judge($0, NR) }
+        END { if (fence != "") printf "  line %d: a code fence opened here is never closed, so the lines after it cannot be read as card-naming lines\n", fline }')
+    if [ -n "$found" ]; then
+        echo "check_suite_audits: the sheet names a look-alike card without its mark (DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md, 'Telling the look-alikes apart'); name it by brand, model, capacity and mark, then the PSN:" >&2
+        printf '%s\n' "$found" >&2
+        exit 1
+    fi
+}
+
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed undeclared
     local marked survey_text main_text survey_toks survey_files survey_bad
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
+    # A sheet saved with CRLF line ends is read as the same sheet with LF: a trailing CR would sit in every last word
+    # of every line (a runner's last option, a --only list, a heading).
+    if grep -q "$(printf '\r')" "$sheet"; then
+        CRLF_COPY="$(mktemp "${TMPDIR:-/tmp}/check_suite_audits_sheet.XXXXXX")" || exit 2
+        trap 'rm -f "$CRLF_COPY"' EXIT
+        tr -d '\r' < "$sheet" > "$CRLF_COPY"
+        sheet="$CRLF_COPY"
+    fi
     sheet_retrospective "$sheet"
+    sheet_lookalikes "$sheet"
     sheet_cap_record "$sheet"
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
@@ -609,10 +843,11 @@ mode_sheet() {
     # The runner takes the last --only on a command line; the gate reads every one, strips quotes and trailing
     # punctuation, and refuses the sheet (exit 1) when an element left is not a plain name. A command line with no
     # --only that runs suites (anything but --compile-only, --reformat-only and --help) stands for the runner's whole
-    # roster: every suite of its SUITES array, plus format and fsck with --include-format. An invocation is the
+    # roster: every suite of its SUITES array, plus the suites its --include-format block adds (roster_optin) with that option. An invocation is the
     # runner's name written as a path (./ or tools/), after bash or sh, at the start of a line, or followed by an option.
-    sweep_base=$(roster_suites 2>/dev/null | sed 's/\.spin2$//' | grep -v -E '^SD_RT_(format|fsck)_tests$' | tr '\n' ' ' || true)
-    marked=$(printf '%s\n' "$text" | awk -v base="$sweep_base" '
+    sweep_optin=$(roster_optin 2>/dev/null | tr '\n' ' ' || true)
+    sweep_base=$(roster_suites 2>/dev/null | sed 's/\.spin2$//' | awk -v optin=" $sweep_optin" 'index(optin, " " $0 " ") == 0' | tr '\n' ' ' || true)
+    marked=$(printf '%s\n' "$text" | awk -v base="$sweep_base" -v optin="$sweep_optin" '
         function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         function isq(c) { return (c == "\"" || c == "\047") }
         function stripq(s,   c) {
@@ -641,7 +876,7 @@ mode_sheet() {
                 seg = substr(seg, 1, cut - 1)
                 nt = split(seg, tk, /[ \t]+/)
                 isinv = 0
-                if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
+                if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)([ \t]+(--|--?[A-Za-z][A-Za-z0-9_-]*|[-+]o[ \t]+[A-Za-z]+))*[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
                 for (j = 1; j <= nt; j++) if (tk[j] ~ /^--?[A-Za-z]/) isinv = 1
                 if (!isinv) continue
                 hasonly = 0; incf = 0; skip = 0
@@ -679,7 +914,7 @@ mode_sheet() {
                 if (!hasonly && !skip) {
                     if (base == "") { BADMSG = "a run with no --only needs the roster, and tools/run_regression.sh has none"; return "" }
                     extra = extra " " base
-                    if (incf) extra = extra " SD_RT_format_tests SD_RT_fsck_tests"
+                    if (incf) extra = extra " " optin
                 }
             }
             return extra

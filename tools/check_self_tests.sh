@@ -55,6 +55,7 @@ SELF_TESTS=(
     "bash test_seal.sh"
     "bash check_runner_verdicts.sh"
     "bash check_suite_declarations.sh"
+    "python3 -I check_declared_counts.py --selftest"
     "bash run_shipped_programs.sh --self-test"
     "python3 -I gen_card_vectors.py --check"
     "python3 -I seed_fault.py --check"

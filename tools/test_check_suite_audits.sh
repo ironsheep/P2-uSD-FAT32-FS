@@ -27,6 +27,9 @@
 #               continuation, and a list that is not a name refuses the sheet; a line with no --only (--flags, a bare
 #               sweep, --include-format) is judged as the whole roster, and --compile-only, --reformat-only and --help
 #               are not
+#   look-alikes a PSN the look-alike table gives a mark must be on a line that holds the mark (any case, bare or with $ and
+#               underscore); a card whose mark is not recorded refuses the sheet; a fence, a command line, a path, a longer
+#               word and a line below the first DONE block are not read; an unreadable plan or a plan with no table is exit 2
 #   undeclared  a sheet naming a program that prints the totals line and never declares (a diagnostic, or a suite, also
 #               when named in a survey block) is refused, naming it; one that declares, one that only mentions the
 #               call in a comment, and an apparatus probe pass that rule; a diagnostic with no roster row is covered when
@@ -43,6 +46,9 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REAL_ROOT="$(cd "$HERE/.." && pwd)"
+# The fixture projects take the project's own source scope, read the one way every tool reads it.
+. "$HERE/lib_scope.sh" || { echo "cannot source $HERE/lib_scope.sh"; exit 2; }
+scope_load "$REAL_ROOT" || exit 2
 W="$(mktemp -d "${TMPDIR:-/tmp}/suite_audits_test.XXXXXX")"
 trap 'rm -rf "$W"' EXIT
 
@@ -70,8 +76,14 @@ new_proj() {
     # --sheet sources the scope and cap-record libs, which read the scope conf and cksum the gate's checker and its lib
     cp "$REAL_ROOT/tools/lib_scope.sh" "$REAL_ROOT/tools/lib_cap_record.sh" \
        "$REAL_ROOT/tools/check_debug_cap.sh" "$REAL_ROOT/tools/lib_timeout.sh" "$p/tools/"
-    mkdir -p "$p/.claude"
-    echo "SOURCE_SHA_SCOPE=src/ diagnostic-tests/" > "$p/.claude/baton-flip.conf"
+    mkdir -p "$p/.claude" "$p/DOCs/Plans"
+    # the look-alike table --sheet reads (the same shape as DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md section 3)
+    printf '%s\n' '| Look-alikes | Card | Mark | Source |' '|---|---|---|---|' \
+        '| Lexar Silver Plus 128 GB | `$300E_D10C` | VIOLET | t |' '| | `$300E_D3B0` | UNMARKED | t |' \
+        '| PNY 16 GB | `$01CD_5CF5` | UNMARKED (the first of the pair) | t |' '| | `$DADB_EF2C` | VIOLET | t |' \
+        '| Cloudisk 2 GB | `$0000_1680` (SDSC), `$0001_9B39` | mark not recorded | - |' '' 'after the table' \
+        > "$p/DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md"
+    echo "SOURCE_SHA_SCOPE=${SOURCE_SCOPE[*]}" > "$p/.claude/baton-flip.conf"
     : > "$p/tools/suite_audit_ledger.tsv"
     ( cd "$p" && git init -q . )
 }
@@ -115,7 +127,7 @@ cap_fixture() {
     # a pass is only recorded at a clean scope: whatever the case left in the scope is committed first
     ( cd "$d" && git add -A src; [ ! -d diagnostic-tests ] || git add -A diagnostic-tests; git diff --cached --quiet || git commit -q -m "scope for the cap record" )
     [ "${CAP_MODE:-}" = none ] && return 0
-    sha=$( . "$d/tools/lib_cap_record.sh"; CAP_ROOT="$d"; cap_scope_sha src/ diagnostic-tests/ )
+    sha=$( . "$d/tools/lib_cap_record.sh"; CAP_ROOT="$d"; cap_scope_sha "${SOURCE_SCOPE[@]}" )
     [ "${CAP_MODE:-}" = stale ] && sha=0000000000000000000000000000000000000000
     (
         . "$d/tools/lib_cap_record.sh"
@@ -307,6 +319,118 @@ expect_line  "sheet: a sheet naming a suite is judged on the framework too" "$OU
 
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
+
+# the look-alike rule: a PSN with a recorded mark needs that mark on its line, a PSN whose mark is not recorded goes on
+# no sheet, and a fence, a command line and a path are not card-naming lines
+SUITE_LINE='step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2'
+printf '%s\nSeat the Lexar Silver Plus 128 GB `$300E_D10C`.\n' "$SUITE_LINE" > "$W/sheet_la_nomark.md"
+run_gate "$P1" --sheet "$W/sheet_la_nomark.md"
+expect_eq    "look-alikes: a PSN without its mark refuses the sheet" "$RC" "1"
+expect_has   "look-alikes: the line and the mark it lacks are shown" "$OUT" "\$300ED10C is VIOLET"
+printf '%s\nSeat the Lexar Silver Plus 128 GB (VIOLET) `$300E_D10C`.\n' "$SUITE_LINE" > "$W/sheet_la_mark.md"
+run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: a PSN with its mark passes" "$RC" "0"
+printf '%s\nSeat the PNY 16 GB 01cd5cf5 (violet).\n' "$SUITE_LINE" > "$W/sheet_la_wrong.md"
+run_gate "$P1" --sheet "$W/sheet_la_wrong.md"
+expect_eq    "look-alikes: another card's mark does not count, and a bare lower-case PSN is read" "$RC" "1"
+printf '%s\nSeat the Cloudisk 2 GB `$0001_9B39` (unmarked).\n' "$SUITE_LINE" > "$W/sheet_la_none.md"
+run_gate "$P1" --sheet "$W/sheet_la_none.md"
+expect_eq    "look-alikes: a card whose mark is not recorded refuses the sheet whatever the line says" "$RC" "1"
+expect_has   "look-alikes: the refusal says the mark is not recorded" "$OUT" "has no mark recorded"
+printf '%s\n```\ncard $300ED10C\n```\ncd tools/logs && ls 300ED10C\nlogs under tools/logs/catalog/300ED10C/ and SD300ED10Cx\n' "$SUITE_LINE" > "$W/sheet_la_skips.md"
+run_gate "$P1" --sheet "$W/sheet_la_skips.md"
+expect_eq    "look-alikes: a fence, a command line, a path and a longer word are not card-naming lines" "$RC" "0"
+printf '%s\n# DONE\nold `$300E_D10C`\n' "$SUITE_LINE" > "$W/sheet_la_done.md"
+run_gate "$P1" --sheet "$W/sheet_la_done.md"
+expect_eq    "look-alikes: a line below the first DONE block is not read" "$RC" "0"
+mv "$P1/DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md" "$W/plan_kept.md"
+run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: an unreadable plan is exit 2, never a pass" "$RC" "2"
+printf 'no table here\n' > "$P1/DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md"
+run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: a plan with no table is exit 2" "$RC" "2"
+mv "$W/plan_kept.md" "$P1/DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md"
+
+# the mark must stand next to its own PSN, not negated, and a line that excludes the card from the visit names nothing
+# la <name> <want-rc> <line>...: a sheet of the suite line and the lines, judged
+la() {
+    local name="$1" want="$2"; shift 2
+    { printf '%s\n' "$SUITE_LINE"; printf '%s\n' "$@"; } > "$W/sheet_la_t.md"
+    run_gate "$P1" --sheet "$W/sheet_la_t.md"
+    expect_eq    "look-alikes: $name" "$RC" "$want"
+}
+la "two cards with their marks swapped are refused" 1 'Seat Lexar `$300E_D10C` unmarked and `$300E_D3B0` violet.'
+la "a negated mark is not the mark" 1 'Seat Lexar `$300E_D10C` (not violet).'
+la "a mark of the first clause is not the second card's" 1 'Seat Cloudisk violet; the Lexar `$300E_D10C` too.'
+la "a mark in an earlier sentence is not next to the PSN" 1 'Seat Lexar. Violet is the colour of the other one. `$300E_D10C`'
+la "each card with its own mark passes" 0 'Seat the Lexar `$300E_D10C` violet and the Lexar `$300E_D3B0` unmarked.'
+la "a mark before its PSN passes" 0 'Seat the violet Lexar `$300E_D10C` and the unmarked Lexar `$300E_D3B0`.'
+la "a table row with the mark in its cell passes" 0 '| 1 | Lexar | `$300E_D10C` (violet) | ok |'
+la "a negated other mark beside the right one passes" 0 'Seat the Lexar `$300E_D3B0` (unmarked, not violet).'
+la "a mark with a negating prefix is not the mark" 1 'Seat the Lexar `$300E_D10C` (un-violet).'
+printf '%s\n```\nseat `$300E_D10C` with no mark\nnever closed\n' "$SUITE_LINE" > "$W/sheet_la_open.md"
+run_gate "$P1" --sheet "$W/sheet_la_open.md"
+expect_eq    "look-alikes: an unclosed fence refuses the sheet" "$RC" "1"
+expect_has   "look-alikes: and says where it opened" "$OUT" "never closed"
+printf '%s\n~~~\ncard `$300E_D10C`\n~~~\n' "$SUITE_LINE" > "$W/sheet_la_tilde.md"
+run_gate "$P1" --sheet "$W/sheet_la_tilde.md"
+expect_eq    "look-alikes: a ~~~ fence hides its lines" "$RC" "0"
+printf '%s\n~~~\ncard `$300E_D10C`\n' "$SUITE_LINE" > "$W/sheet_la_tilde_open.md"
+run_gate "$P1" --sheet "$W/sheet_la_tilde_open.md"
+expect_eq    "look-alikes: an unclosed ~~~ fence refuses the sheet" "$RC" "1"
+printf '%s\n```\n~~~\n```\n' "$SUITE_LINE" > "$W/sheet_la_mixed.md"
+run_gate "$P1" --sheet "$W/sheet_la_mixed.md"
+expect_eq    "look-alikes: a tilde fence line inside a backtick fence is text, and the fence closes" "$RC" "0"
+la "a line indented four spaces is judged as prose" 1 '    Seat the Lexar `$300E_D10C` here.'
+la "a 4-digit tail names the card" 1 'Seat the Lexar D10C.'
+la "a 4-digit tail with its mark passes" 0 'Seat the Lexar D10C (violet).'
+la "a tail of digits only is a number without the dollar" 0 'The card reads 1680 bytes a second.'
+la "a tail of digits with the dollar names the card" 1 'Seat the Cloudisk $1680.'
+la "a tail after an ellipsis names the card" 1 'Seat the Lexar ...D3B0.'
+la "PSN glued to the dollar names the card" 1 'Seat the Lexar PSN$300E_D10C.'
+la "PSN glued to the dollar, with its mark, passes" 0 'Seat the Lexar PSN$300E_D10C violet.'
+la "PSN and a space names the card" 1 'Seat the Lexar PSN 300ED10C.'
+la "0x form names the card" 1 'Seat the Lexar 0x300ED10C.'
+la "0x form with its mark passes" 0 'Seat the Lexar 0x300ED10C violet.'
+la "a hyphen-split PSN names the card" 1 'Seat the Lexar 300E-D10C.'
+la "a space-split PSN names the card" 1 'Seat the Lexar 300E D10C.'
+la "a space-split PSN with its mark passes" 0 'Seat the Lexar 300E D10C (violet).'
+la "an excluded card, not in the visit" 0 'Seat the Lexar `$300E_D10C` violet. `$300E_D3B0` is not in this visit.'
+la "an excluded card, never seated" 0 '`$300E_D3B0` is never seated.'
+la "an excluded card, not seated" 0 'The Lexar `$300E_D3B0` is not seated.'
+la "an excluded card, do not seat" 0 'Do not seat the Lexar `$300E_D3B0`.'
+la "an unrecorded card that is not in the visit" 0 'The Cloudisk `$0001_9B39` is not in this visit.'
+la "an exclusion in one clause does not cover a card of the next" 1 '`$300E_D3B0` is not in this visit; seat the Lexar `$300E_D10C`.'
+la "not unmarked is not an exclusion" 1 'The Lexar `$300E_D3B0` is not unmarked.'
+# a table row is judged by its cells, and the prose window is six words
+la "a table row with the mark in another cell, before the PSN, passes" 0 '| V | 5 | violet, Gigastone Camera Plus 64 GB | `$300E_D10C` | ID, VS |'
+la "a table row with the mark in another cell, after the PSN, passes" 0 '| 3 | `$300E_D10C` | Lexar Silver Plus 128 GB | violet | ID, VS |'
+la "a table row with the other card's mark in its cells is refused" 1 '| 3 | `$300E_D10C` | Lexar Silver Plus 128 GB | unmarked | ID, VS |'
+la "a table row with no mark is refused" 1 '| 3 | `$300E_D10C` | Lexar Silver Plus 128 GB | ID, VS |'
+la "a table row naming two look-alikes is judged by nearness" 1 '| 3 | `$300E_D10C` | `$300E_D3B0` | violet | ID |'
+la "a table row naming two look-alikes, each with its mark beside it, passes" 0 '| violet `$300E_D10C` | unmarked `$300E_D3B0` | ID |'
+la "a table row naming two look-alikes with the marks swapped is refused" 1 '| violet `$300E_D3B0` | unmarked `$300E_D10C` | ID |'
+la "the opposite mark of another noun, four words after the PSN, is not its mark" 0 'Seat the violet Lexar `$300E_D10C` in place of the unmarked card.'
+la "the opposite mark after the PSN, with no card noun, is still its mark" 1 'Seat the violet Lexar `$300E_D10C` in place of the unmarked Lexar.'
+la "the mark six words from the PSN counts" 0 'Seat the Lexar `$300E_D10C` as the one you see, the violet one.'
+la "the mark eight words from the PSN does not" 1 'Seat the Lexar `$300E_D10C` as the card that you can see by now, violet.'
+# an exclusion applies to the PSN it is said of
+la "a not-used clause after a PSN does not exclude it" 1 'Seat the PNY 16 GB `$DADB_EF2C`, which was not used yesterday.'
+la "a skip of another step does not exclude the PSN" 1 'Skip the power cycle and seat the Lexar `$300E_D10C`.'
+la "an except of another step does not exclude the PSN" 1 'Run every step except step 6 on the Lexar `$300E_D10C`.'
+la "a never-formatted card is not excluded" 1 'Seat the Lexar `$300E_D10C` with the card never formatted.'
+la "a card that is not seated, said after a comma, is excluded" 0 'The Lexar `$300E_D3B0`, which is not seated.'
+la "an excluding clause leading into the PSN excludes it" 0 'Run both, excluding the Lexar `$300E_D3B0`.'
+la "an unmarked card that is not in this visit, said as written in the plan" 0 'The unmarked Lexar 16 GB `$300E_D3B0` is not in this visit.'
+la "a do-not clause with another thought before the PSN does not exclude it" 1 'Do not seat anything yet but the Lexar `$300E_D10C`.'
+# the look-alike plan is the project's; the self-test variable pair alone moves it
+printf 'no table here\n' > "$W/other_plan.md"
+LOOKALIKE_PLAN="$W/other_plan.md" run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: LOOKALIKE_PLAN in the environment is not read" "$RC" "0"
+CHECK_SUITE_AUDITS_TEST_PLAN="$W/other_plan.md" run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: the test plan alone, without the self-test flag, is not read" "$RC" "0"
+CHECK_SUITE_AUDITS_SELFTEST=1 CHECK_SUITE_AUDITS_TEST_PLAN="$W/other_plan.md" run_gate "$P1" --sheet "$W/sheet_la_mark.md"
+expect_eq    "look-alikes: the self-test pair points the rule at another plan" "$RC" "2"
 
 # the DEBUG-data gate record: a sheet is refused with none, and with one keyed at another scope commit
 CAP_MODE=none run_gate "$P1" --sheet "$W/sheet_clean.md"
@@ -500,12 +624,64 @@ printf 'step 1: ./run_regression.sh\n' > "$W/sheet_bare.md"
 run_gate "$P1" --sheet "$W/sheet_bare.md"
 expect_eq    "sweep: a bare sweep line is judged as the whole roster" "$RC" "1"
 expect_has   "sweep: the eight suites and the framework" "$OUT" "names 9 suite"
+printf 'step 1: bash -x run_regression.sh\n' > "$W/sheet_bashx.md"
+run_gate "$P1" --sheet "$W/sheet_bashx.md"
+expect_eq    "sweep: a bash -x line with no options is an invocation" "$RC" "1"
+expect_has   "sweep: and, unsealed, is refused as one" "$OUT" "run_regression.sh without --manifest compiles on the bench"
+printf 'step 1: bash -ex tools/run_regression.sh\n' > "$W/sheet_bashex.md"
+run_gate "$P1" --sheet "$W/sheet_bashex.md"
+expect_eq    "sweep: bash with several flags before a path is an invocation" "$RC" "1"
+expect_has   "sweep: and is judged as the whole roster" "$OUT" "names 9 suite"
+for form in 'bash --norc run_regression.sh' 'bash -o pipefail run_regression.sh' 'bash -x -- run_regression.sh' 'sh -e -u run_regression.sh'; do
+    printf 'step 1: %s\n' "$form" > "$W/sheet_bashform.md"
+    SEAL_AS_WRITTEN=1 run_gate "$P1" --sheet "$W/sheet_bashform.md"
+    expect_eq    "sealed rule: [$form] is an invocation" "$RC" "1"
+    expect_has   "sealed rule: [$form] is judged as one" "$OUT" "run_regression.sh without --manifest compiles on the bench"
+done
+printf 'step 1: bash --norc run_regression.sh --manifest logs/seal/t/manifest.tsv --manifest-md5 %s\n' "$SEAL_PIN" > "$W/sheet_bashform.md"
+run_gate "$P1" --sheet "$W/sheet_bashform.md"
+expect_has   "sweep: bash --norc with the seal is judged as the whole roster" "$OUT" "names 9 suite"
+printf 'step 1: ./run_regression.sh --only aaa,fff\r\n' > "$W/sheet_crlf.md"
+run_gate "$P1" --sheet "$W/sheet_crlf.md"
+expect_eq    "sweep: a sheet with CRLF line ends is judged the same as one with LF" "$RC" "1"
+expect_line  "sweep: its --only list is read without the carriage return" "$OUT" NEVER "SD_RT_fff_tests" "no audit on record"
+# the suites the runner adds only under --include-format are the SUITES+= lines of that block of the runner: a stub
+# roster with such a block (and one suite name the gate has never heard of) is the roster these cases judge
+cp "$P1/tools/run_regression.sh" "$W/roster_kept.sh"
+{
+    while IFS= read -r rl; do
+        case "$rl" in
+            'TOTAL_SUITES='*)
+                echo 'if [[ "$INCLUDE_FORMAT" == true ]]; then'
+                echo '    SUITES+=("SD_RT_format_tests.spin2:600")'
+                echo '    SUITES+=("SD_RT_fsck_tests.spin2:1000")'
+                echo '    # a comment between the lines'
+                echo '    SUITES+=("SD_RT_fsck_guards_tests.spin2:1000")'
+                echo '    SUITES+=("SD_RT_fsck_windows_tests.spin2:1950")'
+                echo '    SUITES+=("SD_RT_zzz_tests.spin2:60")'
+                echo 'fi'
+                ;;
+        esac
+        printf '%s\n' "$rl"
+    done < "$W/roster_kept.sh"
+} > "$P1/tools/run_regression.sh"
+printf 'step 1: ./run_regression.sh\nstep 2: `./run_regression.sh --flags core`\n' > "$W/sheet_bare_optin.md"
+run_gate "$P1" --sheet "$W/sheet_bare_optin.md"
+expect_eq    "sweep: a bare line is the roster without the --include-format block" "$RC" "1"
+expect_has   "sweep: and names the eight suites and the framework" "$OUT" "names 9 suite"
+expect_lacks "sweep: the fsck guards suite is not on a line without --include-format" "$OUT" "SD_RT_fsck_guards_tests"
+expect_lacks "sweep: nor the fsck windows suite" "$OUT" "SD_RT_fsck_windows_tests"
+expect_lacks "sweep: nor any suite of that block" "$OUT" "SD_RT_zzz_tests"
 printf 'step 1: `./run_regression.sh --include-format`\n' > "$W/sheet_incfmt.md"
 run_gate "$P1" --sheet "$W/sheet_incfmt.md"
 expect_eq    "sweep: --include-format is judged as the roster" "$RC" "1"
 expect_line  "sweep: and the format suite" "$OUT" NEVER "SD_RT_format_tests" "file not found"
 expect_line  "sweep: and the fsck suite" "$OUT" NEVER "SD_RT_fsck_tests" "file not found"
-expect_has   "sweep: ten suites and the framework" "$OUT" "names 11 suite"
+expect_line  "sweep: and the fsck guards suite" "$OUT" NEVER "SD_RT_fsck_guards_tests" "file not found"
+expect_line  "sweep: and the fsck windows suite" "$OUT" NEVER "SD_RT_fsck_windows_tests" "file not found"
+expect_line  "sweep: and a suite only the runner's block names" "$OUT" NEVER "SD_RT_zzz_tests" "file not found"
+expect_has   "sweep: thirteen suites and the framework" "$OUT" "names 14 suite"
+cp "$W/roster_kept.sh" "$P1/tools/run_regression.sh"
 printf 'step 1: `./run_regression.sh --compile-only`\nstep 2: `./run_regression.sh --reformat-only`\nstep 3: `./run_regression.sh --help`\n' > "$W/sheet_noruns.md"
 run_gate "$P1" --sheet "$W/sheet_noruns.md"
 expect_eq    "sweep: --compile-only, --reformat-only and --help run no suite and are not judged" "$RC" "0"

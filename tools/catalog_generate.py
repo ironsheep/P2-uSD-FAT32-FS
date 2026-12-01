@@ -1868,7 +1868,8 @@ def _check_identify_instrument(canary, f):
                % " ".join("%s=%d" % kvp for kvp in crc7s.items()))
     stop = f.get("stop")
     if stop is not None and (stop.get("status") != 0 or stop.get("crc_on_after_stop") == 1):
-        canary("stop() handed the card back badly: status %s, command CRC checking still on %s"
+        canary("stop() handed the card back badly: status %s, the driver's record of command CRC checking after it "
+               "crc_on_after_stop=%s (1 means the card may still be checking)"
                % (stop.get("status"), stop.get("crc_on_after_stop")))
 
 
@@ -2062,12 +2063,14 @@ def _check_census(canary, f, psn, card, ident, cold):
     if stop is None or need(stop, "status") is None or need(stop, "crc_on_after_stop") is None:
         canary("no STOP line with status and crc_on_after_stop: the hand-back of the card's settings is not shown")
     elif stop["status"] != 0 or stop["crc_on_after_stop"] != 0:
-        canary("stop() handed the card back badly: status %d, command CRC checking still on %d"
+        canary("stop() handed the card back badly: status %d, the driver's record of command CRC checking after it "
+               "crc_on_after_stop=%d (1 means the card may still be checking)"
                % (stop["status"], stop["crc_on_after_stop"]))
     if stop is not None and need(stop, "hs_active_after_stop") is None:
         canary("the STOP line has no hs_active_after_stop: whether stop() took the card out of high speed is not shown")
     elif stop is not None and stop["hs_active_after_stop"] != 0:
-        canary("stop() left the card in high speed (hs_active_after_stop=%d): the card did not answer the CMD0 idle"
+        canary("after stop() the driver still records the card in high speed (hs_active_after_stop=%d): its CMD0 was not "
+               "answered idle, or stop() found the worker already stopped and sent the card no CMD0"
                % stop["hs_active_after_stop"])
     cls, why = classify_hs(f, None, card)
     expected = (card or {}).get("hs_august")

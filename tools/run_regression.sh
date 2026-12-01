@@ -200,7 +200,8 @@
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
-#      THAT LIST HOLDS ONLY fatchain, format AND fsck, AND IT IS NOT THE WHOLE STORY.
+#      THAT LIST HOLDS ONLY fatchain, format AND THE THREE fsck SUITES (fsck, fsck_guards, fsck_windows),
+#      AND IT IS NOT THE WHOLE STORY.
 #      Any suite that ends in a state other than pass is followed by a reformat before the
 #      next suite, printed as "after a red suite". --clean-each is off by default, so a
 #      suite that passed leaves the card as it is for the next one; --clean-each starts
@@ -654,7 +655,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --layer <L>        Run only the suites in the given layer(s) of the ladder,"
             echo "                     in the usual order. Comma list allowed: --layer L0,L1"
             echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
-            echo "                           crc_validation register speed test_hooks (and format,"
+            echo "                           crc_validation register identify speed test_hooks (and format,"
             echo "                           still only with --include-format)"
             echo "                       L1  single-file filesystem: smoke file_write idle_worker read_write"
             echo "                           file_ops seek write_read_seek timestamp clock_start clock_rate"
@@ -664,8 +665,8 @@ while [[ $# -gt 0 ]]; do
             echo "                           recovery error_injection guard_limb defrag"
             echo "                           mount_interaction coherence"
             echo "                       L3  multi-cog: multicog cogcwd async stress hs_integrity"
-            echo "                       L4  whole-volume utilities: fsck (only with --include-format,"
-            echo "                           because it erases the card)"
+            echo "                       L4  whole-volume utilities: fsck fsck_guards fsck_windows (only"
+            echo "                           with --include-format, because they erase the card)"
             echo "                     fifo is outside the ladder and runs only without --layer."
             echo "                     A layer run is a subset: it does not certify."
             echo ""
@@ -1051,6 +1052,8 @@ REFORMAT_AFTER=(
     "SD_RT_fatchain_tests"
     "SD_RT_format_tests"
     "SD_RT_fsck_tests"
+    "SD_RT_fsck_guards_tests"
+    "SD_RT_fsck_windows_tests"
 )
 
 # Suites that write damaged or patched structures raw, outside any scratch region, and restore
@@ -1096,6 +1099,8 @@ PLANTS_DAMAGE=(
     "SD_RT_mount_tests"
     "SD_RT_format_tests"
     "SD_RT_fsck_tests"
+    "SD_RT_fsck_guards_tests"
+    "SD_RT_fsck_windows_tests"
     "SD_RT_fatchain_tests"
     "SD_RT_defrag_tests"
     "SD_RT_multihandle_tests"
@@ -1706,6 +1711,9 @@ SUITES=(
     "SD_RT_multiblock_tests.spin2:90"
     "SD_RT_crc_validation_tests.spin2:120"
     "SD_RT_register_tests.spin2:120"
+    # The card-identify suite reads the card's registers and two sectors and writes nothing; its
+    # first five tests need no card. About 20 s; 120 s is six times that, to cover a card's slow init.
+    "SD_RT_identify_tests.spin2:120"
     "SD_RT_speed_tests.spin2:120"
 )
 
@@ -1924,43 +1932,51 @@ SUITES+=(
     # set back before it scores. An estimate, as its header gives it at 320 MHz (wrap 13.42 s): the mount,
     # the identity gate and the reference read 3 s; the change at once 5 s; the bus rate measured by the bus monitor (cog 7)
     # over three raw reads 2 s; the follow switched off 4.5 s; the idle worker's follow, its settle at most one wrap and 2 s,
-    # 21.1 s; the last test and the closing unmount() and stop() 1 s. Sum 36.6 s; three times is 110 s. A build clock below 320 MHz stretches the settle (one wrap is 21.47 s at 200 MHz). After
+    # 21.1 s; the write flushed across a clock change 2 s; the last test and the closing unmount() and stop() 1 s. Sum
+    # 38.6 s; three times is 116 s, so 120 s. A build clock below 320 MHz stretches the settle (one wrap is 21.47 s at 200 MHz). After
     # clock_start, so the clock is certified at one rate before it is held across a change, and in a suite of its own, so a
     # failed restore of the build's clock takes down no other suite's run.
-    "SD_RT_clock_rate_tests.spin2:110"
+    "SD_RT_clock_rate_tests.spin2:120"
     "SD_RT_stress_tests.spin2:300"                # the main cog keeps working until the worker finishes, each phase bounded by its 30 s budget
     "SD_RT_async_tests.spin2:300"
-    "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return, 25 tests that stop and restart the worker
+    "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return, 27 tests that stop and restart the worker
     # The high-speed integrity suite, estimated, not yet measured: at most 3 min with the reformat and the
     # audit around it at the slowest clock it runs at (200 MHz; DOCs/Analysis/HS-INTEGRITY-AND-PADMAP-DESIGN-2026-11-20.md
     # section 7), so 540 s is three times that. Built with the flags it names itself (SPEED, REGISTERS, RAW, ASYNC,
     # HEALTH); it honors -D RT_USER_BUILD and the clock symbols, takes no MAX_OPEN_FILES override (pool arms leave it out)
     # and is in no --flags set.
     "SD_RT_hs_integrity_tests.spin2:540"
-    # The defrag silo, estimated. The last survey run measured 212 s on the 8 GB with 28 tests and
-    # about 13 whole-FAT scans. The suite now has 41 tests and one whole-FAT freeSpaceExact() scan
-    # (about 14 s on a 64 GB card); the free counts are read raw over the FAT sectors that hold each
-    # test's chains. About 4,000 raw sector reads for the pattern checks, nine fixtures of up to 256
-    # sector writes, nine poison fills, three compactions with copy and verify, and the free-run
-    # searches over the whole FAT: about 115 to 155 s. 600 s is about four times that.
-    "SD_RT_defrag_tests.spin2:600"
+    # The defrag silo, estimated. The last measured runs took 87 to 94 s with 41 tests. The suite now
+    # has 49: the compaction failure tests and the unnamed-chain tests add about 16 whole-FAT scans
+    # (freeSpaceExact(), and freeSpace() rescans after each unclean remount; about 14 s each on a
+    # 64 GB card, about 220 s), two 129-cluster fixtures of about 4.2 MB with compaction, copy and
+    # raw pattern reads (about 65 s), and an unmount and remount per unnamed-chain test (about 25 s).
+    # About 90 + 220 + 65 + 25 = 400 s; 1200 s is three times that.
+    "SD_RT_defrag_tests.spin2:1200"
 )
 
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
-# --include-format. Format: 420 s. 76 s was measured on the 64 GB card for the suite's three
-# whole-card formats (about 25 s each); the suite now makes three more, so six at that rate are
-# 152 s, before the wider poison pass, which is not measured. 420 s is 2.8 times the 152 s.
-# fsck: 1000 s. The last survey run measured 119 s on the 8 GB with 32 tests. Before the output-drop
-# test the suite had 48 tests, about 274 s expected and a worst case of about 778 s with every full
-# audit or fsck pass at its 20 s limit (the arithmetic is in SD_RT_fsck_tests.spin2 beside
-# AUDIT_LIMIT_MS). The suite now adds one more full pass (20 s at its limit) and the output-drop
-# test's waits (DROP_TEST_LIMIT_MS, 60 s), so the worst case is about 778 + 20 + 60 = 858 s; 1000 is
-# that worst case with 16% margin. The timeouts are multiplied by
+# --include-format. Format: 600 s. 76 s was measured on the 64 GB card for the suite's three
+# whole-card formats (about 25 s each); the suite now makes eight, with the capacity check's probes
+# in each, plus a stalled format (about 4 s of stall) and two small-volume formats, so about 200 s
+# before the wider poison pass, which is not measured. 600 s is three times that.
+# fsck: 1000 s. The suite's worst case is about 841 s, with every full audit or fsck pass at its
+# 20 s limit, the output-drop test's audit at its 60 s limit and the card initialisation before each
+# of the two read-fault runs (720 + 60 + 2 + 14 + 32 + 3 + 10; the arithmetic is in
+# SD_RT_fsck_tests.spin2 beside AUDIT_LIMIT_MS), about 287 s expected; 1000 is that worst case with
+# 19% margin. The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
-    SUITES+=("SD_RT_format_tests.spin2:420")
+    SUITES+=("SD_RT_format_tests.spin2:600")
     SUITES+=("SD_RT_fsck_tests.spin2:1000")
+    # The fsck guards suite: 37 tests on a 512 MB volume, about 327 s expected, about 1,001 s if every
+    # full pass reaches its limit; 1200 s covers that with 20% margin. The windowed-walk suite plants a
+    # 2,097,252-cluster volume raw (its FATs in multi-block writes) and walks it twice in two bitmap
+    # windows: about 350 s expected, about 650 s on a card that wrote every FAT sector singly at 10 ms;
+    # 1950 s is three times that.
+    SUITES+=("SD_RT_fsck_guards_tests.spin2:1200")
+    SUITES+=("SD_RT_fsck_windows_tests.spin2:1950")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -1989,15 +2005,18 @@ TOTAL_SUITES=${#SUITES[@]}
 # end would run last regardless of what it actually tests. The script cannot make that
 # call; the person adding the suite can.
 #
-# format_tests and fsck_tests are exempt from the RUN roster (they are destructive and opt-in
-# via --include-format) but NOT from the existence check -- they must still be accounted for.
+# format_tests, fsck_tests, fsck_guards_tests and fsck_windows_tests are destructive and opt-in via
+# --include-format, so without it they are legitimately absent from the array. The loop below skips
+# them (the `continue` lines): the existence check does NOT cover them, whether or not the flag is given.
 ROSTER_MISSING=()
 for suite_path in "$REGTEST_DIR"/SD_RT_*_tests.spin2; do
     [[ -e "$suite_path" ]] || continue
     suite_file="$(basename "$suite_path")"
-    # format_tests and fsck_tests are legitimately absent from the array unless --include-format
+    # the four opt-in suites are skipped by the existence check (see above)
     [[ "$suite_file" == "SD_RT_format_tests.spin2" ]] && continue
     [[ "$suite_file" == "SD_RT_fsck_tests.spin2" ]] && continue
+    [[ "$suite_file" == "SD_RT_fsck_guards_tests.spin2" ]] && continue
+    [[ "$suite_file" == "SD_RT_fsck_windows_tests.spin2" ]] && continue
     found=false
     for entry in "${SUITES[@]}"; do
         [[ "${entry%%:*}" == "$suite_file" ]] && { found=true; break; }
@@ -2035,7 +2054,7 @@ fi
 _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outside the ladder
     case "$1" in
         SD_RT_lifecycle_tests|SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
-        SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
+        SD_RT_register_tests|SD_RT_identify_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
         SD_RT_file_write_tests|SD_RT_idle_worker_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|SD_RT_write_read_seek_tests|\
         SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_clock_rate_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|\
@@ -2046,7 +2065,7 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
             echo "L2" ;;
         SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests|SD_RT_session_tests|SD_RT_hs_integrity_tests)
             echo "L3" ;;
-        SD_RT_fsck_tests)
+        SD_RT_fsck_tests|SD_RT_fsck_guards_tests|SD_RT_fsck_windows_tests)
             echo "L4" ;;
         *)  echo "" ;;
     esac
