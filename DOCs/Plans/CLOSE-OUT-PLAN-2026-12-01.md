@@ -64,6 +64,28 @@ configuration rows are owed. About 15 acceptances plus the two conflicts. Nothin
 4. Docs in review-sized pieces for Stephen, voiced, numbers left as marked slots.
 5. Gates, seal.
 
+**The final certification, as ruled 2026-12-02 (Stephen).** It supersedes Phase C's run list below.
+- **What certification is:** *"The certification of the driver is the default build of the driver."* The stack check
+  is a gate on stack depth, not the regression: *"stack checking is only used to certify that the code depth is
+  appropriate."* The 16 configuration runs are dropped: *"If our regression tests certify every method … running the
+  individual builds with different compile flags doesn't seem like it's needed."* Every configuration still compiles
+  at the seal.
+- **The cards:** *"we certify on the Violet and [SanDisk] Industrial … I also want the normal speed certify on Violet
+  as well. It's an extra hour, but it's unattended."* The SanDisk Industrial 16 GB `$93E9C0A1` (catalog 11) is chosen
+  because it takes the CMD23 read path that neither golden card exercises. It first needs a card-table row and one
+  proving full regression; the Gigastone HE 8 GB is the fallback if that run leaves anything unexplained.
+- **The runs:**
+  1. the stack audit, once at code freeze: the default sweep (stack check on, each suite's own features on) with
+     `--stack-report` and `--hs-always`, on violet;
+  2. normal-traffic certification: `--user-build` at 25 MHz on the SanDisk Industrial;
+  3. normal-traffic certification: `--user-build` at 25 MHz on violet;
+  4. high-speed certification: `--user-build --hs-always` on violet; its benchmark gives the published figures;
+  5. each shipped program once; the external socket last (Phase G).
+
+  About 65 min each for runs 1–4, measured on the 8 GB's full regression (3,912 s).
+- **Desk work this needs:** the SanDisk Industrial's card-table row; the format and fsck suites honouring
+  `RT_USER_BUILD`; compiling every configuration build at the seal.
+
 **Phase C — bench visit 1: certify the driver and the utilities (golden cards, mostly unattended).**
 The full regression on the 8 GB and on violet with the new tests, run with `--stack-report`; the shipped
 configurations and shipped programs (including `SD_FAT32_fsck`); the attended minutes: CMD0 and CRC OFF, one card
