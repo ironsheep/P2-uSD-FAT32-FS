@@ -38,6 +38,8 @@
 ''     the card draws (CMD12's R1) carries the idle bit, while after unmount() alone it does not.
 ''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks
 ''   - unmount() in RAW mode returns SUCCESS and writes nothing, and leaves the worker running
+''   - setCommandCRCChecking() with no worker running returns E_NOT_MOUNTED, writes it to ERROR() and
+''     leaves commandCRCChecking() as it was
 ''
 ''   - the demo's serial object takes one hardware lock for as long as any start is outstanding
 ''     and gives it back at the last stop(): twenty start and stop pairs leave the free lock count
@@ -308,9 +310,12 @@ CON { suite declaration }
   ' A test added to or removed from the suite, or a check added to or removed from one of those
   ' tests, changes the run's count and fails the run until the number here is counted again. The
   ' numbers are a count of this source. Every build declares the same: the user build and the
-  ' features expectation change an expected value, not a test or a check.
-  EXPECT_TESTS         = 28
-  EXPECT_FIXED_CHECKS  = 161
+  ' features expectation change an expected value, not a test or a check. Test 28 is the
+  ' CMD59 setter with no worker (5 checks) and the closing test is test 29 (2 checks); the fixed
+  ' checks are 159 in the tests before test 28 that are not card-dependent (23, 24 and 27 are), 5
+  ' in test 28 and 2 in test 29, which is 166.
+  EXPECT_TESTS         = 29
+  EXPECT_FIXED_CHECKS  = 166
 
 DAT { suite declaration }
 
@@ -376,9 +381,9 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
-' It is also the one place the driver session ends. runTests() leaves a raw session running,
-' and an early return can leave none. unmount() returns SUCCESS on a volume that is already
-' unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's
+' It is also the one place the driver session ends. runTests() leaves no worker running when it
+' reaches its last test, and an early return can leave a raw session running. unmount() returns
+' SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's
 ' cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does.
 ' stop() halts the worker and returns the status of its own final unmount, which is only a real
 ' unmount when a volume is still mounted; it is expected to return SUCCESS, with no driver
@@ -405,8 +410,8 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 PRI runTests() | vMajor, vMinor, vPatch, status
 '' The lifecycle and identity tests, in the order they need the driver: the lock pair before
 '' any call, identity and the start() refusals with nothing started, the session's lock pair and
-'' worker, then the running-driver and stop() tests, then the RAW-mode unmount. Ends with a raw
-'' session running.
+'' worker, then the running-driver and stop() tests, then the RAW-mode unmount, then the CMD59
+'' setter with the worker stopped. Ends with no worker running.
 
     debug(" ")
     debug("==============================================")
@@ -507,7 +512,51 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     ' ----------------------------------
     utils.startTestGroup(@"unmount() in RAW mode")
     unmountInRawWritesNothing()
+
+    ' ----------------------------------
+    ' The CMD59 setter with no worker
+    ' ----------------------------------
+    utils.startTestGroup(@"setCommandCRCChecking() with no worker")
+    ifnot utils.requireSetup(sd.stop() == sd.SUCCESS, @"SETUP: stop() the raw session so no worker runs")
+        return
+    crcSetterNoWorker()
     debug(" ")
+
+PRI crcSetterNoWorker() | armErr, bEnable, bBefore, status, errCode, bAfter
+' One test: with no worker running, setCommandCRCChecking() has no session to send the CMD59 to. It
+' returns E_NOT_MOUNTED, writes it to ERROR(), and on that status commandCRCChecking() reads as it
+' did before the call, which its documentation states for every status but SUCCESS. A refused
+' start() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NOT_MOUNTED read
+' afterwards was written by the setter. stop() leaves checking FALSE, so only a call that asks for
+' TRUE can fail the unchanged check: the call made is the enable, which would move the record if
+' the setter changed it before finding no session. A card whose probe set CW_NO_CMD_CRC has the
+' enable refused with E_NOT_SUPPORTED before anything is sent, so on that card the call made is the
+' disable, and the unchanged check is weak there: it holds whatever the setter does with the
+' record. The cardWarnings() flags are kept from the mount, so they still answer after stop().
+' Entered with the worker stopped; left so.
+'
+' @local armErr - ERROR() after the refused start()
+' @local bEnable - the call's argument: TRUE unless the card carries CW_NO_CMD_CRC
+' @local bBefore - commandCRCChecking() before the call
+' @local status - setCommandCRCChecking(bEnable)'s return
+' @local errCode - ERROR() after it
+' @local bAfter - commandCRCChecking() after it
+
+    utils.startTest(@"setCommandCRCChecking() with no worker returns E_NOT_MOUNTED, writes it to ERROR() and leaves commandCRCChecking() as it was")
+    utils.setCheckCountPerTest(5)
+    bEnable := (sd.cardWarnings() & sd.CW_NO_CMD_CRC) == 0
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    armErr := sd.ERROR()
+    bBefore := sd.commandCRCChecking()
+    status := sd.setCommandCRCChecking(bEnable)
+    errCode := sd.ERROR()
+    bAfter := sd.commandCRCChecking()
+    utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped) (precondition)", 0)
+    utils.evaluateSubValue(status, @"setCommandCRCChecking(TRUE, or FALSE on a CW_NO_CMD_CRC card) with no worker", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NOT_MOUNTED)
+    utils.evaluateSubBool(bAfter == bBefore, @"commandCRCChecking() reads as it did before the call", true)
+    utils.showSubTestResults()
 
 PRI startBadPins()
 ' One test: with no worker running, start() refuses each clause of a bad pin geometry with

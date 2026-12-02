@@ -18,10 +18,17 @@
 ''     ("Dir-Create-Dir shows new file (cache invalidation)")
 ''   - a listing, a delete, and a listing again: the name is gone and the other is kept
 ''     ("Dir after delete no longer lists the deleted file")
+''   - a listing, a rename, and a listing again: the new name is listed and the old one is gone
+''     ("Dir after rename lists the new name and not the old one")
 ''   - a raw rewrite of a directory entry's sector, behind a lookup that holds that sector: the new
 ''     name opens and the old name is gone. It is made four ways: writeSectorsRaw() of one block,
 ''     writeSectorRaw(), and writeSectorsRaw() of two blocks, the entry's sector the first of them
 ''     and then the second of them, the other sector read raw and written back as it was.
+''   - a raw write over a sector of a file, which writeSectorRaw() documents as seen by the file
+''     layer (its "WHAT THE FILE LAYER SEES AFTER A RAW WRITE"): a read handle held open at a
+''     position inside the sector reads the new bytes on from there; a file opened after the write
+''     reads them; and a raw write of the FAT sector holding a file's link makes the next walk of
+''     that file follow the new link, and the link put back is followed again.
 ''
 '' EVERY TEST IS BUILT SO THAT A STALE CACHE CAN BE SEEN. The directory is a fresh one, so its
 '' first sector holds ".", ".." and the entries made in it, and the listing and the lookup both
@@ -36,6 +43,12 @@
 ''
 '' The raw rewrite tests prime the directory-sector cache that name lookups are served from (an
 '' open of the file), rewrite that sector raw, and look the names up again.
+''
+'' The raw file-sector tests read the sector through the file layer first, so the caches and the
+'' handle hold it, write it raw with every byte changed (so no old byte can pass for a new one), and
+'' read it through the file layer again with no raw read of that sector in between. The FAT test
+'' points the link of a two-cluster file at the first cluster of another file, reads the second
+'' cluster, and writes the saved FAT sector back before anything is judged.
 ''
 '' =================================================================================================
 
@@ -102,6 +115,12 @@ CON
      RW_MULTI2         = 2                      ' writeSectorsRaw() of two blocks, the entry's sector first
      RW_MULTI2_SECOND  = 3                      ' writeSectorsRaw() of two blocks, the entry's sector second
 
+     ' The raw file-sector tests (heldHandleCase(), reopenCase(), fatLinkCase())
+     HELD_PRIME_BYTES  = 100                    ' bytes the held handle reads before the raw write, so it stops inside its first sector
+     OTHER_PATTERN_SHIFT = 32_768               ' how far past the first file's second cluster the other file's pattern starts: both positions are multiples of 512, so every byte differs by 128 at any cluster size (nonceByte() repeats only at multiples of 65_536)
+     FAT_LINK_MASK     = $0FFF_FFFF             ' a FAT32 cell's 28 link bits (fatgen103 p.18); the top four are reserved and kept
+     FAT_CELLS_PER_SEC = 128                    ' 512 / 4
+
 ' Raw sector access for the oracle and the raw rewrite
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -141,12 +160,13 @@ CON { suite declaration }
   ' tests. No test is card-dependent, so the list below is empty.
   '
   '   worker cog (0 checks) + oracle self-check (0) + create variant (7) + delete variant (5)
-  '   + four raw rewrites (4 each, 16) + closing (2) = 9 tests, 30 checks
+  '   + rename variant (6) + four raw rewrites (4 each, 16) + held read handle (6) + reopen after a
+  '   raw write (6) + raw FAT link (6) + closing (2) = 13 tests, 54 checks
   '
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript.
-  EXPECT_TESTS         = 9
-  EXPECT_FIXED_CHECKS  = 30
+  EXPECT_TESTS         = 13
+  EXPECT_FIXED_CHECKS  = 54
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores
   ' of the tests that are not card-dependent. The worker-cog test and the oracle's self-check
@@ -171,6 +191,14 @@ DAT { names and state }
     sfnA            BYTE    "COHA    TXT"
     nameB           BYTE    "COHB.TXT", 0               ' the file created after the priming listing
     sfnB            BYTE    "COHB    TXT"
+    nameC           BYTE    "COHC.TXT", 0               ' the name COHB.TXT is renamed to
+    sfnC            BYTE    "COHC    TXT"
+    cohFileD        BYTE    "WICOHD.TXT", 0             ' the raw file-sector tests' file of two sectors
+    sfnCohD         BYTE    "WICOHD  TXT"
+    cohFileF        BYTE    "WICOHF.TXT", 0             ' the raw FAT test's file of two clusters
+    sfnCohF         BYTE    "WICOHF  TXT"
+    cohFileG        BYTE    "WICOHG.TXT", 0             ' the file whose first cluster the raw FAT write links to
+    sfnCohG         BYTE    "WICOHG  TXT"
     cohFileA        BYTE    "WICOHA.TXT", 0             ' the raw rewrite's file, and the name it is rewritten to
     cohFileB        BYTE    "WICOHB.TXT", 0
     sfnCohA         BYTE    "WICOHA  TXT"
@@ -181,6 +209,18 @@ DAT { names and state }
     cohNeighbour    BYTE    0[SECTOR_BYTES]             ' the sector next to the entry's, read back after a two-block rewrite
                     ALIGNL
     ckWork          LONG    0[CK_WORK_LONGS]            ' the oracle self-check's scratch
+
+    ' The raw file-sector tests' buffers: what the file layer read (with its guard zone), what it wrote,
+    ' the sector as the card held it and as it is written back (cohSector, above), and the FAT sector
+    ' as it was, with the link changed, and read back
+    cohRead         BYTE    0[SECTOR_BYTES]
+    cohRead_guard   BYTE    0[16]
+    cohWrite        BYTE    0[SECTOR_BYTES]
+    cohBack         BYTE    0[SECTOR_BYTES]
+    cohFat          BYTE    0[SECTOR_BYTES]
+    cohFatSaved     BYTE    0[SECTOR_BYTES]
+    cohEntry        BYTE    0[ENTRY_BYTES]
+    fatNotRestored  LONG    0                           ' TRUE when the raw FAT test could not put its FAT sector back: the clean-up then leaves its two files alone
 
     ' What the last listDirectory() saw
     dirOpenCode     LONG    0                           ' openDirectory()'s return
@@ -296,6 +336,7 @@ PRI runTests() | status
     cleanupItems()
     listingGroup()
     rawRewriteGroup()
+    rawFileGroup()
     cleanupItems()
 
 PRI oracleReady() : bReady | mask, cardMask
@@ -421,10 +462,31 @@ PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, sl
     utils.evaluateSubValue(slotStatus, @"COHA.TXT has no live entry in the directory (raw)", sd.E_FILE_NOT_FOUND)
     utils.showSubTestResults()
 
+    ' The delete test's last listing lists COHB.TXT, which is what a rename's priming listing needs.
+    ' The name asked about first is the old one, the second the new one.
+    listDirectory(@nameB, @nameC)
+    bPrimed := dirFoundA AND NOT dirFoundB
+    ifnot utils.requireSetup(bPrimed, @"SETUP: a listing of COHDIR lists COHB.TXT and not COHC.TXT")
+        toRoot()
+        return
+
+    utils.startTest(@"Dir after rename lists the new name and not the old one")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(sd.rename(@nameB, @nameC), @"rename() of COHB.TXT to COHC.TXT", sd.SUCCESS)
+    listDirectory(@nameB, @nameC)
+    utils.evaluateSubBool(dirFoundB, @"the listing after the rename lists COHC.TXT", TRUE)
+    utils.evaluateSubBool(NOT dirFoundA, @"... and does not list COHB.TXT", TRUE)
+    utils.evaluateSubValue(dirEndError, @"enumeration ends with ERROR() E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnC)
+    utils.evaluateSubBool(slotStatus == sd.SUCCESS AND slotSec == firstSec, @"COHC.TXT's entry is in the sector the listing was primed with, the directory's first (raw)", TRUE)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnB)
+    utils.evaluateSubValue(slotStatus, @"COHB.TXT has no live entry in the directory (raw)", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
     toRoot()
 
 PRI rawRewriteGroup()
-' The raw rewrite of a directory entry's sector, made three ways. Each way is its own test with its
+' The raw rewrite of a directory entry's sector, made four ways. Each way is its own test with its
 ' own fixture, so each starts from a lookup primed afresh.
 
     utils.startTestGroup(@"A raw write of a directory sector is seen by the file layer")
@@ -541,6 +603,296 @@ PRI rawRewriteCase(pTitle, mode) | entrySec, entryOfs, entBase, nbrSec, nbrBase,
     removeFixture(@cohFileB)                                ' the entry's on-disk name is B after the rewrite
     removeFixture(@cohFileA)                                ' not there when renamed; covers early-failure residue
 
+PRI rawFileGroup()
+' A raw write over the sectors of a file, seen by the file layer. writeSectorRaw() documents, for a
+' mounted volume (its "WHAT THE FILE LAYER SEES AFTER A RAW WRITE"), that the driver's sector caches
+' drop the sector, so the next file read or FAT walk that needs it reads the card, and that a handle's
+' clean buffer holding the sector is given the bytes written. A write handle's unflushed buffer, which
+' the same text says wins over the raw write, is not tested here. Each case is its own test with its
+' own fixture, in the root.
+
+    utils.startTestGroup(@"A raw write over a file's sector is seen by the file layer")
+    heldHandleCase()
+    reopenCase()
+    fatLinkCase()
+
+PRI heldHandleCase() | hHeld, got, sectorLba, status, idx, writeStatus, closeStatus, bFixture
+' A read handle is held open at a position inside the file's first sector, so its buffer holds that
+' sector. The sector is rewritten raw with every byte inverted. The handle's next read, from the
+' position it holds, must give the new bytes of the rest of the sector, and the read after that the
+' second sector unchanged. A driver that does not bring the handle's clean buffer up to date serves
+' the old bytes of the sector, every one of which differs from the new.
+'
+' @local hHeld - The held read handle
+' @local got - A read's byte count
+' @local sectorLba - The file's first sector
+' @local status - The oracle's status
+' @local idx - Byte index
+' @local writeStatus - The raw write's status
+' @local closeStatus - The held handle's close status
+' @local bFixture - The fixture is in place
+
+    removeFixture(@cohFileD)
+    bFixture := makeFile(@cohFileD, 2 * SECTOR_BYTES, 0)
+    sectorLba := -1
+    if bFixture
+        sectorLba, status := map.sectorOfOffset(@sfnCohD, 0)
+        bFixture := status == sd.SUCCESS
+    if bFixture
+        bFixture := sd.readSectorRaw(sectorLba, @cohSector) == sd.SUCCESS AND utils.verifyBufferNonce(@cohSector, SECTOR_BYTES, 0)
+    ifnot utils.requireSetup(bFixture, @"SETUP: the two-sector file is written, and its first sector read raw holds the run's pattern")
+        removeFixture(@cohFileD)
+        return
+    repeat idx from 0 to SECTOR_BYTES - 1
+        BYTE[@cohSector][idx] := BYTE[@cohSector][idx] ^ $FF
+
+    utils.startTest(@"A raw write over the sector a read handle holds: the handle reads the new bytes on from its position")
+    utils.setCheckCountPerTest(6)
+    hHeld := sd.openFileRead(@cohFileD)
+    got := -1
+    utils.initGuard(@cohRead_guard)
+    if hHeld >= 0
+        got := sd.readHandle(hHeld, @cohRead, HELD_PRIME_BYTES)
+    utils.evaluateSubBool(got == HELD_PRIME_BYTES AND utils.verifyBufferNonce(@cohRead, HELD_PRIME_BYTES, 0), @"the handle's first read returns the first bytes of the file, so it holds its first sector", TRUE)
+
+    writeStatus := sd.writeSectorRaw(sectorLba, @cohSector)
+    utils.evaluateSubValue(writeStatus, @"writeSectorRaw() of the file's first sector with every byte inverted", sd.SUCCESS)
+
+    got := -1
+    if hHeld >= 0
+        got := sd.readHandle(hHeld, @cohRead, SECTOR_BYTES - HELD_PRIME_BYTES)
+    utils.evaluateSubValue(got, @"the held handle's read of the rest of the sector returns its bytes", SECTOR_BYTES - HELD_PRIME_BYTES)
+    utils.evaluateSubBool(utils.bytesEqual(@cohRead, @cohSector + HELD_PRIME_BYTES, SECTOR_BYTES - HELD_PRIME_BYTES), @"... and they are the bytes written, not the old ones", TRUE)
+
+    got := -1
+    if hHeld >= 0
+        got := sd.readHandle(hHeld, @cohRead, SECTOR_BYTES)
+    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, SECTOR_BYTES), @"the read after it returns the file's second sector, which the raw write did not touch", TRUE)
+    utils.checkGuard(@cohRead_guard, @"cohRead guard")
+
+    closeStatus := sd.E_INVALID_HANDLE
+    if hHeld >= 0
+        closeStatus := sd.closeFileHandle(hHeld)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle() of the held handle", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    removeFixture(@cohFileD)
+
+PRI reopenCase() | got, sectorLba, status, idx, writeStatus, bFixture
+' The file's first sector is read through the file layer, which leaves it in the driver's caches, and
+' the handle is closed. The sector is rewritten raw with every byte inverted. A file opened after the
+' write must read the new bytes, and the sector on the card must hold them (read raw last, so it
+' cannot refresh a cache before the file is read). This checks the documented behaviour that the next
+' open reads what a raw write put on the card. It is not the sole detector of the data tier's
+' invalidation: the raw write path clears the driver's single-sector buffer itself, so a missing
+' range invalidation of the data cache alone would not fail it.
+'
+' @local got - A read's byte count
+' @local sectorLba - The file's first sector
+' @local status - The oracle's status
+' @local idx - Byte index
+' @local writeStatus - The raw write's status
+' @local bFixture - The fixture is in place
+
+    removeFixture(@cohFileD)
+    bFixture := makeFile(@cohFileD, 2 * SECTOR_BYTES, 0)
+    sectorLba := -1
+    if bFixture
+        sectorLba, status := map.sectorOfOffset(@sfnCohD, 0)
+        bFixture := status == sd.SUCCESS
+    if bFixture
+        bFixture := sd.readSectorRaw(sectorLba, @cohSector) == sd.SUCCESS AND utils.verifyBufferNonce(@cohSector, SECTOR_BYTES, 0)
+    ifnot utils.requireSetup(bFixture, @"SETUP: the two-sector file is written, and its first sector read raw holds the run's pattern")
+        removeFixture(@cohFileD)
+        return
+    repeat idx from 0 to SECTOR_BYTES - 1
+        BYTE[@cohSector][idx] := BYTE[@cohSector][idx] ^ $FF
+
+    utils.startTest(@"A raw write over a file's sector: the next open reads the new bytes, as documented")
+    utils.setCheckCountPerTest(6)
+    utils.initGuard(@cohRead_guard)
+    got := readAt(@cohFileD, 0, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, 0), @"the first read of the file's first sector returns the run's pattern", TRUE)
+
+    writeStatus := sd.writeSectorRaw(sectorLba, @cohSector)
+    utils.evaluateSubValue(writeStatus, @"writeSectorRaw() of the file's first sector with every byte inverted", sd.SUCCESS)
+
+    got := readAt(@cohFileD, 0, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubValue(got, @"a file opened after the write returns the first sector's bytes", SECTOR_BYTES)
+    utils.evaluateSubBool(utils.bytesEqual(@cohRead, @cohSector, SECTOR_BYTES), @"... and they are the bytes written, not the old ones", TRUE)
+
+    got := readAt(@cohFileD, SECTOR_BYTES, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, SECTOR_BYTES), @"the file's second sector, which the raw write did not touch, still reads as written", TRUE)
+    utils.checkGuard(@cohRead_guard, @"cohRead guard")
+
+    status := sd.readSectorRaw(sectorLba, @cohBack)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.bytesEqual(@cohBack, @cohSector, SECTOR_BYTES), @"the card holds the inverted sector (raw)", TRUE)
+    utils.showSubTestResults()
+
+    removeFixture(@cohFileD)
+
+PRI fatLinkCase() | clusBytes, otherPos, clusF, clusG, clusF2, fatSector, cellIdx, cell, status, got, writeStatus, restoreStatus, bFixture, bRestored, bSame
+' A file of two clusters is read across its link (which leaves the FAT sector holding the link in the
+' driver's FAT cache). The FAT sector is rewritten raw with that link pointing at the first cluster of a
+' second file, which holds a different pattern. A file opened after the write and read from its second
+' cluster must read the second file's bytes: the walk followed the new link, not the cached old one.
+' The saved FAT sector is then written back, and the file must read its own second cluster again.
+' Only FAT1 is changed, and only for the length of the test: the put-back is made whatever the checks
+' before it scored, and the two files are deleted only when the put-back is proven by a raw read.
+' When it is not, fatNotRestored is set and cleanupItems() leaves both files in the root, because
+' deleting them through a FAT that still links the first file to the second's cluster would free that
+' cluster twice.
+'
+' The second file's pattern starts OTHER_PATTERN_SHIFT past the first file's second cluster, so the
+' two sectors the test tells apart differ in every byte at any cluster size; the setup refuses the
+' run if the two expected sectors were equal.
+'
+' @local clusBytes - Bytes in a cluster
+' @local otherPos - The pattern position the second file starts at
+' @local clusF - The first file's first cluster
+' @local clusG - The second file's first cluster
+' @local clusF2 - The first file's second cluster
+' @local fatSector - The FAT1 sector holding the first file's first cell
+' @local cellIdx - That cell's index in the sector, in longs
+' @local cell - The cell as the card holds it
+' @local status - A lookup's status
+' @local got - A read's byte count
+' @local writeStatus - The raw write's status
+' @local restoreStatus - The put-back's status
+' @local bFixture - The fixture is in place
+' @local bRestored - The saved FAT sector is back on the card and reads as saved
+' @local bSame - The FAT sector read back equals the saved one
+
+    removeFixture(@cohFileF)
+    removeFixture(@cohFileG)
+    clusBytes := map.clusterBytes()
+    bFixture := clusBytes > 0
+    otherPos := clusBytes + OTHER_PATTERN_SHIFT
+    if bFixture
+        ' the sector each read must return, by the old link and by the new one: they must differ
+        utils.fillBufferWithNonce(@cohWrite, SECTOR_BYTES, clusBytes)
+        utils.fillBufferWithNonce(@cohBack, SECTOR_BYTES, otherPos)
+        bFixture := NOT utils.bytesEqual(@cohWrite, @cohBack, SECTOR_BYTES)
+    if bFixture
+        bFixture := makeFile(@cohFileF, clusBytes + SECTOR_BYTES, 0)
+    if bFixture
+        bFixture := makeFile(@cohFileG, SECTOR_BYTES, otherPos)
+    if bFixture
+        status, clusF := firstClusterOf(@sfnCohF)
+        bFixture := status == sd.SUCCESS
+    if bFixture
+        status, clusG := firstClusterOf(@sfnCohG)
+        bFixture := status == sd.SUCCESS
+    if bFixture
+        clusF2, status := map.chainCluster(clusF, 1)
+        bFixture := status == sd.SUCCESS AND map.isDataCluster(clusF) AND map.isDataCluster(clusG) AND map.isDataCluster(clusF2) AND clusF2 <> clusG
+    fatSector := -1
+    if bFixture
+        fatSector := map.fatStart(0) + clusF / FAT_CELLS_PER_SEC
+        cellIdx := clusF // FAT_CELLS_PER_SEC
+        bFixture := sd.readSectorRaw(fatSector, @cohFatSaved) == sd.SUCCESS
+    if bFixture
+        cell := LONG[@cohFatSaved][cellIdx]
+        bFixture := (cell & FAT_LINK_MASK) == clusF2
+    ifnot utils.requireSetup(bFixture, @"SETUP: the two-cluster file and the one-cluster file are written, and the first file's FAT cell (raw) holds its second cluster")
+        removeFixture(@cohFileF)
+        removeFixture(@cohFileG)
+        return
+    bytemove(@cohFat, @cohFatSaved, SECTOR_BYTES)
+    LONG[@cohFat][cellIdx] := (cell & !FAT_LINK_MASK) | clusG
+
+    utils.startTest(@"A raw write of a FAT sector: a file opened afterwards follows the new link, and the link put back is followed again")
+    utils.setCheckCountPerTest(6)
+    utils.initGuard(@cohRead_guard)
+    got := readAt(@cohFileF, clusBytes, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, clusBytes), @"the first file's second cluster reads as written, which leaves its link in the FAT cache", TRUE)
+
+    writeStatus := sd.writeSectorRaw(fatSector, @cohFat)
+    utils.evaluateSubValue(writeStatus, @"writeSectorRaw() of the FAT sector with the first file's link pointing at the second file's cluster", sd.SUCCESS)
+
+    got := readAt(@cohFileF, clusBytes, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubValue(got, @"a file opened after the write returns the sector at the start of its second cluster", SECTOR_BYTES)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, otherPos), @"... and it is the second file's first sector, found by the new link", TRUE)
+
+    restoreStatus := sd.writeSectorRaw(fatSector, @cohFatSaved)
+    bSame := FALSE
+    if restoreStatus == sd.SUCCESS
+        bSame := sd.readSectorRaw(fatSector, @cohRead) == sd.SUCCESS AND utils.bytesEqual(@cohRead, @cohFatSaved, SECTOR_BYTES)
+    bRestored := bSame
+    utils.evaluateSubBool(bRestored, @"the saved FAT sector is written back and reads back as saved (raw)", TRUE)
+
+    got := readAt(@cohFileF, clusBytes, SECTOR_BYTES, @cohRead)
+    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, clusBytes), @"with the link put back, the first file's second cluster reads as written again", TRUE)
+    utils.checkGuard(@cohRead_guard, @"cohRead guard")
+    utils.showSubTestResults()
+
+    if bRestored
+        removeFixture(@cohFileF)
+        removeFixture(@cohFileG)
+    else
+        fatNotRestored := TRUE
+        debug("  [cache coherence] the FAT sector could not be put back: the two fixture files are left in the root for a repair")
+
+PRI makeFile(pName, nBytes, startPos) : bOk | hNew, done, chunk, written
+' Creates a file in the working directory holding the run's nonce pattern from a position, closed.
+'
+' @param pName - The file's name
+' @param nBytes - Its length in bytes
+' @param startPos - The pattern position of its first byte
+' @returns bOk - The file was created, written in full and closed
+' @local hNew - The new file's handle
+' @local done - Bytes written so far
+' @local chunk - Bytes in this write
+' @local written - writeHandle()'s count
+
+    bOk := FALSE
+    hNew := sd.createFileNew(pName)
+    if hNew >= 0
+        bOk := TRUE
+        done := 0
+        repeat while done < nBytes
+            chunk := (nBytes - done) <# SECTOR_BYTES
+            utils.fillBufferWithNonce(@cohWrite, chunk, startPos + done)
+            written := sd.writeHandle(hNew, @cohWrite, chunk)
+            if written <> chunk
+                bOk := FALSE
+                quit
+            done += chunk
+        bOk := sd.closeFileHandle(hNew) == sd.SUCCESS AND bOk
+
+PRI readAt(pName, position, count, pBuf) : got | hRead
+' Opens a file for reading, seeks to a position, reads, and closes it.
+'
+' @param pName - The file's name
+' @param position - Where to read from
+' @param count - Bytes to read
+' @param pBuf - Where to put them
+' @returns got - The read's byte count; -1 when the open or the seek failed
+' @local hRead - The handle
+
+    got := -1
+    hRead := sd.openFileRead(pName)
+    if hRead >= 0
+        if sd.seekHandle(hRead, position) == sd.SUCCESS
+            got := sd.readHandle(hRead, pBuf, count)
+        sd.closeFileHandle(hRead)
+
+PRI firstClusterOf(pName83) : status, clus | sector, ofs
+' The first cluster of a file in the root, from its directory entry read raw.
+'
+' @param pName83 - The 11-byte name as the entry stores it
+' @returns status - SUCCESS, or the oracle's code
+' @returns clus - The entry's first cluster; 0 unless status is SUCCESS
+' @local sector - The entry's sector
+' @local ofs - Its offset
+
+    clus := 0
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @cohEntry)
+    if status == sd.SUCCESS
+        clus := map.entryCluster(@cohEntry)
+
 PRI listDirectory(pNameA, pNameB) | dh, pEntry, closeCode
 ' Enumerate the current directory. What was seen is left in dirOpenCode, dirEndError (read before
 ' the handle is closed, as closing overwrites ERROR(); a close that fails leaves its code there
@@ -593,10 +945,17 @@ PRI cleanupItems()
     if sd.changeDirectory(@cohDir) == sd.SUCCESS
         removeFixture(@nameA)
         removeFixture(@nameB)
+        removeFixture(@nameC)
         toRoot()
     removeFixture(@cohDir)
     removeFixture(@cohFileA)
     removeFixture(@cohFileB)
+    removeFixture(@cohFileD)
+    if fatNotRestored
+        debug("  [cache coherence] clean-up leaves ", zstr_(@cohFileF), " and ", zstr_(@cohFileG), " in the root: the FAT sector linking them was not put back")
+    else
+        removeFixture(@cohFileF)
+        removeFixture(@cohFileG)
 
 PRI toRoot()
 ' Return the working directory to the root; a failure is scored by name.

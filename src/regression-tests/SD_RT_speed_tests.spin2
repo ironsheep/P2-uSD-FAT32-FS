@@ -23,7 +23,9 @@
 ''     build with the fault-injection hooks)
 ''   - readSwitchResultRaw(): the CMD6 mode 1 switch asked of any card, its result 1 or $F, the
 ''     card left in default speed mode at its clock with a sector read that follows succeeding,
-''     E_BAD_RESPONSE from an SD_SPEC 0 card, and its refusal with no worker running
+''     E_BAD_RESPONSE from an SD_SPEC 0 card, and its refusal with no worker running; in a build
+''     with the fault-injection hooks, on a card the table records as switching and as sending a
+''     real data CRC, E_IO_ERROR when the CRC of the query that confirms the switch back is corrupted
 ''   - attemptHighSpeed(): its three outcomes, its refusal with no worker running, and, in a
 ''     build with the fault-injection hooks, the error it reports when the card cannot be asked,
 ''     when the baseline read fails, when the 50 MHz verify read fails and when it differs from
@@ -283,12 +285,12 @@ bScratchOk      LONG    0
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: 32 in every build, the tests a build lacks the tier for
-  ' keeping their numbers (test 26, the CMD6 status block read, and test 31, the CMD6 switch asked
-  ' of any card, are card-dependent and so are not in the fixed checks below; the closing test is
-  ' 32). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
-  ' cardDependentTests, on a card whose scratch sector is chosen (a card where it is not fails
-  ' its setup by name):
+  ' suite opens, a NOT RUN one included: 33 in every build, the tests a build lacks the tier for
+  ' keeping their numbers (test 26, the CMD6 status block read, test 31, the CMD6 switch asked
+  ' of any card, and test 32, the switch back that cannot be confirmed, are card-dependent and so
+  ' are not in the fixed checks below; the closing test is 33). EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests, on a card whose scratch sector is chosen
+  ' (a card where it is not fails its setup by name):
   '   with no worker (18), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
   '   checkCMD6Support() (4), the round trip after the HS attempt (3), the restored clock (2),
   '   the refused unknown negotiation mode (11), the accepted setting and HS_NEVER (8),
@@ -302,9 +304,23 @@ CON { suite declaration }
   ' the same in every build: test 4 (isHighSpeedActive() at the standard speed, one evaluateBool())
   ' and test 17 (the 400 kHz setting, one evaluateSingleValue()); the other tests off the list
   ' score by records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 32
+  EXPECT_TESTS         = 33
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
+
+  ' Test 32's own constants. A register read makes this many attempts before it reports a CRC
+  ' mismatch (readSwitchResultRaw() documents MAX_REG_CRC_ATTEMPTS, shipped as 2): a literal, so a
+  ' driver that changed the bound fails the test instead of moving its expectation. The mode 1 switch
+  ' and the switch back are two CMD6 reads that pass before the confirmation query's attempts, which
+  ' the register CRC hook corrupts. Its checks: 7, and 4 more where the INSTRUMENT getters read what
+  ' the card answered to the switch back and to the confirmation.
+  REG_CRC_ATTEMPTS_DOC      = 2
+  CMD6_READS_BEFORE_CONFIRM = 2
+#ifdef SPD_INSTR
+  SWITCH_BACK_CHECKS        = 11
+#else
+  SWITCH_BACK_CHECKS        = 7
+#endif
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
   EXPECT_FIXED_CHECKS  = 117
@@ -348,18 +364,23 @@ DAT { suite declaration }
 '       it is never NOT RUN, and its entry names high-speed, the card answer behind the byte 13 oracle)
 '   31  The CMD6 switch asked of any card (1 check when the SCR could not be read or says SD_SPEC 0,
 '       else 5; it is never NOT RUN, and its entry names high-speed, the card answer it reads)
+' and, in a build with SD_INCLUDE_TEST_HOOKS:
+'   32  The switch back that cannot be confirmed (a card the table records as switching and as sending a
+'       real data CRC; 7 checks, 11 with the INSTRUMENT tier): high-speed, or data-crc for a card
+'       that switches but is not recorded as sending a real data CRC. In a build without the hooks it
+'       is NOT RUN for the build
                 ALIGNL
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 0
 #endif
 #else
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 0
 #endif
 #endif
 
@@ -409,6 +430,7 @@ PUB go() | suiteCog
     utils.declareListedChecks(14, 9, 11, 0, 0)             ' the verify mismatch: 9, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(27, 10, 12, 0, 0)            ' the failed baseline read: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(28, 10, 12, 0, 0)            ' the failed verify read: 10, and 2 more when the scratch sector round trip runs
+    utils.declareListedChecks(32, SWITCH_BACK_CHECKS, SWITCH_BACK_CHECKS, 0, 0)  ' the switch back that cannot be confirmed: 7, 11 with the INSTRUMENT getters
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -994,6 +1016,11 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' support test read.
     utils.startTestGroup(@"The CMD6 Switch Asked of Any Card")
     switchResultRead(computedSpeed, scrStatus, sdSpec)
+#ifdef SPD_HOOKS
+    switchBackUnconfirmed(computedSpeed, expHighSpeed, cardIdx)
+#else
+    utils.skipTestForBuild(@"readSwitchResultRaw() returns E_IO_ERROR, never SUCCESS, when the switch back cannot be confirmed", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the confirmation query's CRC")
+#endif
 
     ' ======================================================================
     ' Cleanup and Summary
@@ -1131,10 +1158,9 @@ PRI switchResultRead(computedSpeed, scrStatus, sdSpec) | status, nibble, hzBefor
 ' card whose SCR could not be read fails one check, since the SD_SPEC oracle is missing. The
 ' count depends on the SCR's SD_SPEC alone: 1 for an unreadable SCR or SD_SPEC 0, else 5.
 '
-' No fault is injected here. The driver's confirmation query after a switch back is not reached
-' by any hook on its own (the register CRC hooks act on the first register reads in order, so
-' they would fall on the mode 1 read first), and an error R1 forged on the mode 1 read would
-' tell the driver the card refused a switch it may have made.
+' No fault is injected here. The confirmation query after a switch back is made to fail in
+' switchBackUnconfirmed(), by a register CRC fault aimed at the third CMD6 read; an error R1
+' forged on the mode 1 read would tell the driver the card refused a switch it may have made.
 '
 ' @param computedSpeed - The driver's own clock after card init; the clock is set to it first
 ' @param scrStatus - The status of the SCR read in the CMD6 support test
@@ -1533,6 +1559,92 @@ PRI negotiationNeverNotAsked(computedSpeed) | status, spiFreq, hsResult, hookCou
     utils.evaluateSubValue(sd.getSPIFrequency(), @"clock unchanged under HS_NEVER (Hz)", spiFreq)
     status := sd.setHighSpeedNegotiation(HS_START_MODE)
     utils.evaluateSubValue(status, @"setHighSpeedNegotiation(the mount's starting mode)", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI switchBackUnconfirmed(computedSpeed, expHighSpeed, cardIdx) | status, errCode, hookCount, hzBefore, readStatus, controlStatus, confirmFn, confirmStatus, backFn, backStatus
+' One test, on a card the card table records as switching to high speed and as sending a real data
+' CRC: when the CMD6 query that confirms the switch back cannot be read, readSwitchResultRaw()
+' returns E_IO_ERROR, never SUCCESS, and leaves it in ERROR() (its documented rule: "When the switch
+' back cannot be confirmed, the call returns E_IO_ERROR, never SUCCESS, and the card's mode is
+' unknown"). The call makes three CMD6 reads on such a card: the mode 1 switch, the switch back and
+' the confirmation query. setTestForceRegisterCrcErrorOn() lets the first two through and corrupts
+' the CRC of both attempts of the third, so the confirmation reads E_CRC_ERROR and the driver cannot
+' tell the card's mode. The card itself switched and was switched back on the wire, which is what
+' the sector read afterwards shows: nothing is forged about the card, only what the host received.
+' The call leaves high speed inactive and the clock where it was, and the same call unarmed after it
+' returns SUCCESS, so the E_IO_ERROR was the corrupted confirmation and not a card left changed.
+' In a build with the INSTRUMENT tier the card's own answers are read too: the confirmation query
+' read nothing (-1, E_CRC_ERROR) and the switch back's answer was function 0.
+'
+' A card that the table records as not switching, or as not known to switch, is NOT RUN for
+' high-speed, as the other high-speed fault tests are; a card that switches but is not recorded as
+' sending a real data CRC is NOT RUN for data-crc, because the corruption is not refused on a card
+' that sends none.
+'
+' @param computedSpeed - The driver's own clock after card init; the clock is set to it first
+' @param expHighSpeed - What the card table records for this card's high speed
+' @param cardIdx - The card's index in the table
+' @local status - The armed call's status
+' @local errCode - ERROR() right after it
+' @local hookCount - Register CRCs the hook corrupted
+' @local hzBefore - The clock before the call
+' @local readStatus - The sector 0 read's status afterwards
+' @local controlStatus - The unarmed call's status
+' @local confirmFn - The confirmation query's function group 1 (-1: not read)
+' @local confirmStatus - The confirmation query's status
+' @local backFn - The switch back's answer for function group 1
+' @local backStatus - The switch back's status
+
+    utils.startTest(@"readSwitchResultRaw() returns E_IO_ERROR, never SUCCESS, when the switch back cannot be confirmed")
+    if cards.isNo(expHighSpeed)
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so it reports no function 1 and is sent no switch back")
+        return
+    elseif NOT cards.isYes(expHighSpeed)
+        recordHighSpeedUnknown(cardIdx)
+        return
+    if cards.dataCrc(cardIdx) <> cards.DATA_CRC_REAL
+        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table does not record this card as sending a real data CRC, so a corrupted register CRC may go unrefused")
+        return
+
+    utils.setCheckCountPerTest(SWITCH_BACK_CHECKS)
+    sd.setSPISpeed(computedSpeed)
+    hzBefore := sd.getSPIFrequency()
+    bytefill(@cmd6Buf, 0, CMD6_STATUS_BYTES)
+    utils.initGuard(@cmd6Buf_guard)
+    sd.clearTestErrors()
+#ifdef SPD_INSTR
+    sd.debugSetSwitchControl(FALSE)                                             ' no control query: it would be a fourth CMD6 read and move the count onto the wrong one
+#endif
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD6, CMD6_READS_BEFORE_CONFIRM, REG_CRC_ATTEMPTS_DOC)
+    status := sd.readSwitchResultRaw(@cmd6Buf)
+    errCode := sd.ERROR()
+    hookCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+#ifdef SPD_INSTR
+    confirmFn, confirmStatus, _, _ := sd.debugGetLastSwitchConfirm()
+    backFn, backStatus := sd.debugGetLastSwitchBack()
+#endif
+    debug[utils.CH_DETAIL]("   readSwitchResultRaw() with its confirmation's CRC corrupted: ", sdec_(status), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s)")
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(0, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    bytefill(@cmd6Buf, 0, CMD6_STATUS_BYTES)
+    controlStatus := sd.readSwitchResultRaw(@cmd6Buf)
+    utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
+
+    utils.evaluateSubValue(hookCount, @"both attempts of the confirmation query, the third CMD6 read, had their CRC corrupted (precondition)", REG_CRC_ATTEMPTS_DOC)
+    utils.evaluateSubValue(status, @"readSwitchResultRaw() when the switch back cannot be confirmed", sd.E_IO_ERROR)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_IO_ERROR)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after it", false)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"getSPIFrequency() after it (Hz)", hzBefore)
+    utils.evaluateSubValue(readStatus, @"sector 0 read at that clock after it", sd.SUCCESS)
+#ifdef SPD_INSTR
+    utils.evaluateSubValue(confirmFn, @"the confirmation query read nothing (-1)", -1)
+    utils.evaluateSubValue(confirmStatus, @"the confirmation query's status", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(backFn, @"the switch back's answer: function group 1 reports function 0", 0)
+    utils.evaluateSubValue(backStatus, @"the switch back's status", sd.SUCCESS)
+#endif
+    utils.evaluateSubValue(controlStatus, @"the same call unarmed, right after it", sd.SUCCESS)
     utils.showSubTestResults()
 
 #endif

@@ -385,12 +385,12 @@ CON { suite declaration }
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: each keeps its number on every card and in every
   ' build. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, test by
-  ' test: the two defaults (test 1: 2), the helper known answers (2: 10), the CSD read (3: 3), the
+  ' test: the two defaults (test 1: 2), the helper known answers (2: 15), the CSD read (3: 3), the
   ' capacity (7: 3), the CID read (11: 6), the SCR (14: 6), the SD Status (15: 8), the OCR
-  ' (16: 3), the stopped worker (27: 21), the masks (28: 5), the closing test (29: 2) -- 69 --
+  ' (16: 3), the stopped worker (27: 21), the masks (28: 5), the closing test (29: 2) -- 74 --
   ' and, in a build with the fault-injection hooks, the CMD55 refusal (21: 5), the status in
   ' ERROR() (22: 11), the forced timeouts (23: 40), the forced bad
-  ' responses (24: 20) and the placeholder CRCs (25: 33) -- 109 more, 178. Both numbers are a count
+  ' responses (24: 20) and the placeholder CRCs (25: 33) -- 109 more, 183. Both numbers are a count
   ' of the source: test 23 is 4 registers x 2 R1 values x 5 checks, test 24 is 4 x 1 x 5, test 25
   ' is 4 registers x 2 CRC values x 4 checks, then the one disarm check (33).
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
@@ -401,10 +401,10 @@ CON { suite declaration }
   EXPECT_BARE          = 0
 #ifdef REG_HOOKS
   EXPECT_TESTS         = 29
-  EXPECT_FIXED_CHECKS  = 178
+  EXPECT_FIXED_CHECKS  = 183
 #else
   EXPECT_TESTS         = 29
-  EXPECT_FIXED_CHECKS  = 69
+  EXPECT_FIXED_CHECKS  = 74
 #endif
 
 DAT { suite declaration }
@@ -572,11 +572,18 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' reference implementation sends them); the CRC-7 is the byte shifted right one. TRAN_SPEED $32 is
     ' 25 MHz and $5A is 50 MHz (Table 5-6). The synthetic CSDs are worked from the field positions
     ' of Physical Layer 5.3.2 and 5.3.3: version 2.0 C_SIZE 479 gives (479 + 1) * 1024 sectors, and
-    ' version 1.0 C_SIZE 1023, C_SIZE_MULT 7, READ_BL_LEN 9 gives 1024 << (7 + 2) sectors. TAAC $2E
+    ' version 1.0 C_SIZE 1023, C_SIZE_MULT 7, READ_BL_LEN 9 gives 1024 << (7 + 2) sectors, and with
+    ' READ_BL_LEN 11 (2048-byte blocks, Table 5-8) 1024 x 2^9 x 2^11 bytes, 1024 << (7 + 2 + 2)
+    ' sectors. Table 5-8 reserves READ_BL_LEN 0 to 8 and 12 to 15, so the capacity of a version 1.0
+    ' CSD with 8 or 12 is not known and reads 0, the answer cardSizeSectors() documents for it
+    ' (formula and table in Physical Layer 5.3.2). A CSD_STRUCTURE of 2 (SDUC, not supported) or 3
+    ' (reserved) reads 0 too. These known answers pin this suite's oracle, which test 7 compares with
+    ' the driver on the card in the socket; they do not reach the driver's own decoder, which no hook
+    ' feeds a CSD. TAAC $2E
     ' is 2.0 x 1 ms, and 100 times it is 200 ms. The CRC-16 of the nine ASCII bytes "123456789" is
     ' $31C3, the published check value of the CRC-16 with polynomial $1021 and initial value 0.
     utils.startTest(@"The suite's CRC-7, CRC-16, TRAN_SPEED, capacity and timeout oracles give the published and worked answers")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(15)
     utils.evaluateSubValueHex(frameCrc7(0, 0), @"CRC-7 of CMD0 arg 0 (frame byte $95)", $4A)
     utils.evaluateSubValueHex(frameCrc7(8, $1AA), @"CRC-7 of CMD8 arg $1AA (frame byte $87)", $43)
     utils.evaluateSubValueHex(frameCrc7(9, 0), @"CRC-7 of CMD9 arg 0 (frame byte $AF)", $57)
@@ -591,6 +598,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     synthBuf[8] := $01
     synthBuf[9] := $DF                                                          ' C_SIZE = $0001DF = 479
     utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a version 2.0 CSD with C_SIZE 479", 491_520)
+    synthBuf[0] := $80                                                          ' CSD_STRUCTURE 2 (SDUC): not decoded
+    utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a CSD with CSD_STRUCTURE 2 and the same fields (0, size not known)", 0)
+    synthBuf[0] := $C0                                                          ' CSD_STRUCTURE 3: reserved
+    utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a CSD with CSD_STRUCTURE 3 and the same fields (0, size not known)", 0)
     bytefill(@synthBuf, 0, 16)
     synthBuf[5] := $09                                                          ' READ_BL_LEN 9
     synthBuf[7] := $FF
@@ -598,6 +609,12 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     synthBuf[9] := $03
     synthBuf[10] := $80                                                         ' C_SIZE_MULT = 7
     utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a version 1.0 CSD with C_SIZE 1023, C_SIZE_MULT 7, READ_BL_LEN 9", 524_288)
+    synthBuf[5] := $08                                                          ' READ_BL_LEN 8: reserved
+    utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a version 1.0 CSD with READ_BL_LEN 8 (reserved: 0, size not known)", 0)
+    synthBuf[5] := $0B                                                          ' READ_BL_LEN 11: 2048-byte blocks
+    utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a version 1.0 CSD with C_SIZE 1023, C_SIZE_MULT 7, READ_BL_LEN 11", 2_097_152)
+    synthBuf[5] := $0C                                                          ' READ_BL_LEN 12: reserved
+    utils.evaluateSubValue(csdSectors(@synthBuf), @"capacity of a version 1.0 CSD with READ_BL_LEN 12 (reserved: 0, size not known)", 0)
     bytefill(@synthBuf, 0, 16)
     synthBuf[1] := $2E                                                          ' TAAC: time value 2.0, unit 1 ms
     utils.evaluateSubValue(sdscReadTimeoutMs(@synthBuf), @"SDSC read timeout of TAAC $2E", 200)
@@ -1882,8 +1899,12 @@ PRI csdSectors(pCsd) : sectorCount | readBlLen, cSize, cSizeMult
 ' Compute the card capacity in 512-byte sectors from the CSD register bytes (Physical Layer 5.3)
 '
 ' @param pCsd - Pointer to the 16 CSD bytes, byte 0 holding bits 127:120
-' @returns sectorCount - CSD structure 0 (SDSC): (C_SIZE + 1) << (C_SIZE_MULT + 2 + READ_BL_LEN - 9);
-'                        any other structure (SDHC/SDXC): (C_SIZE + 1) * 1024
+' @returns sectorCount - CSD structure 0 (SDSC): (C_SIZE + 1) << (C_SIZE_MULT + 2 + READ_BL_LEN - 9),
+'                        0 for a READ_BL_LEN outside 9 to 11 (reserved, Table 5-8; the driver reads
+'                        such a CSD as a size not known);
+'                        CSD structure 1 (SDHC/SDXC): (C_SIZE + 1) * 1024;
+'                        CSD structure 2 (SDUC, not supported) and 3 (reserved): 0, size not known
+'                        (the driver's parseCardSectors() reads them the same way)
 ' @local readBlLen - READ_BL_LEN, bits 83:80
 ' @local cSize - C_SIZE: bits 73:62 in structure 0, bits 69:48 in structure 1
 ' @local cSizeMult - C_SIZE_MULT, bits 49:47 (structure 0 only)
@@ -1895,12 +1916,17 @@ PRI csdSectors(pCsd) : sectorCount | readBlLen, cSize, cSizeMult
         cSize |= BYTE[pCsd + 8] >> 6
         cSizeMult := (BYTE[pCsd + 9] & $03) << 1
         cSizeMult |= BYTE[pCsd + 10] >> 7
-        sectorCount := (cSize + 1) << (cSizeMult + 2 + readBlLen - 9)
-    else
+        if readBlLen < 9 OR readBlLen > 11
+            sectorCount := 0
+        else
+            sectorCount := (cSize + 1) << (cSizeMult + 2 + readBlLen - 9)
+    elseif ((BYTE[pCsd] >> 6) & $03) == 1
         cSize := (BYTE[pCsd + 7] & $3F) << 16
         cSize |= BYTE[pCsd + 8] << 8
         cSize |= BYTE[pCsd + 9]
         sectorCount := (cSize + 1) * 1024
+    else
+        sectorCount := 0
 
 con { license }
 

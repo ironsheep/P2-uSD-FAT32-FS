@@ -334,27 +334,29 @@ CON { suite declaration }
   ' removed from one of those tests, changes the run's count and fails the run until the number
   ' here is counted again. The numbers are a count of this source. The tests are the worker's cog
   ' (1), the fourteen tests of the first three groups (2 to 15), the seven of the per-cog async
-  ' group (16 to 22), the cleanup test (23), the FAT[1] write-back (24, only in a build that can write
-  ' it back) and the closing test. The fixed checks of the first fourteen are 8, 5, 6, 12, 8, 6, 11,
-  ' 13, 7, 9, 10, 2, 10 and 15, of the seven 10, 18, 7, 5, 4, 4 and 5, of the cleanup test 4 and of
-  ' the closing test 2. Two kinds of build leave tests out. The user build (-D RT_USER_BUILD) has no
-  ' worker queue block to read, so the five tests of the per-cog async group that read it (16 to 19
-  ' and 22) are NOT RUN in it. A build that cannot put FAT[1] back (no raw tier, or no register tier for
-  ' the raw write's card gate) does not arm the two read failures: tests 11 and 12 (19 checks) are NOT
-  ' RUN for the build. Both are listed where they apply, and the fixed checks are the other tests'.
+  ' group (16 to 22), the two refused-start tests (23 and 24), the cleanup test (25), the FAT[1]
+  ' write-back (26, only in a build that can write it back) and the closing test. The fixed checks
+  ' of the first fourteen are 8, 5, 6, 12, 8, 6, 11, 13, 7, 9, 10, 2, 10 and 15, of the seven 10,
+  ' 18, 7, 5, 4, 4 and 5, of the two refused-start tests 11 and 10, of the cleanup test 4 and of
+  ' the closing test 2: 122 + 53 + 21 + 4 + 2 = 202. Two kinds of build leave tests out. The user
+  ' build (-D RT_USER_BUILD) has no worker queue block to read, so the five tests of the per-cog
+  ' async group that read it (16 to 19 and 22) are NOT RUN in it. A build that cannot put FAT[1]
+  ' back (no raw tier, or no register tier for the raw write's card gate) does not arm the two
+  ' read failures: tests 11 and 12 (19 checks) are NOT RUN for the build. Both are listed where
+  ' they apply, and the fixed checks are the other tests'.
 #ifdef RT_FAT1_RESTORE
-  EXPECT_TESTS         = 25
-  SCORES_ASSERTS       = 2                      ' test 1's evaluateSingleValue() and the write-back's evaluateBool(); every other test scores through its sub-checks
+  EXPECT_TESTS         = 27
+  SCORES_ASSERTS       = 2                     ' test 1's evaluateSingleValue() and the write-back's evaluateBool(); every other test scores through its sub-checks
   FIXED_NOT_RUN        = 0
 #else
-  EXPECT_TESTS         = 24
-  SCORES_ASSERTS       = 1                      ' test 1's evaluateSingleValue()
-  FIXED_NOT_RUN        = 19                     ' tests 11 and 12
+  EXPECT_TESTS         = 26
+  SCORES_ASSERTS       = 1                     ' test 1's evaluateSingleValue()
+  FIXED_NOT_RUN        = 19                    ' tests 11 and 12
 #endif
 #ifdef RT_USER_BUILD
-  FIXED_BASE           = 136
+  FIXED_BASE           = 157
 #else
-  FIXED_BASE           = 181
+  FIXED_BASE           = 202
 #endif
   EXPECT_FIXED_CHECKS  = FIXED_BASE - FIXED_NOT_RUN
 
@@ -654,6 +656,18 @@ PRI runTestGroups() | status, bOwnSlotsOk, rootGrowth
     removeFile(@ownerFile2)
     removeFile(@refuseFile)
     ifnot bOwnSlotsOk
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP: Refused Starts
+    ' ----------------------------------
+    utils.startTestGroup(@"Async Starts Refused At Collect, And With No Worker")
+    ifnot sessionReady()
+        return
+    runTest15_RefusedAtCollect()
+    ifnot sessionReady()
+        return
+    ifnot runTest16_StartWithNoWorker()
         return
 
     ' ----------------------------------
@@ -1573,6 +1587,19 @@ PRI closeH(handle) | status
             housekeeping_failures++
             utils.noteValues2(@"  closeFileHandle(%d) returned %d", handle, status)
 
+PRI closeDirH(handle) | status
+' Close a directory handle the test is finished with, and count the close when it did not succeed
+' (the cleanup test judges the count). A negative handle is nothing to close.
+'
+' @param handle - A directory handle, or the negative status of an open that failed
+' @local status - closeDirectoryHandle()'s
+
+    if handle >= 0
+        status := sd.closeDirectoryHandle(handle)
+        if status <> sd.SUCCESS
+            housekeeping_failures++
+            utils.noteValues2(@"  closeDirectoryHandle(%d) returned %d", handle, status)
+
 PRI removeFile(pName) | status
 ' Delete a file a test made, and count the delete when it failed for any reason but the file not
 ' being there (the cleanup test judges the count).
@@ -2137,6 +2164,144 @@ PRI runIsCompleteDeadWorker() | openHandle, readResult, t0, bDone, dt, resultAft
     utils.evaluateSubBool(bDone and dt < clkfreq / 500, @"isComplete() TRUE within 2 ms of the COGSTOP", true)
     utils.evaluateSubValue(resultAfterKill, @"getResult()", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
+
+PRI runTest15_RefusedAtCollect() | hDir, hRead, hWrite, bAllStarted, sDirRead, rDirRead, eDirRead, sDirWrite, rDirWrite, sWriteOnRead, rWriteOnRead, sNegRead, rNegRead, eNegRead, blockNeg, sNegWrite, rNegWrite, posRead, posWrite
+' The start-time acceptance and collect-time refusals the async calls document: the handle's kind
+' and the count are checked by the worker, so a start on a directory handle, a write start on a
+' read handle, and a start with a negative count each return PENDING, and getResult() returns the
+' code the blocking call returns (E_WRONG_HANDLE_KIND for a directory handle and for a write on a
+' read handle, E_INVALID_PARAM for a negative count) and records it in error(). Nothing moves: both
+' file handles' positions stay at 0 and the read buffer is left as it was. The negative read count
+' is also given to readHandle(), which returns the same code. Fails if a start refuses what the
+' worker would refuse (not PENDING), a collect returns another code or a count, or a refused
+' operation moves a handle or writes the buffer.
+'
+' @local hDir - A directory handle (the root)
+' @local hRead - A read handle
+' @local hWrite - A write handle
+' @local bAllStarted - Every start returned PENDING
+' @local sDirRead - startReadHandle() on the directory handle
+' @local rDirRead - Its getResult()
+' @local eDirRead - error() after it
+' @local sDirWrite - startWriteHandle() on the directory handle
+' @local rDirWrite - Its getResult()
+' @local sWriteOnRead - startWriteHandle() on the read handle
+' @local rWriteOnRead - Its getResult()
+' @local sNegRead - startReadHandle() with a count of -1
+' @local rNegRead - Its getResult()
+' @local eNegRead - error() after it
+' @local blockNeg - readHandle() with a count of -1
+' @local sNegWrite - startWriteHandle() with a count of -1
+' @local rNegWrite - Its getResult()
+' @local posRead - The read handle's position after the refusals
+' @local posWrite - The write handle's position after the refusals
+
+    sd.deleteFile(@writeTestFile)
+    hDir := sd.openDirectory(@"/")
+    hRead := sd.openFileRead(@asyncTestFile)
+    hWrite := sd.createFileNew(@writeTestFile)
+    ifnot utils.requireSetup(hDir >= 0 AND hRead >= 0 AND hWrite >= 0, @"SETUP: a directory handle, a read handle and a write handle for the refused async starts")
+        closeDirH(hDir)
+        closeH(hRead)
+        closeH(hWrite)
+        removeFile(@writeTestFile)
+        return
+
+    utils.initGuard(@asyncBuf_guard)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    sDirRead := sd.startReadHandle(hDir, @asyncBuf, 16)
+    rDirRead := sd.getResult()
+    eDirRead := sd.error()
+    sDirWrite := sd.startWriteHandle(hDir, @asyncContent, 16)
+    rDirWrite := sd.getResult()
+    sWriteOnRead := sd.startWriteHandle(hRead, @asyncContent, 16)
+    rWriteOnRead := sd.getResult()
+    sNegRead := sd.startReadHandle(hRead, @asyncBuf, -1)
+    rNegRead := sd.getResult()
+    eNegRead := sd.error()
+    blockNeg := sd.readHandle(hRead, @asyncBuf, -1)
+    sNegWrite := sd.startWriteHandle(hWrite, @asyncContent, -1)
+    rNegWrite := sd.getResult()
+    posRead := sd.tellHandle(hRead)
+    posWrite := sd.tellHandle(hWrite)
+    bAllStarted := sDirRead == sd.PENDING AND sDirWrite == sd.PENDING AND sWriteOnRead == sd.PENDING AND sNegRead == sd.PENDING AND sNegWrite == sd.PENDING
+    closeDirH(hDir)
+    closeH(hRead)
+    closeH(hWrite)
+    removeFile(@writeTestFile)
+
+    utils.startTest(@"An async start on a directory handle, a write start on a read handle and a start with a negative count are accepted, and getResult() returns the blocking call's own refusal")
+    utils.setCheckCountPerTest(11)
+    utils.evaluateSubBool(bAllStarted, @"all five starts returned PENDING (the worker checks the kind and the count)", true)
+    utils.evaluateSubValue(rDirRead, @"getResult() of a read start on a directory handle", sd.E_WRONG_HANDLE_KIND)
+    utils.evaluateSubValue(eDirRead, @"error() after it", sd.E_WRONG_HANDLE_KIND)
+    utils.evaluateSubValue(rDirWrite, @"getResult() of a write start on a directory handle", sd.E_WRONG_HANDLE_KIND)
+    utils.evaluateSubValue(rWriteOnRead, @"getResult() of a write start on a read handle", sd.E_WRONG_HANDLE_KIND)
+    utils.evaluateSubValue(rNegRead, @"getResult() of a read start with a count of -1", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(eNegRead, @"error() after it", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(blockNeg, @"readHandle() with a count of -1 returns the same code", rNegRead)
+    utils.evaluateSubValue(rNegWrite, @"getResult() of a write start with a count of -1", sd.E_INVALID_PARAM)
+    utils.evaluateSubBool(posRead == 0 AND posWrite == 0, @"neither file handle moved", true)
+    utils.evaluateSubBool(utils.verifyBufferValue(@asyncBuf, BUF_SIZE, $A5), @"no refused read wrote the buffer", true)
+    utils.showSubTestResults()
+
+    utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
+
+PRI runTest16_StartWithNoWorker() : bOk | hRead, bNoWorker, stopStatus, armErr, sRead, eRead, sWrite, eWrite, bDone, collected, bBufUntouched
+' An async start with no worker running has no session to queue its request in, so startReadHandle()
+' and startWriteHandle() each return E_NOT_MOUNTED (a handle made before the stop is no excuse: the
+' call is refused before the handle is looked at), write it to error(), and start no operation, so
+' isComplete() reads FALSE and getResult() finds nothing outstanding (E_NO_ASYNC_OP). The stop()
+' that ends the session leaves SUCCESS in error() first, and that is checked, so the E_NOT_MOUNTED
+' read afterwards was written by the start. The volume is mounted again before the checks are made.
+' Fails if a start returns PENDING or another code, leaves an operation outstanding, leaves error()
+' as it was, or writes the read buffer or the bytes past it.
+'
+' @returns bOk - FALSE when a setup step failed (a scored setup failure)
+' @local hRead - A read handle from before the stop
+' @local bNoWorker - The worker's cog was stopped when the starts were made
+' @local stopStatus - stop()'s return
+' @local armErr - error() after it
+' @local sRead - startReadHandle()'s return with no worker
+' @local eRead - error() after it
+' @local sWrite - startWriteHandle()'s return with no worker
+' @local eWrite - error() after it
+' @local bDone - isComplete() after the refused starts
+' @local collected - getResult() after the refused starts
+' @local bBufUntouched - The read buffer still holds its fill after the refused starts
+
+    hRead := sd.openFileRead(@asyncTestFile)
+    ifnot utils.requireSetup(hRead >= 0, @"SETUP: a read handle for the async start with no worker")
+        return false
+    utils.initGuard(@asyncBuf_guard)
+    bytefill(@asyncBuf, $A5, BUF_SIZE)
+    stopStatus := sd.stop()
+    armErr := sd.error()
+    bNoWorker := cogchk(utils.COG_WORKER) == 0
+    sRead := sd.startReadHandle(hRead, @asyncBuf, 16)
+    eRead := sd.error()
+    sWrite := sd.startWriteHandle(hRead, @asyncContent, 16)
+    eWrite := sd.error()
+    bDone := sd.isComplete()
+    collected := sd.getResult()
+    bBufUntouched := utils.verifyBufferValue(@asyncBuf, BUF_SIZE, $A5)
+    bOk := endOwnSlotTest()                             ' the session is stopped already: this mounts a new one
+
+    utils.startTest(@"An async start with no worker running returns E_NOT_MOUNTED, writes it to error() and starts no operation")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubValue(stopStatus, @"stop() of the running session", sd.SUCCESS)
+    utils.evaluateSubValue(armErr, @"error() after stop() (precondition)", sd.SUCCESS)
+    utils.evaluateSubBool(bNoWorker, @"the worker's cog was stopped at the starts (precondition)", true)
+    utils.evaluateSubValue(sRead, @"startReadHandle() with no worker", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(eRead, @"error() after it", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sWrite, @"startWriteHandle() with no worker", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(eWrite, @"error() after it", sd.E_NOT_MOUNTED)
+    utils.evaluateSubBool(bDone, @"isComplete() reads FALSE: no operation was started", false)
+    utils.evaluateSubValue(collected, @"getResult() finds nothing outstanding", sd.E_NO_ASYNC_OP)
+    utils.evaluateSubBool(bBufUntouched, @"no refused start wrote the buffer", true)
+    utils.showSubTestResults()
+
+    utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
 
 PRI writeOwnerFiles() : bOk | idx, pPath, len, createdHandle
 ' The owners' three files (owner i: OWNER_BASE_LEN + 12 * i bytes of OWNER_FILL + i) and the

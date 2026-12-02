@@ -388,23 +388,20 @@ VAR
     BYTE    buf_guard[16]
     BYTE    buf2[sd.SECTOR_SIZE]
     BYTE    buf2_guard[16]
-    BYTE    fsiPlanted[sd.SECTOR_SIZE]         ' an FSInfo sector as a case plants it
-    BYTE    sectorExpected[sd.SECTOR_SIZE]      ' a sector as it must read after the run, or as found: an FSInfo (the repair cases), the directory sector the cross-link case planted, or the sector the spec-valid case moves the FSInfo to, as found
-    BYTE    dataPlanted[sd.SECTOR_SIZE]         ' a data or directory sector as a case plants it, or has the driver write: the stray file's sector (cross-link and flipped-attribute cases), the root's first sector with its marker made a tombstone, or the driver-built file's data
-    BYTE    bkMoved[sd.SECTOR_SIZE]             ' the backup boot sector as a case plants it
+    ' Five sector buffers each serve two uses. The uses share no case, and no case calls a method that uses the other
+    ' use of its buffer while it holds its own, so each use fills its buffer before it reads it.
+    BYTE    fsiMbrPlanted[sd.SECTOR_SIZE]       ' an FSInfo sector as a case plants it, or the MBR as a partition-type or MBR case plants it
+    BYTE    fatPlantedExpected[sd.SECTOR_SIZE]  ' a FAT sector as a case plants it: in both FATs (unreadable-sector case: sector 1), or in FAT2 only where fat1Moved is FAT1's image (Case 26, the mirroring case); or a sector as it must read after the run, or as found: an FSInfo (the repair cases), the directory sector the cross-link case planted, or the sector the spec-valid case moves the FSInfo to, as found
+    BYTE    bootDataPlanted[sd.SECTOR_SIZE]     ' the boot sector as a case plants it, or a data or directory sector as a case plants it, or has the driver write: the stray file's sector (cross-link and flipped-attribute cases), the root's first sector with its marker made a tombstone, or the driver-built file's data
+    BYTE    bkRootPlanted[sd.SECTOR_SIZE]       ' the backup boot sector as a case plants it, or the root's first sector as a case plants it
     BYTE    emptyName[sd.SFN_TOTAL_LEN + 1]     ' slot-15 case: the name of the entry being planted
-    BYTE    fatKept1[sd.SECTOR_SIZE]            ' a FAT sector a case keeps beside the one it plants, the same in both FATs: as found (unreadable-sector case) or as it must read after the run
-    BYTE    fatPlanted1[sd.SECTOR_SIZE]         ' a FAT sector as a case plants it: in both FATs (unreadable-sector case: sector 1), or in FAT2 only where fat1Moved is FAT1's image (Case 26, the mirroring case)
-    BYTE    rootPlanted[sd.SECTOR_SIZE]         ' chain-walk case: the root's first sector as planted
+    BYTE    fatKeptMbrSave[sd.SECTOR_SIZE]      ' a FAT sector a case keeps beside the one it plants, the same in both FATs: as found (unreadable-sector case) or as it must read after the run; or the MBR as found (partition-type and MBR cases)
     BYTE    fsiSave[sd.SECTOR_SIZE]             ' conformance group: the FSInfo sector as found
     BYTE    rootSave[sd.SECTOR_SIZE]            ' conformance group: the root directory's first sector as found
     BYTE    bkVbrSave[sd.SECTOR_SIZE]           ' moved-root group: the backup boot sector as found; geometry group: the MBR as found
     BYTE    geoMbrOnCard                     ' TRUE from the geometry group's MBR plant until its put-back has been attempted, for restoreFormattedVbr()
     BYTE    fat1Save[sd.SECTOR_SIZE]            ' moved-root and conformance groups: FAT sector 0 as found, which the setup proved is the same in both FATs; geometry group: the backup boot sector as found
-    BYTE    fat1Moved[sd.SECTOR_SIZE]           ' a FAT sector 0 as a case plants it: in both FATs (moved-root group: as the move wrote it), or in FAT1 only where fatPlanted1 is FAT2's image (Case 26, the mirroring case)
-    BYTE    mbrSave[sd.SECTOR_SIZE]             ' partition-type and MBR cases: the MBR as found
-    BYTE    mbrPlanted[sd.SECTOR_SIZE]          ' partition-type case: the MBR as planted
-    BYTE    bootPlanted[sd.SECTOR_SIZE]         ' cluster-floor case: the boot sector as planted
+    BYTE    fat1Moved[sd.SECTOR_SIZE]           ' a FAT sector 0 as a case plants it: in both FATs (moved-root group: as the move wrote it), or in FAT1 only where fatPlantedExpected is FAT2's image (Case 26, the mirroring case)
 
 DAT { audit and fsck output lines the groups look for }
 
@@ -918,9 +915,9 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bBkSaved, bCorrupted, bFinished,
 
         utils.startTest(@"Sectors-per-FAT larger than any FAT32 table is refused and the audit stops with its summary")
         utils.setCheckCountPerTest(6)
-        bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-        LONG[@bootPlanted + BPB_FAT_SIZE_OFFSET] := CORRUPT_FAT_SECTORS
-        bCorrupted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+        LONG[@bootDataPlanted + BPB_FAT_SIZE_OFFSET] := CORRUPT_FAT_SECTORS
+        bCorrupted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
         utils.evaluateSubBool(bCorrupted, @"corrupted VBR written", true)
         bFinished := false
         if bCorrupted
@@ -929,7 +926,7 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bBkSaved, bCorrupted, bFinished,
         utils.evaluateSubBool(bFinished, @msgAuditFinished, true)
         utils.evaluateSubBool(auditSawFatTooBig, @"audit names the sectors-per-FAT size", true)
         utils.evaluateSubBool(auditSawComplete AND NOT auditSawPass1 AND auditSawStatusErrors AND NOT auditSawStatusClean, @"audit walked no pass and ended with its summary and the verdict STATUS: ERRORS REMAIN", true)
-        utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"the audit wrote nothing: the planted boot sector is as planted", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @bootDataPlanted), @"the audit wrote nothing: the planted boot sector is as planted", true)
         utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @msgVbrWritten, true)
         utils.showSubTestResults()
 
@@ -949,19 +946,19 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bBkSaved, bCorrupted, bFinished,
         if utils.requireSetup(bFits, @"SETUP: the MBR and backup were kept and the volume one cluster past the FAT's cells fits the card")
             utils.startTest(@"One cluster past the FAT's cells is the one error, the geometry uses the FAT's count, and the audit completes")
             utils.setCheckCountPerTest(9)
-            bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-            LONG[@bootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overTotal
+            bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+            LONG[@bootDataPlanted + BPB_TOTAL_SECTORS_OFFSET] := overTotal
             ' The write-back below only writes sectors that were read first
-            bCorrupted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+            bCorrupted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
             if bCorrupted
-                bytemove(@mbrPlanted, @bkVbrSave, sd.SECTOR_SIZE)
-                LONG[@mbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overTotal
+                bytemove(@fsiMbrPlanted, @bkVbrSave, sd.SECTOR_SIZE)
+                LONG[@fsiMbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overTotal
                 geoMbrOnCard := true                                            ' set before the write: a write that failed part-way may still have landed
-                bCorrupted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+                bCorrupted := (sd.writeSectorRaw(0, @fsiMbrPlanted) == sd.SUCCESS)
             if bCorrupted
-                bytemove(@bkMoved, @fat1Save, sd.SECTOR_SIZE)
-                LONG[@bkMoved + BPB_TOTAL_SECTORS_OFFSET] := overTotal
-                bCorrupted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+                bytemove(@bkRootPlanted, @fat1Save, sd.SECTOR_SIZE)
+                LONG[@bkRootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overTotal
+                bCorrupted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
             utils.evaluateSubBool(bCorrupted, @"corrupted VBR, partition size and backup written", true)
             bFinished := false
             rErrors := -1
@@ -973,9 +970,9 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bBkSaved, bCorrupted, bFinished,
             utils.evaluateSubBool(auditSawComplete, @"audit reached a summary", true)
             utils.evaluateSubValue(rErrors, @msgErrorsClamp, 1)
             utils.evaluateSubBool(auditSawField, @"the geometry's total clusters is the FAT's cells, not the VBR's count", true)
-            bRestored := onCardEquals(partitionStart, @bootPlanted)
-            bRestored := onCardEquals(0, @mbrPlanted) AND bRestored
-            bRestored := onCardEquals(bkLba, @bkMoved) AND bRestored
+            bRestored := onCardEquals(partitionStart, @bootDataPlanted)
+            bRestored := onCardEquals(0, @fsiMbrPlanted) AND bRestored
+            bRestored := onCardEquals(bkLba, @bkRootPlanted) AND bRestored
             utils.evaluateSubBool(bRestored, @"the audit wrote nothing: boot sector, MBR and backup read back as planted", true)
 
             ' Put the formatted boot sector, MBR and backup boot sector back, whatever the checks found
@@ -1058,18 +1055,18 @@ PRI runFsckMovedRootGroup() | bSaved, bMoved, bFinished, bOk, reserved, clusterS
         if bMoved
             bMoved := sd.writeSectorRaw(fat2Lba, @fat1Moved) == sd.SUCCESS
         if bMoved
-            bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-            LONG[@bootPlanted + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
-            bMoved := sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS
+            bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+            LONG[@bootDataPlanted + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
+            bMoved := sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS
         if bMoved
-            bytemove(@bkMoved, @bkVbrSave, sd.SECTOR_SIZE)
-            LONG[@bkMoved + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
-            bMoved := sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS
+            bytemove(@bkRootPlanted, @bkVbrSave, sd.SECTOR_SIZE)
+            LONG[@bkRootPlanted + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
+            bMoved := sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS
         if bMoved
             ' Cluster 3 was free, and now holds the root; cluster 2 is marked bad: one free cluster fewer
-            bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-            LONG[@fsiPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 1
-            bMoved := sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS
+            bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+            LONG[@fsiMbrPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 1
+            bMoved := sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS
         utils.evaluateSubBool(bMoved, @"root moved to cluster 3 (raw)", true)
 
         bFinished := false
@@ -1106,9 +1103,9 @@ PRI runFsckMovedRootGroup() | bSaved, bMoved, bFinished, bOk, reserved, clusterS
         utils.evaluateSubBool(auditSawStatusClean AND rRepairs == 0, @msgCleanNoFix, true)
         utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1 sector 0 byte-identical: cell 2 still bad, cell 3 still the root's", true)
         utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @"FAT2 sector 0 byte-identical", true)
-        utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"the boot sector still names cluster 3", true)
-        utils.evaluateSubBool(onCardEquals(bkLba, @bkMoved), @"the backup boot sector still names cluster 3", true)
-        utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fsiPlanted), @"the FSInfo is as planted", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @bootDataPlanted), @"the boot sector still names cluster 3", true)
+        utils.evaluateSubBool(onCardEquals(bkLba, @bkRootPlanted), @"the backup boot sector still names cluster 3", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fsiMbrPlanted), @"the FSInfo is as planted", true)
         utils.showSubTestResults()
 
         ' The root's own cell cut: cluster 3 free, in both FATs. fsck must end that cell, cluster 3's,
@@ -1116,15 +1113,15 @@ PRI runFsckMovedRootGroup() | bSaved, bMoved, bFinished, bOk, reserved, clusterS
         ' fsck writes, over the reserved bits as the formatter left them.
         utils.startTest(@"fsck writes a free root cell at cluster 3, not 2, whose bad-cluster mark stays; then all is written back")
         utils.setCheckCountPerTest(9)
-        bytemove(@fatPlanted1, @fat1Moved, sd.SECTOR_SIZE)
-        LONG[@fatPlanted1 + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat1Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
-        bytemove(@fatKept1, @fat1Moved, sd.SECTOR_SIZE)
-        LONG[@fatKept1 + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat1Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
+        bytemove(@fatPlantedExpected, @fat1Moved, sd.SECTOR_SIZE)
+        LONG[@fatPlantedExpected + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat1Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
+        bytemove(@fatKeptMbrSave, @fat1Moved, sd.SECTOR_SIZE)
+        LONG[@fatKeptMbrSave + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat1Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
         bOk := bMoved
         if bOk
-            bOk := sd.writeSectorRaw(fat1Lba, @fatPlanted1) == sd.SUCCESS
+            bOk := sd.writeSectorRaw(fat1Lba, @fatPlantedExpected) == sd.SUCCESS
         if bOk
-            bOk := sd.writeSectorRaw(fat2Lba, @fatPlanted1) == sd.SUCCESS
+            bOk := sd.writeSectorRaw(fat2Lba, @fatPlantedExpected) == sd.SUCCESS
         utils.evaluateSubBool(bOk, @"cluster 3's cell cut to free in both FATs", true)
 
         ' The audit first: it writes nothing and ends REPAIRS NEEDED, the one repair listed
@@ -1143,8 +1140,8 @@ PRI runFsckMovedRootGroup() | bSaved, bMoved, bFinished, bOk, reserved, clusterS
         utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
         utils.evaluateSubBool(auditSawStatusRepaired AND NOT auditSawStatusErrors AND rErrors == 0, @"fsck: STATUS: REPAIRED, no error", true)
         utils.evaluateSubValue(rRepairs, @"repairs counted: the root's cell", 1)
-        utils.evaluateSubBool(onCardEquals(fat1Lba, @fatKept1), @"FAT1: cell 3 ends the chain, cell 2 still holds the bad-cluster mark, nothing else changed", true)
-        utils.evaluateSubBool(onCardEquals(fat2Lba, @fatKept1), @"FAT2: the same", true)
+        utils.evaluateSubBool(onCardEquals(fat1Lba, @fatKeptMbrSave), @"FAT1: cell 3 ends the chain, cell 2 still holds the bad-cluster mark, nothing else changed", true)
+        utils.evaluateSubBool(onCardEquals(fat2Lba, @fatKeptMbrSave), @"FAT2: the same", true)
 
         ' Put the formatted layout back, whatever the checks found. Cluster 3 keeps the copy of
         ' the root; it is free again once its FAT cells are.
@@ -1365,28 +1362,28 @@ PRI fsckFatReadFailureCase(fat1Lba, fat2Lba, dataLba) | unreadCluster, bSaved, b
 ' @local injected - Read failures the hook injected during the run
 
     unreadCluster := sd.FAT_ENTRIES_PER_SECTOR - 1
-    bSaved := sd.readSectorRaw(fat1Lba + 1, @fatKept1) == sd.SUCCESS
+    bSaved := sd.readSectorRaw(fat1Lba + 1, @fatKeptMbrSave) == sd.SUCCESS
     if bSaved
-        bSaved := onCardEquals(fat2Lba + 1, @fatKept1)                          ' the copies agree, so fatKept1 is both FATs' sector 1 as found
+        bSaved := onCardEquals(fat2Lba + 1, @fatKeptMbrSave)                          ' the copies agree, so fatKeptMbrSave is both FATs' sector 1 as found
     if utils.requireSetup(bSaved, @"SETUP: the second sector of both FATs was read, kept and is the same in both")
         utils.startTest(@"fsck over a FAT sector it cannot read in its chain walk reports the chain as unjudged and writes neither FAT")
         utils.setCheckCountPerTest(11)
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"UNREAD  BIN", ATTR_ARCHIVE_BIT, unreadCluster, 1)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"UNREAD  BIN", ATTR_ARCHIVE_BIT, unreadCluster, 1)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
         if bPlanted
-            bytemove(@fatPlanted1, @fatKept1, sd.SECTOR_SIZE)
-            plantUnreadableCells(@fatPlanted1)
-            bPlanted := (sd.writeSectorRaw(fat1Lba + 1, @fatPlanted1) == sd.SUCCESS)
+            bytemove(@fatPlantedExpected, @fatKeptMbrSave, sd.SECTOR_SIZE)
+            plantUnreadableCells(@fatPlantedExpected)
+            bPlanted := (sd.writeSectorRaw(fat1Lba + 1, @fatPlantedExpected) == sd.SUCCESS)
         if bPlanted
-            bPlanted := (sd.writeSectorRaw(fat2Lba + 1, @fatPlanted1) == sd.SUCCESS)
+            bPlanted := (sd.writeSectorRaw(fat2Lba + 1, @fatPlantedExpected) == sd.SUCCESS)
         if bPlanted
             setPlant(0, unreadCluster, sd.FAT_ENTRIES_PER_SECTOR)
             bPlanted := plantCells(fat1Lba, fat2Lba, 1)
         if bPlanted
-            bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-            LONG[@fsiPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 3
-            bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS)
+            bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+            LONG[@fsiMbrPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 3
+            bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS)
         utils.evaluateSubBool(bPlanted, @"a file on 127, 128 with a link of 1 at 128, a lost cluster and a matching FSInfo count planted", true)
         bFinished := false
         rRepairs := -1
@@ -1409,20 +1406,20 @@ PRI fsckFatReadFailureCase(fat1Lba, fat2Lba, dataLba) | unreadCluster, bSaved, b
         utils.evaluateSubBool(auditSawFatUnreadable, @"fsck reports the chain it cannot judge because its FAT sector was unreadable", true)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @msgErrorsNotClean, true)
         utils.evaluateSubValue(rRepairs, @msgRepairsCounted, 0)
-        utils.evaluateSubBool(onCardEquals(fat1Lba + 1, @fatPlanted1), @"FAT1 sector 1 is as planted: cluster 128 still links to 1, cluster 129 still allocated", true)
-        utils.evaluateSubBool(onCardEquals(fat2Lba + 1, @fatPlanted1), @"FAT2 sector 1 is as planted", true)
+        utils.evaluateSubBool(onCardEquals(fat1Lba + 1, @fatPlantedExpected), @"FAT1 sector 1 is as planted: cluster 128 still links to 1, cluster 129 still allocated", true)
+        utils.evaluateSubBool(onCardEquals(fat2Lba + 1, @fatPlantedExpected), @"FAT2 sector 1 is as planted", true)
         bSame := onCardEquals(fat1Lba, @fat1Moved)
         bSame := onCardEquals(fat2Lba, @fat1Moved) AND bSame
-        bSame := onCardEquals(partitionStart + 1, @fsiPlanted) AND bSame
-        bSame := onCardEquals(dataLba, @rootPlanted) AND bSame
+        bSame := onCardEquals(partitionStart + 1, @fsiMbrPlanted) AND bSame
+        bSame := onCardEquals(dataLba, @bkRootPlanted) AND bSame
         utils.evaluateSubBool(bSame, @"both FATs' first sectors, the FSInfo and the root as planted: fsck wrote none of them", true)
 
         ' Put the root, both FATs' sectors and the FSInfo back, whatever the checks found
         bRestored := restoreSector(dataLba, @rootSave)
         bRestored := restoreSector(fat1Lba, @fat1Save) AND bRestored
         bRestored := restoreSector(fat2Lba, @fat1Save) AND bRestored
-        bRestored := restoreSector(fat1Lba + 1, @fatKept1) AND bRestored
-        bRestored := restoreSector(fat2Lba + 1, @fatKept1) AND bRestored
+        bRestored := restoreSector(fat1Lba + 1, @fatKeptMbrSave) AND bRestored
+        bRestored := restoreSector(fat2Lba + 1, @fatKeptMbrSave) AND bRestored
         bRestored := restoreSector(partitionStart + 1, @fsiSave) AND bRestored
         utils.evaluateSubBool(bRestored, @"root, both FATs' first and second sectors and FSInfo restored", true)
         utils.showSubTestResults()
@@ -1463,9 +1460,9 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
 
     utils.startTest(@"fsck ends a chain before a bad cluster in both FATs, leaves the bad cluster's mark and frees a lost cluster, over boot sectors that pass")
     utils.setCheckCountPerTest(17)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"BADCHAINBIN", ATTR_ARCHIVE_BIT, BADCHAIN_FIRST_CLUSTER, 1)
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"BADCHAINBIN", ATTR_ARCHIVE_BIT, BADCHAIN_FIRST_CLUSTER, 1)
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
         plantBadChainCells(@fat1Moved)
@@ -1491,13 +1488,13 @@ PRI fsckBadChainRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bRe
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, BADCHAIN_BAD_CLUSTER), @"FAT2 cell 41 still holds the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, BADCHAIN_LOST_CLUSTER), @"FAT1 cell 42, the lost cluster, is free", 0)
     utils.evaluateSubValueHex(fatCellAt(fat2Lba, BADCHAIN_LOST_CLUSTER), @"FAT2 cell 42 is free", 0)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootEntry, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootEntry, true)
 
     ' The FSInfo free count is corrected to what the FATs hold: the formatted count less the two
     ' clusters the file holds (40 and the bad cluster 41, which is not free); cluster 42 is free again
-    bytemove(@sectorExpected, @fsiSave, sd.SECTOR_SIZE)
-    LONG[@sectorExpected + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 2
-    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @sectorExpected), @"the FSInfo free count is the formatted count less clusters 40 and 41, and nothing else of it changed", true)
+    bytemove(@fatPlantedExpected, @fsiSave, sd.SECTOR_SIZE)
+    LONG[@fatPlantedExpected + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 2
+    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fatPlantedExpected), @"the FSInfo free count is the formatted count less clusters 40 and 41, and nothing else of it changed", true)
     utils.evaluateSubValue(repairCnt, @"repairs counted: the chain end, the freed cluster and the FSInfo count", 3)
 
     ' Put the root, both FATs' first sectors and the FSInfo (whose free count the run repaired) back
@@ -1561,9 +1558,9 @@ PRI fsckDirBreakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, idx, bPlanted,
         putEntry(@buf, @"FILEB   BIN", ATTR_ARCHIVE_BIT, DIRBREAK_FILE, 1)
         bPlanted := writeClusterFrom(clusterLba(dataLba, DIRBREAK_NEXT, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"TWOCLUS    ", sd.ATTR_DIRECTORY, DIRBREAK_CLUSTER, 0)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"TWOCLUS    ", sd.ATTR_DIRECTORY, DIRBREAK_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bPlanted := plantFatCells(fat1Lba, fat2Lba, DIRBREAK_CLUSTER, FAT_FREE_CELL, DIRBREAK_NEXT, sd.FAT32_EOC_MARK, DIRBREAK_FILE, sd.FAT32_EOC_MARK)
     utils.evaluateSubBool(bPlanted, @"a directory of clusters 80 and 81 with cell 80 free, and the file its second cluster lists, planted", true)
@@ -1617,10 +1614,10 @@ PRI fsckBadDirStartCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, b
         putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, @nameInner, ATTR_ARCHIVE_BIT, BADSTART_FILE, 1)
         bPlanted := writeClusterFrom(clusterLba(dataLba, BADSTART_CLUSTER, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DOCS       ", sd.ATTR_DIRECTORY, BADSTART_CLUSTER, 0)
-        WORD[@rootPlanted + 1 * sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET] := BADSTART_HIGH_WORD
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DOCS       ", sd.ATTR_DIRECTORY, BADSTART_CLUSTER, 0)
+        WORD[@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET] := BADSTART_HIGH_WORD
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bPlanted := plantFatCells(fat1Lba, fat2Lba, BADSTART_CLUSTER, sd.FAT32_EOC_MARK, BADSTART_FILE, sd.FAT32_EOC_MARK, 0, 0)
     utils.evaluateSubBool(bPlanted, @"a directory at cluster 70 holding a file at 71, and a root entry naming it past the volume, planted", true)
@@ -1663,9 +1660,9 @@ PRI fsckFlippedLabelCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, error
 
     utils.startTest(@"fsck keeps the chain of a file whose attribute gained the volume-label bit")
     utils.setCheckCountPerTest(11)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"FLIPPED BIN", ATTR_FLIPPED_LABEL, FLIPPED_CLUSTER, FLIPPED_SIZE)
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"FLIPPED BIN", ATTR_FLIPPED_LABEL, FLIPPED_CLUSTER, FLIPPED_SIZE)
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bPlanted := plantFatCells(fat1Lba, fat2Lba, FLIPPED_CLUSTER, FLIPPED_NEXT, FLIPPED_NEXT, sd.FAT32_EOC_MARK, 0, 0)
     utils.evaluateSubBool(bPlanted, @"a file on the chain 60, 61 with attribute $28 planted in the root and both FATs", true)
@@ -1681,7 +1678,7 @@ PRI fsckFlippedLabelCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, error
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, FLIPPED_NEXT), @"FAT1 cell 61 still ends the chain", sd.FAT32_EOC_MARK)
     utils.evaluateSubBool(fatCellAt(fat2Lba, FLIPPED_CLUSTER) == FLIPPED_NEXT AND fatCellAt(fat2Lba, FLIPPED_NEXT) == sd.FAT32_EOC_MARK, @"FAT2 holds the same chain", true)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved) AND onCardEquals(fat2Lba, @fat1Moved), @msgFatsPlanted, true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootEntry, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootEntry, true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -1708,14 +1705,14 @@ PRI fsckSlot15TerminatorCase(dataLba) | idx, bPlanted, bFinished, errorCnt, pass
 
     utils.startTest(@"fsck calls a healthy directory whose end-of-directory marker is in a sector's last slot clean, and writes nothing")
     utils.setCheckCountPerTest(7)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    bytefill(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    bytefill(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
     repeat idx from 1 to SLOT15_FILES
         bytemove(@emptyName, @"EMPTY00 BIN", sd.SFN_TOTAL_LEN)
         emptyName[5] := "0" + idx / 10
         emptyName[6] := "0" + idx // 10
-        putEntry(@rootPlanted + idx * sd.DIR_ENTRY_SIZE, @emptyName, ATTR_ARCHIVE_BIT, 0, 0)
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        putEntry(@bkRootPlanted + idx * sd.DIR_ENTRY_SIZE, @emptyName, ATTR_ARCHIVE_BIT, 0, 0)
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"the label, fourteen empty files and a terminator in slot 15 planted in the root's first sector", true)
     bFinished := false
     errorCnt := -1
@@ -1729,7 +1726,7 @@ PRI fsckSlot15TerminatorCase(dataLba) | idx, bPlanted, bFinished, errorCnt, pass
     utils.evaluateSubValue(errorCnt, @msgFsckErrors, 0)
     utils.evaluateSubBool(auditSawStatusClean AND repairCnt == 0, @msgCleanNoFix, true)
     utils.evaluateSubValue(fileCnt, @"files counted: all fourteen", SLOT15_FILES)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootMarkerKept, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootMarkerKept, true)
     utils.evaluateSubBool(restoreSector(dataLba, @rootSave), @msgRootRestoredShort, true)
     utils.showSubTestResults()
 
@@ -1763,20 +1760,20 @@ PRI fsckDirCrossLinkCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, 
     clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
     bPlanted := clusterSectors > 0
     if bPlanted
-        bytefill(@dataPlanted, 0, sd.SECTOR_SIZE)
-        putEntry(@dataPlanted + sd.DIR_ENTRY_SIZE, @nameStray, ATTR_ARCHIVE_BIT, 0, 0)
-        bPlanted := (sd.writeSectorRaw(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @dataPlanted) == sd.SUCCESS)
+        bytefill(@bootDataPlanted, 0, sd.SECTOR_SIZE)
+        putEntry(@bootDataPlanted + sd.DIR_ENTRY_SIZE, @nameStray, ATTR_ARCHIVE_BIT, 0, 0)
+        bPlanted := (sd.writeSectorRaw(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @bootDataPlanted) == sd.SUCCESS)
     if bPlanted
-        bytefill(@sectorExpected, 0, sd.SECTOR_SIZE)
-        putEntry(@sectorExpected, @nameDot, sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
-        putEntry(@sectorExpected + sd.DIR_ENTRY_SIZE, @nameDotDot, sd.ATTR_DIRECTORY, 0, 0)
-        bytemove(@buf, @sectorExpected, sd.SECTOR_SIZE)
+        bytefill(@fatPlantedExpected, 0, sd.SECTOR_SIZE)
+        putEntry(@fatPlantedExpected, @nameDot, sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
+        putEntry(@fatPlantedExpected + sd.DIR_ENTRY_SIZE, @nameDotDot, sd.ATTR_DIRECTORY, 0, 0)
+        bytemove(@buf, @fatPlantedExpected, sd.SECTOR_SIZE)
         bPlanted := writeClusterFrom(clusterLba(dataLba, XLINK_DIR_CLUSTER, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DATA    BIN", ATTR_ARCHIVE_BIT, XLINK_FILE_CLUSTER, XLINK_FILE_SIZE)
-        putEntry(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"XDIR       ", sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DATA    BIN", ATTR_ARCHIVE_BIT, XLINK_FILE_CLUSTER, XLINK_FILE_SIZE)
+        putEntry(@bkRootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"XDIR       ", sd.ATTR_DIRECTORY, XLINK_DIR_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bPlanted := plantFatCells(fat1Lba, fat2Lba, XLINK_FILE_CLUSTER, XLINK_FILE_NEXT, XLINK_FILE_NEXT, sd.FAT32_EOC_MARK, XLINK_DIR_CLUSTER, XLINK_FILE_NEXT)
     utils.evaluateSubBool(bPlanted, @"a file on 90, 91 and a directory at 92 linked into 91 planted in the root, the data clusters and both FATs", true)
@@ -1787,8 +1784,8 @@ PRI fsckDirCrossLinkCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, 
         restoreInitCard()
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool(auditSawXlinkFile, @"the cross-link at cluster 91 is reported", true)
-    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @dataPlanted), @"the file's data in cluster 91 is as planted", true)
-    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_DIR_CLUSTER, clusterSectors), @sectorExpected), @"the directory's own first sector is as planted", true)
+    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_FILE_NEXT, clusterSectors), @bootDataPlanted), @"the file's data in cluster 91 is as planted", true)
+    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, XLINK_DIR_CLUSTER, clusterSectors), @fatPlantedExpected), @"the directory's own first sector is as planted", true)
     utils.evaluateSubBool(fatCellAt(fat1Lba, XLINK_FILE_CLUSTER) == XLINK_FILE_NEXT AND fatCellAt(fat1Lba, XLINK_FILE_NEXT) == sd.FAT32_EOC_MARK AND fatCellAt(fat1Lba, XLINK_DIR_CLUSTER) == XLINK_FILE_NEXT, @"FAT1 cells 90, 91 and 92 read back as planted", true)
     utils.evaluateSubBool(fatCellAt(fat2Lba, XLINK_FILE_CLUSTER) == XLINK_FILE_NEXT AND fatCellAt(fat2Lba, XLINK_FILE_NEXT) == sd.FAT32_EOC_MARK AND fatCellAt(fat2Lba, XLINK_DIR_CLUSTER) == XLINK_FILE_NEXT, @"FAT2 cells 90, 91 and 92 read back as planted", true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
@@ -1834,9 +1831,9 @@ PRI fsckDirMidBreakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, idx, bPlant
         putEntry(@buf, @"FILEC   BIN", ATTR_ARCHIVE_BIT, THREE_FILE, 1)
         bPlanted := writeClusterFrom(clusterLba(dataLba, THREE_THIRD, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"THREEDIR   ", sd.ATTR_DIRECTORY, THREE_CLUSTER, 0)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"THREEDIR   ", sd.ATTR_DIRECTORY, THREE_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         setPlant(0, THREE_CLUSTER, THREE_SECOND)
         setPlant(1, THREE_SECOND, FAT_FREE_CELL)
@@ -1852,7 +1849,7 @@ PRI fsckDirMidBreakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, idx, bPlant
     utils.evaluateSubBool(auditSawLostHeld, @msgLostHeld, true)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: cell 101 still free, cells 102 and 103 still allocated", true)
     utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @msgFat2Planted, true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootPlanted, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootPlanted, true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -1886,9 +1883,9 @@ PRI fsckDirPastVolumeCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, clusters,
             buf[idx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
         bPlanted := writeClusterFrom(clusterLba(dataLba, PASTDIR_CLUSTER, clusterSectors), clusterSectors, true)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"PASTDIR    ", sd.ATTR_DIRECTORY, PASTDIR_CLUSTER, 0)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"PASTDIR    ", sd.ATTR_DIRECTORY, PASTDIR_CLUSTER, 0)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         setPlant(0, PASTDIR_CLUSTER, clusters + sd.ROOT_CLUSTER + CHAIN_PAST_BEYOND)
         setPlant(1, PASTDIR_LOST, sd.FAT32_EOC_MARK)
@@ -1902,7 +1899,7 @@ PRI fsckDirPastVolumeCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, clusters,
     utils.evaluateSubBool(auditSawLostHeld, @msgLostHeld, true)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: cell 105 keeps its link, cell 106 is still allocated", true)
     utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @msgFat2Planted, true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootPlanted, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootPlanted, true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -1928,14 +1925,14 @@ PRI fsckFileFlippedDirCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted
     clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
     bPlanted := clusterSectors > 0
     if bPlanted
-        bytefill(@dataPlanted, 0, sd.SECTOR_SIZE)
-        putEntry(@dataPlanted + 1 * sd.DIR_ENTRY_SIZE, @nameStray, ATTR_ARCHIVE_BIT, 0, 0)
-        bytemove(@buf, @dataPlanted, sd.SECTOR_SIZE)
+        bytefill(@bootDataPlanted, 0, sd.SECTOR_SIZE)
+        putEntry(@bootDataPlanted + 1 * sd.DIR_ENTRY_SIZE, @nameStray, ATTR_ARCHIVE_BIT, 0, 0)
+        bytemove(@buf, @bootDataPlanted, sd.SECTOR_SIZE)
         bPlanted := writeClusterFrom(clusterLba(dataLba, FLIP30_CLUSTER, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"FLIP30  BIN", ATTR_FLIPPED_DIR, FLIP30_CLUSTER, FLIP30_SIZE)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"FLIP30  BIN", ATTR_FLIPPED_DIR, FLIP30_CLUSTER, FLIP30_SIZE)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         setPlant(0, FLIP30_CLUSTER, sd.FAT32_EOC_MARK)
         bPlanted := plantCells(fat1Lba, fat2Lba, 1)
@@ -1945,10 +1942,10 @@ PRI fsckFileFlippedDirCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted
         bFinished := runCapture(true, 0)
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool(auditSawNotDirectory, @"the entry that does not begin with '.' and '..' is reported as not entered", true)
-    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, FLIP30_CLUSTER, clusterSectors), @dataPlanted), @"the file's data in cluster 108 is as planted: its first byte is not a tombstone", true)
+    utils.evaluateSubBool(onCardEquals(clusterLba(dataLba, FLIP30_CLUSTER, clusterSectors), @bootDataPlanted), @"the file's data in cluster 108 is as planted: its first byte is not a tombstone", true)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: cluster 108 still ends its chain", true)
     utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @msgFat2Planted, true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector is as planted: the attribute byte is left as it is", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @"the root's first sector is as planted: the attribute byte is left as it is", true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -1981,10 +1978,10 @@ PRI fsckFlippedDirAndDotBakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPl
         putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, @nameInner, ATTR_ARCHIVE_BIT, FLIPDIR_FILE, 1)
         bPlanted := writeClusterFrom(clusterLba(dataLba, FLIPDIR_CLUSTER, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DIRX       ", ATTR_DIR_AND_LABEL, FLIPDIR_CLUSTER, 0)
-        putEntry(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"..BAK      ", ATTR_ARCHIVE_BIT, DOTBAK_CLUSTER, DOTBAK_SIZE)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"DIRX       ", ATTR_DIR_AND_LABEL, FLIPDIR_CLUSTER, 0)
+        putEntry(@bkRootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"..BAK      ", ATTR_ARCHIVE_BIT, DOTBAK_CLUSTER, DOTBAK_SIZE)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         setPlant(0, FLIPDIR_CLUSTER, sd.FAT32_EOC_MARK)
         setPlant(1, FLIPDIR_FILE, sd.FAT32_EOC_MARK)
@@ -2002,7 +1999,7 @@ PRI fsckFlippedDirAndDotBakCase(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPl
     utils.evaluateSubBool(auditSawLostHeld, @msgLostHeld, true)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: clusters 110, 111 and 112 still allocated", true)
     utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @msgFat2Planted, true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector is as planted: both entries are left as they are", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @"the root's first sector is as planted: both entries are left as they are", true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -2025,10 +2022,10 @@ PRI fsckJunkPastMarkerCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bSa
 
     utils.startTest(@"fsck leaves junk past an end-of-directory marker as it is, ends INCOMPLETE and leaves FAT[1]'s bits clear")
     utils.setCheckCountPerTest(10)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    bytefill(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
-    bytefill(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, JUNK_BYTE, sd.DIR_ENTRY_SIZE)
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    bytefill(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
+    bytefill(@bkRootPlanted + 2 * sd.DIR_ENTRY_SIZE, JUNK_BYTE, sd.DIR_ENTRY_SIZE)
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bPlanted := plantFatCells(fat1Lba, fat2Lba, 1, FAT1_STATE_CLEAR, 0, 0, 0, 0)
     utils.evaluateSubBool(bPlanted, @"a marker and junk in the root's first sector, FAT[1]'s state bits cleared", true)
@@ -2044,7 +2041,7 @@ PRI fsckJunkPastMarkerCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, bSa
     utils.evaluateSubValue(rErrors, @"errors counted", 0)
     utils.evaluateSubBool(rWarnings > 0, @"the junk is counted as a warning", true)
     utils.evaluateSubValue(rRepairs, @msgRepairsCounted, 0)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootMarkerKept, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootMarkerKept, true)
     bSame := onCardEquals(fat1Lba, @fat1Moved)
     bSame := onCardEquals(fat2Lba, @fat1Moved) AND bSame
     utils.evaluateSubBool(bSame AND auditSawFlagsLeft AND NOT auditSawMarkedClean, @"bits left as found, both FATs' first sectors as planted", true)
@@ -2075,18 +2072,18 @@ PRI fsckFatsDifferCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, 
 
     utils.startTest(@"fsck withholds every repair and writes neither FAT when FAT1 and FAT2 differ, or cannot be compared")
     utils.setCheckCountPerTest(14)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @nameLinkOne, ATTR_ARCHIVE_BIT, CHAIN_LINK_ONE_CLUSTER, 1)
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @nameLinkOne, ATTR_ARCHIVE_BIT, CHAIN_LINK_ONE_CLUSTER, 1)
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
         LONG[@fat1Moved + CHAIN_LINK_ONE_CLUSTER * FAT_CELL_BYTES] := 1
         bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
     if bPlanted
-        bytemove(@fatPlanted1, @fat1Save, sd.SECTOR_SIZE)
-        LONG[@fatPlanted1 + CHAIN_LINK_ONE_CLUSTER * FAT_CELL_BYTES] := 1
-        LONG[@fatPlanted1 + PLANTED_FAT2_CELL * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
-        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlanted1) == sd.SUCCESS)
+        bytemove(@fatPlantedExpected, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fatPlantedExpected + CHAIN_LINK_ONE_CLUSTER * FAT_CELL_BYTES] := 1
+        LONG[@fatPlantedExpected + PLANTED_FAT2_CELL * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlantedExpected) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"a chain whose cell holds 1 in both FATs, and a cell only FAT2 holds, planted with its root entry", true)
     bFinished := false
     rErrors := -1
@@ -2099,8 +2096,8 @@ PRI fsckFatsDifferCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, 
     utils.evaluateSubValue(rErrors, @"errors counted: the difference, and nothing else", 1)
     utils.evaluateSubValue(rRepairs, @"repairs the run says it would make: the one chain it did not end", 1)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: cell 10 still links to 1", true)
-    utils.evaluateSubBool(onCardEquals(fat2Lba, @fatPlanted1), @"FAT2's first sector is as planted: cell 100 is still there", true)
-    bSame := onCardEquals(dataLba, @rootPlanted)
+    utils.evaluateSubBool(onCardEquals(fat2Lba, @fatPlantedExpected), @"FAT2's first sector is as planted: cell 100 is still there", true)
+    bSame := onCardEquals(dataLba, @bkRootPlanted)
     bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
     bSame := onCardEquals(partitionStart, @buf2) AND bSame
     bSame := onCardEquals(bkLba, @bkVbrSave) AND bSame
@@ -2120,7 +2117,7 @@ PRI fsckFatsDifferCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, 
     utils.evaluateSubBool(injected > 0, @msgArmedFired, true)
     utils.evaluateSubBool(auditSawNoCompare AND auditSawWithheld, @"fsck says the FATs could not be compared in full, and withholds its repairs", true)
     bSame := onCardEquals(fat1Lba, @fat1Moved)
-    bSame := onCardEquals(fat2Lba, @fatPlanted1) AND bSame
+    bSame := onCardEquals(fat2Lba, @fatPlantedExpected) AND bSame
     utils.evaluateSubBool(bSame, @"both FATs' first sectors read back as planted: the repair was not made over a FAT it could not compare", true)
     utils.evaluateSubBool(restorePlantedCase(fat1Lba, fat2Lba, dataLba), @msgRestored, true)
     utils.showSubTestResults()
@@ -2161,17 +2158,17 @@ PRI backupDisagrees(fieldOffset, fieldBytes, value, bkLba, fat1Lba, fat2Lba, dat
 ' @local bSame - TRUE when every sector that must not change still holds what it held
 ' @local bRestored - TRUE when the formatted backup was written back
 
-    bytemove(@bkMoved, @bkVbrSave, sd.SECTOR_SIZE)
+    bytemove(@bkRootPlanted, @bkVbrSave, sd.SECTOR_SIZE)
     case fieldBytes
-        1: bkMoved[fieldOffset] := value
-        2: WORD[@bkMoved + fieldOffset] := value
-    bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+        1: bkRootPlanted[fieldOffset] := value
+        2: WORD[@bkRootPlanted + fieldOffset] := value
+    bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
     bFinished := false
     rErrors := -1
     rRepairs := -1
     if bPlanted
         bFinished := runCapture(true, 0)
-    bSame := onCardEquals(bkLba, @bkMoved)
+    bSame := onCardEquals(bkLba, @bkRootPlanted)
     bSame := onCardEquals(partitionStart, @buf2) AND bSame
     bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
     bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
@@ -2211,7 +2208,7 @@ PRI fsckVolumeOverCardCase(bkLba, fat1Lba, fat2Lba, dataLba) | cardSectors, over
 ' @local bRestored - TRUE when the formatted boot sector, MBR and backup were written back
 
     cardSectors := sd.cardSizeSectors()
-    bMbrSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    bMbrSaved := sd.readSectorRaw(0, @fatKeptMbrSave) == sd.SUCCESS
     reserved := WORD[@buf2 + BPB_RESERVED_OFFSET]
     overSectors := cardSectors - partitionStart + 1
     fatCells := sectorsPerFat * sd.FAT_ENTRIES_PER_SECTOR - sd.ROOT_CLUSTER
@@ -2219,17 +2216,17 @@ PRI fsckVolumeOverCardCase(bkLba, fat1Lba, fat2Lba, dataLba) | cardSectors, over
     if utils.requireSetup(bMbrSaved AND cardSectors +> partitionStart AND buf2[BPB_SEC_PER_CLUS_OFFSET] == OVERCARD_CLUSTER_SECTORS AND clusters +> fatCells, @"SETUP: the MBR was kept, the volume has 8 sectors per cluster, and past the card it exceeds the FAT's cells")
         utils.startTest(@"fsck withholds every repair when the volume ends past the card, and accepts one ending at the last sector")
         utils.setCheckCountPerTest(13)
-        bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-        LONG[@bootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors
-        bytemove(@bkMoved, @bkVbrSave, sd.SECTOR_SIZE)
-        LONG[@bkMoved + BPB_TOTAL_SECTORS_OFFSET] := overSectors
-        bytemove(@mbrPlanted, @mbrSave, sd.SECTOR_SIZE)
-        LONG[@mbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overSectors
-        bPlanted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+        LONG[@bootDataPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors
+        bytemove(@bkRootPlanted, @bkVbrSave, sd.SECTOR_SIZE)
+        LONG[@bkRootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors
+        bytemove(@fsiMbrPlanted, @fatKeptMbrSave, sd.SECTOR_SIZE)
+        LONG[@fsiMbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overSectors
+        bPlanted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
         if bPlanted
-            bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+            bPlanted := (sd.writeSectorRaw(0, @fsiMbrPlanted) == sd.SUCCESS)
         if bPlanted
-            bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+            bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
         utils.evaluateSubBool(bPlanted, @"a boot sector, backup and partition size ending one sector past the card written", true)
         bFinished := false
         rErrors := -1
@@ -2240,9 +2237,9 @@ PRI fsckVolumeOverCardCase(bkLba, fat1Lba, fat2Lba, dataLba) | cardSectors, over
         utils.evaluateSubBool(auditSawWithheld, @msgFsckWithheld, true)
         utils.evaluateSubValue(rErrors, @"errors counted: the volume past the card, and the clamp", 2)
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
-        bSame := onCardEquals(partitionStart, @bootPlanted)
-        bSame := onCardEquals(0, @mbrPlanted) AND bSame
-        bSame := onCardEquals(bkLba, @bkMoved) AND bSame
+        bSame := onCardEquals(partitionStart, @bootDataPlanted)
+        bSame := onCardEquals(0, @fsiMbrPlanted) AND bSame
+        bSame := onCardEquals(bkLba, @bkRootPlanted) AND bSame
         bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
         bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
         bSame := onCardEquals(fat2Lba, @fat1Save) AND bSame
@@ -2252,15 +2249,15 @@ PRI fsckVolumeOverCardCase(bkLba, fat1Lba, fat2Lba, dataLba) | cardSectors, over
         ' One sector less, the volume ends exactly at the card's last sector and fits, and the backup
         ' differs from the primary in BS_VolID as well, which fsck repairs by rewriting the backup
         ' unless the run withholds its repairs
-        LONG[@bootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors - 1
-        LONG[@bkMoved + BPB_TOTAL_SECTORS_OFFSET] := overSectors - 1
-        LONG[@bkMoved + BPB_VOLUME_SERIAL_OFFSET] := LONG[@bkMoved + BPB_VOLUME_SERIAL_OFFSET] ^ $5A5A_5A5A
-        LONG[@mbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overSectors - 1
-        bPlanted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        LONG[@bootDataPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors - 1
+        LONG[@bkRootPlanted + BPB_TOTAL_SECTORS_OFFSET] := overSectors - 1
+        LONG[@bkRootPlanted + BPB_VOLUME_SERIAL_OFFSET] := LONG[@bkRootPlanted + BPB_VOLUME_SERIAL_OFFSET] ^ $5A5A_5A5A
+        LONG[@fsiMbrPlanted + sd.MBR_PART_SIZE_OFFSET] := overSectors - 1
+        bPlanted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
         if bPlanted
-            bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+            bPlanted := (sd.writeSectorRaw(0, @fsiMbrPlanted) == sd.SUCCESS)
         if bPlanted
-            bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+            bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
         utils.evaluateSubBool(bPlanted, @"a volume ending at the last sector, and a backup with another BS_VolID, written", true)
         bFinished := false
         rErrors := -1
@@ -2269,9 +2266,9 @@ PRI fsckVolumeOverCardCase(bkLba, fat1Lba, fat2Lba, dataLba) | cardSectors, over
         utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
         utils.evaluateSubBool(auditSawClamp AND auditSawWithheld AND NOT auditSawCardEnds, @"the clamp is reported, repairs withheld, the volume not reported past the card", true)
         utils.evaluateSubValue(rErrors, @msgErrorsClamp, 1)
-        utils.evaluateSubBool(onCardEquals(bkLba, @bkMoved), @"the backup is as planted: the clamp withheld its rewrite", true)
+        utils.evaluateSubBool(onCardEquals(bkLba, @bkRootPlanted), @"the backup is as planted: the clamp withheld its rewrite", true)
         bRestored := restoreSector(partitionStart, @buf2)
-        bRestored := restoreSector(0, @mbrSave) AND bRestored
+        bRestored := restoreSector(0, @fatKeptMbrSave) AND bRestored
         bRestored := restoreSector(bkLba, @bkVbrSave) AND bRestored
         utils.evaluateSubBool(bRestored, @"formatted boot sector, MBR and backup written back and read back equal", true)
         utils.showSubTestResults()
@@ -2299,24 +2296,24 @@ PRI fsckPassOneRepairsCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinish
 
     utils.startTest(@"fsck repairs a backup out of step, an FSInfo signature, FAT[0], FAT[1] and a free root cell, as raw reads show")
     utils.setCheckCountPerTest(10)
-    bytemove(@bkMoved, @bkVbrSave, sd.SECTOR_SIZE)
-    LONG[@bkMoved + BPB_VOLUME_SERIAL_OFFSET] := LONG[@bkVbrSave + BPB_VOLUME_SERIAL_OFFSET] ^ $5A5A_5A5A
-    bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @bkVbrSave, sd.SECTOR_SIZE)
+    LONG[@bkRootPlanted + BPB_VOLUME_SERIAL_OFFSET] := LONG[@bkVbrSave + BPB_VOLUME_SERIAL_OFFSET] ^ $5A5A_5A5A
+    bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
-        bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-        LONG[@fsiPlanted] := 0
-        bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS)
+        bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+        LONG[@fsiMbrPlanted] := 0
+        bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS)
     if bPlanted
-        bytemove(@fatPlanted1, @fat1Save, sd.SECTOR_SIZE)
-        bytemove(@fatKept1, @fat1Save, sd.SECTOR_SIZE)
-        LONG[@fatPlanted1] := LONG[@fat1Save] & sd.FAT32_RESERVED_MASK
-        LONG[@fatPlanted1 + FAT_CELL_BYTES] := LONG[@fat1Save + FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
-        LONG[@fatPlanted1 + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
-        LONG[@fatKept1 + FAT_CELL_BYTES] := (LONG[@fat1Save + FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
-        LONG[@fatKept1 + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
-        bPlanted := (sd.writeSectorRaw(fat1Lba, @fatPlanted1) == sd.SUCCESS)
+        bytemove(@fatPlantedExpected, @fat1Save, sd.SECTOR_SIZE)
+        bytemove(@fatKeptMbrSave, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fatPlantedExpected] := LONG[@fat1Save] & sd.FAT32_RESERVED_MASK
+        LONG[@fatPlantedExpected + FAT_CELL_BYTES] := LONG[@fat1Save + FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
+        LONG[@fatPlantedExpected + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK
+        LONG[@fatKeptMbrSave + FAT_CELL_BYTES] := (LONG[@fat1Save + FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
+        LONG[@fatKeptMbrSave + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | sd.FAT32_EOC_MARK
+        bPlanted := (sd.writeSectorRaw(fat1Lba, @fatPlantedExpected) == sd.SUCCESS)
     if bPlanted
-        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlanted1) == sd.SUCCESS)
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlantedExpected) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"a backup out of step in BS_VolID, a zero FSInfo signature, and FAT[0], FAT[1] and cell 2 cut, planted", true)
     bFinished := false
     rErrors := -1
@@ -2326,8 +2323,8 @@ PRI fsckPassOneRepairsCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinish
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool(auditSawStatusRepaired AND NOT auditSawStatusErrors AND rErrors == 0 AND auditSawMarkedClean, @"fsck: STATUS: REPAIRED, no error, and the volume marked clean", true)
     utils.evaluateSubValue(rRepairs, @"repairs counted: the backup, the signature, FAT[0], FAT[1] and the root's cell", 5)
-    utils.evaluateSubBool(onCardEquals(fat1Lba, @fatKept1), @"FAT1's first sector: FAT[0], FAT[1] and cell 2 repaired, both state bits set, nothing else changed", true)
-    utils.evaluateSubBool(onCardEquals(fat2Lba, @fatKept1), @"FAT2's first sector: the same", true)
+    utils.evaluateSubBool(onCardEquals(fat1Lba, @fatKeptMbrSave), @"FAT1's first sector: FAT[0], FAT[1] and cell 2 repaired, both state bits set, nothing else changed", true)
+    utils.evaluateSubBool(onCardEquals(fat2Lba, @fatKeptMbrSave), @"FAT2's first sector: the same", true)
     utils.evaluateSubBool(onCardEquals(bkLba, @buf2), @"the backup boot sector is the primary again", true)
     utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fsiSave), @"the FSInfo is as formatted: the lead signature is back and nothing else of it changed", true)
     utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"the primary boot sector is as found", true)
@@ -2354,8 +2351,8 @@ PRI fsckZeroBackupCase(bkLba, fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished, 
 
     utils.startTest(@"fsck writes a backup boot sector that was never written from the primary, and ends REPAIRED")
     utils.setCheckCountPerTest(6)
-    bytefill(@bkMoved, 0, sd.SECTOR_SIZE)
-    bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+    bytefill(@bkRootPlanted, 0, sd.SECTOR_SIZE)
+    bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"a backup boot sector of zeros written", true)
     bFinished := false
     rErrors := -1
@@ -2390,12 +2387,12 @@ PRI fsckFsInfoRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished
 
     utils.startTest(@"fsck corrects a wrong FSInfo free count and next-free hint, and writes the count where it was not known")
     utils.setCheckCountPerTest(9)
-    bytemove(@sectorExpected, @fsiSave, sd.SECTOR_SIZE)
-    LONG[@sectorExpected + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
-    bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-    LONG[@fsiPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] + FSINFO_OVERCOUNT
-    LONG[@fsiPlanted + FSINFO_NEXT_FREE_OFFSET] := FSINFO_WRONG_HINT
-    bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS)
+    bytemove(@fatPlantedExpected, @fsiSave, sd.SECTOR_SIZE)
+    LONG[@fatPlantedExpected + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
+    bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+    LONG[@fsiMbrPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] + FSINFO_OVERCOUNT
+    LONG[@fsiMbrPlanted + FSINFO_NEXT_FREE_OFFSET] := FSINFO_WRONG_HINT
+    bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"an FSInfo whose count is seven too high and whose hint names no cluster planted", true)
     bFinished := false
     rErrors := -1
@@ -2404,11 +2401,11 @@ PRI fsckFsInfoRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished
         bFinished := runCapture(true, 0)
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool(rRepairs == 2 AND rErrors == 0, @"two repairs counted, the count and the hint, and no error", true)
-    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @sectorExpected), @msgFsiHint, true)
-    bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-    LONG[@fsiPlanted + FSINFO_FREE_COUNT_OFFSET] := FSINFO_UNKNOWN
-    LONG[@fsiPlanted + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
-    bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS)
+    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fatPlantedExpected), @msgFsiHint, true)
+    bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+    LONG[@fsiMbrPlanted + FSINFO_FREE_COUNT_OFFSET] := FSINFO_UNKNOWN
+    LONG[@fsiMbrPlanted + FSINFO_NEXT_FREE_OFFSET] := FSINFO_UNKNOWN
+    bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"an FSInfo whose count and hint are both not known planted", true)
     bFinished := false
     rErrors := -1
@@ -2417,7 +2414,7 @@ PRI fsckFsInfoRepairCase(fat1Lba, fat2Lba, dataLba) | bPlanted, bFinished
         bFinished := runCapture(true, 0)
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool(auditSawStatusClean AND rRepairs == 0 AND rErrors == 0, @"the verdict is STATUS: CLEAN: the count is written and not counted as a repair", true)
-    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @sectorExpected), @msgFsiHint, true)
+    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fatPlantedExpected), @msgFsiHint, true)
     utils.evaluateSubBool(restoreSector(partitionStart + 1, @fsiSave), @"FSInfo restored", true)
     utils.showSubTestResults()
 
@@ -2434,12 +2431,12 @@ PRI fsckStrandedEntryCase(dataLba) | bPlanted, bFinished
 
     utils.startTest(@"fsck turns a marker in front of a live entry into a tombstone, and changes no other byte")
     utils.setCheckCountPerTest(8)
-    bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-    bytefill(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
-    putEntry(@rootPlanted + STRAND_SLOT * sd.DIR_ENTRY_SIZE, @"STRAND  BIN", ATTR_ARCHIVE_BIT, 0, 0)
-    bytemove(@dataPlanted, @rootPlanted, sd.SECTOR_SIZE)
-    dataPlanted[1 * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
-    bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+    bytefill(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, 0, (sd.DIR_ENTRIES_PER_SECTOR - 1) * sd.DIR_ENTRY_SIZE)
+    putEntry(@bkRootPlanted + STRAND_SLOT * sd.DIR_ENTRY_SIZE, @"STRAND  BIN", ATTR_ARCHIVE_BIT, 0, 0)
+    bytemove(@bootDataPlanted, @bkRootPlanted, sd.SECTOR_SIZE)
+    bootDataPlanted[1 * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
+    bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"the label, a marker in slot 1 and a live entry in slot 2 planted in the root's first sector", true)
     bFinished := false
     rErrors := -1
@@ -2450,7 +2447,7 @@ PRI fsckStrandedEntryCase(dataLba) | bPlanted, bFinished
     utils.evaluateSubBool(auditSawField, @"the live entry stranded past the marker is reported", true)
     utils.evaluateSubValue(rErrors, @"errors counted: the stranded entry", 1)
     utils.evaluateSubValue(rRepairs, @"repairs counted: the tombstone", 1)
-    utils.evaluateSubBool(onCardEquals(dataLba, @dataPlanted), @"the root's first sector is as planted with only the marker's byte changed to $E5", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bootDataPlanted), @"the root's first sector is as planted with only the marker's byte changed to $E5", true)
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @msgErrorsRemain, true)
     utils.evaluateSubBool(restoreSector(dataLba, @rootSave), @msgRootRestoredShort, true)
     utils.showSubTestResults()
@@ -2489,23 +2486,23 @@ PRI fsckLostChainCases(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bF
     clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
     bPlanted := clusterSectors > 0
     if bPlanted
-        bytefill(@dataPlanted, 0, sd.SECTOR_SIZE)
-        bytemove(@dataPlanted, @"HELLO", KEEP_SIZE)
-        bytemove(@buf, @dataPlanted, sd.SECTOR_SIZE)
+        bytefill(@bootDataPlanted, 0, sd.SECTOR_SIZE)
+        bytemove(@bootDataPlanted, @"HELLO", KEEP_SIZE)
+        bytemove(@buf, @bootDataPlanted, sd.SECTOR_SIZE)
         bPlanted := writeClusterFrom(clusterLba(dataLba, KEEP_CLUSTER, clusterSectors), clusterSectors, false)
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"KEEP    BIN", ATTR_ARCHIVE_BIT, KEEP_CLUSTER, KEEP_SIZE)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"KEEP    BIN", ATTR_ARCHIVE_BIT, KEEP_CLUSTER, KEEP_SIZE)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         setPlant(0, KEEP_CLUSTER, sd.FAT32_EOC_MARK)
         setPlant(1, LOST_FIRST_CLUSTER, LOST_SECOND_CLUSTER)
         setPlant(2, LOST_SECOND_CLUSTER, sd.FAT32_EOC_MARK)
         bPlanted := plantCells(fat1Lba, fat2Lba, 3)
     if bPlanted
-        bytemove(@fsiPlanted, @fsiSave, sd.SECTOR_SIZE)
-        LONG[@fsiPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 3
-        bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiPlanted) == sd.SUCCESS)
+        bytemove(@fsiMbrPlanted, @fsiSave, sd.SECTOR_SIZE)
+        LONG[@fsiMbrPlanted + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 3
+        bPlanted := (sd.writeSectorRaw(partitionStart + 1, @fsiMbrPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"KEEP.BIN at cluster 30, an unreferenced chain 50, 51 and an FSInfo count to match planted", true)
     bFinished := false
     rErrors := -1
@@ -2519,8 +2516,8 @@ PRI fsckLostChainCases(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bF
     utils.evaluateSubValue(rRepairs, @"repairs needed: the two lost clusters and the FSInfo count", 3)
     utils.evaluateSubBool(onCardEquals(fat1Lba, @fat1Moved), @"FAT1's first sector is as planted: the audit freed nothing", true)
     utils.evaluateSubBool(onCardEquals(fat2Lba, @fat1Moved), @msgFat2Planted, true)
-    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fsiPlanted), @"the FSInfo is as planted: the audit corrected nothing", true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootPlanted, true)
+    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fsiMbrPlanted), @"the FSInfo is as planted: the audit corrected nothing", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootPlanted, true)
     utils.showSubTestResults()
 
     utils.startTest(@"fsck over the same volume ends REPAIRED, makes the audit's repairs, frees the chain and keeps the file")
@@ -2537,15 +2534,15 @@ PRI fsckLostChainCases(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bF
     utils.evaluateSubBool(fatCellAt(fat1Lba, LOST_FIRST_CLUSTER) == 0 AND fatCellAt(fat1Lba, LOST_SECOND_CLUSTER) == 0, @"FAT1 cells 50 and 51 are free", true)
     utils.evaluateSubBool(fatCellAt(fat2Lba, LOST_FIRST_CLUSTER) == 0 AND fatCellAt(fat2Lba, LOST_SECOND_CLUSTER) == 0, @"FAT2 cells 50 and 51 are free", true)
     utils.evaluateSubBool(fatCellAt(fat1Lba, KEEP_CLUSTER) == sd.FAT32_EOC_MARK AND fatCellAt(fat2Lba, KEEP_CLUSTER) == sd.FAT32_EOC_MARK, @"cell 30, KEEP.BIN's cluster, still ends its chain in both FATs", true)
-    bytemove(@sectorExpected, @fsiSave, sd.SECTOR_SIZE)
-    LONG[@sectorExpected + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 1
-    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @sectorExpected), @"the FSInfo count is the formatted count less KEEP.BIN's cluster, and nothing else of it changed", true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootPlanted, true)
+    bytemove(@fatPlantedExpected, @fsiSave, sd.SECTOR_SIZE)
+    LONG[@fatPlantedExpected + FSINFO_FREE_COUNT_OFFSET] := LONG[@fsiSave + FSINFO_FREE_COUNT_OFFSET] - 1
+    utils.evaluateSubBool(onCardEquals(partitionStart + 1, @fatPlantedExpected), @"the FSInfo count is the formatted count less KEEP.BIN's cluster, and nothing else of it changed", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootPlanted, true)
     utils.showSubTestResults()
 
     utils.startTest(@"A volume fsck repaired mounts, its file reads back and the driver's free space agrees with the FSInfo")
     utils.setCheckCountPerTest(7)
-    freeSectors := LONG[@sectorExpected + FSINFO_FREE_COUNT_OFFSET] * clusterSectors
+    freeSectors := LONG[@fatPlantedExpected + FSINFO_FREE_COUNT_OFFSET] * clusterSectors
     bytefill(@readBack, 0, 16)
     bMounted := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     utils.evaluateSubBool(bMounted, @"the repaired volume mounts", true)
@@ -2557,7 +2554,7 @@ PRI fsckLostChainCases(fat1Lba, fat2Lba, dataLba) | clusterSectors, bPlanted, bF
             nRead := sd.readHandle(nHandle, @readBack, KEEP_SIZE)
             sd.closeFileHandle(nHandle)
     utils.evaluateSubBool(nHandle >= 0, @"KEEP.BIN opens", true)
-    utils.evaluateSubBool(nRead == KEEP_SIZE AND utils.bytesEqual(@readBack, @dataPlanted, KEEP_SIZE), @"it reads back the five bytes planted", true)
+    utils.evaluateSubBool(nRead == KEEP_SIZE AND utils.bytesEqual(@readBack, @bootDataPlanted, KEEP_SIZE), @"it reads back the five bytes planted", true)
     utils.evaluateSubValue(sd.freeSpace(), @"freeSpace(): the FSInfo count fsck wrote, in sectors", freeSectors)
     utils.evaluateSubValue(sd.freeSpaceExact(), @"freeSpaceExact(): the FAT's own count, the same", freeSectors)
     utils.evaluateSubValue(sd.unmount(), @msgUnmount, sd.SUCCESS)
@@ -2579,7 +2576,7 @@ PRI fsckDriverTreeCase(fat1Lba, fat2Lba, dataLba) | bOk, idx
 
     utils.startTest(@"The audit calls a volume the driver built (directory, files, a delete, a rename) clean, FSInfo count right")
     utils.setCheckCountPerTest(8)
-    utils.fillBufferWithPattern(@dataPlanted, sd.SECTOR_SIZE, 1)
+    utils.fillBufferWithPattern(@bootDataPlanted, sd.SECTOR_SIZE, 1)
     bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     if bOk
         bOk := (sd.newDirectory(@"DRVDIR") == sd.SUCCESS)
@@ -2609,7 +2606,7 @@ PRI fsckDriverTreeCase(fat1Lba, fat2Lba, dataLba) | bOk, idx
     utils.showSubTestResults()
 
 PRI writeDriverFile(pPath, nBlocks, nBytes) : bOk | nHandle, idx
-' Create a file through the driver and write nBlocks blocks of nBytes from dataPlanted into it.
+' Create a file through the driver and write nBlocks blocks of nBytes from bootDataPlanted into it.
 '
 ' @param pPath - Pointer to the file's path
 ' @param nBlocks - How many blocks to write
@@ -2623,7 +2620,7 @@ PRI writeDriverFile(pPath, nBlocks, nBytes) : bOk | nHandle, idx
     if bOk
         repeat idx from 1 to nBlocks
             if bOk
-                bOk := (sd.writeHandle(nHandle, @dataPlanted, nBytes) == nBytes)
+                bOk := (sd.writeHandle(nHandle, @bootDataPlanted, nBytes) == nBytes)
         bOk := (sd.closeFileHandle(nHandle) == sd.SUCCESS) AND bOk
 
 PRI setPlant(idx, cell, value)
@@ -2795,7 +2792,7 @@ PRI fsckPartitionTypeCases(bkLba, fat1Lba, fat2Lba, dataLba) | bSaved, bPlanted,
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    bSaved := sd.readSectorRaw(0, @fatKeptMbrSave) == sd.SUCCESS
     if utils.requireSetup(bSaved, @msgMbrKept)
         utils.startTest(@"fsck refuses a partition type the driver's mount refuses, before any pass, and writes nothing")
         utils.setCheckCountPerTest(4)
@@ -2807,7 +2804,7 @@ PRI fsckPartitionTypeCases(bkLba, fat1Lba, fat2Lba, dataLba) | bSaved, bPlanted,
 
         utils.startTest(@"The audit walks a volume under the other FAT32 partition type, $0B, to its summary")
         utils.setCheckCountPerTest(4)
-        bytemove(@buf, @mbrSave, sd.SECTOR_SIZE)
+        bytemove(@buf, @fatKeptMbrSave, sd.SECTOR_SIZE)
         buf[sd.MBR_PART_TYPE_OFFSET] := sd.PART_TYPE_FAT32_LBA28
         bPlanted := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
         utils.evaluateSubBool(bPlanted, @"MBR with partition type $0B written", true)
@@ -2819,7 +2816,7 @@ PRI fsckPartitionTypeCases(bkLba, fat1Lba, fat2Lba, dataLba) | bSaved, bPlanted,
             restoreInitCard()
         utils.evaluateSubBool(bFinished AND auditSawComplete AND NOT auditSawRefused, @"the audit finished, reached its summary and refused nothing", true)
         utils.evaluateSubValue(errorCnt, @msgAuditErrors, 0)
-        utils.evaluateSubBool(restoreSector(0, @mbrSave), @msgMbrWritten, true)
+        utils.evaluateSubBool(restoreSector(0, @fatKeptMbrSave), @msgMbrWritten, true)
         utils.showSubTestResults()
 
 PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted, bFinished, bSame, bRestored, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
@@ -2844,9 +2841,9 @@ PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bytemove(@mbrPlanted, @mbrSave, sd.SECTOR_SIZE)
-    mbrPlanted[sd.MBR_PART_TYPE_OFFSET] := typeByte
-    bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+    bytemove(@fsiMbrPlanted, @fatKeptMbrSave, sd.SECTOR_SIZE)
+    fsiMbrPlanted[sd.MBR_PART_TYPE_OFFSET] := typeByte
+    bPlanted := (sd.writeSectorRaw(0, @fsiMbrPlanted) == sd.SUCCESS)
     bFinished := false
     errorCnt := -1
     repairCnt := -1
@@ -2856,14 +2853,14 @@ PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted
         pFieldNeedle := 0
         fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
         restoreInitCard()
-    bSame := onCardEquals(0, @mbrPlanted)
+    bSame := onCardEquals(0, @fsiMbrPlanted)
     bSame := onCardEquals(partitionStart, @buf2) AND bSame
     bSame := onCardEquals(bkLba, @bkVbrSave) AND bSame
     bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
     bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
     bSame := onCardEquals(fat2Lba, @fat1Save) AND bSame
     bSame := onCardEquals(dataLba, @rootSave) AND bSame
-    bRestored := restoreSector(0, @mbrSave)
+    bRestored := restoreSector(0, @fatKeptMbrSave)
     bOk := bPlanted AND bFinished AND auditSawRefused AND auditSawField AND NOT auditSawPass1 AND auditSawComplete AND bSame AND bRestored
     bOk := bOk AND auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported AND errorCnt == 1 AND repairCnt == 0
 
@@ -2885,13 +2882,13 @@ PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, fai
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    bSaved := sd.readSectorRaw(0, @fatKeptMbrSave) == sd.SUCCESS
     if utils.requireSetup(bSaved, @msgMbrKept)
         utils.startTest(@"The audit refuses an MBR whose boot signature is cleared with the verdict ERRORS REMAIN, before any pass, and writes nothing")
         utils.setCheckCountPerTest(9)
-        bytemove(@mbrPlanted, @mbrSave, sd.SECTOR_SIZE)
-        mbrPlanted[sd.BOOT_SIG_OFFSET] := 0
-        bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+        bytemove(@fsiMbrPlanted, @fatKeptMbrSave, sd.SECTOR_SIZE)
+        fsiMbrPlanted[sd.BOOT_SIG_OFFSET] := 0
+        bPlanted := (sd.writeSectorRaw(0, @fsiMbrPlanted) == sd.SUCCESS)
         bFinished := false
         errorCnt := -1
         if bPlanted
@@ -2904,9 +2901,9 @@ PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, fai
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @msgErrorsNotClean, true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the signature", 1)
         utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @msgNoSummary, false)
-        utils.evaluateSubBool(onCardEquals(0, @mbrPlanted), @"sector 0 unchanged: the MBR as planted", true)
+        utils.evaluateSubBool(onCardEquals(0, @fsiMbrPlanted), @"sector 0 unchanged: the MBR as planted", true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @msgBootUnchanged, true)
-        utils.evaluateSubBool(restoreSector(0, @mbrSave), @msgMbrWritten, true)
+        utils.evaluateSubBool(restoreSector(0, @fatKeptMbrSave), @msgMbrWritten, true)
         utils.showSubTestResults()
 
 PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
@@ -2924,7 +2921,7 @@ PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    bSaved := sd.readSectorRaw(0, @fatKeptMbrSave) == sd.SUCCESS
     if utils.requireSetup(bSaved, @msgMbrKept)
         utils.startTest(@"The audit ends a run whose MBR cannot be read with the verdict ERRORS REMAIN, and writes nothing")
         utils.setCheckCountPerTest(8)
@@ -2937,7 +2934,7 @@ PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
         utils.evaluateSubValue(errorCnt, @msgErrorsFailedRead, 1)
         utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @msgNoSummary, false)
         utils.evaluateSubValue(sd.getTestErrorCount(), @msgInjectedOne, 1)
-        utils.evaluateSubBool(onCardEquals(0, @mbrSave), @msgMbrUnchanged, true)
+        utils.evaluateSubBool(onCardEquals(0, @fatKeptMbrSave), @msgMbrUnchanged, true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @msgBootUnchanged, true)
         utils.showSubTestResults()
 
@@ -2955,7 +2952,7 @@ PRI fsckVbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    bSaved := sd.readSectorRaw(0, @fatKeptMbrSave) == sd.SUCCESS
     if utils.requireSetup(bSaved, @msgMbrKept)
         utils.startTest(@"The audit ends a run whose VBR cannot be read with the verdict ERRORS REMAIN, and writes nothing")
         utils.setCheckCountPerTest(8)
@@ -2968,7 +2965,7 @@ PRI fsckVbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, re
         utils.evaluateSubValue(errorCnt, @msgErrorsFailedRead, 1)
         utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @msgNoSummary, false)
         utils.evaluateSubValue(sd.getTestErrorCount(), @msgInjectedOne, 1)
-        utils.evaluateSubBool(onCardEquals(0, @mbrSave), @msgMbrUnchanged, true)
+        utils.evaluateSubBool(onCardEquals(0, @fatKeptMbrSave), @msgMbrUnchanged, true)
         utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @msgBootUnchanged, true)
         utils.showSubTestResults()
 
@@ -3036,9 +3033,9 @@ PRI fsckFewClustersCase(bkLba, fat1Lba, fat2Lba, dataLba) | reserved, clusterSec
     if utils.requireSetup(bFits, @"SETUP: the formatted volume holds 65,524 clusters and its FAT has a cell for each")
         utils.startTest(@"fsck refuses a boot sector of 65,524 data clusters as damage, with the verdict ERRORS REMAIN, before any pass, and writes nothing")
         utils.setCheckCountPerTest(9)
-        bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-        LONG[@bootPlanted + BPB_TOTAL_SECTORS_OFFSET] := floorTotal
-        bPlanted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+        LONG[@bootDataPlanted + BPB_TOTAL_SECTORS_OFFSET] := floorTotal
+        bPlanted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
         bFinished := false
         errorCnt := -1
         if bPlanted
@@ -3057,7 +3054,7 @@ PRI fsckFewClustersCase(bkLba, fat1Lba, fat2Lba, dataLba) | reserved, clusterSec
         utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @msgErrorsNotClean, true)
         utils.evaluateSubValue(errorCnt, @"errors counted: the cluster count", 1)
         utils.evaluateSubBool(bSame, @msgBackupUnchanged, true)
-        utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"boot sector unchanged: as planted", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @bootDataPlanted), @"boot sector unchanged: as planted", true)
         utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"formatted boot sector written back and read back equal", true)
         utils.showSubTestResults()
 
@@ -3083,9 +3080,9 @@ PRI fsckOneFatCase(bkLba, fat1Lba, fat2Lba, dataLba) | bCorrupted, bFinished, bS
 
     utils.startTest(@"A volume with one FAT is refused by fsck as unsupported, not damaged, before any pass, and nothing is written")
     utils.setCheckCountPerTest(10)
-    bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-    bootPlanted[BPB_NUM_FATS_OFFSET] := 1
-    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+    bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+    bootDataPlanted[BPB_NUM_FATS_OFFSET] := 1
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bCorrupted, @"boot sector with NumFATs = 1 written", true)
     bFinished := false
     errorCnt := -1
@@ -3105,7 +3102,7 @@ PRI fsckOneFatCase(bkLba, fat1Lba, fat2Lba, dataLba) | bCorrupted, bFinished, bS
     bSame := onCardEquals(fat2Lba, @fat1Save) AND bSame
     bSame := onCardEquals(dataLba, @rootSave) AND bSame
     utils.evaluateSubBool(bSame, @msgBackupUnchanged, true)
-    utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"the boot sector is as planted: fsck did not rewrite it", true)
+    utils.evaluateSubBool(onCardEquals(partitionStart, @bootDataPlanted), @"the boot sector is as planted: fsck did not rewrite it", true)
     utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @msgBootRestored, true)
     utils.showSubTestResults()
 
@@ -3159,12 +3156,12 @@ PRI bpbFieldRefused(fieldOffset, fieldBytes, value, pFieldLine, bkLba, fat1Lba, 
 ' @local dirCnt - Engine result: directories
 ' @local fileCnt - Engine result: files
 
-    bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
+    bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
     case fieldBytes
-        1: bootPlanted[fieldOffset] := value
-        2: WORD[@bootPlanted + fieldOffset] := value
-        4: LONG[@bootPlanted + fieldOffset] := value
-    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        1: bootDataPlanted[fieldOffset] := value
+        2: WORD[@bootDataPlanted + fieldOffset] := value
+        4: LONG[@bootDataPlanted + fieldOffset] := value
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
     bFinished := false
     errorCnt := -1
     repairCnt := -1
@@ -3174,7 +3171,7 @@ PRI bpbFieldRefused(fieldOffset, fieldBytes, value, pFieldLine, bkLba, fat1Lba, 
         pFieldNeedle := 0
         fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
         restoreInitCard()
-    bSame := onCardEquals(partitionStart, @bootPlanted)
+    bSame := onCardEquals(partitionStart, @bootDataPlanted)
     bSame := onCardEquals(bkLba, @bkVbrSave) AND bSame
     bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
     bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
@@ -3205,9 +3202,9 @@ PRI fsckAuditRefusalCase() | bCorrupted, bFinished, errorCnt, failCnt, passCnt, 
 
     utils.startTest(@"The audit reports 1024 bytes per sector as legal but unsupported, not as damage, and walks no geometry")
     utils.setCheckCountPerTest(9)
-    bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-    WORD[@bootPlanted + BPB_BYTES_PER_SEC_OFFSET] := 1024
-    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+    bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+    WORD[@bootDataPlanted + BPB_BYTES_PER_SEC_OFFSET] := 1024
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
     utils.evaluateSubBool(bCorrupted, @"boot sector with 1024 bytes per sector written", true)
     bFinished := false
     errorCnt := -1
@@ -3222,7 +3219,7 @@ PRI fsckAuditRefusalCase() | bCorrupted, bFinished, errorCnt, failCnt, passCnt, 
     utils.evaluateSubValue(errorCnt, @"errors counted: none", 0)
     utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors AND NOT auditSawStatusClean, @msgStatusUnsupported, true)
     utils.evaluateSubBool(auditSawPass1 OR NOT auditSawComplete, @msgNoSummary, false)
-    utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"the audit wrote nothing: the boot sector is as planted", true)
+    utils.evaluateSubBool(onCardEquals(partitionStart, @bootDataPlanted), @"the audit wrote nothing: the boot sector is as planted", true)
     utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @msgBootRestored, true)
     utils.showSubTestResults()
 
@@ -3248,21 +3245,21 @@ PRI fsckMirrorCase(bkLba, fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorC
 
     utils.startTest(@"fsck with FAT mirroring disabled is refused as unsupported before any pass and leaves both FATs as they are")
     utils.setCheckCountPerTest(10)
-    bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
-    WORD[@bootPlanted + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
-    bPlanted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+    bytemove(@bootDataPlanted, @buf2, sd.SECTOR_SIZE)
+    WORD[@bootDataPlanted + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
+    bPlanted := (sd.writeSectorRaw(partitionStart, @bootDataPlanted) == sd.SUCCESS)
     if bPlanted
-        bytemove(@bkMoved, @bkVbrSave, sd.SECTOR_SIZE)
-        WORD[@bkMoved + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
-        bPlanted := (sd.writeSectorRaw(bkLba, @bkMoved) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @bkVbrSave, sd.SECTOR_SIZE)
+        WORD[@bkRootPlanted + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
+        bPlanted := (sd.writeSectorRaw(bkLba, @bkRootPlanted) == sd.SUCCESS)
     if bPlanted
         bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
         LONG[@fat1Moved + (PLANTED_FAT2_CELL + 1) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
         bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
     if bPlanted
-        bytemove(@fatPlanted1, @fat1Save, sd.SECTOR_SIZE)
-        LONG[@fatPlanted1 + PLANTED_FAT2_CELL * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
-        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlanted1) == sd.SUCCESS)
+        bytemove(@fatPlantedExpected, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fatPlantedExpected + PLANTED_FAT2_CELL * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fatPlantedExpected) == sd.SUCCESS)
     utils.evaluateSubBool(bPlanted, @"ExtFlags $0081 in both boot sectors, a lost cluster in FAT1 and a cell in FAT2 planted", true)
     bFinished := false
     errorCnt := 0
@@ -3277,10 +3274,10 @@ PRI fsckMirrorCase(bkLba, fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorC
     utils.evaluateSubBool(auditSawComplete AND NOT auditSawPass1, @msgNoPassSummary, true)
     bSame := onCardEquals(fat1Lba, @fat1Moved)
     utils.evaluateSubBool(bSame, @"FAT1 first sector still holds the planted lost cluster", true)
-    bSame := onCardEquals(fat2Lba, @fatPlanted1)
+    bSame := onCardEquals(fat2Lba, @fatPlantedExpected)
     utils.evaluateSubBool(bSame, @"FAT2 first sector still holds the planted cell", true)
-    bSame := onCardEquals(partitionStart, @bootPlanted)
-    bSame := onCardEquals(bkLba, @bkMoved) AND bSame
+    bSame := onCardEquals(partitionStart, @bootDataPlanted)
+    bSame := onCardEquals(bkLba, @bkRootPlanted) AND bSame
     utils.evaluateSubBool(bSame, @"both boot sectors read back as planted: fsck rewrote neither", true)
     bSame := restoreSector(partitionStart, @buf2)
     bSame := restoreSector(bkLba, @bkVbrSave) AND bSame
@@ -3299,7 +3296,7 @@ PRI fsckSpecValidCase(bkLba, altLba, fat1Lba, fat2Lba) | bAltKept, bPlanted, bFi
 ' @param altLba - The sector the FSInfo is copied to
 ' @param fat1Lba - First sector of FAT1
 ' @param fat2Lba - First sector of FAT2
-' @local bAltKept - TRUE when the sector the FSInfo moves to was read and kept, in sectorExpected
+' @local bAltKept - TRUE when the sector the FSInfo moves to was read and kept, in fatPlantedExpected
 ' @local bPlanted - TRUE when every changed sector was written
 ' @local bFinished - TRUE when the engine finished inside its time limit
 ' @local bSame - TRUE when the restore of every changed sector held
@@ -3314,9 +3311,9 @@ PRI fsckSpecValidCase(bkLba, altLba, fat1Lba, fat2Lba) | bAltKept, bPlanted, bFi
     utils.startTest(@"The audit passes a legal media byte, an FSInfo in sector 2, FAT[1] state bits clear, other hidden sectors and no extended boot signature")
     utils.setCheckCountPerTest(14)
 
-    ' The FSInfo moves to sector 2: the sector as found is kept in sectorExpected, its content is
+    ' The FSInfo moves to sector 2: the sector as found is kept in fatPlantedExpected, its content is
     ' replaced there by the FSInfo's, and both boot sectors name it
-    bAltKept := (sd.readSectorRaw(altLba, @sectorExpected) == sd.SUCCESS)
+    bAltKept := (sd.readSectorRaw(altLba, @fatPlantedExpected) == sd.SUCCESS)
     bPlanted := bAltKept
     if bPlanted
         bytemove(@buf, @fsiSave, sd.SECTOR_SIZE)
@@ -3370,7 +3367,7 @@ PRI fsckSpecValidCase(bkLba, altLba, fat1Lba, fat2Lba) | bAltKept, bPlanted, bFi
     ' Put every changed sector back, whatever the checks found
     bSame := true
     if bAltKept
-        bSame := restoreSector(altLba, @sectorExpected)
+        bSame := restoreSector(altLba, @fatPlantedExpected)
     bSame := restoreSector(partitionStart, @buf2) AND bSame
     bSame := restoreSector(bkLba, @bkVbrSave) AND bSame
     bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
@@ -3551,18 +3548,18 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
     bPlanted := clusters > 0
 
     if bPlanted
-        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
-        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"NOCLUSF BIN", ATTR_ARCHIVE_BIT, 0, CHAIN_SIZE_NO_CLUSTER)
-        putEntry(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, @nameLinkOne, ATTR_ARCHIVE_BIT, CHAIN_LINK_ONE_CLUSTER, 1)
-        putEntry(@rootPlanted + 3 * sd.DIR_ENTRY_SIZE, @"LINKZEROBIN", ATTR_ARCHIVE_BIT, CHAIN_LINK_ZERO_CLUSTER, 1)
-        putEntry(@rootPlanted + 4 * sd.DIR_ENTRY_SIZE, @"PASTLASTBIN", ATTR_ARCHIVE_BIT, CHAIN_PAST_CLUSTER, 1)
-        putEntry(@rootPlanted + 5 * sd.DIR_ENTRY_SIZE, @"CYCLE   BIN", ATTR_ARCHIVE_BIT, CHAIN_CYCLE_CLUSTER, 1)
-        putEntry(@rootPlanted + 6 * sd.DIR_ENTRY_SIZE, @"SHAREA  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_CLUSTER, 1)
-        putEntry(@rootPlanted + 7 * sd.DIR_ENTRY_SIZE, @"SHAREB  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_B_CLUSTER, 1)
-        putEntry(@rootPlanted + 8 * sd.DIR_ENTRY_SIZE, @"SHORTCH BIN", ATTR_ARCHIVE_BIT, CHAIN_SHORT_CLUSTER, CHAIN_SHORT_SIZE)
-        putEntry(@rootPlanted + 9 * sd.DIR_ENTRY_SIZE, @"ZEROSIZEBIN", ATTR_ARCHIVE_BIT, CHAIN_ZERO_CLUSTER, 0)
-        putEntry(@rootPlanted + 10 * sd.DIR_ENTRY_SIZE, @"LONGCHN BIN", ATTR_ARCHIVE_BIT, CHAIN_LONG_CLUSTER, 1)
-        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+        bytemove(@bkRootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@bkRootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"NOCLUSF BIN", ATTR_ARCHIVE_BIT, 0, CHAIN_SIZE_NO_CLUSTER)
+        putEntry(@bkRootPlanted + 2 * sd.DIR_ENTRY_SIZE, @nameLinkOne, ATTR_ARCHIVE_BIT, CHAIN_LINK_ONE_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 3 * sd.DIR_ENTRY_SIZE, @"LINKZEROBIN", ATTR_ARCHIVE_BIT, CHAIN_LINK_ZERO_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 4 * sd.DIR_ENTRY_SIZE, @"PASTLASTBIN", ATTR_ARCHIVE_BIT, CHAIN_PAST_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 5 * sd.DIR_ENTRY_SIZE, @"CYCLE   BIN", ATTR_ARCHIVE_BIT, CHAIN_CYCLE_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 6 * sd.DIR_ENTRY_SIZE, @"SHAREA  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 7 * sd.DIR_ENTRY_SIZE, @"SHAREB  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_B_CLUSTER, 1)
+        putEntry(@bkRootPlanted + 8 * sd.DIR_ENTRY_SIZE, @"SHORTCH BIN", ATTR_ARCHIVE_BIT, CHAIN_SHORT_CLUSTER, CHAIN_SHORT_SIZE)
+        putEntry(@bkRootPlanted + 9 * sd.DIR_ENTRY_SIZE, @"ZEROSIZEBIN", ATTR_ARCHIVE_BIT, CHAIN_ZERO_CLUSTER, 0)
+        putEntry(@bkRootPlanted + 10 * sd.DIR_ENTRY_SIZE, @"LONGCHN BIN", ATTR_ARCHIVE_BIT, CHAIN_LONG_CLUSTER, 1)
+        bPlanted := (sd.writeSectorRaw(dataLba, @bkRootPlanted) == sd.SUCCESS)
     ' FAT[1]'s two state bits go in clear as well: with errors left after the run, fsck must
     ' leave them as it found them
     if bPlanted
@@ -3584,7 +3581,7 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
         restoreInitCard()
     utils.evaluateSubBool(bFinished, @msgFsckFinished, true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_SIZE_NO_CLUS) <> 0, @"the size of 100 with no first cluster is reported", true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @msgRootEntry, true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @msgRootEntry, true)
     utils.showSubTestResults()
 
     utils.startTest(@"fsck counts a chain shorter than its size, and an empty file with a cluster, as errors, and notes a longer chain without counting it")
@@ -3592,7 +3589,7 @@ PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted,
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_SHORT_CHAIN) <> 0, @"a size of 5000 on a chain of one 4 KB cluster is reported as too short", true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_ZERO_SIZE) <> 0, @"a size of 0 with a first cluster is reported", true)
     utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_LONG_CHAIN) <> 0, @"a size of 1 on a chain of two clusters is only a note", true)
-    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector still holds those three entries as planted", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @bkRootPlanted), @"the root's first sector still holds those three entries as planted", true)
     utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_SHORT_CLUSTER), @"FAT1 cell 22 is still the end of its one-cluster chain", sd.FAT32_EOC_MARK)
     utils.evaluateSubValue(fatCellAt(fat1Lba, CHAIN_ZERO_CLUSTER), @"FAT1 cell 23, the empty file's cluster, is left allocated", sd.FAT32_EOC_MARK)
     utils.showSubTestResults()

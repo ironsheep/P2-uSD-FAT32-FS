@@ -143,6 +143,7 @@ CON
      ACT_DELETE         = 10                    ' deleteFile(p0)
      ACT_READ_ASYNC     = 11                    ' startReadHandle(p0, p1, p2)
      ACT_SELF_POST      = 12                    ' testSelfPost(p0)
+     ACT_INIT           = 13                    ' initCardOnly() on the card's pins
      ACT_LOCK_DROP      = 15                    ' LOCKREL and LOCKRET lock p0
      ACT_LOCKNEW_FREE   = 16                    ' wait for lock p0 to read free, then LOCKNEW one lock and keep it
      ACT_WATCH_LAUNCH   = 17                    ' sample cog p0's slot inside start()'s launch window (see actorWatchLaunch())
@@ -231,22 +232,23 @@ CON { suite declaration }
   ' suite opens, a NOT RUN one included: two on the lock pair of a start() and a stop() (1 and 2),
   ' nine on a stop() and the cogs around it (3 to 11), eleven on a worker stopped some other way
   ' (12 to 22), the bounded waits (23), the two stoppers that return the pair outside the lifecycle
-  ' section (24 and 25), the FAT[1] write-back (26) and the closing test (27).
+  ' section (24 and 25), mount() and initCardOnly() while a stop() is under way (26), the FAT[1]
+  ' write-back (27) and the closing test (28).
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, by test number
-  ' (test 26 is one assertion and has none):
+  ' (test 27 is one assertion and has none):
   '   1 (5), 2 (7), 3 (6), 4 (7), 5 (7), 6 (7), 7 (7), 8 (7), 9 (5), 10 (6), 11 (5),
   '   12 (13), 13 (6), 14 (7), 15 (4), 16 (12), 17 (5), 18 (5), 19 (4), 20 (11), 21 (5),
-  '   22 (4), 23 (12), 24 (9), 25 (10), 27 (2)
-  ' The checks of every test add up to 178. In a build with -D RT_USER_BUILD the tests that read
-  ' the worker queue block are NOT RUN, and the fixed checks are 178, less the 13 of the two
+  '   22 (4), 23 (12), 24 (9), 25 (10), 26 (7), 28 (2)
+  ' The checks of every test add up to 185. In a build with -D RT_USER_BUILD the tests that read
+  ' the worker queue block are NOT RUN, and the fixed checks are 185, less the 13 of the two
   ' listed tests (7 and 10), less the 96 of the other tests it lists (4, 5, 8, 12 to 17, 19, 21,
-  ' 24 and 25: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5 + 9 + 10) = 69. Every other build lists
-  ' test 10 alone, and has 178 less its 6 = 172.
-  EXPECT_TESTS         = 27
+  ' 24 and 25: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5 + 9 + 10) = 76. Every other build lists
+  ' test 10 alone, and has 185 less its 6 = 179.
+  EXPECT_TESTS         = 28
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 69
+  EXPECT_FIXED_CHECKS  = 76
 #else
-  EXPECT_FIXED_CHECKS  = 172
+  EXPECT_FIXED_CHECKS  = 179
 #endif
 
 DAT { suite declaration }
@@ -473,6 +475,11 @@ PRI runTests() | status
         return
     ifnot noQueue(@"A stopper outside the lifecycle section, held between its session read and its lock reads while start() writes new locks, does not return the new session's pair")
         varsBeforeSessionOutside()
+    ifnot endTest()
+        return
+
+    utils.startTestGroup(@"mount() and initCardOnly() while a stop() is under way")
+    busyMountAndInit()
     ifnot endTest()
         return
 
@@ -1556,6 +1563,54 @@ PRI boundedWaits() | bClosed, r1, ms1, s1, holdCog, lq, bHeld, t0, r2, ms2, rh, 
     utils.evaluateSubBool(bLeft, @"(iii) that worker left once its self-exit was allowed", true)
     utils.showSubTestResults()
 
+PRI busyMountAndInit() | bClosed, r1, ms1, r2, ms2, s1, count
+' mount() and initCardOnly() start the worker through start() when no session accepts requests,
+' and return start()'s E_DRIVER_BUSY when a stop() is still under way (their documentation and
+' start()'s). The stop is held after it has closed the queue (testStopPauseAfterCloseMs), the
+' condition start()'s own bound is tested in (boundedWaits(), case (i)); a mount() from one
+' caller and then an initCardOnly() from another are each made inside that pause, so each
+' returns within STOP_TAIL_MS + 50 ms and neither starts a worker, takes a lock or waits out the
+' stop. Each call is made by a caller, so a wait without its bound fails the time limit and the
+' suite still ends it. Fails if either call returns SUCCESS or any other code, waits past its
+' bound, or leaves a lock allocated once the stop has finished.
+'
+' @local bClosed - The stop closed the queue and paused
+' @local r1 - mount()'s return
+' @local ms1 - Milliseconds mount() took
+' @local r2 - initCardOnly()'s return
+' @local ms2 - Milliseconds initCardOnly() took
+' @local s1 - The held stop()'s return
+' @local count - Free hardware locks once the stop had finished
+
+    startActors(3)
+    sd.testFlagsClear()
+    sd.testStopPauseAfterCloseMs(3000)
+    post(0, ACT_STOP, 0, 0, 0)
+    bClosed := waitLong(sd.testFlagAddr(sd.TF_CLOSE_SEEN), 1, WAIT_CALL_MS)
+    post(1, ACT_MOUNT, 0, 0, 0)
+    waitDone(1, 6_000)
+    r1 := act_result[1]
+    ms1 := (act_t1[1] - act_t0[1]) / (clkfreq / 1000)
+    post(2, ACT_INIT, 0, 0, 0)
+    waitDone(2, 6_000)
+    r2 := act_result[2]
+    ms2 := (act_t1[2] - act_t0[2]) / (clkfreq / 1000)
+    waitDone(0, 6_000)
+    s1 := act_result[0]
+    sd.testStopPauseAfterCloseMs(0)
+    count := freeLockCount()
+
+    utils.startTest(@"mount() and initCardOnly() during a stop() still under way each return E_DRIVER_BUSY within the bound and take no lock")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(bClosed, @"STAGING: the stop closed the queue and paused", true)
+    utils.evaluateSubValue(r1, @"mount() during the stop's pause", sd.E_DRIVER_BUSY)
+    utils.evaluateSubBool(ms1 < sd.STOP_TAIL_MS + 50, @"mount() returned within STOP_TAIL_MS + 50 ms", true)
+    utils.evaluateSubValue(r2, @"initCardOnly() during the stop's pause", sd.E_DRIVER_BUSY)
+    utils.evaluateSubBool(ms2 < sd.STOP_TAIL_MS + 50, @"initCardOnly() returned within STOP_TAIL_MS + 50 ms", true)
+    utils.evaluateSubValue(s1, @"the stop()", sd.SUCCESS)
+    utils.evaluateSubValue(count, @"free locks once the stop had finished: neither refused call took one", lock_boot)
+    utils.showSubTestResults()
+
 ' ═══════════════════════════════════════════════════════════════════════════
 ' STAGING SHARED BY SEVERAL TESTS
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -1651,6 +1706,7 @@ PRI actorCall(idx, cmd) : callResult
         ACT_STOP:           callResult := sd.stop()
         ACT_START:          callResult := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         ACT_MOUNT:          callResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        ACT_INIT:           callResult := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         ACT_INIT_FREE:      callResult := sd.initCardOnly(FREE_CS, FREE_MOSI, FREE_MISO, FREE_SCK)
         ACT_MOUNT_FREE:     callResult := sd.mount(FREE_CS, FREE_MOSI, FREE_MISO, FREE_SCK)
         ACT_DELETE:         callResult := sd.deleteFile(act_p0[idx])

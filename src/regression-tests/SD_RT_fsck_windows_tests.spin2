@@ -14,15 +14,19 @@
 ''
 ''  This test writes a volume of 2,097,252 clusters of one sector each, raw, over the start of the
 ''  card: a boot sector, its backup, an FSInfo, both FATs of 16,385 sectors (the zero stretches of
-''  them in multi-block writes), and a root with three files: one whose chain of four clusters
-''  crosses the boundary between the two bitmap windows, and two whose chains meet in a cluster of
-''  the second window, where only the second window's walk can see it. The FATs also hold a chain no
-''  entry reaches in each window. fsck is run over it twice:
-''    - as planted: it must say it uses two windows, report the cross-link, and free nothing,
-''      the chain no entry reaches in the first window included, which the first window's walk
-''      alone would have freed, since a fault the second window sees makes the walk incomplete
-''    - with the cross-link cut: it must free the two lost chains, only after every window has been
-''      walked, leave the file's chain alone, and count four repairs
+''  them in multi-block writes), and a root with four files: one whose chain of four clusters
+''  crosses the boundary between the two bitmap windows, two whose chains meet in a cluster of
+''  the second window, where only the second window's walk can see it, and one whose chain leaves
+''  the first window for a loop of two clusters in the second. The FATs also hold a chain no entry
+''  reaches in each window. fsck is run over it twice:
+''    - as planted: it must say it uses two windows, report the cross-link, say the loop file's
+''      chain is too long (the first window cannot see the loop, so only the chain's length limit
+''      ends its walk) and report the loop's first cluster as cross-linked (the second window's
+''      walk meets it marked), and free nothing, the chain no entry reaches in the first window
+''      included, which the first window's walk alone would have freed, since a fault the second
+''      window sees makes the walk incomplete; the loop is left as planted
+''    - with the cross-link cut and the loop removed: it must free the two lost chains, only after
+''      every window has been walked, leave the file's chain alone, and count four repairs
 ''  The planted volume is not put back: the whole card is formatted again at the end.
 ''
 ''  REQUIREMENTS:
@@ -94,7 +98,9 @@ CON
     CELLS_SHIFT              = 7                         ' 128 cells to a FAT sector
     FAT_CELL_BYTES           = 4
 
-    ' What the FATs hold, besides cells 0 to 2: a chain no entry reaches in each window, and a file whose chain crosses the boundary
+    ' What the FATs hold, besides cells 0 to 2: a chain no entry reaches in each window, a file whose chain crosses the boundary,
+    ' two small files whose chains meet in window 1 until the link is cut, and a file whose chain ends in a loop in window 1 until
+    ' the loop is removed
     LOST_LOW_FIRST           = 50                        ' 50 -> 51, in window 0
     LOST_HIGH_FIRST          = 2_097_200                 ' 2,097,200 -> 2,097,201, in window 1
     SPAN_FIRST               = 2_097_150                 ' 2,097,150 -> 151 -> 152 -> 153, the last two in window 1
@@ -105,8 +111,13 @@ CON
     XLINK_B                  = 2_097_211                 ' a file 2,097,211 -> 2,097,210: it ends in XLINK_A's cluster, which only window 1 sees
     XLINK_A_SIZE             = 512                       ' one sector
     XLINK_B_SIZE             = 1024                      ' two sectors while the chains meet, one sector once the link is cut
-    PLANTED_ALLOCATED        = 1 + SPAN_CLUSTERS + LOST_CLUSTERS + 2   ' cells in use as planted: the root, the span file, both lost chains, the two small files
-    CUT_ALLOCATED            = 1 + SPAN_CLUSTERS + 2     ' cells in use once the lost chains are freed
+    LOOP_START               = 60                        ' a file LOOP.BIN of this cluster, in window 0: 60 -> 2,097,220 -> 2,097,221 -> 2,097,220
+    LOOP_A                   = 2_097_220                 ' the loop's two clusters are in window 1, and the chain never comes back to window 0
+    LOOP_B                   = 2_097_221
+    LOOP_SIZE                = 512                       ' one sector
+    LOOP_ALLOCATED           = 3                         ' cells in use for the loop: LOOP_START, LOOP_A and LOOP_B
+    PLANTED_ALLOCATED        = 1 + SPAN_CLUSTERS + LOST_CLUSTERS + 2 + LOOP_ALLOCATED   ' cells in use as planted: the root, the span file, both lost chains, the two small files, the loop file
+    CUT_ALLOCATED            = 1 + SPAN_CLUSTERS + 2     ' cells in use once the loop is removed and the lost chains are freed
 
     ' The sectors of a FAT the case writes singly; the stretches between them are zero and are written in runs of
     ' ZERO_RUN_SECTORS sectors by one multi-block write
@@ -115,8 +126,12 @@ CON
     ZERO_RUN_SECTORS         = 32
 
     ' The longest a run may take: the first compares the FATs and reads FAT1 again for the lost clusters
-    ' (about 49,000 reads), the second also reads both FATs again at its end (about 82,000 reads), at about
-    ' 1.5 ms a read with the work on them, so they take about 110 s and about 180 s
+    ' (about 49,000 reads), the second also reads both FATs again at its end (about 82,000 reads), estimated
+    ' at about 110 s and about 180 s (about 2.2 ms a read with the work on them; unmeasured). The first also walks the
+    ' looping chain, which window 0's walk follows until the chain's length passes the volume's clusters:
+    ' 2,097,253 hops a walk, and the walk is made twice, once in each round. The time of a hop is NOT
+    ' MEASURED: at an estimated 10 to 60 us a hop the two walks take 40 to 250 s more, so the first run is
+    ' estimated at about 150 to 360 s, inside this limit
     RUN_LIMIT_MS             = 450_000
     NEEDLE_BYTES             = 64
     AUDIT_LINE_MAX           = 160                       ' longest audit line printed whole
@@ -165,8 +180,11 @@ VAR
     BYTE    wk_guard[16]
     BYTE    needleA[NEEDLE_BYTES]               ' a line looked for whose text holds a number
     BYTE    needleB[NEEDLE_BYTES]
+    BYTE    needleC[NEEDLE_BYTES]
+    BYTE    needleD[NEEDLE_BYTES]
     LONG    zeroRun[ZERO_RUN_SECTORS * sd.SECTOR_SIZE / 4]   ' ZERO_RUN_SECTORS sectors of zeros, for the multi-block writes
     LONG    xlinked                             ' TRUE while the two small files' chains meet in cluster XLINK_A
+    LONG    looped                              ' TRUE while LOOP.BIN and its loop are planted
     LONG    wantPtr[MAX_WANT]                   ' the lines the run looks for
     LONG    nWant
     LONG    seenMask                            ' bit n: the line wantPtr[n] was printed
@@ -195,13 +213,13 @@ fNeverFormat    BYTE    "ERROR: the card table marks this card never-format, or 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(): the two runs, and the closing unmount and stop.
-  '   a cross-link only the second window sees          1 test,  15 checks
-  '   the windowed walk with the link cut               1 test,  11 checks
-  '   the closing unmount and stop                      1 test,  2 checks
+  '   a cross-link only the second window sees, and a loop  1 test,  18 checks
+  '   the windowed walk with the link cut, the loop removed 1 test,  11 checks
+  '   the closing unmount and stop                          1 test,  2 checks
   '   tests:  1 + 1 + 1 = 3
-  '   checks: 15 + 11 + 2 = 28
+  '   checks: 18 + 11 + 2 = 31
   EXPECT_TESTS         = 3
-  EXPECT_FIXED_CHECKS  = 28
+  EXPECT_FIXED_CHECKS  = 31
 
   ' What the suite declares to utils.declareScores(): every test scores by sub-checks
   SCORES_ASSERTS       = 0
@@ -222,12 +240,13 @@ CON { suite cog }
   ' timeouts are scaled (RT_SUITE_TIMEOUT_SCALED) takes the framework's lifted limit, so the harness
   ' timeout stays the only guard. The suite's time, in seconds:
   '   planting the FATs: 32,770 sectors in multi-block writes, at about 1 ms a sector    about 33
-  '   the first run (about 49,000 reads at 1.5 ms with the work on them)               about 110
+  '   the first run (about 49,000 reads at about 2.2 ms, unmeasured)                   about 110
+  '     and its two walks of the loop (2,097,253 hops each, at an UNMEASURED 10 to 60 us)  40 to 250 more
   '   the second run (about 82,000 reads)                                              about 180
   '   the whole-card format, the card initialisations and the single sector writes     about 25
-  '   expected                                                                         about 350
+  '   expected (the loop walks are an estimate)                                        about 390 to 600
   ' On a card that wrote every FAT sector singly at 10 ms, the planting alone would take 330 s and the
-  ' suite about 650 s; the runner's 1,950 s is three times that.
+  ' suite about 700 to 900 s; the runner's 1,950 s is more than twice that.
 #ifdef RT_SUITE_TIMEOUT_SCALED
   SUITE_LIMIT_MS = utils.SUITE_TIMEOUT_MS
 #else
@@ -405,32 +424,40 @@ PRI restoreWholeCard(cardSectors) | bOk, partSectors
 
 PRI runWindowedWalkCases() | bPlanted
 ' The volume is planted, and fsck is run over it twice: with the two small files' chains meeting in a cluster of the second
-' window (a fault only that window sees), and with that link cut.
+' window (a fault only that window sees) and a file whose chain loops in the second window, and with that link cut and the loop removed.
 '
 ' @local bPlanted - TRUE when the whole volume was written
 
     utils.startTestGroup(@"fsck Windowed Walk Of A Volume Of More Than 2,097,152 Clusters")
     xlinked := true
+    looped := true
     bytefill(@zeroRun, 0, ZERO_RUN_SECTORS * sd.SECTOR_SIZE)
     bPlanted := plantVolume()
-    testCrossLinkOfSecondWindow(bPlanted)
+    testSecondWindowFaults(bPlanted)
     testLostChainsFreedAfterWalk(bPlanted)
 
-PRI testCrossLinkOfSecondWindow(bPlanted) | bFin, iWindows, iXlink, iHeld, iFreed
-' With the chain of XB.BIN ending in the cluster of XA.BIN, which only the second window's walk can see, fsck reports the one cross-link
-' and frees nothing: the chain no entry reaches in the first window, which that window's own walk found no fault to hold back, is
-' kept, and so is the one in the second. The two lost chains are counted as held, no repair is made, and the run ends ERRORS REMAIN.
+PRI testSecondWindowFaults(bPlanted) | bFin, iWindows, iXlink, iHeld, iFreed, iTooLong, iLoopXlink
+' With the chain of XB.BIN ending in the cluster of XA.BIN, which only the second window's walk can see, and the chain of LOOP.BIN
+' (cluster 60, then 2,097,220 and 2,097,221 linking to each other) ending in a loop of two clusters of the second window, fsck reports
+' the cross-link and frees nothing: the chain no entry reaches in the first window, which that window's own walk found no fault to hold
+' back, is kept, and so is the one in the second. The first window's bitmap holds none of the loop, so its walk meets no marked cluster,
+' and only the length limit, the volume's clusters, ends it: fsck says the loop file's chain is too long. The second window's walk meets
+' the loop's first cluster marked and reports the cross-link. Three errors (the two cross-links and the chain too long), the two lost
+' chains counted as held, no repair made (an FSInfo count that was wrong would be one), the lost chains, the cross-link and the loop
+' left as planted, and the run ends ERRORS REMAIN.
 '
 ' @param bPlanted - TRUE when the whole volume was written
 ' @local bFin - TRUE when the run finished inside its time limit
 ' @local iWindows - The line that two windows are used
-' @local iXlink - The line that names the cross-linked cluster
+' @local iXlink - The line that names the cross-linked cluster of the small files
 ' @local iHeld - The line that four clusters look lost and none is freed
 ' @local iFreed - The line that lost clusters were repaired, which must not appear
+' @local iTooLong - The line that the loop file's chain is too long
+' @local iLoopXlink - The line that names the loop's first cluster as cross-linked
 
-    utils.startTest(@"A cross-link only the second bitmap window sees is reported, and no lost chain of either window is freed")
-    utils.setCheckCountPerTest(15)
-    utils.evaluateSubBool(bPlanted, @"the volume of 2,097,252 clusters, both FATs, a file across the window boundary, two files whose chains meet in window 1 and a lost chain in each window are planted", true)
+    utils.startTest(@"A cross-link and a loop only the second bitmap window sees are reported, and no lost chain of either window is freed")
+    utils.setCheckCountPerTest(18)
+    utils.evaluateSubBool(bPlanted, @"the volume of 2,097,252 clusters, both FATs, a file across the window boundary, two files whose chains meet in window 1, a file whose chain loops in window 1 and a lost chain in each window are planted", true)
     resetWants()
     buildNeedle(@needleA, @"Using 2 bitmap windows for ", VOLUME_CLUSTERS + 2, 0)
     iWindows := want(@needleA)
@@ -438,6 +465,10 @@ PRI testCrossLinkOfSecondWindow(bPlanted) | bFin, iWindows, iXlink, iHeld, iFree
     iXlink := want(@needleB)
     iHeld := want(@"4 clusters look lost, but the directory walk was incomplete")
     iFreed := want(@" lost clusters")
+    buildNeedle(@needleC, @"Chain too long from cluster ", LOOP_START, 0)
+    iTooLong := want(@needleC)
+    buildNeedle(@needleD, @"Cross-linked cluster ", LOOP_A, 0)
+    iLoopXlink := want(@needleD)
     bFin := false
     if bPlanted
         bFin := runCapture()
@@ -446,24 +477,28 @@ PRI testCrossLinkOfSecondWindow(bPlanted) | bFin, iWindows, iXlink, iHeld, iFree
     utils.evaluateSubBool(saw(iXlink), @"fsck reports the cluster the two chains meet in", true)
     utils.evaluateSubBool(saw(iHeld), @"fsck says the four clusters of both lost chains look lost and none is freed", true)
     utils.evaluateSubBool(saw(iFreed), @"no line says lost clusters were repaired or that there are none", false)
+    utils.evaluateSubBool(saw(iTooLong), @"fsck says the chain from cluster 60 is too long", true)
+    utils.evaluateSubBool(saw(iLoopXlink), @"fsck reports the loop's first cluster as cross-linked, which only the second window sees", true)
     utils.evaluateSubBool(rVerdict == V_ERRORS, @"the verdict is STATUS: ERRORS REMAIN", true)
-    utils.evaluateSubValue(rErrors, @"errors counted: the cross-link", 1)
+    utils.evaluateSubValue(rErrors, @"errors counted: the two cross-links and the chain too long", 3)
     utils.evaluateSubValue(rWarnings, @"warnings counted: the lost clusters held", 1)
     utils.evaluateSubValue(rRepairs, @"repairs counted: none", 0)
-    utils.evaluateSubValue(rDirs * 100 + rFiles, @"directories and files counted: the root and the three files, once, not once a window", 103)
+    utils.evaluateSubValue(rDirs * 100 + rFiles, @"directories and files counted: the root and the four files, once, not once a window", 104)
     utils.evaluateSubBool(lostChainKept(fat1Lba, LOST_LOW_FIRST) AND lostChainKept(fat2Lba, LOST_LOW_FIRST), @"the lost chain of window 0 still links in both FATs: it was not freed when that window's walk ended", true)
     utils.evaluateSubBool(lostChainKept(fat1Lba, LOST_HIGH_FIRST) AND lostChainKept(fat2Lba, LOST_HIGH_FIRST), @"the lost chain of window 1 still links in both FATs", true)
     utils.evaluateSubBool(cellAt(fat1Lba, XLINK_B) == XLINK_A AND cellAt(fat2Lba, XLINK_B) == XLINK_A, @"the cross-linked chains are as planted in both FATs: nothing was cut", true)
     utils.evaluateSubBool(spanChainIntact(fat1Lba) AND spanChainIntact(fat2Lba), @"the file's chain across the window boundary is as planted in both FATs", true)
+    utils.evaluateSubBool(loopIntact(fat1Lba) AND loopIntact(fat2Lba), @"the loop's chain is as planted in both FATs: nothing was cut", true)
     utils.showSubTestResults()
 
 PRI testLostChainsFreedAfterWalk(bPlanted) | bFixed, bFin, iWindows, iLost
-' The link is cut (XB.BIN ends in its own cluster, its size and the FSInfo count made to match) and fsck is run again. It says it uses
-' two bitmap windows for 2,097,254 clusters, frees the chain no entry reaches in each window once both have been walked (four repairs,
-' REPAIRED), counts the one directory and the three files, and leaves the file's chain, which crosses from one window to the next, as planted.
+' The link is cut (XB.BIN ends in its own cluster, its size and the FSInfo count made to match), the loop is removed (LOOP.BIN's entry and
+' its three cells gone) and fsck is run again. It says it uses two bitmap windows for 2,097,254 clusters, frees the chain no entry reaches
+' in each window once both have been walked (four repairs, REPAIRED), counts the one directory and the three files, and leaves the file's
+' chain, which crosses from one window to the next, as planted.
 '
 ' @param bPlanted - TRUE when the whole volume was written
-' @local bFixed - TRUE when the link was cut
+' @local bFixed - TRUE when the link was cut and the loop removed
 ' @local bFin - TRUE when the run finished inside its time limit
 ' @local iWindows - The line that two windows are used
 ' @local iLost - The line that the lost clusters were repaired
@@ -473,7 +508,7 @@ PRI testLostChainsFreedAfterWalk(bPlanted) | bFixed, bFin, iWindows, iLost
     bFixed := false
     if bPlanted
         bFixed := cutXlink()
-    utils.evaluateSubBool(bFixed, @"the chain of XB.BIN is ended in its own cluster, with its size and the FSInfo count to match", true)
+    utils.evaluateSubBool(bFixed, @"the chain of XB.BIN is ended in its own cluster, with its size and the FSInfo count to match, and the loop of LOOP.BIN is removed", true)
     resetWants()
     buildNeedle(@needleA, @"Using 2 bitmap windows for ", VOLUME_CLUSTERS + 2, 0)
     iWindows := want(@needleA)
@@ -493,6 +528,16 @@ PRI testLostChainsFreedAfterWalk(bPlanted) | bFixed, bFin, iWindows, iLost
     utils.evaluateSubBool(spanChainIntact(fat1Lba) AND spanChainIntact(fat2Lba), @"the file's chain across the window boundary is as planted in both FATs", true)
     utils.showSubTestResults()
 
+PRI loopIntact(fatLba) : bIntact
+' Whether the loop's chain still links as planted in one FAT.
+'
+' @param fatLba - First sector of the FAT
+' @returns bIntact - TRUE when cell 60 links to 2,097,220 and the two cells of the loop link to each other
+
+    bIntact := cellAt(fatLba, LOOP_START) == LOOP_A
+    bIntact := cellAt(fatLba, LOOP_A) == LOOP_B AND bIntact
+    bIntact := cellAt(fatLba, LOOP_B) == LOOP_A AND bIntact
+
 PRI lostChainKept(fatLba, firstClus) : bKept
 ' Whether a lost chain of two clusters still links as planted in one FAT.
 '
@@ -504,14 +549,21 @@ PRI lostChainKept(fatLba, firstClus) : bKept
     bKept := cellAt(fatLba, firstClus + 1) == sd.FAT32_EOC_MARK AND bKept
 
 PRI cutXlink() : bOk
-' Cut the link between the two small files' chains: XB.BIN's cluster ends its chain in both FATs, its entry names one sector, and the
-' FSInfo count is the one the volume has once fsck has freed the lost chains.
+' Cut the link between the two small files' chains and remove the loop: XB.BIN's cluster ends its chain in both FATs, its entry names
+' one sector, the loop's three cells (in the first FAT sector and in the one after the boundary) are free in both FATs, the root holds no
+' entry for LOOP.BIN, and the FSInfo count is the one the volume has once fsck has freed the lost chains.
 '
 ' @returns bOk - TRUE when every sector was written
 
     xlinked := false
-    buildFatSector(WINDOW_SECTOR)
-    bOk := wrSec(fat1Lba + WINDOW_SECTOR, @wk)
+    looped := false
+    buildFatSector(0)
+    bOk := wrSec(fat1Lba, @wk)
+    if bOk
+        bOk := wrSec(fat2Lba, @wk)
+    if bOk
+        buildFatSector(WINDOW_SECTOR)
+        bOk := wrSec(fat1Lba + WINDOW_SECTOR, @wk)
     if bOk
         bOk := wrSec(fat2Lba + WINDOW_SECTOR, @wk)
     if bOk
@@ -541,7 +593,7 @@ PRI plantVolume() : bOk
     if bOk
         bOk := plantBootSectors()
     if bOk
-        bOk := plantFsInfo(VOLUME_CLUSTERS - PLANTED_ALLOCATED)
+        bOk := plantFsInfo(VOLUME_CLUSTERS - PLANTED_ALLOCATED)     ' the count fsck measures with nothing freed, so it repairs none
     if bOk
         bOk := plantFat(fat1Lba)
     if bOk
@@ -645,9 +697,10 @@ PRI plantFsInfo(freeCount) : bOk
 
 PRI buildFatSector(sec)
 ' Build FAT sector sec in wk: zero but for what the case plants. Sector 0 holds cells 0 to 2 (the media byte, the end-of-chain mark and the root's
-' end of chain) and the lost chain of window 0; the sector before the boundary the first two cells of the file's chain; the sector after the
-' boundary the rest of it, the lost chain of window 1 and the two small files' cells: XLINK_A's cluster ends its chain, and XLINK_B's links to
-' it while xlinked is set and ends its own chain once it is not.
+' end of chain) and the lost chain of window 0, and, while looped is set, the first cell of the loop file's chain; the sector before the
+' boundary the first two cells of the file's chain; the sector after the boundary the rest of it, the lost chain of window 1 and the two
+' small files' cells: XLINK_A's cluster ends its chain, and XLINK_B's links to it while xlinked is set and ends its own chain once it is
+' not; while looped is set it also holds the loop's two cells, which link to each other.
 '
 ' @param sec - The sector's index within a FAT
 
@@ -658,6 +711,8 @@ PRI buildFatSector(sec)
         LONG[@wk + 2 * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
         LONG[@wk + LOST_LOW_FIRST * FAT_CELL_BYTES] := LOST_LOW_FIRST + 1
         LONG[@wk + (LOST_LOW_FIRST + 1) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        if looped
+            LONG[@wk + (LOOP_START & 127) * FAT_CELL_BYTES] := LOOP_A
     elseif sec == SPAN_FIRST >> CELLS_SHIFT
         LONG[@wk + (SPAN_FIRST & 127) * FAT_CELL_BYTES] := SPAN_FIRST + 1
         LONG[@wk + ((SPAN_FIRST + 1) & 127) * FAT_CELL_BYTES] := SPAN_FIRST + 2
@@ -671,10 +726,14 @@ PRI buildFatSector(sec)
             LONG[@wk + (XLINK_B & 127) * FAT_CELL_BYTES] := XLINK_A
         else
             LONG[@wk + (XLINK_B & 127) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        if looped
+            LONG[@wk + (LOOP_A & 127) * FAT_CELL_BYTES] := LOOP_B
+            LONG[@wk + (LOOP_B & 127) * FAT_CELL_BYTES] := LOOP_A
 
 PRI plantRoot() : bOk
 ' Write the root's one sector: the volume label, SPAN.BIN, a file of four sectors whose chain starts at SPAN_FIRST, and XA.BIN and XB.BIN,
-' whose chains are one cluster each and, while xlinked is set, meet in XA's cluster (XB's size then needs both).
+' whose chains are one cluster each and, while xlinked is set, meet in XA's cluster (XB's size then needs both). Once looped is set it also
+' holds LOOP.BIN, whose chain starts at LOOP_START.
 '
 ' @returns bOk - TRUE when the sector was written
 
@@ -683,6 +742,8 @@ PRI plantRoot() : bOk
     putEntry(@wk + sd.DIR_ENTRY_SIZE, @"SPAN    BIN", sd.ATTR_ARCHIVE, SPAN_FIRST, SPAN_SIZE)
     putEntry(@wk + 2 * sd.DIR_ENTRY_SIZE, @"XA      BIN", sd.ATTR_ARCHIVE, XLINK_A, XLINK_A_SIZE)
     putEntry(@wk + 3 * sd.DIR_ENTRY_SIZE, @"XB      BIN", sd.ATTR_ARCHIVE, XLINK_B, xlinked ? XLINK_B_SIZE : XLINK_A_SIZE)
+    if looped
+        putEntry(@wk + 4 * sd.DIR_ENTRY_SIZE, @"LOOP    BIN", sd.ATTR_ARCHIVE, LOOP_START, LOOP_SIZE)
     bOk := wrSec(dataLba, @wk)
 
 PRI putEntry(pEntry, pName, attr, firstClus, size)
