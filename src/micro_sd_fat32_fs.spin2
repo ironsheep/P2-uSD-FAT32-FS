@@ -1263,7 +1263,7 @@ CON ' Card initialization timing
   ' the other leaves at its next timed wake, up to IDLE_WAKE_MS later. The lifecycle section's
   ' guard (bakeryEnter()) keeps two starts from launching two workers.
   ALIVE_DROP_MS            = WORKER_GRACE_MS + 200                            ' How long a lifecycle call waits for the alive lock to read free, or for the stack's last cog to stop
-  STOP_TAIL_MS             = 100                                              ' How long a lifecycle call waits for a stop's last steps, or for worker_done
+  STOP_TAIL_MS             = 100                                              ' How long a lifecycle call waits for a whole stop to end (posted, running, closing), or for a stop's last steps, or for worker_done
   QUEUE_WAIT_MS            = 100                                              ' How long a reclaim or returnPair() waits for the queue lock
   APPEND_WAIT_MS           = 10                                               ' How long returnPair() waits, per cog, for an appender's flag to clear
 
@@ -2107,6 +2107,8 @@ DAT  ' ---- Singleton Control ----
         diag_write_r1                           LONG    0                        ' CMD24 R1 response byte
         diag_write_dresp                        LONG    0                        ' Data response token from card
         diag_write_sector                       LONG    0                        ' Sector number attempted
+        diag_write_cmd13                        LONG    0                        ' checkCardStatus() return from the CMD13 sent after a write-error token ($0D): 0 = card OK, CSTAT_NOT_CHECKED = no CMD13 was sent, a negative code = the check failed; 0 for every call whose last attempt drew no $0D
+        diag_write_cmd13_r2                     LONG    0                        ' That CMD13's reply as R1 in bits 15..8 and STATUS in bits 7..0; $FFFF when no R1 arrived, 0 when no CMD13 was sent
 #endif
 
 #ifdef SD_WRITE_TRACE
@@ -2483,13 +2485,23 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 '' runs; start() does not.) A worker that is stopping, or that was stopped some other way than
 '' stop(), is not running: start() then starts a new one.
 ''
+'' A START NEVER REPORTS A STOPPING WORKER AS STARTED. A start() made while a stop() is under
+'' way -- from the moment the stop() has posted its request, through its wait in the queue, its
+'' final unmount and card hand-back (CMD59, the busy wait, CMD0), and the close of the queue --
+'' waits up to STOP_TAIL_MS (100 ms) for the session to end. A stop() that ends inside that
+'' bound is followed by a normal start of a new worker. Otherwise start() returns E_DRIVER_BUSY
+'' and starts nothing (retry). A stop() with a final unmount and a hand-back to run, or queued
+'' behind another cog's long command, usually runs past the bound: expect E_DRIVER_BUSY, and
+'' start again once stop() has returned. A start() made before the stop() posted its request
+'' finds the running worker and returns its cog.
+''
 '' ANY COG MAY START THE DRIVER, AND SEVERAL AT ONCE. start(), a first mount() and
 '' initCardOnly() all reach one launch section, which one cog at a time enters (Lamport's bakery
 '' algorithm, in hub memory; no extra hardware lock). The first cog through starts the worker;
 '' every cog after it finds the worker running and gets its cog. The parts of stop() that end a
-'' session run in the same section, so a start() that meets a stop() under way either finds
-'' that session still closing (and waits for it, as below) or comes after it has closed. Once
-'' the worker runs, start() from any cog returns its cog.
+'' session run in the same section, so a start() that meets a stop() under way waits as above,
+'' or comes after the session has ended. Once the worker runs, and no stop() is under way,
+'' start() from any cog returns its cog.
 ''
 '' WITH NO CALLS THE WORKER SLEEPS. It stalls on its own attention flag, waking for each call and
 '' otherwise about once a second (IDLE_WAKE_MS) for a few microseconds of housekeeping, at the
@@ -2522,9 +2534,9 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 '' @returns workerCogId - Cog ID (0-7) on success, or a negative error code:
 ''   E_BAD_PIN_CONFIG (-9) for a pin above 63 or SPI pins too far apart,
 ''   E_NO_LOCK (-64) when no hardware lock is free, E_NO_COG (-65) when no cog is free or the
-''   worker launched did not start, E_DRIVER_BUSY (-66) when a stop() still under way, or the
-''   recovery from a worker stopped some other way, did not finish in time (retry).
-''   On a driver already running, always the running worker's cog
+''   worker launched did not start, E_DRIVER_BUSY (-66) when a stop() still under way, posted or
+''   closing, or the recovery from a worker stopped some other way, did not finish in time (retry).
+''   On a driver already running, with no stop() under way, always the running worker's cog
 
   if onWorker()
     return cog_id                                       ' the worker calling its own API: it is the running worker
@@ -2576,9 +2588,10 @@ PUB stop() : status | me, bAlive, data, sess
 ''   - After a mount() refused before it started a worker -- E_BAD_PIN_CONFIG from the pin
 ''     check, or start()'s E_NO_LOCK, E_NO_COG or E_DRIVER_BUSY -- and with no earlier worker
 ''     running: SUCCESS, and it returns any locks a failed start left. The exception is
-''     E_DRIVER_BUSY, which means an earlier session is still ending: stop() then returns
-''     SUCCESS if the stop under way has closed the queue, and E_NOT_MOUNTED if that session's
-''     worker is gone. With an earlier worker running, stop() stops that session as usual.
+''     E_DRIVER_BUSY, which means an earlier session is still ending, with its stop() posted and
+''     the queue still open, or past that: stop() then returns SUCCESS if the stop under way
+''     has closed the queue, E_NOT_MOUNTED if that session's worker is gone, and otherwise
+''     queues behind the stop under way and returns SUCCESS once it has run. With an earlier worker running, stop() stops that session as usual.
 ''   - After a mount() refused after its worker started (the card or the volume was refused):
 ''     SUCCESS. No volume is mounted, so there is no final unmount to fail. The worker sends
 ''     CMD59(0) and CMD0 only if the card has answered it, floats the pins and stops, and
@@ -2658,8 +2671,9 @@ PUB stop() : status | me, bAlive, data, sess
 '' driver again. A cog that has an async result still uncollected gets E_NOT_MOUNTED from its
 '' other calls while the driver is stopped, and E_ASYNC_BUSY after a new start(), until it
 '' collects. A start(), mount() or initCardOnly() another cog makes while this stop() is under
-'' way waits for the session to close, or comes after it (see start()): the steps that end a
-'' session and the launch share one section.
+'' way waits up to STOP_TAIL_MS for the session to end and then starts a new worker, or returns
+'' E_DRIVER_BUSY when the stop() runs longer (see start()): the steps that end a session and the
+'' launch share one section.
 ''
 '' unmount() does NOT do this: after an unmount the card is still this driver's, and the next
 '' mount() re-initializes it. A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THE HAND-BACK,
@@ -2771,7 +2785,7 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' A mount() that starts the worker (none was running, or the one running was stopping or had
 '' been stopped some other way than stop()) is a start, and goes through start()'s launch
 '' section: two cogs whose first mount() comes at the same time start one worker, and a mount()
-'' that meets a stop() under way waits for that session to close (see start()). Once the worker
+'' that meets a stop() under way waits up to STOP_TAIL_MS for that session to end, or returns E_DRIVER_BUSY (see start()). Once the worker
 '' runs, two cogs may call mount() at the same time: the worker checks again, on the worker, whether the volume is
 '' mounted, so the volume is mounted once, both calls return SUCCESS, and the second changes
 '' nothing, as a mount of a mounted volume never does (see below): the handles the first
@@ -6993,7 +7007,8 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
 '' E_TIMEOUT or E_IO_ERROR: nothing else is tried after it. Code 9 means the last
 '' attempt's CMD24 was refused on its CRC-7 with no attempts left. data_resp is the last
 '' token the card actually sent, so after a code 9 it belongs to an earlier attempt or an
-'' earlier write, not to this one.
+'' earlier write, not to this one. After code 4 the card's CMD13 answer about the refusal is
+'' in getWriteRejectCMD13().
 ''
 '' @returns result_code - Outcome code
 '' @returns r1_resp - CMD24 R1 response byte
@@ -7004,6 +7019,29 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
   r1_resp := diag_write_r1
   data_resp := diag_write_dresp
   sector_num := diag_write_sector
+
+PUB getWriteRejectCMD13() : status_check, r2_resp
+'' [SD_INCLUDE_HEALTH] Get the card's own answer about a write it refused with the write-error
+'' token ($0D). It reports the last writeSector call: each call resets it as it starts, so a
+'' call that drew no $0D, or was refused before it sent anything, reads the empty answer
+'' below, never an earlier call's. The Physical Layer specification (7.3.3.1) names CMD13 as the way
+'' to learn the cause of that token, and the driver sends it after the busy wait that follows
+'' the refusal. The write is already refused and returns E_WRITE_REJECTED whatever the answer
+'' is; this reports what the card said.
+''
+'' Meaningful when getWriteDiag() reports code 4 (data write-err). Every other outcome, and
+'' every call that made no attempt, reads status_check SUCCESS and r2_resp 0 here. A CMD13 that
+'' could not be sent (CW_CMD13_UNRELIABLE in cardWarnings()) reads status_check
+'' CSTAT_NOT_CHECKED, and lastStatusUnverified() has SU_WRITE_REJECTED set.
+''
+'' @returns status_check - SUCCESS (0) when the card was asked and reported no fault, CSTAT_NOT_CHECKED (1)
+''                         when no CMD13 was sent, E_TIMEOUT when no R1 arrived, E_IO_ERROR when the
+''                         reply carried a fault
+'' @returns r2_resp - The reply, R1 in bits 15..8 and STATUS in bits 7..0; $FFFF when no R1
+''                    arrived, 0 when no CMD13 was sent
+
+  status_check := diag_write_cmd13
+  r2_resp := diag_write_cmd13_r2
 
 PUB getWriteBusyExpired() : bExpired
 '' Get whether a busy wait ran out in the last write. Every write clears the flag when it
@@ -12224,15 +12262,35 @@ PRI aliveHeld() : bHeld | lk
 
 PRI driverReady() : bReady
 ' TRUE while a session is open and accepting requests: a worker is published, the queue is
-' not closed, and the worker holds its alive lock. Guards are nested: AND evaluates both
-' sides in Spin2.
+' not closed, no stop() has been posted, and the worker holds its alive lock. Guards are
+' nested: AND evaluates both sides in Spin2.
 '
 ' @returns bReady - TRUE while the driver can take a request
 
   bReady := FALSE
   if cog_id <> -1
     ifnot fifo_closed
-      bReady := aliveHeld()
+      ifnot stopPosted()
+        bReady := aliveHeld()
+
+PRI stopPosted() : bPosted | idx
+' TRUE while a running cog has a stop() request queued or being served and not yet answered. A
+' request is in flight while its slot's counters differ, and its command is read after them: a
+' slot's command is written before its counter and never changes while the request is in
+' flight. A request whose cog has stopped does not count while it waits in the queue: the
+' worker skips it at dispatch and never takes the stop from it. Once the worker has taken the
+' stop it runs to its end whether or not the caller is still running, so a stop being served
+' (serving_cmd) counts without looking at the caller.
+'
+' @returns bPosted - TRUE when a stop() is on its way to the worker, or being run by it
+' @local idx - Cog being checked
+
+  bPosted := serving_cmd == CMD_STOP
+  repeat idx from 0 to 7
+    if LONG[@cog_req][idx] <> LONG[@cog_done][idx]
+      if LONG[@cog_cmd][idx] == CMD_STOP
+        if COGCHK(idx)
+          bPosted := TRUE
 
 PRI postRequest(op_cmd, p0, p1, p2) : status | me
 ' Write this cog's request into its own slot and queue this cog. A refusal never writes the
@@ -12654,14 +12712,12 @@ PRI startSection(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotC
   bAlive := aliveHeld()                                 ' liveness first, then cog_id (see reclaimDeadSession())
   if cog_id <> -1
     if bAlive
-      ifnot fifo_closed
-        DEBUG[CH_API]("  [start] Already started (cog ", udec_(cog_id), ")")
-        workerCogId := cog_id
-        set_error(SUCCESS)                              ' write-on-exit: start() never reaches send_command()
-        return
-      ' A stop() has closed the queue: wait for its cog_id := -1, or for its worker to be gone
+      ' A stop() under way: posted and not yet answered, or the queue already closed. Either way
+      ' the worker is ending, so it is not reported as started: wait for its cog_id := -1, or for
+      ' its worker to be gone. The wait ends early when the stop() proves not to be under way
+      ' (its caller stopped before the worker took it) and the worker stays up.
       t0 := GETCT()
-      repeat
+      repeat while fifo_closed or stopPosted()
         bAlive := aliveHeld()                           ' liveness first, then cog_id, on every pass
         if cog_id == -1
           quit
@@ -12670,6 +12726,13 @@ PRI startSection(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotC
         if (GETCT() - t0) >= clkfreq / 1000 * STOP_TAIL_MS
           DEBUG[CH_API]("  [start] FAIL: a stop() is still under way")
           return set_error(E_DRIVER_BUSY)
+      bAlive := aliveHeld()                             ' liveness first, then cog_id
+      if cog_id <> -1
+        if bAlive
+          DEBUG[CH_API]("  [start] Already started (cog ", udec_(cog_id), ")")
+          workerCogId := cog_id
+          set_error(SUCCESS)                            ' write-on-exit: start() never reaches send_command()
+          return
 
   ' *** VALIDATE BEFORE STORING, NOT AFTER. *** Running the longmove first would write a REJECTED
   ' configuration into cs/mosi/miso/sck and leave it there. Nothing downstream is
@@ -22917,7 +22980,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local p_cache - Pointer to cache variable
 ' @local inject_fail - Targeted fault injection armed for this write (test hooks only)
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
-' @local post_status - The CMD13 result after a write error ($0D) (recorded, never returned)
+' @local post_status - The CMD13 result after a write error ($0D): kept in the write diagnostic (getWriteRejectCMD13() [SD_INCLUDE_HEALTH]) and never returned
 ' @local attempt - Write attempt number, 1..MAX_WRITE_CRC_RETRIES (CRC retry loop)
 ' @local busy_status - waitBusyComplete() result after a rejected block; a re-send needs SUCCESS
 #ifdef SD_WRITE_TRACE
@@ -22930,6 +22993,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   longfill(@trace_table, WT_NONE, WT_ATTEMPTS * WT_STRIDE)                      ' the trace describes this call only; writeVolumeFlags() comes here without storeSector()
   trace_made := 0
   wt_rec := @trace_table                                                        ' the first attempt's record; one add per attempt moves it on
+#endif
+#ifdef SD_INCLUDE_HEALTH
+  diag_write_cmd13 := SUCCESS                                                   ' this call's own record: a refusal below draws no write-error token, and must not leave an earlier call's answer to be read
+  diag_write_cmd13_r2 := 0
 #endif
   case buf_type
     BUF_DIR:
@@ -23386,13 +23453,24 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           pinh(cs)
 
           ' $0D is the token for which the spec names CMD13 as the way to learn the cause
-          ' (7.3.3.1). Observability only: the write is already rejected and this does not
-          ' change what the caller is told.
+          ' (7.3.3.1). The write is already rejected, so the CMD13 does not change the status
+          ' returned. Its result is kept in the write diagnostic (diag_write_cmd13 and
+          ' diag_write_cmd13_r2, read by getWriteRejectCMD13()), and a skipped check also sets
+          ' SU_WRITE_REJECTED (lastStatusUnverified()).
           if resp == DATA_WRITE_ERROR
 #ifdef SD_WRITE_TRACE
             trace_rec := @trace_idle                                            ' this attempt's record is complete; the CMD13 below stores its bytes elsewhere
 #endif
             post_status := noteStatusCheck(SU_WRITE_REJECTED, checkCardStatus(@"writeSector rejected")) ' CSTAT_NOT_CHECKED reads 1 below: the cause was not asked for
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_cmd13 := post_status
+            if post_status == CSTAT_NOT_CHECKED
+              diag_write_cmd13_r2 := 0                                          ' no CMD13 went out: there is no reply
+            elseif post_status == E_TIMEOUT
+              diag_write_cmd13_r2 := $FFFF                                      ' no R1 arrived: the staged STATUS byte is an earlier reply's
+            else
+              diag_write_cmd13_r2 := (last_cmd13_r1 << 8) | last_cmd13_status
+#endif
             DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
 #ifdef SD_INCLUDE_INSTRUMENT

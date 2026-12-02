@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 2 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -159,6 +159,7 @@ CON
      WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition
      HOLD_MS            = 2_000                 ' a hold that a test cuts short or outlives
      SHORT_HOLD_MS      = 300                   ' a hold the test waits out
+     WAITED_HOLD_MS     = 20                    ' a hold that a start() waits out inside its STOP_TAIL_MS bound
      CARD_INIT_MS       = 15_000                ' a card init on pins with no card: its own bounds total about 13 s at worst
 
      READ_BYTES         = 16                    ' an async read's count
@@ -232,23 +233,24 @@ CON { suite declaration }
   ' suite opens, a NOT RUN one included: two on the lock pair of a start() and a stop() (1 and 2),
   ' nine on a stop() and the cogs around it (3 to 11), eleven on a worker stopped some other way
   ' (12 to 22), the bounded waits (23), the two stoppers that return the pair outside the lifecycle
-  ' section (24 and 25), mount() and initCardOnly() while a stop() is under way (26), the FAT[1]
-  ' write-back (27) and the closing test (28).
+  ' section (24 and 25), mount() and initCardOnly() while a stop() is under way (26), start() and
+  ' mount() while a stop() is posted and the worker has not closed its queue (27 to 29), the
+  ' FAT[1] write-back (30) and the closing test (31).
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, by test number
-  ' (test 27 is one assertion and has none):
+  ' (test 30 is one assertion and has none):
   '   1 (5), 2 (7), 3 (6), 4 (7), 5 (7), 6 (7), 7 (7), 8 (7), 9 (5), 10 (6), 11 (5),
   '   12 (13), 13 (6), 14 (7), 15 (4), 16 (12), 17 (5), 18 (5), 19 (4), 20 (11), 21 (5),
-  '   22 (4), 23 (12), 24 (9), 25 (10), 26 (7), 28 (2)
-  ' The checks of every test add up to 185. In a build with -D RT_USER_BUILD the tests that read
-  ' the worker queue block are NOT RUN, and the fixed checks are 185, less the 13 of the two
-  ' listed tests (7 and 10), less the 96 of the other tests it lists (4, 5, 8, 12 to 17, 19, 21,
-  ' 24 and 25: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5 + 9 + 10) = 76. Every other build lists
-  ' test 10 alone, and has 185 less its 6 = 179.
-  EXPECT_TESTS         = 28
+  '   22 (4), 23 (12), 24 (9), 25 (10), 26 (7), 27 (8), 28 (8), 29 (8), 31 (2)
+  ' The checks of every test add up to 209. In a build with -D RT_USER_BUILD the tests that read
+  ' the worker queue block are NOT RUN, and the fixed checks are 209, less the 13 of the two
+  ' listed tests (7 and 10), less the 120 of the other tests it lists (4, 5, 8, 12 to 17, 19, 21,
+  ' 24, 25 and 27 to 29: 7 + 7 + 7 + 13 + 6 + 7 + 4 + 12 + 5 + 4 + 5 + 9 + 10 + 8 + 8 + 8) = 76.
+  ' Every other build lists test 10 alone, and has 209 less its 6 = 203.
+  EXPECT_TESTS         = 31
 #ifdef RT_USER_BUILD
   EXPECT_FIXED_CHECKS  = 76
 #else
-  EXPECT_FIXED_CHECKS  = 179
+  EXPECT_FIXED_CHECKS  = 203
 #endif
 
 DAT { suite declaration }
@@ -259,10 +261,10 @@ DAT { suite declaration }
 '       queue-lock number was not issued to the suite again)
 ' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN
 ' for the build (noQueue() opens each and marks it NOT RUN before it stages anything):
-'   4, 5, 7, 8, 12 to 17, 19, 21, 24, 25  The tests that read the queue block
+'   4, 5, 7, 8, 12 to 17, 19, 21, 24, 25, 27 to 29  The tests that read the queue block
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 4 + utils.NEEDS_BUILD, 5 + utils.NEEDS_BUILD, 7 + utils.NEEDS_BUILD, 8 + utils.NEEDS_BUILD, 10 + utils.NEEDS_TIMING, 12 + utils.NEEDS_BUILD, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 21 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 4 + utils.NEEDS_BUILD, 5 + utils.NEEDS_BUILD, 7 + utils.NEEDS_BUILD, 8 + utils.NEEDS_BUILD, 10 + utils.NEEDS_TIMING, 12 + utils.NEEDS_BUILD, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 19 + utils.NEEDS_BUILD, 21 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 10 + utils.NEEDS_TIMING, 0
 #endif
@@ -480,6 +482,20 @@ PRI runTests() | status
 
     utils.startTestGroup(@"mount() and initCardOnly() while a stop() is under way")
     busyMountAndInit()
+    ifnot endTest()
+        return
+
+    utils.startTestGroup(@"start() while a stop() is posted and the worker has not closed its queue")
+    ifnot noQueue(@"start() while a posted stop() waits behind a long command returns E_DRIVER_BUSY at its bound and starts no worker")
+        startRefusedDuringPostedStop()
+    ifnot endTest()
+        return
+    ifnot noQueue(@"start() while a posted stop() is about to be served waits for the session to end, then starts a new worker")
+        startWaitsForPostedStop()
+    ifnot endTest()
+        return
+    ifnot noQueue(@"mount() while a posted stop() waits behind a long command returns E_DRIVER_BUSY at its bound and starts no worker")
+        mountRefusedDuringPostedStop()
     ifnot endTest()
         return
 
@@ -1609,6 +1625,153 @@ PRI busyMountAndInit() | bClosed, r1, ms1, r2, ms2, s1, count
     utils.evaluateSubBool(ms2 < sd.STOP_TAIL_MS + 50, @"initCardOnly() returned within STOP_TAIL_MS + 50 ms", true)
     utils.evaluateSubValue(s1, @"the stop()", sd.SUCCESS)
     utils.evaluateSubValue(count, @"free locks once the stop had finished: neither refused call took one", lock_boot)
+    utils.showSubTestResults()
+
+PRI startRefusedDuringPostedStop() | bWindow, sessBefore, sessDuring, rStart, msStart, rStop, count
+' The worker is held (SHORT_HOLD_MS), a stop() is queued behind the hold, and then a start() from
+' another cog is made while the stop() is posted and the worker has not closed its queue. That
+' start() must not report the stopping worker as started: it waits its bound (STOP_TAIL_MS), the
+' stop() being still behind the hold, and returns E_DRIVER_BUSY with no new session begun. Fails
+' if start() returns SUCCESS with the stopping worker's cog, returns
+' before its bound, or begins a session. The stop() then runs and ends the session, and no lock
+' is left allocated.
+'
+' @local bWindow - The stop() had not closed the queue when the start() was posted
+' @local sessBefore - The session number before the start()
+' @local sessDuring - The session number once the start() had returned
+' @local rStart - start()'s return
+' @local msStart - Milliseconds start() took
+' @local rStop - The stop()'s return
+' @local count - Free hardware locks once the stop had finished
+
+    startActors(3)
+    sd.testFlagsClear()
+    _, _, sessBefore, _ := sd.debugPairState()
+    post(0, ACT_HOLD, SHORT_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    bWindow := LONG[sd.testFlagAddr(sd.TF_CLOSE_SEEN)] == 0
+    post(2, ACT_START, 0, 0, 0)
+    waitDone(2, 6_000)
+    rStart := act_result[2]
+    msStart := (act_t1[2] - act_t0[2]) / (clkfreq / 1000)
+    _, _, sessDuring, _ := sd.debugPairState()
+    waitDone(1, WAIT_CALL_MS)
+    rStop := act_result[1]
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    count := freeLockCount()
+
+    utils.startTest(@"start() while a posted stop() waits behind a long command returns E_DRIVER_BUSY at its bound and starts no worker")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
+    utils.evaluateSubBool(bWindow, @"STAGING: the stop() was posted and had not closed the queue when start() was made", true)
+    utils.evaluateSubValue(rStart, @"start() during the posted stop()", sd.E_DRIVER_BUSY)
+    utils.evaluateSubBool(msStart >= sd.STOP_TAIL_MS, @"start() waited its bound, STOP_TAIL_MS", true)
+    utils.evaluateSubBool(msStart < sd.STOP_TAIL_MS + 50, @"start() returned within STOP_TAIL_MS + 50 ms", true)
+    utils.evaluateSubValue(sessDuring, @"the session number: start() began no session", sessBefore)
+    utils.evaluateSubValue(rStop, @"the stop()", sd.SUCCESS)
+    utils.evaluateSubValue(count, @"free locks once the stop had finished", lock_boot)
+    utils.showSubTestResults()
+
+PRI mountRefusedDuringPostedStop() | bWindow, sessBefore, sessDuring, rMount, msMount, rStop, count
+' The staging of startRefusedDuringPostedStop(), with a mount() from the third cog in place of
+' its start(). The mount() meets a stop() that is posted behind the hold and has not closed the
+' queue. It must not answer SUCCESS from the stopping worker, nor queue its mount behind the
+' stop: it goes through start(), waits its bound (STOP_TAIL_MS) and returns E_DRIVER_BUSY with
+' no new session begun. The stop() then runs and ends the session, and no lock is left
+' allocated.
+'
+' @local bWindow - The stop() had not closed the queue when the mount() was posted
+' @local sessBefore - The session number before the mount()
+' @local sessDuring - The session number once the mount() had returned
+' @local rMount - mount()'s return
+' @local msMount - Milliseconds mount() took
+' @local rStop - The stop()'s return
+' @local count - Free hardware locks once the stop had finished
+
+    startActors(3)
+    sd.testFlagsClear()
+    _, _, sessBefore, _ := sd.debugPairState()
+    post(0, ACT_HOLD, SHORT_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    bWindow := LONG[sd.testFlagAddr(sd.TF_CLOSE_SEEN)] == 0
+    post(2, ACT_MOUNT, 0, 0, 0)
+    waitDone(2, 6_000)
+    rMount := act_result[2]
+    msMount := (act_t1[2] - act_t0[2]) / (clkfreq / 1000)
+    _, _, sessDuring, _ := sd.debugPairState()
+    waitDone(1, WAIT_CALL_MS)
+    rStop := act_result[1]
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    count := freeLockCount()
+
+    utils.startTest(@"mount() while a posted stop() waits behind a long command returns E_DRIVER_BUSY at its bound and starts no worker")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
+    utils.evaluateSubBool(bWindow, @"STAGING: the stop() was posted and had not closed the queue when mount() was made", true)
+    utils.evaluateSubValue(rMount, @"mount() during the posted stop()", sd.E_DRIVER_BUSY)
+    utils.evaluateSubBool(msMount >= sd.STOP_TAIL_MS, @"mount() waited its bound, STOP_TAIL_MS", true)
+    utils.evaluateSubBool(msMount < sd.STOP_TAIL_MS + 50, @"mount() returned within STOP_TAIL_MS + 50 ms", true)
+    utils.evaluateSubValue(sessDuring, @"the session number: mount() began no session", sessBefore)
+    utils.evaluateSubValue(rStop, @"the stop()", sd.SUCCESS)
+    utils.evaluateSubValue(count, @"free locks once the stop had finished", lock_boot)
+    utils.showSubTestResults()
+
+PRI startWaitsForPostedStop() | bWindow, sessBefore, sessAfter, rStart, rStop, mountResult, countRunning
+' With no volume mounted, the worker is held briefly (WAITED_HOLD_MS), which leaves most of the
+' start()'s bound for the stop's own hand-back. A stop() is queued behind the hold, and a start()
+' from another cog is made while the stop() is posted and has not closed the queue. The stop()
+' ends the session inside the bound, so start() must wait
+' for it and then start a new worker: it returns a cog, the session number has advanced by one,
+' a mount() from this cog then succeeds (a start() that answered with the stopping worker's cog
+' would have its next request answered E_NOT_MOUNTED), and the new session holds its two locks.
+'
+' @local bWindow - The stop() had not closed the queue when the start() was posted
+' @local sessBefore - The session number before the start()
+' @local sessAfter - The session number once the start() had returned
+' @local rStart - start()'s return
+' @local rStop - The stop()'s return
+' @local mountResult - mount()'s return after the start()
+' @local countRunning - Free hardware locks while the new session runs
+
+    sd.unmount()
+    startActors(3)
+    sd.testFlagsClear()
+    _, _, sessBefore, _ := sd.debugPairState()
+    post(0, ACT_HOLD, WAITED_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_STOP, 0, 0, 0)
+    waitQueued(act_cog[1], WAIT_QUEUE_MS)
+    bWindow := LONG[sd.testFlagAddr(sd.TF_CLOSE_SEEN)] == 0
+    post(2, ACT_START, 0, 0, 0)
+    waitDone(2, 6_000)
+    rStart := act_result[2]
+    _, _, sessAfter, _ := sd.debugPairState()
+    waitDone(1, WAIT_CALL_MS)
+    rStop := act_result[1]
+    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    countRunning := freeLockCount()
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+
+    utils.startTest(@"start() while a posted stop() is about to be served waits for the session to end, then starts a new worker")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(stage_misses, @"STAGING: staging waits that ran out", 0)
+    utils.evaluateSubBool(bWindow, @"STAGING: the stop() was posted and had not closed the queue when start() was made", true)
+    utils.evaluateSubBool(rStart >= 0, @"start() returned a worker's cog, not an error", true)
+    utils.evaluateSubValue(sessAfter, @"the session number: start() began one new session", (sessBefore + 1) & $FF)
+    utils.evaluateSubValue(rStop, @"the stop()", sd.SUCCESS)
+    utils.evaluateSubValue(mountResult, @"mount() after the start()", sd.SUCCESS)
+    utils.evaluateSubValue(countRunning, @"free locks while the new session runs: it holds two", lock_boot - 2)
+    utils.evaluateSubValue(workerCog(), @"the published worker is the cog start() returned", rStart)
     utils.showSubTestResults()
 
 ' ═══════════════════════════════════════════════════════════════════════════

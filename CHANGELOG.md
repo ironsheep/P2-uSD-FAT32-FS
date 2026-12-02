@@ -178,12 +178,12 @@ behave alike, and high-speed mode can be left without stranding the card.
     reach one launch section that one cog enters at a time, guarded by Lamport's bakery
     algorithm in hub memory (a choosing flag and a ticket for each cog, 16 longs, no hardware
     lock). The first cog through starts the worker and every cog after it gets its cog. The steps
-    of `stop()` that end a session run in the same section. A `start()` waits for a `stop()`
-    only once the stopping worker has closed its queue (it returns `E_DRIVER_BUSY` when its bound
-    runs out). A `start()` that arrives before that finds the worker alive with its queue open
-    and returns `SUCCESS` with that worker's cog; the caller's next request is then answered
-    `E_NOT_MOUNTED` once the worker has stopped. Start and stop the driver from one place, or
-    call `start()` again after a `stop()` has completed.
+    of `stop()` that end a session run in the same section. A `start()` never reports a stopping
+    worker as started: made while a `stop()` is under way (posted, running its final unmount and
+    card hand-back, or closing its queue), it waits up to 100 ms, then starts a new worker if
+    the `stop()` has ended, or returns `E_DRIVER_BUSY` and starts nothing. A `stop()` with an
+    unmount and a hand-back to run usually outlasts the bound: call `start()` again once
+    `stop()` has returned.
   - **New error code `E_DRIVER_BUSY` (-66).** `start()` returns it, and so do `mount()` and
     `initCardOnly()` through it, when a stop still under way, or the recovery of a worker
     stopped some other way, did not finish within its bound. `stop()` never returns it. Retry:

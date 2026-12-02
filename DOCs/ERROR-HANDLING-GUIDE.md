@@ -507,11 +507,13 @@ anything is queued.
 
 ## Lifecycle calls that find the driver busy
 
-`start()` waits, for a bounded time, for a `stop()` whose worker has closed its queue or for the
-recovery of a worker stopped some other way. A `start()` that arrives before that close finds the
-worker alive and returns `SUCCESS` with its cog; the next request is answered `E_NOT_MOUNTED` once
-the worker stops, so start and stop from one place or call `start()` again after the `stop()`
-completes. When that wait runs out it returns `E_DRIVER_BUSY` (-66), having
+A `start()` made while a `stop()` is under way (posted and queued, running its final unmount and
+card hand-back, or closing its queue) waits up to 100 ms (`STOP_TAIL_MS`) for the session to end,
+and likewise for the recovery of a worker stopped some other way. It never reports a stopping
+worker as started. A `stop()` that ends inside the bound is followed by a normal start of a new
+worker. A `stop()` with a final unmount and a card hand-back to run, or queued behind another
+cog's long command, usually runs longer, so expect `E_DRIVER_BUSY` and start again once `stop()`
+has returned. When the wait runs out `start()` returns `E_DRIVER_BUSY` (-66), having
 started no worker: retry, the condition clears by itself. `mount()` and `initCardOnly()` return
 it too when they start the worker. `stop()` never returns it. Any cog may start the driver, and
 several may at once: `start()`, a first `mount()` and `initCardOnly()` go through one guarded

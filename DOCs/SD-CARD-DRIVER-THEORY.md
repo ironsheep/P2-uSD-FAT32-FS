@@ -297,13 +297,15 @@ a time enters it, guarded by Lamport's bakery algorithm in hub memory (`bakeryEn
 `bakeryLeave()`: a choosing flag and a ticket for each cog, 16 longs in all, and no hardware lock,
 because a lock belongs to a session and the guard must work before one exists). Any cog may
 therefore start the driver, and several may at once: the first cog through launches the worker,
-and each cog after it finds the worker running and gets its cog. A `start()` waits for a `stop()`
-only once the stopping worker has closed its queue (`fifo_closed`): it then waits for the session
-to end, up to `STOP_TAIL_MS`, then `E_DRIVER_BUSY`. A `start()` that arrives before the close finds
-the worker alive with its queue open and returns `SUCCESS` with that worker's cog; the caller's
-next request is answered `E_NOT_MOUNTED` once the worker has stopped. A program that may race a
-start against a stop starts and stops the driver from one place, or calls `start()` again after
-the `stop()` has completed. The wait to enter the section has no time bound
+and each cog after it finds the worker running and gets its cog. A `start()` never reports a
+stopping worker as started: while a `stop()` is under way (`stopPosted()`: a `CMD_STOP` in
+flight in some running cog's slot, or being served by the worker; or the queue is closed,
+`fifo_closed`), it waits for the session to end, up to `STOP_TAIL_MS` (100 ms), then starts a new
+worker if the stop has ended, or returns `E_DRIVER_BUSY` and starts nothing. A stop with a final
+unmount and a card hand-back to run (CMD59, the busy wait, CMD0), or queued behind a long
+command, usually outlasts the bound. A
+`mount()` or `initCardOnly()` meeting a posted `stop()` takes the same path, because
+`driverReady()` is FALSE from the post. The wait to enter the section has no time bound
 (a bound could let two cogs in when the holder's own bounded waits run past it). A cog that is
 stopped inside the section leaves its ticket behind, and a waiting cog passes over the ticket of
 a cog that is no longer running.
@@ -1933,6 +1935,7 @@ diagnosing the wrong thing.
 | `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |
+| `getWriteRejectCMD13() : status_check, r2_resp` | The card's CMD13 answer after the last write drew a write-error token |
 | `debugGetRootSec() : sector` | Root directory sector |
 | `debugGetDataSec() : sector` | First sector of the data region (cluster 2) |
 | `debugGetDirSec() : sector` | Calling cog's directory sector |

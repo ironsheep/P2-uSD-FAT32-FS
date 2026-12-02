@@ -174,12 +174,13 @@ call after it finds the worker running (`cog_id` names a cog that holds the aliv
 that cog back at once. All callers share the same worker, buffer, and state, and any number of
 cogs may start the driver at the same time.
 
-A start that arrives while a `stop()` is under way is not always held back. Once the stopping
-worker has closed its queue, `start()` waits for the session to end (up to `STOP_TAIL_MS`, then
-`E_DRIVER_BUSY`). Before that close the worker is alive with its queue open, so `start()` returns
-`SUCCESS` with that worker's cog and the caller's next request is answered `E_NOT_MOUNTED` once the
-worker stops. Start and stop the driver from one place, or call `start()` again after a `stop()`
-has completed.
+A start that arrives while a `stop()` is under way is held back. From the moment the `stop()` has
+posted its request (a `CMD_STOP` in flight in a running cog's slot, or being served), through its
+final unmount and hand-back, and after the worker has closed its queue, `start()` waits for the
+session to end, up to `STOP_TAIL_MS` (100 ms). If it ends inside the bound a new worker starts;
+otherwise `start()` returns `E_DRIVER_BUSY` and starts nothing, which is the usual outcome for a
+stop with an unmount and a hand-back to run. It never returns the stopping worker's cog as
+started.
 
 ### Decision
 **Use DAT block for all shared state.** `cog_id` is `-1` while no worker runs. The guarded launch section ensures exactly one worker cog regardless of how many objects are instantiated and how many cogs start the driver at once.

@@ -977,12 +977,12 @@ the first `mount()` and `initCardOnly()` were not serialized, and the rule was t
 from one cog. They now go through one launch section that one cog enters at a time, guarded by
 Lamport's bakery algorithm in hub memory (16 longs, no hardware lock): the first cog through
 starts the worker, and every cog after it finds the worker running and gets its cog. A `start()`
-waits for a `stop()` only once the stopping worker has closed its queue, up to its bound, then
-returns `E_DRIVER_BUSY`. A `start()` that arrives earlier finds the worker alive with its queue
-open and returns `SUCCESS` with that worker's cog; the caller's next request is then answered
-`E_NOT_MOUNTED` once the worker has stopped.
-*What to change:* you may delete code that kept the start to one cog, but start and stop the
-driver from one place, or call `start()` again after a `stop()` has completed.
+never reports a stopping worker as started: a `start()` made while a `stop()` is under way
+(posted, running its final unmount and card hand-back, or closing) waits up to 100 ms, then
+starts a new worker if the `stop()` has ended, or returns `E_DRIVER_BUSY` and starts nothing.
+A `stop()` with an unmount and a hand-back to run usually outlasts the bound.
+*What to change:* you may delete code that kept the start to one cog. After an `E_DRIVER_BUSY`
+from `start()`, call it again once `stop()` has returned.
 
 **A multi-block write sends a refused block again.** A block that a `CMD25` transfer sends and the
 card answers `$0B` (CRC error) used to end the write with `E_CRC_ERROR`. The driver now stops the
