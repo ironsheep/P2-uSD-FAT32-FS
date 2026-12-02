@@ -156,7 +156,25 @@ tries. The check puts every sector it used back before step 1, so apart from the
 Sectors 34-8191, and every data sector after the root cluster, keep their bytes. This is why the format is quick, and why
 a tool that reads sectors directly can still find old file contents.
 
-The FATs are written in 64-sector CMD25 batches from a 32 KB zero buffer, cleared at the start of each format. Progress
+A put-back that fails leaves its sector holding the test pattern, refuses the format, and says the card's state is
+unknown. The saved contents of the sectors not put back are still in the utility's RAM (the 32 KB zero buffer is also the
+check's save area). In a build with the driver's register tier (`SD_INCLUDE_REGISTERS`), when that format read the card's
+CID (and the CID is not a stuck line, bytes 0-14 all equal, which names no card), the utility keeps them, with the
+card's sector count and CID, and does not zero the buffer. The next format, after it
+has read the card's CID and size and before the capacity check or any write, compares them: for the same card it writes
+each kept sector back (last probe first), prints one line per sector, zeroes the buffer and goes on; a sector it still
+cannot write refuses that format as well, before anything else is written, and stays kept; for another card it drops the
+kept contents, says so, and goes on; and if that format cannot read the CID it refuses before writing anything, keeping
+them. Without the tier, or when the CID could not be read, the contents are zeroed and lost, and the failure line says
+so. The kept contents are RAM only, and `stop()` and `stopCog()` leave them. Only a program that formats again without
+being reloaded, such as the demo shell, can put them back; `SD_format_card` formats once and ends, so for it they are
+lost with the program. A reload, a restart or a power cycle drops them, and those sectors keep the test pattern; that
+is also the only way out when a sector cannot be put back on any try. The match is by CID and sector count alone, so
+two cards that report the same CID and size, as cloned cards can, are taken for one card; and anything written to
+those sectors between the refusal and the next format is overwritten by the put-back.
+
+The FATs are written in 64-sector CMD25 batches from a 32 KB zero buffer, cleared at the start of each format (a hold's
+saved sectors, above, are put back first). Progress
 is reported every 16 batches (512 KB).
 
 ## Sector contents
@@ -285,12 +303,19 @@ When the status is `E_CARD_WEDGED`, `E_NOT_MOUNTED` or `E_ASYNC_BUSY`, or the re
 call took, the driver's record may be an earlier call's, so those three lines are replaced by
 `no multi-block write record for this call: it may have been refused first, or the driver or card stopped`.
 A status of `E_CARD_WEDGED` or `E_NOT_MOUNTED` does not by itself prove a refusal: a write that ran can end that way
-when the card stopped answering or the driver stopped mid-call. `E_CARD_WEDGED` adds the
-instruction to power cycle the card (not to reseat it). A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
+when the card stopped answering or the driver stopped mid-call. `E_CARD_WEDGED` adds the driver's remedy: format
+again, because a card that has finished its write answers then, and if that format finds no card or a wedged one,
+power cycle the card (not reseat it). A new driver session forgets the wedge, so a card still busy at the next format
+can read as no card (`E_NO_CARD`) or as an answer the start cannot use (`E_BAD_RESPONSE`); the lines for those two
+statuses at a format's own card start say that a power cycle may be needed.
+
+A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
 failure the utility says what the card is left holding:
 
-- nothing written, if the format stopped before the first write (this includes a refused capacity check, which puts its
-  sectors back; if one could not be put back the utility says the card's state is unknown, format again);
+- nothing written, or nothing changed, if the format stopped before the first write of its volume, and every sector the
+  capacity check (or a put-back of kept sectors) wrote was put back;
+- an unknown state, if a capacity-check sector could not be put back: that sector holds the test pattern, and the
+  utility says whether it kept the sector's saved contents for the next format (see above);
 - no volume (sector 0 holds no partition table), format again;
 - an unknown state, if sector 0 itself could not be cleared, format again.
 

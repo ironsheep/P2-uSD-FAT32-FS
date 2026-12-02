@@ -1229,8 +1229,9 @@ VAR
     ' Sector buffers
     BYTE    buf[sd.SECTOR_SIZE]                         ' the sector being built and written, or the expected content of one being verified
     BYTE    verifyBuf[sd.SECTOR_SIZE]                   ' a sector as read back from the card
-    BYTE    zeroBuf[ZERO_BUF_BYTES]                     ' 32 KB zero buffer for CMD25 batches, cleared at the start of each format; the capacity check's save area for its sectors (up to PROBE_MAX), zeroed again after
+    BYTE    zeroBuf[ZERO_BUF_BYTES]                     ' 32 KB zero buffer for CMD25 batches, zeroed at the start of each format unless a hold is kept (holdMask); the capacity check's save area for its sectors (up to PROBE_MAX), zeroed again after unless a put-back failed and the card is known
 #ifdef SD_INCLUDE_REGISTERS
+    BYTE    holdCid[CID_BYTES]                          ' the CID of the card whose sectors zeroBuf holds (holdMask)
     BYTE    cidBuf[CID_BYTES]                           ' the card's raw CID, read once before the first write (sayCardId())
     BYTE    sdStatusBuf[SD_STATUS_BYTES]                ' the card's SD Status register, read once for its allocation unit (readBoundary())
 #endif
@@ -1273,6 +1274,11 @@ VAR
     LONG    bProbeDirty         ' TRUE when a sector the capacity check wrote could not be put back
     LONG    bProbeWritten       ' TRUE once the capacity check has attempted a write to a probe sector
     LONG    bProbeMismatch      ' TRUE when a capacity check sector read back another pattern than the one written to it (the card wraps)
+    LONG    holdMask            ' the probes (bit n = probe n) whose saved contents are kept in zeroBuf because they could not be put back; 0 = no hold. Set by proveCapacity(), kept across formats, cleared by putBackHeld()
+    LONG    holdSectors         ' the sector count of the card the hold belongs to
+#ifdef SD_INCLUDE_REGISTERS
+    LONG    bCidKnown           ' TRUE when this format read the card's CID successfully and it is not a stuck line (sayCardId())
+#endif
 
 DAT { singleton cog state for async format }
 
@@ -1391,6 +1397,19 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''      the filler), so that low sector's own contents are gone unless it is one of the sectors the
 ''      check saved. It leaves sector 0 and the card's partition table alone. getCapacityProbes()
 ''      says how many sectors the last check proved: all it used when it passed, 0 when it did not.
+''      A sector that cannot be put back is left holding its test pattern, the format is refused,
+''      and the failure lines say the card's state is unknown. The utility's RAM holds that
+''      sector's saved contents, and a build with the driver's register tier (SD_INCLUDE_REGISTERS)
+''      keeps them when it read the card's CID in that format (a stuck-line CID does not count):
+''      the next format of the same card (the CID and the sector count match) writes them back
+''      first, names each sector, and only then goes on; one that still cannot be written refuses
+''      that format too, before anything else is written. A format of another card drops the kept
+''      contents and says so, and a format that cannot read the CID refuses before writing
+''      anything and keeps them. In a build without the tier, or when the CID could not be read,
+''      the contents are lost and the failure lines say so.
+''      The kept contents live in the object's RAM: a program reload loses them, and stop() and
+''      stopCog() leave them in place, so a program that stops this object and formats again
+''      without reloading still has them.
 ''   1. Sector 0, zeroed. From here the card holds no partition table until step 7.
 ''   2. Sectors 1 to 33, zeroed: the space before the partition where a GPT header and its
 ''      entries live.
@@ -1407,6 +1426,7 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' that points at half-written structures. Format the card again. A stop, reset or power loss
 '' during the capacity check (step 0) leaves the old partition table in place, and possibly some
 '' of the check's sectors holding its test patterns: their saved contents, held in RAM, are lost.
+'' (A put-back that fails, with no stop or reset, is different: see step 0.)
 ''
 '' Every other sector is left as it was: sectors 34 up to the partition start, and every data sector after the
 '' root's cluster. This is why the format is quick, and why old file contents can still be found
@@ -1439,8 +1459,8 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' area are reserved and unused.
 ''
 '' On failure the lines printed carry the driver's status code and its name; E_CARD_WEDGED adds
-'' the instruction to power cycle the card, and each failed write adds the driver's write
-'' diagnostic.
+'' the driver's remedy (format again, and power cycle the card if that format finds no card or a
+'' wedged card), and each failed write adds the driver's write diagnostic.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
@@ -1762,7 +1782,8 @@ PUB stopCog() : status | bDone
 '' The card is left as a format stopped part way leaves it (see format(): before the MBR is
 '' written it holds no partition table; a stop during the capacity check, step 0, leaves the old
 '' partition table and possibly some of the check's sectors holding its test patterns, their
-'' saved contents lost). Format it again.
+'' saved contents lost). Format it again. This method does not clear a hold of saved sectors a
+'' failed put-back left (step 0 of format()): the next format of the card puts them back.
 ''
 '' @returns status - the driver's stop() status
 '' @local bDone - The done flag, read once
@@ -1930,7 +1951,11 @@ PRI doFormat() : bSuccess | ok
     bProbeDirty := false
     bProbeWritten := false
     bProbeMismatch := false
-    bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
+#ifdef SD_INCLUDE_REGISTERS
+    bCidKnown := false
+#endif
+    if holdMask == 0                                            ' a hold's saved sectors live in zeroBuf: putBackHeld() deals with them, and nothing before it touches zeroBuf
+        bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
     bytefill(@verifyBuf, 0, sd.SECTOR_SIZE)
 
     say(@"==============================================")
@@ -1946,6 +1971,9 @@ PRI doFormat() : bSuccess | ok
 
     if ok
         sayFmt2(@"  Card: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
+        ok := putBackHeld()
+
+    if ok
         say(@"* Calculating filesystem parameters...")
         ok := calculateParameters()
         sayAlignment()
@@ -2122,6 +2150,9 @@ PRI sayCardId() : status | pOut, idx
 ' transcript names the card it formatted. The CID is read into a zeroed buffer. A read that
 ' fails prints "  CID-READ: status=<n>", then a warning that the transcript does not name the
 ' card and the status's name; the format goes on, except in a bench build (cardRefusal()).
+' A read that succeeds with bytes 0-14 not all equal (equal bytes are a stuck line, which names no
+' card) sets bCidKnown, which is what lets proveCapacity() keep the sectors it
+' could not put back (the hold) and putBackHeld() recognise the card they belong to.
 ' Built only where the driver's register tier is (SD_INCLUDE_REGISTERS): SD_format_card asks for it.
 '
 ' @returns status - The driver's status for the read
@@ -2135,6 +2166,7 @@ PRI sayCardId() : status | pOut, idx
         say(@"WARNING: the card's CID could not be read: this transcript does not name the card")
         statusLine(status, false)
         return
+    bCidKnown := firstDifference(@cidBuf, @cidBuf + 1, CID_BYTES - 2) >= 0   ' bytes 0-14 all equal is a stuck line, not a CID: it names no card
     bytemove(@fmtLine, @"  REG-CID:", 10)
     pOut := @fmtLine + 10
     repeat idx from 0 to CID_BYTES - 1
@@ -2374,10 +2406,22 @@ PRI reportRefusal()
             sayFmt1(@"  at %u sectors per cluster: a larger cluster size is needed", sectorsPerCluster)
 
 PRI reportFailure()
-' Print what a failed format left on the card.
+' Print what a failed format left on the card. A sector the capacity check could not put back
+' holds its test pattern: when the utility kept that sector's saved contents (holdMask) the line
+' says so, and that a program still running (one that formats again without being reloaded, as
+' the demo shell can) puts them back at its next format of the card, while a program that ends
+' after one format (SD_format_card) cannot, and a reload, restart or power cycle loses them;
+' when it could not keep them it says the contents are lost.
 
     if bProbeDirty
-        say(@"The card's state is unknown: a sector the capacity check wrote could not be put back. Format the card again.")
+        if holdMask <> 0
+            say(@"The card's state is unknown: capacity check sectors could not be put back.")
+            say(@"Their saved contents are kept in this program's memory: a program that formats again")
+            say(@"without being reloaded puts them back. A program that ends after one format cannot;")
+            say(@"a reload, a restart or a power cycle drops them, and those sectors keep the test pattern.")
+        else
+            say(@"The card's state is unknown: capacity check sectors could not be put back,")
+            say(@"and their saved contents are lost. Format the card again.")
     elseif not bWriteBegun
         if bProbeMismatch
             say(@"The capacity check's sectors were put back; a sector the card's wrap overwrote may be lost.")
@@ -2391,7 +2435,7 @@ PRI reportFailure()
     else
         say(@"The card's state is unknown: sector 0 could not be cleared. Format the card again.")
 
-PRI proveCapacity() : bProven | probe, lba, status, nWritten, bOk, bRestored, diff
+PRI proveCapacity() : bProven | probe, lba, status, nWritten, bOk, notBack, diff
 ' Prove that the card holds the sectors it reports, before anything is laid down on it. A card
 ' whose real capacity is smaller than its reported one can wrap, so that a high sector reads and
 ' writes a low one: a format would then write its FATs over its own data area and report
@@ -2405,13 +2449,20 @@ PRI proveCapacity() : bProven | probe, lba, status, nWritten, bOk, bRestored, di
 ' wrapped (bProbeMismatch): a write that landed on another sector overwrote it, and only the
 ' sectors the check saved are put back.
 '
+' A sector that could not be put back holds its test pattern, and zeroBuf holds its only copy.
+' In a build with the register tier (SD_INCLUDE_REGISTERS), when this format read the card's CID,
+' zeroBuf is then NOT zeroed: those sectors' probes become the hold (holdMask), recorded with
+' the card's sector count and CID, and the next format puts them back (putBackHeld()) before it
+' uses zeroBuf for anything else. Otherwise zeroBuf is zeroed and the contents are lost, which
+' reportFailure() says. A hold lives in the object's RAM, so a program reload loses it.
+'
 ' @returns bProven - TRUE if every probe sector read back its own pattern and every sector was put back
 ' @local probe - The probe under the cursor
 ' @local lba - Its sector
 ' @local status - The driver's status for a call
 ' @local nWritten - Probes whose write was attempted, and so are to be put back
 ' @local bOk - TRUE while no step has failed
-' @local bRestored - TRUE while every sector put back was written
+' @local notBack - The probes (bit n = probe n) whose put-back failed
 ' @local diff - The first byte that differs
 
     bProven := false
@@ -2456,23 +2507,91 @@ PRI proveCapacity() : bProven | probe, lba, status, nWritten, bOk, bRestored, di
                 bOk := false
                 quit
 
-    bRestored := true
+    notBack := 0
     repeat probe from nWritten - 1 to 0
         lba := probeSector(probe)
         status := sd.writeSectorRaw(lba, @zeroBuf + probe * sd.SECTOR_SIZE)
         if status <> sd.SUCCESS
-            bRestored := false
+            notBack |= 1 << probe
             sayFmt2(@"ERROR: Putting back sector %u failed (status %d)", lba, status)
             statusLine(status, false)
-    bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
-    if not bRestored
+    if notBack <> 0
         bProbeDirty := true
         bOk := false
+#ifdef SD_INCLUDE_REGISTERS
+        if bCidKnown
+            holdSectors := cardSectors
+            bytemove(@holdCid, @cidBuf, CID_BYTES)
+            holdMask := notBack                                 ' last, so a mask never pairs with an older card's identity; zeroBuf keeps these sectors' saved contents
+#endif
+    if holdMask == 0
+        bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
 
     if bOk
         probesProven := nProbes
         sayFmt1(@"  %u sectors written, read back and put back", nProbes)
     bProven := bOk
+
+PRI putBackHeld() : bSettled | probe, lba, status
+' Deal with the hold a failed capacity check may have left (holdMask), after openCard() has read
+' the card's CID and size and before anything uses zeroBuf as zeros or as the capacity check's
+' save area. The hold's sectors are the probes holdMask names, their contents are in zeroBuf.
+'   - No hold: nothing happens.
+'   - The hold belongs to this card (the same CID and the same sector count): each held sector
+'     is written back, last probe first, and named as it goes; its bit leaves holdMask when its
+'     write succeeds. When every one is back, zeroBuf is zeroed and the format goes on. A sector
+'     that cannot be written keeps its bit: the format is refused with bProbeDirty set, before
+'     anything else is written, and a later format tries again.
+'   - The hold belongs to another card: it is dropped, zeroBuf is zeroed, one line says so, and
+'     the format goes on.
+'   - This format could not read the card's CID, so the hold cannot be matched to the card: the
+'     format is refused before anything is written, the hold kept, and the lines say that a
+'     format that reads the CID puts the sectors back and that restarting the program drops them.
+' A hold is matched by CID and sector count alone: two cards that report the same CID and size
+' (as cloned cards can) are taken for one card.
+' Only a build with the register tier (SD_INCLUDE_REGISTERS) holds anything; in any other build
+' this returns TRUE at once.
+'
+' @returns bSettled - TRUE if no hold remains and the format may go on
+' @local probe - The probe under the cursor
+' @local lba - Its sector
+' @local status - The driver's status for a write
+
+    bSettled := true
+#ifdef SD_INCLUDE_REGISTERS
+    if holdMask == 0
+        return
+    if not bCidKnown
+        say(@"ERROR: The card's CID could not be read, so the sectors held from a failed capacity check")
+        say(@"  cannot be matched to this card. They are kept; nothing was written. A format that reads")
+        say(@"  the CID puts them back; restarting the program drops them.")
+        bSettled := false                                       ' nothing was written: reportFailure() says so
+        return
+    if holdSectors <> cardSectors or firstDifference(@cidBuf, @holdCid, CID_BYTES) >= 0
+        say(@"  Sectors held from a failed capacity check belonged to another card and were dropped:")
+        say(@"  that card's sectors keep the test pattern, and their saved contents are lost")
+        holdMask := 0
+        bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
+        return
+    nProbes := countProbes()
+    say(@"* Putting back the sectors held from a failed capacity check...")
+    repeat probe from nProbes - 1 to 0
+        if holdMask & (1 << probe)
+            lba := probeSector(probe)
+            status := sd.writeSectorRaw(lba, @zeroBuf + probe * sd.SECTOR_SIZE)
+            if status == sd.SUCCESS
+                bProbeWritten := true                           ' a failure after this says the sectors were put back, not that nothing was written
+                holdMask &= !(1 << probe)
+                sayFmt1(@"  Put back sector %u, held from a failed capacity check", lba)
+            else
+                sayFmt2(@"ERROR: Putting back held sector %u failed (status %d)", lba, status)
+                statusLine(status, false)
+    if holdMask <> 0
+        bProbeDirty := true
+        bSettled := false
+    else
+        bytefill(@zeroBuf, 0, ZERO_BUF_BYTES)
+#endif
 
 PRI countProbes() : count | bit
 ' How many sectors the capacity check uses on this card: the low one, the sectors above each
@@ -2890,11 +3009,18 @@ PRI statusLine(status, bInit)
     sayFmt2(@"  status %d: %s", status, statusName(status))
     case status
         sd.E_CARD_WEDGED:
-            say(@"  The card is wedged: an earlier fault left its state unknown. POWER CYCLE the card")
-            say(@"  (remove its power; reseating alone does not help), then format again.")
+            say(@"  The card is wedged: a write ended with the card still busy past its timeout.")
+            say(@"  Format again: a card that has finished its write answers then. If the next format")
+            say(@"  finds no card or a wedged card, POWER CYCLE the card (remove its power; reseating")
+            say(@"  alone does not help), then format again.")
         sd.E_NO_CARD:
             if bInit
-                say(@"  No card answered: seat a card in the socket and check the pin numbers.")
+                say(@"  No card answered: seat a card in the socket and check the pin numbers. A card left")
+                say(@"  busy by a failed write can stay silent until it is power cycled.")
+        sd.E_BAD_RESPONSE:
+            if bInit
+                say(@"  The card gave its start an answer the driver could not use. A card left busy")
+                say(@"  by a failed write can answer this way until it is power cycled.")
         sd.E_NOT_MOUNTED:
             if bInit
                 say(@"  A filesystem is mounted: unmount it and stop() the driver before formatting.")

@@ -77,7 +77,7 @@ and reaches neither the utility nor the driver: the format then prints no `REG-C
 error says so.
 
 **Writes, in this order (and no other sector):**
-0. The capacity check, before any step below: sector 3, the sector 3 above each power of two from 8,192 that lies below the card's last sector, and the card's last sector are each saved, written with a test pattern, read back and compared, and then put back as they were. A mismatch refuses the format. It catches a card that wraps at a power-of-two size, so that a high sector reads and writes a low one; it proves only the sectors it uses. Sector 0 is not used.
+0. The capacity check, before any step below: sector 3, the sector 3 above each power of two from 8,192 that lies below the card's last sector, and the card's last sector are each saved, written with a test pattern, read back and compared, and then put back as they were. A mismatch refuses the format. It catches a card that wraps at a power-of-two size, so that a high sector reads and writes a low one; it proves only the sectors it uses. Sector 0 is not used. A sector that cannot be put back keeps the test pattern, the format is refused and says the card's state is unknown; a program that formats again without being reloaded (the demo shell) puts it back from the saved copy at its next format of the same card, while a program that ends after one format, a reload, a restart or a power cycle loses that copy.
 1. Sector 0, zeroed - from here the card has no partition table until the last step
 2. Sectors 1-33 zeroed (where a GPT header and entries live)
 3. The card's last 33 sectors zeroed (where a GPT's backup lives)
@@ -94,8 +94,8 @@ comparing all 512 bytes; before each read it fills its compare buffer with the c
 expected bytes, so a read that reports success without delivering the sector fails. It reads: the MBR, the VBR and its backup, FSInfo and
 its backup, the two third boot sectors, the first and last sector of each FAT, and the root
 directory's first sector. A failed read or a difference makes the format fail and names the
-sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds the instruction to
-power cycle the card. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
+sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds the remedy: format
+again, and power cycle the card if that format finds no card or a wedged one. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
 `stop()` to succeed.**
 
 **Allocation-unit alignment:** the partition start and the data area both start on one boundary

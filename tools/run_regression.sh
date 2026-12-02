@@ -1957,9 +1957,10 @@ SUITES+=(
 
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
 # --include-format. Format: 600 s. 76 s was measured on the 64 GB card for the suite's three
-# whole-card formats (about 25 s each); the suite now makes eight, with the capacity check's probes
-# in each, plus a stalled format (about 4 s of stall) and two small-volume formats, so about 200 s
-# before the wider poison pass, which is not measured. 600 s is three times that.
+# whole-card formats (about 25 s each); the suite now makes nine, with the capacity check's probes
+# in each, plus a stalled format (about 4 s of stall), two small-volume formats and the capacity
+# check's refused formats (each stops before the FATs), so about 230 s before the wider poison pass,
+# which is not measured. 600 s is about two and a half times that.
 # fsck: 1000 s. The suite's worst case is about 841 s, with every full audit or fsck pass at its
 # 20 s limit, the output-drop test's audit at its 60 s limit and the card initialisation before each
 # of the two read-fault runs (720 + 60 + 2 + 14 + 32 + 3 + 10; the arithmetic is in
