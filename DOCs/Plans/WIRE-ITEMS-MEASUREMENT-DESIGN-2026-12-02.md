@@ -34,10 +34,11 @@ bench. The bench's scope is still Stephen's call (morning-list item 3); this fil
 - **R3 — power cycles are Stephen's only, never requested on their own, attached to a swap wherever possible.**
 - **R4 — no logic analyzer, and nothing probed on the module** (Stephen, 2026-12-02). Nothing on the Edge module can
   be probed: not the socket, not P58–P63, not the reset line.
-- **R5 — no △ (flash-switch) flip before release, PENDING Stephen's clarification.** His ruling may have meant only a
-  flip with the board powered. The arbiter is asking him whether a flip at a power-off swap, with no extra cycle, is
-  also out. Until he answers, **every △ step is out of the plan**; §3.4 describes the power-off-swap comparison as a
-  ready optional step (O△) that runs only if he allows it.
+- **R5 — no △ (flash-switch) flip before release, at a power-off swap too (Stephen, 2026-12-02).** O△ (§3.4) is
+  out, and H2c stays unanswered this release. His reasons: *"Very seldom do our users ever flip those switches. They
+  generally set them once and leave them alone"*; the driver *"has to handle whatever state they're in when we start
+  up"*; and every behaviour we have recorded came at one switch setting, never changed during testing, so the switch
+  was never a variable in our data. The driver's off-grid handling does not depend on H2c's answer (§3.4).
 - **R6 — every seating's first write follows an identify in that seating** (the PSN check), and the first program
   after power-up is read-only, so a cold reading is cold.
 - **Charter §2.1:** the host never breaks the SD spec, and a forgery without its media state is disabled
