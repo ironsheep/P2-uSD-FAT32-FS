@@ -865,6 +865,15 @@ behave alike, and high-speed mode can be left without stranding the card.
   of an SDXC card. `getLastInitProbe()` reports the microseconds waited, and a `CMD12` reply
   that comes off the byte grid is recorded in `getInitCmdReplies()` (`INIT_CMD12_OFF_GRID`).
 
+- **A card that gives the init's `CMD12` no reply no longer adds a second to the mount.** The
+  init sends `CMD12` ahead of `CMD0` to stop a card left streaming a read, and does not act on
+  its reply, but it waited up to 1 s for one. Cards that gave none mounted in about 1.2 s
+  instead of about 0.2 s. That wait now ends 17 bytes after the frame: one data byte a
+  streaming card can still send, then twice NCR, the 8 bytes the SD specification's SPI
+  timing table allows between a command and its reply (a table the Simplified Specification
+  leaves out). `getInitCmd12Us()` [`SD_INCLUDE_HEALTH`] reports how long
+  the init's `CMD12` took.
+
 - **High-Speed read timing is chosen per card at entry.** Cards launch their read data at one
   of two times after the clock edge. `attemptHighSpeed()` now computes three candidate read
   delays from the system clock, verifies each with the delay one system clock either side of

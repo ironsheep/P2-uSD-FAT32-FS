@@ -727,7 +727,13 @@ State."*
 
 **It is safe to run unconditionally.** On an idle card CMD12 has nothing to stop
 and returns an error bit the driver ignores; there is no state to get wrong. The
-cost is one command plus a short settle delay, once per start.
+cost is one command plus a short settle delay, once per start. Because the init does
+not act on the reply, it waits for it only 17 bytes after the frame (`INIT_CMD12_R1_POLLS`:
+one data byte a card still streaming can send before it stops, then twice NCR, the 8
+bytes the full specification's SPI timing table lets a card take to reply; the Simplified
+Specification leaves that table out), not the 1 s every other command sent through `cmd()`
+waits. A card that gives no reply costs those bytes rather than a second of the mount. How long the CMD12 took is in `getInitCmd12Us()`
+(`SD_INCLUDE_HEALTH`).
 
 **A card still programming is waited for, with the card selected.** A card that was
 writing when the reset came holds MISO low (`$00`) while it is selected and busy.

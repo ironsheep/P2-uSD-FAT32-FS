@@ -794,7 +794,10 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
 CON ' the busy wait before a command, and what the driver notes in a card's replies
   {Spin2_Doc_CON}
   PRESELECT_BUSY_MS    = 500                                                  ' The longest the byte before a command waits for a busy card to release MISO (judgePreselect(), spec 7.2.4)
-  CMD12_R1_POLLS       = 16                                                   ' The R1 wait of a refused multi-block write's CMD12 stop, in bytes after the frame: twice NCR's 8
+  NCR_MAX_BYTES        = 8                                                    ' NCR: the most bytes a card lets pass between a command's frame and its R1 in SPI mode (the Physical Layer's SPI timing table, which the Simplified Specification leaves out)
+  CMD12_R1_POLLS       = 2 * NCR_MAX_BYTES                                    ' The R1 wait of a refused multi-block write's CMD12 stop, in bytes after the frame: twice NCR
+  INIT_CMD12_R1_POLLS  = 1 + 2 * NCR_MAX_BYTES                                ' The R1 wait of init's CMD12 ahead of its first CMD0, in bytes after the frame: one data byte a card still streaming a read can send before it stops (the byte the driver's own read stop discards), then twice NCR
+  INIT_UNHEARD_FIRED   = 2                                                    ' setTestInitCmd12Unheard()'s mark that the armed wait ran and read the idle line (armed reads TRUE)
 
   ' WHAT THE DRIVER LAST NOTED IN A CARD'S REPLIES (getLastReplyFault()'s cause). Three replies
   ' an ordinary card has been seen to give are recorded: a byte off the byte grid where an R1
@@ -1522,7 +1525,7 @@ DAT  ' ---- Singleton Control ----
         card_wedged                             BYTE    FALSE                    ' TRUE from a write that ended with the card busy past its timeout until CMD0 is answered idle or a sector transfer completes (and a new session starts clear)
         card_no_answer                          BYTE    FALSE                    ' TRUE when the card gave no usable answer during the running command: an R1, start token or data response timed out, or the line was held low ($00) where a start token, data error token or data response was awaited (none of them can be $00). The worker clears it as each command starts (and the idle flush as each handle starts) and reads it as the command ends; a streamer expiry, a CRC refusal or a real error token never sets it
         write_busy_expired                      BYTE    FALSE                  ' TRUE when a busy wait ran out; every write clears it on entry and reads it on exit, so a wait that is not a write's (the erase, stop()) is never taken for one
-        send_unjudged                           BYTE    FALSE                    ' TRUE while a command goes out without the wait for a busy level before it: init's CMD12 ahead of its first CMD0
+        send_unjudged                           BYTE    FALSE                    ' TRUE while a command goes out without the wait for a busy level before it, and with its R1 wait cut to INIT_CMD12_R1_POLLS bytes: init's CMD12 ahead of its first CMD0, and nothing else
 #ifdef SD_INCLUDE_HEALTH
         ' The last reply the driver noted as unusual, for getLastReplyFault(). Written only where
         ' it is noted, between bytes, with no streamer burst open. initCard() clears it.
@@ -2073,6 +2076,7 @@ DAT  ' ---- Singleton Control ----
         ' always has bit 7 clear, so $FF can never be mistaken for a reply. -1 in a whole field
         ' means the last init never reached that command.
         diag_init_cmd12_r1                      LONG    -1                       ' R1 byte CMD12 drew, ahead of CMD0; INIT_CMD12_OFF_GRID set, with the last byte passed over in [23..16] and their count in [30..24], when its reply started off the byte grid
+        diag_init_cmd12_us                      LONG    -1                       ' Microseconds that CMD12 took, from the call that sends it to the end of its R1 wait and the record of its reply (getInitCmd12Us()); -1 when the last init never reached it
         diag_init_cmd0_tries                    LONG    0                        ' CMD0 attempts the last initCard() made
         diag_init_cmd0_r1s                      LONG    -1                       ' CMD0 R1 bytes: attempt 1 in bits [7..0] through attempt 4 in bits [31..24]
         diag_init_cmd0_last                     LONG    -1                       ' R1 byte of the LAST CMD0 attempt made
@@ -2289,6 +2293,7 @@ DAT  ' ---- Singleton Control ----
         test_force_hs_mismatch                  LONG    0                        ' Verify reads still to be corrupted (0 = disarmed)
         test_init_line_ms                       LONG    0                        ' The next init's busy check reads test_init_line_value for this many ms (0 = disarmed; one-shot)
         test_init_line_value                    LONG    0                        ' The byte that check reads in place of the card's while armed
+        test_init_cmd12_unheard                 LONG    0                        ' The next init's CMD12 R1 wait reads $FF in place of each byte the card sends (0 = disarmed; one-shot)
         ' The receive-expiry hook: the width of the transfer that is to expire (8 or 32; 0 =
         ' disarmed) and how many transfers of that width pass first. Both are set aside by
         ' quietTestHooks().
@@ -7220,7 +7225,9 @@ PUB getInitCmdReplies() : cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 '' not idle", and any other value names the error bits the card raised. Without the byte,
 '' a CMD0 failure can be counted but not read.
 ''
-'' A byte of $FF means the command drew NO R1 at all (a real R1 always has bit 7 clear).
+'' A byte of $FF means the command drew NO R1 at all (a real R1 always has bit 7 clear). For
+'' the CMD12 it means no R1 within its wait, which is INIT_CMD12_R1_POLLS bytes after the frame
+'' (see getInitCmd12Us()): a card that answered later than that reads $FF too.
 ''
 '' THE CMD12's REPLY CAN START OFF THE BYTE GRID. Some cards answer the CMD12 the init sends
 '' ahead of CMD0 a few bits off the byte grid, so the first byte read has bit 7 set and is passed
@@ -7242,6 +7249,22 @@ PUB getInitCmdReplies() : cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
   cmd0Tries := diag_init_cmd0_tries
   cmd0R1s := diag_init_cmd0_r1s
   cmd0Last := diag_init_cmd0_last
+
+PUB getInitCmd12Us() : us
+'' DIAG: how long the CMD12 the last initCard() sent ahead of CMD0 took, in microseconds: the
+'' whole command, from the call that sends it (its CRC is computed there, then a byte is clocked
+'' with CS high, then the byte before the frame with CS low, then the frame) to the end of its
+'' R1 wait and the recording of its reply. The init does not act on that R1, so the wait ends
+'' INIT_CMD12_R1_POLLS bytes after the frame: one data byte a card still streaming a read can
+'' send before it stops, then twice NCR (NCR_MAX_BYTES). The 1 s that every command sent through
+'' cmd() waits for its R1 still stands behind it, and at the init clock those bytes end long
+'' before it. When no R1 comes
+'' (getInitCmdReplies()' cmd12R1 reads $FF), 25 bytes are clocked in all, 0.5 ms on the wire at
+'' the 400 kHz init clock, plus the time the driver spends between bytes; when one comes, fewer.
+''
+'' @returns us - Microseconds the init's CMD12 took; -1 if init never reached it
+
+  us := diag_init_cmd12_us
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -9351,6 +9374,7 @@ PUB clearTestErrors()
   test_force_r1_lead_cmd := -1
   test_force_hs_mismatch := 0
   test_init_line_ms := 0
+  test_init_cmd12_unheard := 0
   test_force_rx_width := 0
   test_force_rx_skip := 0
   test_force_cmd23_stray := -1
@@ -9479,6 +9503,21 @@ PUB setTestInitLine(value, ms)
 
   test_init_line_value := value & $FF
   test_init_line_ms := ms #> 0
+
+PUB setTestInitCmd12Unheard(enable)
+'' TEST HOOK: the next init's CMD12, the one it sends ahead of its first CMD0, draws no R1 as the
+'' driver sees it: its R1 wait reads $FF in place of each byte the card sends, so it runs to its
+'' bound (INIT_CMD12_R1_POLLS bytes), as it does for a card that answers nothing. The frame and
+'' every byte of the wait are clocked on the wire as ever, with the card selected; only what the
+'' init reads changes, and the init does not act on that R1 either way. getInitCmdReplies()
+'' then reads $FF for cmd12R1, and getInitCmd12Us() how long that CMD12 took. The firing adds
+'' one to getTestErrorCount(), and only when the wait ran under it: a CMD12 another hook forged
+'' or kept from the wire adds nothing. One-shot: the next init disarms it whether or not it fired,
+'' and clearTestErrors() disarms it too.
+''
+'' @param enable - TRUE to arm, FALSE to disarm
+
+  test_init_cmd12_unheard := (enable <> 0)
 
 PUB setTestForceRxExpiry(width, passFirst)
 '' TEST HOOK: one byte or one 32-bit transfer expires: the transfer is clocked on the wire as
@@ -20619,7 +20658,7 @@ PRI initReplyByte(response) : replyByte
   replyByte := (cmd_r1_ms >= 0) ? (response & $FF) : $FF
 #endif
 
-PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, busy_us, cmd16_msg_ptr, card_holds_miso, span, bBusyChecked
+PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, busy_us, cmd16_msg_ptr, card_holds_miso, span, bBusyChecked, cmd12_ct
 ' Initialize SD card - performs complete card initialization sequence per SD spec.
 ' Steps: power-on delay, SPI setup, card presence detection, CMD0, CMD8, ACMD41 loop, CMD58.
 '
@@ -20631,6 +20670,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 ' @local got_response - TRUE if any CMD0 attempt got a non-timeout response
 ' @local busy_us - Microseconds the busy check after a first CMD0 reply of $00 waited (0 when it did not run or did not wait)
 ' @local bBusyChecked - The first CMD0's reply has been judged for the busy check
+' @local cmd12_ct - SD_INCLUDE_HEALTH only: GETCT() as the CMD12 ahead of CMD0 starts
 
   card_sector_count := 0                                                        ' the last card's size must not outlive it; identifyCard() sets this card's
 #ifdef SD_INCLUDE_DEBUG
@@ -20656,6 +20696,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' -1 / 0 per init, so a failure before CMD12 or CMD0 reads as "never reached" rather than
   ' as the previous init's replies.
   diag_init_cmd12_r1 := -1
+  diag_init_cmd12_us := -1
   diag_init_cmd0_tries := 0
   diag_init_cmd0_r1s := -1
   diag_init_cmd0_last := -1
@@ -20853,6 +20894,15 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' before a command. A card streaming a read shows data there, which can look like a busy for
   ' up to PRESELECT_BUSY_MS, and this CMD12 is the one sent to stop it, so it is sent without
   ' that wait (send_unjudged). CMD0 is never looked at so: it is the reset.
+  '
+  ' *** ITS R1 WAIT IS BOUNDED BY BYTES, NOT BY cmd()'s 1 s. *** The R1 decides nothing here, so
+  ' send_unjudged also cuts cmd()'s wait to INIT_CMD12_R1_POLLS bytes after the frame: one data
+  ' byte a card still streaming a read can send before it stops, then twice NCR (NCR_MAX_BYTES).
+  ' A card that answers within NCR is heard; one that answers nothing costs those bytes, not a
+  ' second of the mount.
+#ifdef SD_INCLUDE_HEALTH
+  cmd12_ct := GETCT()
+#endif
   send_unjudged := TRUE
   resp := cmd(CMD12, 0)                                                         '  the R1 is ignored for control flow -- see above
   send_unjudged := FALSE
@@ -20867,6 +20917,13 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_init_cmd12_r1 := initReplyByte(resp)
   if reply_fault_count > 0
     diag_init_cmd12_r1 |= INIT_CMD12_OFF_GRID | (reply_fault_value << 16) | ((reply_fault_count <# $7F) << 24)
+  ' And timed, the reply's record included (getInitCmd12Us()).
+  diag_init_cmd12_us := (GETCT() - cmd12_ct) / (clkfreq / 1_000_000)
+#endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_init_cmd12_unheard == INIT_UNHEARD_FIRED
+    test_error_count++                                                          '  counted only when the wait read the idle line (setTestInitCmd12Unheard())
+  test_init_cmd12_unheard := 0                                                  '  one-shot: an armed hook whose wait never ran is disarmed too
 #endif
   pinh(cs)                                                                      '  deselect
   sp_transfer_8($FF)                                                            '  NCS recovery clocks (SD spec)
@@ -21253,7 +21310,7 @@ PRI cmd(op, parm) : response
 
   response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))
 
-PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bForged, tail_expired
+PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bForged, tail_expired, polls_left
 
 ' Send a SPI command using smart pins - sends command byte, argument, and the CRC
 ' byte it is GIVEN. Handles R1, R3, and R7 response formats based on command type.
@@ -21282,7 +21339,8 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '   - THE R1 IS THE FIRST BYTE AFTER THE FRAME WITH BIT 7 CLEAR (spec 7.3.2.1). Bytes with
 '     bit 7 set are passed over, as a card that sends one before its R1 needs, and each one
 '     that is not $FF is recorded for getLastReplyFault() [SD_INCLUDE_HEALTH] (RF_OFF_GRID).
-'     The wait is 1 s.
+'     The wait is 1 s, except for a command sent while send_unjudged is set: its wait is
+'     INIT_CMD12_R1_POLLS bytes, because the R1 it might draw decides nothing.
 '   CMD0 does not wait on the byte before its frame, and neither does a command sent while
 '   send_unjudged is set: CMD0 is the reset, sent exactly when the card's state may be
 '   anything.
@@ -21294,6 +21352,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '                     Returns 0 (false) on R1 timeout; check cmd_r1_ms < 0
 '                     to disambiguate from a clean R1=$00 result.
 ' @local span - The R1 wait (1 s) in clocks
+' @local polls_left - Bytes the R1 wait may still read: INIT_CMD12_R1_POLLS for a command sent while send_unjudged is set, otherwise more than 1 s can clock
 ' @local timed_out - TRUE if response polling timed out
 ' @local r1_start_ct - GETCT() at start of R1 polling loop (the deadline's start, and cmd_r1_ms's)
 ' @local bForged - TRUE when a test hook supplied the outcome and no frame was sent
@@ -21419,8 +21478,15 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
     ' under one counter wrap at 320 MHz.
     r1_start_ct := GETCT()                                                        '  the wait's start
     span := clkfreq / 1000 * 1000                                                 '  1s timeout, in clocks
+    polls_left := send_unjudged ? INIT_CMD12_R1_POLLS : POSX                      '  init's CMD12: its R1 decides nothing, so it waits NCR, not 1 s
     repeat
       response := sp_transfer_8($FF)                                                '  read 1st byte of reply
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if send_unjudged
+        if test_init_cmd12_unheard
+          response := $FF                                                           '  the card's byte, read as the idle line (setTestInitCmd12Unheard())
+          test_init_cmd12_unheard := INIT_UNHEARD_FIRED                             '  the wait ran under the hook: initCard() counts the firing
+#endif
 #ifdef SD_INCLUDE_DEBUG
       diag_cmd_r1_polls++
 #endif
@@ -21442,7 +21508,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
         quit
       if response <> $FF AND response <> RX_EXPIRED
         noteOutOfStep(RF_OFF_GRID, op, response)                                    '  skipped, and recorded
-      if (GETCT() - r1_start_ct) +>= span                                           '  check timeout
+      if --polls_left == 0 OR (GETCT() - r1_start_ct) +>= span                      '  check timeout: the byte bound, or 1 s
         pinh(cs)                                                                  '  CS HIGH = deselected (standard active-LOW)
         response := false
         timed_out := true
