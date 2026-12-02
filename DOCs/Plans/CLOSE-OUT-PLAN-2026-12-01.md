@@ -74,6 +74,9 @@ configuration rows are owed. About 15 acceptances plus the two conflicts. Nothin
   as well. It's an extra hour, but it's unattended."* The SanDisk Industrial 16 GB `$93E9C0A1` (catalog 11) is chosen
   because it takes the CMD23 read path that neither golden card exercises. It first needs a card-table row and one
   proving full regression; the Gigastone HE 8 GB is the fallback if that run leaves anything unexplained.
+  **This is the standing choice, to be reassessed once the burn-down is complete** (Stephen: *"after we complete all
+  of the burn-down activities and we have a better awareness of the cards, then we'll probably reassess before we go
+  forward"*). The burn-down's Lexar items, taken to cause on today's driver, feed that reassessment.
 - **The runs:**
   1. the stack audit, once at code freeze: the default sweep (stack check on, each suite's own features on) with
      `--stack-report` and `--hs-always`, on violet;
