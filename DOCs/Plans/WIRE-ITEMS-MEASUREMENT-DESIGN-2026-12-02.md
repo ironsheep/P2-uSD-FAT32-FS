@@ -1,7 +1,23 @@
-# The five wire items: measurement design (2026-12-02, revision 2)
+# The five wire items: measurement design (2026-12-02, revision 3.1)
 
-**Status: DESIGN. No code is written, and nothing here is sealed or flipped.** Revision 2 answers two audits of
-revision 1. Appendix A lists every audit item and where it is answered.
+**Status: DESIGN. No code is written, and nothing here is sealed or flipped.** Revision 3.1 answers two audits of
+revision 3 (Appendix C). Revision 3 applied Stephen's rulings of 2026-12-02 (the block below; Appendix B maps each to
+where it is applied). Revision 2 answered two audits of revision 1 (Appendix A).
+
+> **⛔ Stephen's rulings of 2026-12-02 supersede parts of revision 2, and revision 3 owes them:**
+> - **No logic analyzer.** *"On the edge socket, we have (read my lips) zero, no physical means to probe that
+>   socket."* §1.3, the analyzer rows of §3 and §6, and S2/S3's attach and detach are void. The instrument is the
+>   internal nearest-neighbour bus monitor (`-D NEIGHBOUR_56`) only.
+> - **No △ flip before release.** Ladder step L4 is void. *"We're not doing that study prior to release"* is read as
+>   covering the whole △ comparison (H2c: S6's closing flip and the card-7 △ ON half at the next power-up).
+> - **Card 8 is measured by capturing the wire, not by an added experiment.** *"Instrument reading to capture the
+>   wire and understand what's really happening … not some experiment."* §2.4's forcing tail is void. The
+>   unchanged `SD_RT_crc_validation_tests` run, the one that killed the card at crossing 177, runs with the monitor
+>   recording.
+> - Each of item 2's and item 5's paths to cause is re-stated in revision 3 without the analyzer.
+
+**Decided since revision 3 (the arbiter, 2026-12-02):** withdrawing revision 2's ST attempts and replay is right; and
+C7's recorder-only additions to the suite still count as the unchanged run.
 
 **What this answers.** Morning-list item 2, decided by Stephen on 2026-12-02: all five unexplained wire items are
 measured to cause in this release (`MORNING-LIST-2026-12-02.md` item 2). They are the core of the earliest pointed
@@ -11,18 +27,27 @@ bench. The bench's scope is still Stephen's call (morning-list item 3); this fil
 - **R1 — no finding of the burn-down stays open** (Stephen, 2026-12-02).
   - Every item has a path to CAUSE.
   - "Not reproduced" is never the planned end. Each item names the follow-on that still reaches cause, and states
-    the outcome expected up front.
+    the outcome expected up front. Where the rulings leave no instrument that can reach cause, the item says so and
+    names the ruling its closure needs (items 1 and 5, §2.6 and §6.4).
 - **R2 — card swaps and card removal happen only with board power OFF** (`.claude/rig-state:114-116`). No step
   removes a card with the board powered.
 - **R3 — power cycles are Stephen's only, never requested on their own, attached to a swap wherever possible.**
+- **R4 — no logic analyzer, and nothing probed on the module** (Stephen, 2026-12-02). Nothing on the Edge module can
+  be probed: not the socket, not P58–P63, not the reset line.
+- **R5 — no △ (flash-switch) flip before release, PENDING Stephen's clarification.** His ruling may have meant only a
+  flip with the board powered. The arbiter is asking him whether a flip at a power-off swap, with no extra cycle, is
+  also out. Until he answers, **every △ step is out of the plan**; §3.4 describes the power-off-swap comparison as a
+  ready optional step (O△) that runs only if he allows it.
+- **R6 — every seating's first write follows an identify in that seating** (the PSN check), and the first program
+  after power-up is read-only, so a cold reading is cold.
 - **Charter §2.1:** the host never breaks the SD spec, and a forgery without its media state is disabled
-  (`RELEASE-STATUS.md:62-64`). A forced bad-CRC write is in spec (`:65-68`).
-- **Bus capture is always the internal form, `-D NEIGHBOUR_56`** (`:69`).
-- **Test code is certified before it runs** (`:76-79`): every piece of code in §9 gets its audit pair first.
+  (`RELEASE-STATUS.md:64-66`). A forced bad-CRC write is in spec (`:67-70`).
+- **Bus capture is always the internal form, `-D NEIGHBOUR_56`** (`:71`), and every run line here carries it.
+- **Test code is certified before it runs** (`:78-79`): every piece of code in §9 gets its audit pair first.
 
 **Numbers.** Wall-clock figures are **estimates** unless a log is named. Numbers derived from constants show their
-arithmetic. Hub figures are **unmeasured at HEAD**: the vehicle's `.map` (2026-11-21, 98,364 bytes) and `.bin`
-(2026-12-01, 107,885 bytes) both predate `4fe3d04a` (committed 2026-12-01 23:10 −0700, `git log -1 4fe3d04a`).
+arithmetic. **Driver line numbers are HEAD lines** (`ab71421b`); the working tree carries uncommitted driver fixes
+that move them. Hub figures are in §11 and are measured only where a file is named.
 
 **"Cold" means the first program after power-up, not a pristine card.** Before it runs:
 - the boot ROM has pulsed P59 and run its flash probe on P58–P61, the card's own pins (P2KB
@@ -30,21 +55,24 @@ arithmetic. Hub figures are **unmeasured at HEAD**: the vehicle's `.map` (2026-1
 - the flash program has run (`* Hi! from FLASH *`, `SD_RT_multiblock_tests_261201-155252.log:13-15`);
 - pnut-term-ts has reset the board for the download.
 
+None of this is observable here (§1.3): it all happens before our program, and so before the monitor, runs.
+
 ---
 
 ## 0. Summary
 
 | # | Item | Expected outcome, stated before the run | Program | Card(s) |
 |---|---|---|---|---|
-| 1 | `MAX-ENDURANCE-ZERO-READ-AFTER-REFUSED-WRITES` | **Reproduces.** The same shape recurred on this card at crossings 147, 158, 159 and 177 (`PUNCH-LIST.md:911`). Expected cause: the card returns an erased block (its SCR says data = 0 after erase), and the media state decides lost against transient | arm **ST**, its read-back build, and the forced-limb tail **if ruled allowed** (§2) | 8 |
-| 2 | `INIT-CMD12-…` "unexplained" note and the late-R1 risk | The cold `$00` is the SD-mode line. The cold first-CMD0 bytes `$7F/$3F/$1F` are the card's output switching on mid-byte. The off-grid reply after our format is a state the format leaves. **No card answers after byte 17** | arms **FI** and **FI_LATE** (C6), plus the analyzer's boot-traffic record (§3) | every seating; card 7 for the format and △ comparison |
-| 3 | `CLOUDISK-1680-UNDEFINED-DATA-RESPONSE-AND-AUDIT-READS` | `$03` is the card's answer on the asdfg wedge (write #2 of a pair), and the reads after it fail in the card | arm **RO** with its probe phase; one-shot **OS** (§4) | 24 |
-| 4 | `CARD-22-READS-FAIL-AFTER-A-GOOD-FORMAT-THEN-SILENT`, plus the open `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` | The host's receive misframes: the leading lead is sampling margin at hp 7 (crossing 85 saw sector 0 one bit early). The silence is a card fault after CMD6 | **RO** with bounded tries, **OS**, then the existing `AUDIT_HS` arm and **FI** on the silent card (§5) | 22; 25 (the crossing-85 reproducer) |
-| 5 | `BOARD-STOPPED-ANSWERING-DOWNLOADS-AFTER-CARD-25-MULTIBLOCK` | **Does not recur in the visit** (one occurrence among every download on this module). Cause is then reached by the logic analyzer left armed on the module's edge pins | host side, plus **Stephen's logic analyzer** on P58–P63 and reset (§6) | 25 |
+| 1 | `MAX-ENDURANCE-ZERO-READ-AFTER-REFUSED-WRITES` | **Expected to reproduce:** this exact suite run produced it on this card at crossing 177. The punch entry also calls crossings 147, 158 and 159 "the same shape" (`PUNCH-LIST.md:980`); which card and suite each was is not re-read here. Expected cause: the card returns an erased block (its SCR says data = 0 after erase). The wire decides ours (H1, H4, H7) against the card's; the read-back after a power cycle decides lost against transient | the **unchanged `SD_RT_crc_validation_tests`**, recording (C7), one window per run: the zero read, then the read in which the card went silent, then the refused writes; and the **read-back arm** (§2) | 8 |
+| 2 | `INIT-CMD12-…` "unexplained" note and the late-R1 risk | The cold `$00` is the SD-mode line. The cold first-CMD0 bytes `$7F/$3F/$1F` are the card's output switching on mid-byte. The off-grid reply after our format is a state the format leaves. **No card answers after byte 17.** Whether boot-time traffic adds to the format's state (H2c) **cannot be measured this release** unless Stephen allows O△ (§3.4) | arms **FI** and **FI_LATE** (C6) (§3) | every seating; card 7 for the format comparison |
+| 3 | `CLOUDISK-1680-UNDEFINED-DATA-RESPONSE-AND-AUDIT-READS` | `$03` is the card's answer on the asdfg wedge (write #2 of a pair), and the reads after it fail in the card | arm **RO** before and after the format; the format itself recorded (arm **FP**, the formatter's real capacity check); one-shot **OS** (§4) | 24 |
+| 4 | `CARD-22-READS-FAIL-AFTER-A-GOOD-FORMAT-THEN-SILENT`, plus the open `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` | The host's receive misframes the block by whole bits (crossing 85 saw sector 0 one bit early). The silence is a card fault after CMD6 | **RO** with bounded tries, **OS**, then the existing `AUDIT_HS` arm and **FI** on the silent card (§5) | 22; 25 |
+| 5 | `BOARD-STOPPED-ANSWERING-DOWNLOADS-AFTER-CARD-25-MULTIBLOCK` | **Does not recur in the visit** (one occurrence among every download on this module). If it does not recur, **no instrument we have reaches cause**, and its closure needs Stephen's ruling (§6.4). If it recurs, host-side steps separate some hypotheses and not others (§6.3) | host side only: the `pnut-term-ts -n` record, the ladder L0, L2, L3 and L5, current readings (§6) | 25 |
 
-**Visit (§8):** six seatings (violet, 25, 24, 22, 8, 7), five swaps, and **no power cycle that is not a swap**. Two
-steps ride on the next power-up, with no extra cycle: item 2's △ ON half on card 7, and item 1's read-back after a
-power cycle on card 8. An estimated **3 h to 3 h 30 min**.
+**Visit (§8):** seven seatings (violet, 25, 24, 22, 8, 7, 8 again), six swaps, and **no power cycle that is not a
+swap**. Card 8's read-back after a power cycle is in the visit, at its second seating. One step rides on the next
+power-up, with no extra cycle and no swap: card 8's third run. An estimated **3 h 25 min to 3 h 55 min**. O△, if
+allowed, adds two swaps and about 16 min across the closing power-off and the next power-up.
 
 ---
 
@@ -54,53 +82,61 @@ power cycle on card 8. An estimated **3 h to 3 h 30 min**.
 
 - **Sampling and span.**
   - One sample per 2 sysclks (`isp_bus_monitor.spin2:487`).
-  - A ring of 3,840 × 64 = 245,760 samples at `$40000..$7BFFF` (`:513-515`).
-  - That is **1.536 ms of active bus at 320 MHz**, 1.638 ms at 300 MHz and **2.458 ms at 200 MHz** (arithmetic).
+  - A ring of 3,840 × 64 = 245,760 bytes, one sample each, at `$40000..$7BFFF` (`:513-515`): **1.536 ms of ring at
+    320 MHz, 2.458 ms at 200 MHz** (arithmetic).
   - Resolution: 6.25 ns at 320 MHz, about 7 samples per bit at hp 7.
 - **Segments.** It records only while the bus is active. A segment opens on a CS or SCK edge and closes after
-  `REC_QUIET_CLKS` of quiet: 500 µs at 320 MHz, 800 µs at 200 MHz (`:498`).
+  `REC_QUIET_CLKS` of quiet (`:498`). `MON_CLKFREQ` is 320 MHz in every build here (`:352-354`; neither the vehicle nor
+  the suite overrides it), so `REC_QUIET_CLKS` = 160,000 sysclks: **500 µs at 320 MHz, 800 µs at 200 MHz**.
+- **What a window can actually hold.** A closed segment leaves `REC_QUIET_CLKS / 2` = 80,000 bytes of idle ahead of the
+  write position, so the ring holds 245,760 − 80,000 = **165,760 bytes of the most recent activity**, however many
+  segments it spans (`:171-174`, `:490-492`). Each closed segment also costs up to `REC_MARGIN` (128 bytes) rounded up to
+  64 (`:499`, `:145-149`). Every window below is planned on **165,760 bytes: 1.036 ms at 320 MHz, 1.658 ms at
+  200 MHz** (arithmetic: 165,760 × 2 / sysclk).
 - **The freeze is the trigger, and it sits after the event.** The ring then holds the newest span of activity.
-  - The watcher (`watchOnce`, `SD_bus_transaction_audit.spin2:1281-1334`) offers these windows: `WM_TIME`,
-    `WM_FLUSH`, `WM_NTH` and `WM_LONG`.
-  - This design adds **`WM_STAMP`** (§9 C0): a freeze a set time after a stamp the calling cog posts. That lets a
-    freeze sit a fixed time into a call that follows a long one, without a print or a guard command in between.
+  - The vehicle's watcher (`watchOnce`, `SD_bus_transaction_audit.spin2:1281-1334`) offers `WM_TIME` (counted from a
+    start stamp the program posts in `wGo`), `WM_FLUSH`, `WM_NTH` and `WM_LONG`; or the program cog freezes as the
+    call returns (FULL).
+  - A freeze "a set time after a stamp" is `WM_TIME` with `wGo` set at the stamp, so revision 3's `WM_STAMP` is not a
+    new mode and is dropped. The one new mode is FP's `WM_DIAG_SECTOR` (§4.4, C0).
 - **Cogs.** The recorder runs on cog 7 (`:307`). The vehicle's map: observer cog 0, program cog 1, worker cog 2,
   watcher cog 3 (`SD_bus_transaction_audit.spin2:132-134`). The debug receive pin is P54 (`:136-137`).
-- **Hub.** The program must end below `REC_NOTE` = `$37F80` (`isp_bus_monitor.spin2:519-522`). The vehicle checks
-  its own extent against `GUARD_BASE = $3_0000` at run time (`SD_bus_transaction_audit.spin2:160`, `:585-590`).
-- **What cannot carry it.**
-  - The shipped audit cannot: its cog-0 stack starts at `$5_4668`, inside the ring
-    (`SD_FAT32_audit_261201-162738.log:20`).
-  - Whether `SD_RT_crc_validation_tests` can is unmeasured (§2.6, C7).
+- **Hub.** The program must end below `REC_NOTE` = `$37F80` = 229,248 (`isp_bus_monitor.spin2:519-522`). The vehicle
+  checks its own extent against `GUARD_BASE = $3_0000` at run time (`SD_bus_transaction_audit.spin2:160`, `:585-590`).
+- **What cannot carry it.** The shipped audit cannot: its cog-0 stack starts at `$5_4668`, inside the ring
+  (`SD_FAT32_audit_261201-162738.log:20`). The suite can, by arithmetic (§11).
 
 ### 1.2 The one-shot (`diagnostic-tests/SD_bus_capture.spin2`)
 
 - **Sampling and span.** One sample per sysclk (`isp_bus_monitor.spin2:322`) into `CAP_BUF_BYTES = 229_376`
-  (`SD_bus_capture.spin2:2170`). That is 717 µs at 320 MHz, at **3.125 ns resolution**, 14 samples per bit at hp 7.
+  (`SD_bus_capture.spin2:2170`). That is 717 µs at 320 MHz, at **3.125 ns resolution**, 14 samples per bit at hp 7. It
+  is a one-shot window, so it has no quiet tail.
 - **Events.** At most `EVENT_MAX = 20_480` (`isp_bus_monitor.spin2:332`). One 512-byte read is about 12,600 events
   (about 525 bytes: 8,400 SCK transitions plus up to 4,200 MISO transitions; arithmetic), so **one read per
   capture**.
 - **Trigger.** The trigger is `trigger()` from the caller, just before the read under study.
-- **Its role.** It is the **margin instrument** for H-D (§4–5), and it is planned in the same visit, not held
-  until a result points there.
+- **Its role.** It is the **framing instrument** for H-D (§4–5): it shows a failing read's block on the card's own bit
+  grid beside the bytes the driver kept. It is also C7's fallback form if the suite cannot carry the recorder (§9).
 
-### 1.3 Stephen's logic analyzer (attended; new in revision 2)
+### 1.3 What no instrument here sees
 
-- **What can be probed.** The Edge module's socket cannot be probed (memory: bench probe constraints). But **P58–P63,
-  the reset line and 5 V are on the module's edge pins** (the coordinator's word for this revision; the pin header
-  itself was not checked here).
-- **Its role.** It is the only instrument that sees the bus **before our program runs**: the boot ROM's flash probe,
-  the flash program, and the reset line.
-- **Settings it needs.**
-  - Channels: P58, P59, P60, P61, P62 (P2 TX), P63 (P2 RX), and the reset line.
-  - Sampling at ≥ 60 MS/s. The ROM's flash clock is sysclk/2 at RCFAST, 10–15 MHz (P2KB `p2kbArchSpiFlashBoot`).
-  - A trigger on reset release, and ≥ 5 s of record after it.
-- **Attach and detach only at a swap's power-off** (R2/R3). An attached probe loads the 22.86 MHz bus, so no margin
-  reading (H-D) is taken with it attached.
+- **Nothing on the module can be probed** (R4). The monitor is the only bus instrument, and it records only inside a
+  program of ours that has booted, from its launch to its freeze.
+- **So these are not observable at all, this release:**
+  - the boot ROM's P59 pulse, its flash probe on P58–P61 and its status read;
+  - the flash program's traffic;
+  - the reset line, and the serial lines P62/P63;
+  - any traffic of a download that does not boot (item 5).
+- **What the host side does see:** the download log and its timestamps; `pnut-term-ts -n`, which lists whether the
+  PropPlug enumerates and does **not** prove the board has power or that its reset and serial paths work
+  (`archive/SOCKET-SHMOO-RUN-NOTES-20261107.md:29166`); and Stephen's current readings.
+- **Where this costs a path to cause:** item 2's H2c (§3.4) and item 5 (§6). Each says what stays unanswered.
 
 ### 1.4 The decode chain
 
-- `tools/rec_extract.py` splits the transcript.
+- `tools/rec_extract.py` splits the transcript at each `REC CAPTURE` line and reads the `REC META` and `REC RING`
+  blocks after it (the vehicle's `dumpCapture()`, `SD_bus_transaction_audit.spin2:1210-1233`, and its header
+  `:95-106`).
 - `tools/bus_audit.py` decodes it. Its tier 1 checks whole bytes (`tools/test_bus_audit.py:1-31`).
 - `tools/capture_inventory.py` grades every capture against `DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md`, and lists a
   row that is not there as unmatched, ungraded (`capture_inventory.py:1-75`).
@@ -109,15 +145,18 @@ power cycle on card 8. An estimated **3 h to 3 h 30 min**.
 
 ### 1.5 The vehicle must be re-certified before it is trusted
 
-- **The warning.** The nearest-neighbour form carries a re-certification warning
-  (`PUNCH-LIST.md:2617-2619`, Stephen 2026-09-12). The one-shot vehicle's header still says `NEIGHBOUR_56` "not yet
-  certified".
+- **The warning.** The nearest-neighbour form must be re-certified before use (`PUNCH-LIST.md:2700-2702`, Stephen
+  2026-09-12). The one-shot vehicle's header still says `NEIGHBOUR_56` "not yet certified".
 - **The module is new.** Every recorder run so far was before it (`SD_bus_transaction_audit_2611{17,18}-*.log`).
-- **So the visit's first step** is the changed vehicle's **default arm** on violet. It is a known-answer run: its
-  `REC ANSWER` lines carry known CRC-16s (`:101`). It is graded by `capture_inventory.py` against the last certified
-  grading, and its last run took 3 min 47 s (`SD_bus_transaction_audit_261118-113405.log`, 11:30:18 to 11:34:05).
+- **So S1's first write** is the changed vehicle's **default arm** on violet, after FI and identify (R6). It is a
+  known-answer run: its `REC ANSWER` lines carry known CRC-16s (`:101`). It is graded by `capture_inventory.py` against
+  the last certified grading, and its last run took 3 min 47 s (`SD_bus_transaction_audit_261118-113405.log`, 11:30:18
+  to 11:34:05).
 - **This re-run also proves the new arms did not change the default arm's behaviour.**
 - **The one-shot gets its own self-test** before its first use (`SD_bus_capture.spin2:2580-2584`).
+- **The suite's recording build (C7) has no known-answer run of its own.** Its captures are trusted on the vehicle's
+  re-certification (the same monitor object and flags), and each capture's integrity check (§2.3) counts the frames
+  it must hold.
 
 ---
 
@@ -125,24 +164,33 @@ power cycle on card 8. An estimated **3 h to 3 h 30 min**.
 
 ### 2.1 What is known
 
-- **The sequence.** crc_validation #34 (`SD_RT_crc_validation_tests.spin2:2393-2482`) runs these steps back to back
+- **The sequence.** crc_validation #34 (`SD_RT_crc_validation_tests.spin2:2427-2482`) runs these steps back to back
   on one sector:
-  1. `setTestForceWriteError(3)`, then a write (−5) (`:2435-2436`);
-  2. a write of P1 (0) (`:2441`);
+  1. `setTestForceWriteError(3)`, then a write of the refused block R, pattern position `POS_STRAND_REFUSED` = 7,168
+     (−5) (`:2434-2436`, `:281`);
+  2. a write of P1, pattern position `POS_STRAND_BLOCK` = 7,680 (0) (`:2440-2441`, `:282`);
   3. the **first read** (status 0, its data never checked) (`:2446`);
   4. a `noteValues5` print (`:2448`);
-  5. the **second read**, whose data are the zeros (`:2452-2456`).
+  5. the **second read**, whose data are the zeros (`:2452-2456`);
+  6. the forced limb: `setTestInvalidateCaches()`, `setTestForceTokenTimeout()`, the forced read, then the read after
+     it (`:2458-2481`).
 - **The log.**
   - The test started at 13.304 and the print came at 13.309 (`SD_RT_crc_validation_tests_261201-164854.log:290-291`).
-  - The mismatch was reported at 13.310 (`:292`).
+  - The mismatch was reported at 13.310 (`:292`): got `$00`, expected `$AE`, nonce `$6393_91D8`, start position 7,680.
   - The whole sequence up to the second read took **about 6 ms**.
-  - The forced limb followed and ran to 13.621 (`:296`): forced read −1, read after −1.
+  - The forced limb followed and ran to 13.621 (`:296`): forced read −1 (`E_TIMEOUT`, as the hook intends), CMD12
+    stops 1, stop R1 0, read after −1 (`E_TIMEOUT`, `micro_sd_fat32_fs.spin2:519`).
   - The poison was left in the buffer (`$51`, the complement of `$AE`, `:300`).
-  - The card was silent from #35 on (`archive/SOCKET-SHMOO-RUN-NOTES-20261201-6.md:282-294`).
-- **The sector** was LBA **62,333,920**, the volume's last cluster (log `:102`).
+  - The card was silent from #35 on (`archive/SOCKET-SHMOO-RUN-NOTES-20261201-6.md:282-294`). A power cycle with the
+    card in brought it back (`:295-297`).
+- **Crossing 177's card-8 order before the suite** (run notes `:241-258`): identify, our format, identify, audit,
+  standard benchmark, the 8W block (`tools/logs/c177_8W.log`), then the 8T block, whose first suite was
+  crc_validation.
+- **The sector** was LBA **62,333,920**, the volume's last cluster, the suite's scratch region (log `:102`).
 - **What the hook puts on the wire.** It XORs the data CRC-16 with `$FFFF` on each attempt
   (`micro_sd_fat32_fs.spin2:23327-23335`). After a refusal the driver waits out the busy (`:24326`) and re-sends only
-  after a successful wait (`:23376-23434`).
+  after a successful wait (`:23376-23434`). The forced limb's hook makes the driver read `$FF` in place of each token
+  byte (`:21876-21877`); the card's own traffic is real: a CMD17, its block, idle clocks, then a CMD12.
 
 ### 2.2 Hypotheses
 
@@ -155,158 +203,150 @@ power cycle on card 8. An estimated **3 h to 3 h 30 min**.
 | H5 | The read path served erased data for a while (zeros, then P1) | card |
 | H6 | A refused block was stored | card |
 | H7 | A wrong address on a frame | ours |
+| H8 | The card went silent at or after the forced limb's CMD12 | card, unless the wire shows our frame wrong |
 
-### 2.3 The program: vehicle arm ST
+### 2.3 The program: the unchanged suite, recording (C7)
 
-`-D NEIGHBOUR_56 -D AUDIT_STRAND`, 320 MHz, exporting `SD_INCLUDE_TEST_HOOKS`.
+`./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -D NEIGHBOUR_56 -D WIRE_34 -D <window> -t <s>`,
+320 MHz, the suite's own clock (`:153-169`). The `-t` covers the dump (§9 C7).
 
-- **The sector.** The constant `ST_SECTOR = 62_333_920`, #34's sector, chosen for fidelity. The program checks
-  that it is below `cardSizeSectors()` and prints the card's CID, so the PSN check sees it. All attempts use the same
-  sector, as #34 did.
-- **Preconditions** (each prints NOT RUN with its reason if it fails):
-  1. `commandCRCChecking()` reads TRUE (`micro_sd_fat32_fs.spin2:5566`). With checking off, the card stores a
-     bad-CRC block and nothing is refused.
-  2. **The refused write returns −5.** If it returns 0, the card stored a bad-CRC block. That is recorded as a
-     finding (H6-class, card), and the sequence stops.
-- **Each attempt k (one call, back to back, no guard CMD13 inside):**
-  - **Before arming:** read the sector and record its content O_k, its CRC-16 and its first 16 bytes.
-    - **Attempt 1 writes no P0.** Its O_1 is the sector's original content: crossing 177's run left it, and it is
-      printed.
-    - Attempts 2–3 take O_k as whatever the attempt before them left.
-  - **The call:**
-    1. `setTestForceWriteError(3)`, then write R_k (−5 expected);
-    2. write P1_k (0 expected);
-    3. read into buffer A (poisoned);
-    4. print one line of #34's length (the `noteValues5` gap, about 1 ms at 2 Mbaud);
-    5. read into buffer B (poisoned).
-  - The program stamps `getct()` before and after every call.
-  - **Classes.** A and B are each classified as O_k, R_k, P1_k, all `$00`, all `$FF`, poison (no data) or other.
-    The patterns are seeded by position from constants, as the vehicle's `kaRef` is (`:639`), so the read-back
-    build can regenerate them.
-- **Windows** (one freeze per attempt):
-  - **Attempt 1, FULL:** freeze when the second read returns. The ring holds read B (CMD17, R1, token, data, CRC,
-    and the post-read CMD13). The print gap is quiet, closes the segment and is not stored. Before it, the ring
-    holds read A and the tail of P1's busy.
-  - **Attempt 2, CALIBRATED:** `WM_TIME` with dt = attempt 1's stamped start of the P1 write + 400 µs. The ring then
-    holds the end of refused attempt 3, its busy release, and P1's CMD24 frame, data, data response and start of
-    busy (P1's data phase is about 190 µs at 22.86 MHz; arithmetic). If attempt 1's stamps show P1's busy under
-    about 1.1 ms, dt is instead P1's stamped end + 100 µs, which holds P1 whole.
-  - **Attempt 3, FULL again:** a second sample of the reproduction.
-  - **Stop condition:** attempts stop early only if the card stops answering.
-- **In-program read-backs after the attempts:**
-  - (a) one more read;
-  - (b) `stop()` and `initCardOnly()`, then a read.
-- **Read-back (c), after a power cycle.** The build `-D AUDIT_STRAND_READBACK` reads `ST_SECTOR` only, writes
-  nothing, and classifies against every attempt's patterns. It is the first program of card 8's next seating; the
-  swap's power-off is the cycle (§8). **It reads `ST_SECTOR`, the one sector every attempt wrote.**
-- **Media state.** ST writes only `ST_SECTOR`, in the volume's last cluster: cluster 1,946,657, free on our fresh
-  format (log `:102`). No reformat is needed for the filesystem's sake. Card 8 gets our format at the start of its
-  seating anyway (§8), which is also crossing 177's predecessor.
+- **What the recording build adds, under `WIRE_34` only** (C7 gives the code-level detail):
+  - the recorder on cog 7, armed and triggered once at the start of `runSuiteBody()`;
+  - for W0 and W2, a watcher on cog 3, registered with the framework's helper-cog accounting;
+  - one stamp post inside #34, a hub write that puts nothing on the bus;
+  - for W2, one software line after the read after returns (below), hub reads only;
+  - after the closing test: the freeze if none came, the recorder's reclaim, the watcher's stop, and the ring's dump.
 
-### 2.4 The forced-limb tail — runs ONLY if Stephen rules it allowed
+  The tests, their calls, their order and their bus traffic are crossing 177's. The default build is unchanged, and
+  the seal's rebuild confirms it byte-identical.
+- **One window per run.** One freeze fills the ring, and a dump between #34's steps would add prints that change its
+  timing. Each run carries one window, dumped at the run's end. The windows, in priority order, each planned on
+  1.036 ms of ring (§1.1):
 
-**Why it is in the design.** At crossing 177 the card died within about 300 ms of the zero read, during #34's forced
-limb (log `:291-296`). Leaving the limb out would leave the death unexplained, which R1 forbids. So it is the
-**tail of ST, in the same program run, last on card 8**, because it may end the card.
+| Window | `-D` | Stamp posted | Freeze | What the ring then holds |
+|---|---|---|---|---|
+| **W1, the zero read** | `W34_ZERO` | — | by the suite cog itself, as the second read returns (after `:2452`), with `mon.freeze()` | read B whole: CMD17, R1, token, data, CRC and the post-read CMD13, about 0.25 ms (an **estimate**). The `noteValues5` gap (about 1 ms at 2 Mbaud) is quiet, closes the segment and is not stored. Before it: read A whole (about 0.25 ms), then about 0.54 ms of what precedes read A, the tail of P1's busy |
+| **W2, where the card went silent** | `W34_SILENT` | just before the read after the forced read (`:2472`) | `WM_TIME`, 500 µs after the stamp | the read after's CMD17, its R1 and about 0.45 ms of its token wait. Before it, about 0.54 ms of the forced read's end: its last token-wait polls, the CMD12, its R1 and busy release |
+| **W0, the refused writes** | `W34_REFUSED` | just before P1's write (`:2441`, after the fill at `:2440`) | `WM_TIME`, 400 µs after the stamp | P1's CMD24 frame, data, data response and start of busy (P1's data phase is about 190 µs at 22.86 MHz; arithmetic). Before it, about 0.64 ms of the refused write's end: its last attempt's data response and busy release |
 
-**What it is.** It is exactly #34's forced limb (`SD_RT_crc_validation_tests.spin2:2460-2472`):
-- `setTestInvalidateCaches()`;
-- `setTestForceTokenTimeout()`, then a read (the forced read);
-- the read after it.
+- **If a watcher window has not come when its call returns** (the read after delivered in under 500 µs, or P1's
+  write finished in under 400 µs), the suite cog freezes at once as the call returns, and the reading names the
+  caller as the freezer. The ring then holds the whole call.
+- **What W2 can conclude, and what closes its gap.** The read after's token wait runs up to 100 ms
+  (`card_read_timeout_ms`, `micro_sd_fat32_fs.spin2:26135`). W2 sees only its first ~0.45 ms, so the absence of a token
+  in W2 does not by itself say the card died at the CMD12. Two records close the gap:
+  - **the software line** the recording build prints straight after the read after returns: its status,
+    `getTestNoAnswer()` (`:8724`; read at once, because the next command clears it) and the CMD12 stop-count delta
+    (`getTestCmd12StopCount()`, `:9114`). No R1 at all sets the no-answer mark. An R1 with no token in 100 ms is
+    stopped with a CMD12, so the stop count moves. A token with a bad block returns `E_CRC_ERROR`;
+  - **the suite's own line** for the forced read (`:2474`): its stop R1.
 
-The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
-(`micro_sd_fat32_fs.spin2:21867-21869`), with SCK running throughout. The driver then sends CMD12 (`:21911-21915`).
+  "Died at the CMD12" is concluded only from an abnormal CMD12 exchange on the wire (§2.5). A normal CMD12 followed by
+  a silent read after reads as "silent after a normal CMD12", and the software line says which kind of silence.
+- **Integrity criterion, per window.** The decoded ring holds these, or the capture is *incomplete*, gives no reading,
+  and its window is repeated at the next run:
+  - W1: two CMD17 frames with argument 62,333,920;
+  - W2: the CMD12 frame `$4C 00 00 00 00 xx` and a CMD17 after it. If only the CMD17 is held (a CMD12 busy longer than
+    the span), the read after's part is read, and the next reproduction runs **W2b**: the suite cog freezes at once
+    as the forced read returns, which holds the CMD12, its R1 and its busy release;
+  - W0: a CMD24 frame.
+- **If a window's stamp is never posted** (#34 is NOT RUN because `bScratchOk` is false, or the run ends early), the
+  closing code freezes the recorder, prints `REC CAPTURE … win=NOT_REACHED` with `ring_dump=0`, and dumps nothing.
+  `capture_inventory.py` grades that as "window not reached" (C4), with no reading. The run is then not a
+  reproduction attempt.
+- **Order of windows across runs.** W1 runs first. Each run that reproduces moves the next run to the next window; a
+  run that does not reproduce keeps its window (§2.6). Card 8 likely dies in each reproduction, as at crossing 177,
+  so each run needs its own power-up, and each rides on a swap or the visit's closing power-off (§8).
+- **If the suite cannot carry the recorder** (its run-time extent check, C7), the same three points carry the one-shot
+  form, sized to the headroom (500,600 − OBJ − VAR, from the `.lst`), with `trigger()` at the stamp. It holds one
+  transaction: read B for W1, the read after for W2, P1's write for W0.
+- **Media state.** The suite writes only its scratch region, as at crossing 177. Our format precedes each run, as in
+  crossing 177's order (§2.7).
 
-**Windows:**
-- **Software stamps.** The program stamps `getct()` before the forced read and when it returns. That gives the front
-  of the wait, which no ring can hold: 100 ms against 1.536 ms.
-- **One freeze, `WM_STAMP` 1.0 ms after the forced read returns.** The program posts the stamp and calls the read
-  after it at once. The ring then holds the read-after's CMD17, its R1 and about 0.8 ms of its token wait, where
-  the card died. Before that it holds the end of the forced read: the tail of its polls, the CMD12, its R1 and the
-  busy release. If the gap between the reads is over 500 µs, the quiet is not stored and the ring reaches further
-  back.
-- **The silent state after it** is then captured by **FI** in the next download (§3), and by the five dead-card
-  identifies as at crossing 177.
+### 2.4 The read-back arm (`AUDIT_STRAND_READBACK`)
 
-**The charter argument (put to Stephen; the step waits on his ruling).**
-- **What the hook does.** `setTestForceTokenTimeout()` makes the driver read `$FF` in place of each byte it
-  receives in the token wait, `$FE` included (`micro_sd_fat32_fs.spin2:21876-21877`). Only the host's view is
-  altered.
-- **What the CARD sees is real, in-spec traffic:**
-  1. a CMD17;
-  2. its own complete block sent;
-  3. idle clocks with CS low, the card driving `$FF`;
-  4. a CMD12.
+- **What it is.** A read-only vehicle arm. It is the first program after FI in the seating that follows a
+  reproduction (§8). It writes nothing.
+- **The sector.** It locates the suite's scratch sector as the suite does (its scratch region, log `:102`) and prints
+  it, with the card's CID.
+- **What may be in that sector: every block the suite writes there, in run order** (`SD_RT_crc_validation_tests.spin2`,
+  the positions at `:276-283`; the order from the crossing-177 log):
 
-  CMD12 is the stop command the spec defines for data reads (Physical Layer 4.3, quoted at `:20882-20885`). With
-  nothing to stop, it draws a defined R1. **The init sends the same CMD12 to every card on every start**
-  (`:20887-20889`). No write is made on the strength of the altered view, so the media state is unchanged and
-  recorded.
-- **Against it.** The vehicle disables forced busy timeouts and forced no-answers because "a forced busy timeout
-  makes the driver run its recovery against a card that is not stuck" (`SD_bus_transaction_audit.spin2:229-243`).
-  The forced token timeout likewise runs the stop path against a card that is not stranded. That is why the step is
-  Stephen's to allow.
-- **If it is not allowed:** ST runs without the tail. The death stays to be explained by FI on the silent card and
-  by Stage 3 (§2.6), which runs the unchanged suite (it contains the limb) **only if Stephen allows the limb**.
+| Test (log line) | Writes to the scratch sector | Pattern position | Stays only if |
+|---|---|---|---|
+| #5 (`:104`) | the counter test's write (`:1049-1051`) | 6,656 | nothing later lands |
+| #14 (`:167`) | the sent-CRC single write (`:1379-1381`); then the multi-block write's first block (`:1393-1396`; its second block goes to the next sector) | 5,120; then 5,632 | nothing later lands |
+| #30 (`:267`) | the seed (`:2149-2150`); the refused-every-time write, refused (`:2153-2156`); the write refused once and re-sent (`:2173-2174`) | 1,024; 1,536 refused; **1,536 stored** | **this is the content before #34**: its read-back verified it at 12.797 (`:269`). #31–#33 only read |
+| #34 (`:290`) | R, refused every attempt (`:2434-2436`); P1 (`:2440-2441`) | 7,168 refused; 7,680 | — |
+| #35 (`:307`) | the busy-check write (`:2523-2525`) | 8,192 | the card survived #34 |
+
+- **The classes.** It reads the sector once and prints its first 16 bytes and CRC-16. It classifies the block as one
+  of the patterns above (6,656, 5,120, 5,632, 1,024, 1,536, 7,168, 7,680, 8,192), as all `$00`, all `$FF`, or other. For
+  each position the nonce is recovered from the block's first four bytes and checked over all 512 (the pattern's
+  definition, `isp_rt_utilities.spin2:2041-2044`). The recovered nonce is compared by hand with the run's, which the run's
+  mismatch line prints (log `:292`). **No read is added to the run itself**: the classes are a baseline from the
+  suite's code, not from a pre-read.
+- **What it can and cannot read.** It reads #34's outcome only if #35's write never landed, as at crossing 177. If
+  the card survived #34, the sector holds #35's block (8,192), and the reading comes from the forced limb's own check of
+  the sector (`SD_RT_crc_validation_tests.spin2:2481`) and the wire.
 
 ### 2.5 Criteria, written before the run
 
-**Rows decided by the reads alone:**
+**Rows decided by the data** (read A and read B from W1's ring, as the wire carried them and classified against the
+table in §2.4; (c) from the read-back):
 
-| A | B | (b) after re-init | (c) after power cycle | Reading | Changes |
+| Read A (wire) | Read B (wire) | The forced limb's read after | (c) after power cycle | Reading | Changes |
 |---|---|---|---|---|---|
-| P1 | P1 | — | — | not reproduced this attempt | next attempt or stage |
-| any | 0s | 0s | 0s | **H3, write lost** | card classification; user doc note; a driver post-refusal verify is put to Stephen |
-| any | 0s | 0s | P1 | **H5, a read-path fault cleared by a power cycle** | classification; doc |
-| any | 0s | P1 | P1 | **H5, cleared by a re-init** | classification; doc |
-| P1 | 0s | — | — | H5 inside one session: good, then zeros | as H5 |
-| 0s | P1 | — | — | H5, cleared by the next read | as H5 |
-| O_k | O_k or 0s | O_k | O_k | **H2, not stored** | as H3 |
-| R_k | any | — | — | **H6, a refused block stored** | classification |
-| other or poison | — | — | — | not a class: the wire decides H1 against a card answer | per the wire |
+| P1 (7,680) | P1 | — | — | not reproduced this run | §2.6 |
+| any | zeros, valid token and CRC `$0000` | — | zeros | **H3, write lost** | card classification; user doc note; a driver post-refusal verify is put to Stephen |
+| any | zeros | — | P1 | **H5, a read-path fault cleared by a power cycle** | classification; doc |
+| any | zeros | P1 | — | **H5, cleared inside the session** | classification; doc |
+| P1 | zeros | — | — | H5 inside one session: good, then zeros | as H5 |
+| #30's block (1,536) | 1,536 | — | 1,536 | **H2, not stored** | as H3 |
+| R (7,168) | any | — | — | **H6, a refused block stored** | classification |
+| — | — | — | R | **H6** | classification |
+| another pattern of §2.4 | — | — | — | an earlier block resurfaced: a card mapping fault, not a class above | classification; the wire's CMD17 argument rules out H7 first |
+| other | other | — | — | not a class: the wire decides H1 against a card answer | per the wire |
 
-**Rows decided by the wire:**
+No re-init read of #34's sector comes between the run and (c) in the unchanged suite, so "cleared by a re-init" cannot
+be told apart from "cleared by a power cycle".
 
-| Observation | Reading | Changes |
-|---|---|---|
-| MISO on the bit grid is not what the driver returned | **H1, ours** | driver fix (held queue) |
-| A frame starts while MISO is held low | **H4, ours** | driver fix (held) |
-| A CMD24 or CMD17 argument is not `ST_SECTOR` | **H7, ours** | driver fix (held) |
-| Calibrated window: P1 has no busy after `$05` | supports H2/H3 | as H3 |
-| Tail: the read-after's CMD17 draws R1 `$00` and no token, MISO high | **the card died at the CMD12** | classification; whether the driver's stop path should differ on this card is put to Stephen |
-| Tail: the CMD12's R1 or busy release is abnormal (long low, off-grid) | **the CMD12 left the card mid-state** | as above |
+**Rows decided by the wire and the software line:**
 
-### 2.6 If Stage 1 does not reproduce: the follow-ons (R1)
+| Window | Observation | Reading | Changes |
+|---|---|---|---|
+| W1 | MISO on the bit grid carries P1 while the driver returned zeros (the mismatch line) | **H1, ours** | driver fix (held queue) |
+| W1, W0 | A frame starts while MISO is held low | **H4, ours** | driver fix (held) |
+| W1, W0 | A CMD17 or CMD24 argument is not the scratch sector | **H7, ours** | driver fix (held) |
+| W0 | P1 draws `$05` and has no busy after it | supports H2/H3 | as H3 |
+| W2 or W2b | The CMD12's R1 is not a clean R1, or its busy release is abnormal (long low, off-grid) | **H8: the CMD12 left the card mid-state** | classification; whether the driver's stop path should differ on this card is put to Stephen |
+| W2 + software line | A normal CMD12; the read after's CMD17 draws no R1; the no-answer mark is set | **H8: silent after a normal CMD12, before the read after** | classification |
+| W2 + software line | A normal CMD12; the read after draws R1 `$00`; no token in W2; the stop count moved | **H8: the card took the read and never sent its block** | classification |
+| W2 + software line | A token came and the status is `E_CRC_ERROR` | the card sent a damaged block, not silence | classification; the block is read from the wire if W2 holds it |
 
-- **Stage 2 — replay of #34's predecessors (`-D AUDIT_STRAND_REPLAY`).** Before each attempt, ST replays the
-  traffic of #1–#33 that the card itself sees. The test titles are in the log (`:77-286`):
-  - the CMD59 off/on round trips (#25–#29);
-  - forced read-CRC re-reads, which really re-read (#6–#8);
-  - a CMD18 stream aborted early by a sticky fail sector, as the vehicle's S2 does (`:949-952`; #9–#11, #33);
-  - a CMD25 multi-block write (#14);
-  - the init's command-CRC probe, which every init sends (#1, #16).
+### 2.6 If the run does not reproduce (R1)
 
-  **Not replayed,** because they put nothing different on the card: forged refusals (#30, its frames suppressed) and
-  host-side CRC computations (#12, #13, #15). Windows and criteria are as in Stage 1.
-- **Stage 3 — the unchanged suite, in order, with its forced limb, only if ruled allowed.**
-  1. Our format.
-  2. `SD_RT_crc_validation_tests`, which reproduced at crossing 177. Its own lines 291–292 print the zero read.
-  3. The card likely dies in #34/#35, so the read-back (c) cannot follow at once. It is the first program of card
-     8's next seating (§8). The suite's `[strand]` line and its scratch-region line (`:102`) give the sector.
+- **The follow-on is the same run again**, still with W1, at card 8's next seating: S7, then the next power-up (§8).
+  Each run is a reproduction attempt on the real path, and a run that does not reproduce still gives a clean W1
+  capture of the same path, the baseline for the one that does.
+- **Revision 2's reconstructions are withdrawn** (decided): the ST attempts and the replay of #1–#33.
+- **Where the ruled method ends.** If three runs (S5, S7 and the next power-up) do not reproduce, the ruled method
+  has no further step, and the item cannot be taken to cause by it. It then goes to Stephen with the three runs'
+  captures, and its closure needs his ruling (§10 Q2).
+- **Expected:** S5's run reproduces, because crossing 177's run of the same suite did.
 
-  If Stage 3 reproduces where Stages 1–2 did not, the context matters, and the **wire in the suite itself** is the
-  next instrument: C7. It is the recorder in `SD_RT_crc_validation_tests` if the suite's `.lst` shows its end below
-  `$37F80`. Otherwise it is the one-shot form with a buffer sized to the headroom (500,600 − OBJ − VAR, from the
-  `.lst`), triggered just before #34's second read.
-- **Expected:** Stage 1 reproduces. Every recorded instance on this card followed refused writes, and the attempt
-  repeats them on #34's own sector.
+### 2.7 Seatings
 
-### 2.7 Seating
-
-- **Order on card 8:** FI (cold), identify, our format, FI (after the format; item 2's off-grid sample), ST Stage 1,
-  then Stage 2 if needed, then **the forced tail last, if ruled**.
-- The swap's power-off ends the seating. Read-back (c) rides on card 8's next seating.
-- Estimate (an **estimate**): 25 min, plus 10 min for Stage 2, plus 5 min for Stage 3.
+- **S5 (first seating):** FI (cold), identify, our format, FI (after the format; item 2's off-grid sample, in the
+  place of crossing 177's identify after the format), audit, standard benchmark, the 8W block, then the suite with
+  **W1**. The suite comes last on the card, because it may end the card.
+- **S7 (second seating, after card 7):** FI (cold; it also shows whether the card came back), **the read-back arm** if
+  S5 reproduced, identify, then crossing 177's order again with the suite and its next window (W2 if S5 reproduced,
+  else W1).
+- **Next power-up (card 8 still seated):** FI (cold), the read-back arm if S7 reproduced, identify, then the order
+  again with the next window.
+- Estimate (an **estimate**): 20–25 min a seating. Crossing 177's order from the identify to the suite took about
+  5 min (run notes `:241-258`; logs `…164402` to `…164854`); the dump's length is unmeasured.
 
 ---
 
@@ -324,6 +364,12 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
   6. CMD0, up to 5 tries (`:20949-20950`).
 - **Byte timing is not exactly 20 µs.** The driver's time between bytes is not measured
   (`getInitCmd12Us()` doc, `:7262-7263`).
+- **The off-grid record is already built.** `INIT_CMD12_OFF_GRID` (`:811`) is set in `diag_init_cmd12_r1`, with the
+  last byte passed over and their count, when the CMD12's reply starts off the byte grid (`:20919`).
+  `getInitCmdReplies()` returns it (`:7257`, working-tree numbering; HEAD's is near `:7219`), and crossing 177's
+  identify printed it: "CMD12 off the byte grid (1 byte(s) passed over, last $C1; then $7F taken)" (run notes
+  `:247-250`). So `INIT-CMD12-R1-RECORDS-THE-MISFRAMED-BYTE` is built in the driver, and `FINAL-DRIVER-PASS-PLAN.md:45`
+  (I2, "held since crossing 159") is stale (§10 Q6).
 - **The readings at crossing 177.** They were taken **with the old 1 s wait**: crossing 177 ran before `4fe3d04a`.
   - **Cold, CMD12** reads `$00`, except `$FF` on card 33 and violet.
   - **Cold, first CMD0** reads **`$7F`, `$3F` or `$1F`, then `$01` on the second try**:
@@ -332,20 +378,20 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
   - **Off-grid only after OUR format:**
     - card 8, at the identify straight after F (`:247-250`);
     - card 7, at its closing identify after F (`:341`);
-    - the SanDisk Ultra and the MAX Endurance "from step 2 on" at crossings 158–159 (`PUNCH-LIST.md:1630-1648`).
-    - The bytes are `$C1 $7F`: a `$05` two bits early (`:1642-1643`).
+    - the SanDisk Ultra and the MAX Endurance "from step 2 on" at crossings 158–159 (`PUNCH-LIST.md:1710-1727`).
+    - The bytes are `$C1 $7F`: a `$05` two bits early (`:1722-1723`).
   - **Warm:** `$05` on 25, 33 and 32; `$01` on 24; `$FF` on 17 (after LA) and violet.
 - **What a `$FF` under the 1 s wait means.** No reply in 1 s, about 50,000 bytes. Those sessions had **no late reply
   at all**. The `$05`/`$01` replies came at an unknown byte, which may have been after 17.
 
-### 3.2 Hypotheses and their wire signatures (CMD12 window, then CMD0)
+### 3.2 Hypotheses and their signatures (CMD12 window, then CMD0)
 
-| H | State at our first contact | Wire signature |
+| H | State at our first contact | Signature |
 |---|---|---|
 | H2a | SD bus mode (cold) | MISO flat through the 17 polls (low on most cards, high on violet and 33); `getLastInitProbe()` gives the level |
-| **H2g** | the card switches to SPI mode at CMD0 and its DO **turns on mid-byte** | CMD0 try 1: MISO low, then rising inside the first poll byte (`$7F`/`$3F`/`$1F` = 1, 2 or 3 low bits, then high); no R1 start bit after it in that exchange; try 2 a clean `$01` on the grid |
+| **H2g** | the card switches to SPI mode at CMD0 and its DO **turns on mid-byte** | **On the wire (FI's window holds try 1 only):** CMD0 try 1's MISO low, then rising inside the first poll byte (`$7F`/`$3F`/`$1F` = 1, 2 or 3 low bits, then high), with no R1 start bit after it in that exchange. **In software:** try 2's reply `$01` in `getInitCmdReplies()`'s replies word (as `$FFFF_013F` at crossing 177, run notes `:243`) |
 | H2b | SPI mode, idle | an on-grid R1 (`$05` or `$01`); its byte index is the card's NCR |
-| H2c | SPI mode, misframed by SCK edges taken with CS low before our first frame | an R1 off the grid, or no reply. The analyzer (§1.3) counts the boot-time edges directly |
+| H2c | SPI mode, misframed by SCK edges taken with CS low before our first frame (the boot ROM's flash probe, the flash program) | an R1 off the grid, or no reply. **The edges themselves are not observable** (§1.3), and the △ comparison that would remove them is out unless Stephen allows O△ (R5). Without it, H2c is not separable from H2h (§3.4) |
 | **H2h** | SPI mode, **left misframed or mid-command by our format's last traffic** | off-grid on the first init after a format, absent after an identify between them |
 | H2d | SPI mode, streaming | data before and through the frame |
 | H2e | SPI mode, busy | MISO held low; CMD0 `$00`; the busy wait runs |
@@ -353,25 +399,34 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
 
 ### 3.3 The programs
 
-- **FI** (`-D AUDIT_FIRST_INIT`, **200 MHz from the start**, `SD_TEST_CLK_200`, `:114-115`). It captures **the
-  program's own first init**. The vehicle's existing INIT captures are warm: an init after the program's own
+- **FI** (`-D NEIGHBOUR_56 -D AUDIT_FIRST_INIT -D SD_TEST_CLK_200`, **200 MHz from the start**, `:114-115`). It captures
+  **the program's own first init**. The vehicle's existing INIT captures are warm: an init after the program's own
   `stop()` (`:753`, `:852-858`).
   - The recorder and watcher are armed **before** `setup()`'s `initCardOnly()` (`:615`).
-  - **Window:** `WM_NTH`, N = 1, dt = **1,000 µs**. The ring (2.458 ms) holds CMD0 try 1's first 1.0 ms: a CS-high
-    `$FF`, the preselect, the frame and the R1 at NCR ≤ 8, so ≤ 16 bytes plus driver gaps. Before that it holds
-    1.458 ms of the CMD12 segment: 10 dummies, CMD12 and 17 polls, about 35 bytes, 0.7 ms on the wire plus the
-    unmeasured driver gaps. That is **a 2× margin** (arithmetic).
+  - **Window:** `WM_NTH`, N = 1, dt = **600 µs**, planned on 1.658 ms of ring (§1.1).
+    - CMD0 try 1's first 0.6 ms: a CS-high `$FF`, the preselect, the frame and the R1 at NCR ≤ 8, so ≤ 16 bytes,
+      0.32 ms on the wire, leaving 0.28 ms for driver gaps (88%; arithmetic).
+    - Before it, 1.058 ms of the CMD12 segment's end: the 10 dummies, the CMD12 frame, 17 polls and the trailing `$FF`,
+      34 bytes, 0.68 ms on the wire, leaving 0.378 ms for the unmeasured driver gaps (56%; arithmetic).
+    - **The window holds try 1 only.** Try 2 comes 10 ms later; its reply is read from the software record (H2g).
   - **Integrity criterion:** the decoded ring holds the CMD12 frame `$4C 00 00 00 00 xx` and CMD0's frame. If not,
     the capture is *incomplete* (no reading), and the next sample uses `WM_FLUSH` plus a separate `WM_NTH`.
-  - The arm prints `getInitCmdReplies()`, `getInitCmd12Us()` and `getLastInitProbe()`. It exports
-    `SD_INCLUDE_HEALTH`, under this arm only.
-- **FI_LATE** (`-D AUDIT_FIRST_INIT -D FI_LATE`, 200 MHz). It **needs C6** (§9; §10 Q1).
+  - The arm prints `getInitCmdReplies()`, `getInitCmd12Us()` and `getLastInitProbe()`.
+  - **It exports `SD_INCLUDE_HEALTH`, and that is a stated exception to the vehicle's rule** (`:83-85`, which keeps
+    HEALTH out because it adds statements to the paths being timed). Those three getters are HEALTH-tier (`:7225-7306`,
+    working-tree numbering). The identify utility, which made every crossing-177 reading FI is compared with, exports
+    HEALTH too (`src/UTILS/SD_card_identify.spin2`). FI's capture is the init as that driver image runs it. Its
+    timing is compared with the identify's, never with the default arm's. The header records the exception (C3x).
+- **FI_LATE** (`-D NEIGHBOUR_56 -D AUDIT_FIRST_INIT -D FI_LATE -D SD_TEST_CLK_200`). It **needs C6** (§9; §10 Q1).
   - Before the first init it arms `setTestInitCmd12Polls(64)`. The init's CMD12 then polls 64 bytes, not 17.
     This is in spec: a host may poll longer, and the pre-`4fe3d04a` driver polled for up to 1 s.
   - The driver's own receive logs every poll byte into a 64-byte array under TEST_HOOKS, read with a new getter.
-  - **Window:** `WM_FLUSH`, the freeze at the close of the CMD12 segment. The ring (2.458 ms) holds that segment's
-    end: the trailing `$FF`, 64 polls (1.28 ms on the wire plus driver gaps), the frame and the preselect. That is
-    about 1.4 ms on the wire, so the gaps may add up to 75% before the frame falls out (arithmetic).
+  - **Window:** `WM_FLUSH`, the freeze at the close of the CMD12 segment, planned on 1.658 ms. It must hold the CMD12
+    frame, 64 polls and the trailing `$FF`: 71 bytes, 1.42 ms on the wire. That leaves 0.238 ms for driver gaps, a
+    **16.8% margin** (about 3.4 µs per byte; arithmetic). Revision 3's 75% did not count the quiet tail.
+  - **Fallback if the CMD12 frame falls out** (the integrity check fails): a second FI_LATE run with
+    `setTestInitCmd12Polls(48)`. It must hold 55 bytes, 1.10 ms, which leaves a 51% margin; polls 49–64 are then
+    covered by the software log only.
   - The software log covers all 64 bytes whatever the wire holds.
 - **Samples.** Each state is sampled **twice**. A comparison is made only after a baseline shows the state
   reproduces.
@@ -382,23 +437,37 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
   whose seating may end it.
   - Baseline: our format, then FI; twice. Off-grid both times shows the state reproduces.
   - Then our format, identify, then FI: does an init between them clear it?
-- **The △ comparison (H2c).**
-  - The P59 pull-up switch selects serial-only boot (P2KB `p2kbArchBootPatternSelection`).
-  - It runs on card 7: format then FI, twice, with △ ON, against the △ OFF baseline above.
-  - The flip rides on the visit's closing power-off and the next power-up (§8), so no extra cycle is taken.
-  - **What a positive result can separate, and what it cannot.** △ ON still pulses P59 at every reset. That is a
-    level on MOSI with no SCK edge, so it cannot shift bits into the card. But △ removes **both** the ROM's flash
-    probe **and** the flash program.
-    - A positive result (off-grid gone with △ ON) says boot-time traffic matters. It cannot say which of the two.
-    - The analyzer record (§1.3) of a normal download separates them: it shows the SCK edges with CS low during the
-      probe and during the flash program.
-    - A negative result excludes both boot sources and leaves H2h.
+  - Card 8's own FI after its format (§2.7) is a third sample on a second card.
+- **What this settles without △, and what it cannot.**
+  - Every FI after a format follows a download, so boot-time traffic always lies between the format and the FI.
+    The identify between them adds a second download, and so a second pass of the same boot traffic, on a card that
+    is also in SPI mode.
+  - **Settled:** whether the format's state reproduces (the baseline); whether an init clears it (the identify
+    between); its exact bit offset and the byte it starts at (FI's ring, with C5); and whether a reply ever comes
+    after byte 17 right after a format (FI_LATE after a format, S6).
+  - **Settled in part:** if format → identify → FI is clean, boot traffic acting alone on an SPI-mode card does not
+    produce the off-grid reply, because that FI was also preceded by boot traffic. The format's state is then
+    necessary (H2h).
+  - **Not settled without O△:** whether H2h alone produces it, or H2h needs boot traffic on top (H2c on top of H2h).
+    Both predict off-grid at FI after a format, and both predict that an identify between clears it. The driver's
+    handling and its off-grid record (§3.1) do not depend on the answer, because the off-grid byte is read the same
+    way whichever cause leaves it. §10 Q4 names a comparison that could separate them without △.
+- **O△, a ready optional step, run ONLY if Stephen allows a flip at a power-off swap** (R5):
+  - The P59 pull-up switch selects serial-only boot (P2KB `p2kbArchBootPatternSelection`). △ ON still pulses P59 at
+    every reset, a level on MOSI with no SCK edge, but removes both the ROM's flash probe and the flash program.
+  - **Where it runs:** at the visit's closing power-off, Stephen swaps card 8 → card 7 and sets △ ON. At the next
+    power-up, card 7 runs 2 × (format → FI) with △ ON. Then the power-off swap card 7 → card 8 sets △ back OFF, and
+    card 8's run follows. That is two swaps and no cycle that is not a swap.
+  - **What it can separate:** off-grid gone with △ ON means boot traffic matters (H2c on top of H2h), though not which
+    of the two sources. Off-grid still present means H2h alone.
+  - **Not planned and not counted** in §8 unless allowed.
 - **The late-R1 risk: what closes it.**
   - It is **not** closed by cards that answer within 17 bytes. That shows only that the card answered early in the
     states sampled.
-  - It is closed per card and per state sampled by **FI_LATE**: no byte with bit 7 clear in polls 18–64, in the
-    driver log and on the wire, in each state class seen (cold, after identify, after the item's program, after a
-    format).
+  - **FI_LATE samples these states:** cold (S3, card 24); after an identify (S1, violet); after another program (S2,
+    card 25, after RO); right after a format (S6, card 7). Not sampled: the state a suite such as multiblock leaves,
+    and a silent card's (S4, S5). In each sampled state it is closed for that card when no byte with bit 7 clear
+    appears in polls 18–64, in the driver log and on the wire.
   - It is also closed by **FI**: CMD0's reply on the grid at a normal NCR, which is the risk's consequence absent.
   - The crossing-177 `$FF` readings under the 1 s wait already close it for those sessions.
   - What is left (states not sampled) is written into the punch entry.
@@ -407,20 +476,20 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
 
 | Observation | Reading | Changes |
 |---|---|---|
-| Cold: MISO flat, CMD0 try 1 a mid-byte rise, try 2 `$01` | **H2a + H2g** | **Driver (held):** the driver takes a rise (`$7F/$3F/$1F`, an R1 with every error bit) as CMD0's R1 and retries after 10 ms. That costs a retry and records a false R1. A fix candidate goes to the held queue. Doc: the cold reading |
+| Cold: MISO flat; CMD0 try 1 on the wire a mid-byte rise; try 2 `$01` in the software record | **H2a + H2g** | **Driver (held):** the driver takes a rise (`$7F/$3F/$1F`, an R1 with every error bit) as CMD0's R1 and retries after 10 ms. That costs a retry and records a false R1. A fix candidate goes to the held queue. Doc: the cold reading |
 | On-grid R1 ≤ 17 bytes | H2b; NCR recorded | card table |
-| Off-grid after format, both baseline samples; cleared by an identify between | **H2h** | the formatter's end is read for the traffic it leaves (desk); the held `INIT-CMD12-R1-RECORDS-THE-MISFRAMED-BYTE` is checked against the wire |
-| H2h baseline holds, and △ ON removes it | **H2c on top of H2h:** boot traffic turns the format's state into off-grid | doc: the shared flash pins; the analyzer names the source |
+| Off-grid after format, both baseline samples; cleared by an identify between | **H2h, alone or with boot traffic (H2c); not separable without O△** | the formatter's end is read for the traffic it leaves (desk); the driver's built off-grid record (§3.1) is checked against the wire; the punch entry records the open H2c axis |
+| Off-grid after format, and **not** cleared by an identify between | the state survives an init; H2h's "left mid-command" form is out | as above, and the init's handling of the state is read against the wire |
 | FI_LATE: a reply at byte 18–64 | **H2f, the late-R1 risk is real** | driver fix (bound or handling), held queue |
 | FI: a CMD0 R1 not on the grid at a normal NCR | the late reply reaches CMD0 | as H2f |
 | `getInitCmdReplies()` disagrees with the wire | the driver's record is wrong | driver fix to the record |
-| The off-grid state does not reproduce on card 7 | follow-on: card 8's own after-format FI (§2.7), then the SanDisk Ultra at its next seating; the analyzer record of the format's end | — |
+| The off-grid state does not reproduce on card 7 | follow-on: card 8's own after-format FI (§2.7), then the SanDisk Ultra at its next seating, with the same baseline | — |
 
 ### 3.6 Seatings
 
-- **FI (cold)** opens every seating.
-- **FI_LATE** comes after identify, and after the item's own program.
-- The H2h and △ work is on card 7.
+- **FI (cold)** opens every seating except card 24's (S3), which FI_LATE (cold) opens, and card 7's (S6), which its
+  identify opens.
+- The H2h work is on card 7.
 - Each FI or FI_LATE run is about 1 min (an **estimate**).
 
 ---
@@ -431,53 +500,62 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
 
 - **The card.** Card 24 is SDSC (1,920 MB), so it addresses in bytes. It is `CW_NO_DATA_CRC`: `cardWarnings $04`
   (`micro_sd_fat32_fs.spin2:716`; `SD_card_identify_261201-162711.log:33`).
-- **The format.**
+- **The format at crossing 177** (run notes 20261201-6 `:185-194`):
   - `proveCapacity()` **reads every probe first** (`isp_format_utility.spin2:2472-2479`).
   - It then **writes probe 0 (sector 3), then probe 1 (sector 8,195)** (`:2483-2489`; probes `:2603-2623`,
     `PROBE_LOW_SECTOR = 3`, `PROBE_FIRST_BIT = 13`, `:145-147`).
-  - The write to 8,195 failed: −7, `dresp=$03`.
-  - **That is write #2 of a pair, the asdfg wedge** (`PUNCH-LIST.md:6508-6517`).
-- **The audit.**
+  - The write to 8,195 failed: −7, `DIAG: result=5 R1=$00 dresp=$03`.
+  - It put the probes back (`:2510-2517`), said "Nothing was changed on the card", and `FORMAT FAILED!`. **The volume
+    was not written.**
+  - **Write #2 of a pair is the asdfg wedge** (`PUNCH-LIST.md:6605-6615`).
+- **The audit, straight after that failed format.**
   - The geometry reads (0, then 8192) and `auditMBR`'s read of 0 succeeded (`isp_fsck_utility.spin2:1027`, `:1054`,
     `:1568`).
   - **The 4th read, 8192, failed −3** (`SD_FAT32_audit_261201-162738.log:50`).
   - Every read after that failed, −3 and −7 (`:53-62`).
+  - So the failing condition is **reads after the format's capacity check has written and put back its probes**.
+    Revision 3 never tested that.
 - **What a successful read does next.** It runs a **post-read CMD13**, and its failure returns −7
   (`micro_sd_fat32_fs.spin2:22176-22178`).
 - **With `CW_NO_DATA_CRC` the data CRC is skipped** (`:22114-22116`). So a misframed block "succeeds" and fails only
   at the CMD13.
 
-### 4.2 The open entry this folds in: `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` (`PUNCH-LIST.md:6361-6422`)
+### 4.2 The open entry this folds in: `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` (`PUNCH-LIST.md:6468-6529`)
 
-- **The same shape.** The geometry is read, then every read fails, and it follows the card: the red Lexar
-  `$3189_9471`, which is **card 25**, failed 11 of 12 audits at crossing 85, against violet's 0 of 6 (`:6409-6410`).
-- **The readings.** The failing reads had token `$FE` and R1 `$0`. Sector 0 arrived one bit early (`$D52A` for
-  `$AA55`). The −7 cascade comes from the post-read CMD13 (`:6411-6414`).
-- **Host misframing is its leading candidate.** This design closes it with items 3 and 4: the same arm and criteria,
-  with card 25 as the known reproducer (§8, S2).
+- **The same shape.** The geometry is read, then every read fails. At crossing 85 it followed the card: the red Lexar
+  `$3189_9471`, which is **card 25**, failed 11 of 12 audits, against violet's 0 of 6 (`:6516-6517`).
+- **The readings.** The failing reads had token `$FE` and R1 `$0`. Sector 0 arrived **one whole bit early** (`$D52A`
+  for `$AA55`), and the −7 cascade comes from the post-read CMD13 (`:6518-6521`).
+- **Card 25 is not shown to reproduce on this module.** After crossing 177's power cycle it audited clean
+  (`PUNCH-LIST.md:1001`). Its crossing-85 failures were on the earlier module. It stays a candidate reproducer (S2), not
+  a known one.
 
 ### 4.3 Hypotheses (shared with item 4)
 
-| H | Hypothesis | Whose | Wire |
+| H | Hypothesis | Whose | Signature |
 |---|---|---|---|
 | H-A | Our burst is short or long by bits | ours | tier 1: SCK rises per CS envelope not a multiple of 8, or a partial byte |
 | H-B | The card stalls | card | MISO low in the token wait (−3 byte `$00`), after a clean R1 |
 | H-C | The card's replies come off the grid | card | an off-grid R1 or token with tier 1 clean (needs C5) |
-| **H-D** | **Sampling margin at hp 7, 22.86 MHz: our sample point is too near a MISO edge** | ours | one-shot (3.125 ns): failing bits' MISO edges within about 1 sample of our sampling edge; good reads clear of it. **The likeliest, given crossing 85's one-bit-early sector 0** |
+| **H-D** | **Our receive frames the block by whole bits off the card's grid** (the SCK count is right, and the host's first sampled bit is not the card's first data bit) | ours | OS: the failing read's data phase, decoded on the card's grid after its token, is the right block, while the driver's bytes are the same bits shifted by n whole bits. **The leading hypothesis:** crossing 85's sector 0 was a uniform one-bit shift of the whole block (`$D52A` for `$AA55`), which is framing, not a per-bit margin |
 | H-E | A wrong address (SDSC: bytes) | ours | CMD17 argument ≠ sector × 512 |
-| H-F | The failed write (#2 of a pair) leaves the card degraded | card | reads clean before the write, failing after it, in one power-up |
+| H-F | The capacity check's failed write (#2 of a pair) leaves the card degraded | card | reads clean before the format, failing after it, in one power-up |
 | H-G | `$03` is a shifted valid token | either | the token's bits read on the card's grid |
 | **H-H** | **A misframed block passes on a no-CRC card and fails only at the post-read CMD13** | ours (H-A/H-D underneath) | the data phase is off-grid while the driver returned 0 for the data; the CMD13's R2 on the card's grid is `$00 00`, but the driver's byte grid reads a fatal R1 |
 
+Revision 3's per-bit margin test ("MISO edges within about 1 sample of the sample edge") is dropped: nothing calibrates
+where inside a sample the smart pin's sampling edge falls, and the evidence is a whole-bit shift.
+
 ### 4.4 The programs
 
-**RO** (`-D AUDIT_READ_ORDER`, 320 MHz, the audit's clock, `SD_FAT32_audit.spin2:29`).
+**RO** (`-D NEIGHBOUR_56 -D AUDIT_READ_ORDER`, 320 MHz, the audit's clock, `SD_FAT32_audit.spin2:29`). It writes
+nothing.
 
 - **No print between reads.** Every read's status and call time are **stored and printed after the freeze**. The
   audit's reads ran a few ms apart, and the failure began at read 3 or 4 (log `:29-50`).
 - **Not printed:** the token byte and the CMD13 response. Their getters are `SD_INCLUDE_DEBUG`
-  (`debugGetReadSectorDiag` `:10444`, `getLastCMD13` `:7271`, in the DEBUG block `:7269-7347`), which the vehicle
-  keeps out of timed paths (`:81-84`). **The wire gives both.**
+  (`debugGetReadSectorDiag` `:10444`, `getLastCMD13` `:7271`), which the vehicle keeps out of timed paths (`:81-85`).
+  **The wire gives both.**
 - **Geometry, as the audit gets it** (`isp_fsck_utility.spin2:1049-1074`):
   - the partition start P from sector 0's MBR entry;
   - the reserved sectors, FAT count and FAT size from P's boot sector;
@@ -486,55 +564,75 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
   These first two reads **are** the audit's geometry reads.
 - **Order of reads:** 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward, to 48 reads (the order of the audit's log,
   `:40-62`).
-- **Phase A, two passes from a fresh `initCardOnly()` each:**
-  - **A1:** freeze when read 6 returns. Reads 1–6 run back to back, about 0.25 ms active each, so the ring holds
-    reads 1–6 (arithmetic; the integrity check counts the CMD17 frames).
-  - **A2:** freeze when the **second failing** read returns. That is one −3 and one −7 if they alternate, plus the
-    good reads before them.
-- **Phase B (`READ_ORDER_PROBE_WRITE`, card 24 only), which replicates `proveCapacity()`:**
-  - read **every** probe, about 11 on this card, bits 13–21 (arithmetic from `:2603-2608`);
-  - hold their contents;
-  - write probe 0 (sector 3), with HEAD (`WM_TIME` 1,200 µs) on a first pass;
-  - write probe 1 (8,195), with FULL on the write, holding the frame, data, token (`$03`?) and busy;
-  - read back and put back. The put-back status of each sector is printed.
-  - The wedge is expected (asdfg class). If the card answers nothing after it, the remaining phases print NOT RUN,
-    and the swap's power-off is the cycle.
+- **What fits a window.** One read is about 0.25 ms of activity (an **estimate**: about 540 bytes at 22.86 MHz is
+  189 µs, plus the token wait and the driver's gaps). The ring holds 1.036 ms (§1.1), so about 4.1 reads; **three reads
+  a window** leaves a 38% margin (1.036 / 0.75; arithmetic).
+- **Phase A, three passes, each from a fresh `initCardOnly()`:**
+  - **A1a:** freeze when read 3 returns; holds reads 1–3.
+  - **A1b:** freeze when read 6 returns; holds reads 4–6.
+  - **A2:** freeze when the **second failing** read returns; holds it and the two reads before it (one −3 and one −7 if
+    they alternate, and the read before them).
+  - A failing read whose stored call time exceeds 1.0 ms is held only in its last 1.036 ms. Its front is then taken by
+    a further pass with `WM_TIME` 600 µs after that read's start (HEAD).
+  - The integrity check counts the CMD17 frames each window must hold.
 - **Phase C:** A's reads again (A2's window).
 - **Phase D:** `stop()`, `initCardOnly()`, then A's reads (A2's window).
+- **Its output for OS:** one line, `RO FIRST-FAIL index=<k>` (or `none`), which composes the OS run line (C8).
 
-**OS** (one-shot, `SD_bus_capture.spin2`, new arm `-D OS_READ_ORDER`, 320 MHz).
-- Init, then the same read order, with `trigger()` just before read k. The arm loops k over 2 (good) and RO's first
-  failing index, with a fresh init before each.
-- Each capture holds one read at 3.125 ns. That gives the MISO-edge-to-sample distance for a good read and a
-  failing read on the same card.
+**FP** (`-D NEIGHBOUR_56 -D AUDIT_FORMAT_PROBE`, 320 MHz). It records **the formatter's own capacity check** during a
+real format, and replaces revision 3's phase B, which replicated it.
+- It calls the formatter object (`src/UTILS/isp_format_utility.spin2`, unchanged) to format the seated card, after the
+  same PSN check our format applies.
+- It exports the formatter program's tiers, `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH` and `SD_INCLUDE_REGISTERS`
+  (`SD_format_card.spin2:77-90`), so the write path is the formatter's own. The vehicle's `SD_INCLUDE_SPEED` comes too
+  (§11). HEALTH is the second stated exception to the vehicle's rule (C3x).
+- **Window: `WM_DIAG_SECTOR`** (C0). The watcher polls `getWriteDiag()`'s sector (HEALTH, `micro_sd_fat32_fs.spin2:6987`
+  working tree). The driver sets that sector at the start of each single-block write, before its CMD24 (`:23041`,
+  working tree). When the sector first equals probe 1 (sector 8,195 on this card, computed from the formatter's
+  constants), the watcher stamps the moment and freezes **400 µs later**.
+  - The ring then holds probe 1's CMD24 (byte argument 4,195,840), its data, the `$03` and what follows for the rest of
+    the 400 µs. Before it, about 0.64 ms of probe 0's write: its data response and busy release.
+  - Integrity: a CMD24 frame with argument 4,195,840.
+- If the capacity check passes, the format goes on to write the volume, unrecorded after the freeze. If it fails as at
+  crossing 177, the formatter puts the probes back and refuses, which is the state the audit met.
+
+**OS** (one-shot, `SD_bus_capture.spin2`, new arm `-D NEIGHBOUR_56 -D OS_READ_ORDER`, 320 MHz).
+- Init, then the same read order, with `trigger()` just before read k, a fresh init before each capture.
+- It captures k = 2 (a good read), and RO's first failing index, which reaches it by build symbols (C8). Each is a
+  separate download after the RO run that found it.
+- Each capture holds one read at 3.125 ns: the failing read's block on the card's grid, beside the driver's bytes.
 - **This is the H-D instrument, and it runs in the same seating.**
 
 ### 4.5 Criteria
 
 | Observation | Reading | Changes |
 |---|---|---|
-| A clean; after B, C fails | **H-F** (the wedge leaves the card degraded); the `$03` read on the wire (H-G) | card classification (asdfg); the formatter's message is checked against what the card did |
-| A fails with no write | not write-related | per the wire rows |
+| RO clean before the format; after FP, RO fails | **H-F** (the capacity check's failed write leaves the card degraded); the `$03` read on FP's wire (H-G) | card classification (asdfg); the formatter's message ("Nothing was changed on the card") is checked against what the card did |
+| RO fails before any format | not write-related | per the wire rows |
 | Tier 1 flags partial bytes | **H-A, ours** | driver fix (held); the burst sites first (CLAUDE.md item 5) |
-| OS: MISO edges within about 1 sample of the sample edge on failing bits | **H-D, ours** | driver fix (held): sample point or hp |
+| OS: the failing block is right on the card's grid, and the driver's bytes are it shifted by whole bits | **H-D, ours: receive framing** | driver fix (held): where the receive starts its byte grid after the token |
 | Data phase off-grid while the call returned data, then CMD13 read fatal | **H-H, ours, hidden by no-CRC** | driver fix (held); the no-CRC acceptance is a CRC-correctness item (memory: CRC is top priority) |
 | MISO low in the token wait | **H-B, card** | classification |
-| Off-grid R1 or token with tier 1 clean | **H-C** | classification, unless OS shows our sample point causes it |
+| Off-grid R1 or token with tier 1 clean, and OS shows the block itself on the grid the token set | **H-C** | classification |
 | CMD17 argument ≠ sector × 512 | **H-E, ours** | driver fix |
+| FP: probe 1's token, read on the card's grid, is a valid token shifted by n bits | **H-G** | as H-D, if the shift is ours |
 | **C fails, D clean** | the state lives in the session's SPI framing (host or card), not the media; it narrows to H-A, H-C, H-D or H-H. **No user remedy is concluded** until the wire row decides | per the wire row |
-| **C fails, D fails** (crossing 177: every later read failed; a new program was clean) | the state survives a re-init but not a new download | follow-on: an OS capture of D's first read, compared with a fresh download's first read. The difference between a re-init and a new program (cog restart, pin set-up, boot traffic) is the lead |
-| Nothing fails in A, C or D; the control audit is clean | not reproduced | follow-on: the same arms on card 25, the crossing-85 reproducer (S2). If card 25 also stays clean, the audit itself runs with `SD_AUDIT_READ_DIAG` (`isp_fsck_utility.spin2:241-249`), a control outside the vehicle, until a failure is caught; OS then runs at that failing index |
+| **C fails, D fails** (crossing 177: every later read failed; a new program was clean) | the state survives a re-init but not a new download | follow-on: an OS capture of D's first read, compared with a fresh download's first read. The difference between a re-init and a new program (cog restart, pin set-up, boot traffic) is the lead. Boot traffic itself cannot be observed (§1.3); the cog restart and pin set-up can, by the comparison |
+| Nothing fails before or after FP; the control audits are clean | not reproduced | follow-on: the same arms on card 25 (S2), though it is not shown to reproduce on this module (§4.2). If card 25 also stays clean, the audit itself runs with `SD_AUDIT_READ_DIAG` (`isp_fsck_utility.spin2:241-249`), a control outside the vehicle, until a failure is caught; OS then runs at that failing index |
 
-### 4.6 Seating (card 24; wedge-last order)
+### 4.6 Seating (card 24; wedge-last order; R6)
 
-1. FI (cold), identify.
-2. **RO A1/A2**, then **OS**, then the real audit (control).
-3. **RO B, C, D** (the wedge risk is last).
-4. Our format, if the card still answers.
-5. The closing identify.
+1. FI_LATE (cold), identify.
+2. **RO** (A1a, A1b, A2, C, D) on the card as it arrives, then **OS** (k = 2, and the failing index if RO found
+   one), then the real audit (control).
+3. **FP**: the format, recorded. This is the seating's first write.
+4. **RO** again (A1a, A1b, A2, C, D): the post-format read-order record.
+5. The real audit after the format: crossing 177's failing condition.
+6. **OS** at the post-format RO's first failing index, if any.
+7. The closing identify.
 
 - **An attended cycle is budgeted:** if the wedge ends the card, the swap's power-off is the cycle (R3).
-- Estimate (an **estimate**): 25 min.
+- Estimate (an **estimate**): 30–35 min (about ten downloads).
 
 ---
 
@@ -549,7 +647,7 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
   the re-format was refused (`answers=0`), and the closing identify was silent: CMD0 `$00` ×5, probe `$07A1_3203`,
   init −3 (run notes `:312-323`).
 - **Card 23's silent state is the same signature** (`:434-435`, `…162919.log`), reached from a failed format.
-- **Card 22 also died at its catalog seating, after error_injection** (`PUNCH-LIST.md:898`).
+- **Card 22 also died at its catalog seating, after error_injection** (`PUNCH-LIST.md:958`).
 - **The silent cards still booted the board.** Each silent identify downloaded with `* Hi! from FLASH *` and
   `Prop_Ver G` (cards 22, 8 and 23: `…165822.log:15-17`, `…164932.log:15-17`, `…162919.log:15-17`).
 
@@ -564,18 +662,18 @@ The forced read's start-token wait runs `card_read_timeout_ms`, 100 ms for SDHC
 
 ### 5.3 The programs and bounded tries
 
-- **Read half: up to 5 tries** of our format, then **RO** (A1, A2, C, D), then the real audit (control), stopping at
-  the first reproduction.
+- **Read half: up to 5 tries** of our format, then **RO** (A1a, A1b, A2, C, D), then the real audit (control),
+  stopping at the first reproduction.
   - **Why 5:** if the per-try chance is ≥ 0.5, 5 tries miss it with probability ≤ 0.5⁵ = 3%. Zero in 5 bounds the
     chance below 0.45 at 95% confidence (1 − 0.05^(1/5); arithmetic).
   - Our format took 20 s on this card (run notes `:306`).
-  - **OS** runs once after the first try, at k = 2 and at the failing index if there is one.
+  - **OS** runs after the first try, at k = 2 and at RO's failing index if there is one (C8).
 - **Silent half, last on the card:**
   1. the real standard benchmark (crossing 177's order);
   2. the vehicle's **existing `AUDIT_HS` arm** (`:78-79`), which puts `attemptHighSpeed()`'s CMD6 and its data
      block on the wire. Its HEAD and FULL captures cover the transaction where crossing 177's BH failed;
   3. **FI** on the next download, which captures the silent init. The ring shows whether MISO is held low through
-     every CMD0 try, and the init's busy wait (probe `$07A1_3203`).
+     CMD0 try 1, and the software record gives every try (probe `$07A1_3203`).
   - The swap's power-off clears it.
 
 ### 5.4 Criteria
@@ -585,15 +683,16 @@ As §4.5, plus:
 | Observation | Reading | Changes |
 |---|---|---|
 | Fails only on the try straight after a format; D clean | **H-F′** | classification; user note (a read just after a format can stall on this card) |
-| CMD6 or its block off-grid on the wire, tier 1 or OS showing our edge | **H-S2, ours** | driver fix (held) |
-| CMD6 clean on the wire, then the card holds DO low; FI shows MISO low throughout | **H-S1, card** | classification; the "card silent until power cycle" note goes into the card table |
+| CMD6 or its block off-grid on the wire, tier 1 or OS showing our framing | **H-S2, ours** | driver fix (held) |
+| CMD6 clean on the wire, then the card holds DO low; FI shows MISO low through try 1 and the software record shows every try `$00` | **H-S1, card** | classification; the "card silent until power cycle" note goes into the card table |
 | Not reproduced in 5 tries | the bound above | follow-on: RO on card 25 (S2) for the read half. For the silent half, `AUDIT_HS` already ran last, so its capture is the evidence whether or not the card died. If it did not die, `SD_RT_error_injection` (the catalog's silencer) runs last at card 22's next seating, followed by FI |
 
 **Expected:** the read half reproduces within 5 tries. The silent half reproduces at `AUDIT_HS`.
 
 ### 5.5 Seating
 
-- **Order:** FI (cold), identify, the tries, OS, then the standard benchmark, `AUDIT_HS` and FI (silent), last.
+- **Order:** FI (cold), identify, the tries (the first write follows the identify), OS, then the standard benchmark,
+  `AUDIT_HS` and FI (silent), last.
 - Estimate (an **estimate**): 35–40 min.
 
 ---
@@ -607,9 +706,10 @@ As §4.5, plus:
   - The audit download began 0.8 s later (`SD_FAT32_audit_261201-155257.log:12`).
   - **Nothing at all came from the P2:** no flash-program lines, no `Prop_Ver`. "No Propeller v2 device found"
     came 4.1 s later (`:13`).
-  - The same happened 9 min later (`…160145.log:12-13`).
+  - **The same happened 9 min later** (`…160145.log:12-13`), after a fresh reset by pnut-term-ts for that download.
   - The board was **powered** and drew 0.04 A (Stephen, run notes `:107`). A power cycle with card 25 left in
     cleared it (`:110-117`).
+  - `pnut-term-ts -n` still listed the PropPlug during the episode (run notes `:105`).
 - **Every other "No Propeller v2 device found" in `tools/logs` is classified** (search:
   `grep -rl "No Propeller v2 device found" tools/logs`, 351 files):
 
@@ -626,48 +726,60 @@ As §4.5, plus:
 | 2026-11-27 13:26 | identify | **unpowered**, by the power check that followed (run notes 20261128 `:1459-1466`, `:1569-1572`) |
 | 2026-02-26 to 2026-09-05 | about 300 logs | Not read one by one. They come in bursts of whole suite lists failing within minutes (for example 05-24 15:35), the shape of a sweep run against an absent or unpowered board, before the current module. **An inference, marked as one** |
 
-- **The correction.** The crossing-177 episode is the **only** one with a powered board. `PUNCH-LIST.md:927` ("the
-  same … on other cards and other days") and revision 1 of this file both implied a pattern that is not there. The
-  punch line is the arbiter's to correct.
+- **The correction.** The crossing-177 episode is the **only** one with a powered board. The punch entry now says so
+  (`PUNCH-LIST.md:1003-1006`).
 
-### 6.2 Hypotheses (H5b restated against card states)
+### 6.2 Hypotheses
 
-**The evidence against the simple form.** A card holding the line low (cards 22 and 23 silent) and a card silent
-with the bus released (card 8) all let the board boot from flash (§5.1). So "a card driving P58 breaks the flash
-probe" is contradicted as stated.
-
-| H | Hypothesis | Prediction the analyzer checks |
+| H | Hypothesis | What host-side evidence can show |
 |---|---|---|
-| H5a | **Adapter:** the reset line or serial path is dead while the port enumerates | no reset pulse on the reset line at the download, or no bytes on P63 |
-| H5b′ | **One card state corrupts the flash status read in a specific way.** At the ROM's status read ($05) the card is selected (P60 low between flash clocks) and P61, its SCK, is static, so the card's DO is one fixed level. A card level of **1 makes the status `$FF`**: WEL = 1, so the ROM concludes "no SPI memory" and goes to **SD boot on our card** (P60 pulled up by the card), which can take far longer than pnut-term-ts's 4 s handshake. A level of 0 gives `$00`: flash ready, matching the silent cards that booted. **A status with BUSY = 1 and WEL = 0** (the ROM waits on BUSY, P2KB `p2kbArchSpiFlashBoot`) needs the flash itself busy, or a DO that changes during the read, so it is the less likely path | P58 high through the status read; no flash read after it; SD-mode traffic (P61 as clock, P60 as CS) for seconds; nothing on P62 within 4 s |
-| H5c | **Supply** | current outside the baseline band; nothing on any pin after reset |
-| H5d | **The chip** | reset released, and no ROM activity at all on P58–P61 |
-| H5e | **The program's end state** reaches the boot only through H5b′ | recurs after multiblock, not after the control |
+| H5a | **Adapter:** the reset line or serial path is dead while the port enumerates | L3 (USB replug) restores. `-n` alone cannot show it: the port enumerated through the episode |
+| H5b′ | **A card state corrupts the ROM's flash status read** (narrowed below) | **Nothing observes it directly:** the P58 level, the status read and any SD-boot traffic happen before our program runs (§1.3). Consistent signs only: the stall recurs after multiblock and not after the control; L3 does not restore it and L5 does |
+| H5c | **Supply** | an L2 reading outside the baseline band |
+| H5d | **The chip** | none that separates a transient chip state from H5b′. A stall that L5 does not clear sets the module aside |
+| H5e | **The program's end state** reaches the boot only through H5b′ | the recurrence pattern: after multiblock, not after the control |
+
+**H5b′, and the evidence against it.** The mechanism proposed: at the ROM's status read ($05) the card is selected
+(P60, the flash clock, low between flash clocks) and P61, the card's SCK, is static, so the card's DO is one fixed level
+on P58. A level of 1 would make the status `$FF`, so WEL = 1, the ROM would conclude "no SPI memory" and go to SD boot
+on our card, which can outlast pnut-term-ts's 4 s handshake. Three facts stand against it:
+- **The flash drives P58 during the status read.** It is the flash's DO. A card level can change the bits the ROM
+  reads only by contending with the flash's driver, so a card merely holding a level is not enough.
+- **Card 8, silent with the bus released, still booted** (`…164932.log:15-17`). A released line read as `$FF` by our
+  init did not stop the ROM finding flash.
+- **Every suite ends with its card in SPI mode, and the next download works.** An SPI-mode card that is selected drives
+  DO high when idle, so "a card driving 1 when selected" is the ordinary end of every run, and it boots.
+
+What survives is a **narrow form:** a card state, reached on card 25 at the end of that one multiblock run, that drives
+P58 hard enough to override the flash. Neither the ordinary SPI-mode end nor a released line does that. Nothing here
+can observe it. It is listed because R1 forbids dropping a hypothesis the evidence has not excluded, and it is now the
+least supported of the five.
 
 **The 0.04 A has three readings:** held in reset, the ROM running at RCFAST, or a ROM shutdown at 20 kHz (P2KB
-`p2kbArchBootPatternSelection`, the shutdown clock). The baseline below includes **the P2 held in reset**.
+`p2kbArchBootPatternSelection`, the shutdown clock). The baseline below separates them only if the P2 can be held in
+reset for a reading (§10 Q5).
 
 ### 6.3 The measurement
 
-**Analyzer** (§1.3): attached at the power-off swap into card 25 and detached at the swap out. It records every
-download's reset in the seating.
-- A normal download's record is the **baseline boot traffic**. It also serves item 2: the SCK edges with CS low that
-  the card sees during the probe and during the flash program.
-- A stuck download's record is the **cause**.
+**What is recorded at every download in the seating:** the log with its timestamps, `-u` (below), and a
+`pnut-term-ts -n` line before the next download.
 
 **`-u`.** `run_test.sh -u` passes pnut-term-ts's USB-level TX/RX byte dump through (`run_test.sh:324-335`). The tree
 documents it as a TX/RX **byte** dump (`DOCs/P2-HAZARD-REGISTER.md:212`; `DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md:222`).
 pnut-term-ts's source is not in this tree and was not reachable, so whether `-u` shows the DTR toggle is
-**unknown**. The analyzer's reset channel covers it either way.
+**unknown**. Nothing else here sees the reset line.
+
+**What the monitor can and cannot show.** It records only inside a program that boots. It sees nothing of a
+download that stalls, and nothing of the ROM. Item 5's measurement therefore uses no capture.
 
 **Baseline currents (attended, in S1, about 5 min):**
-- the P2 **held in reset**, if the rig gives a way to hold it, such as a held reset button. Whether it has one is not
-  checked here;
+- the P2 **held in reset**, only if Stephen has a way to hold it (§10 Q5);
 - just after power-up;
 - during a suite;
 - 10 s after `END_SESSION`.
 
-**Recurrence (S2, card 25):**
+**Recurrence (S2, card 25), after RO and FI_LATE have run on the card** (M5: a stall must not end the seating before
+the read-order record is taken):
 1. **Rep 1, faithful.** Crossing 177's whole card-25 seating, in its order: identify, F, AU, BS, BH, speed and
    hs_integrity, crc_validation and error_injection, multiblock, then the audit with `-u` straight after (run notes
    `:86-104`; that seating took about 8 min). Every swap is a power cycle, so each seating starts from power-up. The
@@ -676,30 +788,35 @@ pnut-term-ts's source is not in this tree and was not reachable, so whether `-u`
 3. **Control ×3:** identify, then the audit with `-u`.
 
 **On a stop, a ladder.** Stop at the first step that restores downloads. Every step is attended, with Stephen's
-hands.
+hands. The ladder has no △ step (R5) and no probe (R4).
 
-| Step | Action | Restores ⇒ |
-|---|---|---|
-| L0 | Save the analyzer's record of the failed download's reset, the log, and `pnut-term-ts -n` | — (this record is the cause evidence) |
-| L1 | Wait 70 s (beyond the ROM's 60 s serial fallback window), then retry once | **H5b′:** the ROM was in a long SD-boot attempt; the analyzer shows it |
-| L2 | Stephen reads the current | (a reading) |
-| L3 | Replug the PropPlug's USB, board powered; retry | **H5a** |
-| L4 | Only with Stephen's word (§10 Q3): △ ON with the board powered; retry; △ back OFF | H5b′ (boot path) |
-| L5 | **The swap's power-off.** The ladder ends there: no extra ON/OFF pair. Crossing 177 already showed that a cycle with card 25 in clears it | — |
+**Revision 3's L1 (wait 70 s, then retry) is dropped.** The record already answers it: the second failed download came
+9 minutes after the first, after pnut-term-ts had reset the board again (`…160145.log:12-13`). A state that ends by
+itself within the ROM's 60 s window would have cleared by then.
+
+| Step | Action | If it restores | If it does not | What it cannot separate |
+|---|---|---|---|---|
+| L0 | Save the failed download's log and timestamps, and a `pnut-term-ts -n` line | — | — | It separates only a PropPlug that no longer enumerates (the host's USB side) from everything else |
+| L2 | Stephen reads the current | (a reading) | — | Outside the baseline band: **H5c**. Inside it: H5a, H5b′ and H5d stay together, because 0.04 A has three readings (§6.2) |
+| L3 | Replug the PropPlug's USB, board powered; retry | **H5a** (the adapter's state) | the adapter's USB state is out | The adapter's wiring to the board (reset, TX/RX) against the board side |
+| L5 | **The swap's power-off.** The ladder ends there: no extra ON/OFF pair. Crossing 177 already showed that a cycle with card 25 in clears it | the state lives in board power | **H5d**: the module is set aside | H5b′, H5c and a transient H5d. The card leaves in the same act, so the card's part is not separable here; crossing 177's cycle with card 25 left in already says power alone clears it |
 
 **What each result changes:**
 - **H5a:** an apparatus note.
-- **H5b′:** a user doc note (a card in this state, on the Edge's shared pins, stops flash boot until power is
-  cycled). The card state is named from the analyzer's P58 level and FI.
+- **H5b′:** cannot be confirmed by any instrument here. If the stall follows multiblock only and L3 does not restore
+  it, it is a reading the evidence allows, against the three facts above. Any user doc note is put to Stephen as an
+  inference, marked as one.
 - **H5c:** a supply finding.
 - **H5d:** the module is set aside.
 
-**If it does not recur (the expected outcome):** cause is still reached, by the analyzer **staying armed on the edge
-pins** for every later visit until release.
-- It is attached at each visit's first power-off swap, with the same trigger, so the next stall is captured whichever
-  card is seated.
-- The entry does not close on non-recurrence. It closes on the captured record, or goes to Stephen with all six reps'
-  logs and the baseline boot record.
+### 6.4 If it does not recur (the expected outcome)
+
+- **No instrument we have reaches cause.** The analyzer is ruled out (R4). The monitor runs only inside a program
+  that boots (§6.3). The host side sees only enumeration, the absent reply and the current.
+- **So R1 cannot be met by measurement on this item.** The entry does not close on non-recurrence. It goes to
+  Stephen with all six reps' logs, the three controls, the `-n` lines and the baseline currents, and its closure
+  needs his ruling (§10 Q5).
+- **No instrument is invented to fill the gap.**
 
 **Seating estimate** (an **estimate**): 35 min, or 45 with a stop.
 
@@ -707,9 +824,16 @@ pins** for every later visit until release.
 
 ## 7. Common to every capture
 
-- **Command form:** `./run_test.sh ../diagnostic-tests/SD_bus_transaction_audit.spin2 -D NEIGHBOUR_56 -D <arm>`.
+- **Command forms** (every one carries `-D NEIGHBOUR_56`):
+  - the vehicle: `./run_test.sh ../diagnostic-tests/SD_bus_transaction_audit.spin2 -D NEIGHBOUR_56 [-D <arm> …]
+    [-D SD_TEST_CLK_200]`, the arm being none (the default arm), `AUDIT_FIRST_INIT` (+ `FI_LATE`),
+    `AUDIT_READ_ORDER`, `AUDIT_FORMAT_PROBE`, `AUDIT_STRAND_READBACK` or `AUDIT_HS`;
+  - the one-shot: `./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D NEIGHBOUR_56 -D OS_READ_ORDER
+    -D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>` (C8), and its self-test as its header gives it;
+  - the suite's recording build: `./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+    -D NEIGHBOUR_56 -D WIRE_34 -D <W34_ZERO | W34_SILENT | W34_REFUSED> -t <s>`.
 - **Decoding:** `rec_extract.py`, `bus_audit.py` (with C5), and `capture_inventory.py` (with C4).
-- **The PSN check** runs before any write.
+- **The PSN check** is the seating's identify, and it comes before the seating's first write (R6).
 - **A red ends its program, not the visit** (operating core item 4). A card that goes silent ends its seating at the
   next swap.
 
@@ -717,44 +841,99 @@ pins** for every later visit until release.
 
 ## 8. Revised bench order
 
-Every seating starts at a power-off swap (R2), which is also its power cycle (R3). Card-killing steps come **last
-within each card**.
+Every seating starts at a power-off swap (R2), which is also its power cycle (R3). Each seating's first program is
+read-only, and its first write follows its identify (R6). Card-killing steps come **last within each card**. No step
+attaches anything to the module (R4), and no △ step is planned (R5).
 
 | Seating | Card | Steps, in order | Attended | Estimate |
 |---|---|---|---|---|
-| S1 | violet (seated) | power ON; **vehicle default arm** (re-certification, §1.5); OS self-test; FI (cold); identify; FI_LATE; baseline currents (4) | power ON, 4 readings | 20 min |
-| S2 | 25 | swap; **analyzer attached at this power-off**; FI (cold); rep 1 (faithful) ending with audit `-u`; reps 2–6; control ×3; RO A1/A2 (the AUDIT-READS reproducer; no margin claim with the probes attached); FI_LATE (after multiblock); on a stop, L0–L4 | swap, analyzer on, the ladder if needed | 35–45 min |
-| S3 | 24 | swap; **analyzer detached** (stays connected if the stall was not seen and Stephen keeps it, §6.3); FI; identify; RO A1/A2; OS; audit (control); RO B/C/D; our format if answering; closing identify | swap | 25 min |
+| S1 | violet (seated) | power ON; **FI (cold)**; identify; **vehicle default arm** (re-certification, §1.5; the first write); OS self-test; FI_LATE (after identify and the default arm); baseline currents (3, or 4 with a held reset) | power ON, the readings | 20 min |
+| S2 | 25 | swap; FI (cold); identify; **RO** (A1a, A1b, A2, C, D: the AUDIT-READS candidate); **FI_LATE** (after RO); then rep 1 (faithful) ending with audit `-u`; reps 2–6; control ×3; on a stop, L0, L2, L3, and L5 is the next swap | swap, the ladder if needed | 35–45 min |
+| S3 | 24 | swap; **FI_LATE (cold)**; identify; RO; OS; audit (control); **FP** (the format, recorded; the first write); RO (post-format); audit (after the format); OS (post-format failing index); closing identify | swap | 30–35 min |
 | S4 | 22 | swap; FI; identify; ≤ 5 × (format → RO → audit); OS; BS; **AUDIT_HS** (last); FI (silent) | swap | 35–40 min |
-| S5 | 8 | swap; FI; identify; our format; FI (after the format); ST Stage 1 (2 if needed); **forced tail last, if ruled** | swap | 25–35 min |
-| S6 | 7 | swap; identify; 2 × (format → FI); format → identify → FI; FI_LATE; **at the visit's closing power-off, Stephen sets △ ON** | swap, △ flip at power-off | 20 min |
-| next power-up | 7, then 8 | card 7 with △ ON: 2 × (format → FI); **swap with △ back OFF**; card 8: ST read-back (c) first, then its own follow-ons if any | the overnight power-off carries the flip; one swap | 15 min |
+| S5 | 8 | swap; FI; identify; our format; FI (after the format); audit; BS; 8W; **the suite, recording W1** (last) | swap | 20–25 min |
+| S6 | 7 | swap; identify; 2 × (format → FI); format → identify → FI; format → **FI_LATE** | swap | 25 min |
+| S7 | 8 | swap; FI (cold); **read-back arm** (if S5 reproduced); identify; our format; FI; audit; BS; 8W; **the suite, recording its next window** (W2 if S5 reproduced, else W1) (last) | swap | 20–25 min |
+| next power-up | 8 (still seated) | FI (cold); read-back arm (if S7 reproduced); identify; crossing 177's order; **the suite, recording its next window** (last) | the closing power-off is the cycle; no swap | 20–25 min |
 
-- **Totals (estimates):** about 3 h to 3 h 35 min this visit; five swaps; **no power cycle that is not a swap**.
-  The next power-up adds about 15 min and one swap.
-- **If Stephen wants item 1's read-back (c) in this visit:** one extra swap at the end (card 7 → card 8), with no
-  extra cycle, and the △ ON half moves to the next visit's start alone.
-- **If Stephen rules the forced tail out:** S5 is about 25 min.
+- **Totals (estimates):** the seatings S1–S7 sum to 185–215 min (20 + 35 + 30 + 35 + 20 + 25 + 20, and
+  20 + 45 + 35 + 40 + 25 + 25 + 25). Six swaps at about 3 min each (requested 23:41Z, ready 23:44Z, run notes
+  20261201-6 `:241`) add about 18 min. That is **about 3 h 25 min to 3 h 55 min**, with six swaps and **no power
+  cycle that is not a swap**. The next power-up adds 20–25 min, with no swap.
+- **Against revision 3:** S3 grows by about 5–10 min (FP and the post-format record replace phase B), S6 by about
+  5 min (FI_LATE after a format); S2 loses L1.
+- **O△, only if allowed (§3.4):** the closing power-off becomes the swap card 8 → card 7 with △ ON. The next power-up
+  runs card 7's 2 × (format → FI), about 10 min, then the swap card 7 → card 8 with △ OFF before card 8's run. That
+  adds two swaps and about 16 min, and no cycle that is not a swap.
+- **If S5's run does not reproduce,** S7 and the next power-up repeat W1 (§2.6), and the seatings' lengths are
+  unchanged.
 
 ---
 
 ## 9. Code to write
 
-Each piece gets a deep and an adversarial audit before any bench run (charter §7.4; `RELEASE-STATUS.md:76-79`).
+Each piece gets a deep and an adversarial audit before any bench run (charter §7.4; `RELEASE-STATUS.md:78-81`).
 
 | ID | What | Where | Notes |
 |---|---|---|---|
-| C0 | Watcher mode **`WM_STAMP`**: freeze a set time after a stamp the program cog posts | `SD_bus_transaction_audit.spin2` (`watchOnce`, `:1281-1334`) | used by ST's tail; no other mode changes |
-| C1 | Arm **`AUDIT_FIRST_INIT`** (FI), and sub-flag **`FI_LATE`** (arms C6's knob, prints its byte log; exports `SD_INCLUDE_TEST_HOOKS`) | the same file | exports `SD_INCLUDE_HEALTH` under this arm only; 200 MHz by its run line |
-| C2 | Arm **`AUDIT_READ_ORDER`** (RO): geometry from sectors 0 and P; phases A1/A2/C/D; sub-flag **`READ_ORDER_PROBE_WRITE`** (B: every probe read, then probe 0 and probe 1 written, read back and put back) | the same file | exports nothing beyond the default arm's, so its driver image is the default arm's (`:270-273`); results stored and printed after each freeze |
-| C3 | Arm **`AUDIT_STRAND`** (ST): `ST_SECTOR`, the preconditions, attempts 1–3 with FULL, CALIBRATED and FULL windows; sub-flags **`AUDIT_STRAND_READBACK`** (read-only), **`AUDIT_STRAND_REPLAY`** (Stage 2) and **`AUDIT_STRAND_TAIL`** (the forced limb, built only once Stephen allows it) | the same file | exports `SD_INCLUDE_TEST_HOOKS` |
-| C3x | **Arm exclusivity:** FI, RO and ST are each exclusive with each other and with `AUDIT_HOOKS` and `AUDIT_HS`, and every sub-flag needs its arm, by `#error` as `:259-268` does. The header's arm list (`:62-85`) and the "what it writes" note (`:90-93`, which ST's `ST_SECTOR` widens) are updated | the same file | — |
-| C4 | Scenario rows for FI, FI_LATE, RO-A1/A2/B/C/D, ST-1/2/3/tail and OS, each with its graded answer | `DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md` | without them the captures are unmatched |
-| C5 | **Required decoder work** in `tools/bus_audit.py`. For every command, find the reply's start bit after the frame and report the byte index and **bit offset** from the host's byte grid; the same for data tokens and the data phase. Flag off-grid. Classify a CMD0 first byte that is a **rise** (low bits, then high, no start bit) apart from an R1. Report the post-read CMD13's R2 on the card's grid | `tools/bus_audit.py`, `tools/capture_inventory.py` | test cases in `tools/test_bus_audit.py`: R1 on the grid at NCR 1 and 8; `$C1 $7F` (a `$05` two bits early, `PUNCH-LIST.md:1642`); the `$3F` rise; a late R1 at byte 20; a block one bit early (`$D52A` for `$AA55`, `:6412`); a token `$03` that is a `$05` off by n bits |
-| C6 | **Driver, TEST_HOOKS only:** `setTestInitCmd12Polls(n)`, n ≤ 64, one-shot for the next init. It is read where the bound is set (`micro_sd_fat32_fs.spin2:21481`), with the poll bytes logged in the loop (`:21482-21517`), and a getter for the log, beside `setTestInitCmd12Unheard` (`:9507`). The audit checks that a setter called before `initCardOnly()` reaches the program's first init | `src/micro_sd_fat32_fs.spin2` | **only if §10 Q1 is yes.** It is a driver edit after the frozen pass, so it goes through `FINAL-DRIVER-PASS-PLAN.md` (the held queue). **Sealed digests:** every build exporting `SD_INCLUDE_TEST_HOOKS` (the suites and the vehicle) gets a new binary and digest; shipping builds compile it out and are expected byte-identical, which the seal's rebuild confirms |
-| C7 | **Conditional:** the wire inside `SD_RT_crc_validation_tests` (the recorder if its `.lst` end is below `$37F80`, else a one-shot sized to the headroom), triggered before #34's second read | the suite | only if Stage 3 reproduces where Stages 1–2 did not (§2.6) |
-| C8 | Arm **`OS_READ_ORDER`** in the one-shot vehicle: init, the read order, `trigger()` before read k, for k = 2 and the failing index | `diagnostic-tests/SD_bus_capture.spin2` | its self-test runs first (§1.5) |
-| — | Item 5 | no code | the analyzer, `-u`, `pnut-term-ts -n` and the logs' timestamps |
+| C0 | **Watcher modes.** (a) In the suite (C7): the `WM_TIME` part of the vehicle's `watchOnce` (`SD_bus_transaction_audit.spin2:1294-1301`, `:1332-1334`), with `wGo` set at the stamp. (b) In the vehicle, the new **`WM_DIAG_SECTOR`** for FP: poll `sd.getWriteDiag()`'s sector until it equals the target, stamp, then freeze `wDt` later. `getWriteDiag()` only reads hub variables (`micro_sd_fat32_fs.spin2:7018-7021`, working tree), so it is safe to call from the watcher's cog | the suite (a); `SD_bus_transaction_audit.spin2` (b) | `WM_STAMP` is dropped (§1.1). No other mode changes |
+| C1 | Arm **`AUDIT_FIRST_INIT`** (FI), and sub-flag **`FI_LATE`** (arms C6's knob, prints its byte log; exports `SD_INCLUDE_TEST_HOOKS`) | `SD_bus_transaction_audit.spin2` | exports `SD_INCLUDE_HEALTH` under this arm, a stated exception (§3.3); 200 MHz by its run line; dt 600 µs |
+| C2 | Arm **`AUDIT_READ_ORDER`** (RO): geometry from sectors 0 and P; phases A1a/A1b/A2/C/D, three reads a window; prints `RO FIRST-FAIL index=<k>` | the same file | writes nothing; exports nothing beyond the default arm's (`:270-273`); results stored and printed after each freeze. Revision 3's `READ_ORDER_PROBE_WRITE` (phase B) is withdrawn |
+| C3 | Arm **`AUDIT_STRAND_READBACK`** (read-only): locates the suite's scratch sector as the suite does, reads it once, classifies it against the eight positions of §2.4 with the nonce recovered from the block | the same file | writes nothing; exports nothing beyond the default arm's |
+| C9 | Arm **`AUDIT_FORMAT_PROBE`** (FP): the PSN check, then a format through `isp_format_utility` (unchanged), with C0(b) freezing 400 µs after probe 1's write starts | the same file | exports `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH`, `SD_INCLUDE_REGISTERS` as `SD_format_card.spin2:77-90`, a stated exception; probe 1's sector from the formatter's constants (`isp_format_utility.spin2:145-147`) |
+| C3x | **Arm exclusivity and the header.** FI, RO, FP and the read-back arm are each exclusive with each other and with `AUDIT_HOOKS` and `AUDIT_HS`, and every sub-flag needs its arm, by `#error` as `:259-268` does. The header's arm list (`:62-85`) gains the four arms. Its tier rule (`:81-85`) gains the two HEALTH exceptions with their reasons (FI §3.3, FP §4.4). **Its "what it writes" note (`:90-93`) is revised:** RO, FI, FI_LATE and the read-back arm write nothing; FP writes what a format writes (the capacity check's probes and, when the check passes, the whole volume), and leaves the card formatted or as the formatter reports | the same file | — |
+| C4 | Scenario rows for FI, FI_LATE, RO-A1a/A1b/A2/C/D, FP, the read-back, OS, and the suite's W0, W1, W2 and W2b, each with its graded answer; and a **"window not reached"** grade for a `REC CAPTURE` with `win=NOT_REACHED` | `DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md`, `tools/capture_inventory.py` | without them the captures are unmatched |
+| C5 | **Required decoder work** in `tools/bus_audit.py`. For every command, find the reply's start bit after the frame and report the byte index and **bit offset** from the host's byte grid; the same for data tokens and the data phase. Flag off-grid. Decode a data phase on the card's grid after its token and report the whole-bit shift against the driver's bytes (H-D). Classify a CMD0 first byte that is a **rise** (low bits, then high, no start bit) apart from an R1. Report the post-read CMD13's R2 on the card's grid | `tools/bus_audit.py`, `tools/capture_inventory.py` | test cases in `tools/test_bus_audit.py`: R1 on the grid at NCR 1 and 8; `$C1 $7F` (a `$05` two bits early, `PUNCH-LIST.md:1722-1723`); the `$3F` rise; a late R1 at byte 20; a block one bit early (`$D52A` for `$AA55`, `:6519`); a token `$03` that is a `$05` off by n bits |
+| C6 | **Driver, TEST_HOOKS only:** `setTestInitCmd12Polls(n)`, n ≤ 64, one-shot for the next init. It is read where the bound is set (`micro_sd_fat32_fs.spin2:21481`), with the poll bytes logged in the loop (`:21482-21517`), and a getter for the log, beside `setTestInitCmd12Unheard` (`:9507`). The audit checks that a setter called before `initCardOnly()` reaches the program's first init | `src/micro_sd_fat32_fs.spin2` | **only if §10 Q1 is yes.** It is a driver edit after the frozen pass, so it goes through `FINAL-DRIVER-PASS-PLAN.md` (the held queue). **Sealed digests:** every build exporting `SD_INCLUDE_TEST_HOOKS` (the suites and the vehicle) gets a new binary and digest; shipping builds compile it out and are expected byte-identical, which the seal's rebuild confirms. **Its seal baseline is taken after the in-flight driver fixes are committed**, so C6's digest change is not mixed with theirs |
+| C7 | **The suite's recording build** (below) | `src/regression-tests/SD_RT_crc_validation_tests.spin2` | the default build is unchanged and byte-identical (the seal's rebuild confirms it) |
+| C8 | Arm **`OS_READ_ORDER`** in the one-shot vehicle: init, the read order, `trigger()` before read k, for k = 2 and the failing index. **The failing index reaches it as build symbols**, the pattern the formatter's bench build uses for its PSN (`tools/compile_one.sh` header): `-D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>`, decoded by `#ifdef` chains, with an `#error` unless exactly one of each is given or `OS_FAIL_NONE` is. The arbiter composes the run line from RO's `RO FIRST-FAIL` line; each OS run is its own download after that RO run. With `OS_FAIL_NONE` it captures k = 2 and prints NOT RUN for the failing capture | `diagnostic-tests/SD_bus_capture.spin2` | its self-test runs first (§1.5) |
+| — | Item 5 | no code | `-u`, `pnut-term-ts -n`, the logs' timestamps and Stephen's current readings |
+
+**C7 in detail.** Everything is under `#ifdef WIRE_34`.
+- **Flags.** `WIRE_34` needs exactly one of `W34_ZERO`, `W34_SILENT` and `W34_REFUSED`. Each window flag without
+  `WIRE_34` is an `#error`, as is `WIRE_34` with none or more than one window flag. So are `WIRE_34` with
+  `RT_USER_BUILD` (no test hooks, so #34 cannot run) and with `SD_PINS_EXTERNAL` (the monitor watches the Edge's pins).
+  It sets `#define BUS_RECORDER` and `#pragma exportdef BUS_RECORDER`, as the vehicle does (`:273`).
+- **Stamp and mailbox** (DAT longs, the vehicle's names, `:296` and `:1247-1269`): `wReq`, `wMode`, `wDt`, `wGo`,
+  `wCancel`, `wResult`, `wFrozeCT`, plus `wireFrozenBy` (none, caller, watcher, end) and `wirePosted`.
+  - **The handshake.** The suite cog writes `wMode := WM_TIME`, `wDt`, `wGo := getct()` (the stamp), `wCancel := 0`,
+    `wResult := W_IDLE`, then `wirePosted := 1`, then **`wReq := 1` last**. The watcher, polling `wReq`, runs the
+    window. On time it calls `mon.freeze()`, sets `wFrozeCT` and `wResult := W_FROZE`, and **clears `wReq` last**.
+  - After the call returns, the suite cog sets `wCancel := 1` and waits up to 200 ms for `wReq == 0` (the vehicle's
+    `finishWatch()`). If the watcher did not freeze, the suite cog calls `mon.freeze()` itself (frozen by caller).
+  - W1 posts nothing: the suite cog freezes directly.
+  - None of this touches the bus.
+- **The watcher's registration** (`isp_rt_utilities.spin2:3091-3198`, `:4615-4715`):
+  - a DAT array `wire_watch_stack LONG 0[WATCH_STACK_LONGS + 1]`, registered with
+    `utils.prepWorkerStacks(@wire_watch_stack, 1, WATCH_STACK_LONGS)` before the launch;
+  - the launch is `utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire watcher")`, then
+    `cogspin(utils.COG_HELPER_BASE, wireWatcher(), utils.workerStack(@wire_watch_stack, 0, WATCH_STACK_LONGS))`,
+    both on the suite cog, so the framework pairs them;
+  - the watcher is stopped (`cogstop`) and judged with
+    `utils.reportWorkerStacks(@wire_watch_stack, 1, WATCH_STACK_LONGS)` at the end of `runSuiteBody()`, before
+    `suite_done := 1`, so the totals see a registered, judged, ended helper.
+  - W1 launches no watcher.
+  - The driver's worker still starts on cog 2, the lowest free cog, at every start in the suite.
+- **The recorder's cog 7** is launched by `mon.arm()` through the monitor's own COGCHK guard, not
+  `cogFreeForLaunch()`. It is reclaimed by `mon.waitDone(1000)` after the freeze and before the totals, so the
+  end-of-run cog check (`checkCogsEnded()`, `:4650-4715`) finds it ended.
+- **The extent check.** Before arming, the build compares its own extent with `mon.REC_NOTE`, as the vehicle checks its
+  own against `GUARD_BASE` (`SD_bus_transaction_audit.spin2:585-590`). If it does not fit, it prints `REC CAPTURE …
+  win=REFUSED`, arms nothing, and the suite runs unrecorded.
+- **The dump: a copy, not shared code.** The suite carries a copy of the vehicle's `dumpCapture()` and its note layout
+  (`SD_bus_transaction_audit.spin2:166-179`, `:1210-1233`): the `REC CAPTURE`, `REC READING` and `REC HEALTH` lines,
+  then the `REC META` and `REC RING` blocks through `utils.dbgMemDump()`.
+  - **Why a copy.** Sharing it means either a new object both programs declare, which changes the vehicle's image for
+    no gain of its own, or code in `isp_rt_utilities`, which changes every suite's binary and digest. The copy is
+    compiled only under `WIRE_34`, which no sealed build defines.
+  - **The format's one owner** stays `tools/rec_extract.py`'s header (its SEVERAL CAPTURES IN ONE TRANSCRIPT
+    section). The copy's audit checks it against that header, and S5's first capture is graded by
+    `capture_inventory.py` before any reading is taken from it.
+  - The dump runs after the closing test's `showSubTestResults()` and before `suite_done := 1`, from the suite cog,
+    which is in `DEBUG_COGS`. The watcher and the recorder never print, so `DEBUG_COGS` (`:176`) is unchanged; the
+    cog-map note (`:174-175`) gains the watcher under the flag.
+- **The W2 software line**, printed straight after the read after returns (§2.3): `[wire34] read after %d, no-answer
+  %d, CMD12 stops %u`. It is hub reads only.
 
 ---
 
@@ -768,66 +947,127 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
      in an `SD_INCLUDE_INSTRUMENT` + `SD_INCLUDE_DEBUG` build (`:133-136`, `:7998-8417`). That measures the card in
      the transfer state, not the state the init meets.
    - **Recommendation: C6.**
-2. **#34's forced-limb tail** (§2.4). This ruling is being put to Stephen. The design is complete either way, and
-   the tail and Stage 3 are built and run only if he allows them.
-3. **△ with the board powered** (ladder L4). It is a physical act he has not been asked about. The S6 flip is made
-   at a power-off.
-4. **The analyzer.** Does Stephen agree to attach it at the swap into card 25, and to leave it armed on the edge
-   pins for later visits if the stall does not recur (§6.3)? Which pin on the edge carries the reset line, and is
-   there a way to hold the P2 in reset for the baseline reading?
-5. **`PUNCH-LIST.md:927`** misstates the other no-device episodes (§6.1). The correction is the arbiter's to make.
+2. **Item 1, if three runs do not reproduce** (§2.6). The ruled method then has no further step. Does the item close
+   on the three clean captures, or does Stephen name a further step? Asked now so the visit's outcome is not left
+   without a ruling.
+3. **△ at a power-off swap (R5),** being asked by the arbiter. If Stephen allows it, O△ (§3.4) is added to §8 as
+   written; if not, H2c stays open (§3.4).
+4. **Item 2's open axis (H2c), without △.** One comparison could separate H2h from boot traffic: our format followed
+   by a re-init **inside the same program**, with no download between, captured by FI's window. It would need the
+   formatter and the recorder in one program (FP already puts them together, so the hub fit is FP's). It is an
+   added experiment, so it is not planned here.
+5. **Item 5's closure and its baseline** (§6.4). If the stall does not recur, does Stephen accept the six reps and
+   the controls as the closing record, or rule otherwise? And is there a way, with his hands, to hold the P2 in
+   reset for one current reading (§6.2)? Without it, the 0.04 A's three readings stay together.
+6. **Two stale records, the arbiter's to correct:**
+   - `PUNCH-LIST.md:1007` still names "logic analyzer on the edge pins" and the intervention ladder as item 5's
+     measurement; the entry's ruling (`:994-999`) supersedes it;
+   - `FINAL-DRIVER-PASS-PLAN.md:45` (I2) holds `INIT-CMD12-R1-RECORDS-THE-MISFRAMED-BYTE` as "held since crossing
+     159", but the driver already records the off-grid reply (§3.1).
 
-## 11. Not checked
+## 11. Not checked, and the measured sizes
 
-- **Hardware.** Nothing here has run. The ring figures and windows are arithmetic.
+- **Hardware.** Nothing here has run. The ring figures and windows are arithmetic, and the per-read 0.25 ms is an
+  estimate.
 - **The driver's time between bytes at the init clock** is unmeasured (`:7262-7263`). The FI and FI_LATE integrity
-  checks catch a window that misses.
+  checks catch a window that misses, and FI_LATE has a named fallback.
 - **What `-u` shows of DTR:** the source is not reachable from this tree.
-- **The rig hardware:** a reset button; which edge pin carries reset; the analyzer's depth.
-- **Hub sizes at HEAD:** the vehicle with HEALTH (FI) or TEST_HOOKS (FI_LATE, ST), and the suite for C7.
+- **Hub sizes, measured from files on disk:**
+  - `SD_RT_crc_validation_tests.bin`: **161,062 bytes** as the arbiter measured it. The file on disk now reads
+    161,070 bytes (2026-12-02 13:38, a rebuild against the uncommitted driver). The limit is `REC_NOTE` = `$37F80` =
+    229,248, so about 68 KB remain for VAR (32 bytes in the 2026-12-01 `.lst`), cog 0's stack and C7's additions: a
+    watcher stack of 161 longs, the mailbox, and the dump code. **Fits by arithmetic.** C7's run-time extent check
+    is the guard.
+  - The vehicle: `SD_bus_transaction_audit.bin` 107,885 bytes (2026-12-01), against the same 229,248. That leaves
+    about 121 KB for the arms. FP brings the formatter object; `SD_format_card.bin` is 72,254 bytes against the
+    identify's 62,662 (both 2026-12-02 13:38), so roughly 10 KB of formatter code and its buffers.
+    **Fits by arithmetic.**
+  - The one-shot: OBJ 405,064 + VAR 20 (`SD_bus_capture.lst`, 2026-11-30) against the 500,600 limit (memory: hub
+    limit) leaves 95,516 bytes for `OS_READ_ORDER`.
+  - **The RO, FI, FP, read-back and OS arms are not compiled:** they do not exist yet. Their fit is measured at their
+    write, with `compile_one.sh` and each arm's `-D` line.
+- **Whether `SD_INCLUDE_SPEED` touches the write path** that FP records; the formatter program does not export it.
+- **Whether the runner formatted between crossing 177's 8W and 8T blocks** (`tools/logs/c177_8T.log`); S5's order
+  follows the run notes, and C7's write reads the log.
+- **Whether card 8 dies in every reproduction.** It died at crossing 177 and came back after a power cycle; the
+  other instances' outcomes were not re-read.
+- **Whether any crc_validation test needs cog 3 free** or counts free cogs; C7's write greps the suite for it.
 - **The ~300 pre-November no-device logs** are classified by their burst shape, not read one by one.
 
 ---
 
-## Appendix A — the audit items and where each is answered
+## Appendix A — revision 1's audit items and where each is answered
 
 | Audit item | Answer |
 |---|---|
-| B1 the forced limb is not carried through (§0, §2.3, §8, §9 C3, §10) | §2.4 (the tail, its windows, stamps and charter argument, marked "only if ruled"); §0; §8 S5; §9 C0, C3; §10 Q2 |
-| B1 Try B order | §2.6 Stage 3: the suite runs last; read-back (c) rides on card 8's next seating; C7 is the wire follow-on |
-| B2 freeze after the wrong read | §2.3: FULL freezes after the second read with #34's print gap; A and B both classified |
-| B2 a second window on P1 | §2.3 attempt 2, CALIBRATED from attempt 1's stamps |
-| B2 the sector, original content, preconditions, uncovered rows, what (c) reads, replay | §2.3 `ST_SECTOR` = 62,333,920; attempt 1 writes no P0; both preconditions; §2.5 rows; (c) reads `ST_SECTOR`; §2.6 Stage 2 replay; Stage 3 follow-on, not "later" |
-| B3a C6 not placed; the ring does not fit; wrong location | §3.3 FI_LATE (64 polls, 200 MHz, `WM_FLUSH`, the software byte log); §8 S1, S2, S6; §9 C6 at `:21481`, `:9507` |
-| B3b the cold CMD0 `$7F/$3F/$1F` | §3.1; H2g in §3.2; a row in §3.5 |
-| B3c off-grid only after format; samples; card 7 | §3.4: card 7, format → FI baseline ×2, an identify between, △ ×2 |
-| B3d what closes the late-R1 risk | §3.4 |
-| B3e FI margin | §3.3: 200 MHz from the start, dt 1,000 µs, the unmeasured driver gaps named |
-| B3f what a positive △ can and cannot separate | §3.4 |
-| B4 `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` | §4.2: folded in, card 25 as reproducer (S2) |
+| B1 the forced limb is not carried through (§0, §2.3, §8, §9 C3, §10) | **Ruling 3:** no added tail. The limb runs as part of the unchanged suite; its wire is W2 (§2.3); §8 S7 |
+| B1 Try B order | §2.3: the unchanged suite is the method; read-back rides on card 8's next seating (§2.4, §8 S7) |
+| B2 freeze after the wrong read | §2.3 W1: the freeze is after the second read, with #34's own print gap; A and B both classified from the wire |
+| B2 a second window on P1 | §2.3 W0, 400 µs after a stamp before P1's write |
+| B2 the sector, original content, preconditions, uncovered rows, what (c) reads, replay | §2.1 the sector; §2.4 every block the suite writes there, and what (c) reads and when it cannot; §2.5 rows; the ST preconditions and the replay are withdrawn (decided) |
+| B3a C6 not placed; the ring does not fit; wrong location | §3.3 FI_LATE (64 polls, 200 MHz, `WM_FLUSH`, the margin and fallback); §8 S1, S2, S3, S6; §9 C6 at `:21481`, `:9507` |
+| B3b the cold CMD0 `$7F/$3F/$1F` | §3.1; H2g in §3.2 (wire for try 1, software for try 2); a row in §3.5 |
+| B3c off-grid only after format; samples; card 7 | §3.4: card 7, format → FI baseline ×2, an identify between; △ only as O△ |
+| B3d what closes the late-R1 risk | §3.4, with the states FI_LATE actually samples |
+| B3e FI margin | §3.3: 200 MHz, dt 600 µs, planned on 1.658 ms of ring |
+| B3f what a positive △ can and cannot separate | §3.4 O△ |
+| B4 `AUDIT-READS-FAIL-AFTER-RAW-MODE-PROGRAM` | §4.2: folded in; card 25 a candidate, not shown to reproduce on this module |
 | B4 the −7 by post-read CMD13 and no-CRC | H-H in §4.3, its row in §4.5 |
-| B4 printing the CMD13 response; the tier | §4.4: DEBUG tier (`:7269-7347`), so the wire gives it, not a print |
-| B4 store and print after; a window from the phase start | §4.4 A1 (reads 1–6) and A2 |
-| B4 H-D in the same visit | §1.2, §4.4 OS, §8 S3 and S4 |
-| B4 "C fails, D fails"; the re-mount row | §4.5, both rows rewritten |
+| B4 printing the CMD13 response; the tier | §4.4: DEBUG tier, so the wire gives it, not a print |
+| B4 store and print after; a window from the phase start | §4.4 A1a, A1b, A2, three reads a window |
+| B4 H-D in the same visit | §1.2, §4.3 (restated as framing), §4.4 OS, §8 S3 and S4 |
+| B4 "C fails, D fails"; the re-mount row | §4.5 |
 | B4 the DEBUG token print | dropped (§4.4) |
-| B4 the wedge order; B reads every probe | §4.4 phase B; §4.6 order; cycle budgeted at the swap |
+| B4 the wedge order; B reads every probe | §4.4 FP records the formatter's own capacity check; §4.6 order |
 | B4 the silent half | §5.2 H-S1/H-S2; §5.3 `AUDIT_HS` last, then FI |
 | B4 tries computed | §5.3 (5 tries; the bound) |
 | B4 RO's geometry | §4.4 |
-| B5 the other no-device episodes; the :927 mislead | §6.1 table; §10 Q5 |
-| B5 H5b contradicted | §6.2 restated as H5b′ with predictions |
-| B5 the reset baseline | §6.3 |
+| B5 the other no-device episodes; the :927 mislead | §6.1 table; the punch entry is corrected (`PUNCH-LIST.md:1003-1006`); §10 Q6 |
+| B5 H5b contradicted | §6.2: H5b′ narrowed against three counterexamples |
+| B5 the reset baseline | §6.3, conditional on §10 Q5 |
 | B5 L5 not free | §6.3 L5 = the swap's power-off |
-| B5 card 25 ordering | §6.3 rep 1 (every seating starts at power-up; the seating's own resets are replicated) |
-| B5 the analyzer | §1.3, §6.3, §8 S2 |
+| B5 card 25 ordering | §6.3 rep 1, after RO and FI_LATE |
+| B5 the analyzer | void (ruling 1); §1.3; §6.3–6.4 host-side only |
 | B5 `-u` | §6.3 (not reachable; the tree documents bytes only) |
 | S C5 required | §1.4, §9 C5 with test cases |
-| S re-certification | §1.5; §8 S1 first step |
-| S C6 after the frozen pass, digests | §9 C6 |
+| S re-certification | §1.5; §8 S1, the first write |
+| S C6 after the frozen pass, digests | §9 C6, with its baseline after the in-flight driver commit |
 | S arm exclusivity | §9 C3x |
-| S ST writes on card 8 | §2.3 media state |
-| S citations: `:799`, `:753`; hub figures | §3.1 `:799`; §3.3 `:753`; the header marks hub figures unmeasured at HEAD |
+| S ST writes on card 8 | withdrawn with the ST attempts; the suite writes only its scratch region (§2.3, §2.4) |
+| S citations: `:799`, `:753`; hub figures | §3.1 `:799`; §3.3 `:753`; §11 sizes |
 | S C6 heading, Q1/Q4 stale | §9 C6; §10 rewritten |
 | S "cold" not pristine | the header |
-| S S5's standalone cycle | §8: no non-swap cycle; the △ flip rides on the closing power-off |
+| S S5's standalone cycle | §8: no non-swap cycle; O△ only at swaps |
+
+## Appendix B — Stephen's rulings of 2026-12-02 and where they are applied
+
+| Ruling | Applied in |
+|---|---|
+| 1. No logic analyzer; nothing on the module is probed (`PUNCH-LIST.md:994-999`) | header (R4; "cold" note); §0 rows 2 and 5; §1.3; §3.2 H2c; §3.5; §4.5 "C fails, D fails"; §6.2–6.4; §8; §9 item-5 row; §10; §11 |
+| 2. No △ flip before release (**pending his clarification** whether a power-off-swap flip is also out) | header (R5); §0 row 2; §3.2 H2c; §3.4 (O△ described, not planned); §3.5; §6.3 (no L4); §8 (O△ only if allowed); §10 Q3; Appendix A, B3c and B3f |
+| 3. Card 8 by capturing the wire on its real path, not an added experiment (`PUNCH-LIST.md:963-970`) | §0 row 1; §1.1; §2.3 (the unchanged suite, recording W1, W2, W0); §2.4; §2.5; §2.6; §2.7; §8 S5, S7 and the next power-up; §9 C0, C3, C4, C7; §10 Q2 |
+| 4. Items 2 and 5 re-stated without the analyzer | §3.4, §3.5 (item 2); §6.2–6.4 (item 5), each with what its steps can and cannot separate |
+
+## Appendix C — the two audits of revision 3 and where each item is answered
+
+| Item | Answer |
+|---|---|
+| B1 S1 writes before a PSN check; its FI not cold; the rule everywhere | R6 in the header; §8 every seating (S1 opens FI, identify, then the default arm); §7 |
+| B2 C0/C7 implementable: stamp variables, handshake, stamp never posted, dump (copy or shared), flag exclusion, helper-cog accounting; `-D NEIGHBOUR_56` on every run line | §9 C0 and "C7 in detail"; §2.3 (never posted, W2b); §7 |
+| S1 ring span with the quiet tail; FI_LATE's margin and fallback; "of ring" | §1.1 (165,760 bytes); §3.3 (16.8%, the 48-poll fallback; FI dt 600 µs); §2.3 and §4.4 windows re-planned |
+| S2 RO A1/A2 do not fit | §4.4: three reads a window, A1a/A1b/A2, with the arithmetic |
+| S3 W2 cannot license "died at the CMD12" | §2.3 (what W2 can conclude; the software line; W2b); §2.5 rows |
+| S4 the read-back's H2 has no baseline | §2.4 every block the suite writes to the sector, from its code; no pre-read added |
+| S5 item 3 never tests the failing condition | §4.1 (the failed format put its probes back; the volume was not written); §4.4–4.6 (post-format RO and audit) |
+| S6 phase B is an added replication | §4.4 FP records the formatter's real capacity check; §9 C9; C3x revises the vehicle's "what it writes" note |
+| S7 drop L1 | §6.3 (the second failure came 9 min later after a fresh reset) |
+| S8 H-D is framing; the uncalibrated skew test; card 25 not shown on this module | §4.3; §4.5; §4.2 |
+| S9 how RO's failing index reaches OS | §9 C8 (build symbols, separate downloads); §4.4 |
+| S10 FI_LATE's states; FI cannot show try 2 | §3.4 (the states actually sampled; FI_LATE added cold in S3 and after a format in S6); §3.2 H2g; §3.3 |
+| S11 H5b′'s counterexamples | §6.2 |
+| S12 △ pending clarification; O△ ready | R5; §3.4 O△; §8; §10 Q3 |
+| M1 stale citations; driver cites HEAD; C6 seal baseline | header (HEAD note); §0, §1.5, §4.1, §4.2, §9 C5, C6; RELEASE-STATUS cites |
+| M2 the off-grid record is already built | §3.1; §3.5; §10 Q6 |
+| M3 FI's HEALTH against the header's rule | §3.3 (justified: the identify's driver image); §9 C1, C3x |
+| M4 measured sizes | §11 |
+| M5 RO and FI_LATE on card 25 before the reps | §6.3; §8 S2 |

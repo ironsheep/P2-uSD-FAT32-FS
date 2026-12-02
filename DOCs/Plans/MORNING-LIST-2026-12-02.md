@@ -5,6 +5,24 @@ These are the decisions waiting for you. They are asked **one at a time, in pros
 you as a self-contained packet when we start. This list is only the queue; the packets are written when asked, from
 the live records.
 
+> **Ruled 2026-12-02 afternoon, grouped, in one message from Stephen (at his request).** Each answer, in his words,
+> is on its punch entry. In brief:
+> - Accepted: SDSC unrun.
+> - Closed with nothing to do: SU01G.
+> - Thermal: one plain line, and the heat study is parked.
+> - Demo shell: audited, one driver, accepted.
+> - Fix: SWALLOWED place 2, and `start()` during a posted `stop()`.
+> - Studied, abnormal-only, so one documenting sentence: compaction settle.
+> - Studied, choice back to him: the preallocated chain.
+> - Closed, no harness defect: debug after `stop()`.
+> - Asked back by him: the capacity check's cost and why the case exists.
+> - D10: all out, with three rows to explain.
+> - Wire-items design: no △ flip, no analyzer on the Edge pins, and card 8 measured by capturing the wire on the
+>   real path. Revision 3 applies these.
+>
+> **Still open from this list:** his answers to the capacity-check question, the preallocated-chain choice and the
+> three D10 explanations; item 3 (the next bench's scope) and item 4 (the certification cut).
+
 ## The queue
 
 1. **The rulings of «#295».** The task's text calls them nine. They are the rulings at the top of

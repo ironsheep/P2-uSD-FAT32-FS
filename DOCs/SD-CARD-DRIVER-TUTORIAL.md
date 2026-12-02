@@ -549,7 +549,7 @@ PUB readLargeFile() | handle, total_read, bytes_this_read
 
 ### Concept
 
-Writing works similarly to reading. For new files, use `createFileNew()` which creates the file and returns a handle for writing. For existing files, use `openFileWrite()`.
+Writing works similarly to reading. For new files, use `createFileNew()` which creates the file and returns a handle for writing. For existing files, use `openFileWrite()`. An empty (0-byte) file whose entry names a cluster of the volume, which some systems leave or preallocate, opens as an empty file. The chain that entry named stays allocated, because the driver cannot prove it belongs to no other file; `SD_FAT32_fsck` reclaims it if no file names it.
 
 ### Creating a New File
 
@@ -1682,13 +1682,8 @@ sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
 status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 ```
 
-**Heat and card wear at high speed are not characterized.** High speed is opt-in because a card
-running at the high-speed clock does more work per second, a thermal cost to your whole system that only your
-application can weigh. The verification `attemptHighSpeed()` runs proves the data is correct at
-the high clock. It does not show whether a card holds that clock as it warms under sustained
-traffic, or whether the card's life is shortened; neither has been measured for any card. Before
-shipping a product that uses high speed, run a sustained workload on the cards you will ship (see
-`SD-CARD-PERFORMANCE.md`, Key Observations).
+Heat and card wear at the high-speed clock were not evaluated; if they matter to your product, check them with
+your own cards and workload.
 
 **The high-speed envelope in 1.8**
 - **Opt-in.** The driver never chooses high speed. Call `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)`
@@ -1706,10 +1701,7 @@ shipping a product that uses high speed, run a sustained workload on the cards y
 - **What it gains.** The "CMD6 High Speed mode" observation in `SD-CARD-PERFORMANCE.md` (Key Observations) says what
   the high clock gained across the cards tested, for sequential reads, single-sector reads and writes; it has no
   per-card table. *«TBD: burn-down — the measured gain per card.»*
-- **What it costs.** A card at the high-speed clock does more work per second, which is a thermal cost to your whole system. The
-  P2 cannot read a card's temperature, so none was measured.
-- **What is not known.** Whether a card holds the high clock as it warms, and whether its life is shortened. Neither
-  has been measured for any card; this release discloses that and does not study it.
+- **What was not evaluated.** Heat and card wear at the high-speed clock.
 - **Clocks.** Formal support is any system clock that supports the 25 MHz SPI rate, up to 320 MHz; internal testing
   went to 340 MHz.
 

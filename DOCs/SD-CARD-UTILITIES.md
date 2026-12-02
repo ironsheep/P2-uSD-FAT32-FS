@@ -131,7 +131,8 @@ Mounting it on Windows, macOS and Linux has not been verified.
 8,192 that lies below the card's last sector, and the card's last sector, writes each a test pattern, reads each back and
 compares all 512 bytes, and puts the saved contents back. A card that wraps at a power-of-two size (a high sector reads
 and writes a low one) fails this and the format is refused. It proves only the sectors it uses: a card that wraps at
-another size, or fails only between those sectors, is not caught. Sector 0 and the partition table are not used.
+another size, or fails only between those sectors, is not caught; only a test that writes and reads back the whole card
+(H2testw or F3, on a PC) proves a capacity completely. Sector 0 and the partition table are not used.
 
 **Safety:** the MBR is written last, so a format that stops partway leaves the card with no partition, never with a
 wrong one. After the last write, 12 structure sectors are read back and compared byte for byte, and a mismatch fails

@@ -42,7 +42,7 @@ here and keeps no copy.
 | # | Change | Decided by |
 |---|---|---|
 | I1 | The extended flush that polls MISO with CS high (`:20087`, up to 1.31 s, measures nothing) is replaced by a real busy check with the card selected, ended by the spec's write-busy ceiling (250 ms; 500 ms SDXC) | Q2, fix 2 |
-| I2 | `diag_init_cmd12_r1` records the off-grid byte, or a flag for it, and the identify utility prints "off the byte grid" in place of a misframed R1 (`INIT-CMD12-R1-RECORDS-THE-MISFRAMED-BYTE`) | held since crossing 159 |
+| I2 | `diag_init_cmd12_r1` records the off-grid byte, or a flag for it, and the identify utility prints "off the byte grid" in place of a misframed R1 (`INIT-CMD12-R1-RECORDS-THE-MISFRAMED-BYTE`) | built at `fd5c66c5` (`INIT_CMD12_OFF_GRID`; `SD_card_identify.spin2:24-25`); no longer held |
 
 ### 1.4 Driver start, filesystem and API
 

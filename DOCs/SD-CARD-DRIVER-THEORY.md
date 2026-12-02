@@ -1650,6 +1650,12 @@ FAT32 allocates clusters on demand, so files written over time may end up with c
 9. **Free** old cluster chain
 10. **Invalidate** all sector caches
 
+If the read of the directory entry's sector fails, nothing was written, and the new run is given back. If the write of
+the entry fails, the driver reads the sector back: the card showing the old entry gives the new run back; the card
+showing the new entry means the update landed, and the compaction goes on to free the old chain; a failed read-back,
+or one showing neither, keeps both chains (fsck reclaims the unnamed one). That relies on a card not serving a read of a sector whose write is still pending, which the SD
+specification rules out; a card that did would be outside this driver's guarantee.
+
 The copy-then-free ordering ensures the original data is always intact until verification succeeds. If power is lost during compaction, the original chain is still valid (the new chain is not linked from the directory until step 8).
 
 ### Creating a Contiguous File (createFileContiguous)

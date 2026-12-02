@@ -407,14 +407,8 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
   remains 25 MHz. Data correctness at high speed was measured on the cards above:
   writes verify clean, and the write-path phase pad was measured safe there.
 
-  **What has NOT been measured: heat and long-term wear.** Running a card above the
-  25 MHz SPI baseline under sustained, back-to-back traffic does more work per second,
-  and no one has measured whether a card's behaviour drifts as it warms, or whether
-  its life is shortened. These measurements belong to the card, not the driver, and
-  they have not been made for any card in this library. So before shipping a product
-  that opts in, run your own sustained workload on the cards you will ship, long enough
-  to reach a steady temperature, and check that throughput and error counts hold. If
-  your product does not need the extra read speed, leave high speed off.
+  Heat and card wear at the high-speed clock were not evaluated; if they matter to your
+  product, check them with your own cards and workload.
 
   `setHighSpeedNegotiation()` chooses how the driver treats high speed for a mount:
   `HS_AUTO` (the default) attempts nothing at mount, `HS_ALWAYS` makes `mount()`
