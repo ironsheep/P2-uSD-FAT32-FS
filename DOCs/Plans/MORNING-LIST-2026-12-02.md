@@ -21,9 +21,10 @@ the live records.
    - `FORMAT-CAPACITY-CHECK-CATCHES-ONLY-A-POWER-OF-TWO-WRAP`, which is on the punch list and not in §7.
 
    Several of them decide whether a desk fix or a bench measurement exists at all, so they come first.
-2. **The five unexplained wire items.** For each, the choice is to measure it on the wire before release, or to leave
-   it open. Only the MAX Endurance entry is user-affecting, so only it needs your written acceptance if it ships
-   unmeasured; the others are catalog and rig backlog. The items are the punch entries
+2. **The five unexplained wire items: DECIDED 2026-12-02 (Stephen) — all five are measured to cause in this
+   release.** They came from its own burn-down and catalog runs, so none is left open. Four are measured with the bus
+   monitor; the board that stopped answering downloads needs a host-side measurement. They are the core of the earliest
+   pointed bench (item 3). The items are the punch entries
    `MAX-ENDURANCE-ZERO-READ-AFTER-REFUSED-WRITES`, `CARD-22-READS-FAIL-AFTER-A-GOOD-FORMAT-THEN-SILENT`,
    `CLOUDISK-1680-UNDEFINED-DATA-RESPONSE-AND-AUDIT-READS`, `BOARD-STOPPED-ANSWERING-DOWNLOADS-AFTER-CARD-25-MULTIBLOCK`,
    and the "unexplained" note on `INIT-CMD12-WAITS-ONE-SECOND-FOR-AN-R1-IT-IGNORES` (why a card gives no R1 in one
@@ -32,6 +33,16 @@ the live records.
    what order. The pool is in `CLOSE-OUT-PLAN-2026-12-01.md` Phase D, re-scoped last night to your 12-01 words.
 4. **The final certification, cut to essentials.** What the one certification at the final seal must run: which
    suites, which configurations and shipped programs, on which cards, and what is dropped from the full 7-hour shape.
+
+## Added 2026-12-02 evening (from «#300», the wire-items measurement design, revision 2, audited)
+
+Asked one at a time, in this order:
+- **A (posted 12-02):** may the bench ask you to flip △ with the board POWERED if the download stall recurs (ladder L4)?
+- **B:** may #34's forced token-wait limb (the host sees `$FF` over a real `$FE`; charter §2.1) run as the tail of card
+  8's seating? It is designed either way; your ruling decides whether it is built and run.
+- **C:** the logic analyzer on P58-P63 and the reset line, attached at the swap into card 25, kept armed for later
+  visits if the stall does not recur; which edge pin carries reset, and can the P2 be held in reset for a baseline
+  current reading?
 
 ## Added overnight: may need your word, depending on the above
 
