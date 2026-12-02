@@ -912,7 +912,10 @@ fi
 
 _show_markers() {   # the first lines that matched, and the no-totals marker when it counted
     echo -e "${RED}    First lines that matched (${RV_ERR_MODE} scan, cleaned text):${NC}"
-    printf '%s\n' "$RV_ERR_CLEAN" | LC_ALL=C grep -aE -- "$RV_ERR_PATTERN" 2>/dev/null | head -5 | sed 's/^/      /'
+    # grep stops itself after five lines and reads the text from a here-string, so no writer is
+    # left facing a reader that quit: a builtin printf piped into `head -5` reports "write error:
+    # Broken pipe" when thousands of lines match.
+    LC_ALL=C grep -m 5 -aE -- "$RV_ERR_PATTERN" <<<"$RV_ERR_CLEAN" 2>/dev/null | sed 's/^/      /'
     if [[ "$RV_NO_TOTALS" -eq 1 ]]; then
         echo -e "${RED}      (and: the framework started tests but printed no totals line -- the suite did not finish)${NC}"
     fi
