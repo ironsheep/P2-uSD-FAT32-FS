@@ -1,5 +1,14 @@
 # Remaining work in front of v1.8.0 — after the close-out sweep (2026-12-01)
 
+> **A SNAPSHOT, taken the morning of 2026-12-01, before the overnight close-out and crossing 177.** Many lines here
+> have since closed (the §1 `RX_POLL_LIMIT` re-survey and the `calcDataCRC` check, the §2 demo-shell message, most of
+> the §4 doc entries, and most §3 test entries, which now have tests written and await their bench run). **The live
+> state of every line is its punch entry:** run `cd tools && ./check_punch_list.sh`, and read the entry. Crossing 177
+> added `INIT-CMD12-WAITS-ONE-SECOND-FOR-AN-R1-IT-IGNORES`, `FORMATTER-WEDGED-MESSAGE-SAYS-POWER-CYCLE-UNCONDITIONALLY`,
+> `CAPACITY-CHECK-DROPS-ITS-SAVED-SECTORS-AFTER-A-FAILED-PUT-BACK` and `RUN-TEST-BROKEN-PIPE-ON-A-LONG-MARKER-LIST`
+> (all fixed at the desk the night of 12-01, unproven on hardware), and the five unexplained wire items (the study's
+> §2 four, plus the init CMD12 entry's unexplained note), listed on `MORNING-LIST-2026-12-02.md`. The §7 rulings are still owed.
+
 Every line names its punch entry (`DOCs/Plans/PUNCH-LIST.md`) and whether it is user-affecting (**UA yes** / UA no).
 Checker after the close-out audit pass (2026-12-01): 255 items · open 165 · fixed 34 · done 29 · parked 27 · 53 open
 user-affecting (19 fix · 21 measurement · 13 ruling · 0 unknown) · 19 user-affecting FIXED entries block the tag until DONE.

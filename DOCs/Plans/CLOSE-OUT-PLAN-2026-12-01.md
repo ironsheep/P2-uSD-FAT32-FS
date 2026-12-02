@@ -45,7 +45,8 @@ ladder and needs its text brought current; which shipped-configuration rows the 
 > once. **The order now:** Phase C becomes discovery on the golden cards (crossing 176's block G is that run). Then
 > Phase D, the burn-down, as discovery visits, with block C's configuration builds run overnight as discovery too. Then
 > Phase E, one fix set. Then **one certification**: the full regression with the stack report on both golden cards,
-> the configurations and the shipped programs, at the final seal. Then Phase F and Phase G as below. Below,
+> the configurations and the shipped programs, at the final seal, itself cut to what it must certify (Stephen,
+> 2026-12-01 evening; how it is cut is on his morning list). Then Phase F and Phase G as below. Below,
 > "certify" in C means "discover".
 
 **Principle:** everything that can change code comes before the run that certifies it; the bench never waits on the
@@ -69,10 +70,18 @@ configurations and shipped programs (including `SD_FAT32_fsck`); the attended mi
 pull after an expiry, a byte ≥ $80 into the demo shell, the `\13.5` print. A red here goes back to Phase B before any
 burn-down, so the burn-down runs on certified code.
 
-**Phase D — bench visits 2 and 3: the burn-down, riskiest first, with the timings.**
-High-Speed cards first (integrity suite, entry and exit, cards 25 and 33 for the switch-back), then the targeted
-seatings (red Lexar, PNY 16 GB, MAX Endurance), the off-grid identify card, the rechecks («#289»), then every other
-card: our format, an audit right after it, the benchmark, the closing identify. The five reformats and the init-count
+**Phase D — the burn-down, re-scoped (Stephen, 2026-12-01 evening): small, pointed visits, not a pass over the
+catalog.** *"We're going to go through smaller, pointed benches … closing out each of the pieces … These big, long
+7-hour runs are not warranted till final certification … making it smaller wall clock and making it essential to what
+we need to certify."* Each visit carries only the tests of what changed at the desk and the pointed runs that close
+named open items, each on the card that closes it, with the least wall clock (operating core item 4). Visit 1 was
+crossing 177 (`DOCs/Analysis/CROSSING-177-STUDY-2026-12-01.md`). The scope of the next visit is decided with Stephen
+after his rulings («#295»). The list below is the pool such visits draw from, by the item each closes; it is no
+longer run whole, and "then every other card" is dropped: a card is seated only when it closes a named item.
+*Was:* "bench visits 2 and 3: the burn-down, riskiest first, with the timings. High-Speed cards first …"
+The pool: High-Speed cards first (integrity suite, entry and exit, cards 25 and 33 for the switch-back), then the targeted
+seatings (red Lexar, PNY 16 GB, MAX Endurance), the off-grid identify card, the rechecks («#289», closed 12-01); for a card seated for an item, our format, an
+audit right after it, the benchmark and the closing identify only where the item needs them. The five reformats and the init-count
 comparison ride in their cards' seatings; mount time on the saturating cards and the census ride along. The TX pad
 rungs run here if the ruling asks for them. The PNY Elite joins when it arrives.
 
