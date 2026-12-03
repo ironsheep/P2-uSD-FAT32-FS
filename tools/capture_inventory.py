@@ -1845,6 +1845,13 @@ def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_g
             r.status = NOT_RUN
             r.reason = ("A2's second failing read did not run longer than %d us (or there was none), "
                         "so the pass that takes its front is not part of the run" % RO_SLOW_US)
+        # The vehicle marks A2H NOT RUN itself when it judges A2 was not slow; the inventory
+        # judges that again from the same transcript, so a skip made in error is not taken on
+        # the vehicle's word.
+        if r.kind == "rec" and r.sid == "RO-A2H" and r.status == NOT_RUN and ro_slow:
+            r.status = INVALID
+            r.reason = ("the vehicle marked A2H NOT RUN, but A2's second failing read ran longer "
+                        "than %d us, so the pass is part of the run (%s)" % (RO_SLOW_US, r.reason))
         if r.kind == "rec" and r.sid == "W2b" and r.status == MISSING and \
                 any(W2_PARTIAL in o.reason for x in kept if x.rule is not None and x.sid == "W2"
                     for o in rec_pool.get(x.key(), []) if o.status == VALID):

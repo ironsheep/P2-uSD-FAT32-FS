@@ -746,6 +746,17 @@ def _wire(tmp):
     r = row_of(rows, "RO", "RO-A2H", "HEAD")
     check("RO-A2H is NOT RUN BY DESIGN when A2's second failing read was not slow",
           r.status == ci.NOT_RUN and "did not run longer" in r.reason, r.status + r.reason)
+    a2h_not_run = [STAMP + "Cog1  * Test #9: RO-A2H rep 1 HEAD: readSectorRaw()\n",
+                   STAMP + "Cog1     -> NOT RUN: A2's second failing read was not slow\n"]
+    rows, _ = graded(ro_setup, [a2(a2recs, ["RO FIRST-FAIL index=3"]), a2h_not_run])
+    r = row_of(rows, "RO", "RO-A2H", "HEAD")
+    check("RO-A2H: the vehicle's NOT RUN is NOT RUN BY DESIGN when A2's second failing read was not slow",
+          r.status == ci.NOT_RUN and "vehicle marked it NOT RUN" in r.reason, r.status + r.reason)
+    rows, _ = graded(ro_setup, [a2(slow, ["RO FIRST-FAIL index=3"], bursts=[GUARD, reads3[0]]),
+                                a2h_not_run])
+    r = row_of(rows, "RO", "RO-A2H", "HEAD")
+    check("RO-A2H: the vehicle's NOT RUN is INVALID when A2's second failing read was slow",
+          r.status == ci.INVALID and "vehicle marked A2H NOT RUN" in r.reason, r.status + r.reason)
     h = ro("RO-A2H", [cmd_samples(17)], ro_records(2, 4, fails=2, first=3, second=4, slow_read=4),
            win="HEAD", frozen_by="watcher", seq=2, guard_joined=1)
     rows, _ = graded(ro_setup, [a2(slow, ["RO FIRST-FAIL index=3"], bursts=[GUARD, reads3[0]]), h])

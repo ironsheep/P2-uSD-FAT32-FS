@@ -623,6 +623,14 @@ else
         "-D TX_HS -D RECOVERY -D REC_FORCED_3 -D REC_CMD13_AFTER_REJECT -D REC_RESEND_CMD13 -D REC_STOP_AFTER_TIMEOUT -D SD_TEST_CLK_320 -D SD_DBG_HSPEED"
     # The CMD6 switch and switch-back study: the default build and the build with the trailing clocks.
     check_file diagnostic-tests/SD_hs_switchback.spin2 "" "-D SB_TAIL_CLOCKS" "-D SB_NO_READS" "-D SB_TAIL_CLOCKS -D SB_NO_READS"
+    # The bus recorder's vehicle, in every arm a run sheet downloads: a mute arm would lose its capture.
+    check_file diagnostic-tests/SD_bus_transaction_audit.spin2 \
+        "-D NEIGHBOUR_56" "-D NEIGHBOUR_56 -D AUDIT_HOOKS" "-D NEIGHBOUR_56 -D AUDIT_HS" \
+        "-D NEIGHBOUR_56 -D AUDIT_FIRST_INIT -D SD_TEST_CLK_200" \
+        "-D NEIGHBOUR_56 -D AUDIT_FIRST_INIT -D FI_LATE -D SD_TEST_CLK_200" \
+        "-D NEIGHBOUR_56 -D AUDIT_FIRST_INIT -D FI_LATE -D FI_LATE_48 -D SD_TEST_CLK_200" \
+        "-D NEIGHBOUR_56 -D AUDIT_READ_ORDER" "-D NEIGHBOUR_56 -D AUDIT_STRAND_READBACK" \
+        "-D NEIGHBOUR_56 -D AUDIT_FORMAT_PROBE -D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
     # Two programs the run sheets name by file, each built as shipped.
     check_file diagnostic-tests/SD_recorder_window_proof.spin2 ""
     check_file src/UTILS/SD_card_identify.spin2 ""

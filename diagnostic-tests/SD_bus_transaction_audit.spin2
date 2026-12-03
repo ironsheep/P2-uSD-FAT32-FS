@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 2 DEC 2026
+''   Updated.... 3 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -111,7 +111,8 @@
 ''                   frozen when its second failing read returns), one window a pass. C goes on in A2's session, after the
 ''                   idle of A2's dump, with no CMD13 ahead of its first read. A2H runs after D,
 ''                   only when A2's second failing read took longer than RO_SLOW_US, and takes
-''                   that read's first RO_HEAD_US. Prints RO FIRST-FAIL index=<k> after A2
+''                   that read's first RO_HEAD_US; otherwise its test is opened and marked NOT
+''                   RUN, with no capture. Prints RO FIRST-FAIL index=<k> after A2
 ''   -D AUDIT_STRAND_READBACK
 ''                   reads once the scratch sector the crc validation suite writes (located as
 ''                   the suite locates it), prints its first 16 bytes, its CRC-16 and the card's
@@ -159,6 +160,20 @@
 ''   AUDIT_FORMAT_PROBE writes what a format writes: the capacity check's probe sectors (put back
 ''   after the check) and, when the check passes, the whole volume. It leaves the card formatted,
 ''   or as the formatter reports it when the format fails.
+''
+'' THE VERDICT
+''
+''   Every arm declares what it runs, as a regression suite does (utils.declareSuite() and
+''   declareScores() from go(), and declareListedChecks() for A2H in the read-order arm; the numbers
+''   in the EXPECT_* constants for the arm), so the host reads the totals line against the
+''   declaration. The tests are S0, the arm's setup (two in the read-order arm: the arm's and the
+''   card's), one test for each capture (or window or pass) and the closing unmount()/stop(). The
+''   one test that may be NOT RUN is the read-order arm's pass A2H, declared card-dependent: it is
+''   NOT RUN for the card's state when pass A2 had fewer than two failing reads and for timing when
+''   the second was not slow. In the default, hooks and high-speed arms a failing setup scores the
+''   capture tests NOT RUN, which the declaration does not accept; in the other arms a failed init
+''   or watcher fails a check in the arm's own test or its setup test. Either way a setup that
+''   fails fails the run.
 ''
 '' THE PRINTED LINES (cog 1)
 ''
@@ -439,6 +454,55 @@ CON
 #endif
 #endif
 
+' What go() declares to utils.declareSuite(), counted from the source for each arm. EXPECT_TESTS is
+' every test the arm opens, a NOT RUN one included. EXPECT_FIXED_CHECKS is the sub-checks of every
+' test not on the card-dependent list: S0 (3), the arm's setup test or tests, the arm's windows, and
+' the closing unmount()/stop() test (2). A capture's test makes 1 + checksFor(its scenario) checks.
+' Every score is a sub-check record, so the single scores declared are none (declareScores(0, 0)).
+#ifdef AUDIT_HOOKS
+     ' S0, SETUP (8 checks), 28 captures (R1 x2, W1 x4, S2 x4, RV2 x4, RV8-R x2, RV8-W x4, RV10 x2,
+     ' I15 x6: 98 checks), unmount. No test is card-dependent.
+     EXPECT_TESTS        = 31
+     EXPECT_FIXED_CHECKS = 111
+#elseifdef AUDIT_HS
+     ' S0, SETUP (9 checks), 28 captures (SP1 x6, SP2 x4, KA x2, R1 x2, R2 x2, W1 x4, W2 x4, W2-1 x2,
+     ' SP3 x2: 86 checks), unmount. No test is card-dependent: a card that does not take high speed
+     ' makes the same checks (the data captures are labelled speed=default).
+     EXPECT_TESTS        = 31
+     EXPECT_FIXED_CHECKS = 100
+#elseifdef AUDIT_FIRST_INIT
+#ifdef FI_LATE
+     ' S0, SETUP (1), the first-init test (3 checks), unmount.
+     EXPECT_TESTS        = 4
+     EXPECT_FIXED_CHECKS = 9
+#else
+     ' S0, SETUP (1), the first-init test (2 checks), unmount.
+     EXPECT_TESTS        = 4
+     EXPECT_FIXED_CHECKS = 8
+#endif
+#elseifdef AUDIT_READ_ORDER
+     ' S0, SETUP (1), the card setup (1), passes A1a, A1b, A2, C and D (3 checks each: 15), pass A2H
+     ' (test RO_TEST_A2H, 3 checks, card-dependent: it runs only when A2's second failing read was
+     ' slow and is NOT RUN otherwise), unmount.
+     EXPECT_TESTS        = 10
+     EXPECT_FIXED_CHECKS = 22
+     RO_TEST_A2H         = 9
+#elseifdef AUDIT_STRAND_READBACK
+     ' S0, SETUP (1), the read-back test (3 checks), unmount.
+     EXPECT_TESTS        = 4
+     EXPECT_FIXED_CHECKS = 9
+#elseifdef AUDIT_FORMAT_PROBE
+     ' S0, SETUP (1), the format-probe test (2 checks), unmount.
+     EXPECT_TESTS        = 4
+     EXPECT_FIXED_CHECKS = 8
+#else
+     ' S0, SETUP (8 checks), 48 captures (Q1 x2, S1 x2, R1 x2, R2 x2, W1 x4, W2 x4, W2-1 x2, the
+     ' four register reads x8, SP2 x2, SP3 x2, LC1 x2, INIT x16: 130 checks), unmount. No test is
+     ' card-dependent.
+     EXPECT_TESTS        = 51
+     EXPECT_FIXED_CHECKS = 143
+#endif
+
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
@@ -563,6 +627,10 @@ wSector         LONG    -1                      ' WM_DIAG_SECTOR: the sector the
 txtFpLabel      BYTE    "P2-BENCH", 0           ' the volume label the formatted card is given
 #endif
 
+#ifndef AUDIT_READ_ORDER
+cardDependent   LONG    0                       ' every arm but the read-order arm: an empty list, no test depends on the card
+#endif
+
 #ifdef AUDIT_READ_ORDER
 ' One pass of reads: the sector, status, call time and the block's first long and boot-signature
 ' word of each, by read number (1 up)
@@ -584,6 +652,8 @@ roRes           LONG    0                       ' its reserved sectors, from its
 roD             LONG    0                       ' the first data sector
 roHaveP         LONG    0
 roHaveRes       LONG    0
+cardDependent   LONG    RO_TEST_A2H + utils.NEEDS_CARD_STATE + (utils.NEEDS_TIMING << utils.NEEDS_ALT_SHIFT), 0     ' pass A2H: NOT RUN for the card's state (A2 had fewer than two failing reads) or for timing (the second was not slow)
+txtRoDesc       BYTE    "readSectorRaw() in the audit's order: sectors 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward", 0
 #endif
 
 #ifdef AUDIT_STRAND_READBACK
@@ -642,6 +712,11 @@ PUB go() | suiteCog
 '' reports, and emits END_SESSION. It touches no SD hardware.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependent)   ' empty in every arm but the read-order arm's
+    utils.declareScores(0, 0)                                   ' every score is a sub-check record: no single evaluate*() call and no recordPass()/recordFail()
+#ifdef AUDIT_READ_ORDER
+    utils.declareListedChecks(RO_TEST_A2H, 3, 3, 0, 0)          ' init, recorder, the pass's reads
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, OBSERVE_MS, 0)
@@ -994,7 +1069,8 @@ PRI runReadOrder() | st
 ' The audit's reads in the audit's order, in passes. A1a, A1b and A2 each begin on a fresh
 ' initCardOnly(); C goes on in A2's session with no init and no CMD13 ahead of its first read, after
 ' the idle of A2's dump; D stops the driver and initialises again. A2H runs last, and only when A2's
-' second failing read was slow, so its own init cannot end the session C continues.
+' second failing read was slow, so its own init cannot end the session C continues; otherwise its
+' test is opened and marked NOT RUN (roSkipA2H()).
 
     newArmStart(TRUE)
     utils.startTest(@"SETUP: the card initialised, its CID read")
@@ -1016,6 +1092,20 @@ PRI runReadOrder() | st
     roPass(@"RO-D", RO_MAX_READS, 2, 0)
     if roA2Second > 0 AND roA2SecondUs > RO_SLOW_US
         roPass(@"RO-A2H", roA2Second, 0, roA2Second)
+    else
+        roSkipA2H()
+
+PRI roSkipA2H()
+' Pass A2H keeps its test number when it does not run: NOT RUN for the card's state when A2 had
+' fewer than two failing reads, for timing when the second was not slow. Its title is the one the
+' pass runs under. No capture is made.
+
+    setText(@"RO-A2H", @"RO", @txtRoDesc)
+    makeTitle(1, @txtHead)
+    if roA2Second == 0
+        utils.skipTestForPremise(@titleBuf, utils.NEEDS_CARD_STATE, @"a2_second_failing_read", roA2Second, @"pass A2 had fewer than two failing reads: no second failing read to take the head of")
+    else
+        utils.skipTestForPremise(@titleBuf, utils.NEEDS_TIMING, @"a2_second_failing_read_us", roA2SecondUs, @"pass A2's second failing read was not slow: its whole ring holds it")
 
 PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, dtUs, bRan, pWin
 ' One pass of reads, numbered from 1, each of one sector, with nothing printed between them.
@@ -1035,7 +1125,7 @@ PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, 
         winMode := WM_TIME
         dtUs := RO_HEAD_US
     capSeq++
-    setText(pId, @"RO", @"readSectorRaw() in the audit's order: sectors 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward")
+    setText(pId, @"RO", @txtRoDesc)
     makeTitle(1, pWin)
     utils.startTest(@titleBuf)
     utils.setCheckCountPerTest(3)
