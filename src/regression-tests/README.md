@@ -742,8 +742,9 @@ fails the run once for that cog, whether the cog still runs then or has ended.
 | 1 | Suite body: `COG_SUITE` |
 | 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()`. While the driver is stopped a suite may launch its own cog here too, behind `cogFreeForLaunch()` and on a `workerStack()` stack (the clock_start suite parks one, the session suite starts a spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7) |
 | 3-7 | The suite's helpers and callers, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6. Every guarded launch from cog 2 to cog 7 is the suite's own and is paired with the registered stack it runs on. One `prepWorkerStacks()` array holds at most `HELPER_SLOTS` (5) stacks, so a suite whose own cogs span cogs 2 to 7 registers two arrays |
+| 3 | Also the wire watcher's cog in the crc validation suite's `WIRE_34` recording build with `W34_SILENT` or `W34_REFUSED`; it prints nothing and is stopped by `wireFinish()` |
 | 6 | Also the write watch's cog in an `RT_WATCH` build, and the cog-0 witness's in an `RT_MEM_WATCH` build |
-| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite; only the clock-rate suite arms it (one test), so any other suite's caller may use it; never in `DEBUG_COGS` |
+| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite; only the clock-rate suite arms it (one test), and the crc validation suite's `WIRE_34` recording build arms it for the whole run, so any other suite's caller may use it; never in `DEBUG_COGS` |
 
 A suite that starts helpers launches helper `idx` with
 `cogspin(utils.COG_HELPER_BASE + idx, ...)` behind `cogFreeForLaunch()`.

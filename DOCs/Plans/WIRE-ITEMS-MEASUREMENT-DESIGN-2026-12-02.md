@@ -839,7 +839,7 @@ itself within the ROM's 60 s window would have cleared by then.
   - the one-shot: `./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D NEIGHBOUR_56 -D OS_READ_ORDER
     -D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>` (C8), and its self-test as its header gives it;
   - the suite's recording build: `./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
-    -D NEIGHBOUR_56 -D WIRE_34 -D <W34_ZERO | W34_SILENT | W34_REFUSED> -t <s>`.
+    -D NEIGHBOUR_56 -D WIRE_34 -D <W34_ZERO | W34_SILENT | W34_SILENT_B | W34_REFUSED> -t <s>`.
 - **Decoding:** `rec_extract.py`, `bus_audit.py` (with C5), and `capture_inventory.py` (with C4).
 - **The PSN check** is the seating's identify, and it comes before the seating's first write (R6).
 - **A red ends its program, not the visit** (operating core item 4). A card that goes silent ends its seating at the
@@ -898,7 +898,9 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
 | — | Item 5 | no code | `-u`, `pnut-term-ts -n`, the logs' timestamps and Stephen's current readings |
 
 **C7 in detail.** Everything is under `#ifdef WIRE_34`.
-- **Flags.** `WIRE_34` needs exactly one of `W34_ZERO`, `W34_SILENT` and `W34_REFUSED`. Each window flag without
+- **Flags.** `WIRE_34` needs exactly one of `W34_ZERO`, `W34_SILENT`, `W34_SILENT_B` and `W34_REFUSED`.
+  `W34_SILENT_B` is W2b, the follow-on run when a W2 is partial: the suite cog freezes as the forced read returns
+  (`win=FULL`), so its own download, not a mode of W2's (settled at the build, 2026-12-03). Each window flag without
   `WIRE_34` is an `#error`, as is `WIRE_34` with none or more than one window flag. So are `WIRE_34` with
   `RT_USER_BUILD` (no test hooks, so #34 cannot run) and with `SD_PINS_EXTERNAL` (the monitor watches the Edge's pins).
   It sets `#define BUS_RECORDER` and `#pragma exportdef BUS_RECORDER`, as the vehicle does (`:273`).

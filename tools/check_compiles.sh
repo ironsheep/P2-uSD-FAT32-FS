@@ -55,7 +55,11 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#readback" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fp" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hooks" \
-         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hs"; do
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hs" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34zero" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused"; do
     # A "#watch" entry is the same file built a second time with the opt-in write watch
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
@@ -70,7 +74,11 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # lengthened CMD12 reply wait, which exports the test hooks), AUDIT_READ_ORDER,
     # AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE, which also needs the formatter's bench symbols and
     # takes the same sample serial number as "#bench". "#hooks" and "#hs" are its two older arms,
-    # AUDIT_HOOKS and AUDIT_HS (AUDIT_EXTRA_PATHS adds no capture, so it has no entry). Bus capture is built with NEIGHBOUR_56, so each
+    # AUDIT_HOOKS and AUDIT_HS (AUDIT_EXTRA_PATHS adds no capture, so it has no entry).
+    # "#w34zero", "#w34silent", "#w34silentb" and "#w34refused" are the crc validation suite's recording
+    # build (src/regression-tests/SD_RT_crc_validation_tests.spin2, -D WIRE_34), one build for each of
+    # its windows W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED, which no other target compiles;
+    # their binaries go to a scratch directory as the vehicle's arms' do. Bus capture is built with NEIGHBOUR_56, so each
     # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
     # A variant that names a SCRATCH binary (-o) has it written to a scratch directory and removed, so
     # the .bin the plain entry for the same file wrote (src/UTILS/SD_format_card.bin, diagnostic-tests/
@@ -116,6 +124,22 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#hs"}"
             DEFS="-D NEIGHBOUR_56 -D AUDIT_HS"
             SCRATCH_BIN="SD_bus_transaction_audit_hs" ;;
+        *"#w34zero")
+            f="${f%"#w34zero"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_ZERO"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34zero" ;;
+        *"#w34silent")
+            f="${f%"#w34silent"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34silent" ;;
+        *"#w34silentb")
+            f="${f%"#w34silentb"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT_B"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34silentb" ;;
+        *"#w34refused")
+            f="${f%"#w34refused"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34refused" ;;
     esac
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
