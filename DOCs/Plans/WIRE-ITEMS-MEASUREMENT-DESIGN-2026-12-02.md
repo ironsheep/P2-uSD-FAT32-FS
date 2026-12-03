@@ -940,8 +940,9 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
   - The dump runs after the closing test's `showSubTestResults()` and before `suite_done := 1`, from the suite cog,
     which is in `DEBUG_COGS`. The watcher and the recorder never print, so `DEBUG_COGS` (`:176`) is unchanged; the
     cog-map note (`:174-175`) gains the watcher under the flag.
-- **The W2 software line**, printed straight after the read after returns (§2.3): `[wire34] read after %d, no-answer
-  %d, CMD12 stops %u`. It is hub reads only.
+- **The W2 software line**, printed straight after the read after returns (§2.3): `[wire34] seq=%u read after %d,
+  no-answer %d, CMD12 stops %u`, where `seq` is the capture's own `seq` (so the inventory pairs the line with the
+  capture in the same log; `V1.8.0-BUS-AUDIT-SCENARIOS.md` §6.8). It is hub reads only.
 
 ---
 

@@ -1735,6 +1735,11 @@ class Cap(object):
         self.guard = guard
         self.segments = []          # (DecodeResult, gap_before_sysclks, segment index)
         self.premeasure = None
+        # what the inventory's grading said, which decides the rows a run still owes
+        self.reason = ""            # the VALID reason (a partial W2 says so)
+        self.ro_slow = False        # RO-A2: its second failing read ran longer than 1.0 ms
+        self.os_k = None            # a read-order one-shot's k=
+        self.os_fail = None         # and what its build names (OS_FAIL_NONE or the index)
 
     def meta(self):
         return {"ident": self.ident, "kind": self.kind, "class": self.cls, "clock_mhz": self.clk,
@@ -1798,7 +1803,7 @@ def oneshot_result(block):
 
 def load_captures(files, table, measure=True):
     """([Cap], skipped, unmatched): the VALID captures, and why each other one was not used."""
-    rows = ci.expected_rows(table, include_extra=True, oneshot=False) if table else []
+    rows = ci.expected_rows(table, include_extra=True, oneshot=False, wire=True) if table else []
     row_by_key = dict((r.key(), r) for r in rows if r.kind == "rec")
     caps, skipped, unmatched = [], [], []
     for path in files:
@@ -1814,7 +1819,7 @@ def load_captures(files, table, measure=True):
             if row is None:
                 unmatched.append({"capture": what, "why": "no expected row has this label"})
                 continue
-            status, reason = ci.check_recorder(table, row, label, chunk, scan.setup)
+            status, reason = ci.check_recorder(table, row, label, chunk, scan.setup, scan.lines)
             if status != ci.VALID:
                 skipped.append({"capture": what, "status": status, "reason": reason})
                 continue
@@ -1824,11 +1829,14 @@ def load_captures(files, table, measure=True):
             cap = Cap("%s#%s" % (name, label.get("seq")), "rec", "recorder " + str(label["arm"]),
                       mhz, name, sid=label.get("id"), win=label.get("win"),
                       rep=label.get("rep"), speed=label.get("speed", ""),
-                      guard=label.get("id") not in ci.NO_GUARD, layout=build)
+                      guard=(row.rule.guard if row.rule is not None
+                             else label.get("id") not in ci.NO_GUARD), layout=build)
             for seg in segs:
                 if seg.decoded is not None:
                     gap = None if seg.gap_before is None else seg.gap_before
                     cap.segments.append((seg.decoded, gap, seg.index))
+            cap.reason = reason
+            cap.ro_slow = label.get("id") == "RO-A2" and ci.a2_second_read_slow(chunk, label)
             caps.append(cap)
         blocks = [(blk, False) for blk in scan.blocks] + [(blk, True) for blk in scan.truncated]
         for n, (block, truncated) in enumerate(blocks):
@@ -1850,6 +1858,9 @@ def load_captures(files, table, measure=True):
             cap.segments.append((result, None, 0))
             if measure:
                 cap.premeasure = premeasure(result)
+            if spec.name == ci.OS_NAME:
+                cap.os_k = ci.to_int(block["header"].get("k"))
+                cap.os_fail = ci.os_fail_index(block["header"].get("arm"))
             caps.append(cap)
     return caps, skipped, unmatched
 
@@ -1858,16 +1869,39 @@ def missing_rows(table, caps):
     """The expected rows (scenario table and one-shot arm list) that have no VALID capture."""
     have = set()
     shots = {}
+    rec_pool = {}
+    os_have, os_evidence, ro_slow = set(), [], False
     for c in caps:
         if c.kind == "rec":
-            have.add((c.cls.split(" ", 1)[1], c.clk, c.sid, c.win, c.rep))
+            key = (c.cls.split(" ", 1)[1], c.clk, c.sid, c.win, c.rep)
+            have.add(key)
+            rec_pool.setdefault(key, []).append(ci.Outcome(ci.VALID, c.reason, c.source))
+            ro_slow = ro_slow or c.ro_slow
+        elif c.sid == ci.OS_NAME:
+            if c.os_fail is not None:
+                os_evidence.append(c.os_fail)
+            if c.os_k is not None:
+                os_have.add((c.clk, 1 if c.os_k == 2 else 2))
         else:
             shots[(c.sid, c.clk)] = shots.get((c.sid, c.clk), 0) + 1
+    rows = ci.expected_rows(table, wire=True)
+    for r in rows:
+        if r.kind == "oneshot" and r.spec.optional and (r.clk, r.rep) in os_have:
+            r.status = ci.VALID
+    # The wire-item rows are settled by the inventory's own rules: a group is expected when a
+    # VALID capture of it is held, A2H only after a slow A2, W2b when a W2 was partial, and OS's
+    # second capture when the build's header names an index.
+    kept = ci.settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, ())
     out = []
     seen = {}
-    for r in ci.expected_rows(table):
+    for r in kept:
+        if r.status == ci.NOT_RUN:
+            continue
         if r.kind == "rec" and r.key() not in have:
             out.append("%s %s/%s rep %s @%s MHz" % (r.arm, r.sid, r.win, r.rep, r.clk))
+        elif r.kind == "oneshot" and r.spec.optional:
+            if r.status != ci.VALID:
+                out.append("one-shot %s rep %s @%s MHz" % (r.sid, r.rep, r.clk))
         elif r.kind == "oneshot":
             k = (r.sid, r.clk)
             seen[k] = seen.get(k, 0) + 1

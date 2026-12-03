@@ -1466,6 +1466,67 @@ def _run(tmp):
           and rr[1]["r2"] == 0x0000 and rr[1]["bit_offset"] == 3
           and any("R2 on the card's grid" in fl for fl in rr[1]["flags"]), str(rr[1]))
 
+    # --- the wire-item arms ------------------------------------------------------------------
+    if os.path.exists(ci.DEFAULT_TABLE):
+        wtable = ci.parse_scenarios(ci.DEFAULT_TABLE)
+        wnames = ("FI ", "RO ", "FP ", "W34 ", "one-shot OS read order")   # a missing row's prefix
+        ordinary = [tci.write_log(tmp, "w_plain.log", tci.setup_line() + tci.recorder_capture(
+            tci.READ, 1, "R1", "FULL", 1))]
+        wl, wsk, wun = ba.load_captures(ordinary, wtable)
+        miss = ba.missing_rows(wtable, wl)
+        check("a run with no wire-item capture lists no wire-item or read-order row as missing",
+              not any(m.startswith(wnames) for m in miss) and len(wl) == 1, str(miss[:5]))
+        soft = tci.rline("[wire34] seq=1 read after -1, no-answer 0, CMD12 stops 1")
+        w2log = tci.write_log(tmp, "w_w2.log", tci.setup_line("WIRE34", 320) + [soft]
+                              + tci.wire_capture([tci.cmd_samples(12), tci.read_samples(7)], 1, "W2",
+                                                 "WIRE34", "TIME"))
+        wl, wsk, wun = ba.load_captures([w2log], wtable)
+        check("a wire capture whose answer is a line printed ahead of its label is loaded (the lines reach the rule)",
+              len(wl) == 1 and wl[0].sid == "W2" and not wsk and not wun, str(wsk) + str(wun))
+        check("the wire rule's own guard flag is the capture's: W2 has none",
+              wl[0].guard is False)
+        reads3 = [tci.read_samples(1), tci.read_samples(2), tci.read_samples(3)]
+        rolog = tci.write_log(tmp, "w_ro.log", tci.setup_line("RO", 320) + tci.wire_capture(
+            [tci.GUARD] + reads3, 1, "RO-A1a", "RO", "FULL", frozen_by="caller", guard_joined=1,
+            records=tci.ro_records(1, 3)))
+        wl, wsk, wun = ba.load_captures([rolog], wtable)
+        check("an RO pass with a guard is loaded with guard True",
+              len(wl) == 1 and wl[0].guard is True, str(wsk) + str(wun))
+        miss = ba.missing_rows(wtable, wl)
+        check("a partial RO session lists the other four passes as missing (not A2H), and nothing of the other arms",
+              sorted(m.split()[1] for m in miss if m.startswith("RO ")) == [
+                  "RO-A1b/FULL", "RO-A2/FULL", "RO-C/FULL", "RO-D/FULL"] and not any(
+                  m.startswith(("FI ", "FP ", "W34 ", "one-shot OS read order")) for m in miss),
+              str([m for m in miss if "RO-" in m or "OS" in m]))
+        a2log = tci.write_log(tmp, "w_a2.log", tci.setup_line("RO", 320) + tci.wire_capture(
+            [tci.GUARD, reads3[0]], 1, "RO-A2", "RO", "FULL", frozen_by="caller", guard_joined=1,
+            records=tci.ro_records(1, 4, fails=2, first=3, second=4, slow_read=4)
+            + ["RO FIRST-FAIL index=3"]))
+        wl, wsk, wun = ba.load_captures([a2log], wtable)
+        miss = ba.missing_rows(wtable, wl)
+        check("after a slow A2 the A2H pass is a missing row, as in the inventory",
+              len(wl) == 1 and wl[0].ro_slow and any("RO-A2H/HEAD" in m for m in miss),
+              str(wsk) + str(miss))
+        w2p = tci.write_log(tmp, "w_w2p.log", tci.setup_line("WIRE34", 320) + [soft]
+                            + tci.wire_capture([tci.read_samples(7)], 1, "W2", "WIRE34", "TIME"))
+        wl, wsk, wun = ba.load_captures([w2p], wtable)
+        miss = ba.missing_rows(wtable, wl)
+        check("a partial W2 owes W2b, and the audit lists it",
+              len(wl) == 1 and any(m.startswith("W34 W2b/FULL") for m in miss), str(wsk) + str(miss))
+        os3 = tci.write_log(tmp, "w_os3.log", tci.oneshot_lines(
+            "read", "NEIGHBOUR_56+OS_READ_ORDER+OS_FAIL_TENS_0+OS_FAIL_UNITS_3",
+            header_extra={"k": "2"}))
+        wl, wsk, wun = ba.load_captures([os3], wtable)
+        miss = ba.missing_rows(wtable, wl)
+        check("an OS capture whose build names index 3 owes the second capture, and the audit lists it",
+              len(wl) == 1 and any("OS read order rep 2" in m for m in miss)
+              and not any("OS read order rep 1" in m for m in miss), str(wsk) + str(miss))
+        osn = tci.write_log(tmp, "w_osn.log", tci.oneshot_lines(
+            "read", "NEIGHBOUR_56+OS_READ_ORDER+OS_FAIL_NONE", header_extra={"k": "2"}))
+        wl, wsk, wun = ba.load_captures([osn], wtable)
+        check("an OS capture whose build says OS_FAIL_NONE owes nothing",
+              not any("OS read order" in m for m in ba.missing_rows(wtable, wl)))
+
     # --- the command line -------------------------------------------------------------------
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
         code = ba.main(["/no/such.log"])

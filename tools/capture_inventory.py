@@ -12,10 +12,32 @@ audit expects and gives each a status and the reason for it:
     NOT RUN BY DESIGN   the table marks the catalog row N/A, or the vehicle scored the capture
                         NOT RUN (a vehicle NOT RUN whose reason is a failed setup is INVALID
                         instead: a run that could not start proved nothing)
+    WINDOW NOT REACHED  a REC CAPTURE with win=NOT_REACHED: the run never posted the window's
+                        stamp, froze the recorder and dumped nothing. It gives no reading and is
+                        not a reproduction attempt, so its window is repeated at the next run
+                        (a NOT_REACHED capture that dumped anything is INVALID instead)
+    WINDOW REFUSED      a REC CAPTURE with win=REFUSED: the recording build did not fit the
+                        hub, armed nothing and ran unrecorded. It gives no reading, its window is
+                        repeated with a build that fits, and it is graded like NOT_REACHED
+
+A row with several captures takes the best one (VALID, then NOT RUN, then the last INVALID, then
+a NOT_REACHED or REFUSED one), and its reason always counts every attempt by status and quotes
+the first INVALID reason, so a VALID never hides a failed attempt.
 
 The expectations come from DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md and from the one-shot arm
 list below, never from the captures. A row the table expects with no capture is MISSING; it is
 never dropped. A capture no row expects is listed as unmatched and is not graded.
+
+THE WIRE-ITEM ARMS (table sections 6.5 to 6.9)
+----------------------------------------------
+The first-init arms (FI, FIL), the read-order arm (RO-A1a, RO-A1b, RO-A2, RO-C, RO-D, RO-A2H),
+the format probe (FP), the suite's recording build (W0, W1, W2, W2b), the read-back (RB) and the
+one-shot read-order arm (OS) are separate downloads, run in separate seatings. A row of one of
+them is expected only when the transcripts hold a capture of its group (a group is the arm's
+own set of rows: RO, or one id), or when --expect-arms names it. The same five checks grade a
+recorder capture of these arms, with each row's own rule: the window's freezer, whether a guard
+CMD13 precedes the call, which command frames the ring must hold, and which printed lines are
+its answer. The rules are WIRE_RULES below; the expectations they read are the table's.
 
 THE CHECKS, IN ORDER (the first failure is the reason)
 ------------------------------------------------------
@@ -70,8 +92,9 @@ a guard. Then, by window:
 
 Run:  python3 tools/capture_inventory.py tools/logs/SD_bus_transaction_audit_*.log tools/logs/SD_bus_capture_*.log
       python3 tools/capture_inventory.py DIR [DIR ...] --json
-Exit: 0 when every expected row is VALID or NOT RUN BY DESIGN, 1 otherwise, 2 for bad usage or
-a scenario table this tool cannot read.
+      python3 tools/capture_inventory.py LOG... --expect-arms FI,RO     (rows to expect with no capture)
+Exit: 0 when every expected row is VALID or NOT RUN BY DESIGN, 1 otherwise (a WINDOW NOT REACHED
+row is not covered, so it is 1), 2 for bad usage or a scenario table this tool cannot read.
 """
 
 import argparse
@@ -92,6 +115,14 @@ VALID = "VALID"
 INVALID = "INVALID"
 MISSING = "MISSING"
 NOT_RUN = "NOT RUN BY DESIGN"
+NOT_REACHED = "WINDOW NOT REACHED"
+NOT_REACHED_WIN = "NOT_REACHED"             # the win= a capture prints when its stamp was never posted
+REFUSED = "WINDOW REFUSED"
+REFUSED_WIN = "REFUSED"                     # the win= a recording build prints when it does not fit
+UNRECORDED = ((NOT_REACHED_WIN, NOT_REACHED), (REFUSED_WIN, REFUSED))
+# The status column is 17 wide; these two statuses are shown shorter in the text report (the
+# JSON and the summary line carry the full names).
+DISPLAY_STATUS = {NOT_REACHED: "NOT REACHED", REFUSED: "WIN REFUSED"}
 
 DEFAULT_TABLE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                              "DOCs", "Plans", "V1.8.0-BUS-AUDIT-SCENARIOS.md")
@@ -114,6 +145,27 @@ RECORDER_ARMS = (
     ("C+", "HOOKS", 320, "6.3", True),
     ("D", "HS", 320, "6.4", False),
 )
+
+# The wire-item recorder arms: letter, the arm= the capture's label prints, MHz, table section.
+# FI and FIL are built with -D SD_TEST_CLK_200; every other arm runs at the vehicle's 320 MHz.
+# "WIRE34" is the label arm of the crc validation suite's recording build.
+WIRE_ARMS = (
+    ("FI", "FI", 200, "6.5"),
+    ("RO", "RO", 320, "6.6"),
+    ("FP", "FP", 320, "6.7"),
+    ("W34", "WIRE34", 320, "6.8"),
+)
+WIRE_REPS = 1                               # one capture of each wire-item row
+LINES_SECTION = "6.9"                       # the rows that carry no ring: RB, and OS's description
+RING_US = 1036                              # the ring's active span at 320 MHz (design 1.1)
+RO_SLOW_US = 1000                           # a read longer than this is held only in its last ring
+RO_MAX_READS = 48
+RO_PASS_READS = {"RO-A1a": 3, "RO-A1b": 6}  # the pass's reads; A2, C and D stop at their second failure
+RB_POSITIONS = (6656, 5120, 5632, 1024, 1536, 7168, 7680, 8192)
+RB_CLASSES = ("pattern", "all-00", "all-FF", "other")
+CMD12_FRAME = bytes((0x4C, 0, 0, 0, 0, 0x61))   # CMD12, argument 0, its CRC-7 and end bit
+INIT_LATE_FIRST = 18                        # the first poll byte past the init's 17-byte wait
+OS_NAME = "OS read order"
 
 
 class TableError(Exception):
@@ -207,7 +259,7 @@ def collapse(seq):
 
 
 class ScenarioDef(object):
-    def __init__(self, sid, row, calls, answer, wire, active, windows):
+    def __init__(self, sid, row, calls, answer, wire, active, windows, reading=""):
         self.sid = sid
         self.row = row
         self.calls = calls
@@ -215,6 +267,7 @@ class ScenarioDef(object):
         self.wire = wire
         self.active = active
         self.windows = windows
+        self.reading = reading              # the design's decision-table reading (8th cell, 6.5-6.9)
         self.tokens = shape_tokens(wire)
         # A scenario that needs a HEAD or MID window is one the ring cannot hold whole.
         self.fits = not any(w in ("HEAD", "MID") for w in windows)
@@ -277,7 +330,8 @@ def parse_scenarios(path):
                 lm = re.match(r"^(C\+|[A-D])(?=[,\s])", clean_id(cells[0]))
                 if lm and len(cells) > 2 and cells[2].strip().isdigit():
                     table.run_counts[lm.group(1)] = int(cells[2])
-        elif section in ("6.1", "6.3", "6.4") and len(header) >= 7 and header[0] == "id":
+        elif section in ("6.1", "6.3", "6.4") + tuple(a[3] for a in WIRE_ARMS) + (LINES_SECTION,) \
+                and len(header) >= 7 and header[0] == "id":
             raw[(section, extra)] = rows
         elif section == "6.2" and header[:1] == ["Window"]:
             for cells in rows:
@@ -307,7 +361,8 @@ def parse_scenarios(path):
             ids = [i for i in re.split(r"[,\s]+", clean_id(cells[0])) if i]
             for sid in ids:
                 defs.append(ScenarioDef(sid, clean_id(cells[1]), cells[2], cells[3], cells[4],
-                                        cells[5], windows))
+                                        cells[5], windows,
+                                        cells[7] if len(cells) > 7 else ""))
             if len(ids) > 1:
                 defs[-len(ids):] = [("expand", i) for i in ids]
         table.arms[key] = defs
@@ -334,12 +389,14 @@ def parse_scenarios(path):
 # ---------------------------------------------------------------------------
 class OneShot(object):
     def __init__(self, name, flags, tokens, clocks, commands, gates=(), hs=False,
-                 payload=None, fixstamp=False, min_dummy=0):
+                 payload=None, fixstamp=False, min_dummy=0, optional=False, reps=None):
         self.name = name
         self.flags = flags                  # the -D flags beyond NEIGHBOUR_56 and EXPORT_CAP
         self.tokens = frozenset(tokens)     # arm= tokens beyond the layout, export and clock
         self.clocks = clocks
-        self.commands = commands
+        self.commands = commands            # None: one read, judged by os_read_problem()
+        self.optional = optional            # expected only when a transcript holds the arm
+        self.reps = reps                    # captures expected per clock; None takes the option's
         self.gates = gates                  # gates that must read PASS
         self.hs = hs
         self.payload = payload              # "read" | "write" | None
@@ -366,8 +423,14 @@ ONE_SHOT_ARMS = (
     # The window opens on the first dummy-clock rise, so the decoder counts 79 of the 80.
     OneShot("init clocks", "-D ARM_AT_INIT_CLOCKS", {"ARM_AT_INIT_CLOCKS"}, (320, 250), [12],
             min_dummy=79),
+    # The read-order arm: init, the read order, trigger() before read k, one read to the capture.
+    # Two captures a run line: k = 2 (a good read) and RO's first failing index, whose number
+    # reaches the build as -D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>, or -D OS_FAIL_NONE.
+    OneShot("OS read order", "-D OS_READ_ORDER", {"OS_READ_ORDER"}, (320,), None,
+            optional=True, reps=2),
 )
 ONE_SHOT_BASE = {"EXPORT_CAP", "NEIGHBOUR_56"}
+RE_OS_FAIL = re.compile(r"^OS_FAIL_(?:TENS_\d|UNITS_\d|NONE)$")
 CLOCK_250_TOKENS = {"SD_TEST_CLK_250", "SYSCLK_250"}
 RE_HS_LINE = re.compile(r"high-speed arm:\s*(ACTIVE|DECLINED)")
 
@@ -385,6 +448,15 @@ def oneshot_arm_for(header, hs_state):
         if not tokens & CLOCK_250_TOKENS:
             return None, "sysclk 250 MHz without the SD_TEST_CLK_250 token in arm="
         tokens -= CLOCK_250_TOKENS
+    # The read-order arm: its failing index is named by build symbols, which the header may carry,
+    # and its run line has no EXPORT_CAP of its own.
+    if "OS_READ_ORDER" in tokens:
+        rest = {t for t in tokens if not RE_OS_FAIL.match(t)} - ONE_SHOT_BASE - {"CAPTURE"}
+        spec = next(s for s in ONE_SHOT_ARMS if s.name == OS_NAME)
+        if "NEIGHBOUR_56" in tokens and spec.tokens == rest and mhz in spec.clocks:
+            return spec, mhz
+        return None, "arm=%s is not the read-order arm at %d MHz with NEIGHBOUR_56" % (
+            header.get("arm"), mhz)
     if not ONE_SHOT_BASE <= tokens:
         return None, "arm=%s lacks EXPORT_CAP and NEIGHBOUR_56" % header.get("arm")
     rest = tokens - ONE_SHOT_BASE - {"CAPTURE"}
@@ -418,6 +490,72 @@ RE_REC_LINE = re.compile(r"REC (READING|HEALTH|ANSWER)\s+(.*?)\s*$")
 RE_SETUP = re.compile(r"REC SETUP arm=(\S+)\s+(.*?)\s*$")
 RE_TEST = re.compile(r"\* Test #\d+: (\S+) rep (\d+) (\S+?):")
 RE_NOT_RUN = re.compile(r"-> NOT RUN: (.*?)\s*$")
+RE_WIRE_REC = re.compile(r"REC (INIT WAIT|INIT LOG|INIT|RO|FP)\s+(.*?)\s*$")
+RE_FIRST_FAIL = re.compile(r"RO FIRST-FAIL index=(\d+|none)")
+RE_RB_SUMMARY = re.compile(r"REC READBACK sector=")
+RE_RB_POSITION = re.compile(r"REC READBACK if-position=(\S+) nonce=(\S+)")
+RE_RB_BYTES = re.compile(r"REC READBACK bytes (0-7|8-15):")
+RE_RB_NOT_LOCATED = re.compile(r"READBACK not located: status (-?\d+)")
+RE_CID_BYTES = re.compile(r"REC CID bytes (0-7|8-15):")
+# The suite prints this before its dump, so it carries the seq of the capture it belongs to.
+RE_W34_SOFTWARE = re.compile(
+    r"\[wire34\] seq=(\d+) read after (-?\d+), no-answer (\d+), CMD12 stops (\d+)")
+W2_PARTIAL = "partial: CMD12's frame is not held"   # a W2 reason that owes a W2b run
+RE_OS_DIGITS = re.compile(r"^OS_FAIL_(TENS|UNITS)_(\d)$")
+
+
+def raw_fields(text):
+    """key=value words with the values left as the vehicle printed them."""
+    return dict(word.split("=", 1) for word in text.split() if "=" in word)
+
+
+def to_int(text):
+    """A printed number (digits with underscore grouping, optionally signed, or $hex), or None."""
+    if text is None:
+        return None
+    text = str(text)
+    if re.match(r"^-?[0-9][0-9_]*$", text):
+        return int(text.replace("_", ""))
+    if re.match(r"^\$[0-9A-Fa-f_]+$", text):
+        return int(text[1:].replace("_", ""), 16)
+    return None
+
+
+def parse_readbacks(lines):
+    """The read-back arm's records in a transcript: [{summary words, positions, bytes, located}],
+    and whether the CID's two lines were printed. A record opens at its summary line."""
+    records = []
+    cid_parts = set()
+    cid_failed = False
+    not_located = None
+    for raw in lines:
+        if "REC CID" in raw:
+            m = RE_CID_BYTES.search(raw)
+            if m:
+                cid_parts.add(m.group(1))
+            elif "the CID read failed" in raw:
+                cid_failed = True
+        if "READBACK" not in raw:
+            continue
+        m = RE_RB_NOT_LOCATED.search(raw)
+        if m:
+            not_located = int(m.group(1))
+            continue
+        m = RE_RB_SUMMARY.search(raw)
+        if m:
+            words = raw_fields(raw[m.start():])
+            records.append({"words": words, "positions": [], "bytes": set()})
+            continue
+        if not records:
+            continue
+        m = RE_RB_POSITION.search(raw)
+        if m:
+            records[-1]["positions"].append((to_int(m.group(1)), m.group(2)))
+            continue
+        m = RE_RB_BYTES.search(raw)
+        if m:
+            records[-1]["bytes"].add(m.group(1))
+    return records, cid_parts, cid_failed, not_located
 
 
 class LogScan(object):
@@ -432,18 +570,30 @@ class LogScan(object):
         self.blocks = []
         self.truncated = []
         self.not_run = []                   # (id, rep, win, reason)
+        self.readbacks = []                 # the read-back arm's records
+        self.cid_parts = set()
+        self.cid_failed = False
+        self.not_located = None
+        self.test_ids = set()               # the id of every "* Test #n: <id> rep .." title
+        self.fp_not_run = None              # the text of a "REC FP NOT RUN:" line
         for raw in self.lines:
+            if "REC FP NOT RUN" in raw:
+                self.fp_not_run = raw.split("REC FP NOT RUN", 1)[1].strip(" :\r\n")
             m = RE_SETUP.search(raw)
             if m and self.setup is None:
                 self.setup = parse_fields("arm=" + m.group(1) + " " + m.group(2))
             m = RE_HS_LINE.search(raw)
             if m:
                 self.hs_state = m.group(1)
+        if any("REC READBACK" in line or "READBACK not located" in line for line in self.lines):
+            self.readbacks, self.cid_parts, self.cid_failed, self.not_located = \
+                parse_readbacks(self.lines)
         pending = None
         for raw in self.lines:
             m = RE_TEST.search(raw)
             if m:
                 pending = (m.group(1), int(m.group(2)), m.group(3))
+                self.test_ids.add(m.group(1))
                 continue
             m = RE_NOT_RUN.search(raw)
             if m and pending:
@@ -646,9 +796,444 @@ def window_outlives_segment(win, label, segs, reading):
                 win, span_us, clk // 1_000_000, want_us))
 
 
-def check_recorder(table, row, label, chunk, setup):
+# ---------------------------------------------------------------------------
+# The wire-item rules
+# ---------------------------------------------------------------------------
+class WireRule(object):
+    """How one wire-item row is graded, beyond what every recorder capture must show.
+
+    group   the set of rows one download produces (the row's id, or RO for the read-order passes)
+    by      who freezes the window: "caller", "watcher", or "either" (a watcher window whose time
+            had not come when the call returned is frozen by the caller, and the ring then holds
+            the whole call)
+    guard   a guard CMD13 precedes the call, so the call must begin inside its segment
+    hp      the label's half-period is the driver's for its clock; off for an arm whose call sets
+            the clock, as for INIT
+    order   the command frames the ring must hold: order(ctx) is a problem text or None
+    answer  the printed lines that are the answer: answer(ctx) is a problem text or None
+    """
+
+    def __init__(self, group, by="watcher", guard=False, hp=True, order=None, answer=None):
+        self.group = group
+        self.by = by
+        self.guard = guard
+        self.hp = hp
+        self.order = order
+        self.answer = answer
+
+
+class WireCtx(object):
+    """What a wire rule reads: the decoded ring, the label's READING, the lines the capture
+    printed after its label, and the whole transcript. A rule adds what it learned to notes."""
+
+    def __init__(self, table, row, label, reading, segs, w_target, chunk, lines):
+        self.table = table
+        self.row = row
+        self.sid = row.sdef.sid
+        self.label = label
+        self.reading = reading
+        self.segs = segs
+        self.w_target = w_target
+        self.chunk = chunk
+        self.lines = lines if lines is not None else chunk
+        self.seq = to_int(str(label.get("seq")))
+        self.notes = []
+
+    def records(self, kind):
+        """The raw fields of every REC <kind> line this capture printed."""
+        out = []
+        for raw in self.chunk:
+            m = RE_WIRE_REC.search(raw)
+            if m and m.group(1) == kind:
+                fields = raw_fields(m.group(2))
+                if to_int(fields.get("seq")) == self.seq:
+                    out.append(fields)
+        return out
+
+    def one(self, kind):
+        found = self.records(kind)
+        return found[0] if found else None
+
+    def software_line(self):
+        """(match, None) for the nearest [wire34] line before this capture's label, or (None, why).
+        The suite prints it ahead of the dump, so it is looked for from the label back to the
+        previous capture's label and nowhere else in the transcript; it must carry this seq."""
+        at = None
+        for i, raw in enumerate(self.lines):
+            m = rec_extract.RE_LABEL.search(raw)
+            if m:
+                lab = rec_extract.parse_label(m.group("fields"))
+                if lab.get("seq") == self.label.get("seq") and lab.get("id") == self.label.get("id"):
+                    at = i
+                    break
+        if at is None:
+            return None, "the capture's own label is not in the transcript"
+        for j in range(at - 1, -1, -1):
+            raw = self.lines[j]
+            if rec_extract.RE_LABEL.search(raw):
+                break
+            if "[wire34]" in raw:
+                m = RE_W34_SOFTWARE.search(raw)
+                if m is None:
+                    return None, "the nearest [wire34] line before the label is not the software line"
+                if to_int(m.group(1)) != self.seq:
+                    return None, "the nearest [wire34] line before the label carries seq=%s, not seq=%s" % (
+                        m.group(1), self.seq)
+                return m, None
+        return None, "no [wire34] line between the previous capture and this label"
+
+
+def transactions_of(segments, w_target=-1):
+    """Every decoded transaction of the ring in wire order; a watcher window reads the target
+    segment onward, as commands_of() does."""
+    out = []
+    for seg in segments:
+        if isinstance(w_target, int) and w_target >= 0 and seg.index < w_target:
+            continue
+        if seg.decoded is None:
+            continue
+        out.extend(seg.decoded.transactions)
+    return out
+
+
+def command_arg(txn):
+    phase = txn.phase("command")
+    return phase.detail.get("arg") if phase is not None else None
+
+
+def holds_frame(txn, frame):
+    """Whether a command frame is among the bytes the host sent in this envelope. The decoder
+    names one command an envelope, so a command sent inside another's (the stop after a read
+    that timed out) is found here and not in txn.command."""
+    return frame in bytes(b.mosi for b in txn.bytes)
+
+
+def last_frame_index(txns, frame):
+    found = [i for i, t in enumerate(txns) if holds_frame(t, frame)]
+    return found[-1] if found else -1
+
+
+def cmd12_frame(txns):
+    """(index of the last transaction holding the whole CMD12 frame, None); or (-1, text) when the
+    ring holds the frame's first five bytes with a CRC byte that is not CMD12's; or (-1, None)."""
+    i12 = last_frame_index(txns, CMD12_FRAME)
+    if i12 >= 0:
+        return i12, None
+    for t in txns:
+        mosi = bytes(b.mosi for b in t.bytes)
+        at = mosi.find(CMD12_FRAME[:5])
+        if at >= 0 and at + 5 < len(mosi):
+            return -1, "frame CRC bad: the CMD12 frame carries $%02X where CMD12's is $%02X" % (
+                mosi[at + 5], CMD12_FRAME[5])
+    return -1, None
+
+
+def order_fi(ctx):
+    txns = transactions_of(ctx.segs)
+    i12, bad = cmd12_frame(txns)
+    if bad:
+        return bad
+    if i12 < 0:
+        return ("the CMD12 frame $4C 00 00 00 00 xx is not in the ring: the capture is incomplete and "
+                "gives no reading, and the next sample uses a FLUSH window plus a separate NTH one")
+    after = collapse([t.command for t in txns[i12 + 1:] if t.command is not None])
+    names = ctx.table.init_windows
+    if "NEXT1" not in names:
+        raise TableError("section 6.2 has no NEXT1 row")
+    want = collapse(project(shape_tokens(names["NEXT1"])))
+    if not after or not is_prefix(after, want):
+        return ("after the CMD12 frame the ring holds commands %s, not a non-empty prefix of %s: "
+                "CMD0's frame is missing, so the capture is incomplete" % (after, want))
+    return None
+
+
+def order_fil(ctx):
+    txns = transactions_of(ctx.segs, ctx.w_target)
+    i12, bad = cmd12_frame(txns)
+    if bad:
+        return bad
+    if i12 < 0:
+        return ("the CMD12 frame $4C 00 00 00 00 xx is not in the ring: the capture is incomplete "
+                "and a second run uses the 48-poll wait")
+    got = [t.command for t in txns if t.command is not None]
+    if got != [12]:
+        return "the flush segment holds commands %s, the table gives [12]" % got
+    return None
+
+
+def read_lines(ctx):
+    """[(read number, sector, status, call_us)] of the pass, from its REC RO read lines."""
+    out = []
+    for f in ctx.records("RO"):
+        if "read" in f:
+            out.append((to_int(f.get("read")), to_int(f.get("sector")), to_int(f.get("status")),
+                        to_int(f.get("call_us"))))
+    return sorted(out)
+
+
+def order_ro(ctx):
+    txns = transactions_of(ctx.segs)
+    n17 = sum(1 for t in txns if t.command == 17)
+    if ctx.sid == "RO-A2H":
+        need = 1
+    else:
+        # The window is the pass's last three reads; the ring holds RING_US of them, and a read
+        # longer than RO_SLOW_US is held only in its last ring, so its own CMD17 may be out.
+        need, spent = 0, 0
+        for _, _, _, us in reversed(read_lines(ctx)[-3:]):
+            if us is None or us > RO_SLOW_US or spent + us > RING_US:
+                break
+            spent += us
+            need += 1
+    if n17 < max(need, 1):
+        # A read too slow for the ring may have lost its own CMD17, but the ring still holds the
+        # reads before it, and a ring with no decoded CMD17 at all proves nothing.
+        return ("the ring holds %d decoded CMD17 transactions, the window's last reads need %d "
+                "(at least 1; the ring holds %d us of them)" % (n17, need, RING_US))
+    return None
+
+
+def answer_ro(ctx):
+    summary = [f for f in ctx.records("RO") if "reads" in f]
+    if not summary:
+        return "no REC RO summary line for seq %s" % ctx.seq
+    s = summary[0]
+    reads, fails = to_int(s.get("reads")), to_int(s.get("fails"))
+    first, second = to_int(s.get("first_fail")), to_int(s.get("second_fail"))
+    geometry = [f for f in ctx.records("RO") if "partition" in f]
+    if not geometry or not all(to_int(geometry[0].get(k)) for k in ("partition", "reserved", "data")):
+        return "the pass has no partition geometry: the read order could not be taken"
+    if None in (reads, fails, first, second):
+        return "the REC RO summary line is unreadable: %s" % s
+    rows = read_lines(ctx)
+    if len(rows) != reads:
+        return "the summary says %d reads, the pass printed %d read lines" % (reads, len(rows))
+    if ctx.sid in RO_PASS_READS:
+        want = RO_PASS_READS[ctx.sid]
+        if reads != want:
+            return "the pass made %d reads, not its %d" % (reads, want)
+    elif ctx.sid != "RO-A2H":
+        want = second if fails >= 2 else RO_MAX_READS
+        if reads != want:
+            return "the pass made %d reads, not %d (to its second failing read, or %d)" % (
+                reads, want, RO_MAX_READS)
+    elif reads < 1:
+        return "the pass made no read"
+    if ctx.sid == "RO-A2":
+        found = None
+        for raw in ctx.chunk:
+            m = RE_FIRST_FAIL.search(raw)
+            if m:
+                found = m.group(1)
+        if found is None:
+            return "no 'RO FIRST-FAIL index=' line after the pass"
+        if found != (str(first) if first else "none"):
+            return "RO FIRST-FAIL says %s, the pass's first failing read is %s" % (found, first)
+    ctx.notes.append("reads %d, fails %d, first failing read %s, second %s" % (
+        reads, fails, first or "none", second or "none"))
+    return None
+
+
+def order_fp(ctx):
+    fp = ctx.one("FP")
+    if fp is None or to_int(fp.get("probe1_sector")) is None:
+        return None                                 # answer_fp names the missing line
+    sector = to_int(fp.get("probe1_sector"))
+    txns = transactions_of(ctx.segs)
+    args = [command_arg(t) for t in txns if t.command == 24]
+    # The window closes 400 us into probe 1's write, so the last write the ring holds is probe 1's.
+    # SDHC and SDXC address by sector, SDSC by byte.
+    if not args or args[-1] not in (sector, sector * 512):
+        return ("the last CMD24 frame in the ring does not carry argument %d (or %d on a "
+                "byte-addressed card): the CMD24 arguments held are %s" % (sector, sector * 512, args))
+    return None
+
+
+def answer_fp(ctx):
+    fp = ctx.one("FP")
+    if fp is None:
+        return "no REC FP line for seq %s" % ctx.seq
+    if to_int(fp.get("stamped")) != 1:
+        return "stamped=%s: the watcher never saw the write diagnostic name probe 1's sector" % (
+            fp.get("stamped"))
+    stamp = to_int(fp.get("stamp_us"))
+    if stamp is None or stamp < 0 or to_int(fp.get("probe1_sector")) is None:
+        return "the REC FP line carries no stamp time or probe sector: %s" % fp
+    ctx.notes.append("format_ok %s, probes proven %s, frozen %d us after probe 1's write began" % (
+        fp.get("format_ok"), fp.get("probes_proven"), stamp))
+    return None
+
+
+def answer_fi(ctx):
+    init = ctx.one("INIT")
+    if init is None:
+        return "no REC INIT line for seq %s" % ctx.seq
+    missing = [k for k in ("cmd12_r1", "cmd0_tries", "cmd0_r1s", "cmd0_last", "cmd12_us", "probe")
+               if k not in init]
+    if missing:
+        return "the REC INIT line lacks %s" % ", ".join(missing)
+    ctx.notes.append("CMD12 reply %s, CMD0 tries %s, CMD0 replies %s, probe %s" % (
+        init["cmd12_r1"], init["cmd0_tries"], init["cmd0_r1s"], init["probe"]))
+    return None
+
+
+def answer_fil(ctx):
+    problem = answer_fi(ctx)
+    if problem:
+        return problem
+    wait, log = ctx.one("INIT WAIT"), ctx.one("INIT LOG")
+    if wait is None:
+        return "no REC INIT WAIT line for seq %s" % ctx.seq
+    if log is None:
+        return "no REC INIT LOG line for seq %s" % ctx.seq
+    armed, ran, read = (to_int(wait.get(k)) for k in ("armed", "ran", "read"))
+    if armed not in (64, 48):
+        return "the wait was armed for %s bytes, the build arms 64 (48 for the fallback)" % armed
+    if ran != 1 or read is None or not 1 <= read <= armed:
+        return "the armed wait did not run in the first init: ran=%s read=%s of %s" % (ran, read, armed)
+    n, hexed = to_int(log.get("n")), log.get("bytes", "")
+    if n != read or len(hexed) != 2 * read or not re.match(r"^[0-9A-Fa-f]*$", hexed):
+        return "the byte log (n=%s, %d hex digits) does not hold the %d bytes the wait read" % (
+            n, len(hexed), read)
+    polls = [int(hexed[i:i + 2], 16) for i in range(0, len(hexed), 2)]
+    if read >= INIT_LATE_FIRST and not polls[-1] & 0x80:
+        ctx.notes.append("a reply at poll %d ($%02X): the late-R1 risk is real" % (read, polls[-1]))
+    else:
+        ctx.notes.append("no reply at poll %d to %d" % (INIT_LATE_FIRST, armed))
+    return None
+
+
+def order_w(ctx):
+    txns = transactions_of(ctx.segs)
+    if ctx.sid == "W0":
+        if not any(t.command == 24 for t in txns):
+            return "no CMD24 frame is in the ring: the capture is incomplete"
+        return None
+    if ctx.sid == "W1":
+        args = [command_arg(t) for t in txns if t.command == 17]
+        if len(args) < 2 or args[-1] != args[-2]:
+            return ("the ring does not hold two CMD17 frames with one argument (it holds %s): "
+                    "the capture is incomplete" % args)
+        return None
+    i12, bad = cmd12_frame(txns)
+    if bad:
+        return bad
+    if ctx.sid == "W2b":
+        if i12 < 0:
+            return "the CMD12 frame $4C 00 00 00 00 xx is not in the ring: the capture is incomplete"
+        return None
+    # W2
+    if i12 < 0:
+        if any(t.command == 17 for t in txns):
+            ctx.notes.append(W2_PARTIAL + " (its busy outlasted the span), so the read after's part "
+                             "is read and the next reproduction runs W2b, which is now owed")
+            return None
+        return "neither the CMD12 frame nor a CMD17 is in the ring: the capture is incomplete"
+    if not any(t.command == 17 for t in txns[i12 + 1:]):
+        return "the CMD12 frame is held but no CMD17 follows it: the capture is incomplete"
+    return None
+
+
+def answer_w(ctx):
+    if ctx.sid != "W2":
+        return None
+    m, why = ctx.software_line()
+    if m is not None:
+        ctx.notes.append("software line: read after %s, no-answer %s, CMD12 stops %s" %
+                         m.groups()[1:])
+        return None
+    return ("no '[wire34] seq=%s read after .., no-answer .., CMD12 stops ..' line (%s): without it "
+            "a silent read after cannot be told from a read that timed out" % (ctx.seq, why))
+
+
+# One rule for each id of the table's sections 6.5 to 6.8.
+WIRE_RULES = {
+    "FI": WireRule("FI", by="watcher", guard=False, hp=False, order=order_fi, answer=answer_fi),
+    "FIL": WireRule("FIL", by="watcher", guard=False, hp=False, order=order_fil, answer=answer_fil),
+    "RO-A1a": WireRule("RO", by="caller", guard=True, order=order_ro, answer=answer_ro),
+    "RO-A1b": WireRule("RO", by="caller", guard=True, order=order_ro, answer=answer_ro),
+    "RO-A2": WireRule("RO", by="caller", guard=True, order=order_ro, answer=answer_ro),
+    "RO-C": WireRule("RO", by="caller", guard=False, order=order_ro, answer=answer_ro),
+    "RO-D": WireRule("RO", by="caller", guard=True, order=order_ro, answer=answer_ro),
+    "RO-A2H": WireRule("RO", by="watcher", guard=True, order=order_ro, answer=answer_ro),
+    "FP": WireRule("FP", by="watcher", guard=False, hp=False, order=order_fp, answer=answer_fp),
+    "W0": WireRule("W0", by="either", guard=False, order=order_w, answer=answer_w),
+    "W1": WireRule("W1", by="caller", guard=False, order=order_w, answer=answer_w),
+    "W2": WireRule("W2", by="either", guard=False, order=order_w, answer=answer_w),
+    "W2b": WireRule("W2b", by="caller", guard=False, order=order_w, answer=answer_w),
+}
+LINE_GROUPS = ("RB", "OS")                  # the groups that carry no ring
+ALL_GROUPS = tuple(sorted({r.group for r in WIRE_RULES.values()})) + LINE_GROUPS
+
+
+def grade_unrecorded(label, chunk, source):
+    """The grade of a REC CAPTURE with win=NOT_REACHED or win=REFUSED. Neither dumps anything (the
+    first froze the recorder with nothing to read, the second armed nothing); a capture that dumped
+    anything contradicts its own window and is INVALID."""
+    win = label.get("win")
+    dumps = rec_extract.parse_dumps(chunk)
+    if rec_extract.HEAD_META in dumps or rec_extract.HEAD_RING in dumps:
+        return Outcome(INVALID, "integrity: a %s capture dumps nothing, but the transcript "
+                       "holds a REC META or REC RING block after it" % win, source)
+    for raw in chunk:
+        m = RE_REC_LINE.search(raw)
+        if m and m.group(1) == "READING":
+            f = parse_fields(m.group(2))
+            if f.get("seq") == label.get("seq") and f.get("ring_dump") not in (0, None):
+                return Outcome(INVALID, "health: a %s capture reports ring_dump=%s, not 0" % (
+                    win, f.get("ring_dump")), source)
+    if win == REFUSED_WIN:
+        return Outcome(REFUSED, "the recording build does not fit the hub: nothing was armed and the "
+                       "run was unrecorded. It gives no reading; its window is repeated with a "
+                       "build that fits (or the one-shot form)", source)
+    return Outcome(NOT_REACHED, "the window's stamp was never posted: the recorder was frozen and "
+                   "nothing was dumped. The run gives no reading and is not a reproduction attempt; "
+                   "its window is repeated at the next run", source)
+
+
+def check_readback(record, cid_parts, cid_failed, not_located):
+    """(status, reason) for one read-back record: the sector located, read once, classified."""
+    if not_located is not None and not record:
+        return INVALID, "answer: the scratch sector was not located (status %d)" % not_located
+    words = record["words"]
+    status = to_int(words.get("status"))
+    if status != 0:
+        return INVALID, "answer: the scratch sector's read returned status %s, the arm reads it once" \
+            % words.get("status")
+    cls = words.get("class")
+    if cls not in RB_CLASSES:
+        return INVALID, "answer: class %r is none of %s" % (cls, ", ".join(RB_CLASSES))
+    if to_int(words.get("sector")) is None or not words.get("crc16"):
+        return INVALID, "answer: the summary line has no sector or CRC-16: %s" % words
+    positions = [p for p, _ in record["positions"]]
+    if cls == "pattern" and positions != list(RB_POSITIONS):
+        return INVALID, ("answer: a pattern block prints the nonce each of the eight positions %s "
+                         "implies, in that order; the record holds %s" % (list(RB_POSITIONS), positions))
+    if cls != "pattern" and positions:
+        return INVALID, "answer: class %s prints no position nonces, but %d were printed" % (
+            cls, len(positions))
+    if record["bytes"] != {"0-7", "8-15"}:
+        return INVALID, "answer: the block's first 16 bytes were not both printed"
+    if cid_parts != {"0-7", "8-15"}:
+        return INVALID, "answer: the card's CID was not printed" + (
+            " (the CID read failed)" if cid_failed else "")
+    note = "class %s, sector %s" % (cls, words.get("sector"))
+    if cls == "pattern":
+        note += "; nonce by position: " + ", ".join("%d=%s" % (p, n) for p, n in record["positions"])
+    return VALID, "all checks hold; " + note
+
+
+def os_read_problem(got):
+    """The read-order one-shot holds one read: it opens on that read's CMD17."""
+    if not got or got[0] != 17 or got.count(17) != 1:
+        return "decoded commands %s: the capture must open on one read's CMD17 and hold one read" % got
+    return None
+
+
+def check_recorder(table, row, label, chunk, setup, lines=None):
     """(status, reason) for one recorder capture against its row."""
     sdef, win = row.sdef, row.win
+    rule = row.rule
     dumps = rec_extract.parse_dumps(chunk)
     fields = {}
     for raw in chunk:
@@ -699,16 +1284,29 @@ def check_recorder(table, row, label, chunk, setup):
             health.get("cog7_stack") != 1:
         return INVALID, "health: guard_changed=%s table_changed=%s cog7_stack=%s" % (
             health.get("guard_changed"), health.get("table_changed"), health.get("cog7_stack"))
-    wanted_by = "caller" if win in CALLER_WINDOWS else "watcher"
-    if reading.get("frozen_by") != wanted_by:
-        short = window_outlives_segment(win, label, segs, reading)
-        if short:
-            return NOT_RUN, short
-        return INVALID, "health: window %s was frozen by %s, not the %s (it degraded to FULL)" % (
-            win, reading.get("frozen_by"), wanted_by)
-    if sdef.sid not in NO_GUARD and reading.get("guard_joined") != 1:
+    notes = []
+    if rule is not None:
+        accepted = ("caller", "watcher") if rule.by == "either" else (rule.by,)
+        if reading.get("frozen_by") not in accepted:
+            return INVALID, "health: window %s was frozen by %s, not the %s" % (
+                win, reading.get("frozen_by"), " or ".join(accepted))
+        wanted_by = reading.get("frozen_by")
+        if rule.by == "either" and wanted_by == "caller":
+            notes.append("frozen by the suite cog: the window had not come when the call returned, "
+                         "so the ring holds the whole call")
+        needs_guard = rule.guard
+    else:
+        wanted_by = "caller" if win in CALLER_WINDOWS else "watcher"
+        if reading.get("frozen_by") != wanted_by:
+            short = window_outlives_segment(win, label, segs, reading)
+            if short:
+                return NOT_RUN, short
+            return INVALID, "health: window %s was frozen by %s, not the %s (it degraded to FULL)" % (
+                win, reading.get("frozen_by"), wanted_by)
+        needs_guard = sdef.sid not in NO_GUARD
+    if needs_guard and reading.get("guard_joined") != 1:
         return INVALID, "health: the call did not begin inside the guard's segment"
-    problem = hp_problem(sdef, label)
+    problem = hp_problem(sdef, label) if rule is None or rule.hp else None
     if problem:
         return INVALID, "health: " + problem
     if row.vlabel == "HS" and sdef.sid != "SP1" and label.get("speed") != "high":
@@ -721,6 +1319,16 @@ def check_recorder(table, row, label, chunk, setup):
     # 4. order
     crc_on = setup.get("crc_checking") if setup else None
     w_target = reading.get("w_target", -1) if wanted_by == "watcher" else -1
+    if rule is not None:
+        ctx = WireCtx(table, row, label, reading, segs, w_target, chunk, lines)
+        problem = rule.order(ctx)
+        if problem:
+            return INVALID, "order: " + problem
+        problem = rule.answer(ctx)
+        if problem:
+            return INVALID, "answer: " + problem
+        notes += ctx.notes
+        return VALID, "all checks hold" + ("; " + "; ".join(notes) if notes else "")
     problem = order_problem(table, sdef, win, commands_of(segs, w_target), crc_on)
     if problem:
         return INVALID, "order: " + problem
@@ -780,7 +1388,11 @@ def check_oneshot(spec, block, hs_state, truncated=False):
     except (cap_decode.DecodeError, KeyError, ValueError) as exc:
         return INVALID, "decode: %s" % exc
     got = [t.command for t in result.transactions if t.command is not None]
-    if got != spec.commands:
+    if spec.commands is None:
+        problem = os_read_problem(got)
+        if problem:
+            return INVALID, "order: " + problem
+    elif got != spec.commands:
         return INVALID, "order: decoded commands %s, the arm expects %s" % (got, spec.commands)
     if spec.min_dummy:
         dummy = sum(len(r) for r in result.deselected_runs)
@@ -810,8 +1422,9 @@ def check_oneshot(spec, block, hs_state, truncated=False):
 # ---------------------------------------------------------------------------
 class Row(object):
     def __init__(self, kind, arm, sid, win, clk, rep, sdef=None, vlabel=None, spec=None,
-                 reason=""):
-        self.kind = kind                    # rec | oneshot | na
+                 reason="", rule=None):
+        self.kind = kind                    # rec | oneshot | lines | na
+        self.rule = rule                    # a wire-item row's WireRule
         self.arm = arm
         self.sid = sid
         self.win = win
@@ -833,7 +1446,11 @@ class Row(object):
                 "reason": self.reason, "source": self.source}
 
 
-def expected_rows(table, include_extra=True, oneshot_reps=2, recorder=True, oneshot=True):
+def expected_rows(table, include_extra=True, oneshot_reps=2, recorder=True, oneshot=True,
+                  wire=False):
+    """Every row the table expects. The wire-item rows (and the read-order one-shot's, which the
+    one-shot list carries) are the optional groups: a caller that wants them takes them with
+    wire=True and keeps only the groups it holds, as keep_wire_rows() does."""
     rows = []
     if recorder:
         for letter, vlabel, clk, section, extra in RECORDER_ARMS:
@@ -846,10 +1463,26 @@ def expected_rows(table, include_extra=True, oneshot_reps=2, recorder=True, ones
                 for win in sdef.windows:
                     for rep in range(1, table.reps + 1):
                         rows.append(Row("rec", letter, sdef.sid, win, clk, rep, sdef, vlabel))
+    if recorder and wire:
+        for letter, vlabel, clk, section in WIRE_ARMS:
+            for sdef in table.arms.get((section, False)) or []:
+                rule = WIRE_RULES.get(sdef.sid)
+                if rule is None:
+                    raise TableError("section %s names %s, which has no grading rule" % (
+                        section, sdef.sid))
+                for win in sdef.windows:
+                    for rep in range(1, WIRE_REPS + 1):
+                        rows.append(Row("rec", letter, sdef.sid, win, clk, rep, sdef, vlabel,
+                                        rule=rule))
+        for sdef in table.arms.get((LINES_SECTION, False)) or []:
+            if sdef.sid == "RB":
+                rows.append(Row("lines", "READBACK", "RB", "-", None, 1, sdef, "READBACK"))
     if oneshot:
         for spec in ONE_SHOT_ARMS:
+            if spec.optional and not wire:
+                continue
             for clk in spec.clocks:
-                for rep in range(1, oneshot_reps + 1):
+                for rep in range(1, (spec.reps or oneshot_reps) + 1):
                     rows.append(Row("oneshot", "one-shot", spec.name, "-", clk, rep,
                                     vlabel="ONE-SHOT", spec=spec))
     if recorder:
@@ -889,12 +1522,34 @@ class Outcome(object):
         self.status, self.reason, self.source = status, reason, source
 
 
-def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, oneshot=True):
-    rows = expected_rows(table, include_extra, oneshot_reps, recorder, oneshot)
+def row_group(row):
+    """The wire-item group a row belongs to, or None for a row every inventory expects."""
+    if row.kind == "rec" and row.rule is not None:
+        return row.rule.group
+    if row.kind == "lines":
+        return "RB"
+    if row.kind == "oneshot" and row.spec.optional:
+        return "OS"
+    return None
+
+
+def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, oneshot=True,
+              wire=True, expect_groups=()):
+    """Match every capture in the transcripts to its row and grade it.
+
+    A wire-item row (row_group) is expected only when a transcript holds a capture of its group,
+    or when expect_groups names the group ("all" names every one)."""
+    rows = expected_rows(table, include_extra, oneshot_reps, recorder, oneshot, wire)
     problems = check_counts(table, rows) if recorder else []
     unmatched = []
     rec_pool = {}
     one_pool = {}
+    lines_pool = []
+    os_pool = {}                            # (MHz, rep) -> attempts at the read-order captures
+    os_evidence = []                        # what each read-order build's header says it owes
+    seen_groups = set()                     # groups a capture shows though it matched no row
+    run_notes = {}                          # group -> what the vehicle printed when it did not record
+    ro_slow = [False]
     row_by_key = {r.key(): r for r in rows if r.kind == "rec"}
 
     for path in files:
@@ -902,6 +1557,30 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
         arm_setup = scan.setup
         for label, chunk in scan.recorder:
             mhz = label["clk"] // 1_000_000 if isinstance(label.get("clk"), int) else None
+            if label.get("win") in (NOT_REACHED_WIN, REFUSED_WIN):
+                # No window of its own: the capture says the stamp was never posted, or that the
+                # build did not fit, so it is matched on the arm, clock, id and repeat.
+                cands = [r for r in rows if r.kind == "rec" and (r.vlabel, r.clk, r.sid, r.rep) ==
+                         (label.get("arm"), mhz, label.get("id"), label.get("rep"))]
+                if not cands:
+                    unmatched.append({"source": scan.name, "what": "recorder seq=%s %s" % (
+                        label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
+                                                  if kv[0] in ("id", "arm", "clk", "win", "rep"))),
+                        "why": "no expected row has this arm, clock, id and repeat"})
+                    seen_groups |= groups_for(label.get("arm"), label.get("id"))
+                elif len(cands) > 1:
+                    # An ordinary scenario has a row for each of its windows, and the label names
+                    # none, so there is no one row to grade; it stays unmatched.
+                    unmatched.append({"source": scan.name, "what": "recorder seq=%s %s" % (
+                        label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
+                                                  if kv[0] in ("id", "arm", "clk", "win", "rep"))),
+                        "why": "win=%s is ambiguous: %s has rows for the windows %s" % (
+                            label.get("win"), label.get("id"), ", ".join(c.win for c in cands))})
+                    seen_groups |= groups_for(label.get("arm"), label.get("id"))
+                else:
+                    rec_pool.setdefault(cands[0].key(), []).append(
+                        grade_unrecorded(label, chunk, scan.name))
+                continue
             key = (label.get("arm"), mhz, label.get("id"), label.get("win"), label.get("rep"))
             row = row_by_key.get(key)
             if row is None:
@@ -909,9 +1588,30 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                     label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
                                               if kv[0] in ("id", "arm", "clk", "win", "rep"))),
                     "why": "no expected row has this arm, clock, id, window and repeat"})
+                seen_groups |= groups_for(label.get("arm"), label.get("id"))
                 continue
-            status, reason = check_recorder(table, row, label, chunk, arm_setup)
+            status, reason = check_recorder(table, row, label, chunk, arm_setup, scan.lines)
             rec_pool.setdefault(key, []).append(Outcome(status, reason, scan.name))
+            if label.get("id") == "RO-A2":
+                ro_slow[0] = ro_slow[0] or a2_second_read_slow(chunk, label)
+        # A run that printed its setup line, or the formatter probe's NOT RUN line, but no label
+        # still shows its group ran.
+        if scan.setup and scan.setup.get("arm") in SETUP_ARMS:
+            seen_groups |= setup_groups(scan.setup.get("arm"), scan.test_ids)
+        if scan.fp_not_run is not None:
+            seen_groups.add("FP")
+            run_notes["FP"] = "the vehicle printed 'REC FP NOT RUN: %s'" % scan.fp_not_run
+        if scan.readbacks or scan.not_located is not None:
+            seen_groups.add("RB")
+            rb_rows = [r for r in rows if r.kind == "lines"]
+            if not rb_rows and recorder and wire:
+                unmatched.append({"source": scan.name, "what": "read-back record",
+                                  "why": "the scenario table has no RB row"})
+            for record in scan.readbacks or [None]:
+                if rb_rows:
+                    status, reason = check_readback(record, scan.cid_parts, scan.cid_failed,
+                                                    scan.not_located)
+                    lines_pool.append(Outcome(status, reason, scan.name))
         for sid, rep, win, reason in scan.not_run:
             mhz = arm_setup["clk"] // 1_000_000 if arm_setup and \
                 isinstance(arm_setup.get("clk"), int) else None
@@ -920,6 +1620,7 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
             if row is None:
                 unmatched.append({"source": scan.name, "what": "NOT RUN %s rep %s %s" % (
                     sid, rep, win), "why": "no expected row, or the log has no REC SETUP line"})
+                seen_groups |= groups_for(arm_setup.get("arm") if arm_setup else None, sid)
                 continue
             if reason.startswith(SETUP_FAILED_PREFIX):
                 out = Outcome(INVALID, "vehicle: " + reason, scan.name)
@@ -932,36 +1633,211 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
             if spec is None:
                 unmatched.append({"source": scan.name, "what": "one-shot arm=%s sysclk=%s" % (
                     block["header"].get("arm"), block["header"].get("sysclk")), "why": mhz})
+                if "OS_READ_ORDER" in (block["header"].get("arm") or "").split("+"):
+                    seen_groups.add("OS")
+                continue
+            if spec.name == OS_NAME:
+                # The two captures of a run line are told apart by the k= the capture carries:
+                # k = 2 is the good read, any other k is the build's failing index.
+                seen_groups.add("OS")
+                k = to_int(block["header"].get("k"))
+                owed = os_fail_index(block["header"].get("arm"))
+                if owed is not None:
+                    os_evidence.append(owed)
+                if k is None:
+                    unmatched.append({"source": scan.name, "what": "one-shot arm=%s sysclk=%s" % (
+                        block["header"].get("arm"), block["header"].get("sysclk")),
+                        "why": "the read-order capture carries no k= field, so its row cannot be told"})
+                    continue
+                status, reason = check_oneshot(spec, block, scan.hs_state, truncated)
+                rep = 1 if k == 2 else 2
+                if status == VALID and rep == 2 and isinstance(owed, int) and k != owed:
+                    status, reason = INVALID, ("answer: k=%d is not the failing index %d the build "
+                                               "names" % (k, owed))
+                os_pool.setdefault((mhz, rep), []).append(Outcome(status, reason, scan.name))
                 continue
             status, reason = check_oneshot(spec, block, scan.hs_state, truncated)
             one_pool.setdefault((spec.name, mhz), []).append(Outcome(status, reason, scan.name))
 
     for key, row in row_by_key.items():
         pool = rec_pool.get(key)
-        if not pool:
-            continue
-        chosen = next((o for o in pool if o.status == VALID), None) \
-            or next((o for o in pool if o.status == NOT_RUN), None) or pool[-1]
-        row.status, row.reason, row.source = chosen.status, chosen.reason, chosen.source
-        if len(pool) > 1:
-            row.reason += " (%d attempts in the transcripts)" % len(pool)
+        if pool:
+            settle_row(row, pool)
     for pool_key, pool in one_pool.items():
         slots = sorted((r for r in rows if r.kind == "oneshot" and
                         (r.sid, r.clk) == pool_key), key=lambda r: r.rep)
         ordered = [o for o in pool if o.status == VALID] + [o for o in pool if o.status != VALID]
         for row, out in zip(slots, ordered):
             row.status, row.reason, row.source = out.status, out.reason, out.source
-        for out in ordered[len(slots):]:
-            unmatched.append({"source": out.source, "what": "one-shot %s %d MHz" % pool_key,
-                              "why": "more captures than the %d repeats expected" % len(slots)})
-    return rows, unmatched, problems
+        if slots and len(ordered) > len(slots):
+            # the captures past the last repeat are further attempts of it, never unmatched
+            settle_row(slots[-1], [ordered[len(slots) - 1]] + ordered[len(slots):])
+        elif not slots:
+            # no row at all (the run expects no one-shot arm): as before, each one is unmatched
+            for out in ordered:
+                unmatched.append({"source": out.source, "what": "one-shot %s %d MHz" % pool_key,
+                                  "why": "more captures than the 0 repeats expected"})
+    for (mhz, rep), pool in os_pool.items():
+        if not any(r.kind == "oneshot" and r.spec.optional and (r.clk, r.rep) == (mhz, rep)
+                   for r in rows):
+            for out in pool:
+                unmatched.append({"source": out.source, "what": "one-shot %s %d MHz" % (OS_NAME, mhz),
+                                  "why": "more captures than the 0 repeats expected"})
+    for row in rows:
+        if row.kind == "oneshot" and row.spec.optional:
+            pool = os_pool.get((row.clk, row.rep))
+            if pool:
+                settle_row(row, pool)
+        if row.kind == "lines" and lines_pool:
+            settle_row(row, lines_pool)
+    return settle_wire_rows(rows, rec_pool, ro_slow[0], os_evidence, expect_groups,
+                            seen_groups, run_notes), unmatched, problems
+
+
+ARM_GROUPS = {"FI": ("FI", "FIL"), "RO": ("RO",), "FP": ("FP",), "READBACK": ("RB",),
+              "WIRE34": ("W0", "W1", "W2", "W2b")}
+
+
+GROUP_ARM = {g: arm for arm, groups in ARM_GROUPS.items() for g in groups}
+SETUP_ARMS = ("FI", "RO", "READBACK")       # the arms whose vehicle prints a REC SETUP line
+
+
+def groups_for(arm, cid):
+    """The wire-item groups a capture that matched no row still shows the run held. A wire id is
+    the id of its own arm only (the suite's W1 and W2 are also arm A to D's ordinary ids), so the
+    group is keyed by (arm, id): the id's group when both agree, else every group of the arm."""
+    rule = WIRE_RULES.get(cid)
+    if rule is not None and GROUP_ARM.get(rule.group) == arm:
+        return {rule.group}
+    return set(ARM_GROUPS.get(arm, ()))
+
+
+def setup_groups(arm, test_ids):
+    """The groups a REC SETUP line of a wire arm shows the run held: those whose test titles the
+    transcript printed, else every group of the arm."""
+    named = {WIRE_RULES[i].group for i in test_ids
+             if i in WIRE_RULES and GROUP_ARM.get(WIRE_RULES[i].group) == arm}
+    return named or set(ARM_GROUPS.get(arm, ()))
+
+
+def os_fail_index(arm):
+    """What the read-order build's own header says of its second capture: "none" for
+    OS_FAIL_NONE, the failing index for OS_FAIL_TENS_<d> with OS_FAIL_UNITS_<d>, else None."""
+    tokens = (arm or "").split("+")
+    if "OS_FAIL_NONE" in tokens:
+        return "none"
+    digits = dict(m.groups() for m in (RE_OS_DIGITS.match(t) for t in tokens) if m)
+    if "TENS" in digits and "UNITS" in digits:
+        return 10 * int(digits["TENS"]) + int(digits["UNITS"])
+    return None
+
+
+def attempts_note(pool):
+    """Every attempt at one row, by status, quoting the first INVALID one."""
+    n = {}
+    for o in pool:
+        n[o.status] = n.get(o.status, 0) + 1
+    parts = ["%d %s" % (n.get(VALID, 0), VALID), "%d %s" % (n.get(INVALID, 0), INVALID)]
+    first_bad = next((o for o in pool if o.status == INVALID), None)
+    if first_bad is not None:
+        parts[1] += " (first INVALID: %s [%s])" % (first_bad.reason, first_bad.source)
+    parts += ["%d %s" % (n[s], s) for s in (NOT_RUN, NOT_REACHED, REFUSED) if n.get(s)]
+    return "%d attempts: %s" % (len(pool), ", ".join(parts))
+
+
+def settle_row(row, pool):
+    """The row takes its best attempt: VALID, then NOT RUN, then the last INVALID, then a window
+    that was not reached or refused. The reason counts every attempt, so a VALID never hides one
+    that failed."""
+    chosen = next((o for o in pool if o.status == VALID), None) \
+        or next((o for o in pool if o.status == NOT_RUN), None) \
+        or next((o for o in reversed(pool) if o.status == INVALID), None) \
+        or next((o for o in pool if o.status in (NOT_REACHED, REFUSED)), None) or pool[-1]
+    row.status, row.reason, row.source = chosen.status, chosen.reason, chosen.source
+    if len(pool) > 1:
+        row.reason += " (%s)" % attempts_note(pool)
+
+
+def a2_second_read_slow(chunk, label):
+    """Whether pass A2's second failing read ran longer than RO_SLOW_US, which is what makes the
+    further pass A2H part of the run."""
+    seq = to_int(str(label.get("seq")))
+    second, calls = 0, {}
+    for raw in chunk:
+        m = RE_WIRE_REC.search(raw)
+        if not m or m.group(1) != "RO":
+            continue
+        f = raw_fields(m.group(2))
+        if to_int(f.get("seq")) != seq:
+            continue
+        if "second_fail" in f:
+            second = to_int(f.get("second_fail")) or 0
+        if "read" in f:
+            calls[to_int(f.get("read"))] = to_int(f.get("call_us"))
+    return second > 0 and (calls.get(second) or 0) > RO_SLOW_US
+
+
+def keep_wire_rows(rows, present, forced=()):
+    """The rows an inventory expects: every ordinary row, and a wire-item row only when its group
+    is in present (the groups the transcripts hold) or forced (named by the caller)."""
+    forced = set(ALL_GROUPS) if "all" in forced else set(forced)
+    return [r for r in rows
+            if row_group(r) is None or row_group(r) in present or row_group(r) in forced]
+
+
+def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_groups=(),
+                     run_notes=None):
+    """Keep the wire-item rows of the groups the transcripts hold (or the caller named), and
+    settle the rows whose existence depends on a capture's own result.
+
+    A group is held when one of its rows has a capture, or a capture of its arm matched no row
+    (seen_groups), so a label that matches nothing leaves its group's rows MISSING, not silent.
+    RO-A2H is part of the run only when A2's second failing read was slow. W2b is owed when every
+    VALID W2 was partial. OS's second capture (the failing index) is owed when a read-order
+    build's header names an index, and is NOT RUN BY DESIGN when it says OS_FAIL_NONE."""
+    present = set(seen_groups)
+    for r in rows:
+        g = row_group(r)
+        if g is None:
+            continue
+        if (r.kind == "rec" and rec_pool.get(r.key())) or \
+                (r.kind != "rec" and r.status != MISSING):
+            present.add(g)
+        if r.kind == "rec" and r.sid == "W2":
+            valid = [o for o in rec_pool.get(r.key(), []) if o.status == VALID]
+            if valid and all(W2_PARTIAL in o.reason for o in valid):
+                present.add("W2b")
+    kept = keep_wire_rows(rows, present, expect_groups)
+    for r in kept:
+        if r.kind == "rec" and r.sid == "RO-A2H" and r.status == MISSING and not ro_slow:
+            r.status = NOT_RUN
+            r.reason = ("A2's second failing read did not run longer than %d us (or there was none), "
+                        "so the pass that takes its front is not part of the run" % RO_SLOW_US)
+        if r.kind == "rec" and r.sid == "W2b" and r.status == MISSING and \
+                any(W2_PARTIAL in o.reason for x in kept if x.rule is not None and x.sid == "W2"
+                    for o in rec_pool.get(x.key(), []) if o.status == VALID):
+            r.reason = "owed: the W2 capture was partial (CMD12's frame not held), so W2b is run next"
+        # The design lets no arm be skipped, so a vehicle that says it did not record leaves the
+        # row MISSING, with its own words as the reason.
+        if r.status == MISSING and r.rule is not None and r.rule.group in (run_notes or {}):
+            r.reason = run_notes[r.rule.group]
+        if r.kind == "oneshot" and r.spec.optional and r.rep == 2 and r.status == MISSING:
+            owed = [e for e in os_evidence if isinstance(e, int)]
+            if owed:
+                r.reason = ("owed: the build names failing index %d, and no capture with k=%d came"
+                            % (owed[0], owed[0]))
+            elif "none" in os_evidence:
+                r.status = NOT_RUN
+                r.reason = ("the build says OS_FAIL_NONE: there is no failing index, so no "
+                            "failing-read capture")
+    return kept
 
 
 def recapture_list(rows):
     """What to run again, grouped as arm x scenario x clock."""
     groups = {}
     for r in rows:
-        if r.status in (INVALID, MISSING):
+        if r.status in (INVALID, MISSING, NOT_REACHED, REFUSED):
             key = (r.arm, r.sid, r.clk)
             g = groups.setdefault(key, {"arm": r.arm, "scenario": r.sid, "clock_mhz": r.clk,
                                         "windows": [], "repeats": [], "reasons": []})
@@ -974,13 +1850,14 @@ def recapture_list(rows):
     for g in groups.values():
         spec = next((r.spec for r in rows if r.kind == "oneshot" and r.sid == g["scenario"]), None)
         if spec is not None and g["arm"] == "one-shot":
-            g["build"] = "-D NEIGHBOUR_56 -D EXPORT_CAP %s%s" % (
-                spec.flags, " -D SD_TEST_CLK_250" if g["clock_mhz"] == 250 else "")
+            g["build"] = "-D NEIGHBOUR_56 %s%s%s" % (
+                "" if spec.commands is None else "-D EXPORT_CAP ", spec.flags,
+                " -D SD_TEST_CLK_250" if g["clock_mhz"] == 250 else "")
     return list(groups.values())
 
 
 def counts(rows):
-    out = {VALID: 0, INVALID: 0, MISSING: 0, NOT_RUN: 0}
+    out = {VALID: 0, INVALID: 0, MISSING: 0, NOT_RUN: 0, NOT_REACHED: 0, REFUSED: 0}
     for r in rows:
         out[r.status] += 1
     return out
@@ -992,7 +1869,8 @@ def render(rows, unmatched, problems, redo):
         "STATUS", "ARM", "SCENARIO", "WINDOW", "MHz", "REP", "REASON"))
     for r in rows:
         lines.append("%-17s %-8s %-28s %-6s %5s %3s  %s%s" % (
-            r.status, r.arm, r.sid, r.win, r.clk if r.clk else "-", r.rep if r.rep else "-",
+            DISPLAY_STATUS.get(r.status, r.status), r.arm, r.sid, r.win,
+            r.clk if r.clk else "-", r.rep if r.rep else "-",
             r.reason, ("  [%s]" % r.source) if r.source and r.status != VALID else ""))
     if unmatched:
         lines.append("")
@@ -1013,8 +1891,9 @@ def render(rows, unmatched, problems, redo):
                 ("  build: " + g["build"]) if "build" in g else ""))
     c = counts(rows)
     lines.append("")
-    lines.append("%d expected: %d VALID, %d INVALID, %d MISSING, %d NOT RUN BY DESIGN"
-                 % (len(rows), c[VALID], c[INVALID], c[MISSING], c[NOT_RUN]))
+    lines.append("%d expected: %d VALID, %d INVALID, %d MISSING, %d NOT RUN BY DESIGN%s"
+                 % (len(rows), c[VALID], c[INVALID], c[MISSING], c[NOT_RUN],
+                    "".join(", %d %s" % (c[st], st) for st in (NOT_REACHED, REFUSED) if c[st])))
     return "\n".join(lines)
 
 
@@ -1030,7 +1909,16 @@ def main(argv=None):
                         help="captures expected per one-shot arm and clock (default 2)")
     parser.add_argument("--recorder-only", action="store_true", help="expect no one-shot arms")
     parser.add_argument("--oneshot-only", action="store_true", help="expect no recorder rows")
+    parser.add_argument("--expect-arms", default="",
+                        help="wire-item groups to expect even with no capture (comma list of %s, "
+                             "or all); by default a group is expected when a transcript holds one "
+                             "of its captures" % ", ".join(ALL_GROUPS))
     args = parser.parse_args(argv)
+    groups = [g for g in args.expect_arms.split(",") if g]
+    bad = [g for g in groups if g != "all" and g not in ALL_GROUPS]
+    if bad:
+        print("capture_inventory: no such wire-item group: %s" % ", ".join(bad), file=sys.stderr)
+        return 2
 
     try:
         table = parse_scenarios(args.scenarios)
@@ -1046,17 +1934,21 @@ def main(argv=None):
     try:
         rows, unmatched, problems = inventory(
             table, files, not args.no_extra_paths, args.oneshot_repeats,
-            recorder=not args.oneshot_only, oneshot=not args.recorder_only)
+            recorder=not args.oneshot_only, oneshot=not args.recorder_only,
+            expect_groups=groups)
     except TableError as exc:
         print("capture_inventory: %s" % exc, file=sys.stderr)
         return 2
     redo = recapture_list(rows)
     c = counts(rows)
-    ok = c[INVALID] == 0 and c[MISSING] == 0 and not problems
+    ok = c[INVALID] == 0 and c[MISSING] == 0 and c[NOT_REACHED] == 0 \
+        and c[REFUSED] == 0 and not problems
     if args.json:
         print(json.dumps({"summary": {"expected": len(rows), "valid": c[VALID],
                                       "invalid": c[INVALID], "missing": c[MISSING],
-                                      "not_run_by_design": c[NOT_RUN], "ok": ok},
+                                      "not_run_by_design": c[NOT_RUN],
+                                      "window_not_reached": c[NOT_REACHED],
+                                      "window_refused": c[REFUSED], "ok": ok},
                           "rows": [r.as_dict() for r in rows], "recapture": redo,
                           "unmatched": unmatched, "table_problems": problems}, indent=2))
     else:
