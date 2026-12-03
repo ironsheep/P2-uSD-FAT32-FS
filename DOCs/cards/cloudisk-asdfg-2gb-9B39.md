@@ -44,7 +44,7 @@ anomalies are in `DOCs/Analysis/HIGH-SPEED-TIMING-CHARACTERIZATION.md` §3.4.
 | CSD `PERM_WRITE_PROTECT` | 0 | CSD[13:13] |
 | CSD `TMP_WRITE_PROTECT` | 0 | CSD[12:12] |
 | `cardWarnings()` | `$04` | |
-| `cardCapabilities()` | `$00` | `$02` = CMD23 confirmed working |
+| `cardCapabilities()` | `$00` | `$02` = CMD23 accepted at init |
 | CRC retries/mismatch, 25 MHz | 0/0 | ranges A+B |
 | CRC retries/mismatch, HS attempt | 0/0 | the attempt itself |
 | `getLastInitProbe()` miso/resp/flush | 0 / 1 / 2929 | |

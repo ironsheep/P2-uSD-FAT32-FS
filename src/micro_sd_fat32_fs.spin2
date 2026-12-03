@@ -734,7 +734,7 @@ CON ' card CAPABILITY flags -- things this card CAN do
   ' the CW_* block above -- both are masked out of one internal store -- so no value
   ' collides and a flag can never be misread as the other kind.
   CC_NONE              = $00                                                  ' No capabilities detected
-  CC_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode
+  CC_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) accepted in SPI mode: the card's SCR advertises CMD23, the init sent it and the card answered R1 $00. Cleared at every init until that check passes again, and if a multi-block read finds the card still sending after its count
   CC_CRC_SUPPORTED     = $08                                                  ' Card PROVED it checks command CRC-7 by rejecting a deliberately wrong one. Tolerating CMD59 does not earn this bit. With no CW_NO_CMD_CRC / CW_NO_DATA_CRC beside it, init leaves CMD59 ON for this card
 
   ' Masks that split the internal store. Kept adjacent to the flags so adding a flag
@@ -1511,7 +1511,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd23_verify                       BYTE    0                        ' Post-read verification byte: $FF=card stopped, other=still streaming
         last_cmd23_used                         BYTE    FALSE                    ' TRUE if the last multi-block read that addressed the card sent CMD23 and kept that path (see getLastCMD23Used())
         cmd13_reliable                          BYTE    TRUE                     ' FALSE if CMD13 probe failed at init (default: enabled)
-        cmd23_supported                         BYTE    FALSE                    ' TRUE if the SCR advertises CMD23 and a real CMD23 at init was answered R1 $00
+        cmd23_supported                         BYTE    FALSE                    ' TRUE if the SCR advertises CMD23 and a real CMD23 at init was answered R1 $00; FALSE again once a CMD23 read finds the card still sending after its count
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
         cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
@@ -5405,10 +5405,12 @@ PUB cardCapabilities() : capability_flags
 '' Every set bit is good news, which is exactly why these no longer come back from
 '' cardWarnings(). Check after mount() or initCardOnly().
 ''
-''   CC_CMD23_SUPPORTED ($02) - CMD23 SET_BLOCK_COUNT confirmed working in SPI mode.
-''                              Cards that support it can be given a block count up
-''                              front on multi-block transfers instead of an explicit
-''                              CMD12 stop
+''   CC_CMD23_SUPPORTED ($02) - CMD23 SET_BLOCK_COUNT accepted in SPI mode: the card's SCR
+''                              advertises it, and the init sent one that the card answered
+''                              R1 $00. Multi-block reads then give the card a block count
+''                              up front instead of an explicit CMD12 stop. If such a read
+''                              finds the card still sending after its count, the driver
+''                              stops using CMD23 and clears this bit until the next init
 ''   CC_CRC_SUPPORTED   ($08) - the card PROVED it checks the CRC-7 on command frames:
 ''                              it was sent one that was deliberately wrong and rejected
 ''                              it. *** A CARD THAT MERELY TOLERATES CMD59 DOES NOT GET
@@ -7612,9 +7614,10 @@ PUB getCmd23Supported() : bSupported
 '' Get whether the current card supports CMD23 (SET_BLOCK_COUNT).
 '' Determined at init: the SCR's CMD_SUPPORT field must advertise CMD23, and a real CMD23 sent in
 '' SPI mode must then be answered R1 $00. A card that advertises CMD23 but refuses it in SPI mode
-'' reads FALSE.
+'' reads FALSE. It also reads FALSE, until the next init, once a multi-block read with CMD23 finds
+'' the card still sending after its count: the driver then stops reads with CMD12 instead.
 ''
-'' @returns bSupported - TRUE if CMD23 is available
+'' @returns bSupported - TRUE if multi-block reads currently use CMD23
 
   bSupported := cmd23_supported
 #endif

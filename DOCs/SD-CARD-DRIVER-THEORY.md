@@ -610,7 +610,7 @@ a driver defect — each is a documented property of the card in the socket.
 | Flag | Meaning | Driver response |
 |------|---------|-----------------|
 | `CW_CMD13_UNRELIABLE` ($01) | CMD13 probe failed at init | Runtime status checks disabled for this card. A transfer that skipped its check still returns what the transfer returned, and `lastStatusUnverified()` names the kinds of transfer (`SU_*` bits) whose latest call did so |
-| `CC_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode | Used for multi-block transfers |
+| `CC_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) accepted in SPI mode: advertised in the SCR and answered R1 $00 at init | Used for multi-block reads; cleared until the next init if the card overruns a counted read |
 | `CW_NO_DATA_CRC` ($04) | Card returns a placeholder data-block CRC | Read-side CRC validation disabled **for this card only**, and the card's own CRC checking is left off at mount |
 | `CC_CRC_SUPPORTED` ($08) | Card rejected a deliberately wrong command CRC-7 | Mount leaves the card's CRC checking **on** (commands and write data), unless `CW_NO_CMD_CRC` or `CW_NO_DATA_CRC` is also set |
 | `CW_NO_CMD_CRC` ($10) | Card failed a known-good frame under CMD59(1), or did not take the probe's CMD59(0) or failed a frame after it | Checking left off at mount, and `setCommandCRCChecking(TRUE)` refused for this card |

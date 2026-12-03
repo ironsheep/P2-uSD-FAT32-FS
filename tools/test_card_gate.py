@@ -274,6 +274,7 @@ class CardGate(unittest.TestCase):
         for needed in ("row_violet_0F14", "row_gigastone_8gb", "row_unmarked_0E2F", "row_lexar_red",
                        "row_lerdisk_01F4", "row_cloudisk_1680", "row_cloudisk_19B39",
                        "row_lexar_silver_D3B0", "row_amazon_35841E2E", "row_lexar_blue_0F1E",
+                       "row_sandisk_ind_C0A1",
                        "near_0E2F_byte8", "near_0E2F_byte13", "near_0E2F_byte14", "flip_0E2F_byte0", "flip_0E2F_byte7",
                        "all_ff", "zeros_then_one", "zero_byte_row", "zero_byte_psn", "dup_may_above_never",
                        "empty_table_valid", "short_table_may_row", "no_never_row", "share_may_row",
