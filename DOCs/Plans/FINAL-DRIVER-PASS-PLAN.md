@@ -132,6 +132,12 @@ user who wants 32 KB clusters, the SD Association's choice. The official reserve
    read.
 6. **F2 with F1 and seek.** Superseded: F2 is option A, the cap is unchanged (see the table).
 
+### 1.6 Test hooks (compiled out of every shipping build)
+
+| # | Change | Decided by |
+|---|---|---|
+| T1 | `setTestInitCmd12Polls(n)`: the next init's CMD12 waits up to n bytes (at most 64) for its R1 in place of `INIT_CMD12_R1_POLLS`, and logs every byte it reads, read back with a getter. This sees a reply landing after byte 17 on the real start-up path, which no recording can reach (`WIRE-ITEMS-MEASUREMENT-DESIGN-2026-12-02.md` §3.3 FI_LATE, §9 C6). Shipping builds are expected byte-identical; every TEST_HOOKS build gets a new digest. Baseline: `20e14fc6` | his 12-02 ruling (alter the path only where the recording cannot reach) |
+
 ## 4. Tests that change with the code
 
 E2 the multi-block rejection tests, rebuilt on the forced-CRC hook (`DISABLED-MULTIBLOCK-REJECTION-STOP-CMD13-TESTS`)

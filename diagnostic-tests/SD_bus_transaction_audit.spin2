@@ -83,8 +83,23 @@
 ''                   watcher armed before it: the CMD12 sent ahead of CMD0 and CMD0's first try,
 ''                   one window (the first segment after the power-up flush, frozen 600 us after
 ''                   it opens). Prints getInitCmdReplies(), getInitCmd12Us() and
-''                   getLastInitProbe(). Built at 200 MHz only (-D SD_TEST_CLK_200, by #error). A
-''                   second form of this arm that lengthens the CMD12's reply wait is not built
+''                   getLastInitProbe(). Built at 200 MHz only (-D SD_TEST_CLK_200, by #error)
+''   -D AUDIT_FIRST_INIT -D FI_LATE
+''                   the same first init with the CMD12's reply wait lengthened to 64 bytes
+''                   (setTestInitCmd12Polls(), armed before the init), so a card that answers
+''                   after byte 17 is heard and every byte the wait reads is printed from the
+''                   driver's own log. The window is FLUSH (WM_FLUSH): the recorder freezes when
+''                   the power-up flush segment itself closes, a segment that holds the 80
+''                   dummies, the CMD12 frame, its polls and the byte after them, planned to
+''                   hold the frame and 64 polls. Exports SD_INCLUDE_TEST_HOOKS, and so builds a
+''                   driver image the shipping one is not. THE LONGER WAIT CHANGES THE INIT: the
+''                   card gets more clocks before CS rises, a reply the usual wait cuts off
+''                   mid-byte arrives whole, card_no_answer is not set when a late R1 comes, more
+''                   off-grid bytes can be noted, and the CMD12's R1 can read where the shipping
+''                   init reads $FF. Its CMD0 lines are the long wait's init, not the shipping
+''                   init's, and its timing is the long wait's. Needs AUDIT_FIRST_INIT (by
+''                   #error). -D FI_LATE_48 lengthens it to 48 bytes instead, the fallback
+''                   for a run whose window does not hold the CMD12 frame and all 64 polls
 ''   -D AUDIT_READ_ORDER
 ''                   single-sector reads in one fixed order (sectors 0, P, 0, P, P+res, P, P+res,
 ''                   D, then P+res+1 onward, to 48 reads): the order the audit takes when a read
@@ -117,7 +132,8 @@
 ''
 ''   Every arm exports SD_INCLUDE_RAW, SD_INCLUDE_REGISTERS and SD_INCLUDE_SPEED, so the default
 ''   and high-speed arms build one driver image and the hook arm differs from it by the hooks
-''   alone. No arm exports SD_INCLUDE_DEBUG, SD_WRITE_TRACE or SD_INCLUDE_STACK_CHECK, and no
+''   alone. (AUDIT_FIRST_INIT with FI_LATE exports the test hooks as well, for the one hook it
+''   uses.) No arm exports SD_INCLUDE_DEBUG, SD_WRITE_TRACE or SD_INCLUDE_STACK_CHECK, and no
 ''   arm but the two named next exports SD_INCLUDE_HEALTH: each adds statements to the paths
 ''   being timed or to the dispatch between them. The observer is therefore given no
 ''   worker-stack reader. THE TWO ARMS THAT EXPORT SD_INCLUDE_HEALTH:
@@ -154,6 +170,10 @@
 ''   The FIRST_INIT, READ_ORDER, STRAND_READBACK and FORMAT_PROBE arms print these in place of
 ''   REC ANSWER (the READBACK arm records no ring, so it prints no REC CAPTURE):
 ''   REC INIT      seq= cmd12_r1= cmd0_tries= cmd0_r1s= cmd0_last= cmd12_us= probe=
+''   REC INIT WAIT seq= armed= ran= read= late=                       (FI_LATE: the bound set before the
+''                                                                    init, whether the armed wait ran,
+''                                                                    and how many bytes it read)
+''   REC INIT LOG  seq= n= bytes=<hex pairs, in the order read>      (FI_LATE: the driver's byte log)
 ''   REC RO        seq= reads= fails= first_fail= second_fail=        (each pass)
 ''   REC RO        seq= partition= reserved= data=                    (each pass)
 ''   REC RO        seq= read= sector= status= call_us= head= sig=     (one line per read)
@@ -279,6 +299,13 @@ CON
 
      ' The new arms' windows and limits
      FI_DT_US        = 600                          ' AUDIT_FIRST_INIT: the window past the opening of the first segment after the flush
+#ifdef FI_LATE
+#ifdef FI_LATE_48
+     FI_LATE_POLLS   = 48                           ' FI_LATE_48: the bytes the init's CMD12 R1 wait is lengthened to, a window that still holds the frame
+#else
+     FI_LATE_POLLS   = sd.INIT_CMD12_POLLS_MAX      ' FI_LATE: the longest wait the driver's hook allows
+#endif
+#endif
      FP_DT_US        = 400                          ' AUDIT_FORMAT_PROBE: the window past the write diagnostic naming the probe sector
      RO_MAX_READS    = 48                           ' AUDIT_READ_ORDER: reads in a pass that is not stopped earlier
      RO_HEAD_US      = 600                          ' AUDIT_READ_ORDER: the pass that takes a slow read's first part
@@ -391,9 +418,16 @@ CON
 #error "AUDIT_FIRST_INIT is built at 200 MHz: add -D SD_TEST_CLK_200, or its window loses the CMD12 frame"
 #endif
 #endif
-' FI_LATE (a longer CMD12 reply wait for AUDIT_FIRST_INIT) is not built: it needs a driver hook that is not in the driver.
+' FI_LATE is AUDIT_FIRST_INIT's longer CMD12 reply wait (the driver's setTestInitCmd12Polls()); FI_LATE_48 shortens it to 48 bytes.
 #ifdef FI_LATE
-#error "FI_LATE is not built: AUDIT_FIRST_INIT has no longer-wait form"
+#ifndef AUDIT_FIRST_INIT
+#error "FI_LATE is a form of AUDIT_FIRST_INIT: add -D AUDIT_FIRST_INIT"
+#endif
+#endif
+#ifdef FI_LATE_48
+#ifndef FI_LATE
+#error "FI_LATE_48 is a form of FI_LATE: add -D FI_LATE"
+#endif
 #endif
 #ifdef AUDIT_FORMAT_PROBE
 #ifndef FORMAT_EXPECT_CID
@@ -414,6 +448,9 @@ CON
 #endif
 #ifdef AUDIT_FIRST_INIT
 #pragma exportdef SD_INCLUDE_HEALTH
+#ifdef FI_LATE
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
 #endif
 #ifdef AUDIT_FORMAT_PROBE
 #pragma exportdef SD_INCLUDE_HEALTH
@@ -464,6 +501,12 @@ regBuf_guard    BYTE    0[utils.GUARD_SIZE]
 titleBuf        BYTE    0[160]
 headBuf         BYTE    0[48]
 tPos            LONG    0
+#ifdef FI_LATE
+lateLog         BYTE    0[sd.INIT_CMD12_POLLS_MAX]                  ' the driver's byte log of the init's CMD12 R1 wait, copied out
+lateLog_guard   BYTE    0[utils.GUARD_SIZE]
+lateHex         BYTE    0[2 * sd.INIT_CMD12_POLLS_MAX + 4]          ' its bytes as hex pairs and a zero, for one line (a multiple of four, to keep the longs after it on their grid)
+lateHex_guard   BYTE    0[utils.GUARD_SIZE]
+#endif
 
 ' The scenario open now
 cId             LONG    0
@@ -867,28 +910,83 @@ PRI noteArmSetup(initStatus) | st, spiHz, pCid
 #ifdef AUDIT_FIRST_INIT
 PRI runFirstInit() | st, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 ' The program's own first initCardOnly(), with the recorder and the watcher armed before it. The
-' window is the first segment after the power-up flush (the 4096 start-up clocks, the dummies and
-' the CMD12), frozen FI_DT_US after it opens: CMD0's first try. Its later tries come ten
-' milliseconds on, outside the window, and are read from the driver's own record.
+' window is the first segment after the power-up flush segment (the flush, the dummies and the
+' CMD12 are the segment before it), frozen FI_DT_US after it opens: CMD0's first try. Its later
+' tries come ten milliseconds on, outside the window, and are read from the driver's own record.
+'
+' With FI_LATE the init's CMD12 waits up to FI_LATE_POLLS bytes for its R1, set before the init,
+' and the window is the flush segment itself, frozen when it closes (WM_FLUSH): its tail, the
+' dummies, the CMD12's frame, the wait's bytes and the byte after them. That wait changes what the
+' init does after it (see the header), so CMD0's tries, read from the driver's own record, are the
+' long wait's init's. The bytes the wait read are printed from the driver's log (reportLateWait()).
 
     newArmStart(TRUE)
     capSeq++
+#ifdef FI_LATE
+    setText(@"FIL", @"FI_LATE", @"initCardOnly(), the program's first init with the CMD12's R1 wait lengthened: the CMD12 sent ahead of CMD0 and every byte of its wait")
+    makeTitle(1, @txtFlush)
+#else
     setText(@"FI", @"FI", @"initCardOnly(), the program's first init: the CMD12 sent ahead of CMD0, then CMD0's first try")
     makeTitle(1, @txtNext1)
+#endif
     utils.startTest(@titleBuf)
+#ifdef FI_LATE
+    utils.setCheckCountPerTest(3)
+    sd.setTestInitCmd12Polls(FI_LATE_POLLS)         ' before the first init: the init disarms it
+    beginWindow(WM_FLUSH, 0, FALSE)
+#else
     utils.setCheckCountPerTest(2)
     beginWindow(WM_NTH, FI_DT_US, FALSE)
+#endif
     st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     closeWindow()
     hpNow := hpOf(sd.getSPIFrequency())
     hsNow := sd.isHighSpeedActive()
+#ifdef FI_LATE
+    reportWindow(WM_FLUSH, 0, @txtFlush)
+#else
     reportWindow(WM_NTH, FI_DT_US, @txtNext1)
+#endif
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
     utils.noteValues7(@"REC INIT seq=%u cmd12_r1=%x cmd0_tries=%u cmd0_r1s=%x cmd0_last=%x cmd12_us=%d probe=%x", capSeq, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, sd.getInitCmd12Us(), sd.getLastInitProbe())
     utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
+#ifdef FI_LATE
+    reportLateWait()
+#endif
     dumpWindow()
     newArmEnd()
     noteArmSetup(st)
+
+#ifdef FI_LATE
+PRI reportLateWait() | nRead, idx, byteVal, nibble
+' What the lengthened wait read, from the driver's log: one line saying whether the wait ran
+' armed and how many bytes it read, one line with every byte in hex pairs in the order read, and
+' a check that the wait ran. The setter was called before the program's first init, and no other
+' init has run, so a log with bytes in it is that init's: the wait ran armed, and read at most
+' FI_LATE_POLLS bytes.
+'
+' @local nRead - The bytes the driver's log holds
+' @local idx - The byte being written out
+' @local byteVal - That byte
+' @local nibble - One hex digit of it
+
+    utils.initGuard(@lateLog_guard)
+    utils.initGuard(@lateHex_guard)
+    nRead := sd.getTestInitCmd12Log(@lateLog, sd.INIT_CMD12_POLLS_MAX)
+    utils.noteValues5(@"REC INIT WAIT seq=%u armed=%u ran=%u read=%u late=%u", capSeq, FI_LATE_POLLS, (nRead > 0) & 1, nRead, sd.getTestInitCmd12Late() & 1)
+    if nRead > 0                                    ' a repeat from 0 to -1 would count down
+        repeat idx from 0 to nRead - 1
+            byteVal := BYTE[@lateLog][idx]
+            nibble := byteVal >> 4
+            BYTE[@lateHex][idx * 2] := nibble < 10 ? "0" + nibble : "A" + nibble - 10
+            nibble := byteVal & $F
+            BYTE[@lateHex][idx * 2 + 1] := nibble < 10 ? "0" + nibble : "A" + nibble - 10
+    BYTE[@lateHex][nRead * 2] := 0
+    utils.noteValues3(@"REC INIT LOG seq=%u n=%u bytes=%s", capSeq, nRead, @lateHex)
+    utils.checkGuard(@lateLog_guard, @"lateLog guard")
+    utils.checkGuard(@lateHex_guard, @"lateHex guard")
+    utils.evaluateSubBool(nRead > 0 AND nRead <= FI_LATE_POLLS, @"the armed wait ran in the program's first init: its log holds the bytes it read, at most the bound set before the init", TRUE)
+#endif
 #endif
 
 #ifdef AUDIT_READ_ORDER

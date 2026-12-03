@@ -798,6 +798,7 @@ CON ' the busy wait before a command, and what the driver notes in a card's repl
   CMD12_R1_POLLS       = 2 * NCR_MAX_BYTES                                    ' The R1 wait of a refused multi-block write's CMD12 stop, in bytes after the frame: twice NCR
   INIT_CMD12_R1_POLLS  = 1 + 2 * NCR_MAX_BYTES                                ' The R1 wait of init's CMD12 ahead of its first CMD0, in bytes after the frame: one data byte a card still streaming a read can send before it stops (the byte the driver's own read stop discards), then twice NCR
   INIT_UNHEARD_FIRED   = 2                                                    ' setTestInitCmd12Unheard()'s mark that the armed wait ran and read the idle line (armed reads TRUE)
+  INIT_CMD12_POLLS_MAX = 64                                                   ' The most bytes setTestInitCmd12Polls() lets init's CMD12 R1 wait read, and the size of the byte log it fills
 
   ' WHAT THE DRIVER LAST NOTED IN A CARD'S REPLIES (getLastReplyFault()'s cause). Three replies
   ' an ordinary card has been seen to give are recorded: a byte off the byte grid where an R1
@@ -2296,6 +2297,13 @@ DAT  ' ---- Singleton Control ----
         test_init_line_ms                       LONG    0                        ' The next init's busy check reads test_init_line_value for this many ms (0 = disarmed; one-shot)
         test_init_line_value                    LONG    0                        ' The byte that check reads in place of the card's while armed
         test_init_cmd12_unheard                 LONG    0                        ' The next init's CMD12 R1 wait reads $FF in place of each byte the card sends (0 = disarmed; one-shot)
+        ' The long-wait hook (setTestInitCmd12Polls()): the byte bound of the next init's CMD12 R1
+        ' wait, and the log that wait fills with every byte it reads as the card sent it. The log
+        ' and its count are kept after the init until the next armed wait clears them.
+        test_init_cmd12_polls                   LONG    0                        ' The next init's CMD12 R1 wait reads this many bytes at most (0 = disarmed; one-shot)
+        test_init_cmd12_log_n                   LONG    0                        ' Bytes the last armed wait logged
+        test_init_cmd12_late                    LONG    FALSE                    ' TRUE when the R1 the last armed wait took was beyond byte INIT_CMD12_R1_POLLS
+        test_init_cmd12_log                     BYTE    0[INIT_CMD12_POLLS_MAX]  ' Every byte the last armed wait read, as clocked
         ' The receive-expiry hook: the width of the transfer that is to expire (8 or 32; 0 =
         ' disarmed) and how many transfers of that width pass first. Both are set aside by
         ' quietTestHooks().
@@ -5844,6 +5852,9 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
   ' after the first would silently discard its pins and answer SUCCESS.
   if pinGeometryBad(_cs, _mosi, _miso, _sck)
     DEBUG[CH_INIT]("  [initCardOnly] FAIL: SPI pin above 63 or pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
+#ifdef SD_INCLUDE_TEST_HOOKS
+    test_init_cmd12_polls := 0                                                  '  this call is the next init and sends no CMD12: setTestInitCmd12Polls() is spent
+#endif
     return set_error(E_BAD_PIN_CONFIG)
 
   ' A session that is closing, or whose worker was stopped some other way, is not running: its
@@ -5851,6 +5862,9 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
   if driverReady()
     if pinsDifferFromRunning(_cs, _mosi, _miso, _sck)
       DEBUG[CH_INIT]("  [initCardOnly] FAIL: worker already running on different pins (CS=P", udec_(cs), " vs requested P", udec_(_cs), ")")
+#ifdef SD_INCLUDE_TEST_HOOKS
+      test_init_cmd12_polls := 0                                                '  as above: no CMD12 is sent
+#endif
       return set_error(E_BAD_PIN_CONFIG)
 
   ' Check if already in filesystem mode - reject (must unmount first)
@@ -5866,10 +5880,16 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
   if driverReady()
     if driver_mode == MODE_FILESYSTEM
       DEBUG[CH_INIT]("  [initCardOnly] REJECTED: Already mounted as filesystem, unmount first")
+#ifdef SD_INCLUDE_TEST_HOOKS
+      test_init_cmd12_polls := 0                                                '  as above: no CMD12 is sent
+#endif
       return set_error(E_NOT_MOUNTED)
     elseif driver_mode == MODE_RAW
       ' Already in raw mode - already initialized
       DEBUG[CH_INIT]("  [initCardOnly] Already initialized in raw mode")
+#ifdef SD_INCLUDE_TEST_HOOKS
+      test_init_cmd12_polls := 0                                                '  as above: a repeat in RAW mode sends nothing
+#endif
       return set_error(SUCCESS)
 
   ' Start the worker if no session is ready
@@ -7269,7 +7289,8 @@ PUB getInitCmdReplies() : cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 ''
 '' A byte of $FF means the command drew NO R1 at all (a real R1 always has bit 7 clear). For
 '' the CMD12 it means no R1 within its wait, which is INIT_CMD12_R1_POLLS bytes after the frame
-'' (see getInitCmd12Us()): a card that answered later than that reads $FF too.
+'' (see getInitCmd12Us()): a card that answered later than that reads $FF too, unless a test
+'' build lengthened the wait (setTestInitCmd12Polls()).
 ''
 '' THE CMD12's REPLY CAN START OFF THE BYTE GRID. Some cards answer the CMD12 the init sends
 '' ahead of CMD0 a few bits off the byte grid, so the first byte read has bit 7 set and is passed
@@ -7302,7 +7323,9 @@ PUB getInitCmd12Us() : us
 '' cmd() waits for its R1 still stands behind it, and at the init clock those bytes end long
 '' before it. When no R1 comes
 '' (getInitCmdReplies()' cmd12R1 reads $FF), 25 bytes are clocked in all, 0.5 ms on the wire at
-'' the 400 kHz init clock, plus the time the driver spends between bytes; when one comes, fewer.
+'' the 400 kHz init clock, plus the time the driver spends between bytes; when one comes, fewer. A
+'' test build that lengthened the wait (setTestInitCmd12Polls()) polls up to the bytes it set after the
+'' frame in place of INIT_CMD12_R1_POLLS, so 8 more than that in all.
 ''
 '' @returns us - Microseconds the init's CMD12 took; -1 if init never reached it
 
@@ -9418,6 +9441,7 @@ PUB clearTestErrors()
   test_force_hs_mismatch := 0
   test_init_line_ms := 0
   test_init_cmd12_unheard := 0
+  test_init_cmd12_polls := 0
   test_force_rx_width := 0
   test_force_rx_skip := 0
   test_force_cmd23_stray := -1
@@ -9556,11 +9580,83 @@ PUB setTestInitCmd12Unheard(enable)
 '' then reads $FF for cmd12R1, and getInitCmd12Us() how long that CMD12 took. The firing adds
 '' one to getTestErrorCount(), and only when the wait ran under it: a CMD12 another hook forged
 '' or kept from the wire adds nothing. One-shot: the next init disarms it whether or not it fired,
-'' and clearTestErrors() disarms it too.
+'' and clearTestErrors() disarms it too. Armed together with setTestInitCmd12Polls(), the wait runs
+'' to that bound instead, and its byte log holds the card's own bytes as clocked, not the $FF the
+'' init is told.
 ''
 '' @param enable - TRUE to arm, FALSE to disarm
 
   test_init_cmd12_unheard := (enable <> 0)
+
+PUB setTestInitCmd12Polls(polls)
+'' TEST HOOK: the next init's CMD12, the one it sends ahead of its first CMD0, waits for its R1 up
+'' to `polls` bytes after the frame, not INIT_CMD12_R1_POLLS, so a card that answers later than the
+'' usual wait is heard and every byte it sends can be read back (getTestInitCmd12Log()). A host
+'' may poll for longer than the driver does; nothing is forged: the bytes are the card's, the R1
+'' is the first with bit 7 clear, and the init takes it as it would take one inside the usual
+'' wait. getTestInitCmd12Late() says whether it came from beyond byte INIT_CMD12_R1_POLLS. The
+'' wait is lengthened and its result is not substituted, so the hook adds nothing to
+'' getTestErrorCount(), which counts the results a hook forged.
+''
+'' THE LONGER WAIT CHANGES WHAT THE INIT THEN DOES, so an init under it is not the shipping init:
+'' the card gets more clocks before CS rises; a reply that the usual wait cuts off mid-byte arrives
+'' whole; a late R1 is an R1, so card_no_answer is not set as the usual wait's timeout sets it;
+'' more bytes with bit 7 set can be passed over and noted (getLastReplyFault()); and
+'' getInitCmdReplies() can read an R1 for the CMD12 where the usual wait reads $FF. The CMD0
+'' attempts that follow are the long wait's init, not the shipping one's.
+''
+'' While armed, the wait records every byte it reads, as the card sent it, into a log of
+'' INIT_CMD12_POLLS_MAX bytes and counts them; the log is cleared when the armed wait begins and
+'' stays readable after the init, until the next armed wait clears it. A receive that expired is
+'' no byte and is logged as $FF. A CMD12 that is forged or kept from the wire by another hook, or
+'' an init that never reaches it, leaves the previous log as it was. The wait logs the card's
+'' byte under setTestInitCmd12Unheard() too: the log holds the byte on the wire, though the init
+'' is told $FF.
+''
+'' The timing the init reports (getInitCmd12Us()) is the lengthened wait's. One-shot, and spent by
+'' the next init call: one that reaches its CMD12 takes it, and so does initCardOnly() when it
+'' returns before any command (a pin set it refuses, a mounted volume, a repeat in RAW mode).
+'' Other refusals that come first (start()'s, a busy lock, a mount() refusal) leave it armed.
+'' clearTestErrors() disarms it too.
+''
+'' @param polls - The most bytes the next init's CMD12 R1 wait reads, limited to
+''                INIT_CMD12_R1_POLLS .. INIT_CMD12_POLLS_MAX (0 disarms)
+
+  test_init_cmd12_polls := (polls == 0) ? 0 : (polls #> INIT_CMD12_R1_POLLS) <# INIT_CMD12_POLLS_MAX
+
+PUB getTestInitCmd12Log(pDest, maxBytes) : count
+'' TEST HOOK: the bytes the last armed CMD12 R1 wait of an init read (setTestInitCmd12Polls()), in
+'' the order they were clocked after the frame, each as the card sent it. A pure accessor: it
+'' clocks nothing and leaves ERROR() as it was. The log is kept until the next armed wait clears
+'' it; before any armed wait the count is 0.
+''
+'' @param pDest - Where the bytes are copied (at least maxBytes long)
+'' @param maxBytes - The most bytes to copy (INIT_CMD12_POLLS_MAX holds any log)
+'' @returns count - Bytes copied: the wait's whole count, or maxBytes when that is fewer (0 for a
+''                  negative maxBytes)
+
+  count := test_init_cmd12_log_n <# (maxBytes #> 0)
+  if count > 0
+    bytemove(pDest, @test_init_cmd12_log, count)
+
+PUB getTestInitCmd12PollsArmed() : armed
+'' TEST HOOK: whether setTestInitCmd12Polls() is armed: TRUE from a call with a non-zero n until
+'' the next init call spends it (or clearTestErrors() or a call with n 0 disarms it). A pure
+'' accessor: it clocks nothing and leaves ERROR() as it was.
+''
+'' @returns armed - TRUE while the next init's CMD12 wait is to be lengthened
+
+  armed := (test_init_cmd12_polls <> 0)
+
+PUB getTestInitCmd12Late() : late
+'' TEST HOOK: whether the R1 the last armed CMD12 wait of an init took came from beyond byte
+'' INIT_CMD12_R1_POLLS after the frame, where the usual wait would not have heard it
+'' (setTestInitCmd12Polls()). FALSE when the R1 came within the usual wait, when none came, and
+'' before any armed wait. Under setTestInitCmd12Unheard() the init takes no R1 and it reads FALSE.
+''
+'' @returns late - TRUE when the R1 was the card's byte past INIT_CMD12_R1_POLLS
+
+  late := test_init_cmd12_late
 
 PUB setTestForceRxExpiry(width, passFirst)
 '' TEST HOOK: one byte or one 32-bit transfer expires: the transfer is clocked on the wire as
@@ -20992,6 +21088,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   if test_init_cmd12_unheard == INIT_UNHEARD_FIRED
     test_error_count++                                                          '  counted only when the wait read the idle line (setTestInitCmd12Unheard())
   test_init_cmd12_unheard := 0                                                  '  one-shot: an armed hook whose wait never ran is disarmed too
+  test_init_cmd12_polls := 0                                                    '  likewise setTestInitCmd12Polls(): its log stays for the test to read
 #endif
   pinh(cs)                                                                      '  deselect
   sp_transfer_8($FF)                                                            '  NCS recovery clocks (SD spec)
@@ -21408,7 +21505,8 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '     bit 7 set are passed over, as a card that sends one before its R1 needs, and each one
 '     that is not $FF is recorded for getLastReplyFault() [SD_INCLUDE_HEALTH] (RF_OFF_GRID).
 '     The wait is 1 s, except for a command sent while send_unjudged is set: its wait is
-'     INIT_CMD12_R1_POLLS bytes, because the R1 it might draw decides nothing.
+'     INIT_CMD12_R1_POLLS bytes, because the R1 it might draw decides nothing (a test hook can
+'     lengthen it: setTestInitCmd12Polls()).
 '   CMD0 does not wait on the byte before its frame, and neither does a command sent while
 '   send_unjudged is set: CMD0 is the reset, sent exactly when the card's state may be
 '   anything.
@@ -21420,7 +21518,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '                     Returns 0 (false) on R1 timeout; check cmd_r1_ms < 0
 '                     to disambiguate from a clean R1=$00 result.
 ' @local span - The R1 wait (1 s) in clocks
-' @local polls_left - Bytes the R1 wait may still read: INIT_CMD12_R1_POLLS for a command sent while send_unjudged is set, otherwise more than 1 s can clock
+' @local polls_left - Bytes the R1 wait may still read: INIT_CMD12_R1_POLLS for a command sent while send_unjudged is set (the bound setTestInitCmd12Polls() sets, when armed, in a TEST_HOOKS build), otherwise more than 1 s can clock
 ' @local timed_out - TRUE if response polling timed out
 ' @local r1_start_ct - GETCT() at start of R1 polling loop (the deadline's start, and cmd_r1_ms's)
 ' @local bForged - TRUE when a test hook supplied the outcome and no frame was sent
@@ -21547,13 +21645,23 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
     r1_start_ct := GETCT()                                                        '  the wait's start
     span := clkfreq / 1000 * 1000                                                 '  1s timeout, in clocks
     polls_left := send_unjudged ? INIT_CMD12_R1_POLLS : POSX                      '  init's CMD12: its R1 decides nothing, so it waits NCR, not 1 s
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if send_unjudged AND test_init_cmd12_polls
+      polls_left := test_init_cmd12_polls                                           '  the long wait (setTestInitCmd12Polls()): its bound, and a fresh byte log
+      test_init_cmd12_log_n := 0
+      test_init_cmd12_late := FALSE
+#endif
     repeat
       response := sp_transfer_8($FF)                                                '  read 1st byte of reply
 #ifdef SD_INCLUDE_TEST_HOOKS
       if send_unjudged
+        if test_init_cmd12_polls AND test_init_cmd12_log_n < INIT_CMD12_POLLS_MAX
+          BYTE[@test_init_cmd12_log][test_init_cmd12_log_n++] := response            '  the card's byte as clocked, before any hook below changes what the init reads
         if test_init_cmd12_unheard
           response := $FF                                                           '  the card's byte, read as the idle line (setTestInitCmd12Unheard())
           test_init_cmd12_unheard := INIT_UNHEARD_FIRED                             '  the wait ran under the hook: initCard() counts the firing
+        if test_init_cmd12_polls AND (response & $80) == 0 AND test_init_cmd12_log_n > INIT_CMD12_R1_POLLS
+          test_init_cmd12_late := TRUE                                              '  the R1 the init takes is beyond the usual wait
 #endif
 #ifdef SD_INCLUDE_DEBUG
       diag_cmd_r1_polls++

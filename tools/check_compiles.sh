@@ -49,6 +49,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_mount_tests.spin2#watch" \
          "$ROOT/src/UTILS/SD_format_card.spin2#bench" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fi" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fil" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fil48" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#ro" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#readback" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fp" \
@@ -61,10 +63,11 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # and is otherwise built at the bench, by the runners, for the card in the socket, and by
     # compile_one.sh from FORMAT_BENCH_DEFS above: here with a sample serial number ($0000_0F14), so
     # a break in it is seen before a visit.
-    # "#fi", "#ro", "#readback" and "#fp" are the bus-transaction audit's build arms
+    # "#fi", "#fil", "#fil48", "#ro", "#readback" and "#fp" are the bus-transaction audit's build arms
     # (diagnostic-tests/SD_bus_transaction_audit.spin2), each a second build of the vehicle that no
     # other target compiles, because the plain entry builds its default arm and a run builds one arm
-    # at the bench. They are AUDIT_FIRST_INIT (at 200 MHz, as it is run), AUDIT_READ_ORDER,
+    # at the bench. They are AUDIT_FIRST_INIT (at 200 MHz, as it is run), the same with FI_LATE (its
+    # lengthened CMD12 reply wait, which exports the test hooks), AUDIT_READ_ORDER,
     # AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE, which also needs the formatter's bench symbols and
     # takes the same sample serial number as "#bench". "#hooks" and "#hs" are its two older arms,
     # AUDIT_HOOKS and AUDIT_HS (AUDIT_EXTRA_PATHS adds no capture, so it has no entry). Bus capture is built with NEIGHBOUR_56, so each
@@ -85,6 +88,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#fi"}"
             DEFS="-D NEIGHBOUR_56 -D SD_TEST_CLK_200 -D AUDIT_FIRST_INIT"
             SCRATCH_BIN="SD_bus_transaction_audit_fi" ;;
+        *"#fil")
+            f="${f%"#fil"}"
+            DEFS="-D NEIGHBOUR_56 -D SD_TEST_CLK_200 -D AUDIT_FIRST_INIT -D FI_LATE"
+            SCRATCH_BIN="SD_bus_transaction_audit_fil" ;;
+        *"#fil48")
+            f="${f%"#fil48"}"
+            DEFS="-D NEIGHBOUR_56 -D SD_TEST_CLK_200 -D AUDIT_FIRST_INIT -D FI_LATE -D FI_LATE_48"
+            SCRATCH_BIN="SD_bus_transaction_audit_fil48" ;;
         *"#ro")
             f="${f%"#ro"}"
             DEFS="-D NEIGHBOUR_56 -D AUDIT_READ_ORDER"
