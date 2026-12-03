@@ -162,14 +162,20 @@
 '' After the closing test the suite prints the capture's REC CAPTURE, REC READING and REC HEALTH lines
 '' and dumps REC META and REC RING (tools/rec_extract.py, SEVERAL CAPTURES IN ONE TRANSCRIPT;
 '' tools/capture_inventory.py grades it as arm WIRE34). A window whose stamp was never reached prints
-'' win=NOT_REACHED and dumps nothing; a program too large for the recorder's notes, or a recorder that
-'' mon.arm() refuses, prints win=REFUSED, arms nothing and runs unrecorded. A run whose suite cog does
-'' not finish is frozen, dumped and stopped by cog 0 as the observer gives up. A reading whose
+'' win=NOT_REACHED and dumps nothing; a program too large for the recorder's notes, a recorder that
+'' mon.arm() refuses, or a recording never started (the suite cog was not launched) prints win=REFUSED,
+'' arms nothing and runs unrecorded (the suite's note line says which). A run whose suite cog does not finish is frozen, dumped and stopped by cog 0 as the
+'' observer gives up, after WIRE_OBSERVE_MS. A reading whose
 '' segs_in_call and guard_joined cannot be computed (the window opened too far before the newest stop,
-'' or the segment table wrapped inside it) prints them as na. The build adds no test and no check, and every other build is
-'' unchanged. It takes -D NEIGHBOUR_56 on the run line, as every recording does, and is refused with
-'' RT_USER_BUILD (no test hooks, so test 34 cannot run), with SD_PINS_EXTERNAL (the recorder
-'' watches the Edge socket's pins) and with any SD_TEST_CLK_ symbol (the recordings are graded at 320 MHz).
+'' or the segment table wrapped inside it) prints them as na. The build adds no test and no check to a
+'' healthy run, and every other build is unchanged; a watcher stack that reportWorkerStacks() finds
+'' damaged, or a cog 3 that is not free for the watcher, is a scored failure. Each window takes a
+'' hub-only stamp as its call starts: wireMark() for the two the suite cog freezes, wirePost()'s
+'' for the two the watcher freezes. The build takes -D NEIGHBOUR_56 on the run
+'' line, as every recording does, and is refused with RT_USER_BUILD (a recording is of the suite as
+'' it was run with the stack check, the default build, and its captures are graded against that build
+'' only), with SD_PINS_EXTERNAL (the recorder watches the Edge socket's pins) and with any
+'' SD_TEST_CLK_ symbol (the recordings are graded at 320 MHz).
 ''
 '' =================================================================================================
 
@@ -373,7 +379,7 @@ CON
 #endif
 #ifdef WIRE_34
 #ifdef RT_USER_BUILD
-#error "WIRE_34 cannot build with RT_USER_BUILD: a user build has no test hooks, so the stranded-read test cannot run"
+#error "WIRE_34 cannot build with RT_USER_BUILD: a recording is of the suite as it was run with the stack check, the default build, and its captures are graded against that build only"
 #endif
 #ifdef SD_TEST_CLK_200
 #define WIRE_TEST_CLK
@@ -573,6 +579,7 @@ CON { recording build }
   WIRE_FILL_LONG   = $5A5A_5A5A
   WIRE_JOIN_MS     = 200                        ' the longest wait for the watcher to stand down
   WIRE_DONE_MS     = 1_000                      ' the longest wait for the recorder to finish after its freeze
+  WIRE_OBSERVE_MS  = 300_000                    ' the observer's budget in a recording build: several times a passing run, and short of the run line's -t, because cog 0 freezes and dumps when the budget ends
 
   REC_MAGIC        = $3143_4552                 ' "REC1" in hub byte order
   NOTE_MAGIC       = 0
@@ -655,6 +662,10 @@ wireRegistered  LONG    0                       ' the watcher's stack was regist
 wireFrozenBy    LONG    0                       ' BY_NONE until a freeze is made, then who made it
 wirePosted      LONG    0                       ' TRUE once the window's stamp was taken
 wireArmed       LONG    0                       ' the recorder was armed
+wireFinishStarted LONG  0                       ' wireFinish() has begun, on either cog, and is not run again
+wireStartRan    LONG    0                       ' wireStart() was reached
+wireTooBig      LONG    0                       ' the program reaches the recorder's notes, so nothing was armed
+wireSuiteDone   LONG    0                       ' wireFinish() ran on the suite cog at the end of the body
 wireGuardOn    LONG    0                       ' the guard band lies clear of the program and was filled
 wireGoCT        LONG    0                       ' the window's start: the stamp, or the mark before the call
 wireEndCT       LONG    0                       ' the call's return
@@ -666,7 +677,6 @@ wireHigh        LONG    0                       ' high speed was active as the w
 recStage        LONG    0
 recSegs         LONG    0
 recDone         LONG    0
-recStopPtr      LONG    0
 recStopCT       LONG    0
 recSegsInCall   LONG    0
 recGuardJoined  LONG    0
@@ -693,7 +703,8 @@ PUB go() | suiteCog
 '' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
 '' depth they reach is measurable and running off the end is a reported failure rather than
 '' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
-'' hardware, so the observer cannot be the thing that fails.
+'' hardware, so the observer cannot be the thing that fails. (In a recording build's timeout
+'' path it also freezes the bus recorder and dumps the capture, still without touching the card.)
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
@@ -725,7 +736,9 @@ PUB go() | suiteCog
     utils.declareListedChecks(35, 11, 11, 0, 0)            ' the busy write's re-init (3), the hold (2), past the ceiling (2), data (2), nothing armed (2)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
-#ifdef RT_USER_BUILD
+#ifdef WIRE_34
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, WIRE_OBSERVE_MS, @sd.workerStackState)
+#elseifdef RT_USER_BUILD
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
 #else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -734,9 +747,10 @@ PUB go() | suiteCog
 #ifdef WIRE_34
     ' A suite that did not finish (the observer gave up and stopped its cog) never reached its own
     ' wireFinish(): the recorder is frozen, stopped and dumped here, and the watcher stopped, so the
-    ' log still holds the capture.
-    if suite_done == 0
-        wireFinish()
+    ' log still holds the capture. A finish that began on the suite cog and was cut off is not
+    ' repeated: its partial dump is what the log holds.
+    if suite_done == 0 AND wireFinishStarted == 0
+        wireFinish(0)
 #endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -803,7 +817,7 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
     utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS, or E_NOT_MOUNTED only for a worker that ran before unmount() and was gone before stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
 #ifdef WIRE_34
-    wireFinish()
+    wireFinish(1)
 #endif
     suite_done := 1
 
@@ -3091,8 +3105,10 @@ PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 
 #ifdef WIRE_34
 ' ---- the recording build ---------------------------------------------------------------------------
-' Nothing below touches the bus, scores a check or opens a test. The recorder runs on cog 7 from the
-' start of the run; the window this build names ends it, and the closing code dumps it.
+' Nothing below touches the bus or opens a test, and in a healthy run none of it scores a check; a
+' watcher stack found damaged (reportWorkerStacks) or a cog 3 not free for the watcher is a scored
+' failure. The recorder runs on cog 7 from the start of the run; the window this build names ends it,
+' and the closing code dumps it.
 
 PRI wireStart() | extent
 ' Runs on the suite cog before the first test. The program must end below the recorder's notes; if it
@@ -3103,8 +3119,10 @@ PRI wireStart() | extent
 ' @local extent - The hub address above which the program's own data cannot lie
 
     wireArmed := FALSE
+    wireStartRan := TRUE
     extent := @wireVarMark + WIRE_EXTENT_ALLOW
     if extent >= mon.REC_NOTE
+        wireTooBig := TRUE
         return
     wireGuardOn := extent < WIRE_GUARD_BASE
     if wireGuardOn
@@ -3162,6 +3180,8 @@ PRI wireWatchOnce() : outcome
 PRI wirePost(dtUs)
 ' Take the stamp and post a timed window to the watcher. wReq is written last. With no watcher
 ' running, the stamp is still taken and the suite cog freezes as the call returns.
+'
+' @param dtUs - microseconds after the stamp at which the watcher freezes the recorder
 
     if NOT wireArmed
         return
@@ -3217,7 +3237,9 @@ PRI wireFreezeCaller()
     wireSnapshot()
 
 PRI wireSnapshot()
-' What the label says of the bus, taken from the driver's hub variables as the window closes.
+' What the label says of the bus, taken from the driver's hub variables. A window the suite cog
+' freezes takes it as the freeze is made; a watcher's window takes it when the call returns, which
+' is after the watcher's freeze.
 
     wireHp := wireHpOf(sd.getSPIFrequency())
     wireHigh := sd.isHighSpeedActive()
@@ -3238,13 +3260,19 @@ PRI wireReadAfterReturned(status) | bNoAnswer, stops
     utils.noteValues4(@"[wire34] seq=%u read after %d, no-answer %d, CMD12 stops %u", WIRE_SEQ, status, bNoAnswer & 1, stops)
 #endif
 
-PRI wireFinish() | bReached
-' Runs on the suite cog after the closing test. The watcher is stopped and its stack judged; the
-' recorder is frozen if no window froze it; and the capture is printed and dumped, or, where nothing
-' was armed or the window was never reached, printed with its reason and nothing dumped.
+PRI wireFinish(bSuiteDone) | bReached
+' Runs on the suite cog after the closing test, or on cog 0 when the observer stopped a suite that did
+' not finish, and runs once: a second call returns at once. The watcher is stopped and its stack
+' judged; the recorder is frozen if no window froze it; and the capture is printed and dumped, or,
+' where nothing was armed or the window was never reached, printed with its reason and nothing dumped.
 '
+' @param bSuiteDone - 1 when the suite cog runs it at the end of the body, 0 when cog 0 runs it
 ' @local bReached - the window's stamp was taken, or its freeze was made
 
+    if wireFinishStarted
+        return
+    wireFinishStarted := TRUE
+    wireSuiteDone := bSuiteDone
 #ifdef WIRE_WATCHED
     if wireWatchCog >= 0
         cogstop(wireWatchCog)
@@ -3277,13 +3305,22 @@ PRI wireNoCapture(pWin)
 
     utils.noteValues11(@"REC CAPTURE seq=%u id=%s row=%s arm=%s clk=%u hp=%u hp_init=%u speed=%s rep=%u win=%s dt_us=%u", WIRE_SEQ, @wireId, @wireId, @wireArm, clkfreq, wireHp, wireHpOf(400_000), @wireTxtDefault, 1, pWin, WIRE_DT_US)
     if pWin == @wireWinRefused
-        utils.note(@"  wire recording: nothing was recorded, because the program reaches the recorder's notes or the recorder was not armed")
+        if wireTooBig
+            utils.note(@"  wire recording: nothing was armed, because the program reaches the recorder's notes (the recording build does not fit the hub)")
+        elseif wireStartRan
+            utils.note(@"  wire recording: nothing was armed, because the recorder could not be armed")
+        else
+            utils.note(@"  wire recording: nothing was armed, because the recording was never started")
     else
         utils.note(@"  wire recording: the window's stamp was never reached, so the recorder was frozen at the end and nothing was dumped")
     utils.noteValues5(@"REC READING seq=%u segs=%u stage=%u done=%u frozen_by=%s freeze_us=0 call_us=0 segs_in_call=na guard_joined=na wrapped=0 ring_dump=0 w_target=-1", WIRE_SEQ, recSegs, recStage, recDone & 1, wireFrozenText())
+    if pWin <> @wireWinRefused
+        utils.noteValues5(@"REC HEALTH seq=%u guard_changed=%u table_changed=%u cog7_stack=%u guard_on=%u", WIRE_SEQ, recHealthGuard, recHealthTable, recHealthStack & 1, wireGuardOn & 1)
 
 PRI wireFrozenText() : pText
 ' The frozen_by= word of the reading.
+'
+' @returns pText - the text of who froze the recorder: caller, watcher, end, or none
 
     case wireFrozenBy
         BY_CALLER:
@@ -3298,6 +3335,9 @@ PRI wireFrozenText() : pText
 PRI wireHpOf(hz) : hp
 ' The SPI half-period from the driver's frequency, rounded to the nearest whole clock: the driver
 ' rounds the frequency up, so plain division would truncate 6.99 to 6 at 320 MHz.
+'
+' @param hz - the SPI frequency, in Hz
+' @returns hp - the half-period in system clocks, 0 for a frequency of 0 or less
 
     hp := 0
     if hz > 0
@@ -3322,7 +3362,6 @@ PRI wireReadings() | idx, entry, goAge, startAge, lastAge, bFoundOlder
 
     recStage := LONG[mon.REC_CTL][mon.CTL_STAGE]
     recSegs := LONG[mon.REC_CTL][mon.CTL_SEGS]
-    recStopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
     recStopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
     recSegsInCall := 0
     recGuardJoined := FALSE
@@ -3436,7 +3475,7 @@ PRI wireDump()
     LONG[mon.REC_NOTE][NOTE_ANCHOR_DAT] := @suite_stack
     LONG[mon.REC_NOTE][NOTE_ANCHOR_STK] := 0
     LONG[mon.REC_NOTE][NOTE_CLKFREQ] := clkfreq
-    LONG[mon.REC_NOTE][NOTE_SUITE_DONE] := 0
+    LONG[mon.REC_NOTE][NOTE_SUITE_DONE] := wireSuiteDone
     LONG[mon.REC_NOTE][NOTE_FROZEN] := recDone
     LONG[mon.REC_NOTE][NOTE_QUIET] := mon.REC_QUIET_CLKS
     LONG[mon.REC_NOTE][NOTE_MARGIN] := mon.REC_MARGIN

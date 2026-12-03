@@ -525,8 +525,8 @@ else
     # and report it as coverage, which is the failure the comment above this block already warns of.
     #
     # NOTE: THIS ROSTER IS STILL HAND-MAINTAINED AND STILL INCOMPLETE. SD_bus_capture branches on
-    # far more symbols (its build flags and its own internal defines) than the fourteen its
-    # entries here name. A hand-maintained scope certifies only the history that built it
+    # far more symbols (its build flags and its own internal defines) than the 38 distinct -D
+    # symbols its 44 entries here name. A hand-maintained scope certifies only the history that built it
     # -- the same defect run_regression.sh's staleness check had to avoid.
     # Deriving it from the source's own #ifdef symbols is the real repair, and it needs the header's
     # mutual-exclusion rules to avoid building combinations the file rejects by design.
@@ -569,7 +569,9 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D CAP_AFTER_REJECT" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D FSPI_HS -D PATTERN_STUDY -D CAP_AFTER_REJECT -D WRITE_CAPTURE -D ARM_AT_BUSY_RELEASE" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D CAP_AFTER_SWITCHBACK -D PROBE_VBR" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D CAP_AFTER_SWITCHBACK -D SB_SKIP_SWITCH -D PROBE_VBR"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D CAP_AFTER_SWITCHBACK -D SB_SKIP_SWITCH -D PROBE_VBR" \
+        "-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_NONE" \
+        "-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_4 -D OS_FAIL_UNITS_8"
     # (The PATTERN_STUDY arms are built without SD_DBG_HSPEED: with the driver's high-speed trace they measure
     # 12_069 and 12_157 bytes, over the gate.)
     check_file diagnostic-tests/SD_card_census.spin2 "-D CENSUS_ONESHOT -D SD_DBG_HSPEED -D CMD6SW_ALL"

@@ -16,9 +16,11 @@ audit expects and gives each a status and the reason for it:
                         stamp, froze the recorder and dumped nothing. It gives no reading and is
                         not a reproduction attempt, so its window is repeated at the next run
                         (a NOT_REACHED capture that dumped anything is INVALID instead)
-    WINDOW REFUSED      a REC CAPTURE with win=REFUSED: the recording build did not fit the
-                        hub, armed nothing and ran unrecorded. It gives no reading, its window is
-                        repeated with a build that fits, and it is graded like NOT_REACHED
+    WINDOW REFUSED      a REC CAPTURE with win=REFUSED: nothing was armed, because the recording
+                        build does not fit the hub, the recorder could not be armed, or the
+                        recording was never started (the suite's note line says which), and the
+                        run was unrecorded. It gives no
+                        reading, its window is repeated, and it is graded like NOT_REACHED
 
 A row with several captures takes the best one (VALID, then NOT RUN, then the last INVALID, then
 a NOT_REACHED or REFUSED one), and its reason always counts every attempt by status and quotes
@@ -118,7 +120,7 @@ NOT_RUN = "NOT RUN BY DESIGN"
 NOT_REACHED = "WINDOW NOT REACHED"
 NOT_REACHED_WIN = "NOT_REACHED"             # the win= a capture prints when its stamp was never posted
 REFUSED = "WINDOW REFUSED"
-REFUSED_WIN = "REFUSED"                     # the win= a recording build prints when it does not fit
+REFUSED_WIN = "REFUSED"                     # the win= a recording build prints when nothing was armed
 UNRECORDED = ((NOT_REACHED_WIN, NOT_REACHED), (REFUSED_WIN, REFUSED))
 # The status column is 17 wide; these two statuses are shown shorter in the text report (the
 # JSON and the summary line carry the full names).
@@ -1183,9 +1185,10 @@ def grade_unrecorded(label, chunk, source):
                 return Outcome(INVALID, "health: a %s capture reports ring_dump=%s, not 0" % (
                     win, f.get("ring_dump")), source)
     if win == REFUSED_WIN:
-        return Outcome(REFUSED, "the recording build does not fit the hub: nothing was armed and the "
-                       "run was unrecorded. It gives no reading; its window is repeated with a "
-                       "build that fits (or the one-shot form)", source)
+        return Outcome(REFUSED, "nothing was armed: the recording build does not fit the hub, the "
+                       "recorder could not be armed, or the recording was never started (the "
+                       "suite's note line says which), and the "
+                       "run was unrecorded. It gives no reading; its window is repeated", source)
     return Outcome(NOT_REACHED, "the window's stamp was never posted: the recorder was frozen and "
                    "nothing was dumped. The run gives no reading and is not a reproduction attempt; "
                    "its window is repeated at the next run", source)
@@ -1654,6 +1657,8 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                 if status == VALID and rep == 2 and isinstance(owed, int) and k != owed:
                     status, reason = INVALID, ("answer: k=%d is not the failing index %d the build "
                                                "names" % (k, owed))
+                if status == VALID:
+                    status, reason = os_outcome(block["header"], k, rep, owed, reason)
                 os_pool.setdefault((mhz, rep), []).append(Outcome(status, reason, scan.name))
                 continue
             status, reason = check_oneshot(spec, block, scan.hs_state, truncated)
@@ -1730,6 +1735,33 @@ def os_fail_index(arm):
     if "TENS" in digits and "UNITS" in digits:
         return 10 * int(digits["TENS"]) + int(digits["UNITS"])
     return None
+
+
+def os_outcome(header, k, rep, owed, reason):
+    """The read-order capture's grade once the outcome its header carries is read: kstatus= (the
+    signed status read k returned) and first_fail= (the first read from 1 to k that returned an
+    error, or "none"). A capture without kstatus= is graded as it was. The failing-index capture
+    (rep 2) of a read that succeeded did not reproduce the failure: INVALID. An earlier first
+    failure j < k is named in the reason. The k = 2 capture of a build with no failing index (rep 1,
+    OS_FAIL_NONE) whose read 2 failed stays VALID, and its reason says read 2 is then the failing
+    read; in a build that names a failing index, its reason says it is not a good read. Returns
+    (status, reason)."""
+    kstatus = to_int(header.get("kstatus"))
+    if kstatus is None:
+        return VALID, reason
+    first = to_int(header.get("first_fail"))
+    earlier = " (first failing read: %d, before k=%d)" % (first, k) \
+        if first is not None and first < k else ""
+    if rep == 2:
+        if kstatus == 0:
+            return INVALID, "not reproduced: read k=%d succeeded%s" % (k, earlier)
+        return VALID, reason + earlier
+    if owed == "none" and kstatus < 0:
+        return VALID, reason + "; read 2 failed (status %d), so it is the failing read" % kstatus + earlier
+    if kstatus < 0:
+        return VALID, reason + "; read 2 failed (status %d): this capture is not a good read" % kstatus \
+            + earlier
+    return VALID, reason + earlier
 
 
 def attempts_note(pool):

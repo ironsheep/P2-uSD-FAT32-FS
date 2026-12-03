@@ -154,7 +154,10 @@ allowed, adds two swaps and about 16 min across the closing power-off and the ne
   the last certified grading, and its last run took 3 min 47 s (`SD_bus_transaction_audit_261118-113405.log`, 11:30:18
   to 11:34:05).
 - **This re-run also proves the new arms did not change the default arm's behaviour.**
-- **The one-shot gets its own self-test** before its first use (`SD_bus_capture.spin2:2580-2584`).
+- **The one-shot gets its own self-test** before its first use. Its reducer self-test (`analysisSelfTest()`) runs at
+  the start of every capture download, ahead of the OS limb, and a failure ends the run before any capture. Its export
+  path is certified once in S1 by the no-card arm `-D CERT_EXPORT`, checked on the host by
+  `diagnostic-tests/cert_cap_export.py`.
 - **The suite's recording build (C7) has no known-answer run of its own.** Its captures are trusted on the vehicle's
   re-certification (the same monitor object and flags), and each capture's integrity check (§2.3) counts the frames
   it must hold.
@@ -605,9 +608,16 @@ real format, and replaces revision 3's phase B, which replicated it.
   crossing 177, the formatter puts the probes back and refuses, which is the state the audit met.
 
 **OS** (one-shot, `SD_bus_capture.spin2`, new arm `-D NEIGHBOUR_56 -D OS_READ_ORDER`, 320 MHz).
-- Init, then the same read order, with `trigger()` just before read k, a fresh init before each capture.
+- Init, then the same read order, with `trigger()` just before read k, a fresh init before each capture. The replay
+  opens as RO's pass A2 does: the capture is armed straight after the init, nothing is on the bus for one quiet
+  period (1 ms, twice RO's recorder quiet period), the throwaway CMD13 is sent, and the reads follow with only the
+  trigger between read k-1 and read k and nothing printed from the arm to the end of the reads.
 - It captures k = 2 (a good read), and RO's first failing index, which reaches it by build symbols (C8). Each is a
-  separate download after the RO run that found it.
+  separate download after the RO run that found it. An index of 2 is refused: it would repeat the first capture, so
+  a run whose first failing read was read 2 takes the `OS_FAIL_NONE` line, and its k = 2 capture is the failing read.
+- Each header carries the outcome: `kstatus=` (the signed status read k returned) and `first_fail=` (the first read
+  from 1 to k that returned an error, or `none`). The inventory grades a failing-index capture whose read k
+  succeeded INVALID, "not reproduced", and names an earlier first failure in the reason.
 - Each capture holds one read at 3.125 ns: the failing read's block on the card's grid, beside the driver's bytes.
 - **This is the H-D instrument, and it runs in the same seating.**
 
@@ -894,7 +904,7 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
 | C5 | **Required decoder work** in `tools/bus_audit.py`. For every command, find the reply's start bit after the frame and report the byte index and **bit offset** from the host's byte grid; the same for data tokens and the data phase. Flag off-grid. Decode a data phase on the card's grid after its token and report the whole-bit shift against the driver's bytes (H-D). Classify a CMD0 first byte that is a **rise** (low bits, then high, no start bit) apart from an R1. Report the post-read CMD13's R2 on the card's grid | `tools/bus_audit.py`, `tools/capture_inventory.py` | test cases in `tools/test_bus_audit.py`: R1 on the grid at NCR 1 and 8; `$C1 $7F` (a `$05` two bits early, `PUNCH-LIST.md:1722-1723`); the `$3F` rise; a late R1 at byte 20; a block one bit early (`$D52A` for `$AA55`, `:6519`); a token `$03` that is a `$05` off by n bits |
 | C6 | **Driver, TEST_HOOKS only:** `setTestInitCmd12Polls(n)`, n ≤ 64, one-shot for the next init. It is read where the bound is set (`micro_sd_fat32_fs.spin2:21481`), with the poll bytes logged in the loop (`:21482-21517`), and a getter for the log, beside `setTestInitCmd12Unheard` (`:9507`). The audit checks that a setter called before `initCardOnly()` reaches the program's first init | `src/micro_sd_fat32_fs.spin2` | **only if §10 Q1 is yes.** It is a driver edit after the frozen pass, so it goes through `FINAL-DRIVER-PASS-PLAN.md` (the held queue). **Sealed digests:** every build exporting `SD_INCLUDE_TEST_HOOKS` (the suites and the vehicle) gets a new binary and digest; shipping builds compile it out and are expected byte-identical, which the seal's rebuild confirms. **Its seal baseline is taken after the in-flight driver fixes are committed**, so C6's digest change is not mixed with theirs |
 | C7 | **The suite's recording build** (below) | `src/regression-tests/SD_RT_crc_validation_tests.spin2` | the default build is unchanged and byte-identical (the seal's rebuild confirms it) |
-| C8 | Arm **`OS_READ_ORDER`** in the one-shot vehicle: init, the read order, `trigger()` before read k, for k = 2 and the failing index. **The failing index reaches it as build symbols**, the pattern the formatter's bench build uses for its PSN (`tools/compile_one.sh` header): `-D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>`, decoded by `#ifdef` chains, with an `#error` unless exactly one of each is given or `OS_FAIL_NONE` is. The arbiter composes the run line from RO's `RO FIRST-FAIL` line; each OS run is its own download after that RO run. With `OS_FAIL_NONE` it captures k = 2 and prints NOT RUN for the failing capture | `diagnostic-tests/SD_bus_capture.spin2` | its self-test runs first (§1.5) |
+| C8 | Arm **`OS_READ_ORDER`** in the one-shot vehicle: init, the read order, `trigger()` before read k, for k = 2 and the failing index. **The failing index reaches it as build symbols**, the pattern the formatter's bench build uses for its PSN (`tools/compile_one.sh` header): `-D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>`, decoded by `#ifdef` chains, with an `#error` unless exactly one of each is given or `OS_FAIL_NONE` is. The arbiter composes the run line from RO's `RO FIRST-FAIL` line; each OS run is its own download after that RO run. An index of 2 is refused at compile time and runs as `OS_FAIL_NONE`, whose k = 2 capture is then the failing read. The replay opens like RO's pass A2: the capture is armed straight after the init, one quiet period passes with nothing on the bus, the throwaway CMD13 is sent, then reads 1 to k with only the trigger before read k. Each header carries `kstatus=` (read k's signed status) and `first_fail=` (the first read from 1 to k that returned an error, or `none`). With `OS_FAIL_NONE` it captures k = 2 and prints NOT RUN for the failing capture | `diagnostic-tests/SD_bus_capture.spin2` | its self-test runs first (§1.5) |
 | — | Item 5 | no code | `-u`, `pnut-term-ts -n`, the logs' timestamps and Stephen's current readings |
 
 **C7 in detail.** Everything is under `#ifdef WIRE_34`.
@@ -902,7 +912,8 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
   `W34_SILENT_B` is W2b, the follow-on run when a W2 is partial: the suite cog freezes as the forced read returns
   (`win=FULL`), so its own download, not a mode of W2's (settled at the build, 2026-12-03). Each window flag without
   `WIRE_34` is an `#error`, as is `WIRE_34` with none or more than one window flag. So are `WIRE_34` with
-  `RT_USER_BUILD` (no test hooks, so #34 cannot run) and with `SD_PINS_EXTERNAL` (the monitor watches the Edge's pins).
+  `RT_USER_BUILD` (a recording is of the suite as crossing 177 ran it, the default build with the stack check, and its
+  captures are graded against that build only) and with `SD_PINS_EXTERNAL` (the monitor watches the Edge's pins).
   It sets `#define BUS_RECORDER` and `#pragma exportdef BUS_RECORDER`, as the vehicle does (`:273`).
 - **Stamp and mailbox** (DAT longs, the vehicle's names, `:296` and `:1247-1269`): `wReq`, `wMode`, `wDt`, `wGo`,
   `wCancel`, `wResult`, `wFrozeCT`, plus `wireFrozenBy` (none, caller, watcher, end) and `wirePosted`.
@@ -935,13 +946,19 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
   then the `REC META` and `REC RING` blocks through `utils.dbgMemDump()`.
   - **Why a copy.** Sharing it means either a new object both programs declare, which changes the vehicle's image for
     no gain of its own, or code in `isp_rt_utilities`, which changes every suite's binary and digest. The copy is
-    compiled only under `WIRE_34`, which no sealed build defines.
+    compiled only under `WIRE_34`, which only the recording run lines define (no regression-runner build does).
   - **The format's one owner** stays `tools/rec_extract.py`'s header (its SEVERAL CAPTURES IN ONE TRANSCRIPT
     section). The copy's audit checks it against that header, and S5's first capture is graded by
     `capture_inventory.py` before any reading is taken from it.
   - The dump runs after the closing test's `showSubTestResults()` and before `suite_done := 1`, from the suite cog,
     which is in `DEBUG_COGS`. The watcher and the recorder never print, so `DEBUG_COGS` (`:176`) is unchanged; the
     cog-map note (`:174-175`) gains the watcher under the flag.
+  - **A suite that does not finish.** The recording build gives the observer a budget of 300 s (`WIRE_OBSERVE_MS`),
+    short of the run line's `-t`. When it runs out, the observer stops the suite cog and cog 0 freezes, dumps and
+    stops the watcher, unless the suite cog had already begun its own finish; a finish runs once, on whichever cog
+    starts it. The dump records which cog it ran on (`NOTE_SUITE_DONE`).
+  - **`REFUSED` has three causes**, each named by the suite's note line: the extent check, a recorder that
+    `mon.arm()` could not arm, and a recording never started because the suite cog was not launched.
 - **The W2 software line**, printed straight after the read after returns (§2.3): `[wire34] seq=%u read after %d,
   no-answer %d, CMD12 stops %u`, where `seq` is the capture's own `seq` (so the inventory pairs the line with the
   capture in the same log; `V1.8.0-BUS-AUDIT-SCENARIOS.md` §6.8). It is hub reads only.

@@ -936,10 +936,12 @@ def _wire(tmp):
           r.status == ci.INVALID and "not located (status -2)" in r.reason, r.reason)
 
     # --- the read-order one-shot -----------------------------------------------------------------
-    def os_log(name, kind="read", tokens="", k=2):
+    def os_log(name, kind="read", tokens="", k=2, extra=None):
+        fields = None if k is None else {"k": str(k)}
+        if extra:
+            fields = dict(fields or {}, **extra)
         return write_log(tmp, name, oneshot_lines(
-            kind, "NEIGHBOUR_56+OS_READ_ORDER" + tokens,
-            header_extra=None if k is None else {"k": str(k)}))
+            kind, "NEIGHBOUR_56+OS_READ_ORDER" + tokens, header_extra=fields))
 
     def os_rows_of(files, **kw):
         rows, un, _ = ci.inventory(table, files, recorder=False, **kw)
@@ -984,6 +986,47 @@ def _wire(tmp):
     check("OS: a second capture of k=2 is a further attempt of the row, not an unmatched capture",
           rows_os[0].status == ci.VALID and "2 attempts: 2 VALID, 0 INVALID" in rows_os[0].reason,
           rows_os[0].reason)
+    # the header's outcome: kstatus= (read k's signed status) and first_fail= (first failing read, or none)
+    rows_os, _ = os_rows_of([os_log("wire_os11.log", tokens=three_tok),
+                             os_log("wire_os12.log", tokens=three_tok, k=3,
+                                    extra={"kstatus": "0", "first_fail": "none"})])
+    check("OS: a failing-index capture whose read k succeeded is INVALID, not reproduced",
+          rows_os[1].status == ci.INVALID and "not reproduced: read k=3 succeeded" in rows_os[1].reason
+          and rows_os[0].status == ci.VALID, str([(x.status, x.reason) for x in rows_os]))
+    rows_os, _ = os_rows_of([os_log("wire_os13.log", tokens=three_tok, k=3,
+                                    extra={"kstatus": "0", "first_fail": "1"})])
+    check("OS: a read k that succeeded after an earlier failure names that read in its reason",
+          rows_os[1].status == ci.INVALID and "read k=3 succeeded" in rows_os[1].reason
+          and "first failing read: 1" in rows_os[1].reason, rows_os[1].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os14.log", tokens=three_tok, k=3,
+                                    extra={"kstatus": "-3", "first_fail": "3"})])
+    check("OS: a failing-index capture whose read k failed, first at k, stays VALID with no earlier-read note",
+          rows_os[1].status == ci.VALID and "first failing read" not in rows_os[1].reason,
+          rows_os[1].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os15.log", tokens=three_tok, k=3,
+                                    extra={"kstatus": "-3", "first_fail": "1"})])
+    check("OS: a failing-index capture whose first failure was an earlier read is VALID and names that read",
+          rows_os[1].status == ci.VALID and "first failing read: 1, before k=3" in rows_os[1].reason,
+          rows_os[1].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os16.log", tokens=none_tok,
+                                    extra={"kstatus": "-3", "first_fail": "2"})])
+    check("OS: under OS_FAIL_NONE a k=2 capture whose read 2 failed stays VALID and says it is the failing read",
+          rows_os[0].status == ci.VALID and "read 2 failed (status -3)" in rows_os[0].reason
+          and "failing read" in rows_os[0].reason, rows_os[0].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os17.log", tokens=none_tok,
+                                    extra={"kstatus": "0", "first_fail": "none"})])
+    check("OS: under OS_FAIL_NONE a k=2 capture whose read 2 succeeded is VALID with no failure note",
+          rows_os[0].status == ci.VALID and "read 2 failed" not in rows_os[0].reason,
+          rows_os[0].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os19.log", tokens=three_tok,
+                                    extra={"kstatus": "-3", "first_fail": "1"})])
+    check("OS: in a failing-index build a k=2 capture whose read 2 failed is VALID and says it is not a good read",
+          rows_os[0].status == ci.VALID and "not a good read" in rows_os[0].reason
+          and "first failing read: 1, before k=2" in rows_os[0].reason, rows_os[0].reason)
+    rows_os, _ = os_rows_of([os_log("wire_os18.log", tokens=three_tok, k=3)])
+    check("OS: a capture without kstatus= is graded as before",
+          rows_os[1].status == ci.VALID and "not reproduced" not in rows_os[1].reason,
+          rows_os[1].reason)
     log_osw = os_log("wire_osw.log", "write", none_tok)
     rows_os, _ = os_rows_of([log_osw])
     check("OS: a capture that opens on a write is INVALID at the order check",

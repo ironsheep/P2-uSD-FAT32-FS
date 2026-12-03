@@ -448,6 +448,44 @@
 ''                      the programming link's PC->P2 line, so its pad may be held HIGH under
 ''                      the pull down; it fails only on a strap or on reading LOW under the
 ''                      pull up.
+''   -D OS_READ_ORDER   TWO CAPTURES OF ONE READ EACH, in the order of reads the bus-transaction audit takes
+''                      when a read is refused. Needs -D NEIGHBOUR_56 and, at 320 MHz, nothing else; the
+''                      run line is:
+''                        -D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_<d> -D OS_FAIL_UNITS_<d>
+''                      or, with no failing index to capture,
+''                        -D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_NONE
+''                      The arm exports its captures without -D EXPORT_CAP, so arm= carries NEIGHBOUR_56,
+''                      OS_READ_ORDER and the OS_FAIL_* symbols the build was given (EXPORT_CAP only if the
+''                      build line gave it as well).
+''                      Each capture fills its buffers, then sd.stop() and a fresh initCardOnly(), and then
+''                      opens as the audit's read-order pass A2 opens: the capture is ARMED at once (the
+''                      monitor waits a fixed 2 ms in arming), nothing is on the bus for 1 ms more (twice
+''                      the audit recorder's quiet period, at this clock), one throwaway sd.testCMD13() is
+''                      sent, and the reads follow in this order: sector 0, P, 0, P, P+res, P, P+res, D,
+''                      then P+res+1, P+res+2 and on, to read 48. P is partition 1's start sector from
+''                      sector 0's partition entry, res the boot sector's reserved-sector count, D the first
+''                      data sector, P+res+FATs*FAT size (the boot sector's fields, from reads 1 and 2).
+''                      Between init and read 1 sit that arm, the quiet wait and the CMD13 and nothing else.
+''                      A read that comes before the captured one is a read like it: between two reads
+''                      there is only the store of its sector, status and call time (and, before read k,
+''                      the parse of reads 1 and 2 for the geometry), with nothing printed from the arm to
+''                      the end of the reads; the stored lines are printed after the window closes.
+''                      The capture is TRIGGERED immediately before read k and holds that one read
+''                      (its CMD17, the card's reply, the data phase and what follows, to the end of the
+''                      window). The first capture is read k = 2, the second is read k = the failing index,
+''                      which the build names as two digits: -D OS_FAIL_TENS_<d> (d = 0..4) with
+''                      -D OS_FAIL_UNITS_<d> (d = 0..9), for 1 to 48 but not 2 -- a second capture of read 2
+''                      would repeat the first, so a failing index of 2 is refused, and a run whose first
+''                      failing read was read 2 takes the -D OS_FAIL_NONE line instead (its read 2 capture is
+''                      that failing read). With OS_FAIL_NONE the first capture is made and one line says the
+''                      second is not run. Every [[CAP-H]] block carries k=<index> of its read, sector=
+''                      the read's sector, kstatus= the signed status read k returned and first_fail= the
+''                      first read from 1 to k that returned an error, or none. The arm prints with cog 0
+''                      alone (it stops and restarts the driver's worker between captures), so
+''                      -D DEBUG_COGS_MAIN is not needed. The arm writes nothing; it takes the default sysclk only (an
+''                      SD_TEST_CLK_* symbol is refused). It is not combined with any other capture arm,
+''                      placement knob, pattern, probe or speed symbol, or with NO_WARMUP, and the on-board
+''                      analysis (census, decode) is not run: the host decodes the export.
 ''   -D EXPORT_CAP      bolt the .cap EXPORT onto a capture arm: after the gate ledger is
 ''                      complete, capBuf leaves the board as marked lines inside the ordinary
 ''                      transcript -- [[CAP-BEGIN]], [[CAP-H]] header, 2_390 [[CAP-D]] lines of
@@ -1428,6 +1466,173 @@
 #endif
 #endif
 
+' *** THE READ-ORDER ARM (-D OS_READ_ORDER) TAKES ITS OWN READS AND NOTHING ELSE. *** It reads
+' fixed sectors in a fixed order at the default clock, writes nothing, runs no on-board analysis
+' and ends before go()'s ordinary flow. Every symbol below names work that flow does, or a place
+' it puts the window, or a clock or speed it runs at; given with this arm, each would be accepted
+' and discarded in silence, and the capture would still be called by the arm's name.
+#ifdef OS_READ_ORDER
+#ifndef NEIGHBOUR_56
+#error "OS_READ_ORDER needs -D NEIGHBOUR_56: its captures are taken in the neighbour layout, which needs no harness wire."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "OS_READ_ORDER and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED and takes no capture."
+#endif
+#ifdef G9_COUNTER
+#error "OS_READ_ORDER and G9_COUNTER are mutually exclusive: the G9 arm opens no card and takes no capture."
+#endif
+#ifdef CERT_EXPORT
+#error "OS_READ_ORDER and CERT_EXPORT are mutually exclusive: the certification limb opens no card and exports a buffer it generated itself."
+#endif
+#ifdef OBS_WIT_CAL
+#error "OS_READ_ORDER and OBS_WIT_CAL are mutually exclusive: the witness calibration opens no card and takes no capture."
+#endif
+#ifdef WRONG_BASE
+#error "OS_READ_ORDER and WRONG_BASE are mutually exclusive: the arm does not render G4's verdict, so the wrong base would be taken and never judged."
+#endif
+#ifdef WRITE_CAPTURE
+#error "OS_READ_ORDER and WRITE_CAPTURE are mutually exclusive: the arm captures reads and writes nothing."
+#endif
+#ifdef PATTERN_LBA
+#error "OS_READ_ORDER and PATTERN_LBA are mutually exclusive: the arm writes nothing, so the pattern would never be written."
+#endif
+#ifdef PATTERN_AA
+#error "OS_READ_ORDER and PATTERN_AA are mutually exclusive: the arm writes nothing, so the pattern would never be written."
+#endif
+#ifdef PATTERN_STUDY
+#error "OS_READ_ORDER and PATTERN_STUDY are mutually exclusive: the study writes a pattern, enters High-Speed and names its own sector."
+#endif
+#ifdef PROBE_STAMPED
+#error "OS_READ_ORDER and PROBE_STAMPED are mutually exclusive: each names the sectors the captured read uses, and the arm reads its own."
+#endif
+#ifdef PROBE_MBR
+#error "OS_READ_ORDER and PROBE_MBR are mutually exclusive: each names the sectors the captured read uses, and the arm reads its own."
+#endif
+#ifdef PROBE_VBR
+#error "OS_READ_ORDER and PROBE_VBR are mutually exclusive: each names the sectors the captured read uses, and the arm reads its own."
+#endif
+#ifdef ARM_AT_BURST
+#error "OS_READ_ORDER and ARM_AT_BURST are mutually exclusive: both place the window; the arm's window opens on the captured read's own CS fall."
+#endif
+#ifdef ARM_AT_BUSY_RELEASE
+#error "OS_READ_ORDER and ARM_AT_BUSY_RELEASE are mutually exclusive: both place the window, and a read issues no programming busy to open it on."
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+#error "OS_READ_ORDER and ARM_AT_INIT_CLOCKS are mutually exclusive: that arm captures initCardOnly() and returns before any sector is read."
+#endif
+#ifdef ARM_CS2
+#error "OS_READ_ORDER and ARM_CS2 are mutually exclusive: the arm triggers immediately before the captured read, so the first CS fall after the trigger is the one it wants."
+#endif
+#ifdef ARM_CS3
+#error "OS_READ_ORDER and ARM_CS3 are mutually exclusive: the arm triggers immediately before the captured read, so the first CS fall after the trigger is the one it wants."
+#endif
+#ifdef CAP_AFTER_REJECT
+#error "OS_READ_ORDER and CAP_AFTER_REJECT are mutually exclusive: that knob belongs to PATTERN_STUDY, which writes."
+#endif
+#ifdef CAP_AFTER_SWITCHBACK
+#error "OS_READ_ORDER and CAP_AFTER_SWITCHBACK are mutually exclusive: that arm switches the card to High-Speed and back before its read."
+#endif
+#ifdef SB_SKIP_SWITCH
+#error "OS_READ_ORDER and SB_SKIP_SWITCH are mutually exclusive: that knob belongs to CAP_AFTER_SWITCHBACK."
+#endif
+#ifdef CAP_TXPAD_REQUESTED
+#error "OS_READ_ORDER and CAP_TXPAD_<n> are mutually exclusive: that knob sets the pad of a captured write, and the arm writes nothing."
+#endif
+#ifdef HS_ENTRY_REQUESTED
+#error "OS_READ_ORDER and HS_ENTRY_* are mutually exclusive: the arm runs at the default speed and never calls attemptHighSpeed()."
+#endif
+#ifdef HS_CAPTURE_REQUESTED
+#error "OS_READ_ORDER and HS_CAPTURE_* are mutually exclusive: the arm runs at the default speed and never calls attemptHighSpeed()."
+#endif
+#ifdef FSPI_HS
+#error "OS_READ_ORDER and FSPI_HS are mutually exclusive: the arm runs at the speed the card comes up at."
+#endif
+#ifdef FSPI_12M5
+#error "OS_READ_ORDER and FSPI_12M5 are mutually exclusive: the arm runs at the speed the card comes up at."
+#endif
+#ifdef FSPI_6M25
+#error "OS_READ_ORDER and FSPI_6M25 are mutually exclusive: the arm runs at the speed the card comes up at."
+#endif
+#ifdef FSPI_400K
+#error "OS_READ_ORDER and FSPI_400K are mutually exclusive: the arm runs at the speed the card comes up at."
+#endif
+#ifdef NO_WARMUP
+#error "OS_READ_ORDER and NO_WARMUP are mutually exclusive: the arm makes no warm-up read, and its reads before the captured one are the order's own."
+#endif
+#ifdef DUMP_EVENTS
+#error "OS_READ_ORDER and DUMP_EVENTS are mutually exclusive: the arm runs no on-board analysis, so there is no event stream to print."
+#endif
+' The arm's refusal of a test clock follows the clock chain in the CON block below.
+' The arm exports its captures, which is the only way it delivers one, so it carries the export
+' path without -D EXPORT_CAP: the EXPORT_ARM derivation below names it, and osCapture() calls
+' the export itself. -D EXPORT_CAP is therefore neither needed nor part of arm=.
+#else
+' The failing index's symbols belong to this arm. Without it they would be accepted and ignored.
+#ifdef OS_FAIL_NONE
+#error "OS_FAIL_NONE needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_0
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_1
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_2
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_3
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_4
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_5
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_6
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_7
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_8
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_TENS_9
+#error "OS_FAIL_TENS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_0
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_1
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_2
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_3
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_4
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_5
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_6
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_7
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_8
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#ifdef OS_FAIL_UNITS_9
+#error "OS_FAIL_UNITS_<d> needs -D OS_READ_ORDER: without it the symbol would be silently discarded."
+#endif
+#endif
+
 ' *** THE EXCLUSION MATRIX CARRIES NO GUARD FOR AN ARM THAT DOES NOT EXIST. *** A guard whose
 ' arm does not exist CANNOT FIRE, and one left standing reads as a live constraint on a
 ' build nobody can ask for -- which is worse than no guard, because a bench operator then
@@ -1553,6 +1758,11 @@
 #ifdef CERT_EXPORT
 #define EXPORT_ARM
 #endif
+' The read-order arm exports its own captures, from its own limb of go(), and so carries the whole
+' emitter without -D EXPORT_CAP.
+#ifdef OS_READ_ORDER
+#define EXPORT_ARM
+#endif
 
 ' COUNTER_ARM: the arms that bring up a smart-pin edge counter, and therefore the arms that
 ' need startCounter(). It is derived rather than typed at the use site because G9 and the
@@ -1656,6 +1866,29 @@ CON ' ---- Clock arms: the two axes of the scaling test ----
      _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
+#endif
+#ifdef OS_READ_ORDER
+#ifdef SD_TEST_CLK_200
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_200 is refused."
+#endif
+#ifdef SD_TEST_CLK_201
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_201 is refused."
+#endif
+#ifdef SD_TEST_CLK_250
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_250 is refused."
+#endif
+#ifdef SD_TEST_CLK_251
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_251 is refused."
+#endif
+#ifdef SD_TEST_CLK_300
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_300 is refused."
+#endif
+#ifdef SD_TEST_CLK_301
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_301 is refused."
+#endif
+#ifdef SD_TEST_CLK_340
+#error "OS_READ_ORDER runs at 320 MHz only: SD_TEST_CLK_340 is refused."
+#endif
 #endif
     DEBUG_BAUD  = 2_000_000
 
@@ -2140,14 +2373,19 @@ CON ' ---- Streamer capture configuration ----
 ' after WAITXFI -- so clearing its bit removes the interrupt and costs no output.
 '
 ' *** -D DEBUG_COGS_MAIN NARROWS IT TO COG 0. *** This vehicle runs three cogs at once -- the
-' main cog emitting the export, the driver's worker cog (deliberately left alive, because
-' sd.stop() kills the debug channel), and the capture cog while a capture is in
-' flight. Only the main cog ever emits. Without the flag every cog but the capture cog keeps
-' its bit, so the worker's interrupt is the one variable DEBUG_COGS_MAIN changes. *** The
-' comparison is only meaningful against runs of the SAME binary otherwise, so change nothing
-' else in the same comparison.
+' main cog emitting the export, the driver's worker cog (left running by every arm except the
+' read-order arm, which stops it and starts it again before each capture), and the capture cog
+' while a capture is in flight. Only the main cog ever emits. Without the flag every cog but
+' the capture cog keeps its bit, so the worker's interrupt is the one variable DEBUG_COGS_MAIN
+' changes. *** The comparison is only meaningful against runs of the SAME binary otherwise, so
+' change nothing else in the same comparison.
+' *** THE READ-ORDER ARM TAKES THE COG-0-ONLY MASK WITHOUT THE FLAG. *** It stops the worker and
+' starts a new one before each capture, so cog 0 alone must hold a debug bit; the arm selects the
+' mask itself and the flag is neither needed nor part of arm=.
 #ifdef DEBUG_COGS_MAIN
     DEBUG_COGS     = %0000_0001                 ' cog 0 only -- the only cog that emits
+#elseifdef OS_READ_ORDER
+    DEBUG_COGS     = %0000_0001                 ' cog 0 only -- the worker is stopped and restarted
 #else
     DEBUG_COGS     = %1111_1111 & !(1 << CAPTURE_COG)   ' every cog but the capture cog
 #endif
@@ -2602,6 +2840,178 @@ CON ' ---- The probe transaction ----
     SELFTEST_CS_RISES   = 0
     SELFTEST_MOSI_RISES = 110
 
+#ifdef OS_READ_ORDER
+CON ' ---- The read-order arm: its reads and the failing index the build names ----
+
+    OS_MAX_READS    = 48                        ' the last read of the order
+    OS_GOOD_INDEX   = 2                         ' the first capture's read: the partition's boot sector, a read the order makes early
+    OS_BPB_RESERVED = $0E                       ' the boot sector's reserved-sector word,
+    OS_BPB_NUM_FATS = $10                       '   FAT-count byte
+    OS_BPB_FAT_SIZE = $24                       '   and FAT-size long
+
+    ' The quiet period between arming the capture and the guard CMD13, in sysclks: 1 ms, which is
+    ' twice the quiet period the bus-transaction audit's recorder waits at the same point (that
+    ' object's REC_QUIET_CLKS, MON_CLKFREQ / 2_000, twice over), at this vehicle's clock, which is
+    ' the monitor's own. Nothing is on the bus during it, as in the audit's pass.
+    OS_QUIET_CLKS   = _CLKFREQ / 1_000
+
+    ' *** THE FAILING INDEX ARRIVES AS TWO DIGITS, BECAUSE A -D SYMBOL CARRIES NO VALUE. ***
+    ' -D OS_FAIL_TENS_<d> and -D OS_FAIL_UNITS_<d> name the digits, and -D OS_FAIL_NONE says there
+    ' is no failing index. A digit with no symbol stops the build, and so does a digit with more
+    ' than one, as does a failing index outside 1 to 48 or the good read's own index 2: a second
+    ' capture of read 2 would repeat the first, and a build that names it would be asking for a
+    ' capture the run cannot tell from its first.
+#ifdef OS_FAIL_TENS_0
+    OS_TENS = 0
+#define OS_TENS_CHOSEN
+#endif
+#ifdef OS_FAIL_TENS_1
+#ifdef OS_TENS_CHOSEN
+#error "Only one OS_FAIL_TENS_<digit> symbol may be defined"
+#endif
+    OS_TENS = 1
+#define OS_TENS_CHOSEN
+#endif
+#ifdef OS_FAIL_TENS_2
+#ifdef OS_TENS_CHOSEN
+#error "Only one OS_FAIL_TENS_<digit> symbol may be defined"
+#endif
+    OS_TENS = 2
+#define OS_TENS_CHOSEN
+#endif
+#ifdef OS_FAIL_TENS_3
+#ifdef OS_TENS_CHOSEN
+#error "Only one OS_FAIL_TENS_<digit> symbol may be defined"
+#endif
+    OS_TENS = 3
+#define OS_TENS_CHOSEN
+#endif
+#ifdef OS_FAIL_TENS_4
+#ifdef OS_TENS_CHOSEN
+#error "Only one OS_FAIL_TENS_<digit> symbol may be defined"
+#endif
+    OS_TENS = 4
+#define OS_TENS_CHOSEN
+#endif
+#ifdef OS_FAIL_TENS_5
+#error "OS_FAIL_TENS_5 is not a tens digit the arm accepts: the order has 48 reads, so use OS_FAIL_TENS_0 to OS_FAIL_TENS_4"
+#endif
+#ifdef OS_FAIL_TENS_6
+#error "OS_FAIL_TENS_6 is not a tens digit the arm accepts: the order has 48 reads, so use OS_FAIL_TENS_0 to OS_FAIL_TENS_4"
+#endif
+#ifdef OS_FAIL_TENS_7
+#error "OS_FAIL_TENS_7 is not a tens digit the arm accepts: the order has 48 reads, so use OS_FAIL_TENS_0 to OS_FAIL_TENS_4"
+#endif
+#ifdef OS_FAIL_TENS_8
+#error "OS_FAIL_TENS_8 is not a tens digit the arm accepts: the order has 48 reads, so use OS_FAIL_TENS_0 to OS_FAIL_TENS_4"
+#endif
+#ifdef OS_FAIL_TENS_9
+#error "OS_FAIL_TENS_9 is not a tens digit the arm accepts: the order has 48 reads, so use OS_FAIL_TENS_0 to OS_FAIL_TENS_4"
+#endif
+#ifdef OS_FAIL_UNITS_0
+    OS_UNITS = 0
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_1
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 1
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_2
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 2
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_3
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 3
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_4
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 4
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_5
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 5
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_6
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 6
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_7
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 7
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_8
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 8
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_UNITS_9
+#ifdef OS_UNITS_CHOSEN
+#error "Only one OS_FAIL_UNITS_<digit> symbol may be defined"
+#endif
+    OS_UNITS = 9
+#define OS_UNITS_CHOSEN
+#endif
+#ifdef OS_FAIL_NONE
+#ifdef OS_TENS_CHOSEN
+#error "OS_FAIL_NONE and OS_FAIL_TENS_<digit> are mutually exclusive: the build either names a failing index or says it has none"
+#endif
+#ifdef OS_UNITS_CHOSEN
+#error "OS_FAIL_NONE and OS_FAIL_UNITS_<digit> are mutually exclusive: the build either names a failing index or says it has none"
+#endif
+#else
+#ifndef OS_TENS_CHOSEN
+#ifndef OS_UNITS_CHOSEN
+#error "OS_READ_ORDER needs the failing index: give -D OS_FAIL_TENS_<digit> and -D OS_FAIL_UNITS_<digit>, or -D OS_FAIL_NONE when there is none"
+#endif
+#endif
+#ifndef OS_TENS_CHOSEN
+#error "OS_FAIL_UNITS_<digit> needs its OS_FAIL_TENS_<digit>: a one-digit index takes OS_FAIL_TENS_0"
+#endif
+#ifndef OS_UNITS_CHOSEN
+#error "OS_FAIL_TENS_<digit> needs its OS_FAIL_UNITS_<digit>"
+#endif
+#ifdef OS_FAIL_TENS_0
+#ifdef OS_FAIL_UNITS_0
+#error "The failing index 00 is not a read: the order is read 1 to 48"
+#endif
+#ifdef OS_FAIL_UNITS_2
+#error "The failing index 2 is the good read's own capture: a second capture of read 2 would repeat the first. Take OS_FAIL_NONE when read 2 is the failing read"
+#endif
+#endif
+#ifdef OS_FAIL_TENS_4
+#ifdef OS_FAIL_UNITS_9
+#error "The failing index 49 is past the order's last read, 48"
+#endif
+#endif
+    OS_FAIL_INDEX = OS_TENS * 10 + OS_UNITS
+#endif
+
+#endif
+
 CON ' ---- The gate ledger: a gate that never RAN must not read as one that PASSED ----
 
     ' *** THE LEDGER EXISTS BECAUSE SILENCE IS NOT A VERDICT. ***
@@ -2937,6 +3347,26 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' which replaces it with the volume boot sector's LBA once the card is up.
     probeLba    LONG    PROBE_SECTOR
 
+#ifdef OS_READ_ORDER
+    ' The read-order arm's state for the capture being taken. osK is the read the capture holds and
+    ' is the k= the export's header carries. The geometry is what reads 1 and 2 give: P the
+    ' partition's first sector, res its reserved sectors, D its first data sector. Each read's
+    ' sector, status and call time are stored while the reads run and printed once the window has
+    ' closed, so no print falls between two reads.
+    osK         LONG    0
+    ' osFirstFail is the first read from 1 to osK that returned an error, 0 when none did; the
+    ' header carries it as first_fail=, and the captured read's own status as kstatus=.
+    osFirstFail LONG    0
+    osP         LONG    0
+    osRes       LONG    0
+    osD         LONG    0
+    osHaveP     LONG    FALSE
+    osHaveRes   LONG    FALSE
+    osSec       LONG    0[OS_MAX_READS + 1]
+    osStat      LONG    0[OS_MAX_READS + 1]
+    osUs        LONG    0[OS_MAX_READS + 1]
+#endif
+
 #ifdef EXPORT_ARM
     ' *** ONE LINE BUFFER, ASSEMBLED IN HUB, EMITTED THROUGH ONE debug() CALL. ***
     ' The P2 caps DEBUG format-string data at 16 KB PROGRAM-WIDE and a breach mutes the board
@@ -3136,6 +3566,18 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' PASSIVE per-capture check -- seamCensus()
     ' reports, per channel, whether it transitioned at all inside the window -- which is
     ' derived from the already-captured event stream and drives nothing.
+
+#ifdef OS_READ_ORDER
+    ' *** PROTECTED ARM -- DO NOT STRIP. ***
+    ' Two captures, one read each, of the audit's order of reads, each after a fresh init. Each
+    ' capture begins on its own stop() and initCardOnly(), so this limb opens and closes the card
+    ' itself and returns ahead of the ordinary flow below: no warm-up read, no pattern write, no
+    ' census and no decode, and its self-tests above have already run.
+    osRun()
+    reportGateSummary()
+    finish()
+    return
+#endif
 
 #ifdef ARM_AT_INIT_CLOCKS
     ' *** PROTECTED ARM -- DO NOT STRIP. ***
@@ -3457,14 +3899,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' verdict cannot be stamped before it is decided. G4 in particular is recorded a few lines
     ' above this one. Emitting first would ship a header whose gate fields all read UNSET.
     '
-    ' *** THE DRIVER IS LEFT RUNNING. sd.stop() KILLS THE DEBUG CHANNEL. ***
-    ' Output dies MID-WORD inside the very next debug() after sd.stop(), with zero payload
-    ' lines and no [finish] markers; the transcript is not merely lost, because the board
-    ' stops within about a second where a working arm runs ~11 s and the export alone needs
-    ' ~4.8 s. stop() does COGSTOP then LOCKRET, and a -d build enables the debug interrupt in
-    ' every cog in DEBUG_COGS -- all eight by default -- so stopping a cog mid-DEBUG is a
-    ' candidate mechanism. CANDIDATE, NOT ESTABLISHED -- the driver is not stopped before the
-    ' export either way.
+    ' *** THIS ARM LEAVES THE DRIVER RUNNING WHILE IT EXPORTS. ***
+    ' stop() does COGSTOP then LOCKRET, and a -d build enables the debug interrupt in every
+    ' cog in DEBUG_COGS -- all eight by default -- so a cog stopped in the middle of its own
+    ' DEBUG is a mechanism to keep in mind. This arm does not stop the driver before the
+    ' export; the read-order arm does stop it, before each of its captures, with cog 0 alone
+    ' holding a debug bit.
     '
     ' *** A STALL PARTWAY THROUGH AN EXPORT IS ABOUT HOW MUCH WAS PRINTED BEFORE IT, NOT THE
     ' *** EXPORT. *** An export moves at ~2 ms per line whatever else is running, so a second
@@ -3529,6 +3969,8 @@ PRI declareBuild()
     debug("  window = ", udec_(capSamples()), " sysclks (", udec_(capSamples() / (CLKFREQ / 1_000_000)), " us)")
 #ifdef PROBE_VBR
     debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = the volume boot sector (found after init)")
+#elseifdef OS_READ_ORDER
+    debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   sector = per read: each capture's is read k's, in its header's sector=")
 #else
     debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = ", uhex_long_(PROBE_SECTOR))
 #endif
@@ -6677,6 +7119,202 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
 
 
 ' -------------------------------------------------------------------------------------------
+' The read-order arm
+' -------------------------------------------------------------------------------------------
+
+#ifdef OS_READ_ORDER
+PRI osRun()
+'' Two captures of one read each, taken from the audit's order of reads: the read OS_GOOD_INDEX,
+'' then the read the build names as the failing index. With -D OS_FAIL_NONE only the first is
+'' taken, and one line says the second is not run.
+''
+'' The content view the other arms fill in (the non-zero byte and bit-transition counts the
+'' header's fixture fields carry) is not measured here, so both read -1, "not known".
+
+    secNonZero := -1
+    secTrans := -1
+    ifnot osCapture(OS_GOOD_INDEX)
+        return
+#ifdef OS_FAIL_NONE
+    debug(zstr_(@pzOs1))
+#else
+    osCapture(OS_FAIL_INDEX)
+#endif
+
+
+PRI osCapture(readK) : ok | idx, sec, status, capOk, spiHz, hp, clkUs
+'' One capture of read readK, opened the way the bus-transaction audit's read-order pass A2 opens.
+'' Both buffers are filled first. The driver is then stopped and started again, so the
+'' card is freshly initialised, and the capture is armed (the monitor waits a fixed 2 ms after
+'' starting its cog, inside armCapture()). Nothing is on the bus for OS_QUIET_CLKS after that, as in
+'' the audit's pass, and the same throwaway sd.testCMD13() is sent. Reads 1 to readK follow in the
+'' order sector 0, P, 0, P, P+res, P, P+res, D, P+res+1 onward. Between init and read 1 there is
+'' the arm, the quiet wait and that CMD13 and nothing else; between two reads there is only the
+'' store of the finished read's sector, status and call time and, for a read before readK that
+'' succeeded, its parse for the geometry (the audit's pass also refills its read buffer before each
+'' read, which this arm does not). Only triggerCapture() sits between read readK-1 and read
+'' readK, and nothing is printed from the arm to the end of the reads. The sector, status and call
+'' time of each read are printed once the window has closed. The capture holds read readK.
+''
+'' The capture cog polls its trigger without a limit, so the time from arming to the trigger,
+'' which here is the quiet wait, the CMD13 and up to 47 reads, has no timeout to meet.
+''
+'' A capture that cannot be taken (the init failed, the geometry the order needs was not read, the
+'' capture cog was refused, or nothing landed in the buffer) is reported on the lines it prints
+'' and returns TRUE, so the run goes on to the next capture. Only a breached guard returns FALSE:
+'' the streamer wrote past its buffer, and every later result is suspect.
+''
+'' @param readK - the read to capture, 1 to OS_MAX_READS
+'' @returns ok - FALSE when the run should stop
+'' @local idx - the read being made
+'' @local sec - its sector, or negative when the order cannot name it yet
+'' @local status - readSectorRaw()'s status
+'' @local capOk - TRUE when the capture cog reported completion in time
+'' @local spiHz - the negotiated SPI frequency
+'' @local hp - the half-period it implies
+'' @local clkUs - sysclks per microsecond
+
+    ok := TRUE
+    osK := readK
+    osFirstFail := 0
+    clkUs := CLKFREQ / 1_000_000
+    cardOpened := FALSE
+    osHaveP := FALSE
+    osHaveRes := FALSE
+    longfill(@osSec, 0, 3 * (OS_MAX_READS + 1))
+    bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
+    bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
+    capDepthShort := FALSE
+    sd.stop()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("  [os] k=", udec_(readK), " NOT RUN: initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.error()))
+        return
+    cardOpened := TRUE
+    mark(MK_CARD_UP)
+    spiHz := sd.getSPIFrequency()
+    if spiHz > 0
+        hp := (CLKFREQ + spiHz) / (spiHz * 2)
+    else
+        hp := 0
+
+    if not armCapture(capSamples())
+        debug("  [os] k=", udec_(readK), " NOT RUN: the capture cog was refused")
+        return
+    ' The audit's pass lets its recorder run through two of its quiet periods with nothing on the bus
+    ' and then sends one CMD13, so that its first read follows a status transaction as the capture
+    ' vehicles' reads do. This is that sequence reproduced so the reads that follow meet the card
+    ' in the same state; it is not a delay added to cure a timing fault.
+    waitct(getct() + OS_QUIET_CLKS)
+    sd.testCMD13()
+
+    repeat idx from 1 to readK
+        sec := osSectorOf(idx)
+        if sec < 0
+            ' The capture cog is armed and would wait for its trigger for ever: stop it, then say so.
+            waitCapture(1)
+            osReport(idx - 1)
+            debug("  [os] k=", udec_(readK), " NOT RUN: read ", udec_(idx), "'s sector needs the partition and boot sector fields, which reads 1 and 2 did not give")
+            return
+        if idx == readK
+            triggerCapture()
+        rdT0 := GETCT()
+        status := sd.readSectorRaw(sec, @secBuf)
+        rdT1 := GETCT()
+        osSec[idx] := sec
+        osStat[idx] := status
+        osUs[idx] := (rdT1 - rdT0) / clkUs
+        if status <> sd.SUCCESS and osFirstFail == 0
+            osFirstFail := idx
+        if idx < readK and status == sd.SUCCESS
+            osParse(idx)
+    probeLba := osSec[readK]
+
+    capOk := waitCapture(CAP_WAIT_MS)
+    mark(MK_CAP_DONE)
+    if not capOk
+        reportStageStall()
+    osReport(readK)
+    if osStat[readK] < 0
+        debug("  [os] k=", udec_(readK), " the captured read returned ", sdec_(osStat[readK]), "  ERROR()=", sdec_(sd.error()), " -- the capture is still exported")
+
+    ifnot guardIntact()
+        debug(zstr_(@pz007))
+        ok := FALSE
+        return
+    debug(zstr_(@pzcGuard1), " (", udec_(GUARD_SIZE), " ", zstr_(@pzcGuard2))
+    reportWindowPlacement()
+    ifnot captureLanded()
+        debug(zstr_(@pz009))
+        return
+    if capCtl[CTL_EVENTS] < 2
+        debug(zstr_(@pzcEv1), " ", udec_(capCtl[CTL_EVENTS]), " ", zstr_(@pzcEv2))
+        debug(zstr_(@pzcEv3), " P", udec_(CAP_BASE), "..P", udec_(CAP_BASE + 7), " ", zstr_(@pzcEv4))
+        debug(zstr_(@pzcEv5), "=", udec_(capCtl[CTL_STAGE]), ".", zstr_(@pzcEv6))
+        return
+    reportReduction()
+    mark(MK_EXPORT_OPEN)
+    exportCapture(@capBuf, capSamples(), hp, spiHz)
+
+
+PRI osReport(last) | idx
+'' The stored reads 1 to last, one line each, after the window has closed.
+''
+'' @param last - the last read made
+'' @local idx - the read being reported
+
+    ' A FROM/TO loop with a first bound above its last runs backwards in Spin2, so a last of 0 is
+    ' guarded rather than left to run reads 1 and 0.
+    if last > 0
+        repeat idx from 1 to last
+            debug("  [os] read ", udec_(idx), " sector ", udec_(osSec[idx]), " status ", sdec_(osStat[idx]), " call ", udec_(osUs[idx]), " us")
+
+
+PRI osSectorOf(idx) : sec
+'' The sector of read idx: 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward. Negative while the
+'' partition start (read 1) or the boot sector's fields (read 2) it needs have not been read.
+''
+'' @param idx - the read, 1 to OS_MAX_READS
+'' @returns sec - its sector, or -1
+
+    sec := -1
+    case idx
+        1, 3:
+            sec := 0
+        2, 4, 6:
+            if osHaveP
+                sec := osP
+        5, 7:
+            if osHaveP and osHaveRes
+                sec := osP + osRes
+        8:
+            if osHaveP and osHaveRes
+                sec := osD
+        other:
+            if osHaveP and osHaveRes
+                sec := osP + osRes + 1 + idx - 9
+
+
+PRI osParse(idx)
+'' Read 1 is sector 0: its partition entry 1 gives P. Read 2 is that partition's boot sector: its
+'' reserved sectors, FAT count and FAT size give res and D = P + res + FATs x FAT size. A block
+'' without the boot signature, or with an empty field, is not taken.
+''
+'' @param idx - the read just made, into secBuf
+
+    if idx == 1
+        if WORD[@secBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE and LONG[@secBuf + sd.MBR_PART_LBA_OFFSET] <> 0
+            osP := LONG[@secBuf + sd.MBR_PART_LBA_OFFSET]
+            osHaveP := TRUE
+    elseif idx == 2 and osHaveP
+        if WORD[@secBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE and WORD[@secBuf + OS_BPB_RESERVED] <> 0 and BYTE[@secBuf][OS_BPB_NUM_FATS] <> 0 and LONG[@secBuf + OS_BPB_FAT_SIZE] <> 0
+            osRes := WORD[@secBuf + OS_BPB_RESERVED]
+            osD := osP + osRes + BYTE[@secBuf][OS_BPB_NUM_FATS] * LONG[@secBuf + OS_BPB_FAT_SIZE]
+            osHaveRes := TRUE
+#endif
+
+
+' -------------------------------------------------------------------------------------------
 ' Certification arms
 '
 ' No 16-pin routing certification is provided; the header says why (a 16-pin capture hangs
@@ -7568,6 +8206,21 @@ PRI gateInit()
     gateResult[GATE_G10] := G_NA
     gateResult[GATE_G11] := G_NA
     gateResult[GATE_G12] := G_NA
+#elseifdef OS_READ_ORDER
+    ' *** THE READ-ORDER ARM TAKES ITS CAPTURES AND DECIDES NO GATE ON BOARD. *** G1 counts SCK
+    ' rises across a whole read, G5 round-trips the decoded command frame and G6 walks the chunk
+    ' boundaries, and each needs the census and the decode, which this arm does not run: the host
+    ' decodes the export, and its integrity, guard and decode checks are the verdicts. The gates are
+    ' refusals with a reason, as on the init-clock arm, and not omissions. G2 and G9 are N/A as on
+    ' every capture arm, G10 to G12 as on every neighbour arm.
+    gateResult[GATE_G1] := G_NA
+    gateResult[GATE_G2] := G_NA
+    gateResult[GATE_G5] := G_NA
+    gateResult[GATE_G6] := G_NA
+    gateResult[GATE_G9] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #else
     ' The capture arm. G2's only verdict form is the no-card continuity build; G9 needs its
     ' own build because its observer pin sits inside the capture window.
@@ -8152,6 +8805,20 @@ PRI exportHeader(nBytes, halfPeriod, spiHz) | chIdx, pTok, joined
     capPutStr(@capHdr)
     capField(@kvCapver, CAP_GRAMMAR_VER)
     capField(@kvCapseq, capSeqNo)
+#ifdef OS_READ_ORDER
+    ' Which read of the order this capture holds. The read order's two captures are told apart
+    ' by it, so it is a header field and not an inference from the sector or the arm.
+    capField(@kvOsK, osK)
+    ' What the captured read returned, and which read of 1..k was the first to return an error
+    ' ("none" when none did): a capture of a read that succeeded is not a capture of a failure.
+    capFieldSigned(@kvOsKStatus, osStat[osK])
+    capPutStr(@kvOsFirstFail)
+    if osFirstFail > 0
+        capPutDec(osFirstFail)
+    else
+        capPutStr(@tkOsNone)
+    capPutChar(" ")
+#endif
     ' *** THE MAP IS STATED, NEVER IMPLIED BY A BUILD SYMBOL. *** A capture whose channel
     ' assignment has to be inferred from the arm that took it is a capture whose meaning lives
     ' outside the file. Bit k of a sample is pin base+k -- the streamer fixes that origin and
@@ -8319,6 +8986,19 @@ PRI exportArmTokens()
 #endif
 #ifdef NEIGHBOUR_56
     capArmToken(@bsymNeighbour56)
+#endif
+#ifdef OS_READ_ORDER
+    ' The failing index is named by its own symbols, so the header says which index the build
+    ' was asked for as well as which read the capture holds (k=).
+    capArmToken(@bsymOsReadOrder)
+#ifdef OS_FAIL_NONE
+    capArmToken(@bsymOsFailNone)
+#else
+    capArmToken(@bsymOsFailTens)
+    capPutDec(OS_TENS)
+    capArmToken(@bsymOsFailUnits)
+    capPutDec(OS_UNITS)
+#endif
 #endif
 #ifdef WRONG_BASE
     capArmToken(@bsymWrongBase)
@@ -9248,10 +9928,11 @@ PRI finish()
         sd.unmount()
         debug(zstr_(@pz174))
 #endif
-    ' *** THE DRIVER IS LEFT RUNNING. sd.stop() KILLS THE DEBUG CHANNEL IN THIS PROGRAM. ***
-    ' Output has been seen to die mid-word inside the next debug() after sd.stop(), with no
-    ' [finish] markers and no END_SESSION. The cause is not established. The next download resets
-    ' the P2, which stops the worker and returns its lock.
+    ' *** THIS ARM LEAVES THE DRIVER RUNNING. ***
+    ' The worker is left alive: the next download
+    ' resets the P2, which stops it and returns its lock. The read-order arm stops the driver
+    ' before each of its captures and starts it again, with cog 0 alone printing; the driver of
+    ' its last capture is left running here like any other arm's.
     debug(zstr_(@pz175))
     waitms(200)
     debug(zstr_(@pz176))
@@ -9523,6 +10204,12 @@ DAT ' ---- report strings ----
     ' differently from another one.
     kvCapver    BYTE    "capver=", 0
     kvCapseq    BYTE    "capseq=", 0
+#ifdef OS_READ_ORDER
+    kvOsK       BYTE    "k=", 0
+    kvOsKStatus BYTE    "kstatus=", 0
+    kvOsFirstFail BYTE  "first_fail=", 0
+    tkOsNone    BYTE    "none", 0
+#endif
     kvChanmap   BYTE    "chanmap=", 0
     tkMiso      BYTE    "MISO", 0
     tkMosi      BYTE    "MOSI", 0
@@ -9619,6 +10306,12 @@ DAT ' ---- report strings ----
     bsymExportCap    BYTE    "EXPORT_CAP", 0
     bsymWrongBase    BYTE    "WRONG_BASE", 0
     bsymNeighbour56  BYTE    "NEIGHBOUR_56", 0
+#ifdef OS_READ_ORDER
+    bsymOsReadOrder  BYTE    "OS_READ_ORDER", 0
+    bsymOsFailNone   BYTE    "OS_FAIL_NONE", 0
+    bsymOsFailTens   BYTE    "OS_FAIL_TENS_", 0
+    bsymOsFailUnits  BYTE    "OS_FAIL_UNITS_", 0
+#endif
     bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
@@ -9942,6 +10635,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz174    BYTE    "  [finish] unmount returned", 0
     pz175    BYTE    "  [finish] pre-waitms", 0
     pz176    BYTE    "  [finish] post-waitms -- emitting marker", 0
+#ifdef OS_READ_ORDER
+    pzOs1    BYTE    "  [os] failing-read capture NOT RUN: the build says OS_FAIL_NONE, so it names no failing index", 0
+#endif
     pzWg1    BYTE    "  WRITE GATE CLOSED: the card's CID could not be read, status", 0
     pzWg2    BYTE    "  WRITE GATE CLOSED: this card must never be written; nothing was written", 0
     cidBuf   BYTE    0[cards.CID_BYTES]                         ' the card's CID, read raw before anything is written

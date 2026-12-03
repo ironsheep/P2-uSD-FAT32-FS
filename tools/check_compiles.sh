@@ -56,6 +56,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fp" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hooks" \
          "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hs" \
+         "$ROOT/diagnostic-tests/SD_bus_capture.spin2#osnone" \
+         "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os01" \
+         "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os04" \
+         "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os48" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34zero" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
@@ -75,6 +79,12 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE, which also needs the formatter's bench symbols and
     # takes the same sample serial number as "#bench". "#hooks" and "#hs" are its two older arms,
     # AUDIT_HOOKS and AUDIT_HS (AUDIT_EXTRA_PATHS adds no capture, so it has no entry).
+    # "#osnone", "#os01", "#os04" and "#os48" are the one-shot capture vehicle's read-order arm
+    # (diagnostic-tests/SD_bus_capture.spin2, -D OS_READ_ORDER): the build with no failing index
+    # (OS_FAIL_NONE), one at the order's first read (01), one with a one-digit index named by two digit
+    # symbols (04) and one at the order's last read (48). The plain entry builds the vehicle's default arm; the arm's refusals (a missing,
+    # doubled, out-of-range or excluded symbol) stop the build by #error and have no entry, because
+    # every entry here must compile.
     # "#w34zero", "#w34silent", "#w34silentb" and "#w34refused" are the crc validation suite's recording
     # build (src/regression-tests/SD_RT_crc_validation_tests.spin2, -D WIRE_34), one build for each of
     # its windows W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED, which no other target compiles;
@@ -124,6 +134,22 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#hs"}"
             DEFS="-D NEIGHBOUR_56 -D AUDIT_HS"
             SCRATCH_BIN="SD_bus_transaction_audit_hs" ;;
+        *"#osnone")
+            f="${f%"#osnone"}"
+            DEFS="-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_NONE"
+            SCRATCH_BIN="SD_bus_capture_osnone" ;;
+        *"#os01")
+            f="${f%"#os01"}"
+            DEFS="-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_0 -D OS_FAIL_UNITS_1"
+            SCRATCH_BIN="SD_bus_capture_os01" ;;
+        *"#os04")
+            f="${f%"#os04"}"
+            DEFS="-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_0 -D OS_FAIL_UNITS_4"
+            SCRATCH_BIN="SD_bus_capture_os04" ;;
+        *"#os48")
+            f="${f%"#os48"}"
+            DEFS="-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_4 -D OS_FAIL_UNITS_8"
+            SCRATCH_BIN="SD_bus_capture_os48" ;;
         *"#w34zero")
             f="${f%"#w34zero"}"
             DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_ZERO"

@@ -224,6 +224,9 @@ The fields divide by who can know them.
 **Stamped by the P2**, because nothing else can observe them: sysclk, capture base pin, channel map,
 sample count, SPI half-period and negotiated frequency, the arm's build symbols, probe sector, card
 PSN, fixture identity as read from the wire, driver version, and **every capture-gate verdict**.
+An arm may add its own outcome fields. The read-order arm (`-D OS_READ_ORDER`) adds three: `k=`, the
+read in the order the capture holds; `kstatus=`, the signed status that read returned; and
+`first_fail=`, the first read from 1 to k that returned an error, or `none`.
 
 **Stamped by the extractor**, because nothing on the P2 can know them: the source tree revision,
 whether that tree was clean, the capture-vehicle revision, the host timestamp, and the transcript
