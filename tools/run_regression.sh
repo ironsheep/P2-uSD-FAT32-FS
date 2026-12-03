@@ -48,8 +48,11 @@
 #                          no STACK_CHECK at all); the roster is the suites that honor it, and the
 #                          rest are listed. A test that reads the worker's queue block, which exists only
 #                          with STACK_CHECK, is opened and marked NOT RUN in its suite under this symbol
-#                          (async, session, multicog, cogcwd, timestamp); format and fsck, which run only
-#                          with --include-format, do not honor it yet.
+#                          (async, session, multicog, cogcwd, timestamp). Format, fsck, fsck_guards,
+#                          fsck_windows and identify (the first four run only with --include-format)
+#                          honor it with no test marked NOT RUN: they hand the observer no
+#                          worker-stack getter, so the worker's depth, its STACK WATERMARK line and
+#                          its end-mark overflow watch are absent; the helper-stack verdicts still print.
 #   --flags <set>          Builds SD_RT_smoke_tests (the flag-agnostic suite: what every build must do)
 #                          and the suites that test the set's own feature, with the -D flags of the set
 #                          and -D RT_FLAGS_FROM_BUILD, which makes a feature suite drop its own flag
