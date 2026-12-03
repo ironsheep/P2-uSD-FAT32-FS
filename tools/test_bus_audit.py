@@ -26,6 +26,13 @@ What is asserted:
     tolerance on card-wait spans and the per-instance JSON;
   * only VALID captures are analysed, and the rest are listed with the first failed check;
   * the report states its inputs and tolerances, never says fix, and its JSON parses;
+  * the card's bit grid (wire_analysis, section 11): an R1 on the grid at NCR 1 and 8 and late at 9
+    and 20, a CMD12 reply $C1 $7F read as a $05 two bits in, the $3F rise told from an R1, a read
+    block 1 and 3 bits off ($D52A for $AA55) placed by its CRC-16 (blocks whose CRC ends in a 0 bit
+    pass one bit early too and are one alignment; a CMD18 of 3 blocks of each kind), a $FE token
+    off the grid, error tokens, the CMD13 R2 on the card's grid, and a write's data response
+    ($05 two bits in, a $0B read as $85, and the $03 the driver reads), each built from a bit
+    string and one from a waveform;
   * the real crossing-141 write and init captures run end to end.
 
 Run:  python3 tools/test_bus_audit.py
@@ -216,6 +223,75 @@ def multi_write():
 
 def count_roles(sh, base):
     return sum(1 for r in sh.roles if ba.base_of(r) == base)
+
+
+# ---------------------------------------------------------------------------
+# Bit streams: what the card puts on MISO after a command frame, as a string of 0 and 1
+# ---------------------------------------------------------------------------
+def bs(*parts):
+    """A bit string from parts: an int is a byte (8 bits), a str is taken as bits as written."""
+    return "".join(format(p, "08b") if isinstance(p, int) else p for p in parts)
+
+
+def bit_bytes(bits):
+    """The bit string as the decoder's bytes (MISO lane), padded to whole bytes with 1s."""
+    bits += "1" * (-len(bits) % 8)
+    return [FakeByte(0xFF, int(bits[i:i + 8], 2)) for i in range(0, len(bits), 8)]
+
+
+def cmd_txn(cmd, arg, after, frame_miso=0xFF, pad_bytes=4):
+    """One envelope: a pre-select byte, the command frame (MISO `frame_miso` through it), then the
+    bit string `after` on MISO, then idle."""
+    out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, frame_miso) for m in command_frame(cmd, arg)]
+    return FakeTxn(out + bit_bytes(after + "1" * (8 * pad_bytes)))
+
+
+FRAME_END = 7                   # the envelope byte index of the first byte after the frame
+SECTOR = bytes([0xAA, 0x55]) + block(7)[:510]
+
+
+def sector_bits(data=SECTOR):
+    return bs(*data) + bs(*crc_bytes(data))
+
+
+def read_txn(after_r1, pad_bytes=4):
+    """A CMD17 envelope: R1 $00 at once, then `after_r1` (its ones, token and what follows) built
+    by the caller from sector_bits()."""
+    return cmd_txn(17, 4000, bs(0x00) + after_r1, pad_bytes=pad_bytes)
+
+
+def write_txn(resp_bits, data=SECTOR):
+    """A CMD24 envelope: R1 after one idle byte, the $FE token, the block and its CRC-16 on MOSI,
+    then `resp_bits` on MISO."""
+    out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(24, 2000)]
+    out += [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0x00), FakeByte(0xFF, 0xFF), FakeByte(0xFE, 0xFF)]
+    out += [FakeByte(d, 0xFF) for d in data] + [FakeByte(c, 0xFF) for c in crc_bytes(data)]
+    return FakeTxn(out + bit_bytes(resp_bits + "1" * 32))
+
+
+def synth_wire(cmd, miso_after, frame_miso=0xFF, clk=320):
+    """The same envelope as a real waveform, through the real decoder: a prime byte, the frame, then
+    `miso_after` (bytes) clocked as poll bytes."""
+    cfg = tre.small_cfg(hp=7, sysclk=clk * 1_000_000, byte_gap=300, cs_setup=200, cs_hold=60,
+                        pre_idle=300, layout=synth.LAYOUT_BASE56)
+    b = synth._Builder(cfg)
+    cs_fall = 100
+    b.wf.set(cs_fall, "CS", 0)
+    state = {"rise": cs_fall + cfg.cs_setup}
+
+    def run(name, mosi, miso):
+        b.clock_run(name, "smartpin", state["rise"], mosi, miso, gap=cfg.byte_gap)
+        state["rise"] = b.phases[-1]["last_rise"] + 2 * cfg.hp + cfg.byte_gap
+
+    run("prime", b"\xFF", b"\xFF")
+    run("frame", command_frame(cmd), bytes([frame_miso]) * 6)
+    run("poll", b"\xFF" * len(miso_after), bytes(miso_after))
+    cs_rise = b.phases[-1]["last_rise"] + cfg.cs_hold
+    b.wf.set(cs_rise, "CS", 1)
+    samples = b.wf.render(cs_rise + 200)
+    capture = cap_decode.Capture("wire", synth._header(cfg, "read", len(samples)), samples)
+    return ba.cap_from_result(cap_decode.decode(capture), ident="wire", cls="synthetic wire",
+                              clk=clk)
 
 
 # ---------------------------------------------------------------------------
@@ -823,6 +899,573 @@ def _run(tmp):
           "| EXPECTED |" in wtext and "Tier-1 checks EXPECTED" in wtext
           and "the init command-CRC probe" in wtext and "a data CRC-16 included, is a FAIL" in wtext)
 
+    # --- the card's bit grid: replies, tokens and data blocks -------------------------------------
+    def reply(txn):
+        return ba.wire_grid(txn)["replies"][0]
+
+    for ncr in (1, 8):
+        r = reply(cmd_txn(0, 0, "1" * (8 * ncr) + bs(0x01)))
+        check("an R1 $01 on the grid at NCR %d: byte %d, bit offset 0, on the grid, not late, "
+              "matching the driver's R1, no flag" % (ncr, FRAME_END + ncr),
+              r["kind"] == "r1" and r["byte_index"] == FRAME_END + ncr and r["bit_offset"] == 0
+              and r["ncr"] == ncr and r["on_grid"] and not r["late"] and r["r1"] == 0x01
+              and r["r1_matches_driver"] and r["flags"] == [], str(r))
+    r = reply(cmd_txn(0, 0, "1" * 72 + bs(0x01)))
+    check("an R1 at NCR 9 is late (the limit is 64 bits after the frame) and still on the grid",
+          r["ncr"] == 9 and r["late"] and r["on_grid"] and "late" in " ".join(r["flags"]), str(r))
+    # the bound is in bits: the start bit within 64 bits of the frame's last bit is not late
+    r = reply(cmd_txn(0, 0, "1" * 64 + bs(0x01)))
+    check("a start bit exactly 64 bits after the frame (NCR 8, on the grid) is not late",
+          r["bits_after_frame"] == 64 and not r["late"], str(r))
+    r = reply(cmd_txn(0, 0, "1" * 65 + bs(0x01)))
+    check("a start bit 65 bits after the frame is late though it sits in NCR byte 8: the bound is "
+          "bits, not the byte it lands in",
+          r["bits_after_frame"] == 65 and r["ncr"] == 8 and r["late"] and not r["on_grid"]
+          and any("late: the R1 starts 65 bit(s)" in fl for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(0, 0, "1" * 160 + bs(0x01)))
+    check("a late R1 at byte 20 after the frame: NCR 20, late, on the grid, byte %d" % (
+        FRAME_END + 20),
+          r["kind"] == "r1" and r["ncr"] == 20 and r["byte_index"] == FRAME_END + 20
+          and r["late"] and r["on_grid"] and r["bit_offset"] == 0
+          and any("160 bit(s) after the frame" in fl for fl in r["flags"]), str(r))
+
+    # $C1 $7F: the bits 11000001 01111111 are an R1 $05 then $FF, the $05 starting 2 bits into the
+    # first byte (an idle card's answer to a CMD12, seen 2 bits late by a driver that skips $C1)
+    txn = cmd_txn(12, 0, bs(0xC1, 0x7F, 0xFF))
+    r = reply(txn)
+    sh = ba.shape_envelope(txn)
+    check("$C1 $7F after a CMD12 reads as an R1 $05 then $FF, 2 bits late against the byte grid "
+          "(byte %d, bit offset 2, NCR 0); the CMD12 went to an idle card, so it is not marked "
+          "possibly data" % FRAME_END,
+          r["kind"] == "r1" and r["r1"] == 0x05 and r["next_byte"] == 0xFF
+          and r["byte_index"] == FRAME_END and r["bit_offset"] == 2 and r["ncr"] == 0
+          and not r["on_grid"] and "possibly_data" not in r
+          and any("2 bit(s) late against the byte grid" in fl for fl in r["flags"])
+          and not any("possibly data" in fl for fl in r["flags"]), str(r))
+    # a CMD12 is possibly data only when the capture shows the card streaming before it
+    out = [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0xFE), FakeByte(0xFF, 0x5A)]
+    out += [FakeByte(m, 0xFF) for m in command_frame(12)] + bit_bytes(bs(0x00) + "1" * 40)
+    rp = ba.wire_grid(FakeTxn(out))["replies"][0]
+    check("a CMD12 that follows data bits (0 bits in the 16 before its frame) is marked possibly "
+          "data, and one that follows only idle 1s is not",
+          rp["possibly_data"] and any("possibly data (0 bits in the 16 bits" in fl
+                                      for fl in rp["flags"])
+          and "possibly_data" not in reply(cmd_txn(12, 0, bs(0x00) + "1" * 40)), str(rp))
+    check("and the driver's byte grid took $7F as the R1, which the report flags; the role "
+          "analysis itself is unchanged ($C1 an NCR byte, $7F the R1)",
+          r["driver_r1"] == 0x7F and not r["r1_matches_driver"]
+          and any("off-grid" in fl for fl in r["flags"])
+          and any("$7F" in fl and "$05" in fl for fl in r["flags"])
+          and sh.frames[0]["r1"] == 0x7F and sh.roles[FRAME_END] == "ncr", str(r["flags"]))
+    # the same R1 at every offset 0..7: the offset is where the start bit sits
+    ok = True
+    for off in range(8):
+        got = reply(cmd_txn(12, 0, "1" * (off + 8) + bs(0x05) + "1" * 8))
+        ok = ok and got["bit_offset"] == off and got["r1"] == 0x05 and \
+            got["byte_index"] == FRAME_END + 1 and got["on_grid"] == (off == 0)
+    check("an R1 $05 starting at each of the 8 bit offsets reports that offset, in byte %d" % (
+        FRAME_END + 1), ok)
+
+    # the rise: the line is low as the frame ends, then goes high with no start bit
+    for low, byte in ((1, 0x7F), (2, 0x3F), (3, 0x1F)):
+        r = reply(cmd_txn(0, 0, bs(byte) + "1" * 40, frame_miso=0x00))
+        check("a CMD0 poll byte $%02X after a frame with MISO low is a rise, %d low bit(s), no start "
+              "bit, flagged ambiguous with the legal R1 $%02X" % (byte, low, byte),
+              r["kind"] == "rise" and r["low_bits"] == low and r["first_byte"] == byte
+              and "r1" not in r and "after" not in r and r["ambiguous"]
+              and r["alt_r1"] == byte
+              and any("rise" in fl and "no start bit" in fl for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(0, 0, bs(0x3F) + "1" * 40))
+    check("the same $3F after a frame with MISO high is an R1 starting on the grid (it is told "
+          "apart by the line's level at the frame's end, not by the byte)",
+          r["kind"] == "r1" and r["r1"] == 0x3F and r["on_grid"] and r["bit_offset"] == 0, str(r))
+    r = reply(cmd_txn(0, 0, bs(0x3F) + "1" * 8 + bs(0x01), frame_miso=0x00))
+    check("a rise followed by an R1 later in the exchange keeps both: kind rise, and the R1 $01 "
+          "found after it, NCR 2",
+          r["kind"] == "rise" and r["after"]["r1"] == 0x01 and r["after"]["ncr"] == 2
+          and r["after"]["on_grid"], str(r))
+    r = reply(cmd_txn(0, 0, "0" * 16 + "1" * 8 + bs(0x01), frame_miso=0x00))
+    check("a line held low for 16 bits after CMD0 is held-low, not a rise",
+          r["kind"] == "held-low" and r["low_bits"] == 16, str(r))
+    r = reply(cmd_txn(0, 0, "1" * 200))
+    check("no 1 to 0 edge after the frame is a reply of kind none, flagged",
+          r["kind"] == "none" and r["flags"], str(r))
+
+    # The same rule for every command: a line low at the frame's end has no start-bit edge
+    r = reply(cmd_txn(17, 4000, bs(0x00) + "1" * 40, frame_miso=0x00))
+    check("a CMD17 with MISO low through the frame and an R1 $00 reads $00 on the grid, with no "
+          "edge (not a $7F off the grid)",
+          r["kind"] == "r1" and r["r1"] == 0x00 and r["on_grid"] and r["bit_offset"] == 0
+          and r["edge_less"] and r["driver_r1"] == 0x00 and r["r1_matches_driver"]
+          and any("no 1 to 0 edge" in fl for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(12, 0, bs(0x00) + "1" * 40, frame_miso=0x00))
+    check("a CMD12 with MISO low and an R1 $00 reads $00 on the grid and is flagged as possibly "
+          "a busy tail (CMD12 can leave the card busy); a CMD17's is not",
+          r["kind"] == "r1" and r["r1"] == 0 and r["could_be_busy"]
+          and any("could be a busy tail" in fl for fl in r["flags"])
+          and "could_be_busy" not in reply(cmd_txn(17, 4000, bs(0x00) + "1" * 40,
+                                                   frame_miso=0x00)))
+    # a low run then a 1 then a later 0 in the same byte is not a rise
+    for byte, low in ((0x40, 1), (0x20, 2), (0x10, 3)):
+        r = reply(cmd_txn(0, 0, bs(byte) + "1" * 40, frame_miso=0x00))
+        check("a CMD0 poll byte $%02X after a frame with MISO low (a %d-bit low run, a 1, then "
+              "more 0s) is a low-run, ambiguous, and not a rise" % (byte, low),
+              r["kind"] == "low-run" and r["ambiguous"] and r["low_bits"] == low
+              and r["alt_r1"] == byte and "after" not in r
+              and any("neither a rise nor an R1" in fl for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(0, 0, bs(0x3F) + "1" * 80 + bs(0x01), frame_miso=0x00))
+    check("after a rise an R1 is looked for only within the NCR window: a 0 more than 64 bits "
+          "out is card data, not an R1", r["kind"] == "rise" and "after" not in r, str(r))
+    r = reply(cmd_txn(0, 0, "", pad_bytes=0))
+    items = [dict(r, item="reply", flags=r["flags"])]
+    gs = ba.grid_summary(items)
+    check("a capture cut right after the frame (no bit of reply) is 'not captured', not 'no "
+          "reply', and does not count in replies_none",
+          r["kind"] == "not-captured" and r["window_bits"] == 0
+          and any("not captured" in fl for fl in r["flags"])
+          and gs["replies_none"] == 0 and gs["replies_not_captured"] == 1, str(r))
+    # "cut by the next frame" is told from "the capture ends at the frame"
+    two = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(55)]
+    two += bit_bytes(bs(0x01) + "1" * 16)
+    two += [FakeByte(m, 0xFF) for m in command_frame(41, 0x40000000)] + bit_bytes(bs(0x00) + "1" * 16)
+    sh2 = ba.shape_envelope(FakeTxn(two))
+    bits2 = ba._lane_bits(two, "miso")
+    fs0 = (sh2.frames[0]["first"] + 6) * 8
+    cut = ba._scan_reply(bits2, two, sh2, 0, fs0, fs0)
+    end = ba._scan_reply(bits2, two, sh2, 1, (sh2.frames[1]["first"] + 6) * 8,
+                         (sh2.frames[1]["first"] + 6) * 8)
+    short = ba._scan_reply([1] * len(bits2), two, sh2, 0, fs0, fs0 + 16)
+    longer = ba._scan_reply([1] * (len(bits2) + 200), two, sh2, 0, fs0, fs0 + 100)
+    check("a reply window of 0 bits before a next frame is 'cut-by-next-frame', and at the last "
+          "frame 'not-captured'; a no-start-bit window shorter than the NCR limit that a next "
+          "frame ends is cut by it, and a longer one is a plain 'none'",
+          cut["kind"] == "cut-by-next-frame" and "cut by the next frame" in cut["flags"][0]
+          and end["kind"] == "not-captured" and short["kind"] == "cut-by-next-frame"
+          and longer["kind"] == "none" and len(sh2.frames) == 2
+          and ba.grid_summary([dict(cut, item="reply")])["replies_cut_by_next_frame"] == 1
+          and ba.grid_summary([dict(cut, item="reply")])["replies_not_captured"] == 0,
+          str((cut, end, short, longer)))
+    # an error token needs the full 8 idle bits after it
+    tk = ba.wire_grid(read_txn("1" * 16 + "00000001" + "1" * 3, pad_bytes=0))["tokens"][0]
+    check("a 0000 xxxx byte with fewer than 8 bits after it cannot be checked for idle, so it is "
+          "not read as an error token", tk["kind"] != "error", str(tk))
+    # the decoder's marginal count on every kind of reply, and on the bytes an R1's value spans
+    for what, after, kw in (("rise", bs(0x3F) + "1" * 40, {"frame_miso": 0x00}),
+                            ("held-low", "0" * 16 + "1" * 40, {"frame_miso": 0x00}),
+                            ("none", "1" * 100, {})):
+        txn = cmd_txn(0, 0, after, **kw)
+        txn.bytes[FRAME_END].marginal = 1
+        r = reply(txn)
+        check("a %s reply in a marginal byte carries the count and is flagged edge marginal" % what,
+              r["kind"] == what and r["marginal"] == 1
+              and any("edge marginal" in fl for fl in r["flags"]), str(r))
+    txn = cmd_txn(0, 0, "1" * 13 + bs(0x01))              # an R1 starting at bit 5 of byte 8
+    txn.bytes[FRAME_END + 2].marginal = 3                 # a byte its value bits run into
+    r = reply(txn)
+    check("an R1 whose value bits run into a marginal byte is flagged edge marginal",
+          r["bit_offset"] == 5 and r["marginal"] == 3
+          and any("edge marginal" in fl for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(12, 0, "0" * 40, frame_miso=0x00))
+    check("an init CMD12 with MISO flat low is held-low, as CMD0 is",
+          r["kind"] == "held-low" and r["low_bits"] >= 40, str(r))
+    r = reply(cmd_txn(8, 0x1AA, "0" * 12 + "1" * 40, frame_miso=0x00))
+    check("a line held low 12 bits after any command (CMD8 here) is held-low, not an R1",
+          r["kind"] == "held-low" and r["low_bits"] == 12, str(r))
+    stop = ba.wire_grid(multi_read(stop=True))["replies"]
+    check("a CMD12 inside a CMD18 envelope has its reply marked possibly data; the CMD18's is not",
+          len(stop) == 2 and stop[1]["cmd"] == 12 and stop[1]["possibly_data"]
+          and any("possibly data" in fl for fl in stop[1]["flags"])
+          and "possibly_data" not in stop[0], str(stop))
+    # a low run of 4..7 bits is a rise or an R1 $0F..$01 on a low line: both readings, flagged
+    for low in range(1, 8):
+        r = reply(cmd_txn(0, 0, "0" * low + "1" * 40, frame_miso=0x00))
+        first = int("0" * low + "1" * (8 - low), 2)
+        check("a CMD0 low run of %d bit(s) then ones is a rise, ambiguous with an R1 $%02X on "
+              "the grid" % (low, first),
+              r["kind"] == "rise" and r["low_bits"] == low and r["first_byte"] == first
+              and r["ambiguous"] and r["alt_r1"] == first and any(
+                  "ambiguous: a rise, or an R1 $%02X" % first in fl for fl in r["flags"]),
+              str(r))
+
+    # A positive shift or offset is LATE. A block whose first sampled bit comes one bit before the
+    # card's first data bit ($D52A for $AA55, the driver's grid one bit early) is +1: the card's
+    # block is 1 bit late against the driver's first data bit.
+    def block_stream(early, data=SECTOR, ones=16):
+        return "1" * ones + "11111110" + "1" * early + sector_bits(data) + "1" * 64
+    for early, drv in ((1, 0xD52A), (3, ((0x7 << 13) | (0xAA55 >> 3)) & 0xFFFF), (0, 0xAA55)):
+        res = ba.wire_grid(read_txn(block_stream(early)))
+        tk, bk = res["tokens"][0], res["blocks"][0]
+        check("a read whose block starts %d bit(s) after the token's end: the token is $FE on the "
+              "grid and confirmed, the card's block is $AA55, the driver's bytes read $%04X, the "
+              "shift is +%d (late), one of 15 shifts passes, %d testable" % (
+                  early, drv, early, 15),
+              tk["kind"] == "start" and tk["confirmed"] and tk["on_grid"] and tk["value"] == 0xFE
+              and bk["crc_aligned"] and bk["shift_bits"] == early and bk["card_first"] == 0xAA55
+              and bk["driver_first"] == drv and bk["reference"] == "driver"
+              and bk["shifts_passing"] == [early] and bk["shifts_testable"] == 15
+              and not bk["ambiguous"]
+              and bk["token_to_data_bits"] == early and bool(bk["flags"]) == (early != 0)
+              and (early == 0 or "%d bit(s) late against" % early in bk["flags"][0]),
+              str((tk, bk)))
+    # every shift is tried and every pass reported: an all-zero block passes at -1 and 0
+    zero = bytes(512)
+    bk = ba.wire_grid(read_txn(block_stream(0, zero)))["blocks"][0]
+    check("an all-zero block passes its CRC-16 at shifts -1 and 0 (the -1 window takes the token's "
+          "last 0): the -1 is dropped as starting before the token's end, leaving one alignment, "
+          "shift 0",
+          bk["shifts_passing"] == [-1, 0] and bk["shifts_before_token"] == [-1]
+          and not bk["ambiguous"] and bk["shift_bits"] == 0 and len(bk["candidates"]) == 1
+          and not bk["flags"], str(bk))
+    # windows that differ only by zero bits at both ends are one alignment, not several
+    bk = ba.wire_grid(read_txn("1" * 16 + "11111110" + sector_bits(zero) + "0" * 5 + "1" * 64))[
+        "blocks"][0]
+    check("an all-zero block followed by 5 zero bits passes at shifts 0 to 5: one folded "
+          "alignment, flagged as equivalent shifts +0..+5, with no single shift, the range given "
+          "and the block counted as folded",
+          bk["shifts_passing"] == [-1, 0, 1, 2, 3, 4, 5] and bk["shift_bits"] is None
+          and bk["shift_range"] == [0, 1, 2, 3, 4, 5] and bk["folded"] and not bk["ambiguous"]
+          and bk["candidates"][0]["equivalent"] == [1, 2, 3, 4, 5]
+          and any("equivalent alignments: shifts +0..+5 (zero bits around the block make them "
+                  "one codeword; the true start cannot be fixed by CRC)" in fl
+                  for fl in bk["flags"])
+          and ba.grid_summary([dict(bk, item="block")])["blocks_folded"] == 1, str(bk))
+    # a late block after a 0 gap bit, whose CRC ends in 0: folded, never shown as shift 0
+    def last_bit_zero(n):
+        return [d for d in (block(s) for s in range(60)) if crc_bytes(d)[1] & 1 == 0][:n]
+    late_data = last_bit_zero(1)[0]
+    bk = ba.wire_grid(read_txn("1" * 16 + "11111110" + "0" + sector_bits(late_data) + "1" * 64))[
+        "blocks"][0]
+    check("a block that starts one bit late after a 0 gap bit, with a CRC ending in 0, passes at "
+          "shifts 0 and +1: reported folded with the range, flagged, and not as shift 0",
+          bk["shift_range"] == [0, 1] and bk["shift_bits"] is None and bk["folded"]
+          and any("equivalent alignments: shifts +0..+1" in fl for fl in bk["flags"]), str(bk))
+    # a CMD18: a folded block 1 followed by a clean block 2 (the next token is found after block
+    # 1's last bit, not inside its trailing zeros)
+    data2 = block(5)
+    stream = ("1" * 16 + "11111110" + "0" + sector_bits(late_data) + "1" * 15
+              + "11111110" + sector_bits(data2) + "1" * 64)
+    out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(18, 4000)]
+    res = ba.wire_grid(FakeTxn(out + bit_bytes(bs(0x00) + stream + "1" * 32)))
+    check("a CMD18 whose block 1 is folded and block 2 is clean: 2 confirmed on-grid tokens, "
+          "block 1 folded over shifts 0..+1, block 2 at shift 0 reading its own first bytes, and "
+          "no spurious token between them",
+          len(res["tokens"]) == 2 and all(t["kind"] == "start" and t["confirmed"] and t["on_grid"]
+                                          for t in res["tokens"])
+          and res["blocks"][0]["folded"] and res["blocks"][0]["shift_range"] == [0, 1]
+          and res["blocks"][1]["shift_bits"] == 0 and not res["blocks"][1]["folded"]
+          and res["blocks"][1]["card_first"] == (data2[0] << 8) | data2[1], str(res))
+    # two genuinely different alignments (shifts the zero-bit rule does not join) are ambiguous
+    odd = [1, 0] * 2200
+    cands, dropped = ba._resolve_shifts(odd, 0, 0, [0, 3])
+    check("shifts 0 and 3 that pass over bits that are not zeros at both ends are two "
+          "alignments; a shift before the token's end is dropped, not counted",
+          [c["shift_bits"] for c in cands] == [0, 3] and dropped == []
+          and ba._resolve_shifts(odd, 0, 0, [-1, 0])[1] == [-1]
+          and len(ba._resolve_shifts(odd, 0, 0, [-1, 0])[0]) == 1)
+    # a CMD18 of 3 blocks: every block's CRC ends in 0 (it also passes one bit early) or in 1
+    def crc_last_bit(data):
+        return crc_bytes(data)[1] & 1
+    zeros = [bytes(block(s)) for s in range(40) if crc_last_bit(block(s)) == 0][:3]
+    ones = [bytes(block(s)) for s in range(40) if crc_last_bit(block(s)) == 1][:3]
+    for name, three in (("0", zeros), ("1", ones), ("0,1,0", [zeros[0], ones[0], zeros[1]])):
+        stream = "1" * 16
+        for data in three:
+            stream += "11111110" + sector_bits(data) + "1" * 16
+        out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(18, 4000)]
+        txn = FakeTxn(out + bit_bytes(bs(0x00) + stream + "1" * 64))
+        res = ba.wire_grid(txn)
+        last_zero = [crc_last_bit(d) == 0 for d in three]
+        check("a CMD18 of 3 blocks whose CRCs end in bits %s: 3 confirmed on-grid $FE tokens, "
+              "3 blocks each at shift 0 and not ambiguous, raw passes include -1 exactly where "
+              "the CRC ends in 0, and no spurious token follows" % name,
+              len(res["tokens"]) == 3 and all(t["kind"] == "start" and t["confirmed"]
+                                              and t["on_grid"] for t in res["tokens"])
+              and len(res["blocks"]) == 3
+              and all(bk["shift_bits"] == 0 and not bk["ambiguous"] and not bk["flags"]
+                      for bk in res["blocks"])
+              and [(-1 in bk["shifts_passing"]) for bk in res["blocks"]] == last_zero
+              and [bk["card_first"] for bk in res["blocks"]] ==
+              [(d[0] << 8) | d[1] for d in three], str(res["tokens"]))
+    # the bits that make a shift untestable are counted and never turned into "no alignment"
+    short = "1" * 16 + "11111110" + sector_bits()
+    bk = ba.wire_grid(read_txn(short, pad_bytes=0))["blocks"][0]
+    check("a block that ends with its CRC passes at its shift and reports the shifts it could "
+          "test (%d of 15)" % bk["shifts_testable"],
+          bk["crc_aligned"] and bk["shift_bits"] == 0 and 0 < bk["shifts_testable"] < 15
+          and not any("no CRC-16 alignment" in fl for fl in bk["flags"]), str(bk))
+    badshort = bs(*SECTOR) + bs(*crc_bytes(bytes(b ^ 1 for b in SECTOR)))
+    bk = ba.wire_grid(read_txn("1" * 16 + "11111110" + badshort, pad_bytes=0))["blocks"][0]
+    check("a block that fails at every shift it could test says so with the count, and names the "
+          "shifts the capture could not reach",
+          not bk["crc_aligned"] and 0 < bk["shifts_testable"] < 15
+          and any("no CRC-16 alignment among the %d of 15 shifts that could be tested" %
+                  bk["shifts_testable"] in fl and "lie outside the capture" in fl
+                  for fl in bk["flags"]), str(bk))
+    # the token's actual bits: a data error token, and a start token only once its block holds
+    for errbyte in (0x01, 0x02, 0x08):
+        res = ba.wire_grid(read_txn("1" * 16 + format(errbyte, "08b") + "1" * 4300))
+        tk = res["tokens"][0]
+        check("an error token $%02X after the R1 whose would-be block was checked and fails is "
+              "reported as an error token (value read from the bits, error bit set, idle after "
+              "it), flagged ambiguous with the start reading, and no block" % errbyte,
+              tk["kind"] == "error" and tk["value"] == errbyte and not tk["confirmed"]
+              and tk["ambiguous"] and not res["blocks"]
+              and any("data error token" in fl for fl in tk["flags"]), str(tk))
+        res = ba.wire_grid(read_txn("1" * 16 + format(errbyte, "08b") + "1" * 64))
+        tk = res["tokens"][0]
+        check("the same $%02X with the capture ending inside the would-be block is never chosen "
+              "as an error token: a start token that cannot be confirmed, ambiguous with it" %
+              errbyte, tk["kind"] == "start" and not tk["confirmed"] and tk["ambiguous"]
+              and any("also a data error token" in fl for fl in tk["flags"]), str(tk))
+    for notok in (0x00, 0x10):
+        tk = ba.wire_grid(read_txn("1" * 16 + format(notok, "08b") + "1" * 4300))["tokens"][0]
+        check("a first 0 that begins $%02X is not a data error token (it needs 0000 and an "
+              "error bit)" % notok, tk["kind"] != "error", str(tk))
+    tk = ba.wire_grid(read_txn("1" * 16 + "00000011" + "10101010" + "1" * 4300))["tokens"][0]
+    check("a 0000 xxxx byte that is not followed by idle 1s is not read as an error token",
+          tk["kind"] != "error", str(tk))
+    res = ba.wire_grid(read_txn("1" * 16 + "11111110" + "1" * 200))
+    tk = res["tokens"][0]
+    check("a clean $FE on the grid whose block the capture cut off is a start token the driver "
+          "read, not an error token: kind start, unconfirmed and unconfirmable, no flag",
+          tk["kind"] == "start" and not tk["confirmed"] and not tk["confirmable"]
+          and tk["value"] == 0xFE and tk["on_grid"] and tk["flags"] == []
+          and "basis" in tk and res["blocks"], str(tk))
+    res = ba.wire_grid(read_txn("1" * 16 + "11111110" + "0000" + "1" * 200))
+    tk = res["tokens"][0]
+    check("a $FE on the grid followed by 0000 and idle, the block cut off, is still a start token "
+          "(the driver's own byte is $FE), never an error token",
+          tk["kind"] == "start" and tk["driver_token"] == 0xFE, str(tk))
+    res = ba.wire_grid(read_txn("1" * 16 + "11111110" + "0000" + "1" * 4300))
+    tk = res["tokens"][0]
+    check("with the block checkable and failing, a driver $FE on the grid still decides: an "
+          "unconfirmed start token, flagged, not an error token",
+          tk["kind"] == "start" and not tk["confirmed"] and tk["confirmable"]
+          and any("unconfirmed" in fl for fl in tk["flags"]), str(tk))
+    sh = ba.shape_envelope(read_txn(block_stream(1)))
+    check("and the host-grid CRC-16 check of that early block is the one that fails (the role "
+          "analysis is unchanged by the bit grid)",
+          sh.blocks and not sh.blocks[0]["crc_ok"])
+    bad = bytearray(SECTOR)
+    bad[300] ^= 0x10
+    sbits = bs(*SECTOR) + bs(*crc_bytes(bytes(bad)))
+    bk = ba.wire_grid(read_txn("1" * 16 + "11111110" + sbits + "1" * 64))["blocks"][0]
+    check("a block whose CRC-16 holds at no shift is reported with no alignment, not guessed",
+          not bk["crc_aligned"] and bk["shift_bits"] is None and bk["card_first"] is None
+          and any("no CRC-16 alignment" in fl for fl in bk["flags"]), str(bk))
+    bk = ba.wire_grid(read_txn("1" * 16 + "11111110" + sector_bits()[:3000]))["blocks"][0]
+    check("a block the capture ends inside is reported as not checked",
+          not bk["crc_aligned"] and any("not checked" in fl for fl in bk["flags"]), str(bk))
+    # a token whose start is 3 bits into a byte: the driver sees no $FE, the card's grid does
+    res = ba.wire_grid(read_txn("1" * 10 + "0" + sector_bits() + "1" * 64))
+    tk, bk = res["tokens"][0], res["blocks"][0]
+    check("a $FE token starting 3 bits into byte %d is found off-grid, and its block is placed from "
+          "the token's end: reference token, shift 0, card $AA55" % (FRAME_END + 1),
+          tk["kind"] == "start" and tk["bit_offset"] == 3 and tk["byte_index"] == FRAME_END + 1
+          and not tk["on_grid"] and tk["driver_token"] is not None and tk["driver_token"] != 0xFE
+          and bk["reference"] == "token" and bk["shift_bits"] == 0 and bk["card_first"] == 0xAA55
+          and bk["driver_first"] is None, str((tk, bk)))
+    mr = ba.wire_grid(read_txn("1" * 8 + "11111110"))["tokens"]
+    check("a read with no block after the token still reports the token", mr and mr[0]["on_grid"])
+
+    # the post-read CMD13: R2 on the card's grid against the driver's bytes
+    txn = cmd_txn(13, 0, "1" * 5 + "0" * 16 + "1" * 16)
+    r = reply(txn)
+    check("an R2 $0000 starting 5 bits into a byte reads $0000 on the card's grid while the "
+          "driver's bytes ($F8 then $00 $07) give R1 $00 and R2 $0007",
+          r["kind"] == "r1" and r["bit_offset"] == 5 and r["r2"] == 0x0000
+          and r["driver_r2"] == 0x0007 and any("R2 on the card's grid is $0000" in fl
+                                               for fl in r["flags"]), str(r))
+    r = reply(cmd_txn(13, 0, bs(0x00, 0x00)))
+    check("an R2 on the grid has no flag", r["r2"] == 0 and r["driver_r2"] == 0
+          and r["flags"] == [], str(r))
+    txn = cmd_txn(13, 0, bs(0x00, 0xFF, 0xFE) + "1" * 40)
+    check("a CMD13 that carries an SD-status register has R1 only, no R2",
+          "r2" not in reply(txn), str(reply(txn)))
+
+    # a write's data response token
+    def response(resp_bits):
+        return ba.wire_grid(write_txn(resp_bits))["responses"][0]
+    r = response("00000101" + "0" * 32)
+    check("a data response $05 on the grid: accepted, on the grid, the driver's byte matches, no "
+          "flag", r["kind"] == "token" and r["value"] == 0x05 and r["on_grid"]
+          and r["status"] == "accepted" and r["driver_token"] == 0x05 and r["flags"] == [], str(r))
+    r = response("11" + "00000101" + "1" * 8)
+    vals = sorted((x["value"], x["bit_offset"]) for x in r["readings"])
+    check("a $05 two bits in, followed by idle 1s, reads $C1 on the driver's grid; the card's "
+          "grid has two valid readings, an accepted $05 at offset 2 and a CRC error $0B at "
+          "offset 3, so it is ambiguous and neither is taken as fact",
+          r["kind"] == "ambiguous" and r["ambiguous"] and vals == [(0x05, 2), (0x0B, 3)]
+          and "value" not in r and r["driver_token"] == 0xC1
+          and any("ambiguous: 2 valid readings" in fl and "none is on the driver's byte" in fl
+                  for fl in r["flags"]), str(r))
+    # an idle 1 serves as an x bit: a rejected write must not read as accepted
+    r = response("11111111" + "00001011" + "0" * 24)
+    check("a CRC-error token $0B after an idle byte, which the driver reads as $0B on the grid, "
+          "has two readings ($0B on the grid, and an accepted $85 one bit earlier) of different "
+          "status: the item has no single status, and a rejected write is not reported accepted",
+          r["kind"] == "ambiguous" and r["ambiguous"] and r["status_conflict"]
+          and "value" not in r and "status" not in r and r["driver_token"] == 0x0B
+          and sorted(x["value"] for x in r["readings"]) == [0x0B, 0x85]
+          and any("no single status" in fl for fl in r["flags"]), str(r))
+    r = response("10000101" + "1" * 24)
+    check("a $0B one bit late reads $85 on the grid, a valid accepted token the driver takes; the "
+          "$0B reading is kept beside it and the item is ambiguous with no single status",
+          r["driver_token"] == 0x85 and r["kind"] == "ambiguous" and r["status_conflict"]
+          and sorted((x["value"], x["status"]) for x in r["readings"])
+          == [(0x0B, "CRC error"), (0x85, "accepted")] and "status" not in r, str(r))
+    r = response("1" * 11 + "00001011" + "0" * 24)
+    check("the same $0B 3 bits into a byte (with 3 idle bits before it) is still reported with "
+          "its accepted lookalike, and is never reported as an accepted token alone",
+          r["ambiguous"] and any(x["value"] == 0x0B and x["bit_offset"] == 3
+                                 for x in r["readings"])
+          and any(x["value"] == 0x85 for x in r["readings"]) and r["kind"] == "ambiguous"
+          and r["flags"], str(r))
+    r = response("111" + "00000101" + "0" * 24)
+    check("a $05 starting 3 bits in, with the card busy after it, leaves the driver no byte "
+          "shaped like a token; the card's grid still reads $05 at offset 3",
+          r["kind"] == "token" and r["value"] == 0x05 and r["bit_offset"] == 3
+          and r["driver_token"] is None
+          and any("no byte shaped like a token" in fl for fl in r["flags"]), str(r))
+    r = response("00000011" + "01" + "111111")
+    check("a data response the driver reads as $03 (status 001, not a status) has one valid "
+          "reading on the card's grid, $0D (write error) 2 bits late; it is not ambiguous, and "
+          "the driver's byte is reported beside it",
+          r["driver_token"] == 0x03 and r["kind"] == "token" and not r["ambiguous"]
+          and r["value"] == 0x0D and r["bit_offset"] == 2 and r["status"] == "write error"
+          and r["driver_status"].startswith("not a status")
+          and any("driver's byte reads $03" in fl for fl in r["flags"]), str(r))
+    r = response("00000011" + "01" + "00101" + "1")
+    check("the same $03 with more bits after it has three valid readings, a write error $0D at "
+          "offset 2, an ACCEPTED $A5 at offset 7 and a CRC error $4B at offset 0 of the next "
+          "byte: the ambiguity is reported and none is taken as fact",
+          r["driver_token"] == 0x03 and r["kind"] == "ambiguous" and r["ambiguous"]
+          and sorted((x["value"], x["bit_offset"]) for x in r["readings"])
+          == [(0x0D, 2), (0x4B, 0), (0xA5, 7)] and "value" not in r
+          and any("ambiguous: 3 valid readings" in fl and "$A5 (accepted)" in fl
+                  and "$0D (write error)" in fl for fl in r["flags"]), str(r))
+
+    # Which accepted tokens can an 8-bit window read as $03 (the host's byte) when it takes some of
+    # the token's bits and the rest are its neighbours', whatever those are? A $05 (xxx = 000)
+    # cannot: the design's "a $03 that is a $05 off by n bits" is not met by contiguous bits.
+    # Tokens with other x bits can, because the x bits are don't-care.
+    def can_read_03(token):
+        t8 = format(token, "08b")
+        for pre in range(128):
+            for post in range(128):
+                s = format(pre, "07b") + t8 + format(post, "07b")
+                if any(s[k:k + 8] == "00000011" for k in range(0, 15)):
+                    return True
+        return False
+    accepted = [(x << 5) | 0x05 for x in range(8)]
+    reads03 = [t for t in accepted if can_read_03(t)]
+    check("a $05 cannot be windowed to $03; the accepted tokens xxx00101 that can are %s" %
+          ", ".join("$%02X" % t for t in reads03),
+          0x05 not in reads03 and set(reads03) >= {0x65, 0x85, 0xA5, 0xC5, 0xE5},
+          str(reads03))
+    check("no 8-bit window that takes any bit of a $05 token, whatever the 8 bits before and the 8 "
+          "after it are, reads $03 (the $05-only form of the same claim)", not any(
+              int((bs(pre) + bs(0x05) + bs(post))[k:k + 8], 2) == 0x03
+              for pre in range(256) for post in range(256) for k in range(1, 16)))
+    r = response("1" * 40)
+    check("a write with no data response token on the card's grid is reported as none, flagged",
+          r["kind"] == "none" and r["flags"], str(r))
+
+    # through the real decoder: a waveform of the $C1 $7F exchange, analysed end to end
+    wire = ba.analyse([synth_wire(12, b"\xC1\x7F\xFF\xFF")])
+    inst = wire.instances[0]
+    r = inst.grid["replies"][0]
+    check("the $C1 $7F waveform, decoded from edges, gives the R1 $05 at bit offset 2 and the "
+          "driver's $7F",
+          r["cmd"] == 12 and r["r1"] == 0x05 and r["bit_offset"] == 2 and r["driver_r1"] == 0x7F,
+          str(r))
+    check("and it leaves tier 1 untouched: no failure, no new check",
+          ba.tier1_failures(wire) == 0 and all(c["check"] in (
+              "bytes whole from the CS fall", "CRC-7 of every command frame") for c in inst.checks),
+          str(inst.checks))
+    gtext = ba.render(wire, ["w.log"], ba.BURST_TOL_SAMPLES)
+    check("the report has section 11 and names the off-grid reply, and still never says fix",
+          "## 11. The card's bit grid" in gtext and "byte 7 bit 2 (NCR 0)" in gtext
+          and "R1 $05" in gtext and "R1 $7F" in gtext
+          and not re.search(r"\bfix(es|ed|ing)?\b", gtext, re.I) and "should" not in gtext.lower(),
+          gtext[gtext.find("## 11"):][:900])
+    gdoc = json.loads(json.dumps(ba.as_json(wire, ["w.log"], ba.BURST_TOL_SAMPLES), default=str))
+    check("the JSON carries bit_grid with the limits, the counts and every item",
+          gdoc["bit_grid"]["limits"] == {"ncr_max_bytes": 8, "shift_search_bits": 7}
+          and gdoc["bit_grid"]["summary"]["replies_off_grid"] == 1
+          and gdoc["bit_grid"]["items"][0]["bit_offset"] == 2
+          and gdoc["bit_grid"]["items"][0]["capture"] == "wire", str(gdoc["bit_grid"]["summary"]))
+    clean = ba.analyse([synth_wire(0, b"\xFF\x01\xFF\xFF")])
+    check("the same exchange with the R1 on the grid has nothing flagged",
+          ba.grid_summary(ba.grid_items(clean))["flagged"] == 0
+          and "No item is flagged." in ba.render(clean, ["w.log"], ba.BURST_TOL_SAMPLES),
+          str(ba.grid_items(clean)))
+    # a clean synthesized write and read: every item on the grid
+    wr = ba.analyse([write_cap(320)[1]])
+    gs = ba.grid_summary(ba.grid_items(wr))
+    check("a clean synthesized write has its replies and its data response on the grid, "
+          "nothing flagged", gs["replies"] >= 2 and gs["responses"] == 1 and gs["flagged"] == 0,
+          str(gs))
+    rd = ba.analyse([ba.cap_from_result(decode_synth(synth.synth_read(write_cfg(
+        320, command=synth.CMD17_READ_SINGLE if hasattr(synth, "CMD17_READ_SINGLE") else 17))),
+        ident="rd", cls="synthetic read", clk=320)])
+    gs = ba.grid_summary(ba.grid_items(rd))
+    check("a clean synthesized read has its token and block on the grid, shift 0, and its "
+          "post-read CMD13 tagged as following CMD17",
+          gs["tokens"] == 1 and gs["blocks"] == 1 and gs["blocks_shifted"] == 0
+          and gs["blocks_unaligned"] == 0 and gs["flagged"] == 0
+          and any(i.cmd == 13 and i.grid["replies"][0].get("post_read_of") == 17
+                  for i in rd.instances), str((gs, [i.kind for i in rd.instances])))
+    check("a CMD13 after a write is not tagged as a post-read status",
+          not any("post_read_of" in rep for i in wr.instances if i.grid
+                  for rep in i.grid["replies"]))
+
+    # the decoder's marginal count: a start edge in a byte with a data edge on a sampling rise
+    txn = cmd_txn(0, 0, "1" * 8 + bs(0x01))
+    txn.bytes[FRAME_END + 1].marginal = 2
+    r = reply(txn)
+    check("an R1 start in a byte whose marginal count is 2 is flagged edge marginal, and the count "
+          "is carried; the same R1 with count 0 is not",
+          r["marginal"] == 2 and any("edge marginal" in fl for fl in r["flags"])
+          and reply(cmd_txn(0, 0, "1" * 8 + bs(0x01)))["marginal"] == 0, str(r))
+    txn = read_txn("1" * 16 + "11111110" + sector_bits() + "1" * 64)
+    txn.bytes[FRAME_END + 3].marginal = 1
+    tk = ba.wire_grid(txn)["tokens"][0]
+    check("a token edge in a marginal byte is flagged edge marginal",
+          tk["marginal"] == 1 and any("edge marginal" in fl for fl in tk["flags"]), str(tk))
+    txn = write_txn("00000101" + "0" * 32)
+    txn.bytes[-9].marginal = 1                      # the byte holding the response token's start
+    ba_resp = ba.wire_grid(txn)["responses"][0]
+    check("a data response token start in a marginal byte is flagged edge marginal",
+          ba_resp["marginal"] == 1 and any("edge marginal" in fl for fl in ba_resp["flags"]),
+          str(ba_resp))
+
+    # CMD8 and CMD58: the 5-byte reply on the card's grid against the driver's bytes
+    for cmd, name in ((8, "R7"), (58, "R3")):
+        body = bs(0x01, 0x00, 0x00, 0x01, 0xAA)
+        r = reply(cmd_txn(cmd, 0x1AA, "1" * 8 + body))
+        check("a CMD%d reply on the grid reads the same 5 bytes as the driver: no flag" % cmd,
+              r["reply"] == 0x01000001AA and r["driver_reply"] == 0x01000001AA
+              and r["flags"] == [], str(r))
+        r = reply(cmd_txn(cmd, 0x1AA, "1" * 11 + body))
+        check("a CMD%d %s starting 3 bits in is flagged: the card's grid reads $01000001AA, the "
+              "driver's bytes do not" % (cmd, name),
+              r["bit_offset"] == 3 and r["reply"] == 0x01000001AA
+              and r["driver_reply"] != r["reply"]
+              and any(fl.startswith("%s on the card's grid is $01000001AA" % name)
+                      for fl in r["flags"]), str(r))
+    # a CMD13 that follows CMD55 (a continuation) with no register after it has its R2 tail
+    out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(55)]
+    out += bit_bytes(bs(0x01) + "1" * 16)
+    out += [FakeByte(m, 0xFF) for m in command_frame(13)]
+    out += bit_bytes("1" * 3 + bs(0x00, 0x00) + "1" * 40)
+    rr = ba.wire_grid(FakeTxn(out))["replies"]
+    check("a continuation CMD13 with no register after it carries its R2 on the card's grid "
+          "($0000, 3 bits in) beside the driver's bytes, as the role analysis gives it a tail byte",
+          len(rr) == 2 and rr[1]["cmd"] == 13 and rr[1]["continuation"]
+          and rr[1]["r2"] == 0x0000 and rr[1]["bit_offset"] == 3
+          and any("R2 on the card's grid" in fl for fl in rr[1]["flags"]), str(rr[1]))
+
     # --- the command line -------------------------------------------------------------------
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
         code = ba.main(["/no/such.log"])
@@ -869,7 +1512,7 @@ def _run(tmp):
               == [8, 8, 79]
               and all(i["status"] == ba.PASS for i in ran.cs_high))
         rtext = ba.render(ran, ["real"], ba.BURST_TOL_SAMPLES)
-        check("crossing-141: the report prints, never says fix, and ends with the measurements",
+        check("crossing-141: the report prints, never says fix, and has the measurements section",
               "payload → CRC" in rtext and not re.search(r"\bfix(es|ed|ing)?\b", rtext, re.I)
               and "## 10." in rtext)
         out = io.StringIO()

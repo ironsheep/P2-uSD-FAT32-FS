@@ -384,7 +384,9 @@ be told apart from "cleared by a power cycle".
     - card 8, at the identify straight after F (`:247-250`);
     - card 7, at its closing identify after F (`:341`);
     - the SanDisk Ultra and the MAX Endurance "from step 2 on" at crossings 158–159 (`PUNCH-LIST.md:1710-1727`).
-    - The bytes are `$C1 $7F`: a `$05` two bits early (`:1722-1723`).
+    - The bytes are `$C1 $7F`: a `$05` starting two bits late against the host's byte grid (`:1722-1723`; the
+      punch entry's "two bits early" named the host's grid relative to the card's; the decoder's rule is that
+      positive is late).
   - **Warm:** `$05` on 25, 33 and 32; `$01` on 24; `$FF` on 17 (after LA) and violet.
 - **What a `$FF` under the 1 s wait means.** No reply in 1 s, about 50,000 bytes. Those sessions had **no late reply
   at all**. The `$05`/`$01` replies came at an unknown byte, which may have been after 17.
@@ -530,8 +532,8 @@ be told apart from "cleared by a power cycle".
 
 - **The same shape.** The geometry is read, then every read fails. At crossing 85 it followed the card: the red Lexar
   `$3189_9471`, which is **card 25**, failed 11 of 12 audits, against violet's 0 of 6 (`:6516-6517`).
-- **The readings.** The failing reads had token `$FE` and R1 `$0`. Sector 0 arrived **one whole bit early** (`$D52A`
-  for `$AA55`), and the −7 cascade comes from the post-read CMD13 (`:6518-6521`).
+- **The readings.** The failing reads had token `$FE` and R1 `$0`. Sector 0 arrived **one whole bit late** against the
+  host's grid (`$D52A` for `$AA55`: the block shifted right by one; earlier records say "early" of the host's grid), and the −7 cascade comes from the post-read CMD13 (`:6518-6521`).
 - **Card 25 is not shown to reproduce on this module.** After crossing 177's power cycle it audited clean
   (`PUNCH-LIST.md:1001`). Its crossing-85 failures were on the earlier module. It stays a candidate reproducer (S2), not
   a known one.
@@ -546,7 +548,7 @@ be told apart from "cleared by a power cycle".
 | **H-D** | **Our receive frames the block by whole bits off the card's grid** (the SCK count is right, and the host's first sampled bit is not the card's first data bit) | ours | OS: the failing read's data phase, decoded on the card's grid after its token, is the right block, while the driver's bytes are the same bits shifted by n whole bits. **The leading hypothesis:** crossing 85's sector 0 was a uniform one-bit shift of the whole block (`$D52A` for `$AA55`), which is framing, not a per-bit margin |
 | H-E | A wrong address (SDSC: bytes) | ours | CMD17 argument ≠ sector × 512 |
 | H-F | The capacity check's failed write (#2 of a pair) leaves the card degraded | card | reads clean before the format, failing after it, in one power-up |
-| H-G | `$03` is a shifted valid token | either | the token's bits read on the card's grid |
+| H-G | `$03` is a shifted valid token | either | the token's bits read on the card's grid. **Narrowed at C5's build (2026-12-02), and corrected at its audit:** no 8-bit window that takes any bit of a `$05` (an accepted token with its three free bits 000) reads `$03`, whatever the bits either side. But accepted tokens with other free bits (`$65`, `$85`, `$A5`, `$C5`, `$E5`) can, after enough 0 bits, and so can error tokens. So a shift remains possible; it is not the common `$05` shifted. The card's grid reading on FP's wire decides it |
 | **H-H** | **A misframed block passes on a no-CRC card and fails only at the post-read CMD13** | ours (H-A/H-D underneath) | the data phase is off-grid while the driver returned 0 for the data; the CMD13's R2 on the card's grid is `$00 00`, but the driver's byte grid reads a fatal R1 |
 
 Revision 3's per-bit margin test ("MISO edges within about 1 sample of the sample edge") is dropped: nothing calibrates
@@ -953,6 +955,8 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
      in an `SD_INCLUDE_INSTRUMENT` + `SD_INCLUDE_DEBUG` build (`:133-136`, `:7998-8417`). That measures the card in
      the transfer state, not the state the init meets.
    - **Recommendation: C6.**
+   - **Settled 2026-12-02, not his question:** his morning ruling decides it (read cause from the real path, and
+     alter it only where the recording cannot reach). C6 is built through the held queue, with its own audit pair.
 2. **Item 1, if three runs do not reproduce** (§2.6). The ruled method then has no further step. Does the item close
    on the three clean captures, or does Stephen name a further step? Asked now so the visit's outcome is not left
    without a ruling.

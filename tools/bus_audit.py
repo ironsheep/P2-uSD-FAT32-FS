@@ -81,6 +81,26 @@ What the tier-1 judgement does with the recorder's limits and the driver's own f
   * statistics are kept per scenario (a recorder capture's class carries its scenario id), and the
     JSON lists every instance behind a gap (capture, scenario, window, repeat, build, value).
 
+THE CARD'S BIT GRID (report section 11, JSON "bit_grid"; not a tier)
+--------------------------------------------------------------------
+Every other check reads whole bytes on the host's grid. wire_analysis() reads the MISO bits of
+each envelope with no byte boundary and reports, against the host's grid:
+  * each command's reply: the start bit (first 1 to 0 edge after the frame), its byte index, bit
+    offset (0 = on the grid), NCR (0 to 8 bytes in SPI mode; more is "late"), the R1 on the
+    card's grid beside the byte the driver took, and for CMD13 the R2 on the card's grid;
+  * for every command, a line that is low at the frame's end has no start-bit edge: exactly 8 low
+    bits are an R1 $00 (flagged as a possible busy tail after commands that can leave the card
+    busy), a shorter run up to 1s at the end of the byte is a rise (not an R1), a shorter run
+    followed by a later 0 in the byte is a low-run (ambiguous), a longer one is held low;
+  * a read's token (a $FE start token, confirmed only when its block's CRC-16 holds, or a data
+    error token) and its data phase, placed by the whole-bit shift (within 7 bits of the driver's
+    first data bit) at which the block's CRC-16 holds, with the card's first two bytes beside the
+    driver's. Shifts that start before the token's last bit are dropped, and windows that differ
+    only by zero bits at both ends are one alignment, not several;
+  * a write's data response, found as xxx0sss1 on the card's grid beside the driver's byte; every
+    valid reading is kept, and readings of different status are never reduced to one.
+These are facts, flagged in the report; they add no tier-1 check and change no exit status.
+
 REPEATS, AND WHAT COUNTS AS ONE
 -------------------------------
 A repeat is the same call in the same BUILD: the same program layout. Spin2 timing follows the hub
@@ -591,6 +611,606 @@ def shape_envelope(txn, cut=False):
     return sh
 
 
+# ---------------------------------------------------------------------------
+# The card's bit grid: what the host's byte grid hides
+# ---------------------------------------------------------------------------
+# The roles above are found on the HOST's byte grid (eight SCK rises a byte, counted from the CS
+# fall). The card does not know that grid: it shifts its bits out one a clock, and a reply, a
+# token or a block may begin at any bit. wire_analysis() reads the same MISO bits with no byte
+# boundary at all and says where each thing starts against the host's grid. Nothing here changes
+# a role, a gap or a tier-1 verdict; it only adds fields.
+#
+# Facts used (SD Physical Layer Simplified Specification 9.10, DOCs/Specs/Part1PhysicalLayer.txt):
+#   * R1 is one byte and its MSB is always 0 (7.3.2.1), so its start bit is a 0 that follows a 1;
+#   * R2, the answer to SEND_STATUS (CMD13), is two bytes, the first being R1 (7.3.2.3);
+#   * a start-block token is $FE, 1111 1110 (7.3.3.2);
+#   * a data error token is 0000 xxxx, the low four bits the R2 error bits (7.3.3.3);
+#   * a data response token is xxx0sss1, sss 010 accepted, 101 CRC error, 110 write error (7.3.3.1);
+#   * the response timeout NCR is 0 to 8 bytes in SPI mode: the driver's own NCR_MAX_BYTES = 8
+#     (src/micro_sd_fat32_fs.spin2:797), which cites the Physical Layer's SPI timing table; the
+#     Simplified Specification names NCR and leaves the count out.
+#
+# One sign convention for every offset and shift: LATE is positive. A reply 2 bits "late" against
+# the byte grid starts 2 bits after a byte boundary; a block "late" by n bits against the driver's
+# first data bit starts n bits after it (the driver's grid is n bits early). A reply is "late" in
+# the NCR sense when its start bit comes more than LATE_BITS after the frame's last bit.
+NCR_MAX_BYTES = 8
+LATE_BITS = 8 * NCR_MAX_BYTES   # NCR 0..8 bytes: the start bit within 64 bits of the frame's end
+TOKEN_START_BLOCK = 0xFE
+RESPONSE_STATUS = {0b010: "accepted", 0b101: "CRC error", 0b110: "write error"}
+ERROR_TOKEN_BITS = ("error", "CC error", "card ECC failed", "out of range")     # bit 0 up
+SHIFT_SEARCH_BITS = 7           # a data block is looked for within this many whole bits of the driver's
+SHIFTS_TOTAL = 2 * SHIFT_SEARCH_BITS + 1
+BLOCK_BITS = 512 * 8
+CRC_BITS = 16
+R2_COMMAND = 13
+WIDE_REPLY_BYTES = {13: 2, 8: 5, 58: 5}     # CMD13 R2, CMD8 R7, CMD58 R3: bytes from the R1 start
+REPLY_NAMES = {13: "R2", 8: "R7", 58: "R3"}
+R1B_COMMANDS = (12, 28, 29, 38)             # commands whose R1 may be followed by busy (line low)
+
+
+def _lane_bits(byte_list, lane):
+    out = []
+    for x in byte_list:
+        v = getattr(x, lane)
+        out.extend((v >> k) & 1 for k in range(7, -1, -1))
+    return out
+
+
+def _bits_value(bits, start, count):
+    v = 0
+    for x in bits[start:start + count]:
+        v = (v << 1) | x
+    return v
+
+
+def _pack_bits(bits, start, nbytes):
+    return bytes(_bits_value(bits, start + 8 * i, 8) for i in range(nbytes))
+
+
+def _first_falling_edge(bits, lo, hi):
+    """Index of the first 0 in bits[lo:hi] whose predecessor is 1: a start bit."""
+    for i in range(max(lo, 1), hi):
+        if bits[i] == 0 and bits[i - 1] == 1:
+            return i
+    return None
+
+
+def _first_zero(bits, lo, hi):
+    for i in range(lo, hi):
+        if bits[i] == 0:
+            return i
+    return None
+
+
+def _shift_order():
+    order = [0]
+    for k in range(1, SHIFT_SEARCH_BITS + 1):
+        order += [k, -k]
+    return order
+
+
+def _marginal(b, *bit_positions):
+    """The decoder's marginal count (data edges that landed on a sampling rise) summed over the
+    distinct bytes holding the given bits; a byte with no such count (a fake byte) adds 0."""
+    seen = set()
+    total = 0
+    for p in bit_positions:
+        k = p // 8
+        if 0 <= k < len(b) and k not in seen:
+            seen.add(k)
+            total += getattr(b[k], "marginal", 0)
+    return total
+
+
+def _marginal_span(b, lo_bit, hi_bit):
+    """The marginal count summed over every byte holding a bit in [lo_bit, hi_bit)."""
+    return _marginal(b, *range(max(lo_bit, 0), hi_bit, 8), hi_bit - 1)
+
+
+def _marginal_flag(n):
+    return ("edge marginal (%d data edge(s) in the byte(s) holding it landed on a sampling rise)"
+            % n)
+
+
+def _reply_start_fields(bits, b, f, st, fs, wide_reply):
+    """The fields of an R1 whose start bit is bit `st` of the envelope's MISO stream, the frame
+    having ended at bit `fs`."""
+    n_bits = len(bits)
+    grid_first = f["first"] + 6
+    out = {"start_bit": st, "byte_index": st // 8, "bit_offset": st % 8,
+           "ncr": st // 8 - grid_first, "on_grid": st % 8 == 0,
+           "complete": st + 8 <= n_bits, "bits_after_frame": st - fs,
+           "marginal": _marginal_span(b, st - 1, st + 8)}
+    out["late"] = st - fs > LATE_BITS
+    if out["complete"]:
+        out["r1"] = _bits_value(bits, st, 8)
+        out["r1_matches_driver"] = f["r1"] == out["r1"]
+        out["next_byte"] = _bits_value(bits, st + 8, 8) if st + 16 <= n_bits else None
+    else:
+        out["r1"], out["r1_matches_driver"], out["next_byte"] = None, None, None
+    flags = []
+    if not out["on_grid"]:
+        flags.append("off-grid: the R1 is %d bit(s) late against the byte grid (it starts at bit %d "
+                     "of byte %d)" % (st % 8, st % 8, st // 8))
+    if out["late"]:
+        flags.append("late: the R1 starts %d bit(s) after the frame, past the NCR limit of %d bits "
+                     "(%d bytes)" % (st - fs, LATE_BITS, NCR_MAX_BYTES))
+    if out["marginal"]:
+        flags.append(_marginal_flag(out["marginal"]))
+    if not out["complete"]:
+        flags.append("R1 cut by the capture")
+    elif f["r1"] != out["r1"]:
+        flags.append("the driver's R1 byte is %s, the card's is $%02X" % (
+            "absent" if f["r1"] is None else "$%02X" % f["r1"], out["r1"]))
+    wide = WIDE_REPLY_BYTES.get(f["cmd"]) if wide_reply else None
+    if wide and out["complete"] and st + 8 * wide <= n_bits:
+        out["reply_bits"] = 8 * wide
+        out["reply"] = _bits_value(bits, st, 8 * wide)
+        k = f["r1_byte"]
+        drv = None
+        if k is not None and k + wide <= len(b):
+            drv = 0
+            for x in b[k:k + wide]:
+                drv = (drv << 8) | x.miso
+        out["driver_reply"] = drv
+        if f["cmd"] == R2_COMMAND:
+            out["r2"], out["driver_r2"] = out["reply"], drv
+        if drv is not None and drv != out["reply"]:
+            flags.append("%s on the card's grid is $%0*X, the driver's bytes read $%0*X" % (
+                REPLY_NAMES[f["cmd"]], 2 * wide, out["reply"], 2 * wide, drv))
+    out["flags"] = flags
+    return out
+
+
+def _streaming_before(bits, sh, fi, f):
+    """Why a stop command's reply may be card data, or None: the capture shows the card was
+    streaming. That is a CMD12 sent after read data in the same envelope (a CMD18's blocks), or
+    any 0 bit in the 16 bits just before the frame (an idle card leaves 1s)."""
+    if fi > 0 and sh.frames[0]["cmd"] in (17, 18) and sh.nblocks > 0:
+        return "the stop follows read data in this envelope"
+    start = f["first"] * 8
+    if any(x == 0 for x in bits[max(0, start - 16):start]):
+        return "0 bits in the 16 bits before the stop frame"
+    return None
+
+
+def _scan_reply(bits, b, sh, fi, fs, fe):
+    """The first reply after command frame `fi`, which ended at bit fs, looked for in bits[fs:fe].
+    A CMD12 is marked possibly-data only when the capture shows the card streaming before it
+    (see _streaming_before): the stuff byte and streamed bytes can hold 0 bits, so a start bit
+    found there may not be the R1's. A stop sent to an idle card is not marked."""
+    f = sh.frames[fi]
+    rep = _scan_reply_core(bits, b, sh, f, fs, fe)
+    why = _streaming_before(bits, sh, fi, f) if f["cmd"] == 12 else None
+    if why:
+        rep["possibly_data"] = True
+        rep["flags"].append("possibly data (%s): the stuff byte and streamed bytes can hold 0 "
+                            "bits, so the start bit found here may not be the R1's" % why)
+    return rep
+
+
+def _scan_reply_core(bits, b, sh, f, fs, fe):
+    n_bits = len(bits)
+    rep = {"cmd": f["cmd"], "frame_byte": f["first"], "continuation": f["continuation"],
+           "window_bits": fe - fs, "driver_r1": f["r1"], "driver_r1_byte": f["r1_byte"],
+           "kind": "none", "flags": []}
+    low_at_end = bits[fs - 1] == 0
+    rep["line_low_at_frame_end"] = low_at_end
+    # CMD13's reply is a two-byte R2 unless an SD-status register follows (ACMD13: R1 only), judged
+    # as _scan_frame judges it, from the byte after the driver's R1
+    wide = not (f["cmd"] == R2_COMMAND and f["r1_byte"] is not None
+                and _register_follows(b, f["r1_byte"] + 1))
+    has_next = f is not sh.frames[-1]
+    if fs >= fe:
+        if has_next:
+            rep["kind"] = "cut-by-next-frame"
+            rep["flags"].append("cut by the next frame: the next command frame starts where this "
+                                "one ends, so the reply is not in the capture")
+        else:
+            rep["kind"] = "not-captured"
+            rep["flags"].append("not captured: the capture ends at the command frame, so the "
+                                "reply is not in it")
+        return rep
+    rep["marginal"] = _marginal_span(b, fs - 1, min(fe, fs + LATE_BITS + 8))
+    if low_at_end and bits[fs] == 0:
+        # The line was already low when the frame ended and stays low: no 1 -> 0 edge opens this
+        # reply. A run of exactly 8 low bits is an R1 $00 whose start bit has no edge. A shorter
+        # run followed by 1s to the end of the byte is a rise (the first byte of the exchange is
+        # 0^low 1^(8 - low)); one followed by a later 0 in the same byte is not a rise and not
+        # an R1 that can be told from data; a longer one is the line held low.
+        j = fs
+        while j < fe and bits[j] == 0:
+            j += 1
+        low = j - fs
+        first = _bits_value(bits, fs, 8) if fs + 8 <= n_bits else None
+        if low == 8 and j < fe:
+            rep["kind"] = "r1"
+            rep.update(_reply_start_fields(bits, b, f, fs, fs, wide))
+            rep["edge_less"] = True
+            rep["flags"].append("the line was low at the frame's end: this R1's start bit has no 1 "
+                                "to 0 edge, so it is read from the first low bit ($00)")
+            if f["cmd"] in R1B_COMMANDS:
+                rep["could_be_busy"] = True
+                rep["flags"].append("could be a busy tail: CMD%d can leave the card busy, and "
+                                    "busy holds the line low" % f["cmd"])
+            return rep
+        rep["low_bits"] = low
+        rep["first_byte"] = first
+        rest_high = j < fe and low < 8 and fs + 8 <= n_bits and all(bits[j:fs + 8])
+        if j < fe and low < 8 and not rest_high:
+            rep["kind"] = "low-run"
+            rep["ambiguous"] = True
+            rep["alt_r1"] = first
+            rep["flags"].append("ambiguous: the line was low at the frame's end for %d bit(s) and "
+                                "a 0 follows later in the byte ($%02X): neither a rise nor an R1 "
+                                "that can be told from card data" % (
+                                    low, first if first is not None else 0))
+            if rep["marginal"]:
+                rep["flags"].append(_marginal_flag(rep["marginal"]))
+            return rep
+        rep["kind"] = "rise" if low < 8 and j < fe else "held-low"
+        if rep["kind"] == "rise":
+            rep["rise_bit"] = j
+            rep["flags"].append("rise: the line was low at the frame's end and rose after %d "
+                                "low bit(s) with no start bit" % low)
+            # $7F, $3F, $1F and $0F..$01 are all legal R1 bytes on the wire, so no length of low
+            # run makes this certain
+            rep["ambiguous"] = True
+            rep["alt_r1"] = first
+            rep["flags"].append("ambiguous: a rise, or an R1 $%02X starting on the grid with "
+                                "the line already low" % first)
+        else:
+            rep["flags"].append("held low through %d bit(s) after the frame" % low)
+        # an R1 after the rise is looked for only where an R1 may start (the NCR window), never
+        # further out, where the bits can be card data
+        later = _first_falling_edge(bits, j, min(fe, fs + LATE_BITS + 1)) if j < fe else None
+        if later is not None:
+            rep["after"] = _reply_start_fields(bits, b, f, later, fs, wide)
+        if rep["marginal"]:
+            rep["flags"].append(_marginal_flag(rep["marginal"]))
+        return rep
+    st = _first_falling_edge(bits, fs, fe)
+    if st is None:
+        if has_next and fe - fs <= LATE_BITS:
+            rep["kind"] = "cut-by-next-frame"
+            rep["flags"].append("cut by the next frame: no reply start bit in the %d bit(s) before "
+                                "the next command frame, a window shorter than the NCR limit" %
+                                (fe - fs))
+        else:
+            rep["flags"].append("no reply start bit in the %d bit(s) after the frame" % (fe - fs))
+        if rep["marginal"]:
+            rep["flags"].append(_marginal_flag(rep["marginal"]))
+        return rep
+    rep["kind"] = "r1"
+    rep.update(_reply_start_fields(bits, b, f, st, fs, wide))
+    return rep
+
+
+def _read_blocks(bits, b, sh, f, fe, pos, out):
+    """Tokens and data phases of a read command, from bit `pos` (the end of its R1)."""
+    n_bits = len(bits)
+    fe_byte = fe // 8
+    blk = 0
+    while True:
+        z = _first_zero(bits, pos, fe)
+        if z is None:
+            if blk == 0:
+                out["tokens"].append({"cmd": f["cmd"], "block": 1, "kind": "none",
+                                      "flags": ["no token in the %d bit(s) after the R1" %
+                                                (fe - pos)]})
+            return
+        blk += 1
+        # Two readings of what the first 0 after the R1 begins: a start token ($FE: seven 1s then
+        # this 0) whose block follows, or a data error token (0000 xxxx) that starts at this 0.
+        # The start reading is confirmed only when the block after it passes its CRC-16.
+        start_cand = z - pos >= 7
+        start = z - 7 if start_cand else z
+        tok = {"cmd": f["cmd"], "block": blk, "start_bit": start, "byte_index": start // 8,
+               "bit_offset": start % 8, "on_grid": start % 8 == 0, "flags": [],
+               "value": _bits_value(bits, start, 8) if start + 8 <= n_bits else None,
+               "marginal": _marginal(b, z - 1, z), "confirmed": False}
+        cands = [k for k in range(f["first"], min(fe_byte, len(sh.roles)))
+                 if base_of(sh.roles[k]) in ("token", "etok") and sh.blk[k] == blk]
+        tok["driver_token_byte"] = cands[0] if cands else None
+        tok["driver_token"] = b[cands[0]].miso if cands else None
+        blk_item, nxt, stop = (None, None, True)
+        if start_cand:
+            blk_item, nxt, stop = _place_block(bits, b, sh, f, fe_byte, blk, z + 1)
+        # A data error token is 0000 xxxx with at least one error bit set (7.3.3.3), and the card
+        # goes idle after it, so the 8 bits after it are 1s. It is chosen only when the start
+        # reading was put to the test and failed (the block could be checked), or no start
+        # reading exists; never when the driver's own byte there is $FE; never on a block the
+        # capture cut off, where the start reading can neither be confirmed nor refuted.
+        err_value = _bits_value(bits, z, 8) if z + 8 <= n_bits else None
+        error_ok = (err_value is not None and err_value >> 4 == 0 and err_value & 0x0F != 0
+                    and z + 16 <= n_bits and all(bits[z + 8:z + 16]))
+        checkable = start_cand and blk_item["shifts_testable"] > 0
+        if start_cand and blk_item["crc_aligned"]:
+            tok["kind"], tok["confirmed"] = "start", True
+        elif error_ok and tok["driver_token"] != TOKEN_START_BLOCK and (checkable or not
+                                                                         start_cand):
+            tok.update(kind="error", start_bit=z, byte_index=z // 8, bit_offset=z % 8,
+                       on_grid=z % 8 == 0, value=err_value)
+            names = [n for i, n in enumerate(ERROR_TOKEN_BITS) if (err_value >> i) & 1]
+            tok["flags"].append("data error token $%02X (%s)" % (err_value, ", ".join(names)))
+            if start_cand:
+                tok["ambiguous"] = True
+                tok["flags"].append("ambiguous: also a $FE start token whose block fails its "
+                                    "CRC-16 at every testable shift")
+                blk_item = None
+        elif start_cand:
+            tok["kind"] = "start"
+            tok["confirmable"] = checkable
+            if checkable:
+                tok["flags"].append("start token unconfirmed: the block after it does not pass "
+                                    "its CRC-16 at any testable shift")
+            elif tok["driver_token"] == TOKEN_START_BLOCK and tok["on_grid"]:
+                # the driver read $FE on the grid and the capture ends inside the block: the token
+                # stands on the driver's byte, and the block cannot be checked either way
+                tok["basis"] = "the driver's $FE on the byte grid; the block is not in the capture"
+            else:
+                tok["flags"].append("start token unconfirmed: the capture ends inside the block")
+                if error_ok:
+                    tok["ambiguous"] = True
+                    tok["flags"].append("ambiguous: also a data error token $%02X" % err_value)
+        else:
+            tok["kind"] = "other"
+            tok["flags"].append("not a start-block token: the first 0 after the R1 follows fewer "
+                                "than 7 ones, and it does not begin 0000")
+        if not tok["on_grid"]:
+            tok["flags"].append("off-grid: the token is %d bit(s) late against the byte grid "
+                                "(it starts at bit %d of byte %d)" % (
+                                    tok["bit_offset"], tok["bit_offset"], tok["byte_index"]))
+        if tok["marginal"]:
+            tok["flags"].append(_marginal_flag(tok["marginal"]))
+        out["tokens"].append(tok)
+        if blk_item is not None:
+            out["blocks"].append(blk_item)
+        if blk_item is None or stop or f["cmd"] != 18 or not tok["confirmed"]:
+            return
+        pos = nxt
+
+
+def _resolve_shifts(bits, ref, ds, passing):
+    """Reduce the shifts at which a block's CRC-16 holds to the alignments that really differ.
+
+    Two facts about a zero-initialised CRC-16 codeword S (data then CRC, a multiple of the
+    generator, whose constant term is 1 so that dividing out a power of x keeps it a multiple):
+      * a window that starts before the token's last bit would put a token bit in the data, so
+        it cannot be the block (the data follows the token directly): such shifts are dropped;
+      * windows a < b both pass when the k = b - a bits before window b are 0 and the last k bits
+        of window b are 0, because window a is then window b with k zeros in front and its k
+        trailing zeros dropped. Those are one alignment, not two: a block that ends in a 0 CRC bit
+        passes one bit to the left too, the extra bit being the token's own last 0.
+    Returns (alignments, dropped): each alignment is {"shift_bits": the earliest shift that
+    holds, "equivalent": the others that are the same alignment}, and `dropped` the passing shifts
+    that start before the token's end. More than one alignment is a real ambiguity."""
+    length = BLOCK_BITS + CRC_BITS
+    keep = [s for s in passing if ref + s >= ds]
+    dropped = [s for s in passing if ref + s < ds]
+    groups = []
+    for s in keep:
+        if groups:
+            a = groups[-1][-1]
+            if not any(bits[ref + a:ref + s]) and not any(bits[ref + a + length:ref + s + length]):
+                groups[-1].append(s)
+                continue
+        groups.append([s])
+    return [{"shift_bits": g[0], "equivalent": g[1:]} for g in groups], dropped
+
+
+def _place_block(bits, b, sh, f, fe_byte, blk, ds):
+    """The data phase after a start token whose last bit is bit ds - 1: every shift within
+    SHIFT_SEARCH_BITS of the driver's first data bit (or of ds when the driver found no token) is
+    tried against the block's CRC-16, and every shift that holds is reported. Returns (item, the
+    bit after the block, stop)."""
+    n_bits = len(bits)
+    host = [bl for bl in sh.blocks if bl["kind"] == "read" and bl["blk"] == blk
+            and f["first"] < bl["first"] <= fe_byte]
+    ref = host[0]["first"] * 8 if host else ds
+    item = {"cmd": f["cmd"], "block": blk, "reference": "driver" if host else "token",
+            "token_end_bit": ds - 1, "flags": [], "shifts_total": SHIFTS_TOTAL}
+    passing, testable = [], 0
+    for s in _shift_order():
+        lo = ref + s
+        if lo < 0 or lo + BLOCK_BITS + CRC_BITS > n_bits:
+            continue
+        testable += 1
+        if cap_synth.crc16_ccitt_zero(_pack_bits(bits, lo, BLOCK_BITS // 8)) == \
+                _bits_value(bits, lo + BLOCK_BITS, CRC_BITS):
+            passing.append(s)
+    passing.sort()
+    drv = None
+    if host:
+        k = host[0]["first"]
+        if k + 1 < len(b):
+            drv = (b[k].miso << 8) | b[k + 1].miso
+    cands, before_token = _resolve_shifts(bits, ref, ds, passing)
+    item.update(driver_first=drv, shifts_testable=testable, shifts_passing=passing,
+                shifts_before_token=before_token, crc_aligned=bool(cands),
+                ambiguous=len(cands) > 1, shift_bits=None, card_first=None, folded=False,
+                shift_range=None)
+    if cands:
+        item["candidates"] = [dict(c, card_first=_bits_value(bits, ref + c["shift_bits"], 16))
+                              for c in cands]
+        item["folded"] = any(c["equivalent"] for c in cands)
+        if len(cands) == 1 and cands[0]["equivalent"]:
+            # zero bits around the block make several windows one codeword: the CRC cannot say
+            # where the block starts among them, so no single shift is given
+            rng = [cands[0]["shift_bits"]] + cands[0]["equivalent"]
+            item["shift_range"] = rng
+            item["flags"].append(
+                "equivalent alignments: shifts %+d..%+d (zero bits around the block make them one "
+                "codeword; the true start cannot be fixed by CRC)" % (rng[0], rng[-1]))
+        elif len(cands) == 1:
+            s = cands[0]["shift_bits"]
+            lo = ref + s
+            item.update(shift_bits=s, start_bit=lo, bit_offset=lo % 8,
+                        card_first=_bits_value(bits, lo, 16), token_to_data_bits=lo - ds)
+            if s:
+                item["flags"].append(
+                    "the card's block starts %d bit(s) %s against the driver's first data bit "
+                    "(card $%04X, driver %s)" % (abs(s), "late" if s > 0 else "early",
+                                                 item["card_first"],
+                                                 "-" if drv is None else "$%04X" % drv))
+            if lo - ds:
+                item["flags"].append("%d bit(s) between the token's last bit and the card's "
+                                     "first data bit" % (lo - ds))
+        else:
+            item["flags"].append("ambiguous: the block's CRC-16 holds at %d different "
+                                 "alignments (shifts %s; %d of %d shifts tested), so its grid is "
+                                 "not fixed" % (
+                                     len(cands), ", ".join("%+d" % c["shift_bits"]
+                                                           for c in cands), testable,
+                                     SHIFTS_TOTAL))
+        # (shifts_testable is carried as a field; a unique pass is not flagged for the shifts the
+        # capture could not reach, since a second pass there would be a coincidence of 1 in 65,536
+        # unless the block is degenerate, which the equivalence test above catches in range)
+        # continue from the END of the latest equivalent alignment, so the next token search never
+        # starts inside the trailing zeros of a folded block
+        last = max([cands[0]["shift_bits"]] + cands[0]["equivalent"])
+        return item, ref + last + BLOCK_BITS + CRC_BITS, False
+    if passing:
+        item["flags"].append("the block's CRC-16 holds only at shift(s) %s, which start before "
+                             "the token's last bit and so cannot be its data; no CRC-16 alignment "
+                             "after the token" % ", ".join("%+d" % s for s in passing))
+        nxt = ref + BLOCK_BITS + CRC_BITS
+        return item, nxt, True
+    if testable == 0:
+        item["flags"].append("not checked: the capture ends inside the block, so no shift could "
+                             "be tested")
+        return item, ref + BLOCK_BITS + CRC_BITS, True
+    item["flags"].append("no CRC-16 alignment among the %d of %d shifts that could be tested%s" % (
+        testable, SHIFTS_TOTAL, "" if testable == SHIFTS_TOTAL else
+        " (the other %d lie outside the capture)" % (SHIFTS_TOTAL - testable)))
+    nxt = ref + BLOCK_BITS + CRC_BITS
+    return item, nxt, nxt > n_bits
+
+
+def _write_responses(bits, b, sh, f, fe, out):
+    """The data response token of each block a write command sent."""
+    n_bits = len(bits)
+    fe_byte = fe // 8
+    for bl in sh.blocks:
+        if bl["kind"] != "write" or not (f["first"] < bl["first"] <= fe_byte):
+            continue
+        d = [k for k in range(bl["crc_first"] + 2, min(fe_byte, len(sh.roles)))
+             if base_of(sh.roles[k]) == "dresp" and sh.blk[k] == bl["blk"]]
+        lo = (bl["crc_first"] + 2) * 8
+        hi = min(n_bits, (d[0] + 2) * 8) if d else min(n_bits, lo + 64)
+        item = {"cmd": f["cmd"], "block": bl["blk"], "kind": "none", "flags": [],
+                "driver_token": b[d[0]].miso if d else None,
+                "driver_token_byte": d[0] if d else None}
+        t = item["driver_token"]
+        if t is not None:
+            item["driver_format_ok"] = (t & 0x11) == 0x01
+            item["driver_status"] = RESPONSE_STATUS.get(
+                (t >> 1) & 7, "not a status (%d)" % ((t >> 1) & 7))
+        # EVERY window shaped xxx0sss1 with a valid status is a reading: the three x bits are
+        # don't-care, so an idle 1 can serve as one and a token can be read a few bits early.
+        readings = []
+        for q in range(lo + 3, hi - 4):
+            if bits[q] == 0 and bits[q + 4] == 1 and ((bits[q + 1] << 2) | (bits[q + 2] << 1)
+                                                      | bits[q + 3]) in RESPONSE_STATUS:
+                start = q - 3
+                v = _bits_value(bits, start, 8)
+                readings.append({"start_bit": start, "byte_index": start // 8,
+                                 "bit_offset": start % 8, "on_grid": start % 8 == 0,
+                                 "value": v, "status": RESPONSE_STATUS[(v >> 1) & 7],
+                                 "marginal": _marginal(b, start - 1, start)})
+        item["readings"] = readings
+        item["ambiguous"] = len(readings) > 1
+        driver_valid = t is not None and (t & 0x11) == 0x01 and ((t >> 1) & 7) in RESPONSE_STATUS
+        # When the driver's own byte is a valid token its on-grid reading is preferred, but only
+        # while no rival reading carries a different status: a CRC-error $0B read one bit late is
+        # an accepted $85 on the grid, and preferring the driver's byte would hide the rejection.
+        prefer = [r for r in readings if d and r["start_bit"] == d[0] * 8] if driver_valid else []
+        if prefer and any(r["status"] != prefer[0]["status"] for r in readings):
+            prefer = []
+            item["status_conflict"] = True
+        chosen = prefer[0] if prefer else (readings[0] if len(readings) == 1 else None)
+        if chosen is not None:
+            item.update(kind="token", **chosen)
+        elif readings:
+            item["kind"] = "ambiguous"
+        if item["ambiguous"]:
+            item["flags"].append("ambiguous: %d valid readings of the data response: %s%s" % (
+                len(readings), "; ".join("$%02X (%s) at byte %d bit %d" % (
+                    r["value"], r["status"], r["byte_index"], r["bit_offset"]) for r in readings),
+                "; the driver's own byte is preferred (every reading has its status)" if prefer
+                else "; the readings differ in status, so the item has no single status"
+                if item.get("status_conflict") else
+                "; none is on the driver's byte, so none is taken as fact"))
+        if not readings:
+            item["flags"].append("no valid data response token (xxx0sss1, sss 010/101/110) in the "
+                                 "%d bit(s) after the CRC" % (hi - lo))
+        elif chosen is not None:
+            if not item["on_grid"]:
+                item["flags"].append("off-grid: the token is %d bit(s) late against the byte grid "
+                                     "(it starts at bit %d of byte %d)" % (
+                                         item["bit_offset"], item["bit_offset"],
+                                         item["byte_index"]))
+            if t is None:
+                item["flags"].append("the driver's byte grid holds no byte shaped like a token")
+            elif t != item["value"]:
+                item["flags"].append("the driver's byte reads $%02X, the card's grid reads $%02X "
+                                     "(%s)" % (t, item["value"], item["status"]))
+            if item["marginal"]:
+                item["flags"].append(_marginal_flag(item["marginal"]))
+        elif t is not None and not driver_valid:
+            item["flags"].append("the driver's byte reads $%02X, which is not a valid token" % t)
+        out["responses"].append(item)
+
+
+def wire_analysis(b, sh):
+    """Where each reply, token and data block starts on the CARD's bit grid, against the host's
+    byte grid, from the MISO bits of one envelope (`b` its bytes, `sh` its shape).
+
+    replies    per command frame: the first 1 -> 0 edge after the frame is the R1's start bit; its
+               envelope byte index, bit offset (0 = on the host's grid), NCR (bytes between the
+               frame and the byte holding the start bit), value, and the driver's own R1 byte.
+               When the line is low at the frame's end (any command) the first 1 -> 0 edge is not
+               a start bit: 8 low bits are an R1 $00 with no edge, fewer a `rise` (4 to 7 are also
+               flagged ambiguous with an R1 on the grid), more `held-low`. CMD13 carries the R2,
+               CMD8 and CMD58 the R7 and R3, on the card's grid beside the driver's bytes. A CMD12
+               is marked possibly-data. `late` is more than LATE_BITS after the frame's last bit.
+    tokens     a read's first 0 after the R1: a start token ($FE, seven 1s then the 0), confirmed
+               only when its block passes its CRC-16, or a data error token (0000 xxxx), read from
+               the token's actual bits; where it starts against the byte grid.
+    blocks     a read's data phase on the card's grid: every shift within SHIFT_SEARCH_BITS of the
+               driver's first data bit at which the block's CRC-16 holds (several is ambiguous),
+               how many of the 15 shifts could be tested, the card's first two bytes and the
+               driver's. A positive shift is late.
+    responses  a write's data response, EVERY valid xxx0sss1 reading on the card's grid beside the
+               byte the driver took; the driver's own on-grid byte is preferred when it is a valid
+               token, and several readings are ambiguous, never one taken as fact.
+    Every start-bit item carries the decoder's marginal count and flags "edge marginal".
+    """
+    bits = _lane_bits(b, "miso")
+    out = {"replies": [], "tokens": [], "blocks": [], "responses": []}
+    n_bits = len(bits)
+    for fi, f in enumerate(sh.frames):
+        fs = (f["first"] + 6) * 8
+        if fs < 8 or fs > n_bits:
+            continue
+        fe = sh.frames[fi + 1]["first"] * 8 if fi + 1 < len(sh.frames) else n_bits
+        rep = _scan_reply(bits, b, sh, fi, fs, fe)
+        out["replies"].append(rep)
+        top = rep if rep["kind"] == "r1" else rep.get("after")
+        if top is not None and top.get("complete") and f["cmd"] in (17, 18):
+            _read_blocks(bits, b, sh, f, fe, top["start_bit"] + 8, out)
+        elif f["cmd"] in (24, 25):
+            _write_responses(bits, b, sh, f, fe, out)
+    return out
+
+
+def wire_grid(txn):
+    """The shape and the bit-grid analysis of one transaction's bytes (what the tests call)."""
+    sh = shape_envelope(txn)
+    return wire_analysis(txn.bytes, sh)
+
+
 def base_of(role):
     return role[2:] if role.startswith("n:") else role
 
@@ -679,6 +1299,7 @@ class Instance(object):
         self.rep = 0
         self.seg = 0
         self.layout = ""            # the build of the capture it came from
+        self.grid = None            # wire_analysis(): replies, tokens, blocks, responses
 
     def add(self, name, kind, value):
         o = self.obs.get(name)
@@ -770,6 +1391,7 @@ def analyse_envelope(ctx, txn, index, prev_txn):
                                 "is not in the capture" if cut else
                                 "no command frame with a recognisable start")
     inst.kind = kind_label(sh)
+    inst.grid = wire_analysis(txn.bytes, sh) if sh.frames else None
     inst.cmd = sh.frames[0]["cmd"] if sh.frames else None
     inst.hot = inst.cmd in HOT_COMMANDS
     inst.blocks = sh.nblocks
@@ -1064,6 +1686,10 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment)
     for i in range(len(insts) - 1):
         a, c = insts[i], insts[i + 1]
         ea, ec = txns[i].envelope, txns[i + 1].envelope
+        if a.cmd in (17, 18) and c.cmd == 13 and c.grid:
+            for rep in c.grid["replies"]:
+                if rep["cmd"] == 13 and not rep["continuation"]:
+                    rep["post_read_of"] = a.cmd
         if ea.cs_rise is None or not ec.complete:
             continue
         sps = result.capture.sample_sysclks
@@ -1564,6 +2190,114 @@ def burst_failures(an):
     return sum(1 for b in an.bursts if b["status"] == FAIL)
 
 
+GRID_ITEM_NAMES = (("replies", "reply"), ("tokens", "token"), ("blocks", "block"),
+                   ("responses", "response"))
+
+
+def grid_items(an):
+    """Every reply, token, data block and data response the bit-grid analysis found, each with the
+    capture, scenario, window, repeat and transaction it came from, and its flags (the flags of a
+    reply that comes after a rise are carried up with a 'then' prefix)."""
+    items = []
+    for inst in an.instances:
+        if not inst.grid:
+            continue
+        for key, name in GRID_ITEM_NAMES:
+            for it in inst.grid[key]:
+                row = dict(it)
+                row["flags"] = list(it.get("flags", [])) + [
+                    "then: " + fl for fl in it.get("after", {}).get("flags", [])]
+                row.update(item=name, capture=inst.ident, scenario=inst.scen, window=inst.win,
+                           repeat=inst.rep, segment=inst.seg, transaction=inst.index,
+                           clock_mhz=inst.clk, transaction_kind=inst.kind)
+                items.append(row)
+    return items
+
+
+def grid_summary(items):
+    """Counts over grid_items(). A flag is a fact about the wire, not a tier-1 verdict: nothing
+    here changes the tier-1 counts or the exit status."""
+    def n(item, pred=lambda r: True):
+        return sum(1 for r in items if r["item"] == item and pred(r))
+    return {
+        "items": len(items), "flagged": sum(1 for r in items if r["flags"]),
+        "replies": n("reply"),
+        "replies_r1": n("reply", lambda r: r["kind"] == "r1"),
+        "replies_off_grid": n("reply", lambda r: r["kind"] == "r1" and not r["on_grid"]),
+        "replies_late": n("reply", lambda r: r["kind"] == "r1" and r["late"]),
+        "replies_rise": n("reply", lambda r: r["kind"] == "rise"),
+        "replies_held_low": n("reply", lambda r: r["kind"] == "held-low"),
+        "replies_none": n("reply", lambda r: r["kind"] == "none"),
+        "replies_not_captured": n("reply", lambda r: r["kind"] == "not-captured"),
+        "replies_cut_by_next_frame": n("reply", lambda r: r["kind"] == "cut-by-next-frame"),
+        "replies_low_run": n("reply", lambda r: r["kind"] == "low-run"),
+        "replies_possibly_data": n("reply", lambda r: r.get("possibly_data", False)),
+        "replies_ambiguous": n("reply", lambda r: r.get("ambiguous", False)),
+        "tokens": n("token"), "tokens_off_grid": n("token", lambda r: "on_grid" in r
+                                                   and not r["on_grid"]),
+        "tokens_error": n("token", lambda r: r["kind"] == "error"),
+        "tokens_unconfirmed": n("token", lambda r: r["kind"] == "start"
+                                and not r["confirmed"]),
+        "blocks": n("block"),
+        "blocks_shifted": n("block", lambda r: r.get("shift_bits") not in (None, 0)),
+        "blocks_unaligned": n("block", lambda r: not r.get("crc_aligned")),
+        "blocks_ambiguous": n("block", lambda r: r.get("ambiguous", False)),
+        "blocks_folded": n("block", lambda r: r.get("folded", False)),
+        "responses": n("response"),
+        "responses_off_grid": n("response", lambda r: r["kind"] == "token"
+                                and not r["on_grid"]),
+        "responses_ambiguous": n("response", lambda r: r.get("ambiguous", False)),
+    }
+
+
+def grid_cells(r):
+    """(where, the card's grid, the driver's bytes) for one grid item, as text."""
+    def hx(v, w=2):
+        return "-" if v is None else "$%0*X" % (w, v)
+    it = r["item"]
+    if it == "reply":
+        if r["kind"] == "r1":
+            card = "R1 %s" % hx(r["r1"])
+            if "r2" in r:
+                card += ", R2 %s" % hx(r["r2"], 4)
+            return ("byte %d bit %d (NCR %d)" % (r["byte_index"], r["bit_offset"], r["ncr"]), card,
+                    "R1 %s" % hx(r["driver_r1"]))
+        if r["kind"] == "not-captured":
+            return ("the capture ends at the frame", "-", "-")
+        if r["kind"] == "cut-by-next-frame":
+            return ("cut by the next frame (%d bit(s))" % r["window_bits"], "-", "-")
+        if r["kind"] in ("rise", "held-low", "low-run"):
+            return ("frame end, %d low bit(s)" % r["low_bits"], "%s %s" % (
+                r["kind"], hx(r.get("first_byte"))), "R1 %s" % hx(r["driver_r1"]))
+        return ("no start bit in %d bit(s)" % r["window_bits"], "-", "R1 %s" % hx(r["driver_r1"]))
+    if it == "token":
+        if r["kind"] == "none":
+            return ("-", "-", "-")
+        return ("byte %d bit %d" % (r["byte_index"], r["bit_offset"]), "%s %s" % (
+            r["kind"], hx(r["value"])), hx(r["driver_token"]))
+    if it == "block":
+        if r.get("shift_range"):
+            where = "equivalent shifts %+d..%+d" % (r["shift_range"][0], r["shift_range"][-1])
+        elif r.get("ambiguous"):
+            where = "ambiguous: shifts %s" % ", ".join("%+d" % c["shift_bits"]
+                                                       for c in r["candidates"])
+        elif r.get("shift_bits") is None:
+            where = "no CRC-16 alignment (%d of %d shifts tested)" % (
+                r["shifts_testable"], r["shifts_total"])
+        else:
+            where = "%+d bit(s) from the driver's start (%d of %d shifts tested)" % (
+                r["shift_bits"], r["shifts_testable"], r["shifts_total"])
+        return (where, hx(r.get("card_first"), 4), hx(r["driver_first"], 4))
+    if r["kind"] == "none":
+        return ("no token on the card's grid", "-", hx(r["driver_token"]))
+    if r["kind"] == "ambiguous":
+        return ("%d readings" % len(r["readings"]), ", ".join(
+            "%s at byte %d bit %d" % (hx(x["value"]), x["byte_index"], x["bit_offset"])
+            for x in r["readings"]), hx(r["driver_token"]))
+    return ("byte %d bit %d" % (r["byte_index"], r["bit_offset"]),
+            "%s (%s)" % (hx(r["value"]), r["status"]), hx(r["driver_token"]))
+
+
 def hot_rank(an):
     """Tier 2: hot-path driver-owned gaps outside card waits, ranked by cost x frequency."""
     rows = []
@@ -1804,6 +2538,10 @@ def render(an, inputs, burst_tol):
       len(an.fragments))
     w("- Payload bursts with idle inside: **%d** of %d." % (bf, len(an.bursts)))
     w("- UNEXPLAINED gaps: **%d**." % len(un))
+    gi = grid_items(an)
+    w("- Bit-grid items flagged (a reply, token or block off the host's byte grid, a rise, a late "
+      "reply; section 11, not a tier-1 verdict): **%d** of %d." % (
+          sum(1 for r in gi if r["flags"]), len(gi)))
     w("- Kinds of transaction: %d; of those on a hot path: %d." % (
         len(set(p.kind for p in an.pairs.values() if not p.kind.startswith("between"))),
         len(set(p.kind for p in an.pairs.values()
@@ -2041,6 +2779,57 @@ def render(an, inputs, burst_tol):
                 w("- " + "; ".join("%s=%s %s" % (r["id"], r["value"], r["verdict"])
                                    for r in rows))
             w("")
+    w("## 11. The card's bit grid: replies, tokens and data blocks")
+    w("")
+    w("The host reads whole bytes counted from the CS fall; the card shifts bits out one a clock "
+      "and may start a reply, a token or a block at any bit. This section reads the MISO bits "
+      "with no byte boundary and reports where each thing starts against the host's grid. A "
+      "reply starts at the first 1 to 0 edge after the command frame (an R1's MSB is 0). NCR is "
+      "the whole bytes between the frame and the byte holding that start bit; the SPI limit is "
+      "%d. For every command, a line that is low at the frame's end has no start-bit edge: 8 "
+      "low bits are an R1 $00, a shorter run that rises within the byte is a rise and not an R1, "
+      "a longer run is held low. A read's token is $FE (seven 1s then a 0), confirmed only when "
+      "its block's CRC-16 holds, or a data error token; its block is placed by the shift, "
+      "within %d bit(s) of the driver's first data bit, at which the block's CRC-16 holds "
+      "(windows that start before the token's end are dropped, and windows that differ only by "
+      "zero bits at both ends are one alignment). A write's data response is found as "
+      "xxx0sss1 on the card's grid, every valid reading kept. "
+      "These are facts about the wire. They are not tier-1 checks, and they change neither the "
+      "tier-1 counts nor the exit status." % (NCR_MAX_BYTES, SHIFT_SEARCH_BITS))
+    w("")
+    gs = grid_summary(gi)
+    w("| Item | Count | Flagged |")
+    w("|---|---|---|")
+    for key, name in GRID_ITEM_NAMES:
+        item = name
+        w("| %s | %d | %d |" % (key, sum(1 for r in gi if r["item"] == item),
+                                sum(1 for r in gi if r["item"] == item and r["flags"])))
+    w("")
+    w("Replies: %d R1 (%d off-grid, %d late), %d rise (%d ambiguous), %d held low, %d with no "
+      "start bit. Tokens off-grid: %d, error tokens: %d, start tokens unconfirmed: %d. Blocks "
+      "shifted from the driver's: %d, ambiguous: %d, with no CRC alignment: %d. Data responses "
+      "off-grid: %d, ambiguous: %d. Positive offsets and shifts are late." % (
+          gs["replies_r1"], gs["replies_off_grid"], gs["replies_late"], gs["replies_rise"],
+          gs["replies_ambiguous"], gs["replies_held_low"], gs["replies_none"],
+          gs["tokens_off_grid"], gs["tokens_error"], gs["tokens_unconfirmed"],
+          gs["blocks_shifted"], gs["blocks_ambiguous"], gs["blocks_unaligned"],
+          gs["responses_off_grid"], gs["responses_ambiguous"]))
+    w("")
+    flagged = [r for r in gi if r["flags"]]
+    if flagged:
+        w("| Capture | Scenario | Window | Rep | MHz | Transaction | Item | Cmd | Where | Card's "
+          "grid | Driver's bytes | Flags |")
+        w("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for r in flagged:
+            where, card, drv = grid_cells(r)
+            w("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["capture"], r["scenario"], r["window"], r["repeat"], r["clock_mhz"],
+                r["transaction_kind"], r["item"], r["cmd"], where, card, drv,
+                "; ".join(r["flags"])))
+        w("")
+    else:
+        w("No item is flagged.")
+        w("")
     return "\n".join(L)
 
 
@@ -2084,6 +2873,9 @@ def as_json(an, inputs, burst_tol):
         "cs_high": an.cs_high, "bursts": an.bursts,
         "tier2": hot_rank(an), "tier3": hidden_rank(an), "tier4": cold_rows(an),
         "unexplained": unexplained_rows(an), "premeasure": an.premeasure,
+        "bit_grid": {"limits": {"ncr_max_bytes": NCR_MAX_BYTES,
+                                "shift_search_bits": SHIFT_SEARCH_BITS},
+                     "summary": grid_summary(grid_items(an)), "items": grid_items(an)},
     }
 
 
