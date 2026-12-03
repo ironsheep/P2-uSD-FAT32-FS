@@ -27,6 +27,10 @@ echo "compiler: $(pnut-ts --version 2>&1 | head -1)"
 echo ""
 
 pass=0; fail=0; failed=""; stale_retries=0
+# The formatter's bench symbols with a sample serial number ($0000_0F14), one copy for every entry that
+# builds the formatter as it runs at the bench: the "#bench" entry and the vehicle's "#fp" entry. A
+# one-line assignment on purpose: compile_one.sh reads it from here, so the symbols are never copied.
+FORMAT_BENCH_DEFS="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
 # COVERAGE: the glob must reach the SHIPPING top-level programs in src/UTILS --
 # SD_card_identify, SD_card_characterize, SD_performance_benchmark, SD_format_card,
 # SD_FAT32_audit, SD_FAT32_fsck -- and SD_demo_shell as well as EXAMPLES. A glob that
@@ -43,25 +47,65 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_mount_tests.spin2#watch" \
-         "$ROOT/src/UTILS/SD_format_card.spin2#bench"; do
+         "$ROOT/src/UTILS/SD_format_card.spin2#bench" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fi" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#ro" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#readback" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#fp" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hooks" \
+         "$ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2#hs"; do
     # A "#watch" entry is the same file built a second time with the opt-in write watch
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
     # A "#bench" entry is the formatter's bench build, which declares the regression card table
     # and is otherwise built at the bench, by the runners, for the card in the socket, and by
-    # compile_one.sh from this entry's symbols: here with a sample serial number ($0000_0F14), so
-    # a break in it is seen before a visit. Its binary
-    # goes to a scratch directory (-o) and is removed, so src/UTILS/SD_format_card.bin stays the
-    # user build the plain SD_format_card.spin2 entry wrote.
-    DEFS=""; BENCH=0
-    if [[ "$f" == *"#watch" ]]; then
-        f="${f%"#watch"}"
-        DEFS="-D RT_WATCH -D RT_WATCH_PROBE"
-    elif [[ "$f" == *"#bench" ]]; then
-        f="${f%"#bench"}"
-        DEFS="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
-        BENCH=1
-    fi
+    # compile_one.sh from FORMAT_BENCH_DEFS above: here with a sample serial number ($0000_0F14), so
+    # a break in it is seen before a visit.
+    # "#fi", "#ro", "#readback" and "#fp" are the bus-transaction audit's build arms
+    # (diagnostic-tests/SD_bus_transaction_audit.spin2), each a second build of the vehicle that no
+    # other target compiles, because the plain entry builds its default arm and a run builds one arm
+    # at the bench. They are AUDIT_FIRST_INIT (at 200 MHz, as it is run), AUDIT_READ_ORDER,
+    # AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE, which also needs the formatter's bench symbols and
+    # takes the same sample serial number as "#bench". "#hooks" and "#hs" are its two older arms,
+    # AUDIT_HOOKS and AUDIT_HS (AUDIT_EXTRA_PATHS adds no capture, so it has no entry). Bus capture is built with NEIGHBOUR_56, so each
+    # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
+    # A variant that names a SCRATCH binary (-o) has it written to a scratch directory and removed, so
+    # the .bin the plain entry for the same file wrote (src/UTILS/SD_format_card.bin, diagnostic-tests/
+    # SD_bus_transaction_audit.bin) stays the user build or the default arm.
+    DEFS=""; SCRATCH_BIN=""
+    case "$f" in
+        *"#watch")
+            f="${f%"#watch"}"
+            DEFS="-D RT_WATCH -D RT_WATCH_PROBE" ;;
+        *"#bench")
+            f="${f%"#bench"}"
+            DEFS="$FORMAT_BENCH_DEFS"
+            SCRATCH_BIN="SD_format_card_bench" ;;
+        *"#fi")
+            f="${f%"#fi"}"
+            DEFS="-D NEIGHBOUR_56 -D SD_TEST_CLK_200 -D AUDIT_FIRST_INIT"
+            SCRATCH_BIN="SD_bus_transaction_audit_fi" ;;
+        *"#ro")
+            f="${f%"#ro"}"
+            DEFS="-D NEIGHBOUR_56 -D AUDIT_READ_ORDER"
+            SCRATCH_BIN="SD_bus_transaction_audit_ro" ;;
+        *"#readback")
+            f="${f%"#readback"}"
+            DEFS="-D NEIGHBOUR_56 -D AUDIT_STRAND_READBACK"
+            SCRATCH_BIN="SD_bus_transaction_audit_readback" ;;
+        *"#fp")
+            f="${f%"#fp"}"
+            DEFS="-D NEIGHBOUR_56 -D AUDIT_FORMAT_PROBE $FORMAT_BENCH_DEFS"
+            SCRATCH_BIN="SD_bus_transaction_audit_fp" ;;
+        *"#hooks")
+            f="${f%"#hooks"}"
+            DEFS="-D NEIGHBOUR_56 -D AUDIT_HOOKS"
+            SCRATCH_BIN="SD_bus_transaction_audit_hooks" ;;
+        *"#hs")
+            f="${f%"#hs"}"
+            DEFS="-D NEIGHBOUR_56 -D AUDIT_HS"
+            SCRATCH_BIN="SD_bus_transaction_audit_hs" ;;
+    esac
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
     # `pnut-ts -i` writes <name>__pre.spin2 beside the source and normally removes it, but
@@ -81,10 +125,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     [[ -n "$DEFS" ]] && relpath+=" ($DEFS)"
     rel() { python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$d"; }
     OUTARG=(); BENCH_DIR=""
-    if [[ $BENCH -eq 1 ]]; then
-        BENCH_DIR="$(mktemp -d)" || { echo "FATAL: cannot create a scratch directory for the formatter's bench build" >&2; exit 2; }
+    if [[ -n "$SCRATCH_BIN" ]]; then
+        BENCH_DIR="$(mktemp -d)" || { echo "FATAL: cannot create a scratch directory for the $SCRATCH_BIN build" >&2; exit 2; }
         trap 'rm -rf "$BENCH_DIR"' EXIT
-        OUTARG=(-o "$BENCH_DIR/SD_format_card_bench")
+        OUTARG=(-o "$BENCH_DIR/$SCRATCH_BIN")
     fi
     out="$(cd "$d" && $TMO pnut-ts -d $CACHE $DEFS ${OUTARG[@]+"${OUTARG[@]}"} \
             -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
@@ -119,7 +163,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     fi
 
     if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out" \
-            || { [[ -n "$BENCH_DIR" ]] && [[ ! -f "$BENCH_DIR/SD_format_card_bench" ]]; }; then
+            || { [[ -n "$BENCH_DIR" ]] && [[ ! -f "$BENCH_DIR/$SCRATCH_BIN" ]]; }; then
         fail=$((fail+1)); failed+="  $relpath"$'\n'
         printf 'FAIL  %s\n' "$relpath"
         grep -E ":[0-9]+:error:" <<<"$out" | head -2 | sed 's/^/        /'

@@ -8,7 +8,9 @@
 #   -D      Passed through to pnut-ts for every program built (repeatable), as run_test.sh
 #           passes it, so a build arm can be compiled here before it reaches the bench. The
 #           formatter's bench symbols (FORMAT_EXPECT_CID, FORMAT_PSN_<pos>_<hex digit>) are the
-#           one exception: they go to SD_format_card alone (THE FORMATTER'S BENCH BUILD).
+#           one exception: they go to SD_format_card, and to diagnostic-tests/
+#           SD_bus_transaction_audit.spin2 when -D AUDIT_FORMAT_PROBE is among the symbols given,
+#           and to no other program (THE FORMATTER'S BENCH BUILD).
 #
 # WHAT IT IS FOR
 #   The full compile gate (./run_regression.sh --compile-only) rebuilds every suite,
@@ -80,11 +82,18 @@
 #   -D FORMAT_EXPECT_CID is given here, the build of SD_format_card is itself a bench build: it
 #   takes that include path, and no second one is made.
 #   The bench symbols given here (FORMAT_EXPECT_CID and every FORMAT_PSN_<pos>_<hex digit>) reach
-#   SD_format_card and no other program. They select its bench arm, and only it is built as one:
-#   every other program that reaches isp_format_utility (the demo shell, SD_RT_format_tests and
-#   the other suites) is built as the full gate builds it, without them, and a line says so.
-#   Given to them, those programs would fail for want of the card table on their include path or
-#   of the register tier, a red that says nothing of the change.
+#   exactly two programs: SD_format_card, and the bus-transaction audit vehicle
+#   (diagnostic-tests/SD_bus_transaction_audit.spin2) when -D AUDIT_FORMAT_PROBE is among the
+#   symbols given -- the one arm of the vehicle that runs the formatter, and the one that refuses to
+#   compile without them. No other program gets them. They select SD_format_card's bench arm, and
+#   only it is built as one: every other program that reaches isp_format_utility (the demo shell,
+#   SD_RT_format_tests, the other suites, and the vehicle without -D AUDIT_FORMAT_PROBE) is built as
+#   the full gate builds it, without them, and a line says so. Given to them, those programs would
+#   fail for want of the card table on their include path or of the register tier, or, for the
+#   vehicle's other arms, on its #error that FORMAT_EXPECT_CID needs AUDIT_FORMAT_PROBE: a red that
+#   says nothing of the change.
+#   check_compiles.sh holds the sample symbols once, as FORMAT_BENCH_DEFS, for its "#bench" entry and
+#   its vehicle "#fp" entry; the bench build below reads them from there.
 #
 # ENVIRONMENT (same meaning as in run_regression.sh and run_test.sh)
 #   USE_CACHE=0      Do not use the object cache.
@@ -117,7 +126,7 @@ fi
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
-DEFINE_FLAGS=""     # every -D given, for SD_format_card
+DEFINE_FLAGS=""     # every -D given, for SD_format_card and, with -D AUDIT_FORMAT_PROBE given, the audit vehicle
 COMMON_DEFS=""      # every -D given but the bench symbols, for every other program
 BENCH_DEFS=""       # the bench symbols given: FORMAT_EXPECT_CID and FORMAT_PSN_<pos>_<hex digit>
 MAP_FLAG=""
@@ -145,6 +154,9 @@ BENCH_INCLUDES="-I ../ -I ./ -I ../DEMO/ -I ../regression-tests/"
 BENCH_GIVEN=0
 [[ " $DEFINE_FLAGS " == *" -D FORMAT_EXPECT_CID "* ]] && BENCH_GIVEN=1
 FORMATTER="$PROJECT_ROOT/src/UTILS/SD_format_card.spin2"
+AUDIT_VEHICLE="$PROJECT_ROOT/diagnostic-tests/SD_bus_transaction_audit.spin2"
+PROBE_GIVEN=0       # -D AUDIT_FORMAT_PROBE was given: the vehicle then takes the bench symbols too
+[[ " $DEFINE_FLAGS " == *" -D AUDIT_FORMAT_PROBE "* ]] && PROBE_GIVEN=1
 BENCH_SCRATCH=""    # the bench build's scratch directory while it exists; the EXIT trap removes it
 
 if [[ $# -ne 1 || "$1" == -* ]]; then
@@ -154,7 +166,8 @@ if [[ $# -ne 1 || "$1" == -* ]]; then
     echo "  <path> is ONE file, relative to tools/ or the repo root, or absolute."
     echo "  -D <sym> is passed through to pnut-ts for every program built (repeatable), as"
     echo "  run_test.sh does, so a build arm can be compiled before it reaches the bench. The"
-    echo "  formatter's bench symbols (FORMAT_EXPECT_CID, FORMAT_PSN_*) reach SD_format_card alone."
+    echo "  formatter's bench symbols (FORMAT_EXPECT_CID, FORMAT_PSN_*) reach SD_format_card, and the"
+    echo "  audit vehicle when -D AUDIT_FORMAT_PROBE is given, and no other program."
     exit 4
 fi
 
@@ -227,11 +240,13 @@ _compile() {
     base="$(basename "$file" .spin2)"
     rel="${file#$PROJECT_ROOT/}"
 
-    # the bench symbols select SD_format_card's bench arm and reach no other program (THE FORMATTER'S BENCH BUILD)
+    # the bench symbols reach SD_format_card, and the audit vehicle when -D AUDIT_FORMAT_PROBE is given, and no
+    # other program (THE FORMATTER'S BENCH BUILD)
     local flags defs="$COMMON_DEFS"
     [[ "$file" == "$FORMATTER" ]] && defs="$DEFINE_FLAGS"
-    if [[ -n "$BENCH_DEFS" && "$file" != "$FORMATTER" ]]; then
-        echo "  note: $rel is built without the bench symbols given (${BENCH_DEFS# }): they are SD_format_card's alone"
+    [[ "$file" == "$AUDIT_VEHICLE" && "$PROBE_GIVEN" -eq 1 ]] && defs="$DEFINE_FLAGS"
+    if [[ -n "$BENCH_DEFS" && "$defs" != "$DEFINE_FLAGS" ]]; then
+        echo "  note: $rel is built without the bench symbols given (${BENCH_DEFS# }): they are SD_format_card's, and the audit vehicle's with -D AUDIT_FORMAT_PROBE"
     fi
     case "$dir" in
         "$PROJECT_ROOT/src/regression-tests")
@@ -271,11 +286,11 @@ _compile_bench() {
     local dir="$PROJECT_ROOT/src/UTILS"
     local rel="src/UTILS/SD_format_card.spin2#bench"
     local defs scratch out prev_trap
-    # check_compiles.sh owns the sample build's symbols: they are read from its "#bench" entry, never copied here
-    defs="$(sed -n 's/^[[:space:]]*DEFS="\(-D FORMAT_EXPECT_CID[^"]*\)"[[:space:]]*$/\1/p' "$SCRIPT_DIR/check_compiles.sh" | head -1)"
+    # check_compiles.sh owns the sample build's symbols: they are read from its FORMAT_BENCH_DEFS, never copied here
+    defs="$(sed -n 's/^FORMAT_BENCH_DEFS="\(-D FORMAT_EXPECT_CID[^"]*\)"[[:space:]]*$/\1/p' "$SCRIPT_DIR/check_compiles.sh" | head -1)"
     if [[ -z "$defs" ]]; then
         echo -e "  ${RED}FAIL${NC}: $rel"
-        echo "  the bench build's -D symbols could not be read from tools/check_compiles.sh's \"#bench\" entry"
+        echo "  the bench build's -D symbols could not be read from FORMAT_BENCH_DEFS in tools/check_compiles.sh"
         FAILED+=("$rel")
         return
     fi

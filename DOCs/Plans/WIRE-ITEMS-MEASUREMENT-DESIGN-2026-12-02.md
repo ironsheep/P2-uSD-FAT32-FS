@@ -281,11 +281,15 @@ allowed, adds two swaps and about 16 min across the closing power-off and the ne
 | #34 (`:290`) | R, refused every attempt (`:2434-2436`); P1 (`:2440-2441`) | 7,168 refused; 7,680 | — |
 | #35 (`:307`) | the busy-check write (`:2523-2525`) | 8,192 | the card survived #34 |
 
-- **The classes.** It reads the sector once and prints its first 16 bytes and CRC-16. It classifies the block as one
-  of the patterns above (6,656, 5,120, 5,632, 1,024, 1,536, 7,168, 7,680, 8,192), as all `$00`, all `$FF`, or other. For
-  each position the nonce is recovered from the block's first four bytes and checked over all 512 (the pattern's
-  definition, `isp_rt_utilities.spin2:2041-2044`). The recovered nonce is compared by hand with the run's, which the run's
-  mismatch line prints (log `:292`). **No read is added to the run itself**: the classes are a baseline from the
+- **The classes.** It reads the sector once and prints its first 16 bytes and CRC-16. It classifies the block as the
+  suite's pattern, all `$00`, all `$FF`, or other. **Corrected at the code's deep audit (2026-12-02): the block cannot
+  name its own position.** Moving the position adds one constant to every byte, and the nonce's low byte absorbs it, so a
+  pattern block matches at all eight positions, each under a nonce of its own. The arm therefore prints, for each of the
+  eight positions (6,656, 5,120, 5,632, 1,024, 1,536, 7,168, 7,680, 8,192), the nonce that position implies (the
+  pattern's definition, `isp_rt_utilities.spin2:2041-2044`). The position is the one whose nonce equals the run's, which
+  the run's mismatch line prints (log `:292`). Two positions cannot give the same nonce: the shift at position 512k is
+  202k mod 256, distinct for the eight k (2, 3, 10, 11, 13, 14, 15, 16). A block left by another run is still classed as the
+  pattern, but none of its eight nonces equals the run's, except by a 32-bit coincidence. **No read is added to the run itself**: the classes are a baseline from the
   suite's code, not from a pre-read.
 - **What it can and cannot read.** It reads #34's outcome only if #35's write never landed, as at crossing 177. If
   the card survived #34, the sector holds #35's block (8,192), and the reading comes from the forced limb's own check of
@@ -881,7 +885,7 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
 | C0 | **Watcher modes.** (a) In the suite (C7): the `WM_TIME` part of the vehicle's `watchOnce` (`SD_bus_transaction_audit.spin2:1294-1301`, `:1332-1334`), with `wGo` set at the stamp. (b) In the vehicle, the new **`WM_DIAG_SECTOR`** for FP: poll `sd.getWriteDiag()`'s sector until it equals the target, stamp, then freeze `wDt` later. `getWriteDiag()` only reads hub variables (`micro_sd_fat32_fs.spin2:7018-7021`, working tree), so it is safe to call from the watcher's cog | the suite (a); `SD_bus_transaction_audit.spin2` (b) | `WM_STAMP` is dropped (§1.1). No other mode changes |
 | C1 | Arm **`AUDIT_FIRST_INIT`** (FI), and sub-flag **`FI_LATE`** (arms C6's knob, prints its byte log; exports `SD_INCLUDE_TEST_HOOKS`) | `SD_bus_transaction_audit.spin2` | exports `SD_INCLUDE_HEALTH` under this arm, a stated exception (§3.3); 200 MHz by its run line; dt 600 µs |
 | C2 | Arm **`AUDIT_READ_ORDER`** (RO): geometry from sectors 0 and P; phases A1a/A1b/A2/C/D, three reads a window; prints `RO FIRST-FAIL index=<k>` | the same file | writes nothing; exports nothing beyond the default arm's (`:270-273`); results stored and printed after each freeze. Revision 3's `READ_ORDER_PROBE_WRITE` (phase B) is withdrawn |
-| C3 | Arm **`AUDIT_STRAND_READBACK`** (read-only): locates the suite's scratch sector as the suite does, reads it once, classifies it against the eight positions of §2.4 with the nonce recovered from the block | the same file | writes nothing; exports nothing beyond the default arm's |
+| C3 | Arm **`AUDIT_STRAND_READBACK`** (read-only): locates the suite's scratch sector as the suite does, reads it once, classifies it (pattern, all `$00`, all `$FF`, other), and for a pattern block prints the nonce each of §2.4's eight positions implies | the same file | writes nothing; exports nothing beyond the default arm's |
 | C9 | Arm **`AUDIT_FORMAT_PROBE`** (FP): the PSN check, then a format through `isp_format_utility` (unchanged), with C0(b) freezing 400 µs after probe 1's write starts | the same file | exports `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH`, `SD_INCLUDE_REGISTERS` as `SD_format_card.spin2:77-90`, a stated exception; probe 1's sector from the formatter's constants (`isp_format_utility.spin2:145-147`) |
 | C3x | **Arm exclusivity and the header.** FI, RO, FP and the read-back arm are each exclusive with each other and with `AUDIT_HOOKS` and `AUDIT_HS`, and every sub-flag needs its arm, by `#error` as `:259-268` does. The header's arm list (`:62-85`) gains the four arms. Its tier rule (`:81-85`) gains the two HEALTH exceptions with their reasons (FI §3.3, FP §4.4). **Its "what it writes" note (`:90-93`) is revised:** RO, FI, FI_LATE and the read-back arm write nothing; FP writes what a format writes (the capacity check's probes and, when the check passes, the whole volume), and leaves the card formatted or as the formatter reports | the same file | — |
 | C4 | Scenario rows for FI, FI_LATE, RO-A1a/A1b/A2/C/D, FP, the read-back, OS, and the suite's W0, W1, W2 and W2b, each with its graded answer; and a **"window not reached"** grade for a `REC CAPTURE` with `win=NOT_REACHED` | `DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md`, `tools/capture_inventory.py` | without them the captures are unmatched |

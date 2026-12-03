@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 17 NOV 2026
+''   Updated.... 2 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -59,7 +59,8 @@
 ''               from the last ACMD41 through the probes to CMD59
 ''   The window and its dt are in the label, and the reading says who froze and when.
 ''
-'' BUILD ARMS (compile-time defines; exactly one of AUDIT_HOOKS and AUDIT_HS, or neither)
+'' BUILD ARMS (compile-time defines; exactly one of AUDIT_HOOKS, AUDIT_HS, AUDIT_FIRST_INIT,
+''               AUDIT_READ_ORDER, AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE, or none)
 ''
 ''   (none)          the shipping-driver normal paths at 320 MHz
 ''   -D SD_TEST_CLK_<MHz>
@@ -77,20 +78,71 @@
 ''                   nothing and builds the same captures as AUDIT_HOOKS
 ''   -D AUDIT_HS     the high-speed pass: attemptHighSpeed(), a known-answer read of a sector
 ''                   written at the default speed, then the data transactions at high speed
+''   -D AUDIT_FIRST_INIT
+''                   the program's own first initCardOnly(), recorded with the recorder and the
+''                   watcher armed before it: the CMD12 sent ahead of CMD0 and CMD0's first try,
+''                   one window (the first segment after the power-up flush, frozen 600 us after
+''                   it opens). Prints getInitCmdReplies(), getInitCmd12Us() and
+''                   getLastInitProbe(). Built at 200 MHz only (-D SD_TEST_CLK_200, by #error). A
+''                   second form of this arm that lengthens the CMD12's reply wait is not built
+''   -D AUDIT_READ_ORDER
+''                   single-sector reads in one fixed order (sectors 0, P, 0, P, P+res, P, P+res,
+''                   D, then P+res+1 onward, to 48 reads): the order the audit takes when a read
+''                   is refused, not a healthy audit's, whose FAT scan alternates FAT1 and FAT2
+''                   sectors and goes on past a refusal; P is the partition
+''                   start, res its reserved sectors, D the first data sector), with no print
+''                   between reads: each read's status and call time are stored and printed after
+''                   the freeze. Passes A1a (3 reads), A1b (6), then A2, C and D (to 48 each, each
+''                   frozen when its second failing read returns), one window a pass. C goes on in A2's session, after the
+''                   idle of A2's dump, with no CMD13 ahead of its first read. A2H runs after D,
+''                   only when A2's second failing read took longer than RO_SLOW_US, and takes
+''                   that read's first RO_HEAD_US. Prints RO FIRST-FAIL index=<k> after A2
+''   -D AUDIT_STRAND_READBACK
+''                   reads once the scratch sector the crc validation suite writes (located as
+''                   the suite locates it), prints its first 16 bytes, its CRC-16 and the card's
+''                   CID, and classifies the block: the suite's pattern (from this run or any
+''                   other), all $00, all $FF, or other. A pattern block cannot name its position (a shift of position is
+''                   absorbed by the nonce), so for each of the eight positions the suite writes
+''                   it prints the nonce that position implies; the reader matches them with the
+''                   run's nonce. No recorder
+''   -D AUDIT_FORMAT_PROBE
+''                   a real format through isp_format_utility with the recorder armed, frozen
+''                   FP_DT_US after the formatter's capacity check starts to write its second
+''                   probe sector (watcher mode WM_DIAG_SECTOR: the watcher polls the driver's
+''                   write diagnostic for that sector). It needs the formatter's bench symbols
+''                   (-D FORMAT_EXPECT_CID and the card's serial number as eight
+''                   -D FORMAT_PSN_<position>_<hex digit>, as SD_format_card takes them): the
+''                   formatter then refuses any card whose serial number is not that one before
+''                   its first write, and a build without them does not compile
 ''
 ''   Every arm exports SD_INCLUDE_RAW, SD_INCLUDE_REGISTERS and SD_INCLUDE_SPEED, so the default
 ''   and high-speed arms build one driver image and the hook arm differs from it by the hooks
-''   alone. No arm exports SD_INCLUDE_DEBUG, SD_INCLUDE_HEALTH, SD_WRITE_TRACE or
-''   SD_INCLUDE_STACK_CHECK: each adds statements to the paths being timed or to the dispatch
-''   between them. The observer is therefore given no worker-stack reader.
+''   alone. No arm exports SD_INCLUDE_DEBUG, SD_WRITE_TRACE or SD_INCLUDE_STACK_CHECK, and no
+''   arm but the two named next exports SD_INCLUDE_HEALTH: each adds statements to the paths
+''   being timed or to the dispatch between them. The observer is therefore given no
+''   worker-stack reader. THE TWO ARMS THAT EXPORT SD_INCLUDE_HEALTH:
+''     AUDIT_FIRST_INIT   getInitCmdReplies(), getInitCmd12Us() and getLastInitProbe() are
+''                        HEALTH tier. The identify utility, whose readings the arm is compared
+''                        with, builds the same tier, so the init it records is the init that
+''                        driver image runs; its timing is compared with the identify's, never
+''                        with the default arm's
+''     AUDIT_FORMAT_PROBE the formatter calls the HEALTH tier, and the watcher reads the write
+''                        diagnostic (getWriteDiag()), which is HEALTH tier; the write path it
+''                        records is the formatter's own
 ''
 ''     cd tools && ./run_test.sh ../diagnostic-tests/SD_bus_transaction_audit.spin2 -t 1800
 ''     python3 tools/rec_extract.py tools/logs/SD_bus_transaction_audit_<stamp>.log -o <dir>
 ''
 '' WHAT IT WRITES TO THE CARD
 ''
-''   Raw sector writes to SCRATCH_SECTORS sectors from LBA SCRATCH_BASE (1_000_000 .. 1_000_063),
-''   inside the volume. The card is reformatted after the run. No other sector is written.
+''   The default, hook and high-speed arms: raw sector writes to SCRATCH_SECTORS sectors from LBA
+''   SCRATCH_BASE (1_000_000 .. 1_000_063), inside the volume. The card is reformatted after the
+''   run. No other sector is written.
+''   AUDIT_FIRST_INIT, AUDIT_READ_ORDER and AUDIT_STRAND_READBACK write nothing: an init, reads and
+''   the driver's stop().
+''   AUDIT_FORMAT_PROBE writes what a format writes: the capacity check's probe sectors (put back
+''   after the check) and, when the check passes, the whole volume. It leaves the card formatted,
+''   or as the formatter reports it when the format fails.
 ''
 '' THE PRINTED LINES (cog 1)
 ''
@@ -99,6 +151,22 @@
 ''               guard_joined= wrapped= ring_dump= w_target=
 ''   REC HEALTH  seq= guard_changed= table_changed= cog7_stack= guard_on=
 ''   REC ANSWER  seq= id= status= expect= match= count= errs= crc16= crc16_2= crc16_3= aux=
+''   The FIRST_INIT, READ_ORDER, STRAND_READBACK and FORMAT_PROBE arms print these in place of
+''   REC ANSWER (the READBACK arm records no ring, so it prints no REC CAPTURE):
+''   REC INIT      seq= cmd12_r1= cmd0_tries= cmd0_r1s= cmd0_last= cmd12_us= probe=
+''   REC RO        seq= reads= fails= first_fail= second_fail=        (each pass)
+''   REC RO        seq= partition= reserved= data=                    (each pass)
+''   REC RO        seq= read= sector= status= call_us= head= sig=     (one line per read)
+''   RO FIRST-FAIL index=<k>|none                                     (after pass A2)
+''   REC FP        seq= format_ok= stamped= probe1_sector= stamp_us= probes_proven=
+''   REC READBACK  sector= status= crc16= class= seq=
+''   REC READBACK  if-position= nonce=          (eight lines, for a block of the pattern)
+''   REC READING's call_us wraps for a call over about 6.7 s at 320 MHz: FP's call is the whole
+''   format, so read its timing from stamp_us. RO's ring dumps take seconds each at 2 Mbaud, and
+''   FP's run includes a whole format: give each a -t above run_test.sh's 60 s default, sized to
+''   the passes and to the card's format time
+''   REC SETUP, REC CID  the card the arm ran on (FI, RO and READBACK; FP's card is in the
+''                       formatter's own REG-CID and FORMAT-PERMITTED lines)
 ''   ** REC META #$len:   notes, control block, the closed segments' table entries
 ''   ** REC RING #$len:   the ring from its base, as far as the segments wrote (all of it when
 ''                        the ring wrapped)
@@ -161,7 +229,11 @@ CON
      GUARD_TOP       = mon.REC_NOTE
      FILL            = $5A
      FILL_LONG       = $5A5A_5A5A
+#ifdef AUDIT_FORMAT_PROBE
+     EXTENT_ALLOW    = 4_096 + 36_864              ' VAR of the objects and cog 0's stack, above @varMark, and the formatter's VAR with it: its 32 KB zero buffer and two sector buffers, 34,068 bytes in all
+#else
      EXTENT_ALLOW    = 4_096                        ' VAR of the objects and cog 0's stack, above @varMark
+#endif
 
      ' The notes at mon.REC_NOTE that make each dump describe itself (tools/rec_extract.py)
      REC_MAGIC       = $3143_4552                   ' "REC1" in hub byte order
@@ -203,6 +275,19 @@ CON
      WM_FLUSH        = 2
      WM_NTH          = 3
      WM_LONG         = 4
+     WM_DIAG_SECTOR  = 5                            ' AUDIT_FORMAT_PROBE only: FP_DT_US after the driver's write diagnostic first names wSector
+
+     ' The new arms' windows and limits
+     FI_DT_US        = 600                          ' AUDIT_FIRST_INIT: the window past the opening of the first segment after the flush
+     FP_DT_US        = 400                          ' AUDIT_FORMAT_PROBE: the window past the write diagnostic naming the probe sector
+     RO_MAX_READS    = 48                           ' AUDIT_READ_ORDER: reads in a pass that is not stopped earlier
+     RO_HEAD_US      = 600                          ' AUDIT_READ_ORDER: the pass that takes a slow read's first part
+     RO_SLOW_US      = 1_000                        ' AUDIT_READ_ORDER: a read longer than this is held only in its last ring length
+     RB_POSITIONS    = 8                            ' AUDIT_STRAND_READBACK: the nonce patterns the suite writes to its scratch sector
+     RB_SCRATCH_SECTORS = 2                         ' AUDIT_STRAND_READBACK: the sectors the suite asks its scratch region for
+     RO_BPB_RESERVED = $0E                          ' AUDIT_READ_ORDER: the boot sector's reserved-sector word,
+     RO_BPB_NUM_FATS = $10                          '   FAT-count byte
+     RO_BPB_FAT_SIZE = $24                          '   and FAT-size long
 
      ' Watcher results
      W_IDLE          = 0
@@ -267,6 +352,59 @@ CON
 #endif
 #endif
 
+' The four arms of the wire measurements are exclusive with each other and with the two older
+' arms. AUDIT_NEW_ARM is defined by the first of them the preprocessor meets, so each later one
+' finds it already set.
+#ifdef AUDIT_FIRST_INIT
+#define AUDIT_NEW_ARM
+#endif
+#ifdef AUDIT_READ_ORDER
+#ifdef AUDIT_NEW_ARM
+#error "AUDIT_READ_ORDER is an arm of its own: it cannot be built with AUDIT_FIRST_INIT"
+#endif
+#define AUDIT_NEW_ARM
+#endif
+#ifdef AUDIT_STRAND_READBACK
+#ifdef AUDIT_NEW_ARM
+#error "AUDIT_STRAND_READBACK is an arm of its own: it cannot be built with AUDIT_FIRST_INIT or AUDIT_READ_ORDER"
+#endif
+#define AUDIT_NEW_ARM
+#endif
+#ifdef AUDIT_FORMAT_PROBE
+#ifdef AUDIT_NEW_ARM
+#error "AUDIT_FORMAT_PROBE is an arm of its own: it cannot be built with AUDIT_FIRST_INIT, AUDIT_READ_ORDER or AUDIT_STRAND_READBACK"
+#endif
+#define AUDIT_NEW_ARM
+#endif
+#ifdef AUDIT_NEW_ARM
+#ifdef AUDIT_HOOKS
+#error "AUDIT_FIRST_INIT, AUDIT_READ_ORDER, AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE are arms of their own: none builds with AUDIT_HOOKS"
+#endif
+#ifdef AUDIT_HS
+#error "AUDIT_FIRST_INIT, AUDIT_READ_ORDER, AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE are arms of their own: none builds with AUDIT_HS"
+#endif
+#endif
+' AUDIT_FIRST_INIT's FI_DT_US window holds the init CMD12's frame and its reply polls at 200 MHz;
+' at a faster clock the ring holds a shorter time and the frame falls out of it.
+#ifdef AUDIT_FIRST_INIT
+#ifndef SD_TEST_CLK_200
+#error "AUDIT_FIRST_INIT is built at 200 MHz: add -D SD_TEST_CLK_200, or its window loses the CMD12 frame"
+#endif
+#endif
+' FI_LATE (a longer CMD12 reply wait for AUDIT_FIRST_INIT) is not built: it needs a driver hook that is not in the driver.
+#ifdef FI_LATE
+#error "FI_LATE is not built: AUDIT_FIRST_INIT has no longer-wait form"
+#endif
+#ifdef AUDIT_FORMAT_PROBE
+#ifndef FORMAT_EXPECT_CID
+#error "AUDIT_FORMAT_PROBE formats the card: build it with the formatter's bench symbols (-D FORMAT_EXPECT_CID and the card's serial number as eight -D FORMAT_PSN_<position>_<hex digit>), so the formatter refuses every other card"
+#endif
+#else
+#ifdef FORMAT_EXPECT_CID
+#error "FORMAT_EXPECT_CID is the formatter's symbol and needs AUDIT_FORMAT_PROBE: no other arm of this program formats"
+#endif
+#endif
+
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
@@ -274,12 +412,21 @@ CON
 #ifdef AUDIT_HOOKS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #endif
+#ifdef AUDIT_FIRST_INIT
+#pragma exportdef SD_INCLUDE_HEALTH
+#endif
+#ifdef AUDIT_FORMAT_PROBE
+#pragma exportdef SD_INCLUDE_HEALTH
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any capture writes
     mon   : "isp_bus_monitor"                   ' armed as a flight recorder (cog 7)
+#ifdef AUDIT_FORMAT_PROBE
+    fmt   : "isp_format_utility"                ' the formatter, unchanged: the arm records its own format
+#endif
 
 VAR
     LONG varMark                                ' the end of the program's own VAR is found from here
@@ -368,11 +515,57 @@ cardCrcOn       LONG    0
 cardCaps        LONG    0
 hsWorked        LONG    0                       ' AUDIT_HS: high speed was active after the last attemptHighSpeed()
 
+#ifdef AUDIT_FORMAT_PROBE
+wSector         LONG    -1                      ' WM_DIAG_SECTOR: the sector the write diagnostic is waited on to name
+txtFpLabel      BYTE    "P2-BENCH", 0           ' the volume label the formatted card is given
+#endif
+
+#ifdef AUDIT_READ_ORDER
+' One pass of reads: the sector, status, call time and the block's first long and boot-signature
+' word of each, by read number (1 up)
+roSec           LONG    0[RO_MAX_READS + 1]
+roStat          LONG    0[RO_MAX_READS + 1]
+roUs            LONG    0[RO_MAX_READS + 1]
+roHead          LONG    0[RO_MAX_READS + 1]
+roSig           LONG    0[RO_MAX_READS + 1]
+roDone          LONG    0                       ' reads made in the pass
+roFails         LONG    0                       ' reads that did not return SUCCESS
+roFirst         LONG    0                       ' the read number of the first failing read, 0 for none
+roSecond        LONG    0                       ' of the second
+roSecondUs      LONG    0                       ' the second failing read's call time
+roA2First       LONG    0                       ' roFirst, roSecond and roSecondUs as pass A2 left them
+roA2Second      LONG    0
+roA2SecondUs    LONG    0
+roP             LONG    0                       ' the partition start, from sector 0
+roRes           LONG    0                       ' its reserved sectors, from its boot sector
+roD             LONG    0                       ' the first data sector
+roHaveP         LONG    0
+roHaveRes       LONG    0
+#endif
+
+#ifdef AUDIT_STRAND_READBACK
+' The pattern positions the suite writes its scratch sector at, in the order it writes them
+rbPositions     LONG    6_656, 5_120, 5_632, 1_024, 1_536, 7_168, 7_680, 8_192
+txtRbPattern    BYTE    "pattern", 0
+txtRbAll00      BYTE    "all-00", 0
+txtRbAllFF      BYTE    "all-FF", 0
+txtRbOther      BYTE    "other", 0
+#endif
+
 ' Text
 #ifdef AUDIT_HOOKS
 txtArm          BYTE    "HOOKS", 0
 #elseifdef AUDIT_HS
 txtArm          BYTE    "HS", 0
+#elseifdef AUDIT_FIRST_INIT
+txtArm          BYTE    "FI", 0
+#elseifdef AUDIT_READ_ORDER
+txtArm          BYTE    "RO", 0
+#elseifdef AUDIT_STRAND_READBACK
+txtArm          BYTE    "READBACK", 0
+#elseifdef AUDIT_FORMAT_PROBE
+txtArm          BYTE    "FP", 0
+txtDiag         BYTE    "DIAG", 0
 #else
 txtArm          BYTE    "DEFAULT", 0
 #endif
@@ -432,6 +625,15 @@ PRI runTests()
 ' NOT RUN under its own title.
 
     stageS0()
+#ifdef AUDIT_FIRST_INIT
+    runFirstInit()                              ' its own start: the recorder is armed before the first init
+#elseifdef AUDIT_READ_ORDER
+    runReadOrder()
+#elseifdef AUDIT_STRAND_READBACK
+    runReadback()
+#elseifdef AUDIT_FORMAT_PROBE
+    runFormatProbe()
+#else
     setup()
 #ifdef AUDIT_HOOKS
     runHooks()
@@ -439,6 +641,7 @@ PRI runTests()
     runHs()
 #else
     runDefault()
+#endif
 #endif
 
 ' ---- the three run lists ----------------------------------------------------------------------
@@ -568,6 +771,406 @@ PRI runHs() | pass
         capture(SC_W2S, pass, WM_NONE, 0, @txtFull)
     repeat pass from 1 to REPS
         capture(SC_SP3, pass, WM_NONE, 0, @txtFull)
+#endif
+
+#ifdef AUDIT_NEW_ARM
+
+' ---- the first-init, read-order, read-back and format-probe arms ------------------------------
+' None of them runs capture(): each opens its windows with beginWindow(), closes them with
+' closeWindow() and prints and dumps through the label and dump that capture() prints and dumps
+' through. A window is one test.
+
+PRI newArmStart(bWatcher)
+' The buffer guards set and, for an arm that takes windows, the watcher started. Nothing here
+' touches the card.
+
+    utils.startTest(@"SETUP: buffer guards set, and the watcher started where the arm takes windows")
+    utils.setCheckCountPerTest(1)
+    utils.initGuard(@refBuf_guard)
+    utils.initGuard(@rdBuf_guard)
+    utils.initGuard(@regBuf_guard)
+    if bWatcher
+        startWatcher()
+    utils.evaluateSubBool(watchCog >= 0 OR NOT bWatcher, @"the watcher started on its cog", TRUE)
+
+PRI newArmEnd()
+' The guard zones of the sector buffers, counted into the test that is open.
+
+    utils.checkGuard(@refBuf_guard, @"refBuf guard")
+    utils.checkGuard(@rdBuf_guard, @"rdBuf guard")
+    utils.checkGuard(@regBuf_guard, @"regBuf guard")
+
+PRI beginWindow(winMode, dtUs, bCmd13)
+' Zero the ring, arm and trigger the recorder, let it run through two quiet periods with nothing
+' on the bus, and post the window to the watcher. With bCmd13 the throwaway CMD13 follows, so the
+' call under study starts inside an open segment, as capture() starts one.
+
+    recArmed := armRecorder()
+    waitct(getct() + QUIET * 2)
+    if bCmd13
+        sd.testCMD13()
+    frozeByWatcher := FALSE
+    watchPosted := FALSE
+    goCT := getct()
+    if winMode <> WM_NONE AND recArmed AND watchCog >= 0
+        postWatch(winMode, dtUs)
+
+PRI closeWindow()
+' The call has returned: the watcher is told, and the recorder is frozen (here, if the watcher did
+' not) and let finish. Nothing is printed before this has returned.
+
+    endCT := getct()
+    finishWatch()
+    freezeCT := frozeByWatcher ? wFrozeCT : getct()
+    rDone := FALSE
+    if recArmed
+        if NOT frozeByWatcher
+            mon.freeze()
+        rDone := mon.waitDone(1000)
+
+PRI reportWindow(winMode, dtUs, pWin)
+' The readings, the health of what lies outside the ring, and the label; the window scored:
+' the recorder armed, frozen and finished, and nothing outside the ring and the closed table
+' entries changed.
+
+    readings()
+    health()
+    printLabel(1, winMode, dtUs, pWin)
+    utils.evaluateSubBool(recArmed AND rDone AND healthGuard == 0 AND healthTable == 0 AND healthStack, @"recorder armed, frozen and finished; nothing outside the ring and the closed table entries changed", TRUE)
+
+PRI dumpWindow()
+' The ring and its notes, as a capture prints them.
+
+    if recArmed
+        dumpCapture()
+
+PRI noteArmSetup(initStatus) | st, spiHz, pCid
+' The card the arm ran on: the run's setup line and the CID read raw. The card is read after the
+' window is frozen and dumped, so nothing here is in a ring.
+
+    cardSectors := sd.cardSizeSectors()
+    cardCrcOn := sd.commandCRCChecking()
+    cardCaps := sd.cardCapabilities()
+    spiHz := sd.getSPIFrequency()
+    utils.noteValues9(@"REC SETUP arm=%s clk=%u card_sectors=%u crc_checking=%u cmd23=%u warnings=%x spi_hz=%u hp=%u init=%d", @txtArm, clkfreq, cardSectors, cardCrcOn & 1, ((cardCaps & sd.CC_CMD23_SUPPORTED) <> 0) & 1, sd.cardWarnings(), spiHz, hpOf(spiHz), initStatus)
+    bytefill(@regRef + REG_CID, 0, 16)
+    st := sd.readCIDRaw(@regRef + REG_CID)
+    pCid := @regRef + REG_CID
+    if st == sd.SUCCESS
+        utils.noteValues8(@"REC CID bytes 0-7: %b %b %b %b %b %b %b %b", BYTE[pCid][0], BYTE[pCid][1], BYTE[pCid][2], BYTE[pCid][3], BYTE[pCid][4], BYTE[pCid][5], BYTE[pCid][6], BYTE[pCid][7])
+        utils.noteValues8(@"REC CID bytes 8-15: %b %b %b %b %b %b %b %b", BYTE[pCid][8], BYTE[pCid][9], BYTE[pCid][10], BYTE[pCid][11], BYTE[pCid][12], BYTE[pCid][13], BYTE[pCid][14], BYTE[pCid][15])
+    else
+        utils.noteValue(@"REC CID the CID read failed, status %d", st)
+
+#endif
+
+#ifdef AUDIT_FIRST_INIT
+PRI runFirstInit() | st, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
+' The program's own first initCardOnly(), with the recorder and the watcher armed before it. The
+' window is the first segment after the power-up flush (the 4096 start-up clocks, the dummies and
+' the CMD12), frozen FI_DT_US after it opens: CMD0's first try. Its later tries come ten
+' milliseconds on, outside the window, and are read from the driver's own record.
+
+    newArmStart(TRUE)
+    capSeq++
+    setText(@"FI", @"FI", @"initCardOnly(), the program's first init: the CMD12 sent ahead of CMD0, then CMD0's first try")
+    makeTitle(1, @txtNext1)
+    utils.startTest(@titleBuf)
+    utils.setCheckCountPerTest(2)
+    beginWindow(WM_NTH, FI_DT_US, FALSE)
+    st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    closeWindow()
+    hpNow := hpOf(sd.getSPIFrequency())
+    hsNow := sd.isHighSpeedActive()
+    reportWindow(WM_NTH, FI_DT_US, @txtNext1)
+    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
+    utils.noteValues7(@"REC INIT seq=%u cmd12_r1=%x cmd0_tries=%u cmd0_r1s=%x cmd0_last=%x cmd12_us=%d probe=%x", capSeq, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, sd.getInitCmd12Us(), sd.getLastInitProbe())
+    utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
+    dumpWindow()
+    newArmEnd()
+    noteArmSetup(st)
+#endif
+
+#ifdef AUDIT_READ_ORDER
+PRI runReadOrder() | st
+' The audit's reads in the audit's order, in passes. A1a, A1b and A2 each begin on a fresh
+' initCardOnly(); C goes on in A2's session with no init and no CMD13 ahead of its first read, after
+' the idle of A2's dump; D stops the driver and initialises again. A2H runs last, and only when A2's
+' second failing read was slow, so its own init cannot end the session C continues.
+
+    newArmStart(TRUE)
+    utils.startTest(@"SETUP: the card initialised, its CID read")
+    utils.setCheckCountPerTest(1)
+    st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
+    noteArmSetup(st)
+    roPass(@"RO-A1a", 3, 0, 0)
+    roPass(@"RO-A1b", 6, 0, 0)
+    roPass(@"RO-A2", RO_MAX_READS, 2, 0)
+    roA2First := roFirst
+    roA2Second := roSecond
+    roA2SecondUs := roSecondUs
+    if roA2First > 0
+        utils.noteValue(@"RO FIRST-FAIL index=%u", roA2First)
+    else
+        utils.note(@"RO FIRST-FAIL index=none")
+    roPass(@"RO-C", RO_MAX_READS, 2, -1)
+    roPass(@"RO-D", RO_MAX_READS, 2, 0)
+    if roA2Second > 0 AND roA2SecondUs > RO_SLOW_US
+        roPass(@"RO-A2H", roA2Second, 0, roA2Second)
+
+PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, dtUs, bRan, pWin
+' One pass of reads, numbered from 1, each of one sector, with nothing printed between them.
+'   lastIdx    the last read of the pass
+'   failStop   0, or the failing read at whose return the pass stops (the freeze follows at once)
+'   headIdx    0 for a freeze by this cog as the last read returns; a read number for a pass whose
+'              window is RO_HEAD_US from the start of that read (the pass then ends after it);
+'              -1 for a pass that goes on in the session the pass before it left, with no init
+' Each read's sector, status and call time are stored and printed once the ring is frozen.
+
+    clkUs := clkfreq / 1_000_000
+    pWin := @txtFull
+    winMode := WM_NONE
+    dtUs := 0
+    if headIdx > 0
+        pWin := @txtHead
+        winMode := WM_TIME
+        dtUs := RO_HEAD_US
+    capSeq++
+    setText(pId, @"RO", @"readSectorRaw() in the audit's order: sectors 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward")
+    makeTitle(1, pWin)
+    utils.startTest(@titleBuf)
+    utils.setCheckCountPerTest(3)
+    st := sd.SUCCESS
+    if headIdx >= 0
+        sd.stop()
+        st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(st, @"initCardOnly() for the pass", sd.SUCCESS)
+    hsNow := sd.isHighSpeedActive()
+    hpNow := hpOf(sd.getSPIFrequency())
+    longfill(@roSec, 0, 5 * (RO_MAX_READS + 1))
+    roDone := 0
+    roFails := 0
+    roFirst := 0
+    roSecond := 0
+    roSecondUs := 0
+    beginWindow(WM_NONE, 0, headIdx >= 0)       ' a pass that goes on in the last session sends no CMD13 first
+    repeat idx from 1 to lastIdx
+        sec := roSectorOf(idx)
+        if sec < 0
+            quit                                ' the geometry the order needs was not read
+        if idx == headIdx AND recArmed AND watchCog >= 0
+            goCT := getct()
+            postWatch(winMode, dtUs)
+        longfill(@rdBuf, $A5A5_A5A5, 128)
+        t0 := getct()
+        st := sd.readSectorRaw(sec, @rdBuf)
+        LONG[@roUs][idx] := (getct() - t0) / clkUs
+        LONG[@roSec][idx] := sec
+        LONG[@roStat][idx] := st
+        LONG[@roHead][idx] := LONG[@rdBuf]
+        LONG[@roSig][idx] := WORD[@rdBuf + sd.BOOT_SIG_OFFSET]
+        roDone := idx
+        if st == sd.SUCCESS
+            roParse(idx)
+        else
+            roFails++
+            if roFails == 1
+                roFirst := idx
+            elseif roFails == 2
+                roSecond := idx
+                roSecondUs := LONG[@roUs][idx]
+        if failStop > 0 AND roFails >= failStop
+            quit
+    closeWindow()
+    bRan := roDone == lastIdx OR (failStop > 0 AND roFails >= failStop)
+    reportWindow(winMode, dtUs, pWin)
+    utils.evaluateSubBool(bRan, @"the pass made its reads: every one to its last, or to its failing stop", TRUE)
+    utils.noteValues5(@"REC RO seq=%u reads=%u fails=%u first_fail=%u second_fail=%u", capSeq, roDone, roFails, roFirst, roSecond)
+    utils.noteValues4(@"REC RO seq=%u partition=%u reserved=%u data=%u", capSeq, roP, roRes, roD)
+    repeat idx from 1 to roDone
+        utils.noteValues7(@"REC RO seq=%u read=%u sector=%u status=%d call_us=%u head=%x sig=%w", capSeq, idx, LONG[@roSec][idx], LONG[@roStat][idx], LONG[@roUs][idx], LONG[@roHead][idx], LONG[@roSig][idx])
+    dumpWindow()
+    newArmEnd()
+
+PRI roSectorOf(idx) : sec
+' The sector of read idx: 0, P, 0, P, P+res, P, P+res, D, then P+res+1 onward. -1 while the
+' partition start (read 1) or the boot sector's fields (read 2) it needs have not been read.
+
+    sec := -1
+    case idx
+        1, 3:
+            sec := 0
+        2, 4, 6:
+            if roHaveP
+                sec := roP
+        5, 7:
+            if roHaveP AND roHaveRes
+                sec := roP + roRes
+        8:
+            if roHaveP AND roHaveRes
+                sec := roD
+        other:
+            if roHaveP AND roHaveRes
+                sec := roP + roRes + 1 + idx - 9
+
+PRI roParse(idx)
+' Read 1 is sector 0: its partition entry 1 gives P. Read 2 is that partition's boot sector: its
+' reserved sectors, FAT count and FAT size give res and D = P + res + FATs x FAT size. A block
+' without the boot signature, or with an empty field, is not taken.
+
+    if idx == 1
+        if WORD[@rdBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE AND LONG[@rdBuf + sd.MBR_PART_LBA_OFFSET] <> 0
+            roP := LONG[@rdBuf + sd.MBR_PART_LBA_OFFSET]
+            roHaveP := TRUE
+    elseif idx == 2 AND roHaveP
+        if WORD[@rdBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE AND WORD[@rdBuf + RO_BPB_RESERVED] <> 0 AND BYTE[@rdBuf][RO_BPB_NUM_FATS] <> 0 AND LONG[@rdBuf + RO_BPB_FAT_SIZE] <> 0
+            roRes := WORD[@rdBuf + RO_BPB_RESERVED]
+            roD := roP + roRes + BYTE[@rdBuf][RO_BPB_NUM_FATS] * LONG[@rdBuf + RO_BPB_FAT_SIZE]
+            roHaveRes := TRUE
+#endif
+
+#ifdef AUDIT_STRAND_READBACK
+PRI runReadback() | st, start, rdSt, nonce, pos, idx, bHit, bAll00, bAllFF, pClass
+' Read once the sector the crc validation suite writes its blocks to, and say which of the blocks
+' the suite writes there it holds. The recorder is not armed: the block is the answer. Nothing is
+' written.
+
+    newArmStart(FALSE)
+    capSeq++
+    utils.startTest(@"READBACK: the suite's scratch sector located, read once and classified")
+    utils.setCheckCountPerTest(3)
+    st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
+    noteArmSetup(st)
+    start := rbLocate()
+    if start < 0
+        utils.noteValue(@"READBACK not located: status %d (utils.SCRATCH_E_*)", start)
+    utils.evaluateSubBool(start >= 0, @"the scratch sector is located as the suite locates it", TRUE)
+    rdSt := sd.E_INVALID_PARAM                  ' no sector to read
+    if start >= 0
+        bytefill(@rdBuf, $A5, 512)
+        rdSt := sd.readSectorRaw(start, @rdBuf)
+    utils.evaluateSubValue(rdSt, @"readSectorRaw() of the scratch sector", sd.SUCCESS)
+    if start >= 0
+        ' A block of the pattern cannot name its own position: moving the position adds one
+        ' constant to every byte, and the nonce's low byte absorbs it, so a block that matches at
+        ' one of the eight positions matches at all of them under a nonce of its own. The arm
+        ' therefore judges the pattern once, and prints the nonce each position implies; the
+        ' position is the one whose nonce equals the run's, from the suite's own mismatch line.
+        pClass := @txtRbOther
+        bHit := FALSE
+        if rdSt == sd.SUCCESS
+            bHit := rbMatches(LONG[@rbPositions][0])
+            if bHit
+                pClass := @txtRbPattern
+            else
+                bAll00 := TRUE
+                bAllFF := TRUE
+                repeat idx from 0 to 511
+                    if BYTE[@rdBuf][idx] <> $00
+                        bAll00 := FALSE
+                    if BYTE[@rdBuf][idx] <> $FF
+                        bAllFF := FALSE
+                if bAll00
+                    pClass := @txtRbAll00
+                elseif bAllFF
+                    pClass := @txtRbAllFF
+        utils.noteValues5(@"REC READBACK sector=%u status=%d crc16=%w class=%s seq=%u", start, rdSt, crc16(@rdBuf, 512), pClass, capSeq)
+        if bHit
+            repeat idx from 0 to RB_POSITIONS - 1
+                pos := LONG[@rbPositions][idx]
+                nonce := rbNonce(pos)
+                utils.noteValues2(@"REC READBACK if-position=%u nonce=%x", pos, nonce)
+        utils.noteValues8(@"REC READBACK bytes 0-7: %b %b %b %b %b %b %b %b", BYTE[@rdBuf][0], BYTE[@rdBuf][1], BYTE[@rdBuf][2], BYTE[@rdBuf][3], BYTE[@rdBuf][4], BYTE[@rdBuf][5], BYTE[@rdBuf][6], BYTE[@rdBuf][7])
+        utils.noteValues8(@"REC READBACK bytes 8-15: %b %b %b %b %b %b %b %b", BYTE[@rdBuf][8], BYTE[@rdBuf][9], BYTE[@rdBuf][10], BYTE[@rdBuf][11], BYTE[@rdBuf][12], BYTE[@rdBuf][13], BYTE[@rdBuf][14], BYTE[@rdBuf][15])
+    newArmEnd()
+
+PRI rbLocate() : start | lba, mbrSt, bootSt, partType
+' The scratch sector as the suite chooses it: its scratchRegionStart() reads sector 0, checks the
+' MBR, reads the boot sector partition entry 1 names and has utils.scratchRegionRead() choose
+' RB_SCRATCH_SECTORS sectors from the two. The same reads and checks are made here, with the same
+' utils call. The suite's last step, a read of the FAT sectors to see that the region's clusters
+' are free, only refuses a region to write to, so it is not made: this arm writes nothing.
+'
+' @returns start - the region's first sector, or a negative utils.SCRATCH_E_* status
+
+    mbrSt := sd.readSectorRaw(0, @rdBuf)
+    if mbrSt <> sd.SUCCESS
+        return utils.SCRATCH_E_UNREAD
+    lba := utils.scratchBootSector(@rdBuf)
+    partType := BYTE[@rdBuf][utils.SCR_PART1_TYPE_OFFSET]
+    if BYTE[@rdBuf][utils.SCR_SIG_OFFSET] <> $55 OR BYTE[@rdBuf][utils.SCR_SIG_OFFSET + 1] <> $AA
+        return utils.SCRATCH_E_MBR_SIGNATURE
+    if partType <> utils.SCR_PART_TYPE_FAT32_CHS AND partType <> utils.SCR_PART_TYPE_FAT32_LBA
+        return utils.SCRATCH_E_PARTITION_TYPE
+    if lba +>= cardSectors
+        return utils.SCRATCH_E_PAST_CARD
+    bootSt := sd.readSectorRaw(lba, @refBuf)
+    start := utils.scratchRegionRead(@rdBuf, mbrSt, @refBuf, lba, bootSt, cardSectors, RB_SCRATCH_SECTORS)
+
+PRI rbNonce(pos) : nonce | blk, n0, n1, n2, n3
+' The nonce a block that was written at pattern position pos carries, from the block's first
+' four bytes. Byte i of the pattern is (nonce + p + lane + (p >> 8) * 101) & $FF at p = pos + i,
+' where lane is 0 for i = 0 and byte i of the nonce for i = 1 to 3 (isp_rt_utilities'
+' nonceByte()), and pos is a multiple of 512, so all four bytes share one (p >> 8) term.
+
+    blk := (pos >> 8) * 101
+    n0 := (BYTE[@rdBuf][0] - pos - blk) & $FF
+    n1 := (BYTE[@rdBuf][1] - n0 - pos - 1 - blk) & $FF
+    n2 := (BYTE[@rdBuf][2] - n0 - pos - 2 - blk) & $FF
+    n3 := (BYTE[@rdBuf][3] - n0 - pos - 3 - blk) & $FF
+    nonce := n0 | (n1 << 8) | (n2 << 16) | (n3 << 24)
+
+PRI rbMatches(pos) : bMatch | nonce, idx, patPos, lane
+' Whether all 512 bytes of rdBuf are the pattern at position pos under the nonce its first four
+' bytes give. The answer is the same at every position the suite writes (runReadback()).
+
+    nonce := rbNonce(pos)
+    bMatch := TRUE
+    repeat idx from 0 to 511
+        patPos := pos + idx
+        lane := patPos & 3
+        if lane <> 0
+            lane := nonce >> (lane << 3)
+        if BYTE[@rdBuf][idx] <> (nonce + patPos + lane + (patPos >> 8) * 101) & $FF
+            bMatch := FALSE
+            quit
+#endif
+
+#ifdef AUDIT_FORMAT_PROBE
+PRI runFormatProbe() | bFormatOk, clkUs
+' A real format through the formatter, with the recorder armed before it. The window opens when
+' the driver's write diagnostic first names the formatter's second probe sector (the capacity
+' check's second write; probe 0 is the one before it), and the recorder is frozen FP_DT_US later:
+' that probe's CMD24, its data and the card's answer to it. If the check passes, the format goes
+' on to write the volume, unrecorded. The formatter's own refusal of a card other than the one
+' its bench symbols name, before its first write, is what keeps this arm off any other card.
+
+    newArmStart(TRUE)
+    clkUs := clkfreq / 1_000_000
+    wSector := (1 << fmt.PROBE_FIRST_BIT) + fmt.PROBE_LOW_SECTOR
+    capSeq++
+    setText(@"FP", @"FP", @"formatWithLabel(): the capacity check's write of its second probe sector, frozen after the write diagnostic names it")
+    makeTitle(1, @txtDiag)
+    utils.startTest(@titleBuf)
+    utils.setCheckCountPerTest(2)
+    beginWindow(WM_DIAG_SECTOR, FP_DT_US, FALSE)
+    bFormatOk := FALSE
+    if recArmed AND watchCog >= 0
+        bFormatOk := fmt.formatWithLabel(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @txtFpLabel)
+    else
+        ' No driver was started on this path, so the closing unmount() also fails (E_NOT_MOUNTED):
+        ' a second red from the same cause, after the watcher check's.
+        utils.note(@"REC FP NOT RUN: the recorder or the watcher did not start, so the card is not formatted unrecorded")
+    closeWindow()
+    hpNow := hpOf(sd.getSPIFrequency())
+    hsNow := sd.isHighSpeedActive()
+    reportWindow(WM_DIAG_SECTOR, FP_DT_US, @txtDiag)
+    utils.noteValues6(@"REC FP seq=%u format_ok=%u stamped=%u probe1_sector=%u stamp_us=%d probes_proven=%u", capSeq, bFormatOk & 1, frozeByWatcher & 1, wSector, frozeByWatcher ? (wGo - goCT) / clkUs : -1, fmt.getCapacityProbes())
+    utils.evaluateSubBool(frozeByWatcher, @"the watcher saw the write diagnostic name probe 1's sector and froze the recorder", TRUE)
+    dumpWindow()
+    newArmEnd()
 #endif
 
 ' ---- S0 and setup ----------------------------------------------------------------------------
@@ -1284,6 +1887,10 @@ PRI watchOnce(mode) : outcome | stage, prevStage, segs, now, openIdx, openCT, fl
 '
 ' @returns outcome - W_FROZE if this cog froze the recorder, W_CANCELLED if the call came back first
 
+#ifdef AUDIT_FORMAT_PROBE
+    if mode == WM_DIAG_SECTOR
+        return watchDiagSector()
+#endif
     flushMin := clkfreq / 1_000 * FLUSH_MIN_MS
     longMin := clkfreq / 1_000_000 * LONG_MIN_US
     flushIdx := -1
@@ -1332,6 +1939,40 @@ PRI watchOnce(mode) : outcome | stage, prevStage, segs, now, openIdx, openCT, fl
     mon.freeze()
     wFrozeCT := getct()
     outcome := W_FROZE
+
+#ifdef AUDIT_FORMAT_PROBE
+PRI watchDiagSector() : outcome | bSeen, bStamped, stampCT, now, diagSector
+' WM_DIAG_SECTOR: poll the driver's write diagnostic until the sector it names first becomes
+' wSector, then freeze the recorder wDt after that moment. The diagnostic's sector is set at the
+' start of each single-block write, before its CMD24, so the moment is the write's start. A value
+' of wSector that is already there when the polling begins does not count: the diagnostic must
+' first name another sector (bSeen). The moment is left in wGo for the program to read back.
+' getWriteDiag() only reads the driver's hub variables, so this cog may call it.
+'
+' @returns outcome - W_FROZE if this cog froze the recorder, W_CANCELLED if the call came back first
+
+    bSeen := FALSE
+    bStamped := FALSE
+    stampCT := 0
+    repeat
+        if wCancel
+            return W_CANCELLED
+        now := getct()
+        if bStamped
+            if now - stampCT >= wDt
+                quit
+            next
+        _, _, _, diagSector := sd.getWriteDiag()
+        if diagSector <> wSector
+            bSeen := TRUE
+        elseif bSeen
+            stampCT := now
+            wGo := now
+            bStamped := TRUE
+    mon.freeze()
+    wFrozeCT := getct()
+    outcome := W_FROZE
+#endif
 
 ' ---- small helpers ------------------------------------------------------------------------------
 
