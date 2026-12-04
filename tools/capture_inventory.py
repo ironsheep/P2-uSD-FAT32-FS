@@ -11,7 +11,17 @@ audit expects and gives each a status and the reason for it:
     MISSING             no capture for the row in any transcript
     NOT RUN BY DESIGN   the table marks the catalog row N/A, or the vehicle scored the capture
                         NOT RUN (a vehicle NOT RUN whose reason is a failed setup is INVALID
-                        instead: a run that could not start proved nothing)
+                        instead: a run that could not start proved nothing), or the capture is
+                        incomplete by the instrument's design (a late-reply init window with
+                        no CMD12 frame, no command, no reply in the driver's byte log, and a
+                        wait longer than the ring's surviving activity holds with the frame;
+                        its reading is the byte log. A reply in that log after byte 17 is a
+                        finding, not a re-capture, whether or not the frame is in the ring: it
+                        is the late-reply reading itself, listed under "Findings", and it makes
+                        the exit 1. With the frame absent the row is INVALID and decides the
+                        row even beside a VALID attempt; with the frame present the capture is
+                        a good one, the row stays VALID and is flagged a finding. A finding is
+                        never on the re-capture list)
     WINDOW NOT REACHED  a REC CAPTURE with win=NOT_REACHED: the run never posted the window's
                         stamp, froze the recorder and dumped nothing. It gives no reading and is
                         not a reproduction attempt, so its window is repeated at the next run
@@ -23,12 +33,18 @@ audit expects and gives each a status and the reason for it:
                         reading, its window is repeated, and it is graded like NOT_REACHED
 
 A row with several captures takes the best one (VALID, then NOT RUN, then the last INVALID, then
-a NOT_REACHED or REFUSED one), and its reason always counts every attempt by status and quotes
-the first INVALID reason, so a VALID never hides a failed attempt.
+a NOT_REACHED or REFUSED one). The FIL row differs: an attempt that read a late reply with the frame
+absent, or an early reply with the frame absent, decides the row and makes it INVALID even beside a
+VALID attempt (the late reply is a finding); a VALID attempt that read a late reply with the frame
+present keeps the row VALID and flags it a finding; otherwise it ranks INVALID above NOT RUN. A
+row's reason always counts every attempt by status and quotes each INVALID reason, so a VALID
+never hides a failed attempt.
 
 The expectations come from DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md and from the one-shot arm
 list below, never from the captures. A row the table expects with no capture is MISSING; it is
-never dropped. A capture no row expects is listed as unmatched and is not graded.
+never dropped. A capture no row expects is listed as unmatched and is not graded. With
+--expect-arms, a capture of a group the list does not name has no row in the grade and is listed
+as "not graded (group not named)"; the exit code does not read it.
 
 THE WIRE-ITEM ARMS (table sections 6.5 to 6.9)
 ----------------------------------------------
@@ -36,7 +52,9 @@ The first-init arms (FI, FIL), the read-order arm (RO-A1a, RO-A1b, RO-A2, RO-C, 
 the format probe (FP), the suite's recording build (W0, W1, W2, W2b), the read-back (RB) and the
 one-shot read-order arm (OS) are separate downloads, run in separate seatings. A row of one of
 them is expected only when the transcripts hold a capture of its group (a group is the arm's
-own set of rows: RO, or one id), or when --expect-arms names it. The same five checks grade a
+own set of rows: RO, or one id), or when --expect-arms names it. With --expect-arms the
+expected set is exactly the groups named: the base table (the ordinary recorder arms, the
+one-shot arms, the N/A rows) is expected only when "base" or "all" is named. The same five checks grade a
 recorder capture of these arms, with each row's own rule: the window's freezer, whether a guard
 CMD13 precedes the call, which command frames the ring must hold, and which printed lines are
 its answer. The rules are WIRE_RULES below; the expectations they read are the table's.
@@ -94,9 +112,10 @@ a guard. Then, by window:
 
 Run:  python3 tools/capture_inventory.py tools/logs/SD_bus_transaction_audit_*.log tools/logs/SD_bus_capture_*.log
       python3 tools/capture_inventory.py DIR [DIR ...] --json
-      python3 tools/capture_inventory.py LOG... --expect-arms FI,RO     (rows to expect with no capture)
+      python3 tools/capture_inventory.py LOG... --expect-arms FI,RO     (grade exactly these groups)
 Exit: 0 when every expected row is VALID or NOT RUN BY DESIGN, 1 otherwise (a WINDOW NOT REACHED
-row is not covered, so it is 1), 2 for bad usage or a scenario table this tool cannot read.
+row is not covered, so it is 1), 2 for bad usage, a scenario table this tool cannot read, or an
+--expect-arms group that the other options leave with no row.
 """
 
 import argparse
@@ -682,13 +701,57 @@ def init_order_problem(table, sid, win, got):
     return None
 
 
-def order_problem(table, sdef, win, got, crc_checking):
+GUARD_MARGIN_US = 100       # a fixed allowance for the time between the guard and the call's start
+
+
+def guard_in_doubt(sid, win, reading, meta, label):
+    """The reason text when the ring may not hold the guard CMD13 that precedes a call, or None.
+
+    Only the W2-1 row is judged so, the one row whose call outgrows the ring at a high clock. A
+    caller-frozen window freezes when the call returns, so the ring's oldest sample lies
+    freeze_us - ring_us after the call began; the guard, sent before the call, is overwritten once
+    that is later than the call's start. The time between the guard and the call's start is not
+    measured: GUARD_MARGIN_US is a fixed allowance for it, so a freeze time within that allowance
+    of the ring's span, or past it, leaves the guard in doubt and the row accepts the call with the
+    guard or without it. A call shorter than the span by more than the allowance keeps its guard.
+    Only a wrapped ring can have lost it. The clock is the recorder's own (meta.clkfreq) when the
+    meta has it, else the label's. Every other row, and a capture that does not say its clock or
+    its freeze time, keeps the guard requirement."""
+    if sid != "W2-1" or win not in CALLER_WINDOWS or reading.get("wrapped") != 1:
+        return None
+    clk, freeze_us = getattr(meta, "clkfreq", None), reading.get("freeze_us")
+    if not isinstance(clk, int) or not clk:
+        clk = label.get("clk")
+    if not isinstance(clk, int) or not clk or not isinstance(freeze_us, int):
+        return None
+    ring_us = meta.ring_bytes * meta.sample_sysclks / (clk / 1_000_000.0)
+    if freeze_us < ring_us - GUARD_MARGIN_US:
+        return None
+    return ("the call lasted %d us and the ring holds %.0f us at %d MHz (the guard is in doubt "
+            "within %d us of the ring's span)" % (freeze_us, ring_us, clk // 1_000_000, GUARD_MARGIN_US))
+
+
+def order_with_guard(table, sdef, win, got, crc_checking, doubt):
+    """(problem or None, note or None): the order check with the guard CMD13 demanded, or, when
+    doubt (guard_in_doubt's text) says the ring may have lost it, accepted either way with the note
+    saying which one held. A capture that fits neither is the problem of the guarded reading."""
+    problem = order_problem(table, sdef, win, got, crc_checking)
+    if not doubt:
+        return problem, None
+    if problem is None:
+        return None, "%s; the guard CMD13 held" % doubt
+    if order_problem(table, sdef, win, got, crc_checking, drop_guard=True) is None:
+        return None, "%s; the guard CMD13 was overwritten and is not expected" % doubt
+    return problem, None
+
+
+def order_problem(table, sdef, win, got, crc_checking, drop_guard=False):
     sid = sdef.sid
     if sid == "Q1":
         return None
     if sid in ("INIT", "I15"):
         return init_order_problem(table, sid, win, got)
-    want = ([] if sid in NO_GUARD else [13]) + project(sdef.tokens, crc_checking)
+    want = ([] if sid in NO_GUARD or drop_guard else [13]) + project(sdef.tokens, crc_checking)
     want = collapse(want)
     got = collapse(got)
     if win in CALLER_WINDOWS:
@@ -840,6 +903,9 @@ class WireCtx(object):
         self.lines = lines if lines is not None else chunk
         self.seq = to_int(str(label.get("seq")))
         self.notes = []
+        self.partial = None                 # set by a rule whose capture is incomplete by design
+        self.finding = False                # set by a rule whose capture is the reading itself
+        self.meta = None                    # the ring's META (rec_extract), set by the caller
 
     def records(self, kind):
         """The raw fields of every REC <kind> line this capture printed."""
@@ -954,12 +1020,153 @@ def order_fil(ctx):
     i12, bad = cmd12_frame(txns)
     if bad:
         return bad
-    if i12 < 0:
-        return ("the CMD12 frame $4C 00 00 00 00 xx is not in the ring: the capture is incomplete "
-                "and a second run uses the 48-poll wait")
     got = [t.command for t in txns if t.command is not None]
+    if i12 < 0:
+        return fil_frame_absent(ctx, txns, got)
     if got != [12]:
         return "the flush segment holds commands %s, the table gives [12]" % got
+    return None
+
+
+FIL_FRAME_BYTES = 6                         # the CMD12 frame: command, four argument bytes, CRC
+FIL_AFTER_BYTES = 1                         # the byte the window holds after the last poll
+FIL_NOTE_BYTES = 8                          # non-$FF bytes listed in a note before "and N more"
+
+
+def fil_byte_log(ctx):
+    """(problem, armed, read, polls) from the REC INIT WAIT and REC INIT LOG lines: the driver's
+    own byte log of the init's CMD12 wait. problem names the line that is missing or malformed."""
+    wait, log = ctx.one("INIT WAIT"), ctx.one("INIT LOG")
+    if wait is None:
+        return "no REC INIT WAIT line for seq %s" % ctx.seq, None, None, None
+    if log is None:
+        return "no REC INIT LOG line for seq %s" % ctx.seq, None, None, None
+    armed, ran, read = (to_int(wait.get(k)) for k in ("armed", "ran", "read"))
+    if None in (armed, ran, read):
+        return ("the REC INIT WAIT line is malformed (armed=%s ran=%s read=%s)" % (
+            wait.get("armed"), wait.get("ran"), wait.get("read"))), None, None, None
+    if armed not in (64, 48):
+        return ("the REC INIT WAIT line says the wait was armed for %s bytes, the build arms 64 or "
+                "48" % armed), None, None, None
+    if ran != 1 or read is None or not 1 <= read <= armed:
+        return ("the armed wait did not run in the first init: ran=%s read=%s of %s" % (
+            ran, read, armed)), None, None, None
+    n, hexed = to_int(log.get("n")), log.get("bytes", "")
+    if n != read or len(hexed) != 2 * read or not re.match(r"^[0-9A-Fa-f]*$", hexed):
+        return ("the byte log (REC INIT LOG: n=%s, %d hex digits) does not hold the %d bytes the "
+                "wait read" % (n, len(hexed), read)), None, None, None
+    return None, armed, read, [int(hexed[i:i + 2], 16) for i in range(0, len(hexed), 2)]
+
+
+def listed_bytes(pairs):
+    """'#2=$01, #3=$02 ...' of (position, byte) pairs, the first FIL_NOTE_BYTES then 'and N more'."""
+    shown = ", ".join("#%d=$%02X" % p for p in pairs[:FIL_NOTE_BYTES])
+    if len(pairs) > FIL_NOTE_BYTES:
+        shown += " and %d more" % (len(pairs) - FIL_NOTE_BYTES)
+    return shown
+
+
+def poll_byte_samples(txns):
+    """The median spacing, in samples, of the clocked bytes within the ring's transactions, or None
+    when no transaction holds two bytes. It is the byte time as the capture itself shows it."""
+    gaps = []
+    for t in txns:
+        firsts = [b.rises[0] for b in t.bytes if b.rises]
+        gaps.extend(b - a for a, b in zip(firsts, firsts[1:]) if b > a)
+    if not gaps:
+        return None
+    gaps.sort()
+    return gaps[len(gaps) // 2]
+
+
+def flush_segments(ctx):
+    """The segments of the ring from the watcher's target on (all of them when no target is named)."""
+    return [s for s in ctx.segs
+            if not (isinstance(ctx.w_target, int) and ctx.w_target >= 0 and s.index < ctx.w_target)]
+
+
+def fil_overwrite_problem(ctx):
+    """None when the ring proves the flush segment's head was overwritten: the reading says the
+    ring wrapped and the oldest flush segment starts later than it began (rec_extract's valid_from
+    past abs_start). Otherwise the text of what the ring does not show."""
+    wrapped = ctx.reading.get("wrapped")
+    if wrapped != 1:
+        return "the reading says the ring did not wrap (wrapped=%s)" % wrapped
+    live = [s for s in flush_segments(ctx) if s.abs_start is not None and s.valid_from is not None]
+    if not live:
+        return "the ring holds no flush segment"
+    first = min(live, key=lambda s: s.index)
+    if first.valid_from <= first.abs_start:
+        return "the flush segment (segment %d) keeps its head: no byte of it was overwritten" % (
+            first.index)
+    return None
+
+
+FIL_EARLY_MARK = "holds an early reply"                  # in a FIL reason that is a real fault
+FIL_LATE_MARK = "the late-reply reading itself"            # what a late reply is, in its reason
+
+
+def fil_frame_absent(ctx, txns, got):
+    """The grade of a FIL capture whose ring does not hold the CMD12 frame: a problem text (INVALID),
+    or None with ctx.partial set (NOT RUN BY DESIGN) when the ring provably could not hold it.
+
+    Any command in the flush segment is a wrong segment or a real fault. Otherwise the driver's byte
+    log is read: a reply before byte INIT_LATE_FIRST is a real fault, and a reply at that byte or
+    later is the reading FIL exists to make, graded INVALID so that the row is not passed as a
+    frame proof and the reading is the byte log. With no reply the absence is excused only on
+    positive evidence from the ring: the reading says it wrapped and the flush segment's head was
+    overwritten (fil_overwrite_problem), and the wait read more bytes than the ring's surviving
+    activity holds together with the frame and the byte after the last poll. A ring with no
+    measurable byte time is excused by the wait's full length on that same evidence."""
+    head = "the CMD12 frame $4C 00 00 00 00 xx is not in the ring"
+    if got:
+        return "%s and the flush segment holds commands %s: the wrong segment or a real fault" % (
+            head, got)
+    problem, armed, read, polls = fil_byte_log(ctx)
+    if problem:
+        return "%s and %s" % (head, problem)
+    overwrite = fil_overwrite_problem(ctx)
+    replies = [(i + 1, b) for i, b in enumerate(polls) if not b & 0x80]
+    early = [r for r in replies if r[0] < INIT_LATE_FIRST]
+    late = [r for r in replies if r[0] >= INIT_LATE_FIRST]
+    if early:
+        return ("%s and the byte log (REC INIT LOG) %s, byte #%d = $%02X: a real "
+                "fault, the frame was in the ring's reach" % (
+                    head, FIL_EARLY_MARK, early[0][0], early[0][1]))
+    if late:
+        ctx.finding = True
+        holds = ("the window cannot hold the frame" if overwrite is None else
+                 "the window cannot be shown to have held the frame: %s" % overwrite)
+        return ("%s: %s; the driver's byte log (REC INIT LOG) shows a reply at byte #%d = $%02X "
+                "(bit 7 clear, after byte %d): this is %s, a finding, "
+                "not a re-capture" % (head, holds, late[0][0], late[0][1], INIT_LATE_FIRST - 1,
+                                      FIL_LATE_MARK))
+    if overwrite is not None:
+        return ("%s and the ring did not overwrite it: %s, so the missing frame is not explained "
+                "by the window's length" % (head, overwrite))
+    period = poll_byte_samples(txns)
+    meta = getattr(ctx, "meta", None)
+    segs = [s for s in flush_segments(ctx) if s.samples is not None]
+    if period is not None and meta is not None and segs:
+        have = sum(len(s.samples) for s in segs)
+        need = (FIL_FRAME_BYTES + read + FIL_AFTER_BYTES) * period
+        cannot = need > have
+        basis = ("the flush segment's head was overwritten; the wait read %d bytes, and with the "
+                 "frame and the byte after them that is %d samples at the %d samples a byte takes "
+                 "in this capture, and the ring's surviving activity is %d" % (
+                     read, need, period, have))
+    else:
+        cannot = read == armed
+        basis = ("the flush segment's head was overwritten and the wait read its full %d bytes; "
+                 "no byte time could be measured in this capture, so the rule that decided is the "
+                 "full-length wait on a proven overwrite (a measurable byte time is compared with "
+                 "the ring's surviving activity instead, and a wait that ended early is INVALID)"
+                 % armed)
+    if not cannot:
+        return ("%s although the window could have held it (%s): the capture is incomplete" % (
+            head, basis))
+    ctx.partial = ("%s: %s, more than the window holds; the driver's byte log (REC INIT LOG) "
+                   "is the reading" % (head, basis))
     return None
 
 
@@ -1083,25 +1290,25 @@ def answer_fil(ctx):
     problem = answer_fi(ctx)
     if problem:
         return problem
-    wait, log = ctx.one("INIT WAIT"), ctx.one("INIT LOG")
-    if wait is None:
-        return "no REC INIT WAIT line for seq %s" % ctx.seq
-    if log is None:
-        return "no REC INIT LOG line for seq %s" % ctx.seq
-    armed, ran, read = (to_int(wait.get(k)) for k in ("armed", "ran", "read"))
-    if armed not in (64, 48):
-        return "the wait was armed for %s bytes, the build arms 64 (48 for the fallback)" % armed
-    if ran != 1 or read is None or not 1 <= read <= armed:
-        return "the armed wait did not run in the first init: ran=%s read=%s of %s" % (ran, read, armed)
-    n, hexed = to_int(log.get("n")), log.get("bytes", "")
-    if n != read or len(hexed) != 2 * read or not re.match(r"^[0-9A-Fa-f]*$", hexed):
-        return "the byte log (n=%s, %d hex digits) does not hold the %d bytes the wait read" % (
-            n, len(hexed), read)
-    polls = [int(hexed[i:i + 2], 16) for i in range(0, len(hexed), 2)]
-    if read >= INIT_LATE_FIRST and not polls[-1] & 0x80:
-        ctx.notes.append("a reply at poll %d ($%02X): the late-R1 risk is real" % (read, polls[-1]))
+    problem, armed, read, polls = fil_byte_log(ctx)
+    if problem:
+        return problem
+    reply = next(((i + 1, b) for i, b in enumerate(polls) if not b & 0x80), None)
+    late = next(((i + 1, b) for i, b in enumerate(polls)
+                 if i + 1 >= INIT_LATE_FIRST and not b & 0x80), None)
+    if late is not None:
+        # the capture is good, and it is also the reading FIL exists to make: a finding
+        ctx.finding = True
+        ctx.notes.append("a reply at poll %d ($%02X): the late-R1 risk is real; this is %s, a "
+                         "finding, not a re-capture" % (late[0], late[1], FIL_LATE_MARK))
+    elif reply is not None:
+        ctx.notes.append("a reply at byte %d ($%02X), before byte %d" % (
+            reply[0], reply[1], INIT_LATE_FIRST))
     else:
-        ctx.notes.append("no reply at poll %d to %d" % (INIT_LATE_FIRST, armed))
+        ctx.notes.append("no reply in the %d bytes the wait read (armed for %d)" % (read, armed))
+    other = [(i + 1, b) for i, b in enumerate(polls) if b != 0xFF]
+    ctx.notes.append("the byte log holds %s" % (
+        "non-$FF byte(s) " + listed_bytes(other) if other else "no non-$FF byte"))
     return None
 
 
@@ -1166,6 +1373,7 @@ WIRE_RULES = {
 }
 LINE_GROUPS = ("RB", "OS")                  # the groups that carry no ring
 ALL_GROUPS = tuple(sorted({r.group for r in WIRE_RULES.values()})) + LINE_GROUPS
+BASE_GROUP = "base"                         # the ordinary recorder arms, the one-shot arms and the N/A rows
 
 
 def grade_unrecorded(label, chunk, source):
@@ -1324,22 +1532,27 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
     w_target = reading.get("w_target", -1) if wanted_by == "watcher" else -1
     if rule is not None:
         ctx = WireCtx(table, row, label, reading, segs, w_target, chunk, lines)
+        ctx.meta = meta
         problem = rule.order(ctx)
         if problem:
-            return INVALID, "order: " + problem
+            return Graded(INVALID, "order: " + problem, ctx.finding)
         problem = rule.answer(ctx)
         if problem:
-            return INVALID, "answer: " + problem
+            return Graded(INVALID, "answer: " + problem, ctx.finding)
         notes += ctx.notes
-        return VALID, "all checks hold" + ("; " + "; ".join(notes) if notes else "")
-    problem = order_problem(table, sdef, win, commands_of(segs, w_target), crc_on)
+        if ctx.partial:
+            return Graded(NOT_RUN, ctx.partial + "; " + "; ".join(notes), ctx.finding)
+        return Graded(VALID, "all checks hold" + ("; " + "; ".join(notes) if notes else ""),
+                      ctx.finding)
+    doubt = guard_in_doubt(sdef.sid, win, reading, meta, label) if needs_guard else None
+    problem, guard_note = order_with_guard(table, sdef, win, commands_of(segs, w_target), crc_on, doubt)
     if problem:
         return INVALID, "order: " + problem
     # 5. answer
     problem = answer_problem(sdef, fields.get("ANSWER"), segs)
     if problem:
         return INVALID, "answer: " + problem
-    return VALID, "all checks hold"
+    return VALID, "all checks hold" + ("; " + guard_note if guard_note else "")
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1652,7 @@ class Row(object):
         self.status = MISSING
         self.reason = reason or "no capture in any transcript"
         self.source = ""
+        self.finding = False                # the capture is the reading, not a fault (INVALID or VALID)
 
     def key(self):
         return (self.vlabel, self.clk, self.sid, self.win, self.rep)
@@ -1446,7 +1660,7 @@ class Row(object):
     def as_dict(self):
         return {"status": self.status, "arm": self.arm, "scenario": self.sid,
                 "window": self.win, "clock_mhz": self.clk, "repeat": self.rep,
-                "reason": self.reason, "source": self.source}
+                "reason": self.reason, "source": self.source, "finding": self.finding}
 
 
 def expected_rows(table, include_extra=True, oneshot_reps=2, recorder=True, oneshot=True,
@@ -1520,9 +1734,21 @@ def gather_files(paths):
     return files
 
 
+class Graded(tuple):
+    """A recorder capture's (status, reason) with `finding` beside it: True when the capture is the
+    reading itself (a late reply in the init's byte log), whatever its status. It unpacks as the
+    pair."""
+
+    def __new__(cls, status, reason, finding=False):
+        obj = tuple.__new__(cls, (status, reason))
+        obj.finding = finding
+        return obj
+
+
 class Outcome(object):
-    def __init__(self, status, reason, source):
+    def __init__(self, status, reason, source, finding=False):
         self.status, self.reason, self.source = status, reason, source
+        self.finding = finding
 
 
 def row_group(row):
@@ -1593,8 +1819,10 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                     "why": "no expected row has this arm, clock, id, window and repeat"})
                 seen_groups |= groups_for(label.get("arm"), label.get("id"))
                 continue
-            status, reason = check_recorder(table, row, label, chunk, arm_setup, scan.lines)
-            rec_pool.setdefault(key, []).append(Outcome(status, reason, scan.name))
+            graded = check_recorder(table, row, label, chunk, arm_setup, scan.lines)
+            status, reason = graded
+            rec_pool.setdefault(key, []).append(
+                Outcome(status, reason, scan.name, getattr(graded, "finding", False)))
             if label.get("id") == "RO-A2":
                 ro_slow[0] = ro_slow[0] or a2_second_read_slow(chunk, label)
         # A run that printed its setup line, or the formatter probe's NOT RUN line, but no label
@@ -1695,8 +1923,16 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                 settle_row(row, pool)
         if row.kind == "lines" and lines_pool:
             settle_row(row, lines_pool)
-    return settle_wire_rows(rows, rec_pool, ro_slow[0], os_evidence, expect_groups,
-                            seen_groups, run_notes), unmatched, problems
+    kept = settle_wire_rows(rows, rec_pool, ro_slow[0], os_evidence, expect_groups,
+                            seen_groups, run_notes)
+    for r in rows:
+        if r not in kept and r.kind != "na" and r.status != MISSING:
+            # --expect-arms left this row out of the grade, but a transcript holds its capture
+            unmatched.append({"source": r.source, "what": "%s %s %s %s%s" % (
+                r.arm, r.sid, r.win, ("%s MHz" % r.clk) if r.clk else "-",
+                (" rep %s" % r.rep) if r.rep else ""),
+                "group": row_group(r) or BASE_GROUP, "why": "not graded (group not named)"})
+    return kept, unmatched, problems
 
 
 ARM_GROUPS = {"FI": ("FI", "FIL"), "RO": ("RO",), "FP": ("FP",), "READBACK": ("RB",),
@@ -1765,25 +2001,57 @@ def os_outcome(header, k, rep, owed, reason):
 
 
 def attempts_note(pool):
-    """Every attempt at one row, by status, quoting the first INVALID one."""
+    """Every attempt at one row, by status, quoting the INVALID one, or each of them when several."""
     n = {}
     for o in pool:
         n[o.status] = n.get(o.status, 0) + 1
     parts = ["%d %s" % (n.get(VALID, 0), VALID), "%d %s" % (n.get(INVALID, 0), INVALID)]
-    first_bad = next((o for o in pool if o.status == INVALID), None)
-    if first_bad is not None:
-        parts[1] += " (first INVALID: %s [%s])" % (first_bad.reason, first_bad.source)
+    bad = [o for o in pool if o.status == INVALID]
+    if len(bad) == 1:
+        parts[1] += " (first INVALID: %s [%s])" % (bad[0].reason, bad[0].source)
+    elif bad:
+        parts[1] += " (each INVALID: %s)" % "; ".join(
+            "attempt %d: %s [%s]" % (i + 1, o.reason, o.source) for i, o in enumerate(bad))
     parts += ["%d %s" % (n[s], s) for s in (NOT_RUN, NOT_REACHED, REFUSED) if n.get(s)]
     return "%d attempts: %s" % (len(pool), ", ".join(parts))
 
 
 def settle_row(row, pool):
     """The row takes its best attempt: VALID, then NOT RUN, then the last INVALID, then a window
-    that was not reached or refused. The reason counts every attempt, so a VALID never hides one
-    that failed."""
-    chosen = next((o for o in pool if o.status == VALID), None) \
-        or next((o for o in pool if o.status == NOT_RUN), None) \
-        or next((o for o in reversed(pool) if o.status == INVALID), None) \
+    that was not reached or refused. The FIL row differs in three ways. An INVALID attempt that
+    read a late reply with the frame absent (the reading, a finding) or an early reply with the
+    frame absent (a real fault) decides the row even beside a VALID one: the row is INVALID, its
+    reason names every such attempt, and it is a finding only when no real fault is among them. A
+    VALID attempt that read a late reply with the frame present is a good capture and is also a
+    finding: with no deciding attempt the row takes it, stays VALID, and is flagged a finding.
+    Without such an attempt the row ranks INVALID above NOT RUN, since its NOT RUN attempt is a
+    capture that proved nothing. The reason counts every attempt, so a VALID never hides one that
+    failed."""
+    if row.sid == "FIL":
+        late = [o for o in pool if o.status == INVALID and o.finding]
+        early = [o for o in pool if o.status == INVALID and FIL_EARLY_MARK in o.reason]
+        deciding = [o for o in pool if o in late or o in early]
+        if deciding:
+            row.status, row.source = INVALID, deciding[-1].source
+            row.reason = deciding[0].reason if len(deciding) == 1 else "; ".join(
+                "attempt %d: %s [%s]" % (i + 1, o.reason, o.source) for i, o in enumerate(deciding))
+            row.finding = not early
+            if len(pool) > 1:
+                row.reason += " (%s)" % attempts_note(pool)
+            return
+    valid = next((o for o in pool if o.status == VALID and o.finding), None) \
+        if row.sid == "FIL" else None
+    if valid is not None:
+        row.status, row.reason, row.source = valid.status, valid.reason, valid.source
+        row.finding = True
+        if len(pool) > 1:
+            row.reason += " (%s)" % attempts_note(pool)
+        return
+    valid = next((o for o in pool if o.status == VALID), None)
+    not_run = next((o for o in pool if o.status == NOT_RUN), None)
+    invalid = next((o for o in reversed(pool) if o.status == INVALID), None)
+    ranked = (valid, invalid, not_run) if row.sid == "FIL" else (valid, not_run, invalid)
+    chosen = next((o for o in ranked if o is not None), None) \
         or next((o for o in pool if o.status in (NOT_REACHED, REFUSED)), None) or pool[-1]
     row.status, row.reason, row.source = chosen.status, chosen.reason, chosen.source
     if len(pool) > 1:
@@ -1809,12 +2077,39 @@ def a2_second_read_slow(chunk, label):
     return second > 0 and (calls.get(second) or 0) > RO_SLOW_US
 
 
+def parse_expect_arms(text):
+    """(the canonical group names, the names that are none) of a comma list: group names are
+    matched without regard to case and blanks around a name are ignored."""
+    canon = {g.lower(): g for g in ALL_GROUPS}
+    canon.update({"all": "all", BASE_GROUP.lower(): BASE_GROUP})
+    groups, bad = [], []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item.lower() in canon:
+            groups.append(canon[item.lower()])
+        else:
+            bad.append(item)
+    return groups, bad
+
+
+def groups_without_rows(groups, rows):
+    """The named --expect-arms groups (not "all") that no graded row belongs to."""
+    have = {row_group(r) for r in rows}
+    return [g for g in groups if g != "all" and g not in have
+            and not (g == BASE_GROUP and None in have)]
+
+
 def keep_wire_rows(rows, present, forced=()):
-    """The rows an inventory expects: every ordinary row, and a wire-item row only when its group
-    is in present (the groups the transcripts hold) or forced (named by the caller)."""
-    forced = set(ALL_GROUPS) if "all" in forced else set(forced)
-    return [r for r in rows
-            if row_group(r) is None or row_group(r) in present or row_group(r) in forced]
+    """The rows an inventory expects. With no forced groups: every ordinary (base) row, and a
+    wire-item row only when its group is in present (the groups the transcripts hold). With forced
+    groups (--expect-arms): exactly the groups named; the base rows only when BASE_GROUP or "all"
+    is named."""
+    if not forced:
+        return [r for r in rows if row_group(r) is None or row_group(r) in present]
+    named = set(ALL_GROUPS) | {BASE_GROUP} if "all" in forced else set(forced)
+    return [r for r in rows if row_group(r) in named or (row_group(r) is None and BASE_GROUP in named)]
 
 
 def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_groups=(),
@@ -1828,6 +2123,7 @@ def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_g
     VALID W2 was partial. OS's second capture (the failing index) is owed when a read-order
     build's header names an index, and is NOT RUN BY DESIGN when it says OS_FAIL_NONE."""
     present = set(seen_groups)
+    owed_w2b = False
     for r in rows:
         g = row_group(r)
         if g is None:
@@ -1839,7 +2135,11 @@ def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_g
             valid = [o for o in rec_pool.get(r.key(), []) if o.status == VALID]
             if valid and all(W2_PARTIAL in o.reason for o in valid):
                 present.add("W2b")
-    kept = keep_wire_rows(rows, present, expect_groups)
+                owed_w2b = True
+    forced = list(expect_groups)
+    if owed_w2b and ("W2" in forced or "all" in forced):
+        forced.append("W2b")                # a named W2 that was partial owes W2b as part of it
+    kept = keep_wire_rows(rows, present, forced)
     for r in kept:
         if r.kind == "rec" and r.sid == "RO-A2H" and r.status == MISSING and not ro_slow:
             r.status = NOT_RUN
@@ -1873,10 +2173,11 @@ def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_g
 
 
 def recapture_list(rows):
-    """What to run again, grouped as arm x scenario x clock."""
+    """What to run again, grouped as arm x scenario x clock. A row that is INVALID because its
+    capture is the reading (a finding) is not run again: findings_list has it."""
     groups = {}
     for r in rows:
-        if r.status in (INVALID, MISSING, NOT_REACHED, REFUSED):
+        if r.status in (INVALID, MISSING, NOT_REACHED, REFUSED) and not r.finding:
             key = (r.arm, r.sid, r.clk)
             g = groups.setdefault(key, {"arm": r.arm, "scenario": r.sid, "clock_mhz": r.clk,
                                         "windows": [], "repeats": [], "reasons": []})
@@ -1895,6 +2196,15 @@ def recapture_list(rows):
     return list(groups.values())
 
 
+def findings_list(rows):
+    """The rows whose capture is the reading itself, INVALID (the frame absent) or VALID (the frame
+    present): [{arm, scenario, clock_mhz, window, repeat, status, reason}]. They fail the verdict
+    and are not re-captures."""
+    return [{"arm": r.arm, "scenario": r.sid, "clock_mhz": r.clk, "window": r.win,
+             "repeat": r.rep, "status": r.status, "reason": r.reason}
+            for r in rows if r.finding and r.status in (INVALID, VALID)]
+
+
 def counts(rows):
     out = {VALID: 0, INVALID: 0, MISSING: 0, NOT_RUN: 0, NOT_REACHED: 0, REFUSED: 0}
     for r in rows:
@@ -1902,7 +2212,9 @@ def counts(rows):
     return out
 
 
-def render(rows, unmatched, problems, redo):
+def render(rows, unmatched, problems, redo, findings=()):
+    ungraded = [u for u in unmatched if "group" in u]
+    unmatched = [u for u in unmatched if "group" not in u]
     lines = []
     lines.append("%-17s %-8s %-28s %-6s %5s %3s  %s" % (
         "STATUS", "ARM", "SCENARIO", "WINDOW", "MHz", "REP", "REASON"))
@@ -1916,6 +2228,17 @@ def render(rows, unmatched, problems, redo):
         lines.append("unmatched captures (not graded):")
         for u in unmatched:
             lines.append("  %s: %s -- %s" % (u["source"], u["what"], u["why"]))
+    if ungraded:
+        lines.append("")
+        lines.append("not graded (group not named):")
+        for u in ungraded:
+            lines.append("  %s: %s -- group %s, %s" % (u["source"], u["what"], u["group"], u["why"]))
+    if findings:
+        lines.append("")
+        lines.append("Findings (not re-captures):")
+        for f in findings:
+            lines.append("  %-8s %-28s %s MHz  window %s  repeat %s  %s" % (
+                f["arm"], f["scenario"], f["clock_mhz"], f["window"], f["repeat"], f["reason"]))
     if problems:
         lines.append("")
         lines.append("TABLE PROBLEMS:")
@@ -1949,14 +2272,19 @@ def main(argv=None):
     parser.add_argument("--recorder-only", action="store_true", help="expect no one-shot arms")
     parser.add_argument("--oneshot-only", action="store_true", help="expect no recorder rows")
     parser.add_argument("--expect-arms", default="",
-                        help="wire-item groups to expect even with no capture (comma list of %s, "
-                             "or all); by default a group is expected when a transcript holds one "
-                             "of its captures" % ", ".join(ALL_GROUPS))
+                        help="expect exactly the named groups, with or without a capture (comma list "
+                             "of %s, %s for the ordinary recorder arms, the one-shot arms and the "
+                             "N/A rows, or all for every one of them); the exit code is then that "
+                             "set's verdict. Without it the base table is expected and a wire-item "
+                             "group is expected when a transcript holds one of its captures"
+                             % (", ".join(ALL_GROUPS), BASE_GROUP))
     args = parser.parse_args(argv)
-    groups = [g for g in args.expect_arms.split(",") if g]
-    bad = [g for g in groups if g != "all" and g not in ALL_GROUPS]
+    groups, bad = parse_expect_arms(args.expect_arms)
     if bad:
         print("capture_inventory: no such wire-item group: %s" % ", ".join(bad), file=sys.stderr)
+        return 2
+    if args.expect_arms.strip() and not groups:
+        print("capture_inventory: --expect-arms names no group", file=sys.stderr)
         return 2
 
     try:
@@ -1978,10 +2306,16 @@ def main(argv=None):
     except TableError as exc:
         print("capture_inventory: %s" % exc, file=sys.stderr)
         return 2
+    if groups and not rows:
+        print("capture_inventory: --expect-arms %s expects no row (a group the other options "
+              "leave out of the grade is not one); nothing to grade" % ",".join(groups),
+              file=sys.stderr)
+        return 2
     redo = recapture_list(rows)
+    findings = findings_list(rows)
     c = counts(rows)
     ok = c[INVALID] == 0 and c[MISSING] == 0 and c[NOT_REACHED] == 0 \
-        and c[REFUSED] == 0 and not problems
+        and c[REFUSED] == 0 and not problems and not findings
     if args.json:
         print(json.dumps({"summary": {"expected": len(rows), "valid": c[VALID],
                                       "invalid": c[INVALID], "missing": c[MISSING],
@@ -1989,9 +2323,16 @@ def main(argv=None):
                                       "window_not_reached": c[NOT_REACHED],
                                       "window_refused": c[REFUSED], "ok": ok},
                           "rows": [r.as_dict() for r in rows], "recapture": redo,
-                          "unmatched": unmatched, "table_problems": problems}, indent=2))
+                          "findings": findings, "unmatched": unmatched,
+                          "table_problems": problems}, indent=2))
     else:
-        print(render(rows, unmatched, problems, redo))
+        print(render(rows, unmatched, problems, redo, findings))
+    absent = groups_without_rows(groups, rows)
+    if absent:
+        print("capture_inventory: --expect-arms names %s, which the other options leave with no "
+              "row: that group was not graded, so the verdict is not the one asked for" % (
+                  ", ".join(absent)), file=sys.stderr)
+        return 2
     return 0 if ok else 1
 
 

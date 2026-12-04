@@ -36,6 +36,15 @@
 #                     none is installed, the note says only the wiring checks guard it), an arm
 #                     compared with an earlier one passes, and one compared with a later
 #                     one is refused naming both
+#   retry             an arm whose run exits 2 with no log or an incomplete download is run once more
+#                     with the identical command, and the comparison is made after the retry, on the
+#                     retry's exit; a partial run (exit 2, download complete) is compared as it stands
+#                     and run once; two exits of 2 that are not partial runs run it twice only, leave
+#                     it no result and no comparison; any other exit runs once; the retry runs the
+#                     identical argument vector; the unit returns 0 and carries nothing from one arm
+#                     to the next; and run_apparatus.sh itself, copied into a temp tree with a
+#                     run_test.sh that never downloads, reports the arm DOWNLOAD-FAILED, never
+#                     MATCH, counts it in its own word and exits 1
 #   portability       this test holds none of the constructs bash 3.2 lacks
 #
 # Bash 3.2 clean.
@@ -215,6 +224,128 @@ expect_file "$ORD/x_b.expect" 'totals=1/1/0'
 app_arm_list "$ORD"
 reports_order="$(app_check_arm_order "$ORD")"
 expect_has "arm order: an arm compared with a later one is refused, both named" "$reports_order" "x has nonce_differs_from=x_b, but x_b does not come before x"
+
+# download retry: an exit of 2 has three causes. A run that never downloaded (no log, or a log with no
+# completed download) is run once more with the identical command and the retry's exit is the arm's;
+# a partial run (a completed download, a log that stops short) is a result and is run once. The
+# fake arm runs through app_arm_run, the unit the run loop calls, with rv_compare_expect replaced by
+# a stub that records how many attempts had been made when the comparison was made.
+# fake_arm <count file> <dir> <rc:kind>... -- attempt n exits with the rc of its n-th spec after
+# printing a "Log file:" line for a log of that kind: none (no log line), nodl (a log with no
+# completed download) or dl (a log with one).
+FAKE="$W/fake_arm.sh"
+printf '%s\n' '#!/bin/bash' \
+    'n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"' \
+    'dir="$2"; shift 2' \
+    'i=1; for spec in "$@"; do' \
+    '    if [[ $i -eq $n ]]; then' \
+    '        rc="${spec%%:*}"; kind="${spec##*:}"; echo "attempt $n"' \
+    '        case "$kind" in' \
+    '            nodl) echo "[t] Compiling" > "$dir/attempt$n.log"; echo "Log file: $dir/attempt$n.log" ;;' \
+    '            dl) printf "%s\n" "[t] Download completed successfully" "[t] Cog1 started" > "$dir/attempt$n.log"; echo "Log file: $dir/attempt$n.log" ;;' \
+    '        esac' \
+    '        exit "$rc"' \
+    '    fi' \
+    '    i=$((i + 1))' \
+    'done' \
+    'exit 0' > "$FAKE"
+CNT="$W/count"
+COMPARE_N=0; COMPARE_AT=""; COMPARE_RC=""
+rv_compare_expect() {   # the stub: what the comparison saw
+    COMPARE_N=$((COMPARE_N + 1)); COMPARE_AT="$(cat "$CNT")"; COMPARE_RC="$3"
+    RV_CMP_DIFF=""; RV_CMP_GOT="stub"
+    return 0
+}
+retry_case() {   # retry_case <rc:kind>...: runs the fake arm through app_arm_run with a fresh count
+    rm -f "$CNT" "$W/arm.console" "$W/arm.console.first-attempt" "$W"/attempt*.log
+    COMPARE_N=0; COMPARE_AT=""; COMPARE_RC=""
+    app_arm_run fake "$W/arm.console" "$W/none.expect" bash "$FAKE" "$CNT" "$W" "$@" >"$W/arm.out"
+}
+retry_case 2:none 0:dl
+expect_eq "retry: a run with no log then a success runs the arm twice" "$(cat "$CNT")" "2"
+expect_eq "retry: the retry's exit is the arm's" "$APP_RC" "0"
+expect_eq "retry: the retry is reported" "$APP_RETRIED" "1"
+expect_eq "retry: the cause is named" "$APP_FIRST_CAUSE" "no-log"
+expect_has "retry: the retry's console is the arm's" "$(cat "$W/arm.console")" "attempt 2"
+expect_has "retry: the first attempt's console is kept" "$(cat "$W/arm.console.first-attempt")" "attempt 1"
+expect_eq "retry: the comparison is made once, after the retry" "$COMPARE_N:$COMPARE_AT:$COMPARE_RC" "1:2:0"
+expect_has "retry: the RETRIED line names the cause" "$(cat "$W/arm.out")" "RETRIED  fake: the first run exited 2 (no-log"
+retry_case 2:nodl 0:dl
+expect_eq "retry: a download that did not complete is retried" "$(cat "$CNT")" "2"
+expect_eq "retry: its cause is named" "$APP_FIRST_CAUSE" "download-incomplete"
+expect_eq "retry: its comparison is made after the retry" "$COMPARE_N:$COMPARE_AT:$COMPARE_RC" "1:2:0"
+expect_eq "retry: the first attempt's log is kept" "$APP_FIRST_LOG" "$W/attempt1.log"
+expect_has "retry: the RETRIED line names the first attempt's log" "$(cat "$W/arm.out")" "its log $W/attempt1.log"
+retry_case 2:nodl 5:dl
+expect_eq "retry: a retry that ran and did not pass is that result, exit 5" "$APP_RC" "5"
+expect_eq "retry: it is compared with its exit" "$COMPARE_N:$COMPARE_AT:$COMPARE_RC" "1:2:5"
+retry_case 2:dl 0:dl
+expect_eq "retry: a partial run is run once" "$(cat "$CNT")" "1"
+expect_eq "retry: a partial run is not marked retried" "$APP_RETRIED" "0"
+expect_eq "retry: a partial run keeps exit 2 and is compared as it stands" "$APP_RC:$COMPARE_N:$COMPARE_AT:$COMPARE_RC" "2:1:1:2"
+expect_eq "retry: a partial run is a result, not a download failure" "$APP_NO_RESULT" "0"
+retry_case 2:nodl 2:dl
+expect_eq "retry: a retry that is a partial run is a result" "$APP_NO_RESULT:$COMPARE_N:$COMPARE_RC" "0:1:2"
+retry_case 2:nodl 2:nodl
+expect_eq "retry: two download failures run the arm twice and no more" "$(cat "$CNT")" "2"
+expect_eq "retry: two download failures leave exit 2 and no result" "$APP_RC:$APP_NO_RESULT" "2:1"
+expect_eq "retry: an arm with no result is not compared" "$COMPARE_N" "0"
+expect_has "retry: it is reported as DOWNLOAD-FAILED" "$(cat "$W/arm.out")" "DOWNLOAD-FAILED fake"
+retry_case 2:none 2:none
+expect_eq "retry: two runs with no log are no result" "$APP_NO_RESULT:$COMPARE_N" "1:0"
+retry_case 0:dl
+expect_eq "retry: a passing arm runs once" "$(cat "$CNT")" "1"
+expect_eq "retry: a passing arm is not marked retried" "$APP_RETRIED" "0"
+retry_case 5:dl
+expect_eq "retry: a result that is not an exit 2 is not retried" "$(cat "$CNT")" "1"
+expect_eq "retry: its exit is kept and compared" "$APP_RC:$COMPARE_N:$COMPARE_RC" "5:1:5"
+# The unit's own status and what it carries from one arm to the next. app_run_cmd returns 0 on every
+# path (a retry that is a partial run ends on a failed test, which would otherwise be its status).
+rm -f "$CNT" "$W/arm.console" "$W/arm.console.first-attempt" "$W"/attempt*.log
+app_run_cmd "$W/arm.console" bash "$FAKE" "$CNT" "$W" 2:nodl 2:dl >/dev/null
+expect_eq "retry: app_run_cmd returns 0 after a retry that was a partial run" "$?" "0"
+retry_case 2:nodl 0:dl
+expect_eq "retry: the first arm's first attempt log is set" "$APP_FIRST_LOG" "$W/attempt1.log"
+retry_case 0:dl
+expect_eq "retry: the next arm starts with no first-attempt log, cause or retry" \
+    "[$APP_FIRST_LOG][$APP_FIRST_CAUSE][$APP_RETRIED][$APP_NO_RESULT]" "[][][0][0]"
+# The retry runs the identical argument vector: a recording command sees both attempts.
+CALLS="$W/calls.txt"
+printf '%s\n' '#!/bin/bash' 'printf "%s|" "$@" >> "$CALLS_FILE"; echo >> "$CALLS_FILE"' 'exit 2' > "$W/record_arm.sh"
+rm -f "$CALLS" "$W/arm.console" "$W/arm.console.first-attempt"
+CALLS_FILE="$CALLS" app_run_cmd "$W/arm.console" bash "$W/record_arm.sh" ../x/Arm.spin2 -t 60 -D "A B" -D C >/dev/null
+expect_eq "retry: the retry is run (two attempts)" "$(wc -l < "$CALLS" | tr -d ' ')" "2"
+expect_eq "retry: both attempts ran the identical argument vector" \
+    "$(sed -n 1p "$CALLS")" "$(sed -n 2p "$CALLS")"
+expect_has "retry: that vector is the command's, whole" "$(sed -n 2p "$CALLS")" "../x/Arm.spin2|-t|60|-D|A B|-D|C|"
+
+# The run loop itself: run_apparatus.sh is copied into a temp tree with a run_test.sh that never
+# reaches the P2 (exit 2, no "Log file:" line), and run on the one arm. The arm has no result: it is
+# DOWNLOAD-FAILED, counted in its own word, never MATCH and never matched, and the run is not green.
+LOOP="$W/loop"
+mkdir -p "$LOOP/tools" "$LOOP/src/regression-tests/apparatus" || exit 2
+cp "$HERE/run_apparatus.sh" "$HERE/lib_verdict.sh" "$LOOP/tools/" || exit 2
+printf '%s\n' '#!/bin/bash' 'echo "$*" >> calls.txt' 'exit "${FAKE_RC:-2}"' > "$LOOP/tools/run_test.sh"
+chmod +x "$LOOP/tools/run_test.sh"
+printf '%s\n' 'source=loopfake.spin2' 'totals=1/1/0' > "$LOOP/src/regression-tests/apparatus/loopfake.expect"
+printf '%s\n' 'PUB main()' > "$LOOP/src/regression-tests/apparatus/loopfake.spin2"
+loop_run() {   # loop_run <exit of the fake run_test.sh> -- the loop's output, its exit and the calls it made
+    rm -f "$LOOP/tools/calls.txt"
+    LOOP_OUT="$( (cd "$LOOP/tools" && FAKE_RC="$1" bash ./run_apparatus.sh --only loopfake) 2>&1 )"
+    LOOP_RC=$?
+    LOOP_CALLS="$(wc -l < "$LOOP/tools/calls.txt" 2>/dev/null | tr -d ' ')"
+}
+loop_run 2
+expect_has "retry loop: an arm that never downloaded is reported DOWNLOAD-FAILED" "$LOOP_OUT" "DOWNLOAD-FAILED loopfake"
+expect_lacks "retry loop: and never as MATCH" "$LOOP_OUT" "MATCH    loopfake"
+expect_lacks "retry loop: nor as MISMATCH" "$LOOP_OUT" "MISMATCH loopfake"
+expect_has "retry loop: the summary counts it in its own word and no match" "$LOOP_OUT" "1 run(s), 0 matched, "
+expect_has "retry loop: the summary names the download failure" "$LOOP_OUT" "1 download-failed"
+expect_eq "retry loop: the arm is run twice, the retry included" "$LOOP_CALLS" "2"
+expect_eq "retry loop: the run is not green (exit 1)" "$LOOP_RC" "1"
+loop_run 5
+expect_lacks "retry loop: an exit that is not 2 is no download failure" "$LOOP_OUT" "DOWNLOAD-FAILED"
+expect_eq "retry loop: and is run once" "$LOOP_CALLS" "1"
 
 # portability: bash 3.2 lacks these; this test must hold none
 BANNED='declare -'"A|mapfile|readarray|\\$\\{[A-Za-z_0-9]+(,,|\\^\\^|@L|@U)|<\\(|&>>|\\|&"

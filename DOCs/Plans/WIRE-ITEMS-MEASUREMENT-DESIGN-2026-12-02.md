@@ -435,9 +435,16 @@ be told apart from "cleared by a power cycle".
   - **Window:** `WM_FLUSH`, the freeze at the close of the CMD12 segment, planned on 1.658 ms. It must hold the CMD12
     frame, 64 polls and the trailing `$FF`: 71 bytes, 1.42 ms on the wire. That leaves 0.238 ms for driver gaps, a
     **16.8% margin** (about 3.4 µs per byte; arithmetic). Revision 3's 75% did not count the quiet tail.
+    **Correction (crossing 179 reading, §1b):** the window may not hold the frame when the wait runs its full length,
+    64 or 48: the quiet tail the window waits for is recorded into the ring and takes its space, and a byte of the
+    wait takes longer on the wire than assumed here. Whether it did is decided per capture by the grader, from the
+    ring's proven overwrite and the capture's byte time. Where the frame is not held, the reading is the driver's
+    byte log (`REC INIT LOG`), not the frame.
   - **Fallback if the CMD12 frame falls out** (the integrity check fails): a second FI_LATE run with
     `setTestInitCmd12Polls(48)`. It must hold 55 bytes, 1.10 ms, which leaves a 51% margin; polls 49–64 are then
-    covered by the software log only.
+    covered by the software log only. **Correction (same reading):** this run is not a remedy; the 48-poll wait
+    outlasts the ring too, so a full-length wait leaves the frame outside either way, and the byte log is the
+    reading (`DOCs/Analysis/CROSSING-179-READING-2026-12-04.md` §1b).
   - The software log covers all 64 bytes whatever the wire holds.
 - **Samples.** Each state is sampled **twice**. A comparison is made only after a baseline shows the state
   reproduces.
@@ -1000,7 +1007,10 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
 - **Hardware.** Nothing here has run. The ring figures and windows are arithmetic, and the per-read 0.25 ms is an
   estimate.
 - **The driver's time between bytes at the init clock** is unmeasured (`:7262-7263`). The FI and FI_LATE integrity
-  checks catch a window that misses, and FI_LATE has a named fallback.
+  checks catch a window that misses, and FI_LATE has a named fallback. **Correction:** the named fallback (the
+  48-poll run) is not a remedy; see the correction in §3.3 (crossing 179 reading, §1b). The grader excuses a missing
+  frame only on the ring's own evidence (the reading says it wrapped and the flush segment's head was overwritten);
+  the reading is then the driver's byte log.
 - **What `-u` shows of DTR:** the source is not reachable from this tree.
 - **Hub sizes, measured from files on disk:**
   - `SD_RT_crc_validation_tests.bin`: **161,062 bytes** as the arbiter measured it. The file on disk now reads
@@ -1035,7 +1045,7 @@ Each piece gets a deep and an adversarial audit before any bench run (charter §
 | B2 freeze after the wrong read | §2.3 W1: the freeze is after the second read, with #34's own print gap; A and B both classified from the wire |
 | B2 a second window on P1 | §2.3 W0, 400 µs after a stamp before P1's write |
 | B2 the sector, original content, preconditions, uncovered rows, what (c) reads, replay | §2.1 the sector; §2.4 every block the suite writes there, and what (c) reads and when it cannot; §2.5 rows; the ST preconditions and the replay are withdrawn (decided) |
-| B3a C6 not placed; the ring does not fit; wrong location | §3.3 FI_LATE (64 polls, 200 MHz, `WM_FLUSH`, the margin and fallback); §8 S1, S2, S3, S6; §9 C6 at `:21481`, `:9507` |
+| B3a C6 not placed; the ring does not fit; wrong location | §3.3 FI_LATE (64 polls, 200 MHz, `WM_FLUSH`, the margin and fallback; **the margin and the fallback are corrected in §3.3**: a full-length wait may leave the frame outside the ring, the grader decides per capture from the ring, and the byte log is then the reading); §8 S1, S2, S3, S6; §9 C6 at `:21481`, `:9507` |
 | B3b the cold CMD0 `$7F/$3F/$1F` | §3.1; H2g in §3.2 (wire for try 1, software for try 2); a row in §3.5 |
 | B3c off-grid only after format; samples; card 7 | §3.4: card 7, format → FI baseline ×2, an identify between; △ only as O△ |
 | B3d what closes the late-R1 risk | §3.4, with the states FI_LATE actually samples |

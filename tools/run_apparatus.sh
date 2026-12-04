@@ -98,7 +98,8 @@
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
 # Exit: 0 every run matched its .expect, the roster and the .expect files agree, every .expect
 #       states a consistent build in keys it knows and no twin is missing (--build-only: every
-#       build compiled, and the same static checks hold); 1 a mismatch, a roster, build or key
+#       build compiled, and the same static checks hold); 1 a mismatch, an arm that did not
+#       download on its run and on its retry, a roster, build or key
 #       disagreement, a missing .expect or (--build-only) a build that did not compile; 2 cannot
 #       run (not in tools/, no lib_verdict.sh, no .expect files, bad usage, an --only NAME no
 #       .expect has, an arm whose nonce_differs_from names no arm or an arm that does not come
@@ -108,6 +109,15 @@
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
 # lib_verdict.sh): green when every run matched and every static check held, red otherwise.
+# A run that exits 2 has one of three causes (rv_exit2_cause in lib_verdict.sh): no log was written,
+# the download did not complete, or the download completed and the log stops short of END_SESSION.
+# The first two are infrastructure and not a framework result: the run is made once more with the
+# identical command and the retry's result is the arm's (the RETRIED line names the first
+# attempt's log). The third, a partial run, is a result: the program started and did not finish, so
+# it is compared with its .expect as it stands and is never run again. An arm whose retry also
+# exits 2 is reported as DOWNLOAD-FAILED and counted in its own word in the summary line (N
+# download-failed), is not a mismatch, and keeps the run from being green: the framework has no
+# result for that arm, so the stamp is red.
 # run_regression.sh reads that record and says in its result line when the framework it ran on has
 # no green run behind it.
 #
@@ -220,6 +230,81 @@ app_check_arm_order() {
         fi
         seen="$seen$name "
     done
+    return 0
+}
+
+# app_console_log <console> -- prints the log path on the console's last "Log file:" line, colour
+# codes removed, or nothing.
+app_console_log() {
+    local esc=$'\033'
+    sed "s/${esc}\[[0-9;]*m//g" "$1" | sed -n 's/^Log file: //p' | tail -1
+}
+
+# app_run_cmd <console> <command>... -- runs one arm's command with its console in <console>. An
+# exit of RV_EXIT_NO_DOWNLOAD has three causes (rv_exit2_cause in lib_verdict.sh): no-log and
+# download-incomplete mean the program never reached the P2 (the board or the link, not the
+# framework's verdict) and the identical command is run once more; partial-run means it downloaded,
+# started and stopped short of END_SESSION, which is a result and is never run again.
+# Sets APP_RC to the exit of the run that counts (the retry's when there was one), APP_RETRIED to 1
+# when there was a retry, and APP_FIRST_CAUSE to the first run's cause when it exited
+# RV_EXIT_NO_DOWNLOAD and APP_FIRST_LOG to that run's log. APP_NO_RESULT is 1 when the retry also
+# exited RV_EXIT_NO_DOWNLOAD without being a partial run: the arm has no result. The first
+# attempt's console is kept beside the second's as <console>.first-attempt. Every other exit is
+# run once. It always returns 0: the arm's exit is APP_RC, never the function's status.
+app_run_cmd() {
+    local console="$1"
+    shift
+    APP_RETRIED=0
+    APP_FIRST_CAUSE=""
+    APP_FIRST_LOG=""
+    APP_LAST_LOG=""
+    APP_NO_RESULT=0
+    "$@" </dev/null >"$console" 2>&1
+    APP_RC=$?
+    if [[ $APP_RC -eq $RV_EXIT_NO_DOWNLOAD ]]; then
+        APP_FIRST_LOG="$(app_console_log "$console")"
+        APP_FIRST_CAUSE="$(rv_exit2_cause "$APP_FIRST_LOG")"
+    fi
+    if [[ $APP_RC -eq $RV_EXIT_NO_DOWNLOAD && "$APP_FIRST_CAUSE" != "partial-run" ]]; then
+        APP_RETRIED=1
+        mv -f "$console" "$console.first-attempt"
+        "$@" </dev/null >"$console" 2>&1
+        APP_RC=$?
+        if [[ $APP_RC -eq $RV_EXIT_NO_DOWNLOAD ]]; then
+            APP_LAST_LOG="$(app_console_log "$console")"
+            [[ "$(rv_exit2_cause "$APP_LAST_LOG")" != "partial-run" ]] && APP_NO_RESULT=1
+        fi
+    fi
+    return 0
+}
+
+# app_arm_run <name> <console> <.expect> <command>... -- app_run_cmd, then, unless the arm has no
+# result, the arm's exit and log compared with its .expect (rv_compare_expect) once, after the
+# retry and never before it. Sets what app_run_cmd sets, and APP_ARM_LOG (the log of the run that
+# counts), APP_ARM_DIFF (empty when the comparison held) and APP_ARM_GOT. An arm with no result
+# (APP_NO_RESULT) is reported as DOWNLOAD-FAILED, not compared; a retried arm that has one is
+# reported as RETRIED.
+app_arm_run() {
+    local name="$1" console="$2" exp="$3"
+    shift 3
+    app_run_cmd "$console" "$@"
+    APP_ARM_LOG="$(app_console_log "$console")"
+    APP_ARM_DIFF=""
+    APP_ARM_GOT=""
+    if [[ $APP_NO_RESULT -eq 1 ]]; then
+        # Never downloaded (no log, or a download that did not complete), twice: the board or the
+        # link, not a result the framework gave. It is not a mismatch and not a match, and the
+        # run is not green.
+        echo "DOWNLOAD-FAILED $name: run_test.sh exit $APP_RC on the run ($APP_FIRST_CAUSE) and on its one retry; no result${APP_ARM_LOG:+ (log $APP_ARM_LOG)}${APP_FIRST_LOG:+ (log of the first attempt $APP_FIRST_LOG)}"
+        return 0
+    fi
+    if [[ $APP_RETRIED -eq 1 ]]; then
+        echo "RETRIED  $name: the first run exited $RV_EXIT_NO_DOWNLOAD ($APP_FIRST_CAUSE: the program never reached the P2); the identical command was run again and its result is the arm's (console of the first attempt: $console.first-attempt${APP_FIRST_LOG:+, its log $APP_FIRST_LOG})"
+    fi
+    if ! rv_compare_expect "$APP_ARM_LOG" "$exp" "$APP_RC"; then
+        APP_ARM_DIFF="$RV_CMP_DIFF"
+    fi
+    APP_ARM_GOT="$RV_CMP_GOT"
     return 0
 }
 
@@ -592,13 +677,12 @@ _app_source_rel_root() {
     printf '%s' "${abs#"$PROJECT_ROOT/"}"
 }
 
-ESC=$'\033'
 OUT_DIR="$SCRIPT_DIR/logs/run_apparatus_$(date +%y%m%d-%H%M%S)"
 if [[ "$LIST_ONLY" == false && "$COMPILE_ONLY" == false ]]; then
     mkdir -p "$OUT_DIR" || { echo "run_apparatus: cannot make $OUT_DIR" >&2; exit 2; }
 fi
 
-TOTAL=0; MATCHED=0; FAILED=0; COMPILED=0
+TOTAL=0; MATCHED=0; FAILED=0; COMPILED=0; DLFAILED=0
 # The framework revision the runs below are made on, taken before the first of them: an edit made
 # while they run must not be recorded as proven.
 FRAMEWORK_DIGEST="$(rv_framework_digest "$PROJECT_ROOT")"
@@ -811,17 +895,16 @@ for name in "${APP_ARMS[@]}"; do
     fi
 
     console="$OUT_DIR/$name.console"
-    "${cmd[@]}" </dev/null >"$console" 2>&1
-    rc=$?
-    log="$(sed "s/${ESC}\[[0-9;]*m//g" "$console" | sed -n 's/^Log file: //p' | tail -1)"
+    app_arm_run "$name" "$console" "$exp" "${cmd[@]}"
+    rc=$APP_RC
+    log="$APP_ARM_LOG"
     printf '%s\n' "$log" > "$OUT_DIR/$name.logpath"
-    diff_extra=""
-    if rv_compare_expect "$log" "$exp" "$rc"; then
-        :
-    else
-        diff_extra="$RV_CMP_DIFF"
+    if [[ $APP_NO_RESULT -eq 1 ]]; then
+        DLFAILED=$((DLFAILED + 1))
+        continue
     fi
-    got_line="$RV_CMP_GOT"
+    diff_extra="$APP_ARM_DIFF"
+    got_line="$APP_ARM_GOT"
     if [[ -n "$log" && -r "$log" ]]; then
         # The build the log records is the build the .expect states.
         rv_build_record "$log"
@@ -864,9 +947,9 @@ if [[ "$LIST_ONLY" == true ]]; then
     [[ $FAILED -eq 0 ]] && exit 0
     exit 1
 fi
-echo "run_apparatus: $TOTAL run(s), $MATCHED matched, $FAILED failed; consoles in $OUT_DIR"
+echo "run_apparatus: $TOTAL run(s), $MATCHED matched, $FAILED failed, $DLFAILED download-failed; consoles in $OUT_DIR"
 RESULT=red
-[[ $FAILED -eq 0 && $MATCHED -eq $TOTAL && $TOTAL -gt 0 ]] && RESULT=green
+[[ $FAILED -eq 0 && $DLFAILED -eq 0 && $MATCHED -eq $TOTAL && $TOTAL -gt 0 ]] && RESULT=green
 # A full run (every .expect, none skipped by --only) is the framework's proof, or its refutation.
 if [[ ${#ONLY[@]} -eq 0 ]]; then
     if [[ "$FRAMEWORK_DIGEST" == "unavailable" ]]; then

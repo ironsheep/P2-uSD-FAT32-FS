@@ -90,16 +90,22 @@
 ''                   after byte 17 is heard and every byte the wait reads is printed from the
 ''                   driver's own log. The window is FLUSH (WM_FLUSH): the recorder freezes when
 ''                   the power-up flush segment itself closes, a segment that holds the 80
-''                   dummies, the CMD12 frame, its polls and the byte after them, planned to
-''                   hold the frame and 64 polls. Exports SD_INCLUDE_TEST_HOOKS, and so builds a
+''                   dummies, the CMD12 frame, its polls and the byte after them. THE RING MAY
+''                   NOT HOLD THE FRAME WHEN THE WAIT RUNS ITS FULL LENGTH: the freeze waits
+''                   REC_QUIET_CLKS of silence, the quiet tail the ring also records and which
+''                   takes its space, so the frame, the polls and the byte after them can lie
+''                   outside it. Whether one did is decided per capture, by the grader, from
+''                   the ring itself. A reply that ends the wait early leaves the frame in the
+''                   ring; a wait that runs out is read from the driver's byte log (REC INIT
+''                   LOG) when the frame is not in the ring. Exports SD_INCLUDE_TEST_HOOKS, and so builds a
 ''                   driver image the shipping one is not. THE LONGER WAIT CHANGES THE INIT: the
 ''                   card gets more clocks before CS rises, a reply the usual wait cuts off
 ''                   mid-byte arrives whole, card_no_answer is not set when a late R1 comes, more
 ''                   off-grid bytes can be noted, and the CMD12's R1 can read where the shipping
 ''                   init reads $FF. Its CMD0 lines are the long wait's init, not the shipping
 ''                   init's, and its timing is the long wait's. Needs AUDIT_FIRST_INIT (by
-''                   #error). -D FI_LATE_48 lengthens it to 48 bytes instead, the fallback
-''                   for a run whose window does not hold the CMD12 frame and all 64 polls
+''                   #error). -D FI_LATE_48 lengthens it to 48 bytes instead; its window does
+''                   not hold the frame either when the wait runs out
 ''   -D AUDIT_READ_ORDER
 ''                   single-sector reads in one fixed order (sectors 0, P, 0, P, P+res, P, P+res,
 ''                   D, then P+res+1 onward, to 48 reads): the order the audit takes when a read
@@ -316,7 +322,7 @@ CON
      FI_DT_US        = 600                          ' AUDIT_FIRST_INIT: the window past the opening of the first segment after the flush
 #ifdef FI_LATE
 #ifdef FI_LATE_48
-     FI_LATE_POLLS   = 48                           ' FI_LATE_48: the bytes the init's CMD12 R1 wait is lengthened to, a window that still holds the frame
+     FI_LATE_POLLS   = 48                           ' FI_LATE_48: the bytes the init's CMD12 R1 wait is lengthened to (a wait that runs its full length may leave the frame outside the ring, which the grader decides per capture; the byte log is then the reading)
 #else
      FI_LATE_POLLS   = sd.INIT_CMD12_POLLS_MAX      ' FI_LATE: the longest wait the driver's hook allows
 #endif
@@ -538,8 +544,7 @@ suite_stack     LONG    0[SUITE_STACK_LONGS]
 suite_guard     LONG    0                       ' MUST stay immediately after suite_stack
 suite_done      LONG    0
 
-watch_stack     LONG    0[WATCH_STACK_LONGS]
-watch_guard     LONG    0
+watch_stack     LONG    0[WATCH_STACK_LONGS + 1]   ' the stack and its guard long, laid out by utils.prepWorkerStacks()
 
 ' The watcher's mailbox. This cog posts a request with wReq last; the watcher clears wReq last.
 wReq            LONG    0
@@ -552,6 +557,8 @@ wResult         LONG    0
 wFrozeCT        LONG    0
 wTarget         LONG    -1                      ' the segment the window was taken in, -1 if none
 watchCog        LONG    -1
+watchRegistered LONG    0                       ' the watcher's stack was registered with the framework
+watchStopStarted LONG   0                       ' stopWatcher() has begun, and a second call returns at once
 watchPosted     LONG    0                       ' TRUE when this capture posted a window
 
 refBuf          BYTE    0[MAX_BLOCKS * 512]
@@ -2026,14 +2033,26 @@ PRI dumpCapture()
 ' ---- the watcher (cog 3) -----------------------------------------------------------------------
 
 PRI startWatcher()
+' Register the watcher's stack with the framework and start the watcher on its cog. The registration,
+' the guard and the launch all run on this cog, so the framework pairs the launch with its stack.
+
+    utils.prepWorkerStacks(@watch_stack, 1, WATCH_STACK_LONGS)
+    watchRegistered := TRUE
     if utils.cogFreeForLaunch(COG_WATCH, @"watcher")
-        longfill(@watch_stack, 0, WATCH_STACK_LONGS)
-        watchCog := utils.launchedOn(COG_WATCH, cogspin(COG_WATCH, watcher(), @watch_stack))
+        watchCog := utils.launchedOn(COG_WATCH, cogspin(COG_WATCH, watcher(), utils.workerStack(@watch_stack, 0, WATCH_STACK_LONGS)))
 
 PRI stopWatcher()
+' Stop the watcher, then report its stack's depth and guard, which the totals require of a registered stack.
+' It runs once: a second call returns at once, so the stack is reported once.
+
+    if watchStopStarted
+        return
+    watchStopStarted := TRUE
     if watchCog >= 0
         cogstop(watchCog)
         watchCog := -1
+    if watchRegistered
+        utils.reportWorkerStacks(@watch_stack, 1, WATCH_STACK_LONGS)
 
 PRI postWatch(winMode, dtUs)
 ' Post a window to the watcher. TIME counts from goCT; the segment modes from a segment's open.
