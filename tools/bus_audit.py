@@ -184,6 +184,13 @@ API_BOUNDARY = "between (API boundary, not bus time):"
 # driver gap at most 3%, so with the card test below the two cannot overlap on a gap long
 # enough to measure; a gap passing both stays UNCLASSIFIED.
 DRIVER_REL_TOL = 0.03
+# The two-clock arithmetic was written for clocks about 22% apart (320 and 250 MHz). Its two tests
+# separate a card gap from a driver gap only by how far the clock moved: a card gap changes by that
+# fraction in sysclks and a driver gap by that fraction in microseconds, and each test tolerates
+# DRIVER_REL_TOL or CARD_REL_TOL (3% and 10%) of the larger value. Two clocks closer than this
+# fraction of the higher one (300 against 320 MHz is 6%) leave a gap of either owner inside both
+# tolerances, or push one owner through the other's test, so classify() declines to attribute.
+MIN_CLOCK_SEPARATION = 0.15
 # A card gap is constant in microseconds. A driver gap of any length reads 1.28 times longer in
 # microseconds at 250 MHz than at 320 MHz, so the two hypotheses differ by 28% of the value at
 # every length. The card side is allowed 10%: more than ten times the 0.9% the card's own token
@@ -2227,6 +2234,8 @@ def classify(hi, lo, clk_hi, clk_lo, period_hi=None, period_lo=None):
     state the gap in SCK periods). Returns (owner, detail).
 
       NONE         both medians within the hub-jitter tolerance of zero: no gap;
+      UNCLASSIFIED the two clocks are closer than MIN_CLOCK_SEPARATION of the higher one (a
+                   gap that is not NONE): "clocks too close to separate";
       DRIVER       the medians differ by no more than max(8 + 2 x hp_max, 3% of the larger)
                    sysclks, hp_max the larger wire half-period (constant in sysclks, allowing
                    one SCK period of byte-boundary alignment at each clock);
@@ -2250,6 +2259,12 @@ def classify(hi, lo, clk_hi, clk_lo, period_hi=None, period_lo=None):
         detail["sck_periods"] = {clk_hi: m1 / float(period_hi), clk_lo: m2 / float(period_lo)}
     if abs(m1) <= HUB_JITTER_SYSCLKS and abs(m2) <= HUB_JITTER_SYSCLKS:
         return NONE, detail
+    separation = (clk_hi - clk_lo) / float(clk_hi)
+    if separation < MIN_CLOCK_SEPARATION:
+        detail["reason"] = ("clocks too close to separate: %d and %d MHz are %.1f%% apart, under "
+                            "the %.0f%% the two-clock attribution needs" % (
+                                clk_hi, clk_lo, 100 * separation, 100 * MIN_CLOCK_SEPARATION))
+        return UNCLASSIFIED, detail
     hp_max = max(period_hi or 0, period_lo or 0) / 2.0
     tol_sys = max(HUB_JITTER_SYSCLKS + 2 * hp_max, DRIVER_REL_TOL * max(abs(m1), abs(m2)))
     detail["driver_tolerance_sysclks"] = tol_sys
@@ -2916,8 +2931,8 @@ def render(an, inputs, burst_tol):
     w("")
     w("**Owner.** DRIVER: constant in sysclks across 320 and 250 MHz. CARD: constant in "
       "microseconds. MIXED: a positive sysclk term and a positive microsecond term fit the two "
-      "medians exactly. UNCLASSIFIED: seen at one clock only, or too short to separate, or no "
-      "positive fit; the reason is given. A gap is **UNEXPLAINED** when its spread across "
+      "medians exactly. UNCLASSIFIED: seen at one clock only, or at two clocks too close to "
+      "separate, or too short to separate, or no positive fit; the reason is given. A gap is **UNEXPLAINED** when its spread across "
       "repeats exceeds the hub-jitter tolerance (a card gap, and any card-wait span: the card "
       "tolerance) or it joins bytes the wire shape does not name. Statistics are kept per "
       "scenario, so one kind of transaction reached by different paths is never pooled. Every "

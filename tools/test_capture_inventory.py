@@ -102,7 +102,8 @@ def recorder_capture(call, seq, cid, win, rep, clk=320, arm="DEFAULT", hp=None, 
     model.burst(GUARD, gap=5_000)
     model.burst(call.samples, gap=2_000)
     ring_dump = model.size if wrapped else model.written_prefix()
-    hp = hp if hp else (7 if clk == 320 else 5)
+    # the half-period a CRC-checking card's label shows at each clock: 7 at 320, 6 at 300, 5 at 250
+    hp = hp if hp else {320: 7, 300: 6}.get(clk, 5)
     frozen_by = frozen_by or ("caller" if win in ("FULL", "FULLB") else "watcher")
     label = ("seq=%d id=%s row=%s arm=%s clk=%d_000_000 hp=%d hp_init=400 speed=default rep=%d "
              "win=%s dt_us=0" % (seq, cid, cid, arm, clk, hp, rep, win))
@@ -863,6 +864,139 @@ def _wire(tmp):
     rows, _ = graded(fp_setup, [fp([cmd_samples(24, 8195)], records=fp_rec(), hp=0)])
     check("FP: its label's hp is not checked against the clock (the call set it)",
           row_of(rows, "FP", "FP", "DIAG").status == ci.VALID)
+
+    # --- FP at 300 MHz: rows of their own, the group FP300 ----------------------------------------
+    fp300_setup = setup_line("FP", 300)
+    # The format probe runs on the dummy-CRC Cloudisk case, whose label shows hp 7 at every clock
+    # (a CRC-checking card would show 6 at 300 MHz); wire_capture's hp=7 is that label, and the
+    # FP rule does not check hp against the clock either way.
+    fp3 = lambda bursts, **kw: wire_capture(bursts, 1, "FP", "FP", "DIAG", clk=300, hp=7, **kw)
+    cap300 = fp3([cmd_samples(24, 3), cmd_samples(24, 8195)], records=fp_rec())
+    rows, un = graded(fp300_setup, [cap300])
+    r = row_of(rows, "FP300", "FP", "DIAG", 300)
+    check("FP300: a 300 MHz FP capture with no --expect-arms grades VALID in its own row, and is "
+          "neither unmatched nor a clock mismatch",
+          r is not None and r.status == ci.VALID and not un
+          and row_of(rows, "FP", "FP", "DIAG", 320) is None, "%s %s" % (r and r.reason, un))
+    rows, un = graded(fp300_setup, [cap300], expect_groups=["FP300"])
+    check("FP300: --expect-arms FP300 grades exactly that one row, VALID",
+          [(x.arm, x.clk, x.status) for x in rows] == [("FP300", 300, ci.VALID)] and not un,
+          str([(x.arm, x.clk, x.status) for x in rows]))
+    rows, un = graded(fp300_setup, [cap300], expect_groups=["FP"])
+    r = row_of(rows, "FP", "FP", "DIAG", 320)
+    check("FP: --expect-arms FP does not take a 300 MHz capture: the 320 MHz row is MISSING and "
+          "the capture is listed, not graded",
+          r is not None and r.status == ci.MISSING and len(rows) == 1
+          and any(u.get("group") == "FP300" for u in un), str(un))
+    rows, un = graded(fp_setup, [fp([cmd_samples(24, 8195)], records=fp_rec())],
+                      expect_groups=["FP300"])
+    check("FP300: a 320 MHz capture leaves the 300 MHz row MISSING and the 320 MHz row ungraded",
+          [(x.arm, x.status) for x in rows] == [("FP300", ci.MISSING)]
+          and any(u.get("group") == "FP" for u in un), str(un))
+    rows, un = graded(fp_setup, [fp([cmd_samples(24, 8195)], records=fp_rec())])
+    check("FP: a 320 MHz capture is unchanged: one VALID row, no FP300 row",
+          [(x.arm, x.clk, x.status) for x in rows if x.arm.startswith("FP")] ==
+          [("FP", 320, ci.VALID)] and not un)
+    rows2, _, _ = ci.inventory(table, [plain], expect_groups=["all"])
+    check("--expect-arms all does not take FP300", not any(x.arm == "FP300" for x in rows2))
+    check("FP300 and HS are named groups", {"FP300", "HS"} <= set(ci.NAMED_GROUPS)
+          and ci.parse_expect_arms("fp300, hs") == (["FP300", "HS"], []))
+
+    # --- arm D alone: the group HS --------------------------------------------------------------
+    hs_log = write_log(tmp, "hs_alone.log", setup_line("HS", 320) +
+                       recorder_capture(READ, 1, "R1", "FULL", 1, arm="HS"))
+    rows, _, _ = ci.inventory(table, [hs_log], expect_groups=["HS"])
+    r1 = find(rows, "D", "R1", "FULL", 320, 1)
+    check("HS: --expect-arms HS grades arm D's rows alone: every row is arm D, the captured one "
+          "has a status of its own and the rest are MISSING",
+          rows and all(x.arm == "D" for x in rows) and r1 is not None and r1.status != ci.MISSING
+          and sum(1 for x in rows if x.status == ci.MISSING) == len(rows) - 1,
+          str([(x.arm, x.sid, x.status) for x in rows if x.arm != "D"]))
+    rows_b, _, _ = ci.inventory(table, [hs_log], expect_groups=["base"])
+    check("HS: base still holds arm D beside the other recorder arms",
+          any(x.arm == "D" for x in rows_b) and any(x.arm == "A" for x in rows_b))
+    rows_h, _, _ = ci.inventory(table, [hs_log], expect_groups=["HS", "base"])
+    check("HS: naming HS and base together does not repeat arm D's rows",
+          len(rows_h) == len(rows_b))
+    check("HS: an inventory with HS rows is not reported as a group without rows",
+          ci.groups_without_rows(["HS"], rows) == [] and ci.groups_without_rows(["HS"], [
+              x for x in rows if x.arm != "D"]) == ["HS"])
+
+    # --- --expect-arms through inventory() and main(): the unions and the named groups -------------
+    def cli_json(log, *opts):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = ci.main([log, "--json", "--recorder-only"] + list(opts))
+        return code, (json.loads(out.getvalue()) if out.getvalue().strip() else None)
+
+    fp300_log = write_log(tmp, "fp300_cli.log", fp300_setup + cap300)
+    rows_u, _, _ = ci.inventory(table, [fp300_log], oneshot=False,
+                                expect_groups=["all", "FP300"])
+    check("--expect-arms all,FP300: the FP300 row is graded beside every row of all, and is VALID",
+          any(x.arm == "FP300" and x.status == ci.VALID for x in rows_u)
+          and any(x.arm == "FP" for x in rows_u) and any(x.arm == "A" for x in rows_u),
+          str(sorted({x.arm for x in rows_u})))
+    rows_u2, _, _ = ci.inventory(table, [fp300_log], oneshot=False, expect_groups=["FP300", "all"])
+    check("--expect-arms FP300,all grades the same rows as all,FP300",
+          [x.key() for x in rows_u2] == [x.key() for x in rows_u])
+    code, parsed = cli_json(fp300_log, "--expect-arms", "all,FP300")
+    check("main: --expect-arms all,FP300 does not exit 2 and reports the FP300 row VALID",
+          code == 1 and parsed is not None and any(
+              x["arm"] == "FP300" and x["status"] == ci.VALID for x in parsed["rows"]), str(code))
+    code, parsed = cli_json(fp300_log, "--expect-arms", "FP300")
+    check("main: --expect-arms FP300 exits 0 with that one row",
+          code == 0 and [x["arm"] for x in parsed["rows"]] == ["FP300"], str(code))
+    code, parsed = cli_json(fp300_log, "--expect-arms", "all")
+    check("main: --expect-arms all leaves FP300 out of the grade",
+          parsed is not None and not any(x["arm"] == "FP300" for x in parsed["rows"]), str(code))
+    code, parsed = cli_json(hs_log, "--expect-arms", "HS")
+    check("main: --expect-arms HS grades arm D's rows alone",
+          code == 1 and parsed["rows"] and all(x["arm"] == "D" for x in parsed["rows"]), str(code))
+
+    # --- a "REC FP NOT RUN" line goes to the row of the clock it names ------------------------------
+    nr_text = "the recorder or the watcher did not start, so the card is not formatted unrecorded"
+    rows, un = graded(setup_line("FP", 300), [], extra_before=[rline(
+        "REC FP NOT RUN clk=300_000_000: " + nr_text)])
+    r = row_of(rows, "FP300", "FP", "DIAG", 300)
+    check("a 300 MHz 'REC FP NOT RUN' marks the FP300 row MISSING with the vehicle's words, and "
+          "the 320 MHz row is not expected",
+          r is not None and r.status == ci.MISSING and nr_text in r.reason
+          and "clk=" not in r.reason and row_of(rows, "FP", "FP", "DIAG") is None, str(rows and r))
+    rows, un = graded(setup_line("FP", 320), [], extra_before=[rline(
+        "REC FP NOT RUN clk=320_000_000: " + nr_text)])
+    r = row_of(rows, "FP", "FP", "DIAG")
+    check("a 320 MHz 'REC FP NOT RUN' marks the FP row alone",
+          r is not None and r.status == ci.MISSING and nr_text in r.reason
+          and row_of(rows, "FP300", "FP", "DIAG", 300) is None, str(r))
+    rows, un = graded(setup_line("FP", 320), [], extra_before=[rline("REC FP NOT RUN: " + nr_text)])
+    r = row_of(rows, "FP", "FP", "DIAG")
+    check("an older 'REC FP NOT RUN' line with no clock marks the FP row alone, as it did",
+          r is not None and r.status == ci.MISSING and nr_text in r.reason
+          and row_of(rows, "FP300", "FP", "DIAG", 300) is None, str(r))
+    rows, un = graded(setup_line("FP", 300), [], extra_before=[rline(
+        "REC FP NOT RUN clk=301_000_000: " + nr_text)], expect_groups=["FP"])
+    check("a 'REC FP NOT RUN' at a clock no row has is listed unmatched naming the clock, and "
+          "marks no row",
+          any("301 MHz" in u["what"] for u in un) and row_of(rows, "FP", "FP", "DIAG").status ==
+          ci.MISSING and nr_text not in row_of(rows, "FP", "FP", "DIAG").reason, str(un))
+
+    # --- a format-probe capture at a clock that matches no row names the clock -----------------------
+    cap301 = wire_capture([cmd_samples(24, 8195)], 1, "FP", "FP", "DIAG", clk=301, hp=7,
+                          records=fp_rec())
+    rows, un = graded(setup_line("FP", 301), [cap301], expect_groups=["FP"])
+    check("an FP capture at 301 MHz is listed unmatched with its clock named, and leaves only the "
+          "320 MHz row MISSING",
+          [(x.arm, x.status) for x in rows] == [("FP", ci.MISSING)]
+          and any("301 MHz" in u["why"] for u in un), str(un))
+
+    # --- the re-capture list names the build of a missing FP300 row ----------------------------------
+    rows, _ = graded(setup_line("FP", 300), [], expect_groups=["FP300"])
+    redo = ci.recapture_list(rows)
+    check("a MISSING FP300 row's re-capture hint includes -D SD_TEST_CLK_300, and an FP row's "
+          "carries none",
+          len(redo) == 1 and "-D SD_TEST_CLK_300" in redo[0].get("build", "")
+          and "build" not in ci.recapture_list(graded(setup_line("FP", 320), [],
+                                                      expect_groups=["FP"])[0])[0], str(redo))
 
     # --- the suite's recording build -------------------------------------------------------------
     w_setup = setup_line("WIRE34", 320)

@@ -54,7 +54,11 @@ one-shot read-order arm (OS) are separate downloads, run in separate seatings. A
 them is expected only when the transcripts hold a capture of its group (a group is the arm's
 own set of rows: RO, or one id), or when --expect-arms names it. With --expect-arms the
 expected set is exactly the groups named: the base table (the ordinary recorder arms, the
-one-shot arms, the N/A rows) is expected only when "base" or "all" is named. The same five checks grade a
+one-shot arms, the N/A rows) is expected only when "base" or "all" is named. Two names lie beside
+those groups: FP300 (the format probe's rows at 300 MHz; "all" leaves it out, so name it to take
+it: --expect-arms all,FP300) and HS (arm D's rows alone; "base" holds them too). A "REC FP NOT
+RUN" line names the clock of the download that printed it (clk=) and marks that clock's row: 300
+is FP300, 320 is FP, and an older line with no clock is FP. The same five checks grade a
 recorder capture of these arms, with each row's own rule: the window's freezer, whether a guard
 CMD13 precedes the call, which command frames the ring must hold, and which printed lines are
 its answer. The rules are WIRE_RULES below; the expectations they read are the table's.
@@ -174,8 +178,15 @@ WIRE_ARMS = (
     ("FI", "FI", 200, "6.5"),
     ("RO", "RO", 320, "6.6"),
     ("FP", "FP", 320, "6.7"),
+    ("FP300", "FP", 300, "6.7"),
     ("W34", "WIRE34", 320, "6.8"),
 )
+# A wire arm whose rows form a group of their own: arm letter -> group. The group is named only
+# by --expect-arms (or by a capture of it), never by "all", because it is a second clock of an arm.
+ARM_OWN_GROUP = {"FP300": "FP300"}
+OPTIONAL_GROUPS = tuple(sorted(ARM_OWN_GROUP.values()))
+# The recorder arm whose rows --expect-arms can also name alone: letter -> group name.
+RECORDER_ARM_GROUP = {"D": "HS"}
 WIRE_REPS = 1                               # one capture of each wire-item row
 LINES_SECTION = "6.9"                       # the rows that carry no ring: RB, and OS's description
 RING_US = 1036                              # the ring's active span at 320 MHz (design 1.1)
@@ -597,9 +608,15 @@ class LogScan(object):
         self.not_located = None
         self.test_ids = set()               # the id of every "* Test #n: <id> rep .." title
         self.fp_not_run = None              # the text of a "REC FP NOT RUN:" line
+        self.fp_not_run_mhz = None          # its clk=, in MHz; None for a line that carries none
         for raw in self.lines:
             if "REC FP NOT RUN" in raw:
-                self.fp_not_run = raw.split("REC FP NOT RUN", 1)[1].strip(" :\r\n")
+                rest = raw.split("REC FP NOT RUN", 1)[1]
+                m = re.match(r"\s+clk=([0-9][0-9_]*)", rest)
+                if m:
+                    self.fp_not_run_mhz = int(m.group(1).replace("_", "")) // 1_000_000
+                    rest = rest[m.end():]
+                self.fp_not_run = rest.strip(" :\r\n")
             m = RE_SETUP.search(raw)
             if m and self.setup is None:
                 self.setup = parse_fields("arm=" + m.group(1) + " " + m.group(2))
@@ -885,6 +902,11 @@ class WireRule(object):
         self.hp = hp
         self.order = order
         self.answer = answer
+
+    def in_group(self, group):
+        """The same rule for another group's rows."""
+        other = WireRule(group, self.by, self.guard, self.hp, self.order, self.answer)
+        return other
 
 
 class WireCtx(object):
@@ -1374,6 +1396,8 @@ WIRE_RULES = {
 LINE_GROUPS = ("RB", "OS")                  # the groups that carry no ring
 ALL_GROUPS = tuple(sorted({r.group for r in WIRE_RULES.values()})) + LINE_GROUPS
 BASE_GROUP = "base"                         # the ordinary recorder arms, the one-shot arms and the N/A rows
+# every name --expect-arms takes besides "all" and BASE_GROUP; "all" covers ALL_GROUPS only
+NAMED_GROUPS = ALL_GROUPS + OPTIONAL_GROUPS + tuple(RECORDER_ARM_GROUP.values())
 
 
 def grade_unrecorded(label, chunk, source):
@@ -1687,6 +1711,8 @@ def expected_rows(table, include_extra=True, oneshot_reps=2, recorder=True, ones
                 if rule is None:
                     raise TableError("section %s names %s, which has no grading rule" % (
                         section, sdef.sid))
+                if letter in ARM_OWN_GROUP:
+                    rule = rule.in_group(ARM_OWN_GROUP[letter])
                 for win in sdef.windows:
                     for rep in range(1, WIRE_REPS + 1):
                         rows.append(Row("rec", letter, sdef.sid, win, clk, rep, sdef, vlabel,
@@ -1751,6 +1777,18 @@ class Outcome(object):
         self.finding = finding
 
 
+def row_names(row):
+    """The group names --expect-arms can call a row by: its wire-item group, or BASE_GROUP for an
+    ordinary row (the recorder arms in RECORDER_ARM_GROUP are also called by their own name)."""
+    g = row_group(row)
+    if g is not None:
+        return {g}
+    names = {BASE_GROUP}
+    if row.kind == "rec" and row.arm in RECORDER_ARM_GROUP:
+        names.add(RECORDER_ARM_GROUP[row.arm])
+    return names
+
+
 def row_group(row):
     """The wire-item group a row belongs to, or None for a row every inventory expects."""
     if row.kind == "rec" and row.rule is not None:
@@ -1795,8 +1833,9 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                     unmatched.append({"source": scan.name, "what": "recorder seq=%s %s" % (
                         label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
                                                   if kv[0] in ("id", "arm", "clk", "win", "rep"))),
-                        "why": "no expected row has this arm, clock, id and repeat"})
-                    seen_groups |= groups_for(label.get("arm"), label.get("id"))
+                        "why": "no expected row has this arm, clock, id and repeat "
+                           "(the capture's clock is %s MHz)" % mhz})
+                    seen_groups |= groups_for(label.get("arm"), label.get("id"), mhz)
                 elif len(cands) > 1:
                     # An ordinary scenario has a row for each of its windows, and the label names
                     # none, so there is no one row to grade; it stays unmatched.
@@ -1805,7 +1844,7 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                                                   if kv[0] in ("id", "arm", "clk", "win", "rep"))),
                         "why": "win=%s is ambiguous: %s has rows for the windows %s" % (
                             label.get("win"), label.get("id"), ", ".join(c.win for c in cands))})
-                    seen_groups |= groups_for(label.get("arm"), label.get("id"))
+                    seen_groups |= groups_for(label.get("arm"), label.get("id"), mhz)
                 else:
                     rec_pool.setdefault(cands[0].key(), []).append(
                         grade_unrecorded(label, chunk, scan.name))
@@ -1816,8 +1855,9 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                 unmatched.append({"source": scan.name, "what": "recorder seq=%s %s" % (
                     label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
                                               if kv[0] in ("id", "arm", "clk", "win", "rep"))),
-                    "why": "no expected row has this arm, clock, id, window and repeat"})
-                seen_groups |= groups_for(label.get("arm"), label.get("id"))
+                    "why": "no expected row has this arm, clock, id, window and repeat "
+                           "(the capture's clock is %s MHz)" % mhz})
+                seen_groups |= groups_for(label.get("arm"), label.get("id"), mhz)
                 continue
             graded = check_recorder(table, row, label, chunk, arm_setup, scan.lines)
             status, reason = graded
@@ -1830,8 +1870,18 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
         if scan.setup and scan.setup.get("arm") in SETUP_ARMS:
             seen_groups |= setup_groups(scan.setup.get("arm"), scan.test_ids)
         if scan.fp_not_run is not None:
-            seen_groups.add("FP")
-            run_notes["FP"] = "the vehicle printed 'REC FP NOT RUN: %s'" % scan.fp_not_run
+            # The line's own clock says which download printed it; a line without a clock is
+            # read as the 320 MHz row's.
+            fp_clocks = fp_clock_groups()
+            note_mhz = scan.fp_not_run_mhz if scan.fp_not_run_mhz is not None else 320
+            note_group = fp_clocks.get(note_mhz)
+            if note_group is None:
+                unmatched.append({"source": scan.name, "what": "REC FP NOT RUN at %s MHz" % note_mhz,
+                                  "why": "no expected row is the format probe at this clock "
+                                         "(%s MHz)" % ", ".join(str(c) for c in sorted(fp_clocks))})
+            else:
+                seen_groups.add(note_group)
+                run_notes[note_group] = "the vehicle printed 'REC FP NOT RUN: %s'" % scan.fp_not_run
         if scan.readbacks or scan.not_located is not None:
             seen_groups.add("RB")
             rb_rows = [r for r in rows if r.kind == "lines"]
@@ -1943,10 +1993,21 @@ GROUP_ARM = {g: arm for arm, groups in ARM_GROUPS.items() for g in groups}
 SETUP_ARMS = ("FI", "RO", "READBACK")       # the arms whose vehicle prints a REC SETUP line
 
 
-def groups_for(arm, cid):
+def fp_clock_groups():
+    """The format probe's group at each clock it has a row for: {MHz: group}."""
+    return {clk: ARM_OWN_GROUP.get(letter, "FP")
+            for letter, vlabel, clk, _ in WIRE_ARMS if vlabel == "FP"}
+
+
+def groups_for(arm, cid, mhz=None):
     """The wire-item groups a capture that matched no row still shows the run held. A wire id is
     the id of its own arm only (the suite's W1 and W2 are also arm A to D's ordinary ids), so the
-    group is keyed by (arm, id): the id's group when both agree, else every group of the arm."""
+    group is keyed by (arm, id): the id's group when both agree, else every group of the arm. The
+    format probe has a group per clock: a capture at a clock with a row marks that clock's group,
+    and one at any other clock marks every clock's group, so no row of it passes unexamined."""
+    if arm == "FP":
+        by_clock = fp_clock_groups()
+        return {by_clock[mhz]} if mhz in by_clock else set(by_clock.values())
     rule = WIRE_RULES.get(cid)
     if rule is not None and GROUP_ARM.get(rule.group) == arm:
         return {rule.group}
@@ -2080,7 +2141,7 @@ def a2_second_read_slow(chunk, label):
 def parse_expect_arms(text):
     """(the canonical group names, the names that are none) of a comma list: group names are
     matched without regard to case and blanks around a name are ignored."""
-    canon = {g.lower(): g for g in ALL_GROUPS}
+    canon = {g.lower(): g for g in NAMED_GROUPS}
     canon.update({"all": "all", BASE_GROUP.lower(): BASE_GROUP})
     groups, bad = [], []
     for item in text.split(","):
@@ -2096,20 +2157,24 @@ def parse_expect_arms(text):
 
 def groups_without_rows(groups, rows):
     """The named --expect-arms groups (not "all") that no graded row belongs to."""
-    have = {row_group(r) for r in rows}
-    return [g for g in groups if g != "all" and g not in have
-            and not (g == BASE_GROUP and None in have)]
+    have = set()
+    for r in rows:
+        have |= row_names(r)
+    return [g for g in groups if g != "all" and g not in have]
 
 
 def keep_wire_rows(rows, present, forced=()):
     """The rows an inventory expects. With no forced groups: every ordinary (base) row, and a
     wire-item row only when its group is in present (the groups the transcripts hold). With forced
     groups (--expect-arms): exactly the groups named; the base rows only when BASE_GROUP or "all"
-    is named."""
+    is named; "all" adds the base rows and ALL_GROUPS to the other names, never the optional
+    groups (FP300), which it takes only when they are named beside it."""
     if not forced:
         return [r for r in rows if row_group(r) is None or row_group(r) in present]
-    named = set(ALL_GROUPS) | {BASE_GROUP} if "all" in forced else set(forced)
-    return [r for r in rows if row_group(r) in named or (row_group(r) is None and BASE_GROUP in named)]
+    named = set(forced) - {"all"}
+    if "all" in forced:
+        named |= set(ALL_GROUPS) | {BASE_GROUP}
+    return [r for r in rows if row_names(r) & named]
 
 
 def settle_wire_rows(rows, rec_pool, ro_slow, os_evidence, expect_groups, seen_groups=(),
@@ -2193,6 +2258,9 @@ def recapture_list(rows):
             g["build"] = "-D NEIGHBOUR_56 %s%s%s" % (
                 "" if spec.commands is None else "-D EXPORT_CAP ", spec.flags,
                 " -D SD_TEST_CLK_250" if g["clock_mhz"] == 250 else "")
+        elif g["arm"] == "FP300":
+            g["build"] = ("-D NEIGHBOUR_56 -D AUDIT_FORMAT_PROBE -D SD_TEST_CLK_300 "
+                          "(and the card's -D FORMAT_* flags)")
     return list(groups.values())
 
 
@@ -2274,10 +2342,12 @@ def main(argv=None):
     parser.add_argument("--expect-arms", default="",
                         help="expect exactly the named groups, with or without a capture (comma list "
                              "of %s, %s for the ordinary recorder arms, the one-shot arms and the "
-                             "N/A rows, or all for every one of them); the exit code is then that "
-                             "set's verdict. Without it the base table is expected and a wire-item "
+                             "N/A rows, or all for every one of them except FP300, the format "
+                             "probe at 300 MHz, which all leaves out until it is named beside it, "
+                             "as in all,FP300; HS is arm D's rows alone, which base also holds); "
+                             "the exit code is then that set's verdict. Without it the base table is expected and a wire-item "
                              "group is expected when a transcript holds one of its captures"
-                             % (", ".join(ALL_GROUPS), BASE_GROUP))
+                             % (", ".join(NAMED_GROUPS), BASE_GROUP))
     args = parser.parse_args(argv)
     groups, bad = parse_expect_arms(args.expect_arms)
     if bad:

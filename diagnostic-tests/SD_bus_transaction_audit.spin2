@@ -206,8 +206,9 @@
 ''   format, so read its timing from stamp_us. RO's ring dumps take seconds each at 2 Mbaud, and
 ''   FP's run includes a whole format: give each a -t above run_test.sh's 60 s default, sized to
 ''   the passes and to the card's format time
-''   REC SETUP, REC CID  the card the arm ran on (FI, RO and READBACK; FP's card is in the
-''                       formatter's own REG-CID and FORMAT-PERMITTED lines)
+''   REC SETUP, REC CID  the card the arm ran on (FI, RO, READBACK and HS; FP's card is in the
+''                       formatter's own REG-CID and FORMAT-PERMITTED lines; HS prints its CID in
+''                       setup, before any write)
 ''   ** REC META #$len:   notes, control block, the closed segments' table entries
 ''   ** REC RING #$len:   the ring from its base, as far as the segments wrote (all of it when
 ''                        the ring wrapped)
@@ -431,6 +432,13 @@ CON
 #ifdef AUDIT_HS
 #error "AUDIT_FIRST_INIT, AUDIT_READ_ORDER, AUDIT_STRAND_READBACK and AUDIT_FORMAT_PROBE are arms of their own: none builds with AUDIT_HS"
 #endif
+#endif
+' The arms that print the card's CID: the four wire-measurement arms and the high-speed arm.
+#ifdef AUDIT_NEW_ARM
+#define AUDIT_CID_NOTE
+#endif
+#ifdef AUDIT_HS
+#define AUDIT_CID_NOTE
 #endif
 ' AUDIT_FIRST_INIT's FI_DT_US window holds the init CMD12's frame and its reply polls at 200 MHz;
 ' at a faster clock the ring holds a shorter time and the frame falls out of it.
@@ -969,7 +977,7 @@ PRI dumpWindow()
     if recArmed
         dumpCapture()
 
-PRI noteArmSetup(initStatus) | st, spiHz, pCid
+PRI noteArmSetup(initStatus) | st, spiHz
 ' The card the arm ran on: the run's setup line and the CID read raw. The card is read after the
 ' window is frozen and dumped, so nothing here is in a ring.
 
@@ -980,13 +988,20 @@ PRI noteArmSetup(initStatus) | st, spiHz, pCid
     utils.noteValues9(@"REC SETUP arm=%s clk=%u card_sectors=%u crc_checking=%u cmd23=%u warnings=%x spi_hz=%u hp=%u init=%d", @txtArm, clkfreq, cardSectors, cardCrcOn & 1, ((cardCaps & sd.CC_CMD23_SUPPORTED) <> 0) & 1, sd.cardWarnings(), spiHz, hpOf(spiHz), initStatus)
     bytefill(@regRef + REG_CID, 0, 16)
     st := sd.readCIDRaw(@regRef + REG_CID)
+    noteCid(st)
+
+#endif
+
+#ifdef AUDIT_CID_NOTE
+PRI noteCid(st) | pCid
+' The CID read into regRef, printed as two lines of bytes, or the status of the read that failed.
+
     pCid := @regRef + REG_CID
     if st == sd.SUCCESS
         utils.noteValues8(@"REC CID bytes 0-7: %b %b %b %b %b %b %b %b", BYTE[pCid][0], BYTE[pCid][1], BYTE[pCid][2], BYTE[pCid][3], BYTE[pCid][4], BYTE[pCid][5], BYTE[pCid][6], BYTE[pCid][7])
         utils.noteValues8(@"REC CID bytes 8-15: %b %b %b %b %b %b %b %b", BYTE[pCid][8], BYTE[pCid][9], BYTE[pCid][10], BYTE[pCid][11], BYTE[pCid][12], BYTE[pCid][13], BYTE[pCid][14], BYTE[pCid][15])
     else
         utils.noteValue(@"REC CID the CID read failed, status %d", st)
-
 #endif
 
 #ifdef AUDIT_FIRST_INIT
@@ -1357,7 +1372,7 @@ PRI runFormatProbe() | bFormatOk, clkUs
     else
         ' No driver was started on this path, so the closing unmount() also fails (E_NOT_MOUNTED):
         ' a second red from the same cause, after the watcher check's.
-        utils.note(@"REC FP NOT RUN: the recorder or the watcher did not start, so the card is not formatted unrecorded")
+        utils.noteValue(@"REC FP NOT RUN clk=%u: the recorder or the watcher did not start, so the card is not formatted unrecorded", clkfreq)
     closeWindow()
     hpNow := hpOf(sd.getSPIFrequency())
     hsNow := sd.isHighSpeedActive()
@@ -1423,6 +1438,9 @@ PRI setup() | st, ok, spiHz, writeOk
     utils.noteValue(@"REC SETUP scratch_last=%u", SCRATCH_BASE + SCRATCH_SECTORS - 1)
     bytefill(@regRef, 0, 256)
     st := sd.readCIDRaw(@regRef + REG_CID)
+#ifdef AUDIT_HS
+    noteCid(st)                                 ' the card's identity, printed before any write
+#endif
     utils.evaluateSubValue(st, @"readCIDRaw() reference", sd.SUCCESS)
     writeOk := st == sd.SUCCESS
     if writeOk                                  ' its own if: Spin2's AND evaluates both sides, and a CID not read names no card

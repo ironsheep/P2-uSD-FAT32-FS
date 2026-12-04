@@ -503,6 +503,21 @@ def _run(tmp):
     check("classify: a gap at one clock only is UNCLASSIFIED, with that reason",
           owner == ba.UNCLASSIFIED and "one clock only" in d["reason"], "%s %s" % (owner, d))
 
+    owner, d = ba.classify(st(1500), st(1500), 320, 300, 14, 14)
+    check("classify: 320 and 300 MHz (6% apart) are too close to attribute a driver-looking gap, "
+          "UNCLASSIFIED with that reason",
+          owner == ba.UNCLASSIFIED and "clocks too close to separate" in d["reason"],
+          "%s %s" % (owner, d))
+    owner, d = ba.classify(st(32000), st(30000), 320, 300)
+    check("classify: nor a card-looking gap at 320 and 300 MHz",
+          owner == ba.UNCLASSIFIED and "clocks too close to separate" in d["reason"],
+          "%s %s" % (owner, d))
+    owner, _ = ba.classify(st(4), st(0), 320, 300)
+    check("classify: no gap at close clocks is still NONE", owner == ba.NONE, owner)
+    owner, _ = ba.classify(st(1500), st(1500), 320, 272)
+    check("classify: clocks 15% apart (320 and 272 MHz) are far enough, DRIVER",
+          owner == ba.DRIVER, owner)
+
     # --- a known driver gap and a known card gap, at two clocks ------------------
     caps = []
     ledgers = {}
