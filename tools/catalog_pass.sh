@@ -283,11 +283,11 @@
 #   path: a visit without --manifest compares its own builds with it, and --write-md5-table writes it. --manifest needs
 #   --manifest-md5 <hex>, the md5 the sheet gives the manifest. The seal must pass lib_seal.sh's bench check
 #   (seal_bench_check: the manifest that md5, a seal header with dirty=0 and gate=single-driver, made at the tree's
-#   seal-scope commit with that scope clean), and its compiler, not the bench's (which is not used), must be v1.55.12.
+#   seal-scope commit with that scope clean), and its compiler, not the bench's (which is not used), must be v1.55.13.
 #   Every step is run_test.sh --download-only of its sealed binary with that md5 as --expect-md5 and the manifest's as
 #   --manifest-md5; the manifest is pinned with the judging files, so one that changes during the visit stops it (30)
 #   before the next step. build.txt records the manifest (path, md5, head). A --dry-run with --manifest prints those
-#   download commands and whether the seal passes the bench check. --seal refuses a compiler that is not v1.55.12 (the
+#   download commands and whether the seal passes the bench check. --seal refuses a compiler that is not v1.55.13 (the
 #   bench would refuse its seal), and is not combined with --dry-run. Without --manifest the visit builds as above.
 # THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, catalog_labels.py, the expectation table, the card
 # table (src/regression-tests/isp_rt_cards.spin2), lib_verdict.sh, lib_scope.sh, lib_baton.sh, lib_seal.sh, run_test.sh,
@@ -374,7 +374,7 @@ EX_DESK=13          # the identity pass: a sound CID the catalog does not hold, 
 EX_REFUSED=20
 EX_INFRA=30
 
-PINNED_PNUT="1.55.12"
+PINNED_PNUT="1.55.13"
 GEN="$TOOLS/catalog_generate.py"
 GATE="$TOOLS/card_gate.py"
 EXPECT="${CATALOG_EXPECT:-$TOOLS/catalog_expect.json}"

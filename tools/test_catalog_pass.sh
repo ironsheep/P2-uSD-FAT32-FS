@@ -211,7 +211,7 @@ chmod +x "$W/bin/date"
 # writes none. STUB_ARGS_LOG=<file> records its arguments, one per line.
 cat > "$W/bin/pnut-ts" <<'EOF'
 #!/bin/sh
-[ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.12}"; exit 0; }
+[ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.13}"; exit 0; }
 [ -z "${STUB_ARGS_LOG:-}" ] || printf '%s\n' "$@" >> "$STUB_ARGS_LOG"
 listing=0
 for a; do [ "$a" = "-l" ] && listing=1; last="$a"; done
@@ -226,7 +226,7 @@ EOF
 # stub pnut-term-ts: --version, or a download that is only logged
 cat > "$W/bin/pnut-term-ts" <<'EOF'
 #!/bin/sh
-[ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.12}"; exit 0; }
+[ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.13}"; exit 0; }
 echo "term $*" >> "$STUB/term_calls.txt"
 exit 0
 EOF
@@ -470,7 +470,7 @@ gitc() { git -C "$P" -c user.name=t -c user.email=t@t "$@"; }
 # the expected-md5 table, from the runner's own mode (this is the mode the container uses)
 TABLE_OUT="$("$T/catalog_pass.sh" --write-md5-table 2>&1)"; TABLE_RC=$?
 expect_eq "--write-md5-table exits 0" "$TABLE_RC" 0
-expect_has "--write-md5-table names the source and pnut-ts" "$TABLE_OUT" "pnut-ts v1.55.12"
+expect_has "--write-md5-table names the source and pnut-ts" "$TABLE_OUT" "pnut-ts v1.55.13"
 expect_has "table header carries the FULL source sha" "$(head -1 "$T/catalog_md5_expected.md")" "source-sha=$(git -C "$P" log --format=%H -1) "
 expect_has "a table written from a clean tree says dirty=0" "$(head -1 "$T/catalog_md5_expected.md")" "dirty=0"
 expect_eq "the full sha is 40 hex digits" "$(head -1 "$T/catalog_md5_expected.md" | sed -n 's/^<!-- catalog-md5-table source-sha=\([0-9a-f]*\) .*/\1/p' | tr -d '\n' | wc -c | tr -d ' ')" 40
@@ -831,8 +831,14 @@ expect_eq "a table that does not say dirty=0 refuses" "$RC" 20
 reset
 PNUT_STUB_VERSION="PNut-TS: v1.55.11" run '$00000F14'
 expect_eq "a wrong pnut-ts refuses" "$RC" 20
-expect_has "the refusal names the pin" "$OUTTXT" "v1.55.12"
+expect_has "the refusal names the pin" "$OUTTXT" "v1.55.13"
 expect_eq "a wrong pnut-ts: nothing ran" "$(calls)" ""
+
+reset
+PNUT_STUB_VERSION="PNut-TS: v1.55.12" run '$00000F14'
+expect_eq "the former pin v1.55.12 is now a wrong pnut-ts and refuses" "$RC" 20
+expect_has "that refusal names the new pin" "$OUTTXT" "v1.55.13"
+expect_eq "the former pin: nothing ran" "$(calls)" ""
 
 reset
 mv "$W/bin/pnut-term-ts" "$W/pnut-term-ts.keep"
@@ -2076,7 +2082,7 @@ mrun() { local m="$1"; shift; run --manifest "$m" --manifest-md5 "$(md5s < "$m")
 mkseal() {
     local n=0 spec src defs d base syms x
     rm -rf "$W/seal"; mkdir -p "$W/seal"
-    printf '# seal head=%s scope=%s pnut=v1.55.12 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n' \
+    printf '# seal head=%s scope=%s pnut=v1.55.13 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n' \
         "$(gitc rev-parse HEAD)" "$(gitc log -1 --format=%H -- "${SEAL_PATHS[@]}")" > "$SEALM"
     for spec in "src/UTILS/SD_card_identify|" "src/UTILS/SD_format_card|$(fmt_defs "$1")" \
                 "src/regression-tests/SD_RT_crc_validation_tests|" "src/regression-tests/SD_RT_register_tests|" \
@@ -2200,7 +2206,7 @@ expect_eq "--manifest: a seal of other source refuses the visit" "$RC" 20
 expect_has "--manifest: that refusal says the seal cannot run here" "$OUTTXT" "the seal cannot be run here"
 reset
 mkseal 00000F14
-sed 's/ pnut=v1.55.12 / pnut=v1.55.11 /' "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
+sed 's/ pnut=v1.55.13 / pnut=v1.55.11 /' "$SEALM" > "$SEALM.t" && mv "$SEALM.t" "$SEALM"
 mrun "$SEALM" '$00000F14'
 expect_eq "--manifest: a seal built by another compiler refuses the visit" "$RC" 20
 expect_has "--manifest: that refusal names the compiler" "$OUTTXT" "the seal was built by pnut-ts v1.55.11"
@@ -2234,7 +2240,7 @@ run --seal "$W/seal2" --list-binaries
 expect_eq "--seal with a second mode is a usage error" "$RC" 64
 PNUT_STUB_VERSION="PNut-TS: v1.55.11" run --seal "$W/seal2" '$00000F14'
 expect_eq "--seal by a compiler that is not the catalog's pin is refused" "$RC" 20
-expect_has "that refusal names the compiler" "$OUTTXT" "pnut-ts must report v1.55.12 to seal"
+expect_has "that refusal names the compiler" "$OUTTXT" "pnut-ts must report v1.55.13 to seal"
 rm -rf "$W/seal2"
 
 # --- --identity: the identity pass, one holder position a call, the census only, nothing written ----------------------
@@ -2450,7 +2456,7 @@ mkdir -p "$SEALD/0001"
 "$T/run_test_real.sh" "$CSRC" --build-only > /dev/null 2>&1
 cp "$P/diagnostic-tests/SD_card_census.bin" "$SEALD/0001/SD_card_census.bin"
 SMD5="$(md5s < "$SEALD/0001/SD_card_census.bin")"
-printf '# seal head=%s scope=%s pnut=v1.55.12 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n0001/SD_card_census.bin\t%s\t300000000\tCENSUS_ONESHOT\tdiagnostic-tests/SD_card_census.spin2\t-\n' \
+printf '# seal head=%s scope=%s pnut=v1.55.13 dirty=0 gate=single-driver made=2026-11-24T00:00:00Z\n0001/SD_card_census.bin\t%s\t300000000\tCENSUS_ONESHOT\tdiagnostic-tests/SD_card_census.spin2\t-\n' \
     "$(gitc rev-parse HEAD)" "$(gitc log -1 --format=%H -- "${SEAL_PATHS[@]}")" "$SMD5" > "$SEALD/manifest.tsv"
 SMM="$(md5s < "$SEALD/manifest.tsv")"
 rm -f "$STUB/term_calls.txt" "$W/pnut_dl.txt"
@@ -2686,7 +2692,7 @@ wt() { OUTTXT="$("$T/catalog_pass.sh" --write-md5-table "$W/wt.md" 2>&1)"; RC=$?
 reset; rm -f "$W/wt.md"
 PNUT_STUB_VERSION="PNut-TS: v1.55.11" wt
 expect_eq "--write-md5-table refuses a wrong pnut-ts" "$RC" 20
-expect_has "--write-md5-table names the pnut-ts pin" "$OUTTXT" "v1.55.12"
+expect_has "--write-md5-table names the pnut-ts pin" "$OUTTXT" "v1.55.13"
 echo "' edited" >> "$P/src/UTILS/SD_card_identify.spin2"
 wt
 git -C "$P" checkout -q -- src/UTILS/SD_card_identify.spin2

@@ -36,8 +36,9 @@
 #               the sheet names its stem (a sealed .bin path, a path), and a { }, {{ }} or multi-line block comment
 #               hides a declareSuite() or a ShowTestEndCounts()
 #   apparatus   a visit with a bench line and no green apparatus stamp for the framework as it is now (none, stale, red)
-#               is refused, naming the state and its first bench line, unless that line is run_apparatus.sh with no
-#               --only; run_apparatus.sh second, or with --only, is refused; a visit with no bench line is not judged
+#               is refused, naming the state and its first bench line, unless some bench line of it is run_apparatus.sh
+#               with no --only, first, last or between others; only run_apparatus.sh --only lines, or none, is refused;
+#               a green stamp accepts a visit with no apparatus line; a visit with no bench line is not judged
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   confirm     a confirm row never changes a state: a pair with or without one is CLEAN, and a confirm with no
 #               pair is PARTIAL
@@ -541,24 +542,36 @@ expect_has   "sheet: one suite named once however often the sheet says it, plus 
 expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
 
 # the framework's proof: a visit with a bench line needs a green apparatus stamp for the framework as it is now, or a full
-# run_apparatus.sh as its first bench line. The clean sheet passes above on a green stamp (the run_gate default).
+# run_apparatus.sh as one of its bench lines, in any position. The clean sheet passes above on a green stamp (the run_gate
+# default).
 for m in none stale red; do
     APP_MODE=$m run_gate "$P1" --sheet "$W/sheet_clean.md"
-    expect_eq    "apparatus: no green stamp ($m) and a suite first is refused" "$RC" "1"
+    expect_eq    "apparatus: no green stamp ($m) and no apparatus line is refused" "$RC" "1"
     expect_has   "apparatus: and says why ($m)" "$OUT" "the framework is not proven ($m:"
+    expect_has   "apparatus: and says a full apparatus run somewhere in the visit is what is needed ($m)" "$OUT" "Put a full apparatus run somewhere in the visit"
     expect_has   "apparatus: and shows the first bench line ($m)" "$OUT" "first bench line:"
 done
+run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_lacks "apparatus: a green stamp and no apparatus line is accepted" "$OUT" "the framework is not proven"
 printf 'step 1: `./run_apparatus.sh`\nstep 2: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n' > "$W/sheet_app_first.md"
 APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_first.md"
 expect_lacks "apparatus: a full run_apparatus.sh first is accepted with no stamp" "$OUT" "the framework is not proven"
 printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nstep 2: `./run_apparatus.sh`\n' > "$W/sheet_app_second.md"
-APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_second.md"
-expect_eq    "apparatus: run_apparatus.sh after a suite is refused" "$RC" "1"
-expect_has   "apparatus: and the suite is the line shown" "$OUT" "first bench line: step 1: tools/run_test.sh"
+for m in none stale red; do
+    APP_MODE=$m run_gate "$P1" --sheet "$W/sheet_app_second.md"
+    expect_lacks "apparatus: a full run_apparatus.sh as the last line is accepted with no green stamp ($m)" "$OUT" "the framework is not proven"
+done
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nstep 2: `./run_apparatus.sh --only RT_apparatus_app`\n' > "$W/sheet_app_last_only.md"
+APP_MODE=red run_gate "$P1" --sheet "$W/sheet_app_last_only.md"
+expect_eq    "apparatus: only a run_apparatus.sh --only as the last line is refused with a red stamp" "$RC" "1"
+expect_has   "apparatus: and the suite is the first bench line shown" "$OUT" "first bench line: step 1: tools/run_test.sh"
 printf 'step 1: `./run_apparatus.sh --only RT_apparatus_app`\nstep 2: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\n' > "$W/sheet_app_only.md"
 APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_only.md"
 expect_eq    "apparatus: a run_apparatus.sh --only first is refused (it writes no stamp)" "$RC" "1"
 expect_has   "apparatus: and says why" "$OUT" "the framework is not proven (none:"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nstep 2: `./run_apparatus.sh --only RT_apparatus_app`\nstep 3: `./run_apparatus.sh`\n' > "$W/sheet_app_mixed.md"
+APP_MODE=red run_gate "$P1" --sheet "$W/sheet_app_mixed.md"
+expect_lacks "apparatus: a full run_apparatus.sh after an --only one is accepted (red stamp)" "$OUT" "the framework is not proven"
 printf 'step 1: `./run_regression.sh --compile-only`\nnote: run_regression.sh is the runner\n' > "$W/sheet_app_container.md"
 SEAL_AS_WRITTEN=1 APP_MODE=none run_gate "$P1" --sheet "$W/sheet_app_container.md"
 expect_lacks "apparatus: a visit with no bench line is not judged" "$OUT" "the framework is not proven"

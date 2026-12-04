@@ -101,8 +101,12 @@
 # the test objects, the driver, the apparatus and the host verdict code), and the apparatus is what proves it can pass
 # and fail. --sheet refuses (exit 1) a visit that has a bench runner line (as the sealed rule finds them) when
 # tools/logs/apparatus_green.txt does not record a green apparatus run for the framework digest of the tree as it is
-# now, unless the visit's first bench runner line is run_apparatus.sh with no --only (a full run, the only kind that
-# writes the stamp). Every later line then runs on a framework the same visit proved first.
+# now, unless some bench runner line of the visit, in any position, is run_apparatus.sh with no --only (a full run, the
+# only kind that writes the stamp). A visit with no full apparatus run, or only run_apparatus.sh --only runs, is refused.
+# The visit's binaries are sealed, so the framework a full apparatus run proves wherever it stands in the visit is the one
+# every line of the visit ran on. Until the stamp is green, a regression sweep marks its result lines "framework NOT
+# PROVEN" at run time; a line that is not a sweep prints no such mark, and the visit's return reads every result against
+# the apparatus verdict.
 #
 # SEALED SOURCES. Each "run_test.sh --download-only <seal>/NNNN/<name>.bin" line of the sheet is resolved through
 # <seal>/manifest.tsv (from tools/): the row whose file is NNNN/<name>.bin, column src. That source is judged with the
@@ -608,9 +612,11 @@ sheet_retrospective() {
 # proven (FRAMEWORK PROOF in the header). The framework digest and the stamp's state come from tools/lib_verdict.sh
 # (rv_framework_digest, rv_apparatus_status), the same functions the sweep prints its "framework NOT PROVEN" line from,
 # read on the stamp run_apparatus.sh writes (tools/logs/apparatus_green.txt). A visit with no bench runner line runs
-# nothing on the framework and is not judged; exit 2 when lib_verdict.sh cannot be read.
+# nothing on the framework and is not judged; with a green stamp it is accepted as it stands; with any other stamp it is
+# accepted when at least one of its bench runner lines is run_apparatus.sh with no --only, wherever that line stands, and
+# is refused otherwise, the refusal showing the visit's first bench line. Exit 2 when lib_verdict.sh cannot be read.
 sheet_apparatus() {
-    local first name only state note
+    local first state note full
     first=$(printf '%s\n' "$1" | sealed_rule_awk list | head -1)
     [ -n "$first" ] || return 0
     [ -r "$ROOT/tools/lib_verdict.sh" ] || { echo "check_suite_audits: cannot read tools/lib_verdict.sh, so the framework's proof cannot be read" >&2; exit 2; }
@@ -619,9 +625,9 @@ sheet_apparatus() {
              printf '%s\t%s' "$RV_APP_STATE" "$RV_APP_NOTE" ) || { echo "check_suite_audits: cannot source tools/lib_verdict.sh" >&2; exit 2; }
     note="${state#*"$TAB"}"; state="${state%%"$TAB"*}"
     [ "$state" = green ] && return 0
-    name=$(printf '%s\n' "$first" | cut -f1); only=$(printf '%s\n' "$first" | cut -f2)
-    [ "$name" = run_apparatus.sh ] && [ "$only" = 0 ] && return 0
-    echo "check_suite_audits: the framework is not proven ($state: $note), and the visit's first bench run is not a full run_apparatus.sh (one with no --only, which is what writes the stamp). Put the apparatus run first:" >&2
+    full=$(printf '%s\n' "$1" | sealed_rule_awk list | awk -F '\t' '$1 == "run_apparatus.sh" && $2 == 0 { n++ } END { print n + 0 }')
+    [ "$full" -gt 0 ] && return 0
+    echo "check_suite_audits: the framework is not proven ($state: $note), and no bench run of the visit is a full run_apparatus.sh (one with no --only, which is what writes the stamp). Put a full apparatus run somewhere in the visit:" >&2
     printf '  first bench line: %s\n' "$(printf '%s\n' "$first" | cut -f3-)" >&2
     exit 1
 }
