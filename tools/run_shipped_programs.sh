@@ -482,7 +482,9 @@ _sp_launch() {
         "$SCRIPT_DIR/run_test.sh" "$src" "$@" $words
         return $?
     fi
-    rel="$(seal_src_rel "$PROJECT_ROOT" "$src")" || { echo "run_shipped_programs: $src is not under $PROJECT_ROOT" >&2; return 64; }
+    # called directly, not in $(...): the refusal's reason is SEAL_WHY, which a subshell would keep to itself
+    seal_src_rel_set "$PROJECT_ROOT" "$src" || { echo "run_shipped_programs: $src is refused: $SEAL_WHY" >&2; return 64; }
+    rel="$SEAL_REL"
     if ! seal_find_words "$SEAL_MANIFEST" "$rel" "$words"; then
         echo "run_shipped_programs: $SEAL_MANIFEST has no usable row for $rel ($SEAL_WHY)" >&2
         return 64
@@ -493,7 +495,8 @@ _sp_launch() {
 # _sp_sealed <source> <build words>: with --manifest, 0 when the seal holds the row and the binary is its md5
 _sp_sealed() {
     local rel
-    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="not under $PROJECT_ROOT"; return 1; }
+    seal_src_rel_set "$PROJECT_ROOT" "$1" || return 1
+    rel="$SEAL_REL"
     seal_find_words "$SEAL_MANIFEST" "$rel" "$2" || return 1
     [[ "$(_seal_md5 "$SEAL_BIN")" == "$SEAL_MD5" ]] || { SEAL_WHY="$SEAL_BIN does not have its row's md5"; return 1; }
     return 0

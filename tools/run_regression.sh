@@ -977,7 +977,9 @@ _rt() {
         "$SCRIPT_DIR/run_test.sh" "$src" $words "$@"
         return $?
     fi
-    rel="$(seal_src_rel "$PROJECT_ROOT" "$src")" || { echo "run_regression: $src is not under $PROJECT_ROOT" >&2; return 64; }
+    # called directly, not in $(...): the refusal's reason is SEAL_WHY, which a subshell would keep to itself
+    seal_src_rel_set "$PROJECT_ROOT" "$src" || { echo "run_regression: $src is refused: $SEAL_WHY" >&2; return 64; }
+    rel="$SEAL_REL"
     if ! seal_find_words "$MANIFEST" "$rel" "$words"; then
         echo "run_regression: $MANIFEST has no usable row for $rel ($words) ($SEAL_WHY)" >&2
         return 64
@@ -1005,7 +1007,8 @@ _seal_one() {
 # disk has the row's md5 (checked before the card is touched, so a launch is never refused part-way through a sweep).
 _sealed_has() {
     local rel
-    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="not under $PROJECT_ROOT"; return 1; }
+    seal_src_rel_set "$PROJECT_ROOT" "$1" || return 1
+    rel="$SEAL_REL"
     seal_find_words "$MANIFEST" "$rel" "$2" || return 1
     if [[ "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]]; then
         SEAL_WHY="$SEAL_BIN does not have its row's md5 $SEAL_MD5"

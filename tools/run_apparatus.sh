@@ -565,7 +565,8 @@ fi
 # 1 with SEAL_WHY when there is none.
 app_sealed() {
     local rel d words=""
-    rel="$(seal_src_rel "$PROJECT_ROOT" "$1")" || { SEAL_WHY="$1 is not under $PROJECT_ROOT"; return 1; }
+    seal_src_rel_set "$PROJECT_ROOT" "$1" || return 1
+    rel="$SEAL_REL"
     for d in $2; do
         words="$words -D $d"
     done

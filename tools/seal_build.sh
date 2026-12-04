@@ -36,7 +36,14 @@
 #                                      ./run_test.sh --download-only names a sealed binary and is not built again. A
 #                                      step on the formatter (SD_format_card.spin2) is refused
 #                                      unless it carries -D FORMAT_EXPECT_CID and the eight -D FORMAT_PSN_<n>_<digit>
-#                                      symbols; whether they name the card seated is not checked here
+#                                      symbols; whether they name the card seated is not checked here. A source in a
+#                                      release tree (logs/release-trees/<tag>/src/UTILS/SD_card_identify.spin2, the tree
+#                                      tools/release_tree.sh makes) is built by that tree's own run_test.sh and sealed with
+#                                      the tree's content, tag=<tag>@<8 hex>[,seed=<edits>] (the edit list names the tree,
+#                                      whatever program is built from it); only the programs the tag lists as sealable
+#                                      (tools/release_tree_edits.json) are sealed from a release tree, its tree is held to
+#                                      the commit by a rebuild, each build's .map must show one driver, and the formatter is
+#                                      sealed only from a tree that carries the psn_guard edit, and under the same -D symbols
 #   ./run_regression.sh <options>      run_regression.sh <options> --seal DIR --seal-card PSN...: every suite, identify,
 #                                      audit and formatter that invocation downloads (--log, --manifest and
 #                                      --manifest-md5 dropped; --help and --compile-only lines build nothing)
@@ -250,8 +257,10 @@ while IFS="$(printf '\t')" read -r kind line; do
             done
             # The formatter (SD_format_card.spin2) is built for a card by its bench build: -D FORMAT_EXPECT_CID and the
             # eight -D FORMAT_PSN_<position>_<digit> symbols. Without them the build formats whatever card is seated, so
-            # the step is not sealed. Other programs that hold isp_format_utility carry their own card gates.
-            if [[ "$(basename "$src")" == SD_format_card.spin2 ]]; then
+            # the step is not sealed. In this tree, other programs that hold isp_format_utility carry their own card
+            # gates; in a release tree (below), seal_add seals only the programs its tag lists, and of them none that
+            # reaches isp_format_utility but the guarded SD_format_card.spin2.
+            if [[ "$(_seal_lc "$(basename "$src")")" == sd_format_card.spin2 ]]; then
                 fmt_missing=""
                 _has FORMAT_EXPECT_CID ${build[@]+"${build[@]}"} || fmt_missing=" FORMAT_EXPECT_CID"
                 for i in 0 1 2 3 4 5 6 7; do
@@ -262,9 +271,28 @@ while IFS="$(printf '\t')" read -r kind line; do
                     continue
                 fi
             fi
-            if seal_add "$OUT" "$ROOT" "$TOOLS/run_test.sh" "$src" - ${build[@]+"${build[@]}"}; then
+            # A source in a release tree (tools/release_tree.sh) is built by that tree's own run_test.sh, so the include
+            # paths are the release's, and its row carries the tree's content (tag, commit and edits).
+            rt="$TOOLS/run_test.sh"
+            content="-"
+            # A source is named as it is on disk (seal_src_rel refuses another spelling, so rel is empty and seal_add says why),
+            # and a release path is told by its lower-cased spelling.
+            rel="$(seal_src_rel "$ROOT" "$src" 2>/dev/null)" || rel=""
+            case "$(_seal_lc "$rel")" in
+                "$(_seal_lc "${SEAL_RELEASE_TREES}")"?*)
+                    # not in $(...): its refusal's reason is SEAL_WHY, which a subshell would keep to itself
+                    if ! seal_release_content "$ROOT" "$rel"; then
+                        echo "  NOT SEALED: $SEAL_WHY"
+                        FAILED=$((FAILED + 1))
+                        continue
+                    fi
+                    content="$SEAL_REL_CONTENT"
+                    rtree="${rel#"${SEAL_RELEASE_TREES}"}"
+                    rt="$ROOT/${SEAL_RELEASE_TREES}${rtree%%/*}/tools/run_test.sh" ;;
+            esac
+            if seal_add "$OUT" "$ROOT" "$rt" "$src" "$content" ${build[@]+"${build[@]}"}; then
                 rel="$(seal_src_rel "$ROOT" "$src")"
-                seal_find_words "$MANIFEST" "$rel" "${build[*]:-}"
+                seal_find_words "$MANIFEST" "$rel" "${build[*]:-}" "$content"
                 SEALED_LINES="${SEALED_LINES}${trimmed}"$'\t'"./run_test.sh --download-only ${SEAL_BIN#"$TOOLS"/} --expect-md5 $SEAL_MD5 --manifest-md5 @MANIFEST_MD5@${run[*]:+ ${run[*]}}"$'\n'
             else
                 echo "  NOT SEALED: $SEAL_WHY"

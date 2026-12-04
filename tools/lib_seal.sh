@@ -22,10 +22,34 @@
 #             the seal: the clock a clock symbol asked for, or with none, the build listing's CLKFREQ
 #   defines   the -D symbols it was built with, comma separated in the order run_test.sh gave the compiler; "-" for none
 #   src       its source, relative to the project root: a file in the seal scope, or for a seeded-fault build a file in
-#             tools/logs/seed/<tree>/
+#             tools/logs/seed/<tree>/, or for a release build a file in tools/logs/release-trees/<tag>/
 #   content   what else decides the build: "-" for a source of the tree itself; seed=<edit>,<edit>... for a source in a
 #             seeded-fault tree, naming the edits that tree carries (their text is tools/seed_fault_expected.json, in the
-#             seal scope)
+#             seal scope); tag=<tag>@<8 hex>[,seed=<edit>,<edit>...] for a source in a release tree (tools/release_tree.sh),
+#             naming the tag, the first 8 hex digits of the commit it names, and the edits that tree carries (their text is
+#             tools/release_tree_edits.json, in the seal scope). The tree's marker, .release-tree, must name the same tag,
+#             the same edits and the commit the tag names now, its edits_md5 must be the md5 of those edits' text now
+#             (release_tree_edit.py --edits-md5), and its digest must be the digest of the tree's files now
+#             (seal_tree_digest: every file of src/ but the build's .bin, .lst and .map, and the tree's run_test.sh and
+#             lib_*.sh; a tree whose src/ holds a FILE directive is refused, because a .bin it names would not be read)
+#             and the digest of the tree rebuilt from the commit (git archive of src/, this tree's run_test.sh and lib_*.sh,
+#             the edits applied; release_tree.sh archives the same src/): the marker alone does not make a tree the tag's.
+#             The commit the tag names is also pinned in tools/release_tree_edits.json (sealable.<tag>.commit): a tag moved
+#             to another commit is refused at the tree's making, at the seal and at the bench. A source is named as it is on
+#             disk (seal_src_rel refuses another spelling, which a case-insensitive file system would resolve to the same
+#             file, and a symbolic link in any component, which would put another file under the name), and a path class
+#             (tools/logs/, tools/logs/release-trees/) is decided on the lower-cased path; a row whose source is in a
+#             release tree carries tag= content, and the bench refuses one that does not. The release trees' place is its
+#             own (SEAL_RELEASE_TREES), so no seeded-fault tree under tools/logs/seed/ is ever taken for one, whatever its
+#             name. seal_add and seal_bench_check hold every
+#             such row to it, and seal_add also holds the tree's run_test.sh and lib_*.sh to this tree's and builds only with
+#             the tree's own run_test.sh. A release tree seals only the programs its tag lists as sealable in
+#             tools/release_tree_edits.json (every other path of the tree is refused, whatever it links), and its build's
+#             .map must show exactly one driver (the check of check_single_driver.sh, made on that build's .map). A release
+#             tree's formatter (the list's guarded program) is sealed only with the psn_guard edit, the card-identity
+#             refusal of its bench build, in the tree and called before the first write of both format paths, and the
+#             never-format card's constant, comparison and refusal in the code of the guard's object. A release tree's source
+#             is never a seed= row: the edits a release tree carries name the tree, and a row of its sources carries tag=
 # A row is found by its src, its defines as a set (order is not part of a build) and its content (seal_find), or by its
 # file (seal_row_of_file).
 #
@@ -48,7 +72,12 @@
 #                                --stack-report (run_test.sh's own translations); other words are ignored. A word after
 #                                -D that is not a plain symbol (FOO=1) is refused: 1 with SEAL_WHY, nothing printed
 #   seal_key <symbols>           the symbols as a set: sorted, unique, comma separated
-#   seal_src_rel <root> <path>   the path relative to the root, its directory resolved; refused (1) outside the root
+#   seal_src_rel <root> <path>   the path relative to the root, its directory resolved; refused (1) outside the root,
+#                                when a component is not spelled as the directory lists it or is a symbolic link, or when
+#                                the directory's physical path is not the root's and the logical one's below it
+#                                (_seal_canon_spelling). Printed, so a caller in $(...) loses SEAL_WHY:
+#   seal_src_rel_set <root> <path>
+#                                the same, called directly: sets SEAL_REL, and SEAL_WHY when it refuses (1)
 #   seal_read_header <manifest>  sets SEAL_HEAD SEAL_SCOPE SEAL_PNUT SEAL_DIRTY SEAL_GATE SEAL_MADE; 1 when none
 #   seal_find <manifest> <src> <symbols> [<content>]
 #   seal_find_words <manifest> <src> <words> [<content>]
@@ -61,7 +90,29 @@
 #                                the bench's one check of a seal before anything downloads: the manifest's md5 is the
 #                                one given (the sheet's), a header with dirty=0 and gate=single-driver, a scope commit
 #                                that is the seal scope's last commit in the tree now, and the seal scope clean in the
-#                                working tree (nothing modified, staged or untracked). 0 good; 1 with SEAL_WHY
+#                                working tree (nothing modified, staged or untracked); and for every row of release-tree
+#                                content (tag=...), the tree held to the tag by seal_release_check (marker, edits, edit
+#                                text, commit, digest, the rebuild) and the row's source on the tag's sealable list.
+#                                0 good; 1 with SEAL_WHY
+#   seal_marker_load <marker>    reads a release tree's marker, which holds the lines tag=, sha=, edits=, edits_md5= and
+#                                digest= once each and nothing else, each value well formed (lower-case hex). Sets
+#                                SEAL_MK_TAG, SEAL_MK_SHA, SEAL_MK_EDITS, SEAL_MK_EDITS_MD5, SEAL_MK_DIGEST. 0 good;
+#                                1 with SEAL_WHY
+#   seal_tree_digest <tree>      prints the md5 of the list "<path><TAB><md5>" (sorted, one line per file) of the tree's
+#                                src/ (every file but the build's *.bin, *.lst and *.map) and its tools/run_test.sh and
+#                                tools/lib_*.sh; 1 when the tree has no src/
+#   seal_release_check <root> <content> [live]
+#                                a release row's content is well formed, and the tree it names (tools/logs/release-trees/
+#                                <tag>/ under the root) carries a marker with that tag, those edits and the 40-hex
+#                                commit the tag names now, whose first 8 digits the content gives, an edits_md5 that is the
+#                                md5 of those edits' text now, and a digest that is the tree's digest now and the digest of
+#                                the tree rebuilt from the commit. With live (a sealing command), the tree's run_test.sh
+#                                and lib_*.sh must also be this tree's. Sets SEAL_REL_TAG, SEAL_REL_SHA8, SEAL_REL_EDITS.
+#                                0 good; 1 with SEAL_WHY
+#   seal_release_content <root> <rel>
+#                                sets SEAL_REL_CONTENT to the content a row of the release-tree source <rel> carries, read
+#                                from its tree's marker; 1 when <rel> is not in a release tree or its tree has no usable
+#                                marker (SEAL_WHY)
 #   seal_open <dir> <root>       makes the seal directory and its header, after check_single_driver.sh passes, or checks
 #                                an existing header is this tree's state; refuses a dirty tree unless SEAL_ALLOW_DIRTY=1.
 #                                0 good; 1 with SEAL_WHY
@@ -69,9 +120,32 @@
 #                                builds <src> with <words> through the given run_test.sh --build-only and appends its
 #                                row; 0 sealed (or already sealed), 1 refused (SEAL_WHY): the build failed, the source is
 #                                outside the seal scope, a define is not a symbol, the held row's binary is missing or not
-#                                its md5, or the tree changed while sealing
+#                                its md5, or the tree changed while sealing; a release row (tag=...) is also refused when
+#                                <run_test.sh> is not the tree's own tools/run_test.sh, when a release formatter's words
+#                                lack FORMAT_EXPECT_CID, when the source is not on its tag's sealable list, when the
+#                                release tree's files are not its marker's digest (or not the rebuilt tree's) before or
+#                                after the build, or when a second compile of the build with --map makes another image than
+#                                the build's or shows other than one driver (the .map is made beside the source and removed
+#                                however the compile ends)
 #   seal_close <dir> <root>      at the end of a sealing command: the tree is still the header's state. 0 good; 1 with
 #                                SEAL_WHY
+
+# $TMO, the one definition of the compile timeout (lib_timeout.sh, beside this file), for the second compile's watchdog; a
+# caller that has sourced it already keeps its own
+if [[ -z "${TMO_KIND:-}" ]]; then
+    TMO=""
+    # shellcheck source=/dev/null
+    . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_timeout.sh" 2>/dev/null || TMO=""
+fi
+
+# _seal_interrupted <status>: an interrupted or terminated step (130, 143) ends the caller with that status, so that no
+# sealing command goes on after an interrupt; any other status returns
+_seal_interrupted() {
+    case "$1" in
+        130|143) exit "$1" ;;
+    esac
+    return 0
+}
 
 _seal_md5() {   # _seal_md5 <file> -- 32 hex digits (md5sum on Linux, md5 -q on macOS)
     if command -v md5sum >/dev/null 2>&1; then md5sum "$1" 2>/dev/null | cut -c1-32; else md5 -q "$1" 2>/dev/null; fi
@@ -120,14 +194,116 @@ seal_key() {
     LC_ALL=C awk -v d="$1" "$SEAL_SET_AWK"' BEGIN { printf "%s", seal_set(d) }'
 }
 
-seal_src_rel() {
-    local root="$1" path="$2" dir abs
-    dir="$(cd "$(dirname "$path")" 2>/dev/null && pwd)" || return 1
+# _seal_lc <text>: the text in lower case (no ${x,,}: bash 3.2)
+_seal_lc() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# _seal_dir_has <directory> <name>: 0 when the directory lists an entry spelled exactly <name>. The directory's own listing
+# is matched by the shell's pathname expansion with the case of a name kept (nocaseglob off), the name's first letter or
+# digit written as a bracket expression so that the word is a pattern, matched against each listed name, and not a name
+# looked up (which a case-insensitive file system resolves whatever the case). No ls, so no ls environment (an alias, a
+# quoting or colour setting) is read, and no listing is held in memory. 1 when there is no such entry; 2 when the name holds a
+# character a pattern would read (* ? [ ] \) or no letter, digit or underscore to bracket
+_seal_dir_has() {
+    local parent="$1" comp="$2" i c pat="" got
+    case "$comp" in
+        *"*"*|*"?"*|*"["*|*"]"*|*"\\"*) return 2 ;;
+    esac
+    i=0
+    while [[ $i -lt ${#comp} ]]; do
+        c="${comp:$i:1}"
+        case "$c" in
+            [A-Za-z0-9_]) pat="${comp:0:$i}[$c]${comp:$((i + 1))}"; break ;;
+        esac
+        i=$((i + 1))
+    done
+    [[ -n "$pat" ]] || return 2
+    got="$(
+        set +f
+        unset GLOBIGNORE
+        shopt -u nocaseglob nullglob failglob dotglob extglob 2>/dev/null
+        IFS=""
+        # shellcheck disable=SC2206,SC2086  # the unquoted pattern is the point: it is expanded, never split
+        m=("$parent"/$pat)
+        [[ "${m[0]}" == "$parent/$comp" && ${#m[@]} -eq 1 ]] && printf 'yes'
+    )"
+    [[ "$got" == yes ]]
+}
+
+# _seal_canon_spelling <root> <rel>: 0 when every component of <rel> is an entry of its parent directory under exactly that
+# spelling, and none is a symbolic link. A case-insensitive file system (the macOS host) resolves Logs/ to logs/, so a path
+# spelled otherwise names the same file and passes every test of its spelling; a symbolic link puts another file, or
+# another tree's, under a name that reads as its own. A source is named as the directory lists it and by real directories
+# and files, or it is refused (1, with SEAL_WHY, which says whether the entry is not there or is spelled otherwise)
+_seal_canon_spelling() {
+    local parent="$1" rest="$2" comp whole="$2" rc
+    while [[ -n "$rest" ]]; do
+        comp="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        [[ -n "$comp" ]] || continue
+        rc=0
+        _seal_dir_has "$parent" "$comp" || rc=$?
+        if [[ $rc -eq 2 ]]; then
+            SEAL_WHY="$whole has a component [$comp] with a character a source name may not hold here (* ? [ ] \\) or no letter or digit: it is not read, so it is refused"
+            return 1
+        fi
+        if [[ $rc -ne 0 ]]; then
+            if [[ -e "$parent/$comp" || -L "$parent/$comp" ]]; then
+                SEAL_WHY="$whole is not spelled as it is on disk: [$comp] is not an entry of ${parent#"$1"/} under that exact spelling, though another spelling of it resolves (a case-insensitive file system resolves another spelling to the same file, so a source is named as its directory lists it)"
+            else
+                SEAL_WHY="$whole does not exist: [$comp] is not an entry of ${parent#"$1"/}, under that spelling or any other"
+            fi
+            return 1
+        fi
+        if [[ -L "$parent/$comp" ]]; then
+            SEAL_WHY="$whole has a symbolic link as a component ([$comp] in ${parent#"$1"/}): a source is named by its real directories and file, so that the name it is sealed under is the file that is built"
+            return 1
+        fi
+        parent="$parent/$comp"
+    done
+    return 0
+}
+
+# seal_src_rel_set <root> <path>: SEAL_REL is the path relative to the root, its directory resolved; 1 with SEAL_WHY outside
+# the root, when a component is not spelled as its directory lists it or is a symbolic link, or when the directory named
+# reaches the file by a symbolic link (a .. after a link names a place the logical path does not: the physical directory of
+# the path as given must be the physical directory of the logical one, and the root's physical path with the relative one)
+seal_src_rel_set() {
+    local root="$1" path="$2" dir pdir lpdir rootp abs reldir want
+    SEAL_REL=""; SEAL_WHY=""
+    if ! dir="$(cd "$(dirname "$path")" 2>/dev/null && pwd)"; then
+        # a path that does not resolve may be a misspelled one: say so when its spelling is what is wrong
+        case "$path" in
+            "$root"/*) _seal_canon_spelling "$root" "${path#"$root"/}" || return 1 ;;
+        esac
+        SEAL_WHY="$path is not a file under $root"
+        return 1
+    fi
     abs="$dir/$(basename "$path")"
     case "$abs" in
-        "$root"/*) printf '%s' "${abs#"$root"/}" ;;
-        *) return 1 ;;
+        "$root"/*) ;;
+        *) SEAL_WHY="$path is not a file under $root"; return 1 ;;
     esac
+    SEAL_REL="${abs#"$root"/}"
+    pdir="$(cd -P "$(dirname "$path")" 2>/dev/null && pwd)"
+    lpdir="$(cd "$dir" 2>/dev/null && pwd -P)"
+    rootp="$(cd "$root" 2>/dev/null && pwd -P)"
+    reldir="$(dirname "$SEAL_REL")"
+    want="$rootp"
+    [[ "$reldir" == . ]] || want="$rootp/$reldir"
+    if [[ -z "$pdir" || "$pdir" != "$lpdir" || "$lpdir" != "$want" ]]; then
+        SEAL_WHY="$path does not name the directory it reads as: its real directory is [${pdir:-unreadable}], and the path as written would be [$want] (a symbolic link, or a .. after one): a source is named by its real path"
+        SEAL_REL=""
+        return 1
+    fi
+    if ! _seal_canon_spelling "$root" "$SEAL_REL"; then SEAL_REL=""; return 1; fi
+    return 0
+}
+
+seal_src_rel() {
+    seal_src_rel_set "$1" "$2" || return 1
+    printf '%s' "$SEAL_REL"
 }
 
 seal_read_header() {
@@ -219,8 +395,451 @@ _seal_tree_state() {
     return 0
 }
 
+# _seal_marker_field <marker> <name>: the value of the marker's line "<name>=<value>" (seal_marker_load has found one)
+_seal_marker_field() {
+    sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1 | tr -d '\r'
+}
+
+seal_marker_load() {
+    local marker="$1" shape
+    SEAL_MK_TAG=""; SEAL_MK_SHA=""; SEAL_MK_EDITS=""; SEAL_MK_EDITS_MD5=""; SEAL_MK_DIGEST=""
+    if [[ ! -f "$marker" ]]; then SEAL_WHY="$marker is not there"; return 1; fi
+    # counts of the five lines and of every other line: "tag sha edits edits_md5 digest other"
+    shape="$(LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^tag=/ { t++; next }
+        /^sha=/ { s++; next }
+        /^edits=/ { e++; next }
+        /^edits_md5=/ { m++; next }
+        /^digest=/ { d++; next }
+        { o++ }
+        END { printf "%d %d %d %d %d %d", t, s, e, m, d, o }' "$marker" 2>/dev/null)"
+    if [[ "$shape" != "1 1 1 1 1 0" ]]; then
+        SEAL_WHY="$marker is not a release-tree marker: it holds tag= sha= edits= edits_md5= digest= lines [$shape] where 1 1 1 1 1 and no other line are asked (cut short, repeated or foreign lines)"
+        return 1
+    fi
+    SEAL_MK_TAG="$(_seal_marker_field "$marker" tag)"; SEAL_MK_SHA="$(_seal_marker_field "$marker" sha)"
+    SEAL_MK_EDITS="$(_seal_marker_field "$marker" edits)"; SEAL_MK_EDITS_MD5="$(_seal_marker_field "$marker" edits_md5)"
+    SEAL_MK_DIGEST="$(_seal_marker_field "$marker" digest)"
+    if [[ ! "$SEAL_MK_TAG" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ || ! "$SEAL_MK_SHA" =~ ^[0-9a-f]{40}$ || ! "$SEAL_MK_DIGEST" =~ ^[0-9a-f]{32}$ \
+            || ! "$SEAL_MK_EDITS_MD5" =~ ^[0-9a-f]{32}$ || ! "$SEAL_MK_EDITS" =~ ^([A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*)?$ ]]; then
+        SEAL_WHY="$marker has a value that is not well formed (tag [$SEAL_MK_TAG], sha [$SEAL_MK_SHA], edits [$SEAL_MK_EDITS], edits_md5 [$SEAL_MK_EDITS_MD5], digest [$SEAL_MK_DIGEST]; the hex digits are lower case)"
+        SEAL_MK_TAG=""; SEAL_MK_SHA=""; SEAL_MK_EDITS=""; SEAL_MK_EDITS_MD5=""; SEAL_MK_DIGEST=""
+        return 1
+    fi
+    return 0
+}
+
+# _seal_file_directive <tree>: 0, printing the first "<file>: <line>", when a source of the tree's src/ holds a FILE directive
+# (any code line with the word FILE, in any case, outside a string and followed by optional blanks and a quote, whatever
+# stands before it: a label, a local label, a name joined to its quote; comments are not read). The digest leaves out
+# *.bin, because a build writes one beside its source; a FILE "x.bin" would pull such a file into the program, and the
+# digest would not see it, so a tree with any FILE directive is not digested. 1 when there is none
+_seal_file_directive() {
+    local f hit
+    while IFS= read -r f; do
+        hit="$(_seal_code_lines "$f" | LC_ALL=C awk '
+            {
+                s = $0; n = length(s); q = 0; w = ""
+                for (i = 1; i <= n + 1; i++) {
+                    c = (i <= n) ? substr(s, i, 1) : " "
+                    if (q) { if (c == "\"") q = 0; continue }
+                    if (c ~ /[A-Za-z0-9_]/) { w = w c; continue }
+                    if (tolower(w) == "file") {
+                        j = i
+                        while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
+                        if (substr(s, j, 1) == "\"") { print $0; exit }
+                    }
+                    w = ""
+                    if (c == "\"") q = 1
+                }
+            }' || true)"
+        if [[ -n "$hit" ]]; then printf '%s: %s' "${f#"$1"/}" "$(printf '%s' "$hit" | sed 's/^[[:space:]]*//')"; return 0; fi
+    done <<< "$(find "$1/src" -type f \( -name '*.spin2' -o -name '*.spin' \) -print 2>/dev/null | LC_ALL=C sort)"
+    return 1
+}
+
+# seal_tree_digest <tree>: one md5 over the tree's files. A build leaves its .bin, .lst and (a seal's second compile) .map
+# beside the source, and nothing else in src/; the tree's tools/ also gathers logs, so only the copied scripts are read there.
+seal_tree_digest() {
+    [[ -d "$1/src" ]] || return 1
+    _seal_tree_list "$1" | if command -v md5sum >/dev/null 2>&1; then md5sum | cut -c1-32; else md5 -q; fi
+}
+
+# _seal_tree_list <tree>: the list the digest is the md5 of, "<path><TAB><md5>" sorted, one line per file
+_seal_tree_list() {
+    local tree="$1"
+    (
+        cd "$tree" || exit 1
+        {
+            find src \( -type f -o -type l \) ! -name '*.bin' ! -name '*.lst' ! -name '*.map' -print
+            for f in tools/run_test.sh tools/lib_*.sh; do
+                [[ -f "$f" || -L "$f" ]] && printf '%s\n' "$f"
+            done
+        } | LC_ALL=C sort | while IFS= read -r f; do
+            # a symbolic link is listed as one, so a link standing in for a file never matches the rebuilt tree's file
+            if [[ -L "$f" ]]; then
+                printf '%s\tsymlink\n' "$f"
+            else
+                printf '%s\t%s\n' "$f" "$(_seal_md5 "$f")"
+            fi
+        done
+    )
+}
+
+# _seal_rebuild <root> <tag> <sha> <edits> <tree>: the tree the tag's commit makes, built here and not read from disk: git
+# archive of the commit's src/, this tree's run_test.sh and lib_*.sh in its tools/, and the edits (comma list) applied by
+# release_tree_edit.py. Prints "digest <md5 of its list>" or "error <why>", then "differs <path>" for up to five paths whose
+# md5 in <tree> is not the rebuilt tree's (a path one has and the other lacks too). The temporary directory is removed
+# however this ends; the work is in a subshell, so the caller's traps are its own.
+_seal_rebuild() {
+    local root="$1" tag="$2" sha="$3" edits="$4" tree="$5"
+    (
+        d="$(mktemp -d "${TMPDIR:-/tmp}/seal_rebuild.XXXXXX")" || { echo "error cannot make a temporary directory"; exit 0; }
+        trap 'rm -rf "${d:?}"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        mkdir "$d/t" "$d/t/tools" || { echo "error cannot make $d/t"; exit 0; }
+        git -C "$root" archive "$sha" src | tar -x -C "$d/t"
+        rcs=("${PIPESTATUS[@]}")
+        if [[ "${rcs[0]}" -ne 0 || "${rcs[1]}" -ne 0 || ! -d "$d/t/src" ]]; then
+            echo "error git archive of $sha failed (git exit ${rcs[0]}, tar exit ${rcs[1]}) or holds no src/"
+            exit 0
+        fi
+        cp "$root/tools/run_test.sh" "$root"/tools/lib_*.sh "$d/t/tools/" 2>/dev/null || { echo "error cannot copy run_test.sh and lib_*.sh"; exit 0; }
+        if [[ -n "$edits" ]]; then
+            set -f
+            # shellcheck disable=SC2206  # edit names are plain words (the marker's shape was checked)
+            names=(${edits//,/ })
+            set +f
+            if ! out="$(python3 -I "$root/tools/release_tree_edit.py" "$tag" "$d/t" "${names[@]}" 2>&1)"; then
+                echo "error the edits $edits of $tag do not apply: $(printf '%s' "$out" | tr '\n' ' ')"
+                exit 0
+            fi
+        fi
+        _seal_tree_list "$d/t" > "$d/want" || { echo "error cannot list the rebuilt tree"; exit 0; }
+        echo "digest $(_seal_md5 "$d/want")"
+        _seal_tree_list "$tree" > "$d/have" 2>/dev/null || exit 0
+        diff "$d/want" "$d/have" 2>/dev/null | grep '^[<>] ' | cut -c3- | cut -f1 | LC_ALL=C sort -u | head -5 \
+            | while IFS= read -r p; do echo "differs $p"; done
+        exit 0
+    )
+}
+
+# _seal_diff_note <root> <tag> <sha> <edits> <tree>: " (...)" naming up to five files of the tree that differ from the tree
+# rebuilt from the tag, and any .DS_Store or ._* file in its src/; empty when it can say nothing
+_seal_diff_note() {
+    local out strays names=""
+    strays="$(find "$5/src" \( -name .DS_Store -o -name '._*' \) -print 2>/dev/null | head -3 | tr '\n' ' ')"
+    out="$(_seal_rebuild "$1" "$2" "$3" "$4" "$5")"
+    names="$(printf '%s\n' "$out" | sed -n 's/^differs //p' | tr '\n' ' ')"
+    [[ -z "$strays" && -z "$names" ]] && return 0
+    printf ' (%s%s)' "${names:+files that differ from the tree the tag makes:${names% }}" "${strays:+${names:+; }stray files: ${strays% }}"
+}
+
+# _seal_tools_differ <root> <tree>: 0, printing the first name, when the tree's run_test.sh and lib_*.sh are not this
+# tree's (a file differs, is missing, or is one this tree does not have); 1 when they are the same files
+_seal_tools_differ() {
+    local root="$1" tree="$2" f n
+    for f in "$root"/tools/run_test.sh "$root"/tools/lib_*.sh; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f")"
+        cmp -s "$f" "$tree/tools/$n" || { printf '%s' "$n"; return 0; }
+    done
+    for f in "$tree"/tools/run_test.sh "$tree"/tools/lib_*.sh; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f")"
+        [[ -f "$root/tools/$n" ]] || { printf '%s' "$n"; return 0; }
+    done
+    return 1
+}
+
+# _seal_reaches <tree> <source> <object>: 0 when the source's object closure holds the object: every `name : "object"`
+# declaration outside a comment (_seal_code_lines: a ' line comment, a { } block, none read inside a string) is followed, the
+# file found beside the declaring file or in the tree's src/, src/UTILS/, src/DEMO/ or src/regression-tests/ (the build's
+# include paths). Names are compared in lower case, and a file is found whatever the case of its name. Every branch of a
+# conditional counts. A declaration (a name, an optional [count], a colon and a quoted string at the start of a code line)
+# whose quoted string is not a plain object name (letters, digits and underscores, an optional .spin2) cannot be followed,
+# so it is not read as reaching nothing: 2, with SEAL_WHY. 1 when the closure does not hold the object
+_seal_reaches() {
+    local tree="$1" start="$2" want queue seen f name dir d hit code
+    want="$(_seal_lc "$3")"
+    [[ "$(_seal_lc "$(basename "$start")")" == "$want.spin2" ]] && return 0
+    queue="$start"; seen=""
+    while [[ -n "$queue" ]]; do
+        f="${queue%%$'\n'*}"
+        if [[ "$queue" == *$'\n'* ]]; then queue="${queue#*$'\n'}"; else queue=""; fi
+        case "$seen" in *"|$f|"*) continue ;; esac
+        seen="$seen|$f|"
+        dir="$(dirname "$f")"
+        code="$(_seal_code_lines "$f")"
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            if [[ ! "$name" =~ ^[A-Za-z0-9_]+(\.[Ss][Pp][Ii][Nn]2)?$ ]]; then
+                SEAL_WHY="$f declares an object by the name [$name], which is not a plain object name (letters, digits, underscores): its object closure cannot be followed, so a program that may reach the formatter's object is not told from one that does not"
+                return 2
+            fi
+        done <<< "$(printf '%s\n' "$code" | grep -E '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?[[:space:]]*:[[:space:]]*"' | sed 's/^[^"]*"\([^"]*\)".*/\1/' | sed 's/^$/(empty)/')"
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            [[ "$name" == "$want" ]] && return 0
+            for d in "$dir" "$tree/src" "$tree/src/UTILS" "$tree/src/DEMO" "$tree/src/regression-tests"; do
+                hit="$(find "$d" -maxdepth 1 -type f -iname "$name.spin2" -print 2>/dev/null | head -1)"
+                if [[ -n "$hit" ]]; then queue="${queue}${queue:+$'\n'}$hit"; break; fi
+            done
+        done <<< "$(printf '%s\n' "$code" | grep -ioE ':[[:space:]]*"[A-Za-z0-9_]+(\.spin2)?"' | sed 's/.*"\(.*\)"/\1/' | tr '[:upper:]' '[:lower:]' | sed 's/\.spin2$//')"
+    done
+    return 1
+}
+
+# _seal_code_lines <file>: the file's lines with every comment taken out and the line count and indentation kept: a ' to
+# the end of the line, and a { } or {{ }} block (nested, across lines), none of it read inside a "string"; a line that was
+# only comment is empty
+_seal_code_lines() {
+    LC_ALL=C awk '
+        {
+            s = $0; out = ""; n = length(s); q = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (q) { out = out c; if (c == "\"") q = 0; continue }
+                if (depth > 0) { if (c == "{") depth++; else if (c == "}") depth--; continue }
+                if (c == "\"") { q = 1; out = out c; continue }
+                if (c == "{") { depth++; continue }
+                if (c == "\047") break
+                out = out c
+            }
+            sub(/[ \t\r]+$/, "", out)
+            print out
+        }' "$1" 2>/dev/null
+}
+
+# _seal_guard_calls <file> <method> <call>: 0 when, in the file's code (no comment), the method holds the line <call> as
+# the whole body of an "if ok" that has the indentation of the method's initCardOnly line and follows it, with the one
+# preprocessor line "#ifdef FORMAT_EXPECT_CID" between them and "#endif" the next line after the call, and holds its first
+# write after the call
+_seal_guard_calls() {
+    _seal_code_lines "$1" | LC_ALL=C awk -v meth="$2" -v call="$3" '
+        function ind(s,  t) { t = s; sub(/[^ \t].*$/, "", t); return length(t) }
+        /^(PUB|PRI)[ \t]/ { inm = ($2 == meth "()"); next }
+        inm {
+            line = $0; sub(/^[ \t]+/, "", line)
+            if (line == "") next
+            if (wantend) { endok = (line == "#endif"); wantend = 0 }
+            if (!init) {
+                if (index(line, "initCardOnly(") > 0) { init = NR; iind = ind($0) }
+                prevl = line; prevind = ind($0)
+                next
+            }
+            if (line ~ /^#/) { pp++; ppl = line }
+            if (!at && line == call) {
+                at = NR
+                shape = (prevl == "if ok" && prevind == iind && ind($0) > iind && pp == 1 && ppl == "#ifdef FORMAT_EXPECT_CID")
+                wantend = 1
+            }
+            if (!wr && (line ~ /:= (write[A-Za-z]*|initFAT|initRootDirectory)\(/ || index(line, "sd.write") > 0 || index(line, "sd.erase") > 0)) wr = NR
+            prevl = line; prevind = ind($0)
+        }
+        END { exit !(init && at && wr && init < at && at < wr && shape && endok) }'
+}
+
+# _seal_formatter_check <guard object> <rel>: 0 when the object, comments left out, calls its guard in both format paths
+# (_seal_guard_calls) and holds the never-format card: the constant NEVER_FORMAT_PSN = $0000_0E2F, the comparison of the
+# card's serial number with it followed by a return in guardVerdict() (after reason := GUARD_NEVER_FORMAT), and the reason
+# string in both paths. 1 with SEAL_WHY
+_seal_formatter_check() {
+    local fmt="$1" rel="$2" code n
+    if ! _seal_guard_calls "$fmt" doFormat 'ok := cardPermitted()'; then
+        SEAL_WHY="$rel is a formatter, and its tree's isp_format_utility.spin2 does not call cardPermitted() between initCardOnly and the first write of doFormat() (the call is the whole body of an if ok after the initCardOnly line, inside one #ifdef FORMAT_EXPECT_CID that the next line closes; comments are not read): a formatter that can format any card is not sealed"
+        return 1
+    fi
+    if ! _seal_guard_calls "$fmt" doFormatCog 'ok := cardPermittedCog()'; then
+        SEAL_WHY="$rel is a formatter, and its tree's isp_format_utility.spin2 does not call cardPermittedCog() between initCardOnly and the first write of doFormatCog() (the call is the whole body of an if ok after the initCardOnly line, inside one #ifdef FORMAT_EXPECT_CID that the next line closes; comments are not read): a formatter that can format any card is not sealed"
+        return 1
+    fi
+    code="$(_seal_code_lines "$fmt")"
+    if ! printf '%s\n' "$code" | grep -Eq '^[[:space:]]*NEVER_FORMAT_PSN[[:space:]]*=[[:space:]]*\$0000_0E2F[[:space:]]*$'; then
+        SEAL_WHY="$rel is a formatter, and its tree's isp_format_utility.spin2 does not define NEVER_FORMAT_PSN = \$0000_0E2F in code: a formatter that can format the never-format card is not sealed"
+        return 1
+    fi
+    if ! printf '%s\n' "$code" | LC_ALL=C awk '
+            { l = $0; sub(/^[ \t]+/, "", l); if (l == "") next
+              if (p2 == "reason := GUARD_NEVER_FORMAT" && p1 == "if guardPsn == NEVER_FORMAT_PSN" && l == "return") ok = 1
+              p2 = p1; p1 = l }
+            END { exit !ok }'; then
+        SEAL_WHY="$rel is a formatter, and its tree's isp_format_utility.spin2 has no code line pair \"if guardPsn == NEVER_FORMAT_PSN\" then \"return\" after \"reason := GUARD_NEVER_FORMAT\": a formatter that can format the never-format card is not sealed"
+        return 1
+    fi
+    # the reason string, counted in the code of each path's own method (the sync path's cardPermitted(), the cog's
+    # cardPermittedCog()): one path holding it twice does not stand for the other
+    n="$(printf '%s\n' "$code" | LC_ALL=C awk '
+        /^(PUB|PRI)[ \t]/ { m = ($2 == "cardPermitted()") ? "s" : (($2 == "cardPermittedCog()") ? "c" : ""); next }
+        m != "" && index($0, "FORMAT-REFUSED reason=never-format") > 0 { n[m]++ }
+        END { printf "%d %d", n["s"], n["c"] }')"
+    if [[ "$n" != "1 1" ]]; then
+        SEAL_WHY="$rel is a formatter, and its tree's isp_format_utility.spin2 holds no never-format refusal in both paths (code lines with FORMAT-REFUSED reason=never-format, in cardPermitted() and in cardPermittedCog(): [$n], 1 1 asked): a formatter that can format any card is not sealed"
+        return 1
+    fi
+    return 0
+}
+
+# _seal_sealable_load <root> <tag>: reads the tag's sealable list (release_tree_edits.json): SEAL_PROGRAMS (the paths, one per
+# line), SEAL_GUARDED (the list's one program that needs the guard), SEAL_GUARD_OBJECT and SEAL_PINNED (the commit the
+# tag is pinned to). 1 with SEAL_WHY when the list is missing or unusable
+_seal_sealable_load() {
+    local root="$1" tag="$2" out kind val
+    SEAL_PROGRAMS=""; SEAL_GUARDED=""; SEAL_GUARD_OBJECT=""; SEAL_PINNED=""
+    if ! out="$(python3 -I "$root/tools/release_tree_edit.py" --sealable "$tag" 2>&1)"; then
+        SEAL_WHY="release tree $tag has no usable list of the programs it may seal ($(printf '%s' "$out" | tr '\n' ' ')): nothing of it is sealed"
+        return 1
+    fi
+    while IFS=$'\t' read -r kind val; do
+        case "$kind" in
+            program) SEAL_PROGRAMS="$SEAL_PROGRAMS${SEAL_PROGRAMS:+$'\n'}$val" ;;
+            guarded) SEAL_GUARDED="$val" ;;
+            object) SEAL_GUARD_OBJECT="$val" ;;
+            commit) SEAL_PINNED="$val" ;;
+        esac
+    done <<< "$out"
+    if [[ ! "$SEAL_PINNED" =~ ^[0-9a-f]{40}$ ]]; then
+        SEAL_WHY="the sealable list of release tree $tag pins no commit (tools/release_tree_edits.json): nothing of it is sealed"
+        return 1
+    fi
+    return 0
+}
+
+# _seal_sealable <root> <tag> <path in the tree>: 0 when the tag's sealable list (release_tree_edits.json) holds the path;
+# sets SEAL_GUARDED (the list's one program that needs the guard) and SEAL_GUARD_OBJECT. 1 with SEAL_WHY
+_seal_sealable() {
+    local root="$1" tag="$2" path="$3" p found=""
+    _seal_sealable_load "$root" "$tag" || return 1
+    while IFS= read -r p; do
+        [[ "$p" == "$path" ]] && found=1
+    done <<< "$SEAL_PROGRAMS"
+    if [[ -z "$found" ]]; then
+        SEAL_WHY="$path is not on the sealable list of release tree $tag ($(printf '%s' "$SEAL_PROGRAMS" | tr '\n' ' ')): a release tree seals only the programs its list names"
+        return 1
+    fi
+    return 0
+}
+
+# _seal_need_scope <root>: lib_scope.sh is sourced, so SEAL_SEED_TREES and SEAL_RELEASE_TREES (the places of the seeded-fault
+# trees and the release trees) are read from their one owner
+_seal_need_scope() {
+    declare -F seal_scope_load >/dev/null || . "$1/tools/lib_scope.sh"
+}
+
+seal_release_check() {
+    local root="$1" content="$2" mode="${3:-}" re tree marker mtag msha medits tsha mdigest ndigest stale nmd5 rebuilt names rbrc
+    local enames=()
+    re='^tag=([A-Za-z0-9_-][A-Za-z0-9._-]*)@([0-9a-f]{8})(,seed=([A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*))?$'
+    SEAL_REL_TAG=""; SEAL_REL_SHA8=""; SEAL_REL_EDITS=""
+    if [[ ! "$content" =~ $re ]]; then
+        SEAL_WHY="content [$content] is not tag=<tag>@<8 hex digits>[,seed=<edit>,...]"
+        return 1
+    fi
+    SEAL_REL_TAG="${BASH_REMATCH[1]}"; SEAL_REL_SHA8="${BASH_REMATCH[2]}"; SEAL_REL_EDITS="${BASH_REMATCH[4]}"
+    _seal_need_scope "$root" || { SEAL_WHY="cannot source lib_scope.sh"; return 1; }
+    tree="$root/${SEAL_RELEASE_TREES}$SEAL_REL_TAG"
+    marker="$tree/.release-tree"
+    if [[ ! -f "$marker" ]]; then
+        SEAL_WHY="$tree has no .release-tree marker: it is not a release tree (tools/release_tree.sh $SEAL_REL_TAG makes one)"
+        return 1
+    fi
+    seal_marker_load "$marker" || return 1
+    mtag="$SEAL_MK_TAG"; msha="$SEAL_MK_SHA"; medits="$SEAL_MK_EDITS"; mdigest="$SEAL_MK_DIGEST"
+    tsha="$(git -C "$root" rev-parse --verify -q "refs/tags/$SEAL_REL_TAG^{commit}" 2>/dev/null)"
+    if [[ ! "$tsha" =~ ^[0-9a-f]{40}$ ]]; then
+        SEAL_WHY="there is no tag $SEAL_REL_TAG in $root, so the release tree $tree cannot be held to it"
+        return 1
+    fi
+    # the commit the release is, written in a tracked file: a tag is a name that can be moved
+    _seal_sealable_load "$root" "$SEAL_REL_TAG" || return 1
+    if [[ "$tsha" != "$SEAL_PINNED" ]]; then
+        SEAL_WHY="the tag $SEAL_REL_TAG names $tsha now, and tools/release_tree_edits.json pins it to $SEAL_PINNED: a moved tag is not the release"
+        return 1
+    fi
+    if [[ "$mtag" != "$SEAL_REL_TAG" ]]; then
+        SEAL_WHY="$marker names tag [$mtag], and the row names $SEAL_REL_TAG"
+        return 1
+    fi
+    if [[ "$msha" != "$tsha" ]]; then
+        SEAL_WHY="$marker records commit [$msha], and the tag $SEAL_REL_TAG names $tsha now: the tree is not the release"
+        return 1
+    fi
+    if [[ "${tsha:0:8}" != "$SEAL_REL_SHA8" ]]; then
+        SEAL_WHY="the row names $SEAL_REL_TAG@$SEAL_REL_SHA8, and the tag names ${tsha:0:8}"
+        return 1
+    fi
+    if [[ "$medits" != "$SEAL_REL_EDITS" ]]; then
+        SEAL_WHY="$marker records edits [$medits], and the row names [$SEAL_REL_EDITS]"
+        return 1
+    fi
+    # the edits' text now, in the words the marker names them (none named: no edit)
+    set -f
+    # shellcheck disable=SC2206  # edit names are plain words (seal_marker_load checked them)
+    enames=(${medits//,/ })
+    set +f
+    nmd5="$(python3 -I "$root/tools/release_tree_edit.py" --edits-md5 "$SEAL_REL_TAG" ${enames[@]+"${enames[@]}"} 2>/dev/null)" || nmd5=""
+    if [[ "$nmd5" != "$SEAL_MK_EDITS_MD5" ]]; then
+        SEAL_WHY="$marker records edits_md5 [$SEAL_MK_EDITS_MD5], and the text of the edits [${medits:-none}] of $SEAL_REL_TAG in tools/release_tree_edits.json is [${nmd5:-unreadable}] now: the tree was made from other edit text (remove it and make it again with tools/release_tree.sh $SEAL_REL_TAG)"
+        return 1
+    fi
+    if names="$(_seal_file_directive "$tree")"; then
+        SEAL_WHY="$tree's src/ holds a FILE directive ($names): the digest leaves out *.bin, so a binary a program includes would be outside it, and a tree with a FILE directive is not sealed"
+        return 1
+    fi
+    ndigest="$(seal_tree_digest "$tree")" || ndigest=""
+    if [[ "$ndigest" != "$mdigest" ]]; then
+        SEAL_WHY="$tree's files are not the ones its marker records: the digest of src/ and the tree's run_test.sh and lib_*.sh is [${ndigest:-unreadable}], and the marker has [$mdigest]: the tree was changed after it was made$(_seal_diff_note "$root" "$SEAL_REL_TAG" "$msha" "$medits" "$tree")"
+        return 1
+    fi
+    if [[ "$mode" == live ]]; then
+        if stale="$(_seal_tools_differ "$root" "$tree")"; then
+            SEAL_WHY="the release tree's tools/$stale is not this tree's tools/$stale: the tree is a stale copy (remove it and make it again with tools/release_tree.sh $SEAL_REL_TAG)"
+            return 1
+        fi
+    fi
+    # The marker is the tree's own word. The tree the tag's commit and edits make, built here, is the tag's.
+    rbrc=0
+    rebuilt="$(_seal_rebuild "$root" "$SEAL_REL_TAG" "$msha" "$medits" "$tree")" || rbrc=$?
+    _seal_interrupted "$rbrc"
+    case "$rebuilt" in
+        "digest "*) ;;
+        *) SEAL_WHY="the tree $tree cannot be held to the tag: its rebuild from $SEAL_REL_TAG@${msha:0:8} gave no digest ($(printf '%s' "$rebuilt" | head -1))"; return 1 ;;
+    esac
+    if [[ "$(printf '%s\n' "$rebuilt" | sed -n '1s/^digest //p')" != "$mdigest" ]]; then
+        names="$(printf '%s\n' "$rebuilt" | sed -n 's/^differs //p' | tr '\n' ' ')"
+        SEAL_WHY="$tree is not the tree the tag $SEAL_REL_TAG@${msha:0:8} and its edits [${medits:-none}] make: its marker's digest [$mdigest] is not the digest of the tree rebuilt from the commit [$(printf '%s\n' "$rebuilt" | sed -n '1s/^digest //p')]${names:+ (files that differ from it: ${names% })}"
+        return 1
+    fi
+    return 0
+}
+
+seal_release_content() {
+    local root="$1" rel="$2" name marker
+    SEAL_WHY=""; SEAL_REL_CONTENT=""
+    _seal_need_scope "$root" || { SEAL_WHY="cannot source lib_scope.sh"; return 1; }
+    case "$rel" in
+        "${SEAL_RELEASE_TREES}"?*/?*) ;;
+        *) SEAL_WHY="$rel is not a file of a release tree (${SEAL_RELEASE_TREES}<tag>/)"; return 1 ;;
+    esac
+    name="${rel#"${SEAL_RELEASE_TREES}"}"
+    name="${name%%/*}"
+    marker="$root/${SEAL_RELEASE_TREES}$name/.release-tree"
+    if [[ ! -f "$marker" ]]; then
+        SEAL_WHY="$marker is not there: $rel is not in a release tree (tools/release_tree.sh $name makes one)"
+        return 1
+    fi
+    seal_marker_load "$marker" || return 1
+    if [[ "$SEAL_MK_TAG" != "$name" ]]; then
+        SEAL_WHY="$marker names tag [$SEAL_MK_TAG], and $rel is in the tree of tag $name"
+        return 1
+    fi
+    SEAL_REL_CONTENT="tag=$SEAL_MK_TAG@${SEAL_MK_SHA:0:8}${SEAL_MK_EDITS:+,seed=$SEAL_MK_EDITS}"
+}
+
 seal_bench_check() {
-    local m="$1" root="$2" want="${3:-}" have
+    local m="$1" root="$2" want="${3:-}" have ct src tag
     SEAL_WHY=""
     if [[ ! "$want" =~ ^[0-9a-fA-F]{32}$ ]]; then SEAL_WHY="no manifest md5 to hold $m to (--manifest-md5 <32 hex>, the sheet's)"; return 1; fi
     want="$(printf '%s' "$want" | tr 'A-F' 'a-f')"
@@ -238,6 +857,61 @@ seal_bench_check() {
         SEAL_WHY="the seal scope has uncommitted, staged or untracked changes in the tree (${SEAL_NOW_DIRT% }): the tree is not the one sealed"
         return 1
     fi
+    # A row whose source, in lower case, is in a release tree or in the generated directory carries the content of that kind
+    # (tag= for a release tree, seed= for a seeded-fault tree), whatever case the source is spelled in.
+    _seal_need_scope "$root" || { SEAL_WHY="cannot source lib_scope.sh"; return 1; }
+    local lgen lsrc lrel_trees
+    lgen="$(_seal_lc "$SEAL_GENERATED")"
+    lrel_trees="$(_seal_lc "$SEAL_RELEASE_TREES")"
+    while IFS=$'\t' read -r src ct; do
+        [[ -n "$src" ]] || continue
+        lsrc="$(_seal_lc "$src")"
+        if [[ "$lsrc" == "$lrel_trees"* && "$ct" != tag=* ]]; then
+            SEAL_WHY="the row of $src is in $SEAL_RELEASE_TREES (the release trees, in any case) and its content is [$ct], not tag=<tag>@<8 hex>...: a release source is sealed only as a release row"
+            return 1
+        fi
+        if [[ "$lsrc" == "$lgen"* && "$ct" == - ]]; then
+            SEAL_WHY="the row of $src is in $SEAL_GENERATED, which the seal scope excludes, and its content is [-]: only seeded-fault and release trees are sealed from there"
+            return 1
+        fi
+    done <<< "$(_seal_rows "$m" | LC_ALL=C awk -F '\t' '{ print $5 "\t" $6 }')"
+    # A release row's source is a file of its release tree, which git does not list: the tree's marker is held to the tag.
+    # Its program is one its tag lists as sealable.
+    while IFS= read -r ct; do
+        [[ -n "$ct" ]] || continue
+        seal_release_check "$root" "$ct" || return 1
+    done <<< "$(_seal_rows "$m" | LC_ALL=C awk -F '\t' '$6 ~ /^tag=/ { print $6 }' | LC_ALL=C sort -u)"
+    # The tag's guarded program (its formatter) runs only as built with the card gate and from a tree that carries the
+    # guard's edit: the row's defines hold FORMAT_EXPECT_CID and its content's edit list holds psn_guard. An empty field
+    # would close up under a tab IFS, so the awk prints a dot for it; a row it shortens is refused, never skipped.
+    local defs edits
+    while IFS=$'\t' read -r defs src ct; do
+        [[ -n "$defs$src$ct" ]] || continue
+        if [[ "$defs" == . || "$src" == . || "$ct" == . ]]; then
+            SEAL_WHY="a release row of the manifest has an empty defines, source or content field: it is not run"
+            return 1
+        fi
+        tag="${ct#tag=}"
+        tag="${tag%%@*}"
+        case "$src" in
+            "${SEAL_RELEASE_TREES}$tag/"?*) ;;
+            *) SEAL_WHY="the row of $src names the release tree of tag $tag, and the source is not a file of ${SEAL_RELEASE_TREES}$tag/"; return 1 ;;
+        esac
+        _seal_sealable "$root" "$tag" "${src#"${SEAL_RELEASE_TREES}$tag/"}" || return 1
+        if [[ "${src#"${SEAL_RELEASE_TREES}$tag/"}" == "$SEAL_GUARDED" ]]; then
+            edits=""
+            [[ "$ct" == *,seed=* ]] && edits="${ct#*,seed=}"
+            if [[ ",$defs," != *,FORMAT_EXPECT_CID,* ]]; then
+                SEAL_WHY="the row of $src is its tag's formatter, and it is not built with FORMAT_EXPECT_CID (defines [$defs]): it is not run"
+                return 1
+            fi
+            if [[ ",$edits," != *,psn_guard,* ]]; then
+                SEAL_WHY="the row of $src is its tag's formatter, and its tree does not carry the guard's edit psn_guard (content [$ct]): it is not run"
+                return 1
+            fi
+        fi
+    done <<< "$(_seal_rows "$m" | LC_ALL=C awk -F '\t' '$6 ~ /^tag=/ {
+        d = ($4 == "" ? "." : $4); s = ($5 == "" ? "." : $5); print d "\t" s "\t" $6 }' | LC_ALL=C sort -u)"
     return 0
 }
 
@@ -293,16 +967,67 @@ seal_close() {
     _seal_tree_unchanged "$1/manifest.tsv" "$2"
 }
 
-# _seal_in_scope <src rel> <content>: the source is one a seal may hold: in the seal scope (and not in SEAL_GENERATED),
-# or, for a seeded-fault row, in SEAL_SEED_TREES (both from lib_scope.sh, the scope's one owner).
+# _seal_realpath <file>: the file's directory resolved (symbolic links too) and its name; empty when the directory is not there
+_seal_realpath() {
+    local dir
+    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || return 0
+    printf '%s/%s' "$dir" "$(basename "$1")"
+}
+
+# _seal_in_scope <src rel> <content> [<root>]: the source is one a seal may hold: in the seal scope (and not in
+# SEAL_GENERATED), or, for a seeded-fault row, in SEAL_SEED_TREES (both from lib_scope.sh, the scope's one owner), or, for
+# a release row (tag=...), in its release tree, whose marker is held to the tag (seal_release_check, which needs the root).
+# A release tree's source is sealed only when its tag's sealable list (release_tree_edits.json) holds it, and a listed
+# program other than the guarded one is refused too when it reaches isp_format_utility (the formatter's object). The
+# guarded program (the formatter) is sealed only with the psn_guard edit in the tree, its refusal of the never-format
+# card, and its call placed after initCardOnly and before the first write in both format paths (_seal_formatter_check):
+# a formatter that could format any card is never sealed.
 _seal_in_scope() {
-    local rel="$1" content="$2" p
+    local rel="$1" content="$2" root="${3:-}" p tree fmt lrel rc
+    if [[ "$content" == tag=* ]]; then
+        seal_release_check "$root" "$content" live || return 1
+        if [[ "$rel" != "${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/"* ]]; then
+            SEAL_WHY="$rel is not a source of the release tree ${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/ that its content names"
+            return 1
+        fi
+        tree="$root/${SEAL_RELEASE_TREES}${SEAL_REL_TAG}"
+        # The allowlist is the gate: a release tree seals only the programs its tag lists, and no other path of the tree.
+        _seal_sealable "$root" "$SEAL_REL_TAG" "${rel#"${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/"}" || return 1
+        if [[ "$(_seal_lc "${rel#"${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/"}")" != "$(_seal_lc "$SEAL_GUARDED")" ]]; then
+            # a second check: a listed program that links the formatter's object is not sealed whatever the list says; one
+            # whose objects cannot be followed (_seal_reaches 2) is not sealed either
+            rc=0
+            _seal_reaches "$tree" "$root/$rel" isp_format_utility || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                SEAL_WHY="$rel reaches isp_format_utility, the formatter's object, and only the guarded $SEAL_GUARDED of a release tree is sealed with it: a program that can format any card is not sealed"
+                return 1
+            elif [[ $rc -ne 1 ]]; then
+                SEAL_WHY="$rel: $SEAL_WHY"
+                return 1
+            fi
+            return 0
+        fi
+        fmt="$tree/$SEAL_GUARD_OBJECT"
+        case ",$SEAL_REL_EDITS," in
+            *,psn_guard,*) ;;
+            *) SEAL_WHY="$rel is a formatter without the psn_guard edit (content [$content]): a formatter that can format any card is not sealed"; return 1 ;;
+        esac
+        _seal_formatter_check "$fmt" "$rel" || return 1
+        return 0
+    fi
+    # A path class is decided on the lower-cased path: Logs/ and Release-Trees/ are the same directories as logs/ and
+    # release-trees/ on a case-insensitive file system, and seal_src_rel has refused any spelling but the one on disk besides.
+    lrel="$(_seal_lc "$rel")"
+    if [[ "$lrel" == "$(_seal_lc "$SEAL_RELEASE_TREES")"* ]]; then
+        SEAL_WHY="$rel is in $SEAL_RELEASE_TREES (the release trees, in any case), and its content is [$content]: a release source is sealed only as tag=<tag>@<8 hex>[,seed=<edits>] (not seed=, not -), with the tree's own run_test.sh"
+        return 1
+    fi
     if [[ "$content" == seed=* ]]; then
         [[ "$rel" == "$SEAL_SEED_TREES"* ]] && return 0
         SEAL_WHY="$rel is a seeded-fault row's source outside $SEAL_SEED_TREES"
         return 1
     fi
-    if [[ "$rel" == "$SEAL_GENERATED"* ]]; then SEAL_WHY="$rel is in $SEAL_GENERATED, which the seal scope excludes"; return 1; fi
+    if [[ "$lrel" == "$(_seal_lc "$SEAL_GENERATED")"* ]]; then SEAL_WHY="$rel is in $SEAL_GENERATED, which the seal scope excludes"; return 1; fi
     for p in "${SEAL_PATHS[@]}"; do
         case "$p" in :*) continue ;; esac
         [[ "$rel" == "${p%/}"/* ]] && return 0
@@ -311,20 +1036,120 @@ _seal_in_scope() {
     return 1
 }
 
+# _seal_map_single_driver <map>: the check of check_single_driver.sh for one build's .map (PNut-TS v1.55.8 format): the
+# MEMORY LAYOUT "Images" table holds exactly one image of micro_sd_fat32_fs.spin2 (merged copies are one row), and the
+# OBJECT TREE declares it at least once. A .map that is not that format, or shows no driver, is refused, never counted as
+# one. 0 one driver; 1 with SEAL_WHY
+_seal_map_single_driver() {
+    local map="$1" rows decls src="micro_sd_fat32_fs.spin2"
+    if [[ ! -f "$map" ]]; then SEAL_WHY="the build's second compile made no .map ($map)"; return 1; fi
+    if ! grep -q '^=== OBJECT TREE ===' "$map" || ! grep -q '^=== MEMORY LAYOUT ===' "$map" \
+            || ! LC_ALL=C awk '/^=== MEMORY LAYOUT/{m=1;next} /^=== /{m=0} m && /^  Images/{f=1} END{exit !f}' "$map"; then
+        SEAL_WHY="$map is not the PNut-TS v1.55.8 .map format the single-driver check parses (OBJECT TREE, MEMORY LAYOUT, Images): no driver count is taken from it"
+        return 1
+    fi
+    rows="$(LC_ALL=C awk -v src="$src" '/^=== MEMORY LAYOUT/{m=1;next} /^=== /{m=0}
+        m && /^  Images/{t=1;next} m && /^  VAR blocks/{t=0}
+        m && t && $4==src {print $3, $5}' "$map" | wc -l | tr -d ' ')"
+    decls="$(LC_ALL=C awk -v src="$src" '/^=== OBJECT TREE/{m=1;next} /^=== /{m=0} m && $3==src {n++} END{print n+0}' "$map")"
+    if [[ "$rows" == 0 || "$decls" == 0 ]]; then
+        SEAL_WHY="$map shows $decls declaration(s) and $rows image(s) of micro_sd_fat32_fs: every program links the driver, so the parse failed"
+        return 1
+    fi
+    if [[ "$rows" != 1 ]]; then
+        SEAL_WHY="$map shows $rows copies of micro_sd_fat32_fs in one binary ($decls declaration(s)): two mailboxes, two locks, two worker cogs, one set of pins"
+        return 1
+    fi
+    return 0
+}
+
+# _seal_release_map <bin> <defs> <tree> <md5>: compile the program of the build <bin> (whose md5 is <md5>) again with --map,
+# from its directory with the include paths run_test.sh gives (the tree's src/, src/UTILS/, src/DEMO/,
+# src/regression-tests/) and the build's -D symbols (comma list, run_test.sh's order), check that the compile made the same
+# image, check the .map's driver count (_seal_map_single_driver) and remove the .map. run_test.sh's compile writes none, and
+# the one compile that does is made by the compiler the build used, under the compile timeout ($TMO). 0 good; 1 with
+# SEAL_WHY; an interrupted or terminated compile ends the caller (_seal_interrupted)
+_seal_release_map() {
+    local res rc=0
+    res="$(_seal_release_map_work "$@")" || rc=$?
+    _seal_interrupted "$rc"
+    if [[ $rc -ne 0 ]]; then SEAL_WHY="$res"; return 1; fi
+    return 0
+}
+
+# _seal_release_map_work <bin> <defs> <tree> <md5>: the work of _seal_release_map, run in the command substitution's own
+# shell, which prints the reason when it refuses (exit 1). The .map is removed however that shell ends (the traps: its end, an
+# interrupt, a termination). The compile writes the .bin too: its md5 must be the build's <md5>, or the map compile made
+# another image than the one sealed.
+_seal_release_map_work() {
+    local bin="$1" defs="$2" tree="$3" want="$4" dir base w map out rc=0 s u d r
+    local flags=()
+    dir="$(dirname "$bin")"; base="$(basename "$bin" .bin)"; map="$dir/$base.map"
+    # shellcheck disable=SC2064  # the path is fixed now, quoted for the trap
+    trap "rm -f $(printf '%q' "$map")" EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    for w in ${defs//,/ }; do flags+=(-D "$w"); done
+    s="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$tree/src" "$dir")/"
+    u="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$tree/src/UTILS" "$dir")/"
+    d="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$tree/src/DEMO" "$dir")/"
+    r="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$tree/src/regression-tests" "$dir")/"
+    rm -f "$map"
+    # $TMO is unquoted: it is two words, or none where no timeout(1) is installed (lib_timeout.sh)
+    # shellcheck disable=SC2086
+    out="$( cd "$dir" && $TMO pnut-ts -d --map ${flags[@]+"${flags[@]}"} -I "$s" -I "$u" -I "$d" -I "$r" "$base.spin2" </dev/null 2>&1 )" || rc=$?
+    case "$rc" in
+        130|143) exit "$rc" ;;
+    esac
+    if [[ $rc -ne 0 ]]; then
+        if [[ $rc -eq 124 && -n "$TMO" ]]; then
+            printf '%s' "the second compile of $base.spin2 with --map timed out ($TMO): its driver count cannot be read"
+        else
+            printf '%s' "the second compile of $base.spin2 with --map failed (exit $rc), so its driver count cannot be read: $(printf '%s\n' "$out" | tail -2 | tr '\n' ' ')"
+        fi
+        return 1
+    fi
+    if [[ "$(_seal_md5 "$bin")" != "$want" ]]; then
+        printf '%s' "the map compile produced a different image: $bin is md5 $(_seal_md5 "$bin") after the compile with --map, and the build sealed is $want"
+        return 1
+    fi
+    if ! _seal_map_single_driver "$map"; then
+        printf '%s' "$SEAL_WHY"
+        return 1
+    fi
+    return 0
+}
+
 seal_add() {
     local dir="$1" root="$2" rt="$3" src="$4" content="${5:--}" m="$1/manifest.tsv" words rel syms out rc path md5 clock defs
-    local n file f b note
+    local n file f b note want_rt have_rt
     shift 5
     words="$*"
     SEAL_WHY=""
-    rel="$(seal_src_rel "$root" "$src")" || { SEAL_WHY="$src is not a file under $root"; return 1; }
+    seal_src_rel_set "$root" "$src" || return 1
+    rel="$SEAL_REL"
     seal_symbols "$words" >/dev/null || return 1
     syms="$(seal_symbols "$words")"
     if ! declare -F seal_scope_load >/dev/null; then
         . "$root/tools/lib_scope.sh" || { SEAL_WHY="cannot source lib_scope.sh"; return 1; }
     fi
     seal_scope_load "$root" 2>/dev/null || { SEAL_WHY="the seal scope cannot be read"; return 1; }
-    _seal_in_scope "$rel" "$content" || return 1
+    _seal_in_scope "$rel" "$content" "$root" || return 1
+    if [[ "$content" == tag=* ]]; then
+        # A release source is built by its own tree's run_test.sh: the include paths a build takes are relative to the
+        # run_test.sh that runs, so the same command from this tree's would link this tree's driver.
+        want_rt="$root/${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/tools/run_test.sh"
+        have_rt="$(_seal_realpath "$rt")"
+        if [[ -z "$have_rt" || "$have_rt" != "$(_seal_realpath "$want_rt")" ]]; then
+            SEAL_WHY="$rel is a release source, built only by its tree's own tools/run_test.sh ($want_rt), and the build command given is $rt"
+            return 1
+        fi
+        # the list's guarded program (set by _seal_in_scope's read of the list), whatever it is named
+        if [[ "$(_seal_lc "${rel#"${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/"}")" == "$(_seal_lc "$SEAL_GUARDED")" && ",$syms," != *,FORMAT_EXPECT_CID,* ]]; then
+            SEAL_WHY="$rel is a release formatter (the guarded program of $SEAL_REL_TAG's list) built without -D FORMAT_EXPECT_CID: the build would hold no card refusal"
+            return 1
+        fi
+    fi
     if seal_find "$m" "$rel" "$syms" "$content"; then
         if [[ ! -f "$SEAL_BIN" || "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]]; then
             SEAL_WHY="the seal holds a row for $rel, and its binary $SEAL_FILE is $([[ -f "$SEAL_BIN" ]] && echo "not the row's md5" || echo missing): the seal is damaged; make it again"
@@ -338,7 +1163,8 @@ seal_add() {
     fi
     rc=0
     # shellcheck disable=SC2086  # the words are run_test.sh's own flag words
-    out="$(USE_CACHE=0 CACHE_VERIFY=0 "$rt" "$src" --build-only $words </dev/null 2>&1)" || rc=$?
+    out="$(USE_CACHE=0 CACHE_VERIFY=0 "$rt" "$root/$rel" --build-only $words </dev/null 2>&1)" || rc=$?
+    _seal_interrupted "$rc"
     if [[ $rc -ne 0 ]]; then
         SEAL_WHY="run_test.sh --build-only exit $rc for $rel: $(printf '%s\n' "$out" | grep -aE 'FAIL|REFUSED|[Ee]rror' | head -3 | tr '\n' ' ')"
         return 1
@@ -357,8 +1183,16 @@ seal_add() {
         SEAL_WHY="$rel: run_test.sh built with defines [$defs], and the words asked for [$syms]"
         return 1
     fi
-    # The tree must be the header's still: a change made during the build would put other source under this header.
+    # A release row's gate=single-driver is this build's own: its .map is read for exactly one driver.
+    if [[ "$content" == tag=* ]]; then
+        _seal_release_map "$path" "$defs" "$root/${SEAL_RELEASE_TREES}${SEAL_REL_TAG}" "$md5" || { SEAL_WHY="$rel: $SEAL_WHY"; return 1; }
+    fi
+    # The tree must be the header's still: a change made during the build would put other source under this header. A
+    # release tree is held to its marker's digest again: its files are outside git.
     _seal_tree_unchanged "$m" "$root" || return 1
+    if [[ "$content" == tag=* ]]; then
+        seal_release_check "$root" "$content" live || { SEAL_WHY="after the build: $SEAL_WHY"; return 1; }
+    fi
     # The next directory number past every one the seal holds, so a new binary never lands in another row's directory.
     n=0
     for f in "$dir"/[0-9][0-9][0-9][0-9]; do

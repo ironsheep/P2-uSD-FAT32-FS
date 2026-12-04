@@ -57,9 +57,12 @@ scope_load() {
 # __pycache__/) are gitignored, so git never lists them. Non-zero when the source scope cannot be
 # read (scope_load's reason is on stderr), with SEAL_PATHS empty. SEAL_GENERATED is that excluded
 # directory, and SEAL_SEED_TREES the place under it where seeded-fault trees are built (the one
-# generated place a sealed row's source may be).
+# generated place a seeded-fault row's source may be). SEAL_RELEASE_TREES is the place under it where release trees
+# (tools/release_tree.sh) are made, one directory per tag: a place of its own, so that no seeded-fault tree's name can be
+# taken for a release tree's, or the other way about.
 SEAL_GENERATED="tools/logs/"
 SEAL_SEED_TREES="${SEAL_GENERATED}seed/"
+SEAL_RELEASE_TREES="${SEAL_GENERATED}release-trees/"
 seal_scope_load() {
     SEAL_PATHS=()
     scope_load "$1" || return 1

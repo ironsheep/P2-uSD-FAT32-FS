@@ -10,7 +10,8 @@
 # sources, and copies of the tools a seal uses, with a stub check_single_driver.sh that passes unless STUB_SD_FAIL is
 # set), with stub pnut-ts and pnut-term-ts on PATH. The compiler writes a .bin named by its program and -D symbols and a
 # listing with a CLKFREQ line, fails when STUB_FAIL is set, and appends a line to the file STUB_EDIT names when that is
-# set (a source edited while a build runs). The terminal logs its call and writes a headless log of the shape the real
+# set (a source edited while a build runs). Given --map it writes a .map with STUB_DECLS declarations and STUB_IMAGES
+# images of the driver (default 1 each), another format with STUB_MAP_FORMAT set, none with STUB_NO_MAP set, another image than the build's with STUB_MAP_DIFF set. The terminal logs its call and writes a headless log of the shape the real
 # one writes (a session header, a CLOCK line, END_SESSION and the terminal's end-marker line) into ./logs/, so the log
 # run_test.sh keeps can be read for the BINARY and BUILD lines it adds.
 #
@@ -49,6 +50,49 @@
 #   run_apparatus.sh --seal and --manifest  two arms sealed by the container's mode, then run from the seal: each a
 #                  download of its row with its md5 and the manifest's, nothing compiled; another manifest md5 runs
 #                  nothing (exit 2)
+#   release trees  (release_tree.sh, and the tag=<tag>@<8 hex>[,seed=<edits>] content; the scratch repository's tag
+#                  v1.6.1 holds the real v1.6.1 formatter object, read from the real repository, so the tag's edit is
+#                  applied to the text it was written against) a tree is made with its marker and its edit, found again
+#                  when made, refused when its edits are not the ones asked for or its tag is not there; a row is sealed
+#                  with the tree's content, found by its source, set and content, and by its file; content naming another
+#                  commit, leaving out the tree's edit, naming an edit it lacks, or naming another tree is refused at the
+#                  seal; a marker of another commit, a missing marker, a marker cut short, with a key twice or a foreign
+#                  line or upper-case hex, a row naming another commit or edit list than the unchanged marker, and a
+#                  moved tag are refused by seal_bench_check, at the seal and by run_test.sh --download-only (exit 6); a
+#                  tree's files changed after it was made (a source, a copied script) are refused by the marker's digest
+#                  at the bench, at the seal and when the tree is asked for again, while a build's .bin and .lst are not
+#                  read; a tree whose tools/ is a stale copy is refused at the seal; a release row is built only by its
+#                  tree's own run_test.sh (the compiler's include paths are the tree's) and never as seed=; a tree is
+#                  rebuilt from the commit (git archive, this tree's tools, the edits) and held to it, so a hand-made tree
+#                  under a matching hand-written marker, a tree from older edit text (edits_md5), a changed tools/ script
+#                  and a .DS_Store are refused, and the refusal names the files that differ; a release tree seals only the
+#                  programs its tag lists (every other path, a tag with no list, a source off the list at the bench), and
+#                  a listed program that reaches the formatter's object is refused too; a build whose second compile with
+#                  --map shows other than one driver (two copies, none, another format, no .map) is refused, and a tree
+#                  file changed during the build is found by the check after it; a formatter from a tree without the
+#                  guard edit is refused, and one whose object (comments left out) lacks the guard call as the whole body
+#                  of an if ok after initCardOnly inside one #ifdef FORMAT_EXPECT_CID before the first write of doFormat()
+#                  and of doFormatCog() (removed, commented, in a { } block, after the write, before the real init, in
+#                  another method, under if false or #ifndef), the never-format constant, its comparison or its reason
+#                  string in both paths is refused, the guarded one sealed; seal_build.sh seals a sheet of release-tree
+#                  lines and refuses the unguarded formatter, a source in no release tree, a source off the list, and a
+#                  directory with no marker, saying why; release_tree.sh leaves no working directory after a refusal; a
+#                  source is refused at the seal unless it is spelled as its directory lists it (Logs/, TOOLS/, Release-,
+#                  sd_format_card.spin2), a path class is read in lower case (a release source with content - is refused at
+#                  the seal and at the bench), the formatter's card symbols are required of the list's guarded program
+#                  whatever its name, a tag moved from the commit tools/release_tree_edits.json pins is refused at the
+#                  tree's making, the seal and the bench, a --map compile that makes another image is refused, a tree with a
+#                  FILE directive is not digested, an edit or a listed program outside src/ is refused, edits_md5 has known
+#                  answers, the never-format reason string is counted per format path, and the guard's block moved after
+#                  the first write and strings holding ' { } near the guard are read as the check says; release trees are made
+#                  under tools/logs/release-trees/<tag>/, apart from the seeded-fault trees of tools/logs/seed/, so the three
+#                  seeded-fault trees named release-* are sealed with seed= and pass the bench check while a release-trees
+#                  source with seed= or - is refused; a source is refused when a component is a symbolic link, when a .. follows
+#                  a link, or when its name is not an entry of its directory (told from a name that is not there), without ls;
+#                  the bench refuses a tools/logs/ row with content - and accepts one with seed=; release_tree.sh does not find a
+#                  tree made with other copies of run_test.sh or lib_*.sh; every shape of the FILE directive is found (a joined
+#                  quote, a local label) and look-alikes are not; an object name that cannot be read refuses (2); an interrupt
+#                  or termination of the map compile or the rebuild ends the caller; the map compile times out
 #   run_regression.sh --manifest  a seal holding every binary the run needs passes the check before the card (the run
 #                  goes on to the card gate, which the stub terminal cannot answer: exit 20), a seal lacking one is
 #                  refused (exit 1) with the missing binary named, no --manifest-md5 is refused (exit 1)
@@ -69,7 +113,7 @@ P="$W/proj"
 T="$P/tools"
 STUB="$W/stub"
 mkdir -p "$T" "$P/.claude" "$P/src/UTILS" "$P/src/regression-tests/apparatus" "$P/diagnostic-tests" "$W/bin" "$STUB" || exit 2
-for f in run_test.sh lib_verdict.sh lib_baton.sh lib_seal.sh lib_scope.sh run_regression.sh seal_build.sh run_apparatus.sh \
+for f in run_test.sh lib_verdict.sh lib_baton.sh lib_seal.sh lib_scope.sh lib_timeout.sh run_regression.sh seal_build.sh run_apparatus.sh \
          catalog_pass.sh; do
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "test_seal: cannot copy $f"; exit 2; }
 done
@@ -90,7 +134,7 @@ cp "$REAL_ROOT/src/isp_stack_check.spin2" "$REAL_ROOT/src/micro_sd_fat32_fs.spin
 cp "$REAL_ROOT/src/regression-tests/SD_RT_mount_tests.spin2" "$P/src/regression-tests/" || { echo "test_seal: cannot copy the mount suite"; exit 2; }
 # the restore replay: its scripts, the write-back vehicle, the empty plan the tree holds, and a whole identify of a
 # card the gate permits (the catalog generator's fixture) with its CID as a RESTORE-CARD line carries it
-for f in card_gate.py catalog_generate.py restore_replay.py; do
+for f in card_gate.py catalog_generate.py restore_replay.py release_tree.sh release_tree_edit.py release_tree_edits.json; do
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "test_seal: cannot copy $f"; exit 2; }
 done
 mkdir -p "$P/diagnostic-tests/restore" "$W/fx"
@@ -112,6 +156,29 @@ defs=""; prev=""
 for a; do [ "$prev" = "-D" ] && defs="$defs $a"; prev="$a"; last="$a"; done
 printf 'STUBBIN %s%s\n' "$(basename "$last" .spin2)" "$defs" > "${last%.spin2}.bin"
 printf 'CLKFREQ: 320_000_000\n' > "${last%.spin2}.lst"
+# --map: a .map of the shape the single-driver check parses, with STUB_DECLS declarations of the driver (default 1) and
+# STUB_IMAGES images of it (default 1); STUB_MAP_FORMAT=old writes a section list that is not that shape, STUB_NO_MAP none
+case " $* " in
+    *" --map "*)
+        # an interrupted or hung compile leaves a partial .map behind, so the cleanup is what removes it
+        { [ -z "${STUB_INT_MAP:-}" ] && [ -z "${STUB_SLOW_MAP:-}" ]; } || echo "partial" > "${last%.spin2}.map"
+        [ -z "${STUB_INT_MAP:-}" ] || kill -s INT $$
+        [ -z "${STUB_SLOW_MAP:-}" ] || exec sleep 3
+        [ -z "${STUB_MAP_DIFF:-}" ] || echo "map compile differs" >> "${last%.spin2}.bin"
+        [ -z "${STUB_NO_MAP:-}" ] || exit 0
+        m="${last%.spin2}.map"
+        if [ -n "${STUB_MAP_FORMAT:-}" ]; then printf '=== OBJECT HIERARCHY ===\nmicro_sd_fat32_fs\n' > "$m"; exit 0; fi
+        {
+            echo "=== OBJECT TREE ==="
+            echo "  Instance Image Source Overrides"
+            i=1; while [ "$i" -le "${STUB_DECLS:-1}" ]; do echo "  D$i 1 micro_sd_fat32_fs.spin2 -"; i=$((i + 1)); done
+            echo "=== MEMORY LAYOUT ==="
+            echo "  Images"
+            echo "  Range Size Image Source Instances"
+            i=1; while [ "$i" -le "${STUB_IMAGES:-1}" ]; do echo "  0-1 2 $i micro_sd_fat32_fs.spin2 D$i"; i=$((i + 1)); done
+            echo "  VAR blocks"
+        } > "$m" ;;
+esac
 exit 0
 EOF
 cat > "$W/bin/pnut-term-ts" <<'EOF'
@@ -317,6 +384,7 @@ KEPT="$(logof "$OUT")"
 expect_has "the kept log records the binary by the row's md5 and source" "$(cat "$KEPT" 2>/dev/null)" \
     "[SYSTEM] run_test.sh BINARY md5=$MD5 file="
 expect_has "the BINARY line names the row's source" "$(grep -a 'run_test.sh BINARY' "$KEPT" 2>/dev/null)" "src=src/regression-tests/SD_RT_mount_tests.spin2"
+expect_lacks "a row of the tree's own content has no content= on the BINARY line" "$(grep -a 'run_test.sh BINARY' "$KEPT" 2>/dev/null)" "content="
 expect_has "the kept log records the row's build: its clock and -D set" "$(cat "$KEPT" 2>/dev/null)" \
     "[SYSTEM] run_test.sh BUILD clock_hz=300000000 defines=SD_TEST_CLK_300,FOO"
 # the runner's own verdict is the last line of its log, its exit= is the code the script returned, and the line changes
@@ -428,6 +496,11 @@ fmt_case "the formatter with no card identity is refused" src/UTILS/SD_format_ca
 expect_has "seal_build: and says the step carries no card identity" "$OUT" "carries no card identity"
 fmt_case "a program that only holds isp_format_utility (its own card gate) is sealed without card identity" src/UTILS/SD_format_probe.spin2 "-D SD_PINS_EXTERNAL" 0
 fmt_case "the formatter with only some of the identity is refused" src/UTILS/SD_format_card.spin2 "-D FORMAT_EXPECT_CID" 1
+# the formatter's name is read in lower case: a case-insensitive file system gives the formatter under another spelling
+fmt_case "the formatter spelled sd_format_card.spin2 with no card identity is refused" src/UTILS/sd_format_card.spin2 "" 1
+expect_has "seal_build: and says the step carries no card identity (the name is read in lower case)" "$OUT" "carries no card identity"
+fmt_case "the formatter spelled Sd_Format_Card.spin2 with no card identity is refused" src/UTILS/Sd_Format_Card.spin2 "" 1
+expect_has "seal_build: that refusal too is the card identity's" "$OUT" "carries no card identity"
 fmt_case "the formatter with its card identity is sealed" src/UTILS/SD_format_card.spin2 "$FMT_D" 0
 # a run_regression.sh line that formats is refused when no --card names a formatter to seal (its own refusal)
 printf '# a regression sheet\n| F2 | sweep | `./run_regression.sh --only defrag --include-format` |\n' > "$W/sheet_rrfmt.md"
@@ -541,6 +614,1144 @@ seal_find "$SEAL/manifest.tsv" src/UTILS/SD_card_identify.spin2 ""
 refused_case "a stale seal (the scope moved on)" "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$SMM"
 OUT="$(cd "$T" && ./run_regression.sh --only defrag --manifest "$SEAL/manifest.tsv" --manifest-md5 "$SMM" 2>&1)"
 expect_has "run_regression --manifest refuses the moved seal too" "$OUT" "REFUSING TO RUN -- the seal cannot be run here"
+
+# --- release trees (last: they commit and tag) ------------------------------------------------------
+# A tag of the scratch repository holds the real v1.6.1 formatter object, so the tag's edit (psn_guard) is applied to the
+# text it was written against. v1.6.2 is a second tag of the same commit, which carries no edit.
+if ! git -C "$REAL_ROOT" show "v1.6.1:src/UTILS/isp_format_utility.spin2" > "$P/src/UTILS/isp_format_utility.spin2" 2>/dev/null; then
+    bad "the real repository has no tag v1.6.1 holding src/UTILS/isp_format_utility.spin2 (the release-tree cases read it)"
+else
+    # programs that reach the formatter's object, directly and through another object, and one that only names it in a
+    # comment; the tag's own tools/run_test.sh carries a line this tree's does not (put back by the commit after the tags)
+    printf "' placeholder\n    fmt : \"isp_format_utility\"\n" > "$P/src/UTILS/SD_format_card.spin2"
+    mkdir -p "$P/src/DEMO"
+    printf "' placeholder\n    fmt : \"isp_format_utility\"\n" > "$P/src/DEMO/SD_demo_shell.spin2"
+    printf "' placeholder\n    f : \"isp_format_utility\"\n" > "$P/src/regression-tests/isp_rt_wrap.spin2"
+    printf "' placeholder\n    w : \"isp_rt_wrap\"\n" > "$P/src/regression-tests/SD_RT_format_tests.spin2"
+    printf "' placeholder\n    w : \"isp_rt_wrap\"\n" > "$P/diagnostic-tests/SD_diag_fsck_window_test.spin2"
+    printf "' placeholder, which only says: fmt : \"isp_format_utility\"\n" > "$P/src/UTILS/SD_comment_mention.spin2"
+    echo "# a line the tag's run_test.sh has and this tree's does not" >> "$T/run_test.sh"
+    # v1.6.2's sealable list (the real file lists v1.6.1 only): the three programs, the probe that reaches the formatter's
+    # object and the program that only names it in a comment, so each of those can be told from a program off the list
+    python3 -I -c 'import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["sealable"]["v1.6.2"] = {"programs": ["src/UTILS/SD_card_identify.spin2", "src/UTILS/SD_FAT32_audit.spin2", "src/UTILS/SD_format_card.spin2", "src/UTILS/SD_format_probe.spin2", "src/UTILS/SD_comment_mention.spin2"], "guarded": "src/UTILS/SD_format_card.spin2", "guard_object": "src/UTILS/isp_format_utility.spin2"}
+# v1.6.4: the guard edit, and a guarded program that is not named SD_format_card (the probe)
+d["sealable"]["v1.6.4"] = {"programs": ["src/UTILS/SD_card_identify.spin2", "src/UTILS/SD_format_probe.spin2"], "guarded": "src/UTILS/SD_format_probe.spin2", "guard_object": "src/UTILS/isp_format_utility.spin2"}
+d["tags"]["v1.6.4"] = json.loads(json.dumps(d["tags"]["v1.6.1"]))
+json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json"
+    gitc add -A && gitc commit -q -m "release content" && gitc tag v1.6.1 && gitc tag v1.6.2 && gitc tag v1.6.4
+    gitc checkout -q HEAD~1 -- tools/run_test.sh && gitc commit -q -m "tools as they were"
+    RSHA="$(gitc rev-parse 'v1.6.1^{commit}')"
+    # the tags' pins are in the tracked manifest (the real one pins v1.6.1 to the real commit; the scratch tags name this commit)
+    pin_tags() {   # pin_tags <40 hex> <tag>...: the manifest pins each tag's sealable list to the commit (committed, so the tree stays clean)
+        local sha="$1"
+        shift
+        python3 -I -c 'import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+for t in sys.argv[3:]:
+    d["sealable"][t]["commit"] = sys.argv[2]
+json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json" "$sha" "$@"
+        gitc commit -q -am "pins $*"
+    }
+    pin_tags "$RSHA" v1.6.1 v1.6.2 v1.6.4
+    RC1="tag=v1.6.1@${RSHA:0:8},seed=psn_guard"
+    RC2="tag=v1.6.2@${RSHA:0:8}"
+    RT1="$P/tools/logs/release-trees/v1.6.1"
+    RT2="$P/tools/logs/release-trees/v1.6.2"
+    RREL="tools/logs/release-trees/v1.6.1/src/UTILS"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R1=$?
+    expect_eq "release_tree.sh makes the tree of a tag" "$R1" 0
+    RDIG="$(seal_tree_digest "$RT1")"
+    REDM5="$(python3 -I "$T/release_tree_edit.py" --edits-md5 v1.6.1 psn_guard)"
+    expect_eq "its marker names the tag, the commit the tag names, the edit the tag carries, that edit's text md5 and the tree's digest" "$(cat "$RT1/.release-tree" 2>/dev/null | tr '\n' ' ')" "tag=v1.6.1 sha=$RSHA edits=psn_guard edits_md5=$REDM5 digest=$RDIG "
+    expect_eq "the edit text's md5 is 32 lower-case hex digits" "$(printf '%s' "$REDM5" | grep -cE '^[0-9a-f]{32}$' || true)" 1
+    expect_eq "the md5 of no edits is another one" "$([ "$(python3 -I "$T/release_tree_edit.py" --edits-md5 v1.6.1)" != "$REDM5" ] && echo differs || echo same)" differs
+    expect_has "the digest is 32 lower-case hex digits" "$RDIG" "$(printf '%s' "$RDIG" | grep -E '^[0-9a-f]{32}$' || echo NOT-HEX)"
+    expect_has "the tag's edit is in the tree's formatter object" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2" 2>/dev/null)" "PRI cardPermitted()"
+    expect_has "the edit guards the format cog's path too" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2" 2>/dev/null)" "ok := cardPermittedCog()"
+    expect_has "the edit refuses the never-format card before the serial number match" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2" 2>/dev/null)" "FORMAT-REFUSED reason=never-format"
+    expect_has "the edit's generated symbols are there (position 7, digit F)" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2" 2>/dev/null)" "#ifdef FORMAT_PSN_7_F"
+    gitc show v1.6.1:tools/run_test.sh > "$W/run_test.tag"
+    expect_eq "the tag's own tools/run_test.sh is not this tree's (the case below can tell them apart)" "$(cmp -s "$T/run_test.sh" "$W/run_test.tag" && echo same || echo other)" other
+    expect_eq "the tree's tools/ is this tree's run_test.sh" "$(cmp -s "$T/run_test.sh" "$RT1/tools/run_test.sh" && echo same || echo other)" same
+    expect_eq "and not the tag's" "$(cmp -s "$W/run_test.tag" "$RT1/tools/run_test.sh" && echo same || echo other)" other
+    gitc show v1.6.1:src/UTILS/SD_card_identify.spin2 > "$W/ident.tag"
+    expect_eq "a file the edit does not name is the tag's own" "$(_seal_md5 "$W/ident.tag")" "$(_seal_md5 "$RT1/src/UTILS/SD_card_identify.spin2")"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R2=$?
+    expect_eq "a tree made already is found, not made again" "$R2" 0
+    expect_has "and says so" "$OUT" "made already"
+    "$T/release_tree.sh" v1.6.1 --no-edits >/dev/null 2>&1; R3=$?
+    expect_eq "a tree whose edits are not the ones asked for is refused, and left" "$R3" 1
+    expect_eq "the refused tree is still there" "$([ -f "$RT1/.release-tree" ] && echo there || echo gone)" there
+    "$T/release_tree.sh" v0.0.0 >/dev/null 2>&1; R4=$?
+    expect_eq "a tag that does not exist is refused" "$R4" 1
+    pair "release_tree.sh: a refused request against a served one" "$R3" "$R2"
+    # a tree whose copied tools are not this tree's now is not found made: its files are its marker's digest, and its
+    # build command and library are older than the ones that would seal from it
+    cp "$T/lib_verdict.sh" "$W/lib_verdict.keep"
+    echo "# a later line of this tree's library" >> "$T/lib_verdict.sh"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R3=$?
+    cp "$W/lib_verdict.keep" "$T/lib_verdict.sh"
+    OUT2="$("$T/release_tree.sh" v1.6.1 2>&1)"; R2=$?
+    expect_eq "a tree whose lib_verdict.sh is not this tree's now is refused, not found made" "$R3" 1
+    expect_has "that refusal names the stale script" "$OUT" "its tools/lib_verdict.sh is not this tree's tools/lib_verdict.sh"
+    expect_has "and says how to remake the tree" "$OUT" "rm -rf $RT1 && $T/release_tree.sh v1.6.1"
+    expect_lacks "and does not say made already" "$OUT" "made already"
+    expect_eq "the same tree is found made once the tools are the same again" "$R2" 0
+    expect_has "and says so" "$OUT2" "made already"
+    pair "release_tree.sh: a stale copy of the tools against the same tools" "$R3" "$R2"
+    cp "$T/run_test.sh" "$W/run_test.keep"
+    echo "# a later line of this tree's build command" >> "$T/run_test.sh"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R3=$?
+    cp "$W/run_test.keep" "$T/run_test.sh"
+    expect_eq "a tree whose run_test.sh is not this tree's now is refused too" "$R3" 1
+    expect_has "and the refusal names run_test.sh" "$OUT" "its tools/run_test.sh is not this tree's tools/run_test.sh"
+    expect_eq "the tree is left as it is" "$([ -f "$RT1/.release-tree" ] && echo there || echo gone)" there
+    "$T/release_tree.sh" v1.6.2 >/dev/null 2>&1
+    expect_eq "a tag with no edits makes a tree with an empty edit list" "$(sed -n 's/^edits=//p' "$RT2/.release-tree")" ""
+    expect_eq "release_tree.sh leaves no working directory behind" "$(ls -d "$T"/logs/release-trees/.release-* 2>/dev/null | grep -c . || true)" 0
+    # a failure after the working directory is made leaves none of it: a tag whose commit holds no src/
+    NOSRC="$(gitc commit-tree "$(gitc mktree </dev/null)" -m "no src")"
+    gitc tag v0.0.1 "$NOSRC"
+    OUT="$("$T/release_tree.sh" v0.0.1 2>&1)"; R3=$?
+    expect_eq "release_tree.sh refuses a tag whose commit holds no src/" "$R3" 1
+    expect_has "and says it refused" "$OUT" "REFUSED"
+    expect_eq "a refusal after the working directory was made leaves no .release-* directory" "$(ls -d "$T"/logs/release-trees/.release-* 2>/dev/null | grep -c . || true)" 0
+    expect_eq "and no tree" "$([ -e "$T/logs/release-trees/v0.0.1" ] && echo there || echo none)" none
+    pair "release_tree.sh: a refusal after its working directory was made against a tree made" "$R3" "$R2"
+    # the cog path prints the serial number it permits in the form the sync path prints, which catalog_pass.sh reads
+    expect_has "the cog path prints FORMAT-PERMITTED as \$XXXX_XXXX (two four-digit halves)" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2")" 'fifo.putFmt2(@"FORMAT-PERMITTED expect=$%4.4x_%4.4x", EXPECT_PSN >> 16, EXPECT_PSN & $FFFF)'
+    expect_lacks "and not as an unpadded %x" "$(cat "$RT1/src/UTILS/isp_format_utility.spin2")" 'expect=%x'
+    expect_lacks "no serial number of the cog path prints as an unpadded %x" "$(grep -E 'fifo\.putFmt[0-9]\(@"[^"]*serial number is' "$RT1/src/UTILS/isp_format_utility.spin2")" 'is %x'
+
+    # a tree whose files are not the digest its marker records is not "made already", whatever tag, commit and edits say
+    echo "' changed after the tree was made" >> "$RT1/src/UTILS/SD_card_identify.spin2"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R3=$?
+    expect_eq "a tree with a changed source is refused, not found made already" "$R3" 1
+    expect_has "that refusal gives the digest it finds" "$OUT" "its files are digest"
+    gitc show v1.6.1:src/UTILS/SD_card_identify.spin2 > "$RT1/src/UTILS/SD_card_identify.spin2"
+    "$T/release_tree.sh" v1.6.1 >/dev/null 2>&1; R2=$?
+    expect_eq "the tree is found made again once the source is the tag's" "$R2" 0
+    pair "release_tree.sh: a changed source against the tag's own" "$R3" "$R2"
+    # a build leaves .bin and .lst beside a source, and the digest does not read them
+    echo "stub binary" > "$RT1/src/UTILS/SD_card_identify.bin"; echo "stub listing" > "$RT1/src/UTILS/SD_card_identify.lst"
+    "$T/release_tree.sh" v1.6.1 >/dev/null 2>&1; R2=$?
+    rm -f "$RT1/src/UTILS/SD_card_identify.bin" "$RT1/src/UTILS/SD_card_identify.lst"
+    expect_eq "a build's .bin and .lst in src/ are not read by the digest" "$R2" 0
+    echo "stub map" > "$RT1/src/UTILS/SD_card_identify.map"
+    "$T/release_tree.sh" v1.6.1 >/dev/null 2>&1; R2=$?
+    rm -f "$RT1/src/UTILS/SD_card_identify.map"
+    expect_eq "a build's .map in src/ is not read by the digest either" "$R2" 0
+    echo "stub note" > "$RT1/src/UTILS/SD_card_identify.txt"
+    "$T/release_tree.sh" v1.6.1 >/dev/null 2>&1; R3=$?
+    rm -f "$RT1/src/UTILS/SD_card_identify.txt"
+    expect_eq "while another file in src/ is read (refused)" "$R3" 1
+    pair "digest: a .map in src/ against a .txt" "$R3" "$R2"
+    # the tree is the tag's src/ and this tree's tools/, the scope the rebuild archives: nothing else of the tag is in it
+    expect_eq "the tree holds src/, tools/ and the marker, and no other directory of the tag" "$(ls -A "$RT1" | tr '\n' ' ')" ".release-tree src tools "
+    # the one owner of the trees' place: lib_scope.sh's SEAL_RELEASE_TREES, not a path written in release_tree.sh or lib_seal.sh
+    expect_eq "release_tree.sh names no tree place of its own (code lines holding logs/seed or release-trees)" "$(grep -v '^[[:space:]]*#' "$T/release_tree.sh" | grep -c 'logs/seed\|release-trees' || true)" 0
+    expect_eq "lib_seal.sh names none either" "$(grep -v '^[[:space:]]*#' "$T/lib_seal.sh" | grep -c 'logs/seed\|release-trees' || true)" 0
+    expect_eq "and lib_scope.sh holds the release trees' place once" "$(grep -c '^SEAL_RELEASE_TREES=' "$T/lib_scope.sh")" 1
+    # the runners that print a refusal read it where it is set: seal_src_rel_set, called directly, and never seal_src_rel in
+    # $(...), which keeps SEAL_WHY in the subshell
+    expect_eq "no runner takes a source's relative path through seal_src_rel in \$(...)" "$(grep -v '^[[:space:]]*#' "$T/run_regression.sh" "$T/run_apparatus.sh" "$REAL_ROOT/tools/run_shipped_programs.sh" | grep -c 'seal_src_rel \|seal_src_rel)' || true)" 0
+    expect_eq "each of them calls seal_src_rel_set" "$(grep -c 'seal_src_rel_set' "$T/run_regression.sh" "$T/run_apparatus.sh" "$REAL_ROOT/tools/run_shipped_programs.sh" | awk -F: '$2 > 0 { n++ } END { print n + 0 }')" 3
+    seal_src_rel_set "$P" "$W/outside.spin2"; R1=$?
+    expect_eq "seal_src_rel_set refuses a source outside the root" "$R1" 1
+    expect_has "and sets the reason where the caller reads it" "${SEAL_WHY:-}" "is not a file under $P"
+    expect_eq "with no relative path" "${SEAL_REL:-none}" none
+    seal_src_rel_set "$P" "$P/src/UTILS/SD_card_identify.spin2"; R2=$?
+    expect_eq "and sets the relative path of one inside it, with no reason" "$R2$SEAL_REL${SEAL_WHY:-}" "0src/UTILS/SD_card_identify.spin2"
+    pair "seal_src_rel_set: a source outside the root against one inside" "$R1" "$R2"
+    # a FILE directive in src/: the digest would not see a .bin it names, so the tree is not digested
+    mkdir -p "$W/fd/src/UTILS"
+    printf "' a comment: file \"x.bin\"\nDAT\n    debug(\"cannot open file \", z)\n    blob  file \"x.bin\"\n" > "$W/fd/src/UTILS/a.spin2"
+    printf "' a comment: file \"x.bin\"\nPUB main()\n    s := \"in a string: file \\\"y.bin\\\"\"\n    { file \"z.bin\" }\n" > "$W/fd/src/UTILS/b.spin2"
+    _seal_file_directive "$W/fd" >/dev/null; R1=$?
+    rm -f "$W/fd/src/UTILS/a.spin2"
+    _seal_file_directive "$W/fd" >/dev/null; R2=$?
+    expect_eq "a FILE directive in a source of src/ is found (a label before it, comments and strings aside)" "$R1" 0
+    expect_eq "a comment, a { } block and a string that say file \"x\" are not a directive" "$R2" 1
+    pair "FILE directive: one against none" "$R1" "$R2"
+    # the forms of the directive: a name joined to its quote, a local label before it, no label, other case; and the
+    # look-alikes that are not one (a longer name, the word inside a string, a comment, a { } block)
+    file_case() {   # file_case <title> <expected: found|clear> <the line>
+        mkdir -p "$W/fd2/src/UTILS"
+        printf 'DAT\n%s\n' "$3" > "$W/fd2/src/UTILS/a.spin2"
+        _seal_file_directive "$W/fd2" >/dev/null; FR=$?
+        expect_eq "_seal_file_directive: $1" "$([ "$FR" -eq 0 ] && echo found || echo clear)" "$2"
+        FILE_LAST="$FR"
+    }
+    file_case "file\"x\" with no space" found '    blob  file"x.bin"'; R1="$FILE_LAST"
+    file_case "a local label before it" found '.blob   file "x.bin"'
+    file_case "a local label joined to the word by a dot" found '    .file "x.bin"'
+    file_case "no label" found '    file "x.bin"'
+    file_case "upper case with a label and no space" found 'blob FILE"x.bin"'
+    file_case "after another statement on the line" found '    long 0 : file "x.bin"'
+    file_case "a longer name that ends in file is not it" clear '    myfile "x"'; R2="$FILE_LAST"
+    file_case "a longer name that begins with file is not it" clear '    filename "x"'
+    file_case "the word inside a string is not it" clear '    debug("open file ", z)'
+    file_case "the word before a string's closing quote is not it" clear '    s := "a file"'
+    file_case "a comment is not read" clear "    long 0 ' file \"x.bin\""
+    pair "FILE directive: file\"x\" against myfile \"x\"" "$R1" "$R2"
+    rm -rf "$W/fd2"
+    _seal_file_directive "$RT1" >/dev/null; R2=$?
+    expect_eq "v1.6.1's src/ holds no FILE directive" "$R2" 1
+    cp "$RT1/src/UTILS/SD_card_identify.spin2" "$W/ident.keep"
+    printf 'DAT\n    blob  file "x.bin"\n' >> "$RT1/src/UTILS/SD_card_identify.spin2"
+    seal_release_check "$P" "$RC1" live; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    cp "$W/ident.keep" "$RT1/src/UTILS/SD_card_identify.spin2"
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "a release tree with a FILE directive in src/ is refused by the seal's check" "$R1" 1
+    expect_has "that refusal names the directive and the file" "$WHY1" "holds a FILE directive (src/UTILS/SD_card_identify.spin2: blob  file \"x.bin\")"
+    expect_eq "and the tree as made is accepted" "$R2" 0
+    pair "seal_release_check: a FILE directive against none" "$R1" "$R2"
+    # a tag whose commit holds one is not made into a tree (no tag list, so no pin: the FILE check alone refuses it)
+    printf 'DAT\n    blob  file "x.bin"\n' > "$W/filedir.spin2"
+    FDBLOB="$(gitc hash-object -w "$W/filedir.spin2")"
+    FDTREE="$(GIT_INDEX_FILE="$W/fd.idx" gitc read-tree HEAD && GIT_INDEX_FILE="$W/fd.idx" gitc update-index --add --cacheinfo "100644,$FDBLOB,src/UTILS/SD_filedir.spin2" && GIT_INDEX_FILE="$W/fd.idx" gitc write-tree)"
+    FDCOMMIT="$(gitc commit-tree "$FDTREE" -p HEAD -m "a source with a FILE directive")"
+    gitc tag v1.6.5 "$FDCOMMIT"
+    OUT="$("$T/release_tree.sh" v1.6.5 2>&1)"; R1=$?
+    expect_eq "release_tree.sh refuses a tag whose src/ holds a FILE directive" "$R1" 1
+    expect_has "and says so" "$OUT" "holds a FILE directive"
+    expect_eq "and leaves no tree and no working directory" "$(ls -d "$T"/logs/release-trees/v1.6.5 "$T"/logs/release-trees/.release-* 2>/dev/null | grep -c . || true)" 0
+    # the edit tool takes no step or listed program outside src/ (the tree's tools/ is this tree's, and the rebuild reads src/ only)
+    mkdir -p "$W/edit_scope"
+    cp "$T/release_tree_edit.py" "$W/edit_scope/"
+    for bad in tools/run_test.sh src/../tools/run_test.sh ./src/a.spin2 /src/a.spin2 diagnostic-tests/a.spin2 src/; do
+        printf '{"generators": {}, "tags": {"t": {"e": {"steps": [{"file": "%s", "target": "A", "replacement": "B"}]}}}}\n' "$bad" > "$W/edit_scope/release_tree_edits.json"
+        python3 -I "$W/edit_scope/release_tree_edit.py" --edits-md5 t e >/dev/null 2>&1; R1=$?
+        expect_eq "release_tree_edit.py refuses an edit whose file is [$bad], not a file under src/" "$R1" 1
+    done
+    printf '{"generators": {}, "tags": {"t": {"e": {"steps": [{"file": "src/a.spin2", "target": "A", "replacement": "B"}]}}}}\n' > "$W/edit_scope/release_tree_edits.json"
+    python3 -I "$W/edit_scope/release_tree_edit.py" --edits-md5 t e >/dev/null 2>&1; R2=$?
+    expect_eq "and accepts the same edit on src/a.spin2" "$R2" 0
+    pair "release_tree_edit.py: a step outside src/ against one under it" "$R1" "$R2"
+    mkdir -p "$W/edit_scope/tree/src" "$W/edit_scope/tree/tools"
+    echo "A" > "$W/edit_scope/tree/tools/x.spin2"
+    printf '{"generators": {}, "tags": {"t": {"e": {"steps": [{"file": "tools/x.spin2", "target": "A", "replacement": "B"}]}}}}\n' > "$W/edit_scope/release_tree_edits.json"
+    python3 -I "$W/edit_scope/release_tree_edit.py" t "$W/edit_scope/tree" >/dev/null 2>&1; R1=$?
+    expect_eq "release_tree_edit.py applies no edit to a file outside src/ (refused, the file is as it was)" "$R1$(cat "$W/edit_scope/tree/tools/x.spin2")" "1A"
+    # the sealable list: its programs are under src/, and it pins a commit
+    printf '{"generators": {}, "tags": {}, "sealable": {"t": {"programs": ["tools/a.spin2"], "guarded": "tools/a.spin2", "guard_object": "src/o.spin2", "commit": "%s"}}}\n' "$RSHA" > "$W/edit_scope/release_tree_edits.json"
+    python3 -I "$W/edit_scope/release_tree_edit.py" --sealable t >/dev/null 2>&1; R1=$?
+    printf '{"generators": {}, "tags": {}, "sealable": {"t": {"programs": ["src/a.spin2"], "guarded": "src/a.spin2", "guard_object": "src/o.spin2"}}}\n' > "$W/edit_scope/release_tree_edits.json"
+    python3 -I "$W/edit_scope/release_tree_edit.py" --sealable t >/dev/null 2>&1; R3=$?
+    printf '{"generators": {}, "tags": {}, "sealable": {"t": {"programs": ["src/a.spin2"], "guarded": "src/a.spin2", "guard_object": "src/o.spin2", "commit": "%s"}}}\n' "$RSHA" > "$W/edit_scope/release_tree_edits.json"
+    python3 -I "$W/edit_scope/release_tree_edit.py" --sealable t >/dev/null 2>&1; R2=$?
+    python3 -I "$W/edit_scope/release_tree_edit.py" --sealable nolist >/dev/null 2>&1; R4=$?
+    expect_eq "a sealable list naming a program outside src/ is refused" "$R1" 1
+    expect_eq "a sealable list that pins no commit is refused" "$R3" 1
+    expect_eq "a list of src/ programs with a pinned commit is accepted" "$R2" 0
+    expect_eq "a tag with no list is exit 3 (not the refusals' 1)" "$R4" 3
+    pair "release_tree_edit.py: a list outside src/ against one under it" "$R1" "$R2"
+    pair "release_tree_edit.py: a list with no pin against one with" "$R3" "$R2"
+    # a known answer for the edits' md5: the text of this manifest's edit is the JSON below (sorted keys, "," and ":" and no other
+    # white space, non-ASCII as \u escapes), whose md5 was taken with md5sum of that exact text and written here
+    mkdir -p "$W/kat"
+    cp "$T/release_tree_edit.py" "$W/kat/"
+    printf '%s\n' '{"generators": {"G": {"positions": 2, "digits": "01", "per_digit": "d{p}{d}", "per_position": "p{p}"}, "UNUSED": {"positions": 1, "digits": "0", "per_digit": "x", "per_position": "y"}}, "tags": {"t1": {"e1": {"description": "ignored", "steps": [{"file": "src/a.spin2", "target": "A", "replacement": "B'"$(printf '\303\251')"'@G@"}]}, "e2": {"steps": [{"file": "src/b.spin2", "target": "C", "replacement": "D"}]}}}}' > "$W/kat/release_tree_edits.json"
+    expect_eq "edits_md5 of one edit with a generator and a non-ASCII character is the known answer" "$(python3 -I "$W/kat/release_tree_edit.py" --edits-md5 t1 e1)" a19dd652bdeb98ca5798ec2d8e0acb7d
+    expect_eq "edits_md5 of two edits (order as named) is the known answer" "$(python3 -I "$W/kat/release_tree_edit.py" --edits-md5 t1 e1 e2)" e321ca6a1860b71526fd1cd5aea22a6c
+    expect_eq "edits_md5 of no edit is the known answer" "$(python3 -I "$W/kat/release_tree_edit.py" --edits-md5 t1)" 8f8155a76d6d9ab94645c84b4beaa4a8
+    expect_eq "edits_md5 of the edits in the other order is another one" "$([ "$(python3 -I "$W/kat/release_tree_edit.py" --edits-md5 t1 e2 e1)" != "$(python3 -I "$W/kat/release_tree_edit.py" --edits-md5 t1 e1 e2)" ] && echo differs || echo same)" differs
+    # the edit tool: an unusable manifest is exit 2, and a refused edit writes nothing
+    mkdir -p "$W/edit_bad" "$W/edit_tree/src/UTILS"
+    cp "$T/release_tree_edit.py" "$W/edit_bad/"; echo "{ not json" > "$W/edit_bad/release_tree_edits.json"
+    python3 -I "$W/edit_bad/release_tree_edit.py" --list v1.6.1 >/dev/null 2>&1; R1=$?
+    python3 -I "$T/release_tree_edit.py" --list v1.6.1 >/dev/null 2>&1; R2=$?
+    expect_eq "release_tree_edit.py exits 2 on a manifest it cannot read" "$R1" 2
+    pair "release_tree_edit.py: an unreadable manifest against a readable one" "$R1" "$R2"
+    printf 'OBJ\n\n    sd   : "micro_sd_fat32_fs"\n' > "$W/edit_tree/src/UTILS/isp_format_utility.spin2"
+    cp "$W/edit_tree/src/UTILS/isp_format_utility.spin2" "$W/edit_tree.keep"
+    python3 -I "$T/release_tree_edit.py" v1.6.1 "$W/edit_tree" >/dev/null 2>&1; R1=$?
+    expect_eq "release_tree_edit.py refuses an edit whose later step does not apply" "$R1" 1
+    expect_eq "and writes nothing of the steps before it" "$(cmp -s "$W/edit_tree.keep" "$W/edit_tree/src/UTILS/isp_format_utility.spin2" && echo untouched || echo written)" untouched
+
+    RSEAL="$T/logs/seal/rel"
+    seal_open "$RSEAL" "$P" || echo "    seal_open: ${SEAL_WHY:-}"
+    RM="$RSEAL/manifest.tsv"
+    rt_add_at() {   # rt_add_at <tree dir name> <path in the tree> <content> [<words>...]: seal_add of that source of that release tree
+        local tree="$1" path="$2" content="$3"
+        shift 3
+        seal_add "$RSEAL" "$P" "$P/tools/logs/release-trees/${tree#release-}/tools/run_test.sh" "$P/tools/logs/release-trees/${tree#release-}/$path" "$content" "$@" >/dev/null
+    }
+    rt_add() {   # rt_add <tree dir name> <program> <content> [<words>...]: seal_add of that program of that release tree
+        local tree="$1" prog="$2" content="$3"
+        shift 3
+        rt_add_at "$tree" "src/UTILS/$prog.spin2" "$content" "$@"
+    }
+    resign() {   # resign <tree dir>: the marker records the tree's files as they are now (a test's change to a tree stands alone)
+        sed "s/^digest=.*/digest=$(seal_tree_digest "$1")/" "$1/.release-tree" > "$W/marker.resign" && cp "$W/marker.resign" "$1/.release-tree"
+    }
+    rt_add release-v1.6.1 SD_card_identify "$RC1"; R2=$?
+    expect_eq "seal_add seals a release tree's program with the tree's content" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    seal_find "$RM" "$RREL/SD_card_identify.spin2" "" "$RC1"
+    expect_eq "the row is found by its source, its -D set and its content" "$?" 0
+    expect_eq "the row's content is the tag, its commit and the tree's edit" "$SEAL_CONTENT" "$RC1"
+    seal_row_of_file "$RM" "$SEAL_FILE"
+    expect_eq "the row is found by its file, whatever its content" "$?" 0
+    seal_find "$RM" "$RREL/SD_card_identify.spin2" "" -
+    expect_eq "the row is not found as one of the tree itself (content -)" "$?" 1
+    seal_release_content "$P" "$RREL/SD_card_identify.spin2"; R1=$?
+    expect_eq "seal_release_content gives the content the tree's marker holds" "$SEAL_REL_CONTENT" "$RC1"
+    expect_eq "and succeeds" "$R1" 0
+    # the build line records the sealed row's content: a source's build in the seal is the one command's own, from the tree
+    expect_has "the build was made by the tree's own run_test.sh: its include paths are the tree's (-I ../ -I ./)" "$(grep -- ' -d -l ' "$STUB/pnut_calls.txt" | tail -1)" "-I ../ -I ./ "
+    expect_has "and from the tree's source directory (the stub's arguments end in the program)" "$(grep -- ' -d -l ' "$STUB/pnut_calls.txt" | tail -1)" "SD_card_identify.spin2"
+    expect_has "the row's .map compile took the same include paths, from the same directory" "$(grep -- ' --map ' "$STUB/pnut_calls.txt" | tail -1)" "-d --map -I ../ -I ./ -I ../DEMO/ -I ../regression-tests/ SD_card_identify.spin2"
+    expect_eq "and left no .map beside the source" "$(ls "$RT1"/src/UTILS/*.map 2>/dev/null | grep -c . || true)" 0
+    # this tree's run_test.sh, given the same source, reaches into this tree's src/: the paths differ, so the check above can fail
+    ( cd "$T" && USE_CACHE=0 CACHE_VERIFY=0 ./run_test.sh "$RT1/src/UTILS/SD_card_identify.spin2" --build-only >/dev/null 2>&1 )
+    expect_lacks "this tree's run_test.sh given the release source takes include paths that leave the release tree" "$(tail -1 "$STUB/pnut_calls.txt")" "-I ../ -I ./ "
+    BEFORE="$(compiles)"
+    seal_add "$RSEAL" "$P" "$T/run_test.sh" "$RT1/src/UTILS/SD_FAT32_audit.spin2" "$RC1" >/dev/null; R1=$?
+    expect_eq "a release row built with this tree's run_test.sh is refused" "$R1" 1
+    expect_has "that refusal names the tree's own run_test.sh" "${SEAL_WHY:-}" "built only by its tree's own tools/run_test.sh"
+    expect_eq "and nothing was compiled" "$(compiles)" "$BEFORE"
+    seal_add "$RSEAL" "$P" "$P/tools/logs/release-trees/v1.6.2/tools/run_test.sh" "$RT1/src/UTILS/SD_FAT32_audit.spin2" "$RC1" >/dev/null; R3=$?
+    expect_eq "and so is one built with another release tree's run_test.sh" "$R3" 1
+    rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_PINS_EXTERNAL; R2=$?
+    expect_eq "the tree's own run_test.sh seals the same source" "$R2" 0
+    pair "seal_add: this tree's run_test.sh against the release tree's own" "$R1" "$R2"
+    # seed= is the seeded-fault trees' content: a release tree's source is sealed under tag=
+    rt_add release-v1.6.1 SD_card_identify "seed=psn_guard"; R1=$?
+    expect_eq "a release tree's source is refused seed= content" "$R1" 1
+    expect_has "that refusal says the row is tag=" "${SEAL_WHY:-}" "not seed="
+    pair "release content: seed= against tag=" "$R1" "$R2"
+    OTHER8="$([ "${RSHA:0:1}" = 0 ] && echo 1 || echo 0)${RSHA:1:7}"
+    rt_add release-v1.6.1 SD_card_identify "tag=v1.6.1@$OTHER8,seed=psn_guard"; R1=$?
+    expect_eq "a row naming another commit than the tag's is refused" "$R1" 1
+    pair "release content: another commit against the tag's own" "$R1" "$R2"
+    rt_add release-v1.6.1 SD_card_identify "tag=v1.6.1@${RSHA:0:8}"; R1=$?
+    expect_eq "a row that leaves out the tree's edit is refused" "$R1" 1
+    expect_has "that refusal names the marker's edits" "${SEAL_WHY:-}" "records edits [psn_guard]"
+    rt_add release-v1.6.1 SD_card_identify "$RC1,bogus"; R1=$?
+    expect_eq "a row that names an edit the tree does not carry is refused" "$R1" 1
+    rt_add release-v1.6.2 SD_card_identify "$RC1"; R1=$?
+    expect_eq "a row whose source is in another release tree than its content names is refused" "$R1" 1
+    rt_add release-v1.6.1 SD_FAT32_audit "$RC1"; R2=$?
+    expect_eq "a second program of the tree is sealed" "$R2" 0
+
+    # the marker is held to the tag at the seal and at the bench
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "seal_bench_check accepts a seal of release rows whose tree is the tag's" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    cp "$RT1/.release-tree" "$W/marker.keep"
+    sed "s/^sha=.*/sha=$(printf '%040d' 5)/" "$W/marker.keep" > "$RT1/.release-tree"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_PINS_EXTERNAL; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    cp "$W/marker.keep" "$RT1/.release-tree"
+    expect_eq "seal_bench_check refuses a release tree whose marker commit is not the tag's" "$R1" 1
+    expect_has "that refusal names the marker's commit" "$WHY1" "the tree is not the release"
+    expect_eq "seal_add refuses to seal from a tree whose marker commit is not the tag's" "$R3" 1
+    expect_has "that refusal names the marker's commit" "$WHY3" "the tree is not the release"
+    pair "seal_bench_check: a marker of another commit against the tag's" "$R1" "$R2"
+    mv "$RT1/.release-tree" "$W/marker.moved"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    cp "$W/marker.moved" "$RT1/.release-tree"
+    expect_eq "seal_bench_check refuses a release row whose tree has no marker" "$R1" 1
+    expect_has "that refusal says the tree has no marker" "$WHY1" "has no .release-tree marker"
+    pair "seal_bench_check: no marker against a marker" "$R1" "$R2"
+    # a marker cut short, with a key twice, or with a line that is not its own is not read as a marker
+    bench_marker_case() {   # bench_marker_case <title> <the marker's text> <what the refusal names>
+        printf '%s\n' "$2" > "$RT1/.release-tree"
+        seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+        WHY1="${SEAL_WHY:-}"
+        cp "$W/marker.keep" "$RT1/.release-tree"
+        expect_eq "seal_bench_check refuses a marker $1" "$R1" 1
+        expect_has "that refusal says so" "$WHY1" "$3"
+        pair "seal_bench_check: a marker $1 against a whole one" "$R1" "$R2"
+    }
+    bench_marker_case "with no digest line (cut short)" "$(head -4 "$W/marker.keep")" "not a release-tree marker"
+    bench_marker_case "with no edits_md5 line (a marker of the earlier form)" "$(grep -v '^edits_md5=' "$W/marker.keep")" "not a release-tree marker"
+    bench_marker_case "with an upper-case edits_md5" "$(sed 's/^edits_md5=.*/edits_md5=ABCDEF0123456789ABCDEF0123456789/' "$W/marker.keep")" "not well formed"
+    bench_marker_case "with its edits line twice" "$(cat "$W/marker.keep"; echo "edits=psn_guard")" "not a release-tree marker"
+    bench_marker_case "with a line that is not its own" "$(cat "$W/marker.keep"; echo "extra=1")" "not a release-tree marker"
+    bench_marker_case "with an upper-case digest" "$(sed 's/^digest=.*/digest=ABCDEF0123456789ABCDEF0123456789/' "$W/marker.keep")" "not well formed"
+    bench_marker_case "with an upper-case commit" "$(sed "s/^sha=.*/sha=$(printf '%s' "$RSHA" | tr 'a-f' 'A-F')/" "$W/marker.keep")" "not well formed"
+    # a row that disagrees with the tree's marker, which is itself unchanged
+    OTHER8="$([ "${RSHA:0:1}" = 0 ] && echo 1 || echo 0)${RSHA:1:7}"
+    sed "s/@${RSHA:0:8}/@$OTHER8/" "$RM" > "$W/m_sha8.tsv"
+    seal_bench_check "$W/m_sha8.tsv" "$P" "$(mmd5 "$W/m_sha8.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses a row naming another commit than the tag's, with the marker unchanged" "$R1" 1
+    expect_has "that refusal names both commits" "${SEAL_WHY:-}" "and the tag names"
+    pair "seal_bench_check: a row of another commit against the tag's own" "$R1" "$R2"
+    sed 's/,seed=psn_guard//' "$RM" > "$W/m_edits.tsv"
+    seal_bench_check "$W/m_edits.tsv" "$P" "$(mmd5 "$W/m_edits.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses a row that leaves out the tree's edit, with the marker unchanged" "$R1" 1
+    expect_has "that refusal names the marker's edits" "${SEAL_WHY:-}" "records edits [psn_guard]"
+    pair "seal_bench_check: a row without the tree's edit against the tree's own" "$R1" "$R2"
+    # upper-case hex in a row's content is not the tag's commit
+    UP8="$(printf '%s' "${RSHA:0:8}" | tr 'a-f' 'A-F')"
+    [ "$UP8" != "${RSHA:0:8}" ] || UP8=ABCDEF12
+    seal_release_check "$P" "tag=v1.6.1@$UP8,seed=psn_guard"; R1=$?
+    expect_eq "release content with an upper-case commit is refused" "$R1" 1
+    expect_has "that refusal says the content is not well formed" "${SEAL_WHY:-}" "is not tag=<tag>@<8 hex digits>"
+    # the tree's files are held to the marker's digest, at the bench and at the seal
+    echo "' changed after the tree was made" >> "$RT1/src/UTILS/SD_FAT32_audit.spin2"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_INCLUDE_STACK_REPORT; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    gitc show v1.6.1:src/UTILS/SD_FAT32_audit.spin2 > "$RT1/src/UTILS/SD_FAT32_audit.spin2"
+    expect_eq "seal_bench_check refuses a release tree with a changed source" "$R1" 1
+    expect_has "that refusal names the digest" "$WHY1" "its marker records"
+    expect_eq "seal_add seals nothing from a release tree with a changed source (any program of it)" "$R3" 1
+    expect_has "that refusal names the digest" "$WHY3" "its marker records"
+    pair "seal_bench_check: a changed source against the tree as made" "$R1" "$R2"
+    echo "# changed" >> "$RT1/tools/lib_verdict.sh"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    cp "$T/lib_verdict.sh" "$RT1/tools/lib_verdict.sh"
+    expect_eq "seal_bench_check refuses a release tree with a changed tools/ script" "$R1" 1
+    pair "seal_bench_check: a changed tools/ script against the tree as made" "$R1" "$R2"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "and accepts the tree again once both are as made" "$R2" 0
+    # a tree whose tools/ is a stale copy of this tree's (its marker re-made to match): the seal refuses it as a stale copy,
+    # and the bench, which rebuilds the tree from the commit, refuses it too
+    echo "# an older run_test.sh" >> "$RT1/tools/run_test.sh"
+    resign "$RT1"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_INCLUDE_STACK_REPORT; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    cp "$T/run_test.sh" "$RT1/tools/run_test.sh"; resign "$RT1"
+    expect_eq "seal_bench_check refuses a re-made marker over other tools, which the digest alone passes" "$R1" 1
+    expect_has "that refusal says the tree is not the tag's rebuilt tree and names the file" "$WHY1" "is not the tree the tag v1.6.1@${RSHA:0:8}"
+    expect_has "and names the script that differs" "$WHY1" "tools/run_test.sh"
+    expect_eq "seal_add refuses a release tree whose tools/ is not this tree's" "$R3" 1
+    expect_has "that refusal calls the tree a stale copy" "$WHY3" "is a stale copy"
+    cmp -s "$W/marker.keep" "$RT1/.release-tree"; R4=$?
+    expect_eq "the marker is back as it was made" "$R4" 0
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_INCLUDE_STACK_REPORT; R2=$?
+    expect_eq "and the tree is sealed from again once its tools/ are this tree's" "$R2" 0
+    pair "seal_add: a stale tools/ copy against the tree's own" "$R3" "$R2"
+    # a hand-made tree with a hand-written marker that matches it (digest and all) is not the tag's tree: the seal rebuilds
+    # the tree from the commit and the edits, and a source that is not the tag's is found whatever the marker says
+    echo "' a line the tag does not have" >> "$RT1/src/UTILS/SD_card_identify.spin2"
+    resign "$RT1"
+    seal_release_check "$P" "$RC1" live; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    gitc show v1.6.1:src/UTILS/SD_card_identify.spin2 > "$RT1/src/UTILS/SD_card_identify.spin2"
+    cp "$W/marker.keep" "$RT1/.release-tree"
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "a hand-made tree with a matching hand-written marker is refused by the seal's check" "$R1" 1
+    expect_has "that refusal names the file that is not the tag's" "$WHY1" "src/UTILS/SD_card_identify.spin2"
+    expect_has "and says the tree is not the tag's" "$WHY1" "is not the tree the tag"
+    expect_eq "and by the bench's check" "$R3" 1
+    expect_has "that refusal is the same" "$WHY3" "is not the tree the tag"
+    expect_eq "and nothing is sealed from it" "$R4" 1
+    expect_eq "the tree as made is accepted" "$R2" 0
+    pair "seal_release_check: a hand-made tree against the tag's own" "$R1" "$R2"
+    # the rebuild takes the commit and the edits from the marker, from a temporary directory it removes however it ends
+    mkdir -p "$W/rb_tmp"
+    TMPDIR="$W/rb_tmp" _seal_rebuild "$P" v1.6.1 "$RSHA" psn_guard "$RT1" > "$W/rb_ok.txt"
+    TMPDIR="$W/rb_tmp" _seal_rebuild "$P" v1.6.1 "$RSHA" bogus "$RT1" > "$W/rb_bad.txt"
+    expect_eq "the rebuild of the tag's edits gives the digest of the tree as made" "$(sed -n '1s/^digest //p' "$W/rb_ok.txt")" "$(sed -n 's/^digest=//p' "$RT1/.release-tree")"
+    expect_has "the rebuild of an edit the tag does not carry gives an error" "$(cat "$W/rb_bad.txt")" "error the edits bogus of v1.6.1 do not apply"
+    expect_eq "neither leaves its temporary directory" "$(ls "$W/rb_tmp" | grep -c . || true)" 0
+    # edit text that changed after the tree was made is not the text the marker records
+    cp "$T/release_tree_edits.json" "$W/edits.keep"
+    python3 -I -c 'import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["tags"]["v1.6.1"]["psn_guard"]["steps"][0]["replacement"] += "\n"
+json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json"
+    seal_release_check "$P" "$RC1" live; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    "$T/release_tree.sh" v1.6.1 >/dev/null 2>&1; R3=$?
+    cp "$W/edits.keep" "$T/release_tree_edits.json"
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "a tree made from older edit text is refused once the edits' text has changed" "$R1" 1
+    expect_has "that refusal names the marker's edits_md5 and the text now" "$WHY1" "records edits_md5 [$REDM5]"
+    expect_eq "release_tree.sh does not find such a tree made already" "$R3" 1
+    expect_eq "the tree is accepted again once the text is as it was" "$R2" 0
+    pair "seal_release_check: older edit text against the text the tree was made from" "$R1" "$R2"
+    # a .DS_Store a Finder leaves in the tree changes its digest, and the refusal names it
+    : > "$RT1/src/UTILS/.DS_Store"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rm -f "$RT1/src/UTILS/.DS_Store"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "a .DS_Store in the tree is refused (fail closed)" "$R1" 1
+    expect_has "and the refusal names the file" "$WHY1" "src/UTILS/.DS_Store"
+    expect_eq "the tree without it is accepted" "$R2" 0
+    pair "seal_bench_check: a .DS_Store in the tree against none" "$R1" "$R2"
+    # the tag-name check and the path check, each alone: a marker of the right commit and edits that names another tag
+    # (v1.6.2 names the commit v1.6.1 does), and a source of another release tree under content that is itself good
+    sed 's/^tag=.*/tag=v1.6.2/' "$W/marker.keep" > "$RT1/.release-tree"
+    seal_release_check "$P" "$RC1" live; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_release_content "$P" "$RREL/SD_card_identify.spin2"; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    cp "$W/marker.keep" "$RT1/.release-tree"
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "seal_release_check refuses a marker that names another tag, whose commit and edits are the row's" "$R1" 1
+    expect_has "that refusal is the tag name's" "$WHY1" "names tag [v1.6.2], and the row names v1.6.1"
+    expect_eq "seal_release_content refuses it too" "$R3" 1
+    expect_has "that refusal is the tag name's" "$WHY3" "names tag [v1.6.2], and"
+    pair "seal_release_check: a marker naming another tag against the row's own" "$R1" "$R2"
+    rt_add release-v1.6.2 SD_card_identify "$RC1" -D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "a source of another release tree is refused though its content is the first tree's and good" "$R1" 1
+    expect_has "that refusal is the path's" "$WHY1" "is not a source of the release tree"
+    pair "release path: another tree's source against the content's own tree" "$R1" "$R2"
+    gitc tag -f v1.6.1 "$RSHA~1" >/dev/null
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    gitc tag -f v1.6.1 "$RSHA" >/dev/null
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "seal_bench_check refuses a release row once its tag names another commit" "$R1" 1
+    expect_has "that refusal says the tag names another commit now" "$WHY1" "the tag v1.6.1 names"
+    expect_eq "and accepts it again when the tag names the commit the tree was made from" "$R2" 0
+    pair "seal_bench_check: a moved tag against the tag in place" "$R1" "$R2"
+    expect_has "that refusal is the pin's: the manifest pins the commit the tag was made at" "$WHY1" "pins it to $RSHA"
+    # the pin is in the tracked manifest: a moved tag is refused at the seal, at the tree's making and (above) at the bench
+    gitc tag -f v1.6.1 "$RSHA~1" >/dev/null
+    seal_release_check "$P" "$RC1" live; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT -D SD_ASSERT_PROBE; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    OUT="$("$T/release_tree.sh" v1.6.1 2>&1)"; R4=$?
+    gitc tag -f v1.6.1 "$RSHA" >/dev/null
+    seal_release_check "$P" "$RC1" live; R2=$?
+    expect_eq "seal_release_check refuses a release row once its tag is moved" "$R1" 1
+    expect_has "that refusal names the pin" "$WHY1" "pins it to $RSHA"
+    expect_eq "seal_add seals nothing from a moved tag's tree" "$R3" 1
+    expect_has "that refusal names the pin" "$WHY3" "pins it to $RSHA"
+    expect_eq "release_tree.sh does not find a moved tag's tree made already" "$R4" 1
+    expect_has "and its refusal names the pin" "$OUT" "pins it to $RSHA"
+    expect_eq "the tag back at the pinned commit is accepted" "$R2" 0
+    pair "seal_release_check: a moved tag against the tag in place" "$R1" "$R2"
+    # at the tree's making, from nothing: no tree is made for a moved tag
+    rm -rf "$RT2"
+    gitc tag -f v1.6.2 "$RSHA~1" >/dev/null
+    OUT="$("$T/release_tree.sh" v1.6.2 2>&1)"; R1=$?
+    gitc tag -f v1.6.2 "$RSHA" >/dev/null
+    expect_eq "release_tree.sh makes no tree of a moved tag" "$R1" 1
+    expect_has "and says the pin" "$OUT" "pins it to $RSHA"
+    expect_eq "and leaves no tree and no working directory" "$(ls -d "$RT2" "$T"/logs/release-trees/.release-* 2>/dev/null | grep -c . || true)" 0
+    "$T/release_tree.sh" v1.6.2 >/dev/null 2>&1; R2=$?
+    expect_eq "the tag at the pinned commit is made into a tree" "$R2" 0
+    pair "release_tree.sh: a moved tag against the pinned one" "$R1" "$R2"
+    # a list that pins another commit than the tag names refuses the tag with nothing moved
+    cp "$T/release_tree_edits.json" "$W/edits.pin.keep"
+    python3 -I -c 'import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["sealable"]["v1.6.1"]["commit"] = "0" * 40
+json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json"
+    seal_release_check "$P" "$RC1" live; R1=$?
+    cp "$W/edits.pin.keep" "$T/release_tree_edits.json"
+    expect_eq "a manifest that pins another commit than the tag names refuses the tree" "$R1" 1
+    expect_has "that refusal names both" "${SEAL_WHY:-}" "pins it to 0000000000000000000000000000000000000000"
+
+    # a release tree's formatter is never sealed without the card-identity refusal
+    FMT_W="-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0 -D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4"
+    # shellcheck disable=SC2086
+    rt_add release-v1.6.2 SD_format_card "$RC2" $FMT_W; R1=$?
+    expect_eq "a release formatter from a tree without the guard edit is refused" "$R1" 1
+    expect_has "that refusal names the edit" "${SEAL_WHY:-}" "psn_guard"
+    # shellcheck disable=SC2086
+    rt_add release-v1.6.2 SD_format_card "$RC2,seed=psn_guard" $FMT_W; R3=$?
+    expect_eq "and so is one whose content claims an edit its tree does not carry" "$R3" 1
+    # The formatter object's own reading, case by case: each case writes a changed copy of the object the edit made to
+    # $W/fmtutil.case, and _seal_formatter_check (the check seal_add makes of the tree's object) reads it. A tree whose
+    # object is changed is also refused by the rebuild, so the cases read the copy and not the tree.
+    FMTF="$RT1/src/UTILS/isp_format_utility.spin2"
+    cp "$FMTF" "$W/fmtutil.keep"
+    FMTREL="$RREL/SD_format_card.spin2"
+    FMTC="$W/fmtutil.case"
+    _seal_formatter_check "$W/fmtutil.keep" "$FMTREL"; RFC=$?
+    expect_eq "_seal_formatter_check accepts the object the edit made" "$RFC" 0
+    [ "$RFC" -eq 0 ] || echo "    _seal_formatter_check: ${SEAL_WHY:-}"
+    fmt_refused() {   # fmt_refused <title> <what the refusal names>: the check of the object a case wrote to $FMTC
+        _seal_formatter_check "$FMTC" "$FMTREL"; R4=$?
+        WHY4="${SEAL_WHY:-}"
+        expect_eq "a release formatter $1 is refused" "$R4" 1
+        expect_has "that refusal says what is missing" "$WHY4" "$2"
+        pair "release formatter: $1 against the object as the edit made it" "$R4" "$RFC"
+    }
+    # the first block of a method, as the edit placed it
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { c = 1 } c { print } c && $0 == "#endif" { c = 0; d = 1 }' "$W/fmtutil.keep" > "$W/fmt.block"
+    expect_eq "the block the cases move is the edit's five lines" "$(grep -c . "$W/fmt.block")" 5
+    grep -vxF '        ok := cardPermitted()' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose tree does not call cardPermitted() in doFormat()" "does not call cardPermitted() between initCardOnly and the first write of doFormat()"
+    R4A="$R4"
+    grep -vxF '        ok := cardPermittedCog()' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose tree does not call cardPermittedCog() in doFormatCog()" "does not call cardPermittedCog() between initCardOnly and the first write of doFormatCog()"
+    sed 's/^        ok := cardPermitted()$/        '"'"' ok := cardPermitted()/' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is a comment" "does not call cardPermitted() between"
+    sed 's/^        ok := cardPermitted()$/        { ok := cardPermitted() }/' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is in a { } comment" "does not call cardPermitted() between"
+    awk '$0 == "        ok := cardPermitted()" { held = 1; next } { print } $0 == "        ok := writeMBR()" && held { print "        ok := cardPermitted()"; held = 0 }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is after the first write" "does not call cardPermitted() between"
+    awk '$0 == "        ok := cardPermittedCog()" { held = 1; next } { print } $0 == "        ok := writeMBR()" && held { print "        ok := cardPermittedCog()"; held = 0 }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermittedCog() is after the first write of doFormatCog()" "does not call cardPermittedCog() between initCardOnly and the first write of doFormatCog()"
+    # the whole five-line block moved to just after the first write: the call is still the whole body of an if ok after
+    # initCardOnly, inside one #ifdef the next line closes, and only its place against the write is wrong
+    awk -v blk="$W/fmt.block" '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { s = 1; d = 1 } s { if ($0 == "#endif") s = 0; next } { print } m && d && !p && $0 == "        ok := writeMBR()" { while ((getline l < blk) > 0) print l; close(blk); p = 1 }' "$W/fmtutil.keep" > "$FMTC"
+    expect_eq "the case's object holds the block after the first write of doFormat() (and not before it)" "$(awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && $0 == "        ok := writeMBR()" { w = NR } m && $0 == "        ok := cardPermitted()" { c = NR } END { print (w && c && c > w) ? "after" : "elsewhere" }' "$FMTC")" after
+    fmt_refused "whose whole guard block is after the first write of doFormat()" "does not call cardPermitted() between"
+    # string literals holding ' { and } near the guard are read as strings, not as a comment or a block: the object is accepted
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { d = 1; print "    debug(\"it\047s a { brace\")"; print "    debug(\"and a } brace, and a \047 quote\")" } { print }' "$W/fmtutil.keep" > "$FMTC"
+    expect_eq "the case's object holds the two string lines before the guard" "$(grep -cE 'a \{ brace|and a \} brace' "$FMTC")" 2
+    _seal_formatter_check "$FMTC" "$FMTREL"; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    expect_eq "a release formatter with strings holding ' { and } before the guard is accepted (the strings are not comments)" "$R4" 0
+    [ "$R4" -eq 0 ] || echo "    _seal_formatter_check: $WHY4"
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { d = 1; print "    brace := 1 { { {" } { print }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "with a { { { comment opened before the guard (the same braces outside a string)" "does not call cardPermitted() between"
+    # the never-format refusal is counted per path: twice in the sync path and none in the cog path is not both paths
+    awk 'index($0, "fifo.put(@\"FORMAT-REFUSED reason=never-format\")") { next } { print } index($0, "debug(\"FORMAT-REFUSED reason=never-format\")") { print }' "$W/fmtutil.keep" > "$FMTC"
+    expect_eq "the case's object holds the reason string twice in all, in code" "$(_seal_code_lines "$FMTC" | grep -c 'FORMAT-REFUSED reason=never-format')" 2
+    fmt_refused "whose never-format reason string is in the sync path twice and not in the cog path" "holds no never-format refusal in both paths"
+    awk 'index($0, "debug(\"FORMAT-REFUSED reason=never-format\")") { next } { print } index($0, "fifo.put(@\"FORMAT-REFUSED reason=never-format\")") { print }' "$W/fmtutil.keep" > "$FMTC"
+    expect_eq "the case's object holds the reason string twice in all, in code (the other way)" "$(_seal_code_lines "$FMTC" | grep -c 'FORMAT-REFUSED reason=never-format')" 2
+    fmt_refused "whose never-format reason string is in the cog path twice and not in the sync path" "holds no never-format refusal in both paths"
+    awk -v blk="$W/fmt.block" '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { s = 1; d = 1 } s { if ($0 == "#endif") s = 0; next } m && index($0, "sd.initCardOnly(") { while ((getline l < blk) > 0) print l; close(blk) } { print }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is before the real initCardOnly" "does not call cardPermitted() between"
+    awk -v blk="$W/fmt.block" '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { s = 1; d = 1 } s { if ($0 == "#endif") s = 0; next } m && index($0, "sd.initCardOnly(") { print "    '"'"' ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)"; while ((getline l < blk) > 0) print l; close(blk) } { print }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call is before the real initCardOnly and after a commented one" "does not call cardPermitted() between"
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && $0 == "    ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)" { print "    '"'"' ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)"; next } { print }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose initCardOnly is a comment (the call follows no init)" "does not call cardPermitted() between"
+    awk -v blk="$W/fmt.block" '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { s = 1; d = 1 } s { if ($0 == "#endif") s = 0; next } { print } /^PRI calculateParameters\(\)/ { while ((getline l < blk) > 0) print l; close(blk) }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is in another method" "does not call cardPermitted() between"
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } { if (m && $0 == "        ok := cardPermitted()" && prev == "    if ok") sub(/ok/, "false", prev); if (NR > 1) print prev; prev = $0 } END { print prev }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is under if false" "does not call cardPermitted() between"
+    awk '/^(PUB|PRI) /{ m = ($2 == "doFormat()") } m && !d && $0 == "#ifdef FORMAT_EXPECT_CID" { d = 1; print "#ifndef FORMAT_EXPECT_CID"; next } { print }' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose call of cardPermitted() is under #ifndef" "does not call cardPermitted() between"
+    sed 's/NEVER_FORMAT_PSN    = \$0000_0E2F/NEVER_FORMAT_PSN    = $0000_0E30/' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose never-format constant is another serial number" "does not define NEVER_FORMAT_PSN"
+    sed "s/^\( *\)\(NEVER_FORMAT_PSN .*\)\$/\1' \2/" "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose never-format constant is a comment" "does not define NEVER_FORMAT_PSN"
+    grep -vxF '    if guardPsn == NEVER_FORMAT_PSN' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose never-format comparison is dropped" "has no code line pair"
+    sed 's/^    if guardPsn == NEVER_FORMAT_PSN$/    if guardPsn <> NEVER_FORMAT_PSN/' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose never-format comparison is inverted" "has no code line pair"
+    sed "s/^\( *\)\(.*FORMAT-REFUSED reason=never-format.*\)\$/\1' \2/" "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose never-format reason string is only in comments" "holds no never-format refusal in both paths"
+    sed "s/^\( *\)\(.*fifo.put(@\"FORMAT-REFUSED reason=never-format\").*\)\$/\1' \2/" "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose cog path has no never-format reason string in code" "holds no never-format refusal in both paths"
+    sed 's/reason=never-format/reason=other/' "$W/fmtutil.keep" > "$FMTC"
+    fmt_refused "whose tree's guard has no never-format refusal" "holds no never-format refusal"
+    : > "$FMTC"
+    fmt_refused "whose tree's formatter object is empty" "does not call cardPermitted()"
+    # a tree whose object is changed and whose marker is re-made over the change is refused by the rebuild as well
+    grep -vxF '        ok := cardPermittedCog()' "$W/fmtutil.keep" > "$FMTF"
+    resign "$RT1"
+    # shellcheck disable=SC2086
+    rt_add release-v1.6.1 SD_format_card "$RC1" $FMT_W; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    cp "$W/fmtutil.keep" "$FMTF"; cp "$W/marker.keep" "$RT1/.release-tree"
+    expect_eq "a release tree whose formatter object lost its guard call, marker re-made over it, is refused at the seal" "$R4" 1
+    expect_has "that refusal is the rebuild's, naming the object" "$WHY4" "src/UTILS/isp_format_utility.spin2"
+    expect_eq "the object is back as the edit made it" "$(cmp -s "$W/fmtutil.keep" "$FMTF" && echo same || echo other)" same
+    # the formatter's build must carry the card refusal's symbols
+    rt_add release-v1.6.1 SD_format_card "$RC1"; R3=$?
+    expect_eq "a release formatter built without -D FORMAT_EXPECT_CID is refused" "$R3" 1
+    expect_has "that refusal names the symbol" "${SEAL_WHY:-}" "-D FORMAT_EXPECT_CID"
+    # shellcheck disable=SC2086
+    rt_add release-v1.6.1 SD_format_card "$RC1" $FMT_W; R2=$?
+    expect_eq "the release formatter with the guard edit is sealed" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    pair "release formatter: without the guard edit against with it" "$R1" "$R2"
+    pair "release formatter: a tree that does not call the guard in doFormat() against one that does" "$R4A" "$R2"
+    pair "release formatter: built without the card symbols against with them" "$R3" "$R2"
+    # the requirement for the card symbols is the list's guarded program's, whatever it is named: v1.6.4 guards the probe
+    "$T/release_tree.sh" v1.6.4 >/dev/null 2>&1; R4=$?
+    expect_eq "release_tree.sh makes the tree of a tag whose guarded program is not named SD_format_card" "$R4" 0
+    RC4="tag=v1.6.4@${RSHA:0:8},seed=psn_guard"
+    rt_add release-v1.6.4 SD_format_probe "$RC4"; R3=$?
+    expect_eq "the guarded program of another name, built without -D FORMAT_EXPECT_CID, is refused" "$R3" 1
+    expect_has "that refusal names the symbol" "${SEAL_WHY:-}" "-D FORMAT_EXPECT_CID"
+    # shellcheck disable=SC2086
+    rt_add release-v1.6.4 SD_format_probe "$RC4" $FMT_W; R4=$?
+    expect_eq "and sealed with the card symbols" "$R4" 0
+    [ "$R4" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    pair "release guarded program of another name: without the card symbols against with them" "$R3" "$R4"
+    rt_add release-v1.6.4 SD_card_identify "$RC4"; R5=$?
+    expect_eq "a program of that list that is not the guarded one needs no card symbols" "$R5" 0
+    [ "$R5" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    # a source is named as it is on disk, and a path class is read in lower case (a case-insensitive file system gives one
+    # file under several spellings): each spelling is refused at the seal, and the exact one, the control, is sealed
+    RELP="tools/logs/release-trees/v1.6.1/src/UTILS/SD_card_identify.spin2"
+    expect_eq "the exact spelling is on disk as spelled" "$(_seal_canon_spelling "$P" "$RELP" && echo yes || echo no)" yes
+    BEFORE="$(compiles)"
+    for sp in "tools/Logs/release-trees/v1.6.1/src/UTILS/SD_card_identify.spin2" "TOOLS/logs/release-trees/v1.6.1/src/UTILS/SD_card_identify.spin2" \
+              "tools/logs/Release-Trees/v1.6.1/src/UTILS/SD_card_identify.spin2" "tools/logs/release-trees/v1.6.1/src/UTILS/sd_card_identify.spin2" \
+              "tools/logs/release-trees/v1.6.1/src/UTILS/sd_format_card.spin2"; do
+        _seal_canon_spelling "$P" "$sp"; R1=$?
+        expect_eq "[$sp] is not an entry of its directory as spelled" "$R1" 1
+        expect_has "and the refusal says so" "${SEAL_WHY:-}" "is not an entry of"
+        pair "spelling: [$sp] against the exact one" "$R1" 0
+        seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$P/$sp" "$RC1" >/dev/null; R2=$?
+        expect_eq "seal_add refuses the source spelled [$sp]" "$R2" 1
+        expect_has "and its reason is the spelling's" "${SEAL_WHY:-}" "is not an entry of"
+        seal_src_rel "$P" "$P/$sp" >/dev/null 2>&1; R3=$?
+        expect_eq "seal_src_rel names no source spelled [$sp]" "$R3" 1
+    done
+    seal_src_rel "$P" "$P/$RELP" >/dev/null 2>&1; R3=$?
+    expect_eq "seal_src_rel names the exact spelling" "$R3" 0
+    expect_eq "and none of the misspelled sources was compiled" "$(compiles)" "$BEFORE"
+    # a name that is not there is told from one that is there under another spelling (a case-insensitive file system resolves
+    # it): the Linux file system has no such pair, so a directory that can be searched and not listed stands for one
+    _seal_canon_spelling "$P" "tools/logs/release-trees/v9.9.9/src/UTILS/SD_card_identify.spin2"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    expect_eq "a path with a component that is not there is refused" "$R1" 1
+    expect_has "and the refusal says it does not exist" "$WHY1" "does not exist: [v9.9.9] is not an entry of"
+    if [ "$(id -u)" != 0 ]; then
+        mkdir -p "$W/perm/sub" && : > "$W/perm/sub/f.txt" && chmod 111 "$W/perm"
+        _seal_canon_spelling "$W" "perm/sub/f.txt"; R2=$?
+        WHY2="${SEAL_WHY:-}"
+        chmod 755 "$W/perm"
+        _seal_canon_spelling "$W" "perm/sub/f.txt"; R3=$?
+        expect_eq "a component its directory cannot confirm, that resolves, is refused" "$R2" 1
+        expect_has "and the refusal says another spelling of it resolves" "$WHY2" "is not spelled as it is on disk"
+        expect_eq "and the same path once its directory can be listed is accepted" "$R3" 0
+        pair "spelling: a resolving name its directory cannot confirm against one it lists" "$R2" "$R3"
+        expect_eq "that refusal is not the does-not-exist one" "$(printf '%s' "$WHY2" | grep -c 'does not exist' || true)" 0
+    fi
+    # the spelling check reads no ls: a listing that is not the directory's (an ls function) changes nothing
+    ls() { echo "tools"; }
+    _seal_canon_spelling "$P" "$RELP"; R1=$?
+    _seal_canon_spelling "$P" "tools/logs/Release-Trees/v1.6.1/src/UTILS/SD_card_identify.spin2"; R2=$?
+    unset -f ls
+    expect_eq "with an ls function that lists one name, the exact spelling is still accepted" "$R1" 0
+    expect_eq "and another spelling is still refused" "$R2" 1
+    # a name with a pattern character is not read (it would be a pattern, not a name)
+    mkdir -p "$W/glob"; : > "$W/glob/a*b"; : > "$W/glob/axb"
+    _seal_canon_spelling "$W" "glob/a*b"; R1=$?
+    expect_eq "a component holding * is refused unread" "$R1" 1
+    expect_has "and the refusal says why" "${SEAL_WHY:-}" "a character a source name may not hold"
+    _seal_canon_spelling "$W" "glob/axb"; R2=$?
+    expect_eq "while a plain name beside it is accepted" "$R2" 0
+    pair "spelling: a pattern character against a plain name" "$R1" "$R2"
+    # symbolic links: a source is named by real directories and files. A directory in src/ that is a link into a release tree,
+    # a .. after a link, and a file that is a link to another (the formatter under another name) are each refused, and the
+    # real path of each is the control
+    ln -s ../tools/logs/release-trees/v1.6.1/src/UTILS "$P/src/lnkdir"
+    seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$P/src/lnkdir/SD_card_identify.spin2" "$RC1" >/dev/null; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_add "$RSEAL" "$P" "$T/run_test.sh" "$P/src/lnkdir/SD_card_identify.spin2" - >/dev/null; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    rm -f "$P/src/lnkdir"
+    expect_eq "a symbolic link in src/ that points into a release tree is refused, whatever the content" "$R1$R4" 11
+    expect_has "that refusal says the directory is not the path's real one" "$WHY1" "a symbolic link, or a .. after one"
+    expect_has "and so does the one for content -" "$WHY4" "a symbolic link, or a .. after one"
+    # a .. after a link: the logical path is this tree's file, and the real one another place's. The link sits in tools/logs/
+    # and points three directories deep, so tools/logs/lnk/../../../src is this tree's src/ by name and elsewhere's by the file
+    # system; the other link is in src/ and points into a release tree, so src/lnkdir/../UTILS is this tree's UTILS by name and
+    # the release tree's by the file system
+    mkdir -p "$W/elsewhere/a/b/c" "$W/elsewhere/src/UTILS"
+    : > "$W/elsewhere/src/UTILS/SD_card_identify.spin2"
+    ln -s "$W/elsewhere/a/b/c" "$T/logs/lnk"
+    seal_add "$RSEAL" "$P" "$T/run_test.sh" "$T/logs/lnk/../../../src/UTILS/SD_card_identify.spin2" - >/dev/null; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_src_rel_set "$P" "$T/logs/lnk/../../../src/UTILS/SD_card_identify.spin2"; R2=$?
+    WHY2="${SEAL_WHY:-}"
+    rm -f "$T/logs/lnk"
+    ln -s "$RT1/src/UTILS" "$P/src/lnkdir"
+    seal_src_rel_set "$P" "$P/src/lnkdir/../UTILS/SD_card_identify.spin2"; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    rm -f "$P/src/lnkdir"
+    expect_eq "a path that climbs out of a symbolic link with .. is refused at the seal" "$R1" 1
+    expect_eq "and by seal_src_rel_set" "$R2" 1
+    expect_has "that refusal says the real directory is not the path's" "$WHY2" "does not name the directory it reads as"
+    expect_has "and the seal's says the same" "$WHY1" "does not name the directory it reads as"
+    expect_eq "a .. after a link into a release tree is refused too" "$R3" 1
+    expect_has "that refusal says the same" "$WHY3" "does not name the directory it reads as"
+    seal_src_rel_set "$P" "$P/src/UTILS/../UTILS/SD_card_identify.spin2"; R5=$?
+    expect_eq "while a .. that crosses no link is read as the real path" "$R5" 0
+    expect_eq "and gives the relative path" "$SEAL_REL" "src/UTILS/SD_card_identify.spin2"
+    pair "symbolic links: a .. after a link against a plain .." "$R2" "$R5"
+    pair "symbolic links: a .. after a link into a release tree against a plain .." "$R3" "$R5"
+    # the formatter under another name, through a link: the program's name is the alias, the file is the formatter
+    ln -s SD_format_card.spin2 "$P/src/UTILS/SD_fmt_alias.spin2"
+    seal_add "$RSEAL" "$P" "$T/run_test.sh" "$P/src/UTILS/SD_fmt_alias.spin2" - >/dev/null; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    rm -f "$P/src/UTILS/SD_fmt_alias.spin2"
+    expect_eq "a source that is a link to another file (the formatter under another name) is refused" "$R1" 1
+    expect_has "and the refusal names the link" "$WHY1" "symbolic link as a component ([SD_fmt_alias.spin2]"
+    expect_eq "no link was left in src/" "$(ls -A "$P/src/UTILS" | grep -c 'alias\|lnkdir' || true)" 0
+    # a source written with a .. that crosses no link is sealed under its plain relative path (the build is given root/rel)
+    seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$RT1/src/UTILS/../UTILS/SD_card_identify.spin2" "$RC1" -D SD_PINS_EXTERNAL >/dev/null; R1=$?
+    expect_eq "a source written with a harmless .. is sealed" "$R1" 0
+    [ "$R1" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    seal_find "$RM" "$RREL/SD_card_identify.spin2" "SD_PINS_EXTERNAL" "$RC1"
+    expect_eq "and its row names the plain path" "$?" 0
+    # the lower-cased path decides the class (read on the relative path: another spelling of the generated directory is
+    # not a source on a case-sensitive file system, and a symbolic link alias is refused above)
+    seal_scope_load "$P"
+    _seal_in_scope "tools/Logs/Release-Trees/v1.6.1/src/UTILS/SD_card_identify.spin2" - "$P"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    _seal_in_scope "tools/Logs/RELEASE-TREES/v1.6.1/src/UTILS/SD_card_identify.spin2" "seed=psn_guard" "$P"; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    _seal_in_scope "tools/Logs/seal/rel/manifest.tsv" - "$P"; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    expect_eq "a release source under another spelling of logs/ with content - is refused as a release source" "$R1" 1
+    expect_has "that refusal says the source is in the release trees" "$WHY1" "(the release trees, in any case)"
+    expect_eq "and with seed= content" "$R3" 1
+    expect_has "that refusal says the source is in the release trees too" "$WHY3" "(the release trees, in any case)"
+    expect_eq "a source under another spelling of logs/ is refused as generated (content -)" "$R4" 1
+    expect_has "that refusal says the seal scope excludes it" "$WHY4" "which the seal scope excludes"
+    seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$P/$RELP" - >/dev/null; R5=$?
+    expect_eq "the exact spelling of a release source with content - is refused too" "$R5" 1
+    expect_has "that refusal says the source is in the release trees" "${SEAL_WHY:-}" "(the release trees, in any case)"
+    rt_add release-v1.6.1 SD_card_identify "$RC1" -D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT; R2=$?
+    expect_eq "the release source with the tree's content is sealed (the control of the cases above)" "$R2" 0
+    pair "release content: a release source with content - against with tag=" "$R5" "$R2"
+    # the bench: a row whose source is in a release tree carries tag=, whatever the case of its path
+    LCM="$W/m_noct.tsv"
+    awk -F '\t' -v OFS='\t' '!/^#/ && !done && $6 ~ /^tag=/ { $6 = "-"; done = 1 } { print }' "$RM" > "$LCM"
+    seal_bench_check "$LCM" "$P" "$(mmd5 "$LCM")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    awk -F '\t' -v OFS='\t' '!/^#/ && !done && $6 ~ /^tag=/ { $5 = "tools/logs/Release-Trees/" substr($5, length("tools/logs/release-trees/") + 1); $6 = "-"; done = 1 } { print }' "$RM" > "$LCM"
+    seal_bench_check "$LCM" "$P" "$(mmd5 "$LCM")"; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    awk -F '\t' -v OFS='\t' '!/^#/ && !done && $6 ~ /^tag=/ { $5 = "tools/Logs/RELEASE-TREES/" substr($5, length("tools/logs/release-trees/") + 1); $6 = "seed=psn_guard"; done = 1 } { print }' "$RM" > "$LCM"
+    seal_bench_check "$LCM" "$P" "$(mmd5 "$LCM")"; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    awk -F '\t' -v OFS='\t' '!/^#/ && !done && $6 ~ /^tag=/ { $5 = "tools/logs/Release-Trees/" substr($5, length("tools/logs/release-trees/") + 1); done = 1 } { print }' "$RM" > "$LCM"
+    seal_bench_check "$LCM" "$P" "$(mmd5 "$LCM")"; R5=$?
+    WHY5="${SEAL_WHY:-}"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "seal_bench_check refuses a row whose source is in a release tree and whose content is -" "$R1" 1
+    expect_has "that refusal says the row is in the release trees" "$WHY1" "(the release trees, in any case)"
+    expect_eq "and one whose path is spelled Release-Trees with content -" "$R3" 1
+    expect_has "that refusal says the row is in the release trees" "$WHY3" "(the release trees, in any case)"
+    expect_eq "and one under RELEASE-TREES with seed= content" "$R4" 1
+    expect_has "that refusal says the row is in the release trees" "$WHY4" "(the release trees, in any case)"
+    expect_eq "and a tag= row whose path is spelled Release-Trees (not the tag's tree)" "$R5" 1
+    expect_eq "the seal's own rows are accepted" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    pair "seal_bench_check: a release source with content - against tag=" "$R1" "$R2"
+    pair "seal_bench_check: a release source spelled Release-Trees against the tag's path" "$R5" "$R2"
+    # the bench rule for the generated directory: a row in tools/logs/ with content - is refused, and the same row with seed=
+    # is accepted (a seeded-fault tree's source)
+    ROW_SEED="0099/SD_card_identify.bin	$(printf '%032d' 1)	320000000	-	tools/logs/seed/some-tree/src/UTILS/SD_card_identify.spin2	"
+    { cat "$RM"; printf '%s%s\n' "$ROW_SEED" "-"; } > "$W/m_gen_dash.tsv"
+    { cat "$RM"; printf '%s%s\n' "$ROW_SEED" "seed=some-edit"; } > "$W/m_gen_seed.tsv"
+    seal_bench_check "$W/m_gen_dash.tsv" "$P" "$(mmd5 "$W/m_gen_dash.tsv")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_bench_check "$W/m_gen_seed.tsv" "$P" "$(mmd5 "$W/m_gen_seed.tsv")"; R3=$?
+    expect_eq "seal_bench_check refuses a row in tools/logs/ with content -" "$R1" 1
+    expect_has "and says the seal scope excludes it" "$WHY1" "which the seal scope excludes"
+    expect_eq "and accepts the same row with seed= content" "$R3" 0
+    [ "$R3" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    pair "seal_bench_check: a generated-directory row with - against seed=" "$R1" "$R3"
+    # seeded-fault trees named release-*: they live in tools/logs/seed/, and are sealed and passed at the bench as seeded
+    # faults, whatever they are named, while a release tree's own place refuses seed= and - content
+    MSEAL="$T/logs/seal/mut"
+    seal_open "$MSEAL" "$P" || echo "    seal_open: ${SEAL_WHY:-}"
+    MM="$MSEAL/manifest.tsv"
+    for mut in release-frees-reservation-of-file-with-data release-sends-no-clocks release-leaves-pins-configured; do
+        mkdir -p "$T/logs/seed/$mut/src/UTILS"
+        echo "' mutant $mut" > "$T/logs/seed/$mut/src/UTILS/SD_card_identify.spin2"
+        seal_add "$MSEAL" "$P" "$T/run_test.sh" "$T/logs/seed/$mut/src/UTILS/SD_card_identify.spin2" "seed=$mut" >/dev/null; R1=$?
+        expect_eq "the seeded-fault tree $mut is sealed with seed=$mut" "$R1" 0
+        [ "$R1" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+        seal_add "$MSEAL" "$P" "$T/run_test.sh" "$T/logs/seed/$mut/src/UTILS/SD_card_identify.spin2" - >/dev/null; R2=$?
+        expect_eq "and is refused with content - (generated, as any seeded-fault tree)" "$R2" 1
+        expect_has "that refusal is the generated directory's" "${SEAL_WHY:-}" "which the seal scope excludes"
+        pair "seeded-fault tree $mut: seed= against content -" "$R2" "$R1"
+    done
+    seal_bench_check "$MM" "$P" "$(mmd5 "$MM")"; R1=$?
+    expect_eq "seal_bench_check passes a seal holding the three release-* seeded-fault rows" "$R1" 0
+    [ "$R1" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    expect_eq "and that seal holds all three rows" "$(_seal_rows "$MM" | grep -c . || true)" 3
+    seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$RT1/src/UTILS/SD_card_identify.spin2" "seed=release-sends-no-clocks" >/dev/null; R2=$?
+    expect_eq "a release tree's source is refused seed= content, whatever name the seed carries" "$R2" 1
+    seal_add "$RSEAL" "$P" "$RT1/tools/run_test.sh" "$RT1/src/UTILS/SD_card_identify.spin2" - >/dev/null; R3=$?
+    expect_eq "and content -" "$R3" 1
+    pair "release trees' place: a release tree's source with seed= against a seeded-fault tree's" "$R2" "$R1"
+    rm -rf "$T/logs/seed/release-frees-reservation-of-file-with-data" "$T/logs/seed/release-sends-no-clocks" "$T/logs/seed/release-leaves-pins-configured" "$MSEAL"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?   # the release seal is still the one the cases below hold to the list
+    expect_eq "the release seal is still accepted after those cases" "$R2" 0
+    # a release tree seals only the programs its tag lists (tools/release_tree_edits.json): a program that reaches the
+    # formatter's object by any route, a diagnostic, a suite, a script of the tree's tools/ and every other source is refused
+    # the tree holds src/ only (the digest and the rebuild read nothing else), so the paths outside it are put there for the case
+    mkdir -p "$RT1/diagnostic-tests"
+    cp "$P/diagnostic-tests/SD_diag_fsck_window_test.spin2" "$P/diagnostic-tests/SD_card_census.spin2" "$RT1/diagnostic-tests/"
+    for rp in src/UTILS/SD_format_probe.spin2 src/DEMO/SD_demo_shell.spin2 src/regression-tests/SD_RT_format_tests.spin2 diagnostic-tests/SD_diag_fsck_window_test.spin2 \
+              diagnostic-tests/SD_card_census.spin2 src/regression-tests/SD_RT_mount_tests.spin2 src/UTILS/SD_comment_mention.spin2 tools/run_test.sh; do
+        rt_add_at release-v1.6.1 "$rp" "$RC1"; R4=$?
+        expect_eq "a release tree's $rp, which its tag does not list, is refused" "$R4" 1
+        expect_has "that refusal says the path is not on the sealable list" "${SEAL_WHY:-}" "$rp is not on the sealable list of release tree v1.6.1"
+        pair "release program: $rp against a program on the list" "$R4" "$R2"
+    done
+    rm -rf "$RT1/diagnostic-tests"
+    # SD_FAT32_audit and SD_card_identify are listed: each is accepted, in a build set it has not been sealed in
+    for lp in SD_card_identify SD_FAT32_audit; do
+        rt_add release-v1.6.1 "$lp" "$RC1" -D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT; R3=$?
+        expect_eq "a listed release program ($lp) is sealed" "$R3" 0
+        [ "$R3" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    done
+    # a tag with no sealable list seals nothing of its tree (v1.6.3 names the commit of v1.6.1 and has no list)
+    gitc tag v1.6.3 "$RSHA"
+    "$T/release_tree.sh" v1.6.3 >/dev/null 2>&1
+    rt_add release-v1.6.3 SD_card_identify "tag=v1.6.3@${RSHA:0:8}"; R4=$?
+    expect_eq "a release tree of a tag with no sealable list is refused" "$R4" 1
+    expect_has "that refusal says the tag has no list" "${SEAL_WHY:-}" "has no sealable list"
+    pair "release program: a tag with no list against one with" "$R4" "$R3"
+    # the second check: a listed program (v1.6.2 lists the probe) that reaches the formatter's object is refused too, and one
+    # that only names the object in a comment is sealed
+    rt_add release-v1.6.2 SD_format_probe "$RC2"; R4=$?
+    expect_eq "a listed release program that reaches isp_format_utility is refused" "$R4" 1
+    expect_has "that refusal names the formatter's object" "${SEAL_WHY:-}" "reaches isp_format_utility"
+    rt_add release-v1.6.2 SD_comment_mention "$RC2"; R3=$?
+    expect_eq "a listed release program that only names isp_format_utility in a comment is sealed" "$R3" 0
+    [ "$R3" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    pair "release program: a listed one that reaches the formatter against one that does not" "$R4" "$R3"
+    # _seal_reaches, read directly: comments are cut by the one comment reader (_seal_code_lines), and names are compared in lower case
+    RD="$W/reach"
+    mkdir -p "$RD/src/UTILS"
+    reach_case() {   # reach_case <title> <expected: reaches|clear> <the program's text> [<name of a second file> <its text>]
+        printf '%b' "$3" > "$RD/src/UTILS/x_prog.spin2"
+        rm -f "$RD/src/UTILS/x_wrap.spin2"
+        [ -z "${4:-}" ] || printf '%b' "$5" > "$RD/src/UTILS/$4"
+        _seal_reaches "$RD" "$RD/src/UTILS/x_prog.spin2" isp_format_utility; RR=$?
+        expect_eq "_seal_reaches: $1" "$([ "$RR" -eq 0 ] && echo reaches || echo clear)" "$2"
+        REACH_LAST="$RR"
+    }
+    reach_case "a declaration of the object reaches it" reaches 'OBJ\n    fmt : "isp_format_utility"\n'; R1="$REACH_LAST"
+    reach_case "a declaration in other case reaches it" reaches 'OBJ\n    fmt : "ISP_Format_Utility"\n'
+    reach_case "a declaration with .spin2 reaches it" reaches 'OBJ\n    fmt : "isp_format_utility.spin2"\n'
+    reach_case "a declaration after a string holding a brace reaches it" reaches 'PUB x()\n    t := "a { b"\nOBJ\n    fmt : "isp_format_utility"\n'
+    reach_case "a declaration through another object, found whatever the case of its name, reaches it" reaches 'OBJ\n    w : "X_Wrap"\n' x_wrap.spin2 'OBJ\n    f : "isp_format_utility"\n'
+    reach_case "a declaration only in a ' comment is clear" clear "' fmt : \"isp_format_utility\"\n"; R2="$REACH_LAST"
+    reach_case "a declaration only in a { } block over lines is clear" clear 'PUB x()\n{\n    fmt : "isp_format_utility"\n}\n'
+    reach_case "a declaration only in a {{ }} block with a ' inside is clear" clear "{{\n  it's: fmt : \"isp_format_utility\"\n}}\n"
+    reach_case "a declaration only in a comment of another object is clear" clear 'OBJ\n    w : "X_Wrap"\n' x_wrap.spin2 "' f : \"isp_format_utility\"\n"
+    pair "_seal_reaches: a declaration against a commented one" "$R1" "$R2"
+    # an object name that cannot be read is refused, never skipped (2), so a program that may reach the formatter is not told
+    # from one that does not; a plain name beside it, or no declaration at all, is read as before
+    reach_case "an object name with a hyphen cannot be followed" clear 'OBJ\n    fmt : "isp-format-utility"\n'; R3="$REACH_LAST"
+    expect_eq "that is refused (2), not skipped" "$R3" 2
+    expect_has "and says the name is not plain" "${SEAL_WHY:-}" "is not a plain object name"
+    reach_case "an object name with a path cannot be followed" clear 'OBJ\n    fmt : "../isp_format_utility"\n'
+    expect_eq "that is refused (2) too" "$REACH_LAST" 2
+    reach_case "an array declaration's name that cannot be read" clear 'OBJ\n    fmt[2] : "x y"\n'
+    expect_eq "that is refused (2) too" "$REACH_LAST" 2
+    reach_case "an empty name" clear 'OBJ\n    fmt : ""\n'
+    expect_eq "that is refused (2) too" "$REACH_LAST" 2
+    reach_case "an unreadable name in an object that is reached through another" clear 'OBJ\n    w : "x_wrap"\n' x_wrap.spin2 'OBJ\n    f : "bad name"\n'
+    expect_eq "that is refused (2) too" "$REACH_LAST" 2
+    reach_case "a string with a colon in a statement is not a declaration" clear 'PUB x()\n    debug("a: ", z)\n    y := "b: " + 1\n'
+    expect_eq "that is read as before (clear, 1)" "$REACH_LAST" 1
+    reach_case "an unreadable name only in a comment is clear" clear "' fmt : \"isp-format-utility\"\n"
+    expect_eq "that is read as before (clear, 1)" "$REACH_LAST" 1
+    pair "_seal_reaches: an unreadable name against a plain one that is clear" "$R3" "$R2"
+    # the bench holds each row's source to the list too
+    sed "s#UTILS/SD_card_identify.spin2#UTILS/SD_comment_mention.spin2#" "$RM" > "$W/m_list.tsv"
+    seal_bench_check "$W/m_list.tsv" "$P" "$(mmd5 "$W/m_list.tsv")"; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "seal_bench_check refuses a row whose source its tag does not list" "$R1" 1
+    expect_has "that refusal says so" "$WHY1" "is not on the sealable list"
+    expect_eq "and accepts the seal whose rows are listed" "$R2" 0
+    pair "seal_bench_check: a source off the list against the seal's own" "$R1" "$R2"
+
+    # a release build's .map is read for one driver (the stub's second compile writes the .map)
+    SD_W="-D SD_PINS_EXTERNAL -D SD_INCLUDE_STACK_REPORT -D SD_ASSERT_PROBE"
+    ROWS0="$(_seal_rows "$RM" | grep -c . || true)"
+    # shellcheck disable=SC2086
+    STUB_IMAGES=2 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    # shellcheck disable=SC2086
+    STUB_DECLS=0 STUB_IMAGES=0 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R3=$?
+    WHY3="${SEAL_WHY:-}"
+    # shellcheck disable=SC2086
+    STUB_MAP_FORMAT=old rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R4=$?
+    WHY4="${SEAL_WHY:-}"
+    # shellcheck disable=SC2086
+    STUB_NO_MAP=1 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R5=$?
+    WHY5="${SEAL_WHY:-}"
+    # shellcheck disable=SC2086
+    STUB_MAP_DIFF=1 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R6=$?
+    WHY6="${SEAL_WHY:-}"
+    expect_eq "a release build whose --map compile makes another image than the build is refused" "$R6" 1
+    expect_has "that refusal says the map compile produced a different image" "$WHY6" "the map compile produced a different image"
+    expect_eq "a release build's tree holds no .bin of the different image's row (the row's directory was never made)" "$(_seal_rows "$RM" | grep -c . || true)" "$ROWS0"
+    expect_eq "the different-image refusal left no .map" "$(ls "$RT1"/src/UTILS/*.map 2>/dev/null | grep -c . || true)" 0
+    expect_eq "a release build whose .map shows two copies of the driver is refused" "$R1" 1
+    expect_has "that refusal names the copies" "$WHY1" "2 copies of micro_sd_fat32_fs"
+    expect_eq "a .map that shows no driver is refused" "$R3" 1
+    expect_has "that refusal says the parse failed" "$WHY3" "every program links the driver"
+    expect_eq "a .map of another format is refused, not counted" "$R4" 1
+    expect_has "that refusal names the format" "$WHY4" "is not the PNut-TS v1.55.8 .map format"
+    expect_eq "a build that leaves no .map is refused" "$R5" 1
+    expect_has "that refusal says no .map was made" "$WHY5" "made no .map"
+    expect_eq "none of them added a row" "$(_seal_rows "$RM" | grep -c . || true)" "$ROWS0"
+    expect_eq "and none left a .map beside the source" "$(ls "$RT1"/src/UTILS/*.map 2>/dev/null | grep -c . || true)" 0
+    # shellcheck disable=SC2086
+    STUB_DECLS=2 STUB_IMAGES=1 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" $SD_W; R2=$?
+    expect_eq "two declarations merged into one image are one driver, and the build is sealed" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    seal_add: ${SEAL_WHY:-}"
+    expect_eq "that added its row" "$(_seal_rows "$RM" | grep -c . || true)" "$((ROWS0 + 1))"
+    pair "release build: two copies of the driver against one" "$R1" "$R2"
+    pair "release build: no driver in the .map against one" "$R3" "$R2"
+    pair "release build: a .map of another format against one" "$R4" "$R2"
+    pair "release build: no .map against one" "$R5" "$R2"
+    pair "release build: a --map compile of another image against one of the same image" "$R6" "$R2"
+    # an interrupt or a termination during the map compile ends the caller (the status of the interrupt), leaves no .map and no
+    # row; the same build uncut is sealed. The stub kills itself with INT on a --map compile
+    ROWS0="$(_seal_rows "$RM" | grep -c . || true)"
+    # shellcheck disable=SC2086
+    OUT="$( ( STUB_INT_MAP=1 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_TEST_CLK_300; echo "survived $?" ) 2>&1 )"; R1=$?
+    expect_eq "an interrupt during the map compile ends the sealing command with status 130" "$R1" 130
+    expect_lacks "and the command does not go on" "$OUT" "survived"
+    expect_eq "it added no row" "$(_seal_rows "$RM" | grep -c . || true)" "$ROWS0"
+    expect_eq "and left no .map beside the source" "$(ls "$RT1"/src/UTILS/*.map 2>/dev/null | grep -c . || true)" 0
+    OUT="$( ( rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_TEST_CLK_300; echo "survived $?" ) 2>&1 )"; R2=$?
+    expect_eq "the same build uncut is sealed, and the command goes on" "$R2$OUT" "0survived 0"
+    pair "interrupt: a map compile that is interrupted against one that is not" "$R1" "$R2"
+    ( _seal_interrupted 143; echo "survived" ) >/dev/null 2>&1; R3=$?
+    ( _seal_interrupted 1; echo "survived" ) >/dev/null 2>&1; R4=$?
+    expect_eq "a termination (143) ends the caller with that status" "$R3" 143
+    expect_eq "any other status returns" "$R4" 0
+    # the rebuild's interrupt reaches the caller too: a rebuild cut by INT or TERM ends the check that asked for it
+    ( _seal_rebuild() { return 130; }; seal_release_check "$P" "$RC1" live; echo "survived" ) >/dev/null 2>&1; R3=$?
+    ( _seal_rebuild() { return 143; }; seal_release_check "$P" "$RC1" live; echo "survived" ) >/dev/null 2>&1; R4=$?
+    ( _seal_rebuild() { echo "error stub"; return 0; }; seal_release_check "$P" "$RC1" live >/dev/null; echo "survived" ) >/dev/null 2>&1; R5=$?
+    expect_eq "an interrupted rebuild ends the check with status 130" "$R3" 130
+    expect_eq "a terminated rebuild ends it with 143" "$R4" 143
+    expect_eq "a rebuild that only fails is a refusal, and the caller goes on" "$R5" 0
+    pair "interrupt: an interrupted rebuild against a failed one" "$R3" "$R5"
+    # the second compile is under the compile timeout ($TMO of lib_timeout.sh), and says so when it expires
+    if [ -n "${TMO:-}" ]; then
+        # shellcheck disable=SC2086
+        TMO="timeout 1" STUB_SLOW_MAP=1 rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_TEST_CLK_300 -D FOO; R1=$?
+        expect_eq "a map compile that outlasts the timeout is refused" "$R1" 1
+        expect_has "and the refusal says it timed out" "${SEAL_WHY:-}" "timed out (timeout 1)"
+        expect_eq "and left no .map and no row" "$(ls "$RT1"/src/UTILS/*.map 2>/dev/null | grep -c . || true)$(_seal_rows "$RM" | grep -c . || true)" "0$((ROWS0 + 1))"
+    fi
+    # a tree file changed during the build (the stub edits one) is found by the check after it
+    # shellcheck disable=SC2086
+    STUB_EDIT="$RT1/src/UTILS/SD_FAT32_audit.spin2" rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_INCLUDE_STACK_REPORT; R1=$?
+    WHY1="${SEAL_WHY:-}"
+    gitc show v1.6.1:src/UTILS/SD_FAT32_audit.spin2 > "$RT1/src/UTILS/SD_FAT32_audit.spin2"
+    rt_add release-v1.6.1 SD_FAT32_audit "$RC1" -D SD_INCLUDE_STACK_REPORT; R2=$?
+    expect_eq "a release tree file edited during the build is refused" "$R1" 1
+    expect_has "that refusal is the check after the build, naming the digest" "$WHY1" "after the build: "
+    expect_has "and says the files are not the marker's" "$WHY1" "its marker records"
+    expect_eq "the same build with the tree left alone is sealed" "$R2" 0
+    pair "release build: a tree edited during it against one left alone" "$R1" "$R2"
+    # shellcheck disable=SC2086
+    seal_find_words "$RM" "$RREL/SD_format_card.spin2" "$FMT_W" "$RC1"
+    expect_eq "the formatter's row is found by its words and content" "$?" 0
+    expect_eq "its clock is the one the tree's build recorded" "$SEAL_CLOCK" 320000000
+    # the bench holds the tag's formatter row to its card gate and to the guard's edit, not only the seal
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "seal_bench_check accepts the release formatter's row as sealed" "$R2" 0
+    [ "$R2" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    LC_ALL=C awk -F '\t' -v OFS='\t' '!/^#/ && $5 ~ /SD_format_card[.]spin2$/ {
+        s = "," $4 ","; gsub(/,FORMAT_EXPECT_CID,/, ",", s); sub(/^,/, "", s); sub(/,$/, "", s); $4 = (s == "" ? "-" : s)
+    } { print }' "$RM" > "$W/fmt_nocid.tsv"
+    seal_bench_check "$W/fmt_nocid.tsv" "$P" "$(mmd5 "$W/fmt_nocid.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses the release formatter's row without FORMAT_EXPECT_CID" "$R1" 1
+    expect_has "that refusal names the symbol" "${SEAL_WHY:-}" "FORMAT_EXPECT_CID"
+    pair "bench formatter row: no card gate against the gate" "$R1" "$R2"
+    LC_ALL=C awk -F '\t' -v OFS='\t' '!/^#/ && $5 ~ /SD_format_card[.]spin2$/ { sub(/,seed=.*$/, "", $6) } { print }' \
+        "$RM" > "$W/fmt_noseed.tsv"
+    seal_bench_check "$W/fmt_noseed.tsv" "$P" "$(mmd5 "$W/fmt_noseed.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses the release formatter's row whose content names no edit" "$R1" 1
+    pair "bench formatter row: no guard edit against the edit" "$R1" "$R2"
+    # a tree made with no edit passes its own marker check, so only the formatter row's own check stands in the way
+    URT="tools/logs/release-trees/v1.6.2/src/UTILS"
+    { grep '^#' "$RM"; printf '0001/SD_format_card.bin\t%032d\t320000000\tFORMAT_EXPECT_CID\t%s\t%s\n' 0 \
+        "$URT/SD_format_card.spin2" "$RC2"; } > "$W/fmt_unedited.tsv"
+    seal_bench_check "$W/fmt_unedited.tsv" "$P" "$(mmd5 "$W/fmt_unedited.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses a formatter row from a tree that carries no guard edit" "$R1" 1
+    expect_has "that refusal is the formatter row's own" "${SEAL_WHY:-}" "does not carry the guard's edit psn_guard"
+    { grep '^#' "$RM"; printf '0001/SD_card_identify.bin\t%032d\t320000000\t-\t%s\t%s\n' 0 \
+        "$URT/SD_card_identify.spin2" "$RC2"; } > "$W/id_unedited.tsv"
+    seal_bench_check "$W/id_unedited.tsv" "$P" "$(mmd5 "$W/id_unedited.tsv")"; R2U=$?
+    expect_eq "the same tree's identify row is accepted (it is not the formatter)" "$R2U" 0
+    [ "$R2U" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
+    pair "bench: the unedited tree's formatter row against its identify row" "$R1" "$R2U"
+    { grep '^#' "$RM"; printf '0001/SD_card_identify.bin\t%032d\t320000000\t\t%s\t%s\n' 0 \
+        "$URT/SD_card_identify.spin2" "$RC2"; } > "$W/id_empty.tsv"
+    seal_bench_check "$W/id_empty.tsv" "$P" "$(mmd5 "$W/id_empty.tsv")"; R1=$?
+    expect_eq "seal_bench_check refuses a release row with an empty defines field" "$R1" 1
+    expect_has "that refusal names the empty field" "${SEAL_WHY:-}" "empty defines"
+    pair "bench: an empty defines field against a dash" "$R1" "$R2U"
+    # a file of the tree replaced by a symbolic link to the same bytes is not the tree the marker records
+    cp "$RT1/tools/run_test.sh" "$W/rt.keep"
+    rm -f "$RT1/tools/run_test.sh"; ln -s "$T/run_test.sh" "$RT1/tools/run_test.sh"
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R1=$?
+    rm -f "$RT1/tools/run_test.sh"; cp "$W/rt.keep" "$RT1/tools/run_test.sh"
+    expect_eq "seal_bench_check refuses a release tree whose run_test.sh is a link to the same bytes" "$R1" 1
+    seal_bench_check "$RM" "$P" "$(mmd5 "$RM")"; R2=$?
+    expect_eq "the same tree with the file back is accepted" "$R2" 0
+    pair "release tree: a linked file against the file" "$R1" "$R2"
+
+    # run_test.sh --download-only of a release row
+    RMM="$(mmd5 "$RM")"
+    seal_find "$RM" "$RREL/SD_card_identify.spin2" "" "$RC1"
+    rm -f "$STUB/term_calls.txt"
+    OUT="$("$T/run_test.sh" --download-only "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$RMM" -t 30 2>&1)"; OKRC=$?
+    expect_eq "a release row's binary reaches the terminal" "$(termed)" reached
+    KEPT="$(logof "$OUT")"
+    expect_has "the kept log names the release tree's source" "$(grep -a 'run_test.sh BINARY' "$KEPT" 2>/dev/null)" "src=$RREL/SD_card_identify.spin2"
+    expect_has "and the row's content, whose edit list names the tree" "$(grep -a 'run_test.sh BINARY' "$KEPT" 2>/dev/null)" " content=$RC1"
+    sed "s/^sha=.*/sha=$(printf '%040d' 5)/" "$W/marker.keep" > "$RT1/.release-tree"
+    refused_case "a release row whose tree's marker is not the tag's" "$SEAL_BIN" --expect-md5 "$SEAL_MD5" --manifest-md5 "$RMM"
+    cp "$W/marker.keep" "$RT1/.release-tree"
+    refused_case "another --expect-md5 for a release row" "$SEAL_BIN" --expect-md5 00000000000000000000000000000000 --manifest-md5 "$RMM"
+
+    # seal_build.sh: a sheet whose lines name the release tree's sources
+    printf '# a release sheet\n| R1 | identify | `./run_test.sh logs/release-trees/v1.6.1/src/UTILS/SD_card_identify.spin2 -t 40` |\n| R2 | audit | `./run_test.sh logs/release-trees/v1.6.1/src/UTILS/SD_FAT32_audit.spin2 -t 40` |\n' > "$W/sheet_rel.md"
+    printf '| R3 | format | `./run_test.sh logs/release-trees/v1.6.1/src/UTILS/SD_format_card.spin2 %s -t 40` |\n' "$FMT_D" >> "$W/sheet_rel.md"
+    sed 's#release-trees/v1.6.1#release-trees/v1.6.2#g' "$W/sheet_rel.md" > "$W/sheet_rel_unguarded.md"
+    rm -rf "$W/seal_rel" "$W/seal_rel2"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rel.md" --out "$W/seal_rel" 2>&1)"; R2=$?
+    expect_eq "seal_build seals a sheet of release-tree lines (identify, audit, the guarded formatter)" "$R2" 0
+    [ "$R2" -eq 0 ] || printf '%s\n' "$OUT" | tail -12 | sed 's/^/    seal_build: /'
+    expect_eq "seal_build: that seal holds the three programs" "$(grep -vc '^#' "$W/seal_rel/manifest.tsv" 2>/dev/null)" 3
+    expect_eq "seal_build: every row carries the tree's content" "$(awk -F '\t' '!/^#/ && $6 == "'"$RC1"'" { n++ } END { print n + 0 }' "$W/seal_rel/manifest.tsv")" 3
+    SRM="$(_seal_md5 "$W/seal_rel/manifest.tsv")"
+    seal_find "$W/seal_rel/manifest.tsv" "$RREL/SD_card_identify.spin2" "" "$RC1"
+    expect_has "seal_build prints the step's download command with the row's md5 and the manifest's" "$OUT" \
+        "--download-only ${SEAL_BIN#"$T"/} --expect-md5 $SEAL_MD5 --manifest-md5 $SRM -t 40"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rel_unguarded.md" --out "$W/seal_rel2" 2>&1)"; R1=$?
+    expect_eq "seal_build refuses the same sheet from the tree without the guard edit" "$R1" 1
+    expect_has "and says the formatter is not sealed without it" "$OUT" "psn_guard"
+    pair "seal_build: a release formatter without the guard edit against with it" "$R1" "$R2"
+    printf '# a sheet\n| R4 | identify | `./run_test.sh logs/release-trees/v0.0.0/src/UTILS/SD_card_identify.spin2 -t 40` |\n' > "$W/sheet_rel_none.md"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rel_none.md" --out "$W/seal_rel3" 2>&1)"; R1=$?
+    expect_eq "seal_build refuses a line whose source is in no release tree" "$R1" 1
+    # a directory under the release trees that is no release tree (no marker): the refusal says why, in its own words
+    mkdir -p "$T/logs/release-trees/v9.9.9/src/UTILS"; echo "' placeholder" > "$T/logs/release-trees/v9.9.9/src/UTILS/SD_card_identify.spin2"
+    printf '# a sheet\n| R5 | identify | `./run_test.sh logs/release-trees/v9.9.9/src/UTILS/SD_card_identify.spin2 -t 40` |\n' > "$W/sheet_rel_nomarker.md"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rel_nomarker.md" --out "$W/seal_rel4" 2>&1)"; R1=$?
+    rm -rf "$T/logs/release-trees/v9.9.9"
+    expect_eq "seal_build refuses a source in a directory that has no marker" "$R1" 1
+    expect_has "and prints the reason, the missing marker" "$OUT" "NOT SEALED: "
+    expect_has "that names the marker as not there" "$OUT" ".release-tree is not there"
+    pair "seal_build: a release directory with no marker against a release tree" "$R1" "$R2"
+    # a line naming a program that reaches the formatter's object from the tree is not sealed, and says so
+    printf '# a sheet\n| R6 | demo shell | `./run_test.sh logs/release-trees/v1.6.1/src/DEMO/SD_demo_shell.spin2 -t 40` |\n' > "$W/sheet_rel_shell.md"
+    OUT="$(cd "$T" && ./seal_build.sh --sheet "$W/sheet_rel_shell.md" --out "$W/seal_rel5" 2>&1)"; R1=$?
+    expect_eq "seal_build refuses a release-tree program its tag does not list (this one reaches the formatter's object)" "$R1" 1
+    expect_has "and says it is not on the sealable list" "$OUT" "is not on the sealable list of release tree v1.6.1"
+    pair "seal_build: a release program off the list against the sheet of listed ones" "$R1" "$R2"
+fi
 
 echo "test_seal: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

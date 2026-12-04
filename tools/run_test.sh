@@ -22,7 +22,10 @@
 # source for the BINARY line's src=. Before anything is downloaded the seal is held to the sheet and the tree by the
 # one bench check every reader runs (lib_seal.sh seal_bench_check): the manifest's md5 is --manifest-md5 (the sheet's),
 # its header is clean (dirty=0) and records the single-driver gate, it was sealed from the seal scope's last commit in
-# this tree, and the seal scope (the source scope and tools/, less tools/logs/) is clean in the working tree. Refused:
+# this tree, and the seal scope (the source scope and tools/, less tools/logs/) is clean in the working tree; and every
+# row of release-tree content (tag=<tag>@<8 hex>[,seed=<edits>], a build of a released tag's source, tools/release_tree.sh)
+# has its tree's marker naming that tag, those edits and the commit the tag names now, and the tree's files at the digest
+# the marker records. A row of any content is found by its file and held to --expect-md5 the same way. Refused:
 #   exit 64  a malformed invocation, before anything is read: --expect-md5 or --manifest-md5 not given (an unpinned
 #            download proves nothing about what ran); a build option given (-D, --external, --stack-report,
 #            --cache-verify, --build-only: nothing is built, and the build is the manifest's); --download-only
@@ -85,8 +88,12 @@
 #     initiating shutdown. The decision is rv_silence_decide in lib_verdict.sh.
 #
 # Lines this script appends to the copied log, each at the start of a line with no timestamp:
-#   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source>   (src= relative to the project root; under
-#       --download-only the manifest row's src, which for a seeded-fault tree names the source in tools/logs/seed/<tree>/)
+#   [SYSTEM] run_test.sh BINARY md5=<hex> file=<binary> src=<source> [content=<content>]
+#       (src= relative to the project root; under --download-only the manifest row's src, which for a seeded-fault
+#       tree names the source in tools/logs/seed/<tree>/ and for a release build the source in
+#       tools/logs/release-trees/<tag>/. content= is given only under --download-only, for a row whose content is not
+#       "-": the row's seed=<edits> or tag=<tag>@<8 hex>[,seed=<edits>] as the manifest holds it. A release row's
+#       edit list names the tree its source is a file of, whatever program the row is)
 #   [SYSTEM] run_test.sh TERMINAL exit=<raw code> silence_flag=<content, "empty" or "absent">
 #       pnut-term-ts's exit status and the silence flag file's first line, both read before either
 #       is remapped. A measurement only: it changes no verdict. A non-empty flag is what makes the
@@ -250,6 +257,7 @@ EXTRA_DEFINE_FLAGS=""
 EXTRA_TERM_FLAGS=""
 EXPECT_MD5=""
 MANIFEST_MD5=""     # --manifest-md5: the md5 the sheet gives the seal's manifest (--download-only)
+BIN_CONTENT=""      # the BINARY line's " content=<the row's content>", for a sealed row whose content is not "-"
 BUILD_ONLY=0
 
 while [[ $# -gt 0 ]]; do
@@ -410,6 +418,7 @@ if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
     BIN_FILE="$(basename "$ABS_BIN")"
     BUILD_CLOCK_HZ="$SEAL_CLOCK"
     BIN_SRC="$SEAL_SRC"
+    [[ "$SEAL_CONTENT" == "-" ]] || BIN_CONTENT=" content=$SEAL_CONTENT"
     ALL_DEFINE_FLAGS=""
     for _sym in ${SEAL_DEFINES//,/ }; do
         ALL_DEFINE_FLAGS="$ALL_DEFINE_FLAGS -D $_sym"
@@ -880,7 +889,7 @@ if [[ -n "$LOG_FILE" ]]; then
         BIN_SRC="$ABS_TEST_FILE"
         [[ "$BIN_SRC" == "$PROJECT_ROOT/"* ]] && BIN_SRC="${BIN_SRC#"$PROJECT_ROOT/"}"
     fi
-    echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}" >> "$LOG_FILE"
+    echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}${BIN_CONTENT}" >> "$LOG_FILE"
     echo "[SYSTEM] run_test.sh TERMINAL exit=${RAW_PNUT_EXIT_CODE} silence_flag=${RAW_SILENCE_FLAG}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
     # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock). The
