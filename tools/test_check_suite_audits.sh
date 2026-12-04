@@ -39,6 +39,15 @@
 #               is refused, naming the state and its first bench line, unless some bench line of it is run_apparatus.sh
 #               with no --only, first, last or between others; only run_apparatus.sh --only lines, or none, is refused;
 #               a green stamp accepts a visit with no apparatus line; a visit with no bench line is not judged
+#   sealed src  a --download-only binary is judged on the source its seal's manifest gives it (a roster file), and
+#               refused when the source is none the gate judges, the row or the manifest is missing, or the source
+#               prints the totals and never declares
+#   release     a binary built from a release tree is placed, listed RELEASE and left out of the counts when its path
+#               is a sealable program of its tag and its content names the tag at the pinned commit with the tag's
+#               edits in order (a tag with no edits: no list); refused, the condition named, for a program not on the
+#               list, a tag the JSON lacks, another commit, a missing, shortened, reordered or surplus edit list,
+#               another tag, a content that is no tag, a path or a place that differs only by case, and a file named
+#               as a suite; a JSON that is missing or does not parse is exit 2, and is not read without a release row
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   confirm     a confirm row never changes a state: a pair with or without one is CLEAN, and a confirm with no
 #               pair is PARTIAL
@@ -1086,6 +1095,126 @@ SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_no
 mv "$MAN13.away" "$MAN13"
 expect_eq    "manifest: a seal with no manifest is refused" "$RC" "1"
 expect_has   "manifest: and says so" "$OUT" "no manifest at"
+
+# ================================================================================================
+# release rows: a sealed binary built from a release tree is placed from its manifest row and the project's
+# release_tree_edits.json (read by a copy of release_tree_edit.py), listed as RELEASE, and never judged or counted
+# ================================================================================================
+RT13="tools/logs/release-trees"
+REL_SHA=0123456789abcdef0123456789abcdef01234567
+cp "$REAL_ROOT/tools/release_tree_edit.py" "$P13/tools/"
+# rel_json <file> <commit>: the manifest of two tags, v9.9.9 with two edits and v8.8.8 with none
+rel_json() {
+    printf '%s\n' '{' \
+        '  "sealable": {' \
+        "    \"v9.9.9\": {\"commit\": \"$2\", \"programs\": [\"src/UTILS/SD_rel_tool.spin2\", \"src/UTILS/SD_rel_fmt.spin2\"]," \
+        '               "guarded": "src/UTILS/SD_rel_fmt.spin2", "guard_object": "src/UTILS/rel_obj.spin2"},' \
+        "    \"v8.8.8\": {\"commit\": \"$2\", \"programs\": [\"src/UTILS/SD_rel_tool.spin2\"]," \
+        '               "guarded": "src/UTILS/SD_rel_tool.spin2", "guard_object": "src/UTILS/rel_obj.spin2"}' \
+        '  },' \
+        '  "tags": {"v9.9.9": {"edit_b": {"steps": []}, "edit_a": {"steps": []}}}' \
+        '}' > "$1"
+}
+REL_JSON="$P13/tools/release_tree_edits.json"
+rel_json "$REL_JSON" "$REL_SHA"
+REL_OK="tag=v9.9.9@01234567,seed=edit_b,edit_a"
+rel_row() {  # rel_row <seal-relative binary> <src> <content>
+    printf '%s\t%s\t1\t-\t%s\t%s\n' "$1" "$SEAL_PIN" "$2" "$3" >> "$MAN13"
+}
+rel_row 0010/rel_ok.bin      "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "$REL_OK"
+rel_row 0011/rel_noedits.bin "$RT13/v8.8.8/src/UTILS/SD_rel_tool.spin2" "tag=v8.8.8@01234567"
+rel_row 0012/rel_unlisted.bin "$RT13/v9.9.9/src/UTILS/SD_rel_other.spin2" "$REL_OK"
+rel_row 0013/rel_notag.bin   "$RT13/v7.7.7/src/UTILS/SD_rel_tool.spin2" "tag=v7.7.7@01234567"
+rel_row 0014/rel_commit.bin  "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "tag=v9.9.9@76543210,seed=edit_b,edit_a"
+rel_row 0015/rel_fewer.bin   "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "tag=v9.9.9@01234567,seed=edit_b"
+rel_row 0016/rel_order.bin   "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "tag=v9.9.9@01234567,seed=edit_a,edit_b"
+rel_row 0017/rel_bare.bin    "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "tag=v9.9.9@01234567"
+rel_row 0018/rel_case.bin    "$RT13/v9.9.9/src/UTILS/sd_rel_tool.spin2" "$REL_OK"
+rel_row 0019/rel_place.bin   "tools/logs/Release-Trees/v9.9.9/src/UTILS/SD_rel_tool.spin2" "$REL_OK"
+rel_row 0020/rel_suite.bin   "$RT13/v9.9.9/$SD/SD_RT_other_tests.spin2" "$REL_OK"
+rel_row 0021/rel_dash.bin    "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "-"
+rel_row 0022/rel_tag.bin     "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "tag=v8.8.8@01234567"
+rel_row 0023/rel_extra.bin   "$RT13/v8.8.8/src/UTILS/SD_rel_tool.spin2" "tag=v8.8.8@01234567,seed=edit_b"
+# rel_gate <name> <seal-relative binary>: the gate on a sheet that downloads that one binary
+rel_gate() {
+    sealed_sheet "$W/sheet_rel_$1.md" "$2"
+    SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_rel_$1.md"
+}
+rel_gate ok 0010/rel_ok.bin
+expect_eq    "release: a sealable program at the pinned commit with the tag's edits is placed" "$RC" "0"
+expect_line  "release: and listed" "$OUT" RELEASE "$RT13/v9.9.9/src/UTILS/SD_rel_tool.spin2" "(v9.9.9@01234567, edits edit_b,edit_a: a released program, not judged here)"
+expect_has   "release: and not counted" "$OUT" "CLEAN 0   PARTIAL 0   NEVER 0   (files 0)"
+expect_lacks "release: and not judged against the ledger" "$OUT" "NEVER    "
+rel_gate noedits 0011/rel_noedits.bin
+expect_eq    "release: a tag with no edits is placed by a content with no seed list" "$RC" "0"
+expect_line  "release: and says it has none" "$OUT" RELEASE "$RT13/v8.8.8/src/UTILS/SD_rel_tool.spin2" "(v8.8.8@01234567, edits none: a released program, not judged here)"
+# beside a judged file, the RELEASE line leaves the verdict and the counts to the judged file
+{
+    printf '| `logs/seal/t/manifest.tsv` | `%s` |\n' "$SEAL_PIN"
+    printf 'step 1: `./run_test.sh --download-only logs/seal/t/0010/rel_ok.bin --expect-md5 %s --manifest-md5 %s -t 60`\n' "$SEAL_PIN" "$SEAL_PIN"
+    printf 'step 2: `./run_test.sh --download-only logs/seal/t/0001/probe_one.bin --expect-md5 %s --manifest-md5 %s -t 60`\n' "$SEAL_PIN" "$SEAL_PIN"
+    printf 'step 3: `./run_test.sh --download-only logs/seal/t/0010/rel_ok.bin --expect-md5 %s --manifest-md5 %s -t 60`\n' "$SEAL_PIN" "$SEAL_PIN"
+} > "$W/sheet_rel_both.md"
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_rel_both.md"
+expect_eq    "release: beside a CLEAN roster file the sheet passes" "$RC" "0"
+expect_has   "release: and only the roster file is counted" "$OUT" "CLEAN 1   PARTIAL 0   NEVER 0   (files 1)"
+expect_eq    "release: a program downloaded twice is listed once" "$(printf '%s\n' "$OUT" | grep -c '^RELEASE ')" "1"
+rel_gate unlisted 0012/rel_unlisted.bin
+expect_eq    "release: a program the tag does not list as sealable is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "src/UTILS/SD_rel_other.spin2 is not one of the sealable programs of tag v9.9.9"
+expect_lacks "release: and prints no RELEASE line" "$OUT" "RELEASE  "
+rel_gate notag 0013/rel_notag.bin
+expect_eq    "release: a tag the JSON does not hold is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "tag v7.7.7 has no sealable list"
+rel_gate commit 0014/rel_commit.bin
+expect_eq    "release: a content naming another commit is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names v9.9.9@76543210, and tools/release_tree_edits.json pins v9.9.9 to commit 01234567"
+rel_gate fewer 0015/rel_fewer.bin
+expect_eq    "release: a content lacking one of the tag's edits is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names the edits [edit_b], and the edits of tag v9.9.9 in tools/release_tree_edits.json are [edit_b,edit_a]"
+rel_gate order 0016/rel_order.bin
+expect_eq    "release: a content naming the edits in another order is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names the edits [edit_a,edit_b]"
+rel_gate bare 0017/rel_bare.bin
+expect_eq    "release: a content with no edit list, for a tag that has edits, is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names the edits [none]"
+rel_gate case 0018/rel_case.bin
+expect_eq    "release: a program path that differs from the listed one only by case is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "matches the sealable program src/UTILS/SD_rel_tool.spin2 of tag v9.9.9 only when letter case is ignored"
+rel_gate place 0019/rel_place.bin
+expect_eq    "release: the release trees' place spelled in another case is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "only when letter case is ignored, and a release tree's source is spelled as that place is"
+rel_gate suite 0020/rel_suite.bin
+expect_eq    "release: a release tree's file named as a suite is refused by the release rule" "$RC" "1"
+expect_has   "release: and not taken for a suite" "$OUT" "is not one of the sealable programs of tag v9.9.9"
+rel_gate dash 0021/rel_dash.bin
+expect_eq    "release: a release source whose content is not a tag is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "content is [-], not tag=v9.9.9@01234567,seed=edit_b,edit_a"
+rel_gate tag 0022/rel_tag.bin
+expect_eq    "release: a content naming another tag than the tree's is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names tag v8.8.8, and its source is in the release tree of tag v9.9.9"
+rel_gate extra 0023/rel_extra.bin
+expect_eq    "release: a content with an edit list, for a tag that has no edits, is refused" "$RC" "1"
+expect_has   "release: and says so" "$OUT" "names the edits [edit_b], and the edits of tag v8.8.8 in tools/release_tree_edits.json are [none]"
+# the pin is read from the JSON: the same row is refused once the JSON pins the tag to another commit
+rel_json "$REL_JSON" "fedcba9876543210fedcba9876543210fedcba98"
+rel_gate repin 0010/rel_ok.bin
+expect_eq    "release: a row at the old commit is refused when the JSON pins another" "$RC" "1"
+expect_has   "release: and names the pin" "$OUT" "pins v9.9.9 to commit fedcba98"
+# a JSON that cannot be read is not a verdict: not JSON, then no file at all
+printf 'not json\n' > "$REL_JSON"
+rel_gate badjson 0010/rel_ok.bin
+expect_eq    "release: a JSON that does not parse is exit 2" "$RC" "2"
+expect_has   "release: and says so" "$OUT" "could not be read"
+rm -f "$REL_JSON"
+rel_gate nojson 0010/rel_ok.bin
+expect_eq    "release: a missing JSON is exit 2" "$RC" "2"
+expect_has   "release: and says so" "$OUT" "cannot be read"
+rel_json "$REL_JSON" "$REL_SHA"
+# a sheet with no release row never reads the JSON
+rm -f "$REL_JSON"
+SEAL_AS_WRITTEN=1 MANIFEST_AS_WRITTEN=1 run_gate "$P13" --sheet "$W/sheet_man_roster.md"
+expect_eq    "release: a sheet with no release row does not need the JSON" "$RC" "0"
 
 # ================================================================================================
 # portability: bash 3.2 lacks these; the gate and this test must hold none

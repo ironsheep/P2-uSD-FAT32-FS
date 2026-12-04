@@ -113,6 +113,18 @@
 # sheet, for the audit state and for the undeclared rule. The sheet is refused (exit 1, the line shown) when the manifest
 # or the row cannot be found, or the source is none of: a suite (SD_RT_*_tests), an apparatus program, a roster file, or
 # a file already in what the sheet is judged on (an object a judged program includes).
+# A source in a release tree (tools/logs/release-trees/<tag>/, tools/release_tree.sh) is a released program built from a
+# tag, not source the ledger judges: it is placed without an audit, and listed as
+# "RELEASE <source> (<tag>@<8 hex>, edits <list>: a released program, not judged here)", outside the counts, when
+#   - its path is tools/logs/release-trees/<tag>/<program>, spelled exactly so, with <tag> a key of "sealable" in
+#     tools/release_tree_edits.json and <program> one of that tag's "programs" (a path that matches only when letter case
+#     is ignored is refused: the shared tree's file system would open the same file for it), and
+#   - the row's content column is tag=<tag>@<the first 8 hex digits of the tag's pinned "commit">, followed by
+#     ,seed=<the tag's edits in the "tags" section, in the file's order> when the tag has edits, and by nothing when not.
+# Any other source in the release trees' place, in any letter case, refuses the sheet (exit 1, the failed condition
+# named), whatever its file name. Only the manifest row and the JSON are read (through tools/release_tree_edit.py);
+# holding the tree to the tag (the rebuild, the digest) is the seal's work (tools/lib_seal.sh). A JSON that cannot be
+# read is exit 2.
 #
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
@@ -450,6 +462,106 @@ report_survey() {
 $1
 EOF
     N_CLEAN=$c; N_PARTIAL=$p; N_NEVER=$n
+}
+
+# release_place <manifest src> <manifest content>: whether a sealed row whose source lies in the release trees' place
+# (SEAL_RELEASE_TREES of tools/lib_scope.sh, compared without letter case by the caller) is a released program the sheet
+# may download without an audit (SEALED SOURCES in the header). 0 with REL_NOTE, the words of its RELEASE line; 1 with
+# REL_WHY, the condition that failed. The tag's sealable programs, its pinned commit and its edits are read from
+# tools/release_tree_edits.json by tools/release_tree_edit.py (--sealable, --list); exit 2 when they cannot be read.
+release_place() {
+    local src="$1" content="$2" trees rest tag path out rc kind val programs="" commit="" p found="" nocase="" edits want
+    local lpath body ctag after csha cseed
+    REL_NOTE=""; REL_WHY=""
+    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; exit 2; }
+    trees="$SEAL_RELEASE_TREES"
+    case "$src" in
+        "$trees"*) ;;
+        *) REL_WHY="its path is in $trees only when letter case is ignored, and a release tree's source is spelled as that place is"
+           return 1 ;;
+    esac
+    rest="${src#"$trees"}"
+    tag="${rest%%/*}"; path="${rest#*/}"
+    if [ "$rest" = "$tag" ] || [ -z "$path" ] || ! printf '%s\n' "$tag" | grep -q -E '^[A-Za-z0-9_-][A-Za-z0-9._-]*$'; then
+        REL_WHY="its path is not $trees<tag>/<a program of the tag>"
+        return 1
+    fi
+    if [ ! -r "$ROOT/tools/release_tree_edit.py" ] || [ ! -r "$ROOT/tools/release_tree_edits.json" ]; then
+        echo "check_suite_audits: the sheet downloads a binary built from $src, and tools/release_tree_edit.py or tools/release_tree_edits.json cannot be read, so the release tree's programs cannot be placed" >&2
+        exit 2
+    fi
+    out=$(python3 -I "$ROOT/tools/release_tree_edit.py" --sealable "$tag" 2>&1); rc=$?
+    case "$rc" in
+        0) ;;
+        3) REL_WHY="tag $tag has no sealable list in tools/release_tree_edits.json"; return 1 ;;
+        1) REL_WHY="the sealable list of tag $tag in tools/release_tree_edits.json is unusable ($(printf '%s' "$out" | tr '\n' ' '))"; return 1 ;;
+        *) echo "check_suite_audits: the sheet downloads a binary built from $src, and the sealable list of tools/release_tree_edits.json could not be read ($(printf '%s' "$out" | tr '\n' ' '))" >&2
+           exit 2 ;;
+    esac
+    while IFS="$TAB" read -r kind val; do
+        case "$kind" in
+            program) programs="$programs
+$val" ;;
+            commit)  commit="$val" ;;
+        esac
+    done <<EOF
+$out
+EOF
+    lpath=$(printf '%s' "$path" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if [ "$p" = "$path" ]; then found=1
+        elif [ "$(printf '%s' "$p" | LC_ALL=C tr '[:upper:]' '[:lower:]')" = "$lpath" ]; then nocase="$p"; fi
+    done <<EOF
+$programs
+EOF
+    if [ -z "$found" ]; then
+        if [ -n "$nocase" ]; then
+            REL_WHY="$path matches the sealable program $nocase of tag $tag only when letter case is ignored, and the spelling must be the list's"
+        else
+            REL_WHY="$path is not one of the sealable programs of tag $tag in tools/release_tree_edits.json ($(printf '%s\n' "$programs" | grep . | tr '\n' ' ' | sed 's/ $//'))"
+        fi
+        return 1
+    fi
+    if ! edits=$(python3 -I "$ROOT/tools/release_tree_edit.py" --list "$tag" 2>&1); then
+        echo "check_suite_audits: the sheet downloads a binary built from $src, and the edits of tag $tag in tools/release_tree_edits.json could not be read ($(printf '%s' "$edits" | tr '\n' ' '))" >&2
+        exit 2
+    fi
+    edits=$(printf '%s\n' "$edits" | grep . | tr '\n' ',')
+    edits="${edits%,}"
+    commit=$(printf '%s' "$commit" | cut -c1-8)
+    want="tag=$tag@$commit${edits:+,seed=$edits}"
+    case "$content" in
+        tag=*@*) ;;
+        *) REL_WHY="its row's content is [$content], not $want (tag=<tag>@<8 hex>[,seed=<edits>])"; return 1 ;;
+    esac
+    body="${content#tag=}"; ctag="${body%%@*}"; after="${body#*@}"; csha="${after%%,*}"; cseed=""
+    if [ "$after" != "$csha" ]; then cseed="${after#*,}"; cseed="${cseed#seed=}"; fi
+    if [ "$ctag" != "$tag" ]; then
+        REL_WHY="its row's content names tag $ctag, and its source is in the release tree of tag $tag"
+    elif [ "$csha" != "$commit" ]; then
+        REL_WHY="its row's content names $tag@$csha, and tools/release_tree_edits.json pins $tag to commit $commit"
+    elif [ "$cseed" != "$edits" ]; then
+        REL_WHY="its row's content names the edits [${cseed:-none}], and the edits of tag $tag in tools/release_tree_edits.json are [${edits:-none}], in that order"
+    elif [ "$content" != "$want" ]; then
+        REL_WHY="its row's content is [$content], not $want"
+    fi
+    [ -z "$REL_WHY" ] || return 1
+    REL_NOTE="$tag@$commit, edits ${edits:-none}: a released program, not judged here"
+    return 0
+}
+
+# report_release <newline-separated "source<TAB>note" lines>: each as "RELEASE <source> (<note>)". A released program is
+# not audited here, so it is not counted and changes no verdict.
+report_release() {
+    local s n
+    [ -n "$1" ] || return 0
+    while IFS="$TAB" read -r s n; do
+        [ -n "$s" ] || continue
+        printf 'RELEASE  %s  (%s)\n' "$s" "$n"
+    done <<EOF
+$1
+EOF
 }
 
 # sealed_rule_awk: reads the visit's text on stdin and prints one line for each bench runner invocation that does not run
@@ -829,6 +941,7 @@ sheet_lookalikes() {
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed smoke_steps unsealed undeclared
     local marked survey_text main_text survey_toks survey_files survey_bad
+    local mrow content dl_rel rel_trees_lower
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
@@ -1050,7 +1163,12 @@ $APPARATUS_DIR/$(basename "$f")"
     # NNNN/<name>.bin, column src. The source is judged with the sheet. A manifest or row that cannot be found, or a
     # source that is not a suite, an apparatus program, a roster file or a file already in the judged set, refuses the
     # sheet: a program the gate cannot place is one it did not judge.
-    dl_bad=""; dl_src=""
+    # A source in the release trees' place (in any letter case, whatever its file name) is never judged against the
+    # ledger: release_place places it from its manifest row and tools/release_tree_edits.json, or says which condition
+    # failed. A placed one is listed as a RELEASE line and joins neither the judged files nor the counts.
+    dl_bad=""; dl_src=""; dl_rel=""
+    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; exit 2; }
+    rel_trees_lower=$(printf '%s' "$SEAL_RELEASE_TREES" | LC_ALL=C tr '[:upper:]' '[:lower:]')
     dl_lines=$(printf '%s\n' "$text" | awk '
         {
             line = $0; rest = line
@@ -1082,12 +1200,24 @@ $APPARATUS_DIR/$(basename "$f")"
   $dl_line   [no manifest at $mpath for $bin]"
             continue
         fi
-        src=$(awk -F'\t' -v f="$mnum/$mfile" '/^[ \t]*#/ { next } $1 == f { print $5; exit }' "$mpath")
+        mrow=$(awk -F'\t' -v f="$mnum/$mfile" '/^[ \t]*#/ { next } $1 == f { print $5 "\t" $6; exit }' "$mpath")
+        src="${mrow%%$TAB*}"; content="${mrow#*$TAB}"
         if [ -z "$src" ]; then
             dl_bad="$dl_bad
   $dl_line   [$mpath has no row for $mnum/$mfile]"
             continue
         fi
+        case "$(printf '%s' "$src" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+            "$rel_trees_lower"*)
+                if release_place "$src" "$content"; then
+                    dl_rel="$dl_rel
+$src$TAB$REL_NOTE"
+                else
+                    dl_bad="$dl_bad
+  $dl_line   [$bin is built from $src, a release tree's source that is not placed: $REL_WHY]"
+                fi
+                continue ;;
+        esac
         sbase=$(basename "$src")
         if printf '%s\n' "$sbase" | grep -q -E '^SD_RT_[A-Za-z0-9_]+_tests\.spin2$' \
             || printf '%s\n' "$src" | grep -q -E "^$APPARATUS_DIR/RT_apparatus_" \
@@ -1112,6 +1242,7 @@ EOF
         files=$(obj_closure "$files
 $dl_src")
     fi
+    dl_rel=$(printf '%s\n' "$dl_rel" | grep . | sort -u || true)
     # Every suite and apparatus program runs on the framework, so a sheet that names one is judged on it too.
     if printf '%s\n' "$files" | grep -q -E "^($SUITE_DIR|$APPARATUS_DIR)/(SD_RT_|RT_apparatus_)"; then
         for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2; do
@@ -1167,6 +1298,7 @@ EOF
     fi
     if [ -z "$files" ]; then
         echo "sheet $sheet names no regression suite, no apparatus program and no roster file"
+        report_release "$dl_rel"
         report_survey "$survey_files"
         print_counts
         finish
@@ -1178,6 +1310,7 @@ EOF
     done <<EOF
 $files
 EOF
+    report_release "$dl_rel"
     report_survey "$survey_files"
     print_counts
     finish
