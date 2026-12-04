@@ -1,5 +1,7 @@
 # Card: Samsung EVO Select 32GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 21: CID, CSD, SCR identical; classes as read from its SD status: Class 10, U1, V0 (none), no application class (A0).
+
 **Label:** [`samsung-evo-select-32gb`](CARD-LABELS.md#samsung-evo-select-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$1B_GB1QT_3.0_55976740_202003`
@@ -68,7 +70,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $EE $7F $7F $80 $0A $40 $40 $55
 SCR: $02 $85 $84 $82 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$02` (CMD23 advertised; CMD20 not). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed classes are not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$02` (CMD23 advertised; CMD20 not). **ACMD13 (SD status), read at the catalog identity pass (position 21, source a94bec20, 2026-11-29): Class 10, UHS grade U1, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$04`, `$1C`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-21/census.log` REG-SDSTAT-LO). **The label prints U3; the card reports U1** (UHS_SPEED_GRADE is the high nibble of byte 14, `$1`). Both are recorded; neither is picked. The August census did not read it.
 
 ## Still owed
 

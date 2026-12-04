@@ -1,5 +1,7 @@
 # Card: SanDisk MAX Endurance 32GB SDHC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 08: CID, CSD, SCR identical; PSN decimal checked correct; CCC decode corrected; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`sandisk-max-endurance-32gb`](CARD-LABELS.md#sandisk-max-endurance-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SH32G_8.0_5BFECCD8_202508`
@@ -41,7 +43,7 @@ SCR: $02 $35 $84 $87 $00 $00 $00 $00
 | TAAC | [119:112] | $0E | Read access time-1 | **[USED]** |
 | NSAC | [111:104] | $00 | 0 CLK cycles | **[USED]** |
 | TRAN_SPEED | [103:96] | $32 | 25 MHz max | **[USED]** |
-| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10 | [INFO] |
+| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10,11 | [INFO] |
 | READ_BL_LEN | [83:80] | 9 | 512 bytes | [INFO] |
 | READ_BL_PARTIAL | [79] | 0 | Not allowed | [INFO] |
 | WRITE_BLK_MISALIGN | [78] | 0 | Not allowed | [INFO] |

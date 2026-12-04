@@ -1,5 +1,7 @@
 # Card: Western Digital WD Purple QD101 64GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 16: CID, CSD, SCR identical; PSN decimal and CCC decode corrected; classes as read from its SD status: Class 10, U1, V10, A2.
+
 **Label:** [`wd-purple-qd101-64gb`](CARD-LABELS.md#wd-purple-qd101-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_WX64G_8.0_EEBAD6C0_202403`
@@ -29,7 +31,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (ASCII) | [INFO] |
 | PNM | [103:64] | $57 $58 $36 $34 $47 | "WX64G" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $EEBA_D6C0 | 4,009,035,456 | [INFO] |
+| PSN | [55:24] | $EEBA_D6C0 | 4,005,222,080 | [INFO] |
 | MDT | [19:8] | $183 | 2024-03 (March 2024) | [INFO] |
 | CRC7 | [7:1] | $25 | $25 | [INFO] |
 
@@ -41,7 +43,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | TAAC | [119:112] | $0E | Read access time-1 | **[USED]** |
 | NSAC | [111:104] | $00 | 0 CLK cycles | **[USED]** |
 | TRAN_SPEED | [103:96] | $32 | 25 MHz max | **[USED]** |
-| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10 | [INFO] |
+| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10,11 | [INFO] |
 | READ_BL_LEN | [83:80] | 9 | 512 bytes | [INFO] |
 | READ_BL_PARTIAL | [79] | 0 | Not allowed | [INFO] |
 | WRITE_BLK_MISALIGN | [78] | 0 | Not allowed | [INFO] |
@@ -275,7 +277,7 @@ Class 10, U1, A2, V10, SPI 25 MHz
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2)
 - **SD_SECURITY = 4** -- SDXC Card security v3.xx (CPRM)
 - **CMD_SUPPORT $07** -- CMD20, CMD23 and CMD48/49 advertised in the SCR
-- **CCC $DB7** = Classes 0,1,2,4,5,7,8,10 (includes Class 10 switch, Class 2 block read)
+- **CCC $DB7** = Classes 0,1,2,4,5,7,8,10,11 (includes Class 10 switch, Class 2 block read, Class 11 video speed class)
 - **COPY flag = 1** -- indicates factory pre-loaded content or copy card
 - **CMD6 High Speed:** the 27 MHz `CMD6 FAIL` row is a result of a driver that no longer exists (see the withdrawal above). The 2026-08-24 census on driver v1.8.0 records a clean decline (the card was asked and said no; error 0), not a failed switch
 - First Western Digital / WD Purple card in collection (card #20)

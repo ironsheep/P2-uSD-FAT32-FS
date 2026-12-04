@@ -1,8 +1,10 @@
 # Card: Lexar Red MicroSD XC A1 V30 U3 64GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 25 = in-service unit `$31899471`: CID, PSN, CRC7 and designator corrected to that unit (earlier values were the retired unit `$33549024`'s); CSD, OCR, SCR identical; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`lexar-a1-v30-u3-64gb`](CARD-LABELS.md#lexar-a1-v30-u3-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
-**Unit status:** the unit in service is PSN `$31899471` (back in service 2026-10-29); it has no census row yet and owes one. Unit PSN `$33549024` is **RETIRED** as of 2026-10-29 (unreadable, `initCardOnly()` error -1; see the note under the designator). The designator and the registers on this page were read from the retired `$33549024` unit (per the note under the designator).
+**Unit status:** the unit in service is PSN `$31899471` (back in service 2026-10-29); it has no census row yet and owes one. Unit PSN `$33549024` is **RETIRED** as of 2026-10-29 (unreadable, `initCardOnly()` error -1; see the note under the designator). The designator and the CID on this page are the in-service `$31899471` unit's, read at the catalog identity pass (2026-11-29, position 25); the earlier values on this page were the retired `$33549024` unit's (per the note under the designator).
 **Unique ID:** `Longsys/Lexar_MSSD0_6.1_31899471_202411`
 **High-Speed status (2026-11-30), unit `$31899471`, card 25 of the identity pass:** read group A, the tightest band
 (−8..+3). Two open symptoms, both measured at the 2026-11-30 visits and worked in the High-Speed study
@@ -15,16 +17,16 @@ Its identity-pass registers are `tools/logs/catalog/_identity/pos-25/census.log`
 ### Card Designator
 
 ```
-Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:33549024 2024/11
+Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:31899471 2024/11
 Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 ```
 
-*Note: Two physical units tested. Current unit SN:31899471 (back in service 2026-10-29). Unit SN:33549024 became unreadable on 2026-10-29 (`initCardOnly()` error -1 in three powered identifies, nothing written to it) and is retired; the designator above and the registers below were read from it. The two units have identical CSD/OCR/SCR registers. Both units labeled A1 on the physical card; ACMD13 register reports A2.*
+*Note: Two physical units tested. Current unit SN:31899471 (back in service 2026-10-29); the designator and CID on this page are its, read at the identity pass 2026-11-29. Unit SN:33549024 became unreadable on 2026-10-29 (`initCardOnly()` error -1 in three powered identifies, nothing written to it) and is retired; the earlier registers on this page (before the 2026-12-03 correction) were read from it. The two units have identical CSD/OCR/SCR registers. Both units labeled A1 on the physical card; ACMD13 register reports A2.*
 
 ### Raw Registers
 
 ```
-CID: $AD $4C $53 $4D $53 $53 $44 $30 $61 $33 $54 $90 $24 $71 $8B $55
+CID: $AD $4C $53 $4D $53 $53 $44 $30 $61 $31 $89 $94 $71 $71 $8B $7D
 CSD: $40 $0E $00 $32 $DB $79 $00 $01 $D2 $67 $7F $80 $0A $40 $00 $59
 OCR: $C0FF_8000
 SCR: $02 $45 $84 $87 $33 $33 $30 $39
@@ -38,9 +40,9 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 | OID | [119:104] | $4C $53 | "LS" (Longsys/Lexar) | [INFO] |
 | PNM | [103:64] | $4D $53 $53 $44 $30 | "MSSD0" | [INFO] |
 | PRV | [63:56] | $61 | 6.1 | [INFO] |
-| PSN | [55:24] | $3354_9024 | 862,269,476 | [INFO] |
+| PSN | [55:24] | $3189_9471 | 831,100,017 | [INFO] |
 | MDT | [19:8] | $18B | 2024-11 (November 2024) | [INFO] |
-| CRC7 | [7:1] | $2A | $2A | [INFO] |
+| CRC7 | [7:1] | $3E | $3E | [INFO] |
 
 ### CSD Register (Card Specific Data) - All Fields
 

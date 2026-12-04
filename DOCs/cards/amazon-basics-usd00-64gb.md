@@ -1,5 +1,7 @@
 # Card: Amazon Basics 64GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass, position 02 (current census log is the rerun on driver source fd5c66c5, 2026-12-01 UTC; registers identical to the earlier a94bec20 run): CID, CSD, SCR identical; PSN decimal and CCC decode corrected; classes as read from its SD status: Class 10, U3, V30, A2. High-speed: the fd5c66c5 rerun gave `hs_ok=1`, `hs_err=0`, 40 MHz; the earlier 7a5f4d5b run (2026-11-30) gave `hs_err=-4`, so any older high-speed statement on this page predates it.
+
 **Label:** [`amazon-basics-xc-64gb`](CARD-LABELS.md#amazon-basics-xc-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Longsys/Lexar_USD00_2.0_35841E2E_202507`
@@ -29,7 +31,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $4C $53 | "LS" (ASCII) | [INFO] |
 | PNM | [103:64] | $55 $53 $44 $30 $30 | "USD00" | [INFO] |
 | PRV | [63:56] | $20 | 2.0 | [INFO] |
-| PSN | [55:24] | $3584_1E2E | 897,843,758 | [INFO] |
+| PSN | [55:24] | $3584_1E2E | 897,850,926 | [INFO] |
 | MDT | [19:8] | $197 | 2025-07 (July 2025) | [INFO] |
 | CRC7 | [7:1] | $13 | $13 | [INFO] |
 
@@ -41,7 +43,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | TAAC | [119:112] | $0E | Read access time-1 | **[USED]** |
 | NSAC | [111:104] | $00 | 0 CLK cycles | **[USED]** |
 | TRAN_SPEED | [103:96] | $32 | 25 MHz max | **[USED]** |
-| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10 | [INFO] |
+| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10,11 | [INFO] |
 | READ_BL_LEN | [83:80] | 9 | 512 bytes | [INFO] |
 | READ_BL_PARTIAL | [79] | 0 | Not allowed | [INFO] |
 | WRITE_BLK_MISALIGN | [78] | 0 | Not allowed | [INFO] |
@@ -275,7 +277,7 @@ Class 10, U3, A2, V30, SPI 25 MHz
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2)
 - **SD_SECURITY = 4** -- SDXC Card security v3.xx (CPRM)
 - **CMD_SUPPORT $07** -- CMD20, CMD23 and CMD48/49 advertised in the SCR
-- **CCC $DB7** = Classes 0,1,2,4,5,7,8,10 (includes Class 10 switch, Class 2 block read)
+- **CCC $DB7** = Classes 0,1,2,4,5,7,8,10,11 (includes Class 10 switch, Class 2 block read, Class 11 video speed class)
 - **COPY flag = 0** -- original card (not copy/pre-loaded)
 - **CMD6 High Speed:** the 27 MHz `CMD6 FAIL` row is a result of a driver that no longer exists (see the withdrawal above). The 2026-08-24 census on driver v1.8.0 records stage 4 -- the card switched and our 50 MHz verify read failed (error -7); it is not a CMD6 refusal
 - First Amazon Basics card in collection (card #21)

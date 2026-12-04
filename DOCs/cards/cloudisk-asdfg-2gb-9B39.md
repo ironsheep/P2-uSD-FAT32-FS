@@ -1,5 +1,7 @@
 # Card: Cloudisk 2GB (counterfeit, 2nd unit)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 27: CID, CSD, SCR identical; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+
 **Label:** [`cloudisk-microsd-2gb-class4`](CARD-LABELS.md#cloudisk-microsd-2gb-class4) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$05_asdfg_2.2_00019B39_202511`
@@ -72,7 +74,7 @@ CSD: $00 $0E $00 $32 $5B $5A $83 $BF $DD $FF $FF $9F $0A $80 $40 $00
 SCR: $01 $85 $00 $00 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=1, SD_SPEC3=0, SD_SPEC4=0, SD_SPECX=0, so **SD 1.10**; CMD_SUPPORT [36:32] = `$00` (none advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it); the first Cloudisk unit `$0000_1680` has one, recorded in `cloudisk-asdfg-2gb.md`.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=1, SD_SPEC3=0, SD_SPEC4=0, SD_SPECX=0, so **SD 1.10**; CMD_SUPPORT [36:32] = `$00` (none advertised). **ACMD13 (SD status), read at the catalog identity pass (position 27, source a94bec20, 2026-11-29): Class 4, UHS grade U0, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$02`, `$00`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-27/census.log` REG-SDSTAT-LO). The first Cloudisk unit `$0000_1680` also has one, recorded in `cloudisk-asdfg-2gb.md`; both agree with the label's Class 4.
 
 ## Still owed
 

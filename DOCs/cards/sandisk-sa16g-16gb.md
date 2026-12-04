@@ -1,5 +1,7 @@
 # Card: SanDisk Industrial 16GB SDHC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 11: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 10, U1, V10, no application class (A0).
+
 **Label:** [`sandisk-industrial-16gb`](CARD-LABELS.md#sandisk-industrial-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SA16G_8.0_93E9C0A1_202511`
@@ -29,7 +31,7 @@ SCR: $02 $35 $84 $43 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (ASCII) | [INFO] |
 | PNM | [103:64] | $53 $41 $31 $36 $47 | "SA16G" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $93E9_C0A1 | 2,481,291,425 | [INFO] |
+| PSN | [55:24] | $93E9_C0A1 | 2,481,569,953 | [INFO] |
 | MDT | [19:8] | $19B | 2025-11 (November 2025) | [INFO] |
 | CRC7 | [7:1] | $2C | $2C | [INFO] |
 

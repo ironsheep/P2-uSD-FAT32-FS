@@ -1,5 +1,7 @@
 # Card: "Cloudisk" 2 GB SDSC (counterfeit twin of Lerdisk asdfg)
 
+**Verified:** 2026-12-03 against `tools/logs/SD_card_identify_261201-162740.log` (position 24 did not initialise at the 2026-11-29 identity pass, so this is its full reading, driver v1.8.0, 2026-12-01): CID, CSD, SCR identical; DATA_STAT_AFTER_ERASE corrected; classes as that log's L2 line prints them: Class 4, U0, V0 (application class not printed there, so not read).
+
 **Label:** [`cloudisk-microsd-2gb-class4`](CARD-LABELS.md#cloudisk-microsd-2gb-class4) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Unknown_asdfg_2.2_00001680_202511`
@@ -103,7 +105,7 @@ SCR: $01 $85 $00 $00 $00 $00 $00 $00
 
 - SCR_STRUCTURE = 0 (version 1.0)
 - SD_SPEC = 1 (Physical Spec Version 1.10)
-- DATA_STAT_AFTER_ERASE = 0
+- DATA_STAT_AFTER_ERASE = 1 (SCR byte 1 is `$85`, bit 7 set; corrected 2026-12-03, this line used to say 0)
 - SD_SECURITY = 0 (no security)
 - SD_BUS_WIDTHS = $5 (1-bit + 4-bit supported)
 - CMD_SUPPORT = $00 (SCR bits [36:32] all clear: none of CMD20, CMD23, CMD48/49, CMD58/59, ACMD53/54 advertised); the Lerdisk twin, Kingston, both PNY cards, Maxell and SU01G also read $00

@@ -1,5 +1,9 @@
 # Card: Maxell NCard 4GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 23: CID, CSD, SCR identical; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+**Last tested:** identity pass 2026-11-29 (driver v1.8.0 pre-release, source a94bec20); format recheck at bench crossing 177 on 2026-12-01: its first write was accepted, then the card stayed busy until a power cycle, and it also timed out on the SD Association formatter on macOS (`DOCs/Analysis/CROSSING-177-STUDY-2026-12-01.md`, section B).
+**Holder:** this unit left the test holder 2026-12-03; holder position 23 now holds a PNY 32 GB Elite.
+
 **Label:** [`maxell-ncard-4gb`](CARD-LABELS.md#maxell-ncard-4gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$89_NCard_1.0_0000058F_201008`
@@ -68,7 +72,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $1D $99 $7F $80 $0A $40 $00 $D3
 SCR: $02 $35 $80 $00 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$00` (none advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed class (C2) is not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$00` (none advertised). **ACMD13 (SD status), read at the catalog identity pass (position 23, source a94bec20, 2026-11-29): Class 4, UHS grade U0, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$02`, `$00`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-23/census.log` REG-SDSTAT-LO). **The label prints C2; the card reports Class 4.** Both are recorded; neither is picked. The August census did not read it.
 
 ## Still owed
 

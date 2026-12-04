@@ -1,5 +1,7 @@
 # Card: SanDisk Extreme 64GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 07: CID, CSD, SCR identical; PSN decimal and CCC decode corrected; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`sandisk-extreme-64gb`](CARD-LABELS.md#sandisk-extreme-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SN64G_8.6_7E650771_202211`
@@ -29,7 +31,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (ASCII) | [INFO] |
 | PNM | [103:64] | $53 $4E $36 $34 $47 | "SN64G" | [INFO] |
 | PRV | [63:56] | $86 | 8.6 | [INFO] |
-| PSN | [55:24] | $7E65_0771 | 2,120,025,969 | [INFO] |
+| PSN | [55:24] | $7E65_0771 | 2,120,550,257 | [INFO] |
 | MDT | [19:8] | $16B | 2022-11 (November 2022) | [INFO] |
 | CRC7 | [7:1] | $46 | $46 | [INFO] |
 
@@ -41,7 +43,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | TAAC | [119:112] | $0E | Read access time-1 | **[USED]** |
 | NSAC | [111:104] | $00 | 0 CLK cycles | **[USED]** |
 | TRAN_SPEED | [103:96] | $32 | 25 MHz max | **[USED]** |
-| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10 | [INFO] |
+| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10,11 | [INFO] |
 | READ_BL_LEN | [83:80] | 9 | 512 bytes | [INFO] |
 | READ_BL_PARTIAL | [79] | 0 | Not allowed | [INFO] |
 | WRITE_BLK_MISALIGN | [78] | 0 | Not allowed | [INFO] |

@@ -1,5 +1,7 @@
 # Card: Gigastone 32GB SDHC — Re-Certification 2026-05-24
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 09: CID, CSD, SCR identical (SCR `$02 $B5 $80 $83` matches); classes as read: Class 10, U1, V10, A1.
+
 **Label:** [`gigastone-microsd-hc-a1-u1-32gb`](CARD-LABELS.md#gigastone-microsd-hc-a1-u1-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Transcend_00000_0.0_000001C9_202307`
@@ -28,6 +30,7 @@ L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
 ```
 
 **Notes:**
+- L2 is kept verbatim and omits the application class. The catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29, position 09, this PSN `$0000_01C9`) reads SD-status byte 21 = `$01`, so the card's classes are Class 10, U1, V10, **A1** (added 2026-12-03).
 - L1 is the identify tool's output as printed on 2026-05-24, kept verbatim. Its "SD 3.x" is the
   tool's coarse label (it stops at SD_SPEC4=0 and never reads SD_SPECX); this card's SCR
   (`$02 $B5 $80 $83`) decodes to SD 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2).

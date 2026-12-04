@@ -1,5 +1,7 @@
 # Card: SanDisk Extreme PRO 128GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 20: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 10, U3, V30, **A1** (SD-status byte 21 = `$01`).
+
 **Label:** [`sandisk-extreme-pro-128gb`](CARD-LABELS.md#sandisk-extreme-pro-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_AGGCF_8.0_E05C352B_201707`
@@ -11,6 +13,8 @@
 SanDisk AGGCF SDXC 119GB [FAT32] SD 5.x rev8.0 SN:E05C352B 2017/07
 Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
+
+*Corrected 2026-12-03: the tool line above (kept as printed in February) omits the application class; the identity pass reads SD-status byte 21 = `$01` = A1 on this card.*
 
 ### Raw Registers
 
@@ -29,7 +33,7 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (SanDisk) | [INFO] |
 | PNM | [103:64] | $41 $47 $47 $43 $46 | "AGGCF" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $E05C_352B | 3,764,118,827 | [INFO] |
+| PSN | [55:24] | $E05C_352B | 3,764,139,307 | [INFO] |
 | MDT | [19:8] | $117 | 2017-07 (July 2017) | [INFO] |
 | CRC7 | [7:1] | $7C | $7C | [INFO] |
 
@@ -133,7 +137,7 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 - **XC I** = SDXC UHS-I interface (up to 104 MB/s bus speed)
 - **V30** = Video Speed Class 30 (30 MB/s sustained sequential write)
 - **U3** = UHS Speed Class 3 (30 MB/s minimum write speed)
-- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U3, V30 with no application class.** Both are recorded; neither is picked.
+- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1 and the card's ACMD13 SD status reports A1** (SD-status byte 21 = `$01`, catalog identity pass position 20, 2026-11-29). Corrected 2026-12-03: this bullet used to say no application class was reported.
 - Product name "AGGCF" = internal SanDisk nomenclature
 - **CCC $5B5** - Standard classes only (no video stream class unlike Nintendo Switch edition)
 - **SD 5.xx spec** (SD_SPEC4=1, SD_SPECX=1)

@@ -1,5 +1,7 @@
 # Card: PNY 16GB SDHC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 19: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+
 **Label:** [`pny-microsd-hc-16gb`](CARD-LABELS.md#pny-microsd-hc-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Phison_SD16G_3.0_01CD5CF5_201808`
@@ -29,7 +31,7 @@ SCR: $02 $35 $80 $00 $01 $00 $00 $00
 | OID | [119:104] | $50 $48 | "PH" (Phison) | [INFO] |
 | PNM | [103:64] | $53 $44 $31 $36 $47 | "SD16G" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $01CD_5CF5 | 30,309,621 | [INFO] |
+| PSN | [55:24] | $01CD_5CF5 | 30,235,893 | [INFO] |
 | MDT | [19:8] | $128 | 2018-08 (August 2018) | [INFO] |
 | CRC7 | [7:1] | $0F | $0F | [INFO] |
 

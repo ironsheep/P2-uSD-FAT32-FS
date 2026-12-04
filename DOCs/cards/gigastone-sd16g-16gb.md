@@ -1,5 +1,7 @@
 # Card: Gigastone "High Endurance" 16GB SDHC MLC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 04: CID, CSD, SCR identical; PSN decimal checked correct; classes as read from its SD status: Class 10, U1, V10, no application class (A0). The label's U3 and V30 differ from the reading (recorded below, neither picked).
+
 **Label:** [`gigastone-high-endurance-16gb`](CARD-LABELS.md#gigastone-high-endurance-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `BudgetOEM_SD16G_2.0_000003FB_202502`

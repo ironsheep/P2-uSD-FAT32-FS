@@ -1,5 +1,7 @@
 # Card: "Chinese Made" #1 8GB SDHC (claims SanDisk)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 30: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+
 **Label:** [`unbranded-chinese-8gb-card1`](CARD-LABELS.md#unbranded-chinese-8gb-card1) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SU08G_8.0_0AA81F11_201010`
@@ -29,7 +31,7 @@ SCR: $02 $35 $80 $01 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (SanDisk) | [INFO] |
 | PNM | [103:64] | $53 $55 $30 $38 $47 | "SU08G" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $0AA8_1F11 | 178,987,793 | [INFO] |
+| PSN | [55:24] | $0AA8_1F11 | 178,790,161 | [INFO] |
 | MDT | [19:8] | $0AA | 2010-10 (October 2010) | [INFO] |
 | CRC7 | [7:1] | $01 | $01 | [INFO] |
 

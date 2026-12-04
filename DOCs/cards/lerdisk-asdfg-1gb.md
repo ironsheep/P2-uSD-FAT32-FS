@@ -1,5 +1,7 @@
 # Card: "Lerdisk" 1 GB SDSC (counterfeit twin of Cloudisk asdfg)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 34: CID, CSD, SCR identical; PSN decimal checked correct; classes as read from its SD status: Class 10, U1, V0 (none), no application class (A0).
+
 **Label:** [`lerdisk-microsd-1gb-class4`](CARD-LABELS.md#lerdisk-microsd-1gb-class4) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Unknown_asdfg_2.2_000001F4_202512`

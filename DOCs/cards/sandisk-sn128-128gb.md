@@ -1,5 +1,7 @@
 # Card: SanDisk Nintendo Switch 128GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 14: CID, CSD, SCR identical; PSN decimal corrected; CCC decode already included class 11; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`sandisk-nintendo-switch-128gb`](CARD-LABELS.md#sandisk-nintendo-switch-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SN128_8.0_F79E34F6_201912`
@@ -29,7 +31,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (SanDisk) | [INFO] |
 | PNM | [103:64] | $53 $4E $31 $32 $38 | "SN128" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $F79E_34F6 | 4,154,373,366 | [INFO] |
+| PSN | [55:24] | $F79E_34F6 | 4,154,340,598 | [INFO] |
 | MDT | [19:8] | $13C | 2019-12 (December 2019) | [INFO] |
 | CRC7 | [7:1] | $31 | $31 | [INFO] |
 

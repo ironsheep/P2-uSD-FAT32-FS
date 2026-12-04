@@ -1,5 +1,7 @@
 # Card: Lexar Silver Plus 128GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 06: CID, CSD, SCR identical; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`lexar-silver-plus-128gb`](CARD-LABELS.md#lexar-silver-plus-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$AD_LX128_2.2_300ED10C_202602`
@@ -68,7 +70,9 @@ CSD: $40 $0E $00 $32 $DB $79 $00 $03 $AE $07 $7F $80 $0A $40 $00 $27
 SCR: $02 $45 $84 $87 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$07` (CMD20, CMD23 and CMD48/49 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed and application classes are not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$07` (CMD20, CMD23 and CMD48/49 advertised). **ACMD13 (SD status), read at the catalog identity pass (position 06, source a94bec20, 2026-11-29): Class 10, UHS grade U3, Video Speed Class V30, Application Performance Class A2** (SD-status bytes 8, 14, 15, 21 = `$04`, `$3A`, `$1E`, `$02`; `tools/logs/catalog/_identity/pos-06/census.log` REG-SDSTAT-LO). The August census did not read it.
+
+**High-speed result by driver:** the `hs_ok` / `hs_err` row above (0 / -7, stage 4) is the 2026-08-24 census. The identity pass on driver source a94bec20 (2026-11-29, this position was not rerun on the later fd5c66c5 driver) gave `hs_ok=0`, `hs_err=-4`, 22.857 MHz; its sibling `$300ED3B0` (position 01), rerun on fd5c66c5 on 2026-12-01, gave `hs_ok=1` at 40 MHz.
 
 ## Still owed
 

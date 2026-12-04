@@ -1,5 +1,7 @@
 # Card: Silicon Power Elite MicroSD XC 64GB
 
+**Verified:** 2026-12-03 against `tools/logs/SD_card_identify_261201-162528.log` (position 28 did not initialise at the 2026-11-29 identity pass, so this is its full reading, driver v1.8.0, 2026-12-01): CID, CSD, SCR identical; PSN, CCC `$DB5` and SCR CMD_SUPPORT `$0F` match. No SD-status byte dump exists for this unit, so the classes are only what that log's L2 line prints: Class 10, U3, V30; **application class not read** (the identify tool's L2 line does not print it, even for cards whose SD status reads A1). The label prints U1; the A1 below is from the March 2026 characterization tool line (`SD_card_characterize_260305-185139.log:289`), not re-read.
+
 **Label:** [`sp-elite-64gb`](CARD-LABELS.md#sp-elite-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SharedOEM_SPCC_0.7_00940105_202507`

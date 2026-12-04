@@ -1,5 +1,7 @@
 # Card: Lexar Blue MicroSD XC A2 128GB
 
+**Verified:** 2026-12-03 against the catalog identity pass, position 33 (current census log is the rerun on driver source fd5c66c5, 2026-12-01 UTC; registers identical to the earlier a94bec20 run): CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 10, U3, V30, A2. High-speed: the fd5c66c5 rerun gave `hs_ok=1`, `hs_err=0`, 40 MHz (read delay chosen per card group); the earlier runs on a94bec20 and 7a5f4d5b gave `hs_err=-4`, which is what the High-Speed status paragraph below describes.
+
 **Label:** [`lexar-play-a2-128gb`](CARD-LABELS.md#lexar-play-a2-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$C9_MSSD0_6.1_34490F1E_202504`
@@ -44,7 +46,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $4D $60 | "M`" | [INFO] |
 | PNM | [103:64] | $4D $53 $53 $44 $30 | "MSSD0" | [INFO] |
 | PRV | [63:56] | $61 | 6.1 | [INFO] |
-| PSN | [55:24] | $3449_0F1E | 877,465,374 | [INFO] |
+| PSN | [55:24] | $3449_0F1E | 877,203,230 | [INFO] |
 | MDT | [19:8] | $194 | 2025-04 (April 2025) | [INFO] |
 | CRC7 | [7:1] | $58 | $58 | [INFO] |
 

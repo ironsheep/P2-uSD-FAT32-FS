@@ -1,5 +1,7 @@
 # Card: SanDisk Extreme PRO 64GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 15: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 10, U3, V30, **A1** (SD-status byte 21 = `$01`; the designator below omits it).
+
 **Label:** [`sandisk-extreme-pro-64gb`](CARD-LABELS.md#sandisk-extreme-pro-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_AGGCE_8.0_DD1C1144_201703`
@@ -11,6 +13,8 @@
 SanDisk AGGCE SDXC 59GB [FAT32] SD 5.x rev8.0 SN:DD1C1144 2017/03
 Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
+
+*Corrected 2026-12-03: the tool line above (kept as printed in February) omits the application class; the identity pass reads SD-status byte 21 = `$01` = A1 on this card.*
 
 ### Raw Registers
 
@@ -29,7 +33,7 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 | OID | [119:104] | $53 $44 | "SD" (SanDisk) | [INFO] |
 | PNM | [103:64] | $41 $47 $47 $43 $45 | "AGGCE" | [INFO] |
 | PRV | [63:56] | $80 | 8.0 | [INFO] |
-| PSN | [55:24] | $DD1C_1144 | 3,709,178,180 | [INFO] |
+| PSN | [55:24] | $DD1C_1144 | 3,709,604,164 | [INFO] |
 | MDT | [19:8] | $113 | 2017-03 (March 2017) | [INFO] |
 | CRC7 | [7:1] | $2A | $2A | [INFO] |
 

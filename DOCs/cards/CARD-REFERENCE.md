@@ -48,11 +48,11 @@ Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 **Label:** Lexar A1 V30 U3 64GB microSD XC (Red card)
 
 ```
-Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:33549024 2024/11
+Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:31899471 2024/11
 Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 ```
 
-> **Unit `$33549024` is RETIRED** (unreadable since 2026-10-29, `initCardOnly()` error -1; the designator above and the page's registers were read from it). The unit in service is `$31899471`, which owes a census row and has none.
+> **Unit `$33549024` is RETIRED** (unreadable since 2026-10-29, `initCardOnly()` error -1). Corrected 2026-12-03: the designator above and the page's CID now carry the in-service unit `$31899471`, read at the catalog identity pass (position 25, 2026-11-29); they used to be the retired unit's. The two units' CSD, OCR and SCR are identical.
 
 ### lexar-mssd0-128gb
 
@@ -109,7 +109,7 @@ Class 10, U3, SPI 25 MHz  [formatted by P2FMTER]
 
 ```
 SanDisk AGGCF SDXC 119GB [FAT32] SD 5.x rev8.0 SN:E05C352B 2017/07
-Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
+Class 10, U3, A1, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 ### sandisk-aggce-64gb
@@ -118,7 +118,7 @@ Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
 
 ```
 SanDisk AGGCE SDXC 59GB [FAT32] SD 5.x rev8.0 SN:DD1C1144 2017/03
-Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
+Class 10, U3, A1, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 ### gigastone-astc-64gb
@@ -127,7 +127,7 @@ Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
 
 ```
 Gigastone ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:00000F14 2023/06
-Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
+Class 10, U3, A1, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 ### sandisk-sa16g-16gb
@@ -169,7 +169,7 @@ Class 10, U3, A1, V30, SPI 25 MHz  [P2FMTER]
 
 ```
 Gigastone 00000 SDHC 29GB [FAT32] SD 6.x rev0.0 SN:000001C9 2023/07
-Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
+Class 10, U1, A1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 ### gigastone-00000-8gb
@@ -301,14 +301,14 @@ Cards that need to be re-run through the updated `SD_card_characterize.spin2` to
 |------|:---:|---|:---:|
 | sandisk-sn64g-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 (re-run) |
 | sandisk-sn128-128gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
-| lexar-mssd0-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) — label says A1; read from unit SN:33549024, now retired (in service: SN:31899471) | 350+250 |
+| lexar-mssd0-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) — label says A1; the in-service unit SN:31899471 reads the same at the 2026-11-29 identity pass (the earlier characterization read the retired unit SN:33549024) | 350+250 |
 | lexar-mssd0-128gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
-| samsung-gd4qt-128gb | **verified** | ACMD13 (Class 10, U3, V0) — different unit SN:4AC85F42 | 350+250 |
-| sandisk-aggcf-128gb | **verified** | ACMD13 (Class 10, U3, V30, no application class) — label prints A1 | 350+250 |
-| sandisk-aggce-64gb | **verified** | ACMD13 (Class 10, U3, V30) | 350+250 |
-| gigastone-astc-64gb | **verified** | ACMD13 (Class 10, U3, V30, no application class) — label prints A1 | 350+250 |
+| samsung-gd4qt-128gb | **verified** | ACMD13 (Class 10, U3, V0, no application class) — both units, SN:C0305565 (position 13) and SN:4AC85F42 (position 12), read the same at the identity pass | 350+250 |
+| sandisk-aggcf-128gb | **verified** | ACMD13 (Class 10, U3, V30, A1) — label prints A1 and the card reports A1 (corrected 2026-12-03; this row used to say no application class) | 350+250 |
+| sandisk-aggce-64gb | **verified** | ACMD13 (Class 10, U3, V30, A1) — label does not print A1; the card reports it (corrected 2026-12-03) | 350+250 |
+| gigastone-astc-64gb | **verified** | ACMD13 (Class 10, U3, V30, A1) — label prints A1 and the card reports A1 (corrected 2026-12-03; this row used to say no application class) | 350+250 |
 | sandisk-sa16g-16gb | **verified** | ACMD13 (Class 10, U1, V10) — V10 not on label | 350+250 |
-| gigastone-00000-32gb | **verified** | ACMD13 (Class 10, U1, V10, no application class) — V10 not on label; label prints A1 | — |
+| gigastone-00000-32gb | **verified** | ACMD13 (Class 10, U1, V10, A1) — V10 not on label; label prints A1 and the card reports A1 (corrected 2026-12-03; this row used to say no application class) | — |
 | gigastone-00000-8gb | **verified** | ACMD13 (Class 10, U1, V10) — Class 10, V10 not on label | — |
 | gigastone-sd16g-16gb | **verified** | ACMD13 (Class 10, U1, V10) — label claims U3/V30! | 350+250 |
 | kingston-sd8gb-8gb | **verified** | ACMD13 (Class 10, U1, V0) — U1 not on label | — |
@@ -317,14 +317,16 @@ Cards that need to be re-run through the updated `SD_card_characterize.spin2` to
 | sandisk-ss08g-8gb | **verified** | ACMD13 (Class 4, U0, V0) | — |
 | pny-sd16g-16gb | **verified** | ACMD13 (Class 4, U0, V0) | 350+250 |
 | wd-wx64g-64gb | **verified** | ACMD13 (Class 10, U1, A2, V10) | 350+250 |
-| siliconpower-spcc-64gb | **verified** | ACMD13 (Class 10, U3, A1, V30) — label says U1 | **--** |
+| siliconpower-spcc-64gb | **verified** | ACMD13 (Class 10, U3, A1, V30) as printed by the March 2026 characterization tool (`SD_card_characterize_260305-185139.log:289`); the 2026-12-01 identify log's L2 line gives Class 10, U3, V30 and does not print the application class, and no SD-status byte dump exists for this unit (A1 not re-read) — label says U1 | **--** |
 | samsung-jd1y7-128gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | amazon-basics-usd00-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | sandisk-sh32g-32gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | lerdisk-asdfg-1gb | **verified** | ACMD13 (Class 10, U1, V0) — label claims Class 4; counterfeit class | 350@22M+250@21M |
-| phison-sd16g-16gb-sony | **verified** | ACMD13 (UHS grade U0) — label prints U3 | — |
+| phison-sd16g-16gb-sony | **verified** | ACMD13 (Class 10, U3, V0) — label prints U3 and the card reports U3 (corrected 2026-12-03; this row said U0 from a wrong SD-status dump, see `phison-sd16g-16gb-sony.md`) | — |
 
-**Where the label and the ACMD13 reading disagree, both are recorded and neither is picked** (Lexar Red, SanDisk Extreme PRO 128 GB, Gigastone Camera Plus 64 GB, Gigastone 32 GB, Gigastone 16 GB, Silicon Power, Lerdisk, Sony). **No ACMD13 reading is recorded** for these units, because the capability census does not read it: Lexar Silver Plus `$300ED3B0` and `$300ED10C`, Maxell NCard, Samsung EVO Select 32 GB, SanDisk Ultra 32 GB, Samsung EVO Select 128 GB `$4AC85F42` (the reading above is attributed to it by this table but is an open discrepancy against its twin's page), Cloudisk `$00019B39`, Gigastone 32 GB `$000001C7`, PNY Panasonic `$DADBEF2C`.
+**Where the label and the ACMD13 reading disagree, both are recorded and neither is picked** (Lexar Red: label A1, card A2; Gigastone 16 GB: label U3/V30, card U1/V10; Silicon Power: label U1, card U3; Lerdisk: label Class 4, card Class 10; Samsung EVO Select 32 GB: label U3, card U1; Maxell NCard: label C2, card Class 4). Corrected 2026-12-03: the SanDisk Extreme PRO 128 GB, Gigastone Camera Plus 64 GB and Gigastone 32 GB read A1, which agrees with their labels, and the Sony reads U3, which agrees with its label; this paragraph used to list all four as disagreeing.
+
+**ACMD13 readings of the census-only units, from the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29; the 2026-08-24 census did not read SD status):** Lexar Silver Plus `$300ED3B0` (position 01, rerun on fd5c66c5 2026-12-01) and `$300ED10C` (06): Class 10, U3, V30, A2; Gigastone Camera Plus 32 GB `$000001C7` (10): Class 10, U1, V10, A1; Samsung EVO Select 128 GB `$4AC85F42` (12) and its twin `$C0305565` (13): Class 10, U3, V0, no application class; PNY Panasonic `$DADBEF2C` (18): Class 4, U0, V0, no application class; Samsung EVO Select 32 GB (21): Class 10, U1, V0, no application class; Maxell NCard (23): Class 4, U0, V0, no application class; Cloudisk `$00019B39` (27): Class 4, U0, V0, no application class; SanDisk Ultra 32 GB (35): Class 10, U0, V0, no application class. Each is decoded from SD-status bytes 8, 14 (high nibble), 15 and 21 (low nibble) of `tools/logs/catalog/_identity/pos-NN/census.log` REG-SDSTAT-LO. **No SD-status reading exists** for the dead Samsung EVO 64 GB (position 26, never initialised) or Cloudisk `$00001680` (24) and Silicon Power (28), which did not initialise at the pass; their identify logs (2026-12-01) print only the L2 classes (Class 4, U0, V0 and Class 10, U3, V30), not the application class.
 
 ---
 
@@ -395,7 +397,7 @@ Gigastone 00000 SDHC 29GB SD 6.x rev0.0 SN:$0000_01C7 2023/07
 Samsung GD4QT SDXC 119GB SD 3.x rev3.0 SN:$4AC8_5F42 2018/05
 ```
 
-*Twin of `$C0305565`; filesystem not recorded here. See the open serial discrepancy in CARD-LABELS.md.*
+*Twin of `$C0305565`; filesystem not recorded here. The serial discrepancy in CARD-LABELS.md is settled (2026-12-03): the `samsung-gd4qt-128gb.md` page's registers are the twin's, and its designator now says so.*
 
 ### pny-sd16g-16gb-EF2C
 

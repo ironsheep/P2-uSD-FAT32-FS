@@ -1,5 +1,7 @@
 # Card: PNY 16GB (Panasonic silicon)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 18: CID, CSD, SCR identical; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+
 **Label:** [`pny-microsd-hc-16gb`](CARD-LABELS.md#pny-microsd-hc-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$01_SD16G_6.0_DADBEF2C_201808`
@@ -68,7 +70,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $73 $67 $7F $80 $0A $40 $00 $F1
 SCR: $02 $05 $80 $80 $01 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx** (the demo shell's label stops at SD_SPEC4=0 and would print "SD 3.x"); CMD_SUPPORT [36:32] = `$00` (none advertised). SCR byte 4 is `$01`, in the manufacturer-usage bits [31:0]. **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed class is not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx** (the demo shell's label stops at SD_SPEC4=0 and would print "SD 3.x"); CMD_SUPPORT [36:32] = `$00` (none advertised). SCR byte 4 is `$01`, in the manufacturer-usage bits [31:0]. **ACMD13 (SD status), read at the catalog identity pass (position 18, source a94bec20, 2026-11-29): Class 4, UHS grade U0, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$02`, `$00`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-18/census.log` REG-SDSTAT-LO). The label prints no speed class beyond "HC I". The August census did not read it.
 
 ## Still owed
 

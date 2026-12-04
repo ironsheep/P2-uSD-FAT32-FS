@@ -1,5 +1,7 @@
 # Card: SanDisk 8GB SDHC (Taiwan)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 32: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 4, U0, V0 (none), no application class (A0).
+
 **Label:** [`sandisk-microsd-hc-8gb-taiwan`](CARD-LABELS.md#sandisk-microsd-hc-8gb-taiwan) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `SanDisk_SS08G_3.0_DAAEE8AD_201509`
@@ -29,7 +31,7 @@ SCR: $02 $35 $80 $02 $01 $00 $00 $00
 | OID | [119:104] | $50 $54 | "PT" (Taiwan production?) | [INFO] |
 | PNM | [103:64] | $53 $53 $30 $38 $47 | "SS08G" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $DAAE_E8AD | 3,668,748,461 | [INFO] |
+| PSN | [55:24] | $DAAE_E8AD | 3,668,895,917 | [INFO] |
 | MDT | [19:8] | $0F9 | 2015-09 (September 2015) | [INFO] |
 | CRC7 | [7:1] | $5D | $5D | [INFO] |
 

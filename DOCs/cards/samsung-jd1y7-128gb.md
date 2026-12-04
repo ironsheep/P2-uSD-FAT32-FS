@@ -1,5 +1,7 @@
 # Card: Samsung PRO Endurance 128GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 22: CID, CSD, SCR identical; PSN decimal and CCC decode corrected; classes as read from its SD status: Class 10, U3, V30, A2.
+
 **Label:** [`samsung-pro-endurance-128gb`](CARD-LABELS.md#samsung-pro-endurance-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Samsung_JD1Y7_3.0_D27654A6_202512`
@@ -29,7 +31,7 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 | OID | [119:104] | $53 $4D | "SM" (ASCII) | [INFO] |
 | PNM | [103:64] | $4A $44 $31 $59 $37 | "JD1Y7" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $D276_54A6 | 3,530,073,254 | [INFO] |
+| PSN | [55:24] | $D276_54A6 | 3,530,970,278 | [INFO] |
 | MDT | [19:8] | $19C | 2025-12 (December 2025) | [INFO] |
 | CRC7 | [7:1] | $5E | $5E | [INFO] |
 
@@ -41,7 +43,7 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 | TAAC | [119:112] | $0E | Read access time-1 | **[USED]** |
 | NSAC | [111:104] | $00 | 0 CLK cycles | **[USED]** |
 | TRAN_SPEED | [103:96] | $32 | 25 MHz max | **[USED]** |
-| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10 | [INFO] |
+| CCC | [95:84] | $DB7 | Classes 0,1,2,4,5,7,8,10,11 | [INFO] |
 | READ_BL_LEN | [83:80] | 9 | 512 bytes | [INFO] |
 | READ_BL_PARTIAL | [79] | 0 | Not allowed | [INFO] |
 | WRITE_BLK_MISALIGN | [78] | 0 | Not allowed | [INFO] |
@@ -236,7 +238,7 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 - **CMD_SUPPORT $07** — CMD20, CMD23 and CMD48/49 advertised in the SCR
 - **COPY flag = 0** — original (no factory pre-loaded content)
 - Originally shipped with exFAT, reformatted with P2FMTER for FAT32
-- **CCC $DB7** = same command class set as Rating A cards (includes Class 10 switch)
+- **CCC $DB7** = same command class set as Rating A cards (includes Class 10 switch and Class 11, the video speed class)
 - Second Samsung card in collection (first: GD4QT EVO Select, SD 3.x)
 - **Newer Samsung silicon** — SD 6.x vs GD4QT's SD 3.x; manufactured Dec 2025
 - **Exceptional performance** — best or near-best in every benchmark category:

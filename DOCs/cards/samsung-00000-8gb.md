@@ -1,5 +1,7 @@
 # Card: "Chinese Made" #2 8GB SDHC (Samsung inside)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 29: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 6, U0, V0 (none), no application class (A0).
+
 **Label:** [`unbranded-chinese-8gb-card2`](CARD-LABELS.md#unbranded-chinese-8gb-card2) — printed text is mastered there, not here
 **Disposition:** `not-located` — card cannot be found in the drawer; its open format defect is blocked on locating it.
 **Unique ID:** `Samsung_00000_1.0_D9FB539C_201408`
@@ -29,7 +31,7 @@ SCR: $02 $35 $80 $03 $00 $00 $00 $00
 | OID | [119:104] | $53 $4D | "SM" (Samsung) | [INFO] |
 | PNM | [103:64] | $30 $30 $30 $30 $30 | "00000" | [INFO] |
 | PRV | [63:56] | $10 | 1.0 | [INFO] |
-| PSN | [55:24] | $D9FB_539C | 3,657,818,012 | [INFO] |
+| PSN | [55:24] | $D9FB_539C | 3,657,126,812 | [INFO] |
 | MDT | [19:8] | $0E8 | 2014-08 (August 2014) | [INFO] |
 | CRC7 | [7:1] | $58 | $58 | [INFO] |
 

@@ -1,5 +1,7 @@
 # Card: SanDisk Ultra 32GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 35: CID, CSD, SCR identical; classes as read from its SD status: Class 10, U0, V0 (none), no application class (A0).
+
 **Label:** [`sandisk-ultra-32gb`](CARD-LABELS.md#sandisk-ultra-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$03_SL32G_8.0_43694009_201611`
@@ -68,7 +70,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $ED $C8 $7F $80 $0A $40 $40 $C3
 SCR: $02 $35 $80 $03 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed class (C10) is not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status), read at the catalog identity pass (position 35, source a94bec20, 2026-11-29): Class 10, UHS grade U0, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$04`, `$0A`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-35/census.log` REG-SDSTAT-LO). This agrees with the label's C10. The August census did not read it.
 
 ## Still owed
 

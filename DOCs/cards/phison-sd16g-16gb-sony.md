@@ -1,5 +1,7 @@
 # Card: Sony SR-16UY 16GB SDHC (Taiwan)
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 31: CID, CSD, SCR identical; SD-status dump, its decoded bullets and PSN decimal corrected; classes as read: Class 10, U3, V0 (none), no application class (A0).
+
 **Label:** [`sony-sr-16d-16gb`](CARD-LABELS.md#sony-sr-16d-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Phison_SD16G_3.0_DA00094B_201610`
@@ -29,7 +31,7 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 | OID | [119:104] | $50 $48 | "PH" | [INFO] |
 | PNM | [103:64] | $53 $44 $31 $36 $47 | "SD16G" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $DA00_094B | 3,657,735,499 | [INFO] |
+| PSN | [55:24] | $DA00_094B | 3,657,435,467 | [INFO] |
 | MDT | [19:8] | $10A | 2016-10 (October 2016) | [INFO] |
 | CRC7 | [7:1] | $7F | $7F | [INFO] |
 
@@ -108,12 +110,15 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 ### ACMD13 SD Status
 
 ```
-[00-0F]: $00 $00 $00 $00 $02 $00 $00 $00 $02 $02 $90 $00 $08 $05 $00 $00
+[00-0F]: $00 $00 $00 $00 $04 $00 $00 $00 $04 $00 $90 $02 $00 $AB $3F $00
 [10-3F]: all $00
 ```
-- SPEED_CLASS (byte 8): $02 = Class 10
-- UHS_SPEED_GRADE (byte 14): $00 = U0 (Note: card label says U3, but ACMD13 reports U0)
+- SPEED_CLASS (byte 8): $04 = Class 10
+- UHS_SPEED_GRADE (byte 14, high nibble): $3 = U3 (agrees with the card label)
 - VIDEO_SPEED_CLASS (byte 15): $00 = V0
+- APP_PERF_CLASS (byte 21, low nibble): $0 = none
+
+*Corrected 2026-12-03 from the catalog identity pass (position 31, `tools/logs/catalog/_identity/pos-31/census.log` REG-SDSTAT-LO; the same reading is in `SD_card_characterize_260317-211049.log`: Class 10, U3, V0). The dump and bullets that stood here were the Maxell NCard's (position 23) SD status byte for byte (Class 4, U0), recorded in error; they reported "$02 = Class 10" and "U0, label says U3", neither of which this card reads.*
 
 ### Filesystem (FAT32)
 
@@ -231,7 +236,7 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 
 - **Sony-branded, Phison controller** - MID $27 = Phison Electronics, same as PNY cards
 - **OID "PH"** - Phison OEM identifier
-- **Label says U3** but ACMD13 reports UHS_SPEED_GRADE=U0 — label may refer to bus-mode rating not SPI-mode performance
+- **Label says U3** and ACMD13 reports UHS_SPEED_GRADE=U3 (identity pass, position 31); the label and the card agree. (This bullet used to say the card reported U0; that came from a wrong SD-status dump, corrected 2026-12-03.)
 - **SD 4.xx spec** (SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=0)
 - **CMD23 advertised** - SCR CMD_SUPPORT is $02 (bit 33); CMD20 is not
 - **High per-operation latency** - File open averages 421 us (vs ~140-212 us for SanDisk cards)

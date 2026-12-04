@@ -1,5 +1,7 @@
 # Card: Samsung EVO Select 128GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 12 (this unit, PSN `$4AC85F42`): CID, CSD, SCR identical; classes as read from its SD status: Class 10, U3, V0, no application class (A0).
+
 **Label:** [`samsung-evo-select-128gb`](CARD-LABELS.md#samsung-evo-select-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$1B_GD4QT_3.0_4AC85F42_201805`
@@ -68,7 +70,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $03 $B9 $FF $7F $80 $0A $40 $40 $AB
 SCR: $02 $C5 $80 $03 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it); CARD-REFERENCE.md attributes the ACMD13 reading (Class 10, U3, V0) to this PSN `$4AC85F42`, while `samsung-gd4qt-128gb.md` carries the registers and unique ID of its twin `$C0305565` and its designator names `$4AC85F42`; which unit the reading came from is an open discrepancy (CARD-LABELS.md, `samsung-evo-select-128gb`).
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status), read at the catalog identity pass (position 12, this unit, source a94bec20, 2026-11-29): Class 10, UHS grade U3, Video Speed Class V0 (none), Application Performance Class 0 (none)** (SD-status bytes 8, 14, 15, 21 = `$04`, `$3C`, `$00`, `$00`; `tools/logs/catalog/_identity/pos-12/census.log` REG-SDSTAT-LO). Its twin `$C0305565` (position 13, `samsung-gd4qt-128gb.md`) reads identically, so both units have a reading and the reading does not depend on which one the older designator and CARD-REFERENCE.md named; the open discrepancy this paragraph used to record is settled (the older page's designator named `$4AC85F42` while its registers are the twin's `$C0305565`; designator corrected 2026-12-03).
 
 ## Still owed
 

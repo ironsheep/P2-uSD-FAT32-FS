@@ -1,5 +1,7 @@
 # Card: Gigastone "Camera Plus" 64GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 05: CID, CSD, SCR identical; classes as read from its SD status: Class 10, U3, V30, **A1** (the application class the page had been recording as absent; SD-status byte 21 = `$01`).
+
 **Label:** [`gigastone-camera-plus-64gb`](CARD-LABELS.md#gigastone-camera-plus-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Physical mark:** `violet` — permanent marker, following the same convention as the 32 GB pair (applied 2026-08-19 in green highlighter, re-marked in violet 2026-08-20 after the highlighter proved wipeable). Its unmarked twin is also retained and has no record yet. **This is the daily violet card, PSN `$0000_0F14`.** The other violet marks in the catalog (Gigastone 32 GB `$0000_01C9`, Lexar Silver Plus `$300E_D10C`, PNY Panasonic `$DADB_EF2C`) disambiguate the units of their own pairs only; a mark names a card by product and PSN together, never by colour alone.
@@ -28,8 +30,10 @@
 
 ```
 Gigastone ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:00000F14 2023/06
-Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
+Class 10, U3, A1, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
+
+*Corrected 2026-12-03: the A1 was missing from this line (cause not established). The identity pass reads SD-status byte 21 = `$01` = A1.*
 
 Runs of `SD_card_identify` before 2026-08-09 print this card as **"Unknown ASTC"**
 rather than "Gigastone ASTC". That was a gap in the identify
@@ -172,7 +176,7 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 - MID $12 = Gigastone OEM (Patriot-related OEM in some databases)
 - **"Camera Plus"** product line marketed for action cameras and drones
 - **XC I** = SDXC UHS-I interface (up to 104 MB/s bus speed)
-- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U3, V30 with no application class.** Both are recorded; neither is picked.
+- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1 and the card's ACMD13 SD status reports A1** (SD-status byte 21 = `$01`, catalog identity pass position 05, 2026-11-29). Corrected 2026-12-03: this bullet used to say no application class was reported.
 - **V30** = Video Speed Class 30 (30 MB/s sustained sequential write)
 - **U3** = UHS Speed Class 3 (30 MB/s minimum write speed)
 - **SD 6.xx spec** (SD_SPEC4=1, SD_SPECX=2)

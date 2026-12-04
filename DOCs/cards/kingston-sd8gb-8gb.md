@@ -1,5 +1,7 @@
 # Card: Kingston 8GB SDHC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 17: CID, CSD, SCR identical; PSN decimal corrected; classes as read from its SD status: Class 10, U1, V0 (none), no application class (A0).
+
 **Label:** [`kingston-microsd-hc-8gb`](CARD-LABELS.md#kingston-microsd-hc-8gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Kingston_SD8GB_3.0_43F65DC9_201504`
@@ -29,7 +31,7 @@ SCR: $02 $B5 $80 $00 $00 $00 $00 $00
 | OID | [119:104] | $34 $32 | "42" (ASCII) | [INFO] |
 | PNM | [103:64] | $53 $44 $38 $47 $42 | "SD8GB" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $43F6_5DC9 | 1,140,530,633 | [INFO] |
+| PSN | [55:24] | $43F6_5DC9 | 1,140,219,337 | [INFO] |
 | MDT | [19:8] | $0F4 | 2015-04 (April 2015) | [INFO] |
 | CRC7 | [7:1] | $50 | $50 | [INFO] |
 

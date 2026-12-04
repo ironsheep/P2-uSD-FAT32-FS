@@ -1,5 +1,7 @@
 # Card: Samsung EVO Select 128GB SDXC
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 13 (PSN `$C030_5565`): CID, CSD, SCR identical; designator serial and PSN decimal corrected; classes as read from its SD status: Class 10, U3, V0 (none), no application class (A0).
+
 **Label:** [`samsung-evo-select-128gb`](CARD-LABELS.md#samsung-evo-select-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `Samsung_GD4QT_3.0_C0305565_201805`
@@ -8,11 +10,13 @@
 ### Card Designator
 
 ```
-Samsung GD4QT SDXC 119GB [FAT32] SD 3.x rev3.0 SN:4AC85F42 2018/05
+Samsung GD4QT SDXC 119GB [FAT32] SD 3.x rev3.0 SN:C0305565 2018/05
 Class 10, U3, SPI 25 MHz  [P2FMTER]
 ```
 
 *Note: Two physical units tested — SN:C0305565 (original catalog, 320/270 MHz benchmarks) and SN:4AC85F42 (standard protocol 350/250 MHz benchmarks, characterization). Same model.*
+
+*Corrected 2026-12-03 from the identity pass: the designator's serial read `4AC85F42` but this page's registers (CID `$1B $53 $4D $47 $44 $34 $51 $54 $30 $C0 $30 $55 $65 ...`, PSN `$C030_5565`, unique ID) are the `C0305565` unit's (position 13); the serial now names it. Both units' SD status read identically at the pass: Class 10, UHS grade U3, Video Speed Class V0 (none), no application class (positions 12 and 13). The record of the `4AC85F42` unit is `samsung-gd4qt-128gb-5F42.md`.*
 
 ### Raw Registers
 
@@ -31,7 +35,7 @@ SCR: $02 $C5 $80 $03 $00 $00 $00 $00
 | OID | [119:104] | $53 $4D | "SM" (Samsung) | [INFO] |
 | PNM | [103:64] | $47 $44 $34 $51 $54 | "GD4QT" | [INFO] |
 | PRV | [63:56] | $30 | 3.0 | [INFO] |
-| PSN | [55:24] | $C030_5565 | 3,224,646,005 | [INFO] |
+| PSN | [55:24] | $C030_5565 | 3,224,393,061 | [INFO] |
 | MDT | [19:8] | $125 | 2018-05 (May 2018) | [INFO] |
 | CRC7 | [7:1] | $74 | $74 | [INFO] |
 

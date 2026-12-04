@@ -1,5 +1,7 @@
 # Card: Gigastone Camera Plus 32GB
 
+**Verified:** 2026-12-03 against the catalog identity pass (driver v1.8.0 pre-release, source a94bec20, 2026-11-29), position 10: CID, CSD, SCR identical; classes as read from its SD status: Class 10, U1, V10, A1; high-speed `hs_ok=1`, `hs_err=0`, 40 MHz at the pass (the 43750 kHz below is the August census).
+
 **Label:** [`gigastone-microsd-hc-a1-u1-32gb`](CARD-LABELS.md#gigastone-microsd-hc-a1-u1-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$74_00000_0.0_000001C7_202307`
@@ -68,7 +70,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $E8 $F5 $7F $80 $0A $40 $00 $D1
 SCR: $02 $B5 $80 $83 $00 $00 $00 $00
 ```
 
-**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed and application classes are not checked against the card here.
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status), read at the catalog identity pass (position 10, source a94bec20, 2026-11-29): Class 10, UHS grade U1, Video Speed Class V10, Application Performance Class A1** (SD-status bytes 8, 14, 15, 21 = `$04`, `$19`, `$0A`, `$01`; `tools/logs/catalog/_identity/pos-10/census.log` REG-SDSTAT-LO). This agrees with the label's A1 and U1. The August census did not read it.
 
 **The half-period-8 write failure.** This is the Gigastone unit that failed streamer writes at half-period 8 on 2026-03-09 (PSN `$0000_01C7` in `DOCs/Research/support/PNY-HP8-STREAMER-WRITE-ALIGNMENT.md`); the fix in that note's section 17 is verified on it. Its marked twin `$0000_01C9` is not the unit named there.
 
