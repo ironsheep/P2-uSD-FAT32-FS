@@ -76,6 +76,26 @@ What the tier-1 judgement does with the recorder's limits and the driver's own f
   * the init command-CRC probe's CRC-7, which the driver corrupts on purpose, is EXPECTED, never a
     FAIL, and only when the wire proves it (crc7_deliberate); any other wrong CRC, a data CRC-16
     included, is a FAIL;
+  * in the W41, W41d and W41h scenarios the first CMD17 or CMD18 envelope that is open at its
+    segment's end or cut inside its block is judged as the test hook's stall (stall_verdict). Every
+    check that needs only the envelope runs first: one CMD17 frame, R1 $00, one start token on the
+    host's grid, MOSI $FF over the visible payload, no idle inside the visible burst, and not more
+    than 4,096 clocks after the token. A failure there is a FAIL naming the part. An envelope that
+    passes and has no following segment (the window cut it) with at most 4,096 clocks is NOT
+    CHECKED. With a following segment the clock count must be exactly 4,096, and the verdict then
+    also needs that segment: undecoded, or with no known gap, is NOT CHECKED; opened by an SCK edge
+    (CS low at its first sample) it is a FAIL when it shows SCK rises before its CS rise (clocks
+    after the burst with CS low) and NOT CHECKED when it shows none (clocks can hide in the
+    recorder's opening blind spot); opened by the CS rise (CS high at its first sample) it is
+    EXPECTED only when the CS-low hold from the last clock to the CS rise is within
+    STALL_HOLD_TOLERANCE of the driver's whole bounded wait less the burst's own duration, and a
+    hold outside it is a FAIL. The recorder closes a segment on a quiet period and cannot show the
+    wire quiet during the hold beyond that rule, so the hold is a measured length, not a proof
+    of silence. The first stall-shaped envelope of a capture that is not a CMD17 is a FAIL. A
+    read that follows a judged stall in the capture is the recovery: it is never a
+    stall candidate and gets the ordinary judgement, and report section 3 reads what the card put
+    on MISO in its envelope, from the first byte to its R1, against the stalled block's CRC-16 and
+    says where it found it (a reading, not a verdict);
   * an envelope whose start the recorder overwrote is a fragment unless its first command frame
     has a valid CRC-7; a fragment names no command, is listed, and feeds no gap statistic;
   * statistics are kept per scenario (a recorder capture's class carries its scenario id), and the
@@ -206,6 +226,40 @@ RELEASE_NEIGHBOUR_SAMPLES = 1
 CRC7_ONE_BIT_ERROR = 0x02          # the driver's probe flips this bit of the command CRC-7
 CRC_PROBE_COMMAND = 16             # the command the probe sends
 R1_COM_CRC_ERROR = 0x08            # R1 bit 3: the card saw a bad command CRC
+
+# The other deliberate fault: a CMD17 whose streamer burst the test hook starves. The hook delivers
+# STALL_CLOCKS SCK clocks after the start token (512 payload bytes, no CRC byte), then the read
+# waits with CS low and no clock before it deselects, so the recorder closes the segment on that
+# quiet with the envelope still open and the CS rise opens the next segment. The scenarios that
+# carry it (the recording builds of the error-injection suite) are named by the capture's scenario
+# id. The read is EXPECTED only when stall_verdict finds the whole shape; a stall-shaped envelope
+# is the first CMD17 or CMD18 of a capture of those scenarios with no complete data block that is
+# open at its segment's end or cut inside its block. Its row is STALL_CHECK, and the instance
+# takes the kind suffix of its verdict (EXPECTED, FAIL or NOT CHECKED), so no stall-shaped read
+# is pooled with an ordinary one and none feeds the hot-path ranking.
+STALL_SCENARIOS = ("W41", "W41d", "W41h")
+STALL_CLOCKS = 8 * 512
+STALL_CHECK = "stalled read block"
+STALL_KIND_SUFFIX = {"EXPECTED": " (deliberate stall)", "FAIL": " (stall, failed)",
+                     "NOT CHECKED": " (stall, not checked)"}
+# The driver's bound on the streamer wait: XFI_POLL_LIMIT (16,000,000, in
+# src/micro_sd_fat32_fs.spin2) passes of a POLLXFI loop of 8 sysclks each, a fixed count and not a
+# timer. The loop starts at XINIT, before the burst's clocks finish, so the CS-low hold from the
+# last clock to the CS rise is the whole wait (STALL_HOLD_SYSCLKS) less the burst's own duration
+# plus the pin teardown after the wait. expected_hold() is that figure with the burst measured from
+# the capture's clock rises; the teardown (a few dozen instructions) is not added, and falls well
+# inside STALL_HOLD_TOLERANCE, a fraction of the expected hold. The recorder places the two ends
+# of the hold to within a few samples.
+XFI_POLL_LIMIT = 16_000_000
+XFI_POLL_PASS_SYSCLKS = 8
+STALL_HOLD_SYSCLKS = XFI_POLL_LIMIT * XFI_POLL_PASS_SYSCLKS
+STALL_HOLD_TOLERANCE = 0.01
+
+
+def expected_hold(burst_sysclks):
+    """The CS-low hold, in sysclks, from the last clock of a stalled burst to the CS rise: the
+    driver's whole bounded wait less the time the burst's clocks already took."""
+    return STALL_HOLD_SYSCLKS - burst_sysclks
 
 HOT_COMMANDS = (17, 18, 24, 25, 13)
 REG_LEN = {9: 16, 10: 16, 51: 8, 13: 64, 6: 64}
@@ -1300,6 +1354,7 @@ class Instance(object):
         self.seg = 0
         self.layout = ""            # the build of the capture it came from
         self.grid = None            # wire_analysis(): replies, tokens, blocks, responses
+        self.stall = False          # judged as the test hook's stalled read (EXPECTED or FAIL)
 
     def add(self, name, kind, value):
         o = self.obs.get(name)
@@ -1367,6 +1422,226 @@ def check_burst(txn, blk, period, tol):
         idx, d = bad[0]
         out["first"] = {"clock": idx, "byte": idx // 8, "bit": idx % 8,
                         "sample": rises[idx], "excess_samples": d - period}
+    return out
+
+
+def new_stalls():
+    """The per-capture state of the stall judgement: the one judged stall (its verdict and the
+    CRC-16 of its payload) and the reading of the recovery read that follows it."""
+    return {"stall": None, "recovery": None}
+
+
+def stall_candidate(inst, sh, env, stalls):
+    """A CMD17 or CMD18 envelope with no complete data block that is open at the end of its
+    segment or cut inside its block: the shapes the test hook's stall can produce. Only the first
+    such envelope of a capture is one; a read after a judged stall is the recovery read."""
+    return (stalls["stall"] is None and inst.cmd in (17, 18) and not sh.blocks
+            and (env.cs_rise is None or sh.truncated))
+
+
+def last_edge(result):
+    """The sample of the last edge on SCK, MOSI or CS in a decoded segment (0 when none)."""
+    cap = result.capture
+    last = 0
+    for bit in (cap.chan.sck, cap.chan.mosi, cap.chan.cs):
+        rises, falls = cap_decode.signal_edges(cap.samples, bit)
+        last = max([last] + list(rises) + list(falls))
+    return last
+
+
+def quiet_after(result, last_rise, period):
+    """True when SCK, MOSI and CS have no edge from one SCK period after `last_rise` to the end of
+    the segment."""
+    return last_edge(result) <= last_rise + period
+
+
+def following_close(ctx, burst_sysclks):
+    """(status, what the wire shows) for the segment that follows a stalled read, whose last clock
+    quiet_after has found to be its last edge to within one SCK period. Only a following segment
+    opened by the CS rise itself (CS high at its first sample) can support EXPECTED, and only when
+    the CS-low hold from the last clock to that rise is within STALL_HOLD_TOLERANCE of
+    expected_hold(burst_sysclks). A segment opened by an SCK edge (CS low at its first sample)
+    that shows SCK rises before its CS rise (or with no CS rise in it) has clocked with CS low
+    after the burst and is a FAIL; one with no visible SCK rise can hide up to two clocks in the
+    recorder's opening blind spot and is NOT CHECKED. CS high at the first sample still cannot
+    exclude an SCK edge inside the blind spot right at the CS rise; that is implausible, because
+    the driver raises CS after the clock is idle and the next clock follows a whole CS-high byte
+    later. The follow is ("held", DecodeResult, gap_before_sysclks) or ("undecoded", reason)."""
+    follow = ctx.follow
+    if follow[0] == "undecoded":
+        return NOT_CHECKED, "the following segment was not decoded (%s)" % follow[1]
+    nxt, gap = follow[1], follow[2]
+    cap = nxt.capture
+    if not cap.samples:
+        return NOT_CHECKED, "the following segment holds no samples"
+    if not (cap.samples[0] >> cap.chan.cs) & 1:
+        sck_rises = cap_decode.signal_edges(cap.samples, cap.chan.sck)[0]
+        cs_rises = cap_decode.signal_edges(cap.samples, cap.chan.cs)[0]
+        before = [r for r in sck_rises if not cs_rises or r < cs_rises[0]]
+        if before:
+            return FAIL, ("%d clock(s) after the burst with CS low, %s" % (
+                len(before), "before the CS rise" if cs_rises else
+                "and no CS rise in the following segment"))
+        return NOT_CHECKED, ("the following segment was opened by an SCK edge: clocks can be "
+                             "hidden in the recorder's opening blind spot")
+    if gap is None:
+        return NOT_CHECKED, ("the gap before the following segment is not known, so the CS-low "
+                             "hold cannot be measured")
+    # the gap runs from the stalled segment's last edge, which quiet_after has put within one SCK
+    # period of the last clock, to the CS rise that opened this segment
+    hold = gap
+    want = expected_hold(burst_sysclks)
+    low = want * (1 - STALL_HOLD_TOLERANCE)
+    high = want * (1 + STALL_HOLD_TOLERANCE)
+    if not low <= hold <= high:
+        return FAIL, ("the CS-low hold from the last clock to the CS rise is %d sysclks, the "
+                      "expected %d sysclks (the hook's wait of %d less the %d sysclk burst) "
+                      "within %g%%" % (hold, want, STALL_HOLD_SYSCLKS, burst_sysclks,
+                                       100 * STALL_HOLD_TOLERANCE))
+    where = ("the following segment was opened by the CS rise (CS high at its first sample), "
+             "%d sysclks" % hold)
+    if ctx.clk:
+        where += " (%.0f us after this segment's last clock)" % (hold / float(ctx.clk))
+    return PASS, where
+
+
+def stall_verdict(ctx, txn, sh, rises, period, env):
+    """(status, what the wire shows) for the stall-shaped envelope of a W41-family capture. Every
+    check that needs only the envelope runs first and is a FAIL naming the part: the CS rise not in
+    the segment, one CMD17 frame, R1 $00, one start token on the host's grid, no more than
+    STALL_CLOCKS clocks after the token, MOSI $FF on every visible payload byte, no idle between
+    the visible clocks, and quiet from the last clock to the segment's end. An envelope that passed
+    all of those and has no segment after it (the window cut it) is NOT_CHECKED, as is one cut
+    before its R1 or its token. With a following segment the clock count must be exactly
+    STALL_CLOCKS, and following_close then decides: NOT_CHECKED when it cannot tell, FAIL when the
+    following segment clocks with CS low or the hold is out of tolerance, and otherwise EXPECTED.
+    The first stall-shaped envelope of a capture that is not a CMD17 is a FAIL of its own, ahead of
+    the rest, because it takes the capture's one stall place and a CMD17 stall after it would be
+    read as the recovery. `rises` are the envelope's SCK rises, in samples."""
+    b = txn.bytes
+    follow = ctx.follow
+    cut_why = ("the capture ends with this envelope still open and no segment follows it, so a "
+               "deliberate stall cannot be told from a read the window cut")
+    if sh.frames and sh.frames[0]["cmd"] != 17:
+        return FAIL, ("the command is CMD%d, the stall is a CMD17: the first stall-shaped envelope "
+                      "of the capture is not a CMD17, so a CMD17 stall after it is read as the "
+                      "recovery read and not judged as a stall" % sh.frames[0]["cmd"])
+    if env.cs_rise is not None:
+        return FAIL, ("aborted mid-block with CS raised in the same segment; the hook's stall "
+                      "holds CS low for its wait")
+    tokens = [k for k in range(len(b)) if base_of(sh.roles[k]) == "token"]
+    if len(tokens) > 1:
+        return FAIL, "%d start tokens in the envelope, one expected" % len(tokens)
+    if len(sh.frames) != 1:
+        return FAIL, "%d command frames in the envelope, one expected" % len(sh.frames)
+    frame = sh.frames[0]
+    if frame["cmd"] != 17:
+        return FAIL, "the command is CMD%d, the stall is a CMD17" % frame["cmd"]
+    if frame["r1"] is None and follow is None:
+        return NOT_CHECKED, cut_why
+    if frame["r1"] != 0:
+        return FAIL, ("the R1 is %s, $00 expected" % (
+            "not in the envelope" if frame["r1"] is None else "$%02X" % frame["r1"]))
+    if not tokens:
+        if any(base_of(r) == "etok" for r in sh.roles):
+            return FAIL, ("stall not judged: token off the host grid (the first byte after the R1 "
+                          "that is not $FF is not $FE)")
+        if follow is None:
+            return NOT_CHECKED, cut_why
+        return FAIL, "no start token in the envelope"
+    tok = tokens[0]
+    after = [r for r in rises if r > b[tok].last_rise]
+    if len(after) > STALL_CLOCKS or (follow is not None and len(after) != STALL_CLOCKS):
+        return FAIL, "%d clock(s) after the start token, %d expected" % (len(after), STALL_CLOCKS)
+    payload = b[tok + 1:]
+    for k, x in enumerate(payload):
+        if x.mosi != 0xFF:
+            return FAIL, "MOSI is $%02X, not $FF, on payload byte %d" % (x.mosi, k)
+    burst = check_burst(txn, {"blk": 1, "first": tok + 1, "last": len(b) - 1}, period,
+                        ctx.burst_tol)
+    if burst["status"] != PASS:
+        first = burst["first"]
+        return FAIL, "idle inside the burst: clock %d (byte %d, bit %d), %+d sample(s)" % (
+            first["clock"], first["byte"], first["bit"], first["excess_samples"])
+    last_clock = after[-1] if after else b[tok].last_rise
+    if not quiet_after(ctx.result, last_clock, period):
+        return FAIL, ("an edge on SCK, MOSI or CS after the last clock, before the segment's "
+                      "end")
+    if follow is None:
+        return NOT_CHECKED, cut_why
+    burst_sysclks = (after[-1] - after[0] + period) * ctx.result.capture.sample_sysclks
+    status, why = following_close(ctx, burst_sysclks)
+    if status != PASS:
+        return status, why
+    return EXPECTED, ("CMD17 R1 $00, one start token, %d clocks after it with MOSI $FF and no idle "
+                      "inside, no edge after the last clock to the end of the segment, and %s: no "
+                      "CRC byte follows the payload" % (len(after), why))
+
+
+def stall_payload_crc(txn, sh):
+    """(CRC-16 of the 512 MISO bytes after the start token, why not) for a stalled read. The CRC
+    is CCITT (polynomial 0x1021, initial value 0) over the bytes as recorded; it is None when the
+    envelope holds no single start token or fewer than 512 whole bytes after it."""
+    b = txn.bytes
+    tokens = [k for k in range(len(b)) if base_of(sh.roles[k]) == "token"]
+    if len(tokens) != 1:
+        return None, "%d start tokens in the stalled envelope" % len(tokens)
+    first = tokens[0] + 1
+    seen = len(b) - first
+    if seen < BLOCK_BITS // 8:
+        return None, "only %d of %d payload bytes are in the capture" % (seen, BLOCK_BITS // 8)
+    return cap_synth.crc16_ccitt_zero(bytes(x.miso for x in b[first:first + BLOCK_BITS // 8])), ""
+
+
+def recovery_reading(stalled, txn, sh):
+    """What the card put on MISO in the recovery read's envelope up to the byte the driver takes as
+    its R1 (the first byte after the command frame with bit 7 clear), against the stalled block's
+    CRC-16. A reading, not a verdict. The 16 CRC bits are searched at every bit offset from the
+    envelope's first MISO byte (the bytes ahead of the command frame, the frame's own six bytes,
+    and the bytes after it), through the R1 byte and the two bytes after it (the driver takes a CRC
+    byte as its R1 when that byte has bit 7 clear); a match counts as ahead of the R1 when it
+    starts no later than the R1 byte's last bit. The first match is reported with its place
+    against the command frame (before, during, after), its byte index and bit offset in the
+    envelope (0 = byte-aligned), its bit distance from the frame's end, and the eight bits that
+    follow it, the R1 the card sends after a CRC that was pending. A search that finds nothing
+    records the span it covered."""
+    b = txn.bytes
+    f = sh.frames[0]
+    first = f["first"]
+    lo = first + 6
+    r1i = f["r1_byte"]
+    stray = b[lo:r1i] if r1i is not None else b[lo:]
+    out = {"arg": f["arg"], "driver_r1": f["r1"],
+           "driver_r1_byte": None if r1i is None else r1i - lo,
+           "stray_bytes": [x.miso for x in stray],
+           "stray_bits": "".join(format(x.miso, "08b") for x in stray),
+           "crc": stalled["crc"], "crc_why": stalled["crc_why"], "found": None,
+           "byte_aligned": None, "bit_offset": None, "start_bit": None, "r1_after_crc": None,
+           "where": None, "byte_index": None, "searched_to_byte": r1i, "searched_bits": None}
+    if stalled["crc"] is None:
+        return out
+    end = len(b) if r1i is None else min(len(b), r1i + 3)
+    window = "".join(format(x.miso, "08b") for x in b[:end])
+    pattern = format(stalled["crc"], "016b")
+    limit = len(window) if r1i is None else (r1i + 1) * 8
+    out["searched_bits"] = min(len(window), limit)
+    start = window.find(pattern)
+    if start < 0 or start >= limit:
+        out["found"] = False
+        return out
+    out["found"] = True
+    out["start_bit"] = start - lo * 8
+    out["byte_aligned"] = start % 8 == 0
+    out["bit_offset"] = start % 8
+    out["byte_index"] = start // 8
+    if start + 16 <= first * 8:
+        out["where"] = "before the command frame"
+    elif start < lo * 8:
+        out["where"] = "during the command frame"
+    else:
+        out["where"] = "after the command frame"
+    rest = "".join(format(x.miso, "08b") for x in b)[start + 16:start + 24]
+    out["r1_after_crc"] = int(rest, 2) if len(rest) == 8 else None
     return out
 
 
@@ -1507,6 +1782,22 @@ def analyse_envelope(ctx, txn, index, prev_txn):
     # ordinary one, so it is not pooled with it
     if any(crc7_deliberate(f) for f in sh.frames):
         inst.kind += " (deliberate bad CRC-7)"
+    # a read the test hook stalled, in the scenarios that stall one on purpose: judged together with
+    # the segment that follows it, and kept out of the ordinary kind and the hot-path ranking. The
+    # first CMD17 after it is the recovery read: it keeps the ordinary judgement and gets the
+    # reading of what precedes its R1
+    if ctx.cap.sid in STALL_SCENARIOS:
+        if stall_candidate(inst, sh, env, ctx.stalls):
+            verdict, why = stall_verdict(ctx, txn, sh, rises, period, env)
+            inst.check(STALL_CHECK, verdict, why)
+            inst.kind += STALL_KIND_SUFFIX[verdict]
+            inst.stall = True
+            inst.hot = False
+            crc, crc_why = stall_payload_crc(txn, sh)
+            ctx.stalls["stall"] = {"verdict": verdict, "crc": crc, "crc_why": crc_why}
+        elif ctx.stalls["stall"] is not None and ctx.stalls["recovery"] is None \
+                and inst.cmd == 17:
+            ctx.stalls["recovery"] = recovery_reading(ctx.stalls["stall"], txn, sh)
     # required clocks after a block (read: after the payload; write: after the response)
     if inst.cmd in (17, 18) and sh.blocks:
         after = len(b) - 1 - sh.blocks[-1]["last"]
@@ -1562,9 +1853,11 @@ def analyse_envelope(ctx, txn, index, prev_txn):
 # One decoded result: its envelopes, the gaps between them, the CS-high clocks
 # ---------------------------------------------------------------------------
 class ResultCtx(object):
-    def __init__(self, result, cap, burst_tol):
+    def __init__(self, result, cap, burst_tol, follow=None, stalls=None):
         self.result = result
         self.cap = cap
+        self.follow = follow        # the next segment: ("held", result, gap), ("undecoded", why)
+        self.stalls = stalls if stalls is not None else new_stalls()  # per capture
         self.source = cap.ident
         # Pair statistics are kept per scenario: a recorder capture's class carries its scenario id,
         # so transactions of one kind reached by different paths are never pooled.
@@ -1664,8 +1957,9 @@ def pin_release(cap, group, pitch):
     return False
 
 
-def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment):
-    ctx = ResultCtx(result, cap, burst_tol)
+def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment, follow=None,
+                   stalls=None):
+    ctx = ResultCtx(result, cap, burst_tol, follow, stalls)
     insts = []
     prev = None
     txns = result.transactions
@@ -1702,7 +1996,7 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment)
         bt.fragment = a.fragment or c.fragment
         bt.kind = "between: %s → %s" % (a.kind, c.kind)
         bt.cmd = ("between", a.cmd, c.cmd)
-        bt.hot = (a.cmd in HOT_COMMANDS or c.cmd in HOT_COMMANDS)
+        bt.hot = (a.cmd in HOT_COMMANDS or c.cmd in HOT_COMMANDS) and not (a.stall or c.stall)
         bt.speed = c.speed
         bt.boundary = bool(guard and i == 0 and a.cmd == 13)
         if bt.boundary:
@@ -1734,6 +2028,7 @@ class Cap(object):
         self.speed = speed
         self.guard = guard
         self.segments = []          # (DecodeResult, gap_before_sysclks, segment index)
+        self.undecoded = {}         # segment index -> why a segment of the ring has no decode
         self.premeasure = None
         # what the inventory's grading said, which decides the rows a run still owes
         self.reason = ""            # the VALID reason (a partial W2 says so)
@@ -1835,6 +2130,8 @@ def load_captures(files, table, measure=True):
                 if seg.decoded is not None:
                     gap = None if seg.gap_before is None else seg.gap_before
                     cap.segments.append((seg.decoded, gap, seg.index))
+                else:
+                    cap.undecoded[seg.index] = seg.decode_error or seg.status
             cap.reason = reason
             cap.ro_slow = label.get("id") == "RO-A2" and ci.a2_second_read_slow(chunk, label)
             caps.append(cap)
@@ -2145,6 +2442,7 @@ class Analysis(object):
         self.bursts = []
         self.instances = []
         self.fragments = []         # instances kept out of the gap statistics
+        self.recoveries = []        # per capture with a judged stall: the recovery read's reading
         self.skipped = []
         self.unmatched = []
         self.not_analysed = []
@@ -2156,9 +2454,18 @@ def analyse(caps, burst_tol=BURST_TOL_SAMPLES):
     an.caps = caps
     for cap in caps:
         first = True
+        held = dict((idx, (res, gap)) for res, gap, idx in cap.segments)
+        stalls = new_stalls()
         for result, gap_before, seg_index in cap.segments:
+            nxt = seg_index + 1
+            if nxt in held:
+                follow = ("held",) + held[nxt]
+            elif nxt in cap.undecoded:
+                follow = ("undecoded", cap.undecoded[nxt])
+            else:
+                follow = None
             insts, betweens, bursts, ctx = analyse_result(cap, result, gap_before, seg_index,
-                                                          burst_tol, first)
+                                                          burst_tol, first, follow, stalls)
             first = False
             for inst in insts + betweens:
                 inst.ident, inst.scen, inst.win, inst.rep, inst.seg, inst.layout = (
@@ -2181,6 +2488,11 @@ def analyse(caps, burst_tol=BURST_TOL_SAMPLES):
             for item in bursts:
                 item["capture"] = cap.ident
                 an.cs_high.append(item)
+        if stalls["stall"] is not None:
+            an.recoveries.append({
+                "capture": cap.ident, "scenario": cap.sid, "window": cap.win, "repeat": cap.rep,
+                "stall_verdict": stalls["stall"]["verdict"], "stall_crc": stalls["stall"]["crc"],
+                "stall_crc_why": stalls["stall"]["crc_why"], "reading": stalls["recovery"]})
         if cap.premeasure is not None:
             an.premeasure.append({"capture": cap.ident, "class": cap.cls, "clock_mhz": cap.clk,
                                   "rows": cap.premeasure})
@@ -2218,6 +2530,62 @@ def tier1_failures(an):
 
 def tier1_expected(an):
     return sum(1 for inst in an.instances for c in inst.checks if c["status"] == EXPECTED)
+
+
+def recovery_text(rec):
+    """The reading of one capture's recovery read as table cells: (stalled block's CRC-16, bytes
+    between the frame and the R1, bits there, CRC ahead of the R1, R1 the driver reads, R1 after
+    the CRC)."""
+    crc = "$%04X" % rec["stall_crc"] if rec["stall_crc"] is not None else (
+        "cannot be computed (%s)" % rec["stall_crc_why"])
+    rd = rec["reading"]
+    if rd is None:
+        return crc, "-", "-", "no CMD17 frame follows the stall in the capture", "-", "-"
+    strays = " ".join("$%02X" % x for x in rd["stray_bytes"]) or "none"
+    bits = rd["stray_bits"] or "none"
+    r1 = "not in the envelope" if rd["driver_r1"] is None else "$%02X" % rd["driver_r1"]
+    if rd["found"] is None:
+        ahead, after = "cannot be computed", "-"
+    elif not rd["found"]:
+        to = ("the end of the envelope" if rd["searched_to_byte"] is None
+              else "the driver's R1 at envelope byte %d" % rd["searched_to_byte"])
+        ahead, after = ("not present (searched %d MISO bits of the envelope at every bit offset, "
+                        "from its first byte to %s)" % (rd["searched_bits"], to)), "-"
+    else:
+        ahead = "found %s, %s at envelope byte %d (%d bits from the frame's end)" % (
+            rd["where"], "byte-aligned" if rd["byte_aligned"] else
+            "at bit offset %d" % rd["bit_offset"], rd["byte_index"], rd["start_bit"])
+        after = "not in the envelope" if rd["r1_after_crc"] is None else (
+            "$%02X" % rd["r1_after_crc"])
+    return crc, strays, bits, ahead, r1, after
+
+
+def recovery_section(an, w):
+    """The reading of the recovery read after each judged stall (a reading, not a tier-1 verdict:
+    it neither raises nor suppresses a FAIL)."""
+    if not an.recoveries:
+        return
+    w("**Recovery read after the stall** (a reading, not a tier-1 verdict). For the first CMD17 "
+      "after the judged stall: the CRC-16 of the stalled block's 512 MISO bytes as recorded, the "
+      "MISO bytes and bits between the recovery's command frame and the byte the driver takes as "
+      "its R1 (the first with bit 7 clear), whether that CRC-16 appears anywhere in the "
+      "recovery envelope's MISO from its first byte to that R1, at any bit offset, and where "
+      "(before, during or after the command frame; byte-aligned or at a bit offset), the R1 the "
+      "driver reads, and the eight bits after the CRC if it is there.")
+    w("")
+    w("| Capture | Scenario | Window | Stall judged | Stalled block's CRC-16 | Bytes before the "
+      "R1 | Bits before the R1 | CRC-16 ahead of the R1 | Driver's R1 | R1 after the CRC |")
+    w("|---|---|---|---|---|---|---|---|---|---|")
+    for rec in an.recoveries:
+        w("| %s | %s | %s | %s | %s |" % (rec["capture"], rec["scenario"], rec["window"],
+                                          rec["stall_verdict"],
+                                          " | ".join(recovery_text(rec))))
+    w("")
+
+
+def stall_in_play(an):
+    """True when a capture of a scenario that stalls a read on purpose is in the analysis."""
+    return any(c.sid in STALL_SCENARIOS for c in an.caps)
 
 
 def burst_failures(an):
@@ -2568,6 +2936,11 @@ def render(an, inputs, burst_tol):
     w("- Tier-1 checks FAILED: **%d**." % t1)
     w("- Tier-1 checks EXPECTED (a deliberate fault the wire proves was meant): **%d**." %
       tier1_expected(an))
+    if stall_in_play(an):
+        w("- Of those, stalled reads (the W41 family's deliberate CMD17 stall, judged together "
+          "with the segment that follows it): **%d**." % sum(
+              1 for inst in an.instances for c in inst.checks
+              if c["check"] == STALL_CHECK and c["status"] == EXPECTED))
     w("- Transactions listed as fragments and kept out of the gap statistics: **%d**." %
       len(an.fragments))
     w("- Payload bursts with idle inside: **%d** of %d." % (bf, len(an.bursts)))
@@ -2594,6 +2967,34 @@ def render(an, inputs, burst_tol):
       "whose R1 carries the CRC-error bit (the init command-CRC probe). Any other wrong CRC, a "
       "data CRC-16 included, is a FAIL." % CRC_PROBE_COMMAND)
     w("")
+    if stall_in_play(an):
+        w("In the %s scenarios the test hook stalls one CMD17 on purpose: the driver clocks every "
+          "data bit, waits with CS low and no clock, then deselects, so the recorder closes the "
+          "segment on that quiet and the CS rise opens the next one. The first CMD17 or CMD18 of "
+          "a capture that is open at its segment's end or cut inside its block is judged as that "
+          "stall. A FAIL naming the part is any of: the CS rise in the same segment, not one "
+          "CMD17 frame, an R1 other than $00, not one start token on the host's grid, more than "
+          "%d clocks after the token, MOSI not $FF on a visible payload byte, idle inside the "
+          "visible burst, an edge after the last clock before the segment's end. A read that "
+          "passes those and has no following segment (the window cut it) is NOT CHECKED. With a "
+          "following segment the clock count must be exactly %d; that segment then decides: "
+          "undecoded or with no known gap is NOT CHECKED; one opened by an SCK edge (CS low at "
+          "its first sample) is a FAIL when it shows SCK rises before its CS rise and NOT CHECKED "
+          "when it shows none (clocks can be hidden in the recorder's opening blind spot); one "
+          "opened by the CS rise (CS high at its first sample) is EXPECTED when the CS-low hold "
+          "from the last clock to the CS rise is within %g%% of the hook's wait of %d sysclks "
+          "less the burst's own duration, and a FAIL when it is not. The first stall-shaped "
+          "envelope of a capture that is not a CMD17 is a FAIL. "
+          "The recorder closes a segment on a quiet period and cannot "
+          "show the wire quiet during the hold beyond that rule, so the hold is a measured "
+          "length, not a proof of silence. A stalled read is its own kind of transaction "
+          "(EXPECTED, failed, or not checked) and feeds no hot-path ranking. A CMD17 after the "
+          "judged stall "
+          "is the recovery read, never a stall candidate, and is judged like any read." % (
+              ", ".join(STALL_SCENARIOS), STALL_CLOCKS, STALL_CLOCKS,
+              100 * STALL_HOLD_TOLERANCE, STALL_HOLD_SYSCLKS))
+        w("")
+        recovery_section(an, w)
     w("| Class | Transaction | MHz | Check | PASS | FAIL | EXPECTED | NOT CHECKED | N/A | Where |")
     w("|---|---|---|---|---|---|---|---|---|---|")
     for key in sorted(agg):
@@ -2881,7 +3282,7 @@ def as_json(an, inputs, burst_tol):
                 "detail": json_safe(g["detail"]), "unexplained": g["unexplained"],
                 "instances": dict((str(c), v) for c, v in g["instances"].items())})
         gaps.append(entry)
-    return {
+    doc = {
         "inputs": inputs,
         "tolerances": {"hub_jitter_sysclks": HUB_JITTER_SYSCLKS,
                        "driver_rel_tol": DRIVER_REL_TOL,
@@ -2911,6 +3312,9 @@ def as_json(an, inputs, burst_tol):
                                 "shift_search_bits": SHIFT_SEARCH_BITS},
                      "summary": grid_summary(grid_items(an)), "items": grid_items(an)},
     }
+    if an.recoveries:
+        doc["recovery_after_stall"] = an.recoveries
+    return doc
 
 
 def json_safe(obj):
