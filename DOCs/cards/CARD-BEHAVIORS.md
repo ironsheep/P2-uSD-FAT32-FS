@@ -66,6 +66,11 @@ punch list and its resolved archives, and the bench run notes and their archives
 | B29 | **Goes silent about 55 s after power-up, in two runs of two.** It still answers CMD0 idle but does not finish init, and power brings it back. | crossing 158, multiblock 3c | red Lexar `$3189_9471` | **OPEN** (punch `MULTIBLOCK-22-RED-LEXAR-READS-FAIL`); time against traffic not yet separated |
 | B30 | **CMD6 status reports max current 0** (the spec's "Error" value), and the rest of the block is consistent. | speed #26, crossing 158 | SanDisk Ultra `$4369_4009` | RECORDED: the test is to class it card-dependent (punch `SPEED-26-MAX-CURRENT-ZERO-SCORED-AS-FAILURE`) |
 | B31 | **CID byte 13's reserved high nibble is not zero** (`$71`, `$A1`), and the date is valid. | identify, crossing 158 | Lexar Silver Plus, Lexar Blue, Amazon Basics | RECORDED: a host need not check reserved bits; the identify utility's rule is the defect (punch `IDENTIFY-CID-DATE-CHECKS-RESERVED-BITS`) |
+| B32 | **Stops answering in or after the recorded High-Speed pass.** Reads and High-Speed attempts fail in mixed order first, then every init returns -8 and CMD0 gets `$FF`. Power cycles brought it back before crossing 180. | crossing 180, first download after power-up: setup read-back -1; `attemptHighSpeed()` -3, then 0, 0, 0, then -7, -1; then `initCardOnly()` -8 from recovery 16 on; next init `cmd12_r1=$FF cmd0_tries=5 cmd0_r1s=$FFFF_FFFF` (`SD_bus_transaction_audit_261204-165958.log`, `…-170055.log:44`) | Samsung PRO Endurance 128 GB `$D276_54A6` (crossings 177, 179, 180) | **OPEN**, unexplained (punch `CARD-22-READS-FAIL-AFTER-A-GOOD-FORMAT-THEN-SILENT`). The capture's wire content is not yet read |
+| B33 | **The write after a CRC-refused write is accepted on the wire and is not what reads back.** After three refusals of a forced bad-CRC block, the next CMD24 carries the expected block, gets data response `$E5`, and the read-back differs; the card then stops initialising. | crc_validation #34. Crossing 177: an all-zero block. Crossing 179: the refused block at 506 of 512 bytes. Crossing 180: `got $00 expected $95` at byte 0, with the wire showing the expected block sent and accepted (`SD_RT_crc_validation_tests_261204-170424.log:291-305`, recorder segment #132); init -8 from test 35 on | SanDisk MAX Endurance `$5BFE_CCD8` | **OPEN**, unexplained (punch `MAX-ENDURANCE-ZERO-READ-AFTER-REFUSED-WRITES`). The host resending the refused block is ruled out by the wire |
+| B34 | **Format's capacity check fails at 22.857 MHz and the card is silent in the next program.** A read-back fails -3, ten put-backs fail (-7, two -5), and the next program's init returns -3 with every read -7. Ten capacity-check sectors were left not put back. | crossing 180, FP34 at 320 MHz: `format_ok=0 probes_proven=0` (`SD_bus_transaction_audit_261204-171019.log:60-90`); then `init=-3` (`…-171047.log:41-45`) | Lerdisk 1 GB `$0000_01F4`. Not on Cloudisk `$0001_9B39`, which formatted and read clean at 22.857 and 21.429 MHz the same day | **OPEN**, unexplained (punch `LERDISK-SILENT-AFTER-A-FAILED-FORMAT-TEN-SECTORS-NOT-RESTORED`). The 300 MHz pair was not run |
+| B35 | **Does not format in the Edge socket, on the v1.6.1 release's programs as on the current driver.** | crossing 180, v1.6.1 formatter at 250 MHz (SPI 20 MHz): `MBR read status: -1`, `MBR READBACK MISMATCH`, `Failed to write VBR`, `DIAG: result=2 R1=$00 dresp=$FF sector=8_192` (`SD_format_card_261204-171715.log:53-60`); at 350 MHz `mount() failed: error -8` and `Could not initialize SD card!`. Crossings 177 and 179 on the current driver: data response `$03` on the capacity write, failed audit reads, failed capacity check | Cloudisk 2 GB `$0000_1680` (violet-marked, card 24). Its May 2026 passes were on the External header | **OPEN**, unexplained (punch `CLOUDISK-1680-UNDEFINED-DATA-RESPONSE-AND-AUDIT-READS`) |
+| B36 | **CID product name is "SD" and three NUL bytes; MID `$74`; serial number `$0000_0187`.** The other card of the same brand reads MID `$27`, `SD32G`. | crossing 180, first seating: CID `$74 $4A $60 $53 $44 $00 $00 $00 $61 $00 $00 $01 $87 $01 $AA $FD`; the census prints `SD___` (`tools/logs/catalog/_identity/pos-26/census.log:24`, `:53`) | PNY Elite 64 GB `$0000_0187` (card 26) | **OPEN**, unexplained (punch `PNY-64-CID-NUL-PRODUCT-NAME-AND-MID-74`). The census was clean and High-Speed verified |
 **Checked and found uniform, so not a behaviour:** command CRC-7 checking. All eight cards scanned on 2026-08-31
 enforce it, and no card carries `CW_NO_CMD_CRC`.
 
@@ -106,7 +111,7 @@ These were ours, not the card's. They are listed because they are part of what a
 | `$3449_0F1E` | Lexar Blue 128 GB | D1 |
 | `$3584_1E2E` | Amazon Basics 64 GB | D1 |
 | `$4369_4009` | SanDisk Ultra 32 GB | B2, **B5 (open)**, B8 |
-| `$5BFE_CCD8` | SanDisk MAX Endurance 32 GB | B2, B8, B10, B25 |
+| `$5BFE_CCD8` | SanDisk MAX Endurance 32 GB | B2, B8, B10, B25, B27, **B33 (open)** |
 | `$7E65_0771` | SanDisk Extreme 64 GB | B2, B8, B10 |
 | `$93E9_C0A1` | SanDisk Industrial 16 GB | B2, B8 |
 | `$F79E_34F6` | SanDisk Nintendo Switch 128 GB | B2, B8, B10 |
@@ -119,9 +124,12 @@ These were ours, not the card's. They are listed because they are part of what a
 | `$0AA8_1F11` | "Chinese Made" #1 8 GB | B8, B10 |
 | `$D9FB_539C` | "Chinese Made" #2 8 GB (Samsung inside) | B10 |
 | `$0000_058F` | Maxell NCard 4 GB | B10, B24 |
-| `$0000_1680`, `$0001_9B39` | Cloudisk 2 GB | B6, B7, B9 |
-| `$0000_01F4` | Lerdisk 1 GB | B6, B7, B9 |
+| `$0000_1680`, `$0001_9B39` | Cloudisk 2 GB | B6, B7, B9; **B35 (open)** on `$0000_1680` only |
+| `$0000_01F4` | Lerdisk 1 GB | B6, B7, B9, **B34 (open)** |
 | `$4AC8_5F42` | Samsung EVO Select 128 GB | D8 |
+| `$D276_54A6` | Samsung PRO Endurance 128 GB (card 22) | **B32 (open)** |
+| `$6D94_23B9` | PNY Elite 32 GB (card 23, first seated 2026-12-04) | none yet: census clean, High-Speed verified |
+| `$0000_0187` | PNY Elite 64 GB (card 26, first seated 2026-12-04) | **B36 (open)** |
 | `$0000_0000` | Samsung EVO 64 GB, faulty | B19 |
 | — | Kingston-labelled 2 GB | B18 |
 | — | AData 16 GB (a user's card) | B14, D6 |
@@ -130,7 +138,11 @@ These were ours, not the card's. They are listed because they are part of what a
 
 ## 4. Card swaps — how often a card we had not run recently showed something new
 
-⚠ **As of 2026-11-19: 14 of 24 swap visits showed something new for certain (58 %), and one more possibly (R10b).**
+⚠ **As of 2026-12-04: 16 of 28 swap visits showed something new for certain (57 %), and one more possibly (R10b).**
+The arithmetic: 14 of 24 as of 2026-11-19, plus crossing 180's four rows (cards 23, 26, 27 and 34), two of them
+"yes" (26 and 34): 14 + 2 = 16 of 24 + 4 = 28. Cards 22, 8, 24 and 11 were also seated at crossing 180 and get no
+row, because each ran at crossing 179, the visit before; what they showed is in §1 (B32, B33, B35). **The table holds
+no rows for crossings 158 to 179**, so the count leaves those visits' swaps out.
 Crossing 147 added four swaps; two cards new to the error_injection suite, the red Lexar and the MAX Endurance, each
 showed something new, and the MAX Endurance stopped answering.
 Three others are uncertain. The c106–c116 row stands for about seven swaps, one of which showed something new. The most
@@ -165,5 +177,9 @@ suites.
 | 2026-11-19 | c147 | Gigastone 8 GB | no | |
 | 2026-11-19 | c147 | red Lexar `$3189_9471` | yes | B26, and FSInfo staleness inside error_injection (punch `LEXAR-ERRINJ-FSINFO-STALE`) |
 | 2026-11-19 | c147 | SanDisk MAX Endurance | yes | B25 |
+| 2026-12-04 | c180 | PNY Elite 32 GB `$6D94_23B9` (card 23, never seated before) | no | census clean; High-Speed claimed, accepted, verified |
+| 2026-12-04 | c180 | PNY Elite 64 GB `$0000_0187` (card 26, never seated before) | yes | B36 (the CID); census clean otherwise |
+| 2026-12-04 | c180 | Cloudisk 2 GB `$0001_9B39` (card 27, last run at crossing 171) | no | format and reads clean at 320 and 300 MHz |
+| 2026-12-04 | c180 | Lerdisk 1 GB `$0000_01F4` (card 34, last run at crossing 168) | yes | B34 |
 
 Crossing 145 (2026-11-18) kept the SanDisk seated, so it is not a swap. It reproduced B5 and ran 21 more suites green.
