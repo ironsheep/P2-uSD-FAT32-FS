@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 3 DEC 2026
+''   Updated.... 4 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -25,9 +25,10 @@
 ''        written with a position-stamped pattern, never an all-zero sector)
 ''     2. the ring is zeroed, the segment table filled, the recorder armed and triggered
 ''     3. two quiet periods of the recorder (REC_QUIET_CLKS each) with nothing on the bus
-''     4. a throwaway CMD13 (testCMD13(), which changes nothing on the card), so the call under
+''     4. a guard CMD13 (testCMD13(), which changes nothing on the card), so the call under
 ''        audit starts inside an open segment and not on a segment's opening edge, where the
-''        recorder's first sample is late (THE RECORDER, what the restart costs)
+''        recorder's first sample is late (THE RECORDER, what the restart costs). Its answer is
+''        kept and printed after the freeze (REC GUARD)
 ''     5. the scenario's hook, if any, then its call or calls
 ''     6. the freeze: by this cog as soon as the call returns, or earlier by the watcher cog
 ''        (WINDOWS below)
@@ -35,6 +36,15 @@
 ''        reference and the reference's CRC-16, the one the wire carries
 ''     8. the label, the readings, the answer and the dump are printed
 ''   A capture that fails is scored and the run goes on to the next one.
+''
+''   BUS TRAFFIC OUTSIDE THE WINDOWS IS PRINTED. Every driver call that reaches the card outside a
+''   recording window (setup, a read-back, a stop() or initCardOnly() between
+''   captures, the closing unmount() and stop()) prints one REC CALL line with its result, a
+''   fixture write prints a REC FIXTURE line, and
+''   every CMD13 prints its answer (REC STATUS, REC GUARD). Every attemptHighSpeed() is inside a
+''   window and prints a REC HS-ATTEMPT line: the high-speed arm's data captures, when they find
+''   high speed not active, make the attempt in a window of its own (id SP1-E, win ENSURE) that
+''   takes a seq of its own, is no test and scores nothing; the data capture takes the next seq.
 ''
 ''   No trailing quiet period is spent before the freeze. The streamer runs on through
 ''   REC_QUIET_CLKS of silence before a segment closes, and those idle samples would take a third
@@ -206,6 +216,25 @@
 ''   format, so read its timing from stamp_us. RO's ring dumps take seconds each at 2 Mbaud, and
 ''   FP's run includes a whole format: give each a -t above run_test.sh's 60 s default, sized to
 ''   the passes and to the card's format time
+''   REC GUARD   seq= cmd13=<R2 word>|none                            (each window: the guard CMD13's answer)
+''   REC STATUS  seq= at= cmd13= error=                               (a CMD13 sent outside a window. In the
+''                                                                    high-speed arm its seq is the ENSURE
+''                                                                    window's when one follows it, and the
+''                                                                    data capture then has the next seq)
+''   REC CALL    seq= call= result= error= spi_hz= hs=                (a call that reached the card outside a
+''                                                                    window; error, spi_hz and hs are the
+''                                                                    driver's when the line was printed. A
+''                                                                    stop() whose line is printed after a
+''                                                                    later call carries seq, call and result
+''                                                                    only)
+''   REC HS-ATTEMPT seq= at= ret= error= spi_hz= hp= active=          (every attemptHighSpeed(): its return,
+''                                                                    ERROR() after it, the clock it left and
+''                                                                    whether high speed is active)
+''   REC ENSURE  seq= recorded= done=                                 (each ENSURE window: whether the recorder
+''                                                                    was armed for it and its capture cog
+''                                                                    reported done; a window with either 0
+''                                                                    has no dump after its label)
+''   REC FIXTURE seq= lba= status=                                    (each fixture write)
 ''   REC SETUP, REC CID  the card the arm ran on (FI, RO, READBACK and HS; FP's card is in the
 ''                       formatter's own REG-CID and FORMAT-PERMITTED lines; HS prints its CID in
 ''                       setup, before any write)
@@ -254,7 +283,7 @@ CON
      SUITE_STACK_LONGS = 1024
      WATCH_STACK_LONGS = 160
      COG_WATCH       = utils.COG_HELPER_BASE        ' the watcher's fixed id in the cog map
-     OBSERVE_MS      = 1_800_000                    ' the observer's budget: the run is estimated at 5 to 10 minutes
+     OBSERVE_MS      = 1_800_000                    ' the observer's budget: 5 to 10 minutes on a card that takes high speed; a card whose attempts fail adds a window and a ring dump before each data capture, some minutes more
 
      ' The recorder's fixed layout
      RING_BASE       = mon.REC_RING
@@ -636,6 +665,7 @@ cardSectors     LONG    0
 cardCrcOn       LONG    0
 cardCaps        LONG    0
 hsWorked        LONG    0                       ' AUDIT_HS: high speed was active after the last attemptHighSpeed()
+guardR2         LONG    -1                      ' the guard CMD13's answer in the window open now, -1 when none was sent
 
 #ifdef AUDIT_FORMAT_PROBE
 wSector         LONG    -1                      ' WM_DIAG_SECTOR: the sector the write diagnostic is waited on to name
@@ -702,6 +732,10 @@ txtFullB        BYTE    "FULLB", 0                ' a second FULL capture of one
 txtHead         BYTE    "HEAD", 0
 txtMid          BYTE    "MID", 0
 txtFlush        BYTE    "FLUSH", 0
+#ifdef AUDIT_HS
+txtEnsure       BYTE    "ENSURE", 0               ' the window of an attemptHighSpeed() made ahead of a data capture
+txtEnsureDesc   BYTE    "attemptHighSpeed() ahead of a data capture that found high speed not active: the call's last ring length", 0
+#endif
 txtNext1        BYTE    "NEXT1", 0
 txtL1400        BYTE    "L1400", 0
 txtL2600        BYTE    "L2600", 0
@@ -720,7 +754,7 @@ txtColon        BYTE    ": ", 0
 txtSpace        BYTE    " ", 0
 txtMetaHead     BYTE    "REC META #", 0
 txtRingHead     BYTE    "REC RING #", 0
-whySetup        BYTE    "SETUP failed: the card did not initialise, or the scratch range is not on it", 0
+whySetup        BYTE    "SETUP failed: one of its checks did (the watcher, the card's init, the scratch range, the write gate, a register reference, or the high-speed arm's known-answer sector), so no capture is taken", 0
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the program on cog 1 through the cog-map guard, watches it,
@@ -748,8 +782,11 @@ PRI runSuiteBody() | status
     status := sd.unmount()                      ' ends the RAW session the last scenario left
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
+    noteCall(@"unmount()-at-the-close", status)
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.stop()
+    noteCall(@"stop()-at-the-close", status)
+    utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -935,13 +972,15 @@ PRI newArmEnd()
 
 PRI beginWindow(winMode, dtUs, bCmd13)
 ' Zero the ring, arm and trigger the recorder, let it run through two quiet periods with nothing
-' on the bus, and post the window to the watcher. With bCmd13 the throwaway CMD13 follows, so the
-' call under study starts inside an open segment, as capture() starts one.
+' on the bus, and post the window to the watcher. With bCmd13 the guard CMD13 follows, so the
+' call under study starts inside an open segment, as capture() starts one; its answer is kept for
+' reportWindow() to print.
 
     recArmed := armRecorder()
     waitct(getct() + QUIET * 2)
+    guardR2 := -1
     if bCmd13
-        sd.testCMD13()
+        guardR2 := sd.testCMD13()
     frozeByWatcher := FALSE
     watchPosted := FALSE
     goCT := getct()
@@ -969,6 +1008,7 @@ PRI reportWindow(winMode, dtUs, pWin)
     readings()
     health()
     printLabel(1, winMode, dtUs, pWin)
+    noteGuard()
     utils.evaluateSubBool(recArmed AND rDone AND healthGuard == 0 AND healthTable == 0 AND healthStack, @"recorder armed, frozen and finished; nothing outside the ring and the closed table entries changed", TRUE)
 
 PRI dumpWindow()
@@ -982,12 +1022,14 @@ PRI noteArmSetup(initStatus) | st, spiHz
 ' window is frozen and dumped, so nothing here is in a ring.
 
     cardSectors := sd.cardSizeSectors()
+    noteCall(@"cardSizeSectors()", cardSectors)
     cardCrcOn := sd.commandCRCChecking()
     cardCaps := sd.cardCapabilities()
     spiHz := sd.getSPIFrequency()
     utils.noteValues9(@"REC SETUP arm=%s clk=%u card_sectors=%u crc_checking=%u cmd23=%u warnings=%x spi_hz=%u hp=%u init=%d", @txtArm, clkfreq, cardSectors, cardCrcOn & 1, ((cardCaps & sd.CC_CMD23_SUPPORTED) <> 0) & 1, sd.cardWarnings(), spiHz, hpOf(spiHz), initStatus)
     bytefill(@regRef + REG_CID, 0, 16)
     st := sd.readCIDRaw(@regRef + REG_CID)
+    noteCall(@"readCIDRaw()-for-the-arm", st)
     noteCid(st)
 
 #endif
@@ -1129,7 +1171,7 @@ PRI roSkipA2H()
     else
         utils.skipTestForPremise(@titleBuf, utils.NEEDS_TIMING, @"a2_second_failing_read_us", roA2SecondUs, @"pass A2's second failing read was not slow: its whole ring holds it")
 
-PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, dtUs, bRan, pWin
+PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, dtUs, bRan, pWin, stopSt
 ' One pass of reads, numbered from 1, each of one sector, with nothing printed between them.
 '   lastIdx    the last read of the pass
 '   failStop   0, or the failing read at whose return the pass stops (the freeze follows at once)
@@ -1153,8 +1195,10 @@ PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, 
     utils.setCheckCountPerTest(3)
     st := sd.SUCCESS
     if headIdx >= 0
-        sd.stop()
+        stopSt := sd.stop()
         st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        utils.noteValues2(@"REC CALL seq=%u call=stop()-before-the-pass result=%d", capSeq, stopSt)     ' printed after the init, so nothing is printed between the two
+        noteCall(@"initCardOnly()-for-the-pass", st)
     utils.evaluateSubValue(st, @"initCardOnly() for the pass", sd.SUCCESS)
     hsNow := sd.isHighSpeedActive()
     hpNow := hpOf(sd.getSPIFrequency())
@@ -1261,6 +1305,7 @@ PRI runReadback() | st, start, rdSt, nonce, pos, idx, bHit, bAll00, bAllFF, pCla
     if start >= 0
         bytefill(@rdBuf, $A5, 512)
         rdSt := sd.readSectorRaw(start, @rdBuf)
+        noteCall(@"readSectorRaw(scratch-sector)", rdSt)
     utils.evaluateSubValue(rdSt, @"readSectorRaw() of the scratch sector", sd.SUCCESS)
     if start >= 0
         ' A block of the pattern cannot name its own position: moving the position adds one
@@ -1306,6 +1351,7 @@ PRI rbLocate() : start | lba, mbrSt, bootSt, partType
 ' @returns start - the region's first sector, or a negative utils.SCRATCH_E_* status
 
     mbrSt := sd.readSectorRaw(0, @rdBuf)
+    noteCall(@"readSectorRaw(sector-0)", mbrSt)
     if mbrSt <> sd.SUCCESS
         return utils.SCRATCH_E_UNREAD
     lba := utils.scratchBootSector(@rdBuf)
@@ -1317,6 +1363,7 @@ PRI rbLocate() : start | lba, mbrSt, bootSt, partType
     if lba +>= cardSectors
         return utils.SCRATCH_E_PAST_CARD
     bootSt := sd.readSectorRaw(lba, @refBuf)
+    noteCall(@"readSectorRaw(boot-sector)", bootSt)
     start := utils.scratchRegionRead(@rdBuf, mbrSt, @refBuf, lba, bootSt, cardSectors, RB_SCRATCH_SECTORS)
 
 PRI rbNonce(pos) : nonce | blk, n0, n1, n2, n3
@@ -1412,7 +1459,11 @@ PRI stageS0() | dataEnd, varAt, extent, room, crcA, crcB
 
 PRI setup() | st, ok, spiHz, writeOk
 ' Start the watcher, initialise the card in RAW mode, check that the scratch range lies on it,
-' and read the register references the G1 captures are compared with. Nothing here is recorded.
+' and read the register references the G1 captures are compared with. Nothing here is recorded:
+' each call that reaches the card prints its result (REC CALL). setupOk is every check of this
+' test, so one that fails leaves every capture test NOT RUN, the ones that do not use the
+' failed reference included: a card or a watcher that failed any setup check is in a state
+' the captures were not written for.
 
     utils.startTest(@"SETUP: watcher started, card initialised in RAW mode, scratch range on the card, register references read")
 #ifdef AUDIT_HS
@@ -1426,9 +1477,11 @@ PRI setup() | st, ok, spiHz, writeOk
     startWatcher()
     utils.evaluateSubBool(watchCog >= 0, @"the watcher started on its cog", TRUE)
     st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    noteCall(@"initCardOnly()-in-setup", st)
     utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
-    ok := st == sd.SUCCESS
+    ok := watchCog >= 0 AND st == sd.SUCCESS
     cardSectors := sd.cardSizeSectors()
+    noteCall(@"cardSizeSectors()-in-setup", cardSectors)
     utils.evaluateSubBool(cardSectors +> SCRATCH_BASE + SCRATCH_SECTORS, @"the scratch range lies on the card", TRUE)
     ok := ok AND cardSectors +> SCRATCH_BASE + SCRATCH_SECTORS
     cardCrcOn := sd.commandCRCChecking()
@@ -1438,6 +1491,7 @@ PRI setup() | st, ok, spiHz, writeOk
     utils.noteValue(@"REC SETUP scratch_last=%u", SCRATCH_BASE + SCRATCH_SECTORS - 1)
     bytefill(@regRef, 0, 256)
     st := sd.readCIDRaw(@regRef + REG_CID)
+    noteCall(@"readCIDRaw()-reference", st)
 #ifdef AUDIT_HS
     noteCid(st)                                 ' the card's identity, printed before any write
 #endif
@@ -1447,21 +1501,34 @@ PRI setup() | st, ok, spiHz, writeOk
         writeOk := NOT cards.neverFormat(@regRef + REG_CID)
     utils.evaluateSubBool(writeOk, @"the CID was read and names a card that may be written (the write gate)", TRUE)
     ok := ok AND writeOk
-    utils.evaluateSubValue(sd.readCSDRaw(@regRef + REG_CSD), @"readCSDRaw() reference", sd.SUCCESS)
-    utils.evaluateSubValue(sd.readSCRRaw(@regRef + REG_SCR), @"readSCRRaw() reference", sd.SUCCESS)
-    utils.evaluateSubValue(sd.readSDStatusRaw(@regRef + REG_SDS), @"readSDStatusRaw() reference", sd.SUCCESS)
+    st := sd.readCSDRaw(@regRef + REG_CSD)
+    noteCall(@"readCSDRaw()-reference", st)
+    utils.evaluateSubValue(st, @"readCSDRaw() reference", sd.SUCCESS)
+    ok := ok AND st == sd.SUCCESS
+    st := sd.readSCRRaw(@regRef + REG_SCR)
+    noteCall(@"readSCRRaw()-reference", st)
+    utils.evaluateSubValue(st, @"readSCRRaw() reference", sd.SUCCESS)
+    ok := ok AND st == sd.SUCCESS
+    st := sd.readSDStatusRaw(@regRef + REG_SDS)
+    noteCall(@"readSDStatusRaw()-reference", st)
+    utils.evaluateSubValue(st, @"readSDStatusRaw() reference", sd.SUCCESS)
+    ok := ok AND st == sd.SUCCESS
 #ifdef AUDIT_HS
     ' The known-answer sector, written and read back at the default speed, before any switch.
     utils.fillBufferWithNonce(@kaRef, 512, ((SCRATCH_BASE + 60) << 9) + $0F14_0000)
     st := sd.E_INVALID_PARAM                    ' the write gate refused the card: nothing is written
     if writeOk
         st := sd.writeSectorRaw(SCRATCH_BASE + 60, @kaRef)
+        noteCall(@"writeSectorRaw(known-answer-sector)", st)
     if st == sd.SUCCESS
         bytefill(@rdBuf, $A5, 512)
         st := sd.readSectorRaw(SCRATCH_BASE + 60, @rdBuf)
+        noteCall(@"readSectorRaw(known-answer-sector)", st)
         if st == sd.SUCCESS AND NOT utils.bytesEqual(@rdBuf, @kaRef, 512)
+            utils.noteValue(@"REC CALL seq=%u call=readSectorRaw(known-answer-sector) result=0 and bytes that are not the bytes written", capSeq)
             st := sd.E_IO_ERROR
     utils.evaluateSubValue(st, @"the known-answer sector written and read back at the default speed", sd.SUCCESS)
+    ok := ok AND st == sd.SUCCESS
 #endif
     setupOk := ok
     utils.showSubTestResults()
@@ -1479,14 +1546,15 @@ PRI capture(code, pass, winMode, dtUs, pWin)
         utils.recordNotRun(@whySetup)
         return
     utils.setCheckCountPerTest(1 + checksFor(code))
-    prepare(code)
+    prepare(code, pass)
     hsNow := sd.isHighSpeedActive()
     hpNow := hpOf(sd.getSPIFrequency())
 
     recArmed := armRecorder()
     waitct(getct() + QUIET * 2)                 ' nothing should be on the bus
+    guardR2 := -1
     if cGuard
-        sd.testCMD13()                          ' the throwaway CMD13: the call starts inside its segment
+        guardR2 := sd.testCMD13()               ' the guard CMD13: the call starts inside its segment; its answer is printed after the freeze
     frozeByWatcher := FALSE
     watchPosted := FALSE
     goCT := getct()
@@ -1508,6 +1576,7 @@ PRI capture(code, pass, winMode, dtUs, pWin)
     after(code)
     health()
     printLabel(pass, winMode, dtUs, pWin)
+    noteGuard()
     answer(code)
     utils.evaluateSubBool(recArmed AND rDone AND healthGuard == 0 AND healthTable == 0 AND healthStack, @"recorder armed, frozen and finished; nothing outside the ring and the closed table entries changed", TRUE)
     if recArmed
@@ -1665,21 +1734,27 @@ PRI checksFor(code) : nChecks
         other:
             nChecks := 0
 
-PRI prepare(code) | idx
-' The scenario's fixture, uncaptured: the card brought back if a scenario before this one left
-' it unusable, high speed entered or left as the scenario needs, and the sectors it reads written
-' with this capture's pattern.
+PRI prepare(code, pass) | idx, st
+' The scenario's fixture: the card brought back if a scenario before this one left it unusable,
+' high speed entered or left as the scenario needs, and the sectors it reads written with this
+' capture's pattern. None of it is in the capture's own window; every call that reaches the card
+' prints its result, and an attemptHighSpeed() is recorded in a window of its own (ensureHs()).
+'
+' @param code - the scenario (SC_*)
+' @param pass - the repeat, for the label of a window ensureHs() takes
+' @local idx - the fixture block being written
+' @local st - a call's status
 
     if cKind == K_INIT
-        sd.stop()                               ' initCardOnly() in RAW mode would not re-initialise
+        noteCall(@"stop()-before-the-recorded-init", sd.stop())     ' initCardOnly() in RAW mode would not re-initialise
     else
         ensureCard()
 #ifdef AUDIT_HS
     if code == SC_SP1
         if sd.isHighSpeedActive()
-            sd.setSPISpeed(25_000_000)          ' SP1 starts at the default speed
+            noteCall(@"setSPISpeed(25_MHz)-before-SP1", sd.setSPISpeed(25_000_000))     ' SP1 starts at the default speed
     else
-        ensureHs()
+        ensureHs(pass)
 #endif
 #ifdef AUDIT_HOOKS
     sd.clearTestErrors()
@@ -1699,30 +1774,111 @@ PRI prepare(code) | idx
             utils.fillBufferWithNonce(@refBuf, cCount * 512, (cLba << 9) + (capSeq << 20))
             if cKind == K_READ
                 repeat idx from 0 to cCount - 1
-                    if sd.writeSectorRaw(cLba + idx, @refBuf + idx * 512) <> sd.SUCCESS
+                    st := sd.writeSectorRaw(cLba + idx, @refBuf + idx * 512)
+                    utils.noteValues3(@"REC FIXTURE seq=%u lba=%u status=%d", capSeq, cLba + idx, st)
+                    if st <> sd.SUCCESS
                         utils.noteValues2(@"REC FIXTURE seq=%u lba=%u: the fixture write failed", capSeq, cLba + idx)
 
-PRI ensureCard() | st
+PRI ensureCard() | st, r2, stopSt
 ' A scenario before this one may have stopped or unmounted the driver, or left the card out of
-' step. A CMD13 that does not answer $0000 brings it back with stop() and initCardOnly().
+' step. A CMD13 that does not answer $0000 brings it back with stop() and initCardOnly(). The
+' CMD13's answer is printed whatever it is.
+'
+' @local st - initCardOnly()'s status
+' @local r2 - the CMD13's R2 word
+' @local stopSt - stop()'s status
 
-    if sd.testCMD13() <> 0
-        sd.stop()
+    r2 := sd.testCMD13()
+    utils.noteValues3(@"REC STATUS seq=%u at=prepare cmd13=%w error=%d", capSeq, r2, sd.error())
+    if r2 <> 0
+        stopSt := sd.stop()
         st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         utils.noteValues2(@"REC RECOVER seq=%u: CMD13 did not answer $0000; stop() and initCardOnly() returned %d", capSeq, st)
+        utils.noteValues2(@"REC CALL seq=%u call=stop()-in-recovery result=%d", capSeq, stopSt)
+        noteCall(@"initCardOnly()-in-recovery", st)
 
 #ifdef AUDIT_HS
-PRI ensureHs()
-' The high-speed arm's data scenarios run at high speed when the card takes it.
+PRI ensureHs(pass) | pId, pRow, pDesc, hsRet, hsErr
+' The high-speed arm's data scenarios run at high speed when the card takes it. When high speed
+' is not active the attempt is made here, in a window of its own: armed, guarded by a CMD13,
+' frozen by this cog as the attempt returns (the attempt's last ring length), labelled (id SP1-E,
+' win ENSURE), and dumped. The window takes the seq the data capture opened with and the data
+' capture takes the next, so each has its own readings. It is no test and scores nothing.
+'
+' @param pass - the data capture's repeat, printed in the window's label
+' @local pId - the data capture's id, put back after the window
+' @local pRow - its catalog row
+' @local pDesc - its description
+' @local hsRet - attemptHighSpeed()'s return
+' @local hsErr - ERROR() after it
 
-    ifnot sd.isHighSpeedActive()
-        hsWorked := sd.attemptHighSpeed()
-    else
+    if sd.isHighSpeedActive()
         hsWorked := TRUE
+        return
+    pId := cId
+    pRow := cRow
+    pDesc := cDesc
+    setText(@"SP1-E", @"SP1", @txtEnsureDesc)
+    recArmed := armRecorder()
+    waitct(getct() + QUIET * 2)
+    guardR2 := sd.testCMD13()
+    frozeByWatcher := FALSE
+    watchPosted := FALSE
+    goCT := getct()
+    hsRet := sd.attemptHighSpeed()
+    hsErr := sd.error()
+    endCT := getct()
+    freezeCT := endCT
+    rDone := FALSE
+    if recArmed
+        mon.capFreeze()
+        rDone := mon.waitDone(1000)
+    readings()
+    hpNow := hpOf(sd.getSPIFrequency())         ' the label carries the clock and the mode the attempt left
+    hsNow := sd.isHighSpeedActive()
+    hsWorked := hsNow
+    health()
+    printLabel(pass, WM_NONE, 0, @txtEnsure)
+    noteGuard()
+    noteHsAttempt(@txtEnsure, hsRet, hsErr)
+    utils.noteValues3(@"REC ENSURE seq=%u recorded=%u done=%u", capSeq, recArmed & 1, rDone & 1)
+    if recArmed
+        dumpCapture()
+    setText(pId, pRow, pDesc)
+    capSeq++
+
+PRI noteHsAttempt(pAt, hsRet, hsErr) | spiHz
+' One line for an attemptHighSpeed(): what it returned, ERROR() after it, the SPI clock it left and
+' whether high speed is active.
+'
+' @param pAt - where the attempt was made: the scenario's id, or the ENSURE window's tag
+' @param hsRet - attemptHighSpeed()'s return
+' @param hsErr - ERROR() read straight after it
+' @local spiHz - the driver's SPI frequency now
+
+    spiHz := sd.getSPIFrequency()
+    utils.noteValues7(@"REC HS-ATTEMPT seq=%u at=%s ret=%d error=%d spi_hz=%u hp=%u active=%u", capSeq, pAt, hsRet, hsErr, spiHz, hpOf(spiHz), sd.isHighSpeedActive() & 1)
 #endif
 
+PRI noteCall(pCall, result)
+' One line for a driver call that reached the card outside a recording window: the call, its
+' result, and the driver's ERROR(), SPI clock and speed mode as they stand when the line is printed.
+'
+' @param pCall - the call's name, one word
+' @param result - what it returned
+
+    utils.noteValues6(@"REC CALL seq=%u call=%s result=%d error=%d spi_hz=%u hs=%u", capSeq, pCall, result, sd.error(), sd.getSPIFrequency(), sd.isHighSpeedActive() & 1)
+
+PRI noteGuard()
+' The answer of the guard CMD13 sent in the window just frozen, or that none was sent.
+
+    if guardR2 == -1
+        utils.noteValue(@"REC GUARD seq=%u cmd13=none", capSeq)
+    else
+        utils.noteValues2(@"REC GUARD seq=%u cmd13=%w", capSeq, guardR2)
+
 PRI doCall(code) : st
-' The scenario's hook, armed after the throwaway CMD13 so that CMD13 cannot consume it, then the
+' The scenario's hook, armed after the guard CMD13 so that CMD13 cannot consume it, then the
 ' call under audit.
 
     st := sd.SUCCESS
@@ -1810,9 +1966,14 @@ PRI doCall(code) : st
             st := sd.ERROR()
 #endif
 
-PRI after(code) | st
-' Uncaptured: the hooks disarmed and their count read, written sectors read back, and the
-' driver put back where the next scenario expects it.
+PRI after(code) | st, stopSt
+' Outside the window: the hooks disarmed and their count read, written sectors read back, and the
+' driver put back where the next scenario expects it. Each call that reaches the card prints its
+' result.
+'
+' @param code - the scenario (SC_*)
+' @local st - a call's status
+' @local stopSt - stop()'s status
 
 #ifdef AUDIT_HOOKS
     errs := sd.getTestErrorCount()
@@ -1827,6 +1988,7 @@ PRI after(code) | st
                 st := sd.readSectorRaw(cLba, @rdBuf)
             else
                 st := sd.readSectorsRaw(cLba, cCount, @rdBuf)
+            noteCall(@"read-back-of-the-written-sectors", st)
             match := st == sd.SUCCESS AND utils.bytesEqual(@rdBuf, @refBuf, cCount * 512)
             afterAux := st
         K_READ:
@@ -1841,12 +2003,15 @@ PRI after(code) | st
             afterAux := sd.isHighSpeedActive() & 1
         SC_SP3, SC_LC1:
             afterAux := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+            noteCall(@"initCardOnly()-after-the-call", afterAux)
         SC_I15:
             afterAux := sd.cardWarnings()
             afterAux2 := sd.getSPIFrequency()
-            sd.stop()                           ' the probe left the card at the identification rate
+            stopSt := sd.stop()                 ' the probe left the card at the identification rate
             st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
             utils.noteValues4(@"REC RESTORE seq=%u warnings=%x spi_hz=%u: stop() and initCardOnly() after I15 returned %d", capSeq, afterAux, afterAux2, st)
+            utils.noteValues2(@"REC CALL seq=%u call=stop()-after-I15 result=%d", capSeq, stopSt)
+            noteCall(@"initCardOnly()-after-I15", st)
 #ifdef AUDIT_HS
         SC_SP1:
             hsWorked := sd.isHighSpeedActive()
@@ -1893,6 +2058,7 @@ PRI answer(code) | crcA, crcB, crcC
             utils.evaluateSubValue(callStatus, @"register read status", sd.SUCCESS)
             utils.evaluateSubBool(match, @"the register equals the setup reference", TRUE)
         SC_SP2:
+            utils.noteValues3(@"REC SPEED seq=%u setSPISpeed(25 MHz), in the window, returned %d; spi_hz=%u now", capSeq, callAux, sd.getSPIFrequency())
             utils.evaluateSubBool(callAux > 0, @"setSPISpeed() returns a frequency", TRUE)
             utils.evaluateSubBool(afterAux, @"high speed is not active after setSPISpeed()", FALSE)
         SC_SP3:
@@ -1923,8 +2089,11 @@ PRI answer(code) | crcA, crcB, crcC
         SC_I15:
             utils.evaluateSubValue(callStatus, @"initCardOnly()", sd.SUCCESS)
             utils.evaluateSubBool(afterAux & sd.CW_SPI_UNVALIDATED, @"cardWarnings() reads CW_SPI_UNVALIDATED", TRUE)
+#ifdef AUDIT_HS
         SC_SP1:
+            noteHsAttempt(cId, callAux, callStatus)
             utils.evaluateSubValue(callStatus, @"ERROR() after attemptHighSpeed()", sd.SUCCESS)
+#endif
         ' Disabled: a forced busy timeout makes the driver run its recovery against a card that is not stuck.
         ' SC_RV1X:
         '     utils.evaluateSubBool(callStatus < 0, @"writeSectorsRaw() fails", TRUE)
