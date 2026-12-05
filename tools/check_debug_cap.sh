@@ -81,7 +81,11 @@
 #   ./check_debug_cap.sh <file.spin2> [arm...] # one file, optionally specific -D arms
 #   ./check_debug_cap.sh --suites              # every regression suite, default and VERBOSE_DIAG
 #   ./check_debug_cap.sh --changed             # every program reached by a file changed against
-#                                              # HEAD, measured now and at HEAD; FAILS on growth
+#                                              # HEAD, measured now and at HEAD; FAILS on growth.
+#                                              # HEAD's figures are kept per commit, and a changed
+#                                              # file whose debug-relevant lines are HEAD's is not
+#                                              # followed to the programs that include it
+#   ./check_debug_cap.sh --changed --follow-all  # the same, following every changed file
 #   ./check_debug_cap.sh --all                 # every buildable program (slow)
 #
 # Exit 0 = every arm under its cap.  Exit 1 = at least one arm over (or, with --changed, grown).
@@ -215,6 +219,47 @@ measure() {                        # measure <file> <arm-defines...>
     pnut_compile "$(dirname "$f")" "$f [$arm] (-d build)" -q -d $arm $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
     d=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
     echo $(( d - n ))
+}
+
+measure_listed() {                 # measure_listed <file> -> "<subtraction> <data bytes> <records>", default arm
+    # measure() and debug_listing() in two compiles instead of three: the -d build that the
+    # subtraction needs is made with -l, so the one build gives the .bin's size and the listing's
+    # figures. The listing flag writes a file and changes no byte of the .bin.
+    local f="$1"
+    local d base inc n dd lst bytes recs
+    d="$(dirname "$f")"; base="$(basename "${f%.spin2}")"; inc="$(rel_inc "$d")"
+    pnut_compile "$d" "$f [] (plain build)" -q $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
+    n=$(stat -c %s "$d/$base.bin" 2>/dev/null || stat -f %z "$d/$base.bin")
+    ( cd "$d" && rm -f "${base}.lst" )
+    pnut_compile "$d" "$f [] (-d listing build)" -q -d -l $inc "$(basename "$f")" || { echo "COMPILE_FAIL"; return; }
+    dd=$(stat -c %s "$d/$base.bin" 2>/dev/null || stat -f %z "$d/$base.bin")
+    lst="$d/${base}.lst"
+    [ -f "$lst" ] || { echo "COMPILE_FAIL"; return; }
+    bytes=$(grep -m1 -E '^DEBUG data:' "$lst" | sed -E 's/^DEBUG data:[[:space:]]*([0-9_,]+).*/\1/' | tr -d '_,')
+    recs=$(grep -m1 -E '^DEBUG records:' "$lst" | sed -E 's/^DEBUG records:[[:space:]]*([0-9_,]+).*/\1/' | tr -d '_,')
+    rm -f "$lst"
+    echo "$(( dd - n )) ${bytes:-0} ${recs:-0}"
+}
+
+debug_relevant() {                 # debug_relevant < source -> the lines that can change a program's compiled DEBUG data
+    # A debug statement and its continuation lines, a preprocessor line, an OBJ entry (it can bring
+    # in a child's statements), and a line that sets a debug channel or a mask. Leading and trailing
+    # blanks are dropped, so moving a line or re-indenting it is no difference.
+    awk '
+        BEGIN { IGNORECASE = 0 }
+        {
+            line = $0
+            keep = cont
+            cont = (line ~ /\.\.\.[ \t\r]*$/) ? 1 : 0
+            low = tolower(line)
+            if (low ~ /debug/) keep = 1
+            if (line ~ /^[ \t]*#/) keep = 1
+            if (line ~ /^[ \t]*[A-Za-z_0-9]+(\[[^]]*\])?[ \t]*:[ \t]*"[^"]+"/) keep = 1
+            if (line ~ /(^|[^A-Za-z0-9_])CH_[A-Za-z0-9_]+[ \t]*=/) keep = 1
+            if (low ~ /mask/) keep = 1
+            if (cont) keep = 1
+            if (keep) { sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line); print line }
+        }'
 }
 
 debug_listing() {                  # debug_listing <file> <arm-defines...> -> "<data bytes> <records>"
@@ -381,6 +426,24 @@ elif [ "${1:-}" = "--changed" ]; then
         echo "No .spin2 file differs from HEAD. Nothing to measure."
         exit 0
     fi
+    # *** A CHANGED FILE WHOSE DEBUG-RELEVANT LINES DID NOT CHANGE IS NOT FOLLOWED TO ITS CONSUMERS. ***
+    # A program's compiled DEBUG data is made of its debug statements, selected by the preprocessor
+    # and by each object's channel mask. When those lines of a file (debug_relevant()) are the same
+    # text at HEAD and now, the edit cannot have grown the DEBUG data of a program that includes it,
+    # so measuring every such program would repeat HEAD's figures. The file itself, when it is a
+    # program, is still measured. --follow-all turns this off and follows every changed file, and
+    # the --suites and roster runs, which judge the absolute caps, never skip anything.
+    REACH_LIST="$TMPROOT/reach"
+    NEUTRAL_LIST="$TMPROOT/neutral"
+    : > "$REACH_LIST"; : > "$NEUTRAL_LIST"
+    while IFS= read -r src; do
+        if [ "${2:-}" != "--follow-all" ] && [ -f "$src" ] && git cat-file -e "HEAD:$src" 2>/dev/null \
+           && [ "$(git show "HEAD:$src" | debug_relevant | cksum)" = "$(debug_relevant < "$src" | cksum)" ]; then
+            echo "$src" >> "$NEUTRAL_LIST"
+        else
+            echo "$src" >> "$REACH_LIST"
+        fi
+    done < "$CHANGED_LIST"
     # the OBJ children of every source, one file of basenames per source
     OBJ_RE='^[[:space:]]*[A-Za-z_0-9]+(\[[^]]*\])?[[:space:]]*:[[:space:]]*"[^"]+"'
     while IFS= read -r src; do
@@ -397,7 +460,7 @@ elif [ "${1:-}" = "--changed" ]; then
             if [ "$todo" = "$cur" ]; then todo=""; else todo="${todo#* }"; fi
             case "$seen" in *" $cur "*) continue;; esac
             seen="$seen$cur "
-            if grep -q -E "(^|/)${cur}\.spin2\$" "$CHANGED_LIST"; then return 0; fi
+            if grep -q -E "(^|/)${cur}\.spin2\$" "$REACH_LIST"; then return 0; fi
             [ -f "$CHILD_DIR/$cur" ] || continue
             for kid in $(cat "$CHILD_DIR/$cur"); do todo="$todo $kid"; done
         done
@@ -415,11 +478,31 @@ elif [ "${1:-}" = "--changed" ]; then
         esac
         # a program must be a place a vehicle lives; skip tools-side fixtures and scratch
         case "$src" in tools/*|*/archive/*) continue;; esac
-        if closure_has_changed "$b"; then echo "$src" >> "$PROGRAMS"; fi
+        if closure_has_changed "$b" || grep -qxF "$src" "$CHANGED_LIST"; then echo "$src" >> "$PROGRAMS"; fi
     done < "$ALL_LIST"
+    if [ -s "$NEUTRAL_LIST" ]; then
+        echo "Changed, debug-relevant lines identical to HEAD (not followed to the programs that include them):"
+        sed 's/^/   /' "$NEUTRAL_LIST"
+        echo
+    fi
     if [ ! -s "$PROGRAMS" ]; then
         echo "The changed files reach no program. Nothing to measure."
         exit 0
+    fi
+    # *** HEAD'S FIGURES ARE MEASURED ONCE PER COMMIT, THEN READ BACK. ***
+    # What a program measures at HEAD is fixed by the commit, the compiler and this script, so the
+    # three figures are kept per program under tools/logs/debugcap_head/<key>/ and a later run at
+    # the same HEAD compiles only the working tree. A failed compile is never kept. Directories of
+    # other keys are removed, so the cache holds one commit.
+    HEAD_SHA=$(git rev-parse HEAD 2>/dev/null)
+    HEAD_COMPILER=$(pnut-ts --version 2>&1 | grep -m 1 -o 'PNut-TS: v[0-9.]*' | tr -d ' :' || true)
+    HEAD_CACHE=""
+    if [ -n "$HEAD_SHA" ] && [ -n "$HEAD_COMPILER" ]; then
+        HEAD_CACHE="$TOOLS_DIR/logs/debugcap_head/${HEAD_SHA}-${HEAD_COMPILER}-$(cksum < "$TOOLS_DIR/check_debug_cap.sh" | tr ' ' '-')"
+        mkdir -p "$HEAD_CACHE" || HEAD_CACHE=""
+        for old in "$TOOLS_DIR/logs/debugcap_head"/*; do
+            [ -d "$old" ] && [ "$old" != "$HEAD_CACHE" ] && rm -rf "$old"
+        done
     fi
     HEADTREE="$TMPROOT/head"
     mkdir -p "$HEADTREE"
@@ -449,19 +532,28 @@ elif [ "${1:-}" = "--changed" ]; then
     echo
     printf "%-52s %9s %9s %7s %9s   %s\n" "program" "HEAD" "now" "change" "verbose" "statements HEAD -> now"
     for prog in $(cat "$PROGRAMS"); do
-        now=$(measure "$prog")
+        nowAll=$(measure_listed "$prog")
         nrec=$(count_records "$prog")
-        nowL=$(debug_listing "$prog")
-        if [ "$now" = "COMPILE_FAIL" ] || [ "$nowL" = "COMPILE_FAIL" ]; then
+        if [ "$nowAll" = "COMPILE_FAIL" ]; then
             printf "%-52s %9s %9s %7s %9s   COMPILE FAILED\n" "$prog" "-" "-" "-" "-"; fail=1; broke=1; continue
         fi
+        now="${nowAll%% *}"; nowL="${nowAll#* }"
         was="-"; wrec="-"; wasL="-"; verdict="ok"
         if [ -f "$HEADTREE/$prog" ]; then
-            was=$( cd "$HEADTREE" && measure "$prog" )
-            wrec=$( cd "$HEADTREE" && count_records "$prog" )
-            wasL=$( cd "$HEADTREE" && debug_listing "$prog" )
-            if [ "$was" = "COMPILE_FAIL" ] || [ "$wasL" = "COMPILE_FAIL" ]; then
-                was="-"; wrec="-"; wasL="-"; verdict="HEAD did not compile (no baseline)"
+            kept=""
+            [ -n "$HEAD_CACHE" ] && kept="$HEAD_CACHE/$(printf '%s' "$prog" | tr '/' '%')"
+            if [ -n "$kept" ] && [ -s "$kept" ]; then
+                read -r was wrec wasData wasRecs < "$kept"
+                wasL="$wasData $wasRecs"
+            else
+                wasAll=$( cd "$HEADTREE" && measure_listed "$prog" )
+                wrec=$( cd "$HEADTREE" && count_records "$prog" )
+                if [ "$wasAll" = "COMPILE_FAIL" ]; then
+                    was="-"; wrec="-"; wasL="-"; verdict="HEAD did not compile (no baseline)"
+                else
+                    was="${wasAll%% *}"; wasL="${wasAll#* }"
+                    [ -n "$kept" ] && printf '%s %s %s\n' "$was" "$wrec" "$wasL" > "$kept"
+                fi
             fi
         fi
         delta="new"
