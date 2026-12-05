@@ -1,5 +1,38 @@
 # The SD-bus recorder as a user-facing instrument — design (2026-12-04)
 
+**Revision 6 (2026-12-04): the document agrees with the instrument as built** (`f6eedb6b`:
+`src/regression-tests/isp_bus_monitor.spin2`, `SD_RT_multihandle_tests.spin2`, `SD_bus_recorder_example.spin2`,
+`tools/rec_extract.py`, `tools/check_compiles.sh`). Where the build departed from revision 5, the code is the
+truth and the text follows it. A bare `:N` for the engine is still a line of the 1,561-line file the design was
+written against, and was not re-pointed. A citation that names `isp_bus_monitor.spin2` in full, with the `:N` that
+continue it, points into the built file (3,910 lines). What changed from revision 5:
+- **The bus-pin overrides are `BUS_MISO`, `BUS_MOSI`, `BUS_CS` and `BUS_SCK`**, not `SD_*`. The name on the left of
+  an override must not also be a constant of the declaring program: pnut-ts v1.55.13 stops with "Expected a symbol
+  (m190)". `SD_MISO` … `SD_SCK` stay as constants a program reads, each equal to its `BUS_` pin (§0, §1A.3, §2.1,
+  §2.2, §2.3, §3.0, §6.1, §12).
+- **Ten pin rules, not nine** (§6.2). Rule 10 is the landed-pad build's own; rule 5's text names `BUS_CS`.
+  `pinCheck`'s parameters are `busX, monX` pairs (§3.2).
+- **The one-shot build refuses a caller trigger** (§3.1, §3.3, §7): its `arm` takes only the kind that names the
+  bus condition its capture cog was built with.
+- **`arm` claims the recording by a test and then a set, and two cogs arming at one instant are not arbitrated**
+  (§0, §3.2, §3.3). It is refused in FROZEN too, and from FINISHED on a cog that is not the owner.
+- **`adopt`, `stop`, a non-owner's `freeze` and `finish`** as built (§3.1, §3.2, §3.3): `adopt` never returns
+  `E_FINISHED` and returns `E_NOT_ARMED` with no owner; `stop` returns the observers to the default when it cleans
+  up a launch; a non-owner's `freeze` is taken only while recording; `finish` returns `E_NOT_DONE` when cog 7 does
+  not report done.
+- **Error codes** (§3.1): every code with its value; `E_NOT_DONE` (−215) is new; `E_RANGE`'s limit for
+  `freezeAfter` is 2^30 clocks (§7).
+- **Every call that acts returns a status**, the set-up and print calls included; `lastErrorCog()` is new (§3.2).
+- **`printNoCapture` prints a label**, `win=REFUSED` or `win=NOT_REACHED` (§3.2; §9.1 R3, H5).
+- **The limits' figures** (§0, §3.6, §5.2): a sector is 28,672 bytes of ring at 320 MHz; the ring is sure to hold
+  `MON_DEPTH` − 80,128 bytes of the bus before the newest segment; N sectors need 80,128 + N × 28,672 bytes.
+- **The example** is one recorded sector read with four `check_compiles.sh` entries (§5.1), and the instrument's
+  own entries are `#rec`, `#recwrong`, `#recpads` and `#recone` (§9).
+- **The host** refuses a lane-map word that is not 0 and not a whole valid map; only a 0 word takes the lookup by
+  base (§6.3).
+- **Multihandle's recorder arm** as built: six kept statuses, each call scored, and three compile entries (§9.1 R2).
+- **§12:** the same-name override and the lane-map word move from open to answered.
+
 **Revision 5 (2026-12-04): this document is the build's specification.** Stephen ended the design review and ordered
 the build; his words are in §13, beside his review of §0. Nothing in it is open for review: every choice it
 states is decided as written. What changed:
@@ -115,18 +148,23 @@ CON
     DEBUG_PIN_RX = 54                  ' P63 observes SCK, so the debugger's receive pin moves
 #define BUS_INSTRUMENT                 ' delete these two lines to build without the recorder
 #pragma exportdef BUS_INSTRUMENT
+#pragma exportdef SD_INCLUDE_RAW       ' the driver's raw sector read, used below
 OBJ
     sd  : "micro_sd_fat32_fs"
 #ifdef BUS_INSTRUMENT
     rec : "isp_bus_monitor" | MON_DEPTH = 131_072
 #endif
 ```
-- **Other wiring:** give each signal's bus pin and its observer. An observer equal to its bus pin means "read
-  directly". For the project's external header (§1A.3):
-  `rec : "isp_bus_monitor" | SD_MISO = 18, MON_MISO = 17, SD_MOSI = 19, MON_MOSI = 16, SD_CS = 20, MON_CS = 20, SD_SCK = 21, MON_SCK = 23`
+- **Other wiring:** give each signal's bus pin (`BUS_MISO`, `BUS_MOSI`, `BUS_CS`, `BUS_SCK`) and its observer
+  (`MON_MISO`, `MON_MOSI`, `MON_CS`, `MON_SCK`). An observer equal to its bus pin means "read directly". The name
+  on the left of an override must not be a constant of your own program, which is why the bus pins are `BUS_` there
+  and your program's `SD_` constants go on the right (§2.2). For the project's external header (§1A.3), in a
+  program whose own `SD_MISO`, `SD_MOSI`, `SD_CS` and `SD_SCK` are 18, 19, 20 and 21:
+  `rec : "isp_bus_monitor" | BUS_MISO = SD_MISO, MON_MISO = 17, BUS_MOSI = SD_MOSI, MON_MOSI = 16, BUS_CS = SD_CS, MON_CS = SD_CS, BUS_SCK = SD_SCK, MON_SCK = 23`
 - `arm` refuses a wiring the model cannot record with `E_PINS`, and `errorText` names the rule (§6.2): an observer
   more than 3 pins away, observers in two groups of 8, two signals on one lane, an observer on a bus pin, a smart-pin
   signal read directly. In v1.8.0 CS is always read directly.
+- Arm from one cog. Two cogs that call `arm` at the same instant are not arbitrated (§3.2).
 - `MON_DEPTH` (default 245,760): bytes of recording memory, a multiple of 64. The memory is the object's DAT, one
   copy for the program. It is part of the program image, so it is downloaded with the program (§3.4), and a program
   that cannot hold it does not compile.
@@ -138,20 +176,23 @@ OBJ
 
 | Call | What it does |
 |---|---|
-| `setOutput(@emit)` | Where printed lines go: `emit(pLine)` receives one zero-terminated line per call |
-| `arm(rec.TRIG_CALLER, 0) : status` | Starts cog 7, clears the memory, and waits; `trigger() : status` starts recording |
-| `mark()`, `freeze() : status` | `mark` notes when the code of interest begins; `freeze` stops recording as it returns |
+| `setOutput(@emit) : status` | Where printed lines go: `emit(pLine)` receives one zero-terminated line per call |
+| `arm(rec.TRIG_CALLER, 0) : status` | Checks the pins, clears the memory, starts cog 7, and waits; `trigger() : status` starts recording |
+| `mark() : status`, `freeze() : status` | `mark` notes when the code of interest begins; `freeze` stops recording as it returns |
 | `freezeAfter(us) : status` | Stops recording `us` µs from now, through a helper cog (`watcherBody()`, `setWatcher(cog)`) |
 | `finish(msLimit) : status` | Waits for cog 7, then works out the summary. Call it once |
-| `printAll(seq, @"text")` | Prints the summary and the recording for the host |
-| `stop()` | Frees cog 7 and the helper cog |
+| `printAll(seq, @"text") : status` | Prints the summary and the recording for the host |
+| `stop() : status` | Frees cog 7 and the helper cog |
 | `lastError()`, `errorText(code)` | Why the last call failed, as a code and as text |
 
 **Limits.**
-- One byte per two system clocks of active bus: 160 MB/s at 320 MHz. A 512-byte sector at 25 MHz SPI is about
-  164 µs and 26 KB. The default 245,760 bytes hold about 1.5 ms of active bus; idle time is skipped.
-- After 500 µs of silence 80,000 bytes of idle have been written, so a recording that ends in silence keeps only
-  `MON_DEPTH` − 80,000 bytes of activity. Freeze while the bus is busy, or within 500 µs of it.
+- One byte per two system clocks of active bus: 160 MB/s at 320 MHz. At 320 MHz the driver clocks a bit in 14
+  system clocks (22.9 MHz SPI), so a 512-byte sector is about 179 µs and 28,672 bytes of ring. The default 245,760
+  bytes hold about 1.5 ms of active bus; idle time is skipped.
+- After 500 µs of silence 80,000 bytes of idle have been written over the ring's oldest bytes, so of the bus before
+  the newest segment the ring is sure to hold only `MON_DEPTH` − 80,128 bytes (the tail and one 128-byte margin).
+  To be sure of N sectors of data, `MON_DEPTH` is at least 80,128 + N × 28,672 (§3.6). Freeze while the bus is
+  busy, or within 500 µs of it.
 - It needs cog 7 (kept out of `DEBUG_COGS`) and one lock. An observer on P63 needs `DEBUG_PIN_RX` moved, and P62,
   the debugger's transmitter, is never an observer while the debugger runs. The instrument cannot see the debugger's
   pins, so it cannot check either.
@@ -184,7 +225,7 @@ PRI emit(pLine)
 
 ## 1. What exists today (measured)
 
-### 1.1 The engine: `src/regression-tests/isp_bus_monitor.spin2` (1,561 lines)
+### 1.1 The engine: `src/regression-tests/isp_bus_monitor.spin2` (1,561 lines as measured here, before the build)
 
 | Part | Where |
 |---|---|
@@ -444,7 +485,9 @@ The procedure, for any four pins, with this driver:
    toolchain's pins: P62 is not free while the debugger transmits on it, and P63 is free only with `DEBUG_PIN_RX`
    moved.
 4. **Choose three distinct observers.** If a signal has no candidate, the wiring does not fit (§1A.4).
-5. **Write the eight overrides** on the `OBJ` line, `SD_x` and `MON_x` for each signal, with `MON_CS = SD_CS`.
+5. **Write the eight overrides** on the `OBJ` line, `BUS_x` and `MON_x` for each signal, with `MON_CS` equal to
+   `BUS_CS`. The names on the left are the instrument's (`BUS_`, `MON_`); the program's own `SD_x` constants go on
+   the right (§2.2).
 6. **`arm` checks the result.** A wiring the model cannot record returns `E_PINS`, and `errorText(E_PINS)` names the
    rule and the pins (§6.2).
 
@@ -459,8 +502,11 @@ The procedure, for any four pins, with this driver:
 - The debugger's pins are not involved, so `DEBUG_PIN_RX` need not move.
 
 ```spin2
-rec : "isp_bus_monitor" | SD_MISO = 18, MON_MISO = 17, SD_MOSI = 19, MON_MOSI = 16, SD_CS = 20, MON_CS = 20, SD_SCK = 21, MON_SCK = 23
+rec : "isp_bus_monitor" | BUS_MISO = SD_MISO, MON_MISO = 17, BUS_MOSI = SD_MOSI, MON_MOSI = 16, BUS_CS = SD_CS, MON_CS = SD_CS, BUS_SCK = SD_SCK, MON_SCK = 23
 ```
+
+`SD_MISO` … `SD_SCK` on the right are the declaring program's own constants, 18, 19, 20 and 21
+(`SD_bus_recorder_example.spin2:186-190`, :230).
 
 ### 1A.4 A wiring that does not fit one group of 8
 
@@ -499,10 +545,10 @@ What the user does:
 
 ```
 isp_bus_monitor.spin2
-  CON   SD_* and MON_* pins, PAD_*, MON_DEPTH,           overridable on the OBJ line; always compiled
+  CON   BUS_* and MON_* pins, PAD_*, MON_DEPTH,          overridable on the OBJ line; always compiled
         MON_CLKFREQ
-  CON   routes, lanes, mask, lane map derived from the   always compiled (CON costs no image bytes)
-        pins (§6.1); CAPTURE_COG
+  CON   SD_* (each its BUS_ pin), routes, lanes, mask,   always compiled (CON costs no image bytes)
+        lane map derived from the pins (§6.1); CAPTURE_COG
   PUB   instrumented()                                   always compiled, from G1 (an object needs one PUB)
   #ifdef BUS_ENGINE          (BUS_INSTRUMENT defines it, §2.5)
         the engine: DAT launch record, cap* methods, the capture cog
@@ -535,9 +581,12 @@ OBJ
 ```
 
 On other wiring the same line carries the eight pins (§1A.3). The right side of an override may be the parent's own
-constant, as `SD_bus_capture.spin2:1983` already declares `| MON_CLKFREQ = _CLKFREQ`. A right side
-with the same name as the child's constant (`| SD_MISO = SD_MISO`) was not built (§12); the guide uses literals or
-differently named parent constants until it is.
+constant, as `SD_bus_capture.spin2:1983` already declares `| MON_CLKFREQ = _CLKFREQ`. **The name on the left of an
+override must not also be a constant of the declaring program** (measured, §12): pnut-ts v1.55.13 reads such a name
+as the program's own constant and stops with "Expected a symbol (m190)", so `| SD_MISO = SD_MISO` does not compile
+in a program that defines `SD_MISO`. A program that uses the driver names its own pins `SD_MISO` … `SD_SCK`, so the
+instrument takes its bus pins as `BUS_MISO`, `BUS_MOSI`, `BUS_CS` and `BUS_SCK`, and the program's `SD_` constants
+stand on the right: `| BUS_MISO = SD_MISO, MON_MISO = 17, …` (`isp_bus_monitor.spin2:91-96`, :349-359).
 
 - Without the switch, the object is absent from the program: the smallest build. P2KB documents an `OBJ` line
   under `#IFDEF` (`p2kbSpin2PragmaExportdef`, example "Child object selecting on an exported symbol"), and this tree
@@ -591,12 +640,14 @@ declaration may carry overrides.**
 - **Our programs already comply.** Every declaring file holds exactly one declaration, no library object declares it,
   and `SD_stack_probe` reaches it through one suite per build (§1.2). Nothing changes for them.
   `SD_bus_capture`'s override becomes an ordinary case of the rule.
-- **The pin overrides are part of the one declaration.** The bus-pin overrides **are** the four constants the 73
-  declarers read today (`SD_MISO`, `SD_MOSI`, `SD_CS`, `SD_SCK`, :217-220); the observers are four new names
-  (`MON_MISO`, `MON_MOSI`, `MON_CS`, `MON_SCK`), which collide with nothing the engine exports (§6.1). A declarer
-  that writes no override, as all 73 do, reads `mon.SD_CS` and the rest exactly as today, and its image does not
-  change (§6.1). A program that overrides the pins takes its pin numbers from its own `CON` (§2.2); whether
-  `rec.SD_CS` reads back the overridden value was not built (§12), and nothing depends on it.
+- **The pin overrides are part of the one declaration.** The bus-pin overrides are four new names (`BUS_MISO`,
+  `BUS_MOSI`, `BUS_CS`, `BUS_SCK`), and the observers four more (`MON_MISO`, `MON_MOSI`, `MON_CS`, `MON_SCK`);
+  none is a name a declaring program defines (§2.2). The four constants the 73 declarers read (`SD_MISO`,
+  `SD_MOSI`, `SD_CS`, `SD_SCK`) stay, each defined as its `BUS_` pin and none of them an override
+  (`isp_bus_monitor.spin2:420-432`). A declarer that writes no override, as all 73 do, reads `mon.SD_CS` and the
+  rest exactly as today, and its image does not change (§6.1). A program that overrides the pins takes its pin
+  numbers from its own `CON` (§2.2); `rec.SD_CS` is `BUS_CS`, a derived constant, and a parent's read of it was not
+  built separately (§12). Nothing depends on it.
 - **Our rule stays "declare it once"**, because it is the one a reader checks at a glance; identical override sets
   on several declarations are allowed by the singleton rule and needed by no program here.
 - **A program whose recording build needs an override** writes the line twice, under `#ifdef`/`#else`, so each
@@ -688,11 +739,12 @@ From G1, a program that drives the engine directly must still get it. It must **
 |---|---|---|---|---|
 | `BUS_INSTRUMENT` | switch: `#define` and `#pragma exportdef` in the top file | absent | Compiles the instrument and the engine. Without it: pins and constants only (§2.1) | — |
 | `BUS_ONESHOT` | switch, as above | absent | A one-shot capture instead of the ring (§3.5) | `#error` when `BUS_RECORDER` is also defined |
-| `SD_MISO`, `SD_MOSI`, `SD_CS`, `SD_SCK` | `OBJ`-line overrides (exist, :217-220) | 58, 59, 60, 61 | The bus pins: the pins the driver drives | `arm`, `E_PINS` (§6.2) |
+| `BUS_MISO`, `BUS_MOSI`, `BUS_CS`, `BUS_SCK` | `OBJ`-line overrides (new, `isp_bus_monitor.spin2:420-423`) | 58, 59, 60, 61 | The bus pins: the pins the driver drives | `arm`, `E_PINS` (§6.2) |
+| `SD_MISO`, `SD_MOSI`, `SD_CS`, `SD_SCK` | constants a program reads (`mon.SD_CS`); **not** overrides (`isp_bus_monitor.spin2:429-432`) | each its `BUS_` pin | The bus pins under the names the 73 declarers read them by (§2.2) | — |
 | `MON_MISO`, `MON_MOSI`, `MON_CS`, `MON_SCK` | `OBJ`-line overrides (new) | 57, 56, 60, 63 | Each signal's observer. Equal to its bus pin: read directly (CS only, in 1.8). Otherwise a free pin within 3 whose input selector reads the bus pin | `arm`, `E_PINS` (§6.2) |
-| `MON_LANDED_PADS` | switch, `#pragma exportdef` (exists, :208) | absent | The jumpered layout: the observers are `PAD_*` pins wired to the bus (§1A.4) | — |
+| `MON_LANDED_PADS` | switch, `#pragma exportdef` or `-D` (exists, :208) | absent | The jumpered layout: the observers are `PAD_*` pins wired to the bus (§1A.4) | — |
 | `PAD_MISO`, `PAD_MOSI`, `PAD_CS`, `PAD_SCK` | `OBJ`-line overrides under `MON_LANDED_PADS` (exist, :225-228) | 50, 51, 52, 53 | The jumpered observers | `arm`, `E_PINS` (§6.2) |
-| `MON_DEPTH` | `OBJ`-line override | 245,760 | Bytes of recording memory in DAT: the ring, or the one-shot's sample buffer (§3.4) | `arm` returns `E_DEPTH` unless it is a multiple of 64, at least 192, and at most 16,383 blocks of 64 (the engine's `lengthRefused`, :858) |
+| `MON_DEPTH` | `OBJ`-line override | 245,760 | Bytes of recording memory in DAT: the ring, or the one-shot's sample buffer (§3.4) | `arm` returns `E_DEPTH` unless it is a multiple of 64, at least 192, and at most 16,383 blocks of 64 (the engine's `lengthRefused`, `isp_bus_monitor.spin2:2247-2255`); in a `BUS_ONESHOT` build, unless it is at least 1 (:2259-2265) |
 | `MON_CLKFREQ` | `OBJ`-line override (exists, :354) | 320,000,000 | The clock the quiet time is computed for: 500 µs at this clock (§3.6) | — |
 
 - **Why these defaults.** The pins are the P2 Edge card socket's, as built (§1A.2), so a program on that socket
@@ -710,30 +762,37 @@ From G1, a program that drives the engine directly must still get it. It must **
 
 | Group | Names |
 |---|---|
-| One-shot triggers | `TRIG_CALLER`, `TRIG_CS_FALL_N` (param N; N must equal the compiled `CS_ARM_NTH`), `TRIG_CS_FALL_DELAY` (param µs, phase 2), `TRIG_BUSY_RELEASE`, `TRIG_INIT_CLOCKS` (phase 2: today `ARM_AT_*` flags). The ring takes `TRIG_CALLER` only |
-| Freeze kinds (`frozenBy()`) | `BY_NONE`, `BY_CALLER`, `BY_WATCHER`, `BY_END`; `BY_TIMED` from E3 |
+| Triggers (`arm`'s `trig`) | `TRIG_CALLER` (0), `TRIG_CS_FALL_N` (1), `TRIG_CS_FALL_DELAY` (2), `TRIG_BUSY_RELEASE` (3), `TRIG_INIT_CLOCKS` (4) (`isp_bus_monitor.spin2:2968-2972`). **The ring takes `TRIG_CALLER` alone. A `BUS_ONESHOT` build has no caller trigger:** its `arm` takes the one kind that names the bus condition its capture cog was built with and refuses every other, `TRIG_CALLER` included, with `E_TRIGGER_NOT_BUILT` (`triggerRefused`, :3276-3303). With no `ARM_AT_` flag that kind is `TRIG_CS_FALL_N`, whose param must equal the compiled `CS_ARM_NTH` (1; `ARM_CS2`: 2; `ARM_CS3`: 3); with `ARM_AT_BUSY_RELEASE` alone, `TRIG_BUSY_RELEASE`; with `ARM_AT_INIT_CLOCKS` alone, `TRIG_INIT_CLOCKS`; with `ARM_AT_BURST`, or both of the other two, none. No build takes `TRIG_CS_FALL_DELAY` |
+| Freeze kinds (`frozenBy()`) | `BY_NONE` (0), `BY_CALLER` (1), `BY_WATCHER` (2), `BY_END` (3); `BY_TIMED` from E3 |
 | Memory | `MON_DEPTH`; `MEMORY_BYTES` (the instrument's whole recording memory in DAT, §3.4) |
 | One-shot event fields | `CH_MOSI`, `CH_MISO`, `CH_CS`, `CH_SCK`, `EVENT_IDX_SHIFT` (the engine's) |
 | Errors (all negative) | below |
 
-**Error codes in phase 1** (before E1, the engine's `capArm` says only TRUE or FALSE, :587):
+**Error codes in phase 1** (before E1, the engine's `capArm` says only TRUE or FALSE, :587). These fifteen are every
+code the instrument defines (`isp_bus_monitor.spin2:2982-2996`). Every code lies below −1, so none reads as TRUE or
+as the −1 a readout gives for "not known".
 
-| Code | Raised by the instrument when |
-|---|---|
-| `E_ARMED` | `arm` while its own recording is ARMED or RECORDING, or `launched()` is TRUE |
-| `E_NOT_ARMED` | `trigger` outside ARMED |
-| `E_NOT_FROZEN` | a readout or print before FINISHED |
-| `E_NOT_OWNER` | an owner-only call from another cog (§3.3) |
-| `E_OWNER_RUNNING` | `adopt` while the owner's cog still runs |
-| `E_FINISHED` | `finish` or `adopt` after a finish has begun on any cog |
-| `E_PINS` | the pins break one of the nine rules of §6.2; `errorText(E_PINS)` names the rule and the pins |
-| `E_DEPTH` | `MON_DEPTH` is not a length the engine takes (§3.0) |
-| `E_TRIGGER_NOT_BUILT` | a trigger the build did not compile (§3.5) |
-| `E_NO_OUTPUT` | a print method with no output set |
-| `E_NO_WATCHER` | `freezeAfter` with no watcher set: the window's start is still stamped, and the owner's `freeze()` freezes as the call returns, as `wirePost` does with no watcher (crc :3180-3197) |
-| `E_RANGE` | `freezeAfter(dtUs)` with `dtUs < 0`, or a delay of 2^31 sysclks or more (§7) |
-| `E_JOIN_TIMEOUT` | the owner's `freeze()` waited `JOIN_MS` and the watcher never answered; the owner froze, and the reading says `caller` |
-| `E_ENGINE_REFUSED` | **every refusal made inside the engine.** The cause is in the engine's own `debug()` line (cog busy, no lock, launch timeout, late launch, lost cog, outstanding launch), printed on the arming cog if that cog is in `DEBUG_COGS` |
+| Code | Value | Raised by the instrument when |
+|---|---|---|
+| `E_ARMED` | −201 | `arm` while a recording is ARMED, RECORDING or FROZEN, while the engine is launched by the program itself, or while another cog's claim stands (another cog is arming or stopping) |
+| `E_NOT_ARMED` | −202 | the recording is not in the state the call needs: `trigger` outside ARMED; `mark`, `freezeAfter` and `freeze` outside RECORDING; `finish` with nothing armed or an armed recording not yet triggered; an owner's call, a print or `adopt` while no recording has an owner |
+| `E_NOT_FROZEN` | −203 | a readout or print before FINISHED |
+| `E_NOT_OWNER` | −204 | an owner-only call from another cog (§3.3), including `arm` on a FINISHED recording from a cog that is not its owner |
+| `E_OWNER_RUNNING` | −205 | `adopt` while the owner's cog still runs |
+| `E_FINISHED` | −206 | `finish` after a finish has begun on any cog |
+| `E_PINS` | −207 | the pins break one of the ten rules of §6.2; `errorText(E_PINS)` names the rule and the pins |
+| `E_DEPTH` | −208 | `MON_DEPTH` is not a length the capture takes (§3.0) |
+| `E_TRIGGER_NOT_BUILT` | −209 | `arm` with a trigger the build did not compile (§3.5): any kind but `TRIG_CALLER` in the ring build; `TRIG_CALLER` and every kind but the build's own in a one-shot build |
+| `E_NO_OUTPUT` | −210 | a print method with no output set |
+| `E_NO_WATCHER` | −211 | `freezeAfter` with no watcher set: the window's start is still stamped, and the owner's `freeze()` freezes as the call returns, as `wirePost` does with no watcher (crc :3180-3197) |
+| `E_RANGE` | −212 | a value outside the range the call takes: `freezeAfter(dtUs)` with `dtUs < 0` or a delay of more than 2^30 system clocks (`WATCH_MAX_CLKS`; 3,355,443 µs at 320 MHz, §7); `segment(index, …)` for a segment not closed or no longer in the table; in a one-shot build, `event(index)` and `sampleAt(index)` outside what was written |
+| `E_JOIN_TIMEOUT` | −213 | the owner's `freeze()`, `cancelTimed()` or `freezeAfter()` waited `JOIN_MS` (200 ms) and the watcher never answered. From `freeze()` the owner froze, and the reading says `caller` |
+| `E_ENGINE_REFUSED` | −214 | **every refusal made inside the engine.** The cause is in the engine's own `debug()` line (cog busy, no lock, launch timeout, late launch, lost cog, outstanding launch), printed on the arming cog if that cog is in `DEBUG_COGS`. The memory was already cleared, and the recording is left IDLE with no owner |
+| `E_NOT_DONE` | −215 | `finish`: the capture cog did not report done inside `msLimit`. It is stopped where it is and its lanes and lock are given back; there is then no recording (IDLE, no owner), and every readout and print refuses |
+
+`lastError()` returns the most recent of these that any call returned to any cog; it is one record for the object,
+and `lastErrorCog()` says which cog it was returned to. A call that succeeds leaves it as it was; only an `arm` that
+gets as far as clearing the memory sets it back to 0 (`isp_bus_monitor.spin2:1500-1516`).
 
 Revision 2's `E_NO_EXTENT`, `E_NO_FIT`, `E_LAYOUT` and `E_MODE_NOT_BUILT` are removed. The memory is the compiler's
 to fit (§3.4), the layout is the per-signal pins (§6), and the mode is a build choice whose other mode's readouts are
@@ -761,30 +820,42 @@ engine-layer program is held to the same rules; its cause is `E_PINS`.
 
 ### 3.2 Methods
 
+**What a call returns** (`isp_bus_monitor.spin2:128-135`). The calls that act return a status, 0 or a negative
+`E_` code: the set-up calls, `arm`, `trigger`, `mark`, `freezeAfter`, `cancelTimed`, `freeze`, `adopt`, `finish`,
+`stop`, `pinCheck`, `segment`, `newestWindow` and the print calls. The readouts return their value, and
+`E_NOT_FROZEN` in its place (`E_RANGE` for an index outside the recording) when there is none to give. `stage()`,
+`segments()`, `isFrozen()`, `ringBase()`, `ringBytes()`, `tableBase()`, `lastError()`, `lastErrorCog()` and
+`errorText()` return their value in any state. A `BUS_ONESHOT` build has `pinCheck`, `arm`, `trigger`, `adopt`,
+`finish`, `stop`, `stage`, `ringBase`, `ringBytes`, `lastError`, `lastErrorCog`, `errorText` and its four readouts,
+and none of the ring's other calls (:1566-2241).
+
 **Always present:**
 - `instrumented() : yes`: TRUE in a `BUS_INSTRUMENT` build (§2.1). From G1.
 
-**Set-up (owner cog, before `arm`):**
-- `setOutput(pEmit)`: a method pointer `emit(pLine)` called once per transcript line. `pLine` points to a
+**Set-up (the owner's call, or any cog's while no recording has an owner; each returns 0 or `E_NOT_OWNER`, and
+`arm` keeps what was set):**
+- `setOutput(pEmit) : status`: a method pointer `emit(pLine)` called once per transcript line. `pLine` points to a
   zero-terminated line with no line end. With no output set, the print methods return `E_NO_OUTPUT`.
   - A method pointer is a LONG and carries no parameter check (P2KB `p2kbSpin2MethodPointers`), so the instrument
     calls it with exactly one argument.
   - The instrument tests it for 0 before every call.
   - A pointer into the parent (`@emit`) or into another child (`@serial.str`) is valid, since the pointer encodes
     the method and its VAR base.
-- `setCogPrefix(bOn)`: on, each line starts with `Cog<n>  `, where n is the calling cog. Turn it on for an output
-  that is not the debugger (§4).
-- `setAnchors(anchorDat, anchorStk, hubBytes)`: the three caller notes (§1.4), written into `NOTE_ANCHOR_DAT`,
-  `NOTE_ANCHOR_STK` and `NOTE_HUB_BYTES` by `dump`.
+- `setCogPrefix(bOn) : status`: on, each line starts with `Cog<n>  `, where n is the calling cog. Turn it on for an
+  output that is not the debugger (§4).
+- `setAnchors(anchorDat, anchorStk, hubBytes) : status`: the three caller notes (§1.4), written into
+  `NOTE_ANCHOR_DAT`, `NOTE_ANCHOR_STK` and `NOTE_HUB_BYTES` by `dump`.
   - Defaults are 0, 0, 0.
   - The crc suite passes `@suite_stack, 0, 0` (crc :3474-3476).
-  - Multihandle passes `@suite_stack, @suiteCog, @suiteCog + REC_STACK_SPAN` (multihandle :473-475), and calls
-    `dumpHub()`.
-- `setWatcher(cogId)`: names the cog the caller started on `watcherBody()` (§7). `finish` and `stop` stop that cog.
-- `pinCheck(sdMiso, monMiso, sdMosi, monMosi, sdCs, monCs, sdSck, monSck) : status`: the rules of §6.2 applied to
-  eight pins, 0 or `E_PINS`, recording the cause for `errorText`. `arm` calls it with the compiled pins. It is
-  public so the apparatus reaches every rule in one build (§8.2), since a refused override set otherwise needs a
-  build of its own. Any cog; it touches no pin.
+  - Multihandle passes `@suite_stack, @suiteCog, @suiteCog + REC_STACK_SPAN`
+    (`SD_RT_multihandle_tests.spin2:516`), and calls `dumpHub()`.
+- `setWatcher(watchCog) : status`: names the cog, 0..7, that the caller started on `watcherBody()` (§7); any other
+  value names none. `finish` and `stop` stop that cog and forget it, so a later recording needs it started and
+  named again.
+- `pinCheck(busMiso, monMiso, busMosi, monMosi, busCs, monCs, busSck, monSck) : status`: the rules of §6.2 applied
+  to eight pins, 0 or `E_PINS`, recording the cause for `errorText`. `arm` calls it with the compiled pins (the
+  `PAD_*` pins as the observers in a landed-pad build). It is public so the apparatus reaches every rule in one
+  build (§8.2), since a refused override set otherwise needs a build of its own. Any cog; it touches no pin.
 
 Revision 2's `setProgramEnd()` and `layout()` are removed (§3.4, §6).
 
@@ -796,71 +867,127 @@ Revision 2's `setProgramEnd()` and `layout()` are removed (§3.4, §6).
   never starts a cog of its own.
 
 **Arming and running (owner cog):**
-- `arm(trig, param) : status`:
-  1. checks the compiled pins with `pinCheck` (`E_PINS`, §6.2), `MON_DEPTH` (`E_DEPTH`) and the trigger
-     (`E_TRIGGER_NOT_BUILT`), all before anything is launched or any pin is touched;
-  2. clears everything an earlier recording left (§3.4, "What `arm` clears"): zeroes the notes and the ring, fills
-     the table with the fill byte, resets the instrument's own DAT state, and writes the notes' fixed fields;
-  3. calls the engine's `capArm(@ring, MON_DEPTH, @table, @ctl)`;
-  4. writes the lane-map word `LANE_MAP` into control long 14, `CTL_LAYOUT`, for the host (§6.3).
+- `arm(trig, param) : status` (`isp_bus_monitor.spin2:1195-1294`):
+  1. claims the recording for the calling cog: where no owner stands it writes its cog number, and goes on only if
+     that number is the one it reads back. Another cog's number there returns `E_ARMED` (`E_NOT_OWNER` when that
+     cog's recording is FINISHED), with nothing changed;
+  2. refuses with `E_ARMED` a recording that is ARMED, RECORDING or FROZEN, or an engine the program launched
+     itself; then checks the compiled pins with `pinCheck` (`E_PINS`, §6.2), `MON_DEPTH` (`E_DEPTH`) and the
+     trigger (`E_TRIGGER_NOT_BUILT`), all before anything is launched or any pin is touched. It reads the claim
+     back once more. A refusal here changes nothing: a cog that claimed the recording in step 1 gives the claim
+     back, and an owner keeps its finished recording;
+  3. reclaims a launch an earlier owner's cog was stopped in the middle of, then clears everything an earlier
+     recording left (§3.4, "What `arm` clears"): zeroes the notes, the control block and the ring, fills the table
+     with the fill byte, resets the recording's DAT state and `lastError()`, and writes the notes' fixed fields.
+     What the set-up calls hold is kept;
+  4. calls the engine's `capArm(@recRing, MON_DEPTH, @recTable, @recCtl)` (the one-shot: `@recEvents` in the
+     table's place). A refusal inside the engine returns `E_ENGINE_REFUSED` after the clear, and leaves IDLE with
+     no owner;
+  5. writes the lane-map word `LANE_MAP` into control long 14, `CTL_LAYOUT`, for the host (§6.3), and in the ring
+     build stamps the window's start, which `trigger` then moves.
 
-  The calling cog becomes the owner. The capture cog is always cog 7 in phase 1. Revision 2's `mode` and `cog`
-  parameters are removed: the mode is a build choice (§3.5), and a user cog is a phase 2 item that can add its own
-  method without changing this one.
-- `trigger() : status`: starts recording (ring) or fires the one-shot (`TRIG_CALLER`).
-- `mark()`: stamps the start of the window of interest (CT). The window's start is what `freeze_us` and `call_us`
-  count from.
-- `freezeAfter(dtUs) : status`: **stamps the window's start now** (replacing any earlier mark, as `wirePost` sets
-  `wireGoCT` :3190-3191). It then posts a timed freeze `dtUs` after that stamp to the watcher.
+  The calling cog is the owner. **Arm from one cog: the claim is a test and then a set, two separate acts, and two
+  cogs that call `arm` at the same instant are not arbitrated.** Hub memory has no test-and-set, and the instrument
+  holds no lock before a launch allocates one. The case that passes both readings is a cog that tested before the
+  other's write and wrote after the other's second reading; both cogs then clear the memory and launch (:1217-1225).
+  The capture cog is always cog 7 in phase 1. Revision 2's `mode` and `cog` parameters are removed: the mode is a
+  build choice (§3.5), and a user cog is a phase 2 item that can add its own method without changing this one.
+- `trigger() : status`: owner only, from ARMED (`E_NOT_ARMED` otherwise). The ring records from here, and this is
+  the window's start until `mark` or `freezeAfter` moves it. In a one-shot build it records nothing yet: it
+  releases the capture cog to wait for the bus condition its build compiled, and the window opens on that.
+- `mark() : status`: owner only, while RECORDING (`E_NOT_ARMED` otherwise). It stamps the start of the window of
+  interest (CT), replacing the stamp `trigger` took. The window's start is what `freeze_us` and `call_us` count
+  from.
+- `freezeAfter(dtUs) : status`: owner only, while RECORDING. **It stamps the window's start now** (replacing any
+  earlier mark, as `wirePost` sets `wireGoCT` :3190-3191). It then posts a timed freeze `dtUs` after that stamp to
+  the watcher.
+  - Out of range, it returns `E_RANGE` and stamps nothing (§7).
   - With no watcher, it returns `E_NO_WATCHER` and keeps the stamp.
-  - Out of range, it returns `E_RANGE` (§7).
-- `cancelTimed()`: withdraws an outstanding timed freeze. If the freeze has already happened, it is kept.
-- `freeze() : status`: the freeze made as the call under study returns. What it does depends on the calling cog.
-  - **On the owner's cog** it stamps the end CT (`call_us`), as `wireClose` and `wireFreezeCaller` do
-    (crc :3207, :3233). Then:
+  - A request still outstanding is withdrawn first (`cancelTimed`): when that finds the recording frozen by the
+    watcher it returns `E_NOT_ARMED`, and when the watcher does not answer it returns `E_JOIN_TIMEOUT` with the
+    stamp taken and nothing posted.
+- `cancelTimed() : status`: owner only. It withdraws an outstanding timed freeze and waits up to `JOIN_MS` for the
+  watcher to stand down (`E_JOIN_TIMEOUT` when it does not answer). If the freeze has already happened, it is kept:
+  the recording is then FROZEN `BY_WATCHER`, with this call as its end. With none outstanding it returns 0.
+- `freeze() : status`: the freeze made as the call under study returns. What it does depends on the calling cog
+  (`isp_bus_monitor.spin2:1751-1806`).
+  - **On the owner's cog**, while RECORDING, it stamps the end CT (`call_us`), as `wireClose` and
+    `wireFreezeCaller` do (crc :3207, :3233). Then:
     - with a timed freeze outstanding, it runs the claim of §7: cancel, wait up to `JOIN_MS`, and record
       `BY_WATCHER` if the watcher froze first;
+    - with a freeze another cog made through this method, it records `BY_WATCHER` with that cog's stamp;
     - otherwise it freezes and records `BY_CALLER`.
 
-    A recording already frozen is left as it is.
-  - **On any other cog** it is a watcher's freeze. It sets the engine's flag (`capFreeze()`, one long write
-    :846) and stamps the CT into the watcher slot. The owner reads that slot at its own `freeze()` or `finish()`.
-    At most one non-owner cog may freeze a recording. That cog is the declared watcher or one caller-written
-    structural watcher.
-- `adopt() : status`: makes the calling cog the owner. It is allowed only when the owner's cog has stopped
-  (`COGCHK(owner) == 0`); otherwise it returns `E_OWNER_RUNNING`. After a finish has begun it returns `E_FINISHED`.
-  This is the observer's path: it stops a suite that did not finish, then adopts and finishes (§3.3).
-- `finish(msLimit) : status` (owner):
+    A recording already frozen is left as it is and returns 0. In any other state it returns `E_NOT_ARMED`.
+  - **On any other cog** it is a watcher's freeze, and it is taken only while the recording is RECORDING. It sets
+    the engine's flag (`capFreeze()`) and stamps the time into a slot the owner reads at its own `freeze()` or
+    `finish()`. **In every other state (before any `arm`, armed and not yet triggered, already frozen, finished)
+    it returns `E_NOT_ARMED` and writes nothing**, so a freeze made too early cannot leave the owner's later
+    `trigger()` with an empty recording. At most one non-owner cog may freeze a recording. That cog is the declared
+    watcher or one caller-written structural watcher.
+- `adopt() : status`: makes the calling cog the owner (`isp_bus_monitor.spin2:1320-1361`). It returns 0 when the
+  calling cog is already the owner, and when a cog's number stands as the owner and `COGCHK` reads that cog
+  stopped. **The state of the recording is not looked at, so it succeeds in every state, a finish that has begun
+  included; `finish` itself then answers `E_FINISHED`.** It fails, and changes nothing, when no owner stands
+  (`E_NOT_ARMED`: before any `arm`, after `stop`, after a `finish` that returned `E_NOT_DONE`) and while the
+  owner's cog runs (`E_OWNER_RUNNING`). Two cogs that adopt the same stopped owner at the same instant are not
+  arbitrated, as two that arm are not. The owner is known by its cog's number, so a program started since on that
+  number is taken for the owner. This is the observer's path: it stops a suite that did not finish, then adopts
+  and finishes (§3.3).
+- `finish(msLimit) : status` (owner; `isp_bus_monitor.spin2:1364-1431`):
   1. **runs once**: a second call, from any cog, returns `E_FINISHED`. A finish cut off part-way, by its cog being
      stopped, is not repeated, and its partial transcript is what the log holds (crc :750-751, :3272-3275);
-  2. stops the watcher, if any;
-  3. if nothing froze, freezes `BY_END` and stamps the end and freeze CTs (crc :3287-3291);
-  4. waits for done (`waitDone`);
-  5. computes the readings and health.
+  2. needs a recording that was triggered: with nothing armed, or an armed recording not yet triggered, it returns
+     `E_NOT_ARMED` at once and the recording stands;
+  3. stops the watcher, if any;
+  4. if the owner's `freeze()` had not frozen it: takes another cog's `freeze()` as `BY_WATCHER` with its stamp, or
+     else freezes `BY_END` and stamps the end and freeze times (crc :3287-3291). A timed freeze that had stopped
+     the ring and that the owner's `freeze()` never came to claim reads `BY_END` too;
+  5. waits up to `msLimit` for done (`waitDone`). **If the capture cog does not report done, it is stopped, its
+     lanes and lock are given back, and `finish` returns `E_NOT_DONE`: there is then no recording (IDLE, no
+     owner);**
+  6. computes the readings and health.
 
-  The readouts are valid after it. **`finish` prints nothing.** The caller prints the software line first, then
-  the label (§1.4).
-- `stop()` (owner): reclaims the engine and the watcher from any state. It never touches the lanes itself; the
-  engine's `waitDone` and `outstandingRefused` already return them.
+  The readouts are valid only after a `finish` that returned 0. **`finish` prints nothing.** The caller prints the
+  software line first, then the label (§1.4).
+- `stop() : status` (`isp_bus_monitor.spin2:1434-1476`): gives back what the instrument holds, from any state and
+  whatever call an earlier owner's cog was stopped in. The owner's call (`E_NOT_OWNER` from another cog).
+  - The ring build stops the watcher's cog.
+  - A capture cog still launched is given `STOP_WAIT_MS` (100 ms) to end (the ring's is told to freeze first),
+    then stopped and reclaimed through `waitDone`, which returns its lanes.
+  - A launch or a reclaim that was itself cut off is completed (`reclaimCapture`): a capture cog still holding the
+    launch's lock is stopped, the lock is returned, and **the three observers are returned to the default
+    (`WRPIN` 0) when nothing runs on cog 7.** The observers are touched only to clean up after a launch this
+    instrument made and has not yet seen reclaimed; a `stop` after `finish`, or with nothing launched, touches no
+    pin.
+  - The recording is then gone: IDLE, no owner, and the readouts refuse.
+  - With no owner any cog may call it: the ring build stops the watcher's cog if one is set, nothing else is read
+    or written, and it returns 0.
 
-**Live readouts (any cog, while recording):**
+**Live readouts (any cog, in any state):**
 - `stage()`: the engine's `CTL_STAGE`.
 - `segments()`: closed segments, from `CTL_SEGS`.
-- `isFrozen()`.
+- `isFrozen()`: TRUE once `CTL_FREEZE` is set.
+- `ringBase()`, `ringBytes()`, `tableBase()` (addresses inside the instrument's DAT, and `MON_DEPTH`).
+- `lastError()`, `lastErrorCog()` and `errorText(code)` (the DAT text; for `E_PINS`, the rule and its pins rendered
+  into a buffer of the object's own).
 
 These are what a caller-written structural watcher builds on: the FLUSH/NTH/LONG/DIAG_SECTOR modes of the audit
 vehicle (:2091-2186) stay with that caller.
 
-**Readouts after `finish` (any cog, read-only), ring mode:**
-- `frozenBy()`, `freezeUs()` (freeze − start), `callUs()` (end − start);
-- `segsInWindow()` and `guardJoined()` (each −1 when unknown, printed `na`);
+**Readouts after `finish` (any cog, read-only), ring mode.** Each returns `E_NOT_FROZEN` before a `finish` that
+returned 0:
+- `frozenBy()`, `freezeUs()` (freeze − start), `callUs()` (end − start; when the owner made no `freeze()` of its
+  own it runs to `finish()`, which is no call's return);
+- `segsInWindow()` and `guardJoined()` (each −1 when unknown, printed `na`: the recording ran 2^31 system clocks
+  or more from `trigger()` to its freeze, 6.7 s at 320 MHz, so its stamps cannot be compared, or the table wrapped
+  inside the window);
 - `wrapped()`, `ringExtent()` (bytes to dump), `metaLength()`;
-- `tableChanged()`, `stackIntact()`;
-- `segment(i, pRec)` (copies one `{startPtr, startCT, lastPtr, lastCT}`);
+- `tableChanged()`, `stackIntact()` (the engine's, which answers FALSE before any launch);
+- `segment(index, pRec) : status` (copies one `{startPtr, startCT, lastPtr, lastCT}`; `E_RANGE` for a segment not
+  closed or no longer in the table);
 - `sampleAt(offset)` (one ring byte, modulo the ring);
-- `newestWindow(pStart, pLen)` (the on-target decoders' `CTL_STOPPTR`/`CTL_STOPLEN` view);
-- `ringBase()`, `ringBytes()`, `tableBase()` (addresses inside the instrument's DAT);
-- `lastError()` and `errorText(code)` (the DAT text, with any number rendered into the line buffer).
+- `newestWindow(pStart, pLen) : status` (the on-target decoders' `CTL_STOPPTR`/`CTL_STOPLEN` view).
 
 Revision 2's `guardOn()` and `guardChanged()` are removed with the guard band (§3.4).
 
@@ -868,31 +995,50 @@ Revision 2's `guardOn()` and `guardChanged()` are removed with the guard band (�
 are compiled only in a `BUS_ONESHOT` build:
 - `stageReached()` (`CTL_STAGE`; `STAGE_REDUCED` when the capture completed);
 - `eventCount()` (`CTL_EVENTS`);
-- `event(i)` (one reduced event long; decode it with `CH_*` and `EVENT_IDX_SHIFT`);
-- `sampleAt(i)` (one raw sample).
+- `event(index)` (one reduced event long; decode it with `CH_*` and `EVENT_IDX_SHIFT`; `E_RANGE` outside the events
+  written);
+- `sampleAt(index)` (one raw sample, 0..`MON_DEPTH` − 1; `E_RANGE` outside the buffer).
 
-**Transcript (owner cog, after `finish`):**
-- `printAll(seq, pTail)`: `printLabel(seq, pTail)`, `printReading(seq, −1)`, `printHealth(seq)` and
+**Transcript (owner cog, after `finish`).** Each returns a status: 0, `E_NOT_OWNER`, `E_NOT_ARMED` (no recording
+has an owner), `E_NO_OUTPUT` or `E_NOT_FROZEN`:
+- `printAll(seq, pTail) : status`: `printLabel(seq, pTail)`, `printReading(seq, −1)`, `printHealth(seq)` and
   `dump(seq, TRUE)`, in the order the host needs. It is the user's one call. A caller that needs a software line
   prints it before this call, as before `printLabel`.
-- `printLabel(seq, pTail)`: `REC CAPTURE seq=<seq> clk=<clkfreq> hp_init=<hp> `, followed by the caller's own
-  `key=value` words.
+- `printLabel(seq, pTail) : status`: `REC CAPTURE seq=<seq> clk=<clkfreq> hp_init=<hp> `, followed by the caller's
+  own `key=value` words. `hp_init` is the half-period of the 400 kHz initialisation clock,
+  `(clkfreq + 400_000) / 800_000`.
   - The fields that describe the experiment (`id`, `row`, `arm`, `rep`, `win`, `dt_us`, `speed`, `hp`) belong to
     the caller. The instrument does not declare the driver.
   - `parse_label` is order-free (`rec_extract.py:606-614`).
   - The caller prints its software line (`[wire34] seq=…`, crc :3260) **before** this call (§1.4).
-- `printReading(seq, wTarget)`: the exact `REC READING` words of the crc suite (crc :3458-3460), with `w_target=`
-  set to `wTarget`.
+- `printReading(seq, wTarget) : status`: the exact `REC READING` words of the crc suite (crc :3458-3460), with
+  `w_target=` set to `wTarget`: `REC READING seq= segs= stage= done= frozen_by= freeze_us= call_us= segs_in_call=
+  guard_joined= wrapped= ring_dump= w_target=` (`isp_bus_monitor.spin2:3218-3219`). `frozen_by` is `caller`,
+  `watcher` or `end`.
   - The crc suite passes −1.
   - The audit vehicle passes its watcher's target segment, or −1 when the caller froze (audit :2005).
-- `printHealth(seq)`: the exact `REC HEALTH` words (crc :3461, :3318). `guard_on=0 guard_changed=0` is printed in
-  every capture, since there is no guard band (§3.4).
-- `dump(seq, suiteDone)`: fills the 16 notes, including the caller's three (`setAnchors`). It then prints
-  `** REC META #$xxxx_xxxx:` and `** REC RING #$xxxx_xxxx:` with 16-byte rows. This is the crc `wireDump` and
-  `wireHeading` (:3463-3509).
-- `dumpHub()`: `** REC HUB #$len:` from $00000 for `hubBytes`. It is for a caller that set it, as multihandle does
-  (:483).
-- `printNoCapture(seq, reason, pTail)`: the label-less refusal and not-reached forms (:3301-3318).
+- `printHealth(seq) : status`: the exact `REC HEALTH` words (crc :3461, :3318): `REC HEALTH seq= guard_changed=0
+  table_changed= cog7_stack= guard_on=0`. `guard_on=0` and `guard_changed=0` are printed in every capture, since
+  there is no guard band (§3.4).
+- `dump(seq, suiteDone) : status`: completes the 16 notes with the six that `arm` does not write: the caller's
+  three (`setAnchors`), `clkfreq`, `suiteDone` and whether cog 7 reported done. It then prints
+  `** REC META #$xxxx_xxxx:` (the notes, the control block and the table's closed entries) and
+  `** REC RING #$xxxx_xxxx:` (`ringExtent()` bytes) with 16-byte rows. This is the crc `wireDump` and `wireHeading`
+  (:3463-3509).
+- `dumpHub() : status`: `** REC HUB #$xxxx_xxxx:` from $00000 for `hubBytes`; nothing is printed for a length
+  of 0. It is for a caller that set it, as multihandle does (`SD_RT_multihandle_tests.spin2:549`).
+- `printNoCapture(seq, reason, pTail) : status`: a capture that holds no ring, in the two forms the host grades as
+  unrecorded. **Both print a label**, with the window word last, so the caller's words must not carry a `win=`
+  (`isp_bus_monitor.spin2:2123-2189`, :3226-3229):
+  - `reason <> 0`, the status that left the run unrecorded (`arm`'s refusal, or `finish`'s):
+    `REC CAPTURE seq=<seq> clk=<clkfreq> hp_init=<n> <the caller's words> win=REFUSED`; then
+    `  nothing was recorded (status <reason>): <errorText(reason)>`; then a `REC READING` with `segs=0 stage=0
+    done=0 frozen_by=none freeze_us=0 call_us=0 segs_in_call=na guard_joined=na wrapped=0 ring_dump=0
+    w_target=-1`. No block is printed. The owner's call, or any cog's while no recording has an owner, as after a
+    refused `arm`.
+  - `reason == 0`, a recording that ran and was finished, whose window of interest the caller never reached:
+    the label with `win=NOT_REACHED`, a line saying so, a `REC READING` with the recording's own `segs`, `stage`,
+    `done` and `frozen_by` and the rest as above, and the `REC HEALTH` line. Owner only, after `finish`.
 
 ### 3.3 The state machine
 
@@ -906,24 +1052,46 @@ are compiled only in a `BUS_ONESHOT` build:
                                      arm() from FINISHED re-arms                          (readouts valid)
 ```
 
-- `BUS_ONESHOT` runs ARMED → (trigger, or CS fall N, …) → DONE (`CTL_DONE`, reduced) → FINISHED.
+- `BUS_ONESHOT` runs ARMED → `trigger()`, which only releases the capture cog → the bus condition the build
+  compiled opens the window (CS fall N, …) → DONE (`CTL_DONE`, reduced) → `finish` → FINISHED. It has no caller
+  trigger and no freeze (§3.1).
+- A `finish` whose capture cog does not report done inside its limit leaves IDLE with no owner, as `stop` does
+  (`E_NOT_DONE`), and so does an `arm` the engine refused (`E_ENGINE_REFUSED`).
 - **Calls out of order return an error and change nothing:**
   - `trigger` outside ARMED → `E_NOT_ARMED`;
-  - `arm` in ARMED or RECORDING → `E_ARMED`. This keeps the existing contract of `outstandingRefused` (:872): the
-    standing launch is kept;
+  - `mark`, `freezeAfter` and `freeze` outside RECORDING → `E_NOT_ARMED` (the owner's `freeze` on a recording
+    already FROZEN returns 0);
+  - `finish` with nothing armed, or on an armed recording not yet triggered → `E_NOT_ARMED`;
+  - `arm` in ARMED, RECORDING or FROZEN → `E_ARMED`. This keeps the existing contract of `outstandingRefused`
+    (:872): the standing launch is kept;
   - a readout before FINISHED → `E_NOT_FROZEN`;
   - a second `finish` → `E_FINISHED`.
 - **Cog rules:**
   - The cog that calls `arm` owns the recording. `trigger`, `mark`, `freezeAfter`, `cancelTimed`, `finish`, `stop`,
-    the set-up calls and the print methods from any other cog return `E_NOT_OWNER`. The line buffer and the
-    window's stamps are single and live in DAT.
+    the set-up calls and the print methods from any other cog return `E_NOT_OWNER`, and so does `arm` on a FINISHED
+    recording, which the owner may still be printing. While no recording has an owner, the set-up calls, `stop` and
+    `printNoCapture` with a reason may be called from any cog, and the other owner's calls return `E_NOT_ARMED`.
+    The line buffer and the window's stamps are single and live in DAT.
+  - **`arm` is not arbitrated between cogs.** Its claim is a test and then a set (§3.2), so a program arms the
+    instrument from one cog.
   - **Ownership moves only by `adopt()`, and only from a stopped owner.** The crc suite arms on cog 1. When the
     observer on cog 0 stops that cog, cog 0 finishes and dumps (crc :747-754). WIRE-41 C1 needs the same. Under the
     instrument, cog 0 calls `rec.adopt()`, `rec.finish(…)`, and the print calls. Requiring a stopped owner is what
-    makes this safe without a lock: no other cog can be inside an owner-only call. If the owner was stopped
-    mid-finish, `adopt` returns `E_FINISHED`, and the partial transcript stands, as crc :750-751 rules.
-  - `freeze` may be called from any cog, with the single-writer rule of §3.2. `stage`, `segments` and `isFrozen`
-    may be called from any cog.
+    makes this safe without a lock: no other cog can be inside an owner-only call. `adopt` is allowed whatever call
+    the owner's cog was stopped in, so `stop` can always be reached. If the owner was stopped mid-finish, `adopt`
+    succeeds and it is `finish` that returns `E_FINISHED`: the partial transcript stands, as crc :750-751 rules,
+    and the new owner's `stop()` ends that recording. What the new owner can do, by where the owner stopped
+    (`isp_bus_monitor.spin2:1336-1347`):
+
+    | The owner's cog was stopped | The new owner may call |
+    |---|---|
+    | inside `arm` | `stop`, which reclaims a launch that call had begun; or `arm`, which does the same reclaim first |
+    | armed, not triggered | `trigger` and on, or `stop` |
+    | recording, or inside `freeze` | `finish`, which freezes `BY_END` when the owner's `freeze` had not completed; the prints; `stop` |
+    | inside `finish` | `stop`; `finish` answers `E_FINISHED` |
+    | finished, or inside a print | the prints, again from the label; `stop`; or `arm` |
+  - `freeze` may be called from any cog, with the single-writer rule of §3.2; from a cog that is not the owner it
+    is taken only while RECORDING. `stage`, `segments` and `isFrozen` may be called from any cog.
   - The readouts may be read from any cog after FINISHED.
   - **A cog that prints must be in `DEBUG_COGS`** when the output is the debugger. A `debug()` on a cog outside the
     mask prints nothing, and nothing reports it (P2KB `p2kbSpin2DebugMask`, `debug_cogs_interaction`). The owner and
@@ -952,8 +1120,8 @@ contiguous (§1.4):
 | `recCtl LONG 0[16]` | 64 B | 64 B (the engine uses 9, :405) |
 | `recTable LONG 0[REC_SEG_MAX * 4]` | 32,768 B | — |
 | `recRing BYTE 0[MON_DEPTH]` | `MON_DEPTH` | the sample buffer, `MON_DEPTH` |
-| `recEvents LONG 0[EVENT_MAX]` | — | 81,920 B (`EVENT_MAX` 20,480, :332) |
-| **`MEMORY_BYTES`** | **`MON_DEPTH` + 32,896** | **`MON_DEPTH` + 81,984** |
+| `recEvents LONG 0[EVENT_MAX]` (after a second `ALIGNL`) | — | 81,920 B (`EVENT_MAX` 20,480, :332) |
+| **`MEMORY_BYTES`** | **`MON_DEPTH` + 32,896** | **`MON_DEPTH` (rounded up to a multiple of 4) + 81,984** |
 
 The ring build's 32,896 fixed bytes equal today's `REC_META_BYTES` (`REC_RING − REC_NOTE`, :516-523), so `REC META`
 keeps its length. The table stays 2,048 entries whatever `MON_DEPTH` is (§12 says why it is not scaled).
@@ -1007,10 +1175,12 @@ compiled image (§2.3).
    without a fresh load, finds the previous recording's bytes. The host decodes the ring and the table as dumped
    and takes the segments from the table (`rec_extract.py:242-254`, :350), so stale bytes would read as samples or
    segments. **The rule: `arm` leaves
-   nothing of an earlier recording.** Before the launch it zeroes `recNotes` and `recRing`, fills `recTable` with
-   the fill byte, resets the instrument's DAT state (stamps, readings, freeze kind, last error, watcher mailbox), and
-   writes the notes' fixed fields; `capArm` then clears all 16 control longs (`longfill(pCtl, 0, CTL_LONGS)`, :604).
-   Nothing depends on the image's initial zeros.
+   nothing of an earlier recording.** Before the launch it zeroes `recNotes`, all 16 longs of `recCtl` and `recRing`
+   (and `recEvents` in a one-shot build), fills `recTable` with the fill byte (`TABLE_FILL`, `$5A`), resets the
+   recording's DAT state (stamps, readings, freeze kind, last error, watcher mailbox), and writes the notes' fixed
+   fields (`clearRecording`, `isp_bus_monitor.spin2:3391-3414`); `capArm` then clears the engine's control longs
+   again (`longfill(pCtl, 0, CTL_LONGS)`, :604). What the set-up calls hold is kept: the output, the cog prefix,
+   the anchors and the watcher's cog. Nothing depends on the image's initial zeros.
 7. **Size of one DAT block.** The largest DAT buffer built in this tree is the clock-rate suite's 114,724 bytes, in
    its top object (point 3). A 278,656-byte DAT block in a child object has not been built (§12); S1's check_compiles
    entries build it.
@@ -1089,14 +1259,32 @@ default `MON_DEPTH` unless stated.
 
 - **Rate and capacity.** One sample per 2 sysclks (`REC_XFRQ`, :487): 160 MB/s at 320 MHz, 100 MB/s at 200 MHz.
   The default 245,760 bytes (3,840 × 64, :513-515) hold 491,520 sysclks of bus: 1.536 ms at 320 MHz, 2.458 ms at
-  200 MHz. A 512-byte sector at 25 MHz SPI is 4,096 bits, 163.84 µs, and about 26,214 bytes of ring.
-  - When the newest segment closed on silence, the last `REC_QUIET_CLKS / 2` = 80,000 bytes of the ring are idle
-    tail (:171-174). Only `MON_DEPTH` − 80,000 bytes are certain to be active bus before the stop: 165,760 at the
-    default, 1.04 ms. A `MON_DEPTH` of 80,000 or less keeps nothing of a segment that closed on silence. It still
-    records a window frozen while the bus is active.
+  200 MHz. A 512-byte sector is 4,096 bits. For 25 MHz SPI at 320 MHz the driver clocks a bit in 14 system clocks
+  (half-period 7, 22.9 MHz), which is 7 bytes of ring a bit: **28,672 bytes of ring a sector**, 179 µs of clocking
+  (`isp_bus_monitor.spin2:177-180`; `tools/rec_extract.py:159-162`, `driver_hp`).
+  - **The idle tail.** A segment that closes on silence has first run on through the quiet time, writing
+    `REC_QUIET_CLKS / 2` = 80,000 bytes of idle past its last edge, and the next segment opens `REC_MARGIN`
+    (128 bytes) past that edge, inside the idle. The idle bytes went round the ring as any bytes do and overwrote
+    its oldest ones (`isp_bus_monitor.spin2:166-171`, :314-327).
+  - **What the ring is sure to hold.** Of the bus before the newest segment, `MON_DEPTH` less one tail and one
+    margin: `MON_DEPTH` − 80,128 bytes, which is 165,632 at the default, 1.035 ms of active bus (:174-175).
+  - **The depth rule.** To be sure of N bytes from before the newest segment, `MON_DEPTH` is at least
+    `REC_QUIET_CLKS / 2 + REC_MARGIN + N`, rounded up to a multiple of 64. **N sectors of data need
+    80,128 + N × 28,672 bytes at 320 MHz** (:176-180): 108,800 for one sector, 137,472 for two.
+  - With `MON_DEPTH` at or below the tail (80,000), every close on silence overwrites the whole ring: only the
+    newest segment survives, and only when the freeze closed it (:181-182). Such a ring still records a window
+    frozen while the bus is active.
   - Idle time between segments costs only the 128-byte margin (:107, :499).
-  - The table holds 2,048 segments (`REC_SEG_MAX`, :516). The ring holds at most `MON_DEPTH / REC_MARGIN` of them
-    (:516-517): 1,920 at the default.
+  - **The segment limits.** The table holds 2,048 segments (`REC_SEG_MAX`), indexed modulo 2,048, so it keeps the
+    newest 2,048. A segment takes `REC_MARGIN` bytes of ring at least, so the ring holds at most
+    `MON_DEPTH / REC_MARGIN` of them: 1,920 at the default, where the ring wraps first. A ring above 262,144 bytes
+    (`REC_SEG_MAX * REC_MARGIN`) can hold more segments than the table, which then wraps first
+    (`isp_bus_monitor.spin2:752-759`). `segment(index, …)` returns `E_RANGE` for a segment no longer in the table.
+  - **The window's counts need a recording under 2^31 system clocks** from `trigger()` to its freeze (6.7 s at
+    320 MHz, 10.7 s at 200 MHz). Beyond that the stamps cannot be compared: `segs_in_call` and `guard_joined` print
+    `na`, and the ring is taken as wrapped and dumped whole (`isp_bus_monitor.spin2:3655-3676`, :3738-3742).
+- **`MON_DEPTH`** is a multiple of 64, at least 192, and at most 16,383 blocks of 64 (1,048,512 bytes); `arm`
+  returns `E_DEPTH` otherwise (§3.0).
 - **Segments open only on a CS or SCK edge** (`REC_SE_CS`, `REC_SE_SCK`, :504-507). A change on MOSI or MISO alone
   opens nothing. A card's busy release on MISO with no clock running is recorded only inside an open segment.
 - **Blind time at a segment's opening:** the first sample is taken about 16 to 29 sysclks after the opening edge.
@@ -1199,41 +1387,50 @@ is §2 and §3. This section gives the example program, the guide's outline, and
 
 ### 5.1 The example program
 
-**`src/regression-tests/SD_bus_recorder_example.spin2`** (Q6, §13: next to the object, per the ruling). It records
-one ordinary driver session on the P2 Edge card socket. Its header carries the limits of §3.6.
+**`src/regression-tests/SD_bus_recorder_example.spin2`** (Q6, §13: next to the object, per the ruling). **It is one
+recorded sector read:** it mounts the card, records the bus while the driver reads sector 0, prints the recording,
+and shuts the driver down. It has no watcher and no timed freeze. Its header carries the pins, the depth rule and
+the limits of §3.6.
 
 1. **Configuration.**
-   - It declares its own pins, the Edge socket's 58 to 61, and declares the instrument with the conditional `OBJ`
-     line of §2.2 with no pin override, at the default depth. Its header carries the external header's eight-pin
-     line of §1A.3 as a comment, as the form for other wiring.
-   - It defines and exports `BUS_INSTRUMENT`, so the default build records. The header says that deleting the two
-     lines builds the same program without the recorder, and the check_compiles entries build it both ways.
-   - It sets `DEBUG_PIN_RX` off P63 (to 54, as `RT_apparatus_busmon.spin2:104` does), since P63 is SCK's observer
-     (§1A.1). A host's transmitter on P63 does no harm, since the observer reads P61 through the input selector.
-   - It sets `DEBUG_COGS` to include cog 0, which prints, and to exclude cog 7.
+   - It declares its own pins, the Edge socket's 58 to 61 (the external header's 18 to 21 under
+     `SD_PINS_EXTERNAL`), and declares the instrument with the conditional `OBJ` line of §2.2 as
+     `| MON_DEPTH = RING_BYTES`: 245,760, or 131,072 under `EXAMPLE_SMALL_DEPTH`. The Edge build names no pin. The
+     `SD_PINS_EXTERNAL` build adds the eight-pin line of §1A.3, `BUS_MISO = SD_MISO, MON_MISO = 17, …`, which its
+     header also shows as the form for other wiring.
+   - It defines and exports `BUS_INSTRUMENT` unless `EXAMPLE_NO_RECORDER` is defined, so the default build
+     records. The header says that deleting the two lines builds the same program without the recorder.
+   - It exports `SD_INCLUDE_RAW`, for the driver's raw sector read.
+   - On the Edge socket it sets `DEBUG_PIN_RX` off P63 (to 54, as `RT_apparatus_busmon.spin2:104` does), since P63
+     is SCK's observer (§1A.1). The external header's build moves nothing.
+   - It sets `DEBUG_COGS` to `%0000_0001`: cog 0, which prints every line, and not cog 7.
 2. **Set-up.**
    - It mounts the card.
-   - It calls `rec.setOutput(@emit)`.
-   - It starts the watcher with `cogspin(NEWCOG, rec.watcherBody(), @watchStack)`, tests the result with `< 0`
-     (P2KB `p2kbSpin2Cogspin`), and passes it to `rec.setWatcher`.
-   - It calls `rec.arm(rec.TRIG_CALLER, 0)`, all on cog 0.
-3. **The session.** It calls `rec.trigger()` and writes a 2 KB file. It then calls `rec.freezeAfter(300)` as the
-   read-back starts, reads, and calls `rec.freeze()` as the read returns. The reading then says whether the watcher
-   (300 µs) or the call's return froze it.
-4. **The transcript.** It calls `rec.finish(1000)`, prints its own one-line software note, then
-   `rec.printAll(1, @"id=example win=READ")`.
-5. **Closing.** It calls `rec.stop()`, `sd.unmount()`, then `sd.stop()` and `END_SESSION`.
+   - It calls `rec.setOutput(@emit)`, then `rec.arm(rec.TRIG_CALLER, 0)`, then `rec.trigger()`, all on cog 0, each
+     only when the one before it returned 0.
+3. **The session.** It calls `sd.readSectorRaw(0, @sectorBuf)`, the code under study, and `rec.freeze()` as the
+   read returns.
+4. **The transcript.** It calls `rec.finish(1_000)`, then `rec.printAll(1, @"id=example win=READ")`.
+5. **Closing.** It calls `rec.stop()` whatever happened above, then `sd.unmount()` and `sd.stop()`, prints one
+   verdict line and `END_SESSION`.
 
-Every `rec.` call sits inside `#ifdef BUS_INSTRUMENT`.
+Every `rec.` call sits inside `#ifdef BUS_INSTRUMENT`. Every call's status is checked: a call that fails prints one
+line that starts `ERROR:` with the call, the status and `rec.errorText()` of it, and the last line before
+`END_SESSION` is `SD bus recorder example: ok` or `ERROR: SD bus recorder example: <n> call(s) failed`, which
+`run_test.sh` reads as a run that did not pass.
 
 It runs with `cd tools && ./run_test.sh ../src/regression-tests/SD_bus_recorder_example.spin2`. The user then runs
-`python3 rec_extract.py <log>` and `cap_decode.py` on the extracted capture, and the header gives both lines. It
-formats nothing and writes one file in the root, so it needs a card the user may write to.
+`python3 rec_extract.py logs/<the run's log> -o <a directory>` and `python3 cap_decode.py` on one of the `.cap`
+files written there, and the header gives both lines. It writes nothing to the card: it mounts, reads sector 0 and
+unmounts.
 
-It must be added by name:
+It is added by name:
 - to `tools/check_compiles.sh`, whose globs (:41-48) reach only `SD_RT_*`, apparatus, diagnostic, EXAMPLES, UTILS and
-  DEMO (two entries: with and without the switch);
-- to `release.yml` beside :136.
+  DEMO. **It holds four entries** (`check_compiles.sh:71-74`, :210-221): the plain entry, the default build, which
+  records the Edge socket at the default depth; `#exoff`, `-D EXAMPLE_NO_RECORDER`, the same program without the
+  recorder; `#exext`, `-D SD_PINS_EXTERNAL`, the external header's eight pin overrides; and `#exsmall`,
+  `-D EXAMPLE_SMALL_DEPTH`, the 131,072-byte ring. The three variants' binaries go to a scratch directory;
+- to `release.yml` beside :136 (not yet done: S4).
 
 ### 5.2 The user's guide: outline
 
@@ -1253,14 +1450,15 @@ section (memory: release README shadow tree). It is written in S4. Its chapters,
    answers (§1A.4): the jumpered layout with `MON_LANDED_PADS`, with this project's jumper experience and the rule
    that the instrumented design decides whether jumpers, and resistors in them, are usable; or the 16-pin capture
    after v1.8.0. Every `E_PINS` text of §6.2 with the rule it reports.
-4. **Declaring and sizing.** The two switch lines and why both. The `OBJ` line with the eight pins, `MON_DEPTH`
-   (and `MON_CLKFREQ`). The conditional `OBJ` line as the normal pattern, with the program's own pin constants and
+4. **Declaring and sizing.** The two switch lines and why both. The `OBJ` line with the eight pins (`BUS_x`,
+   `MON_x`) and the one rule of an override, that its left-hand name is not a constant of the declaring program
+   (§2.2); `MON_DEPTH` (and `MON_CLKFREQ`). The conditional `OBJ` line as the normal pattern, with the program's own pin constants and
    every `rec.` call inside `#ifdef`. Declare it once, or with the identical override set everywhere: the memory is
    DAT, one copy per compiled image (§2.3). `BUS_ONESHOT` for the one-shot.
-5. **The memory budget.** One byte per two sysclks of active bus: 160 MB/s at 320 MHz. A 512-byte sector at 25 MHz
-   SPI is about 164 µs and about 26 KB. The full 245,760-byte ring is about 1.5 ms of active bus. Idle bus is
-   skipped (128 bytes per gap). The 80,000-byte idle tail after a silence close, and what it means for a small
-   depth. The fixed 32,896 bytes. That the memory is DAT, so the download carries it (about 12 µs a byte at
+5. **The memory budget.** One byte per two sysclks of active bus: 160 MB/s at 320 MHz. A 512-byte sector at
+   320 MHz is about 179 µs and 28,672 bytes. The full 245,760-byte ring is about 1.5 ms of active bus. Idle bus is
+   skipped (128 bytes per gap). The 80,000-byte idle tail after a silence close, the depth rule (N sectors need
+   80,128 + N × 28,672 bytes), and what a depth at or below the tail keeps (§3.6). The fixed 32,896 bytes. That the memory is DAT, so the download carries it (about 12 µs a byte at
    2 Mbaud). The compiler's check. Rule NR: why a program with a large VAR, such as the
    filesystem check's 256 KB bitmap, cannot record, and the targeted-test approach that replaces it.
 6. **Recording.** `arm`, `trigger`, `mark`, `freeze`, `finish`, `stop`. The state diagram. Which cog may call what;
@@ -1287,11 +1485,11 @@ program has migrated (§9); until then it describes the program as it stands.
 
 | Example | What it shows | Drawn from |
 |---|---|---|
-| X1 Record one read | The minimal use: arm, trigger, freeze at the call's return, `printAll` | `SD_bus_recorder_example.spin2` (new, S4) |
+| X1 Record one read | The minimal use: arm, trigger, freeze at the call's return, `printAll` | `SD_bus_recorder_example.spin2` (§5.1) |
 | X2 Timed freeze with a helper cog | `freezeAfter`, `watcherBody`, the claim, `frozen_by` | `SD_RT_crc_validation_tests.spin2`, the W34 watcher (:3143-3219), after S5 |
 | X3 Finishing a recording whose cog was stopped | `adopt`, the once-only `finish`, printing from cog 0 | `SD_RT_crc_validation_tests.spin2`, `wireFinish(0)` (:747-754), after S5; and #41's suite after S6 |
 | X4 A caller-written structural watcher | Freezing on the bus's own shape (flush, Nth segment, long segment) from `segments()`, `stage()` and `freeze()` | `diagnostic-tests/SD_bus_transaction_audit.spin2` (:2035-2186), after M1 |
-| X5 A hub dump with anchors | `setAnchors`, `dumpHub`, the `REC HUB` block | `SD_RT_multihandle_tests.spin2` (:442-484), after M2 (R2) |
+| X5 A hub dump with anchors | `setAnchors`, `dumpHub`, the `REC HUB` block | `SD_RT_multihandle_tests.spin2` (:513-557, its `BUS_INSTRUMENT` build) |
 | X6 Decoding on the P2 | `sampleAt`, `newestWindow`, finding a CS edge on target | `diagnostic-tests/SD_erase_busy_probe.spin2` and `SD_tail_write_probe.spin2`, after M3 |
 | X7 Proving the recorder's own window | Driving known traffic and checking what the ring holds | `diagnostic-tests/SD_recorder_window_proof.spin2`, after M4 |
 | X8 Measuring SCK with the one-shot | `BUS_ONESHOT`, `eventCount`, `event`, `CH_SCK` | `SD_RT_clock_rate_tests.spin2` `measureCapture` (:744), after M4 |
@@ -1303,9 +1501,9 @@ program has migrated (§9); until then it describes the program as it stands.
 
 | Wiring case | Observers | Drawn from |
 |---|---|---|
-| Case A: the P2 Edge socket (the teaching example, §1A.2) | MOSI P56, MISO P57, CS P60 direct, SCK P63 | `isp_bus_monitor.spin2:28-45`, :214-279; armed by the nine programs of §1.3 |
-| Case B: the project's external header (§1A.3) | MOSI P16, MISO P17, CS P20 direct, SCK P23 | the pins of `SD_RT_mount_tests.spin2:330-334` (`SD_PINS_EXTERNAL`); no program records it today; S3's second build is its first (§8.2) |
-| Case C: jumpered pads (§1A.4) | four pads wired to the bus, read directly | the landed-pad layout, `isp_bus_monitor.spin2:46-49`, :222-228, as `diagnostic-tests/SD_bus_capture.spin2` builds it (:1684-1686) |
+| Case A: the P2 Edge socket (the teaching example, §1A.2) | MOSI P56, MISO P57, CS P60 direct, SCK P63 | `isp_bus_monitor.spin2:38-59`, :416-514; armed by the nine programs of §1.3 |
+| Case B: the project's external header (§1A.3) | MOSI P16, MISO P17, CS P20 direct, SCK P23 | the pins of `SD_RT_mount_tests.spin2:330-334` (`SD_PINS_EXTERNAL`); the example's `SD_PINS_EXTERNAL` build declares it (`SD_bus_recorder_example.spin2:230`, compiled as `#exext`); S3's second build is planned to exercise it (§8.2) |
+| Case C: jumpered pads (§1A.4) | four pads wired to the bus, read directly | the landed-pad layout, `isp_bus_monitor.spin2:71-78`, :447-454, as `diagnostic-tests/SD_bus_capture.spin2` builds it (:1684-1686); with the pads overridden, multihandle's `#recpads` build (`SD_RT_multihandle_tests.spin2:220`) |
 | Case D: a wiring that fits no group of 8 (§1A.4) | none in one group | illustrative only; no program |
 
 ---
@@ -1337,34 +1535,39 @@ the route words are literals (:242-244), and `CH_BASE` is a literal (:250, :261)
 would move the observers but leave the routes, `CH_BASE`, `CAP_BASE`, `CH_*` and `LANE_*` where they are, and a
 wiring in another order could not be described at all.
 
-**Decision (S1): eight per-signal overrides; everything else is derived from them.**
+**Decision (S1): eight per-signal overrides; everything else is derived from them.** As built
+(`isp_bus_monitor.spin2:416-514`, :644):
 
 ```spin2
 ' Overridable on the OBJ line. Defaults: the P2 Edge socket as built (§1A.2).
-SD_MISO  = 58       SD_MOSI  = 59       SD_CS  = 60       SD_SCK  = 61      ' bus pins: exist today (:217-220)
+BUS_MISO = 58       BUS_MOSI = 59       BUS_CS = 60       BUS_SCK = 61      ' bus pins: new names (§2.2)
 MON_MISO = 57       MON_MOSI = 56       MON_CS = 60       MON_SCK = 63      ' observers: new names
-PAD_MISO = SD_MISO - MIRROR_OFFSET  ...                                     ' jumpered observers: exist (:225-228)
+PAD_MISO = BUS_MISO - MIRROR_OFFSET  ...                                    ' jumpered observers; MIRROR_OFFSET = 8
+MON_DEPTH = 245_760
 
 ' Derived.
+SD_MISO        = BUS_MISO              ' and SD_MOSI, SD_CS, SD_SCK likewise: the names a declaring
+                                       '   program reads (mon.SD_CS); none is an override
 MON_MOSI_PIN   = MON_MOSI              ' aliases kept for SD_bus_capture.spin2:2065-2067 and
 MON_MISO_PIN   = MON_MISO              '   RT_apparatus_busmon.spin2:482, :492; deleted at M5
 MON_SCK_PIN    = MON_SCK
-MON_ROUTE_MISO = ((SD_MISO - MON_MISO) & %111) << 28     ' %AAAA = (bus - observer) & %111
-MON_ROUTE_MOSI = ((SD_MOSI - MON_MOSI) & %111) << 28
-MON_ROUTE_SCK  = ((SD_SCK  - MON_SCK)  & %111) << 28
+MON_ROUTE_MISO = ((BUS_MISO - MON_MISO) & %111) << 28    ' %AAAA = (bus - observer) & %111
+MON_ROUTE_MOSI = ((BUS_MOSI - MON_MOSI) & %111) << 28
+MON_ROUTE_SCK  = ((BUS_SCK - MON_SCK) & %111) << 28
 #ifdef NEIGHBOUR_56
 CH_BASE        = MON_CS & !%111                          ' the group: CS is read on its own pin
 CH_MISO        = MON_MISO - CH_BASE    ' and CH_MOSI, CH_SCK likewise;  CH_CS = MON_CS - CH_BASE
 #else
 CH_BASE        = PAD_CS & !%111
-CH_MISO        = PAD_MISO - CH_BASE    ' and the other three likewise (:262-265, unchanged)
+CH_MISO        = PAD_MISO - CH_BASE    ' and the other three likewise
 #endif
 CH_FIRST       = CH_MISO <# CH_MOSI <# CH_CS <# CH_SCK    ' lowest lane
 CH_LAST        = CH_MISO #> CH_MOSI #> CH_CS #> CH_SCK    ' highest lane
-CH_MASK        = (1 << CH_MISO) | (1 << CH_MOSI) | (1 << CH_CS) | (1 << CH_SCK)
-LANE_MISO_PIN  = CH_BASE + CH_MISO     ' unchanged (:276-279): the observer's own pin
+CH_MASK        = ((1 << CH_MOSI) | (1 << CH_MISO) | (1 << CH_CS) | (1 << CH_SCK)) & $FF
+LANE_MAP_TAG   = $A5
+LANE_MAP       = (LANE_MAP_TAG << 24) | ((CH_SCK & $1F) << 15) | ((CH_CS & $1F) << 10) | ((CH_MOSI & $1F) << 5) | (CH_MISO & $1F)   ' §6.3
+LANE_MISO_PIN  = CH_BASE + CH_MISO     ' and the other three: the observer's own pin
 CTL_LAYOUT     = 14
-LANE_MAP       = $A5 << 24 | CH_SCK << 15 | CH_CS << 10 | CH_MOSI << 5 | CH_MISO      ' §6.3
 ```
 
 **The derivations, stated:**
@@ -1386,15 +1589,16 @@ LANE_MAP       = $A5 << 24 | CH_SCK << 15 | CH_CS << 10 | CH_MOSI << 5 | CH_MISO
 observers), the three `MON_ROUTE_*` (were literals), `CH_BASE` (was a literal in each layout), `CH_FIRST` and
 `CH_LAST` (were named picks), and the landed layout's `CH_MASK` (was the literal `$3C`). `CH_MOSI` … `CH_SCK`,
 `LANE_*_PIN`, `CAP_BASE` and `REC_SE_CS`/`REC_SE_SCK` keep their text and follow. `MIRROR_OFFSET` stays (read by
-`SD_bus_capture.spin2:2011`). `MON_BASE` of revision 3 is never added. The engine's own uses (:990-992, :1097-1102,
+`SD_bus_capture.spin2:2011`). `SD_MISO` … `SD_SCK` (were literals) are each defined as their `BUS_` pin. `MON_BASE`
+of revision 3 is never added. The engine's own uses (:990-992, :1097-1102,
 :1229-1231, :1283-1288, :1522-1524) are renamed to `MON_MOSI`, `MON_MISO`, `MON_SCK` in S1; the two programs that
 read the `_PIN` names move to the new names at M5, which then deletes the aliases.
 
 **What the 73 declarers see.** The names they read keep their names and, with no override, their values: `SD_CS` …
 `SD_SCK` (all 73), and the `CH_*`, `LANE_*`, `PAD_*`, `MIRROR_OFFSET`, `CAP_*`, `MON_*_PIN` and `MON_ROUTE_*` that
 six programs read (`grep -rln --include=*.spin2 -E 'mon\.(MON_|LANE_|CH_|PAD_|MIRROR_OFFSET|CAP_)' src
-diagnostic-tests`, which also matches `busmon.`). The four new observer names are added beside them and replace
-nothing:
+diagnostic-tests`, which also matches `busmon.`). The four new observer names and the four new `BUS_` names are
+added beside them and replace nothing:
 
 | Constant | Neighbour layout, derived | Landed layout, derived | Today |
 |---|---|---|---|
@@ -1414,10 +1618,13 @@ preprocessor gotchas, item 7, certified on v1.55.8).
 
 **The jumpered pads become overridable.** In the landed layout the observers are `PAD_*`, not `MON_*`, because the
 `MON_*_PIN` and `MON_ROUTE_*` names keep their neighbour values in that build: `SD_bus_capture` defines them from
-the engine "in every build" (:2055, :2065-2074). `PAD_*` keep their text, `SD_x − MIRROR_OFFSET`. Whether an `OBJ`-line override replaces a
-constant whose own definition is an expression was not built (§12): the probe overrode a literal. S1's
-check_compiles entry for a landed build with `PAD_*` overrides, and its listing, settle it. If the override does not
-take, the four defaults become the literals 50 to 53, which changes no value and no image.
+the engine "in every build" (:2055, :2065-2074). `PAD_*` are defined by expression, `BUS_x − MIRROR_OFFSET`
+(`isp_bus_monitor.spin2:451-454`). Whether an `OBJ`-line override replaces a constant whose own definition is an
+expression was not measured by the §12 probe, which overrode a literal. The build that has that shape is
+multihandle's `#recpads` check_compiles entry (`-D BUS_INSTRUMENT -D MON_LANDED_PADS`), which overrides all four:
+`| PAD_MISO = 48, PAD_MOSI = 49, PAD_CS = 50, PAD_SCK = 51` (`SD_RT_multihandle_tests.spin2:220`); its listing
+settles it (§12). If the override does not take, the four defaults become the literals 50 to 53, which changes no
+value and no image.
 
 **What the capture cog does in 1.8, and why it bounds the rules.** The cog's set-up routes exactly three observers,
 `DIRL` and `WRPIN` on `MON_MOSI`, `MON_MISO` and `MON_SCK`, and gives CS no route (:1095-1103, :1279-1288). S1 does
@@ -1428,11 +1635,16 @@ choice in the cog; that is W1 (§9).
 
 ### 6.2 The refusals
 
-**Where.** Every rule is checked by `pinCheck` (§3.2), which `arm` calls first, before it clears memory, launches
-the cog or touches a pin. From G1, `capArm` calls the same check, so an engine-layer program is held to it too.
-None of them can be a compile-time refusal: the pins are constants, and the preprocessor cannot test a constant's
-value (§3.0). The refusal is `E_PINS`; the first rule broken, in the order below, is the one reported, and
-`errorText(E_PINS)` renders it with the signals and pin numbers into the line buffer.
+**Where.** Every rule is checked by `pinCheck` (§3.2; `isp_bus_monitor.spin2:1107-1192`), which `arm` calls before
+it clears memory, launches the cog or touches a pin. From G1, `capArm` calls the same check, so an engine-layer
+program is held to it too. None of them can be a compile-time refusal: the pins are constants, and the preprocessor
+cannot test a constant's value (§3.0). The refusal is `E_PINS`; the first rule broken, in the order below, is the
+one reported, and `errorText(E_PINS)` renders it with the signals and pin numbers into a buffer of the object's own
+(the texts: :3170-3179).
+
+**There are ten rules** (`PIN_RULES`). A neighbour build checks rules 1 to 9, in that order. A landed-pad build
+(`MON_LANDED_PADS`) checks 1, 2, 3, 10, 8 and 9, in that order, with the `PAD_*` pins as its observers. "bus" below
+is a signal's `BUS_` pin and "observer" its `MON_` pin (its `PAD_` pin in a landed-pad build).
 
 | # | Rule | Why | `errorText(E_PINS)` says |
 |---|---|---|---|
@@ -1440,20 +1652,35 @@ value (§3.0). The refusal is `E_PINS`; the first rule broken, in the order belo
 | 2 | The four bus pins are distinct | two signals cannot share one wire | `E_PINS: <A> and <B> are both on bus pin P<n>` |
 | 3 | No observer is another signal's bus pin | the cog would `DIRL` and `WRPIN` a pin the driver drives (:1097-1102) | `E_PINS: <A> observer P<n> is the <B> bus pin; an observer must be a free pin` |
 | 4 | MISO, MOSI and SCK are not read directly | the driver runs them as smart pins (`micro_sd_fat32_fs.spin2:19993-19995`), whose IN is a flag (`p2kbArchPinCapture`, `in_signal_on_a_smart_pin`); and the cog would `WRPIN` the bus pin itself (§6.1) | `E_PINS: <SIG> is read directly on P<n>, but the driver runs it as a smart pin, whose input is not the wire level; give it a free observer within 3 pins` |
-| 5 | CS is read directly | the 1.8 cog routes no CS lane (§6.1); W1 lifts this | `E_PINS: CS observer P<o> is not CS bus pin P<b>; this version reads CS directly (MON_CS = SD_CS)` |
+| 5 | CS is read directly: CS's observer is CS's bus pin | the 1.8 cog routes no CS lane (§6.1); W1 lifts this | `E_PINS: CS observer P<o> is not CS bus pin P<b>; this version reads CS directly (MON_CS = BUS_CS)` |
 | 6 | Each routed observer is 1 to 3 pins from its bus pin | the input selector reaches −3..+3 (`p2kbPasm2Wrpin`, `input_selectors`) | `E_PINS: <SIG> observer P<o> is <d> pins from its bus pin P<b>; an observer reaches 3 pins` |
 | 7 | No route crosses P31/P32 | whether a selector reaches across the two 32-pin ports is not documented (§12); refused until measured | `E_PINS: <SIG> observer P<o> and bus pin P<b> are on opposite sides of P31/P32, which is not supported` |
 | 8 | The four observers are distinct | one sample bit carries one signal | `E_PINS: <A> and <B> share observer P<n>; each signal needs its own lane` |
-| 9 | The four observers lie in one group of 8 from a multiple of 8 | the 8-pin capture reads one such group (:283-286; `p2kbArchPinSelection`, `alignment_rule`) | `E_PINS: <SIG> observer P<o> is outside P<g>..P<g+7>, the group of the CS lane; all four lanes must lie in one group of 8` |
+| 9 | The four observers lie in one group of 8 from a multiple of 8: the group of CS's observer | the 8-pin capture reads one such group (:283-286; `p2kbArchPinSelection`, `alignment_rule`) | `E_PINS: <SIG> observer P<o> is outside P<g>..P<g+7>, the group of the CS lane; all four lanes must lie in one group of 8` |
+| 10 | Landed-pad build only: no pad of MISO, MOSI or SCK is that signal's own bus pin | a pad is a different pin, wired to the bus pin; the bus pin itself is a smart pin, whose IN is a flag | `E_PINS: <SIG> pad P<n> is the <SIG> bus pin itself, which the driver runs as a smart pin; a pad is a different pin, wired to the bus pin` |
+
+**The rules exactly as `pinCheck` tests them,** for signals MISO, MOSI, CS, SCK in that order:
+1. each bus pin, then each observer, is 0..63 (`PIN_LAST`); the signals are tested in order, a signal's bus pin
+   before its observer;
+2. no two bus pins are equal;
+3. no signal's observer equals a **different** signal's bus pin;
+4. (neighbour) for MISO, MOSI and SCK, the observer is not the signal's own bus pin;
+5. (neighbour) CS's observer equals CS's bus pin;
+6. (neighbour) for MISO, MOSI and SCK, `abs(observer − bus)` is at most 3 (0 was refused by rule 4);
+7. (neighbour) for MISO, MOSI and SCK, `observer >> 5` equals `bus >> 5`: both in P0..P31 or both in P32..P63;
+8. no two observers are equal;
+9. every observer has `observer & !7` equal to CS's observer `& !7`;
+10. (landed-pad, in the place of rules 4 to 7) for MISO, MOSI and SCK, the pad is not the signal's own bus pin.
 
 - **Five rules are the model's own limits:** an observer more than 3 pins away (rule 6), observers in two groups
   (rule 9), two signals on one lane (rule 8), an observer on another signal's bus pin (rule 3), and a smart-pin
   signal read directly (rule 4). Rules 1 and 2 guard the numbers, rule 5 is the 1.8 cog's shape, and rule 7 is an
   undocumented boundary.
-- **In the jumpered layout** (`MON_LANDED_PADS`) the observers are `PAD_*` and rules 1, 2, 3, 8 and 9 apply to them.
-  Rules 4 to 7 do not: a pad is wired, not routed, and is read as a plain pin. The instrument cannot see whether the
-  jumpers exist; a missing jumper records a floating lane, and the host's lane evidence check refuses a capture whose
-  SCK lane never moves (`tools/cap_decode.py:974-1021`).
+- **In the jumpered layout** (`MON_LANDED_PADS`) the observers are `PAD_*` and rules 1, 2, 3, 10, 8 and 9 apply to
+  them. Rules 4 to 7 do not: a pad is wired, not routed, and is read as a plain pin. Rule 10 stands in their place
+  for the one case they would have caught, a pad that is the smart pin itself. A CS pad may be the CS bus pin. The
+  instrument cannot see whether the jumpers exist; a missing jumper records a floating lane, and the host's lane
+  evidence check refuses a capture whose SCK lane never moves (`tools/cap_decode.py:974-1021`).
 - **What the instrument does not check, and the guide states instead:** that an observer is free, which is the
   user's design and responsibility (§1A.3), since the instrument depends on nothing outside the group of pins it is
   handed; and that no observer is a debugger pin in use, which a child object cannot see (§3.6).
@@ -1467,7 +1694,7 @@ user-facing name would be a second name for one switch. What would reverse that:
 
 ### 6.3 What the host must learn (S2)
 
-**Where the lane map comes from today.**
+**Where the lane map came from before S2.**
 - `rec_extract.py` takes the group base from the mode word, `CTL_MODE` D[22:20] × 8 (`channel_base`, :271-273), and
   `layout_for` looks it up among `cap_synth.LAYOUTS` (:423-428). That table holds two constants: `LAYOUT_LANDED_PAD`,
   base 48 with bits 2..5 (`cap_synth.py:69-76`, :102), and `LAYOUT_BASE56`, base 56 with MOSI 0, MISO 1, CS 4, SCK 7
@@ -1483,30 +1710,36 @@ user-facing name would be a second name for one switch. What would reverse that:
   any four bits.
 
 **Decision: the instrument writes the lane map itself, as one word, `LANE_MAP`, into control long 14 (`CTL_LAYOUT`)
-after `capArm` returns.**
-- Layout: bits 4:0 MISO's lane, 9:5 MOSI's, 14:10 CS's, 19:15 SCK's; bits 23:20 the width code (0 = 8 pins, the only
-  value in 1.8; W2 adds 16 and 32, which is why each lane field has 5 bits); bits 31:24 the tag `$A5`. The Edge
-  socket's word is `$A503_9001`; the landed layout's is `$A502_9062`.
+after `capArm` returns** (`recCtl[CTL_LAYOUT] := LANE_MAP`, `isp_bus_monitor.spin2:1288`).
+- Layout (`isp_bus_monitor.spin2:501-506`): bits 4:0 MISO's lane, 9:5 MOSI's, 14:10 CS's, 19:15 SCK's; bits 23:20
+  the width code (0 = 8 pins, the only value in 1.8; W2 adds 16 and 32, which is why each lane field has 5 bits);
+  bits 31:24 the tag `$A5` (`LANE_MAP_TAG`). The Edge socket's word is `$A503_9001`; the default pads' is
+  `$A502_9062`.
 - The recorder uses longs 0..13 (:398-403). `capArm` clears all 16 before the launch (:604). The cog never touches
   long 14. The host already reads all 16 (`rec_extract.py:97`, :248-250).
 - The word is printed with the rest of `REC META` by `dump`, so the lane map travels in the transcript with the
   recording it describes.
 
-**What changes on the host (S2):**
-1. `rec_extract.py`: add `CTL_LAYOUT = 14` beside the `CTL_*` indices (:96-99).
-2. `layout_for(meta)`: if `meta.ctl[CTL_LAYOUT] >> 24 == 0xA5`, build a `cap_synth.Layout` from the word's four lane
-   fields at `channel_base()`. Refuse a width code other than 0, and a word whose four lanes are not distinct (the
-   instrument's rule 8 makes that impossible; the host does not trust it). Otherwise fall back to today's lookup by
-   base.
-3. `cap_synth.py`: `Layout` already takes any lane map (:86-92). Add a constructor from a lane-map word, used by
-   `layout_for` and by the S2 test cases. `LAYOUTS` is unchanged.
+**What changed on the host (S2), as built:**
+1. `rec_extract.py`: `CTL_LAYOUT = 14` beside the `CTL_*` indices (`rec_extract.py:136`).
+2. `layout_for(meta)` (`rec_extract.py:517-528`) reads the word through `Meta.lane_word()` (:315-320).
+   - **A word that is not 0 is read by that word alone, and must be a whole, valid map:** the tag `$A5` in bits
+     31:24, width code 0, four lanes in 0..7 and no two alike, at a base that is a multiple of 8. **Anything else
+     is refused, an untagged non-zero word included** (`RecError`: "the control block's lane-map word $… is
+     refused: …"); it does not fall back to the lookup by base.
+   - **A word of 0 is an old recording,** one whose program wrote no map, and so is a control block that the notes
+     end before long 14. Both take the lookup by base among `cap_synth.LAYOUTS`, P48 and P56, and any other base
+     is refused, as before.
+3. `cap_synth.py`: `Layout.from_lane_word(word, base)` (`cap_synth.py:116`) builds the layout and raises
+   `LaneMapError` for a word or a base that is not valid; `layout_from_word` (`rec_extract.py:505-514`) turns that
+   into the refusal. `LAYOUTS` is unchanged.
 4. `cap_decode.py`, `capture_inventory.py` and `bus_audit.py`: no change. They see the map through the `.cap` header
    or through `layout_for`.
 
-**Today's transcripts stay decodable.** Long 14 is 0 in every recording made so far: `capArm` clears it (:604), the
-recorder never writes it (:398-403), it has no `CTL_*` name, and no program writes it by index
-(`grep -rn --include=*.spin2 -E '(REC_CTL|Ctl|ctl)[^ ]*\]\[ *(14|15) *\]' src diagnostic-tests` finds none). A 0 takes the fallback, which is today's code path, so
-every existing log decodes exactly as it does now. S2's cases prove both paths (§8.1).
+**Earlier transcripts stay decodable.** Long 14 is 0 in every recording made before the instrument: `capArm` clears
+it (:604), the recorder never writes it (:398-403), and no program writes it by index
+(`grep -rn --include=*.spin2 -E '(REC_CTL|Ctl|ctl)[^ ]*\]\[ *(14|15) *\]' src diagnostic-tests` finds none). A 0 takes the lookup by base, which is the earlier code path, so
+every such log decodes exactly as it did. S2's cases prove both paths (§8.1).
 
 ---
 
@@ -1521,7 +1754,10 @@ What phase 1 delivers:
   - the caller's freeze;
   - the timed freeze through a watcher cog, the audited W34 path;
   - the end freeze.
-- **The one-shot,** with the caller's trigger and the CS-fall-N it compiles from `ARM_CS2`/`ARM_CS3`.
+- **The one-shot,** with the bus condition its build compiles: the CS-fall-N of `CS_ARM_NTH` (`ARM_CS2`/`ARM_CS3`),
+  or what an `ARM_AT_` flag names. **It has no trigger of the caller's.** `trigger()` only releases its capture cog
+  to wait for that condition, and its `arm` refuses `TRIG_CALLER` with `E_TRIGGER_NOT_BUILT`
+  (`isp_bus_monitor.spin2:154-164`, :3276-3303).
 - **The rest of the instrument:**
   - the readouts and the transcript of §3.2, in one place;
   - the observer hand-off;
@@ -1534,9 +1770,10 @@ Runtime CS-fall-N, busy release, init clocks, burst delay and the CT1 timed free
 
 | Trigger | Mode | Mechanism | Phase |
 |---|---|---|---|
-| Caller (now) | both | `trigger()` (engine `capTrigger`, :704) | 1 |
-| CS fall N | one-shot | today `ARM_CS2/3`, `CS_ARM_NTH` (:357-363); runtime N in a PR register | 1 (compiled N) / 2 (runtime) |
-| Busy release, init clocks, burst | one-shot | today `ARM_AT_*`; runtime in PR registers | 2 |
+| Caller (now) | ring only | `arm(TRIG_CALLER, 0)`, then `trigger()` (engine `capTrigger`, :704). The one-shot build refuses `TRIG_CALLER`; there `trigger()` releases the cog to wait for its compiled condition | 1 |
+| CS fall N | one-shot | `arm(TRIG_CS_FALL_N, CS_ARM_NTH)` in a build with no `ARM_AT_` flag (`ARM_CS2/3`, `CS_ARM_NTH`, :357-363); runtime N in a PR register | 1 (compiled N) / 2 (runtime) |
+| Busy release, init clocks | one-shot | `arm(TRIG_BUSY_RELEASE, 0)` in an `ARM_AT_BUSY_RELEASE` build, `arm(TRIG_INIT_CLOCKS, 0)` in an `ARM_AT_INIT_CLOCKS` build; runtime in PR registers | 1 (compiled) / 2 (runtime) |
+| Burst delay | one-shot | `ARM_AT_BURST`, or both of the flags above, compiles a sequence no `TRIG_` kind names: `arm` refuses every kind. `TRIG_CS_FALL_DELAY` is taken by no build | 2 |
 | Mark | ring | a CT stamp in the instrument's DAT; no PASM | 1 |
 | Caller freeze | ring | `capFreeze()` (:836) | 1 |
 | Timed freeze N µs after its post | ring | **a**: watcher cog (today's audited W34 path); **b**: the capture cog's CT1 event | **a** in 1, **b** after 1.8 (Q2) |
@@ -1565,8 +1802,10 @@ Runtime CS-fall-N, busy release, init clocks, burst delay and the CT1 timed free
   If the watcher froze, the reading is `BY_WATCHER` with the watcher's CT. Otherwise the owner freezes, now, and
   records `BY_CALLER`. The watcher's test of `wCancel` and its freeze are not one act. It can freeze after the
   owner has set the cancel, and the protocol still sees it, because the owner reads the result only after the
-  watcher has published it. If the join times out, the owner freezes, records `BY_CALLER`, and sets
+  watcher has published it. If the join times out, the owner freezes, records `BY_CALLER`, and returns
   `E_JOIN_TIMEOUT`. A late freeze by the watcher then changes nothing in the engine, since its flag is already set.
+  The watcher freezes only while the recording is still RECORDING: a request left over when the owner has since
+  frozen, finished or armed again stands down and freezes nothing (`watchOnce`, `isp_bus_monitor.spin2:3528-3557`).
 - **The end stamp.** The owner's `freeze()` takes it as the call returns. `call_us` is the end minus the window's
   start (crc :3207, :3458), and the host reads it on the read lines (`capture_inventory.py:1201, :2127`).
   `freeze_us` is the freeze CT minus the start. For `BY_WATCHER` that freeze CT is the CT the watcher took just after
@@ -1577,8 +1816,13 @@ Runtime CS-fall-N, busy release, init clocks, burst delay and the CT1 timed free
     `clkfreq / 1_000_000 * dtUs` (:3189) truncates the clock to whole MHz, which is exact at 320 MHz and short at a
     clock that is not a whole number of MHz.
   - A negative `dtUs` is refused with `E_RANGE`.
-  - So is a delay of 2^31 sysclks or more, about 6.7 s at 320 MHz. The watcher's test `getct() - wGo >= wDt`
-    (:3174) is a signed comparison, so such a delay would read as already past.
+  - **So is a delay of more than 2^30 system clocks** (`WATCH_MAX_CLKS`, `isp_bus_monitor.spin2:3073-3081`). The
+    limit in microseconds is worked out from the clock the program runs at, 2^30 × 1,000,000 / clkfreq rounded
+    down: 3,355,443 µs at 320 MHz (3.355 s), 5,368,709 at 200 MHz. The watcher's test `getct() - wGo >= wDt` is a
+    signed comparison, true from the delay until 2^31 clocks after the stamp. A delay of 2^30 leaves 2^30 clocks in
+    which it reads true; one near 2^31 would be true for a few clocks only, and the watcher's loop would pass over
+    it. At 500 kHz and below every delay a long can hold is within the limit (:1670-1677).
+  - A refused delay stamps nothing.
 - **Its precision** is the Spin2 poll loop (µs), plus up to 511 × 10 sysclks (16 µs at 320 MHz) of the QUIET loop's
   freeze-poll latency (:1117-1127).
 
@@ -1598,7 +1842,8 @@ Runtime CS-fall-N, busy release, init clocks, burst delay and the CT1 timed free
   written sets CT1 = 0. The flag then reads set for the half of the CT range where CT's MSB is 0, which is a spurious
   freeze. CT1 must be loaded only after the "timed" value is seen in the freeze long. 0 is also a legal CT (the
   reason T0 and T1 start at −1, :602-606), so 0 cannot mean "no deadline" either.
-- **The 2^31 horizon.** A deadline 2^31 sysclks or more ahead reads as past, so the same `E_RANGE` bound applies.
+- **The 2^31 horizon.** A deadline 2^31 sysclks or more ahead reads as past. `freezeAfter`'s `E_RANGE` bound, 2^30
+  clocks, lies inside it.
 
 (b) is a PASM change in a loop that is register-saturated and timing-audited. It therefore needs a deep and an
 adversarial audit, and a hardware exercise (§8.2), before any capture relies on it.
@@ -1645,7 +1890,9 @@ This apparatus probe uses no driver and no card I/O. Its body drives a known pat
 - the default (the Edge socket's pins, case A; default depth);
 - the external header's eight pins of §1A.3 (case B), which drives P18-P21;
 - a short ring, `MON_DEPTH = 65_536`, below the 80,000-byte idle tail (§3.6). A ring that short has never run on
-  hardware.
+  hardware. The small depth built today is the example's 131,072 (`EXAMPLE_SMALL_DEPTH`, §5.1), which is above the
+  tail: it is the depth rule's sum for one sector, 80,128 + 28,672, and 22,272 bytes more
+  (`SD_bus_recorder_example.spin2:206-211`). No build at or below the tail exists yet.
 
 **The socket.** Unlike the busmon probe, this probe drives CS, MOSI and SCK. The busmon probe drives only the
 monitor pins P56 and P57, and it touches no card (`RT_apparatus_busmon.spin2:76-91`). So the sheet says which
@@ -1660,7 +1907,7 @@ monitor reads here too.
 
 Its tests:
 1. **Lifecycle and refusals through the API:** every phase-1 error code and its `errorText`, reached in the busmon
-   probe's way (:27-65). Each of the nine pin rules of §6.2, with its exact `errorText`, is reached by calling
+   probe's way (:27-65). Each of the ten pin rules of §6.2, with its exact `errorText`, is reached by calling
    `pinCheck` with a refused set, and the cases of §1A (A, B, case C's pads, case D's wiring) by calling it with
    theirs. A fourth build with an invalid override (SCK's observer 4 pins from its bus pin) proves that `arm`
    itself refuses with `E_PINS` before it touches a pin. `arm` checks the pins first, so `E_DEPTH` needs a fifth
@@ -1673,7 +1920,8 @@ Its tests:
    reported, (a) and then (b) against the same bound. A deadline already past freezes at once. The claim is exercised
    with the call returning before, at, and after the deadline.
 5. **The hand-off:** the owner's cog is stopped by the probe's observer, which then calls `adopt` and `finish`.
-   `adopt` with the owner still running returns `E_OWNER_RUNNING`. A second `finish` returns `E_FINISHED`.
+   `adopt` with the owner still running returns `E_OWNER_RUNNING`, and with no owner `E_NOT_ARMED`. A second
+   `finish` returns `E_FINISHED`.
 6. **Readouts against the driven pattern:** `segsInWindow`, `guardJoined`, `wrapped`, `ringExtent`, `newestWindow`,
    `sampleAt`.
 7. **The transcript, decoded by the host in the probe's `.expect` check, gives back the driven pattern.** It is
@@ -1723,13 +1971,13 @@ kind of trigger and certify that. This order replaces the "After" column whereve
 
 **R1. The instrument and the host's lane map: S1 with S2.**
 - **Files:** S1: `src/regression-tests/isp_bus_monitor.spin2`; the `mon.arm`/`mon.trigger`/`mon.freeze` call sites
-  in the nine programs of §1.3 (renamed to `capArm`/`capTrigger`/`capFreeze`); `tools/check_compiles.sh` (the four
+  in the nine programs of §1.3 (renamed to `capArm`/`capTrigger`/`capFreeze`); `tools/check_compiles.sh` (the
   entries of "S1 contents" below). S2: `tools/rec_extract.py`, `tools/cap_synth.py`, `tools/test_rec_extract.py`.
 - **Existing binaries:** none change. The instrument's section is compiled only under `BUS_INSTRUMENT`, which no
   existing build defines. The renames and CON derivations were measured binary-neutral on pnut-ts v1.55.13 (§12).
   Proven by the hash check over every program and the four `#w34*` scratch binaries.
 - **The audit reads:** the instrument's section against §3 (the DAT block, its `ALIGNL` and order, `arm`'s clears
-  of §3.4 point 6, the state machine, the cog rules, the claim of §7); `pinCheck` against the nine rules and texts
+  of §3.4 point 6, the state machine, the cog rules, the claim of §7); `pinCheck` against the ten rules and texts
   of §6.2; the header rewrite; the nine call-site diffs (renames only); the four new check_compiles entries; each
   instrumented entry's listing (OBJ bytes, VAR bytes, headroom = 500,600 − OBJ − VAR) and `.map` (one
   `isp_bus_monitor` image in the SUMMARY sentence; `recNotes` at a long-aligned address); the hash-check result. For
@@ -1746,47 +1994,67 @@ kind of trigger and certify that. This order replaces the "After" column whereve
 - **What its instrumented build calls.** The build is
   `./run_test.sh ../src/regression-tests/SD_RT_multihandle_tests.spin2 -D BUS_INSTRUMENT`; a `-D` symbol is defined
   in every file, so it reaches the instrument (P2KB `p2kbSpin2PragmaExportdef`: "If the symbol was defined on the
-  command line with -D … it is already defined everywhere"). The suite's `#ifdef BUS_RECORDER` blocks (:358, :367,
-  :416, :442, :448, :456) become `#ifdef BUS_INSTRUMENT`; its one unconditional `mon` line stays (§2.2). `go()`
-  calls, on cog 0, the owner:
+  command line with -D … it is already defined everywhere"). The suite's recorder code sits under
+  `#ifdef BUS_INSTRUMENT`; each build holds one `mon` line (§2.3), and the build without the switch keeps the plain
+  one. `go()` calls, on cog 0, the owner (`SD_RT_multihandle_tests.spin2:513-557`):
 
   ```spin2
   #ifdef BUS_INSTRUMENT
-      mon.setOutput(@emit)                                    ' PRI emit(pLine) / debug(zstr_(pLine)), same #ifdef
-      mon.setAnchors(@suite_stack, @suiteCog, @suiteCog + REC_STACK_SPAN)
+      rec_output := mon.setOutput(@emit)                      ' PRI emit(pLine) / debug(zstr_(pLine)), same #ifdef
+      rec_anchors := mon.setAnchors(@suite_stack, @suiteCog, @suiteCog + REC_STACK_SPAN)
       rec_status := mon.arm(mon.TRIG_CALLER, 0)
       if rec_status == 0
-          mon.trigger()
-          mon.mark()                                          ' the window is the whole run
+          rec_trigger := mon.trigger()
+          rec_mark := mon.mark()                              ' the window is the whole run
   #endif
-      ' ... the suite cog is launched and observed, as today, with REC_OBSERVE_MS
+      ' ... the suite cog is launched and observed, as in every build, with utils.SUITE_TIMEOUT_MS
   #ifdef BUS_INSTRUMENT
+      recHeld(rec_output, …)                                  ' the kept statuses are scored first
+      recHeld(rec_anchors, …)
       if rec_status == 0
-          mon.freeze()                                        ' BY_CALLER: the owner's cog, no watcher
-          mon.finish(REC_FREEZE_MS)
-          mon.printLabel(1, @"id=multihandle win=RUN")
-          mon.printReading(1, -1)
-          mon.printHealth(1)
-          mon.dump(1, suite_done)                             ' NOTE_SUITE_DONE from the suite's own flag
-          mon.dumpHub()
+          recHeld(rec_trigger, …)
+          recHeld(rec_mark, …)
+          recHeld(mon.freeze(), …)                            ' BY_CALLER: the owner's cog, no watcher
+          rec_finish := mon.finish(REC_FREEZE_MS)             ' 100 ms
+          if recHeld(rec_finish, …)
+              recHeld(mon.printLabel(REC_SEQ, @recLabelTail), …)   ' "id=multihandle win=RUN"
+              recHeld(mon.printReading(REC_SEQ, -1), …)
+              recHeld(mon.printHealth(REC_SEQ), …)
+              recHeld(mon.dump(REC_SEQ, suite_done), …)       ' NOTE_SUITE_DONE from the suite's own flag
+              recHeld(mon.dumpHub(), …)
+          else
+              recHeld(mon.printNoCapture(REC_SEQ, rec_finish, @recRefusedTail), …)   ' "id=multihandle"
       else
-          mon.printNoCapture(1, rec_status, @"id=multihandle")
-      mon.stop()
+          recHeld(rec_status, …)                              ' not in the wrong-wiring build, which expects the refusal
+          recHeld(mon.printNoCapture(REC_SEQ, rec_status, @recRefusedTail), …)
+      recHeld(mon.stop(), …)
   #endif
   ```
 
   It calls the four print methods rather than `printAll`, because `printAll` passes `suiteDone` as TRUE (§3.2) and
   this suite records its own flag. It prints no software line, so nothing stands between the label and its
-  reading. `rec_status` is a DAT long inside the build's existing `#ifdef` DAT block (:416-420), not a new local of
-  `go()`, so the default build's `go()` is unchanged. The suite's own notes block (`NOTE_*`, :387-403) and its 16
-  note writes and three `utils.dbgMemDump` calls (:462-483) are deleted; the instrument writes the notes and the
-  headings, which gain `#$len` (§1.3). `SUITE_STACK_LONGS` and `rec_pad` (:358-365, :416-420) keep their purpose,
-  so the top object keeps its stock size, and are re-sized from the instrumented build's `.map`.
+  reading. **Every call's status is held to success** (`recHeld`, :573-585): a status that is not 0 is scored as a
+  failing test named for the call, followed by the status and its `errorText`; a status of 0 scores nothing, so a
+  run in which every call succeeds opens no test there. The statuses of the calls made before the launch
+  (`rec_output`, `rec_anchors`, `rec_status`, `rec_trigger`, `rec_mark`) and `rec_finish` are DAT longs inside the
+  build's `#ifdef` DAT block (:462-471), not new locals of `go()`, so the default build's `go()` is unchanged. The
+  refused-capture tail carries no `win=` word, since `printNoCapture` writes it (§3.2). The instrument writes the
+  notes and the headings, which carry `#$len` (§1.3). `SUITE_STACK_LONGS` and `rec_pad` keep their purpose, so the
+  top object keeps its stock size: the stack is shorter by `REC_STACK_CUT` (238 longs; 329 in the wrong-wiring
+  build) and the pad is 3 bytes (:385-397, :437-440, :472-478).
 - **The wrong-wiring build**, for R3: under `#ifdef MH_WRONG_PINS` the one `mon` line carries `| MON_SCK = 57`
   (§2.3's `#ifdef`/`#else` pattern), four pins from SCK's bus pin P61. Built with
-  `-D BUS_INSTRUMENT -D MH_WRONG_PINS`.
-- **Files:** `src/regression-tests/SD_RT_multihandle_tests.spin2`; `tools/check_compiles.sh` (two entries: the
-  instrumented build and the wrong-wiring build).
+  `-D BUS_INSTRUMENT -D MH_WRONG_PINS`; `MH_WRONG_PINS` without `BUS_INSTRUMENT` stops the build with `#error`. It
+  runs one test more than the suite's own, the last of the body (`scoreWrongWiring`, :589-601, four sub-checks):
+  `arm` returned `E_PINS`; `errorText(E_PINS)` is exactly `E_PINS: SCK observer P57 is 4 pins from its bus pin P61;
+  an observer reaches 3 pins`; `launched()` is FALSE; and no cog runs on cog 7.
+- **The jumpered-layout build:** with `-D BUS_INSTRUMENT -D MON_LANDED_PADS` the `mon` line carries
+  `| PAD_MISO = 48, PAD_MOSI = 49, PAD_CS = 50, PAD_SCK = 51` (:219-220). It is compiled, not run.
+- **The recorded builds record the Edge socket only:** `BUS_INSTRUMENT` with `SD_PINS_EXTERNAL` stops the build
+  with `#error`, because none of the suite's declarations gives the external header's pins (:213-216).
+- **Files:** `src/regression-tests/SD_RT_multihandle_tests.spin2`; `tools/check_compiles.sh` (three entries:
+  `#rec`, the instrumented build; `#recwrong`, the wrong-wiring build; `#recpads`, the jumpered-layout build;
+  `check_compiles.sh:67-69`, :194-205).
 - **Existing binaries:** none change. Every edit lies inside `#ifdef BUS_INSTRUMENT` or `#ifdef MH_WRONG_PINS`.
   The old `BUS_RECORDER` build of multihandle has no check_compiles entry and no seal row, and is replaced. Proven
   by the hash check, multihandle's default `.bin` included.
@@ -1804,7 +2072,8 @@ following hold. The desk proves D1-D4 before the visit; H1-H6 need the hardware.
   fallback (§8.1).
 - **D4.** The `.map` of the instrumented build shows one image of `isp_bus_monitor` and a long-aligned `recNotes`.
 - **H1.** The instrumented run ends `END_SESSION` with run_test.sh exit 0 and the suite's own result unchanged
-  (103 tests, `SD_RT_multihandle_tests.spin2:326`): the instrument did not disturb the run.
+  (103 tests, `SD_RT_multihandle_tests.spin2:353`), with no failing `RECORDER:` test (§9.1 R2): the instrument did
+  not disturb the run.
 - **H2.** `python3 tools/rec_extract.py <log>` decodes the transcript: the `REC META`, `REC RING` and `REC HUB`
   blocks present with no lost rows and none out of order; `recorder stage=10 done=1 frozen=1 suite_finished=1`
   (`rec_extract.py:515`); every segment still in the ring has status `ok` and none is "not decoded"
@@ -1824,10 +2093,14 @@ following hold. The desk proves D1-D4 before the visit; H1-H6 need the hardware.
   `python3 tools/hub_diff.py --bin <bin> --map <map> --transcript <log>` reports no CODE byte changed: "Code bytes
   never change at run time, so a code difference is the headline" (`hub_diff.py:6-11`). DAT differences are
   expected in the instrument's memory and state, and are read, not counted.
-- **H5.** The wrong-wiring build (`MH_WRONG_PINS`) is refused: the transcript carries `printNoCapture` with
-  `E_PINS` and the rule-6 text naming SCK, P57 and P61 (§6.2), and no `REC CAPTURE` label or `REC META` block. (Cog
-  7 is outside `DEBUG_COGS`, so its launch would print no `INIT` line either way; the refusal is read from the
-  instrument's own lines.) The suite then runs to `END_SESSION` with its result unchanged.
+- **H5.** The wrong-wiring build (`MH_WRONG_PINS`) is refused: the transcript carries `printNoCapture`'s three
+  lines and no `REC META`, `REC RING` or `REC HUB` block. The three lines are a `REC CAPTURE` label that ends
+  `id=multihandle win=REFUSED`; `  nothing was recorded (status -207): E_PINS: SCK observer P57 is 4 pins from its
+  bus pin P61; an observer reaches 3 pins`, which is `E_PINS` and the rule-6 text (§6.2); and a `REC READING` with
+  `segs=0 stage=0 done=0 frozen_by=none` and `ring_dump=0` (§3.2). (Cog 7 is outside `DEBUG_COGS`, so its launch
+  would print no `INIT` line either way; the refusal is read from the instrument's own lines.) The suite then runs
+  to `END_SESSION` with its own tests' results unchanged and one test more, the body's last, in which all four
+  sub-checks of the refusal pass (§9.1 R2).
 - **H6.** The download of the instrumented build completes, and its time is recorded beside §3.4 point 4's
   estimate (about 3.4 s more than the default build's).
 - **The apparatus exercise (S3) is not needed to certify this use.** Its tests cover what multihandle does not
@@ -1870,7 +2143,7 @@ user's guide); S6 and S6' (#41's C1 and C2); G1 + E1 in the fix set; M1, M3, M4,
 | **M2** | Multihandle's `go()` on the instrument (R2 above) | `SD_RT_multihandle_tests.spin2`, `tools/check_compiles.sh` | none | logic + deep (gate configuration); R3's certification | R1 |
 | **S5** | The crc suite on the instrument: `wireStart` … `wireHeading` (:3106-3510) become instrument calls; cog 0's finish becomes `adopt` + `finish`; the WIRE_34 builds define `BUS_INSTRUMENT`; the fit check and band go (§3.4); the `#w34*` entries (`check_compiles.sh:63-66`) unchanged | `SD_RT_crc_validation_tests.spin2` | the four `#w34*` builds, by design; the default build none | logic + one W34 bench run graded as §8.3 | R4 (R5) |
 | **S3** | The apparatus exercise (§8.2) with its `.expect`; the runner line | `src/regression-tests/apparatus/RT_apparatus_recorder.spin2`, `.expect`, `tools/run_apparatus.sh` | none (a new program) | logic | R5 |
-| **S4** | The example (§5.1), its two check_compiles entries, its release line, and the user's guide (§5.2) | `src/regression-tests/SD_bus_recorder_example.spin2`, `tools/check_compiles.sh`, `.github/workflows/release.yml`, `src/regression-tests/README.md`, `.release/` README if it carries the section | none (a new program and documents) | deep (example) + doc audit | drafted during R3, finished after R4 (§9.1 R6) |
+| **S4** | The example (§5.1), its four check_compiles entries, its release line, and the user's guide (§5.2) | `src/regression-tests/SD_bus_recorder_example.spin2`, `tools/check_compiles.sh`, `.github/workflows/release.yml`, `src/regression-tests/README.md`, `.release/` README if it carries the section | none (a new program and documents) | deep (example) + doc audit | drafted during R3, finished after R4 (§9.1 R6) |
 | **S6 = #41 C1** | WIRE-41 C1 built on the instrument: the `#error` chain, the flags, `BUS_INSTRUMENT` in the recording build, `mark`/`freezeAfter(300)`/`freeze`, cog 0's `adopt` + `finish`, the `[wire41]` line before the label, the label tail. No wire routines are copied, so C1's audit scope shrinks to the suite's own block | `SD_RT_error_injection_tests.spin2` | none: the default build unchanged; the recording builds are new | logic | S3 |
 | **S6' = #41 C2** | The three check_compiles entries, unchanged from the WIRE-41 design §9 | `tools/check_compiles.sh` | none | deep (gate configuration) | with S6 |
 | **G1 + E1** | The engine's DAT launch record, methods and capture cogs go under `BUS_ENGINE`; `instrumented()` added; each of the nine programs not yet migrated defines and exports `BUS_ENGINE`. E1 with it: the engine records refusal causes instead of printing them (§3.1); `RT_apparatus_busmon` prints `capCauseText`, so its `.expect` text holds. `capArm` calls the pin check of §6.2 (§3.1) | `isp_bus_monitor.spin2`, the nine programs, `RT_apparatus_busmon.spin2` and its `.expect` files | **every declarer's binary, by design** | logic + full compile matrix + apparatus run + the hub figures of §1.5 re-read | inside the fix set, **before the final certification**, after the compared bench captures (#41, the card investigations); Q7 |
@@ -1879,7 +2152,7 @@ user's guide); S6 and S6' (#41's C1 and C2); G1 + E1 in the fix set; M1, M3, M4,
 | **M4** | The window proof; then `SD_bus_capture` and the clock-rate suite's one-shot (on `stageReached`/`eventCount`/`event`, with `MON_DEPTH = 32_768`), last | the three | the three programs' own binaries. The clock-rate suite's **default** build moves: it arms the one-shot in its default build (`SD_RT_clock_rate_tests.spin2:273-287`, :714), so it is a certified suite's binary and lands in the fix set before the final certification | logic | R4 |
 | **M5** | After the last ring migration: the fixed-region constants `REC_RING`…`REC_META_BYTES` are deleted. The `MON_*_PIN` aliases are deleted, after `SD_bus_capture` (:2065-2067) and `RT_apparatus_busmon` (:482, :492) read `MON_MOSI`, `MON_MISO`, `MON_SCK` (CON names only) | `isp_bus_monitor.spin2`, those two programs | none expected (CON only) | deep | M1-M4 |
 | **E3** | CT1 timed freeze (§7 b, with its hazards) and the `timed` word in the grader | `isp_bus_monitor.spin2`, the instrument, `tools/capture_inventory.py`, its tests | the instrumented builds after G1 | logic + S3 timing test | after 1.8 (Q2) |
-| **W1** | Any signal routed or read directly: a routed CS. The capture cog's set-up and release give each signal its own choice, made from constants and spending no register, since the recorder cog has none free (:1053-1062). One candidate: `MODZ` with a modifier of %1111 or %0000 computed in `CON` from `MON_x <> SD_x` sets or clears Z (`p2kbPasm2Modz`, `modifier_rule`), and the route instructions run `IF_Z`; whether pnut-ts takes a constant expression in that field is not checked. Rule 5 of §6.2 is lifted | `isp_bus_monitor.spin2` | every declarer's image unless it lands after G1 | logic + S3 | after 1.8 |
+| **W1** | Any signal routed or read directly: a routed CS. The capture cog's set-up and release give each signal its own choice, made from constants and spending no register, since the recorder cog has none free (:1053-1062). One candidate: `MODZ` with a modifier of %1111 or %0000 computed in `CON` from `MON_x <> BUS_x` sets or clears Z (`p2kbPasm2Modz`, `modifier_rule`), and the route instructions run `IF_Z`; whether pnut-ts takes a constant expression in that field is not checked. Rule 5 of §6.2 is lifted | `isp_bus_monitor.spin2` | every declarer's image unless it lands after G1 | logic + S3 | after 1.8 |
 | **W2** | `MON_WIDTH = 16` or `32`: the 16- and 32-pin capture (below) | `isp_bus_monitor.spin2`, the instrument, `tools/rec_extract.py`, `tools/cap_decode.py`, `tools/cap_synth.py` | the instrumented builds after G1 | logic + S3 at each width | after 1.8 |
 
 Revision 2's E2 (runtime quiet time and runtime layout) is withdrawn. The per-signal pins and `MON_CLKFREQ` give
@@ -1908,10 +2181,11 @@ implementations till later", §13). v1.8.0 has the 8-pin group only.
 **S1 contents:**
 - the API of §3, with the memory in DAT behind one `ALIGNL` and cleared by `arm` (§3.4), `setAnchors`/`dumpHub`,
   `adopt` and the once-only `finish`;
-- the configuration constants outside every `#ifdef`: the four new observers `MON_MISO` … `MON_SCK` beside the
-  existing `SD_*` and `PAD_*`, and `MON_DEPTH`; the routes, `CH_BASE`, `CH_FIRST`, `CH_LAST`, `CH_MASK`, `LANE_MAP`
-  and `CTL_LAYOUT` derived from the pins, the `MON_*_PIN` aliases, and the engine's own uses renamed (§6.1);
-- `pinCheck` and the nine rules of §6.2, with their `errorText` texts;
+- the configuration constants outside every `#ifdef`: the four bus pins `BUS_MISO` … `BUS_SCK` and the four
+  observers `MON_MISO` … `MON_SCK`, all new names, beside the existing `PAD_*`, and `MON_DEPTH`; `SD_*` defined as
+  the `BUS_` pins; the routes, `CH_BASE`, `CH_FIRST`, `CH_LAST`, `CH_MASK`, `LANE_MAP` and `CTL_LAYOUT` derived from
+  the pins, the `MON_*_PIN` aliases, and the engine's own uses renamed (§6.1);
+- `pinCheck` and the ten rules of §6.2, with their `errorText` texts;
 - `BUS_INSTRUMENT` defining `BUS_ENGINE`, and without `BUS_ONESHOT` defining `BUS_RECORDER`; `#error` on
   `BUS_ONESHOT` with `BUS_RECORDER` (§2.5, §3.5);
 - the fixed-region constants compiled only without `BUS_INSTRUMENT` (§2.5);
@@ -1922,14 +2196,18 @@ implementations till later", §13). v1.8.0 has the 8-pin group only.
 - the watcher-backed `freezeAfter` through `watcherBody`/`setWatcher` and the claim;
 - the phase-1 error codes (§3.1) and the lane-map word written to `CTL_LAYOUT` (§6.3);
 - the ring code under `#ifdef BUS_RECORDER` and the one-shot code under `#else` (§3.5);
-- four `tools/check_compiles.sh` entries: the ring at the defaults; the ring at the external header's eight pins
-  (§1A.3) with a small depth; a landed build with `PAD_*` overrides, whose listing settles the `PAD_*` question of
-  §6.1; and the one-shot. The globs (:41-48) do not reach `isp_*` objects;
+- four `tools/check_compiles.sh` entries for the instrument (`check_compiles.sh:67-70`, :194-209): `#rec`, the ring
+  at the default pins and depth, multihandle's recorded build; `#recwrong`, the same suite's wrong-wiring build;
+  `#recpads`, its landed build with `PAD_*` overrides, whose listing settles the `PAD_*` question of §6.1; and
+  `#recone`, the one-shot instrument (`-D BUS_INSTRUMENT -D BUS_ONESHOT`), compiled into
+  `RT_apparatus_busmon.spin2`, where nothing calls it. The external header's eight pins and the small depth are
+  compiled by the example's `#exext` and `#exsmall` entries (§5.1). The globs (:41-48) do not reach `isp_*`
+  objects;
 - the header rewritten: THE LAYOUT (:28-49) as the per-signal pins with the Edge socket as its example, and its
   landed-pad paragraph (:47-49) saying that the pad wiring, jumpers and any resistors in them, is the instrumented
   design's decision (§1A.4); that free pins are the user's design (§1A.3); THE INTERFACE; the new declaration rule
   (§2.3); the configuration;
-- **the garbled engine comment at `isp_bus_monitor.spin2:191-192`.** It reads "so P63 is not the debugger's receive
+- **the garbled engine comment at :191-192.** It reads "so P63 is not the debugger's receive
   pin and clock-frequency repository". It becomes: P63, the debugger's default receive pin, is SCK's observer on the
   Edge socket, so the program moves the receive pin to a pin its own design leaves free (P54 in this project's
   programs). It is a comment in a shipping file, so it is a user-affecting defect, fixed in this step. The fix
@@ -2019,6 +2297,7 @@ lines.
 | A wrong observer configures a bus pin the driver drives | any user wiring | rules 3 and 4 of §6.2, checked before any pin is touched; `capArm` checks too from G1 |
 | An observer is a pin the debugger uses | any user wiring | cannot be checked by a child object (§6.2); stated in the guide (§5.2 chapters 2 and 3) and §3.6. Every other pin's freedom is the user's design (§1A.3) |
 | A finish runs on two cogs at once | the observer path | `adopt` only from a stopped owner; `finish` once (§3.3); S3 test 5 |
+| Two cogs call `arm` at the same instant | any program that arms from more than one cog | not arbitrated: the claim is a test and then a set (§3.2); the rule "arm from one cog" is stated in §0, in the object's header and in the example's |
 | A depth below the idle tail records nothing of a closed segment | a user's small `MON_DEPTH` | stated in §0 and §3.6; S3 test 8 |
 | Output lost from a cog outside `DEBUG_COGS` | adopter, example | §3.3 and §3.6; the example's mask; S3 prints from both cogs |
 | The readings change meaning for the audit vehicle | M1 | Q5; one graded run before and after |
@@ -2048,17 +2327,22 @@ lines.
   `BASE = 56`, `DER = BASE + 2`, `MASK = 1 << (BASE & 7) | DER`, using `DER` and `MASK` in Spin2 and `##DER` as an
   inline-PASM immediate, declared `| BASE = 16`, gives the same binary as the same child written with `BASE = 16`
   and no override (md5 `8656649d66af…` both); the unoverridden build differs (`091ecdcf13ea…`).
-- **Whether a parent reading `rec.SD_CS` sees the overridden value.** The design does not depend on it: the user's
-  program takes its pins from its own `CON` (§2.2).
-- **An override whose right side has the child constant's own name** (`| SD_MISO = SD_MISO`). Not built; the guide
-  uses literals or differently named parent constants until it is (§2.2).
-- **An `OBJ`-line override of a constant defined by an expression** (`PAD_MISO = SD_MISO − MIRROR_OFFSET`). The
-  v1.55.13 probe overrode a literal. S1's landed check_compiles entry settles it; literal defaults are the fallback
-  (§6.1).
+- **ANSWERED (pnut-ts v1.55.13): an override whose left-hand name is also a constant of the declaring program does
+  not compile.** pnut-ts reads the name as the program's own constant and stops with "Expected a symbol (m190)", so
+  `| SD_MISO = SD_MISO` fails in a program that defines `SD_MISO`. The right side may be the program's own
+  constant. The instrument therefore takes its bus pins as `BUS_MISO`, `BUS_MOSI`, `BUS_CS` and `BUS_SCK`, and no
+  name it takes an override by may be a constant of the declaring program (§2.2;
+  `isp_bus_monitor.spin2:91-96`, :349-359). The example's `SD_PINS_EXTERNAL` build is the working form
+  (`SD_bus_recorder_example.spin2:230`, compiled as `#exext`).
+- **Whether a parent reading `rec.SD_CS` sees the overridden value.** `SD_CS` is defined as `BUS_CS`, a derived
+  constant; a parent's read of it was not built separately. The design does not depend on it: the user's program
+  takes its pins from its own `CON` (§2.2).
+- **An `OBJ`-line override of a constant defined by an expression** (`PAD_MISO = BUS_MISO − MIRROR_OFFSET`). The
+  v1.55.13 probe overrode a literal. Multihandle's `#recpads` check_compiles entry builds that shape and its
+  listing settles it; literal defaults are the fallback (§6.1).
 - **A relative input selector across P31/P32.** Whether a pin in one 32-pin port can select a pin in the other is
   not documented in `p2kbPasm2Wrpin` or `p2kbArchPinCapture`. Rule 7 refuses it until a bench measurement shows it.
-- **The lane-map word and the host change** (§6.3) are designed, not built.
-- **The size of `pinCheck` and its nine texts** in an instrumented program.
+- **The size of `pinCheck` and its ten texts** in an instrumented program.
 - **How long `arm`'s clear of the memory takes** (about 279 KB at the default depth, §3.4 point 6). It runs before
   the launch, so it delays the arm, not the recording.
 - **The download time of an instrumented build.** The 12.11 µs a byte of §3.4 point 4 is a straight-line fit of four
@@ -2077,7 +2361,7 @@ lines.
 - **A ring shorter than `REC_QUIET_CLKS / 2`** has not run on hardware. The engine accepts it and states that the
   QDIVs keep every published pointer inside the ring (:494-497, :133-137). S3 test 8 is its first run.
 - **How much of `runSuiteBody()`'s closing traffic multihandle's ring holds** (§9.1 R3, H4). At the default depth the
-  ring keeps about 1.5 ms of active bus (§3.6), against roughly 26 KB a sector at 25 MHz SPI; how many of the closing
+  ring keeps about 1.5 ms of active bus (§3.6), against 28,672 bytes a sector at 320 MHz; how many of the closing
   transfers that reaches was not computed from the suite's own timing.
 - **16- and 32-pin capture (W2):** the sustained FIFO rate for a long recording at one sample per 2 sysclks, the 32-pin
   mode's rate at all, and the offset order of the wrap-around groups (§9, W2).
@@ -2116,6 +2400,11 @@ Closed in revision 3 (P2KB and the tree):
   class. The memory is DAT, §3.4.)
 - An `OBJ` line may sit under `#IFDEF` (`p2kbSpin2PragmaExportdef` example; `SD_stack_probe.spin2:80-98`).
 - No host tool holds a fixed recorder address (§1.4).
+
+Closed in revision 6 (the tree):
+- The lane-map word and the host change (§6.3) are built: `recCtl[CTL_LAYOUT]` in `isp_bus_monitor.spin2:1288`,
+  `layout_for` in `tools/rec_extract.py:517-528`, `Layout.from_lane_word` in `tools/cap_synth.py:116`.
+- The same-name override (ANSWERED, above).
 
 Closed in revision 5 (P2KB and the tree):
 - DAT is class state and VAR instance state (`p2kbSpin2KwDAT`, `instance_model`); `ALIGNL` aligns the next element
