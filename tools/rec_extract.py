@@ -3,11 +3,14 @@
 
 WHAT THIS READS
 ---------------
-A suite built with `-D BUS_RECORDER` runs isp_bus_monitor as a flight recorder (that
-file's THE RECORDER section) and, after its observer returns, dumps three blocks through
-isp_rt_utilities.dbgMemDump(), 16 bytes a row:
+A program built with `-D BUS_INSTRUMENT` compiles isp_bus_monitor's instrument (that
+file's THE INSTRUMENT section), which runs the monitor's capture cog as a flight recorder
+(THE RECORDER) into its own memory and, once frozen, prints the recording through the
+output method the program gave it. A program that drives the recorder itself keeps the
+same notes and prints the same blocks through isp_rt_utilities.dbgMemDump(). Either way
+the transcript carries up to three blocks, 16 bytes a row:
 
-    ** REC META:   the suite's notes, the recorder's control block, its segment table
+    ** REC META:   the notes, the recorder's control block, its segment table
     ** REC RING:   the ring the streamer wrote, one byte per sample, 1 sample per 2 sysclks
     ** REC HUB:    hub from $00000 up through cog 0's stack
 
@@ -34,12 +37,44 @@ GETPTR differences, because GETPTR itself does not follow the FBLOCK wrap). The
 segment's data runs from startPtr to lastPtr + margin, wrapping at the ring's end. Its true
 length can exceed the ring, so the number of whole wraps is taken from the CT span (one
 sample per sample_sysclks sysclks) and the pointer supplies the remainder. Positions are
-then laid on one absolute axis; a byte at absolute position p survives only if nothing
-was written at p + ring size, i.e. if p >= frontier + margin - ring size, where the frontier
-is where the streamer last stopped (CTL_STOPPTR / CTL_STOPCT). Everything older is gone.
+then laid on one absolute axis; a byte of a segment at absolute position p survives only if
+nothing was written at p + ring size afterwards, i.e. if p >= W + margin - ring size, where
+W is the furthest position the streamer wrote up to from that segment's opening on.
+Everything older is gone.
+
+W is not simply where the streamer last stopped. A segment that closes on silence has run
+on through the quiet period first, writing quiet / sample_sysclks bytes of idle past its
+last edge (80,000 at the recorder's defaults), and the next segment opens only one margin
+past that edge, inside the idle. Until the next segment has written as much as that tail,
+the tail's far end is the furthest write, and it has overwritten the oldest bytes of the
+ring. So for a segment W is the largest, over that segment and every later one in the
+table, of where each one's streamer stopped: the newest segment's stop is published
+(CTL_STOPPTR / CTL_STOPCT); an older segment's is not, and is bounded from above by its
+last edge plus the tail plus one margin (furthest_writes()). The bound withholds at most
+the 128-byte margin and one 64-byte block of bytes that did survive, and only when an
+older segment's tail is the furthest write. The newest segment was written after every
+older tail, so only its own stop counts against it. With a ring no longer than the tail,
+every close on silence overwrites the whole ring: only the newest segment is returned, and
+that only when the freeze closed it.
 
 CT is the low 32 bits of the system counter and wraps every 2^32 sysclks (13.4 s at
 320 MHz); every time this tool reports is modulo that.
+
+WHICH BIT OF A SAMPLE IS WHICH SIGNAL
+-------------------------------------
+Bit k of a sample is pin base + k, where the base is the group of 8 pins the mode word
+selects (CTL_MODE D[22:20] * 8). The lanes come from the lane-map word the instrument
+writes into control long 14 (CTL_LAYOUT; isp_bus_monitor's LANE_MAP):
+
+    bits  4:0   MISO's lane          bits 19:15  SCK's lane
+    bits  9:5   MOSI's lane          bits 23:20  width code, 0: a sample is 8 pins
+    bits 14:10  CS's lane            bits 31:24  the tag $A5
+
+A word that is not 0 must be a whole, valid map: the tag, width code 0, four lanes in
+0..7 and no two alike; anything else is refused. A word of 0 is a recording whose program
+did not write one, as is a control block the notes end before long 14; both are read with
+the two arrangements known by their base, P48 (lanes 2..5: MISO, MOSI, CS, SCK) and P56
+(MOSI 0, MISO 1, CS 4, SCK 7), and any other base is refused.
 
 SEVERAL CAPTURES IN ONE TRANSCRIPT
 ----------------------------------
@@ -86,7 +121,8 @@ HEAD_META = "REC META"
 HEAD_RING = "REC RING"
 HEAD_HUB = "REC HUB"
 
-# The suite's NOTE_* indices (SD_RT_multihandle_tests.spin2, flight-recorder CON block).
+# The NOTE_* indices: the 16 longs that open REC META (isp_bus_monitor.spin2, the
+# instrument's notes; a program that drives the recorder itself declares the same sixteen).
 NOTE_LONGS = 16
 NOTE_MAGIC, NOTE_SELF, NOTE_CTL, NOTE_SEGS, NOTE_SEG_MAX, NOTE_RING, NOTE_RING_BYTES, \
     NOTE_HUB_BYTES, NOTE_ANCHOR_DAT, NOTE_ANCHOR_STK, NOTE_CLKFREQ, NOTE_SUITE_DONE, \
@@ -97,6 +133,7 @@ REC_MAGIC = 0x3143_4552                         # "REC1" in hub byte order
 CTL_LONGS = 16
 CTL_TRIGGER, CTL_DONE, CTL_STAGE, CTL_T0, CTL_T1 = 0, 1, 2, 3, 4
 CTL_MODE, CTL_FREEZE, CTL_SEGS, CTL_STOPPTR, CTL_STOPCT = 7, 9, 10, 11, 12
+CTL_LAYOUT = 14                                 # the instrument's lane-map word, or 0
 SEG_LONGS = 4
 STAGE_NAMES = {0: "idle (never triggered)", 1: "triggered", 8: "quiet", 9: "segment open",
                10: "frozen"}
@@ -248,6 +285,9 @@ class Meta(object):
         if not dump.all_known(ctl_off, ctl_off + CTL_LONGS * 4):
             raise RecError("REC META is missing rows of the control block")
         self.ctl = longs(dump.data, ctl_off, CTL_LONGS)
+        # The control block ends where the segment table begins, when the table follows it.
+        span = seg_off - ctl_off
+        self.ctl_longs = min(CTL_LONGS, span // 4) if span > 0 else CTL_LONGS
         self.seg_off = seg_off
         self.dump = dump
         self.ring = self.note[NOTE_RING]
@@ -271,6 +311,13 @@ class Meta(object):
     def channel_base(self):
         """The window base the mode word selected: D[22:20] * 8."""
         return ((self.ctl[CTL_MODE] >> 20) & 7) * 8
+
+    def lane_word(self):
+        """The lane-map word in control long CTL_LAYOUT; 0 when the program wrote none, or
+        when the control block ends before that long and the bytes there are the table's."""
+        if self.ctl_longs <= CTL_LAYOUT:
+            return 0
+        return self.ctl[CTL_LAYOUT]
 
     def summary(self):
         note, ctl = self.note, self.ctl
@@ -327,6 +374,41 @@ def _span(meta, from_ptr, from_ct, to_ptr, to_ct):
     return mod_len + wraps * size
 
 
+def idle_tail(meta):
+    """Bytes of idle the streamer writes past a segment's last edge before a close on silence
+    stops it: the quiet period, one sample per sample_sysclks."""
+    return meta.quiet // meta.sample_sysclks
+
+
+def furthest_writes(meta, live, frontier):
+    """For each segment of `live`, in its order: the furthest absolute position the streamer
+    wrote up to from that segment's opening on, by that segment or any later one (see the
+    module header, HOW THE RING IS UNROLLED). Writes made before a segment opened cannot have
+    overwritten it, so the newest segment's is `frontier` alone, which the recorder publishes.
+    An older segment's stop is not published, so it is bounded from above, twice over:
+
+      its own entry      its last edge, plus the idle tail, plus one margin for the passes of
+                         the recorder's loop between the quiet period ending and the stop
+      its successor      a segment that is not the recording's first opened one margin or more
+                         past the last edge of the segment before it, so that one's streamer
+                         stopped no further than this segment's start plus the idle tail. This
+                         holds when the table no longer has the earlier segment's entry
+
+    A bound that is too high withholds bytes that survived; it never presents one that did
+    not."""
+    tail = idle_tail(meta)
+    reaches = [frontier] * len(live)
+    reach = frontier
+    for k in range(len(live) - 1, -1, -1):
+        seg = live[k]
+        if k < len(live) - 1:
+            reach = max(reach, seg.abs_last + tail + meta.margin)
+        reaches[k] = reach
+        if seg.index > 0:
+            reach = max(reach, seg.abs_start + tail)    # the stop of the segment before this one
+    return reaches
+
+
 def unroll(meta, ring):
     """The segments still in the ring, oldest first, with their samples cut out."""
     size = meta.ring_bytes
@@ -367,14 +449,14 @@ def unroll(meta, ring):
     last = live[-1]
     stop_ptr, stop_ct = meta.ctl[CTL_STOPPTR], meta.ctl[CTL_STOPCT]
     frontier = last.abs_start + _span(meta, last.start_ptr, last.start_ct, stop_ptr, stop_ct)
-    floor = frontier + meta.margin - size
+    reaches = furthest_writes(meta, live, frontier)
 
     t0 = meta.ctl[CTL_T0]
     for k, seg in enumerate(live):
         seg.abs_end = min(seg.abs_last + meta.margin, frontier)
         if k + 1 < len(live):
             seg.abs_end = min(seg.abs_end, live[k + 1].abs_start)
-        seg.valid_from = max(seg.abs_start, floor)
+        seg.valid_from = max(seg.abs_start, reaches[k] + meta.margin - size)
         seg.since_trigger = (seg.start_ct - t0) % CT_MOD
         if k:
             seg.gap_before = (seg.start_ct - live[k - 1].last_ct) % CT_MOD
@@ -420,8 +502,26 @@ def segment_header(meta, seg, layout):
     }
 
 
+def layout_from_word(word, base):
+    """The layout a lane-map word describes at capture base `base`; RecError when the word
+    or the base is not valid (cap_synth.Layout.from_lane_word states the rules)."""
+    try:
+        return cap_synth.Layout.from_lane_word(word, base)
+    except cap_synth.LaneMapError as exc:
+        if isinstance(word, int):
+            raise RecError("the control block's lane-map word $%08X is refused: %s"
+                           % (word & 0xFFFF_FFFF, exc))
+        raise RecError("the control block's lane-map word is refused: %s" % exc)
+
+
 def layout_for(meta):
+    """Which sample bit carries which signal, and the pin that bit 0 is. A recording with a
+    lane-map word is read by that word alone; one without is looked up by its base among
+    the layouts cap_synth names (see the module header)."""
     base = meta.channel_base()
+    word = meta.lane_word()
+    if word:
+        return layout_from_word(word, base)
     for layout in cap_synth.LAYOUTS.values():
         if layout.base == base:
             return layout

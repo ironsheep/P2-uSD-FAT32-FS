@@ -22,7 +22,7 @@ import shutil
 import struct
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -34,9 +34,29 @@ PASSED = []
 FAILED = []
 
 LAYOUT = synth.LAYOUT_BASE56
-CS_SCK = (1 << LAYOUT.bits["CS"]) | (1 << LAYOUT.bits["SCK"])
+
+
+def cs_sck_mask(layout):
+    """The sample bits whose changes the recorder counts as bus activity on `layout`: CS's
+    and SCK's."""
+    return (1 << layout.bits["CS"]) | (1 << layout.bits["SCK"])
+
+
+CS_SCK = cs_sck_mask(LAYOUT)                    # the mask on the layout small_cfg() uses by default
 MODE_BASE56 = 0xE006_0000 | 0x0080_0000 | (7 << 20)
 SPS = 2                                         # sysclks per sample
+
+
+def mode_at(base):
+    """The recorder's mode word with the window at pin group `base`: D[22:20] is base / 8."""
+    return 0xE006_0000 | 0x0080_0000 | ((base >> 3) << 20)
+
+
+def lane_word(miso, mosi, cs, sck, width_code=0, tag=0xA5):
+    """A lane-map word assembled from its fields, independently of cap_synth: MISO's lane in
+    bits 4:0, MOSI's in 9:5, CS's in 14:10, SCK's in 19:15, the width code in 23:20, the tag
+    in 31:24."""
+    return (tag << 24) | (width_code << 20) | (sck << 15) | (cs << 10) | (mosi << 5) | miso
 
 
 def check(name, condition, detail=""):
@@ -59,7 +79,12 @@ def small_cfg(**kw):
 class RecorderModel(object):
     """The ring, the table and the control block, written as the recorder cog writes them."""
 
-    def __init__(self, ring_blocks=1024, seg_max=16, quiet=2_000, margin=128):
+    def __init__(self, ring_blocks=1024, seg_max=16, quiet=2_000, margin=128,
+                 layout=LAYOUT, mode=None, lane_word=0, ctl_longs=None):
+        self.cs_sck = cs_sck_mask(layout)
+        self.mode = mode_at(layout.base) if mode is None else mode
+        self.lane_word = lane_word                      # control long 14; 0 as no program wrote it
+        self.ctl_longs = rec.CTL_LONGS if ctl_longs is None else ctl_longs
         self.ring_base = 0x4_0000
         self.size = ring_blocks * 64
         self.ring = bytearray(b"\xEE" * self.size)      # stale bytes from before the run
@@ -75,6 +100,7 @@ class RecorderModel(object):
         self.stop_ptr = 0
         self.stop_ct = 0
         self.frontier = 0
+        self.write_end = 0                              # the furthest position any segment's streamer wrote up to
         self.segments = []                              # what each segment holds, by index
 
     def _write(self, off, data):
@@ -88,7 +114,7 @@ class RecorderModel(object):
         start_abs = self.abs_next
         start_ct = self.ct
         edges = [i for i in range(1, len(samples))
-                 if (samples[i] ^ samples[i - 1]) & CS_SCK]
+                 if (samples[i] ^ samples[i - 1]) & self.cs_sck]
         last_edge = edges[-1] if edges else 0
         if freeze_at is not None:
             written = bytes(samples[:freeze_at])
@@ -115,6 +141,7 @@ class RecorderModel(object):
         self.stop_ptr = self.ring_base + (start_off + stop) % self.size
         self.stop_ct = stop_ct
         self.frontier = start_abs + stop
+        self.write_end = max(self.write_end, self.frontier)
         self.ct = stop_ct
         nxt = -(-(start_off + last + self.margin) // 64) * 64
         self.next_off = nxt % self.size
@@ -126,7 +153,7 @@ class RecorderModel(object):
         notes[rec.NOTE_MAGIC] = magic
         notes[rec.NOTE_SELF] = note_base
         notes[rec.NOTE_CTL] = note_base + 64
-        notes[rec.NOTE_SEGS] = note_base + 128
+        notes[rec.NOTE_SEGS] = note_base + 64 + self.ctl_longs * 4
         notes[rec.NOTE_SEG_MAX] = self.seg_max
         notes[rec.NOTE_RING] = self.ring_base
         notes[rec.NOTE_RING_BYTES] = self.size
@@ -145,13 +172,15 @@ class RecorderModel(object):
         ctl[rec.CTL_STAGE] = 10
         ctl[rec.CTL_T0] = self.t0
         ctl[rec.CTL_T1] = (self.ct + 1000) & 0xFFFF_FFFF
-        ctl[rec.CTL_MODE] = MODE_BASE56
+        ctl[rec.CTL_MODE] = self.mode
         ctl[rec.CTL_FREEZE] = 1
         ctl[rec.CTL_SEGS] = self.closed
         ctl[rec.CTL_STOPPTR] = self.stop_ptr
         ctl[rec.CTL_STOPCT] = self.stop_ct
+        ctl[rec.CTL_LAYOUT] = self.lane_word
         return (struct.pack("<%dI" % rec.NOTE_LONGS, *notes)
-                + struct.pack("<%dI" % rec.CTL_LONGS, *ctl) + bytes(self.table))
+                + struct.pack("<%dI" % self.ctl_longs, *ctl[:self.ctl_longs])
+                + bytes(self.table))
 
     def written_prefix(self):
         """Bytes from the ring base to the newest segment's last edge plus the margin, rounded
@@ -163,7 +192,7 @@ class RecorderModel(object):
         """One capture as the audit vehicle prints it: the label line, then META and RING
         headings that declare their lengths, and no HUB block."""
         prefix = "[2026-01-01T00:00:00.000] "
-        meta = self.meta_bytes(0)[:rec.NOTE_LONGS * 4 + rec.CTL_LONGS * 4 + self.closed * 16]
+        meta = self.meta_bytes(0)[:rec.NOTE_LONGS * 4 + self.ctl_longs * 4 + self.closed * 16]
         ring_len = self.written_prefix() if ring_len is None else ring_len
         lines = [prefix + "Cog1  REC CAPTURE " + label]
         lines.append(prefix + "Cog1  REC ANSWER seq=1 status=0 expect=0 match=1")
@@ -352,6 +381,76 @@ def _run(tmp):
           segs[-1].samples == bytes(write.samples[:6_000]),
           "%d vs 6000" % len(segs[-1].samples or b""))
 
+    # --- an older segment's idle tail is the furthest write -------------------
+    # The first segment closes on silence, and its streamer runs on through the quiet period:
+    # the ring is sized so that this idle tail wraps over the ring's start, where the segment's
+    # own first bytes were. The newest segment is frozen 200 samples in, long before it has
+    # written as much as that tail, so the streamer's last stop is not the furthest write.
+    sizing = RecorderModel()
+    sizing.burst(read.samples, gap=5_000)
+    model = RecorderModel(ring_blocks=-(-sizing.segments[0]["abs_end"] // 64) + 4)
+    model.burst(read.samples, gap=5_000)
+    tail_end = model.frontier                           # where the first segment's streamer stopped
+    model.burst(write.samples, gap=4_000, freeze_at=200)
+    dumps, meta, segs, frontier = run(model)
+    lost = tail_end - model.size                        # bytes of the ring's start the tail overwrote
+    want = model.segments[0]["expect"]
+    got = segs[0].samples
+    check("the fixture's older idle tail wraps the ring and outruns the newest segment",
+          lost > 0 and model.write_end == tail_end > model.frontier == frontier,
+          "%d %d %d" % (lost, model.write_end, model.frontier))
+    check("the bytes an older segment's idle tail overwrote are not presented",
+          got is not None and segs[0].valid_from >= model.write_end - model.size,
+          "valid from %s, the tail reached %d" % (segs[0].valid_from, lost))
+    check("what is presented of that segment is its end, exactly as the bus carried it",
+          got is not None and len(got) < len(want) and want.endswith(got),
+          "%s of %d" % (len(got or b""), len(want)))
+    check("the segment says how many of its first bytes were overwritten",
+          segs[0].notes == ["first %d bytes overwritten by later segments" % segs[0].valid_from],
+          str(segs[0].notes))
+    check("the bound withholds at most two margins and a block more than the tail overwrote",
+          got is not None and 0 <= segs[0].valid_from - lost <= 2 * model.margin + 64,
+          "%s withheld, %d overwritten" % (segs[0].valid_from, lost))
+    check("the newest segment, written after that tail, comes back whole",
+          segs[1].samples == bytes(write.samples[:200]), segs[1].status)
+    check("the .cap header carries the count of overwritten bytes for the decoder",
+          got is not None and rec.segment_header(meta, segs[0], LAYOUT)["rec_valid_from_sample"]
+          == str(segs[0].valid_from))
+
+    # The same recording when the newest segment has written more than an idle tail: the
+    # streamer's last stop is the furthest write again, and the older tail takes nothing.
+    model = RecorderModel(ring_blocks=1024)
+    model.burst(read.samples, gap=5_000)
+    model.burst(write.samples, gap=4_000, freeze_at=6_000)
+    dumps, meta, segs, frontier = run(model)
+    check("a newest segment longer than the idle tail leaves the last stop as the furthest write",
+          rec.furthest_writes(meta, [s for s in segs if s.status == "ok"], frontier)
+          == [frontier, frontier] and segs[0].samples == model.segments[0]["expect"],
+          str([(s.index, s.status) for s in segs]))
+
+    # --- a ring no longer than the idle tail keeps the newest segment alone ----
+    short_burst = synth.synth_read(small_cfg(command=13)).samples[:400]
+    model = RecorderModel(ring_blocks=15)               # 960 bytes; the tail is 1_000
+    model.burst(short_burst, gap=5_000)
+    model.burst(short_burst, gap=5_000)
+    model.burst(short_burst, gap=5_000, freeze_at=200)
+    dumps, meta, segs, frontier = run(model)
+    check("the fixture's ring is no longer than the idle tail",
+          meta.ring_bytes <= rec.idle_tail(meta), "%d %d" % (meta.ring_bytes, rec.idle_tail(meta)))
+    check("in a ring no longer than the idle tail every older segment is reported overwritten",
+          [s.status for s in segs[:2]] == ["overwritten", "overwritten"]
+          and segs[0].samples is None and segs[1].samples is None,
+          str([(s.index, s.status) for s in segs]))
+    check("and the newest segment, frozen while active, is returned whole",
+          segs[2].samples == bytes(short_burst[:200]), segs[2].status)
+    model = RecorderModel(ring_blocks=15)
+    model.burst(short_burst, gap=5_000)
+    model.burst(short_burst, gap=5_000)
+    dumps, meta, segs, frontier = run(model)
+    check("in such a ring a newest segment that closed on silence is overwritten by its own tail",
+          all(s.samples is None and s.status == "overwritten" for s in segs),
+          str([(s.index, s.status) for s in segs]))
+
     # --- a lost row is a hole, never a guess ---------------------------------
     model = RecorderModel()
     model.burst(read.samples, gap=5_000)
@@ -502,6 +601,197 @@ def _run(tmp):
     except ValueError as exc:
         FAILED.append(("--json on a labelled transcript lists every capture with its label",
                        str(exc)))
+
+    _lane_map_cases(tmp)
+
+
+def _record(layout, **model_kw):
+    """A read and a write rendered on `layout`, recorded, and put through the tool with the
+    layout the tool itself chooses. Returns (model, meta, segs, chosen, read, write)."""
+    read = synth.synth_read(small_cfg(layout=layout))
+    write = synth.synth_write(small_cfg(command=synth.CMD24_WRITE_SINGLE, layout=layout))
+    model = RecorderModel(layout=layout, **model_kw)
+    model.burst(read.samples, gap=5_000)
+    model.burst(write.samples, gap=70_000)
+    meta, ring, segs, frontier = rec.build(rec.parse_dumps(model.transcript()))
+    chosen = rec.layout_for(meta)
+    rec.decode_segments(meta, segs, chosen)
+    return model, meta, segs, chosen, read, write
+
+
+def _wire(segs):
+    """Every decoded byte of every transaction of every segment, or why there is none."""
+    out = []
+    for seg in segs:
+        if seg.decoded is None:
+            out.append(seg.decode_error or seg.status)
+            continue
+        out.append([(t.command, [(b.mosi, b.miso) for b in t.bytes])
+                    for t in seg.decoded.transactions])
+    return out
+
+
+def _decodes(recorded):
+    """Did the recording come back as the read and the write that were put on the bus?"""
+    model, meta, segs, chosen, read, write = recorded
+    if [commands(s) for s in segs] != [[17, 13], [24, 13]]:
+        return False
+    if any(s.samples != model.segments[s.index]["expect"] for s in segs):
+        return False
+    rtxn = segs[0].decoded.read_transactions()[0]
+    wtxn = segs[1].decoded.write_transactions()[0]
+    return (rtxn.payload == read.reference and wtxn.payload == write.reference
+            and wtxn.phase("data-crc").detail["crc_ok"]
+            and not rtxn.failures and not wtxn.failures)
+
+
+def _headers(recorded):
+    model, meta, segs, chosen, read, write = recorded
+    return [rec.segment_header(meta, s, chosen) for s in segs]
+
+
+def _lane_map_cases(tmp):
+    """The lane map is the word in control long 14 when there is one, and the lookup by
+    base when there is none."""
+    edge_word = lane_word(miso=1, mosi=0, cs=4, sck=7)
+    landed_word = lane_word(miso=2, mosi=3, cs=4, sck=5)
+    edge_lanes = {"MOSI": 0, "MISO": 1, "CS": 4, "SCK": 7}
+    check("the Edge socket's word is $A503_9001 and the landed pads' is $A502_9062",
+          edge_word == 0xA503_9001 and landed_word == 0xA502_9062,
+          "%08X %08X" % (edge_word, landed_word))
+    check("the fixtures' mode word at base 56 is the one the recorder writes",
+          mode_at(56) == MODE_BASE56)
+
+    # --- the Edge socket's word against the lookup by base 56 ---------------------
+    by_base = _record(synth.LAYOUT_BASE56)
+    by_word = _record(synth.LAYOUT_BASE56, lane_word=edge_word)
+    check("a zero word at base 56 takes the lookup: the named base-56 layout itself",
+          by_base[3] is synth.LAYOUT_BASE56 and _decodes(by_base))
+    check("the Edge socket's word gives base 56 with MOSI 0, MISO 1, CS 4, SCK 7",
+          by_word[3] is not synth.LAYOUT_BASE56 and by_word[3].base == 56
+          and by_word[3].bits == edge_lanes and by_word[3].mask == 0x93,
+          str((by_word[3].base, by_word[3].bits)))
+    check("the Edge socket's word decodes to the same bytes as the lookup by base 56",
+          _decodes(by_word) and _wire(by_word[2]) == _wire(by_base[2]))
+    check("and writes the same .cap header for every segment",
+          _headers(by_word) == _headers(by_base))
+
+    # --- the landed pads' word against the lookup by base 48 ----------------------
+    by_base = _record(synth.LAYOUT_LANDED_PAD)
+    by_word = _record(synth.LAYOUT_LANDED_PAD, lane_word=landed_word)
+    check("a zero word at base 48 takes the lookup: the named landed-pad layout itself",
+          by_base[3] is synth.LAYOUT_LANDED_PAD and _decodes(by_base))
+    check("the landed pads' word decodes to the same bytes as the lookup by base 48",
+          by_word[3].base == 48 and by_word[3].bits == synth.CHAN_BITS
+          and _decodes(by_word) and _wire(by_word[2]) == _wire(by_base[2])
+          and _headers(by_word) == _headers(by_base))
+
+    # --- the external header: bus P18..P21, lanes 0, 1, 4, 7 of the group at P16 ---
+    header = synth.Layout("external-header", 16, edge_lanes)
+    by_word = _record(header, lane_word=edge_word)
+    check("the external header's word at base 16 decodes",
+          by_word[3].base == 16 and by_word[3].bits == edge_lanes and _decodes(by_word),
+          str(_wire(by_word[2]))[:200])
+    check("its .cap header states base 16 and the lanes",
+          all(h["chanbase"] == h["base"] == "16"
+              and h["chanmap"] == "b0=MOSI,b1=MISO,b4=CS,b7=SCK" for h in _headers(by_word)))
+    try:
+        _record(header)
+        FAILED.append(("without a word, base 16 is REFUSED as before", "accepted"))
+    except rec.RecError as exc:
+        check("without a word, base 16 is REFUSED as before",
+              "no channel map is known" in str(exc) and "P16" in str(exc), str(exc))
+
+    # --- a neighbour group at base 48, which the lookup takes for the landed pads --
+    neighbour = synth.Layout("neighbour-48", 48, edge_lanes)
+    by_word = _record(neighbour, lane_word=edge_word)
+    by_base = _record(neighbour)
+    check("a neighbour group at base 48 decodes by its word",
+          by_word[3].base == 48 and by_word[3].bits == edge_lanes and _decodes(by_word))
+    check("and is mis-read without one, because the lookup knows base 48 as landed pads",
+          by_base[3] is synth.LAYOUT_LANDED_PAD and not _decodes(by_base))
+
+    # --- permuted maps: the word decides, not the base and not the mask -----------
+    same_mask = synth.Layout("permuted-56", 56, {"SCK": 0, "CS": 1, "MISO": 4, "MOSI": 7})
+    word = lane_word(miso=4, mosi=7, cs=1, sck=0)
+    by_word = _record(same_mask, lane_word=word)
+    by_base = _record(same_mask)
+    check("a map on the Edge socket's four lanes in another order decodes by its word",
+          by_word[3].mask == synth.LAYOUT_BASE56.mask and by_word[3].bits == same_mask.bits
+          and _decodes(by_word), str((by_word[3].bits, _wire(by_word[2])))[:200])
+    check("and is mis-read by the base-56 lookup, whose mask is the same",
+          by_base[3] is synth.LAYOUT_BASE56 and not _decodes(by_base))
+    for name, base, lanes in (
+            ("MOSI on bit 5 and SCK on bit 0", 24, {"MISO": 6, "MOSI": 5, "CS": 3, "SCK": 0}),
+            ("the signals on bits 7, 0, 3 and 1", 0, {"MISO": 7, "MOSI": 0, "CS": 3, "SCK": 1})):
+        word = lane_word(miso=lanes["MISO"], mosi=lanes["MOSI"], cs=lanes["CS"],
+                         sck=lanes["SCK"])
+        by_word = _record(synth.Layout("permuted", base, lanes), lane_word=word)
+        check("a permuted map decodes: %s, at base %d" % (name, base),
+              by_word[3].base == base and by_word[3].bits == lanes and _decodes(by_word),
+              str((by_word[3].bits, _wire(by_word[2])))[:200])
+
+    # --- a word that is not a whole, valid map is refused -------------------------
+    read = synth.synth_read(small_cfg())
+    refusals = (
+        ("a lane outside 0..7", lane_word(miso=9, mosi=0, cs=4, sck=7),
+         "MISO is on lane 9, outside the sample's lanes 0..7"),
+        ("SCK on lane 31", lane_word(miso=1, mosi=0, cs=4, sck=31),
+         "SCK is on lane 31, outside the sample's lanes 0..7"),
+        ("two signals on one lane", lane_word(miso=1, mosi=1, cs=4, sck=7),
+         "MISO and MOSI are both on lane 1"),
+        ("CS and SCK on one lane", lane_word(miso=1, mosi=0, cs=7, sck=7),
+         "CS and SCK are both on lane 7"),
+        ("a width code of 1", lane_word(miso=1, mosi=0, cs=4, sck=7, width_code=1),
+         "the width code in bits 23:20 is 1"),
+        ("another tag", lane_word(miso=1, mosi=0, cs=4, sck=7, tag=0x5A),
+         "bits 31:24 are $5A, not the lane-map tag $A5"),
+        ("lanes with no tag", 0x0003_9001,
+         "bits 31:24 are $00, not the lane-map tag $A5"),
+    )
+    for name, word, message in refusals:
+        model = RecorderModel(lane_word=word)
+        model.burst(read.samples, gap=5_000)
+        meta = rec.build(rec.parse_dumps(model.transcript()))[0]
+        label = "a lane-map word with %s is REFUSED" % name
+        try:
+            rec.layout_for(meta)
+            FAILED.append((label, "accepted"))
+        except rec.RecError as exc:
+            check(label, message in str(exc) and "$%08X" % word in str(exc), str(exc))
+    for base in (20, 64, -8):
+        label = "a lane-map word at base %d is REFUSED" % base
+        try:
+            rec.layout_from_word(edge_word, base)
+            FAILED.append((label, "accepted"))
+        except rec.RecError as exc:
+            check(label, "is not a multiple of 8 in 0..56" in str(exc), str(exc))
+    check("every group of 8 from P0 to P56 is a base a word can be read at",
+          [rec.layout_from_word(edge_word, b).base for b in range(0, 64, 8)]
+          == list(range(0, 64, 8)))
+
+    model = RecorderModel(lane_word=lane_word(miso=1, mosi=1, cs=4, sck=7))
+    model.burst(read.samples, gap=5_000)
+    path = os.path.join(tmp, "badword.log")
+    with open(path, "w") as handle:
+        handle.writelines(model.transcript())
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = rec.main([path])
+    check("the command line refuses a transcript whose word is invalid, with exit 2",
+          code == 2 and "REFUSED" in err.getvalue() and "both on lane 1" in err.getvalue()
+          and "CMD17" not in out.getvalue(), "%s %s" % (code, err.getvalue()))
+
+    # --- a control block that ends before long 14 has no word ---------------------
+    by_base = _record(synth.LAYOUT_BASE56)
+    short = _record(synth.LAYOUT_BASE56, ctl_longs=14)
+    check("the short fixture has the table's first long where long 14 would be",
+          short[1].ctl_longs == 14 and short[1].ctl[rec.CTL_LAYOUT] == short[0].ring_base
+          and by_base[1].ctl_longs == rec.CTL_LONGS)
+    check("a control block that ends before long 14 takes the lookup, not the table's bytes",
+          short[1].lane_word() == 0 and short[3] is synth.LAYOUT_BASE56 and _decodes(short))
+    check("and decodes to the same bytes and .cap headers as a 16-long block with a zero word",
+          _wire(short[2]) == _wire(by_base[2]) and _headers(short) == _headers(by_base))
 
 
 def main():

@@ -49,7 +49,11 @@ emits the nearest-neighbour layout instead: base 56, b0=MOSI b1=MISO b4=CS b7=SC
 the other four lanes undriven. Either way the header's chanmap and chanbase are
 written from the layout, so the file states which one it is.
 
-Run:  python3 tools/cap_synth.py --selftest
+Any other wiring is a layout too: `Layout.from_lane_word(word, base)` builds one from a
+lane-map word, the form in which isp_bus_monitor's instrument states its lanes, and
+`Layout.lane_word()` gives a layout's word back.
+
+Run: python3 tools/cap_synth.py --selftest
       python3 tools/cap_synth.py --kind read  --out /tmp/read.cap
       python3 tools/cap_synth.py --kind write --out /tmp/write.cap --slip-bits 1
 """
@@ -75,6 +79,23 @@ CAP_BASE = 48
 
 CHAN_BITS = {"MISO": CH_MISO, "MOSI": CH_MOSI, "CS": CH_CS, "SCK": CH_SCK}
 
+# The lane-map word: a layout's four lanes as one 32-bit value, the form isp_bus_monitor's
+# LANE_MAP constant has and its instrument stores in the recorder's control block. Each
+# signal's lane is a 5-bit field at the shift below; bits 23:20 are the width code (0: the
+# sample is one byte, a group of 8 pins, the only width this module renders) and bits 31:24
+# the tag. The word does not carry the capture base.
+LANE_WORD_TAG = 0xA5
+LANE_WORD_TAG_SHIFT = 24
+LANE_WORD_WIDTH_SHIFT = 20
+LANE_WORD_FIELDS = (("MISO", 0), ("MOSI", 5), ("CS", 10), ("SCK", 15))
+LANE_WORD_LANES = 8                             # lanes in a sample of width code 0
+BASE_STEP = 8                                   # a capture base is the first pin of a group of 8
+BASE_MAX = 56
+
+
+class LaneMapError(ValueError):
+    """A lane-map word, or the base it is paired with, does not describe a layout."""
+
 
 class Layout(object):
     """One capture pin layout: the capture base and which sample bit is which lane.
@@ -90,6 +111,48 @@ class Layout(object):
         self.mask = 0
         for bit in self.bits.values():
             self.mask |= 1 << bit
+
+    @classmethod
+    def from_lane_word(cls, word, base, name=None):
+        """The layout a lane-map word describes at capture base `base`.
+
+        Raises LaneMapError for a word without the tag, with a width code other than 0,
+        with a lane outside the sample's 8 bits or with two signals on one lane, and for a
+        base that is not the first pin of a group of 8 in P0..P63.
+        """
+        if not isinstance(word, int) or not 0 <= word <= 0xFFFF_FFFF:
+            raise LaneMapError("a lane-map word is 32 bits; got %r" % (word,))
+        tag = word >> LANE_WORD_TAG_SHIFT
+        if tag != LANE_WORD_TAG:
+            raise LaneMapError("bits 31:24 are $%02X, not the lane-map tag $%02X"
+                               % (tag, LANE_WORD_TAG))
+        width_code = (word >> LANE_WORD_WIDTH_SHIFT) & 0xF
+        if width_code:
+            raise LaneMapError("the width code in bits 23:20 is %d; only 0, a group of 8 "
+                               "pins, is known" % width_code)
+        bits = {}
+        owner = {}
+        for signal, shift in LANE_WORD_FIELDS:
+            lane = (word >> shift) & 0x1F
+            if lane >= LANE_WORD_LANES:
+                raise LaneMapError("%s is on lane %d, outside the sample's lanes 0..%d"
+                                   % (signal, lane, LANE_WORD_LANES - 1))
+            if lane in owner:
+                raise LaneMapError("%s and %s are both on lane %d"
+                                   % (owner[lane], signal, lane))
+            owner[lane] = signal
+            bits[signal] = lane
+        if not isinstance(base, int) or base % BASE_STEP or not 0 <= base <= BASE_MAX:
+            raise LaneMapError("the capture base P%s is not a multiple of %d in 0..%d"
+                               % (base, BASE_STEP, BASE_MAX))
+        return cls(name or "lane-map-%08X-base-%d" % (word, base), base, bits)
+
+    def lane_word(self):
+        """This layout's lanes as a lane-map word (the base is not part of the word)."""
+        word = LANE_WORD_TAG << LANE_WORD_TAG_SHIFT
+        for signal, shift in LANE_WORD_FIELDS:
+            word |= (self.bits[signal] & 0x1F) << shift
+        return word
 
     def chanmap_text(self):
         """Lanes in ascending bit order: `b0=MOSI,b1=MISO,b4=CS,b7=SCK`."""

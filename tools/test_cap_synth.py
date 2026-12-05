@@ -210,6 +210,67 @@ def main():
     check("the two layouts carry the identical waveform, lane for lane",
           permuted == r56.samples and r48.ledger["sck_rises"] == r56.ledger["sck_rises"])
 
+    # --- a layout from a lane-map word, beside the named ones -----------------
+    # Words are written out here field by field: MISO 4:0, MOSI 9:5, CS 14:10, SCK 19:15,
+    # width code 23:20, tag $A5 in 31:24.
+    edge_word = 0xA5 << 24 | 7 << 15 | 4 << 10 | 0 << 5 | 1
+    landed_word = 0xA5 << 24 | 5 << 15 | 4 << 10 | 3 << 5 | 2
+    check("the named layouts keep their names, bases and lanes",
+          sorted(synth.LAYOUTS) == ["base-56", "landed-pad"]
+          and synth.LAYOUT_BASE56.base == 56
+          and synth.LAYOUT_BASE56.bits == {"MOSI": 0, "MISO": 1, "CS": 4, "SCK": 7}
+          and synth.LAYOUT_LANDED_PAD.bits == {"MISO": 2, "MOSI": 3, "CS": 4, "SCK": 5})
+    check("the named layouts' words are $A503_9001 and $A502_9062",
+          synth.LAYOUT_BASE56.lane_word() == edge_word == 0xA503_9001
+          and synth.LAYOUT_LANDED_PAD.lane_word() == landed_word == 0xA502_9062,
+          "%08X %08X" % (synth.LAYOUT_BASE56.lane_word(),
+                         synth.LAYOUT_LANDED_PAD.lane_word()))
+    for named, word in ((synth.LAYOUT_BASE56, edge_word),
+                        (synth.LAYOUT_LANDED_PAD, landed_word)):
+        made = synth.Layout.from_lane_word(word, named.base)
+        check("a layout from the %s word is that layout: base, lanes, mask, chanmap"
+              % named.name,
+              made.base == named.base and made.bits == named.bits
+              and made.mask == named.mask and made.chanmap_text() == named.chanmap_text())
+        check("and renders the identical capture (%s)" % named.name,
+              synth.synth_read(synth.Config(layout=made)).samples
+              == synth.synth_read(synth.Config(layout=named)).samples)
+    # The external header: bus P18..P21 observed on P16, P17, P20 and P23.
+    ext = synth.Layout.from_lane_word(edge_word, 16)
+    ext_cap = synth.synth_write(synth.Config(command=synth.CMD24_WRITE_SINGLE, layout=ext))
+    check("the Edge socket's word at base 16 is the external header's layout",
+          ext.base == 16 and ext_cap.header["chanbase"] == "16"
+          and ext_cap.header["chanmap"] == "b0=MOSI,b1=MISO,b4=CS,b7=SCK")
+    perm_word = 0xA5 << 24 | 0 << 15 | 3 << 10 | 5 << 5 | 6
+    perm = synth.Layout.from_lane_word(perm_word, 24, name="permuted")
+    perm_cap = synth.synth_read(synth.Config(layout=perm))
+    check("a permuted word puts each signal on its own lane: SCK b0, CS b3, MOSI b5, MISO b6",
+          perm.name == "permuted" and perm.mask == 0x69 and perm.lane_word() == perm_word
+          and perm_cap.header["chanmap"] == "b0=SCK,b3=CS,b5=MOSI,b6=MISO"
+          and [i for i, level in edges(perm_cap.samples, 0) if level]
+          == perm_cap.ledger["sck_rises"]
+          and [i for i, level in edges(perm_cap.samples, 3) if not level][0]
+          == perm_cap.ledger["cs_fall"])
+    bad_words = (
+        ("a lane outside 0..7", 0xA5 << 24 | 7 << 15 | 4 << 10 | 0 << 5 | 8, 56, "lane 8"),
+        ("two signals on one lane", 0xA5 << 24 | 7 << 15 | 4 << 10 | 4 << 5 | 1, 56,
+         "MOSI and CS are both on lane 4"),
+        ("a width code other than 0", edge_word | 2 << 20, 56, "width code"),
+        ("no tag", edge_word & 0x00FF_FFFF, 56, "tag"),
+        ("a zero word", 0, 56, "tag"),
+        ("more than 32 bits", edge_word | 1 << 32, 56, "32 bits"),
+        ("a base that is not a multiple of 8", edge_word, 18, "multiple of 8"),
+        ("a base above 56", edge_word, 64, "multiple of 8"),
+        ("a negative base", edge_word, -8, "multiple of 8"),
+    )
+    for label, word, base, message in bad_words:
+        name = "a lane-map word with %s is refused" % label
+        try:
+            synth.Layout.from_lane_word(word, base)
+            check(name, False, "accepted")
+        except synth.LaneMapError as exc:
+            check(name, message in str(exc), str(exc))
+
     # --- a knob that cannot be honoured must raise, never silently shift ----
     try:
         synth.Config(no_such_knob=1)
