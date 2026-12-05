@@ -12,7 +12,7 @@
 ''               launch the probe makes returns its lock, reclaimed or dropped, a launch with no
 ''               lock free is refused, and a cog id another program has taken is left alone, by
 ''               waitDone() after a finished launch whose cog had ended and, in the LOST_ builds,
-''               by the next arm() (LOST_AT_LAUNCH) or by waitDone() (LOST_AT_WAIT) after a launch
+''               by the next capArm() (LOST_AT_LAUNCH) or by waitDone() (LOST_AT_WAIT) after a launch
 ''               whose cog was stopped from outside
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
@@ -24,20 +24,21 @@
 '' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: eleven tests of
 '' sub-checks (8, 8, 3, 4, 3, 4, 7, 11, 5, 5 and 5, 63 in all; a twelfth, of 6 or 5, in the two
 '' LOST_ builds), no single score and no card-dependent test.
-''   test 1  before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and
+''   test 1  before any launch, launched(), capTrigger(), waitDone() (at once), stackIntact() and
 ''           stackUsed() refuse, and hub $00000 is not written; the locks LOCKNEW gives then are
 ''           counted and returned, the baseline tests 11 and 12 hold the pool to, and are all but
 ''           the debugger's (lock 15)
 ''   test 2  a reducer self-test launch (CTL_REDUCE) reduces KNOWN_SAMPLES to the known events and
 ''           is reclaimed by waitDone(); CH_MASK is the neighbour layout's $93
-''   test 3  after that reclaim, trigger() and waitDone() refuse, and test 2's block is not written
+''   test 3  after that reclaim, capTrigger() and waitDone() refuse, and test 2's block is not
+''           written
 ''   test 4  a second launch, on its own block, finishes and its cog ends on its own; waitDone()
 ''           is not called, so the launch stays outstanding (launched() TRUE)
 ''   test 5  a third launch, made with test 4's outstanding, starts, finishes and reduces
-''   test 6  after test 5's launch, launched(), trigger() and waitDone() answered TRUE only when
+''   test 6  after test 5's launch, launched(), capTrigger() and waitDone() answered TRUE only when
 ''           that launch started, and test 4's block, which a refusal must drop, was not written
 ''   test 7  an armed one-shot, never triggered, holds its launch lock and runs on without
-''           CTL_DONE; a second arm() is refused with the outstanding-launch line, keeps the first
+''           CTL_DONE; a second capArm() is refused with the outstanding-launch line, keeps the first
 ''           (launched() TRUE) and writes nothing to its own block; waitDone() of a short limit
 ''           then answers FALSE, stops cog 7 and reclaims the launch
 ''   test 8  an armed one-shot that the probe marks finished (CTL_DONE set) while its cog still
@@ -57,7 +58,7 @@
 ''           a launch is refused with the no-lock line and starts nothing; the probe returns the
 ''           locks after it
 ''   test 12 LOST_AT_LAUNCH: an armed one-shot is stopped from outside and a parked PASM loop,
-''           which holds no lock, is started on cog 7; the next arm() drops the launch with the
+''           which holds no lock, is started on cog 7; the next capArm() drops the launch with the
 ''           lost-cog line, is refused by COGCHK, and leaves the loop running
 ''           LOST_AT_WAIT: the same staging, then waitDone() prints the lost-cog line, answers
 ''           FALSE, reclaims the launch and leaves the loop running
@@ -66,7 +67,7 @@
 '' Built as it stands, another program (a parked PASM loop) holds cog 7 before test 5, so its
 '' launch is refused (COGCHK reads the cog running) and test 5 fails on all three checks. Test 6
 '' holds because the refused launch cleared what test 4's launch had left: a launch() that
-'' refused without clearing capCog and ctlAddr would leave launched() TRUE, let trigger() write
+'' refused without clearing capCog and ctlAddr would leave launched() TRUE, let capTrigger() write
 '' test 4's block, and let waitDone() find test 4's finish and stop cog 7. Built with -D CONTROL
 '' cog 7 stays free and no test fails. Tests 7 to 11 run the same in every build, with cog 7 free
 '' at their start (the parked loop is stopped at the end of test 6, and test 10's at the end of
@@ -121,7 +122,7 @@ CON
 
      WAIT_MS           = 1_000                          ' the reducer finishes 8 samples in microseconds
      SHORT_WAIT_MS     = 50                             ' tests 7 and 12: a limit an untriggered one-shot never meets
-     CTL_MARK          = $5A5A_5A5A                     ' test 7: what the refused arm()'s block holds, and must still hold
+     CTL_MARK          = $5A5A_5A5A                     ' test 7: what the refused capArm()'s block holds, and must still hold
      LOCK_COUNT        = 16                             ' the hub's locks: tests 1, 11 and 12 take every one LOCKNEW still gives
      DEBUGGER_LOCKS    = 1                              ' a -d build's debugger allocates lock 15 before the program runs (p2kbSpin2Locknew)
      AT_ONCE_MS        = 10                             ' a refusal answers in microseconds; a wait spins WAIT_MS
@@ -170,7 +171,7 @@ DAT { fixtures }
     ctlC            LONG    0[mon.CTL_LONGS]            ' test 4's, the second launch, left outstanding, and test 10's finished launch
     ctlB            LONG    0[mon.CTL_LONGS]            ' test 5's, and the reducer launches of tests 8, 9 and 11
     ctlD            LONG    0[mon.CTL_LONGS]            ' the untriggered one-shots of tests 7, 8 (both), 9 and 12
-    ctlE            LONG    0[mon.CTL_LONGS]            ' the refused arm() of tests 7 and 12
+    ctlE            LONG    0[mon.CTL_LONGS]            ' the refused capArm() of tests 7 and 12
     takenLocks      LONG    0[LOCK_COUNT]               ' the locks the probe allocates: test 11's before it launches, and freeLocks()'s count
 
 PUB go() | suiteCog
@@ -197,20 +198,20 @@ PRI runSuiteBody()
 PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFinished, bEnded, bSecond, nTaken, nGiven, lockNum, bRouted, bReturned, nBase
 ' The cases, in the order the .expect files number them.
 '
-' @local hub0 - Hub $00000 before test 1's trigger()
-' @local bTrig - trigger()'s answer; in test 11, that the loop ended on LOCKNEW's answer that no
-'                lock is left
+' @local hub0 - Hub $00000 before test 1's capTrigger()
+' @local bTrig - capTrigger()'s answer; in test 11, that the loop ended on LOCKNEW's answer that
+'                no lock is left
 ' @local bDone - waitDone()'s answer
-' @local bLaunched - launch()'s or arm()'s answer
+' @local bLaunched - launch()'s or capArm()'s answer
 ' @local bSecond - tests 7, 8 and 9 and LOST_AT_LAUNCH's test 12: the answer of the launch or
-'                  arm() made after the first; test 11: its one launch
+'                  capArm() made after the first; test 11: its one launch
 ' @local nTaken - test 11: the locks the probe still holds
 ' @local nGiven - test 11: the locks LOCKNEW gave the probe before it refused
 ' @local lockNum - test 11: LOCKNEW's answer
 ' @local nBase - test 1: the locks LOCKNEW gave before any launch, the count tests 11 and 12 expect
 ' @local bOutstanding - launched() at the point each test reads it: after a launch or a refused
 '                       one (tests 5, 7 and 11), after a stop from outside (test 9), or before the
-'                       next arm() (LOST_AT_LAUNCH's test 12)
+'                       next capArm() (LOST_AT_LAUNCH's test 12)
 ' @local msAt - getms() before a timed call or wait (and msTook its length)
 ' @local bFinished - test 4's cog set CTL_DONE within WAIT_MS; test 10's set it and its cog had
 '                    stopped by itself before the loop was started on cog 7
@@ -228,7 +229,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.setCheckCountPerTest(8)
     nBase := freeLocks()                                ' before any launch: the pool the later lock counts are held to
     hub0 := LONG[0]
-    bTrig := mon.trigger()
+    bTrig := mon.capTrigger()
     msAt := getms()
     bDone := mon.waitDone(WAIT_MS)
     msTook := getms() - msAt
@@ -258,7 +259,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 
     utils.startTest(@"after waitDone() reclaimed that launch, trigger() and waitDone() refuse and its control block is not written (must pass)")
     utils.setCheckCountPerTest(3)
-    bTrig := mon.trigger()
+    bTrig := mon.capTrigger()
     bDone := mon.waitDone(WAIT_MS)
     utils.evaluateSubBool(bTrig, @"trigger() after the reclaim", false)
     utils.evaluateSubBool(bDone, @"waitDone() after the reclaim", false)
@@ -286,7 +287,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.setCheckCountPerTest(3)
     bLaunched := reducerLaunch(@ctlB)
     bOutstanding := mon.launched()
-    bTrig := mon.trigger()
+    bTrig := mon.capTrigger()
     bDone := mon.waitDone(WAIT_MS)
     utils.evaluateSubBool(bLaunched, @"launch() of the third self-test", true)
     utils.evaluateSubBool(bDone, @"waitDone(): the third cog finished", true)
@@ -305,9 +306,9 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 
     utils.startTest(@"a launch of this object's own still running refuses the next, is kept, and is stopped by waitDone() (must pass)")
     utils.setCheckCountPerTest(7)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' a one-shot: it waits for a trigger that never comes
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' a one-shot: it waits for a trigger that never comes
     longfill(@ctlE, CTL_MARK, mon.CTL_LONGS)
-    bSecond := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlE)      ' refused: the first is still running, without CTL_DONE
+    bSecond := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlE)      ' refused: the first is still running, without CTL_DONE
     bOutstanding := mon.launched()
     bDone := mon.waitDone(SHORT_WAIT_MS)
     bEnded := cogchk(mon.CAPTURE_COG) == 0
@@ -322,7 +323,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 
     utils.startTest(@"a launch marked finished whose cog still runs and holds its lock is stopped by the next launch, which starts and reduces, and by waitDone(), which returns its lanes (must pass)")
     utils.setCheckCountPerTest(11)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     ctlD[mon.CTL_DONE] := 1                             ' finished, as the block reads, while the cog still waits for its trigger
     bEnded := cogchk(mon.CAPTURE_COG) <> 0              ' here: the cog still runs after the mark
     msAt := getms()
@@ -335,7 +336,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubBool(msTook >= mon.LAUNCH_WAIT_MS, @"that launch gave the marked cog LAUNCH_WAIT_MS to end before it stopped it", true)
     utils.evaluateSubBool(bDone, @"waitDone(): that launch finished", true)
     utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the launch after the finished one", KNOWN_EVENTS)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' the same staging, reclaimed by waitDone() this time
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' the same staging, reclaimed by waitDone() this time
     ctlD[mon.CTL_DONE] := 1
     bRouted := lanesRouted()                            ' the one-shot has routed P56 and P57 to the bus
     msAt := getms()
@@ -351,7 +352,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 
     utils.startTest(@"a launch whose cog was stopped from outside, without CTL_DONE, is dropped, and the next launch starts and reduces (must pass)")
     utils.setCheckCountPerTest(5)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     cogstop(mon.CAPTURE_COG)                            ' stopped from outside, before its trigger and before its own WRPIN #0
     bOutstanding := mon.launched()
     bSecond := reducerLaunch(@ctlB)                     ' drops the stopped launch and starts on the cog it freed
@@ -407,11 +408,11 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 #ifdef LOST_AT_LAUNCH
     utils.startTest(@"a launch whose cog id another program now holds, without the lock, is dropped by the next arm(), which COGCHK refuses, and that program runs on (must pass)")
     utils.setCheckCountPerTest(6)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     cogstop(mon.CAPTURE_COG)                            ' stopped from outside: its lock's hold ends with it
     coginit(mon.CAPTURE_COG, @park_entry, 0)            ' another program on the same id, holding no lock
     bOutstanding := mon.launched()
-    bSecond := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlE)
+    bSecond := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlE)
     bEnded := cogchk(mon.CAPTURE_COG) <> 0              ' here: the other program still runs
     utils.evaluateSubBool(bLaunched, @"arm() of the one-shot whose id is then taken", true)
     utils.evaluateSubBool(bOutstanding, @"launched() before the next arm(): still recorded", true)
@@ -425,7 +426,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 #ifdef LOST_AT_WAIT
     utils.startTest(@"waitDone() of a launch whose cog id another program now holds, without the lock, answers FALSE, reclaims the launch and leaves that program running (must pass)")
     utils.setCheckCountPerTest(5)
-    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
+    bLaunched := mon.capArm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     cogstop(mon.CAPTURE_COG)                            ' stopped from outside: its lock's hold ends with it
     coginit(mon.CAPTURE_COG, @park_entry, 0)            ' another program on the same id, holding no lock
     bDone := mon.waitDone(SHORT_WAIT_MS)

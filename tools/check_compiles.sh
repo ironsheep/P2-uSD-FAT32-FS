@@ -63,7 +63,15 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34zero" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused"; do
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused" \
+         "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#rec" \
+         "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recwrong" \
+         "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
+         "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#recone" \
+         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2" \
+         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exoff" \
+         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exext" \
+         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exsmall"; do
     # A "#watch" entry is the same file built a second time with the opt-in write watch
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
@@ -90,6 +98,23 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # its windows W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED, which no other target compiles;
     # their binaries go to a scratch directory as the vehicle's arms' do. Bus capture is built with NEIGHBOUR_56, so each
     # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
+    # "#rec", "#recwrong", "#recpads" and "#recone" are the builds of the bus monitor's instrument
+    # (src/regression-tests/isp_bus_monitor.spin2, -D BUS_INSTRUMENT), which no globbed target compiles:
+    # the globs reach no isp_* object, and a suite's plain entry compiles the monitor without its instrument.
+    # "#rec" is the multi-handle suite's recorded build, the ring recorder on the default pins and
+    # depth; "#recwrong" the same suite's wrong-wiring build (MH_WRONG_PINS: an observer the recorder
+    # refuses when it is armed, which still has to compile); "#recpads" its jumpered-layout build
+    # (MON_LANDED_PADS, with the pads overridden where the suite declares the monitor). "#recone" is
+    # the one-shot instrument (BUS_ONESHOT), compiled into the monitor's own apparatus probe, whose
+    # default build is the one-shot engine; nothing there calls the instrument, and a method nothing
+    # calls is compiled all the same. Each binary goes to a scratch directory.
+    # The bus recorder's example (src/regression-tests/SD_bus_recorder_example.spin2) is named here
+    # because no glob reaches it. Its plain entry is its default build, which defines BUS_INSTRUMENT
+    # itself and records the Edge socket at the default depth. "#exoff" is the same program without
+    # the recorder (EXAMPLE_NO_RECORDER leaves out the two lines that add it), "#exext" the external
+    # header's wiring (SD_PINS_EXTERNAL: the eight pin overrides on the recorder's declaration, the
+    # only build of them here), and "#exsmall" the smaller ring (EXAMPLE_SMALL_DEPTH). The three
+    # variants' binaries go to a scratch directory.
     # A variant that names a SCRATCH binary (-o) has it written to a scratch directory and removed, so
     # the .bin the plain entry for the same file wrote (src/UTILS/SD_format_card.bin, diagnostic-tests/
     # SD_bus_transaction_audit.bin) stays the user build or the default arm.
@@ -166,6 +191,34 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#w34refused"}"
             DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
             SCRATCH_BIN="SD_RT_crc_validation_tests_w34refused" ;;
+        *"#rec")
+            f="${f%"#rec"}"
+            DEFS="-D BUS_INSTRUMENT"
+            SCRATCH_BIN="SD_RT_multihandle_tests_rec" ;;
+        *"#recwrong")
+            f="${f%"#recwrong"}"
+            DEFS="-D BUS_INSTRUMENT -D MH_WRONG_PINS"
+            SCRATCH_BIN="SD_RT_multihandle_tests_recwrong" ;;
+        *"#recpads")
+            f="${f%"#recpads"}"
+            DEFS="-D BUS_INSTRUMENT -D MON_LANDED_PADS"
+            SCRATCH_BIN="SD_RT_multihandle_tests_recpads" ;;
+        *"#recone")
+            f="${f%"#recone"}"
+            DEFS="-D BUS_INSTRUMENT -D BUS_ONESHOT"
+            SCRATCH_BIN="RT_apparatus_busmon_recone" ;;
+        *"#exoff")
+            f="${f%"#exoff"}"
+            DEFS="-D EXAMPLE_NO_RECORDER"
+            SCRATCH_BIN="SD_bus_recorder_example_exoff" ;;
+        *"#exext")
+            f="${f%"#exext"}"
+            DEFS="-D SD_PINS_EXTERNAL"
+            SCRATCH_BIN="SD_bus_recorder_example_exext" ;;
+        *"#exsmall")
+            f="${f%"#exsmall"}"
+            DEFS="-D EXAMPLE_SMALL_DEPTH"
+            SCRATCH_BIN="SD_bus_recorder_example_exsmall" ;;
     esac
     [[ -f "$f" ]] || continue
     # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***

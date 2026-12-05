@@ -1,0 +1,382 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_bus_recorder_example.spin2
+''   Purpose.... Example: record the SD bus while the driver reads one sector, and print the
+''               recording for the host tools
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT SHOWS
+''
+''   The bus recorder (isp_bus_monitor.spin2, THE INSTRUMENT) watches the four wires of the SD
+''   card's SPI bus from cog 7 and keeps the newest bus activity in its own memory. This
+''   program mounts the card, records the bus while the driver reads sector 0, prints the
+''   recording, and shuts the driver down:
+''
+''       rec.setOutput(@emit)             where the recorder's printed lines go
+''       rec.arm(rec.TRIG_CALLER, 0)      check the pins, clear the memory, start cog 7
+''       rec.trigger()                    recording starts
+''       sd.readSectorRaw(0, @sectorBuf)  the code under study
+''       rec.freeze()                     recording stops as the call returns
+''       rec.finish(FINISH_MS)            wait for cog 7, work out the readings
+''       rec.printAll(1, @"id=...")       the label, the readings and the dump, for the host
+''       rec.stop()                       give cog 7 and its lock back
+''
+''   Every call returns a status, 0 or a negative code, and the program checks each one: a
+''   call that fails prints one line that starts "ERROR:" and names the call, the status and
+''   rec.errorText() of it. Whatever the recorder did, the program ends with sd.unmount() and
+''   sd.stop(), and then says how the run went in one last line before END_SESSION:
+''
+''       SD bus recorder example: ok                              every call returned success
+''       ERROR: SD bus recorder example: <n> call(s) failed       one or more did not
+''
+''   tools/run_test.sh reads a program that prints no test totals by its words, and "ERROR:"
+''   is one it takes for a run that did not pass. So a failed run is reported as a failure by
+''   the runner, and a run with no such line as a pass.
+''
+'' TWO THINGS TO KEEP WHEN YOU COPY THIS
+''
+''   - Make every rec. call from the cog that armed the recorder. That cog owns the recording,
+''     and the calls that drive or print it are refused from any other cog (E_NOT_OWNER).
+''     rec.freeze() is the one exception, and it is a different call there: from another cog
+''     it is a watcher's freeze, taken only while the recording is recording, which the owner
+''     still has to follow with its own rec.freeze() or rec.finish(). Here cog 0 makes every
+''     call. Arm from one cog: two cogs that call rec.arm() at the same instant are not
+''     arbitrated.
+''   - An output method that does not print through debug() must be told to write the cog
+''     prefix: rec.setCogPrefix(TRUE), before rec.arm(). The debugger starts each of its lines
+''     with "Cog<n>  ", and tools/rec_extract.py finds the label, the block headings and every
+''     row of the dump by that prefix. emit() here prints through debug(), which writes the
+''     prefix itself, so this program leaves it off; an emit() that sends lines to a serial
+''     object must turn it on, or the host finds no recording in the log.
+''
+'' THE RECORDER IS OPTIONAL
+''
+''   The two lines "#define BUS_INSTRUMENT" and "#pragma exportdef BUS_INSTRUMENT" below put
+''   the recorder into the program. Delete them and the same program builds without it: the
+''   object is not declared, none of its code or memory is in the image, cog 7 is never
+''   started, and the sector is read and the driver shut down as before. Every line that names
+''   rec. sits inside #ifdef BUS_INSTRUMENT for that reason. (A build line can leave the two
+''   lines out without an edit: -D EXAMPLE_NO_RECORDER.)
+''
+'' THE PINS
+''
+''   The driver runs MISO, MOSI and SCK as smart pins, whose own input is a status flag and not
+''   the wire. So each of the three is watched by an OBSERVER: a free pin within 3 pins of the
+''   bus pin, whose input selector presents the bus pin's level. CS is plain I/O and is read on
+''   its own pin. The four lanes -- three observers and CS -- must lie in the group of 8 pins,
+''   from a multiple of 8, that holds CS.
+''
+''   The P2 Edge card socket (the default build): MISO P58, MOSI P59, CS P60, SCK P61, group
+''   P56..P63. These are the recorder's defaults, so its declaration names no pin:
+''
+''       MOSI seen from P56 (+3)    MISO from P57 (+1)    CS on P60    SCK from P63 (-2)
+''
+''   SCK is on P61, and the only pins of the group within 3 of it that are not bus pins are
+''   P62 and P63. P62 is the debugger's transmitter, so SCK is observed from P63, and P63 is
+''   the debugger's default receive pin. The program therefore moves the receive pin:
+''   DEBUG_PIN_RX = 54. P54 must be free in the design; nothing here configures or drives it.
+''
+''   The external header (-D SD_PINS_EXTERNAL): MISO P18, MOSI P19, CS P20, SCK P21, group
+''   P16..P23. The declaration gives each signal's bus pin and its observer:
+''
+''       rec : "isp_bus_monitor" | BUS_MISO = SD_MISO, MON_MISO = 17, BUS_MOSI = SD_MOSI, MON_MOSI = 16, BUS_CS = SD_CS, MON_CS = SD_CS, BUS_SCK = SD_SCK, MON_SCK = 23
+''
+''   That is the Edge arrangement 40 pins lower: MOSI from P16 (+3), MISO from P17 (+1), CS on
+''   P20, SCK from P23 (-2). Neither debugger pin is in that group, so DEBUG_PIN_RX stays
+''   where it is. P16, P17 and P23 must be free in the design.
+''
+''   For any other wiring, write the same eight overrides. The name on the left of an override
+''   must not be a constant of this program: the bus pins are BUS_MISO, BUS_MOSI, BUS_CS and
+''   BUS_SCK there, and this program's own SD_MISO, SD_MOSI, SD_CS and SD_SCK go on the right.
+''   An observer equal to its bus pin means "read directly", which is CS's alone (MON_CS is
+''   BUS_CS). rec.arm() checks the wiring and returns E_PINS for one the recorder cannot
+''   record; rec.errorText(rec.E_PINS) then names the rule and the pins.
+''
+'' THE DEPTH
+''
+''   MON_DEPTH is the recording ring in bytes, a multiple of 64, at least 192 and at most
+''   16_383 blocks of 64. The recorder takes one byte every two system clocks while the bus is
+''   active, and skips idle time: 160 MB/s at 320 MHz. The ring keeps the newest MON_DEPTH
+''   bytes it wrote:
+''
+''       245_760 (the default)               1.536 ms of bus at 320 MHz
+''       131_072 (-D EXAMPLE_SMALL_DEPTH)    0.819 ms
+''
+''   One 512-byte sector is 4_096 bits. For 25 MHz SPI at 320 MHz the driver clocks a bit in
+''   14 system clocks (22.9 MHz), which is 7 bytes of ring: 28_672 bytes, 179 us of clocking,
+''   after the command and the card's wait before its data. A ring too short for all of that
+''   keeps its end: the data and the CRC.
+''
+''   Not every byte of the ring is bus activity. When the bus falls silent the recorder runs
+''   on for 500 us before it closes the segment, and those 80_000 bytes of idle go round the
+''   ring as any bytes do, over its oldest ones (LIMITS TO KNOW). So a depth is sure to keep
+''   N sectors of data from before a silence when it is 80_128 + N * 28_672 bytes or more,
+''   and a depth of 80_000 or less keeps only what was recorded after the last silence. The
+''   small depth here is that sum for one sector and some of the bus before it: 80_128 bytes
+''   for one idle tail and its 128-byte margin, 28_672 for the sector's data, and 22_272
+''   more, 139 us of the command and the card's wait.
+''
+''   The ring is the recorder's own DAT, MON_DEPTH + 32_896 bytes in all (rec.MEMORY_BYTES), so
+''   it is part of the program image and of its download. A program that cannot hold it does
+''   not compile.
+''
+'' LIMITS TO KNOW
+''
+''   - Freeze while the bus is busy, or within 500 us of it. After 500 us of silence the
+''     recorder closes the segment, and by then it has written 80_000 bytes of idle into the
+''     ring, which overwrote that much of its oldest activity. The next activity is recorded
+''     over the start of that idle, but until it has itself filled 80_000 bytes the ring
+''     holds that much less of what came before. This program freezes as the read returns.
+''   - A segment opens on an edge of CS or SCK alone, and its first sample is taken 16 to 29
+''     system clocks after that edge (47 on one pass in 511): one to two SCK periods at 25 MHz.
+''   - The recorder's times are computed for 320 MHz (MON_CLKFREQ). A program at another clock
+''     adds MON_CLKFREQ = _CLKFREQ to the declaration to keep the 500 us.
+''   - It needs cog 7, free, and one hardware lock. Cog 7 must be out of DEBUG_COGS: the
+''     capture cog must take no debug interrupt.
+''   - A cog that prints through debug() must be in DEBUG_COGS, or its lines vanish without an
+''     error. Here cog 0 prints everything.
+''   - No observer may be a pin the debugger uses (THE PINS). The recorder cannot see the
+''     debugger's pins, so it does not check.
+''   - Declare the recorder once in a program.
+''   - One group of 8 pins holds all four lanes.
+''
+'' RUNNING IT
+''
+''       cd tools
+''       ./run_test.sh ../src/regression-tests/SD_bus_recorder_example.spin2
+''       python3 rec_extract.py logs/<the run's log> -o <a directory>
+''       python3 cap_decode.py <a directory>/<one of the .cap files written there>
+''
+''   rec_extract.py reads the recording out of the log and writes one .cap file for each
+''   segment of bus activity; cap_decode.py decodes one into its commands, replies and data.
+''
+''   The program writes nothing to the card: it mounts, reads sector 0 and unmounts.
+''
+'' =================================================================================================
+
+' CONDITIONAL
+'   EXAMPLE_NO_RECORDER   leaves out the two lines that put the recorder into the program
+'   SD_PINS_EXTERNAL      the card is on the external header (P18..P21) instead of the Edge socket
+'   EXAMPLE_SMALL_DEPTH   a 131_072-byte ring instead of the default 245_760
+
+#ifndef EXAMPLE_NO_RECORDER
+#define BUS_INSTRUMENT                          ' delete these two lines to build without the recorder
+#pragma exportdef BUS_INSTRUMENT
+#endif
+
+' The driver's raw sector read, which this program records.
+#pragma exportdef SD_INCLUDE_RAW
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    ' The cogs that may print through debug(): cog 0, which prints every line of this program
+    ' and of the recorder. Cog 7, the recorder's capture cog, must stay out of the mask.
+    DEBUG_COGS      = %0000_0001
+
+    ' The SD card's pins. Default: the P2 Edge module's card socket. Build with
+    ' -D SD_PINS_EXTERNAL for the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS           = 20
+    SD_MOSI         = 19
+    SD_MISO         = 18
+    SD_SCK          = 21
+#else
+    SD_CS           = 60
+    SD_MOSI         = 59
+    SD_MISO         = 58
+    SD_SCK          = 61
+#endif
+
+#ifdef BUS_INSTRUMENT
+#ifndef SD_PINS_EXTERNAL
+    ' On the Edge socket P63 observes SCK, so the debugger's receive pin moves off it. The
+    ' external header's observers (P16, P17, P23) are not debugger pins, and nothing moves.
+    DEBUG_PIN_RX    = 54
+#endif
+#endif
+
+    ' The recording ring, in bytes (THE DEPTH above). The small depth is 2_048 blocks of 64:
+    ' one idle tail and its margin (80_000 + 128 bytes), one sector's data (28_672: 4_096 bits
+    ' at 7 bytes a bit) and 22_272 bytes, 139 us, of the bus before the data. A depth at or
+    ' below the 80_000-byte tail would keep nothing recorded before a silence.
+#ifdef EXAMPLE_SMALL_DEPTH
+    RING_BYTES      = 131_072
+#else
+    RING_BYTES      = 245_760
+#endif
+
+    FINISH_MS       = 1_000                     ' rec.finish()'s longest wait for cog 7, which answers a freeze in microseconds
+    CAPTURE_SEQ     = 1                         ' this transcript's one capture
+
+    SECTOR_BYTES    = 512
+    SECTOR_TO_READ  = 0                         ' the card's first sector
+    SIGNATURE_AT    = 510                       ' a boot record ends $55, $AA
+
+    DRAIN_MS        = 300                       ' lets the debug output drain before END_SESSION
+
+OBJ
+
+    sd  : "micro_sd_fat32_fs"
+#ifdef BUS_INSTRUMENT
+#ifdef SD_PINS_EXTERNAL
+    rec : "isp_bus_monitor" | MON_DEPTH = RING_BYTES, BUS_MISO = SD_MISO, MON_MISO = 17, BUS_MOSI = SD_MOSI, MON_MOSI = 16, BUS_CS = SD_CS, MON_CS = SD_CS, BUS_SCK = SD_SCK, MON_SCK = 23
+#else
+    rec : "isp_bus_monitor" | MON_DEPTH = RING_BYTES      ' the Edge socket's pins are the recorder's defaults
+#endif
+#endif
+
+DAT
+
+    failures        LONG    0                               ' calls that returned a failure, driver's and recorder's
+    sectorBuf       BYTE    0[SECTOR_BYTES]
+    labelTail       BYTE    "id=example win=READ", 0        ' this program's own words on the capture's label
+
+
+PUB go() | status, bRecording
+'' Mount the card, read one sector with the bus recorded, print the recording, and shut the
+'' driver down. A step that fails prints one "ERROR:" line and the program goes on to the
+'' shutdown. The last line before END_SESSION says how the run went: "ERROR:" and the count
+'' of calls that failed, which the headless runner reads as a run that did not pass, or "ok".
+''
+'' @local status - what the last driver call returned
+'' @local bRecording - TRUE once the recorder is recording the bus; FALSE in a build without it
+
+    emit(@"=== SD bus recorder example ===")
+    bRecording := FALSE
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        driverFailed(@"sd.mount()", status)
+    else
+#ifdef BUS_INSTRUMENT
+        bRecording := startRecording()
+#endif
+        status := sd.readSectorRaw(SECTOR_TO_READ, @sectorBuf)      ' the code under study
+#ifdef BUS_INSTRUMENT
+        if bRecording
+            endRecording()                                          ' freezes first, as the read returns
+        ' stop() is called whatever happened above: it gives back cog 7 and the lock from any state.
+        recOk(rec.stop(), @"rec.stop()")
+#endif
+        if status < 0
+            driverFailed(@"sd.readSectorRaw()", status)
+        else
+            debug("sector ", udec_(SECTOR_TO_READ), " read: it ends ", uhex_byte_(sectorBuf[SIGNATURE_AT]), " ", uhex_byte_(sectorBuf[SIGNATURE_AT + 1]))
+        status := sd.unmount()
+        if status < 0
+            driverFailed(@"sd.unmount()", status)
+
+    ' unmount() releases the filesystem; only stop() halts the driver's worker cog and returns
+    ' its locks. It is safe to call when the mount failed.
+    status := sd.stop()
+    if status < 0
+        driverFailed(@"sd.stop()", status)
+    emit(@"=== Done ===")
+
+    ' The verdict, on every path: a run in which any call failed ends with an "ERROR:" line.
+    if failures
+        debug("ERROR: SD bus recorder example: ", udec_(failures), " call(s) failed")
+    else
+        debug("SD bus recorder example: ok")
+
+    ' Let the debug output drain, then end a headless capture. A debug terminal shows
+    ' END_SESSION as one more line.
+    waitms(DRAIN_MS)
+    debug("END_SESSION")
+
+
+PRI emit(pLine)
+' Print one line. The recorder calls this once for each line of its transcript
+' (rec.setOutput(@emit)), on the cog that asked it to print, and the program prints its own
+' plain lines through it too.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+
+PRI driverFailed(pCall, status)
+' Say which driver call failed, and with what, and count it for the run's last line. The line
+' starts "ERROR:", which the headless runner reads as a run that did not pass.
+'
+' @param pCall - the call's name
+' @param status - the negative status it returned
+
+    failures++
+    debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status))
+
+#ifdef BUS_INSTRUMENT
+
+PRI startRecording() : bOn
+' Point the recorder's output at emit(), arm it and start the recording. Each step runs only
+' when the one before it succeeded. The ifs are nested because Spin2's AND evaluates both of
+' its sides.
+'
+' @returns bOn - TRUE when the recorder is recording
+
+    bOn := FALSE
+    if recOk(rec.setOutput(@emit), @"rec.setOutput()")
+        if recOk(rec.arm(rec.TRIG_CALLER, 0), @"rec.arm()")
+            bOn := recOk(rec.trigger(), @"rec.trigger()")
+
+
+PRI endRecording()
+' Stop the recording, wait for the capture cog, and print the capture: the label, the
+' readings and the dump that tools/rec_extract.py reads from the log. A step that fails ends
+' it there; the caller's rec.stop() follows either way.
+
+    if recOk(rec.freeze(), @"rec.freeze()")
+        if recOk(rec.finish(FINISH_MS), @"rec.finish()")
+            recOk(rec.printAll(CAPTURE_SEQ, @labelTail), @"rec.printAll()")
+
+
+PRI recOk(status, pCall) : bOk
+' Check one call of the recorder's. A status that is not 0 is counted for the run's last line
+' and prints an "ERROR:" line with the call, the status and the recorder's own text for it.
+'
+' @param status - what the call returned
+' @param pCall - the call's name
+' @returns bOk - TRUE when the call returned 0
+
+    bOk := status == 0
+    ifnot bOk
+        failures++
+        debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status), ": ", zstr_(rec.errorText(status)))
+
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
