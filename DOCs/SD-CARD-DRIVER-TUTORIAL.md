@@ -1696,6 +1696,12 @@ your own cards and workload.
   side of it, and keeps the first that passes all three, for as long as high speed stays active. If none passes, the
   card is switched back and stays at the default clock, and `attemptHighSpeed()` returns `FALSE`. A card that
   does not support high speed, or whose clock was not validated at mount, is not asked.
+- **Every switch back is confirmed.** After a failed attempt, a `setSPISpeed()` or an `unmount()` that leaves high
+  speed, the driver asks the card which mode it is in. A card that does not confirm default speed is re-initialised,
+  once, which puts it there. The mounted volume, the open handles and the working directories are kept, and
+  command-CRC checking is put back as you had set it; the card warnings and the per-card counters start again, as
+  after any initialisation. `ERROR()` keeps the failed attempt's own code unless the re-initialisation itself
+  fails, when it holds that failure and the session needs `unmount()` and `mount()`.
 - **What was proven.** The verified switch, the speed suite, and the high-speed integrity suite, on the cards that
   negotiate. *«TBD: burn-down — which cards the high-speed runs covered.»*
 - **What it gains.** The "CMD6 High Speed mode" observation in `SD-CARD-PERFORMANCE.md` (Key Observations) says what

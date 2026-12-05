@@ -794,6 +794,23 @@ every subsequent transfer fails until re-init. All four exits — the three
 verification-failure paths, a user `setSPISpeed()`, and `unmount()` — route through
 the same switch-back.
 
+**The switch back is confirmed, and a card that does not confirm it is re-initialised.**
+The switch-back's own reply is not taken as proof: with the host clock at the default-mode
+rate, the driver asks the card which function it has selected (a CMD6 mode 0 query, which
+changes nothing). Only a reply naming the default function confirms it. Any other reply, and
+a query that cannot be read, leaves a card that may still be timing its data for high speed
+while the host samples it for default speed, so the driver re-initialises the card: CMD0
+returns a card to the default function (Physical Layer 4.3.10). There is one confirmation and
+one re-initialisation, and the confirmation is not repeated. The re-initialisation is the
+whole card initialization of a mount and takes as long. It keeps the mounted volume,
+the open handles, the working directories and the driver's mode, puts command-CRC checking
+back as the session had set it, and keeps the `lastStatusUnverified()` bits; what any
+initialisation resets (the card warnings and probe results, the per-card counters, the
+reply-fault record) starts again. A failed attempt still reports its own failure in `ERROR()`;
+only a re-initialisation that itself fails replaces it, with the init's code, and that session
+then needs `unmount()` and `mount()`. An `unmount()` whose re-initialisation fails returns that
+code when nothing before it failed.
+
 ### Sharing the Bus with Another Device
 
 The driver does not arbitrate the bus: the worker cog configures SCK, MOSI, MISO and CS
@@ -924,6 +941,24 @@ After card initialization completes (CMD0/CMD8/ACMD41/CMD58), the driver reads t
 
 - SDHC/SDXC (CSD v2.0): Fixed at 100ms per specification
 - SDSC (CSD v1.0): 100 times TAAC, clamped to 100 ms - 5 s. NSAC is not used
+
+**A read given up after its command went out is stopped before the card is deselected.** A
+card that took a read command and has not finished sending its block is still in the read's
+data state: deselected there, it answers later commands as illegal, or goes on sending under
+the next one. So every exit that gives a data read up with the block not taken sends CMD12
+with chip select still low, waits out its busy, and only then deselects (a stop that fails is
+followed by `recoverToIdle()`): a single-block read whose start token never came, whose
+token byte was neither idle nor a start token, whose R1 carried a fatal bit, or whose burst
+the streamer did not finish; a multi-block read whose command R1 was not clean; a register
+read (CSD, CID, SCR, SD Status, the CMD6 block) that got an error R1, no R1 or no start
+token; and the init's own probe reads that got no start token. The stop changes neither the
+status the call returns nor its retry behaviour, and only the start-token timeout's stop can
+feed the `E_CARD_WEDGED` history. Three exits send none, because there is no read to stop or
+no way to send one: a single-block or multi-block read command the card never answered (the
+command's own timeout has already deselected the card), a single-block read command (CMD17)
+the card refused on its CRC-7 (it did not execute it, and the read is sent again), and a
+single-block or register read that met a line held low (`$00` where a token was due), which
+is not a byte the card sent.
 
 **Write timeouts** (`card_write_timeout_ms`): Used by `writeSector()` and `waitBusyComplete()` when waiting for the card to finish programming flash. Write timeouts are longer than read timeouts because flash programming is inherently slower than reading.
 

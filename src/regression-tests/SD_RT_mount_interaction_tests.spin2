@@ -20,6 +20,9 @@
 ''   - After a high-speed attempt, unmount() and mount() leave high speed off, the SPI clock where
 ''     it was, and the card usable (the unmount's own return to default speed is a test of
 ''     SD_RT_mount_tests)
+''   - A switch back from high speed that the card does not confirm (after a failed attempt, in
+''     setSPISpeed() and in unmount()) re-initialises the card, and the mounted volume and a file
+''     open across it go on working (needs SD_INCLUDE_TEST_HOOKS)
 ''   - A double mount keeps an open file handle, sends the card nothing and keeps the free count,
 ''     and keeps the working directory; each outcome is read raw from the card as well as through
 ''     the driver
@@ -115,27 +118,43 @@ CON
      RELOC_SCAN_CELLS         = 8_192
      RELOC_CLUSTERS_TAKEN     = 3                       ' clusters in use after the move that were free before it: the moved root, a new file, a new directory
 
-' SD_INCLUDE_ALL brings in the debug getters (getRxCallCount()) and the raw tier. The suite uses
-' no test hook.
+' SD_INCLUDE_ALL brings in the debug getters (getRxCallCount()), the raw tier and the speed tier.
+' SD_INCLUDE_TEST_HOOKS brings in the two hooks of the high-speed fallback test: the failed
+' verify read and the switch back read as unconfirmed.
 #ifdef __SPINTOOLS__
 #ifndef RT_FLAGS_FROM_BUILD
 #define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
 #endif
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #ifndef RT_FLAGS_FROM_BUILD
 #define SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #endif
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
+#endif
+
+' The high-speed fallback test needs the hooks (MI_HOOKS). The suite's own flag block has them.
+' In a build that takes its flags from the build line (-D RT_FLAGS_FROM_BUILD) the test is built
+' only when the line names TEST_HOOKS; without it the test is opened and marked NOT RUN.
+#ifdef RT_FLAGS_FROM_BUILD
+#ifdef SD_INCLUDE_TEST_HOOKS
+#define MI_HOOKS
+#endif
+#else
+#define MI_HOOKS
 #endif
 
 OBJ
@@ -213,30 +232,56 @@ CON { suite declaration }
   '
   '   1  after a high-speed attempt, unmount() and mount() (6 when the card table holds a
   '      high-speed answer for the card, 5 when it does not; card-dependent)
-  '   2  double mount keeps the open handle (8)
-  '   3  double mount keeps the working directory (7)
-  '   4  a root directory away from cluster 2 (14)
-  '   5  the card restored after the root move (7)
-  '   6  unmount() and stop() (2)
+  '   2  a switch back from high speed that is not confirmed re-initialises the card and the
+  '      mounted volume goes on working (FALLBACK_CHECKS on a card the table records as
+  '      switching, else NOT RUN; card-dependent, and NOT RUN in a build without the hooks)
+  '   3  double mount keeps the open handle (8)
+  '   4  double mount keeps the working directory (7)
+  '   5  a root directory away from cluster 2 (14)
+  '   6  the card restored after the root move (7)
+  '   7  unmount() and stop() (2)
   '
-  ' The fixed checks are 8 + 7 + 14 + 7 + 2 = 38 (test 1 is the card-dependent one).
+  ' The fixed checks are 8 + 7 + 14 + 7 + 2 = 38 (tests 1 and 2 are the card-dependent ones).
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript of a run on a card that runs everything.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' every test of the suite scores by a sub-check record, so there is no assertion and no bare
   ' recordPass() or recordFail() call.
-  EXPECT_TESTS         = 6
+  EXPECT_TESTS         = 7
   EXPECT_FIXED_CHECKS  = 38
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
+  ' Test 2's own constants. With setTestForceHighSpeedMismatch() armed every read delay's first
+  ' verify read fails, so an attempt makes exactly this many verify reads and the hook fires
+  ' once for each; the unconfirmed switch back is one injection more. Its checks, counted from
+  ' the source: 9 for the failed attempt, 5 for the speed change, 6 for the unmount.
+  HS_VERIFY_READS_MAX  = 3
+  FALLBACK_CHECKS      = 20
+
 DAT { suite declaration }
 
-' The tests whose run depends on the card, by number. Each is held to its own declared check
-' count when it runs:
+' The high-speed fallback test's title, its file, and the two halves of what the file holds: the
+' first written through the handle before the failed attempt, the second through the same
+' handle after it.
+ttlFallback     BYTE    "A switch back from high speed that is not confirmed re-initialises the card, and the mounted volume and its open file go on working", 0
+fbFile          BYTE    "HSFALLBK.TXT", 0
+fbPart1         BYTE    "written before the attempt; ", 0
+fbPart2         BYTE    "written after the card was initialised again", 0
+fbWhole         BYTE    "written before the attempt; written after the card was initialised again", 0
+
+' The tests whose run depends on the card or the build, by number. Each is held to its own
+' declared check count when it runs:
 '   1   After a high-speed attempt, unmount() and mount() leave high speed off: 6 checks when the card table holds a high-speed answer for the card, 5 when it holds none
+'   2   The unconfirmed switch back (a card the table records as switching to high speed;
+'       FALLBACK_CHECKS checks): high-speed. In a build without SD_INCLUDE_TEST_HOOKS it is NOT
+'       RUN for the build
                 ALIGNL
-cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 0
+#ifdef MI_HOOKS
+cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_HIGH_SPEED, 0
+#else
+cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_BUILD, 0
+#endif
 
 CON { suite cog }
 
@@ -266,6 +311,9 @@ PUB go() | suiteCog
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
     utils.declareListedChecks(1, 5, 6, 0, 0)               ' the high-speed unmount test: 5 sub-checks (the unmount, the remount, the HS flag, the SPI clock, the round trip), and a sixth, the attempt's answer against the card table, when the table holds one; no single score
+#ifdef MI_HOOKS
+    utils.declareListedChecks(2, FALLBACK_CHECKS, FALLBACK_CHECKS, 0, 0)    ' the unconfirmed switch back, on a card that switches; no single score
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -344,6 +392,11 @@ PRI runTests() | status
         return
 
     speedUnmountExit()
+#ifdef MI_HOOKS
+    speedFallbackReinit()
+#else
+    utils.skipTestForBuild(@ttlFallback, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read or to leave the switch back unconfirmed")
+#endif
     doubleMountHandle()
     doubleMountCwd()
     relocatedRootInteraction()
@@ -398,6 +451,124 @@ PRI speedUnmountExit() | hsExpect, bTableKnows, hsResult, errCode, freqBefore, u
     debug("   round trip at sector ", udec_(scratchLba), " after the remount: write status ", sdec_(writeStatus), ", read status ", sdec_(readStatus))
     utils.evaluateSubBool(bMatch, @"a raw round trip with this run's nonce pattern works after the unmount and remount", true)
     utils.showSubTestResults()
+
+#ifdef MI_HOOKS
+PRI speedFallbackReinit() | hsExpect, handle, written, resetsBefore, bCrcDefault, bCrcSet, freqBefore, hsResult, errCode, hookCount, bClosed, hz, unmountStatus, remountStatus
+' One test, on a card the card table records as switching to high speed, with a volume mounted
+' and a write handle open: every exit from high speed whose switch back the card does not
+' confirm re-initialises the card, and the mounted volume and the open file go on working.
+' setTestForceSwitchUnconfirmed() makes the next confirmation read as unconfirmed after the card
+' was asked as usual, so the card itself is in default speed mode each time; what is forced is
+' the driver's verdict, and what is tested is everything the driver does after it. The count of
+' those re-initialisations (getTestSpeedResetCount()) is read before the first and after each.
+'
+' The failed attempt: every verify read is failed (setTestForceHighSpeedMismatch()) and the
+' switch back after it is unconfirmed. attemptHighSpeed() returns FALSE with its own failure,
+' E_IO_ERROR, in ERROR(), high speed is off, the card was re-initialised once, command-CRC
+' checking is as the session had set it (it is turned off first on a card whose init turns it
+' on, so an init that was not followed by the session's setting shows), and the file opened
+' before the attempt takes its second half through the same handle, closes, and reads back whole.
+'
+' The speed change: an unarmed attempt switches the card, and setSPISpeed() with the switch
+' back unconfirmed returns the clock asked for, with high speed off, one more
+' re-initialisation, and the file still read whole.
+'
+' The unmount: an unarmed attempt switches the card again, and unmount() with the switch back
+' unconfirmed returns SUCCESS after one more re-initialisation; the next mount() succeeds with
+' high speed off and the file read whole. The file is deleted at the end.
+'
+' A card the table records as not switching, or holds no answer for, is NOT RUN: its attempt
+' never reaches a switch back.
+'
+' @local hsExpect - What the card table says about the card switching to high speed
+' @local handle - The file's write handle, opened before the attempt
+' @local written - writeHandle()'s answer for the first half, then for the second
+' @local resetsBefore - getTestSpeedResetCount() before the armed attempt
+' @local bCrcDefault - Command-CRC checking as the mount's init left it
+' @local bCrcSet - Command-CRC checking as the session set it before the attempt
+' @local freqBefore - getSPIFrequency() before the attempt
+' @local hsResult - attemptHighSpeed()'s answer
+' @local errCode - ERROR() straight after the armed attempt
+' @local hookCount - Injections the armed attempt took
+' @local bClosed - The write handle closed with SUCCESS
+' @local hz - What setSPISpeed() returned
+' @local unmountStatus - The armed unmount()'s status
+' @local remountStatus - The mount() after it
+
+    utils.startTestGroup(@"High-Speed Fallback On A Mounted Volume")
+    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount for the high-speed fallback test")
+        return
+    utils.startTest(@ttlFallback)
+    hsExpect := cards.highSpeed(cardIdx)
+    if cards.isNo(hsExpect)
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches a switch back")
+        return
+    elseif NOT cards.isYes(hsExpect)
+        utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table holds no high-speed answer for this card, so whether its attempt reaches a switch back is unknown")
+        return
+    utils.setCheckCountPerTest(FALLBACK_CHECKS)
+
+    ' The session's own state before the attempt: the clock, command-CRC checking set away from
+    ' what init chooses where init chooses on, and a file with its first half in an open handle.
+    sd.clearTestErrors()
+    freqBefore := sd.getSPIFrequency()
+    bCrcDefault := sd.commandCRCChecking() <> 0
+    if bCrcDefault
+        sd.setCommandCRCChecking(FALSE)
+    bCrcSet := sd.commandCRCChecking() <> 0
+    sd.deleteFile(@fbFile)
+    handle := sd.createFileNew(@fbFile)
+    written := sd.writeHandle(handle, @fbPart1, strsize(@fbPart1))
+    utils.noteValues5(@"   before the attempt: clock %u Hz, command-CRC checking after init %d, as set %d, handle %d, first half written %d", freqBefore, bCrcDefault, bCrcSet, handle, written)
+
+    ' The failed attempt, its switch back unconfirmed
+    resetsBefore := sd.getTestSpeedResetCount()
+    sd.setTestForceHighSpeedMismatch(HS_VERIFY_READS_MAX)
+    sd.setTestForceSwitchUnconfirmed()
+    hsResult := sd.attemptHighSpeed()
+    errCode := sd.ERROR()                                                       ' Capture before any later call can move the slot
+    hookCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.noteValues4(@"   armed attemptHighSpeed() %d, ERROR() %d, injections %u, re-initialisations %u", hsResult, errCode, hookCount, sd.getTestSpeedResetCount() - resetsBefore)
+    utils.evaluateSubValue(hookCount, @"every verify read was failed and the switch back was read as unconfirmed (injections: one per read delay, and one)", HS_VERIFY_READS_MAX + 1)
+    utils.evaluateSubValue(sd.getTestSpeedResetCount() - resetsBefore, @"the card was re-initialised once", 1)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
+    utils.evaluateSubValue(errCode, @"ERROR() holds the attempt's own failure, not the re-initialisation's", sd.E_IO_ERROR)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after it", false)
+    utils.evaluateSubBool((sd.commandCRCChecking() <> 0) == bCrcSet, @"command-CRC checking is as the session set it before the attempt", true)
+    written := sd.writeHandle(handle, @fbPart2, strsize(@fbPart2))
+    utils.evaluateSubValue(written, @"the handle opened before the attempt takes the second half (bytes written)", strsize(@fbPart2))
+    bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+    utils.evaluateSubBool(bClosed, @"and closes with SUCCESS", true)
+    utils.evaluateSubBool(fileHolds(@fbFile, @fbWhole), @"the file reads back whole through a new handle", true)
+
+    ' The speed change, its switch back unconfirmed
+    hsResult := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsResult, @"an unarmed attempt after it switches the card (precondition)", true)
+    sd.setTestForceSwitchUnconfirmed()
+    hz := sd.setSPISpeed(freqBefore)
+    sd.clearTestErrors()
+    utils.noteValues4(@"   armed setSPISpeed(%u) returned %u, ERROR() %d, re-initialisations %u", freqBefore, hz, sd.ERROR(), sd.getTestSpeedResetCount() - resetsBefore)
+    utils.evaluateSubValue(hz, @"setSPISpeed() with its switch back unconfirmed returns the clock asked for (Hz)", freqBefore)
+    utils.evaluateSubValue(sd.getTestSpeedResetCount() - resetsBefore, @"the card was re-initialised once more (2 in all)", 2)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after the speed change", false)
+    utils.evaluateSubBool(fileHolds(@fbFile, @fbWhole), @"the file still reads back whole", true)
+
+    ' The unmount, its switch back unconfirmed
+    hsResult := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsResult, @"an unarmed attempt switches the card again (precondition)", true)
+    sd.setTestForceSwitchUnconfirmed()
+    unmountStatus := sd.unmount()
+    sd.clearTestErrors()
+    utils.evaluateSubValue(unmountStatus, @"unmount() with its switch back unconfirmed", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getTestSpeedResetCount() - resetsBefore, @"the card was re-initialised once more (3 in all)", 3)
+    remountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(remountStatus, @"mount() after that unmount", sd.SUCCESS)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after the remount", false)
+    utils.evaluateSubBool(fileHolds(@fbFile, @fbWhole), @"the file reads back whole after the remount", true)
+    utils.showSubTestResults()
+    utils.requireSetup(sd.deleteFile(@fbFile) == sd.SUCCESS, @"CLEANUP: the high-speed fallback test's file deleted")
+#endif
 
 PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result, freeBefore, rxBefore, rxAfter, bRxSame, bFreeSame
 ' A mount() while mounted keeps a write handle open across it. The 20 bytes written are this

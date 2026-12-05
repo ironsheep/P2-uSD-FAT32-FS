@@ -1418,7 +1418,9 @@ DAT  ' ---- Singleton Control ----
         ' HIGH-SPEED MODE STATE. TRUE if and only if the CARD is in
         ' CMD6 high-speed mode. Set at the ONE point where the switch is verified
         ' (do_attempt_high_speed); cleared at the ONE point that switches the card
-        ' back (applyDefaultSpeedMode). Nothing else may write it.
+        ' back (applyDefaultSpeedMode), and where a CMD0 returns the card to the default
+        ' mode (initCard(), and stop()'s release of a card that answers idle). Nothing
+        ' else may write it.
         '
         ' This exists because the mode cannot be inferred from the host clock. A
         ' test of spi_freq >= 50_000_000 is false at every sysclk that cannot
@@ -1829,10 +1831,11 @@ DAT  ' ---- Singleton Control ----
 #endif
 #ifdef SD_INCLUDE_SPEED
 #ifdef SD_INCLUDE_INSTRUMENT
-        ' What the last readSwitchResultRaw() saw of the card's access mode
-        ' (debugGetLastSwitchConfirm()): function group 1 as the card reported it to the mode-0
-        ' query, and the query's status, once after the switch back (the confirmation) and once
-        ' before the switch (the control). -2 when that query was not asked.
+        ' What the card last reported of its access mode (debugGetLastSwitchConfirm()): function
+        ' group 1 as it answered the mode-0 query, and the query's status, after a switch back
+        ' (the confirmation, which every switch back is followed by) and before
+        ' readSwitchResultRaw()'s switch (the control). -2 when that query was not asked since
+        ' the last readSwitchResultRaw() began.
         switch_confirm_fn                       LONG    -2
         switch_confirm_status                   LONG    0
         switch_control_fn                       LONG    -2
@@ -2233,6 +2236,13 @@ DAT  ' ---- Singleton Control ----
         test_force_dresp                        LONG    -1                       ' Substitute the write data-response token, so the CRC-reject, write-error and unknown arms are reachable from a healthy card (-1 = report what the card sent)
         test_force_dresp_skip                   LONG    0                        ' Let this many data responses through untouched first, so a MID-STREAM block of a CMD25 can be the one rejected
         test_force_token_timeout                LONG    0                        ' TRUE: the next single-block read's start-token wait sees no token and runs to its deadline (one-shot)
+        ' The byte the next single-block read's start-token wait is handed in place of a token. A
+        ' byte with a bit of its high nibble set is handed as the wait's first byte, so the card
+        ' still has its whole block to send; a byte shaped like a data error token (high nibble
+        ' clear) is handed once half the wait's span has passed, the card's own block clocked out
+        ' and passed over before it, so the card is sending nothing. Not set aside by
+        ' quietTestHooks(), as test_force_token_timeout is not.
+        test_force_token_byte                   LONG    -1                       ' The byte handed to the wait ($01..$FD; -1 = disarmed; one-shot)
         test_force_wcrc_after                   LONG    0                        ' Multi-block blocks still to be sent before the one whose CRC-16 goes out inverted: counts down per block, the block that takes it to 0 is corrupted (0 = disarmed)
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
         test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
@@ -2294,6 +2304,13 @@ DAT  ' ---- Singleton Control ----
         ' The high-speed verify hook: how many verify reads still come back with a wrong long. Read
         ' by the worker in the high-speed attempt only.
         test_force_hs_mismatch                  LONG    0                        ' Verify reads still to be corrupted (0 = disarmed)
+        ' The switch-back hook: the next confirmation of a switch back to default speed mode that
+        ' settleDefaultSpeed() makes is read as not confirmed, after the card was asked as usual,
+        ' so the card re-initialisation that follows an unconfirmed switch back is reachable on a
+        ' card that switched back cleanly. The count beside it is a plain count of those
+        ' re-initialisations, never cleared or set aside, read before and after a call.
+        test_force_switch_unconfirmed           LONG    0                        ' Flag: the next switch back settled reads as not confirmed (one-shot)
+        test_speed_resets                       LONG    0                        ' Card re-initialisations made for an unconfirmed switch back, since load
         test_init_line_ms                       LONG    0                        ' The next init's busy check reads test_init_line_value for this many ms (0 = disarmed; one-shot)
         test_init_line_value                    LONG    0                        ' The byte that check reads in place of the card's while armed
         test_init_cmd12_unheard                 LONG    0                        ' The next init's CMD12 R1 wait reads $FF in place of each byte the card sends (0 = disarmed; one-shot)
@@ -3058,8 +3075,12 @@ PUB unmount() : status
 '' A second unmount() while the worker still runs is a different case: no volume is mounted and
 '' no handle is open, so there is nothing to flush and it returns SUCCESS.
 ''
-'' AN UNMOUNT THAT LEAVES HIGH-SPEED MODE brings the SPI clock down to the card's default-mode
-'' rate, never above the card's own CSD ceiling.
+'' AN UNMOUNT THAT LEAVES HIGH-SPEED MODE switches the card back to default speed mode, brings
+'' the SPI clock down to the card's default-mode rate, never above the card's own CSD ceiling,
+'' and asks the card which mode it is in. A card that does not confirm the default mode is
+'' re-initialised, after every write of the unmount has reached it; if that re-initialisation
+'' fails and nothing before it did, its code is what unmount() returns: the volume was
+'' unmounted, and the card is not usable until it is initialized again.
 ''
 '' AFTER A MOUNT() OR INITCARDONLY() THAT WAS REFUSED, unmount() returns what the session it
 '' finds would give:
@@ -6520,7 +6541,27 @@ PUB attemptHighSpeed() : bHsActive | status, data
 '' Queries capability, switches mode, then verifies READ-ONLY: a baseline
 '' sector captured at the pre-switch speed is re-read at 50 MHz and compared.
 '' Nothing is written to the card at the unverified speed.
-'' Safe to call - will not break operation on failure (falls back to 25 MHz).
+'' Safe to call on a mounted volume: a failed attempt falls back to the card's default-mode
+'' rate (25 MHz at most) and leaves the volume and its open files usable.
+''
+'' THE FALLBACK IS CONFIRMED, AND A CARD THAT DOES NOT CONFIRM IT IS RE-INITIALISED. After a
+'' failed switch or a failed verify the clock is at the default-mode rate, the card is switched
+'' back to default speed mode, and it is then asked which mode it is in. When it confirms the
+'' default mode nothing more happens. When it does not (the query cannot be read, or reports
+'' another function) the card may still be sending on high-speed timing, where every reply
+'' reads wrong at the default-mode clock, so the driver initializes the card again, the one
+'' way to put it back in the default mode whatever it was doing. That takes as long as the
+'' card initialization of a mount. The mounted volume, the open handles and their buffered
+'' data, the working directories and the driver's mode are kept; what the driver learned of
+'' the card at init is learned again, so cardWarnings() and the probe results are the new
+'' init's, the per-card counters (getCRCMismatchCount(), getCRCRetryCount() and the others)
+'' and the reply-fault record start again, the SD_INCLUDE_INSTRUMENT settings that every init
+'' puts back are put back, and the clock is the one init chooses. The bits lastStatusUnverified() already
+'' held are kept, and command-CRC checking is put back as setCommandCRCChecking() last left
+'' it. ERROR() still holds the attempt's own failure. Only if the card cannot be initialized
+'' again does ERROR() hold that initialization's code instead (E_NO_CARD, E_TIMEOUT and the
+'' rest, as mount() gives them): the card is then not usable, every later call on it fails,
+'' and the caller should unmount() and mount() again.
 ''
 '' The sector verified is the volume's boot sector (sector 0 when no volume is mounted): a
 '' sector that varies, so a read that is off by a bit cannot compare equal. The read delay High-Speed
@@ -6559,11 +6600,14 @@ PUB attemptHighSpeed() : bHsActive | status, data
 ''                   sector holds one byte value throughout, so no verify on it could show a
 ''                   misaligned read (then nothing is switched). A failed query leaves the clock
 ''                   where it was; after a failed switch or verify the card is put back in
-''                   default speed mode.
+''                   default speed mode and that is confirmed, or the card is initialized
+''                   again (see above).
 ''   another code  - the read that captures the baseline sector failed, or a verify read failed
 ''                   in a way no read delay explains (no start token, an error token, the card's
 ''                   status): its code. After a verify read the card is put back in default
-''                   speed mode
+''                   speed mode and that is confirmed, or the card is initialized again. Or
+''                   the card had to be initialized again after a failed switch or verify and
+''                   that initialization failed: its code, as mount() gives it
 ''   E_NOT_MOUNTED - no worker cog is running, so nothing could be asked
 ''   E_ASYNC_BUSY  - the calling cog's own async operation is in flight (a build with
 ''                   SD_INCLUDE_ASYNC), so nothing could be asked
@@ -6729,12 +6773,15 @@ PUB readSwitchResultRaw(p_buf) : status
 
 #ifdef SD_INCLUDE_INSTRUMENT
 PUB debugGetLastSwitchConfirm() : fn, status, controlFn, controlStatus
-'' DIAGNOSTIC ONLY: what the card answered, during the last readSwitchResultRaw() the worker
-'' carried out, to the mode-0 CMD6 query with every group $F, which changes nothing. It is asked
-'' after the switch back (the confirmation) and, once debugSetSwitchControl(TRUE) is set, also
-'' before the mode 1 switch (the control: the same query on a card that has not switched).
-'' A call refused before it reached the worker (no worker, an async operation in flight, a wedged
-'' card) leaves the previous call's values. Production applications must NOT call this.
+'' DIAGNOSTIC ONLY: what the card last answered to the mode-0 CMD6 query with every group $F,
+'' which changes nothing. It is asked after every switch back the driver sends (the
+'' confirmation: in readSwitchResultRaw(), after a failed High-Speed entry, and when a speed
+'' change or unmount leaves High-Speed) and, once debugSetSwitchControl(TRUE) is set, also
+'' before readSwitchResultRaw()'s mode 1 switch (the control: the same query on a card that has
+'' not switched). Each readSwitchResultRaw() starts both at -2; the other confirmations replace
+'' the confirmation's two values and leave the control's. A call refused before it reached the
+'' worker (no worker, an async operation in flight, a wedged card) leaves the previous call's
+'' values. Production applications must NOT call this.
 ''
 '' Function group 1 is byte 16 bits [3:0]: 0 reads as default speed, 1 as High-Speed, $F as "no
 '' function". -1 means the query was asked and its block could not be read (its status says why);
@@ -6766,7 +6813,8 @@ PUB debugGetLastSwitchBack() : fn, status
 '' DIAGNOSTIC ONLY: what the card answered to the last switch back the driver sent it (CMD6 with
 '' every group set to $F except group 1 set to function 0, which readSwitchResultRaw() and a failed
 '' High-Speed entry send, and a speed change and unmount send only while High-Speed is active).
-'' The answer is the switch back's own status block, which the driver does not otherwise look at.
+'' The answer is the switch back's own status block; the confirmation that follows every switch
+'' back takes its function group 1 into account and judges nothing else of it.
 '' Each readSwitchResultRaw() sets it to -2 with status SUCCESS after its control query (see
 '' debugSetSwitchControl()) and before its mode 1 switch, so -2 after the call means that call sent
 '' no switch back: the card refused the switch or refused CMD6, answered a function other than 1,
@@ -6830,7 +6878,12 @@ PUB setSPISpeed(freq) : actual_hz | status, data
 '' rate was validated for that card.
 ''
 '' Setting a speed while the card is in high-speed mode takes the card out of it
-'' (isHighSpeedActive() then reads FALSE). With no worker cog running nothing is set: the call
+'' (isHighSpeedActive() then reads FALSE): the card is switched back to default speed mode and
+'' asked which mode it is in before the new clock is applied. A card that does not confirm the
+'' default mode is re-initialised, as attemptHighSpeed() describes for its own fallback (the
+'' card's probe results and per-card counters start again; a mounted volume and its open files
+'' are kept); if that re-initialisation fails the call returns 0 with the init's code in
+'' ERROR(), and the card is not usable until it is mounted or initialized again. With no worker cog running nothing is set: the call
 '' returns 0 and stores E_NOT_MOUNTED in ERROR(). It also returns 0 with E_ASYNC_BUSY when the
 '' calling cog's own async operation is in flight (a build with SD_INCLUDE_ASYNC), with
 '' E_STACK_OVERFLOW when the worker's stack guard was found overwritten, and with E_CARD_WEDGED
@@ -6949,8 +7002,9 @@ PUB eraseBlockSectors() : sectors
 PUB isHighSpeedActive() : bActive
 '' Check whether the CARD is in CMD6 high-speed mode -- entered by a verified
 '' attemptHighSpeed(), left by a later setSPISpeed() or by unmount() (each sends the CMD6
-'' switch back), by stop() when the card answers its CMD0 idle, by the driver's own re-init
-'' of the card for a resend, and cleared at the start of every init. A stop() whose CMD0 is
+'' switch back, and each then confirms it), by stop() when the card answers its CMD0 idle, by
+'' the driver's own re-initialisation of a card whose switch back it could not confirm, and
+'' cleared at the start of every init. A stop() whose CMD0 is
 '' not answered idle leaves it TRUE: the card may still be in high-speed mode.
 ''
 '' This reports the card's MODE, not a clock threshold. The actual SPI frequency
@@ -7070,8 +7124,8 @@ PUB getWriteRejectCMD13() : status_check, r2_resp
 PUB getWriteBusyExpired() : bExpired
 '' Get whether a busy wait ran out in the last write. Every write clears the flag when it
 '' starts and reads it when it ends, so TRUE means one of that write's own busy waits
-'' reached its ceiling. A wait that is not a write's, such as the erase's
-'' or stop()'s, does not set it. It is the timeout's own record, where getWriteDiag() and
+'' reached its ceiling. The erase's wait and stop()'s do not set it. The busy wait after a
+'' read's CMD12 stop does set it when it runs out, between writes. It is the timeout's own record, where getWriteDiag() and
 '' getLastCMD25FailPath() report the path the call took.
 ''
 '' @returns bExpired - TRUE when the last write's busy wait ran out, FALSE otherwise
@@ -7561,7 +7615,7 @@ PUB getLastCMD12R1() : r1
 
 PUB getLastCMD12Result() : code
 '' Get last CMD12 outcome - 0=ok, 1=R1 timeout, 2=R1 error bits (an R1 that was not $00; the
-'' stop of a multi-block read only), 3=busy timeout. The stop of a refused multi-block write
+'' stop of a read only: multi-block, single-block, register or init probe), 3=busy timeout. The stop of a refused multi-block write
 '' block takes any R1 and waits out its busy, so it reads 0, 1 or 3.
 ''
 '' @returns code - Outcome code
@@ -8787,6 +8841,34 @@ PUB setTestForceTokenTimeout()
 
   test_force_token_timeout := TRUE
 
+PUB setTestForceTokenByte(value)
+'' TEST HOOK: the next single-block read (readSector(): readSectorRaw(), and the filesystem's own
+'' reads) is handed this byte where its start token is due, so the read ends as it does for a
+'' byte that is neither $FF nor the token: E_BAD_RESPONSE, with the read stopped by one CMD12
+'' before the card is deselected (getTestCmd12StopCount() rises by 1, and getLastCMD12R1()
+'' holds what the stop drew).
+''
+'' WHAT THE CARD IS DOING WHEN THE STOP ARRIVES depends on the byte, as it does for a real one:
+''   - a bit of the high nibble set ($10..$FD, never a data error token): the byte replaces the
+''     first byte of the wait, so the card still has its start token, block and CRC to send and
+''     the stop meets a card in the middle of its read;
+''   - the high nibble clear ($01..$0F, the shape of a data error token): every byte of the wait
+''     reads $FF until half the wait's span (the card's read timeout) has passed, the card's own
+''     block clocked out and passed over as setTestForceTokenTimeout() passes it, and the byte is
+''     handed then, so the stop meets a card that is sending nothing, as one that sent a real
+''     error token is.
+''
+'' $00 is not a value of this hook: the line held low is forced with setTestForceNoAnswer(2),
+'' whose read sends no stop. One-shot: the read that takes the byte disarms it, and
+'' getTestErrorCount() rises by 1. clearTestErrors() disarms it.
+''
+'' @param value - The byte to hand to the wait, $01..$FD; any other value disarms
+
+  if value >= $01 AND value <= $FD
+    test_force_token_byte := value
+  else
+    test_force_token_byte := -1
+
 PUB getTestNoAnswer() : bNoAnswer
 '' TEST HOOK: whether the last command left the card marked as having given no usable answer
 '' (card_no_answer), as the worker reads it when the command ends. Read it straight after the
@@ -9074,7 +9156,9 @@ PUB setTestForceRegisterR1(r1Value, count)
 '' its end on the wire (its data block and CRC are read as it sent them), and the forged
 '' status is reported in place of the result. A card that answers an error R1 sends no data
 '' block, so this leaves the card where that error would have left it, and the next read
-'' starts in step. The buffer may hold the card's register bytes after a forced failure, as
+'' starts in step. The attempt then ends as any attempt with that status ends: the read is
+'' stopped with one CMD12 before the card is deselected, so getTestCmd12StopCount() rises by 1
+'' for each attempt given a non-zero substitute. The buffer may hold the card's register bytes after a forced failure, as
 '' it may after any failed read; the status is what a caller acts on. On an attempt given a
 '' non-zero substitute, the register CRC hooks (setTestForceRegisterCrcError(),
 '' setTestForceRegisterCrcValue()) do not act and spend no count.
@@ -9179,8 +9263,12 @@ PUB setTestCardSizeSectors(sectors) : previous
 
 PUB getTestCmd12StopCount() : count
 '' Get the number of CMD12 stops the driver has sent since it was loaded: one for each stop of
-'' a multi-block read, of a single-block read whose start token never came, and of a refused
-'' multi-block write block. The count is never reset, and
+'' a multi-block read, of a single-block read given up after its command went out (no start
+'' token, a byte that is neither $FF nor the token, a fatal R1, a burst that did not finish), of
+'' a register read that drew an error R1, no R1 or no data token, of an init probe read whose
+'' data token never came, and of a refused multi-block write block. A single-block read that met
+'' the line held low ($00), a register read whose data-token wait ended on that held line, and
+'' a single-block read command (CMD17) the card refused on its CRC send none. The count is never reset, and
 '' clearTestErrors() leaves it alone, so a test reads it before and
 '' after a call and takes the difference to learn how many stops that call sent. A stop is
 '' counted once it has gone out and been judged. The CMD12 that init sends ahead of CMD0 is
@@ -9409,6 +9497,7 @@ PUB clearTestErrors()
   test_force_dresp_skip := 0
   test_force_wcrc_after := 0
   test_force_token_timeout := 0
+  test_force_token_byte := -1
   test_force_register_crc_error := 0
   test_force_register_crc_cmd := -1
   test_force_register_crc_skip := 0
@@ -9439,6 +9528,7 @@ PUB clearTestErrors()
   test_force_preselect_cmd := -1
   test_force_r1_lead_cmd := -1
   test_force_hs_mismatch := 0
+  test_force_switch_unconfirmed := 0
   test_init_line_ms := 0
   test_init_cmd12_unheard := 0
   test_init_cmd12_polls := 0
@@ -9544,12 +9634,33 @@ PUB setTestForceHighSpeedMismatch(count)
 '' makes exactly three verify reads, one per delay, and a count of 3 fails all three: the hook
 '' then fires 3 times. What the attempt does when every delay failed is what the test sees: it
 '' returns FALSE with E_IO_ERROR in ERROR(), puts the clock back to the card's default-mode rate
-'' and the card back in default speed mode, and drops the data cache that holds the suspect
-'' bytes. clearTestErrors() disarms it.
+'' and the card back in default speed mode, asks the card which mode it is in, and drops the
+'' data cache that holds the suspect bytes. clearTestErrors() disarms it.
 ''
 '' @param count - Verify reads to fail (0 disarms)
 
   test_force_hs_mismatch := count #> 0
+
+PUB setTestForceSwitchUnconfirmed()
+'' TEST HOOK: the next switch back to default speed mode that the driver confirms for itself
+'' (after a failed attemptHighSpeed(), and when setSPISpeed() or unmount() leaves high speed) is
+'' read as not confirmed. The switch back and the query that confirms it go to the card as they
+'' do unarmed; only the verdict changes. The driver then does what it does for a card whose
+'' mode it cannot tell: it re-initialises the card, and getTestSpeedResetCount() rises by 1.
+'' readSwitchResultRaw()'s own confirmation does not take the hook. One-shot: the confirmation
+'' that takes it disarms it, and getTestErrorCount() rises by 1. clearTestErrors() disarms it.
+
+  test_force_switch_unconfirmed := TRUE
+
+PUB getTestSpeedResetCount() : count
+'' Get the number of times the driver has re-initialised the card because a switch back to
+'' default speed mode could not be confirmed, since it was loaded. The count is never reset, and
+'' clearTestErrors() leaves it alone, so a test reads it before and after a call and takes the
+'' difference: 0 for a switch back the card confirmed, 1 for one it did not.
+''
+'' @returns count - Card re-initialisations made for an unconfirmed switch back, since load
+
+  count := test_speed_resets
 
 PUB setTestInitLine(value, ms)
 '' TEST HOOK: the next init meets a card that looks still busy. The busy check (the wait, with
@@ -11488,8 +11599,9 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         ' Mode 1, function group 1 set to High-Speed, every other group $F (no influence). A card
         ' that cannot switch answers $F in the group 1 result and changes nothing. A card that was
         ' in default speed mode and now reports function 1, or whose answer could not be read for
-        ' any reason but a refused CMD6 (E_BAD_RESPONSE: the card did not take the command, so it
-        ' did not switch), is sent the switch back to function 0, and the switch back is then
+        ' any reason but an error R1 to the CMD6 (E_BAD_RESPONSE: taken here as the card not
+        ' having taken the command, so not having switched; a clean R1 misread as an error is
+        ' not told apart from it), is sent the switch back to function 0, and the switch back is then
         ' confirmed by defaultSpeedConfirmed(). One that cannot be confirmed answers E_IO_ERROR,
         ' never SUCCESS; one that is confirmed keeps the mode 1 read's own status. The SPI clock is
         ' not touched, and hs_query_error is left alone, as for the check-mode read.
@@ -11534,8 +11646,18 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         ' frequency threshold, because a threshold is another literal to get wrong
         ' at the next sysclk. The clamp then measures against the default-mode
         ' ceiling, which is the mode the card is now actually in.
+        '
+        ' THE SWITCH BACK IS SETTLED BEFORE THE CLOCK IS THE CALLER'S. It is sent at the
+        ' high-speed clock the link was verified at, the clock then goes to the card's
+        ' default-mode rate, and the card is asked which mode it is in (settleDefaultSpeed()):
+        ' one that does not confirm the default mode is re-initialised, since at a default-mode
+        ' clock every reply of a card still on high-speed timing arrives late. Only when that
+        ' re-initialisation fails does the command report a failure (init's own code), and the
+        ' caller's clock is applied either way.
         if hs_mode_active
-          applyDefaultSpeedMode()
+          wk_data := applyDefaultSpeedMode()
+          setOptimalSpeed()
+          wk_status := settleDefaultSpeed(wk_data)
         applySPISpeed(clampUserSpeed(cmd_param0))
         wk_data := spi_freq
 #endif
@@ -14174,7 +14296,9 @@ PRI do_unmount() : status | sync_status, close_status, idx
 '
 ' @returns status - SUCCESS on clean unmount; first non-SUCCESS encountered
 '                   among (do_sync_all, do_close, releaseEmptyReservation,
-'                   releaseUnnamedChain, updateFSInfo, the FAT[1] write) otherwise. An FSInfo failure reports its own reason (a card-level
+'                   releaseUnnamedChain, updateFSInfo, the FAT[1] write, the card
+'                   re-initialisation after a switch back from high speed that could not be
+'                   confirmed) otherwise. An FSInfo failure reports its own reason (a card-level
 '                   code or E_BAD_FSINFO); a card with no FSInfo is not a failure. When
 '                   all of those succeed, the first failure latched on an open handle
 '                   (h_first_error) is returned instead of SUCCESS.
@@ -14230,9 +14354,19 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' must not be clocked at the high-speed rate by a register read after the unmount.
   ' (Guarded: applyDefaultSpeedMode is [SD_INCLUDE_SPEED] code, and hs_mode_active can
   ' only be TRUE in such a build.)
+  '
+  ' The switch back is settled like every other exit from high speed (settleDefaultSpeed()):
+  ' the card is asked which mode it is in, and one that does not confirm the default mode is
+  ' re-initialised, so a register read after the unmount never meets a card still on
+  ' high-speed timing. Every write of the unmount is already on the card by now. A
+  ' re-initialisation that fails is reported as the unmount's status when nothing before it
+  ' failed: the volume was unmounted, and the card is not usable.
   if hs_mode_active
-    applyDefaultSpeedMode()
+    close_status := applyDefaultSpeedMode()             ' the switch back's own answer for function group 1, read at the high-speed clock
     setOptimalSpeed()                                   ' the card's own default-mode rate, never above its CSD ceiling
+    close_status := settleDefaultSpeed(close_status)
+    if close_status < 0 AND status == SUCCESS
+      status := close_status
 
   ' The negotiation setting is per-MOUNT, not per-session: the next card to arrive is
   ' a different card and must not inherit a policy chosen for this one. Reset here, in
@@ -17355,8 +17489,15 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
 ' fails is expected, so their failures are not latched for FAT[1]'s hard-error bit
 ' (vol_io_failed is put back as the baseline read left it).
 '
+' A FAILED ATTEMPT LEAVES A CARD KNOWN TO BE IN DEFAULT SPEED MODE. Both exits past the switch
+' command (the switch failed, no read delay verified) put the clock at a default-mode rate,
+' send the switch back and settle it (settleDefaultSpeed()): the card is asked which mode it
+' is in, and one that does not confirm the default mode is re-initialised. hs_query_error keeps
+' the attempt's own failure when the card ends usable, and is the re-initialisation's code
+' (last_init_error) when it could not be re-initialised.
+'
 ' @returns hs_ok - TRUE if 50 MHz active, FALSE if fell back to 25 MHz
-' @local rd_status - The baseline read's status, then the delay selection's
+' @local rd_status - The baseline read's status, then the delay selection's, then the settled switch back's
 ' @local bIoFailedBefore - vol_io_failed before the verify reads
 
   DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Attempting high-speed mode...")
@@ -17401,7 +17542,20 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
         ' Switch to high-speed mode
         DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Failed to switch to high-speed")
         hs_query_error := E_IO_ERROR
-        applyDefaultSpeedMode()                         ' Card state unknown after a failed switch -- force default mode
+        ' Card state unknown after a failed switch: it is switched back, and the switch back is
+        ' settled (confirmed, or the card re-initialised). An attempt made with high speed
+        ' already active began at the high-speed clock: the switch back is sent at that clock,
+        ' as the other exits from high speed send theirs, and the clock then goes back to the
+        ' default-mode rate. Otherwise the clock is where the caller had it, and stays there
+        ' unless the card is re-initialised, which ends at the rate init chooses.
+        if hs_mode_active
+          rd_status := applyDefaultSpeedMode()
+          setOptimalSpeed()
+        else
+          rd_status := applyDefaultSpeedMode()
+        rd_status := settleDefaultSpeed(rd_status)
+        if rd_status < 0
+          hs_query_error := rd_status                   ' the card could not be re-initialised: that is what the caller must act on
       else
         ' Set 50 MHz SPI clock
         applySPISpeed(50_000_000)
@@ -17438,8 +17592,13 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
             hs_query_error := rd_status
           hs_read_delay := 0
           setOptimalSpeed()                             ' An unverified 50 MHz link must not stay active: the card's own default-mode rate, never above its CSD ceiling
-          applyDefaultSpeedMode()                       ' ...and neither may the CARD stay in high-speed mode
-          sec_in_buf := -1                              ' buf holds the suspect-speed bytes -- must not stay cached as valid
+          ' ...and neither may the CARD stay in high-speed mode: it is switched back, and the
+          ' switch back is settled (confirmed, or the card re-initialised). The attempt's own
+          ' failure stays in hs_query_error unless the re-initialisation failed.
+          rd_status := settleDefaultSpeed(applyDefaultSpeedMode())
+          if rd_status < 0
+            hs_query_error := rd_status
+          sec_in_buf := -1                              ' buf holds the suspect-speed bytes, or the sector a re-initialisation's probe read: neither stays cached
         else
           DEBUG[CH_HSPEED]("  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE, read delay ", sdec_(effectiveAlignDelay()))
           hs_mode_active := true                        ' The ONE place the card enters high-speed mode
@@ -20851,8 +21010,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' total instead of the per-init count the getter documents.
 #ifdef SD_INCLUDE_HEALTH
   diag_rx_timeouts := 0
-  ' Counts of THIS card's transfers. They clear here and never at unmount, so a program can
-  ' still read how the session went after the unmount, and the next card starts from zero.
+  ' Counts of THIS card's transfers. They clear here, at every init, and unmount does not clear
+  ' them, so a program can still read how the session went after the unmount, and the next
+  ' card starts from zero. An exit from high speed whose switch back is not confirmed
+  ' re-initialises the card (settleDefaultSpeed()), unmount's included, and so clears them too.
   diag_crc_matches := 0
   diag_crc_mismatches := 0
   diag_crc_retries := 0
@@ -22017,7 +22178,18 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' and a command-CRC refusal of CMD18 is not retried as it is here.
       if resp & R1_FATAL_MASK                                                  ' Fatal bits: illegal cmd ($04), address err ($20), param err ($40)
         DEBUG[CH_SECTOR]("  [readSector] CMD17 FATAL R1=", uhex_byte_(resp), " attempt ", udec_(attempt))
-        pinh(cs)
+        ' THE READ IS STOPPED BEFORE THE CARD IS DESELECTED (see endAbandonedRead(), whose
+        ' steps these are, written out here so this exit goes no deeper on the stack than the
+        ' start-token timeout below). A card that refused the command has no read to stop and
+        ' is left as it was. A card whose clean R1 was read a bit late shows these same bits
+        ' ($00 arriving late reads $07, $0F, $1F, $3F or $7F, each with a fatal bit), and that
+        ' card took the command and is about to send its block, so the stop passes over the
+        ' stuff byte's slot as it does for a card that is sending (sendStopTransmission(FALSE)).
+        ' The read still returns E_IO_ERROR.
+        if sendStopTransmission(FALSE) < 0
+          recoverToIdle()
+        else
+          pinh(cs)
         status := E_IO_ERROR
         quit                                                                  ' deterministic -- no retry can help
 
@@ -22051,6 +22223,18 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
           rxByte := 0                                                           ' the hook: the line is held low, as a card still programming holds it
         if test_force_token_timeout
           rxByte := $FF                                                         ' the hook: no start token is seen; the card's own block is clocked out and passed over, and the wait runs to its deadline
+        if test_force_token_byte >= 0
+          ' The hook: a byte that is no token. One with a high-nibble bit is handed at once,
+          ' with the card's block still to come. One shaped like a data error token is handed
+          ' once half the wait's span has passed, the card's own token, block and CRC clocked
+          ' out and passed over before it, so the card is sending nothing by then; half the
+          ' span, so the wait's own deadline below can never be reached first.
+          if (test_force_token_byte & $F0) <> 0 OR (GETCT() - timeout) +>= (span >> 1)
+            rxByte := test_force_token_byte
+            test_force_token_byte := -1                                         ' one-shot
+            test_error_count++
+          else
+            rxByte := $FF
 #endif
         loop_ctr++
         if rxByte == $FE
@@ -22071,7 +22255,27 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
             if rxByte == 0
               card_no_answer := TRUE
             DEBUG[CH_SECTOR]("  [readSector] DATA ERROR TOKEN ", uhex_byte_(rxByte), " - error=", udec_(rxByte & 1), " ccErr=", udec_((rxByte >> 1) & 1), " eccFail=", udec_((rxByte >> 2) & 1), " outOfRange=", udec_((rxByte >> 3) & 1))
-          pinh(cs)
+          ' *** THE READ IS STOPPED, NOT ONLY ABANDONED, FOR EVERY BYTE BUT $00. *** The card
+          ' took CMD17, and the read is being given up before its block was taken. A byte with a
+          ' high-nibble bit is no token of any kind: it is what a start token or the data behind
+          ' it reads as when the reply arrives a bit late, so the card may be sending its block
+          ' and would go on sending it under the next command. CMD12 ends the read with CS still
+          ' low, exactly as the timeout below ends its own, and that stop passes over the stuff
+          ' byte's slot as for a card that is sending (FALSE). After a data error token the card
+          ' "will not transmit any data" (Physical Layer 7.2.3), so its stop takes an R1 in that
+          ' slot, as the timeout's does (TRUE). The stop changes nothing the caller sees: the
+          ' status stays E_BAD_RESPONSE, and its outcome is not recorded as the card giving no
+          ' answer.
+          '
+          ' $00 IS THE LINE HELD LOW, not a byte the card sent, and it keeps the exit it had: no
+          ' frame is sent into a card that is holding the line, the card is deselected, and the
+          ' no-answer mark above is what the caller's verdict reads.
+          if rxByte == 0
+            pinh(cs)
+          elseif sendStopTransmission((rxByte & $F0) == 0) < 0
+            recoverToIdle()
+          else
+            pinh(cs)
           status := E_BAD_RESPONSE
           quit
         if (GETCT() - timeout) +>= span
@@ -22233,11 +22437,19 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
       ' and re-enabled SCK, and MISO's receiver and MOSI's transmitter are rebuilt above, so
       ' the bus is left usable; what is left is to make sure the caller is TOLD rather than
-      ' handed a buffer that was never filled. Nothing more is clocked into the card for this
-      ' block: it is deselected, and the call returns E_TIMEOUT.
+      ' handed a buffer that was never filled. No more of the block is clocked out of the card,
+      ' which may still owe part of it: the read is ended with a CMD12 stop while CS is low, as
+      ' the multi-block read ends a burst that did not finish, the card is deselected, and the
+      ' call returns E_TIMEOUT.
       if xfi_late
         DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down")
-        pinh(cs)                                              '  deselect: the transfer is abandoned
+        ' The steps of endAbandonedRead(), written out as at this method's other exits. The
+        ' card was sending its block when the burst was cut short, so the stop passes over the
+        ' stuff byte's slot (FALSE).
+        if sendStopTransmission(FALSE) < 0
+          recoverToIdle()
+        else
+          pinh(cs)                                            '  deselect: the transfer is abandoned
         ' NOT retried. The CRC retry loop exists for a DATA error, where a re-read can
         ' plausibly succeed. A streamer that never finished is a hardware-level
         ' non-completion, and re-arming the same burst would risk another full ceiling
@@ -22456,7 +22668,12 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     elseif resp <> $00
       last_cmd18_fail := 1                                                      ' Path 1: R1 reject
       DEBUG[CH_SECTOR]("  [readSectors] CMD18 failed, R1=", uhex_byte_(resp))
-      pinh(cs)
+      ' A card that refused CMD18 has no read to stop. A card whose clean R1 was read a bit late
+      ' took it, and an open-ended read left running sends block after block under every later
+      ' command, so the read is stopped before the card is deselected, the stop passing over
+      ' the stuff byte's slot as for a card that is sending. No sector was transferred and the
+      ' fail path stays 1.
+      endAbandonedRead(FALSE)
     else
       ' Read each sector
       sectors_read := 0
@@ -24693,8 +24910,9 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, pre_long, 
 #else
 PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 #endif
-' Send CMD12 to stop a multi-block read, or a single-block read whose start token never came
-' (readSector()). Called with CS low. Note: CMD12 has a "stuff byte" before the response - we
+' Send CMD12 to stop a data read: a multi-block read, or any read given up after its command
+' went out and before its block was taken (a single-block read, a register read, an init probe
+' read; see endAbandonedRead() and readSector()). Called with CS low. Note: CMD12 has a "stuff byte" before the response - we
 ' handle this by polling. Captures the first 16 bytes after the stuff byte into cmd12_capture[] for framing
 ' analysis.
 '
@@ -24704,6 +24922,16 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 ' sent its start token is sending no data: a byte with bit 7 clear in that slot is its R1, which
 ' an early card gives one byte sooner, and passing it over would read the stop as unanswered.
 ' So with bIdle that byte is taken as the R1.
+'
+' BOTH FORMS PUT THE SAME SEVEN BYTES ON THE WIRE, so the card is stopped either way; bIdle
+' decides only how the reply is read. A caller that gives up a read passes what its exit knows
+' of the card: TRUE when the card is sending nothing (its wait for the token ran out, or the
+' card sent a data error token, after which it "will not transmit any data", Physical Layer
+' 7.2.3), FALSE when the card may be sending its block (it answered the command and the bytes
+' that followed were not read as a token, or its burst was cut short). A wrong guess costs
+' the stop's own verdict, never the stop: an idle card's R1 passed over reads as a stop that
+' drew no reply after 100 ms, and a data byte taken as the R1 reads as an R1 error; the caller
+' recovers the bus the same way after either (recoverToIdle()).
 '
 ' The frame goes out as the data commands' frames do in cmdWithCRC(): the command byte, the
 ' 32-bit argument in one transfer, then the CRC byte, which for this fixed frame is the
@@ -24715,8 +24943,8 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 ' byte that is not $FF. The stop of a refused multi-block write block is a different stop,
 ' sent and read by stopWriteAfterError().
 '
-' @param bIdle - TRUE when the card was sending no data (a single-block read's missing token):
-'                the stuff byte is the R1 when its bit 7 is clear
+' @param bIdle - TRUE when the card was sending no data (a read whose token never came, or one
+'                that drew a data error token): the stuff byte is the R1 when its bit 7 is clear
 ' @returns status - 0 on success; E_TIMEOUT when no byte came; E_IO_ERROR when the R1 was not
 '                   $00; the busy wait's code when the card stayed busy
 ' @local resp - Response byte
@@ -24808,6 +25036,57 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 #ifdef SD_INCLUDE_TEST_HOOKS
   test_cmd12_stops_sent++                               ' the stop has gone out and been answered or timed out: counted for getTestCmd12StopCount()
 #endif
+
+PRI endAbandonedRead(bIdle)
+' End a data read that is being given up after its command went out and before its block was
+' taken, then deselect the card. Called with CS low, in place of the bare pinh(cs) such an exit
+' would otherwise make.
+'
+' A READ THAT IS ONLY DESELECTED IS NOT OVER. A card that took a read command and has not
+' finished sending its block is still in the read's data state: it goes on sending the block
+' under the next command's clocks, and answers that command as illegal or not at all. This is
+' the card a reply read one bit late leaves: its clean R1 reads as an error, or its start token
+' as a byte that is no token, the host gives the read up, and the card is in the middle of it.
+' CMD12 ends the read ("All data read commands can be aborted any time by the stop command
+' (CMD12)", Physical Layer 4.3: the single block read, the multiple block read and the register
+' reads sent as data blocks alike), so the stop goes out with CS still low, as the multi-block
+' read sends its own, and only then is CS raised. A card that had no read to stop answers the
+' stop with an error R1 or not at all, and is left as it was.
+'
+' THE STOP JUDGES NOTHING FOR THE CALLER. The exit keeps the status it already had: nothing
+' here changes a returned code, marks the card as giving no answer, or touches the wedge
+' history. A stop that fails (no R1, an error R1, a busy that outlasts the ceiling) is
+' recovered as the multi-block read recovers one: CS high and the idle clocks of
+' recoverToIdle().
+'
+' @param bIdle - What the exit knows of the card, as sendStopTransmission() takes it: TRUE when
+'                the card is sending nothing, FALSE when it may be sending its block
+
+  if sendStopTransmission(bIdle) < 0
+    recoverToIdle()
+  else
+    pinh(cs)
+
+PRI endTokenlessRead(rxByte)
+' End a byte-by-byte CMD17 read whose start token was not found, for the readers that send
+' the command with cmd() and poll for the token themselves (the two init probes and the DEBUG
+' slow read). The rule is the single-block read's own (readSector()), by the last byte the
+' wait read:
+'   - the command drew no R1: cmd() has already raised CS, and nothing more is sent;
+'   - $00, the line held low: the card is deselected and nothing is sent into it;
+'   - $FF, or a receive that expired (the wait ran out), or a data error token ($01..$0F): the
+'     card is sending nothing, and the read is stopped with the stuff byte's slot read as the
+'     stop's R1;
+'   - any other byte (no token of any kind: a late start token or the data behind it): the card
+'     may be sending its block, and the read is stopped with that slot passed over.
+' The caller's verdict is its own; nothing here changes it.
+'
+' @param rxByte - The last byte the token wait read
+
+  if cmd_r1_ms < 0 OR rxByte == 0
+    pinh(cs)
+  else
+    endAbandonedRead(rxByte == $FF OR rxByte == RX_EXPIRED OR (rxByte & $F0) == 0)
 
 #ifdef SD_INCLUDE_INSTRUMENT
 PRI do_debug_raw_command(op, arg) : r1 | st
@@ -25562,7 +25841,7 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token, span
   if NOT got_token
     DEBUG[CH_INIT]("    [probeDataCrc] no start token (got ", uhex_byte_(rxByte), ") - probe skipped")
     data_crc_probe := DCRCP_SKIPPED                                             ' reported (getDataCRCProbe()): nothing was concluded
-    pinh(cs)
+    endTokenlessRead(rxByte)                                                    ' the probe's read is ended, not left open under the commands that follow it
   else
     ' Read 512 data bytes + 2 CRC bytes byte-by-byte (no streamer)
     repeat idx from 0 TO SECTOR_SIZE - 1
@@ -25711,7 +25990,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 
   if NOT got_token
     DEBUG[CH_INIT]("    [probeSpiCeiling] ground-truth read FAILED (no start token, got ", uhex_byte_(rxByte), "); aborting probe")
-    pinh(cs)
+    endTokenlessRead(rxByte)                                                    ' the read is ended at the rate it was sent at, before the clock moves
     applySPISpeed(INIT_SPI_FREQ)                                                ' no rate was validated: the one the card was identified at, not the unprobed target
     card_warning_flags |= CW_SPI_UNVALIDATED
     return
@@ -26005,7 +26284,9 @@ PRI checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num) : status | calc_crc
 
 PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
 ' ONE register read transaction - sends command, waits for R1 and $FE data token,
-' reads byte_count bytes into p_buf, validates the 2-byte CRC, deselects card.
+' reads byte_count bytes into p_buf, validates the 2-byte CRC, deselects card. A transaction
+' that ends without its block (an error R1, no R1, no data token) is stopped with CMD12 before
+' the card is deselected; its status is the same either way.
 ' Used by: fetchCSD (CMD9, 16 bytes), fetchCID (CMD10, 16 bytes), issueCMD6 (CMD6, 64 bytes),
 ' fetchSCR (ACMD51, 8 bytes), fetchSDStatus (ACMD13, 64 bytes).
 '
@@ -26134,8 +26415,9 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
 
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: the forged R1's outcome, after the card's data block and CRC have been read
-  ' (above) and before the card is deselected. Bit 7 set reads as no answer; any other
-  ' non-zero value is an error R1.
+  ' (above) and before the read is ended. Bit 7 set reads as no answer; any other
+  ' non-zero value is an error R1. The read then ends as that status ends it, below: with a
+  ' stop, sent here to a card that has finished its block.
   if test_force_register_r1_now > 0
     status := (test_force_register_r1_now & $80) ? E_TIMEOUT : E_BAD_RESPONSE
 #endif
@@ -26147,7 +26429,31 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
       sp_transfer_8($FF)
 #endif
 
-  pinh(cs)                                              '  CS HIGH = deselected
+  ' *** A READ WHOSE BLOCK WAS NOT TAKEN IS STOPPED BEFORE THE CARD IS DESELECTED. *** Both
+  ' statuses below leave the command sent and its data block not read, and a register read is
+  ' a block read to the card (Physical Layer 7.2.6; CMD6 is "a standard single block read
+  ' transaction", 4.3.10), so the card may be in the middle of it (endAbandonedRead()):
+  '   E_BAD_RESPONSE - an R1 with an error bit. A card that refused the command has no read to
+  '                    stop. A card whose clean R1 was read a bit late took the command and is
+  '                    about to send its block, so the stop passes over the stuff byte's slot
+  '                    as for a card that is sending (FALSE).
+  '   E_TIMEOUT      - no R1, or no data token, in a second of clocks. A card whose line is
+  '                    not held low is sending nothing, so the stop takes an R1 in the stuff
+  '                    byte's slot (TRUE), as
+  '                    the single-block read's stop does after its own token wait runs out.
+  ' The status returned is the one already decided, whatever the stop draws; a read that
+  ' succeeded, or whose block and CRC were taken and did not agree, has nothing to stop.
+  '
+  ' A LINE HELD LOW IS NOT SENT A STOP. A card holding DataOut low reads $00 on every byte: the
+  ' R1 wait takes the first as a clean R1 and the token wait then runs out with $00 as its last
+  ' byte. That card is busy, not reading, and it is deselected as before, as the single-block
+  ' read deselects one (endTokenlessRead()).
+  if status == E_TIMEOUT AND resp == $00
+    pinh(cs)                                            '  CS HIGH = deselected
+  elseif status == E_TIMEOUT OR status == E_BAD_RESPONSE
+    endAbandonedRead(status == E_TIMEOUT)
+  else
+    pinh(cs)                                            '  CS HIGH = deselected
 
 PRI fetchCSD(p_csd) : status
 ' Read CSD register using CMD9 - reads 16-byte CSD register into buffer.
@@ -26632,31 +26938,34 @@ PRI applyHighSpeed() : status | cmd6_status[16]
 
 PRI applyDefaultSpeedMode() : backFn | cmd6_status[16]
 ' Switch the card BACK to default-speed mode (CMD6 switch, function group 1 = 0).
-' Used by the high-speed fallback paths: the CMD6 switch is STICKY at the card,
+' Used by every path that leaves high speed: the CMD6 switch is STICKY at the card,
 ' so a host that abandons high speed must switch the card back or every
-' subsequent read arrives on high-speed output timing and fails with a -7
-' cascade until re-init (which happens whenever the 50 MHz verify read fails
-' deterministically).
+' subsequent read arrives on high-speed output timing and fails until the card is
+' re-initialised.
 '
-' The card receives commands on the host->card path regardless of its own
-' output-timing mode, so the switch takes effect even when its RESPONSE cannot
-' be read cleanly -- issueCMD6's status is deliberately not consulted here;
-' there is no recovery decision to make on it, and the caller has already
-' recorded the failure that brought us here. The answer's function group 1 is returned, and
-' only the switch-result read's confirmation looks at it. An SD_INCLUDE_INSTRUMENT build also
-' stores the status and that function for debugGetLastSwitchBack().
+' THIS METHOD SENDS THE SWITCH AND JUDGES NOTHING. The card receives commands on the
+' host->card path regardless of its own output-timing mode, so the switch can take effect
+' even when its RESPONSE cannot be read cleanly, and an answer that reads cleanly is not yet
+' the card's mode. The answer's function group 1 is returned, and every caller hands it to
+' the confirmation that follows, which asks the card which mode it is in: settleDefaultSpeed()
+' for the driver's own exits, which re-initialises a card it cannot confirm, and
+' defaultSpeedConfirmed() for the switch-result read, which reports it. An
+' SD_INCLUDE_INSTRUMENT build also stores the status and that function for
+' debugGetLastSwitchBack().
 '
 ' This is the one place a CMD6 takes the card out of high-speed mode. Every exit from
-' high speed by command routes here -- the three failed-switch/failed-verify paths, a user
-' speed change, unmount, and the switch-result read (CMD_READ_SWITCH_RESULT) undoing a switch
-' it asked for. A CMD0 also returns the card to default mode (spec 4.3.10), and
+' high speed by command routes here -- the attempt's failed-switch and failed-verify exits, a
+' user speed change, unmount, and the switch-result read (CMD_READ_SWITCH_RESULT) undoing a
+' switch it asked for. A CMD0 also returns the card to default mode (spec 4.3.10), and
 ' the one method that sends one in a session, initCard(), clears hs_mode_active itself.
 '
-' The read delay goes back to the default-mode rule with the mode (hs_read_delay 0).
+' hs_mode_active is cleared and the read delay goes back to the default-mode rule
+' (hs_read_delay 0) whatever the card answered: the host is at default-mode timing from here,
+' and the confirmation that follows is what says whether the card is too.
 '
 ' @returns backFn - the switch back's own answer for function group 1 (byte 16 bits [3:0]):
 '                   0 when the card switched back, the function it stayed in otherwise; -1 when
-'                   the answer could not be read. Only defaultSpeedConfirmed()'s caller uses it.
+'                   the answer could not be read. The confirmation that follows takes it.
 ' @local cmd6_status - CMD6 status structure (16 longs = 64 bytes)
 
   backFn := -1
@@ -26678,7 +26987,10 @@ PRI defaultSpeedConfirmed(backFn) : bConfirmed | cmd6_status[16], fn
 ' supported group is its current selected function (Physical Layer Table 4-15: "Fh ... current
 ' selected function"), function group 1 being bits [379:376], byte 16 bits [3:0]. Read at the
 ' clock and timing the card was switched back to. In an SD_INCLUDE_INSTRUMENT build the answer
-' and the query's status are kept for debugGetLastSwitchConfirm().
+' and the query's status are kept for debugGetLastSwitchConfirm(). Called after every switch
+' back: by settleDefaultSpeed() for the driver's own exits from high speed, and by the
+' switch-result read (CMD_READ_SWITCH_RESULT). The verdict is all this method gives; what is
+' done about an unconfirmed card is its caller's.
 '
 ' THE RULE: confirmed when the query reports function 0; or when it reports function 1 AND the
 ' switch back's own answer reported function 0 (backFn == 0). Two readings of the card then
@@ -26705,6 +27017,66 @@ PRI defaultSpeedConfirmed(backFn) : bConfirmed | cmd6_status[16], fn
 #endif
   bConfirmed := fn == 0 OR (fn == 1 AND backFn == 0)
   DEBUG[CH_HSPEED]("  [defaultSpeedConfirmed] default access mode confirmed=", udec_(bConfirmed & 1))
+
+PRI settleDefaultSpeed(backFn) : status | bConfirmed, bCrcWasOn, unverified
+' Leave the card in default speed mode after a switch back: confirm it, or re-initialise the
+' card. Called with applyDefaultSpeedMode()'s return, once the host clock is at a default-mode
+' rate, by the driver's own exits from high speed (the attempt's failed switch and failed
+' verify, a user speed change, unmount).
+'
+' ONE CONFIRMATION, ONE RESET. defaultSpeedConfirmed() asks the card which access mode it is
+' in. When it confirms the default mode nothing more is done. When it does not, the card may
+' still be launching its output on high-speed timing while the host samples on default-mode
+' timing: its replies then arrive a bit late, a clean R1 reads as an error, and nothing read
+' from it can be trusted, a second query included. The one command that puts a card back in
+' the default function whatever it was doing is CMD0 (Physical Layer 4.3.10), so the card is
+' re-initialised with initCard(): one confirmation and one re-initialisation, and the
+' confirmation is not asked again. The re-initialisation is the whole init, with its own waits.
+'
+' WHAT THE RE-INITIALISATION KEEPS. initCard() runs the whole init: it resets what it learns
+' of the card (the capability probes and warning flags, the per-card HEALTH counters and the
+' reply-fault record, the instrument settings init itself puts back), sets the clock to the
+' card's default-mode rate or the rate its ceiling probe found, and drops the FAT sector tag;
+' the data buffer ends holding sector 0, which init's data-CRC probe read, or nothing. It does not touch
+' the session: the mode (raw or mounted), the volume geometry, the handles and their buffers
+' and the directory buffer are as they were, and the card is the same card, so a mounted volume
+' goes on working. Two settings init clears belong to the session and are put back here: the
+' unverified-status bits already recorded (lastStatusUnverified()), to which the re-init's own
+' are added, and command-CRC checking (setCommandCRCChecking()), which is sent to the card
+' again when init left it other than the session had it.
+'
+' When the re-initialisation fails the card is not usable. The status is init's own
+' (last_init_error), the mode is left as it was, and every later transfer reports the card's
+' failure until the caller unmounts and mounts, or calls initCardOnly(), again.
+'
+' @param backFn - applyDefaultSpeedMode()'s return for the switch back being settled
+' @returns status - SUCCESS when the default mode was confirmed, or was not and the card was
+'                   re-initialised; last_init_error when that re-initialisation failed
+' @local bConfirmed - The confirmation's verdict
+' @local bCrcWasOn - Command-CRC checking as the session had it before the re-init
+' @local unverified - The unverified-status bits recorded before the re-init
+
+  bConfirmed := defaultSpeedConfirmed(backFn)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_force_switch_unconfirmed
+    test_force_switch_unconfirmed := 0                  ' one-shot: the card was asked as usual, and the verdict is read as unconfirmed
+    test_error_count++
+    bConfirmed := FALSE
+#endif
+  if bConfirmed
+    return SUCCESS
+  DEBUG[CH_HSPEED]("  [settleDefaultSpeed] switch back not confirmed: re-initialising the card")
+#ifdef SD_INCLUDE_TEST_HOOKS
+  test_speed_resets++
+#endif
+  bCrcWasOn := cmd_crc_on <> 0
+  unverified := status_unverified
+  if initCard()
+    status_unverified |= unverified
+    if (cmd_crc_on <> 0) <> bCrcWasOn
+      do_set_cmd_crc(bCrcWasOn)                         ' a refusal leaves cmd_crc_on as init set it, which commandCRCChecking() reports
+  else
+    status := last_init_error
 
 #endif
 
@@ -26825,8 +27197,9 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout, span
       else
         diag_crc_mismatches++
         DEBUG[CH_SECTOR]("  [readSectorSlow] CRC MISMATCH! recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc))
-
-  pinh(cs)                                              '  Deselect card
+    pinh(cs)                                            '  Deselect card
+  else
+    endTokenlessRead(rxByte)                            '  no start token: the read is ended as readSector() ends its own, then the card is deselected
 
 #endif                                                  ' SD_INCLUDE_DEBUG
 

@@ -286,7 +286,8 @@ CON
      REGISTER_COUNT          = 4
 
      ' The checks of one forced register read: the forced R1 gives its status, ERROR() carries it, one
-     ' substitution is counted, the clean read that follows succeeds, and returns the earlier bytes;
+     ' substitution is counted, the read was ended with one CMD12 stop, the clean read that follows
+     ' succeeds, and returns the earlier bytes;
      ' a forced placeholder CRC gives SUCCESS, ERROR() SUCCESS, one replacement and the earlier bytes;
      ' a forced CRC that is not a placeholder gives E_CRC_ERROR, ERROR() E_CRC_ERROR and every attempt.
      ' The CRCs forced that are not placeholders are five: $0001 and $FFFE, one bit from each
@@ -294,7 +295,7 @@ CON
      ' $00FF is a $0000 placeholder captured starting one byte late, so the idle line follows it,
      ' and $FF00 one captured starting one byte early, after a last data byte of $FF (the header
      ' defines the two terms); both are values a placeholder rule widened to either byte would accept
-     FORCED_R1_CHECKS             = 5
+     FORCED_R1_CHECKS             = 6
      FORCED_CRC_CHECKS_PLACEHOLDER = 4
      FORCED_CRC_CHECKS_REFUSED    = 3
      FORCED_CRC_REFUSED_VALUES    = 5
@@ -389,9 +390,9 @@ CON { suite declaration }
   ' capacity (7: 3), the CID read (11: 6), the SCR (14: 6), the SD Status (15: 8), the OCR
   ' (16: 3), the stopped worker (27: 21), the masks (28: 5), the closing test (29: 2) -- 74 --
   ' and, in a build with the fault-injection hooks, the CMD55 refusal (21: 5), the status in
-  ' ERROR() (22: 11), the forced timeouts (23: 40), the forced bad
-  ' responses (24: 20) and the placeholder CRCs (25: 33) -- 109 more, 183. Both numbers are a count
-  ' of the source: test 23 is 4 registers x 2 R1 values x 5 checks, test 24 is 4 x 1 x 5, test 25
+  ' ERROR() (22: 11), the forced timeouts (23: 48), the forced bad
+  ' responses (24: 24) and the placeholder CRCs (25: 33) -- 121 more, 195. Both numbers are a count
+  ' of the source: test 23 is 4 registers x 2 R1 values x 6 checks, test 24 is 4 x 1 x 6, test 25
   ' is 4 registers x 2 CRC values x 4 checks, then the one disarm check (33).
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
   ' to utils.declareScores(): one evaluate*() assertion each in the tests that check the CSD's
@@ -401,7 +402,7 @@ CON { suite declaration }
   EXPECT_BARE          = 0
 #ifdef REG_HOOKS
   EXPECT_TESTS         = 29
-  EXPECT_FIXED_CHECKS  = 183
+  EXPECT_FIXED_CHECKS  = 195
 #else
   EXPECT_TESTS         = 29
   EXPECT_FIXED_CHECKS  = 74
@@ -1334,11 +1335,13 @@ PRI registerForcedBadResponse() | which
         forcedR1One(which, $04, sd.E_BAD_RESPONSE)
     utils.showSubTestResults()
 
-PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus
+PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops
 ' FORCED_R1_CHECKS checks: one register read with its R1 forced for one attempt, then a clean read.
 ' The read must report the status the R1 implies, leave it in ERROR(), count the one substitution
-' and nothing else, and the clean read must succeed and return the bytes of the register read
-' earlier (the SD Status over its specified bytes).
+' and nothing else, and end with exactly one CMD12 stop: a register read that ends without its
+' block (an error R1, or no answer) is stopped before the card is deselected, and the stop
+' changes neither the status nor the count of attempts. The clean read must then succeed and
+' return the bytes of the register read earlier (the SD Status over its specified bytes).
 '
 ' @param which - REG_CSD, REG_CID, REG_SCR or REG_SDS
 ' @param r1Value - The R1 the read is made to see
@@ -1347,17 +1350,22 @@ PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refSta
 ' @local errCode - ERROR() straight after it
 ' @local counted - The test errors counted by the call
 ' @local refStatus - The clean read's return code
+' @local stopsBefore - getTestCmd12StopCount() before the forced read
+' @local stops - CMD12 stops the forced read sent
 
     sd.clearTestErrors()
     utils.noteValues3(@"  %s with the R1 forced to %b, expecting status %d", registerName(which), r1Value, expectStatus)
+    stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the forced read's own stops are the difference
     sd.setTestForceRegisterR1(r1Value, 1)
     status := readFilled(which, @regGot, FILL_B)
     errCode := sd.ERROR()
     counted := sd.getTestErrorCount()
+    stops := sd.getTestCmd12StopCount() - stopsBefore
     sd.clearTestErrors()                                                        ' disarm, should the substitution not have been used
     utils.evaluateSubValue(status, @"the read with the R1 forced reports the status that R1 implies", expectStatus)
     utils.evaluateSubValue(errCode, @"ERROR() after the forced read carries it", expectStatus)
     utils.evaluateSubValue(counted, @"test errors counted by the forced read (the one substituted R1, no retry)", 1)
+    utils.evaluateSubValue(stops, @"CMD12 stops the forced read sent: the read is ended before the card is deselected", 1)
     refStatus := readFilled(which, @regRef, FILL_A)
     utils.evaluateSubValue(refStatus, @"a clean read after the forced one succeeds", sd.SUCCESS)
     utils.evaluateSubValue(firstDifference(@regRef, refBuf(which), compareLength(which)), @"and returns the register the earlier read returned (first differing offset, -1 = none)", -1)

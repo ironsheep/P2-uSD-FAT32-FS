@@ -858,6 +858,22 @@ behave alike, and high-speed mode can be left without stranding the card.
   `E_TIMEOUT`. Only a stop the card does not answer, or one whose busy never ends, feeds the
   `E_CARD_WEDGED` history.
 
+- **Every read the driver gives up on is stopped before the card is deselected.** A read
+  abandoned after its command was sent now ends with `CMD12` (Physical Layer §4.3): a sector
+  read that met a byte that is neither a start token nor a line held low, one whose reply or
+  data burst was cut short, a multi-block read whose `CMD18` was not answered cleanly, and a
+  register read (`CMD6`, CSD, CID, SCR, SD status) that drew an error reply or no data. The
+  error code each call returns is unchanged, and none of these stops feeds the
+  `E_CARD_WEDGED` history. A single-block or register read that meets a line held low keeps
+  its earlier handling and is not sent a stop.
+
+- **Every exit from high-speed mode confirms the card's mode.** After a failed
+  `attemptHighSpeed()`, a `setSPISpeed()` out of high speed, and `unmount()`, the driver asks
+  the card which mode it is in. A card that does not confirm the default mode is
+  re-initialised once (`CMD0` returns it to the default mode, Physical Layer §4.3.10), so the
+  host and the card cannot be left on different timing. The mounted volume and open files
+  stay in use. A re-initialisation that fails is reported as the call's error.
+
 - **The init no longer flushes for up to 1.31 seconds.** The extended flush clocked the line
   with chip select high and measured nothing. The init now runs a busy check with the card
   selected, only after its first `CMD0` was answered `$00` (the byte a card still programming

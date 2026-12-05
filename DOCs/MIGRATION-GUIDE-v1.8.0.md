@@ -1014,7 +1014,10 @@ launches its read data at one of two times after the clock edge, which no regist
 entry, `attemptHighSpeed()` computes three candidate read delays from the system clock, verifies
 each with the delay one system clock either side of it, and keeps the first that passes all
 three for as long as high speed stays active; if none passes, the card is switched back to the
-default clock and `attemptHighSpeed()` returns `FALSE`. The check reads the volume's boot sector
+default clock and `attemptHighSpeed()` returns `FALSE`. Every switch back (after a failed attempt,
+and in a `setSPISpeed()` or an `unmount()` that leaves high speed) is confirmed by asking the card
+its mode, and a card that does not confirm default speed is re-initialised once, with the mounted
+volume and the open handles kept. The check reads the volume's boot sector
 (a sector of one repeated byte value would pass at any alignment, and the entry refuses such a
 baseline). The baseline itself is read at the default-speed delay. Opt-in and the call
 sequence are unchanged. *What to change:* nothing.

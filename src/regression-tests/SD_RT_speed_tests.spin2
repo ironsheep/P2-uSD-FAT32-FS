@@ -427,7 +427,7 @@ PUB go() | suiteCog
     utils.declareListedChecks(26, 1, 6, 0, 0)              ' the CMD6 status block: 1 when the SCR could not be read or says SD_SPEC 0, else 6
     utils.declareListedChecks(31, 1, 5, 0, 0)              ' the CMD6 switch asked of any card: 1 when the SCR could not be read or says SD_SPEC 0, else 5
 #ifdef SPD_HOOKS
-    utils.declareListedChecks(14, 9, 11, 0, 0)             ' the verify mismatch: 9, and 2 more when the scratch sector round trip runs
+    utils.declareListedChecks(14, 10, 12, 0, 0)            ' the verify mismatch: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(27, 10, 12, 0, 0)            ' the failed baseline read: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(28, 10, 12, 0, 0)            ' the failed verify read: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(32, SWITCH_BACK_CHECKS, SWITCH_BACK_CHECKS, 0, 0)  ' the switch back that cannot be confirmed: 7, 11 with the INSTRUMENT getters
@@ -1298,7 +1298,7 @@ PRI attemptCannotAsk(computedSpeed) | spiFreq, hsResult, errCode, writeStatus, r
         utils.evaluateSubBool(bMatch, @"raw read returns what was written after the failed attempt", true)
     utils.showSubTestResults()
 
-PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
+PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch, resetsBefore
 ' One test, on a card the card table records as switching to high speed: when every 50 MHz verify
 ' read fails (setTestForceHighSpeedMismatch(), armed for the three read delays: a read that passes
 ' its CRC comes back with a wrong long), the verify fails at every read delay, all three are tried
@@ -1307,12 +1307,15 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
 ' high speed inactive, the clock back at the card's own default-mode rate (setOptimalSpeed():
 ' the CSD's TRAN_SPEED ceiling, capped at the standard 25 MHz) and the card in default speed
 ' mode (TRAN_SPEED $32), and the link then carries a raw round trip (only when the scratch sector
-' was chosen). A second attempt, unarmed, switches the card: the mismatch left nothing behind.
+' was chosen). The card confirmed its switch back, so the driver did not re-initialise it
+' (getTestSpeedResetCount() does not move; the unconfirmed case is the mount-interaction
+' suite's). A second attempt, unarmed, switches the card: the mismatch left nothing behind.
 ' The clock is put back at the driver's own rate at the end.
 '
 ' @param computedSpeed - The driver's own clock after card init
 ' @param expHighSpeed - What the card table records for this card's high speed
 ' @param cardIdx - The card's index in the table
+' @local resetsBefore - getTestSpeedResetCount() before the armed attempt
 ' @local hsResult - attemptHighSpeed()'s answer
 ' @local errCode - ERROR() right after the armed attempt
 ' @local hookCount - Verify reads the hook failed: one per read delay tried
@@ -1330,9 +1333,10 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     elseif NOT cards.isYes(expHighSpeed)
         recordHighSpeedUnknown(cardIdx)
         return
-    utils.setCheckCountPerTest(bScratchOk ? 11 : 9)
+    utils.setCheckCountPerTest(bScratchOk ? 12 : 10)
     sd.setSPISpeed(computedSpeed)
     sd.clearTestErrors()
+    resetsBefore := sd.getTestSpeedResetCount()
     sd.setTestForceHighSpeedMismatch(HS_VERIFY_READS_MAX)
     hsResult := sd.attemptHighSpeed()
     errCode := sd.ERROR()
@@ -1345,6 +1349,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     utils.evaluateSubValue(hookCount, @"all three read delays were tried: one failed verify read each (hook fired)", HS_VERIFY_READS_MAX)
     utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
     utils.evaluateSubValue(errCode, @"ERROR(): the link did not carry the bytes", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.getTestSpeedResetCount() - resetsBefore, @"the card confirmed its switch back, so it was not re-initialised (re-initialisations)", 0)
     utils.evaluateSubBool(bActive, @"high speed active", false)
     utils.evaluateSubValue(hz, @"clock back at the card's default-mode rate: its TRAN_SPEED ceiling, capped at the standard speed (Hz)", achievableHz(sd.getCardMaxSpeed() <# SPEED_STANDARD))
     utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card is back in default speed mode", TRAN_SPEED_DEFAULT)
