@@ -42,6 +42,10 @@
 #                        formatter's bench build for <PSN>, into the seal DIR (a build it holds is not built again); exit 0
 #                        every build sealed, 1 a build failed, 20 a tree that cannot be sealed (uncommitted source or
 #                        tools/, a seal opened at another commit). Touches no hardware
+#   --seal-check         (container) what --seal refuses before it opens a seal, and nothing else: the arguments
+#                        (<PSN>, or --identity) and the compiler, which must be the catalog's pin (BUILD PINNING). It
+#                        builds nothing and makes no directory; exit 0 a --seal of these arguments can start, 20 the
+#                        compiler is not the pin, 64 the arguments are not a seal's
 #   --identity           the identity pass (below); needs --position, takes no PSN. With --seal DIR it seals the census only
 #   --position N         the holder position of the card seated now, 1 to 35 (--identity only)
 #   --identity-summary   write tools/logs/catalog/_identity/SUMMARY.md again from every position's transcript, and exit
@@ -399,6 +403,7 @@ BENCH_TIMEOUT="${CATALOG_BENCH_TIMEOUT:-300}"
 DRY_RUN=0; CENSUS_ONLY=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=run; PSN_ARG=""; MD5_OUT=""
 SEAL_MANIFEST=""      # --manifest: the seal the visit downloads from
 SEAL_DIR=""           # --seal: the seal the container builds the visit's binaries into
+SEAL_CHECK=0          # --seal-check: --seal's refusals before a seal is opened, and nothing built
 MANIFEST_MD5=""       # --manifest-md5: the md5 the sheet gives the manifest (required with --manifest)
 IDENTITY=0            # --identity: the identity pass (THE IDENTITY PASS)
 POSITION=""           # --position: the holder position of the card seated now
@@ -422,6 +427,7 @@ while [ $# -gt 0 ]; do
             [[ "$2" =~ ^[0-9a-fA-F]{32}$ ]] || { echo "catalog_pass.sh: --manifest-md5 needs 32 hex digits" >&2; usage; }
             MANIFEST_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"; shift 2 ;;
         --seal) [ $# -ge 2 ] || usage; [ "$MODE" = run ] || usage; MODE=seal; SEAL_DIR="$2"; shift 2 ;;
+        --seal-check) [ "$MODE" = run ] || usage; MODE=seal; SEAL_CHECK=1; shift ;;
         --list-binaries) [ "$MODE" = run ] || usage; MODE=list; shift ;;
         --write-md5-table) [ "$MODE" = run ] || usage; MODE=writetable; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MD5_OUT="$2"; shift; fi; shift ;;
         --identity) IDENTITY=1; shift ;;
@@ -1042,6 +1048,10 @@ if [ "$MODE" = seal ]; then
     # The bench refuses a seal built by another compiler than the catalog's pin, so the seal does first.
     ver="$(pnut_version)"
     [ "$ver" = "$PINNED_PNUT" ] || { echo "REFUSED: pnut-ts must report v$PINNED_PNUT to seal a catalog visit, found '${ver:-nothing}'" >&2; exit $EX_REFUSED; }
+    if [ "$SEAL_CHECK" -eq 1 ]; then
+        echo "catalog_pass.sh --seal-check: pnut-ts reports v$ver, the catalog's pin; a --seal of $([ "$IDENTITY" -eq 1 ] && echo "the identity pass's census" || echo "the visit of \$$PSN") can start (nothing is built here)"
+        exit 0
+    fi
     mkdir -p "$SEAL_DIR" && SEAL_DIR="$(cd "$SEAL_DIR" && pwd)" || { echo "REFUSED: cannot make $SEAL_DIR" >&2; exit $EX_REFUSED; }
     seal_open "$SEAL_DIR" "$ROOT" || { echo "REFUSED: $SEAL_WHY" >&2; exit $EX_REFUSED; }
     sealed_bad=0

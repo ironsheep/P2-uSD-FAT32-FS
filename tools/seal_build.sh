@@ -5,6 +5,9 @@
 #
 # Usage (from tools/, or by absolute path):
 #   ./seal_build.sh --sheet FILE [--card PSN]... [--out DIR] [--allow-dirty]
+#   ./seal_build.sh --check-lines --sheet FILE [--card PSN]... [--out DIR] [--allow-dirty]
+#     --check-lines  read and classify every line of the visit as a seal would, and stop there: nothing is built, no seal
+#                    is opened or made, and every refusal is printed, not only the first (CHECK-LINES, below)
 #     --sheet FILE   the run sheet. Only the visit being sent is read: the sheet up to its first "# DONE" or
 #                    "# (WITHDRAWN" heading, as check_suite_audits.sh --sheet reads it
 #     --card PSN     a card the visit may format, as 8 hex digits (0000_0F14 is 00000F14); repeatable. The
@@ -46,7 +49,10 @@
 #                                      sealed only from a tree that carries the psn_guard edit, and under the same -D symbols
 #   ./run_regression.sh <options>      run_regression.sh <options> --seal DIR --seal-card PSN...: every suite, identify,
 #                                      audit and formatter that invocation downloads (--log, --manifest and
-#                                      --manifest-md5 dropped; --help and --compile-only lines build nothing)
+#                                      --manifest-md5 dropped; --help and --compile-only lines build nothing). A
+#                                      line that carries its own --seal is the container's sealing command, which
+#                                      the sheet gate reads as no bench line: nothing of it is built into this seal.
+#                                      A line that carries --seal-check is not consumed (a question, not a run)
 #   ./run_apparatus.sh <options>       run_apparatus.sh <options> --seal DIR: every arm (--manifest, --manifest-md5 and
 #                                      --build-only dropped; a --list line builds nothing)
 #   ./seed_campaign.sh <options>       seed_campaign.sh <options> --prebuild DIR --seal-card PSN...: every binary the
@@ -71,10 +77,31 @@
 # other runner's line with --manifest <manifest> --manifest-md5 <manifest md5> (check_suite_audits.sh --sheet refuses a
 # bench runner line that is neither).
 #
+# CHECK-LINES. With --check-lines the same reader runs over the same items, and each one that names a runner is printed
+# as a record, tab separated, with its reason and its remedy on the two lines after it when it is refused:
+#     ITEM<TAB><sheet line><TAB><class><TAB><OK|REFUSED|NEEDS-SEAL><TAB><the span or line>
+#       tag: <the release tree's tag>          (a record of class release only, before its why line)
+#       why: <the reason>
+#       fix: <the edit or command that clears it>
+# The classes: consumed (a step a seal reads, or a line that builds nothing), not-consumed (a runner named outside a span
+# or a fenced line, a compound command, a command that is not ./<runner>, an option a sealed step cannot carry, a runner
+# this reader does not know), formatter-symbols (the formatter without its card identity), source (what seal_add refuses
+# before a build: the source's spelling, its place, a -D that is no symbol), release (a release-tree source: its tree's
+# marker, the tree held to its tag, its program on the tag's sealable list, the formatter's guard), card (a line whose
+# formatter is sealed per card, and no --card given: seed_campaign.sh always, run_regression.sh as its own --seal-check
+# answers), compiler-pin and catalog-line (catalog_pass.sh --seal-check: the catalog's pinned compiler, and its
+# arguments), no-sealed-path (a run_*.sh that compiles on the bench). Three records follow the lines, with "-" for the
+# line: tree (the seal scope is clean and committed and pnut-ts answers: seal_tree_ready), seal-dir (a seal already at
+# --out is this tree's) and gate (check_single_driver.sh, which compiles and so is judged only when a seal is opened:
+# NEEDS-SEAL). A runner sealed by its own --seal (run_apparatus.sh, seed_campaign.sh, run_shipped_programs.sh) reads its
+# options only then: its record is NEEDS-SEAL. The builds themselves, and the tree staying unchanged while they run, are
+# the seal's.
+#
 # Exit: 0 every binary the visit downloads is sealed | 1 a build failed, the tree changed while sealing, a span names a
 #       runner and is not consumed, or the sheet runs a runner with no sealed path
 #       2 usage, an unreadable sheet, or a tree that cannot be sealed (uncommitted source or tools/, a seal of another
 #         commit or compiler at --out, check_single_driver.sh failing)
+#       with --check-lines: 0 no record is REFUSED | 1 at least one is | 2 usage or an unreadable sheet
 #
 # Bash 3.2 clean: no mapfile, no associative arrays.
 
@@ -93,8 +120,10 @@ usage() {
 SHEET=""
 OUT=""
 CARDS=()
+CHECK_LINES=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --check-lines) CHECK_LINES=1; shift ;;
         --sheet) [[ -n "${2:-}" ]] || usage; SHEET="$2"; shift 2 ;;
         --out)   [[ -n "${2:-}" ]] || usage; OUT="$2"; shift 2 ;;
         --card)
@@ -111,15 +140,19 @@ done
 if [[ -z "$OUT" ]]; then
     OUT="$TOOLS/logs/seal/$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
 fi
-mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)" || { echo "seal_build: cannot make $OUT" >&2; exit 2; }
-if ! seal_open "$OUT" "$ROOT"; then
-    echo "seal_build: REFUSED -- $SEAL_WHY" >&2
-    exit 2
+if [[ $CHECK_LINES -eq 1 ]]; then
+    echo "seal_build --check-lines: the visit of $SHEET, read as a seal reads it; nothing is built and no seal is opened"
+else
+    mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)" || { echo "seal_build: cannot make $OUT" >&2; exit 2; }
+    if ! seal_open "$OUT" "$ROOT"; then
+        echo "seal_build: REFUSED -- $SEAL_WHY" >&2
+        exit 2
+    fi
+    echo "seal_build: sealing the visit of $SHEET into $OUT"
+    echo "seal_build: head ${SEAL_NOW_HEAD:0:7}, seal scope last changed at ${SEAL_NOW_SCOPE:0:7}, pnut-ts $SEAL_NOW_PNUT, dirty=$SEAL_NOW_DIRTY, gate=single-driver"
 fi
 MANIFEST="$OUT/manifest.tsv"
 MANIFEST_REL="${MANIFEST#"$TOOLS"/}"
-echo "seal_build: sealing the visit of $SHEET into $OUT"
-echo "seal_build: head ${SEAL_NOW_HEAD:0:7}, seal scope last changed at ${SEAL_NOW_SCOPE:0:7}, pnut-ts $SEAL_NOW_PNUT, dirty=$SEAL_NOW_DIRTY, gate=single-driver"
 
 # --- The visit's items -------------------------------------------------------------------------------------------------
 # One item per line, "<kind><TAB><text>": span (a `...` on a line outside a fence), fenced (a line inside a fence), or
@@ -138,7 +171,7 @@ ITEMS="$(LC_ALL=C awk -v runner="$RUNNER_RE" '
             if (substr(mark, 1, 1) == substr(fmark, 1, 1) && length(mark) >= length(fmark)) { fence = 0; next }
         }
     }
-    fence { print "fenced\t" $0; next }
+    fence { print "fenced\t" NR "\t" $0; next }
     {
         line = $0; rest = ""; skip = 0
         if (line ~ /^\| `[^`]+` \| `[0-9a-f]+` \|/) skip = 2
@@ -150,19 +183,22 @@ ITEMS="$(LC_ALL=C awk -v runner="$RUNNER_RE" '
             } else if (skip > 0) {
                 skip--; rest = rest " " pre
             } else {
-                print "span\t" s
+                print "span\t" NR "\t" s
                 rest = rest " " pre
             }
             line = substr(line, RSTART + RLENGTH)
         }
         rest = rest " " line
-        if (rest ~ runner) print "bare\t" $0
+        if (rest ~ runner) print "bare\t" NR "\t" $0
     }' "$SHEET" | sed "s|<ROOT>|$ROOT|g")"
 COMPOUND_RE='(&&|\|\||;|\||>|<|\$\(|`)'
 
 FAILED=0
 UNSEALABLE=0
 UNCONSUMED=0
+CL_REFUSED=0        # --check-lines: the records printed REFUSED
+LNO="-"             # the sheet line of the item being read
+CL_TAG=""           # --check-lines: the tag of the release tree the item's source is in, for its record's tag line
 SEALED_LINES=""     # one per runner line: "<the sheet's line>\t<the line the bench runs>", for the closing list
 CARD_WORDS=()
 for c in ${CARDS[@]+"${CARDS[@]}"}; do
@@ -200,46 +236,72 @@ _keep() {
     done
 }
 
-_unconsumed() {   # _unconsumed <kind> <text> <why>
+# _item <class> <OK|REFUSED|NEEDS-SEAL> <text> [<why> [<fix>]]: one --check-lines record, for the sheet line LNO
+_item() {
+    printf 'ITEM\t%s\t%s\t%s\t%s\n' "$LNO" "$1" "$2" "$3"
+    [[ "$1" != release || -z "$CL_TAG" ]] || printf '  tag: %s\n' "$CL_TAG"
+    [[ -z "${4:-}" ]] || printf '  why: %s\n' "$4"
+    [[ -z "${5:-}" ]] || printf '  fix: %s\n' "$5"
+    [[ "$2" != REFUSED ]] || CL_REFUSED=$((CL_REFUSED + 1))
+}
+
+_unconsumed() {   # _unconsumed <kind> <text> <why> [<--check-lines remedy> [<--check-lines class>]]
+    if [[ $CHECK_LINES -eq 1 ]]; then
+        _item "${5:-not-consumed}" REFUSED "$2" "NOT CONSUMED ($1): $3" "${4:-write the step as one plain \`./<runner> <words>\` span or fenced line}"
+        return 0
+    fi
     echo ""
     echo "+ $2"
     echo "  NOT CONSUMED ($1): $3"
     UNCONSUMED=$((UNCONSUMED + 1))
 }
 
-while IFS="$(printf '\t')" read -r kind line; do
+# _says <text>: a line that builds nothing (a download step, a --list, a --dry-run): said, or its --check-lines record
+_says() {
+    if [[ $CHECK_LINES -eq 1 ]]; then _item consumed OK "$trimmed" "$1"; else echo "  $1"; fi
+}
+
+while IFS="$(printf '\t')" read -r kind LNO line; do
     [[ -n "$kind" ]] || continue
+    CL_TAG=""
     if [[ "$kind" == bare ]]; then
-        _unconsumed "$kind" "$line" "the line names a runner or a .spin2 file outside a \`...\` span or a fenced block, so no step of it can be read"
+        _unconsumed "$kind" "$line" "the line names a runner or a .spin2 file outside a \`...\` span or a fenced block, so no step of it can be read" \
+            "put the command in a \`./<runner> <words>\` span or a fenced block; where the line is prose, name the step by its id and not the runner or the .spin2 file"
         continue
     fi
     printf '%s' "$line" | LC_ALL=C grep -qE "$RUNNER_RE" || continue     # names no runner: not ours to seal
     trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     if printf '%s' "$trimmed" | LC_ALL=C grep -qE "$COMPOUND_RE"; then
-        _unconsumed "$kind" "$trimmed" "a compound command: only the first part could be sealed, and the rest would run on the bench as written"
+        _unconsumed "$kind" "$trimmed" "a compound command: only the first part could be sealed, and the rest would run on the bench as written" \
+            "write each command as its own \`./<runner> <words>\` span or fenced line: no cd, &&, ;, pipe, redirect or \$(...)"
         continue
     fi
     case "$trimmed" in
         ./*) ;;
-        *) _unconsumed "$kind" "$trimmed" "it names a runner or a .spin2 file and is not a ./<runner> command (a cd, an assignment, or prose naming one)"; continue ;;
+        *) _unconsumed "$kind" "$trimmed" "it names a runner or a .spin2 file and is not a ./<runner> command (a cd, an assignment, or prose naming one)" \
+               "write the command as ./<runner> <words>, as it runs from tools/; where the span is prose, name the step by its id and not the runner or the .spin2 file"
+           continue ;;
     esac
     # shellcheck disable=SC2206  # a sheet command is plain words (the compound check above refused the rest)
     set -f; words=($trimmed); set +f
     runner="${words[0]#./}"
     args=()
     [[ ${#words[@]} -gt 1 ]] && args=("${words[@]:1}")
-    echo ""
-    echo "+ $trimmed"
+    if [[ $CHECK_LINES -eq 0 ]]; then
+        echo ""
+        echo "+ $trimmed"
+    fi
     case "$runner" in
         run_test.sh)
             if [[ ${#args[@]} -gt 0 && "${args[0]}" == --download-only ]]; then
-                echo "  a download step: it names a sealed binary already"
+                _says "a download step: it names a sealed binary already"
                 continue
             fi
             src=""
             [[ ${#args[@]} -gt 0 ]] && src="${args[0]}"
             if [[ "$src" != *.spin2 ]]; then
-                _unconsumed "$kind" "$trimmed" "run_test.sh's first word is not a .spin2 source"
+                _unconsumed "$kind" "$trimmed" "run_test.sh's first word is not a .spin2 source" \
+                    "write ./run_test.sh <source>.spin2 <options>, the source first"
                 continue
             fi
             [[ "$src" == /* ]] || src="$TOOLS/$src"
@@ -252,7 +314,9 @@ while IFS="$(printf '\t')" read -r kind line; do
                     --external|--stack-report) build+=("${args[$i]}"); i=$((i + 1)) ;;
                     -t|--silence) run+=("${args[$i]}" "${args[$((i + 1))]:-}"); i=$((i + 2)) ;;
                     -u|--usb-dump) run+=("${args[$i]}"); i=$((i + 1)) ;;
-                    *) _unconsumed "$kind" "$trimmed" "run_test.sh option '${args[$i]}' is not one a sealed step can carry"; continue 2 ;;
+                    *) _unconsumed "$kind" "$trimmed" "run_test.sh option '${args[$i]}' is not one a sealed step can carry" \
+                           "a sealed step carries -D <symbol>, --external, --stack-report, -t <s>, --silence <s> and -u only: take the option off"
+                       continue 2 ;;
                 esac
             done
             # The formatter (SD_format_card.spin2) is built for a card by its bench build: -D FORMAT_EXPECT_CID and the
@@ -267,7 +331,9 @@ while IFS="$(printf '\t')" read -r kind line; do
                     printf '%s\n' ${build[@]+"${build[@]}"} | LC_ALL=C grep -qE "^FORMAT_PSN_${i}_[0-9A-Fa-f]$" || fmt_missing="$fmt_missing FORMAT_PSN_${i}_<digit>"
                 done
                 if [[ -n "$fmt_missing" ]]; then
-                    _unconsumed "$kind" "$trimmed" "the program formats the card, and the step carries no card identity (-D$fmt_missing): its build would format whatever card is seated"
+                    _unconsumed "$kind" "$trimmed" "the program formats the card, and the step carries no card identity (-D$fmt_missing): its build would format whatever card is seated" \
+                        "add -D FORMAT_EXPECT_CID and the eight -D FORMAT_PSN_<position>_<digit> symbols of the card's serial number (positions 0 to 7) to the step" \
+                        formatter-symbols
                     continue
                 fi
             fi
@@ -278,18 +344,47 @@ while IFS="$(printf '\t')" read -r kind line; do
             # A source is named as it is on disk (seal_src_rel refuses another spelling, so rel is empty and seal_add says why),
             # and a release path is told by its lower-cased spelling.
             rel="$(seal_src_rel "$ROOT" "$src" 2>/dev/null)" || rel=""
+            # A source that does not resolve (a release tree that is not made has no file to name) is still told as a
+            # release source, by its path as the line writes it from tools/: its refusal is then the tree's, and names
+            # the tag.
+            if [[ -z "$rel" ]]; then
+                rel="${src#"$ROOT"/}"
+                rel="${rel#tools/../}"
+                case "$(_seal_lc "$rel")" in
+                    "$(_seal_lc "${SEAL_RELEASE_TREES}")"?*) ;;
+                    *) rel="" ;;
+                esac
+            fi
+            cl_class=source
             case "$(_seal_lc "$rel")" in
                 "$(_seal_lc "${SEAL_RELEASE_TREES}")"?*)
+                    cl_class=release
+                    rtree="${rel#"${SEAL_RELEASE_TREES}"}"
+                    case "$rel" in "${SEAL_RELEASE_TREES}"?*) CL_TAG="${rtree%%/*}" ;; esac
                     # not in $(...): its refusal's reason is SEAL_WHY, which a subshell would keep to itself
                     if ! seal_release_content "$ROOT" "$rel"; then
+                        if [[ $CHECK_LINES -eq 1 ]]; then
+                            _item release REFUSED "$trimmed" "NOT SEALED: $SEAL_WHY" "make the release tree, then read it: ./release_tree.sh ${rtree%%/*} (./release_tree.sh ${rtree%%/*} --check says whether it is made and current)"
+                            continue
+                        fi
                         echo "  NOT SEALED: $SEAL_WHY"
                         FAILED=$((FAILED + 1))
                         continue
                     fi
                     content="$SEAL_REL_CONTENT"
-                    rtree="${rel#"${SEAL_RELEASE_TREES}"}"
                     rt="$ROOT/${SEAL_RELEASE_TREES}${rtree%%/*}/tools/run_test.sh" ;;
             esac
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                # what seal_add refuses before it builds, and no build
+                if seal_add_check "$ROOT" "$rt" "$src" "$content" ${build[@]+"${build[@]}"}; then
+                    _item "$cl_class" OK "$trimmed" "a seal builds $SEAL_ADD_REL${SEAL_ADD_SYMS:+ with -D ${SEAL_ADD_SYMS//,/ -D }}$([[ "$content" != - ]] && printf ' as %s' "$content")"
+                elif [[ "$cl_class" == release ]]; then
+                    _item release REFUSED "$trimmed" "NOT SEALED: $SEAL_WHY" "a release tree seals only a program on its tag's sealable list (tools/release_tree_edits.json), from a tree that ./release_tree.sh ${rtree%%/*} --check finds made and current: put the program on the list, remake the tree, or take the step off the sheet"
+                else
+                    _item source REFUSED "$trimmed" "NOT SEALED: $SEAL_WHY" "name a source of the seal scope (the source scope and tools/) as it is spelled on disk, and give each -D a plain symbol"
+                fi
+                continue
+            fi
             if seal_add "$OUT" "$ROOT" "$rt" "$src" "$content" ${build[@]+"${build[@]}"}; then
                 rel="$(seal_src_rel "$ROOT" "$src")"
                 seal_find_words "$MANIFEST" "$rel" "${build[*]:-}" "$content"
@@ -301,12 +396,40 @@ while IFS="$(printf '\t')" read -r kind line; do
             ;;
         run_regression.sh)
             if _has --help ${args[@]+"${args[@]}"} || _has -h ${args[@]+"${args[@]}"} || _has --compile-only ${args[@]+"${args[@]}"}; then
-                echo "  builds nothing on the bench"
+                _says "builds nothing on the bench"
+                continue
+            fi
+            # A line with its own --seal is the container's sealing command, which the sheet gate reads as no bench line
+            # (check_suite_audits.sh, SEALED LINES): it names its own seal, so nothing of it is built into this one, by
+            # the seal and by --check-lines alike.
+            if _has --seal ${args[@]+"${args[@]}"}; then
+                _says "a container-side sealing command (its own --seal): no bench line, and nothing of it is built into this seal"
+                continue
+            fi
+            # A --seal-check line asks a question of the container and is no run: run_regression.sh refuses it beside
+            # the --seal a seal would add, so it is refused here, by the seal and by --check-lines alike.
+            if _has --seal-check ${args[@]+"${args[@]}"}; then
+                _unconsumed "$kind" "$trimmed" "the line carries --seal-check: it is the container's question about a line, not a step a seal builds for (run_regression.sh does not combine it with --seal)" \
+                    "take the line out of the visit, or write the bench run it asks about, without --seal-check and --seal-card: the seal adds its own --seal and the cards given by --card"
                 continue
             fi
             _keep ${args[@]+"${args[@]}"}
             rr=()
             while IFS= read -r w; do [[ -n "$w" ]] && rr+=("$w"); done < <(_drop --log ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"})
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                # the runner's own answer for this invocation: its options, roster and selection are read as its --seal
+                # reads them, and whether it formats a card it has no --seal-card for; it builds nothing
+                cl_out="$( cd "$TOOLS" && ./run_regression.sh ${rr[@]+"${rr[@]}"} --seal-check ${CARD_WORDS[@]+"${CARD_WORDS[@]}"} </dev/null 2>&1 )"; cl_rc=$?
+                cl_out="$(printf '%s\n' "$cl_out" | tr -d '\033' | sed 's/\[[0-9;]*m//g' | grep -aE 'seal-check|Error|REFUS' | tail -1 | sed 's/^ *//')"
+                if [[ $cl_rc -eq 0 ]]; then
+                    _item consumed OK "$trimmed" "${cl_out:-run_regression.sh --seal-check accepts the line}"
+                elif [[ "$cl_out" == *"no --seal-card"* ]]; then
+                    _item card REFUSED "$trimmed" "$cl_out" "give --card <PSN, 8 hex digits> for each card this line may format (the card seated when it runs), or add --no-reformat to the line if it must not format"
+                else
+                    _item not-consumed REFUSED "$trimmed" "run_regression.sh refuses the line (exit $cl_rc): ${cl_out:-no message}" "correct the line's options (./run_regression.sh --help lists them)"
+                fi
+                continue
+            fi
             ( cd "$TOOLS" && ./run_regression.sh ${rr[@]+"${rr[@]}"} --seal "$OUT" ${CARD_WORDS[@]+"${CARD_WORDS[@]}"} ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|Error|--seal:' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
@@ -317,7 +440,7 @@ while IFS="$(printf '\t')" read -r kind line; do
             ;;
         run_apparatus.sh)
             if _has --list ${args[@]+"${args[@]}"}; then
-                echo "  builds nothing on the bench"
+                _says "builds nothing on the bench"
                 continue
             fi
             _keep ${args[@]+"${args[@]}"}
@@ -325,6 +448,10 @@ while IFS="$(printf '\t')" read -r kind line; do
             for w in ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"}; do
                 [[ "$w" == --build-only || "$w" == --compile-only ]] || ra+=("$w")
             done
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                _item consumed NEEDS-SEAL "$trimmed" "a seal runs ./run_apparatus.sh${ra[*]:+ ${ra[*]}} --seal <the seal>, which reads these options itself: they are judged at the seal"
+                continue
+            fi
             ( cd "$TOOLS" && ./run_apparatus.sh ${ra[@]+"${ra[@]}"} --seal "$OUT" ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|COMPILE FAILED|run_apparatus:' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
@@ -335,10 +462,15 @@ while IFS="$(printf '\t')" read -r kind line; do
             ;;
         seed_campaign.sh)
             if _has --summary ${args[@]+"${args[@]}"} || _has --selftest ${args[@]+"${args[@]}"} || _has --dry-run ${args[@]+"${args[@]}"}; then
-                echo "  runs nothing on the bench"
+                _says "runs nothing on the bench"
                 continue
             fi
             if [[ ${#CARDS[@]} -eq 0 ]]; then
+                if [[ $CHECK_LINES -eq 1 ]]; then
+                    _item card REFUSED "$trimmed" "NOT SEALED: a campaign reformats the card between its pairs, so its formatter is sealed per card: give --card for each card it may run on" \
+                        "give --card <PSN, 8 hex digits> for each card the campaign may run on"
+                    continue
+                fi
                 echo "  NOT SEALED: a campaign reformats the card between its pairs, so its formatter is sealed per card: give --card for each card it may run on"
                 FAILED=$((FAILED + 1))
                 continue
@@ -348,6 +480,10 @@ while IFS="$(printf '\t')" read -r kind line; do
             for w in ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"}; do
                 [[ "$w" == --resume ]] || sc+=("$w")
             done
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                _item consumed NEEDS-SEAL "$trimmed" "a seal runs ./seed_campaign.sh${sc[*]:+ ${sc[*]}} --prebuild <the seal> for the card(s) ${CARDS[*]}, which reads these options itself: they are judged at the seal"
+                continue
+            fi
             ( cd "$TOOLS" && ./seed_campaign.sh ${sc[@]+"${sc[@]}"} --prebuild "$OUT" "${CARD_WORDS[@]}" ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|prebuild:' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
@@ -358,7 +494,7 @@ while IFS="$(printf '\t')" read -r kind line; do
             ;;
         run_shipped_programs.sh)
             if _has --list ${args[@]+"${args[@]}"} || _has --self-test ${args[@]+"${args[@]}"} || _has --judge ${args[@]+"${args[@]}"}; then
-                echo "  runs nothing on the bench"
+                _says "runs nothing on the bench"
                 continue
             fi
             _keep ${args[@]+"${args[@]}"}
@@ -366,6 +502,10 @@ while IFS="$(printf '\t')" read -r kind line; do
             for w in ${ARGS_KEPT[@]+"${ARGS_KEPT[@]}"}; do
                 [[ "$w" == --card-is-scratch || "$w" == --build-only ]] || sp+=("$w")
             done
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                _item consumed NEEDS-SEAL "$trimmed" "a seal runs ./run_shipped_programs.sh${sp[*]:+ ${sp[*]}} --seal <the seal>, which reads these options itself: they are judged at the seal"
+                continue
+            fi
             ( cd "$TOOLS" && ./run_shipped_programs.sh ${sp[@]+"${sp[@]}"} --seal "$OUT" ) </dev/null 2>&1 \
                 | grep -aE 'BUILT|FAIL|REFUS|Error' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
@@ -377,7 +517,7 @@ while IFS="$(printf '\t')" read -r kind line; do
         catalog_pass.sh)
             if _has --dry-run ${args[@]+"${args[@]}"} || _has --list-binaries ${args[@]+"${args[@]}"} || _has --write-md5-table ${args[@]+"${args[@]}"} \
                     || _has --identity-summary ${args[@]+"${args[@]}"}; then
-                echo "  runs nothing on the bench"
+                _says "runs nothing on the bench"
                 continue
             fi
             # The visit's PSN is its one argument that is not an option (its options take no value but --md5-table,
@@ -401,6 +541,19 @@ while IFS="$(printf '\t')" read -r kind line; do
             else
                 seal_what=("$psn")
             fi
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                # catalog_pass.sh's own refusals before it opens a seal: its arguments, and the catalog's pinned compiler
+                cl_out="$( cd "$TOOLS" && ./catalog_pass.sh --seal-check "${seal_what[@]}" </dev/null 2>&1 )"; cl_rc=$?
+                cl_out="$(printf '%s\n' "$cl_out" | grep -aE 'REFUSED|catalog_pass' | head -1)"
+                if [[ $cl_rc -eq 0 ]]; then
+                    _item consumed OK "$trimmed" "${cl_out:-catalog_pass.sh --seal-check accepts the line}"
+                elif [[ "$cl_out" == *"pnut-ts must report"* ]]; then
+                    _item compiler-pin REFUSED "$trimmed" "$cl_out" "install the compiler the catalog pins (PINNED_PNUT in tools/catalog_pass.sh; pnut-ts --version must report it) before anything is built, or move the pin with the catalog's known answers"
+                else
+                    _item catalog-line REFUSED "$trimmed" "catalog_pass.sh refuses the line (exit $cl_rc): ${cl_out:-no message}" "write the line as ./catalog_pass.sh [options] <PSN>, or ./catalog_pass.sh --identity --position <N>"
+                fi
+                continue
+            fi
             ( cd "$TOOLS" && ./catalog_pass.sh --seal "$OUT" "${seal_what[@]}" ) </dev/null 2>&1 \
                 | grep -aE 'sealed|NOT SEALED|REFUS|catalog_pass' | sed 's/^/  /'
             if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
@@ -410,14 +563,48 @@ while IFS="$(printf '\t')" read -r kind line; do
             fi
             ;;
         run_*.sh)
+            if [[ $CHECK_LINES -eq 1 ]]; then
+                _item no-sealed-path REFUSED "$trimmed" "NOT SEALABLE: $runner compiles on the bench and has no sealed path" \
+                    "take the step off the sheet: a visit with a bench compile in it is never sent as sealed"
+                continue
+            fi
             echo "  NOT SEALABLE: $runner compiles on the bench and has no sealed path"
             UNSEALABLE=$((UNSEALABLE + 1))
             ;;
         *)
-            _unconsumed "$kind" "$trimmed" "it names a runner or a .spin2 file, and ./$runner is not a runner seal_build knows"
+            _unconsumed "$kind" "$trimmed" "it names a runner or a .spin2 file, and ./$runner is not a runner seal_build knows" \
+                "run the program through a runner a seal reads (./run_test.sh <source>.spin2 <options>), or take the span out of the visit"
             ;;
     esac
 done <<<"$ITEMS"
+
+# --check-lines ends here: the tree a seal needs, a seal already at --out, and the gate a new seal runs, as records
+if [[ $CHECK_LINES -eq 1 ]]; then
+    LNO="-"
+    if seal_tree_ready "$ROOT"; then
+        _item tree OK "head ${SEAL_NOW_HEAD:0:7}, seal scope last changed at ${SEAL_NOW_SCOPE:0:7}, pnut-ts $SEAL_NOW_PNUT, dirty=$SEAL_NOW_DIRTY"
+        if [[ -f "$MANIFEST" ]]; then
+            if seal_header_current "$MANIFEST"; then
+                _item seal-dir OK "$MANIFEST is a seal of this tree: a seal adds to it"
+            else
+                _item seal-dir REFUSED "$MANIFEST" "$SEAL_WHY" "seal into another directory (--out DIR), or remove the old seal's directory yourself"
+            fi
+        else
+            _item seal-dir OK "no seal at $OUT yet: a seal makes one"
+        fi
+    else
+        _item tree REFUSED "the seal scope of $ROOT" "$SEAL_WHY" "as the reason says: uncommitted, staged or untracked files of the seal scope (the source scope and tools/, less tools/logs/) are committed first (git status --short lists them; a seal is built from a commit); a scope that cannot be read needs SOURCE_SHA_SCOPE in .claude/baton-flip.conf; a compiler that reports no version needs pnut-ts on PATH"
+        _item seal-dir NEEDS-SEAL "$OUT" "a seal already there is held to the tree's state, which could not be read"
+    fi
+    _item gate NEEDS-SEAL "tools/check_single_driver.sh" "a new seal runs it first and records gate=single-driver; it compiles, so it is judged when the seal is opened"
+    echo ""
+    if [[ $CL_REFUSED -gt 0 ]]; then
+        echo "seal_build --check-lines: $CL_REFUSED record(s) REFUSED (above): the visit cannot be sealed as it stands"
+        exit 1
+    fi
+    echo "seal_build --check-lines: no record is REFUSED; the builds are the seal's"
+    exit 0
+fi
 
 echo ""
 if ! seal_close "$OUT" "$ROOT"; then

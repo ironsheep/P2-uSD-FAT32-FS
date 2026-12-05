@@ -123,6 +123,19 @@
 #                      and tools/, less tools/logs/) holds uncommitted, staged or untracked changes
 #                      (SEAL_ALLOW_DIRTY=1 seals one anyway, as dirty=1: a desk seal no bench reader
 #                      runs), and a manifest opened at another commit or compiler.
+#   --seal-check [--seal-card <8 hex>]...
+#                      Reads this invocation as its --seal would, up to the point where that --seal
+#                      builds its first binary, and exits there: every option, build-arm, roster,
+#                      --layer, --only and --from refusal a --seal of it meets is met here, with the
+#                      same message and exit 1. It then says whether the run formats the card (it does
+#                      unless --no-reformat; --reformat-only always) and whether a --seal-card names
+#                      the card whose formatter the seal would need: 0 the options, the selection and
+#                      the cards are a seal's, 1 it formats and no --seal-card is given. It builds
+#                      nothing, opens no seal, makes no directory and writes no transcript. NOT judged
+#                      here: what the seal itself refuses when it is opened and closed (lib_seal.sh:
+#                      the seal scope clean and committed, a seal of another commit or compiler in
+#                      <dir>, check_single_driver.sh) and the builds. It does not combine with --seal,
+#                      --manifest or --compile-only.
 #   --manifest <file> --manifest-md5 <hex>
 #                      Every run_test.sh launch of the run is run_test.sh --download-only of the row
 #                      for that source and -D set, with the row's md5 as --expect-md5 and the
@@ -348,6 +361,7 @@ MANIFEST=""
 MANIFEST_MD5=""         # --manifest-md5: the md5 the sheet gives the manifest
 SEAL_DIR=""
 SEAL_CARDS=()
+SEAL_CHECK=false        # --seal-check: say what a --seal of this invocation needs, and build nothing
 FROM_SUITE=""
 EXTERNAL_PINS=false
 REFORMAT=true
@@ -459,6 +473,7 @@ while [[ $# -gt 0 ]]; do
             SEAL_CARDS+=("$(printf '%s' "$2" | tr 'a-f' 'A-F')")
             shift 2
             ;;
+        --seal-check)      SEAL_CHECK=true; shift ;;
         --external)        EXTERNAL_PINS=true; shift ;;
         --no-reformat)     REFORMAT=false; shift ;;
         --clean-each)      CLEAN_EACH=true; shift ;;
@@ -546,7 +561,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only]"
-            echo "          [--manifest <file> | --seal <dir> [--seal-card <8 hex>]...]"
+            echo "          [--manifest <file> | --seal <dir> [--seal-card <8 hex>]..."
+            echo "           | --seal-check [--seal-card <8 hex>]...]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
             echo "          [--mem-watch] [--layer L0|L1|L2|L3|L4[,...]]"
@@ -568,7 +584,11 @@ while [[ $# -gt 0 ]]; do
             echo "                     into the seal <dir> (manifest.tsv) and touch no hardware."
             echo "  --seal-card <8 hex>  With --seal: the PSN of a card whose formatter (its bench build)"
             echo "                     is sealed; repeatable."
-            echo "  --external         Compile with -D SD_PINS_EXTERNAL (use external SD header)"
+            echo "  --seal-check       Container side: read this invocation as its --seal would, as far as the"
+            echo "                     first build, and stop: every option, roster and selection refusal is"
+            echo "                     met (exit 1), and a run that formats needs a --seal-card (exit 1"
+            echo "                     without one). Builds nothing, opens no seal, writes no transcript."
+            echo "  --external        Compile with -D SD_PINS_EXTERNAL (use external SD header)"
             echo "                     Default (no flag): P2 Edge onboard SD slot."
             echo "  --no-reformat      Do not reformat the card during the run"
             echo "                     The default sweep formats once at the start and around the"
@@ -719,11 +739,15 @@ done
 # aggregate -- including the Tree: provenance line, whose entire purpose is tying a
 # result to a commit -- goes to the console and is lost. A record that depends on the
 # operator remembering a flag is not a record. --log still overrides the default path.
-if [[ -z "$TEE_LOG" ]]; then
-    TEE_LOG="${SCRIPT_DIR}/logs/sweep_$(date +%y%m%d-%H%M%S).txt"
+#
+# --seal-check runs nothing and builds nothing, so it has no transcript: it writes no file at all.
+if [[ "$SEAL_CHECK" != true ]]; then
+    if [[ -z "$TEE_LOG" ]]; then
+        TEE_LOG="${SCRIPT_DIR}/logs/sweep_$(date +%y%m%d-%H%M%S).txt"
+    fi
+    mkdir -p "$(dirname "$TEE_LOG")"
+    exec > >(tee -a "$TEE_LOG") 2>&1
 fi
-mkdir -p "$(dirname "$TEE_LOG")"
-exec > >(tee -a "$TEE_LOG") 2>&1
 
 # Build per-test --external flag pass-through (for run_test.sh) and direct
 # pnut-ts preprocessor flag (for compile-only path that calls pnut-ts directly).
@@ -919,7 +943,38 @@ if [[ "$HS_ALWAYS" == true ]]; then
     ARM_NOTES+=("high speed always: every mount starts in HS_ALWAYS (-D SD_TEST_HS_ALWAYS, which the driver takes to imply SPEED and REGISTERS); the driver starts and resets each mount's negotiation mode at HS_ALWAYS")
 fi
 
+# _run_formats -- true when this invocation formats the card (its baseline reformat, or --reformat-only), so that a
+# seal of it holds a formatter built for each card it may run on
+_run_formats() {
+    [[ "$REFORMAT" == true || "$REFORMAT_ONLY" == true ]]
+}
+
 # --- Sealed binaries (SEALED BINARIES in the header) ----------------------------------------
+if [[ "$SEAL_CHECK" == true ]]; then
+    if [[ -n "$MANIFEST" || -n "$SEAL_DIR" || "$COMPILE_ONLY" == true ]]; then
+        echo -e "${RED}Error: --seal-check reads an invocation before it is sealed; it does not combine with --manifest, --seal or --compile-only${NC}"
+        exit 1
+    fi
+fi
+
+# _seal_check_end -- with --seal-check: the answer, and the exit. It is called at the two places where a --seal of this
+# invocation calls _seal_vehicles, its first build: in the --reformat-only block, and after the roster, build-arm,
+# --layer, --only and --from refusals. Between the option parse and those two places --seal-check runs what --seal runs
+# but the seal's opening (SEAL_DIR is empty, so no directory is made and seal_open is not called), and the transcript
+# is not opened for it: nothing on that path writes a file or starts a program other than grep on the suite sources.
+_seal_check_end() {
+    if ! _run_formats; then
+        echo "--seal-check: the run does not format the card: its seal needs no --seal-card"
+        exit 0
+    fi
+    if [[ ${#SEAL_CARDS[@]} -eq 0 ]]; then
+        echo -e "${RED}--seal-check: REFUSED -- the run formats the card, and no --seal-card names one${NC}"
+        exit 1
+    fi
+    echo "--seal-check: the run formats the card: its seal holds the formatter for ${SEAL_CARDS[*]}"
+    exit 0
+}
+
 if [[ -n "$MANIFEST" && -n "$SEAL_DIR" ]]; then
     echo -e "${RED}Error: --manifest runs a seal and --seal builds one; give one${NC}"
     exit 1
@@ -928,7 +983,7 @@ if [[ "$COMPILE_ONLY" == true && ( -n "$MANIFEST" || -n "$SEAL_DIR" ) ]]; then
     echo -e "${RED}Error: --compile-only is the gate's compile, and touches no seal; it does not combine with --manifest or --seal${NC}"
     exit 1
 fi
-if [[ ${#SEAL_CARDS[@]} -gt 0 && -z "$SEAL_DIR" ]]; then
+if [[ ${#SEAL_CARDS[@]} -gt 0 && -z "$SEAL_DIR" && "$SEAL_CHECK" != true ]]; then
     echo -e "${RED}Error: --seal-card names a formatter to seal, and needs --seal${NC}"
     exit 1
 fi
@@ -1642,7 +1697,7 @@ _seal_vehicles() {
     if [[ "$REFORMAT_ONLY" != true ]] && [[ "$PREFLIGHT" == true || "$AUDIT_EACH" == true ]]; then
         _seal_one "$PROJECT_ROOT/src/UTILS/${AUDIT_VEHICLE_BASE}.spin2" "$EXTERNAL_FLAG"
     fi
-    if [[ "$REFORMAT" == true || "$REFORMAT_ONLY" == true ]]; then
+    if _run_formats; then
         if [[ ${#SEAL_CARDS[@]} -eq 0 ]]; then
             echo -e "  ${RED}NOT SEALED${NC}  the formatter: the run formats the card, and no --seal-card names one"
             SEAL_FAILED+=("$FORMAT_VEHICLE (no --seal-card)")
@@ -1673,6 +1728,9 @@ if [[ "$REFORMAT_ONLY" == true ]]; then
     if [[ "$COMPILE_ONLY" == true ]]; then
         echo -e "${RED}Error: --reformat-only and --compile-only are mutually exclusive${NC}"
         exit 1
+    fi
+    if [[ "$SEAL_CHECK" == true ]]; then
+        _seal_check_end
     fi
     if [[ -n "$SEAL_DIR" ]]; then
         echo ""
@@ -2277,6 +2335,12 @@ if [[ -n "$FROM_SUITE" ]]; then
     echo -e "${YELLOW}Resuming from: ${SUITES[$START_INDEX]%%:*}${NC}"
     echo -e "${YELLOW}Skipping $SKIP_COUNT suites, running $RUN_COUNT${NC}"
     echo ""
+fi
+
+# --seal-check ends here: no refusal stands between this line and the --seal block's first build (the banner between
+# them prints, reads git and the apparatus stamp, and refuses nothing).
+if [[ "$SEAL_CHECK" == true ]]; then
+    _seal_check_end
 fi
 
 # --- Banner ---

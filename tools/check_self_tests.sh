@@ -53,6 +53,7 @@ SELF_TESTS=(
     "bash test_run_apparatus_checks.sh"
     "bash test_harvest_catalog.sh"
     "bash test_seal.sh"
+    "bash test_sheet_ready.sh"
     "bash check_runner_verdicts.sh"
     "bash check_suite_declarations.sh"
     "python3 -I check_declared_counts.py --selftest"

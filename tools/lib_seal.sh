@@ -116,6 +116,18 @@
 #   seal_open <dir> <root>       makes the seal directory and its header, after check_single_driver.sh passes, or checks
 #                                an existing header is this tree's state; refuses a dirty tree unless SEAL_ALLOW_DIRTY=1.
 #                                0 good; 1 with SEAL_WHY
+#   seal_tree_ready <root>       seal_open's reading of the tree, with nothing made: the seal scope and the commits can
+#                                be read, pnut-ts reports a version, and the seal scope is clean (or SEAL_ALLOW_DIRTY=1).
+#                                Sets the SEAL_NOW_ variables. 0 good; 1 with SEAL_WHY
+#   seal_header_current <manifest>
+#                                after seal_tree_ready: the manifest's header is the tree's state now (head, scope,
+#                                compiler, dirt). 0 good; 1 with SEAL_WHY
+#   seal_add_check <root> <run_test.sh> <src> <content> [<words>...]
+#                                everything seal_add refuses before it builds, with nothing built or written: the source's
+#                                spelling, the words' symbols, the source's place (the seal scope, a seeded-fault tree, a
+#                                release tree held to its tag, its program on the tag's sealable list, the formatter's
+#                                guard), and for a release row the tree's own run_test.sh and the formatter's
+#                                FORMAT_EXPECT_CID. Sets SEAL_ADD_REL and SEAL_ADD_SYMS. 0 good; 1 with SEAL_WHY
 #   seal_add <dir> <root> <run_test.sh> <src> <content> [<words>...]
 #                                builds <src> with <words> through the given run_test.sh --build-only and appends its
 #                                row; 0 sealed (or already sealed), 1 refused (SEAL_WHY): the build failed, the source is
@@ -915,21 +927,32 @@ seal_bench_check() {
     return 0
 }
 
-seal_open() {
-    local dir="$1" root="$2" m="$1/manifest.tsv" out
+seal_tree_ready() {
     SEAL_WHY=""
-    _seal_tree_state "$root" || return 1
+    _seal_tree_state "$1" || return 1
     [[ -n "$SEAL_NOW_PNUT" ]] || { SEAL_WHY="pnut-ts reports no version"; return 1; }
     if [[ "$SEAL_NOW_DIRTY" != 0 && "${SEAL_ALLOW_DIRTY:-0}" != 1 ]]; then
         SEAL_WHY="the seal scope has uncommitted, staged or untracked changes (${SEAL_NOW_DIRT% }): a seal is built from a commit"
         return 1
     fi
+    return 0
+}
+
+seal_header_current() {
+    local m="$1"
+    if ! seal_read_header "$m"; then SEAL_WHY="$m exists and has no seal header"; return 1; fi
+    if [[ "$SEAL_HEAD" != "$SEAL_NOW_HEAD" || "$SEAL_SCOPE" != "$SEAL_NOW_SCOPE" || "$SEAL_PNUT" != "$SEAL_NOW_PNUT" || "$SEAL_DIRTY" != "$SEAL_NOW_DIRTY" ]]; then
+        SEAL_WHY="$m was opened at head ${SEAL_HEAD:0:7}, pnut $SEAL_PNUT, dirty=$SEAL_DIRTY; the tree is now at ${SEAL_NOW_HEAD:0:7}, pnut $SEAL_NOW_PNUT, dirty=$SEAL_NOW_DIRTY"
+        return 1
+    fi
+    return 0
+}
+
+seal_open() {
+    local dir="$1" root="$2" m="$1/manifest.tsv" out
+    seal_tree_ready "$root" || return 1
     if [[ -f "$m" ]]; then
-        if ! seal_read_header "$m"; then SEAL_WHY="$m exists and has no seal header"; return 1; fi
-        if [[ "$SEAL_HEAD" != "$SEAL_NOW_HEAD" || "$SEAL_SCOPE" != "$SEAL_NOW_SCOPE" || "$SEAL_PNUT" != "$SEAL_NOW_PNUT" || "$SEAL_DIRTY" != "$SEAL_NOW_DIRTY" ]]; then
-            SEAL_WHY="$m was opened at head ${SEAL_HEAD:0:7}, pnut $SEAL_PNUT, dirty=$SEAL_DIRTY; the tree is now at ${SEAL_NOW_HEAD:0:7}, pnut $SEAL_NOW_PNUT, dirty=$SEAL_NOW_DIRTY"
-            return 1
-        fi
+        seal_header_current "$m" || return 1
         return 0
     fi
     # Every target links exactly one driver: the gate's check, made on the tree being sealed and recorded in the header.
@@ -1120,12 +1143,11 @@ _seal_release_map_work() {
     return 0
 }
 
-seal_add() {
-    local dir="$1" root="$2" rt="$3" src="$4" content="${5:--}" m="$1/manifest.tsv" words rel syms out rc path md5 clock defs
-    local n file f b note want_rt have_rt
-    shift 5
+seal_add_check() {
+    local root="$1" rt="$2" src="$3" content="${4:--}" words rel syms want_rt have_rt
+    shift 4
     words="$*"
-    SEAL_WHY=""
+    SEAL_WHY=""; SEAL_ADD_REL=""; SEAL_ADD_SYMS=""
     seal_src_rel_set "$root" "$src" || return 1
     rel="$SEAL_REL"
     seal_symbols "$words" >/dev/null || return 1
@@ -1150,6 +1172,17 @@ seal_add() {
             return 1
         fi
     fi
+    SEAL_ADD_REL="$rel"; SEAL_ADD_SYMS="$syms"
+    return 0
+}
+
+seal_add() {
+    local dir="$1" root="$2" rt="$3" src="$4" content="${5:--}" m="$1/manifest.tsv" words rel syms out rc path md5 clock defs
+    local n file f b note
+    shift 5
+    words="$*"
+    seal_add_check "$root" "$rt" "$src" "$content" "$@" || return 1
+    rel="$SEAL_ADD_REL"; syms="$SEAL_ADD_SYMS"
     if seal_find "$m" "$rel" "$syms" "$content"; then
         if [[ ! -f "$SEAL_BIN" || "$(_seal_md5 "$SEAL_BIN")" != "$SEAL_MD5" ]]; then
             SEAL_WHY="the seal holds a row for $rel, and its binary $SEAL_FILE is $([[ -f "$SEAL_BIN" ]] && echo "not the row's md5" || echo missing): the seal is damaged; make it again"

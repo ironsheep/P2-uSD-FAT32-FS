@@ -6,6 +6,15 @@
 #
 # Usage (from tools/, or by absolute path; it finds its own tree):
 #   ./release_tree.sh <tag> [--no-edits]    make the tree (or find it made already); prints its path
+#   ./release_tree.sh <tag> [--no-edits] --check   say whether the tree is made and current, and make nothing. It
+#                                           judges: that the tag exists; that its edits can be read and digested;
+#                                           that a tag with a sealable list names the commit the list pins, and the
+#                                           list is usable; and, of a tree that is there, its marker (the tag's
+#                                           commit now, the edits asked for, their text, the digest of its files) and
+#                                           that its tools/ are this tree's own. A tree that is not there is refused
+#                                           (exit 1). What only making the tree finds is not judged: the tag's
+#                                           git archive, a src/ in it, a FILE directive in the tag's src/ or put there
+#                                           by an edit, and an edit that does not apply
 #   ./release_tree.sh --help
 #
 #   The tree's src/ is the tag's (git archive of src/, the scope the seal's rebuild archives too: nothing else of the tag is
@@ -35,7 +44,7 @@
 # source is a file of the tree (tools/lib_seal.sh).
 #
 # Exit: 0 the tree is there | 1 refused (no such tag, a tree that is not this tag's commit, these edits or its recorded
-#       files, an edit that does not apply) | 2 usage
+#       files, an edit that does not apply; with --check, no tree there) | 2 usage
 #
 # Bash 3.2 clean: no mapfile, no associative arrays.
 
@@ -54,9 +63,11 @@ usage() {
 
 TAG=""
 EDITS=1
+CHECK=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-edits) EDITS=0; shift ;;
+        --check) CHECK=1; shift ;;
         -h|--help) usage ;;
         -*) echo "release_tree: unknown option $1" >&2; usage ;;
         *) [[ -z "$TAG" ]] || usage; TAG="$1"; shift ;;
@@ -125,6 +136,10 @@ if [[ -e "$DEST" ]]; then
     exit 1
 fi
 
+if [[ "$CHECK" -eq 1 ]]; then
+    echo "release_tree: REFUSED -- $DEST is not made. Make it: $TOOLS/release_tree.sh $TAG$([[ "$EDITS" -eq 1 ]] || printf ' --no-edits')" >&2
+    exit 1
+fi
 mkdir -p "$TREE_BASE" || { echo "release_tree: cannot make $TREE_BASE" >&2; exit 1; }
 TMP="$(mktemp -d "$TREE_BASE/.release-$TAG.XXXXXX")" || { echo "release_tree: cannot make a working directory in $TREE_BASE" >&2; exit 1; }
 # the working directory is removed however this script ends (a moved tree leaves nothing at its path)

@@ -126,6 +126,30 @@
 # holding the tree to the tag (the rebuild, the digest) is the seal's work (tools/lib_seal.sh). A JSON that cannot be
 # read is exit 2.
 #
+# EVERY RULE AT ONCE.
+#   tools/check_suite_audits.sh --sheet FILE --all
+#       judges every --sheet rule and prints every refusal: a rule that refuses does not end the gate. Each rule's own
+#       output (as without --all, on stderr) is closed by one line on stdout, "RULE <name>: OK|REFUSED|CANNOT-JUDGE|
+#       NEEDS-SEAL", in this order: retrospective, look-alikes, debug-data, smoke, sealed-lines, framework-proof,
+#       only-lists (a run_regression.sh --only list that cannot be read), survey, placement (SEALED SOURCES),
+#       undeclared, audit-state (the listing and its RESULT line). The last line is "ALL: <n> rule(s) refused, <n>
+#       could not judge, <n> judged at the seal". Exit 1 when any rule refused, else 2 when any could not judge, else 0.
+#       Without --all the gate ends at its first refusal, with the output and the exit it has always had.
+#   tools/check_suite_audits.sh --sheet FILE --unsealed
+#       --all, for a sheet whose commands are still in source form (before tools/seal_build.sh). What a seal changes
+#       is judged as far as the source form allows, and the rest is marked NEEDS-SEAL, never passed:
+#       - sealed-lines: a bench line with no --download-only or no --manifest is counted as awaiting its seal; a
+#         runner with no sealed path, and a line that carries a seal's words wrongly, are refused now
+#       - placement: a "run_test.sh <source>.spin2" command is placed by the source it names (a path from tools/),
+#         by the rules of SEALED SOURCES; a release tree's program is held to its tag's sealable list, and its
+#         manifest row's content is left to the seal: a visit with such a command, and no placement refused, has
+#         the rule closed NEEDS-SEAL, with one line for each such source
+#       - debug-data: the record is looked up for the sheet as it will read once sealed, each run_test.sh source
+#         read as its sealed binary (a sheet that then names no suite source needs the --suites record)
+#   tools/check_suite_audits.sh --sheet FILE --bench-lines
+#       prints every bench runner invocation of the visit, in sheet order, as "<sheet line><TAB><runner><TAB><1 when it
+#       carries --only, else 0><TAB><the line>", found as the sealed rule finds them; judges nothing; exit 0
+#
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
 # It is a comment to the row parser, so a file is listed, as NEVER, before any audit of it exists. A
@@ -158,8 +182,40 @@ APPARATUS_DIR="src/regression-tests/apparatus"
 TAB="$(printf '\t')"
 
 CRLF_COPY=""
+SEALED_VIEW=""
 N_CLEAN=0; N_PARTIAL=0; N_NEVER=0
 LEDGER_FAULT=0
+
+# --sheet --all (EVERY RULE AT ONCE in the header). Without it SHEET_ALL is 0 and a rule that refuses ends the gate where
+# it always has: refuse is "exit 1" and cannot is "exit 2".
+SHEET_ALL=0; SHEET_UNSEALED=0; SHEET_BENCH=0
+N_REFUSED=0; N_CANNOT=0; N_NEEDS=0          # rules refused, rules that could not judge, rules judged at the seal
+RULE_REFUSED=0; RULE_CANNOT=0; RULE_NEEDS=0 # the same, for the rule being judged
+
+# refuse: the rule being judged has refused the sheet and said why. The gate ends (exit 1), or with --all the rule is
+# marked and the caller goes on to the next.
+refuse() {
+    [ "$SHEET_ALL" -eq 1 ] || exit 1
+    RULE_REFUSED=1
+}
+
+# cannot: the rule being judged could not judge and said why. The gate ends (exit 2), or with --all the rule is marked.
+cannot() {
+    [ "$SHEET_ALL" -eq 1 ] || exit 2
+    RULE_CANNOT=1
+}
+
+# rule_done <name>: with --all, the line "RULE <name>: OK|REFUSED|CANNOT-JUDGE|NEEDS-SEAL" that closes a rule's output,
+# and the marks cleared for the next rule. A refusal outranks the rest. Nothing without --all.
+rule_done() {
+    local v=OK
+    [ "$SHEET_ALL" -eq 1 ] || return 0
+    if [ "$RULE_REFUSED" -eq 1 ]; then v=REFUSED; N_REFUSED=$((N_REFUSED + 1))
+    elif [ "$RULE_CANNOT" -eq 1 ]; then v=CANNOT-JUDGE; N_CANNOT=$((N_CANNOT + 1))
+    elif [ "$RULE_NEEDS" -eq 1 ]; then v=NEEDS-SEAL; N_NEEDS=$((N_NEEDS + 1)); fi
+    echo "RULE $1: $v"
+    RULE_REFUSED=0; RULE_CANNOT=0; RULE_NEEDS=0
+}
 
 usage() {
     sed -n '/^# Usage:/,/^# States:/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//' >&2
@@ -311,6 +367,24 @@ print_counts() {
 # finish: exit 2 on a ledger fault, 1 if anything is not CLEAN, else 0
 finish() {
     local total=$((N_CLEAN + N_PARTIAL + N_NEVER))
+    if [ "$SHEET_ALL" -eq 1 ]; then
+        # the audit states are the last rule; then one line for every rule, and the exit that sums them
+        if [ "$LEDGER_FAULT" -ne 0 ]; then
+            echo "RESULT: UNREAD -- the ledger names a commit git cannot resolve; nothing is proved"
+            RULE_CANNOT=1
+        elif [ "$total" -ne "$N_CLEAN" ]; then
+            echo "RESULT: FAIL -- $((total - N_CLEAN)) of $total not CLEAN"
+            echo "check_suite_audits: each file above that is not CLEAN needs its deep and its adversarial audit on record (tools/suite_audit_ledger.tsv: its header says how a row is made), or comes off the sheet" >&2
+            RULE_REFUSED=1
+        else
+            echo "RESULT: PASS -- all $total CLEAN"
+        fi
+        rule_done audit-state
+        echo "ALL: $N_REFUSED rule(s) refused, $N_CANNOT could not judge, $N_NEEDS judged at the seal"
+        [ "$N_REFUSED" -eq 0 ] || exit 1
+        [ "$N_CANNOT" -eq 0 ] || exit 2
+        exit 0
+    fi
     if [ "$LEDGER_FAULT" -ne 0 ]; then
         echo "RESULT: UNREAD -- the ledger names a commit git cannot resolve; nothing is proved"
         exit 2
@@ -473,7 +547,7 @@ release_place() {
     local src="$1" content="$2" trees rest tag path out rc kind val programs="" commit="" p found="" nocase="" edits want
     local lpath body ctag after csha cseed
     REL_NOTE=""; REL_WHY=""
-    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; exit 2; }
+    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; cannot; REL_WHY="tools/lib_scope.sh could not be sourced"; return 1; }
     trees="$SEAL_RELEASE_TREES"
     case "$src" in
         "$trees"*) ;;
@@ -488,7 +562,7 @@ release_place() {
     fi
     if [ ! -r "$ROOT/tools/release_tree_edit.py" ] || [ ! -r "$ROOT/tools/release_tree_edits.json" ]; then
         echo "check_suite_audits: the sheet downloads a binary built from $src, and tools/release_tree_edit.py or tools/release_tree_edits.json cannot be read, so the release tree's programs cannot be placed" >&2
-        exit 2
+        cannot; REL_WHY="tools/release_tree_edit.py or tools/release_tree_edits.json could not be read"; return 1
     fi
     out=$(python3 -I "$ROOT/tools/release_tree_edit.py" --sealable "$tag" 2>&1); rc=$?
     case "$rc" in
@@ -496,7 +570,7 @@ release_place() {
         3) REL_WHY="tag $tag has no sealable list in tools/release_tree_edits.json"; return 1 ;;
         1) REL_WHY="the sealable list of tag $tag in tools/release_tree_edits.json is unusable ($(printf '%s' "$out" | tr '\n' ' '))"; return 1 ;;
         *) echo "check_suite_audits: the sheet downloads a binary built from $src, and the sealable list of tools/release_tree_edits.json could not be read ($(printf '%s' "$out" | tr '\n' ' '))" >&2
-           exit 2 ;;
+           cannot; REL_WHY="the sealable list of tools/release_tree_edits.json could not be read"; return 1 ;;
     esac
     while IFS="$TAB" read -r kind val; do
         case "$kind" in
@@ -525,12 +599,17 @@ EOF
     fi
     if ! edits=$(python3 -I "$ROOT/tools/release_tree_edit.py" --list "$tag" 2>&1); then
         echo "check_suite_audits: the sheet downloads a binary built from $src, and the edits of tag $tag in tools/release_tree_edits.json could not be read ($(printf '%s' "$edits" | tr '\n' ' '))" >&2
-        exit 2
+        cannot; REL_WHY="the edits of tag $tag in tools/release_tree_edits.json could not be read"; return 1
     fi
     edits=$(printf '%s\n' "$edits" | grep . | tr '\n' ',')
     edits="${edits%,}"
     commit=$(printf '%s' "$commit" | cut -c1-8)
     want="tag=$tag@$commit${edits:+,seed=$edits}"
+    # a command still in source form has no manifest row yet: its path is placed, and its row's content is the seal's
+    if [ "$content" = "@unsealed" ]; then
+        REL_NOTE="$tag@$commit, edits ${edits:-none}: a released program, not judged here; its row's content ($want) is judged at the seal"
+        return 0
+    fi
     case "$content" in
         tag=*@*) ;;
         *) REL_WHY="its row's content is [$content], not $want (tag=<tag>@<8 hex>[,seed=<edits>])"; return 1 ;;
@@ -571,6 +650,7 @@ EOF
 # sealed_rule_awk list: instead, prints every bench runner invocation, in sheet order, as
 # "<runner name><TAB><1 when it carries --only, else 0><TAB><the line>", whether or not it is sealed. sheet_apparatus
 # reads the first one, so the two rules agree on what a bench line is.
+# sealed_rule_awk listn: the same list with the line's number in the text read put first (--bench-lines).
 sealed_rule_awk() {
     awk -v mode="${1:-}" '
         function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -609,6 +689,7 @@ sealed_rule_awk() {
                     if (name == "catalog_pass.sh" && (has("--dry-run") || has("--list-binaries") || has("--write-md5-table") || has("--seal"))) continue
                     if (name == "run_shipped_programs.sh" && (has("--list") || has("--judge") || has("--self-test") || has("--build-only") || has("--seal"))) continue
                     if (mode == "list") { print name "\t" has("--only") "\t" line; continue }
+                    if (mode == "listn") { print i "\t" name "\t" has("--only") "\t" line; continue }
                     known = (name == "run_test.sh" || name == "run_regression.sh" || name == "run_apparatus.sh" || name == "seed_campaign.sh" || name == "catalog_pass.sh" || name == "run_shipped_programs.sh")
                     if (!known) { print name ": no sealed path: it compiles on the bench: " line; continue }
                     md = after("--manifest-md5")
@@ -661,24 +742,24 @@ prints_totals_undeclared() {
 # A record is written by a green tools/check_debug_cap.sh run at a clean source scope, which is what a flip then reuses.
 sheet_cap_record() {
     local sheet="$1" suites suite sha dirty missing=""
-    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; exit 2; }
-    . "$ROOT/tools/lib_cap_record.sh" || { echo "check_suite_audits: cannot source lib_cap_record.sh" >&2; exit 2; }
-    scope_load "$ROOT" || exit 2
+    . "$ROOT/tools/lib_scope.sh" || { echo "check_suite_audits: cannot source lib_scope.sh" >&2; cannot; return 0; }
+    . "$ROOT/tools/lib_cap_record.sh" || { echo "check_suite_audits: cannot source lib_cap_record.sh" >&2; cannot; return 0; }
+    scope_load "$ROOT" || { cannot; return 0; }
     CAP_ROOT="$ROOT"
     dirty=$(cap_scope_dirty "${SOURCE_SCOPE[@]}")
     if [ -n "$dirty" ]; then
         echo "check_suite_audits: the source scope (${SOURCE_SCOPE_JOINED}) is not clean, so no DEBUG-data gate record holds for it:" >&2
         printf '%s\n' "$dirty" >&2
-        exit 1
+        refuse; return 0
     fi
     sha=$(cap_scope_sha "${SOURCE_SCOPE[@]}")
     if [ -z "$sha" ]; then
-        echo "check_suite_audits: git gave no commit for the source scope" >&2; exit 2
+        echo "check_suite_audits: git gave no commit for the source scope" >&2; cannot; return 0
     fi
     cap_key "$ROOT/tools" "$sha"
     if [ -z "$CAP_COMPILER" ]; then
         echo "check_suite_audits: the compiler version is unreadable (pnut-ts --version), so no DEBUG-data gate record can match" >&2
-        exit 1
+        refuse; return 0
     fi
     suites=$(grep -o 'SD_RT_[a-z0-9_]*_tests\.spin2' "$sheet" | sort -u || true)
     if [ -z "$suites" ]; then
@@ -693,7 +774,7 @@ sheet_cap_record() {
     if [ -n "$missing" ]; then
         echo "check_suite_audits: the sheet has no recorded DEBUG-data gate pass for the current source scope ($sha), compiler (${CAP_COMPILER}) and checker; run, then seal again:" >&2
         printf '%s\n' "$missing" | grep . >&2
-        exit 1
+        refuse
     fi
 }
 
@@ -710,13 +791,13 @@ sheet_retrospective() {
     [ -n "$first" ] || return 0
     if ! printf '%s\n' "$first" | grep -qE '^# CROSSING [0-9]+([^0-9].*)?$'; then
         echo "check_suite_audits: the sheet has a heading naming a crossing that is not the form '# CROSSING <number> ...', so its previous crossing cannot be read: $first" >&2
-        exit 1
+        refuse; return 0
     fi
     n=$(printf '%s\n' "$first" | sed -E 's/^# CROSSING ([0-9]+).*$/\1/')
     prev=$((10#$n - 1))
     if [ ! -r "$audit" ] || ! LC_ALL=C grep -qE "^## Retrospective (-|–|—) crossing $prev([^0-9].*)?\$" "$audit"; then
         echo "check_suite_audits: the sheet is crossing $n, and crossing $prev has no retrospective ('## Retrospective — crossing $prev' in ${audit#"$ROOT"/}); write it before this sheet is sent" >&2
-        exit 1
+        refuse
     fi
 }
 
@@ -731,17 +812,17 @@ sheet_apparatus() {
     local first state note full
     first=$(printf '%s\n' "$1" | sealed_rule_awk list | head -1)
     [ -n "$first" ] || return 0
-    [ -r "$ROOT/tools/lib_verdict.sh" ] || { echo "check_suite_audits: cannot read tools/lib_verdict.sh, so the framework's proof cannot be read" >&2; exit 2; }
+    [ -r "$ROOT/tools/lib_verdict.sh" ] || { echo "check_suite_audits: cannot read tools/lib_verdict.sh, so the framework's proof cannot be read" >&2; cannot; return 0; }
     state=$( . "$ROOT/tools/lib_verdict.sh" >/dev/null 2>&1 || exit 2
              rv_apparatus_status "$ROOT/tools/logs/apparatus_green.txt" "$(rv_framework_digest "$ROOT")"
-             printf '%s\t%s' "$RV_APP_STATE" "$RV_APP_NOTE" ) || { echo "check_suite_audits: cannot source tools/lib_verdict.sh" >&2; exit 2; }
+             printf '%s\t%s' "$RV_APP_STATE" "$RV_APP_NOTE" ) || { echo "check_suite_audits: cannot source tools/lib_verdict.sh" >&2; cannot; return 0; }
     note="${state#*"$TAB"}"; state="${state%%"$TAB"*}"
     [ "$state" = green ] && return 0
     full=$(printf '%s\n' "$1" | sealed_rule_awk list | awk -F '\t' '$1 == "run_apparatus.sh" && $2 == 0 { n++ } END { print n + 0 }')
     [ "$full" -gt 0 ] && return 0
     echo "check_suite_audits: the framework is not proven ($state: $note), and no bench run of the visit is a full run_apparatus.sh (one with no --only, which is what writes the stamp). Put a full apparatus run somewhere in the visit:" >&2
     printf '  first bench line: %s\n' "$(printf '%s\n' "$first" | cut -f3-)" >&2
-    exit 1
+    refuse
 }
 
 # sheet_lookalikes <sheet>: refuses (exit 1) a sheet whose visit names a look-alike card without the mark that tells it
@@ -757,7 +838,7 @@ fi
 sheet_lookalikes() {
     local sheet="$1" table found
     if [ ! -r "$LOOKALIKE_PLAN" ]; then
-        echo "check_suite_audits: cannot read the look-alike table's plan '$LOOKALIKE_PLAN'" >&2; exit 2
+        echo "check_suite_audits: cannot read the look-alike table's plan '$LOOKALIKE_PLAN'" >&2; cannot; return 0
     fi
     table=$(awk -F'|' '
         /^\| Look-alikes \|/ { on = 1; next }
@@ -775,7 +856,7 @@ sheet_lookalikes() {
             }
         }' "$LOOKALIKE_PLAN" | tr '\n' ' ')
     if [ -z "$table" ]; then
-        echo "check_suite_audits: no look-alike table (a row '| Look-alikes | Card | Mark | Source |' and its rows) in $LOOKALIKE_PLAN" >&2; exit 2
+        echo "check_suite_audits: no look-alike table (a row '| Look-alikes | Card | Mark | Source |' and its rows) in $LOOKALIKE_PLAN" >&2; cannot; return 0
     fi
     found=$(awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' "$sheet" | awk -v tbl="$table" '
         # ntok: the words in txt (the separators of a table row, the quotes and the brackets are not words)
@@ -934,8 +1015,55 @@ sheet_lookalikes() {
     if [ -n "$found" ]; then
         echo "check_suite_audits: the sheet names a look-alike card without its mark (DOCs/Plans/V1.8.0-CATALOG-PASS-PLAN.md, 'Telling the look-alikes apart'); name it by brand, model, capacity and mark, then the PSN:" >&2
         printf '%s\n' "$found" >&2
-        exit 1
+        refuse
     fi
+}
+
+# place_src <source> <manifest content> <sheet line> <how the line names the source>: places one source a sheet line
+# runs (SEALED SOURCES in the header), for mode_sheet, whose lists it adds to: dl_rel (a release tree's program, placed by
+# release_place), dl_src (a suite, an apparatus program, a roster file or an object of a judged program, judged with the
+# sheet) or dl_bad (none of them, the line and the reason). It reads mode_sheet's files, roster_list and rel_trees_lower.
+place_src() {
+    local src="$1" content="$2" dl_line="$3" lead="$4" sbase
+    case "$(printf '%s' "$src" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+        "$rel_trees_lower"*)
+            if release_place "$src" "$content"; then
+                dl_rel="$dl_rel
+$src$TAB$REL_NOTE"
+                # in source form the path is placed and the row is not there to read: the rule waits for the seal
+                if [ "$content" = "@unsealed" ]; then
+                    echo "check_suite_audits: $src is placed by its path; its manifest row's content is judged at the seal ($REL_NOTE)" >&2
+                    RULE_NEEDS=1
+                fi
+            else
+                dl_bad="$dl_bad
+  $dl_line   [$lead, a release tree's source that is not placed: $REL_WHY]"
+            fi
+            return 0 ;;
+    esac
+    sbase=$(basename "$src")
+    if printf '%s\n' "$sbase" | grep -q -E '^SD_RT_[A-Za-z0-9_]+_tests\.spin2$' \
+        || printf '%s\n' "$src" | grep -q -E "^$APPARATUS_DIR/RT_apparatus_" \
+        || printf '%s\n' "$roster_list" | grep -qxF -- "$src" \
+        || printf '%s\n' "$files" | grep -qxF -- "$src"; then
+        dl_src="$dl_src
+$src"
+    else
+        dl_bad="$dl_bad
+  $dl_line   [$lead, which is not a suite, an apparatus program, a roster file or an object of a judged program]"
+    fi
+}
+
+# mode_bench <sheet>: every bench runner invocation of the visit, in sheet order, as
+# "<sheet line><TAB><runner><TAB><1 when it carries --only, else 0><TAB><the line>", found as the sealed rule and the
+# framework rule find them (sealed_rule_awk). Lines are read as written (a trailing backslash is not joined), so the
+# number is the sheet's. Exit 0; 2 when the sheet cannot be read.
+mode_bench() {
+    if [ ! -r "$1" ]; then
+        echo "check_suite_audits: cannot read the sheet '$1'" >&2; exit 2
+    fi
+    tr -d '\r' < "$1" | awk '/^# (DONE|\(WITHDRAWN)/ { exit } { print }' | sealed_rule_awk listn
+    exit 0
 }
 
 mode_sheet() {
@@ -954,8 +1082,23 @@ mode_sheet() {
         sheet="$CRLF_COPY"
     fi
     sheet_retrospective "$sheet"
+    rule_done retrospective
     sheet_lookalikes "$sheet"
-    sheet_cap_record "$sheet"
+    rule_done look-alikes
+    if [ "$SHEET_UNSEALED" -eq 1 ]; then
+        # The record a sheet needs is read from the suite sources it names, and a seal turns each run_test.sh source
+        # into its sealed binary: the rule is judged on the sheet as it will read then.
+        SEALED_VIEW="$(mktemp "${TMPDIR:-/tmp}/check_suite_audits_view.XXXXXX")" || exit 2
+        trap 'rm -f "$CRLF_COPY" "$SEALED_VIEW"' EXIT
+        sed -E 's/(run_test\.sh[[:space:]]+[^[:space:]`]*)\.spin2/\1.bin/g' "$sheet" > "$SEALED_VIEW"
+        sheet_cap_record "$SEALED_VIEW"
+        if [ "$RULE_REFUSED" -eq 1 ]; then
+            echo "check_suite_audits: (the record is the one the sheet needs once sealed, when each run_test.sh source reads as its sealed binary)" >&2
+        fi
+    else
+        sheet_cap_record "$sheet"
+    fi
+    rule_done debug-data
     # Only the visit being sent is judged: the sheet up to its first finished or withdrawn block ("# DONE ..." or
     # "# (WITHDRAWN ..."), which are kept below the current one for reference and are not run again.
     # A line ending in a backslash is joined to the next one (the shell reads them as one command line), except that a
@@ -977,17 +1120,30 @@ mode_sheet() {
     if [ -n "$smoke_steps" ]; then
         echo "check_suite_audits: the sheet runs SD_RT_smoke_tests through run_test.sh; it must run through run_regression.sh (--only smoke), which holds the card gate. A --flags <set> line also runs it, and this gate judges such a line as the whole roster:" >&2
         printf '%s\n' "$smoke_steps" | sed 's/^/  sheet line /' >&2
-        exit 1
+        refuse
     fi
+    rule_done smoke
     # The sealed rule: the bench compiles nothing, so every bench runner line runs from a seal (SEALED LINES in the
     # header), and its --manifest-md5 is the md5 the sheet's own preflight table gives that manifest.
     unsealed=$(printf '%s\n' "$text" | sealed_rule_awk)
+    if [ "$SHEET_UNSEALED" -eq 1 ] && [ -n "$unsealed" ]; then
+        # A line still in source form (no --download-only, no --manifest) is what a seal rewrites: it is counted, not
+        # refused. Every other finding of the rule stands on the sheet as it is.
+        source_form=$(printf '%s\n' "$unsealed" | grep -c -E '^[A-Za-z0-9_.]+ without (--download-only|--manifest) compiles on the bench: ' || true)
+        unsealed=$(printf '%s\n' "$unsealed" | grep -v -E '^[A-Za-z0-9_.]+ without (--download-only|--manifest) compiles on the bench: ' || true)
+        if [ "$source_form" -gt 0 ]; then
+            echo "check_suite_audits: $source_form bench runner line(s) are in source form; that each runs from a seal the sheet pins (--download-only or --manifest, and the preflight row's --manifest-md5) is judged at the seal" >&2
+            RULE_NEEDS=1
+        fi
+    fi
     if [ -n "$unsealed" ]; then
         echo "check_suite_audits: the sheet holds bench runner lines that do not run from a seal the sheet pins:" >&2
         printf '%s\n' "$unsealed" | sed 's/^/  /' >&2
-        exit 1
+        refuse
     fi
+    rule_done sealed-lines
     sheet_apparatus "$text"
+    rule_done framework-proof
     # A survey block ("^#+ .*SURVEY RUN" heading, to the next heading of the same or a higher level) holds suites run
     # for evidence only. Each line is marked S (inside one) or M (outside), and the two texts are split apart.
     # A run_regression.sh line names its suites by their short names after --only (--only smoke,fsck): each is
@@ -1090,22 +1246,24 @@ mode_sheet() {
     if [ -n "$survey_bad" ]; then
         echo "check_suite_audits: the sheet holds a run_regression.sh line whose suites cannot be read, so they cannot be judged:" >&2
         printf '%s\n' "$survey_bad" | sed 's/^/  sheet line: /' >&2
-        exit 1
+        refuse
     fi
+    rule_done only-lists
     survey_text=$(printf '%s\n' "$marked" | sed -n 's/^S //p')
     main_text=$(printf '%s\n' "$marked" | sed -n 's/^M //p')
     survey_bad=$(printf '%s\n' "$survey_text" | grep -E 'SD_RT_[A-Za-z0-9_]+_tests' | grep -F 'run_test.sh' || true)
     if [ -n "$survey_bad" ]; then
         echo "check_suite_audits: a survey block runs a suite through run_test.sh; every survey suite must run through run_regression.sh (the host card gate):" >&2
         printf '%s\n' "$survey_bad" | sed 's/^/  survey line: /' >&2
-        exit 1
+        refuse
     fi
     survey_bad=$(printf '%s\n' "$survey_text" | grep -E 'SD_RT_[A-Za-z0-9_]+_tests' | grep -v -F 'run_regression.sh' || true)
     if [ -n "$survey_bad" ]; then
         echo "check_suite_audits: a survey block line names a suite and no runner; every survey suite must run through run_regression.sh (the host card gate):" >&2
         printf '%s\n' "$survey_bad" | sed 's/^/  survey line: /' >&2
-        exit 1
+        refuse
     fi
+    rule_done survey
     survey_toks=$(printf '%s\n' "$survey_text" | grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests' | sort -u)
     # what is judged: everything outside survey blocks, and a survey block's non-suite names (apparatus, roster, runners)
     text=$(printf '%s\n%s\n' "$main_text" "$(printf '%s\n' "$survey_text" | sed -E 's/SD_RT_[A-Za-z0-9_]+_tests//g')")
@@ -1137,7 +1295,8 @@ EOF
     # prints (a suite, a utility or an instrument), run_apparatus.sh for every apparatus program.
     if printf '%s\n' "$text" | grep -q -w -F -- "catalog_pass.sh"; then
         if [ ! -x "$ROOT/tools/catalog_pass.sh" ] || ! listed=$(cd "$ROOT/tools" && ./catalog_pass.sh --list-binaries 2>/dev/null); then
-            echo "check_suite_audits: the sheet names catalog_pass.sh, and its --list-binaries could not be read" >&2; exit 2
+            echo "check_suite_audits: the sheet names catalog_pass.sh, and its --list-binaries could not be read" >&2
+            cannot; listed=""
         fi
         while IFS= read -r f; do
             [ -n "$f" ] || continue
@@ -1207,37 +1366,54 @@ $APPARATUS_DIR/$(basename "$f")"
   $dl_line   [$mpath has no row for $mnum/$mfile]"
             continue
         fi
-        case "$(printf '%s' "$src" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
-            "$rel_trees_lower"*)
-                if release_place "$src" "$content"; then
-                    dl_rel="$dl_rel
-$src$TAB$REL_NOTE"
-                else
-                    dl_bad="$dl_bad
-  $dl_line   [$bin is built from $src, a release tree's source that is not placed: $REL_WHY]"
-                fi
-                continue ;;
-        esac
-        sbase=$(basename "$src")
-        if printf '%s\n' "$sbase" | grep -q -E '^SD_RT_[A-Za-z0-9_]+_tests\.spin2$' \
-            || printf '%s\n' "$src" | grep -q -E "^$APPARATUS_DIR/RT_apparatus_" \
-            || printf '%s\n' "$roster_list" | grep -qxF -- "$src" \
-            || printf '%s\n' "$files" | grep -qxF -- "$src"; then
-            dl_src="$dl_src
-$src"
-        else
-            dl_bad="$dl_bad
-  $dl_line   [$bin is built from $src, which is not a suite, an apparatus program, a roster file or an object of a judged program]"
-        fi
+        place_src "$src" "$content" "$dl_line" "$bin is built from $src"
     done <<EOF
 $dl_lines
 EOF
+    # --unsealed: a run_test.sh command still in source form names its source itself (its first word, a path from
+    # tools/, where the sheet's commands run). It is placed as its sealed binary will be, by that path; a release
+    # tree's source has no manifest row yet, so its row's content is left to the seal.
+    if [ "$SHEET_UNSEALED" -eq 1 ]; then
+        src_lines=$(printf '%s\n' "$text" | awk '
+            {
+                line = $0; rest = line
+                while (match(rest, /run_test\.sh[ \t]+/)) {
+                    seg = substr(rest, RSTART + RLENGTH); rest = seg
+                    cut = length(seg) + 1
+                    p = index(seg, "`");  if (p > 0 && p < cut) cut = p
+                    p = index(seg, "&&"); if (p > 0 && p < cut) cut = p
+                    p = index(seg, ";");  if (p > 0 && p < cut) cut = p
+                    p = index(seg, "|");  if (p > 0 && p < cut) cut = p
+                    nt = split(substr(seg, 1, cut - 1), tk, /[ \t]+/)
+                    other = 0
+                    for (j = 1; j <= nt; j++) if (tk[j] == "--build-only" || tk[j] == "--download-only") other = 1
+                    if (!other && tk[1] ~ /\.spin2$/) printf "%s\t%s\n", tk[1], line
+                }
+            }')
+        while IFS="$TAB" read -r spath dl_line; do
+            [ -n "$spath" ] || continue
+            case "$spath" in
+                "<ROOT>"/*) src="${spath#"<ROOT>"/}" ;;
+                "$ROOT"/*)  src="${spath#"$ROOT"/}" ;;
+                ../*)       src="${spath#../}" ;;
+                /*)         src="$spath" ;;
+                *)          src="tools/$spath" ;;
+            esac
+            place_src "$src" "@unsealed" "$dl_line" "the command's source is $src"
+        done <<EOF
+$src_lines
+EOF
+    fi
     dl_bad=$(printf '%s\n' "$dl_bad" | grep . || true)
     if [ -n "$dl_bad" ]; then
         echo "check_suite_audits: the sheet downloads sealed binaries whose source the gate cannot place (each resolved through its seal's manifest.tsv, column src):" >&2
         printf '%s\n' "$dl_bad" >&2
-        exit 1
+        if [ "$SHEET_ALL" -eq 1 ]; then
+            echo "check_suite_audits: a source is placed as a suite (SD_RT_*_tests), an apparatus program, a file with a '#roster' line in tools/suite_audit_ledger.tsv, an object of a judged program, or a program on its release tag's sealable list (tools/release_tree_edits.json); place each, or take its step off the sheet" >&2
+        fi
+        refuse
     fi
+    rule_done placement
     if [ -n "$dl_src" ]; then
         files=$(obj_closure "$files
 $dl_src")
@@ -1294,8 +1470,9 @@ EOF
     if [ -n "$undeclared" ]; then
         echo "check_suite_audits: the sheet names programs that print the totals line (ShowTestEndCounts) and never call declareSuite(); the host scores such a run \"EXPECT: undeclared\" and run_test.sh exits 5. Make each declare, as a suite does (apparatus probes are excepted):" >&2
         printf '%s\n' "$undeclared" >&2
-        exit 1
+        refuse
     fi
+    rule_done undeclared
     if [ -z "$files" ]; then
         echo "sheet $sheet names no regression suite, no apparatus program and no roster file"
         report_release "$dl_rel"
@@ -1355,7 +1532,23 @@ fi
 
 case "${1:-}" in
     "")        [ $# -eq 0 ] || usage; mode_all ;;
-    --sheet)   [ $# -eq 2 ] || usage; mode_sheet "$2" ;;
+    --sheet)
+        [ $# -ge 2 ] || usage
+        SHEET_FILE="$2"; shift 2
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --all)         SHEET_ALL=1 ;;
+                --unsealed)    SHEET_ALL=1; SHEET_UNSEALED=1 ;;
+                --bench-lines) SHEET_BENCH=1 ;;
+                *)             usage ;;
+            esac
+            shift
+        done
+        if [ "$SHEET_BENCH" -eq 1 ]; then
+            [ "$SHEET_ALL" -eq 0 ] || usage
+            mode_bench "$SHEET_FILE"
+        fi
+        mode_sheet "$SHEET_FILE" ;;
     --diff)    [ $# -eq 2 ] || usage; mode_diff "$2" ;;
     *)         usage ;;
 esac
