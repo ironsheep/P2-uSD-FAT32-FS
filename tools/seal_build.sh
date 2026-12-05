@@ -312,10 +312,10 @@ while IFS="$(printf '\t')" read -r kind LNO line; do
                 case "${args[$i]}" in
                     -D|--define) build+=(-D "${args[$((i + 1))]:-}"); i=$((i + 2)) ;;
                     --external|--stack-report) build+=("${args[$i]}"); i=$((i + 1)) ;;
-                    -t|--silence) run+=("${args[$i]}" "${args[$((i + 1))]:-}"); i=$((i + 2)) ;;
+                    -t|--silence|-p|--plug) run+=("${args[$i]}" "${args[$((i + 1))]:-}"); i=$((i + 2)) ;;
                     -u|--usb-dump) run+=("${args[$i]}"); i=$((i + 1)) ;;
                     *) _unconsumed "$kind" "$trimmed" "run_test.sh option '${args[$i]}' is not one a sealed step can carry" \
-                           "a sealed step carries -D <symbol>, --external, --stack-report, -t <s>, --silence <s> and -u only: take the option off"
+                           "a sealed step carries -D <symbol>, --external, --stack-report, -t <s>, --silence <s>, -p <PropPlug> and -u only: take the option off"
                        continue 2 ;;
                 esac
             done
