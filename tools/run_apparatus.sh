@@ -72,8 +72,8 @@
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
 # sector, and puts the cells and the sector back.
 #
-# Usage:  ./run_apparatus.sh [--list | --build-only | --seal DIR | --manifest FILE --manifest-md5 HEX] [--only NAME]... [--external] [--usb-dump]
-#   --list          print the command for every run and run nothing (no hardware is touched)
+# Usage:  ./run_apparatus.sh [--list | --build-only | --seal DIR | --manifest FILE --manifest-md5 HEX] [--only NAME]... [--external] [--usb-dump] [-p DEV]
+#   --list         print the command for every run and run nothing (no hardware is touched)
 #   --build-only    build every run it would make, each source with its -D set, by run_test.sh's own
 #                   --build-only (the one compile command, so nothing here can drift from it), and
 #                   run and download nothing (no hardware is touched). Each command is echoed first.
@@ -95,6 +95,8 @@
 #   --external      pass --external to run_test.sh (the external SD header)
 #   --usb-dump      pass -u to run_test.sh: pnut-term-ts also dumps the raw USB bytes, below its
 #                   text decoding, so a run that emits non-text bytes keeps them exactly
+#   -p, --plug DEV  the PropPlug every run downloads through ('pnut-term-ts -n' lists them), exported as
+#                   P2_PLUG for run_test.sh; with neither, pnut-term-ts selects the device (one P2 attached)
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
 # Exit: 0 every run matched its .expect, the roster and the .expect files agree, every .expect
 #       states a consistent build in keys it knows and no twin is missing (--build-only: every
@@ -515,6 +517,12 @@ while [[ $# -gt 0 ]]; do
             ONLY+=("$2"); shift 2 ;;
         --external)     EXTERNAL=true; shift ;;
         --usb-dump)     USB_DUMP=true; shift ;;
+        -p|--plug)
+            # The PropPlug every run downloads through: exported as P2_PLUG, which run_test.sh reads.
+            if [[ -z "${2:-}" || "$2" == -* || "$2" =~ [[:space:]] ]]; then
+                echo "run_apparatus: $1 needs the PropPlug device, one word as 'pnut-term-ts -n' lists it" >&2; exit 2
+            fi
+            export P2_PLUG="$2"; shift 2 ;;
         -h|--help)      sed -n '2,/^$/p' "$0"; exit 0 ;;     # the header, to its first blank line
         *)              echo "run_apparatus: unknown option: $1" >&2; exit 2 ;;
     esac

@@ -2,8 +2,8 @@
 #
 # run_test.sh - Compile, download, run, and monitor P2 test files
 #
-# Usage: ./run_test.sh <test-file> [-t timeout] [--expect-md5 <hex>] [--build-only]
-#        ./run_test.sh --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u]
+# Usage: ./run_test.sh <test-file> [-t timeout] [--expect-md5 <hex>] [--build-only] [-p <PropPlug>]
+#        ./run_test.sh --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u] [-p <PropPlug>]
 #
 # --expect-md5 <hex>  refuses (exit 2, nothing downloaded) when the binary this script builds has another md5.
 # --build-only        compiles with the normal command, prints "BUILD-CLOCK: clock_hz=<Hz> defines=<symbols>" (the
@@ -101,6 +101,8 @@
 #       after the watchdog's signal exits 0), unless the flag is withdrawn (below). The flag does not
 #       say the signal arrived; the terminal's own "[SYSTEM] Received SIGTERM signal" line in the
 #       log does.
+#   [SYSTEM] run_test.sh PLUG device=<PropPlug>   (the -p pnut-term-ts was given, from --plug or P2_PLUG; "auto"
+#       when neither was given and pnut-term-ts selected the device itself)
 #   [SYSTEM] run_test.sh BUILD clock_hz=<Hz> defines=<symbols>   (the clock a clock symbol asked for,
 #       or with none, the clock the compiler's listing says the program was built for; under
 #       --download-only, both as the binary's manifest row records them from the seal's build)
@@ -154,8 +156,8 @@ fi
 # --- Functions ---
 
 usage() {
-    echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report] [--expect-md5 <hex>] [--build-only]"
-    echo "       $0 --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u]"
+    echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report] [--expect-md5 <hex>] [--build-only] [-p <PropPlug>]"
+    echo "       $0 --download-only <sealed .bin> --expect-md5 <hex> --manifest-md5 <hex> [-t timeout] [--silence N] [-u] [-p <PropPlug>]"
     echo ""
     echo "Examples:"
     echo "  $0 ../src/regression-tests/SD_RT_mount_tests.spin2"
@@ -172,6 +174,9 @@ usage() {
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
     echo "  -u         - Pass -u to pnut-term-ts: dump USB-level TX/RX bytes for study"
+    echo "  -p, --plug <device> - The PropPlug to download through (pnut-term-ts -p; 'pnut-term-ts -n'"
+    echo "               lists them). Default: the environment's P2_PLUG; with neither, pnut-term-ts"
+    echo "               selects the device itself (right only with one P2 attached)."
     echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
     echo "                   AUTOMATIC below pnut-ts v1.55.5, which is where the cache"
     echo "                   object-cache defect was fixed. At or above that"
@@ -255,6 +260,12 @@ CACHE_VERIFY=${CACHE_VERIFY:-auto}
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 EXTRA_TERM_FLAGS=""
+# THE PROP PLUG. With more than one P2 attached, pnut-term-ts must be told which PropPlug to download through
+# (its -p <device>; pnut-term-ts -n lists the devices). --plug gives it for this run; without --plug the
+# environment's P2_PLUG gives it, which is how a wrapper's own --plug reaches every run it makes. With neither,
+# pnut-term-ts selects the device itself, which is right only when one P2 is attached. The device used is
+# recorded in the log's PLUG line either way.
+PLUG_DEVICE="${P2_PLUG:-}"
 EXPECT_MD5=""
 MANIFEST_MD5=""     # --manifest-md5: the md5 the sheet gives the seal's manifest (--download-only)
 BIN_CONTENT=""      # the BINARY line's " content=<the row's content>", for a sealed row whose content is not "-"
@@ -351,12 +362,28 @@ while [[ $# -gt 0 ]]; do
             EXTRA_TERM_FLAGS="${EXTRA_TERM_FLAGS} -u"
             shift
             ;;
+        -p|--plug)
+            # The PropPlug pnut-term-ts downloads through (THE PROP PLUG, above). One word, as pnut-term-ts -n
+            # lists it; it overrides P2_PLUG for this run.
+            if [[ -z "${2:-}" || "$2" == -* || "$2" =~ [[:space:]] ]]; then
+                echo -e "${RED}Error: $1 requires the PropPlug device, one word as 'pnut-term-ts -n' lists it${NC}"
+                usage
+            fi
+            PLUG_DEVICE="$2"
+            shift 2
+            ;;
         -h|--help) usage ;;
         *) echo -e "${RED}Error: Unknown option: $1${NC}"; usage ;;
     esac
 done
 
 # --- Validate Arguments ---
+
+# P2_PLUG is read from the environment, so it is held to the same one-word rule as --plug here.
+if [[ "$PLUG_DEVICE" =~ [[:space:]] || "$PLUG_DEVICE" == -* ]]; then
+    echo -e "${RED}Error: P2_PLUG must be one word, as 'pnut-term-ts -n' lists the device: '$PLUG_DEVICE'${NC}"
+    exit 64
+fi
 
 if [[ "$DOWNLOAD_ONLY" -eq 1 ]]; then
     # A sealed binary: everything a compile would have told the log comes from its manifest row, which is held to the
@@ -737,6 +764,7 @@ RUN_START=$(date +%s)
 if [[ -n "$EXTRA_TERM_FLAGS" ]]; then
     echo "  Term flags: ${EXTRA_TERM_FLAGS# }"
 fi
+echo "  PropPlug: ${PLUG_DEVICE:-auto (pnut-term-ts selects the device)}"
 
 # THE IN-FLIGHT MONITOR (header: baton beat + silence budget). It runs beside pnut-term-ts,
 # which stays in the FOREGROUND so its stdin, signals and output are exactly what they were.
@@ -810,7 +838,9 @@ _run_monitor $$ &
 MONITOR_PID=$!
 trap 'kill "$MONITOR_PID" 2>/dev/null; rm -f "$SILENCE_FLAG"; rm -rf "$PRIV_DIR"' EXIT
 
-pnut-term-ts --headless -r "$PRIV_BIN" --end-marker --timeout "$TIMEOUT_SECS" $EXTRA_TERM_FLAGS
+PLUG_FLAGS=()
+[[ -n "$PLUG_DEVICE" ]] && PLUG_FLAGS=(-p "$PLUG_DEVICE")
+pnut-term-ts --headless -r "$PRIV_BIN" --end-marker --timeout "$TIMEOUT_SECS" ${PLUG_FLAGS[@]+"${PLUG_FLAGS[@]}"} $EXTRA_TERM_FLAGS
 PNUT_EXIT_CODE=$?
 
 # Stop the monitor before anything else: a background process holding this script's stdout
@@ -891,6 +921,8 @@ if [[ -n "$LOG_FILE" ]]; then
     fi
     echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}${BIN_CONTENT}" >> "$LOG_FILE"
     echo "[SYSTEM] run_test.sh TERMINAL exit=${RAW_PNUT_EXIT_CODE} silence_flag=${RAW_SILENCE_FLAG}" >> "$LOG_FILE"
+    # Which P2 the run was on: the PropPlug pnut-term-ts was given, or "auto" when it selected the device itself.
+    echo "[SYSTEM] run_test.sh PLUG device=${PLUG_DEVICE:-auto}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
     # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock). The
     # clock is BUILD_CLOCK_HZ, read after the compile, or for a sealed binary, from its manifest row.

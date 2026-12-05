@@ -475,6 +475,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --seal-check)      SEAL_CHECK=true; shift ;;
         --external)        EXTERNAL_PINS=true; shift ;;
+        -p|--plug)
+            # The PropPlug every run downloads through: exported as P2_PLUG, which run_test.sh reads.
+            if [[ -z "${2:-}" || "$2" == -* || "$2" =~ [[:space:]] ]]; then
+                echo -e "${RED}Error: $1 requires the PropPlug device, one word as 'pnut-term-ts -n' lists it${NC}"
+                exit 1
+            fi
+            export P2_PLUG="$2"
+            shift 2
+            ;;
         --no-reformat)     REFORMAT=false; shift ;;
         --clean-each)      CLEAN_EACH=true; shift ;;
         --no-clean-each)   CLEAN_EACH=false; shift ;;
@@ -563,7 +572,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only]"
             echo "          [--manifest <file> | --seal <dir> [--seal-card <8 hex>]..."
             echo "           | --seal-check [--seal-card <8 hex>]...]"
-            echo "          [--external] [--no-reformat] [--reformat-only]"
+            echo "          [--external] [-p <PropPlug>] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
             echo "          [--mem-watch] [--layer L0|L1|L2|L3|L4[,...]]"
             echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
@@ -590,6 +599,9 @@ while [[ $# -gt 0 ]]; do
             echo "                     without one). Builds nothing, opens no seal, writes no transcript."
             echo "  --external        Compile with -D SD_PINS_EXTERNAL (use external SD header)"
             echo "                     Default (no flag): P2 Edge onboard SD slot."
+            echo "  -p, --plug <dev>   The PropPlug every run downloads through ('pnut-term-ts -n' lists them)."
+            echo "                     Default: the environment's P2_PLUG; with neither, pnut-term-ts selects"
+            echo "                     the device itself (right only with one P2 attached)."
             echo "  --no-reformat      Do not reformat the card during the run"
             echo "                     The default sweep formats once at the start and around the"
             echo "                     destructive suites, reformats after a red suite, and audits"

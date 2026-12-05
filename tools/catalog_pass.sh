@@ -49,6 +49,8 @@
 #   --identity           the identity pass (below); needs --position, takes no PSN. With --seal DIR it seals the census only
 #   --position N         the holder position of the card seated now, 1 to 35 (--identity only)
 #   --identity-summary   write tools/logs/catalog/_identity/SUMMARY.md again from every position's transcript, and exit
+#   -p, --plug DEV       the PropPlug every run downloads through ('pnut-term-ts -n' lists them), exported as P2_PLUG
+#                        for run_test.sh; with neither, pnut-term-ts selects the device (right only with one P2)
 #
 # THE IDENTITY PASS (plan section 0, "The identity pass, in Stephen's holder order"). Stephen seats the runnable cards
 # one at a time in the order they sit in his holders (10, 10, 10, then 5: positions 1 to 35; catalog_generate.py
@@ -431,6 +433,10 @@ while [ $# -gt 0 ]; do
         --list-binaries) [ "$MODE" = run ] || usage; MODE=list; shift ;;
         --write-md5-table) [ "$MODE" = run ] || usage; MODE=writetable; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MD5_OUT="$2"; shift; fi; shift ;;
         --identity) IDENTITY=1; shift ;;
+        -p|--plug)
+            # The PropPlug every run downloads through: exported as P2_PLUG, which run_test.sh reads.
+            case "${2:-}" in ''|-*|*[[:space:]]*) echo "catalog_pass.sh: $1 needs the PropPlug device, one word as 'pnut-term-ts -n' lists it" >&2; usage ;; esac
+            export P2_PLUG="$2"; shift 2 ;;
         --position)
             [ $# -ge 2 ] || usage
             [[ "$2" =~ ^[0-9]{1,2}$ ]] || { echo "catalog_pass.sh: --position needs a holder position, 1 to 35" >&2; usage; }

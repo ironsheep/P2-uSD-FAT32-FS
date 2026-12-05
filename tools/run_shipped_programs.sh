@@ -12,7 +12,8 @@
 #   ./run_shipped_programs.sh --list
 #   ./run_shipped_programs.sh --build-only [<program>...]
 #   ./run_shipped_programs.sh --seal <dir> [--external] [<program>...]              (container, no hardware)
-#   ./run_shipped_programs.sh --card-is-scratch [--external] [--manifest <file> --manifest-md5 <hex>] [<program>...]   (bench)
+#   ./run_shipped_programs.sh --card-is-scratch [--external] [-p <PropPlug>] [--manifest <file> --manifest-md5 <hex>] [<program>...]   (bench)
+#     (-p/--plug: the PropPlug every run downloads through, exported as P2_PLUG for run_test.sh)
 #   ./run_shipped_programs.sh --judge <program> <logfile>                           (no hardware)
 #   ./run_shipped_programs.sh --self-test                                           (no hardware)
 #
@@ -786,6 +787,13 @@ while [[ $# -gt 0 ]]; do
         --self-test-gate)  _sp_mode gatecheck "$1"; shift ;;
         --card-is-scratch) SCRATCH_OK=true; shift ;;
         --external)        EXTERNAL_FLAG="--external"; shift ;;
+        -p|--plug)
+            # The PropPlug every run downloads through: exported as P2_PLUG, which run_test.sh reads.
+            if [[ -z "${2-}" || "$2" == -* || "$2" =~ [[:space:]] ]]; then
+                echo "Error: $1 needs the PropPlug device, one word as 'pnut-term-ts -n' lists it" >&2; _sp_usage; exit 2
+            fi
+            export P2_PLUG="$2"; shift 2
+            ;;
         --judge)
             if [[ -z "${2-}" || -z "${3-}" ]]; then echo "Error: --judge needs a program and a log file" >&2; _sp_usage; exit 2; fi
             _sp_mode judge "$1"; JUDGE_PROG="$2"; JUDGE_LOG="$3"; shift 3
