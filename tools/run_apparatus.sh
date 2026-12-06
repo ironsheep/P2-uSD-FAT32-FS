@@ -72,7 +72,8 @@
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
 # sector, and puts the cells and the sector back. The logger probe (RT_apparatus_logger) needs
 # the socket EMPTY, since it drives SD write and erase frames on the bus, and a jumper from P61 to
-# P55; run it alone, with --only.
+# P55. It and its control are ALONE_ARMS: a run without --only skips them, so they run only when
+# --only names them.
 #
 # Usage:  ./run_apparatus.sh [--list | --build-only | --seal DIR | --manifest FILE --manifest-md5 HEX] [--only NAME]... [--external] [--usb-dump] [-p DEV]
 #   --list         print the command for every run and run nothing (no hardware is touched)
@@ -642,10 +643,29 @@ if ! order_msg="$(app_check_arm_order "$APP_REL")"; then
     exit 2
 fi
 
-# wanted <name> -- true when --only was not given, or names this run.
+# ALONE_ARMS -- arms a run without --only never makes: each needs the bench set up for it alone,
+# and run in a full pass it would act on the card the other arms need. The logger probe and its
+# control drive SD write and erase frames on the bus, so they need the socket EMPTY and the P61 to
+# P55 jumper fitted. They are still on the roster, and a full run's proof does not cover them.
+ALONE_ARMS=(RT_apparatus_logger RT_apparatus_logger.control)
+
+# is_alone <name> -- true when <name> is one of ALONE_ARMS.
+is_alone() {
+    local n
+    for n in "${ALONE_ARMS[@]}"; do
+        [[ "$n" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# wanted <name> -- true when --only names this run, or when --only was not given and the arm is
+# not one of ALONE_ARMS.
 wanted() {
     local n
-    [[ ${#ONLY[@]} -eq 0 ]] && return 0
+    if [[ ${#ONLY[@]} -eq 0 ]]; then
+        is_alone "$1" && return 1
+        return 0
+    fi
     for n in "${ONLY[@]}"; do
         [[ "$n" == "$1" ]] && return 0
     done
@@ -963,7 +983,8 @@ fi
 echo "run_apparatus: $TOTAL run(s), $MATCHED matched, $FAILED failed, $DLFAILED download-failed; consoles in $OUT_DIR"
 RESULT=red
 [[ $FAILED -eq 0 && $DLFAILED -eq 0 && $MATCHED -eq $TOTAL && $TOTAL -gt 0 ]] && RESULT=green
-# A full run (every .expect, none skipped by --only) is the framework's proof, or its refutation.
+# A full run (every .expect but ALONE_ARMS, none skipped by --only) is the framework's proof, or
+# its refutation.
 if [[ ${#ONLY[@]} -eq 0 ]]; then
     if [[ "$FRAMEWORK_DIGEST" == "unavailable" ]]; then
         echo "run_apparatus: the framework digest could not be computed; no proof recorded"

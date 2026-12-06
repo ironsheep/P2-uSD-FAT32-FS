@@ -2663,7 +2663,20 @@ CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
         BASENAME="${FILE%.spin2}"
         SET_DEFS="$(_set_defs "$FILE")"
-        if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1; then
+        # A stale cache entry is not a compile failure: pnut-ts answers `Invalid object image found`
+        # when a cached image of a shared object no longer matches, and fails the target instead of
+        # rebuilding it. That one target is built again with the cache off, and the retry is printed;
+        # if the uncached build also fails, the failure is reported as any other (check_compiles.sh
+        # does the same, and says why the signature is safe: it names an object image, which no
+        # source error does).
+        COMPILE_RC=0
+        COMPILE_OUT="$(pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1)" || COMPILE_RC=$?
+        if [[ $COMPILE_RC -ne 0 && -n "$CACHE_FLAGS" ]] && grep -q "Invalid object image found" <<<"$COMPILE_OUT"; then
+            echo -e "  ${YELLOW}CACHE${NC}: $FILE -- stale object image, retrying without the cache"
+            COMPILE_RC=0
+            pnut-ts -d $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1 || COMPILE_RC=$?
+        fi
+        if [[ $COMPILE_RC -eq 0 ]]; then
             SIZE=$(wc -c < "${BASENAME}.bin" | tr -d ' ')
             echo -e "  ${GREEN}OK${NC}: $FILE (${SIZE} bytes)"
             COMPILE_PASS=$((COMPILE_PASS + 1))

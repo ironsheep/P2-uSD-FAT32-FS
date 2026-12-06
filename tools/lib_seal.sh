@@ -31,7 +31,10 @@
 #             the same edits and the commit the tag names now, its edits_md5 must be the md5 of those edits' text now
 #             (release_tree_edit.py --edits-md5), and its digest must be the digest of the tree's files now
 #             (seal_tree_digest: every file of src/ but the build's .bin, .lst and .map, and the tree's run_test.sh and
-#             lib_*.sh; a tree whose src/ holds a FILE directive is refused, because a .bin it names would not be read)
+#             lib_*.sh; a tree whose src/ holds a FILE directive naming a file the digest does not read is refused: a name
+#             ending in .bin, .lst or .map in any case, an absolute name, one with a .. component, a backslash or a / , or one
+#             that is not a regular file beside the including source, or one that cannot be parsed; a FILE of a file beside
+#             its source that the digest reads is allowed)
 #             and the digest of the tree rebuilt from the commit (git archive of src/, this tree's run_test.sh and lib_*.sh,
 #             the edits applied; release_tree.sh archives the same src/): the marker alone does not make a tree the tag's.
 #             The commit the tag names is also pinned in tools/release_tree_edits.json (sealable.<tag>.commit): a tag moved
@@ -442,15 +445,59 @@ seal_marker_load() {
     return 0
 }
 
-# _seal_file_directive <tree>: 0, printing the first "<file>: <line>", when a source of the tree's src/ holds a FILE directive
-# (any code line with the word FILE, in any case, outside a string and followed by optional blanks and a quote, whatever
-# stands before it: a label, a local label, a name joined to its quote; comments are not read). The digest leaves out
-# *.bin, because a build writes one beside its source; a FILE "x.bin" would pull such a file into the program, and the
-# digest would not see it, so a tree with any FILE directive is not digested. 1 when there is none
+# The suffixes of the files the digest does not read: a build leaves its .bin, .lst and (a seal's second compile) .map beside
+# the source. _seal_tree_list excludes exactly these (case-sensitively, as find -name does) and _seal_file_name_rule refuses a
+# FILE name that ends in one (in any case, because a case-insensitive file system resolves another case to the same file)
+_SEAL_DIGEST_SKIP="bin lst map"
+
+# _seal_file_name_rule <source dir> <kind> <name>: 0, printing the rule that refuses the name of a FILE directive, when the
+# file it names is not one the digest has read; 1 when the name is allowed. A FILE name is resolved against the directory of the
+# source that holds the directive. The rules, in the order they are tried:
+#   d  kind is U: the directive's name could not be parsed (an unterminated quote, an empty name, a tab in it)
+#   b  the name is absolute, has a .. component, or holds a backslash: it can reach outside src/
+#   a  the name ends in a suffix of _SEAL_DIGEST_SKIP, in any case: the digest leaves such a file out
+#   b  the name holds a / (a directory part): only a plain file name beside the source is accepted
+#   c  the name is not a regular file (and not a symbolic link, which the digest lists without reading) in the source's directory
+_seal_file_name_rule() {
+    local dir="$1" kind="$2" name="$3" lower x list
+    if [[ "$kind" == U || -z "$name" ]]; then
+        printf 'rule d: the directive'"'"'s name cannot be parsed (an unterminated quote, an empty name, or a tab in it)'
+        return 0
+    fi
+    if [[ "$name" == /* || "$name" == *\\* || "$name" == .. || "$name" == ../* || "$name" == */../* || "$name" == */.. ]]; then
+        printf 'rule b: the name is absolute, has a .. component or holds a backslash, so it can name a file outside src/'
+        return 0
+    fi
+    lower="$(printf '%s' "$name" | LC_ALL=C tr 'A-Z' 'a-z')"
+    list=""
+    for x in $_SEAL_DIGEST_SKIP; do list="${list}${list:+, }*.$x"; done
+    for x in $_SEAL_DIGEST_SKIP; do
+        if [[ "$lower" == *".$x" ]]; then
+            printf 'rule a: the name ends in .%s, a suffix the digest leaves out (%s), so the file would be pulled into the program unread' "$x" "$list"
+            return 0
+        fi
+    done
+    if [[ "$name" == */* ]]; then
+        printf 'rule b: the name holds a /, and only a plain file name beside the source is accepted'
+        return 0
+    fi
+    if [[ -L "$dir/$name" || ! -f "$dir/$name" ]]; then
+        printf 'rule c: the name is not a regular file beside the source in src/, so the digest has not read it'
+        return 0
+    fi
+    return 1
+}
+
+# _seal_file_directive <tree>: 0, printing two lines, when a source of the tree's src/ holds a FILE directive whose file the
+# digest has not read: the first "<file>: <line>" (the first such directive, in file name order), the second the rule that
+# refuses its name (_seal_file_name_rule); 1 when there is none. A directive is any code line with the word FILE, in any
+# case, outside a string and followed by optional blanks and a quote, whatever stands before it: a label, a local label, a
+# name joined to its quote; comments are not read. A FILE directive that names a file the digest reads (a regular file in
+# the source's own directory, not ending in .bin, .lst or .map) is allowed
 _seal_file_directive() {
-    local f hit
+    local f out rec kind rest name line why
     while IFS= read -r f; do
-        hit="$(_seal_code_lines "$f" | LC_ALL=C awk '
+        out="$(_seal_code_lines "$f" | LC_ALL=C awk '
             {
                 s = $0; n = length(s); q = 0; w = ""
                 for (i = 1; i <= n + 1; i++) {
@@ -460,15 +507,34 @@ _seal_file_directive() {
                     if (tolower(w) == "file") {
                         j = i
                         while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
-                        if (substr(s, j, 1) == "\"") { print $0; exit }
+                        if (substr(s, j, 1) == "\"") {
+                            k = j + 1; name = ""
+                            while (k <= n && substr(s, k, 1) != "\"") { name = name substr(s, k, 1); k++ }
+                            kind = (k > n || index(name, "\t") > 0) ? "U" : "N"
+                            print kind "\t" name "\t" $0
+                            w = ""; i = (k > n) ? n + 1 : k
+                            continue
+                        }
                     }
                     w = ""
                     if (c == "\"") q = 1
                 }
             }' || true)"
-        if [[ -n "$hit" ]]; then printf '%s: %s' "${f#"$1"/}" "$(printf '%s' "$hit" | sed 's/^[[:space:]]*//')"; return 0; fi
+        [[ -n "$out" ]] || continue
+        while IFS= read -r rec; do
+            kind="${rec%%$'\t'*}"; rest="${rec#*$'\t'}"; name="${rest%%$'\t'*}"; line="${rest#*$'\t'}"
+            if why="$(_seal_file_name_rule "$(dirname "$f")" "$kind" "$name")"; then
+                printf '%s: %s\n%s' "${f#"$1"/}" "$(printf '%s' "$line" | sed 's/^[[:space:]]*//')" "$why"
+                return 0
+            fi
+        done <<< "$out"
     done <<< "$(find "$1/src" -type f \( -name '*.spin2' -o -name '*.spin' \) -print 2>/dev/null | LC_ALL=C sort)"
     return 1
+}
+
+# _seal_file_why <_seal_file_directive output>: the output as one phrase for a refusal message, "<file>: <line>; <rule>"
+_seal_file_why() {
+    printf '%s; %s' "${1%%$'\n'*}" "${1#*$'\n'}"
 }
 
 # seal_tree_digest <tree>: one md5 over the tree's files. A build leaves its .bin, .lst and (a seal's second compile) .map
@@ -484,7 +550,9 @@ _seal_tree_list() {
     (
         cd "$tree" || exit 1
         {
-            find src \( -type f -o -type l \) ! -name '*.bin' ! -name '*.lst' ! -name '*.map' -print
+            skip=()
+            for x in $_SEAL_DIGEST_SKIP; do skip+=(! -name "*.$x"); done
+            find src \( -type f -o -type l \) "${skip[@]}" -print
             for f in tools/run_test.sh tools/lib_*.sh; do
                 [[ -f "$f" || -L "$f" ]] && printf '%s\n' "$f"
             done
@@ -797,7 +865,7 @@ seal_release_check() {
         return 1
     fi
     if names="$(_seal_file_directive "$tree")"; then
-        SEAL_WHY="$tree's src/ holds a FILE directive ($names): the digest leaves out *.bin, so a binary a program includes would be outside it, and a tree with a FILE directive is not sealed"
+        SEAL_WHY="$tree's src/ holds a FILE directive naming a file the digest has not read ($(_seal_file_why "$names")): a tree with such a directive is not sealed"
         return 1
     fi
     ndigest="$(seal_tree_digest "$tree")" || ndigest=""

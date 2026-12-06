@@ -13,13 +13,16 @@
 #                                           commit now, the edits asked for, their text, the digest of its files) and
 #                                           that its tools/ are this tree's own. A tree that is not there is refused
 #                                           (exit 1). What only making the tree finds is not judged: the tag's
-#                                           git archive, a src/ in it, a FILE directive in the tag's src/ or put there
-#                                           by an edit, and an edit that does not apply
+#                                           git archive, a src/ in it, a FILE directive naming a file the digest does
+#                                           not read in the tag's src/ or put there by an edit, and an edit that does
+#                                           not apply
 #   ./release_tree.sh --help
 #
 #   The tree's src/ is the tag's (git archive of src/, the scope the seal's rebuild archives too: nothing else of the tag is
 #   in the tree), untouched, except for the edits the tag carries in release_tree_edits.json (release_tree_edit.py),
-#   applied unless --no-edits. A tag whose src/ holds a FILE directive is refused (the digest leaves out *.bin). A tag
+#   applied unless --no-edits. A tag whose src/ holds a FILE directive is refused when the name it gives ends in .bin, .lst
+#   or .map (the digest leaves those out), is absolute or has a .. component, a backslash or a / , cannot be parsed, or is not a
+#   regular file beside the including source (lib_seal.sh _seal_file_directive); a FILE of a file the digest reads is made. A tag
 #   that has a sealable list is made only when it names the commit the list pins it to. Its tools/ is this tree's
 #   run_test.sh and lib_*.sh: the tag's own run_test.sh is not the build command a seal records (it has no --build-only),
 #   and the build command takes its include paths from the tree it sits in, so a build run from the release tree links the
@@ -157,7 +160,7 @@ RCS=("${PIPESTATUS[@]}")
 [[ "${RCS[0]}" -eq 0 && "${RCS[1]}" -eq 0 ]] || fail "git archive of $TAG failed (git exit ${RCS[0]}, tar exit ${RCS[1]})"
 [[ -d "$TMP/src" ]] || fail "$TAG holds no src/"
 if FILE_HIT="$(_seal_file_directive "$TMP")"; then
-    fail "$TAG's src/ holds a FILE directive ($FILE_HIT): the digest leaves out *.bin, so a binary a program includes would be outside it"
+    fail "$TAG's src/ holds a FILE directive naming a file the digest has not read ($(_seal_file_why "$FILE_HIT"))"
 fi
 mkdir -p "$TMP/tools" || fail "cannot make the tree's tools/"
 cp "$TOOLS/run_test.sh" "$TOOLS"/lib_*.sh "$TMP/tools/" || fail "cannot copy run_test.sh and lib_*.sh into the tree's tools/"
@@ -165,7 +168,7 @@ if [[ -n "$WANT_EDITS" ]]; then
     python3 -I "$TOOLS/release_tree_edit.py" "$TAG" "$TMP" || fail "an edit of $TAG does not apply"
     # an edit that wrote a FILE directive is read too
     if FILE_HIT="$(_seal_file_directive "$TMP")"; then
-        fail "the edits of $TAG put a FILE directive into src/ ($FILE_HIT)"
+        fail "the edits of $TAG put a FILE directive naming a file the digest has not read into src/ ($(_seal_file_why "$FILE_HIT"))"
     fi
 fi
 DIGEST="$(seal_tree_digest "$TMP")" && [[ "$DIGEST" =~ ^[0-9a-f]{32}$ ]] || fail "cannot take the digest of the tree"

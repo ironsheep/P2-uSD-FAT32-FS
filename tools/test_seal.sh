@@ -83,7 +83,9 @@
 #                  the seal and at the bench), the formatter's card symbols are required of the list's guarded program
 #                  whatever its name, a tag moved from the commit tools/release_tree_edits.json pins is refused at the
 #                  tree's making, the seal and the bench, a --map compile that makes another image is refused, a tree with a
-#                  FILE directive is not digested, an edit or a listed program outside src/ is refused, edits_md5 has known
+#                  FILE directive that names a file the digest does not read (.bin, .lst or .map in any case, an absolute
+#                  name, a .. component, a backslash or a / , a name not a regular file beside its source, a name that cannot
+#                  be parsed) is not digested, while one that names a regular file beside its source is, an edit or a listed program outside src/ is refused, edits_md5 has known
 #                  answers, the never-format reason string is counted per format path, and the guard's block moved after
 #                  the first write and strings holding ' { } near the guard are read as the check says; bench_clock gives each
 #                  of the three programs the clock of -D RELEASE_CLK_250 or -D RELEASE_CLK_350 (read through a model of the
@@ -129,8 +131,10 @@ for k in src/UTILS/SD_card_identify src/UTILS/SD_FAT32_audit src/UTILS/SD_format
 done
 # a program that holds the formatter's object, without being the formatter
 printf "' placeholder\n    fmt : \"isp_format_utility\"\n" > "$P/src/UTILS/SD_format_probe.spin2"
-# the apparatus: its .expect files and probe sources, and the framework sources its static checks read
+# the apparatus: its .expect files and probe sources, the data file a probe source includes with FILE (which the seal's
+# digest reads and the tag's git archive carries), and the framework sources its static checks read
 cp "$REAL_ROOT"/src/regression-tests/apparatus/*.expect "$REAL_ROOT"/src/regression-tests/apparatus/*.spin2 \
+    "$REAL_ROOT"/src/regression-tests/apparatus/*.pattern \
     "$P/src/regression-tests/apparatus/" || { echo "test_seal: cannot copy the apparatus"; exit 2; }
 cp "$REAL_ROOT"/src/regression-tests/isp_rt_*.spin2 "$REAL_ROOT/src/regression-tests/isp_bus_monitor.spin2" \
     "$P/src/regression-tests/" || { echo "test_seal: cannot copy the framework sources"; exit 2; }
@@ -796,19 +800,66 @@ json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json" "$sha" "$@"
     pair "FILE directive: one against none" "$R1" "$R2"
     # the forms of the directive: a name joined to its quote, a local label before it, no label, other case; and the
     # look-alikes that are not one (a longer name, the word inside a string, a comment, a { } block)
-    file_case() {   # file_case <title> <expected: found|clear> <the line>
+    # The tree holds files of every name the cases give beside the source, so a refusal of such a name is the rule's and not
+    # the absence of the file; ok.dat, the one a directive may name, is a regular file the digest reads. An optional fourth
+    # word is the letter of the rule that must refuse the line.
+    file_case() {   # file_case <title> <expected: found|clear> <the line> [<rule letter>]
         mkdir -p "$W/fd2/src/UTILS"
+        for fcf in ok.dat x.bin x.lst x.map X.BIN x.Lst X.MAP; do printf 'data\n' > "$W/fd2/src/UTILS/$fcf"; done
         printf 'DAT\n%s\n' "$3" > "$W/fd2/src/UTILS/a.spin2"
-        _seal_file_directive "$W/fd2" >/dev/null; FR=$?
+        FOUT="$(_seal_file_directive "$W/fd2")"; FR=$?
         expect_eq "_seal_file_directive: $1" "$([ "$FR" -eq 0 ] && echo found || echo clear)" "$2"
+        if [[ -n "${4:-}" ]]; then expect_has "  refused by rule $4" "$FOUT" "rule $4:"; fi
         FILE_LAST="$FR"
     }
-    file_case "file\"x\" with no space" found '    blob  file"x.bin"'; R1="$FILE_LAST"
-    file_case "a local label before it" found '.blob   file "x.bin"'
-    file_case "a local label joined to the word by a dot" found '    .file "x.bin"'
-    file_case "no label" found '    file "x.bin"'
-    file_case "upper case with a label and no space" found 'blob FILE"x.bin"'
-    file_case "after another statement on the line" found '    long 0 : file "x.bin"'
+    file_case "file\"x\" with no space" found '    blob  file"x.bin"' a; R1="$FILE_LAST"
+    file_case "a local label before it" found '.blob   file "x.bin"' a
+    file_case "a local label joined to the word by a dot" found '    .file "x.bin"' a
+    file_case "no label" found '    file "x.bin"' a
+    file_case "upper case with a label and no space" found 'blob FILE"x.bin"' a
+    file_case "after another statement on the line" found '    long 0 : file "x.bin"' a
+    # the names: an existing digested file beside the source is allowed, in every shape of the directive
+    file_case "FILE of an existing digested file beside the source" clear '    pat   FILE "ok.dat"'; R3="$FILE_LAST"
+    file_case "the same with no space and no label" clear '    file"ok.dat"'
+    file_case "the same after another statement" clear '    long 0 : FILE "ok.dat"'
+    file_case "an allowed FILE and a refused one on the line: the refused one is found" found '    file "ok.dat" : file "x.map"' a
+    # the names the digest does not read: a suffix it leaves out, in any case
+    file_case "FILE \"x.bin\"" found '    b file "x.bin"' a; R4="$FILE_LAST"
+    file_case "FILE \"x.lst\"" found '    b file "x.lst"' a
+    file_case "FILE \"x.map\"" found '    b file "x.map"' a
+    file_case "FILE \"X.BIN\"" found '    b file "X.BIN"' a
+    file_case "FILE \"x.Lst\"" found '    b file "x.Lst"' a
+    file_case "FILE \"X.MAP\"" found '    b file "X.MAP"' a
+    # the names that can leave src/ or the source's directory
+    file_case "FILE \"../x\"" found '    b file "../x"' b; R5="$FILE_LAST"
+    file_case "FILE \"..\"" found '    b file ".."' b
+    file_case "FILE \"a/../x\"" found '    b file "a/../x"' b
+    file_case "FILE \"/abs\"" found '    b file "/abs"' b
+    file_case "FILE \"/abs/ok.dat\"" found '    b file "/abs/ok.dat"' b
+    file_case "FILE \"a\\b\"" found '    b file "a\b"' b
+    file_case "FILE \"sub/ok.dat\" (a directory part is not resolved)" found '    b file "sub/ok.dat"' b
+    # the names that name no file of the source's directory
+    file_case "FILE of a name that does not exist" found '    b file "missing.dat"' c; R6="$FILE_LAST"
+    # a name that cannot be parsed
+    file_case "an empty name" found '    b file ""' d
+    file_case "an unterminated quote" found '    b file "ok.dat' d
+    file_case "a tab in the name" found "$(printf '    b file "ok\tdat"')" d
+    pair "FILE directive: an existing digested file against x.bin" "$R4" "$R3"
+    pair "FILE directive: ../x against an existing digested file" "$R5" "$R3"
+    pair "FILE directive: a missing file against an existing digested file" "$R6" "$R3"
+    # a symbolic link is listed by the digest without being read, so a name that is one is refused
+    ln -s ok.dat "$W/fd2/src/UTILS/lnk.dat"
+    file_case "FILE of a symbolic link" found '    b file "lnk.dat"' c
+    # the directory is the including source's: a file of another directory of src/ is not beside it
+    mkdir -p "$W/fd2/src/other"
+    printf 'data\n' > "$W/fd2/src/other/only_there.dat"
+    file_case "FILE of a file that is in another directory of src/" found '    b file "only_there.dat"' c
+    # the name is resolved beside the source holding the directive, wherever that is in src/
+    printf 'DAT\n    b file "only_there.dat"\n' > "$W/fd2/src/other/c.spin2"
+    printf 'DAT\n    long 0\n' > "$W/fd2/src/UTILS/a.spin2"
+    _seal_file_directive "$W/fd2" >/dev/null; FR=$?
+    expect_eq "_seal_file_directive: a file beside the source that holds the directive is allowed in another directory" "$FR" 1
+    rm -rf "$W/fd2"
     file_case "a longer name that ends in file is not it" clear '    myfile "x"'; R2="$FILE_LAST"
     file_case "a longer name that begins with file is not it" clear '    filename "x"'
     file_case "the word inside a string is not it" clear '    debug("open file ", z)'
@@ -825,7 +876,7 @@ json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json" "$sha" "$@"
     cp "$W/ident.keep" "$RT1/src/UTILS/SD_card_identify.spin2"
     seal_release_check "$P" "$RC1" live; R2=$?
     expect_eq "a release tree with a FILE directive in src/ is refused by the seal's check" "$R1" 1
-    expect_has "that refusal names the directive and the file" "$WHY1" "holds a FILE directive (src/UTILS/SD_card_identify.spin2: blob  file \"x.bin\")"
+    expect_has "that refusal names the directive and the file" "$WHY1" "holds a FILE directive naming a file the digest has not read (src/UTILS/SD_card_identify.spin2: blob  file \"x.bin\"; rule a:"
     expect_eq "and the tree as made is accepted" "$R2" 0
     pair "seal_release_check: a FILE directive against none" "$R1" "$R2"
     # a tag whose commit holds one is not made into a tree (no tag list, so no pin: the FILE check alone refuses it)
