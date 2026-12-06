@@ -916,6 +916,627 @@ this order:
 
 ---
 
+## The SD Bus Instrument: User's Guide
+
+`isp_bus_monitor.spin2` is a bus instrument for the Propeller 2. One dedicated cog (cog 7) watches the wires of an SD card's SPI bus and keeps a record of what the bus carried. This guide is for a P2 developer who has not used it. The object's own header and the two examples, `SD_bus_recorder_example.spin2` and `SD_bus_logger_example.spin2`, are the authority on every name below; if this guide and the code differ, the code is right.
+
+The object has three build modes. You pick one by a build symbol, and a program holds one mode at a time:
+
+| Mode | Build symbols | What it keeps | Best for |
+|---|---|---|---|
+| Ring recorder | `BUS_INSTRUMENT` | the newest bus activity, sampled at one byte per two system clocks | "What did the wires carry during this call?" Short windows. |
+| One-shot | `BUS_INSTRUMENT` and `BUS_ONESHOT` | one window of samples at one per system clock, reduced to edge events | Measuring an edge-to-edge time at the full sample rate |
+| Write logger | `BUS_INSTRUMENT` and `BUS_LOGGER` | one 16-byte record per command the host sends; the data blocks are counted, not kept | "Which sectors did this program change?" Long runs. |
+
+Chapters: [1 What it is](#1-what-the-instrument-is) · [2 How it sees the bus](#2-how-it-sees-the-bus-the-edge-socket) · [3 Your own wiring](#3-your-own-wiring) · [4 Declaring and sizing](#4-declaring-and-sizing) · [5 The memory budget](#5-the-memory-budget) · [6 Recording](#6-recording-with-the-ring) · [7 Freezing on time](#7-freezing-on-time) · [8 Reading a capture on the host](#8-reading-a-ring-capture-on-the-host) · [9 Reading it on the P2](#9-reading-the-ring-on-the-p2) · [10 One-shot](#10-one-shot-capture) · [11 The write logger](#11-the-write-logger) · [12 Triggers and extensions](#12-triggers-and-extensions-what-exists-and-what-does-not) · [13 I2C and 1-Wire](#13-using-the-recorder-on-i2c-and-1-wire) · [14 Errors](#14-errors) · [15 Limits](#15-limits) · [16 Examples](#16-examples)
+
+### 1. What the instrument is
+
+The ring recorder records the four SPI wires between the P2 and an SD card (MISO, MOSI, CS, SCK) on cog 7. It samples with the streamer at one sample per two system clocks and writes samples only while the bus is active; idle time costs a 128-byte margin. After the call you are studying returns, you freeze the recording and print it. The host tools `tools/rec_extract.py` and `tools/cap_decode.py` turn the printout into commands, replies and data.
+
+The write logger uses the same cog differently. It decodes the commands the host sends as they go by and writes one 16-byte record for each. A multi-block write is one record, so a long run fits in a small memory. `tools/log_decode.py` reads the records and lists the sectors the card was sent changes to.
+
+The one-shot samples at one per system clock into a buffer, waits for a bus condition fixed at build time, and reduces the window to a list of change events.
+
+The instrument only reads. It configures no bus pin and drives nothing. A program that declares the object and never arms it starts no cog, configures no pin and takes no lock. When armed it needs cog 7 free, one hardware lock, and a debugger setup that keeps cog 7 out of `DEBUG_COGS`.
+
+Every call returns a status: 0, or a negative `E_` code (chapter 14). Readouts return their value and `E_NOT_FROZEN` before `finish()`. Every `E_` code is below -1, so none is taken for a value.
+
+### 2. How it sees the bus: the Edge socket
+
+This chapter is the worked example the pin rules are taught from.
+
+**The problem.** On the P2 Edge module's card socket the bus is MISO P58, MOSI P59, CS P60 and SCK P61. The driver runs MISO, MOSI and SCK as smart pins. On a smart pin, the pin's own input is the smart pin's event flag, not the wire level, so reading P58, P59 or P61 directly would record status flags, not the wire. CS is plain I/O and its own input is its level, so CS is read directly.
+
+**The observer.** A free pin with smart mode off, whose input selector names a bus pin up to 3 pins away, presents that bus pin's level on its own input. It configures and drives nothing (its DIR stays low). The selector reaches -3 to +3 only. Each of MISO, MOSI and SCK therefore needs a free observer pin within 3 pins of its bus pin.
+
+**One group of 8.** The streamer captures eight consecutive pins whose first pin is a multiple of 8. CS is read on P60, so the group is P56..P63, and every observer must lie in it.
+
+**SCK.** Pins in P56..P63 within 3 of P61 and not bus pins are P62 and P63. P62 is the debugger's transmit pin, so SCK is observed from P63. P63 is the debugger's default receive pin, so the program must move the receive pin: `DEBUG_PIN_RX = 54` in its top-level `CON`. P54 must then be free in your design. The object cannot see the debugger's pins and checks neither.
+
+**The result, which is the default of the object:**
+
+| Signal | Bus pin | Observer | Offset (bus - observer) | Lane (sample bit) |
+|---|---|---|---|---|
+| MOSI | P59 | P56 | +3 | 0 |
+| MISO | P58 | P57 | +1 | 1 |
+| CS | P60 | P60, read directly | 0 | 4 |
+| SCK | P61 | P63 | -2 | 7 |
+
+Bits 2, 3, 5 and 6 are P58, P59, P61 and P62, which are bus pins and the debug transmitter, so they are masked out of the record. The lane mask is `$93`.
+
+Two points follow. First, the observers and the lanes need not be contiguous: P56 and P57 are adjacent, P63 is not, and the lanes are bits 0, 1, 4 and 7. The capture records all eight pins and a lane map in the recording says which bit is which signal; no host command names the wiring. Second, the route sets only the selector and no input filter, so a routed lane adds no clocks against the direct CS lane.
+
+### 3. Your own wiring
+
+You can move any signal to other pins. Which pins are free is your design and your responsibility: the object depends on nothing outside the group of pins it is handed and cannot see what a board wires to a pin or what a program does with it. The procedure:
+
+1. MISO, MOSI and SCK run smart pins in this driver, so each needs an observer. CS is read directly.
+2. The capture group is the 8 pins from `CS & !7`.
+3. For each of MISO, MOSI and SCK, list the pins in the group within 3 of its bus pin that are not one of the four bus pins and are free. P62 is not free while the debugger transmits on it. P63 is free only with `DEBUG_PIN_RX` moved.
+4. Choose three distinct observers. If a signal has no candidate, see below.
+5. Write the eight overrides on the `OBJ` line (chapter 4). `MON_CS` equals `BUS_CS`.
+6. `arm()` checks the result and returns `E_PINS` for a wiring the model cannot record. `errorText(rec.E_PINS)` then names the rule and the pins.
+
+**Worked case: the external header** (MISO P18, MOSI P19, CS P20, SCK P21). CS on P20 puts the group at P16..P23. Candidates: MISO P16 or P17; MOSI P16, P17 or P22; SCK P22 or P23. Choosing as on the Edge socket gives MOSI from P16 (+3), MISO from P17 (+1), CS on P20 and SCK from P23 (-2): the Edge arrangement 40 pins lower. The debugger's pins are not involved, so `DEBUG_PIN_RX` does not move.
+
+```spin2
+rec : "isp_bus_monitor" | BUS_MISO = SD_MISO, MON_MISO = 17, BUS_MOSI = SD_MOSI, MON_MOSI = 16, BUS_CS = SD_CS, MON_CS = SD_CS, BUS_SCK = SD_SCK, MON_SCK = 23
+```
+
+**A wiring that does not fit one group of 8.** Take MISO P6, MOSI P7, CS P8, SCK P9. MISO needs an observer in P0..P7 and SCK one in P8..P15, so no single group holds both. `arm()` refuses it with the group rule. Your choices:
+
+- **Move the card's lines** to a wiring that fits.
+- **Use the landed-pad layout.** Wire four free pins of one group to the four bus pins and build with `MON_LANDED_PADS` (export it, or `-D MON_LANDED_PADS`). The capture then reads those four pads as plain pins with no route. They are `PAD_MISO`, `PAD_MOSI`, `PAD_CS` and `PAD_SCK`, by default each 8 below its bus pin (P50..P53 for the Edge socket, group P48..P55), and each may be overridden on the `OBJ` line. A pad must not be its own signal's bus pin. The pad wires touch the bus. This project fitted such wires with series resistors on the Edge socket and found the bus behaviour not acceptable, then moved to the observer model, which touches no bus pin. Whether jumpers, and resistors in them, are usable on your circuit is decided by the circuit you instrument, not by this object.
+- **Wait for 16-pin capture,** which is not built (chapter 12).
+
+**The rules, and what `errorText(rec.E_PINS)` says.** `pinCheck()` is public and touches no pin. The first rule broken is the one reported. `%d` below is a pin number or count.
+
+| # | Rule | Text |
+|---|---|---|
+| 1 | Every bus pin and observer is P0..P63 | `E_PINS: <signal> <bus or observer> pin %d is not P0..P63` |
+| 2 | The four bus pins are distinct | `E_PINS: <signal> and <signal> are both on bus pin P%d` |
+| 3 | No observer is another signal's bus pin | `E_PINS: <signal> observer P%d is the <signal> bus pin; an observer must be a free pin` |
+| 4 | MISO, MOSI, SCK are not read directly | `E_PINS: <signal> is read directly on P%d, but the driver runs it as a smart pin, whose input is not the wire level; give it a free observer within 3 pins` |
+| 5 | CS is read directly | `E_PINS: CS observer P%d is not CS bus pin P%d; this version reads CS directly (MON_CS = BUS_CS)` |
+| 6 | Each routed observer is within 3 of its bus pin | `E_PINS: <signal> observer P%d is %d pins from its bus pin P%d; an observer reaches 3 pins` |
+| 7 | No route crosses P31/P32 | `E_PINS: <signal> observer P%d and bus pin P%d are on opposite sides of P31/P32, which is not supported` |
+| 8 | The four observers are distinct | `E_PINS: <signal> and <signal> share observer P%d; each signal needs its own lane` |
+| 9 | All four lanes lie in the CS lane's group of 8 | `E_PINS: <signal> observer P%d is outside P%d..P%d, the group of the CS lane; all four lanes must lie in one group of 8` |
+| 10 | Landed-pad build only: no pad is its own signal's bus pin | `E_PINS: <signal> pad P%d is the <signal> bus pin itself, which the driver runs as a smart pin; a pad is a different pin, wired to the bus pin` |
+
+A landed-pad build applies rules 1, 2, 3, 10, 8 and 9. The write logger has its own rules 11 to 16 (chapter 11).
+
+**What the object does not check:** that an observer is free, that a pad is wired to the bus, that no observer is a debugger pin, and that the driver runs CS as plain I/O.
+
+### 4. Declaring and sizing
+
+**Two switch lines.** A program that records defines `BUS_INSTRUMENT` and exports it. Both lines are needed: the pragma carries the symbol to the object and does not define it in your file, and the `#define` does not reach the object.
+
+```spin2
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+```
+
+A build line `-D BUS_INSTRUMENT` does both. With `BUS_INSTRUMENT` alone you get the ring recorder. Add `BUS_ONESHOT` or `BUS_LOGGER` (defined and exported the same way) for the other modes. `BUS_ONESHOT` and `BUS_LOGGER` cannot be combined with each other. `BUS_LOGGER` without `BUS_INSTRUMENT` stops the build. Without `BUS_INSTRUMENT` the object records nothing and is only declared.
+
+**The `OBJ` line.** Declare the object once:
+
+```spin2
+OBJ
+    rec : "isp_bus_monitor"                          ' Edge socket, default depth
+    rec : "isp_bus_monitor" | MON_DEPTH = 131_072    ' a smaller ring
+```
+
+The overrides you may give:
+
+| Override | Meaning | Default |
+|---|---|---|
+| `BUS_MISO`, `BUS_MOSI`, `BUS_CS`, `BUS_SCK` | the bus pins | 58, 59, 60, 61 |
+| `MON_MISO`, `MON_MOSI`, `MON_CS`, `MON_SCK` | each signal's observer | 57, 56, 60, 63 |
+| `PAD_MISO`, `PAD_MOSI`, `PAD_CS`, `PAD_SCK` | landed-pad observers | 50, 51, 52, 53 |
+| `MON_DEPTH` | bytes of ring (ring), samples (one-shot) | 245,760 |
+| `MON_CLKFREQ` | the clock the time constants are computed for | 320,000,000 |
+| `LOG_PROTOCOL`, `LOG_RX`, `LOG_CLK_PAD`, `LOG_RX_MISO`, `LOG_DEPTH`, `LOG_KEEP` | the write logger (chapter 11) | 1, 56, 55, -1, 65,536, `$FFFF_FFFF` |
+
+**The one rule of an override:** the name on its left must not also be a constant of the declaring program. That is why the bus pins are `BUS_x` and not `SD_x`: a program that uses the driver names its own pins `SD_MISO`, `SD_MOSI`, `SD_CS` and `SD_SCK`, and those go on the right as values. If you break the rule the compiler stops with "Expected a symbol". `rec.SD_CS` and its siblings are constants of the object for you to read; each is its `BUS_` pin and none is an override.
+
+**The normal pattern** is a conditional `OBJ` line with your own pin constants, and every `rec.` call inside `#ifdef BUS_INSTRUMENT`, so one program builds with and without the instrument. `SD_bus_recorder_example.spin2` is the model. A build line `-D EXAMPLE_NO_RECORDER` leaves the instrument out of that example without an edit.
+
+**Declare it once.** The recording memory is DAT, one copy per compiled image. The compiler shares one image between declarations with an identical override set, and builds a second copy, with its own memory, for a declaration that carries an override another lacks. Every override changes the image. If a program needs different overrides in different builds, write the line twice under `#ifdef` and `#else`, so each build has one declaration.
+
+**`MON_CLKFREQ`.** The recorder's times (the 500 microsecond quiet threshold, the init-clock trigger) are counts of system clocks computed for `MON_CLKFREQ`. A program at another clock should set `MON_CLKFREQ = _CLKFREQ` on the declaration; the object cannot read the top file's `_CLKFREQ`. At 200 MHz without it the quiet time is 800 microseconds.
+
+**What your program must also do:**
+
+- Keep cog 7 out of `DEBUG_COGS`. The capture cog takes no debug interrupt.
+- Put every cog that prints through `debug()` in `DEBUG_COGS`. A cog outside the mask prints nothing and raises no error. The object holds no `debug()` format string for the transcript; every line goes through the output method you give it. Its engine refusals do print through `debug()`, on the cog that armed it.
+- Move `DEBUG_PIN_RX` off any pin used as an observer (chapter 2).
+- Arm from one cog. Two cogs that call `arm()` at the same instant are not arbitrated.
+
+### 5. The memory budget
+
+**Rate and capacity (ring).** One byte per two system clocks while the bus is active: 160 MB/s at 320 MHz, 100 MB/s at 200 MHz. The default 245,760-byte ring holds 491,520 system clocks, 1.536 ms at 320 MHz, of active bus. At 320 MHz and 25 MHz-class SPI the driver clocks a bit in 14 system clocks (22.9 MHz), which is 7 ring bytes a bit. A 512-byte sector is 4,096 bits: 28,672 bytes of ring and about 179 microseconds of clocking, not counting the command and the card's wait before its data.
+
+**Idle is skipped, but not free.** A segment closes after 500 microseconds with no edge on CS or SCK (`REC_QUIET_CLKS`, 160,000 system clocks at the default `MON_CLKFREQ`). The streamer runs on through those 500 microseconds, writing 80,000 bytes of idle past the last edge. The next segment opens 128 bytes (`REC_MARGIN`) past that edge, inside the idle. The idle bytes went round the ring as any bytes do and overwrote its oldest bytes. At another `MON_CLKFREQ` the tail is `MON_CLKFREQ / 4_000` bytes.
+
+**The depth rule.**
+
+- The ring is sure to hold `MON_DEPTH` less one tail and one margin of the bus before the newest segment: 165,632 bytes (1.035 ms of active bus) at the defaults.
+- To be sure of N bytes from before the newest segment, `MON_DEPTH` is at least `REC_QUIET_CLKS / 2 + REC_MARGIN + N`, rounded up to a multiple of 64.
+- N sectors of data need `80,128 + N * 28,672` bytes at 320 MHz: 108,800 for one, 137,472 for two.
+- With `MON_DEPTH` at or below the tail (80,000), every close on silence overwrites the whole ring: only the newest segment survives, and only when the freeze closed it. Such a ring still records a window you freeze while the bus is active.
+- `MON_DEPTH` is a multiple of 64, at least 192, and at most 16,383 blocks of 64 (1,048,512 bytes). Otherwise `arm()` returns `E_DEPTH`.
+
+**Memory in the image.** The recording memory is the object's own DAT, `rec.MEMORY_BYTES`, so it is part of your program image and its download:
+
+| Mode | `MEMORY_BYTES` | At the default |
+|---|---|---|
+| Ring | 32,896 + `MON_DEPTH` (16 notes, 16 control longs, the 2,048-entry segment table of 4 longs, the ring) | 278,656 |
+| One-shot | 64 + `MON_DEPTH` rounded up to 4 + 81,920 (20,480 event longs) | 327,744 |
+| Logger | 136 + `LOG_DEPTH` (16 notes, 18 control longs, the records) | 65,672 |
+
+The compiler refuses a program that cannot hold it. The headroom is about 500,600 less the program's OBJ and VAR as the compiler's listing reports them, not the hub's full size. `arm()` clears all of the memory; nothing relies on its initial zeros. The download costs about 12 microseconds a byte at 2 Mbaud, so the default ring adds roughly three seconds. That figure is an estimate.
+
+**A program with a large VAR cannot record.** The filesystem check's 256 KB cluster bitmap is the example: even the smallest ring build needs 33,088 bytes (192 + 32,896). To see the bus traffic of such a program, write a small targeted test that makes the same traffic and record that instead.
+
+### 6. Recording with the ring
+
+The calls, in the order of a recording. Make every call from the cog that armed the recording: that cog is the owner.
+
+| Call | What it does |
+|---|---|
+| `setOutput(@emit)` | Where printed lines go: `emit(pLine)` is called once per line with a zero-terminated line that has no line end. A method of your own or another object's (`@serial.str`) will do. Owner, or any cog while no recording has an owner. `arm()` keeps it. |
+| `setCogPrefix(bOn)` | `TRUE` makes each line start `Cog<n>  `. An `emit` that prints through `debug()` gets the prefix from the debugger and leaves this off. An `emit` that writes to any other output **must** turn it on before `arm()`, or the host tools find no recording. |
+| `arm(rec.TRIG_CALLER, 0)` | Claim the recording, check pins, depth and trigger, clear the memory, launch cog 7, write the lane map. |
+| `trigger()` | Recording starts. This is also the window's start stamp. |
+| `mark()` | Move the window's start stamp to now. The window is what `freezeUs()`, `callUs()` and the counts are measured from. |
+| `freeze()` | Recording stops as the call returns. |
+| `freezeAfter(us)` | Or stop `us` microseconds from now, through a helper cog (chapter 7). |
+| `cancelTimed()` | Withdraw an outstanding timed freeze. |
+| `finish(msLimit)` | Wait up to `msLimit` ms for cog 7 and work out the readings. Runs once. Prints nothing. |
+| `printAll(seq, @"key=value")` | Print the label, the readings and the dump for the host. |
+| `stop()` | Give back cog 7, its lock, and the watcher cog. Always safe to call. |
+| `adopt()` | Take ownership after the owner's cog has stopped (below). |
+| `lastError()`, `lastErrorCog()`, `errorText(code)` | The last refused status, the cog it was returned to, and a status's text. |
+
+**The state machine.** `arm()` takes idle (or finished) to armed, `trigger()` to recording, a freeze to frozen, `finish()` to finished, and `stop()` from any state to idle. `finish()` needs a recording that was triggered. An armed recording that was never triggered is refused with `E_NOT_ARMED` and stands.
+
+**Who may call what.**
+
+- The owner calls everything. Other cogs get `E_NOT_OWNER`.
+- `freeze()` from another cog is a watcher's freeze. It is taken only while the recording is recording, sets the engine's freeze flag and stamps the time for the owner to read. At most one cog other than the owner may freeze a recording that way. In any other state it returns `E_NOT_ARMED` and writes nothing.
+- `adopt()` moves ownership to the calling cog once the owner's cog has stopped, whatever call that cog was in. It returns `E_OWNER_RUNNING` while the owner runs, and `E_NOT_ARMED` when there is no owner. Use it to finish and print a recording whose cog you stopped. A program started since on that cog's number is taken for the owner: `adopt()` answers `E_OWNER_RUNNING` and that cog's own `stop()` is the way out.
+- `stop()` with no owner may be called by any cog.
+- `arm()` over a finished recording is the owner's alone; it replaces the recording.
+
+**The example, in full.** `SD_bus_recorder_example.spin2` mounts the card, records one sector read and shuts down. Its core:
+
+```spin2
+if rec.setOutput(@emit) == 0
+    if rec.arm(rec.TRIG_CALLER, 0) == 0
+        rec.trigger()
+status := sd.readSectorRaw(0, @sectorBuf)    ' the code under study
+rec.freeze()                                 ' as the read returns
+rec.finish(1_000)
+rec.printAll(1, @"id=example win=READ")
+rec.stop()                                   ' whatever happened above
+```
+
+The real program checks each status, prints one `ERROR:` line for a call that fails, and ends with `SD bus recorder example: ok` or `ERROR: SD bus recorder example: <n> call(s) failed`, so the headless runner reads a failed run as a failure.
+
+### 7. Freezing on time
+
+`freezeAfter(us)` stamps the window's start now and asks a helper cog to freeze the recording `us` microseconds later. Use it when you cannot call `freeze()` at the right moment, for example when the event is a stall.
+
+You start the helper yourself, because the object depends on no framework:
+
+```spin2
+DAT
+    watchStack  LONG    0[160]
+
+...
+    if rec.arm(rec.TRIG_CALLER, 0) == 0
+        watchCog := cogspin(NEWCOG, rec.watcherBody(), @watchStack)
+        rec.setWatcher(watchCog)
+        rec.trigger()
+        rec.freezeAfter(2_000)               ' freeze 2 ms from now
+        ' ... run the code under study ...
+        rec.freeze()                         ' settles who froze it
+```
+
+- **Start the watcher after `arm()`.** `NEWCOG` takes the first free cog, which can be cog 7 before the recorder has launched. Or start it on an explicit cog 1 to 6.
+- **Stack.** The object states no stack figure for `watcherBody()`. The project's own crc watcher, which has the same loop shape, uses 160 longs. Size yours with your own stack watermark.
+- **`finish()` and `stop()` stop the watcher cog,** so a later recording needs it started and named again.
+- **The watcher prints nothing** and so needs no place in `DEBUG_COGS`.
+- **The delay.** `freezeAfter` refuses (`E_RANGE`) a negative delay and one over 2^30 system clocks: 3,355,443 microseconds at 320 MHz, 5,368,709 at 200 MHz. Nothing is stamped on a refusal. With no watcher set it stamps the start and returns `E_NO_WATCHER`. A request still outstanding is withdrawn first.
+- **Who froze it.** Your own `freeze()`, made as the call under study returns, cancels the timed freeze and waits up to 200 ms for the watcher. If the watcher froze first the recording is `BY_WATCHER` with the watcher's stamp. If it stood down, or did not answer (`E_JOIN_TIMEOUT`), the owner freezes now and the recording is `BY_CALLER`. If you never call `freeze()`, `finish()` freezes it and it reads `BY_END`, and `call_us` is then not a call's duration. `frozenBy()` returns `BY_CALLER`, `BY_WATCHER` or `BY_END` after `finish()`.
+- **Precision.** The watcher is a Spin2 poll loop, so the delay is good to some microseconds, plus up to about 16 microseconds at 320 MHz of the recorder's freeze-poll latency.
+
+### 8. Reading a ring capture on the host
+
+**Print.** `printAll(seq, @"key=value ...")` is the label, `printReading`, `printHealth` and `dump` in the order the host needs. If you print a software line of your own about the capture, print it before the label, and make the four calls yourself if you record some other way. The words you pass appear on the label (`id`, `row`, `arm`, `rep`, `win`, `dt_us`, `speed`, `hp`...); the host carries them into its report, and a `hp=<half-period>` word sets the half-period it writes into each segment's header.
+
+**Run the tools** from `tools/`:
+
+```
+./run_test.sh ../src/regression-tests/SD_bus_recorder_example.spin2
+python3 rec_extract.py logs/<the run's log> -o <a directory>
+python3 cap_decode.py <a directory>/<one of the .cap files>
+```
+
+`rec_extract.py` reads the recording out of the log, unrolls the ring into time-ordered segments, discards the older segments the ring has since overwritten, writes `<stem>.meta.bin`, `<stem>.ring.bin`, `<stem>.rec.json` and one `<stem>.rec.NNNN.cap` for each segment, and decodes each into SD commands, replies and data. Options: `-o DIR`, `--json`, `--bytes` (every decoded byte). It exits 0 when clean, 1 when a row of the dump is missing from the log (a hole, which it never repairs; a segment touching a hole is not decoded) and 2 when it refuses the recording. The lane map travels in the recording, so no command names the wiring. A recording without a lane map is read only if its base is P48 or P56, with the two layouts this project uses.
+
+**The label and the readings.** The printout starts:
+
+```
+REC CAPTURE seq=<n> clk=<clkfreq> hp_init=<n> <your words>
+REC READING seq=<n> segs=<n> stage=<n> done=<0|1> frozen_by=<caller|watcher|end> freeze_us=<n> call_us=<n> segs_in_call=<n> guard_joined=<0|1> wrapped=<0|1> ring_dump=<n> w_target=<n>
+REC HEALTH seq=<n> guard_changed=0 table_changed=<n> cog7_stack=<0|1> guard_on=0
+** REC META #$<bytes>:     the notes, the control block and the closed segments' table entries
+** REC RING #$<bytes>:     the ring
+```
+
+| Field | Meaning |
+|---|---|
+| `clk` | the system clock at the dump |
+| `hp_init` | the half-period of the 400 kHz card-initialisation clock at that system clock |
+| `segs` | segments closed |
+| `stage` | the capture cog's stage: 8 quiet, 9 segment open, 10 frozen |
+| `done` | 1 when cog 7 reported done within `finish()`'s limit |
+| `frozen_by` | `caller`, `watcher` or `end` |
+| `freeze_us` | microseconds from the window's start to the freeze |
+| `call_us` | microseconds from the window's start to the owner's `freeze()`: the call's duration when `frozen_by` is not `end` |
+| `segs_in_call` | segments that opened inside the window; `na` when the recording ran 2^31 system clocks or more (6.7 s at 320 MHz) or the table wrapped inside the window |
+| `guard_joined` | 1 when the window began inside a segment already open; `na` as above |
+| `wrapped` | 1 when the streamer wrote past the ring's end, with samples or with a closing tail of idle, so the oldest bytes are overwritten |
+| `ring_dump` | bytes of ring printed: all of it when wrapped, else up to the newest segment's last edge plus margin |
+| `w_target` | a caller's own watcher's target segment, or -1 |
+| `table_changed` | table longs past the closed segments that no longer hold their fill; 0 when healthy |
+| `cog7_stack` | 1 when cog 7's stack sentinels are intact |
+| `guard_changed`, `guard_on` | always 0: the recording memory has no guard band |
+
+`printNoCapture(seq, reason, @tail)` prints a capture that holds no ring in the two forms the host grades as unrecorded: a label whose window is `REFUSED` or `NOT_REACHED`, a line saying why, and a reading that says nothing was dumped. `setAnchors` and `dumpHub` add a `REC HUB` block of hub from `$00000` so the host can compare the program as it ran with its binary.
+
+**What a timestamp means.** CT is the low 32 bits of the system counter and wraps every 2^32 clocks (13.4 s at 320 MHz); times the tools report are modulo that.
+
+### 9. Reading the ring on the P2
+
+For a program that decodes on target. After `finish()`:
+
+| Call | Returns |
+|---|---|
+| `sampleAt(offset)` | One ring byte, 0..255. The offset is taken modulo the ring. |
+| `segments()` | Segments closed so far (valid while recording too). |
+| `segment(index, pRec)` | Copies one table entry `{startPtr, startCT, lastPtr, lastCT}` (4 longs). `E_RANGE` for a segment not closed or no longer in the table (it keeps the newest 2,048). |
+| `newestWindow(pStart, pLen)` | The ring offset of the oldest sample the newest segment still holds, and how many. Sample k is `sampleAt(start + k)`. |
+| `ringBase()`, `ringBytes()`, `tableBase()` | Addresses and size inside the object's DAT. |
+| `freezeUs()`, `callUs()`, `segsInWindow()`, `guardJoined()`, `wrapped()`, `ringExtent()`, `metaLength()`, `tableChanged()`, `frozenBy()` | The readings of chapter 8. |
+| `stage()`, `isFrozen()`, `stackIntact()`, `stackUsed()` | Live state, valid in any state. |
+
+**The channel bits.** Bit `CH_MISO` of a sample byte is MISO, `CH_MOSI` is MOSI, `CH_CS` is CS and `CH_SCK` is SCK (on the Edge socket 1, 0, 4 and 7). Read the constants, not numbers. The mask of live bits is `CH_MASK`. Every other bit is masked out.
+
+A pointer in the table is an address inside the ring. A segment's data runs from `startPtr` to `lastPtr + 128`, wrapping at the ring's end. Sample k of a segment was taken about 2k system clocks after `startCT`.
+
+### 10. One-shot capture
+
+`BUS_INSTRUMENT` with `BUS_ONESHOT` records one window at one sample per system clock into `MON_DEPTH` bytes (default 245,760: 768 microseconds at 320 MHz), then reduces it to events. It is a build choice and has a smaller API:
+
+| Call | What it does |
+|---|---|
+| `arm(kind, param)` | `kind` is the one trigger kind your build compiled (below). Any other kind, `TRIG_CALLER` included, returns `E_TRIGGER_NOT_BUILT`. |
+| `trigger()` | Releases the capture cog to wait for the compiled bus condition. The window opens on that condition. There is no trigger of the caller's. |
+| `finish(msLimit)` | Wait for the window and its reduction. The limit must exceed `DONE_BOUND_MS`, the longest arming wait the build can take, by the capture and reduction time, or you read a timeout where the stage would have said why. |
+| `stageReached()` | `STAGE_REDUCED` (5) when the window was taken and reduced; otherwise the stage it stopped at. |
+| `eventCount()` | Events written, at most 20,480. |
+| `event(index)` | One event: `(sample index << 8) | lanes`, the lanes in the bits `CH_MISO`, `CH_MOSI`, `CH_CS` and `CH_SCK`. `E_RANGE` outside the events written. |
+| `sampleAt(index)` | One raw sample, 0 to `MON_DEPTH` - 1. |
+| `adopt()`, `stop()`, `stage()`, `ringBase()`, `ringBytes()`, `lastError()`, `lastErrorCog()`, `errorText()` | As the ring. |
+
+A one-shot has no `freeze()`; `stop()` ends it only if its window is already taken, otherwise it stops the cog after 100 ms.
+
+**The trigger a build compiles** (the symbols are exported like `BUS_INSTRUMENT`):
+
+| Build symbols | `arm()` takes | Window opens on |
+|---|---|---|
+| none of the `ARM_` symbols | `TRIG_CS_FALL_N`, param `CS_ARM_NTH` | the first fall of CS (`ARM_CS2`: the second; `ARM_CS3`: the third) |
+| `ARM_AT_BUSY_RELEASE` | `TRIG_BUSY_RELEASE`, param 0 | the end of the busy that follows that fall of CS |
+| `ARM_AT_INIT_CLOCKS` | `TRIG_INIT_CLOCKS`, param 0 | the clock burst the driver sends with CS high |
+| `ARM_AT_BURST`, or both of the two above | no kind | a condition no kind names; `arm()` refuses every kind |
+
+Stage values you may see: 0 idle, 1 triggered, 2 CS never fell, 3 armed on the CS fall, 4 streamed, 5 reduced, 6 no busy seen, 7 no init clocks seen. `SD_RT_clock_rate_tests` measures SCK with a one-shot; `diagnostic-tests/SD_bus_capture.spin2` is the fuller vehicle.
+
+### 11. The write logger
+
+A `BUS_LOGGER` build runs cog 7 as a decoder of the commands the host sends the card. It keeps one 16-byte record for each command, with its argument and CRC byte, how its transaction ended, and for a data command the count of blocks it sent and a fold of their CRC16s. It keeps none of the data. It answers "which blocks did this program change, by which command". What it logs is what the host **sent**: without a MISO receiver, "changed" means "sent in full", not "the card accepted it".
+
+**How it sees the bus.** One smart pin, `LOG_RX`, runs synchronous receive: its A input reads MOSI (`BUS_MOSI`) and its B input reads SCK on `LOG_CLK_PAD`. Each input reaches only 3 pins either way. It delivers each byte the host clocks out. CS is read directly. There is no group-of-8 rule: the logger reads smart pins one by one and samples no group. It configures `LOG_RX` alone and never a bus pin or the pad. The receiver samples just before the clock edge (the register's pre-edge setting). The driver's MOSI changes two system clocks after it registers SCK, so SCK must reach the receiver within about two system clocks of reaching the card. A wire that delays SCK more than that makes the receiver read the next bit.
+
+**Placement rule, for any wiring.**
+
+1. The receiver is a free pin within 3 of the data pin (MOSI) and within 3 of the clock pin it reads. It is not one of the four bus pins.
+2. The clock pin it reads is `BUS_SCK` if the receiver reaches it. Otherwise it is a free pin wired to SCK, within 3 of the receiver, named `LOG_CLK_PAD`.
+3. CS is read directly.
+4. Receiver, pad and a possible MISO receiver are different pins on one side of P31/P32.
+
+**Set-up 1: SD on the P2 Edge socket, with one jumper.**
+
+A receiver for MOSI (P59) and SCK (P61) must lie within 3 of both, which is P58..P62. P58, P59 and P60 are bus pins the driver runs; P61 is SCK; P62 is the debugger's transmit pin. No free receiver pin exists, and a sync-receive input reaches only +-3 pins. So bring SCK to a pin the receiver can reach:
+
+```
+   P61 (SCK) --[100 ohm]-- jumper ----------- P55   (LOG_CLK_PAD, a plain input)
+                                              P56   (LOG_RX: A = P59, +3; B = P55, -1)
+```
+
+- Fit one jumper from SCK P61 to P55, with a 100 ohm resistor at the P61 end. **Fit it with the power off.**
+- The receiver is P56: A is P59 (+3), B is P55 (-1).
+- Leave P55 as a plain input: smart mode off, DIR low, which is its state after reset. The logger never configures P55.
+- P56 and P55 must be free in your design. The receiver drives nothing: in this smart-pin mode with its output mode off, the output is disabled whatever DIR is. The default pins are these, so the declaration names no pin:
+
+```spin2
+log : "isp_bus_monitor" | LOG_DEPTH = 65_536
+```
+
+- The debugger's pins are not used, so `DEBUG_PIN_RX` stays where it is.
+- **The jumper is a stub on the SCK line and touches the bus.** This project has found jumpers on this bus troublesome before. Whether the stub with its resistor is acceptable, and whether it keeps the skew under about two system clocks, is not yet measured on hardware for this logger. If the skew limit is exceeded the receiver reads the wrong bit, the frames fail their CRC7, and the decoder reports LOST records.
+- If a jumper is missing, the receiver never sees a clock: the record count stays 0 and `log_decode.py` prints `NO CLOCK SEEN: check the receiver and the clock pad`.
+- On the P2-EC32MB module, P56 and P57 are the PSRAM's clock and chip enable, so the Edge defaults do not apply. Use the placement rule with pins your module leaves free.
+
+**Set-up 2: SPI flash on the P2 Edge, no jumper.**
+
+On the Edge the module's SPI flash is wired to CLK P60, DI P59, CS P61. A receiver on P57 reaches the data pin P59 (+2) and the clock P60 (+3) directly, so no pad and no jumper is needed, with CS read directly on P61:
+
+```spin2
+log : "isp_bus_monitor" | LOG_PROTOCOL = 2, LOG_RX = 57, LOG_CLK_PAD = 60, BUS_CS = 61, BUS_SCK = 60, BUS_MOSI = 59, BUS_MISO = 58
+```
+
+The placement is certified by the flash driver's own testing, not by this project. **This build does not decode flash:** `LOG_PROTOCOL` 2 is reserved, and `arm()` returns `E_PROTOCOL` for any value but 1 until a flash decoder is compiled in. No pin can receive the flash's DO on the stock Edge: the pins within 3 of P58 and P60 are bus pins, P57 (taken) and P56, which reaches P60 only at +4. A MISO receiver is not built either (below).
+
+**Set-up 3: your own wiring.** Apply the placement rule:
+
+1. Pick `LOG_RX`: a free pin within 3 of `BUS_MOSI`. Try each in turn for one that also reaches SCK.
+2. If it reaches `BUS_SCK`, set `LOG_CLK_PAD = BUS_SCK` and wire nothing.
+3. If not, wire a jumper from SCK to a free pad pin within 3 of `LOG_RX`, and name it `LOG_CLK_PAD`.
+4. Override `LOG_RX`, `LOG_CLK_PAD` and, if the card is elsewhere, `BUS_MISO`, `BUS_MOSI`, `BUS_CS`, `BUS_SCK` on the declaration.
+5. `arm()` checks them. A wiring the logger cannot use returns `E_PINS`.
+
+For the external header (MISO P18, MOSI P19, CS P20, SCK P21): a receiver on P22 is 3 pins from MOSI (P19) and 1 pin from SCK (P21), so `LOG_RX = 22, LOG_CLK_PAD = 21` (the clock pad is SCK itself) and no jumper is needed. P22 must be free in your design:
+
+```spin2
+log : "isp_bus_monitor" | LOG_RX = 22, LOG_CLK_PAD = 21, BUS_MISO = SD_MISO, BUS_MOSI = SD_MOSI, BUS_CS = SD_CS, BUS_SCK = SD_SCK
+```
+
+The logger has six pin rules of its own, 11 to 16, after rules 1 and 2 above; a clock pad may be `BUS_SCK` itself or a pin that is no bus signal's:
+
+| # | Rule | Text of `errorText(rec.E_PINS)` |
+|---|---|---|
+| 1, 2 | As the ring: every pin is P0..P63 (the MISO receiver may be -1); the four bus pins are distinct | as chapter 3 |
+| 11 | No receiver is a bus pin; the clock pad is `BUS_SCK` or no bus pin | `E_PINS: receiver P%d is the <signal> bus pin; a receiver must be a free pin` (a pad: `E_PINS: clock pad P%d is the <signal> bus pin; the clock is read on BUS_SCK itself or on a free pin wired to it`) |
+| 12 | The receiver is within 3 of its data pin | `E_PINS: <signal> receiver P%d is %d pins from its data pin P%d; a receiver reaches 3 pins` |
+| 13 | The receiver is within 3 of the clock pad | `E_PINS: <signal> receiver P%d is %d pins from the clock it reads, P%d; a receiver reaches 3 pins; wire SCK to a free pin within 3 of the receiver and name it LOG_CLK_PAD` |
+| 14 | No route crosses P31/P32 | `E_PINS: <signal> receiver P%d and P%d are on opposite sides of P31/P32, which is not supported` |
+| 15 | Receivers and pad are different pins | `E_PINS: <name> and <name> are both on P%d` |
+| 16 | `LOG_RX_MISO` is -1 | `E_PINS: LOG_RX_MISO is P%d, but this build has no MISO receiver; set LOG_RX_MISO = -1` |
+
+`arm()` checks in this order: `LOG_PROTOCOL` (`E_PROTOCOL`), the pins (`E_PINS`), `LOG_DEPTH` (`E_DEPTH`), the trigger. `logPinCheck()` is public and touches no pin. The logger does not check that the receiver and pad are free, that the pad is really wired to SCK, that no receiver is a debugger pin, or that the driver runs CS as plain I/O.
+
+**Declaring and sizing.** `LOG_DEPTH` is bytes of record memory: a multiple of 64, at least 64, 16 bytes a record. The default 65,536 holds 4,096 records. A CMD25 of any length is one record, so depth counts commands, not data. A full memory stops writing and counts the records it could not keep (`overflow()`). `LOG_KEEP` is one long: bit g keeps the records of opcodes 8g..8g+7. Opcodes 0..63 are commands and 64..127 application commands after CMD55, so bits 0..15 are used and 16..31 are not. A dropped command sets a flag on the next CMD or LOST record. The ring and the one-shot cannot share a build with the logger. Declare it once.
+
+**Logging.** The calls are the ring's `setOutput`, `setCogPrefix`, `arm(rec.TRIG_CALLER, 0)`, `trigger()`, `freeze()`, `finish()`, `printAll`, `stop()`, `adopt()`, plus `note(tag)`, which puts a NOTE record with your tag in its place among the commands (owner only, while logging; `E_JOIN_TIMEOUT` if the cog has not taken it within 200 ms, which happens only while CS is held low that long). There are no `mark`, `freezeAfter`, segment or ring calls. The readings are `records()`, `overflow()`, `runts()`, `losts()` and `record(index, pRec)`, which copies one record's four longs.
+
+```spin2
+log.setOutput(@emit)
+log.arm(log.TRIG_CALLER, 0)
+log.trigger()
+sd.writeSectorRaw(sector, @buf)            ' the code under study
+log.freeze()
+log.finish(1_000)
+debug("EXPECT WRITE sector ", udec_(sector), " (1)")
+log.printAll(1, @"id=example win=WRITE")
+log.stop()
+```
+
+`SD_bus_logger_example.spin2` is this program. It starts the card with `initCardOnly()` (no filesystem), reads the card's last sector and writes the same bytes back, so it changes no byte on the card.
+
+**Reading the result.** The logger prints:
+
+```
+LOG CAPTURE seq=<n> clk=<clkfreq> proto=SD rx=<n> data=<n> clkpad=<n> cs=<n> rxmiso=<n> depth=<n> <your words>
+LOG READING seq=<n> records=<n> overflow=<n> runts=<n> losts=<n> stage=<n> done=<0|1> frozen_by=<caller|watcher|end> epoch=<n>
+** LOG META #$<bytes>:      the notes and the control block
+** LOG RECORDS #$<bytes>:   the records written
+```
+
+`runts` counts falls of CS that completed no byte before CS rose. `losts` counts LOST frames decoded, written or not. `epoch` counts wraps of the system counter's low long since the trigger. `stage` is 10 when frozen.
+
+Run `tools/log_decode.py` on the log:
+
+```
+python3 log_decode.py logs/<the run's log>
+python3 log_decode.py logs/<the run's log> --changed-only
+python3 log_decode.py logs/<the run's log> --byte-addressed --json
+```
+
+`--byte-addressed` is for SDSC cards, which are sent byte addresses; it divides by 512. `--no-merge` keeps one WRITE entry per command. `--json` is machine-readable. Exit codes: 0 clean; 1 a hole, an incomplete capture, no clock seen or a suspect entry; 2 refused.
+
+**The records you get.** One line per record, then the lists. The form (values here are illustrative):
+
+```
+#0 t=+0.000000ms CMD13 SEND_STATUS arg=$0000_0000 crc7=ok
+#1 t=+0.021438ms CMD24 WRITE_BLOCK arg=$0003_A7FF sector 239615 x1 end=SINGLE_DONE fold=$5C2E crc7=ok
+
+CHANGED (complete: overflow=0 losts=0)
+  WRITE    sector  239615         (1)    CMD24 #1   crc16=$5C2E
+SUSPECT
+  (none)
+NOT CHANGED
+  (none)
+```
+
+| Field | Meaning |
+|---|---|
+| `#n` | the record's number, in write order |
+| `t=` | time from the first record, in milliseconds when the label's `clk` is known, otherwise in system clocks |
+| `CMDnn`, `ACMDnn` | the command, with its name when known; an application command is one that followed CMD55 |
+| `arg=` | the argument as sent |
+| `sector n` | on CMD24, CMD25, CMD32, CMD33: the argument as a sector number |
+| `xN` | complete data blocks counted (data commands) |
+| `end=` | how it ended: `SINGLE_DONE`, `$FD` (the Stop Tran token), `CS_RISE`, `NEXT_CMD`, `FREEZE`; a command that takes no data prints nothing |
+| `fold=` | the fold of the blocks' CRC16s: one block's CRC16, or for several blocks each CRC16 folded in by rotating the fold left one bit within 16 bits and XOR-ing |
+| `crc7=ok` or `BAD` | the host's check of the frame's CRC7 and end bit |
+| `realigned`, `partial`, `unexpected`, `blocklen?`, `align?`, `dropped-before` | flags: the start bit was off the receiver's byte boundary; a block was cut by CS or the freeze and not counted; an unexpected byte where a token was awaited; a CMD24 or CMD25 after a CMD16 whose argument was not 512; CS was already low when the receiver came out of reset; `LOG_KEEP` dropped a command before |
+| `NOTE tag=n` | a note you posted |
+| `LOST at=OP|ARG|CRC|IDLE n=<bits> bytes=<n> raw=$..` | a frame the cog could not decode, where it was lost, and the last four raw bytes |
+| `TIME epoch=n` | written before the first record of a new counter epoch, so each record's time is exact |
+
+The CHANGED list says `complete` only when `overflow` and `losts` are both 0, every record row reached the log, and `LOG_KEEP` dropped no group the list reads. **An INCOMPLETE list means the audit failed**: treat it as a failure, not as a shorter list. The list entries are WRITE (CMD24, CMD25), ERASE (a CMD32, CMD33, CMD38 sequence, with only CMD13 between), POSSIBLY (blocks an ACMD23 named that a stopped CMD25 never received), and CMD27, CMD42 and CMD56 entries. A record is believed only when its CRC7 and end bit check, it was framed, and it carries neither the align-risk nor the block-length flag; anything else is listed SUSPECT. NOT CHANGED lists data commands that no data token followed.
+
+**Auditing with the fold.** To prove the card holds what the log says was sent: read each sector range back, compute the CRC16 of each 512-byte block (the SD data-block CRC16), and fold them with the rule above, from 0, block by block in order. The result should equal the record's `fold`. `fold_crc16s()` in `tools/log_decode.py` is the fold. This project has no command that reads the sectors back for you.
+
+**Limits of the logger, as its header states them.** None of the figures is measured on hardware. They are counted from instruction timings.
+
+- **Byte-time coverage.** A byte must be read before the next byte completes. A byte lasts 16 times the driver's SCK half-period in system clocks, and that half-period is at least 4. That is 112 system clocks at the driver's default at 320 MHz (half-period 7), 102 for 25 MHz SCK at 320 MHz, and 64 at a half-period of 4 (a 200 MHz default or 320 MHz high speed).
+  - At 112 and 102, every path the decoder takes fits, with margin 68 at 102.
+  - At 64, every path the protocol sends fits with a margin of 21 clocks. One fault sequence overruns: a block's last byte or a CMD16 or CMD55, then at once a byte that is not `$FF`, then the LOST record's write. The byte after the LOST write is lost or read with no margin, and a command that follows at once can go unrecorded.
+  - Below 64 system clocks to a byte, only the data, idle and argument bytes fit, and nothing here covers it.
+- **Silent overrun inside a data block.** The receiver has no overrun flag, and the decoder cannot tell a lost byte from one never sent. A lost byte inside a data block is absorbed by the block's byte count: the block ends one byte late with no flag, no LOST and no `unexpected`, and the CRC16 fold takes the wrong bytes.
+- **Resync limit.** After a LOST record the decoder resynchronises on the first raw `$FF` byte. Inside a write's data block that can be a data byte, and the byte after it is then taken as a frame's start. The frame's transmission bit and end bit must still be 1, and only the host's CRC7 check stops a false CMD record. This needs a LOST record first, and no guard is kept: a run of `$FF` bytes of any length is also ordinary data.
+- **Sampling condition.** The jumper's skew and the pad delay between SCK at the sender and at the pad must stay under about two system clocks, or the receiver reads the next bit.
+- **CS glitches.** A CS that rises and falls again so quickly that CS is already low when the receiver comes out of its reset at the rise gives `align?` on the next transaction's records. The frame is still found in software. The header gives no figure for how short that gap is.
+- **Block length on SDSC.** A CMD42's block is the last CMD16 argument; CMD24 and CMD25 are taken as 512 bytes, and a CMD24 or CMD25 after a CMD16 of another length is flagged `blocklen?`.
+- **What it logs.** The host's commands. Whether the card took a block is on MISO, which no build reads.
+
+**Not built.** A MISO receiver (`LOG_RX_MISO` must be -1; any other value is refused by rule 16), a flash decoder, and any protocol but SD.
+
+### 12. Triggers and extensions: what exists and what does not
+
+Each item is marked **AVAILABLE** (the code has it today), **PLANNED** (for 1.8) or **POSSIBLE WITH WORK** (not planned; a sentence on what it would take). A trigger will be described as one record: kind, parameters, count, holdoff, position.
+
+**AVAILABLE**
+
+| Item | Where | Note |
+|---|---|---|
+| Caller trigger: `arm(TRIG_CALLER, 0)` then `trigger()` | ring, logger | Recording starts when you say so. |
+| Mark: `mark()` | ring | Moves the window's start stamp. Records nothing. |
+| Caller freeze: `freeze()` | ring, logger | Stops the recording as a call returns. |
+| Timed freeze: `freezeAfter(us)` with a watcher cog | ring | Chapter 7. |
+| End freeze: `finish()` | ring, logger | Freezes a recording nobody froze; reads `BY_END`. |
+| CS fall N (1, 2 or 3 by `ARM_CS2`, `ARM_CS3`) | one-shot | Compiled in. |
+| Busy release (`ARM_AT_BUSY_RELEASE`) | one-shot | Compiled in. |
+| Init clocks (`ARM_AT_INIT_CLOCKS`) | one-shot | Compiled in. |
+| Write logger | logger | Chapter 11. |
+| Structural freeze by your own watcher | ring | You freeze on the bus's shape (flush, Nth segment, long segment) using `segments()`, `stage()` and `freeze()` from another cog. |
+
+**PLANNED for 1.8**
+
+| Item | What it takes |
+|---|---|
+| Burst watcher: Nth burst, a burst open longer than T, the end of a burst longer than T | Counters and a timer in the capture cog's segment loop, which has no spare registers, so it needs the loop re-audited. |
+| Idle timeout | A deadline test in the quiet loop, with the same register limit. |
+| Trigger position as one "stop D microseconds after the event" setting on every event | One deadline field in the control block that every event uses. Today the timed freeze runs through a watcher cog; a deadline compare inside the capture cog needs registers its loops do not have free. |
+| Count and holdoff on every trigger | Counters in the capture cog and the same control-block fields for every kind. |
+| A trigger pin and any-cog triggering | A pin event for the trigger and a control-block flag any cog may set. |
+| Generic lane naming, with the SD socket as a preset | Lane names and signal roles in the lane map word the host reads, instead of the SPI four. |
+| A runtime sample-rate setting | Only if analysis shows the burst bookkeeping (segment margin, quiet threshold, position arithmetic) holds at other rates; the rate is a compiled constant today. |
+
+**POSSIBLE WITH WORK**
+
+| Item | What it would take |
+|---|---|
+| Pattern match and edge triggers at run time | P2 pin-pattern events set in the one-shot cog at run time instead of compiled in. |
+| Pulse width | A width counter in the capture loop and a compare event. |
+| Protocol triggers in the logger (command, sector, R1, data response) | Decoder room in the logger's cog image, and the MISO receiver for R1 and the data response. |
+| Sequence triggers | A small state machine over the other events. |
+| Segmented capture | Several windows in one memory with a table of their starts. |
+| 16- or 32-pin capture | A wider streamer mode and a lane-map word for wider samples; halves or quarters the ring's byte rate. |
+| Logger protocols for SPI flash | A flash decoder in the cog image and an opcode table in the host decoder; the pin placement is already known (chapter 11). |
+| Logger protocol for I2C | The same sync-receive pin clocked by SCL, START and STOP detected by a pin-pattern event, and 9-bit frames. |
+| Logger protocol for 1-Wire | Pulse-width timing and no clock, so the sync-receive pin does not apply. |
+| Exports, such as VCD for PulseView | A host converter from the `.cap` files and the lane map. Later. |
+
+### 13. Using the recorder on I2C and 1-Wire
+
+The ring recorder samples eight pins of one group regardless of protocol, and it only reads, so observing does not disturb the open-drain pull-ups of an I2C or 1-Wire line. What is specific to SPI today:
+
+| What | Where it shows | What changing it takes |
+|---|---|---|
+| Signal names (MISO, MOSI, CS, SCK) and four lanes | the `BUS_` and `MON_` overrides, the pin rules and the lane map | Generic lane naming (planned). Until then you give each protocol line to one of the four signals. |
+| Sample rate fixed at one per two system clocks (160 MB/s at 320 MHz) | the ring's depth in time | A runtime rate (planned, if analysis allows). While a segment is open the ring fills at the same byte rate whatever the bus speed, so a slow bus gets less time in the ring. |
+| Quiet threshold of 500 microseconds | when a segment closes | A compiled constant (`REC_QUIET_CLKS`). A line quiet for longer closes the segment. |
+| Segments open only on a CS or SCK edge | which activity is recorded | Edge triggers on any lane (possible with work). |
+| Host decoder reads SPI/SD only; the logger is SD only | `cap_decode.py`, `log_decode.py` | A decoder per protocol. The ring's `.ring.bin` and `sampleAt()` give you the raw samples for your own. |
+
+**If you try it anyway.** These notes follow from reading the code and have not been run. Name the lines by role:
+
+- Give the clock line (I2C SCL) to the SCK signal and the data line (SDA) to a routed signal (MOSI). SCL edges then open segments.
+- A START or STOP is a data-line edge while the clock is high, with no clock edge ahead of it, so a segment opens only at the next SCL edge and misses the condition. Giving SDA to the CS signal, which the capture reads directly, makes its edges open segments. Then the pin must be one the capture can read directly: plain I/O, not a smart pin.
+- The unused signals still need distinct pins and distinct observers inside the group (rules 2, 3 and 8).
+- 1-Wire has no clock. Give the data line to the CS signal so its edges open segments, and decode the pulse widths from the raw samples. At 160 MS/s the width resolution is 12.5 nanoseconds. A 1-Wire reset pulse is 480 microseconds or more, close to the 500 microsecond quiet threshold, so a segment can close inside the reset sequence.
+- The ring holds 1.5 ms of active bus. At 100 kHz I2C a byte of nine bits is about 90 microseconds, so the default ring holds about 16 bytes.
+
+### 14. Errors
+
+Every code lies below -1. `errorText(code)` returns the text. `lastError()` is the most recent refused status of any call to any cog, and `lastErrorCog()` the cog it was returned to.
+
+| Code | Name | When | Text |
+|---|---|---|---|
+| -201 | `E_ARMED` | `arm()` while a recording is armed, recording or frozen, the cog is launched, or another cog is arming | `E_ARMED: a recording is already armed, recording or frozen, the capture cog is launched, or another cog is arming` |
+| -202 | `E_NOT_ARMED` | a call in the wrong state; `adopt()` with no owner | `E_NOT_ARMED: the recording is not in the state the call needs: trigger() needs an armed one; mark(), freeze() and freezeAfter() one that is recording; finish() one that was triggered` |
+| -203 | `E_NOT_FROZEN` | a readout or print before `finish()` | `E_NOT_FROZEN: the readouts and the print calls are valid only after finish()` |
+| -204 | `E_NOT_OWNER` | an owner's call from another cog | `E_NOT_OWNER: the call came from a cog that does not own the recording` |
+| -205 | `E_OWNER_RUNNING` | `adopt()` while the owner's cog runs | `E_OWNER_RUNNING: adopt() needs the owner's cog to have stopped` |
+| -206 | `E_FINISHED` | `finish()` after a finish has begun | `E_FINISHED: finish() has already begun for this recording` |
+| -207 | `E_PINS` | the pins break a rule (chapters 3 and 11) | the rule's text, or `E_PINS: the pins break a rule of the pin model` |
+| -208 | `E_DEPTH` | the depth is not one the build takes | ring: `E_DEPTH: MON_DEPTH must be a multiple of 64, at least 192 and at most 16_383 blocks of 64`; logger: `E_DEPTH: LOG_DEPTH must be a multiple of 64 and at least 64`; one-shot: `E_DEPTH: MON_DEPTH must be at least 1` |
+| -209 | `E_TRIGGER_NOT_BUILT` | `arm()` with a trigger the build did not compile | ring: `...the ring records from trigger() and takes TRIG_CALLER alone`; logger: `...the logger decodes from trigger() and takes TRIG_CALLER alone`; one-shot: `...a one-shot takes only the bus condition its capture cog was built with, and has no TRIG_CALLER` (each begins `E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: `) |
+| -210 | `E_NO_OUTPUT` | a print with no output method set | `E_NO_OUTPUT: no output method is set (setOutput())` |
+| -211 | `E_NO_WATCHER` | `freezeAfter()` with no watcher cog set | `E_NO_WATCHER: no watcher cog is set (setWatcher()); the window's start is stamped, and freeze() freezes as its call returns` |
+| -212 | `E_RANGE` | a value out of range: a delay, a segment or record index, an event index | `E_RANGE: a value is outside the range the call takes` |
+| -213 | `E_JOIN_TIMEOUT` | the watcher did not answer in 200 ms; or `note()` was not taken in 200 ms | `E_JOIN_TIMEOUT: the watcher did not answer in time, and the owner froze the recording` |
+| -214 | `E_ENGINE_REFUSED` | the engine refused the launch: cog 7 busy, no lock free, or a cog that did not take its lock | `E_ENGINE_REFUSED: the engine refused the launch; its own line, printed on the arming cog, says why` |
+| -215 | `E_NOT_DONE` | `finish()`: cog 7 did not report done inside the limit; it is stopped and the recording is given up | `E_NOT_DONE: the capture cog did not report done within finish()'s limit; it was stopped, and the recording is given up` |
+| -216 | `E_PROTOCOL` | logger only: `LOG_PROTOCOL` is not 1 | `E_PROTOCOL: LOG_PROTOCOL must be 1 (SD) in this build; 2 (flash) has no decoder here` |
+
+A refusal by the pins, the depth or the trigger changes nothing: an owner keeps its finished recording. A refusal inside the engine returns `E_ENGINE_REFUSED` after the memory was cleared and leaves the recording idle with no owner. `finish()` returning `E_NOT_DONE` leaves the same: nothing is presented as a capture.
+
+### 15. Limits
+
+- **One group of 8 pins.** The ring and the one-shot capture one group of 8; 16- and 32-pin capture is not built.
+- **CS is read directly.** `MON_CS` must equal `BUS_CS`.
+- **Cog 7 and a lock.** One hardware lock per launch; refused with none free. Keep cog 7 out of `DEBUG_COGS`.
+- **Segments open only on a CS or SCK edge.** A change on MOSI or MISO alone opens nothing. A card's busy release on MISO with no clock running is recorded only inside an open segment.
+- **Blind time at a segment's opening.** The first sample is taken 16 to 29 system clocks after the opening edge, and about 47 on the one pass in 511 that also reads the freeze flag. That is one to two SCK periods at 25 MHz.
+- **Blind time at a close.** About 150 system clocks. An edge in that time opens the next segment that much later.
+- **The quiet time** is fixed in system clocks (500 microseconds at `MON_CLKFREQ`). Freeze while the bus is busy or soon after it.
+- **Segment limits.** The table holds 2,048 segments and keeps the newest. A segment takes at least 128 bytes of ring, so the default ring holds at most 1,920 segments, and a ring above 262,144 bytes can hold more than the table keeps.
+- **Windows over 2^31 clocks** (6.7 s at 320 MHz) cannot compare their stamps: the counts print `na` and the ring is taken as wrapped.
+- **Memory.** `MEMORY_BYTES` of DAT in the image and the download; a program with a large VAR cannot record.
+- **Silent print.** A print from a cog outside `DEBUG_COGS` prints nothing and raises no error.
+- **One declaration** per program, or an identical override set everywhere.
+- **The write logger's limits** are in chapter 11 and none is measured.
+
+### 16. Examples
+
+| Example | What it shows | Where |
+|---|---|---|
+| Record one read | arm, trigger, freeze at the call's return, `printAll`; the Edge socket, the external header (`-D SD_PINS_EXTERNAL`), a smaller ring (`-D EXAMPLE_SMALL_DEPTH`), and the same program without the recorder (`-D EXAMPLE_NO_RECORDER`) | `src/regression-tests/SD_bus_recorder_example.spin2` |
+| Log one write | the logger on the Edge socket with the jumper to P55; a wiring the logger refuses (`-D EXAMPLE_LOG_RX_52`); a four-record memory (`-D EXAMPLE_SMALL_DEPTH`) | `src/regression-tests/SD_bus_logger_example.spin2` |
+| Timed freeze with a helper cog | `freezeAfter`, a watcher, the claim between the two freezes | the crc validation suite's own watcher, which has the same loop shape (`SD_RT_crc_validation_tests.spin2`) |
+| One-shot measurement | measuring SCK from reduced events and `CH_SCK`; the program as it stands, not yet moved to the instrument's calls | `SD_RT_clock_rate_tests.spin2`, `measureCapture` |
+| Bus-triggered one-shot | CS fall N and the `ARM_` triggers; the program as it stands, not yet moved to the instrument's calls | `diagnostic-tests/SD_bus_capture.spin2` |
+| Jumpered pads | the landed-pad layout | `diagnostic-tests/SD_bus_capture.spin2` and the multi-handle suite's recorded build |
+
+**Wiring cases.**
+
+| Case | Observers | Drawn from |
+|---|---|---|
+| A: the P2 Edge socket | MOSI P56, MISO P57, CS P60 direct, SCK P63 | the object's defaults; the recorder example |
+| B: the project's external header | MOSI P16, MISO P17, CS P20 direct, SCK P23 | the recorder example's `-D SD_PINS_EXTERNAL` build |
+| C: jumpered pads | four pads wired to the bus pins, read directly | `MON_LANDED_PADS`, `diagnostic-tests/SD_bus_capture.spin2` |
+| D: a wiring that fits no group of 8 | none in one group | illustrative only; no program |
+
+---
+
 ## Hardware Configuration
 
 The microSD add-on board connects to any 8-pin header group on the P2. Pins are defined as offsets from the base pin of the group:
