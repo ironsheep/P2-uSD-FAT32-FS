@@ -17,25 +17,41 @@
 ''
 ''   The capture vehicle of the bus-transaction audit (DOCs/Plans/V1.8.0-BUS-TRANSACTION-AUDIT.md,
 ''   section 6). The scenario table, with every scenario's calls, known answer, expected wire
-''   shape and ring budget, is DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md. The recorder is
-''   isp_bus_monitor built with BUS_RECORDER (its THE RECORDER section), on cog 7.
+''   shape and ring budget, is DOCs/Plans/V1.8.0-BUS-AUDIT-SCENARIOS.md. The recorder is the
+''   ring instrument of isp_bus_monitor (BUS_INSTRUMENT, its THE INSTRUMENT section), on cog 7,
+''   at its default depth: a ring of 245_760 bytes in the instrument's own memory. This cog
+''   (cog 1) owns every recording.
 ''
 ''   One capture, in order:
 ''     1. the scenario's fixture is written, uncaptured (a read reads a sector it has just
 ''        written with a position-stamped pattern, never an all-zero sector)
-''     2. the ring is zeroed, the segment table filled, the recorder armed and triggered
+''     2. the instrument is armed (arm() clears its ring, segment table and notes, and starts
+''        cog 7) and triggered
 ''     3. two quiet periods of the recorder (REC_QUIET_CLKS each) with nothing on the bus
 ''     4. a guard CMD13 (testCMD13(), which changes nothing on the card), so the call under
 ''        audit starts inside an open segment and not on a segment's opening edge, where the
 ''        recorder's first sample is late (THE RECORDER, what the restart costs). Its answer is
-''        kept and printed after the freeze (REC GUARD)
+''        kept and printed after the freeze (REC GUARD). The window's start is then marked
+''        (mark()): freeze_us, call_us and the readings count from it
 ''     5. the scenario's hook, if any, then its call or calls
-''     6. the freeze: by this cog as soon as the call returns, or earlier by the watcher cog
-''        (WINDOWS below)
+''     6. the freeze: by this cog as soon as the call returns and the watcher has stood down,
+''        or earlier by the watcher cog (WINDOWS below); then finish(), which waits for cog 7
+''        and works out the readings
 ''     7. the call's known answer is checked: its status, and for data the bytes against the
 ''        reference and the reference's CRC-16, the one the wire carries
-''     8. the label, the readings, the answer and the dump are printed
+''     8. the label, the readings, the answer and the dump are printed. The label, the
+''        readings, the health line and the dump are the instrument's lines, printed on this
+''        cog through utils.note(); the other lines are this program's. A capture the
+''        instrument did not record (arm(), trigger() or mark() refused it, or finish() did:
+''        cog 7 did not report done within its limit, or another status) prints the
+''        instrument's unrecorded form instead: a label whose window is REFUSED, the status
+''        and its text, and a reading that dumped nothing. A refused freeze(), a print call,
+''        dump(), the closing stop() and the two calls that give a recording back after the
+''        observer stopped this cog each print a REC MONITOR line with the status and its
+''        text; none is scored
 ''   A capture that fails is scored and the run goes on to the next one.
+''   A run the observer stops before its end leaves the recording to cog 0, which takes it
+''   over (adopt()) and gives it back (stop()); the capture cut off is not printed.
 ''
 ''   BUS TRAFFIC OUTSIDE THE WINDOWS IS PRINTED. Every driver call that reaches the card outside a
 ''   recording window (setup, a read-back, a stop() or initCardOnly() between
@@ -56,7 +72,9 @@
 ''   The ring holds 245_760 samples of active bus at 1 sample per 2 sysclks: 1.536 ms at
 ''   320 MHz, 1.966 ms at 250 MHz. A call longer than that keeps only its newest part. Such a
 ''   scenario is captured more than once, each capture frozen at a different point by the
-''   watcher cog (cog 3), which reads the recorder's control block and freezes it:
+''   watcher cog (cog 3), which reads the instrument's stage() and segments() and freezes the
+''   recording with the instrument's freeze(), a freeze the instrument then reads as the
+''   watcher's:
 ''     FULL      this cog freezes as soon as the call returns: the call's last ring length
 ''     HEAD/MID  the watcher freezes HEAD_US / MID_US after the call began
 ''     FLUSH     init only: when the power-up flush segment (one segment open over FLUSH_MIN_MS)
@@ -191,12 +209,39 @@
 ''   or watcher fails a check in the arm's own test or its setup test. Either way a setup that
 ''   fails fails the run.
 ''
-'' THE PRINTED LINES (cog 1)
+'' THE PRINTED LINES (cog 1; after an observer stop, cog 0 prints the REC MONITOR lines of the give-back)
 ''
-''   REC CAPTURE seq= id= row= arm= clk= hp= hp_init= speed= rep= win= dt_us=
+''   REC CAPTURE seq= clk= hp_init= id= row= arm= hp= speed= rep= win= dt_us=
+''               (the instrument's label: its own three words, then this program's)
 ''   REC READING seq= segs= stage= done= frozen_by= freeze_us= call_us= segs_in_call=
 ''               guard_joined= wrapped= ring_dump= w_target=
-''   REC HEALTH  seq= guard_changed= table_changed= cog7_stack= guard_on=
+''               freeze_us and call_us count from the mark (mark(), made just before the call
+''               under study) to the freeze and to this cog's freeze(); this cog's freeze()
+''               follows the watcher's standing down, so a window posted to the watcher counts
+''               that in its call_us.
+''               segs_in_call and guard_joined are the instrument's: the segments walked newest
+''               first, each aged against the newest stop. With at least one closed segment,
+''               each prints "na" when any of these holds, and wrapped then also reads 1 for
+''               the first:
+''                 - trigger() to the freeze took 2^31 system clocks or more, judged in whole
+''                   milliseconds: from 6_709 ms at 320 MHz, 10_736 ms at 200 MHz (trigger() is
+''                   made at arming, before the two quiet periods and the guard)
+''                 - the newest stop lies more than 2^30 system clocks from the mark: 3.36 s at
+''                   320 MHz, 5.37 s at 200 MHz
+''                 - the segment table has wrapped (more than 2_048 segments) and its oldest
+''                   kept segment opened inside the window
+''               A guarded row whose guard_joined prints "na" is graded INVALID
+''   REC HEALTH  seq= guard_changed=0 table_changed= cog7_stack= guard_on=0
+''               (the instrument's recording memory is its own DAT and has no guard band, so
+''               guard_changed and guard_on are always 0)
+''   A capture the instrument did not record prints, in place of those three:
+''   REC CAPTURE seq= clk= hp_init= id= row= arm= hp= speed= rep= win=REFUSED
+''     nothing was recorded (status <n>): <the instrument's text for it>
+''   REC READING seq= segs=0 stage=0 done=0 frozen_by=none ... ring_dump=0 w_target=-1
+''   REC MONITOR seq= call= refused=<status>: <its text>                (an instrument call that refused:
+''                                                                    freeze(), a print, dump(), stop()
+''                                                                    or adopt(); not scored; a long
+''                                                                    text is cut at the note line's end)
 ''   REC ANSWER  seq= id= status= expect= match= count= errs= crc16= crc16_2= crc16_3= aux=
 ''   The FIRST_INIT, READ_ORDER, STRAND_READBACK and FORMAT_PROBE arms print these in place of
 ''   REC ANSWER (the READBACK arm records no ring, so it prints no REC CAPTURE):
@@ -212,8 +257,10 @@
 ''   REC FP        seq= format_ok= stamped= probe1_sector= stamp_us= probes_proven=
 ''   REC READBACK  sector= status= crc16= class= seq=
 ''   REC READBACK  if-position= nonce=          (eight lines, for a block of the pattern)
-''   REC READING's call_us wraps for a call over about 6.7 s at 320 MHz: FP's call is the whole
-''   format, so read its timing from stamp_us. RO's ring dumps take seconds each at 2 Mbaud, and
+''   REC READING's freeze_us and call_us count in whole milliseconds past about 6.7 s at 320 MHz,
+''   and saturate at $7FFF_FFFF; FP's segs_in_call and guard_joined print "na" past the limits
+''   above (its row needs no guard). FP's call is the whole format, so read its timing from
+''   stamp_us. RO's ring dumps take seconds each at 2 Mbaud, and
 ''   FP's run includes a whole format: give each a -t above run_test.sh's 60 s default, sized to
 ''   the passes and to the card's format time
 ''   REC GUARD   seq= cmd13=<R2 word>|none                            (each window: the guard CMD13's answer)
@@ -241,10 +288,11 @@
 ''   ** REC META #$len:   notes, control block, the closed segments' table entries
 ''   ** REC RING #$len:   the ring from its base, as far as the segments wrote (all of it when
 ''                        the ring wrapped)
+''                        (the instrument's dump, printed only for a capture it recorded)
 ''   tools/rec_extract.py splits a transcript at each REC CAPTURE line (its header, SEVERAL
 ''   CAPTURES IN ONE TRANSCRIPT). The scenario document defines every field.
 ''
-'' Settings: DEBUG_COGS=%11, DEBUG_PIN_RX=54 (P63 is the recorder's SCK lane), BUS_RECORDER.
+'' Settings: DEBUG_COGS=%11, DEBUG_PIN_RX=54 (P63 is the recorder's SCK lane), BUS_INSTRUMENT.
 ''
 '' =================================================================================================
 
@@ -285,45 +333,10 @@ CON
      COG_WATCH       = utils.COG_HELPER_BASE        ' the watcher's fixed id in the cog map
      OBSERVE_MS      = 1_800_000                    ' the observer's budget: 5 to 10 minutes on a card that takes high speed; a card whose attempts fail adds a window and a ring dump before each data capture, some minutes more
 
-     ' The recorder's fixed layout
-     RING_BASE       = mon.REC_RING
-     RING_BYTES      = mon.REC_RING_BYTES
-     QUIET           = mon.REC_QUIET_CLKS
-     MARGIN          = mon.REC_MARGIN
-     BLOCK           = 64
-     TABLE_BYTES     = mon.REC_SEG_MAX * mon.REC_SEG_LONGS * 4
-     META_FIXED      = (mon.REC_NOTE_LONGS + mon.CTL_LONGS) * 4    ' notes and control block
-     EXTENT_SLACK    = 2_048                        ' bytes of doubt kept when deciding the ring wrapped
-
-     ' Guard band: filled once, counted after every capture
-     GUARD_BASE      = $3_0000
-     GUARD_TOP       = mon.REC_NOTE
-     FILL            = $5A
-     FILL_LONG       = $5A5A_5A5A
-#ifdef AUDIT_FORMAT_PROBE
-     EXTENT_ALLOW    = 4_096 + 36_864              ' VAR of the objects and cog 0's stack, above @varMark, and the formatter's VAR with it: its 32 KB zero buffer and two sector buffers, 34,068 bytes in all
-#else
-     EXTENT_ALLOW    = 4_096                        ' VAR of the objects and cog 0's stack, above @varMark
-#endif
-
-     ' The notes at mon.REC_NOTE that make each dump describe itself (tools/rec_extract.py)
-     REC_MAGIC       = $3143_4552                   ' "REC1" in hub byte order
-     NOTE_MAGIC      = 0
-     NOTE_SELF       = 1
-     NOTE_CTL        = 2
-     NOTE_SEGS       = 3
-     NOTE_SEG_MAX    = 4
-     NOTE_RING       = 5
-     NOTE_RING_BYTES = 6
-     NOTE_HUB_BYTES  = 7                            ' 0: no REC HUB block is dumped
-     NOTE_ANCHOR_DAT = 8
-     NOTE_ANCHOR_STK = 9
-     NOTE_CLKFREQ    = 10
-     NOTE_SUITE_DONE = 11
-     NOTE_FROZEN     = 12
-     NOTE_QUIET      = 13
-     NOTE_MARGIN     = 14
-     NOTE_XFRQ       = 15
+     ' The recorder
+     QUIET           = mon.REC_QUIET_CLKS           ' the recorder's quiet time, in system clocks
+     REC_FINISH_MS   = 1_000                        ' finish(): the longest wait for cog 7 to report done
+     TEXT_MAX        = 159                          ' the characters titleBuf and labelBuf hold, before their zero
 
      ' Scratch sectors, raw writes only
      SCRATCH_BASE    = 1_000_000
@@ -549,7 +562,8 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
-#pragma exportdef BUS_RECORDER
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
 #ifdef AUDIT_HOOKS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #endif
@@ -567,13 +581,13 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before any capture writes
-    mon   : "isp_bus_monitor"                   ' armed as a flight recorder (cog 7)
+    mon   : "isp_bus_monitor"                   ' the ring instrument, armed for each capture (cog 7)
 #ifdef AUDIT_FORMAT_PROBE
     fmt   : "isp_format_utility"                ' the formatter, unchanged: the arm records its own format
 #endif
 
 VAR
-    LONG varMark                                ' the end of the program's own VAR is found from here
+    LONG varMark                                ' its address is printed on the REC S0 line, as the build's layout
 
 DAT
 
@@ -591,8 +605,7 @@ wN              LONG    0
 wGo             LONG    0                       ' GETCT the TIME mode counts from
 wCancel         LONG    0
 wResult         LONG    0
-wFrozeCT        LONG    0
-wTarget         LONG    -1                      ' the segment the window was taken in, -1 if none
+wTarget         LONG    -1                     ' the segment the window was taken in, -1 if none
 watchCog        LONG    -1
 watchRegistered LONG    0                       ' the watcher's stack was registered with the framework
 watchStopStarted LONG   0                       ' stopWatcher() has begun, and a second call returns at once
@@ -607,7 +620,8 @@ regRef          BYTE    0[256]
 regBuf          BYTE    0[64]
 regBuf_guard    BYTE    0[utils.GUARD_SIZE]
 titleBuf        BYTE    0[160]
-headBuf         BYTE    0[48]
+labelBuf        BYTE    0[160]                  ' the label's words that are this program's, for the instrument's label
+tBuf            LONG    0                       ' the buffer tAdd() and tDec() write into
 tPos            LONG    0
 #ifdef FI_LATE
 lateLog         BYTE    0[sd.INIT_CMD12_POLLS_MAX]                  ' the driver's byte log of the init's CMD12 R1 wait, copied out
@@ -630,10 +644,10 @@ cExpect         LONG    0
 
 ' The capture open now
 capSeq          LONG    0
-recArmed        LONG    0
+recArmed        LONG    0                       ' the instrument was armed, triggered and marked for this capture
+recStatus       LONG    0                       ' the instrument's status that left the capture unrecorded, 0 when none did
+recFreeze       LONG    0                       ' this cog's freeze()'s status
 goCT            LONG    0
-endCT           LONG    0
-freezeCT        LONG    0
 frozeByWatcher  LONG    0
 callStatus      LONG    0
 callAux         LONG    0
@@ -644,23 +658,10 @@ match           LONG    0
 count           LONG    0
 hpNow           LONG    0
 hsNow           LONG    0
-rDone           LONG    0
-rStage          LONG    0
-rSegs           LONG    0
-rStopPtr        LONG    0
-rStopCT         LONG    0
-segsInCall      LONG    0
-guardJoined     LONG    0
-wrapped         LONG    0
-ringLen         LONG    0
-metaLen         LONG    0
-healthGuard     LONG    0
-healthTable     LONG    0
-healthStack     LONG    0
+rDone           LONG    0                       ' finish() returned 0: the instrument holds the capture's readings
 
 ' The run
 setupOk         LONG    0
-guardOn         LONG    0
 cardSectors     LONG    0
 cardCrcOn       LONG    0
 cardCaps        LONG    0
@@ -744,21 +745,29 @@ txtL5000        BYTE    "L5000", 0
 txtL6200        BYTE    "L6200", 0
 txtL4400        BYTE    "L4400", 0
 txtL6000        BYTE    "L6000", 0
-txtCaller       BYTE    "caller", 0
-txtWatcher      BYTE    "watcher", 0
-txtNone         BYTE    "none", 0
 txtDefault      BYTE    "default", 0
 txtHigh         BYTE    "high", 0
 txtRep          BYTE    " rep ", 0
 txtColon        BYTE    ": ", 0
 txtSpace        BYTE    " ", 0
-txtMetaHead     BYTE    "REC META #", 0
-txtRingHead     BYTE    "REC RING #", 0
+txtWId          BYTE    "id=", 0                  ' the label's words, as the host reads them
+txtWRow         BYTE    " row=", 0
+txtWArm         BYTE    " arm=", 0
+txtWHp          BYTE    " hp=", 0
+txtWSpeed       BYTE    " speed=", 0
+txtWRep         BYTE    " rep=", 0
+txtWWin         BYTE    " win=", 0
+txtWDt          BYTE    " dt_us=", 0
+txtRecordedOk   BYTE    "recorder armed, frozen and finished; the segment table past the closed segments unchanged and cog 7's stack sentinels intact", 0
 whySetup        BYTE    "SETUP failed: one of its checks did (the watcher, the card's init, the scratch range, the write gate, a register reference, or the high-speed arm's known-answer sector), so no capture is taken", 0
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the program on cog 1 through the cog-map guard, watches it,
 '' reports, and emits END_SESSION. It touches no SD hardware.
+''
+'' A run the observer stopped before its end can leave a recording owned by the stopped cog,
+'' with cog 7 still recording. Cog 0 then takes the recording over and gives it back
+'' (giveBackRecording()). The partial capture is not printed.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependent)   ' empty in every arm but the read-order arm's
@@ -769,16 +778,31 @@ PUB go() | suiteCog
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, OBSERVE_MS, 0)
+        if suite_done == 0
+            giveBackRecording()
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
+
+PRI giveBackRecording()
+' Cog 0, after the observer stopped the suite cog before its end: stop this program's watcher
+' first (stopWatcher(), which also reports its stack), so no freeze reaches the instrument while
+' it is given back; then take over whatever recording the stopped cog owned (adopt()) and give it
+' back (stop()), so cog 7, its lanes and its lock are free. Either call that refuses prints one
+' line with its status and text. adopt() refuses with E_NOT_ARMED when no recording had an
+' owner, and stop() then has nothing to give back.
+
+    stopWatcher()
+    noteRefusal(@"adopt()", mon.adopt())
+    noteRefusal(@"stop()", mon.stop())
 
 PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set here so an early return still reaches the observer.
 
     runTests()
     stopWatcher()
+    noteRefusal(@"stop()-at-the-close", mon.stop())     ' ends this cog's ownership; a finish() that returned 0 had already given back cog 7 and its lock
     status := sd.unmount()                      ' ends the RAW session the last scenario left
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
@@ -971,10 +995,10 @@ PRI newArmEnd()
     utils.checkGuard(@regBuf_guard, @"regBuf guard")
 
 PRI beginWindow(winMode, dtUs, bCmd13)
-' Zero the ring, arm and trigger the recorder, let it run through two quiet periods with nothing
-' on the bus, and post the window to the watcher. With bCmd13 the guard CMD13 follows, so the
-' call under study starts inside an open segment, as capture() starts one; its answer is kept for
-' reportWindow() to print.
+' Arm and trigger the instrument, let it run through two quiet periods with nothing on the bus,
+' mark the window's start and post the window to the watcher. With bCmd13 the guard CMD13 comes
+' before the mark, so the call under study starts inside an open segment, as capture() starts
+' one; its answer is kept for reportWindow() to print.
 
     recArmed := armRecorder()
     waitct(getct() + QUIET * 2)
@@ -983,39 +1007,32 @@ PRI beginWindow(winMode, dtUs, bCmd13)
         guardR2 := sd.testCMD13()
     frozeByWatcher := FALSE
     watchPosted := FALSE
+    markRecorder()
     goCT := getct()
     if winMode <> WM_NONE AND recArmed AND watchCog >= 0
         postWatch(winMode, dtUs)
 
 PRI closeWindow()
-' The call has returned: the watcher is told, and the recorder is frozen (here, if the watcher did
-' not) and let finish. Nothing is printed before this has returned.
+' The call has returned: the watcher is told and stands down, then this cog freezes the
+' recording (the instrument takes the watcher's freeze when it came first) and finishes it.
+' Nothing is printed before this has returned.
 
-    endCT := getct()
     finishWatch()
-    freezeCT := frozeByWatcher ? wFrozeCT : getct()
-    rDone := FALSE
-    if recArmed
-        if NOT frozeByWatcher
-            mon.capFreeze()
-        rDone := mon.waitDone(1000)
+    closeRecorder()
 
 PRI reportWindow(winMode, dtUs, pWin)
-' The readings, the health of what lies outside the ring, and the label; the window scored:
-' the recorder armed, frozen and finished, and nothing outside the ring and the closed table
-' entries changed.
+' The label, the readings and the health line, or the unrecorded form; the window scored by
+' recordedOk(): the recorder armed, frozen and finished, the segment table past the closed
+' segments unchanged, and cog 7's stack sentinels intact.
 
-    readings()
-    health()
-    printLabel(1, winMode, dtUs, pWin)
+    printCapture(1, winMode, dtUs, pWin)
     noteGuard()
-    utils.evaluateSubBool(recArmed AND rDone AND healthGuard == 0 AND healthTable == 0 AND healthStack, @"recorder armed, frozen and finished; nothing outside the ring and the closed table entries changed", TRUE)
+    utils.evaluateSubBool(recordedOk(), @txtRecordedOk, TRUE)
 
 PRI dumpWindow()
 ' The ring and its notes, as a capture prints them.
 
-    if recArmed
-        dumpCapture()
+    dumpCapture()
 
 PRI noteArmSetup(initStatus) | st, spiHz
 ' The card the arm ran on: the run's setup line and the CID read raw. The card is read after the
@@ -1214,8 +1231,10 @@ PRI roPass(pId, lastIdx, failStop, headIdx) | idx, st, sec, t0, clkUs, winMode, 
         if sec < 0
             quit                                ' the geometry the order needs was not read
         if idx == headIdx AND recArmed AND watchCog >= 0
+            markRecorder()                      ' the window starts at this read
             goCT := getct()
-            postWatch(winMode, dtUs)
+            if recArmed                         ' its own if: a refused mark leaves nothing to watch
+                postWatch(winMode, dtUs)
         longfill(@rdBuf, $A5A5_A5A5, 128)
         t0 := getct()
         st := sd.readSectorRaw(sec, @rdBuf)
@@ -1432,22 +1451,23 @@ PRI runFormatProbe() | bFormatOk, clkUs
 
 ' ---- S0 and setup ----------------------------------------------------------------------------
 
-PRI stageS0() | dataEnd, varAt, extent, room, crcA, crcB
-' The program must end below the guard band before the band is filled, and the CRC-16 this
-' program prints as each data block's known answer must give the specification's reference
-' values.
+PRI stageS0() | outSt, anchorSt, crcA, crcB
+' The instrument's setOutput() (every capture prints through it) and setAnchors() (the dump's
+' notes) must return 0, and the CRC-16 this program prints as each data block's known answer must give the
+' specification's reference values. The REC S0 line names the build's layout: where this
+' program's own DAT ends and where its VAR lies.
+'
+' @local outSt - setOutput()'s status
+' @local anchorSt - setAnchors()'s status
+' @local crcA - the CRC-16 of 512 bytes of $FF
+' @local crcB - the CRC-16 of bytes 0..255 twice, then the loop's byte index
 
-    utils.startTest(@"S0: the program ends below the guard band, and the known-answer CRC-16 gives its reference values")
+    utils.startTest(@"S0: the instrument's setOutput() and setAnchors() return 0, and the known-answer CRC-16 gives its reference values")
     utils.setCheckCountPerTest(3)
-    dataEnd := @whySetup + strsize(@whySetup) + 1
-    varAt := @varMark
-    extent := (dataEnd #> varAt) + EXTENT_ALLOW
-    room := GUARD_BASE - extent
-    guardOn := room > 0
-    utils.noteValues4(@"REC S0 dataEnd=%x varAt=%x extent=%x margin to the guard band=%d", dataEnd, varAt, extent, room)
-    utils.evaluateSubBool(guardOn, @"program extent leaves a margin below the guard band", TRUE)
-    if guardOn
-        bytefill(GUARD_BASE, FILL, GUARD_TOP - GUARD_BASE)
+    utils.noteValues2(@"REC S0 dataEnd=%x varAt=%x", @whySetup + strsize(@whySetup) + 1, @varMark)
+    outSt := mon.setOutput(@utils.note)         ' each line printed as this program prints its own notes
+    anchorSt := mon.setAnchors(@suite_stack, 0, 0)  ' the notes' DAT anchor; no stack anchor, and no REC HUB block
+    utils.evaluateSubBool(outSt == 0 AND anchorSt == 0, @"the instrument's setOutput() and setAnchors() return 0", TRUE)
     bytefill(@refBuf, $FF, 512)
     crcA := crc16(@refBuf, 512)
     repeat crcB from 0 to 511
@@ -1557,30 +1577,22 @@ PRI capture(code, pass, winMode, dtUs, pWin)
         guardR2 := sd.testCMD13()               ' the guard CMD13: the call starts inside its segment; its answer is printed after the freeze
     frozeByWatcher := FALSE
     watchPosted := FALSE
+    markRecorder()
     goCT := getct()
     if winMode <> WM_NONE AND recArmed AND watchCog >= 0
         postWatch(winMode, dtUs)
     callStatus := doCall(code)
-    endCT := getct()
     finishWatch()
-    freezeCT := frozeByWatcher ? wFrozeCT : getct()
-    rDone := FALSE
-    if recArmed
-        if NOT frozeByWatcher
-            mon.capFreeze()
-        rDone := mon.waitDone(1000)
-    readings()
+    closeRecorder()
     if code == SC_INIT OR code == SC_I15 OR code == SC_SP1
         hpNow := hpOf(sd.getSPIFrequency())     ' these calls set the clock; the label carries the one they left
         hsNow := sd.isHighSpeedActive()
     after(code)
-    health()
-    printLabel(pass, winMode, dtUs, pWin)
+    printCapture(pass, winMode, dtUs, pWin)
     noteGuard()
     answer(code)
-    utils.evaluateSubBool(recArmed AND rDone AND healthGuard == 0 AND healthTable == 0 AND healthStack, @"recorder armed, frozen and finished; nothing outside the ring and the closed table entries changed", TRUE)
-    if recArmed
-        dumpCapture()
+    utils.evaluateSubBool(recordedOk(), @txtRecordedOk, TRUE)
+    dumpCapture()
     utils.checkGuard(@refBuf_guard, @"refBuf guard")
     utils.checkGuard(@rdBuf_guard, @"rdBuf guard")
     utils.checkGuard(@regBuf_guard, @"regBuf guard")
@@ -1824,26 +1836,19 @@ PRI ensureHs(pass) | pId, pRow, pDesc, hsRet, hsErr
     guardR2 := sd.testCMD13()
     frozeByWatcher := FALSE
     watchPosted := FALSE
+    markRecorder()
     goCT := getct()
     hsRet := sd.attemptHighSpeed()
     hsErr := sd.error()
-    endCT := getct()
-    freezeCT := endCT
-    rDone := FALSE
-    if recArmed
-        mon.capFreeze()
-        rDone := mon.waitDone(1000)
-    readings()
+    closeRecorder()
     hpNow := hpOf(sd.getSPIFrequency())         ' the label carries the clock and the mode the attempt left
     hsNow := sd.isHighSpeedActive()
     hsWorked := hsNow
-    health()
-    printLabel(pass, WM_NONE, 0, @txtEnsure)
+    printCapture(pass, WM_NONE, 0, @txtEnsure)
     noteGuard()
     noteHsAttempt(@txtEnsure, hsRet, hsErr)
     utils.noteValues3(@"REC ENSURE seq=%u recorded=%u done=%u", capSeq, recArmed & 1, rDone & 1)
-    if recArmed
-        dumpCapture()
+    dumpCapture()
     setText(pId, pRow, pDesc)
     capSeq++
 
@@ -2100,122 +2105,97 @@ PRI answer(code) | crcA, crcB, crcC
 
 ' ---- the recorder ------------------------------------------------------------------------------
 
-PRI armRecorder() : ok
-' Zero the ring, refill the table, then arm and trigger the recorder. It touches no SD pin.
+PRI armRecorder() : ok | st
+' Arm the instrument (arm() clears its ring, table and notes and starts cog 7) and trigger it.
+' It touches no SD pin. A refusal is kept in recStatus, and a recording armed but not triggered
+' is given back.
+'
+' @returns ok - TRUE when the instrument is recording
+' @local st - trigger()'s status
 
-    longfill(RING_BASE, 0, RING_BYTES / 4)
-    bytefill(mon.REC_SEGS, FILL, TABLE_BYTES)
-    ok := mon.capArm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
-    if ok
-        mon.capTrigger()
-    else
-        longfill(mon.REC_CTL, 0, mon.CTL_LONGS)
+    rDone := FALSE
+    recFreeze := 0
+    recStatus := mon.arm(mon.TRIG_CALLER, 0)
+    if recStatus == 0
+        st := mon.trigger()
+        if st
+            recStatus := st
+            mon.stop()
+    ok := recStatus == 0
 
-PRI readings() | idx, entry, sCT, lCT
-' The control block, the segments that opened inside the call, whether the call began inside
-' the guard's segment, and how much of the ring to dump.
+PRI markRecorder() | st
+' Mark the window's start in the instrument, as the call under study is about to begin. A
+' refusal is kept in recStatus and the recording is given back, so the capture is unrecorded.
+'
+' @local st - mark()'s status
 
-    rStage := LONG[mon.REC_CTL][mon.CTL_STAGE]
-    rSegs := LONG[mon.REC_CTL][mon.CTL_SEGS]
-    rStopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
-    rStopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
-    segsInCall := 0
-    guardJoined := FALSE
-    if recArmed AND rSegs > 0 AND rSegs <= mon.REC_SEG_MAX
-        repeat idx from 0 to rSegs - 1
-            entry := idx * mon.REC_SEG_LONGS
-            sCT := LONG[mon.REC_SEGS][entry + 1]
-            lCT := LONG[mon.REC_SEGS][entry + 3]
-            if sCT - goCT >= 0
-                segsInCall++
-            elseif lCT - goCT >= 0
-                guardJoined := TRUE             ' a segment open before the call ran on into it
-    ringExtent()
-    metaLen := 0
     if recArmed
-        metaLen := META_FIXED + (rSegs <# mon.REC_SEG_MAX) * mon.REC_SEG_LONGS * 4
+        st := mon.mark()
+        if st
+            recStatus := st
+            mon.stop()
+            recArmed := FALSE
 
-PRI ringExtent() | idx, entry, sCT, lCT, est, lastOff
-' Decide whether the ring wrapped, from the segment table and the CT stamps as rec_extract.py
-' lays segments end to end, with EXTENT_SLACK of doubt counted as wrapped. Unwrapped, the data
-' starts at the ring base (every arm opens its first segment there) and runs to the newest
-' segment's last edge plus the margin; wrapped, the whole ring is dumped.
+PRI closeRecorder()
+' The call has returned and the watcher has stood down: freeze the recording, which the
+' instrument takes as the watcher's when the watcher froze it first, then finish it (wait for
+' cog 7 and work out the readings). rDone says whether the instrument now holds the capture;
+' a finish that fails leaves its status in recStatus and no recording.
 
-    wrapped := FALSE
-    ringLen := 0
-    if NOT recArmed OR rSegs == 0
-        return
-    if rSegs > mon.REC_SEG_MAX
-        wrapped := TRUE
-        ringLen := RING_BYTES
-        return
-    est := 0
-    lCT := 0
-    repeat idx from 0 to rSegs - 1
-        entry := idx * mon.REC_SEG_LONGS
-        sCT := LONG[mon.REC_SEGS][entry + 1]
-        lCT := LONG[mon.REC_SEGS][entry + 3]
-        est += ((lCT - sCT) >> 1) + MARGIN + BLOCK
-    est += (rStopCT - lCT) >> 1                 ' the newest segment's tail past its last edge
-    if est + EXTENT_SLACK >= RING_BYTES
-        wrapped := TRUE
-        ringLen := RING_BYTES
+    rDone := FALSE
+    if recArmed
+        recFreeze := mon.freeze()
+        noteRefusal(@"freeze()", recFreeze)
+        recStatus := mon.finish(REC_FINISH_MS)
+        rDone := recStatus == 0
+
+PRI printCapture(pass, winMode, dtUs, pWin)
+' The instrument's label with this program's words, the scenario's description, then the
+' instrument's readings and health line; or, for a capture the instrument did not record, its
+' unrecorded form (a label whose window is REFUSED, the status and its text, a reading that
+' dumped nothing) and the description.
+
+    makeLabelWords(pass, hpNow, hsNow)
+    if rDone
+        tAdd(@txtWWin)
+        tAdd(pWin)
+        tAdd(@txtWDt)
+        tDec(dtUs)
+        noteRefusal(@"printLabel()", mon.printLabel(capSeq, @labelBuf))
+        utils.note(cDesc)
+        noteRefusal(@"printReading()", mon.printReading(capSeq, (winMode <> WM_NONE AND frozeByWatcher) ? wTarget : -1))
+        noteRefusal(@"printHealth()", mon.printHealth(capSeq))
     else
-        lastOff := LONG[mon.REC_SEGS][(rSegs - 1) * mon.REC_SEG_LONGS + 2] - RING_BASE
-        ringLen := ((lastOff + MARGIN + 15) & !15) <# RING_BYTES
+        noteRefusal(@"printNoCapture()", mon.printNoCapture(capSeq, recStatus, @labelBuf))
+        utils.note(cDesc)
 
-PRI health() | idx, nFrom
-' What changed outside the ring: the guard band, the table entries past the closed segments,
-' and cog 7's stack sentinels.
+PRI noteRefusal(pCall, st)
+' One line for an instrument call that refused, printed through this program's own notes so it
+' does not depend on the instrument's output. Nothing is scored. Nothing is printed for 0.
+'
+' @param pCall - the call's name, one word
+' @param st - its status
 
-    healthGuard := 0
-    if guardOn
-        repeat idx from GUARD_BASE to GUARD_TOP - 4 step 4
-            if LONG[idx] <> FILL_LONG
-                healthGuard++
-    healthTable := 0
-    nFrom := (rSegs <# mon.REC_SEG_MAX) * mon.REC_SEG_LONGS
-    if recArmed AND nFrom < mon.REC_SEG_MAX * mon.REC_SEG_LONGS
-        repeat idx from nFrom to mon.REC_SEG_MAX * mon.REC_SEG_LONGS - 1
-            if LONG[mon.REC_SEGS][idx] <> FILL_LONG
-                healthTable++
-    healthStack := mon.stackIntact()
+    if st
+        utils.noteValues4(@"REC MONITOR seq=%u call=%s refused=%d: %s", capSeq, pCall, st, mon.errorText(st))
 
-PRI printLabel(pass, winMode, dtUs, pWin) | clkUs, freezeUs, callUs
-' The label, the readings and the health line. Each fits one note line.
+PRI recordedOk() : bOk
+' The capture's recorder check: the instrument was armed and finished, this cog's freeze was
+' taken, no table entry past the closed segments changed and cog 7's stack sentinels stand.
+'
+' @returns bOk - TRUE when every part holds
 
-    clkUs := clkfreq / 1_000_000
-    freezeUs := (freezeCT - goCT) / clkUs
-    callUs := (endCT - goCT) / clkUs
-    utils.noteValues11(@"REC CAPTURE seq=%u id=%s row=%s arm=%s clk=%u hp=%u hp_init=%u speed=%s rep=%u win=%s dt_us=%u", capSeq, cId, cRow, @txtArm, clkfreq, hpNow, hpOf(400_000), hsNow ? @txtHigh : @txtDefault, pass, pWin, dtUs)
-    utils.note(cDesc)
-    utils.noteValues12(@"REC READING seq=%u segs=%u stage=%u done=%u frozen_by=%s freeze_us=%d call_us=%u segs_in_call=%u guard_joined=%u wrapped=%u ring_dump=%u w_target=%d", capSeq, rSegs, rStage, rDone & 1, recArmed ? (frozeByWatcher ? @txtWatcher : @txtCaller) : @txtNone, freezeUs, callUs, segsInCall, guardJoined & 1, wrapped & 1, ringLen, (winMode <> WM_NONE AND frozeByWatcher) ? wTarget : -1)
-    utils.noteValues5(@"REC HEALTH seq=%u guard_changed=%u table_changed=%u cog7_stack=%u guard_on=%u", capSeq, healthGuard, healthTable, healthStack & 1, guardOn & 1)
+    bOk := rDone AND recFreeze == 0
+    if bOk                                      ' its own if: Spin2's AND evaluates both sides, and the readouts refuse an unfinished recording
+        bOk := mon.tableChanged() == 0 AND mon.stackIntact()
 
 PRI dumpCapture()
-' The notes, then the META and RING blocks with their lengths in their headings
-' (tools/rec_extract.py, SEVERAL CAPTURES IN ONE TRANSCRIPT).
+' The instrument's dump of a capture it recorded: the notes, control block and closed table
+' entries, then the ring, each block headed by its length (tools/rec_extract.py, SEVERAL
+' CAPTURES IN ONE TRANSCRIPT). Nothing is dumped for an unrecorded capture.
 
-    LONG[mon.REC_NOTE][NOTE_MAGIC] := REC_MAGIC
-    LONG[mon.REC_NOTE][NOTE_SELF] := mon.REC_NOTE
-    LONG[mon.REC_NOTE][NOTE_CTL] := mon.REC_CTL
-    LONG[mon.REC_NOTE][NOTE_SEGS] := mon.REC_SEGS
-    LONG[mon.REC_NOTE][NOTE_SEG_MAX] := mon.REC_SEG_MAX
-    LONG[mon.REC_NOTE][NOTE_RING] := mon.REC_RING
-    LONG[mon.REC_NOTE][NOTE_RING_BYTES] := mon.REC_RING_BYTES
-    LONG[mon.REC_NOTE][NOTE_HUB_BYTES] := 0
-    LONG[mon.REC_NOTE][NOTE_ANCHOR_DAT] := @suite_stack
-    LONG[mon.REC_NOTE][NOTE_ANCHOR_STK] := 0
-    LONG[mon.REC_NOTE][NOTE_CLKFREQ] := clkfreq
-    LONG[mon.REC_NOTE][NOTE_SUITE_DONE] := 0
-    LONG[mon.REC_NOTE][NOTE_FROZEN] := rDone
-    LONG[mon.REC_NOTE][NOTE_QUIET] := mon.REC_QUIET_CLKS
-    LONG[mon.REC_NOTE][NOTE_MARGIN] := mon.REC_MARGIN
-    LONG[mon.REC_NOTE][NOTE_XFRQ] := mon.REC_XFRQ
-    makeHeading(@txtMetaHead, metaLen)
-    utils.dbgMemDump(@headBuf, mon.REC_NOTE, metaLen)
-    makeHeading(@txtRingHead, ringLen)
-    utils.dbgMemDump(@headBuf, RING_BASE, ringLen)
+    if rDone
+        noteRefusal(@"dump()", mon.dump(capSeq, 0))
 
 ' ---- the watcher (cog 3) -----------------------------------------------------------------------
 
@@ -2267,8 +2247,9 @@ PRI finishWatch() | t0
 
 PRI watcher()
 ' Runs on cog 3 for the whole run and prints nothing. It waits for a request, watches the
-' recorder's control block until the request's window comes or this cog cancels it, freezes
-' the recorder if the window came first, and clears wReq.
+' instrument's stage() and segments() until the request's window comes or this cog cancels it,
+' freezes the recording through the instrument's freeze() if the window came first, and clears
+' wReq.
 
     repeat
         repeat while wReq == 0
@@ -2279,7 +2260,8 @@ PRI watchOnce(mode) : outcome | stage, prevStage, segs, now, openIdx, openCT, fl
 ' One window. A new segment is seen on the stage's QUIET-to-OPEN step, and its index is the
 ' closed count at that moment; a segment has closed when the closed count passes its index.
 '
-' @returns outcome - W_FROZE if this cog froze the recorder, W_CANCELLED if the call came back first
+' @returns outcome - W_FROZE if this cog froze the recording, W_CANCELLED if the call came back
+'                    first or the instrument refused the freeze
 
 #ifdef AUDIT_FORMAT_PROBE
     if mode == WM_DIAG_SECTOR
@@ -2300,8 +2282,8 @@ PRI watchOnce(mode) : outcome | stage, prevStage, segs, now, openIdx, openCT, fl
             if now - wGo >= wDt
                 quit
             next
-        stage := LONG[mon.REC_CTL][mon.CTL_STAGE]
-        segs := LONG[mon.REC_CTL][mon.CTL_SEGS]
+        stage := mon.stage()
+        segs := mon.segments()
         if stage == mon.STAGE_REC_OPEN AND prevStage <> mon.STAGE_REC_OPEN
             openIdx := segs
             openCT := now
@@ -2330,9 +2312,15 @@ PRI watchOnce(mode) : outcome | stage, prevStage, segs, now, openIdx, openCT, fl
                     if segs > longIdx OR now - openCT >= wDt
                         wTarget := longIdx
                         quit
-    mon.capFreeze()
-    wFrozeCT := getct()
-    outcome := W_FROZE
+    outcome := frozeHere()
+
+PRI frozeHere() : outcome
+' The watcher's freeze: the instrument's freeze() from this cog, which it stamps and takes as
+' the watcher's at this cog's own freeze().
+'
+' @returns outcome - W_FROZE when the instrument took the freeze, W_CANCELLED when it refused it
+
+    outcome := mon.freeze() == 0 ? W_FROZE : W_CANCELLED
 
 #ifdef AUDIT_FORMAT_PROBE
 PRI watchDiagSector() : outcome | bSeen, bStamped, stampCT, now, diagSector
@@ -2343,7 +2331,8 @@ PRI watchDiagSector() : outcome | bSeen, bStamped, stampCT, now, diagSector
 ' first name another sector (bSeen). The moment is left in wGo for the program to read back.
 ' getWriteDiag() only reads the driver's hub variables, so this cog may call it.
 '
-' @returns outcome - W_FROZE if this cog froze the recorder, W_CANCELLED if the call came back first
+' @returns outcome - W_FROZE if this cog froze the recording, W_CANCELLED if the call came back
+'                    first or the instrument refused the freeze
 
     bSeen := FALSE
     bStamped := FALSE
@@ -2363,9 +2352,7 @@ PRI watchDiagSector() : outcome | bSeen, bStamped, stampCT, now, diagSector
             stampCT := now
             wGo := now
             bStamped := TRUE
-    mon.capFreeze()
-    wFrozeCT := getct()
-    outcome := W_FROZE
+    outcome := frozeHere()
 #endif
 
 ' ---- small helpers ------------------------------------------------------------------------------
@@ -2397,6 +2384,7 @@ PRI crc16(pData, nBytes) : crc | idx
 PRI makeTitle(pass, pWin)
 ' "<id> rep <n> <window>: <what the call does>" into titleBuf.
 
+    tBuf := @titleBuf
     tPos := 0
     tAdd(cId)
     tAdd(@txtRep)
@@ -2406,46 +2394,71 @@ PRI makeTitle(pass, pWin)
     tAdd(@txtColon)
     tAdd(cDesc)
 
-PRI makeHeading(pName, nBytes)
-' "<name>#$XXXX_XXXX" into headBuf: the block's name and the bytes dumped.
+PRI makeLabelWords(pass, hp, bHigh)
+' "id=<id> row=<row> arm=<arm> hp=<hp> speed=<default|high> rep=<n>" into labelBuf: the label's
+' words that are this program's, ahead of the window's two. printCapture() adds those for a
+' recorded capture; the unrecorded form's label adds its own window word.
+'
+' @param pass - the capture's repeat
+' @param hp - the SPI half-period the call left, in system clocks
+' @param bHigh - TRUE when high speed was active
 
+    tBuf := @labelBuf
     tPos := 0
-    bytemove(@headBuf, pName, strsize(pName))
-    tPos := strsize(pName)
-    BYTE[@headBuf][tPos] := "$"
-    tPos++
-    tHex(nBytes)
-    BYTE[@headBuf][tPos] := 0
+    tAdd(@txtWId)
+    tAdd(cId)
+    tAdd(@txtWRow)
+    tAdd(cRow)
+    tAdd(@txtWArm)
+    tAdd(@txtArm)
+    tAdd(@txtWHp)
+    tDec(hp)
+    tAdd(@txtWSpeed)
+    tAdd(bHigh ? @txtHigh : @txtDefault)
+    tAdd(@txtWRep)
+    tDec(pass)
 
 PRI tAdd(pStr) | ch
+' Append a zero-terminated text to the buffer tBuf names, at tPos, keeping it terminated and
+' within TEXT_MAX characters.
+'
+' @param pStr - the text
+' @local ch - the character being copied
+
     repeat
         ch := BYTE[pStr]
-        if ch == 0 OR tPos >= 159
+        if ch == 0 OR tPos >= TEXT_MAX
             quit
-        BYTE[@titleBuf][tPos] := ch
+        BYTE[tBuf][tPos] := ch
         tPos++
         pStr++
-    BYTE[@titleBuf][tPos] := 0
+    BYTE[tBuf][tPos] := 0
 
-PRI tDec(value) | digit
-    digit := "0" + (value // 10)
-    if value >= 10
-        tDec(value / 10)
-    if tPos < 159
-        BYTE[@titleBuf][tPos] := digit
+PRI tDec(value) | nDigits, idx, digits[3]
+' Append an unsigned decimal to the buffer tBuf names, as tAdd() appends a text, grouped by
+' underscores from four digits up as the note lines group a number.
+'
+' @param value - the number, read as unsigned
+' @local nDigits - the digits it has
+' @local idx - the digit being appended, counted from the lowest
+' @local digits - its digits, lowest first, as characters
+
+    nDigits := 0
+    repeat
+        BYTE[@digits][nDigits] := "0" + (value +// 10)
+        nDigits++
+        value := value +/ 10
+        if value == 0
+            quit
+    repeat idx from nDigits - 1 to 0
+        if tPos >= TEXT_MAX
+            quit
+        BYTE[tBuf][tPos] := BYTE[@digits][idx]
         tPos++
-        BYTE[@titleBuf][tPos] := 0
-
-PRI tHex(value) | idx, nibble
-' $ already written: 8 hex digits, an underscore after the fourth, as dbgMemDump's offsets read.
-
-    repeat idx from 7 to 0
-        nibble := (value >> (idx * 4)) & $F
-        BYTE[@headBuf][tPos] := nibble < 10 ? "0" + nibble : "A" + nibble - 10
-        tPos++
-        if idx == 4
-            BYTE[@headBuf][tPos] := "_"
+        if idx > 0 AND (idx +// 3) == 0 AND tPos < TEXT_MAX
+            BYTE[tBuf][tPos] := "_"
             tPos++
+    BYTE[tBuf][tPos] := 0
 
 con { license }
 

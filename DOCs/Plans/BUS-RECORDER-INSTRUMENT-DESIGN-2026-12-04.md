@@ -985,7 +985,7 @@ Revision 2's `setProgramEnd()` and `layout()` are removed (§3.4, §6).
   into a buffer of the object's own).
 
 These are what a caller-written structural watcher builds on: the FLUSH/NTH/LONG/DIAG_SECTOR modes of the audit
-vehicle (:2091-2186) stay with that caller.
+vehicle (`watchOnce()` and `watchDiagSector()`, :2250-2347 after M1) stay with that caller.
 
 **Readouts after `finish` (any cog, read-only), ring mode.** Each returns `E_NOT_FROZEN` before a `finish` that
 returned 0:
@@ -1503,7 +1503,7 @@ program has migrated (§9); until then it describes the program as it stands.
 | X1 Record one read | The minimal use: arm, trigger, freeze at the call's return, `printAll` | `SD_bus_recorder_example.spin2` (§5.1) |
 | X2 Timed freeze with a helper cog | `freezeAfter`, `watcherBody`, the claim, `frozen_by` | `SD_RT_crc_validation_tests.spin2`, the W34 watcher (:3143-3219), after S5 |
 | X3 Finishing a recording whose cog was stopped | `adopt`, the once-only `finish`, printing from cog 0 | `SD_RT_crc_validation_tests.spin2`, `wireFinish(0)` (:747-754), after S5; and #41's suite after S6 |
-| X4 A caller-written structural watcher | Freezing on the bus's own shape (flush, Nth segment, long segment) from `segments()`, `stage()` and `freeze()` | `diagnostic-tests/SD_bus_transaction_audit.spin2` (:2035-2186), after M1 |
+| X4 A caller-written structural watcher | Freezing on the bus's own shape (flush, Nth segment, long segment) from `segments()`, `stage()` and `freeze()` | `diagnostic-tests/SD_bus_transaction_audit.spin2` (its watcher section, :2191-2347 after M1) |
 | X5 A hub dump with anchors | `setAnchors`, `dumpHub`, the `REC HUB` block | `SD_RT_multihandle_tests.spin2` (:513-557, its `BUS_INSTRUMENT` build) |
 | X6 Decoding on the P2 | `sampleAt`, `newestWindow`, finding a CS edge on target | `diagnostic-tests/SD_erase_busy_probe.spin2` and `SD_tail_write_probe.spin2`, after M3 |
 | X7 Proving the recorder's own window | Driving known traffic and checking what the ring holds | `diagnostic-tests/SD_recorder_window_proof.spin2`, on the engine (§2.5) |
