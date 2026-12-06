@@ -225,6 +225,9 @@ OBJ
 #ifdef MH_WRONG_PINS
 #error "MH_WRONG_PINS is the recorder build's wrong-wiring arm: build it with -D BUS_INSTRUMENT"
 #endif
+#ifdef MH_COG_PROBE
+#error "MH_COG_PROBE prints the running cogs of the recorder build: build it with -D BUS_INSTRUMENT"
+#endif
     mon   : "isp_bus_monitor"                   ' idle (cog 7 free) unless built with BUS_INSTRUMENT
 #endif
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
@@ -389,6 +392,8 @@ CON { suite cog }
   ' watermark line says how much of it the suite uses.
 #ifdef MH_WRONG_PINS
   SUITE_STACK_LONGS = 1024 - REC_WRONG_STACK_CUT
+#elseifdef MH_COG_PROBE
+  SUITE_STACK_LONGS = 1024 - REC_PROBE_STACK_CUT
 #else
   SUITE_STACK_LONGS = 1024 - REC_STACK_CUT
 #endif
@@ -438,6 +443,8 @@ CON { flight recorder: a build that defines BUS_INSTRUMENT }
   REC_PAD_BYTES       = 3
   REC_WRONG_STACK_CUT = 329
   REC_WRONG_PAD_BYTES = 3
+  REC_PROBE_STACK_CUT = 287
+  REC_PROBE_PAD_BYTES = 0
 #endif
 
 #ifdef MH_WRONG_PINS
@@ -473,6 +480,8 @@ DAT { suite cog }
 ' use, so this image keeps its stock size (REC_PAD_BYTES).
 #ifdef MH_WRONG_PINS
     rec_pad         BYTE    0[REC_WRONG_PAD_BYTES]
+#elseifdef MH_COG_PROBE
+    rec_pad         BYTE    0[REC_PROBE_PAD_BYTES]
 #else
     rec_pad         BYTE    0[REC_PAD_BYTES]
 #endif
@@ -514,10 +523,22 @@ PUB go() | suiteCog
     ' The statuses are kept, not scored here: cog 0 scores once the suite cog has ended.
     rec_output := mon.setOutput(@emit)
     rec_anchors := mon.setAnchors(@suite_stack, @suiteCog, @suiteCog + REC_STACK_SPAN)
+#ifdef MH_COG_PROBE
+    probeCogs(@"before arm()")
+#endif
     rec_status := mon.arm(mon.TRIG_CALLER, 0)
+#ifdef MH_COG_PROBE
+    probeCogs(@"after arm()")
+#endif
     if rec_status == 0
         rec_trigger := mon.trigger()
+#ifdef MH_COG_PROBE
+        probeCogs(@"after trigger()")
+#endif
         rec_mark := mon.mark()                          ' the window is the whole run
+#ifdef MH_COG_PROBE
+        probeCogs(@"after mark()")
+#endif
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -562,6 +583,24 @@ PUB go() | suiteCog
     debug("END_SESSION")
 
 #ifdef BUS_INSTRUMENT
+#ifdef MH_COG_PROBE
+PRI probeCogs(pWhere) | mask, cog
+' The cog-probe build (MH_COG_PROBE) prints which cogs are running at a named point, one bit a
+' cog, cog 0 lowest, as one hex byte. No other build has this method or its calls. It prints
+' through the framework's note call, which adds no debug() format text, so the probe build's
+' images sit where the recorder build's do (REC_PROBE_STACK_CUT, REC_PROBE_PAD_BYTES). Cog 0
+' calls it before the suite cog is launched and the suite cog after, so no two print at once.
+'
+' @param pWhere - the point's name
+' @local mask - bit n set when COGCHK(n) reads cog n running
+' @local cog - the cog being read
+
+    repeat cog from 0 to 7
+        if cogchk(cog)
+            mask |= 1 << cog
+    utils.noteValues3(@"COG-PROBE cog %u %s: running=%b", cogid(), pWhere, mask)
+#endif
+
 PRI emit(pLine)
 ' The recorder's output method: one transcript line a call, printed by the cog that asked for
 ' it, which is cog 0.
@@ -685,7 +724,13 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
     debug("  SD Card Driver - Multi-Handle Tests")
     debug("==============================================")
 
+#ifdef MH_COG_PROBE
+    probeCogs(@"before the first mount()")
+#endif
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+#ifdef MH_COG_PROBE
+    probeCogs(@"after the first mount()")
+#endif
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         return

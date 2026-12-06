@@ -67,6 +67,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#rec" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recwrong" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
+         "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recprobe" \
          "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#recone" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exoff" \
@@ -203,6 +204,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#recpads"}"
             DEFS="-D BUS_INSTRUMENT -D MON_LANDED_PADS"
             SCRATCH_BIN="SD_RT_multihandle_tests_recpads" ;;
+        *"#recprobe")
+            f="${f%"#recprobe"}"
+            DEFS="-D BUS_INSTRUMENT -D MH_COG_PROBE"
+            SCRATCH_BIN="SD_RT_multihandle_tests_recprobe" ;;
         *"#recone")
             f="${f%"#recone"}"
             DEFS="-D BUS_INSTRUMENT -D BUS_ONESHOT"
