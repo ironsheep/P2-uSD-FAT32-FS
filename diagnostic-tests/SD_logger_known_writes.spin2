@@ -43,13 +43,16 @@
 ''
 ''   After each window the restored sectors are read back and compared with what was kept; a
 ''   difference is an "ERROR:" line. The window-2 volume is unmounted after its log is printed,
-''   which writes the session's verdict to FAT[1] outside the log.
+''   which writes the session's verdict to FAT[1] outside the log; both FATs' first sectors are
+''   then compared with the copy kept (WHAT IS WRITTEN, AND WHAT IS CHECKED, below).
 ''
 '' WHAT PASSES
 ''
 ''   The program's last line is "SD logger known writes: ok" when every call succeeded, the
-''   restores read back exactly, and the driver re-sent no write; otherwise "ERROR: ..." and the
-''   count. That says the program did what its list says. Whether the LOGGER agrees is the
+''   restores and both FATs' first sectors read back exactly, the driver re-sent no write, and
+''   each log holds its window's first command (window 1's CMD24 and window 2's CMD32, each with
+''   its sector); otherwise "ERROR: ..." and the count. That says the program did what its list
+''   says and the logger saw each window. Whether the LOGGER agrees entry for entry is the
 ''   host's comparison: for each seq,
 ''       python3 log_decode.py --changed-only --no-merge logs/<the run's log>
 ''   must print a CHANGED list equal, entry for entry, to the EXPECT lines of that seq (kind,
@@ -66,12 +69,26 @@
 ''
 ''   A card from the formattable catalog, with the logger's jumper from P61 (SCK) to P55. The
 ''   card must reach past W2_BASE + ERASE_MAX_SECTORS (about 489 MB) and hold a FAT32 volume in
-''   MBR partition 1. Every sector the program writes is put back as it was read; a run cut
-''   short between a write and its restore leaves those sectors changed.
+''   MBR partition 1.
+''
+''   WHAT IS WRITTEN, AND WHAT IS CHECKED. Inside the two windows the program writes the sectors
+''   of its list and puts each back as it read it. Outside them, the driver's own writes are two:
+''   the first write of the mounted session marks the volume in use, writing FAT1's first sector
+''   with FAT[1]'s clean-shutdown bit cleared to FAT1 and then to FAT2, and the unmount writes
+''   FAT[1] again, in both FATs. So that nothing is lost by that, before anything is written the
+''   program reads FAT2's first sector as well as FAT1's and refuses the volume unless the two
+''   are byte-identical; and after the final unmount it reads both back, raw, and compares each
+''   with the copy of FAT1's kept before the mount. A difference is an "ERROR:" line and counts
+''   as a failure. A run cut short between a write and its restore, or inside the mounted
+''   session, leaves those sectors changed.
 ''
 ''   THE WRITE GATE. Before anything is written, the card's CID is read and judged by
-''   isp_rt_cards' neverFormat(): a card that must never be written, or a CID that does not
-''   read, stops the program with an "ERROR:" line and nothing written.
+''   isp_rt_cards: the catalog must hold the card (findCard(), an exact match) and its
+''   neverFormat() must be FALSE. A card the catalog does not know, a card that must never be
+''   written, or a CID that does not read, stops the program with an "ERROR:" line and nothing
+''   written. Nothing is written either when the card is too small for the windows, when the
+''   volume is not FAT32 with two FATs in MBR partition 1, when the FATs' sectors (FAT1's first
+''   to FAT2's last) reach the windows, or when FAT2's first sector differs from FAT1's.
 ''
 '' RUNNING IT
 ''
@@ -125,8 +142,13 @@ CON
     BPB_FAT_SIZE_AT = 36                        ' LONG: sectors per FAT
     PART_FAT32_CHS  = $0B
     PART_FAT32_LBA  = $0C
-    FAT1_CELL_AT    = 4                         ' FAT[1] in the first sector of a FAT
+    FAT_SIZE_MAX    = $0100_0000                ' sectors per FAT the program takes: 8 GB of FAT, far past any catalog card's
+    FAT1_CELL_AT    = 4                        ' FAT[1] in the first sector of a FAT
     FAT1_CLEAN_BIT  = $0800_0000                ' its clean-shutdown bit, cleared by the session's mark
+
+    LOG_T_CMD       = 1                         ' a record's type, long 1 [31:28]: a command
+    CMD_WRITE_BLOCK = 24                        ' CMD24, in the low six bits of long 1
+    CMD_ERASE_START = 32                        ' CMD32, the erase's first sector
 
     FINISH_MS       = 1_000
     DRAIN_MS        = 300
@@ -142,9 +164,11 @@ DAT
     failures        LONG    0                   ' calls that failed, and checks that did not hold
     cid             BYTE    0[16]
     markBuf         BYTE    0[SECTOR_BYTES]     ' FAT1's first sector as the mark will write it
+    fatKeep         BYTE    0[SECTOR_BYTES]     ' FAT1's first sector as read before the mount, which FAT2's must equal
     patBuf          BYTE    0[SECTOR_BYTES * (1 + W1_MULTI)]
     chkBuf          BYTE    0[SECTOR_BYTES]     ' one sector read back
                     ALIGNL
+    oneRec          LONG    0[4]                ' one record, read back from the log
     keepBuf         BYTE    0[SECTOR_BYTES * ERASE_MAX_SECTORS]     ' the sectors a window changes, as read before it
     tail1           BYTE    "id=known_writes win=RAW", 0
     tail2           BYTE    "id=known_writes win=ERASE", 0
@@ -156,7 +180,7 @@ PUB go() | status, bGate, fat1, fat2
 ''
 '' @local status - the last driver call's
 '' @local bGate - TRUE when the card may be written and reaches past both windows
-'' @local fat1 - FAT1's first sector, from the card's boot sector (-1 when not found)
+'' @local fat1 - FAT1's first sector, from the card's boot sector (-1 when not found or when the volume is refused)
 '' @local fat2 - FAT2's first sector (-1 when not found)
 
     debug("=== SD logger known writes ===")
@@ -167,15 +191,17 @@ PUB go() | status, bGate, fat1, fat2
         bGate := writeGate()
         if bGate
             fat1, fat2 := fatSectors()
-            windowRaw()
-            status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-            if status < 0
-                failed(@"sd.mount()", status)
-            else
-                windowErase(fat1, fat2)
-                status := sd.unmount()
+            if fat1 >= 0                        ' no volume the program can put back, no write at all
+                windowRaw()
+                status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
                 if status < 0
-                    failed(@"sd.unmount()", status)
+                    failed(@"sd.mount()", status)
+                else
+                    windowErase(fat1, fat2)
+                    status := sd.unmount()
+                    if status < 0
+                        failed(@"sd.unmount()", status)
+                    checkFatsRestored(fat1, fat2)
 
     status := sd.stop()
     if status < 0
@@ -189,8 +215,8 @@ PUB go() | status, bGate, fat1, fat2
 
 
 PRI writeGate() : bOk | status, pWhy, sectors
-' Read the CID and refuse a card that must never be written; then check the card reaches past
-' both windows.
+' Read the CID and refuse a card the catalog does not hold exactly, and one that must never
+' be written; then check the card reaches past both windows.
 '
 ' @returns bOk - TRUE when the program may write
 ' @local status - readCIDRaw()'s
@@ -201,6 +227,10 @@ PRI writeGate() : bOk | status, pWhy, sectors
     status := sd.readCIDRaw(@cid)
     if status < 0
         failed(@"sd.readCIDRaw() for the write gate: nothing is written", status)
+        return
+    if cards.findCard(@cid) == cards.CARD_UNKNOWN
+        failures++
+        debug("ERROR: the write gate refused the card in the socket: the catalog does not hold it, and nothing is written")
         return
     pWhy := cards.refusalToken(@cid)
     if cards.neverFormat(@cid)
@@ -216,16 +246,20 @@ PRI writeGate() : bOk | status, pWhy, sectors
     bOk := TRUE
 
 
-PRI fatSectors() : fat1, fat2 | status, vbr, ptype
+PRI fatSectors() : fat1, fat2 | status, vbr, ptype, fatSize
 ' Find FAT1's and FAT2's first sectors as the mount will (MBR partition 1, its boot sector),
-' and build in markBuf the block the session's mark will write: FAT1's first sector with
-' FAT[1]'s clean-shutdown bit cleared.
+' keep FAT1's first sector in fatKeep, and build in markBuf the block the session's mark will
+' write: FAT1's first sector with FAT[1]'s clean-shutdown bit cleared. The mark writes that block
+' to both FATs, so the program refuses the volume (-1 for both, an "ERROR:" line, nothing
+' written) unless FAT2's first sector is byte-identical to FAT1's, and unless the FATs end
+' before window 1 or begin after window 2.
 '
 ' @returns fat1 - FAT1's first sector, or -1
 ' @returns fat2 - FAT2's first sector, or -1
 ' @local status - the last read's
 ' @local vbr - the boot sector
 ' @local ptype - partition 1's type
+' @local fatSize - sectors per FAT
 
     fat1 := fat2 := -1
     if (status := sd.readSectorRaw(0, @chkBuf)) < 0
@@ -245,11 +279,27 @@ PRI fatSectors() : fat1, fat2 | status, vbr, ptype
         debug("ERROR: the boot sector names ", udec_(chkBuf[BPB_NUM_FATS_AT]), " FATs, not 2")
         return
     fat1 := vbr + bytesWord(@chkBuf + BPB_RESERVED_AT)
-    fat2 := fat1 + bytesLong(@chkBuf + BPB_FAT_SIZE_AT)
-    if (status := sd.readSectorRaw(fat1, @markBuf)) < 0
+    fatSize := bytesLong(@chkBuf + BPB_FAT_SIZE_AT)
+    fat2 := fat1 + fatSize
+    if fatSize < 1 OR fatSize > FAT_SIZE_MAX OR (fat1 < W2_BASE + ERASE_MAX_SECTORS AND fat2 + fatSize > W1_BASE)
+        failures++
+        debug("ERROR: the FATs (sectors ", udec_(fat1), " to ", udec_(fat2 + fatSize - 1), ") are not a size the program takes, or reach the windows (", udec_(W1_BASE), " to ", udec_(W2_BASE + ERASE_MAX_SECTORS - 1), "): nothing is written")
+        fat1 := fat2 := -1
+        return
+    if (status := sd.readSectorRaw(fat1, @fatKeep)) < 0
         failed(@"sd.readSectorRaw(FAT1's first sector)", status)
         fat1 := fat2 := -1
         return
+    if (status := sd.readSectorRaw(fat2, @chkBuf)) < 0
+        failed(@"sd.readSectorRaw(FAT2's first sector)", status)
+        fat1 := fat2 := -1
+        return
+    ifnot sameSector(@chkBuf, @fatKeep)
+        failures++
+        debug("ERROR: FAT2's first sector (", udec_(fat2), ") differs from FAT1's (", udec_(fat1), "): the driver's in-use mark would overwrite it, so nothing is written")
+        fat1 := fat2 := -1
+        return
+    bytemove(@markBuf, @fatKeep, SECTOR_BYTES)
     LONG[@markBuf + FAT1_CELL_AT] &= !FAT1_CLEAN_BIT
     debug("volume: boot sector ", udec_(vbr), ", FAT1 at ", udec_(fat1), ", FAT2 at ", udec_(fat2))
 
@@ -283,6 +333,7 @@ PRI windowRaw() | stSave, st1, st2, st3, retries, crcOne, foldMulti, foldRestore
         expectRange(1, @"WRITE", W1_BASE, W1_SECTORS, foldRestore, TRUE)
         debug("EXPECT seq=1 END entries=3")
         printLog(1, @tail1)
+        needCmd(1, CMD_WRITE_BLOCK, W1_BASE)
     logOk(log.stop(), @"log.stop()")
     checkStatus(st1, @"sd.writeSectorRaw(S, pattern)")
     checkStatus(st2, @"sd.writeSectorsRaw(S+1, 8, pattern)")
@@ -327,6 +378,7 @@ PRI windowErase(fat1, fat2) | eraseSpan, stSave, stE, stR, retries, crcMark, fol
         expectRange(2, @"WRITE", W2_BASE, eraseSpan, foldRestore, TRUE)
         debug("EXPECT seq=2 END entries=4")
         printLog(2, @tail2)
+        needCmd(2, CMD_ERASE_START, W2_BASE)
     logOk(log.stop(), @"log.stop()")
     checkStatus(stE, @"sd.debugEraseBlock(E)")
     checkStatus(stR, @"sd.writeSectorsRaw(E, n, kept): the restore")
@@ -367,6 +419,33 @@ PRI printLog(seq, pTail)
 ' @param pTail - the label's words
 
     logOk(log.printAll(seq, pTail), @"log.printAll()")
+
+
+PRI needCmd(seq, cmdIndex, sector) | count, idx, bFound
+' Require the frozen log to hold the window's first command: a CMD record of that index whose
+' argument is the sector (the card's block address) or its byte address on a card that takes
+' byte addresses. A log without it counts a failure, so the last line cannot read "ok" when the
+' logger saw nothing of the window.
+'
+' @param seq - the log's number
+' @param cmdIndex - the command's index
+' @param sector - its argument, as a sector
+' @local count - the records the log holds
+' @local idx - a record
+' @local bFound - TRUE when the record was found
+
+    bFound := FALSE
+    count := log.records()
+    idx := 0
+    repeat while idx < count
+        if log.record(idx, @oneRec) == 0
+            if (oneRec[1] >> 28) == LOG_T_CMD AND (oneRec[1] & $3F) == cmdIndex
+                if oneRec[2] == sector OR oneRec[2] == sector << 9
+                    bFound := TRUE
+        idx++
+    ifnot bFound
+        failures++
+        debug("ERROR: log seq=", udec_(seq), " holds no CMD", udec_(cmdIndex), " record for sector ", udec_(sector), " in its ", udec_(count), " record(s): the logger did not see the window")
 
 
 PRI expectOne(seq, pKind, sector, crc)
@@ -435,6 +514,45 @@ PRI checkRestored(first, count) | sectorIdx, status, longIdx
                 failures++
                 debug("ERROR: sector ", udec_(first + sectorIdx), " does not read back as it was before the window")
                 return
+
+
+PRI checkFatsRestored(fat1, fat2) | status
+' After the final unmount, read both FATs' first sectors back raw (the raw session is started
+' again, since the unmount ended the last) and compare each with fatKeep, FAT1's first sector as
+' read before the mount. The mark and the unmount wrote both; a difference is an "ERROR:" line.
+' A volume that was not marked clean when the program mounted it keeps that mark through the
+' unmount, and reads back equal as well.
+'
+' @param fat1 - FAT1's first sector
+' @param fat2 - FAT2's first sector
+' @local status - a call's
+
+    if (status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)) < 0
+        failed(@"sd.initCardOnly() to read the FATs back", status)
+        return
+    if (status := sd.readSectorRaw(fat1, @chkBuf)) < 0
+        failed(@"sd.readSectorRaw(FAT1's first sector, after the unmount)", status)
+    elseifnot sameSector(@chkBuf, @fatKeep)
+        failures++
+        debug("ERROR: FAT1's first sector (", udec_(fat1), ") does not read back as it was before the mount")
+    if (status := sd.readSectorRaw(fat2, @chkBuf)) < 0
+        failed(@"sd.readSectorRaw(FAT2's first sector, after the unmount)", status)
+    elseifnot sameSector(@chkBuf, @fatKeep)
+        failures++
+        debug("ERROR: FAT2's first sector (", udec_(fat2), ") does not read back as it was before the mount")
+
+
+PRI sameSector(pOne, pOther) : bSame | longIdx
+' @param pOne - a sector's bytes, long-aligned
+' @param pOther - another's, long-aligned
+' @returns bSame - TRUE when all 512 bytes agree
+' @local longIdx - a long of them
+
+    bSame := TRUE
+    repeat longIdx from 0 to SECTOR_BYTES / 4 - 1
+        if LONG[pOne][longIdx] <> LONG[pOther][longIdx]
+            bSame := FALSE
+            quit
 
 
 PRI fillPattern(pFirst, count) | blockIdx, byteIdx

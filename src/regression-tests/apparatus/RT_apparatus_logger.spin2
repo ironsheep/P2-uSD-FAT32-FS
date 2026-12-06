@@ -18,7 +18,18 @@
 ''
 '' WHAT IT NEEDS ON THE BENCH. The P2 Edge card socket EMPTY: the frames are real SD frames, and a
 '' card left in SPI mode would act on them. Every write and erase address is at or above
-'' $8000_0000, past the last sector of any card in the catalog, as a second guard. The logger's
+'' $8000_0000, past the last sector of any card in the catalog, as a second guard.
+''
+'' THE SOCKET GUARD. Before anything is driven from the table, the probe starts the card driver
+'' on the socket's pins (initCardOnly(), the start every program of this project makes on this
+'' socket with the flash fitted) and stops it again. An empty socket on this module answers that
+'' start with E_BAD_RESPONSE as a rule and E_NO_CARD now and then (the rig's record of the empty
+'' socket), and only those two statuses let the run go on. SUCCESS means a card is seated, and
+'' any other status means the check could not tell; either prints one "ERROR:" line, and nothing
+'' is driven: the
+'' run goes on to its tests, each of which that needs a drive fails, so the host reads a
+'' failure. The driver floats all four pins when it stops, and the probe floats P59, P60 and
+'' P61 again, in that order, before the table takes them. The logger's
 '' default wiring: a jumper from P61 (SCK) to P55, which the logger's receiver on P56 reads as its
 '' clock (LOG_CLK_PAD), with MOSI from P59. P55 and P56 must be free.
 ''
@@ -36,7 +47,9 @@
 '' set", then "SCK high", the rising edge the receiver counts. The two status reads are the one
 '' exception, marked step by step in the table and honoured only while driving segment 0 or 12:
 '' P61 low, eight rises of P60 carrying $05 on P59, eight more that clock the status byte out on
-'' P58 (sampled before each rise), then P61 high. The rule is held three times:
+'' P58 (sampled before each rise), then P61 high. A segment's marked steps are honoured only when
+'' the first eight bits of P59 they carry, most significant first, are $05, the read-status
+'' opcode: a marked read can send no other opcode. The rule is held three times:
 ''   - on the desk, the table is checked against it before it is committed;
 ''   - test 1 walks the whole table through the same check the drive uses, and nothing is
 ''     driven at all unless every step passes; and the check refuses each way of breaking the rule;
@@ -49,7 +62,8 @@
 ''
 '' THE TESTS
 ''   test 1  the table's header is the one this program was written for; walking every step from
-''           the idle state, the drive's check refuses none and every segment ends idle; the check
+''           the idle state, the drive's check refuses none (its marked steps in segments 0 and 12
+''           spell $05 as well) and every segment ends idle; the check
 ''           refuses P60 moving while P61 is low, in the step P61 falls and in the step P61 rises,
 ''           allows it while P61 stays high, and honours a status read's marked step only in a
 ''           status read
@@ -81,11 +95,12 @@
 ''   test 16 printAll() prints the log for tools/log_decode.py, and stop() gives cog 7 back
 ''
 '' Built as it stands, segment 1 is driven after arm() and before trigger(), while the logger's
-'' receiver is still held in reset, so it leaves no record and test 4 fails on all five of its
-'' checks. Built with -D CONTROL it is driven after note(1), as every other segment is, and no
+'' receiver is still held in reset, so it leaves no record; test 4 reads zeros where its record
+'' should be, and three of its five checks fail (the count, long 1 and the CRC7). Built with -D CONTROL it is driven after note(1), as every other segment is, and no
 '' test fails. Each build is judged against its own .expect by tools/run_apparatus.sh.
 ''
-'' No SD card is touched and no driver is declared.
+'' No SD card is written or read. The card driver is declared for the socket guard alone, and is
+'' stopped before the table is driven.
 ''
 '' =================================================================================================
 
@@ -93,6 +108,8 @@
 #pragma exportdef BUS_INSTRUMENT
 #define BUS_LOGGER
 #pragma exportdef BUS_LOGGER
+
+#pragma exportdef SD_INCLUDE_RAW                ' initCardOnly(), the socket guard's start
 
 CON
 
@@ -147,6 +164,17 @@ CON
      FINISH_MS       = 1_000                    ' finish()'s wait for cog 7, which answers a freeze in microseconds
      LOG_SEQ         = 1
 
+     ' The socket's pins for the guard's start, the Edge card socket.
+     SD_PIN_CS       = PIN_CS
+     SD_PIN_MOSI     = PIN_MOSI
+     SD_PIN_MISO     = PIN_FLASH_DO
+     SD_PIN_SCK      = PIN_SCK
+
+     ' The flash's read-status-register opcode, and the table's marked steps that carry it: the
+     ' first sixteen marked steps of a status read, a P60 low step and its rise for each bit.
+     FLASH_RDSR      = $05
+     OPCODE_STEPS    = 16                      ' marked steps that carry the opcode: a low and a rise for each bit
+
 #ifdef CONTROL
      DRIVE_A1_EARLY  = 0
 #else
@@ -154,6 +182,7 @@ CON
 #endif
 
 OBJ
+    sd     : "micro_sd_fat32_fs"                ' the socket guard only
     utils  : "isp_rt_utilities"
     logger : "isp_bus_monitor"                  ' the logger at its defaults: receiver P56, clock pad P55, Edge socket bus pins
 
@@ -257,7 +286,10 @@ PRI runTests() | bTableOk, bReadOk, status, seg, stArm, stTrig, stFreeze, stFini
 
     bHalted := NOT bTableOk                     ' a table that failed test 1 is not driven at all
     if bTableOk
-        takePins()
+        if socketEmpty()
+            takePins()
+        else
+            bHalted := TRUE                     ' a card is seated, or the check could not tell: nothing is driven
 
     utils.startTest(@"the flash's status register 1, read with $05 before any frame is driven, has WEL (bit 1) clear (must pass)")
     utils.setCheckCountPerTest(2)
@@ -367,6 +399,9 @@ PRI walkTable() : nRefused, nOpenEnds | seg, idx, last, stp, prev
 
     prev := IDLE_STEP
     repeat seg from 0 to PAT_SEGMENTS - 1
+        if isStatusRead(seg)
+            ifnot statusOpcodeOk(seg)
+                nRefused++                      ' a marked read that does not send $05
         idx := segFirst(seg)
         last := segEnd(seg)
         repeat while idx < last
@@ -394,6 +429,41 @@ PRI stepAllowed(prev, stp, bStatusRead) : bOk
         return TRUE
     bOk := (prev & B61) <> 0 AND (stp & B61) <> 0
 
+PRI statusOpcodeOk(seg) : bOk | idx, last, stp, marked, opcode, nMismatch, lowBit
+' Whether a status-read segment's marked steps can send only the read-status opcode: their first
+' sixteen are a P60 low step and its rise for each of eight bits, and P59 in those, most
+' significant bit first, must spell $05, the same in a bit's low step and its rise.
+'
+' @param seg - SEG_FLASH_BEFORE or SEG_FLASH_AFTER
+' @returns bOk - TRUE when the marked steps' first eight P59 bits are $05
+' @local idx - the step
+' @local last - one past the segment's last step
+' @local stp - the step's nibble
+' @local marked - marked steps passed
+' @local opcode - the bits taken so far, from the rises
+' @local nMismatch - bits whose low step and rise carry different P59 levels
+' @local lowBit - P59 in the last low step
+
+    idx := segFirst(seg)
+    last := segEnd(seg)
+    marked := 0
+    opcode := 0
+    nMismatch := 0
+    lowBit := 0
+    repeat while idx < last
+        stp := stepAt(idx)
+        if (stp & BEX) <> 0
+            if marked < OPCODE_STEPS
+                if (marked & 1) == 0
+                    lowBit := stp & B59
+                else
+                    opcode := (opcode << 1) | (stp & B59)
+                    if (stp & B59) <> lowBit
+                        nMismatch++
+            marked++
+        idx++
+    bOk := marked >= OPCODE_STEPS AND nMismatch == 0 AND opcode == FLASH_RDSR
+
 PRI isStatusRead(seg) : bRead
 ' @param seg - a segment of the table
 ' @returns bRead - TRUE for the two status reads
@@ -420,6 +490,30 @@ PRI stepAt(idx) : stp
 ' @returns stp - its nibble: the even step is the low nibble of its byte
 
     stp := (BYTE[@pattern + PAT_HEAD_BYTES + (idx >> 1)] >> ((idx & 1) << 2)) & $F
+
+PRI socketEmpty() : bEmpty | status
+' The socket guard: start the card driver on the socket's pins and stop it. An empty socket on
+' this module answers the start with E_BAD_RESPONSE as a rule and E_NO_CARD now and then (the
+' rig's record of the empty socket, 13 of 14 starts E_BAD_RESPONSE), so those two statuses let
+' the table be driven. SUCCESS means a card is seated; any other status means the check could
+' not tell. Each of those prints one "ERROR:" line. The driver floats all four pins as it stops,
+' and P59, P60 and P61 are floated again here, in that order, so every bus pin is released
+' whatever the status.
+'
+' @returns bEmpty - TRUE when the socket answered nothing
+' @local status - initCardOnly()'s
+
+    bEmpty := FALSE
+    status := sd.initCardOnly(SD_PIN_CS, SD_PIN_MOSI, SD_PIN_MISO, SD_PIN_SCK)
+    if status == sd.E_NO_CARD or status == sd.E_BAD_RESPONSE
+        bEmpty := TRUE
+        debug("socket check: no card answered (status ", sdec_(status), ")")
+    elseif status == 0
+        debug("ERROR: a card is seated: the logger probe needs the socket empty")
+    else
+        debug("ERROR: the socket check could not tell whether a card is seated (status ", sdec_(status), "): nothing is driven")
+    sd.stop()
+    givePins()
 
 PRI takePins()
 ' Drive P61, then P60, then P59 high, each with one DRVH: P61 is high before P60 is driven.
@@ -454,6 +548,11 @@ PRI driveSegment(seg) : bOk | idx, last, stp, prev, bRead
     if bHalted
         return FALSE
     bRead := isStatusRead(seg)
+    if bRead
+        ifnot statusOpcodeOk(seg)
+            bHalted := TRUE                     ' nothing of this read is driven
+            debug("ERROR: flash rule: segment ", udec_(seg), "'s marked steps do not send $05; nothing more is driven")
+            return FALSE
     idx := segFirst(seg)
     last := segEnd(seg)
     prev := driveState

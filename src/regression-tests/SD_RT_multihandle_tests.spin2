@@ -439,12 +439,12 @@ CON { flight recorder: a build that defines BUS_INSTRUMENT }
   ' to whole longs by rec_pad: the stack is shorter by the cut, in longs, and the pad adds
   ' its bytes. Re-size both from the first long of the build's listed image, the top object's
   ' length, which must be the default build's.
-  REC_STACK_CUT       = 247
-  REC_PAD_BYTES       = 6
-  REC_WRONG_STACK_CUT = 338
-  REC_WRONG_PAD_BYTES = 6
-  REC_PROBE_STACK_CUT = 296
-  REC_PROBE_PAD_BYTES = 3
+  REC_STACK_CUT       = 239
+  REC_PAD_BYTES       = 9
+  REC_WRONG_STACK_CUT = 330
+  REC_WRONG_PAD_BYTES = 9
+  REC_PROBE_STACK_CUT = 288
+  REC_PROBE_PAD_BYTES = 6
 #endif
 
 #ifdef MH_WRONG_PINS
@@ -466,6 +466,7 @@ DAT { suite cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
+    worker_cog      LONG    -1                  ' the worker's cog as the first mount showed it (startedCogOf()), or -1
 #ifdef BUS_INSTRUMENT
 ' The statuses of the recorder's calls made before the suite cog is launched, kept until the
 ' observer has returned, when cog 0 may score them. rec_status is arm()'s: 0 when the run is
@@ -476,7 +477,6 @@ DAT { suite cog }
     rec_trigger     LONG    0                   ' trigger()
     rec_mark        LONG    0                   ' mark()
     rec_finish      LONG    0                   ' finish(), made after the observer returns
-    worker_cog      LONG    0                   ' the cog the first mount's worker is expected on (expectedWorkerCog())
 ' Padding, and nothing else: the bytes the shorter stack freed and the recorder code did not
 ' use, so this image keeps its stock size (REC_PAD_BYTES).
 #ifdef MH_WRONG_PINS
@@ -602,6 +602,48 @@ PRI probeCogs(pWhere) | mask, cog
     utils.noteValues3(@"COG-PROBE cog %u %s: running=%b", cogid(), pWhere, mask)
 #endif
 
+#endif
+
+PRI runningCogs() : mask | cog
+' Which cogs are running, read with COGCHK, which does not disturb them (P2KB p2kbSpin2Cogchk).
+'
+' @returns mask - bit n set when cog n is running
+' @local cog - the cog being read
+
+    repeat cog from 0 to 7
+        if cogchk(cog)
+            mask |= 1 << cog
+
+PRI workerRuns() : bRuns
+' Whether the driver's worker is running: its cog, as the first mount showed it (worker_cog),
+' reads running. FALSE when the readings around that mount show no worker cog.
+'
+' @returns bRuns - TRUE when worker_cog is a cog and it is running
+
+    if worker_cog >= 0
+        bRuns := cogchk(worker_cog) <> 0
+
+PRI startedCogOf(before, after, named) : cog | added
+' The worker's cog as two readings of runningCogs() show it: named, when named is a cog that
+' started between them; otherwise the one cog that started, when exactly one did; otherwise -1.
+' A framework cog that starts or stops in the same span does not hide the worker's. Nothing
+' here knows how the hardware chooses a cog: the answer is what the two readings show.
+'
+' @param before - runningCogs() read first
+' @param after - runningCogs() read second
+' @param named - the cog start() names, or a negative status
+' @returns cog - the worker's cog, or -1
+' @local added - the cogs running in the second reading and not the first
+
+    cog := -1
+    added := after & !before
+    if named >= 0 and named <= 7
+        if added & (1 << named)
+            return named
+    if added <> 0 and (added & (added - 1)) == 0
+        cog := encod added
+
+#ifdef BUS_INSTRUMENT
 PRI emit(pLine)
 ' The recorder's output method: one transcript line a call, printed by the cog that asked for
 ' it, which is cog 0.
@@ -609,21 +651,6 @@ PRI emit(pLine)
 ' @param pLine - the zero-terminated line
 
     debug(zstr_(pLine))
-
-PRI expectedWorkerCog() : cog
-' The cog the driver's worker starts on when it is started now. A NEWCOG launch takes a free
-' cog whose even/odd pair partner is running, and otherwise the lowest free cog (see
-' isp_rt_utilities, NEWCOG's choice). With the recorder's capture cog running, its partner is
-' the first choice; with that cog free (an arm() refused, as the wrong-wiring build's is) the
-' suite's cogs 0 and 1 leave COG_WORKER. Read on the suite cog, before the first mount. Later
-' mounts reuse that worker (unmount() leaves it running), and a worker a refused mount stopped
-' is restarted with the same cogs running, so the answer holds for the whole body.
-'
-' @returns cog - the expected worker cog
-
-    cog := utils.COG_WORKER
-    if cogchk(mon.CAPTURE_COG)
-        cog := mon.CAPTURE_COG ^ 1
 
 PRI recHeld(status, pCall) : bOk
 ' Hold one call of the recorder's to success. A status that is not 0 is scored as a failing
@@ -676,11 +703,7 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
-#ifdef BUS_INSTRUMENT
-    bWorkerRuns := cogchk(worker_cog) <> 0
-#else
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
-#endif
+    bWorkerRuns := workerRuns()
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     if map.fat1Saved()
         bRestored := FALSE
@@ -691,11 +714,7 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-#ifdef BUS_INSTRUMENT
-    bWorkerNow := cogchk(worker_cog) <> 0
-#else
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
-#endif
+    bWorkerNow := workerRuns()
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -728,7 +747,7 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     utils.noteCard(cards.cardName(cardIdx), has, lacks)
     bOk := true
 
-PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree, fsiStatus
+PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree, fsiStatus, cogsBefore, cogsAfter, namedCog
 '' Main entry point for multi-handle regression tests
 ''
 '' Runs one method per test group. The groups that need an empty handle pool run first;
@@ -742,6 +761,9 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
 '' @local syncStatus - sync()'s status, which writes the FSInfo sector
 '' @local fsiFree - the FSInfo sector's free-cluster count, read raw
 '' @local fsiStatus - that raw read's status
+'' @local cogsBefore - runningCogs() just before the first mount
+'' @local cogsAfter - runningCogs() just after it
+'' @local namedCog - the cog start() names
 
     debug(" ")
     debug("==============================================")
@@ -751,10 +773,10 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
 #ifdef MH_COG_PROBE
     probeCogs(@"before the first mount()")
 #endif
-#ifdef BUS_INSTRUMENT
-    worker_cog := expectedWorkerCog()
-#endif
+    cogsBefore := runningCogs()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    cogsAfter := runningCogs()
+    worker_cog := startedCogOf(cogsBefore, cogsAfter, -1)
 #ifdef MH_COG_PROBE
     probeCogs(@"after the first mount()")
 #endif
@@ -762,12 +784,10 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
         debug("ERROR: Could not mount SD card!")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-#ifdef BUS_INSTRUMENT
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", worker_cog)
-#else
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
-#endif
+    utils.startTest(@"start() names the driver worker's cog: a cog the first mount started")
+    namedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    worker_cog := startedCogOf(cogsBefore, cogsAfter, namedCog)
+    utils.evaluateSingleValue(namedCog, @"worker cog", worker_cog)
 
     ifnot cardMayBeWritten()
         return

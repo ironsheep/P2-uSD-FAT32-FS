@@ -32,11 +32,14 @@
 ''
 ''   Every call returns a status, 0 or a negative code, and the program checks each one: a
 ''   call that fails prints one line that starts "ERROR:" and names the call, the status and
-''   log.errorText() of it. Whatever the logger did, the program ends with sd.stop(), and then
-''   says how the run went in one last line before END_SESSION:
+''   log.errorText() of it. After the write the program also checks that the log holds the
+''   CMD24 record the write should have produced; a log without it prints an "ERROR:" line
+''   that names the likely cause (no clock seen on the jumper). Whatever the logger did, the
+''   program ends with sd.stop(), and then says how the run went in one last line before
+''   END_SESSION:
 ''
-''       SD bus logger example: ok                              every call returned success
-''       ERROR: SD bus logger example: <n> call(s) failed       one or more did not
+''       SD bus logger example: ok                              every call returned success and the log holds the CMD24
+''       ERROR: SD bus logger example: <n> call(s) failed       one or more did not, or the record is missing
 ''
 ''   tools/run_test.sh reads a program that prints no test totals by its words, and "ERROR:"
 ''   is one it takes for a run that did not pass. So a failed run is reported as a failure by
@@ -105,9 +108,15 @@
 ''       ./run_test.sh ../src/regression-tests/SD_bus_logger_example.spin2
 ''       python3 log_decode.py logs/<the run's log>
 ''
-''   The program reads the card's last sector and writes the same 512 bytes back to it; it
-''   changes no byte on the card. It starts the card with initCardOnly(), so no filesystem is
-''   mounted and the driver writes nothing of its own to the card.
+''   The program reads the card's last sector and writes the same 512 bytes back to it, so the
+''   sector holds the same bytes afterwards; a power loss in the middle of the write could leave
+''   that sector changed. It starts the card with initCardOnly(), so no filesystem is mounted
+''   and the driver writes nothing of its own to the card.
+''
+''   THE WRITE GATE. Before the write the card's CID is read: the program writes only to a card
+''   that isp_rt_cards' catalog holds (an exact match, findCard()) and whose neverFormat() is
+''   FALSE. Any other card, or a CID that does not read, prints an "ERROR:" line and nothing is
+''   written.
 ''
 '' =================================================================================================
 
@@ -122,6 +131,7 @@
 
 ' The driver's raw sector calls, which this program logs.
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS          ' readCIDRaw(), for the write gate
 
 CON
 
@@ -149,11 +159,15 @@ CON
 
     SECTOR_BYTES    = 512
 
+    LOG_T_CMD       = 1                         ' a record's type, long 1 [31:28]: a command
+    CMD_WRITE_BLOCK = 24                        ' CMD24, in the low six bits of long 1
+
     DRAIN_MS        = 300                       ' lets the debug output drain before END_SESSION
 
 OBJ
 
     sd  : "micro_sd_fat32_fs"
+    cards : "isp_rt_cards"                                                 ' the write gate
 #ifdef EXAMPLE_LOG_RX_52
     log : "isp_bus_monitor" | LOG_RX = 52, LOG_DEPTH = RECORD_BYTES        ' refused at log.arm(): 7 pins from MOSI
 #else
@@ -164,6 +178,8 @@ DAT
 
     failures        LONG    0                               ' calls that returned a failure, driver's and logger's
     sectorBuf       BYTE    0[SECTOR_BYTES]
+    cid             BYTE    0[16]
+    oneRec          LONG    0[4]                            ' one record, read back from the log
     labelTail       BYTE    "id=example win=WRITE", 0       ' this program's own words on the log's label
 
 
@@ -186,7 +202,7 @@ PUB go() | status, sector, bLogging
         sector := sd.cardSizeSectors() - 1
         if sector < 0
             driverFailed(@"sd.cardSizeSectors()", sd.error())
-        else
+        elseif writeGate()
             status := sd.readSectorRaw(sector, @sectorBuf)
             if status < 0
                 driverFailed(@"sd.readSectorRaw()", status)
@@ -238,6 +254,27 @@ PRI driverFailed(pCall, status)
     debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status))
 
 
+PRI writeGate() : bOk | status
+' Read the card's CID and allow the write only to a card the catalog holds exactly and does not
+' forbid writing. Anything else prints one "ERROR:" line, counts a failure and writes nothing.
+'
+' @returns bOk - TRUE when the program may write to the card
+' @local status - readCIDRaw()'s
+
+    bOk := FALSE
+    status := sd.readCIDRaw(@cid)
+    if status < 0
+        driverFailed(@"sd.readCIDRaw() for the write gate: nothing is written", status)
+    elseif cards.findCard(@cid) == cards.CARD_UNKNOWN
+        failures++
+        debug("ERROR: the write gate refused the card in the socket: the catalog does not hold it, and nothing is written")
+    elseif cards.neverFormat(@cid)
+        failures++
+        debug("ERROR: the write gate refused the card in the socket (", zstr_(cards.refusalToken(@cid)), "): it must never be written, and nothing is written")
+    else
+        bOk := TRUE
+
+
 PRI startLogging() : bOn
 ' Point the logger's output at emit(), arm it and start logging. Each step runs only when the
 ' one before it succeeded. The ifs are nested because Spin2's AND evaluates both of its sides.
@@ -262,7 +299,31 @@ PRI endLogging(sector, bWritten)
         if logOk(log.finish(FINISH_MS), @"log.finish()")
             if bWritten
                 debug("EXPECT WRITE sector ", udec_(sector), " (1)")
+                ifnot hasWriteRecord(sector)
+                    failures++
+                    debug("ERROR: the log holds no CMD24 record for sector ", udec_(sector), ": most likely the logger saw no clock, so check the jumper from P61 (SCK) to the clock pad P55 (LOG_CLK_PAD)")
             logOk(log.printAll(LOG_SEQ, @labelTail), @"log.printAll()")
+
+
+PRI hasWriteRecord(sector) : bFound | count, idx
+' Look through the log for the CMD24 record of the write: a CMD record, frame index 24, whose
+' argument is the sector (the card's block address) or the sector's byte address on a card that
+' takes byte addresses.
+'
+' @param sector - the sector written
+' @returns bFound - TRUE when the log holds that record
+' @local count - the records the log holds
+' @local idx - a record
+
+    bFound := FALSE
+    count := log.records()
+    idx := 0
+    repeat while idx < count
+        if log.record(idx, @oneRec) == 0
+            if (oneRec[1] >> 28) == LOG_T_CMD AND (oneRec[1] & $3F) == CMD_WRITE_BLOCK
+                if oneRec[2] == sector OR oneRec[2] == sector << 9
+                    bFound := TRUE
+        idx++
 
 
 PRI logOk(status, pCall) : bOk
