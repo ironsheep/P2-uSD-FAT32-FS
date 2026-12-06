@@ -291,47 +291,47 @@ PRI windowRaw() | stSave, st1, st2, st3, retries, crcOne, foldMulti, foldRestore
     checkRestored(W1_BASE, W1_SECTORS)
 
 
-PRI windowErase(fat1, fat2) | n, stSave, stE, stR, retries, crcMark, foldRestore
+PRI windowErase(fat1, fat2) | eraseSpan, stSave, stE, stR, retries, crcMark, foldRestore
 ' Window 2: the erase and its restore, logged as seq=2.
 '
 ' @param fat1 - FAT1's first sector, or -1 when it was not found
 ' @param fat2 - FAT2's first sector
-' @local n - the erase span
+' @local eraseSpan - the erase span
 ' @local stSave - the read of the sectors kept
 ' @local stE - debugEraseBlock()'s
 ' @local stR - the restore's
 ' @local retries - getWriteCRCRetryCount() before the window
 ' @local crcMark - the CRC16 of the block the session's mark writes
-' @local foldRestore - the fold of the restore's n blocks
+' @local foldRestore - the fold of the restore's eraseSpan blocks
 
-    n := sd.eraseBlockSectors()
-    if n < 1 OR n > ERASE_MAX_SECTORS OR (W2_BASE // n) <> 0 OR fat1 < 0
+    eraseSpan := sd.eraseBlockSectors()
+    if eraseSpan < 1 OR eraseSpan > ERASE_MAX_SECTORS OR (W2_BASE // eraseSpan) <> 0 OR fat1 < 0
         failures++
-        debug("ERROR: window 2 not run: erase span ", sdec_(n), " (1..", udec_(ERASE_MAX_SECTORS), ", dividing ", udec_(W2_BASE), "), FAT1 at ", sdec_(fat1))
+        debug("ERROR: window 2 not run: erase span ", sdec_(eraseSpan), " (1..", udec_(ERASE_MAX_SECTORS), ", dividing ", udec_(W2_BASE), "), FAT1 at ", sdec_(fat1))
         return
-    if (stSave := sd.readSectorsRaw(W2_BASE, n, @keepBuf)) < 0
+    if (stSave := sd.readSectorsRaw(W2_BASE, eraseSpan, @keepBuf)) < 0
         failed(@"sd.readSectorsRaw(window 2, kept): nothing is erased", stSave)
         return
     crcMark := crc16Of(@markBuf, SECTOR_BYTES)
-    foldRestore := foldOf(@keepBuf, n)
+    foldRestore := foldOf(@keepBuf, eraseSpan)
     debug("volume flags at mount: ", uhex_byte_(sd.volumeFlagsAtMount()))
     retries := sd.getWriteCRCRetryCount()
     ifnot startLog(2)
         return
     stE := sd.debugEraseBlock(W2_BASE)
-    stR := sd.writeSectorsRaw(W2_BASE, n, @keepBuf)
+    stR := sd.writeSectorsRaw(W2_BASE, eraseSpan, @keepBuf)
     if endLog()
-        expectRange(2, @"ERASE", W2_BASE, n, 0, FALSE)
+        expectRange(2, @"ERASE", W2_BASE, eraseSpan, 0, FALSE)
         expectOne(2, @"WRITE", fat1, crcMark)
         expectOne(2, @"WRITE", fat2, crcMark)
-        expectRange(2, @"WRITE", W2_BASE, n, foldRestore, TRUE)
+        expectRange(2, @"WRITE", W2_BASE, eraseSpan, foldRestore, TRUE)
         debug("EXPECT seq=2 END entries=4")
         printLog(2, @tail2)
     logOk(log.stop(), @"log.stop()")
     checkStatus(stE, @"sd.debugEraseBlock(E)")
     checkStatus(stR, @"sd.writeSectorsRaw(E, n, kept): the restore")
     checkRetries(2, retries)
-    checkRestored(W2_BASE, n)
+    checkRestored(W2_BASE, eraseSpan)
 
 
 PRI startLog(tag) : bOn
@@ -404,91 +404,91 @@ PRI checkStatus(status, pCall)
         failed(pCall, status)
 
 
-PRI checkRetries(seq, before) | n
+PRI checkRetries(seq, before) | resends
 ' A write the driver re-sent in the window is an entry the EXPECT list does not name.
 '
 ' @param seq - the window
 ' @param before - getWriteCRCRetryCount() before it
-' @local n - the re-sends in the window
+' @local resends - the re-sends in the window
 
-    n := sd.getWriteCRCRetryCount() - before
-    if n <> 0
+    resends := sd.getWriteCRCRetryCount() - before
+    if resends <> 0
         failures++
-        debug("ERROR: window ", udec_(seq), ": the driver re-sent ", udec_(n), " write(s) refused on CRC; the log holds entries its EXPECT list does not name: run it again")
+        debug("ERROR: window ", udec_(seq), ": the driver re-sent ", udec_(resends), " write(s) refused on CRC; the log holds entries its EXPECT list does not name: run it again")
 
 
-PRI checkRestored(first, count) | k, status, j
+PRI checkRestored(first, count) | sectorIdx, status, longIdx
 ' Read each restored sector back and compare it with the copy kept before the window.
 '
 ' @param first - the first sector
 ' @param count - the sectors, the first count of keepBuf
-' @local k - a sector of the range
+' @local sectorIdx - a sector of the range
 ' @local status - its read's
-' @local j - a long of it
+' @local longIdx - a long of it
 
-    repeat k from 0 to count - 1
-        if (status := sd.readSectorRaw(first + k, @chkBuf)) < 0
+    repeat sectorIdx from 0 to count - 1
+        if (status := sd.readSectorRaw(first + sectorIdx, @chkBuf)) < 0
             failed(@"sd.readSectorRaw(restored sector)", status)
             return
-        repeat j from 0 to SECTOR_BYTES / 4 - 1
-            if LONG[@chkBuf][j] <> LONG[@keepBuf + k * SECTOR_BYTES][j]
+        repeat longIdx from 0 to SECTOR_BYTES / 4 - 1
+            if LONG[@chkBuf][longIdx] <> LONG[@keepBuf + sectorIdx * SECTOR_BYTES][longIdx]
                 failures++
-                debug("ERROR: sector ", udec_(first + k), " does not read back as it was before the window")
+                debug("ERROR: sector ", udec_(first + sectorIdx), " does not read back as it was before the window")
                 return
 
 
-PRI fillPattern(p, count) | k, j
-' The blocks window 1 writes: byte j of block k is (j * 7 + k * 13 + $5A) & $FF.
+PRI fillPattern(pFirst, count) | blockIdx, byteIdx
+' The blocks window 1 writes: byte byteIdx of block blockIdx is (byteIdx * 7 + blockIdx * 13 + $5A) & $FF.
 '
-' @param p - the first block
+' @param pFirst - the first block
 ' @param count - the blocks
-' @local k - a block
-' @local j - a byte of it
+' @local blockIdx - a block
+' @local byteIdx - a byte of it
 
-    repeat k from 0 to count - 1
-        repeat j from 0 to SECTOR_BYTES - 1
-            BYTE[p][k * SECTOR_BYTES + j] := j * 7 + k * 13 + $5A
+    repeat blockIdx from 0 to count - 1
+        repeat byteIdx from 0 to SECTOR_BYTES - 1
+            BYTE[pFirst][blockIdx * SECTOR_BYTES + byteIdx] := byteIdx * 7 + blockIdx * 13 + $5A
 
 
-PRI foldOf(p, count) : fold | k
+PRI foldOf(pFirst, count) : fold | blockIdx
 ' The logger's fold over count blocks: from 0, fold := (fold ROL 1 within 16 bits) XOR crc16.
 '
-' @param p - the first block
+' @param pFirst - the first block
 ' @param count - the blocks
 ' @returns fold - the fold
-' @local k - a block
+' @local blockIdx - a block
 
-    repeat k from 0 to count - 1
-        fold := (((fold << 1) | (fold >> 15)) & $FFFF) ^ crc16Of(p + k * SECTOR_BYTES, SECTOR_BYTES)
+    repeat blockIdx from 0 to count - 1
+        fold := (((fold << 1) | (fold >> 15)) & $FFFF) ^ crc16Of(pFirst + blockIdx * SECTOR_BYTES, SECTOR_BYTES)
 
 
-PRI crc16Of(p, len) : crc | j, x
+PRI crc16Of(pBytes, len) : crc | byteIdx, mix
 ' CRC-16-CCITT (polynomial $1021, initial 0), the SD data CRC: 512 bytes of $FF give $7FA1.
 '
-' @param p - the bytes
+' @param pBytes - the bytes
 ' @param len - how many
 ' @returns crc - the 16 bits
-' @local j - a byte
-' @local x - the byte's step
+' @local byteIdx - a byte
+' @local mix - the byte's step
 
-    repeat j from 0 to len - 1
-        x := ((crc >> 8) ^ BYTE[p][j]) & $FF
-        x ^= x >> 4
-        crc := ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & $FFFF
+    repeat byteIdx from 0 to len - 1
+        mix := ((crc >> 8) ^ BYTE[pBytes][byteIdx]) & $FF
+        mix ^= mix >> 4
+        crc := ((crc << 8) ^ (mix << 12) ^ (mix << 5) ^ mix) & $FFFF
 
 
-PRI bytesWord(p) : value
-' @param p - two bytes, little-endian, at any alignment
+PRI bytesWord(pBytes) : value
+' @param pBytes - two bytes, little-endian, at any alignment
 ' @returns value - the word
 
-    value := BYTE[p] | (BYTE[p][1] << 8)
+    value := BYTE[pBytes] | (BYTE[pBytes][1] << 8)
 
 
-PRI bytesLong(p) : value
-' @param p - four bytes, little-endian, at any alignment
+PRI bytesLong(pBytes) : value
+' @param pBytes - four bytes, little-endian, at any alignment
 ' @returns value - the long
 
-    value := BYTE[p] | (BYTE[p][1] << 8) | (BYTE[p][2] << 16) | (BYTE[p][3] << 24)
+    value := BYTE[pBytes] | (BYTE[pBytes][1] << 8) | (BYTE[pBytes][2] << 16) | (BYTE[pBytes][3] << 24)
 
 
 PRI emit(pLine)
