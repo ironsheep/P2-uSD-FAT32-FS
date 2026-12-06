@@ -3,9 +3,11 @@
    Purpose.... Measure which cog COGSPIN(NEWCOG, ...) starts, with other cogs started first by
                number in different orders. The P2 documents no order for the free-cog choice;
                this program reads it. It uses no card and no SD pin: every cog it starts runs an
-               idle loop and is stopped before the next case.
+               idle loop and is stopped before the next case. The cases run twice, forward and
+               then in reverse, so a choice that depends on what was started before shows as a
+               difference between the two passes.
    Author..... Stephen M Moraco
-   Started.... 06 DEC 2026
+   Started.... 05 DEC 2026
 ================================================================================================= }}
 
 CON
@@ -15,7 +17,9 @@ CON
     DEBUG_PIN_RX    = 54                                                        ' as the regression suites declare it
 
     STACK_LONGS     = 64
-    NEW_LAUNCHES    = 3                                                         ' NEWCOG launches made in each case
+    NEW_LAUNCHES    = 3                                                         ' NEWCOG launches made in each case; the case line prints exactly three
+    SETTLE_MS       = 20                                                        ' a started or stopped cog's state is read this long after
+    DRAIN_MS        = 100                                                       ' the last lines leave the debug port before END_SESSION ends the capture
 
 DAT
     stacks      LONG    0[STACK_LONGS * 8]                                      ' cogs started by number: one stack per cog id
@@ -25,6 +29,7 @@ PUB go()
 
     debug(" ")
     debug("=== NEWCOG ORDER PROBE: which cog COGSPIN(NEWCOG) starts ===")
+    debug("NEWCOG-PROBE pass 1 (forward)")
     runCase(@"A none by number", -1, -1)
     runCase(@"B cog 7 by number", 7, -1)
     runCase(@"C cog 1 by number", 1, -1)
@@ -33,46 +38,70 @@ PUB go()
     runCase(@"F cog 5 by number", 5, -1)
     runCase(@"G cog 3 by number", 3, -1)
     repeatedNew()
+    debug("NEWCOG-PROBE pass 2 (reverse)")
+    repeatedNew()
+    runCase(@"G cog 3 by number", 3, -1)
+    runCase(@"F cog 5 by number", 5, -1)
+    runCase(@"E cog 1 then cog 7 by number", 1, 7)
+    runCase(@"D cog 7 then cog 1 by number", 7, 1)
+    runCase(@"C cog 1 by number", 1, -1)
+    runCase(@"B cog 7 by number", 7, -1)
+    runCase(@"A none by number", -1, -1)
     debug("NEWCOG-PROBE DONE")
+    waitms(DRAIN_MS)
     debug("END_SESSION")
 
-PRI runCase(pName, firstCog, secondCog) | launched[NEW_LAUNCHES], idx, mask
+PRI runCase(pName, firstCog, secondCog) | launched[NEW_LAUNCHES], idx, startMask, mask
 ' Start up to two cogs by number, in the order given, then NEW_LAUNCHES cogs with NEWCOG;
-' print where each NEWCOG launch landed and the running mask before them; stop every cog
-' this case started.
+' print the running cogs at the case's start, before the NEWCOG launches and after them, and
+' where each NEWCOG launch landed; stop every cog this case started. firstCog and secondCog
+' are never 0 (this program's cog) and never equal: the calls pass fixed values.
 '
 ' @param pName - the case's name
-' @param firstCog - the first cog to start by number, or -1 for none
-' @param secondCog - the second cog to start by number, or -1 for none
+' @param firstCog - the first cog to start by number, 1..7, or -1 for none
+' @param secondCog - the second cog to start by number, 1..7, or -1 for none
 ' @local launched - each NEWCOG launch's cog id (negative when none was free)
 ' @local idx - the launch being made
+' @local startMask - running cogs at the case's start, bit n for cog n: $01 when the last case's stops took
 ' @local mask - running cogs before the NEWCOG launches, bit n for cog n
 
+    startMask := runningMask()
     if firstCog >= 0
         cogspin(firstCog, idle(), @stacks[firstCog * STACK_LONGS])
     if secondCog >= 0
         cogspin(secondCog, idle(), @stacks[secondCog * STACK_LONGS])
+    waitms(SETTLE_MS)
     mask := runningMask()
     repeat idx from 0 to NEW_LAUNCHES - 1
         launched[idx] := newIdle(idx)
-    debug("NEWCOG-PROBE case ", zstr_(pName), ": running before=", uhex_byte_(mask), " newcog=", sdec_(launched[0]), " ", sdec_(launched[1]), " ", sdec_(launched[2]), " after=", uhex_byte_(runningMask()))
+    waitms(SETTLE_MS)
+    debug("NEWCOG-PROBE case ", zstr_(pName), ": start=", uhex_byte_(startMask), " running before=", uhex_byte_(mask), " newcog=", sdec_(launched[0]), " ", sdec_(launched[1]), " ", sdec_(launched[2]), " after=", uhex_byte_(runningMask()))
     stopAllButMe()
+    waitms(SETTLE_MS)
 
-PRI repeatedNew() | first, second, third
+PRI repeatedNew() | startMask, first, second, third
 ' One NEWCOG launch, stopped, then another, stopped, then another: does the choice move on
 ' from the last cog started, or come back to the same one?
 '
+' @local startMask - running cogs at the start, bit n for cog n: $01 when every earlier stop took
 ' @local first - the first launch's cog
 ' @local second - the second launch's cog, made after the first was stopped
 ' @local third - the third launch's cog, made after the second was stopped
 
+    startMask := runningMask()
     first := newIdle(0)
+    waitms(SETTLE_MS)
     cogstop(first)
+    waitms(SETTLE_MS)
     second := newIdle(0)
+    waitms(SETTLE_MS)
     cogstop(second)
+    waitms(SETTLE_MS)
     third := newIdle(0)
+    waitms(SETTLE_MS)
     cogstop(third)
-    debug("NEWCOG-PROBE case H start-stop three times: newcog=", sdec_(first), " ", sdec_(second), " ", sdec_(third))
+    waitms(SETTLE_MS)
+    debug("NEWCOG-PROBE case H start-stop three times: start=", uhex_byte_(startMask), " newcog=", sdec_(first), " ", sdec_(second), " ", sdec_(third))
 
 PRI newIdle(slot) : cog
 ' Start one idle cog with NEWCOG on its own stack, and return the cog it landed on.
