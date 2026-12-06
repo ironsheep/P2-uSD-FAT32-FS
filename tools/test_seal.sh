@@ -83,7 +83,7 @@
 #                  the seal and at the bench), the formatter's card symbols are required of the list's guarded program
 #                  whatever its name, a tag moved from the commit tools/release_tree_edits.json pins is refused at the
 #                  tree's making, the seal and the bench, a --map compile that makes another image is refused, a tree is
-#                  refused (release tree, tag, an edit's result and the live tree of a seal row, in src/, diagnostic-tests/
+#                  refused (release tree, tag, an edit's result and the live tree of a seal row, in the source scope
 #                  and tools/lib/) that holds a symbolic link (rule g) or a FILE directive that is not in the one form
 #                  (label, FILE, one double-quoted name: rule e, which is every comma-split, hex, numeric, symbol or
 #                  continued spelling), whose name is empty (d), not a plain name (b), ends in .bin, .lst or .map in any
@@ -803,6 +803,23 @@ json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json" "$sha" "$@"
     expect_eq "a FILE directive in a source of src/ is found (a label before it, comments and strings aside)" "$R1" 0
     expect_eq "a comment, a { } block and a string that say file \"x\" are not a directive" "$R2" 1
     pair "FILE directive: one against none" "$R1" "$R2"
+    # the source scope unread: the rule scans the scope, so a scan of nothing must refuse the tree, not pass it. The
+    # library's own tree is pointed at one with no scope declaration, in a subshell, so nothing here keeps the change.
+    mkdir -p "$W/noscope/tools"
+    OUT="$( SOURCE_SCOPE=(); SOURCE_SCOPE_JOINED=""; _SEAL_LIB_DIR="$W/noscope/tools"; _seal_file_directive "$W/fd"; echo "rc=$?" )"
+    R1="${OUT##*rc=}"
+    R2="$( _seal_file_directive "$W/fd" >/dev/null; echo $? )"
+    expect_eq "with the source scope unreadable, the FILE rule refuses the tree" "$R1" 0
+    expect_has "and says nothing was scanned" "$OUT" "NOTHING SCANNED"
+    expect_eq "and with it read, the same tree holds nothing it refuses" "$R2" 1
+    pair "FILE rule: the scope unread against read" "$R1" "$R2"
+    # run_regression.sh, when it cannot read the scope, empties SOURCE_SCOPE but sets SOURCE_SCOPE_JOINED to words: the
+    # rule goes by the paths, so that state refuses too, and so does a scope that names no directory of the tree
+    R1="$( SOURCE_SCOPE=(); SOURCE_SCOPE_JOINED="scope unknown"; _SEAL_LIB_DIR="$W/noscope/tools"; _seal_file_directive "$W/fd" >/dev/null; echo $? )"
+    expect_eq "a scope emptied with its joined form set to words refuses the tree" "$R1" 0
+    R1="$( SOURCE_SCOPE=("nowhere/"); SOURCE_SCOPE_JOINED="nowhere/"; _seal_file_directive "$W/fd" >/dev/null; echo $? )"
+    expect_eq "a scope that names no directory of the tree refuses it" "$R1" 0
+    pair "FILE rule: a scope naming no directory of the tree against the real one" "$R1" "$R2"
     # the forms of the directive: a name joined to its quote, a local label before it, no label, other case; and the
     # look-alikes that are not one (a longer name, the word inside a string, a comment, a { } block)
     # The tree holds files of every name the cases give beside the source, so a refusal of such a name is the rule's and not
@@ -909,7 +926,7 @@ json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json" "$sha" "$@"
     printf 'DAT\n    b file "only_there.dat"\n' > "$W/fd2/src/other/c.spin2"
     _seal_file_directive "$W/fd2" >/dev/null; FR=$?
     expect_eq "_seal_file_directive: a file beside the source that holds the directive is allowed in another directory" "$FR" 1
-    # rule f: the name must be the only entry of its name (in any case) under src/, diagnostic-tests/ and tools/lib/, whichever
+    # rule f: the name must be the only entry of its name (in any case) under the source scope and tools/lib/, whichever
     # folder pnut-ts searches, so a second file of the name anywhere in them refuses the directive
     printf 'data\n' > "$W/fd2/src/UTILS/only_there.dat"
     FOUT="$(_seal_file_directive "$W/fd2")"; FR=$?

@@ -151,6 +151,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 if ! . "$SCRIPT_DIR/lib_baton.sh"; then
     echo -e "${YELLOW}  WARNING: cannot source $SCRIPT_DIR/lib_baton.sh -- this run will emit NO baton heartbeats${NC}"
     baton_beat() { return 0; }
+    baton_check_configured() { return 0; }
 fi
 
 # --- Functions ---
@@ -749,6 +750,8 @@ PRE_LOGS="$(ls ./logs/headless_*.log 2>/dev/null)"
 _log_is_older() {   # _log_is_older <file>: true when the file was there before this run started
     [[ -n "$PRE_LOGS" ]] && printf '%s\n' "$PRE_LOGS" | grep -qxF -- "$1"
 }
+
+baton_check_configured
 
 # Run pnut-term-ts in headless mode.
 # NOTE: do NOT pass -b/--debugbaud on a -r download. pnut-term-ts reads the

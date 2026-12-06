@@ -3019,6 +3019,7 @@ fi
 # The beat itself lives in lib_baton.sh, shared with run_test.sh (which beats during a run).
 if . "$SCRIPT_DIR/lib_baton.sh"; then
     _baton_beat() { baton_beat "$@"; }
+    if declare -F baton_check_configured >/dev/null; then baton_check_configured; fi
 else
     echo -e "${YELLOW}  ⚠ baton: cannot source $SCRIPT_DIR/lib_baton.sh -- this sweep will emit NO heartbeats.${NC}"
     _baton_beat() { return 0; }

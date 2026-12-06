@@ -718,10 +718,11 @@ CON ' ---- Control block, shared with the capture cog ----
     ' The logger's own fields, in longs 9..17, after every index the engine names, so no engine
     ' index is a logger field under another name: longs 0..4 and 7 mean here what they mean to
     ' the engine (long 7 is the CTL_MODE capArm() writes), and the logger's cog neither reads
-    ' nor writes longs 5, 6 and 8 (CTL_EVENTS, CTL_ENDPTR, CTL_REDUCE). CTL_FREEZE, CTL_NOTE_REQ
-    ' and CTL_NOTE_TAG are consecutive because the cog reads them with one SETQ block read, and
-    ' CTL_RECORDS..CTL_EPOCH because it writes them with one SETQ block write. T0 is the
-    ' trigger, T1 the freeze.
+    ' nor writes longs 5, 6 and 8 (CTL_EVENTS, CTL_ENDPTR, CTL_REDUCE). CTL_RECORDS..CTL_EPOCH
+    ' are consecutive because the cog writes them with one SETQ block write, to a hub address it
+    ' holds in a register: after a SETQ, a PTRA[index] operand's index is replaced by the block
+    ' count (p2kbPasm2SetqBlockOps). The cog reads CTL_FREEZE, CTL_NOTE_REQ and CTL_NOTE_TAG
+    ' with three single reads, for the same reason. T0 is the trigger, T1 the freeze.
     CTL_FREEZE   = 9                            ' set non-zero by capFreeze()
     CTL_NOTE_REQ = 10                           ' set non-zero by note(); the cog clears it once the NOTE record is written
     CTL_NOTE_TAG = 11                           ' the tag of that note
@@ -4757,6 +4758,13 @@ DAT ' ---- the logger's decoder: a full-cog image, loaded by captureCog() ----
 ' freeze, which closes the open frame whatever is left unread. Below 64 sysclks to a byte only
 ' the data, idle and argument bytes fit, and nothing here covers it.
 '
+' Not in the count: how late the idle loop notices CS fall. A fall that lands during a
+' housekeeping round (.tick and the three single reads of CTL_FREEZE, CTL_NOTE_REQ and
+' CTL_NOTE_TAG) is seen when the round ends, and .csfell discards a word the receiver completed
+' before it looked. A host that clocks a whole byte within one round of lowering CS loses that
+' byte, and the frame it began becomes a LOST record or none. The round's length is not counted
+' here, and nothing here is measured.
+'
 ' An overrun inside a data block is not detected. The P2KB gives the receiver no overrun
 ' flag, and the decoder cannot tell a lost word from one never sent: a lost byte is absorbed
 ' by the block's byte count, the block ends one byte late with no flag, F_UNEXPECTED and LOST
@@ -4877,8 +4885,10 @@ lgEntry             SETINT1   #0                        '  no interrupt reaches 
 .finish             MOV       lgRecs, pb                '  the records written: those the memory holds,
                     SHR       lgRecs, #4                '  less those it still has room for
                     SUB       lgRecs, lgRleft
-                    SETQ      #4
-                    WRLONG    lgRecs, ptra[CTL_RECORDS] '  CTL_RECORDS, CTL_OVERFLOW, CTL_RUNTS, CTL_LOSTS, CTL_EPOCH
+                    MOV       pa, ptra                  '  the block's hub address in a register: after a SETQ
+                    ADD       pa, #CTLB_RECORDS         '  a PTRA[index] operand's index is replaced by the
+                    SETQ      #4                        '  block count (p2kbPasm2SetqBlockOps); PA is free here
+                    WRLONG    lgRecs, pa                '  CTL_RECORDS, CTL_OVERFLOW, CTL_RUNTS, CTL_LOSTS, CTL_EPOCH
                     RDFAST    #0, ptra                  '  waits for the last WFLONG data to reach hub (p2kbArchFifo)
                     GETCT     lgT                       '  T1: frozen
                     WRLONG    lgT, ptra[CTL_T1]
@@ -4913,8 +4923,9 @@ lgEntry             SETINT1   #0                        '  no interrupt reaches 
                     MOV       lgHk, lgHouse
                     CALL      #.tick
                     MOV       lgCt0, lgT                '  a NOTE record's stamp, if one is asked for
-                    SETQ      #2
-                    RDLONG    lgT, ptra[CTL_FREEZE]     '  lgT, lgA, lgB: CTL_FREEZE, CTL_NOTE_REQ, CTL_NOTE_TAG
+                    RDLONG    lgT, ptra[CTL_FREEZE]     '  three single reads, no SETQ, so each index holds.
+                    RDLONG    lgA, ptra[CTL_NOTE_REQ]   '  note() writes the tag, then the request; reading the
+                    RDLONG    lgB, ptra[CTL_NOTE_TAG]   '  request first means a request seen has its tag
                     TJNZ      lgT, #.freeze
                     TJZ       lgA, #.idle
                     MOV       lgFrEp, lgEpoch
@@ -5317,9 +5328,9 @@ lgLk                LONG      0                         '  a frame found lost: w
 lgLop               LONG      0                         '  its long 1 bits
 lgLw                LONG      0                         '  its long 2
 lgLwRet             LONG      0
-lgT                 LONG      0                         '  lgT, lgA, lgB: scratch, consecutive for the idle
-lgA                 LONG      0                         '  block read of CTL_FREEZE..CTL_NOTE_TAG; lgB also
-lgB                 LONG      0                         '  carries .shut's end code
+lgT                 LONG      0                         '  lgT, lgA, lgB: scratch; the idle loop reads
+lgA                 LONG      0                         '  CTL_FREEZE, CTL_NOTE_REQ and CTL_NOTE_TAG into them;
+lgB                 LONG      0                         '  lgB also carries .shut's end code
 lgImageEnd
                     FIT       $1D8                      '  below PR0..PR7 and the method variables captureCog() keeps
 #endif

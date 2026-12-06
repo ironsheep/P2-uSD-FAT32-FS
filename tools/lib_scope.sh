@@ -63,6 +63,9 @@ scope_load() {
 SEAL_GENERATED="tools/logs/"
 SEAL_SEED_TREES="${SEAL_GENERATED}seed/"
 SEAL_RELEASE_TREES="${SEAL_GENERATED}release-trees/"
+# SEAL_FILE_LIB is the one place outside the source scope that a program is built from or reads a FILE from (the
+# include path's tools/lib/). The seal's FILE rule (lib_seal.sh _seal_scan_dirs) scans the source scope and this.
+SEAL_FILE_LIB="tools/lib/"
 seal_scope_load() {
     SEAL_PATHS=()
     scope_load "$1" || return 1

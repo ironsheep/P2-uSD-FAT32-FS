@@ -34,7 +34,7 @@
 #             lib_*.sh; a tree that holds a symbolic link, or a FILE directive that is not in the one form the seal reads
 #             (a label, FILE, one double-quoted plain name, nothing else), or one whose name ends in .bin, .lst or .map in any
 #             case, is not a plain file name, is not a regular file beside the including source, or is not the only file of
-#             that name (in any case) under src/, diagnostic-tests/ and tools/lib/, is refused: _seal_file_directive)
+#             that name (in any case) under the source scope and tools/lib/, is refused: _seal_file_directive)
 #             and the digest of the tree rebuilt from the commit (git archive of src/, this tree's run_test.sh and lib_*.sh,
 #             the edits applied; release_tree.sh archives the same src/): the marker alone does not make a tree the tag's.
 #             The commit the tag names is also pinned in tools/release_tree_edits.json (sealable.<tag>.commit): a tag moved
@@ -459,8 +459,8 @@ _SEAL_DIGEST_SKIP="bin lst map"
 # it does not know cannot get past it:
 #     <optional label> <blanks> FILE <blanks> "<one plain name>" <optional blanks>      (a ' comment may follow)
 # and judges the name: a plain file name (_SEAL_FILE_NAME_RE), not ending in a suffix the digest leaves out, a regular file (not a
-# symbolic link) beside the source that holds the directive, and the ONLY entry of that name, in any case, under the tree's src/,
-# diagnostic-tests/ and tools/lib/. pnut-ts looks for the name in the folder of the top-level program (not the including source's),
+# symbolic link) beside the source that holds the directive, and the ONLY entry of that name, in any case, under the tree's
+# source scope and tools/lib/ (_seal_scan_dirs). pnut-ts looks for the name in the folder of the top-level program (not the including source's),
 # then ./lib of its working directory, then each -I folder; because exactly one entry of the name is in the tree, whichever of those
 # it searches it finds that file or none. A tree that holds a symbolic link in those directories is refused whole: the digest lists
 # a link by name only, and find does not follow a linked directory, so what it stands for is never read.
@@ -469,13 +469,29 @@ _SEAL_DIGEST_SKIP="bin lst map"
 _SEAL_FILE_NAME_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
 
 # _seal_scan_dirs <tree>: sets the array _SEAL_DIRS to the directories of the tree a program is built from or reads a FILE from:
-# src/, diagnostic-tests/ and tools/lib/, those that exist
+# the source scope and SEAL_FILE_LIB, those that exist, both read from lib_scope.sh, their one owner. The scope is the one
+# loaded already, or else read from the tree this library sits in (a release tree or a fixture carries no .claude/). Returns
+# 1 when the scope holds no path (unread, or set empty by a caller that could not read it) or when no directory of the
+# scope is in the tree: a caller then refuses, since a scan of nothing would find nothing wrong.
+_SEAL_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+_seal_scope_count() {   # the number of paths in SOURCE_SCOPE, 0 when it is unset or empty (safe under set -u, bash 3.2)
+    if [[ -n "${SOURCE_SCOPE+x}" ]]; then echo "${#SOURCE_SCOPE[@]}"; else echo 0; fi
+}
 _seal_scan_dirs() {
-    local d
+    local d in_scope=0
     _SEAL_DIRS=()
-    for d in src diagnostic-tests tools/lib; do
-        [[ -d "$1/$d" ]] && _SEAL_DIRS+=("$1/$d")
+    if [[ "$(_seal_scope_count)" -eq 0 || -z "${SEAL_FILE_LIB:-}" ]]; then
+        declare -F scope_load >/dev/null || . "$_SEAL_LIB_DIR/lib_scope.sh" 2>/dev/null || return 1
+        scope_load "$_SEAL_LIB_DIR/.." >/dev/null 2>&1 || return 1
+    fi
+    [[ "$(_seal_scope_count)" -gt 0 && -n "${SEAL_FILE_LIB:-}" ]] || return 1
+    for d in "${SOURCE_SCOPE[@]}"; do
+        d="${d%/}"
+        if [[ -d "$1/$d" ]]; then _SEAL_DIRS+=("$1/$d"); in_scope=1; fi
     done
+    [[ "$in_scope" -eq 1 ]] || { _SEAL_DIRS=(); return 1; }
+    d="${SEAL_FILE_LIB%/}"
+    [[ -d "$1/$d" ]] && _SEAL_DIRS+=("$1/$d")
     return 0
 }
 
@@ -487,7 +503,8 @@ _seal_scan_dirs() {
 #   b  the name is not a plain file name (_SEAL_FILE_NAME_RE): a / or \ or : in it, a .., a leading dot or hyphen, a space
 #   a  the name ends in a suffix of _SEAL_DIGEST_SKIP, in any case: the digest leaves such a file out
 #   c  the name is not a regular file (and is a symbolic link, which the digest lists without reading) in the source's directory
-#   f  the name is not the only entry of that name, in any case, under the tree's src/, diagnostic-tests/ and tools/lib/
+#   f  the name is not the only entry of that name, in any case, under the tree's source scope and tools/lib/ (or the scope
+#      cannot be read)
 _seal_file_name_rule() {
     local dir="$1" kind="$2" name="$3" tree="$4" lower x list count
     if [[ "$kind" == X ]]; then
@@ -515,7 +532,10 @@ _seal_file_name_rule() {
         printf 'rule c: the name is not a regular file beside the source that holds the directive, so the digest has not read it'
         return 0
     fi
-    _seal_scan_dirs "$tree"
+    if ! _seal_scan_dirs "$tree"; then
+        printf 'rule f: the source scope could not be read or names no directory of this tree (lib_scope.sh), so whether the name is the only one of its name cannot be told'
+        return 0
+    fi
     count="$(find "${_SEAL_DIRS[@]}" -iname "$name" -print 2>/dev/null | wc -l | tr -d ' ')"
     if [[ "$count" != 1 ]]; then
         printf 'rule f: %s entries of the tree are named %s (in any case), and the one beside the source is allowed only when it is the only one: pnut-ts searches more than one folder, so a second file of the name could be the one it reads' "$count" "$name"
@@ -619,7 +639,8 @@ END { if (cont) judge(acc, pf) }
 
 # _seal_file_directive <tree>: 0, printing two lines, when the tree holds what the seal does not allow; 1 when it holds none.
 # The first line is "<file>: <what>" and the second the rule that refuses it. Two things are refused, in this order:
-#   a symbolic link anywhere under the tree's src/, diagnostic-tests/ or tools/lib/ (rule g), the first in name order; and
+#   the tree itself, when the source scope cannot be read or names no directory of the tree (nothing would be scanned);
+#   a symbolic link anywhere under the tree's source scope or tools/lib/ (rule g), the first in name order; and
 #   a FILE directive, in a source of those directories (a name ending in .spin2 or .spin in any case), that is not in the one
 #   form or whose name fails a rule of _seal_file_name_rule: the first in file name order. A directive is any code line with the
 #   word FILE (any case, a whole word, outside a string and a comment, after ... lines are joined: _SEAL_AWK_FILE)
@@ -627,8 +648,10 @@ END { if (cont) judge(acc, pf) }
 # (seal_add_check)
 _seal_file_directive() {
     local tree="$1" f link out rec kind name line why files=()
-    _seal_scan_dirs "$tree"
-    [[ ${#_SEAL_DIRS[@]} -gt 0 ]] || return 1
+    if ! _seal_scan_dirs "$tree"; then
+        printf '%s: NOTHING SCANNED, no directive found or judged: the source scope (SOURCE_SHA_SCOPE in %s, read by lib_scope.sh) could not be read or names no directory of this tree\nthe scope names the directories the FILE rule scans; with none scanned, nothing would be found wrong, so the tree is refused' "$tree" "$_SEAL_LIB_DIR/../.claude/baton-flip.conf"
+        return 0
+    fi
     link="$(find "${_SEAL_DIRS[@]}" -type l -print 2>/dev/null | LC_ALL=C sort | head -1)"
     if [[ -n "$link" ]]; then
         printf '%s: a symbolic link\nrule g: a symbolic link is listed by the digest by its name only and find does not follow a linked directory, so the file or directory it stands for is never read' "${link#"$tree"/}"
