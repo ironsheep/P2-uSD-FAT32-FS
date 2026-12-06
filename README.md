@@ -81,7 +81,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 
 The microSD add-on board plugs into any P2 8-pin header group. See the [Driver Tutorial](DOCs/SD-CARD-DRIVER-TUTORIAL.md#using-a-different-8-pin-header-group) for pin reassignment and a complete header group reference table.
 
-The regression suites in `src/regression-tests/` run their tests on cog 1 under a cog-0 observer, with the driver worker on cog 2 and a bus-monitor cog (idle unless armed) on cog 7. They also move the debugger's receive pin to P54, so P54 must be free on your board when you run them. The suite shape is in [`src/regression-tests/README.md`](src/regression-tests/README.md).
+The regression suites in `src/regression-tests/` run their tests on cog 1 under a cog-0 observer, with the driver worker on cog 2 and a bus-monitor cog (idle unless armed) on cog 7; a build that arms the monitor before the first mount has the worker on cog 6, because a new cog goes first to a free cog whose even/odd partner is running. They also move the debugger's receive pin to P54, so P54 must be free on your board when you run them. The suite shape is in [`src/regression-tests/README.md`](src/regression-tests/README.md).
 
 ## Quick Start
 
