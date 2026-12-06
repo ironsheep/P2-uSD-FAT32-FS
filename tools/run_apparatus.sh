@@ -70,7 +70,9 @@
 #
 # Every probe downloads to the P2. The filemap probe and the mount arms need a FAT32 card in the
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
-# sector, and puts the cells and the sector back.
+# sector, and puts the cells and the sector back. The logger probe (RT_apparatus_logger) needs
+# the socket EMPTY, since it drives SD write and erase frames on the bus, and a jumper from P61 to
+# P55; run it alone, with --only.
 #
 # Usage:  ./run_apparatus.sh [--list | --build-only | --seal DIR | --manifest FILE --manifest-md5 HEX] [--only NAME]... [--external] [--usb-dump] [-p DEV]
 #   --list         print the command for every run and run nothing (no hardware is touched)
@@ -452,6 +454,8 @@ RT_apparatus_helpers.self_match
 RT_apparatus_identity
 RT_apparatus_identity.balanced
 RT_apparatus_identity.control
+RT_apparatus_logger
+RT_apparatus_logger.control
 RT_apparatus_notrun
 RT_apparatus_notrun.control
 RT_apparatus_observer

@@ -69,11 +69,13 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recprobe" \
          "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#recone" \
-         "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#log" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exoff" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exext" \
-         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exsmall"; do
+         "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exsmall" \
+         "$ROOT/src/regression-tests/SD_bus_logger_example.spin2" \
+         "$ROOT/src/regression-tests/SD_bus_logger_example.spin2#logwrong" \
+         "$ROOT/src/regression-tests/SD_bus_logger_example.spin2#logdepth"; do
     # A "#watch" entry is the same file built a second time with the opt-in write watch
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
@@ -109,9 +111,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # (MON_LANDED_PADS, with the pads overridden where the suite declares the monitor). "#recone" is
     # the one-shot instrument (BUS_ONESHOT), compiled into the monitor's own apparatus probe, whose
     # default build is the one-shot engine; nothing there calls the instrument, and a method nothing
-    # calls is compiled all the same. "#log" is the SD write logger (BUS_LOGGER), compiled into the
-    # same probe in the same way, at the logger's default pins and depth. Each binary goes to a
-    # scratch directory.
+    # calls is compiled all the same. Each binary goes to a scratch directory.
     # The bus recorder's example (src/regression-tests/SD_bus_recorder_example.spin2) is named here
     # because no glob reaches it. Its plain entry is its default build, which defines BUS_INSTRUMENT
     # itself and records the Edge socket at the default depth. "#exoff" is the same program without
@@ -119,6 +119,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # header's wiring (SD_PINS_EXTERNAL: the eight pin overrides on the recorder's declaration, the
     # only build of them here), and "#exsmall" the smaller ring (EXAMPLE_SMALL_DEPTH). The three
     # variants' binaries go to a scratch directory.
+    # The SD write logger (the monitor built with BUS_LOGGER) is compiled by its example
+    # (src/regression-tests/SD_bus_logger_example.spin2), named here because no glob reaches it, and
+    # by its apparatus probe and its card diagnostic, which the globs reach. The example's plain entry
+    # is the logger at its default pins and depth on the Edge socket, which the example defines
+    # itself. "#logwrong" is the receiver on P52 (EXAMPLE_LOG_RX_52: LOG_RX = 52, 7 pins from MOSI,
+    # which arm() refuses by rule 12 at run time, and which still has to compile), and "#logdepth"
+    # the smallest record memory (EXAMPLE_SMALL_DEPTH: LOG_DEPTH = 64). Both binaries go to a
+    # scratch directory.
     # A variant that names a SCRATCH binary (-o) has it written to a scratch directory and removed, so
     # the .bin the plain entry for the same file wrote (src/UTILS/SD_format_card.bin, diagnostic-tests/
     # SD_bus_transaction_audit.bin) stays the user build or the default arm.
@@ -215,10 +223,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#recone"}"
             DEFS="-D BUS_INSTRUMENT -D BUS_ONESHOT"
             SCRATCH_BIN="RT_apparatus_busmon_recone" ;;
-        *"#log")
-            f="${f%"#log"}"
-            DEFS="-D BUS_INSTRUMENT -D BUS_LOGGER"
-            SCRATCH_BIN="RT_apparatus_busmon_log" ;;
+        *"#logwrong")
+            f="${f%"#logwrong"}"
+            DEFS="-D EXAMPLE_LOG_RX_52"
+            SCRATCH_BIN="SD_bus_logger_example_logwrong" ;;
+        *"#logdepth")
+            f="${f%"#logdepth"}"
+            DEFS="-D EXAMPLE_SMALL_DEPTH"
+            SCRATCH_BIN="SD_bus_logger_example_logdepth" ;;
         *"#exoff")
             f="${f%"#exoff"}"
             DEFS="-D EXAMPLE_NO_RECORDER"

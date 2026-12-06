@@ -1,0 +1,547 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_logger_known_writes.spin2
+''   Purpose.... Known answers for the SD write logger on a real card: raw writes and an erase
+''               whose sectors and CRC16 folds the program knows, logged, with the program's
+''               own list of what the log must say printed beside the log
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT DOES
+''
+''   Two logged windows, each its own log (seq=1, seq=2), each followed by the list of changes
+''   the program made, one "EXPECT seq=<k> ..." line per entry in the form of the CHANGED list
+''   tools/log_decode.py prints, and closed by "EXPECT seq=<k> END entries=<n>":
+''
+''   Window 1, raw writes, after initCardOnly() (no filesystem, so the driver writes nothing of
+''   its own). Sectors S..S+9 (S = W1_BASE) are read and kept first, then:
+''       writeSectorRaw(S, pattern)              WRITE sector S (1), crc16 of the block
+''       writeSectorsRaw(S+1, 8, pattern)        WRITE sectors S+1..S+8 (8), fold of the 8 CRC16s
+''       writeSectorsRaw(S, 10, kept)            WRITE sectors S..S+9 (10), the restore
+''
+''   Window 2, the erase, after mount(). The eraseBlockSectors() sectors from E (E = W2_BASE,
+''   a multiple of the span) are read and kept first, then:
+''       debugEraseBlock(E)                      ERASE sectors E..E+n-1 (n): CMD32, CMD33, CMD38
+''       writeSectorsRaw(E, n, kept)             the restore; and, as the first write of a mounted
+''                                               session, the driver's in-use mark before it:
+''                                               FAT1's first sector, written to FAT1 and then to
+''                                               FAT2 with FAT[1]'s clean-shutdown bit cleared
+''   so the list is ERASE E (n); WRITE fat1 (1) crc16; WRITE fat2 (1) crc16, the same block;
+''   WRITE E..E+n-1 (n) fold. The program finds fat1 and fat2 from the card's MBR and boot
+''   sector, read in raw mode before the mount, and computes the mark's block from FAT1's first
+''   sector as read then.
+''
+''   Each CRC16 is the program's own (CRC-16-CCITT, polynomial $1021, initial 0, the SD data
+''   CRC), over the bytes it handed the driver. A fold is computed as the logger's record
+''   defines it: from 0, for each block, fold := (fold rotated left 1 within 16 bits) XOR crc16.
+''   A one-block entry's fold is its crc16, and the host prints it as "crc16=".
+''
+''   After each window the restored sectors are read back and compared with what was kept; a
+''   difference is an "ERROR:" line. The window-2 volume is unmounted after its log is printed,
+''   which writes the session's verdict to FAT[1] outside the log.
+''
+'' WHAT PASSES
+''
+''   The program's last line is "SD logger known writes: ok" when every call succeeded, the
+''   restores read back exactly, and the driver re-sent no write; otherwise "ERROR: ..." and the
+''   count. That says the program did what its list says. Whether the LOGGER agrees is the
+''   host's comparison: for each seq,
+''       python3 log_decode.py --changed-only --no-merge logs/<the run's log>
+''   must print a CHANGED list equal, entry for entry, to the EXPECT lines of that seq (kind,
+''   sectors, count, and the crc16 or fold where one is given; the record numbers are the
+''   log's), headed "complete", with no SUSPECT entry, and every CMD record crc7=ok. --no-merge
+''   is needed: window 1's first two writes are contiguous, and the default list would merge
+''   them.
+''
+''   A write the driver re-sends after the card refused it on CRC is a real entry the list
+''   cannot name (which block went twice is not reported). getWriteCRCRetryCount() is read
+''   around each window, and a re-send there is an "ERROR:" line: run it again.
+''
+'' THE CARD
+''
+''   A card from the formattable catalog, with the logger's jumper from P61 (SCK) to P55. The
+''   card must reach past W2_BASE + ERASE_MAX_SECTORS (about 489 MB) and hold a FAT32 volume in
+''   MBR partition 1. Every sector the program writes is put back as it was read; a run cut
+''   short between a write and its restore leaves those sectors changed.
+''
+''   THE WRITE GATE. Before anything is written, the card's CID is read and judged by
+''   isp_rt_cards' neverFormat(): a card that must never be written, or a CID that does not
+''   read, stops the program with an "ERROR:" line and nothing written.
+''
+'' RUNNING IT
+''
+''       cd tools
+''       ./run_test.sh ../diagnostic-tests/SD_logger_known_writes.spin2 -t 120
+''       python3 log_decode.py --changed-only --no-merge logs/<the run's log>
+''
+'' =================================================================================================
+
+#define BUS_INSTRUMENT                          ' the instrument, built as the logger
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_LOGGER
+#pragma exportdef BUS_LOGGER
+
+#pragma exportdef SD_INCLUDE_RAW                ' initCardOnly() and the raw sector calls
+#pragma exportdef SD_INCLUDE_REGISTERS          ' readCIDRaw(), for the write gate
+#pragma exportdef SD_INCLUDE_HEALTH             ' getWriteCRCRetryCount()
+#pragma exportdef SD_INCLUDE_TEST_HOOKS         ' debugEraseBlock()
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    ' Cog 0 prints every line; cog 7, the logger's, stays out of the mask.
+    DEBUG_COGS      = %0000_0001
+
+    ' The P2 Edge card socket. The logger's receiver is on P56, its clock pad P55, its defaults.
+    SD_CS           = 60
+    SD_MOSI         = 59
+    SD_MISO         = 58
+    SD_SCK          = 61
+
+    SECTOR_BYTES    = 512
+
+    ' Window 1: ten sectors from W1_BASE, far into the data area of any catalog card.
+    W1_BASE         = 1_000_000
+    W1_SECTORS      = 10
+    W1_MULTI        = 8                         ' the CMD25 of window 1, at W1_BASE + 1
+
+    ' Window 2: the erase span from W2_BASE, which must be a multiple of the span. The span is
+    ' 128 sectors on every SDHC and SDXC card (eraseBlockSectors()); the buffer holds that many.
+    W2_BASE         = 1_000_064                 ' 7_813 * 128
+    ERASE_MAX_SECTORS = 128
+
+    ' The card's MBR and FAT32 boot sector, as the driver's mount reads them.
+    MBR_PART1_TYPE  = 446 + 4
+    MBR_PART1_LBA   = 446 + 8
+    BOOT_SIG_AT     = 510
+    BPB_RESERVED_AT = 14                        ' WORD: reserved sectors before FAT1
+    BPB_NUM_FATS_AT = 16                        ' BYTE: 2
+    BPB_FAT_SIZE_AT = 36                        ' LONG: sectors per FAT
+    PART_FAT32_CHS  = $0B
+    PART_FAT32_LBA  = $0C
+    FAT1_CELL_AT    = 4                         ' FAT[1] in the first sector of a FAT
+    FAT1_CLEAN_BIT  = $0800_0000                ' its clean-shutdown bit, cleared by the session's mark
+
+    FINISH_MS       = 1_000
+    DRAIN_MS        = 300
+
+OBJ
+
+    sd    : "micro_sd_fat32_fs"
+    log   : "isp_bus_monitor"                   ' the logger at its defaults
+    cards : "isp_rt_cards"                      ' the write gate
+
+DAT
+
+    failures        LONG    0                   ' calls that failed, and checks that did not hold
+    cid             BYTE    0[16]
+    markBuf         BYTE    0[SECTOR_BYTES]     ' FAT1's first sector as the mark will write it
+    patBuf          BYTE    0[SECTOR_BYTES * (1 + W1_MULTI)]
+    chkBuf          BYTE    0[SECTOR_BYTES]     ' one sector read back
+                    ALIGNL
+    keepBuf         BYTE    0[SECTOR_BYTES * ERASE_MAX_SECTORS]     ' the sectors a window changes, as read before it
+    tail1           BYTE    "id=known_writes win=RAW", 0
+    tail2           BYTE    "id=known_writes win=ERASE", 0
+
+
+PUB go() | status, bGate, fat1, fat2
+'' The gate, window 1, the mount, window 2, the shutdown, and the verdict. A step that fails
+'' prints one "ERROR:" line, and what depends on it is skipped.
+''
+'' @local status - the last driver call's
+'' @local bGate - TRUE when the card may be written and reaches past both windows
+'' @local fat1 - FAT1's first sector, from the card's boot sector (-1 when not found)
+'' @local fat2 - FAT2's first sector (-1 when not found)
+
+    debug("=== SD logger known writes ===")
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        failed(@"sd.initCardOnly()", status)
+    else
+        bGate := writeGate()
+        if bGate
+            fat1, fat2 := fatSectors()
+            windowRaw()
+            status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+            if status < 0
+                failed(@"sd.mount()", status)
+            else
+                windowErase(fat1, fat2)
+                status := sd.unmount()
+                if status < 0
+                    failed(@"sd.unmount()", status)
+
+    status := sd.stop()
+    if status < 0
+        failed(@"sd.stop()", status)
+    if failures
+        debug("ERROR: SD logger known writes: ", udec_(failures), " failure(s)")
+    else
+        debug("SD logger known writes: ok")
+    waitms(DRAIN_MS)
+    debug("END_SESSION")
+
+
+PRI writeGate() : bOk | status, pWhy, sectors
+' Read the CID and refuse a card that must never be written; then check the card reaches past
+' both windows.
+'
+' @returns bOk - TRUE when the program may write
+' @local status - readCIDRaw()'s
+' @local pWhy - the refusal's word, or 0
+' @local sectors - the card's size
+
+    bOk := FALSE
+    status := sd.readCIDRaw(@cid)
+    if status < 0
+        failed(@"sd.readCIDRaw() for the write gate: nothing is written", status)
+        return
+    pWhy := cards.refusalToken(@cid)
+    if cards.neverFormat(@cid)
+        failures++
+        debug("ERROR: the write gate refused the card in the socket (", zstr_(pWhy), "): it must never be written, and nothing is written")
+        return
+    sectors := sd.cardSizeSectors()
+    debug("card: ", udec_(sectors), " sectors; window 1 at ", udec_(W1_BASE), ", window 2 at ", udec_(W2_BASE))
+    if sectors +< W2_BASE + ERASE_MAX_SECTORS
+        failures++
+        debug("ERROR: the card ends at sector ", udec_(sectors), ", before window 2's last: nothing is written")
+        return
+    bOk := TRUE
+
+
+PRI fatSectors() : fat1, fat2 | status, vbr, ptype
+' Find FAT1's and FAT2's first sectors as the mount will (MBR partition 1, its boot sector),
+' and build in markBuf the block the session's mark will write: FAT1's first sector with
+' FAT[1]'s clean-shutdown bit cleared.
+'
+' @returns fat1 - FAT1's first sector, or -1
+' @returns fat2 - FAT2's first sector, or -1
+' @local status - the last read's
+' @local vbr - the boot sector
+' @local ptype - partition 1's type
+
+    fat1 := fat2 := -1
+    if (status := sd.readSectorRaw(0, @chkBuf)) < 0
+        failed(@"sd.readSectorRaw(MBR)", status)
+        return
+    ptype := chkBuf[MBR_PART1_TYPE]
+    vbr := bytesLong(@chkBuf + MBR_PART1_LBA)
+    if bytesWord(@chkBuf + BOOT_SIG_AT) <> $AA55 OR (ptype <> PART_FAT32_CHS AND ptype <> PART_FAT32_LBA) OR vbr == 0
+        failures++
+        debug("ERROR: sector 0 is not an MBR with a FAT32 partition 1 (type ", uhex_byte_(ptype), ")")
+        return
+    if (status := sd.readSectorRaw(vbr, @chkBuf)) < 0
+        failed(@"sd.readSectorRaw(boot sector)", status)
+        return
+    if chkBuf[BPB_NUM_FATS_AT] <> 2
+        failures++
+        debug("ERROR: the boot sector names ", udec_(chkBuf[BPB_NUM_FATS_AT]), " FATs, not 2")
+        return
+    fat1 := vbr + bytesWord(@chkBuf + BPB_RESERVED_AT)
+    fat2 := fat1 + bytesLong(@chkBuf + BPB_FAT_SIZE_AT)
+    if (status := sd.readSectorRaw(fat1, @markBuf)) < 0
+        failed(@"sd.readSectorRaw(FAT1's first sector)", status)
+        fat1 := fat2 := -1
+        return
+    LONG[@markBuf + FAT1_CELL_AT] &= !FAT1_CLEAN_BIT
+    debug("volume: boot sector ", udec_(vbr), ", FAT1 at ", udec_(fat1), ", FAT2 at ", udec_(fat2))
+
+
+PRI windowRaw() | stSave, st1, st2, st3, retries, crcOne, foldMulti, foldRestore
+' Window 1: a single write, a multi-block write and the restore, logged as seq=1.
+'
+' @local stSave - the read of the sectors kept
+' @local st1 - writeSectorRaw()'s (st2: the CMD25's; st3: the restore's)
+' @local retries - getWriteCRCRetryCount() before the window
+' @local crcOne - the single block's CRC16
+' @local foldMulti - the fold of the CMD25's eight blocks
+' @local foldRestore - the fold of the restore's ten blocks
+
+    if (stSave := sd.readSectorsRaw(W1_BASE, W1_SECTORS, @keepBuf)) < 0
+        failed(@"sd.readSectorsRaw(window 1, kept): nothing is written", stSave)
+        return
+    fillPattern(@patBuf, 1 + W1_MULTI)
+    crcOne := crc16Of(@patBuf, SECTOR_BYTES)
+    foldMulti := foldOf(@patBuf + SECTOR_BYTES, W1_MULTI)
+    foldRestore := foldOf(@keepBuf, W1_SECTORS)
+    retries := sd.getWriteCRCRetryCount()
+    ifnot startLog(1)
+        return
+    st1 := sd.writeSectorRaw(W1_BASE, @patBuf)
+    st2 := sd.writeSectorsRaw(W1_BASE + 1, W1_MULTI, @patBuf + SECTOR_BYTES)
+    st3 := sd.writeSectorsRaw(W1_BASE, W1_SECTORS, @keepBuf)
+    if endLog()
+        expectOne(1, @"WRITE", W1_BASE, crcOne)
+        expectRange(1, @"WRITE", W1_BASE + 1, W1_MULTI, foldMulti, TRUE)
+        expectRange(1, @"WRITE", W1_BASE, W1_SECTORS, foldRestore, TRUE)
+        debug("EXPECT seq=1 END entries=3")
+        printLog(1, @tail1)
+    logOk(log.stop(), @"log.stop()")
+    checkStatus(st1, @"sd.writeSectorRaw(S, pattern)")
+    checkStatus(st2, @"sd.writeSectorsRaw(S+1, 8, pattern)")
+    checkStatus(st3, @"sd.writeSectorsRaw(S, 10, kept): the restore")
+    checkRetries(1, retries)
+    checkRestored(W1_BASE, W1_SECTORS)
+
+
+PRI windowErase(fat1, fat2) | n, stSave, stE, stR, retries, crcMark, foldRestore
+' Window 2: the erase and its restore, logged as seq=2.
+'
+' @param fat1 - FAT1's first sector, or -1 when it was not found
+' @param fat2 - FAT2's first sector
+' @local n - the erase span
+' @local stSave - the read of the sectors kept
+' @local stE - debugEraseBlock()'s
+' @local stR - the restore's
+' @local retries - getWriteCRCRetryCount() before the window
+' @local crcMark - the CRC16 of the block the session's mark writes
+' @local foldRestore - the fold of the restore's n blocks
+
+    n := sd.eraseBlockSectors()
+    if n < 1 OR n > ERASE_MAX_SECTORS OR (W2_BASE // n) <> 0 OR fat1 < 0
+        failures++
+        debug("ERROR: window 2 not run: erase span ", sdec_(n), " (1..", udec_(ERASE_MAX_SECTORS), ", dividing ", udec_(W2_BASE), "), FAT1 at ", sdec_(fat1))
+        return
+    if (stSave := sd.readSectorsRaw(W2_BASE, n, @keepBuf)) < 0
+        failed(@"sd.readSectorsRaw(window 2, kept): nothing is erased", stSave)
+        return
+    crcMark := crc16Of(@markBuf, SECTOR_BYTES)
+    foldRestore := foldOf(@keepBuf, n)
+    debug("volume flags at mount: ", uhex_byte_(sd.volumeFlagsAtMount()))
+    retries := sd.getWriteCRCRetryCount()
+    ifnot startLog(2)
+        return
+    stE := sd.debugEraseBlock(W2_BASE)
+    stR := sd.writeSectorsRaw(W2_BASE, n, @keepBuf)
+    if endLog()
+        expectRange(2, @"ERASE", W2_BASE, n, 0, FALSE)
+        expectOne(2, @"WRITE", fat1, crcMark)
+        expectOne(2, @"WRITE", fat2, crcMark)
+        expectRange(2, @"WRITE", W2_BASE, n, foldRestore, TRUE)
+        debug("EXPECT seq=2 END entries=4")
+        printLog(2, @tail2)
+    logOk(log.stop(), @"log.stop()")
+    checkStatus(stE, @"sd.debugEraseBlock(E)")
+    checkStatus(stR, @"sd.writeSectorsRaw(E, n, kept): the restore")
+    checkRetries(2, retries)
+    checkRestored(W2_BASE, n)
+
+
+PRI startLog(tag) : bOn
+' Point the logger at debug(), arm it, trigger it and put NOTE tag in the log. The ifs nest:
+' Spin2's AND evaluates both of its sides.
+'
+' @param tag - the window's number, the NOTE record's tag
+' @returns bOn - TRUE when the logger is logging and the note was taken
+
+    bOn := FALSE
+    if logOk(log.setOutput(@emit), @"log.setOutput()")
+        if logOk(log.arm(log.TRIG_CALLER, 0), @"log.arm()")
+            if logOk(log.trigger(), @"log.trigger()")
+                bOn := logOk(log.note(tag), @"log.note()")
+    ifnot bOn
+        logOk(log.stop(), @"log.stop()")
+
+
+PRI endLog() : bOk
+' Freeze the log and wait for the logger's cog.
+'
+' @returns bOk - TRUE when the log is ready to print
+
+    bOk := FALSE
+    if logOk(log.freeze(), @"log.freeze()")
+        bOk := logOk(log.finish(FINISH_MS), @"log.finish()")
+
+
+PRI printLog(seq, pTail)
+' Print the log after its EXPECT lines.
+'
+' @param seq - the log's number
+' @param pTail - the label's words
+
+    logOk(log.printAll(seq, pTail), @"log.printAll()")
+
+
+PRI expectOne(seq, pKind, sector, crc)
+' One EXPECT line for a one-block write.
+'
+' @param seq - the log
+' @param pKind - "WRITE"
+' @param sector - the sector
+' @param crc - the block's CRC16
+
+    debug("EXPECT seq=", udec_(seq), " ", zstr_(pKind), " sector ", udec_(sector), " (1) crc16=", uhex_word_(crc))
+
+
+PRI expectRange(seq, pKind, first, count, fold, bFold)
+' One EXPECT line for a range.
+'
+' @param seq - the log
+' @param pKind - "WRITE" or "ERASE"
+' @param first - the first sector
+' @param count - the sectors
+' @param fold - the fold of the blocks' CRC16s
+' @param bFold - TRUE when the entry carries a fold (a write)
+
+    if bFold
+        debug("EXPECT seq=", udec_(seq), " ", zstr_(pKind), " sectors ", udec_(first), "..", udec_(first + count - 1), " (", udec_(count), ") fold=", uhex_word_(fold))
+    else
+        debug("EXPECT seq=", udec_(seq), " ", zstr_(pKind), " sectors ", udec_(first), "..", udec_(first + count - 1), " (", udec_(count), ")")
+
+
+PRI checkStatus(status, pCall)
+' @param status - a driver call's status
+' @param pCall - its name
+
+    if status < 0
+        failed(pCall, status)
+
+
+PRI checkRetries(seq, before) | n
+' A write the driver re-sent in the window is an entry the EXPECT list does not name.
+'
+' @param seq - the window
+' @param before - getWriteCRCRetryCount() before it
+' @local n - the re-sends in the window
+
+    n := sd.getWriteCRCRetryCount() - before
+    if n <> 0
+        failures++
+        debug("ERROR: window ", udec_(seq), ": the driver re-sent ", udec_(n), " write(s) refused on CRC; the log holds entries its EXPECT list does not name: run it again")
+
+
+PRI checkRestored(first, count) | k, status, j
+' Read each restored sector back and compare it with the copy kept before the window.
+'
+' @param first - the first sector
+' @param count - the sectors, the first count of keepBuf
+' @local k - a sector of the range
+' @local status - its read's
+' @local j - a long of it
+
+    repeat k from 0 to count - 1
+        if (status := sd.readSectorRaw(first + k, @chkBuf)) < 0
+            failed(@"sd.readSectorRaw(restored sector)", status)
+            return
+        repeat j from 0 to SECTOR_BYTES / 4 - 1
+            if LONG[@chkBuf][j] <> LONG[@keepBuf + k * SECTOR_BYTES][j]
+                failures++
+                debug("ERROR: sector ", udec_(first + k), " does not read back as it was before the window")
+                return
+
+
+PRI fillPattern(p, count) | k, j
+' The blocks window 1 writes: byte j of block k is (j * 7 + k * 13 + $5A) & $FF.
+'
+' @param p - the first block
+' @param count - the blocks
+' @local k - a block
+' @local j - a byte of it
+
+    repeat k from 0 to count - 1
+        repeat j from 0 to SECTOR_BYTES - 1
+            BYTE[p][k * SECTOR_BYTES + j] := j * 7 + k * 13 + $5A
+
+
+PRI foldOf(p, count) : fold | k
+' The logger's fold over count blocks: from 0, fold := (fold ROL 1 within 16 bits) XOR crc16.
+'
+' @param p - the first block
+' @param count - the blocks
+' @returns fold - the fold
+' @local k - a block
+
+    repeat k from 0 to count - 1
+        fold := (((fold << 1) | (fold >> 15)) & $FFFF) ^ crc16Of(p + k * SECTOR_BYTES, SECTOR_BYTES)
+
+
+PRI crc16Of(p, len) : crc | j, x
+' CRC-16-CCITT (polynomial $1021, initial 0), the SD data CRC: 512 bytes of $FF give $7FA1.
+'
+' @param p - the bytes
+' @param len - how many
+' @returns crc - the 16 bits
+' @local j - a byte
+' @local x - the byte's step
+
+    repeat j from 0 to len - 1
+        x := ((crc >> 8) ^ BYTE[p][j]) & $FF
+        x ^= x >> 4
+        crc := ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & $FFFF
+
+
+PRI bytesWord(p) : value
+' @param p - two bytes, little-endian, at any alignment
+' @returns value - the word
+
+    value := BYTE[p] | (BYTE[p][1] << 8)
+
+
+PRI bytesLong(p) : value
+' @param p - four bytes, little-endian, at any alignment
+' @returns value - the long
+
+    value := BYTE[p] | (BYTE[p][1] << 8) | (BYTE[p][2] << 16) | (BYTE[p][3] << 24)
+
+
+PRI emit(pLine)
+' The logger's output: one transcript line a call.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+
+PRI failed(pCall, status)
+' @param pCall - the call that failed
+' @param status - its negative status
+
+    failures++
+    debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status))
+
+
+PRI logOk(status, pCall) : bOk
+' @param status - what a logger call returned
+' @param pCall - its name
+' @returns bOk - TRUE when it returned 0
+
+    bOk := status == 0
+    ifnot bOk
+        failures++
+        debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status), ": ", zstr_(log.errorText(status)))
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

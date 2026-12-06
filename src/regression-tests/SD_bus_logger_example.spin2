@@ -1,0 +1,308 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_bus_logger_example.spin2
+''   Purpose.... Example: log what the host sends the SD card while the driver writes one
+''               sector, and print the log for the host tools
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT SHOWS
+''
+''   The SD write logger (isp_bus_monitor.spin2 built with BUS_LOGGER) decodes, from cog 7, the
+''   commands the host sends the card on MOSI, and writes one 16-byte record for each: the
+''   command, its argument and CRC byte, how its transaction ended, and for a write the count of
+''   the blocks sent and a fold of their CRC16s. The blocks themselves are counted, never kept,
+''   so a long log of writes fits in a small memory. This program starts the card without a
+''   filesystem, reads the card's last sector, logs the driver writing the same bytes back,
+''   prints the log, and shuts the driver down:
+''
+''       log.setOutput(@emit)                where the logger's printed lines go
+''       log.arm(log.TRIG_CALLER, 0)         check the pins, clear the record memory, start cog 7
+''       log.trigger()                       logging starts
+''       sd.writeSectorRaw(sector, @buf)     the code under study: one CMD24 and one block
+''       log.freeze()                        logging stops as the call returns
+''       log.finish(FINISH_MS)               wait for cog 7, read its counts
+''       log.printAll(1, @"id=...")          the label, the reading and the records, for the host
+''       log.stop()                          give cog 7 and its lock back
+''
+''   Every call returns a status, 0 or a negative code, and the program checks each one: a
+''   call that fails prints one line that starts "ERROR:" and names the call, the status and
+''   log.errorText() of it. Whatever the logger did, the program ends with sd.stop(), and then
+''   says how the run went in one last line before END_SESSION:
+''
+''       SD bus logger example: ok                              every call returned success
+''       ERROR: SD bus logger example: <n> call(s) failed       one or more did not
+''
+''   tools/run_test.sh reads a program that prints no test totals by its words, and "ERROR:"
+''   is one it takes for a run that did not pass. So a failed run is reported as a failure by
+''   the runner, and a run with no such line as a pass.
+''
+'' WHAT THE LOG SHOULD SAY
+''
+''   Before it prints the log the program prints the one change it made, in the form the host
+''   tool's list takes: "EXPECT WRITE sector <n> (1)". tools/log_decode.py, run on the log,
+''   prints the CMD24 record and a CHANGED list that names that sector and nothing else; the
+''   driver's other commands in the window (CMD13, for one) are listed as records and change
+''   nothing.
+''
+'' TWO THINGS TO KEEP WHEN YOU COPY THIS
+''
+''   - Make every log. call from the cog that armed the logger. That cog owns the log, and the
+''     calls that drive or print it are refused from any other cog (E_NOT_OWNER). Here cog 0
+''     makes every call.
+''   - An output method that does not print through debug() must be told to write the cog
+''     prefix: log.setCogPrefix(TRUE), before log.arm(). tools/log_decode.py finds the label, the
+''     block headings and every row of the records by the debugger's "Cog<n>  " prefix. emit()
+''     here prints through debug(), which writes the prefix itself.
+''
+'' THE WIRING
+''
+''   The logger reads MOSI and SCK through one smart pin, LOG_RX, in synchronous-receive mode:
+''   its A input reads BUS_MOSI and its B input reads SCK on LOG_CLK_PAD. Each must lie within 3
+''   pins of LOG_RX. On the P2 Edge card socket (MISO P58, MOSI P59, CS P60, SCK P61) no free pin
+''   is within 3 of both MOSI and SCK, so SCK is brought to one with a jumper:
+''
+''       a jumper from P61 (SCK) to P55        LOG_CLK_PAD = 55
+''       the receiver on P56                   LOG_RX = 56, 3 from MOSI, 1 from the pad
+''
+''   These are the logger's defaults, so its declaration names no pin. P55 and P56 must be free
+''   in the design. The logger configures P56 alone and never drives a bus pin or the pad. It
+''   observes no pin of the debugger's, so DEBUG_PIN_RX stays where it is.
+''
+''   For other wiring, override LOG_RX and LOG_CLK_PAD on the declaration (and BUS_MISO,
+''   BUS_MOSI, BUS_CS and BUS_SCK when the card is elsewhere). log.arm() checks the wiring and
+''   returns E_PINS for one the logger cannot use; log.errorText(log.E_PINS) then names the rule
+''   and the pins. The build with -D EXAMPLE_LOG_RX_52 shows that: LOG_RX = 52 is 7 pins from
+''   MOSI, beyond the A input's reach, so log.arm() refuses it, the program prints the rule, and
+''   it writes nothing.
+''
+'' THE DEPTH
+''
+''   LOG_DEPTH is the record memory in bytes, a multiple of 64 and at least 64: 16 bytes a
+''   record. The default, 65_536, holds 4_096 records. A CMD25 of any length is one record, so
+''   the depth counts commands, not data. A memory that fills stops writing and counts the
+''   records it could not keep (log.overflow(), and "overflow=" on the reading line). The build
+''   with -D EXAMPLE_SMALL_DEPTH takes LOG_DEPTH = 64, four records. The memory is the logger's
+''   own DAT, log.MEMORY_BYTES in all, so it is part of the program image.
+''
+'' LIMITS TO KNOW
+''
+''   - It needs cog 7, free, and one hardware lock. Cog 7 must be out of DEBUG_COGS.
+''   - What it logs is what the host SENT. Whether the card took a block is on MISO, which this
+''     build does not read.
+''   - The argument is the sector on SDHC and SDXC cards; an SDSC card is sent a byte address
+''     (tools/log_decode.py --byte-addressed).
+''   - Declare the logger once in a program.
+''
+'' RUNNING IT
+''
+''       cd tools
+''       ./run_test.sh ../src/regression-tests/SD_bus_logger_example.spin2
+''       python3 log_decode.py logs/<the run's log>
+''
+''   The program reads the card's last sector and writes the same 512 bytes back to it; it
+''   changes no byte on the card. It starts the card with initCardOnly(), so no filesystem is
+''   mounted and the driver writes nothing of its own to the card.
+''
+'' =================================================================================================
+
+' CONDITIONAL
+'   EXAMPLE_LOG_RX_52     the receiver on P52, a wiring the logger refuses (log.arm() returns E_PINS)
+'   EXAMPLE_SMALL_DEPTH   a 64-byte record memory, four records, instead of the default 65_536
+
+#define BUS_INSTRUMENT                          ' the instrument, built as the logger
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_LOGGER
+#pragma exportdef BUS_LOGGER
+
+' The driver's raw sector calls, which this program logs.
+#pragma exportdef SD_INCLUDE_RAW
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    ' The cogs that may print through debug(): cog 0, which prints every line of this program
+    ' and of the logger. Cog 7, the logger's cog, must stay out of the mask.
+    DEBUG_COGS      = %0000_0001
+
+    ' The SD card's pins: the P2 Edge module's card socket.
+    SD_CS           = 60
+    SD_MOSI         = 59
+    SD_MISO         = 58
+    SD_SCK          = 61
+
+    ' The record memory, in bytes (THE DEPTH above).
+#ifdef EXAMPLE_SMALL_DEPTH
+    RECORD_BYTES    = 64
+#else
+    RECORD_BYTES    = 65_536
+#endif
+
+    FINISH_MS       = 1_000                     ' log.finish()'s longest wait for cog 7, which answers a freeze in microseconds
+    LOG_SEQ         = 1                         ' this transcript's one log
+
+    SECTOR_BYTES    = 512
+
+    DRAIN_MS        = 300                       ' lets the debug output drain before END_SESSION
+
+OBJ
+
+    sd  : "micro_sd_fat32_fs"
+#ifdef EXAMPLE_LOG_RX_52
+    log : "isp_bus_monitor" | LOG_RX = 52, LOG_DEPTH = RECORD_BYTES        ' refused at log.arm(): 7 pins from MOSI
+#else
+    log : "isp_bus_monitor" | LOG_DEPTH = RECORD_BYTES                     ' the Edge socket and the jumper to P55 are the logger's defaults
+#endif
+
+DAT
+
+    failures        LONG    0                               ' calls that returned a failure, driver's and logger's
+    sectorBuf       BYTE    0[SECTOR_BYTES]
+    labelTail       BYTE    "id=example win=WRITE", 0       ' this program's own words on the log's label
+
+
+PUB go() | status, sector, bLogging
+'' Start the card, read its last sector, write it back with the write logged, print the log,
+'' and shut the driver down. A step that fails prints one "ERROR:" line and the program goes on
+'' to the shutdown. The last line before END_SESSION says how the run went: "ERROR:" and the
+'' count of calls that failed, which the headless runner reads as a run that did not pass, or
+'' "ok".
+''
+'' @local status - what the last driver call returned
+'' @local sector - the sector read and written back: the card's last
+'' @local bLogging - TRUE once the logger is logging
+
+    emit(@"=== SD bus logger example ===")
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        driverFailed(@"sd.initCardOnly()", status)
+    else
+        sector := sd.cardSizeSectors() - 1
+        if sector < 0
+            driverFailed(@"sd.cardSizeSectors()", sd.error())
+        else
+            status := sd.readSectorRaw(sector, @sectorBuf)
+            if status < 0
+                driverFailed(@"sd.readSectorRaw()", status)
+            elseif startLogging()
+                status := sd.writeSectorRaw(sector, @sectorBuf)     ' the code under study: the same bytes back
+                endLogging(sector, status == 0)                     ' freezes first, as the write returns
+                if status < 0
+                    driverFailed(@"sd.writeSectorRaw()", status)
+            ' stop() is called whatever happened above: it gives back cog 7 and the lock from any state.
+            logOk(log.stop(), @"log.stop()")
+
+    ' Only stop() halts the driver's worker cog and returns its locks. It is safe to call when
+    ' the start failed.
+    status := sd.stop()
+    if status < 0
+        driverFailed(@"sd.stop()", status)
+    emit(@"=== Done ===")
+
+    ' The verdict, on every path: a run in which any call failed ends with an "ERROR:" line.
+    if failures
+        debug("ERROR: SD bus logger example: ", udec_(failures), " call(s) failed")
+    else
+        debug("SD bus logger example: ok")
+
+    ' Let the debug output drain, then end a headless capture. A debug terminal shows
+    ' END_SESSION as one more line.
+    waitms(DRAIN_MS)
+    debug("END_SESSION")
+
+
+PRI emit(pLine)
+' Print one line. The logger calls this once for each line of its transcript
+' (log.setOutput(@emit)), on the cog that asked it to print, and the program prints its own
+' plain lines through it too.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+
+PRI driverFailed(pCall, status)
+' Say which driver call failed, and with what, and count it for the run's last line. The line
+' starts "ERROR:", which the headless runner reads as a run that did not pass.
+'
+' @param pCall - the call's name
+' @param status - the negative status it returned
+
+    failures++
+    debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status))
+
+
+PRI startLogging() : bOn
+' Point the logger's output at emit(), arm it and start logging. Each step runs only when the
+' one before it succeeded. The ifs are nested because Spin2's AND evaluates both of its sides.
+'
+' @returns bOn - TRUE when the logger is logging
+
+    bOn := FALSE
+    if logOk(log.setOutput(@emit), @"log.setOutput()")
+        if logOk(log.arm(log.TRIG_CALLER, 0), @"log.arm()")
+            bOn := logOk(log.trigger(), @"log.trigger()")
+
+
+PRI endLogging(sector, bWritten)
+' Stop logging, wait for the logger's cog, print the change the program made and then the log:
+' the label, the reading and the records that tools/log_decode.py reads from the transcript. A
+' step that fails ends it there; the caller's log.stop() follows either way.
+'
+' @param sector - the sector written
+' @param bWritten - TRUE when the write returned success
+
+    if logOk(log.freeze(), @"log.freeze()")
+        if logOk(log.finish(FINISH_MS), @"log.finish()")
+            if bWritten
+                debug("EXPECT WRITE sector ", udec_(sector), " (1)")
+            logOk(log.printAll(LOG_SEQ, @labelTail), @"log.printAll()")
+
+
+PRI logOk(status, pCall) : bOk
+' Check one call of the logger's. A status that is not 0 is counted for the run's last line and
+' prints an "ERROR:" line with the call, the status and the logger's own text for it.
+'
+' @param status - what the call returned
+' @param pCall - the call's name
+' @returns bOk - TRUE when the call returned 0
+
+    bOk := status == 0
+    ifnot bOk
+        failures++
+        debug("ERROR: ", zstr_(pCall), " failed: status ", sdec_(status), ": ", zstr_(log.errorText(status)))
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

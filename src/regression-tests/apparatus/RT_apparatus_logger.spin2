@@ -1,0 +1,661 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_logger.spin2
+''   Purpose.... Apparatus probe: the bus monitor's SD write logger (BUS_LOGGER) turns known SD
+''               frames, driven on the bus pins with no card seated, into exactly the records
+''               those frames call for, while the SPI flash that shares the pins is never sent a
+''               clock edge outside two reads of its status register
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 05 DEC 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: sixteen tests of
+'' sub-checks (9, 2, 10, then the eleven segments' 5, 5, 5, 5, 5, 13, 13, 5, 5, 3 and 1, then 2
+'' and 2: 90 in all), no single score and no card-dependent test.
+''
+'' WHAT IT NEEDS ON THE BENCH. The P2 Edge card socket EMPTY: the frames are real SD frames, and a
+'' card left in SPI mode would act on them. Every write and erase address is at or above
+'' $8000_0000, past the last sector of any card in the catalog, as a second guard. The logger's
+'' default wiring: a jumper from P61 (SCK) to P55, which the logger's receiver on P56 reads as its
+'' clock (LOG_CLK_PAD), with MOSI from P59. P55 and P56 must be free.
+''
+'' THE DRIVE TABLE. Every pin change the probe makes on P59, P60 and P61 comes from
+'' RT_apparatus_logger.pattern, built into the image with FILE: a header (magic, 13 segments,
+'' 152_842 steps, each segment's first step) and the steps, two to a byte, the even step in the
+'' low nibble. A step is the level of P59 (bit 0), P60 (bit 1) and P61 (bit 2), and bit 3 marks
+'' a step of a flash status read. Segment 0 and segment 12 read the flash's status register;
+'' segments 1 to 11 are the SD frames. Every segment starts and ends with all three pins high.
+''
+'' THE FLASH RULE. On the Edge module P61, the SD socket's SCK, is the flash's chip select, and
+'' P60, the SD CS, is the flash's clock. No step moves P60 while P61 is low, before or after the
+'' step, so the flash sees no clock edge while it is selected and can take no opcode. SCK idles
+'' high for that reason: CS changes only while SCK is high, and each bit is "SCK low with MOSI
+'' set", then "SCK high", the rising edge the receiver counts. The two status reads are the one
+'' exception, marked step by step in the table and honoured only while driving segment 0 or 12:
+'' P61 low, eight rises of P60 carrying $05 on P59, eight more that clock the status byte out on
+'' P58 (sampled before each rise), then P61 high. The rule is held three times:
+''   - on the desk, the table is checked against it before it is committed;
+''   - test 1 walks the whole table through the same check the drive uses, and nothing is
+''     driven at all unless every step passes; and the check refuses each way of breaking the rule;
+''   - the drive checks each step before it writes it. A step that fails is not written, P61 is
+''     driven high alone, nothing more is driven, and "ERROR: flash rule" is printed;
+''   - tests 2 and 15 read status register 1 before and after the frames and require its WEL
+''     bit (bit 1) clear both times.
+'' The pins are taken high in the order P61, P60, P59, so P61 is high before P60 is driven, and
+'' let go in the order P59, P60, P61. P58 is never driven.
+''
+'' THE TESTS
+''   test 1  the table's header is the one this program was written for; walking every step from
+''           the idle state, the drive's check refuses none and every segment ends idle; the check
+''           refuses P60 moving while P61 is low, in the step P61 falls and in the step P61 rises,
+''           allows it while P61 stays high, and honours a status read's marked step only in a
+''           status read
+''   test 2  status register 1 before any frame: the read was driven, and WEL is clear
+''   test 3  the logger is armed and triggered, and each of segments 1 to 11 is driven after
+''           note(k) with k its number; arm(), trigger(), every note(), every drive, freeze() and
+''           finish() succeed; overflow() is 0, losts() 1 and runts() 1; and the NOTE records are
+''           tags 1 to 11 in order, with every other record after one of them
+''   tests 4 to 14  segments 1 to 11: the records between NOTE k and the next NOTE (TIME records,
+''           which a wrap of the counter writes, set aside) are exactly the ones the segment's
+''           frames call for (expRecs below). For a CMD record, longs 1, 2 and 3 are compared
+''           whole, and its CRC byte is the CRC7 of its frame for every frame but segment 4's.
+''           For the LOST record, its type and long 2, the last four raw bytes; the layout of the
+''           rest of a LOST record is not compared. Long 0, the counter, is not compared.
+''             1  CMD0 ($40 00 00 00 00 95)
+''             2  CMD24 $8000_0010, one block
+''             3  CMD25 $8000_0100, five blocks ($FC each), then $FD
+''             4  CMD24 with its argument changed to $8000_0011 after its CRC7 was made, one block
+''             5  CMD25 $8000_0200, two blocks, then CS rises 100 bytes into the third
+''             6  CMD32 $8000_1000, CMD33 $8000_107F, CMD38
+''             7  CMD55, ACMD23 32, CMD25 $8000_2000, eight blocks, then $FD
+''             8  CMD17 $8000_3000 four clocks off the byte boundary, inside one CS-low
+''             9  CMD24 $8000_4000 with $3A where the data token is awaited, then one block
+''            10  $00 after idle: a transmission bit of 0
+''            11  a fall and rise of CS with no clock between
+''           Every transaction but segment 11's is preceded by one $FF clocked with CS high, and
+''           idle $FF runs come before and after the frames inside the CS-low.
+''   test 15 status register 1 after the frames: the read was driven, and WEL is clear
+''   test 16 printAll() prints the log for tools/log_decode.py, and stop() gives cog 7 back
+''
+'' Built as it stands, segment 1 is driven after arm() and before trigger(), while the logger's
+'' receiver is still held in reset, so it leaves no record and test 4 fails on all five of its
+'' checks. Built with -D CONTROL it is driven after note(1), as every other segment is, and no
+'' test fails. Each build is judged against its own .expect by tools/run_apparatus.sh.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_LOGGER
+#pragma exportdef BUS_LOGGER
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the logger's cog 7 never does.
+     DEBUG_COGS      = %0000_0011
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS      = 16
+     EXPECT_CHECKS     = 9 + 2 + 10 + (5 + 5 + 5 + 5 + 5 + 13 + 13 + 5 + 5 + 3 + 1) + 2 + 2
+
+     ' The pins the table drives, on the Edge card socket: bit 0 of a step is P59, bit 1 P60 and
+     ' bit 2 P61, written together into OUTB. P58 is the flash's data out, read during a status
+     ' read and never driven.
+     PIN_FLASH_DO    = 58
+     PIN_MOSI        = 59                       ' SD MOSI, the flash's DI
+     PIN_CS          = 60                       ' SD CS, the flash's clock
+     PIN_SCK         = 61                       ' SD SCK, the flash's chip select
+     OUTB_SHIFT      = PIN_MOSI - 32            ' P59's bit in OUTB
+
+     ' A step.
+     B59             = %0001
+     B60             = %0010
+     B61             = %0100
+     BEX             = %1000                    ' a step of a flash status read
+     STEP_PINS       = %0111
+     IDLE_STEP       = B61 | B60 | B59          ' SCK high, CS high, MOSI high
+
+     ' The table's header, as RT_apparatus_logger.pattern holds it.
+     PAT_MAGIC       = $3150_474C               ' "LGP1" in hub byte order
+     PAT_SEGMENTS    = 13
+     PAT_STEPS       = 152_842
+     PAT_HEAD_BYTES  = (3 + PAT_SEGMENTS) * 4
+     SEG_FLASH_BEFORE = 0
+     SEG_FLASH_AFTER = 12
+     SD_SEGMENTS     = 11
+
+     ' The flash's read-status-register opcode is in the table; its status register 1 has WEL in bit 1.
+     WEL_BIT         = 1
+
+     ' The record, as the logger's design gives it: long 1 [31:28] the type.
+     T_CMD           = 1
+     T_NOTE          = 2
+     T_LOST          = 3
+     T_TIME          = 4
+
+     MAX_RECS        = 64                       ' records kept for the comparison; the run makes 25 and any TIME records
+     FINISH_MS       = 1_000                    ' finish()'s wait for cog 7, which answers a freeze in microseconds
+     LOG_SEQ         = 1
+
+#ifdef CONTROL
+     DRIVE_A1_EARLY  = 0
+#else
+     DRIVE_A1_EARLY  = 1                        ' segment 1 is driven before trigger()
+#endif
+
+OBJ
+    utils  : "isp_rt_utilities"
+    logger : "isp_bus_monitor"                  ' the logger at its defaults: receiver P56, clock pad P55, Edge socket bus pins
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { the drive, and the records read back }
+
+    driveState      LONG    IDLE_STEP           ' the step last written
+    bHalted         LONG    0                   ' TRUE once a step was refused, or the table failed test 1: nothing more is driven
+    statusBits      LONG    0                   ' P58, sampled before each rise of P60 in a status read; the low byte is the last eight
+    nRecs           LONG    0                   ' records kept below
+    nStray          LONG    0                   ' records before the first NOTE, past MAX_RECS, or after a NOTE tag outside 1..11
+    recL1           LONG    0[MAX_RECS]
+    recL2           LONG    0[MAX_RECS]
+    recL3           LONG    0[MAX_RECS]
+    recSeg          BYTE    0[MAX_RECS]         ' the segment each kept record lies in
+    oneRec          LONG    0[4]
+    logTail         BYTE    "probe=RT_apparatus_logger socket=empty", 0
+
+' The records each SD segment's frames call for: segment k's are expRecs[expFirst[k] ..],
+' expCount[k] of them, longs 1, 2 and 3 of each. They are worked out from the frames the table
+' drives and the record the logger's design gives (16 bytes: long 1 the type, the end, the CRC
+' byte as sent, the flags and the op; long 2 the argument; long 3 the fold of the blocks' CRC16s
+' over the count of complete blocks), with the flags F_FRAMED 1, F_REALIGNED 2, F_DATA_CMD 4,
+' F_PARTIAL 8 and F_UNEXPECTED 16 and the ends END_NONE 0, END_CS_RISE 1, END_STOP_TRAN 2 and
+' END_SINGLE_DONE 4. The LOST record's long 2 is the last four raw bytes, the newest in [7:0];
+' its long 1 and long 3 below are not compared beyond the type.
+    expFirst        BYTE    0, 0, 1, 2, 3, 4, 5, 8, 11, 12, 13, 14
+    expCount        BYTE    0, 1, 1, 1, 1, 1, 3, 3, 1, 1, 1, 0
+                    ALIGNL
+    expRecs         LONG    $1095_0100, $0000_0000, $0000_0000        ' segment 1: CMD0, END_NONE, framed
+                    LONG    $146B_0518, $8000_0010, $7946_0001        ' segment 2: CMD24, END_SINGLE_DONE, x1
+                    LONG    $1223_0519, $8000_0100, $7705_0005        ' segment 3: CMD25, END_STOP_TRAN, x5
+                    LONG    $146B_0518, $8000_0011, $37FE_0001        ' segment 4: CMD24, the CRC byte of $8000_0010
+                    LONG    $1119_0D19, $8000_0200, $A9ED_0002        ' segment 5: CMD25, END_CS_RISE, partial, x2
+                    LONG    $109B_0120, $8000_1000, $0000_0000        ' segment 6: CMD32
+                    LONG    $1087_0121, $8000_107F, $0000_0000        ' segment 6: CMD33
+                    LONG    $10A5_0126, $0000_0000, $0000_0000        ' segment 6: CMD38
+                    LONG    $1065_0137, $0000_0000, $0000_0000        ' segment 7: CMD55
+                    LONG    $104B_0157, $0000_0020, $0000_0000        ' segment 7: ACMD23 (op 64 + 23)
+                    LONG    $12D1_0519, $8000_2000, $BFFB_0008        ' segment 7: CMD25, END_STOP_TRAN, x8
+                    LONG    $10F5_0311, $8000_3000, $0000_0000        ' segment 8: CMD17, realigned and framed
+                    LONG    $1483_1518, $8000_4000, $703E_0001        ' segment 9: CMD24, unexpected, x1
+                    LONG    $3000_0100, $FFFF_FF00, $0001_0001        ' segment 10: LOST; raw $FF, $FF, $FF, $00
+
+DAT { the drive table }
+
+                    ALIGNL
+    pattern         FILE    "RT_apparatus_logger.pattern"
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' sixteen tests of sub-checks, no card-dependent test
+    utils.declareScores(0, 0)                                          ' no single score: every test scores its record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | bTableOk, bReadOk, status, seg, stArm, stTrig, stFreeze, stFinish, nNoteFail, nDriveFail, bNotesOk
+' The cases, in the order the .expect files number them. Every call of the logger is made from
+' this cog, which arms it and so owns the log.
+'
+' @local bTableOk - test 1 passed: the table may be driven
+' @local bReadOk - a status read's steps were all driven
+' @local status - status register 1 as a status read returned it
+' @local seg - an SD segment, 1..SD_SEGMENTS
+' @local stArm - arm()'s status
+' @local stTrig - trigger()'s status
+' @local stFreeze - freeze()'s status
+' @local stFinish - finish()'s status
+' @local nNoteFail - note() calls that did not return 0
+' @local nDriveFail - segments whose drive was refused
+' @local bNotesOk - the NOTE records are 1..SD_SEGMENTS in order, and no record lies outside a segment
+
+    utils.startTestGroup(@"isp_bus_monitor BUS_LOGGER: known SD frames on an empty socket, with the flash left untouched")
+
+    utils.startTest(@"the drive table keeps the flash rule: no step moves P60 (the flash's clock) while P61 (its select) is low, outside the two status reads, and the check refuses each way of breaking it (must pass)")
+    utils.setCheckCountPerTest(9)
+    bTableOk := tableChecks()
+    utils.showSubTestResults()
+
+    bHalted := NOT bTableOk                     ' a table that failed test 1 is not driven at all
+    if bTableOk
+        takePins()
+
+    utils.startTest(@"the flash's status register 1, read with $05 before any frame is driven, has WEL (bit 1) clear (must pass)")
+    utils.setCheckCountPerTest(2)
+    bReadOk, status := flashStatus(SEG_FLASH_BEFORE)
+    utils.noteValues2(@"flash status register 1 before the frames: $%b (read driven: %d)", status, bReadOk & 1)
+    utils.evaluateSubBool(bReadOk, @"the status read was driven, every step passing the flash rule", TRUE)
+    utils.evaluateSubValue((status >> WEL_BIT) & 1, @"WEL, bit 1 of status register 1, before the frames", 0)
+    utils.showSubTestResults()
+
+    utils.startTest(@"the logger, armed and triggered, takes eleven segments of known frames, each after note(k), and freezes with none dropped, one LOST frame and one runt (must pass)")
+    utils.setCheckCountPerTest(10)
+    logger.setOutput(@emit)                     ' its status shows in test 16: printAll() refuses without an output
+    nNoteFail := 0
+    nDriveFail := 0
+    stArm := logger.arm(logger.TRIG_CALLER, 0)
+    if DRIVE_A1_EARLY
+        ifnot driveSegment(1)                   ' armed, not triggered: the receiver is still held in reset
+            nDriveFail++
+    stTrig := logger.trigger()
+    repeat seg from 1 to SD_SEGMENTS
+        if logger.note(seg) <> 0
+            nNoteFail++
+        if seg <> 1 OR DRIVE_A1_EARLY == 0
+            ifnot driveSegment(seg)
+                nDriveFail++
+    stFreeze := logger.freeze()
+    stFinish := logger.finish(FINISH_MS)
+    bNotesOk := collectRecords()
+    utils.evaluateSubValue(stArm, @"arm(TRIG_CALLER, 0)", 0)
+    utils.evaluateSubValue(stTrig, @"trigger()", 0)
+    utils.evaluateSubValue(nNoteFail, @"note(k) calls that did not return 0", 0)
+    utils.evaluateSubValue(nDriveFail, @"segments whose drive was refused", 0)
+    utils.evaluateSubValue(stFreeze, @"freeze()", 0)
+    utils.evaluateSubValue(stFinish, @"finish()", 0)
+    utils.evaluateSubValue(logger.overflow(), @"overflow(): records decoded and not written", 0)
+    utils.evaluateSubValue(logger.losts(), @"losts(): segment 10's frame", 1)
+    utils.evaluateSubValue(logger.runts(), @"runts(): segment 11's CS-low", 1)
+    utils.evaluateSubBool(bNotesOk, @"the NOTE records are tags 1 to 11 in order, and every other record lies after one of them", TRUE)
+    utils.showSubTestResults()
+
+#ifdef CONTROL
+    segmentTest(1, @"segment 1: CMD0 ($40 00 00 00 00 95) is one CMD record, END_NONE, framed (must pass)")
+#else
+    segmentTest(1, @"segment 1: CMD0 ($40 00 00 00 00 95) is one CMD record, END_NONE, framed (FAILS as built: its frames are driven after arm() and before trigger(), while the receiver is held in reset)")
+#endif
+    segmentTest(2, @"segment 2: CMD24 at $8000_0010 with one block is one record, END_SINGLE_DONE, one block, its fold the block's CRC16 (must pass)")
+    segmentTest(3, @"segment 3: CMD25 at $8000_0100 with five $FC blocks and $FD is one record, END_STOP_TRAN, five blocks, the fold of their CRC16s (must pass)")
+    segmentTest(4, @"segment 4: CMD24 whose argument was changed after its CRC7 was made is recorded as sent, and its CRC byte is not the CRC7 of its frame (must pass)")
+    segmentTest(5, @"segment 5: CMD25 at $8000_0200 cut by CS 100 bytes into its third block is one record, END_CS_RISE, two blocks, partial (must pass)")
+    segmentTest(6, @"segment 6: CMD32 $8000_1000, CMD33 $8000_107F and CMD38 are three records, END_NONE (must pass)")
+    segmentTest(7, @"segment 7: CMD55, ACMD23 32 and CMD25 at $8000_2000 with eight blocks and $FD are three records, the second an application command, op 64 + 23 (must pass)")
+    segmentTest(8, @"segment 8: CMD17 at $8000_3000 four clocks off the byte boundary is one record, realigned and framed (must pass)")
+    segmentTest(9, @"segment 9: CMD24 at $8000_4000 with $3A where the token is awaited is one record, unexpected, one block (must pass)")
+    segmentTest(10, @"segment 10: $00 after idle, a transmission bit of 0, is one LOST record and no CMD record (must pass)")
+    segmentTest(11, @"segment 11: a fall and rise of CS with no clock between leaves no record (must pass)")
+
+    utils.startTest(@"the flash's status register 1, read again after the frames, has WEL (bit 1) clear (must pass)")
+    utils.setCheckCountPerTest(2)
+    bReadOk, status := flashStatus(SEG_FLASH_AFTER)
+    utils.noteValues2(@"flash status register 1 after the frames: $%b (read driven: %d)", status, bReadOk & 1)
+    utils.evaluateSubBool(bReadOk, @"the status read was driven, every step passing the flash rule", TRUE)
+    utils.evaluateSubValue((status >> WEL_BIT) & 1, @"WEL, bit 1 of status register 1, after the frames", 0)
+    utils.showSubTestResults()
+    givePins()
+
+    utils.startTest(@"the log prints for tools/log_decode.py, and stop() gives cog 7 back (must pass)")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(logger.printAll(LOG_SEQ, @logTail), @"printAll()", 0)
+    utils.evaluateSubValue(logger.stop(), @"stop()", 0)
+    utils.showSubTestResults()
+
+PRI tableChecks() : bOk | nRefused, nOpenEnds, bHeader
+' Test 1's nine checks. The table is walked only when its header is the one this program was
+' written for, since the header bounds every step read.
+'
+' @returns bOk - TRUE when the header is right, no step is refused and every segment ends idle
+' @local nRefused - steps the drive's check refuses, walking the table from the idle state
+' @local nOpenEnds - segments that do not end in the idle state
+' @local bHeader - the magic, the segment count and the step count are this program's
+
+    bHeader := LONG[@pattern][0] == PAT_MAGIC AND LONG[@pattern][1] == PAT_SEGMENTS AND LONG[@pattern][2] == PAT_STEPS
+    nRefused := -1
+    nOpenEnds := -1
+    if bHeader
+        nRefused, nOpenEnds := walkTable()
+    utils.evaluateSubBool(bHeader, @"the table's magic, segment count and step count are the ones this program was written for", TRUE)
+    utils.evaluateSubValue(nRefused, @"steps the flash-rule check refuses, walking every segment in order from the idle state", 0)
+    utils.evaluateSubValue(nOpenEnds, @"segments that do not end with P61, P60 and P59 high", 0)
+    utils.evaluateSubBool(stepAllowed(B60 | B59, B59, FALSE), @"the check allows P60 falling while P61 is low", FALSE)
+    utils.evaluateSubBool(stepAllowed(IDLE_STEP, B59, FALSE), @"the check allows P60 falling in the step P61 falls", FALSE)
+    utils.evaluateSubBool(stepAllowed(B59, IDLE_STEP, FALSE), @"the check allows P60 rising in the step P61 rises", FALSE)
+    utils.evaluateSubBool(stepAllowed(IDLE_STEP, B61 | B59, FALSE), @"the check allows P60 falling while P61 stays high", TRUE)
+    utils.evaluateSubBool(stepAllowed(B60 | B59, BEX | B59, TRUE), @"the check allows a status read's marked step inside a status read", TRUE)
+    utils.evaluateSubBool(stepAllowed(B60 | B59, BEX | B59, FALSE), @"the check allows a marked step outside a status read", FALSE)
+    bOk := bHeader AND nRefused == 0 AND nOpenEnds == 0
+
+PRI walkTable() : nRefused, nOpenEnds | seg, idx, last, stp, prev
+' Run every step of every segment, in order, through the check the drive uses, writing nothing.
+'
+' @returns nRefused - steps refused
+' @returns nOpenEnds - segments whose last step is not the idle state
+' @local seg - the segment
+' @local idx - the step
+' @local last - the segment's end, one past its last step
+' @local stp - the step's nibble
+' @local prev - the step before it
+
+    prev := IDLE_STEP
+    repeat seg from 0 to PAT_SEGMENTS - 1
+        idx := segFirst(seg)
+        last := segEnd(seg)
+        repeat while idx < last
+            stp := stepAt(idx)
+            ifnot stepAllowed(prev, stp, isStatusRead(seg))
+                nRefused++
+            prev := stp
+            idx++
+        if prev <> IDLE_STEP
+            nOpenEnds++
+
+PRI stepAllowed(prev, stp, bStatusRead) : bOk
+' The flash rule for one step: P60 may change only while P61 is high both before and after the
+' step. A step marked as a status read's is allowed to move P60 with P61 low, and only while a
+' status read is being driven.
+'
+' @param prev - the step before
+' @param stp - the step to be written
+' @param bStatusRead - TRUE while segment 0 or 12 is driven
+' @returns bOk - TRUE when the step may be written
+
+    if ((prev ^ stp) & B60) == 0
+        return TRUE
+    if bStatusRead AND (stp & BEX) <> 0
+        return TRUE
+    bOk := (prev & B61) <> 0 AND (stp & B61) <> 0
+
+PRI isStatusRead(seg) : bRead
+' @param seg - a segment of the table
+' @returns bRead - TRUE for the two status reads
+
+    bRead := seg == SEG_FLASH_BEFORE OR seg == SEG_FLASH_AFTER
+
+PRI segFirst(seg) : first
+' @param seg - a segment of the table
+' @returns first - its first step
+
+    first := LONG[@pattern][3 + seg]
+
+PRI segEnd(seg) : last
+' @param seg - a segment of the table
+' @returns last - one past its last step
+
+    if seg + 1 < PAT_SEGMENTS
+        last := LONG[@pattern][4 + seg]
+    else
+        last := PAT_STEPS
+
+PRI stepAt(idx) : stp
+' @param idx - a step of the table
+' @returns stp - its nibble: the even step is the low nibble of its byte
+
+    stp := (BYTE[@pattern + PAT_HEAD_BYTES + (idx >> 1)] >> ((idx & 1) << 2)) & $F
+
+PRI takePins()
+' Drive P61, then P60, then P59 high, each with one DRVH: P61 is high before P60 is driven.
+
+    pinhigh(PIN_SCK)
+    pinhigh(PIN_CS)
+    pinhigh(PIN_MOSI)
+    driveState := IDLE_STEP
+
+PRI givePins()
+' Let P59, then P60, then P61 go: P60 floats while P61 is still driven high.
+
+    pinfloat(PIN_MOSI)
+    pinfloat(PIN_CS)
+    pinfloat(PIN_SCK)
+
+PRI driveSegment(seg) : bOk | idx, last, stp, prev, bRead
+' Write one segment's steps to P59..P61, each through the flash rule first. Each step is one
+' write of OUTB, so its pins change together. In a status read P58 is sampled before every rise
+' of P60, into statusBits. A step the rule refuses is not written: P61 is driven high alone,
+' which never moves P60, an "ERROR: flash rule" line is printed, and nothing more is driven in
+' this run.
+'
+' @param seg - the segment
+' @returns bOk - TRUE when every step was written
+' @local idx - the step
+' @local last - one past the segment's last step
+' @local stp - the step's nibble
+' @local prev - the step last written
+' @local bRead - this is a status read
+
+    if bHalted
+        return FALSE
+    bRead := isStatusRead(seg)
+    idx := segFirst(seg)
+    last := segEnd(seg)
+    prev := driveState
+    repeat while idx < last
+        stp := stepAt(idx)
+        ifnot stepAllowed(prev, stp, bRead)
+            bHalted := TRUE
+            pinhigh(PIN_SCK)
+            driveState := prev | B61
+            utils.noteValues2(@"ERROR: flash rule: segment %u step %u would move P60 while P61 is low; nothing more is driven", seg, idx)
+            return FALSE
+        if bRead AND (stp & B60) <> 0 AND (prev & B60) == 0
+            statusBits := (statusBits << 1) | pinread(PIN_FLASH_DO)
+        outb := (outb & !(STEP_PINS << OUTB_SHIFT)) | ((stp & STEP_PINS) << OUTB_SHIFT)
+        prev := stp
+        idx++
+    driveState := prev
+    bOk := TRUE
+
+PRI flashStatus(seg) : bOk, status
+' Drive a status read and return what the flash sent: the last eight bits sampled.
+'
+' @param seg - SEG_FLASH_BEFORE or SEG_FLASH_AFTER
+' @returns bOk - TRUE when every step of the read was written
+' @returns status - status register 1, or $FF when the read was not driven
+
+    statusBits := $FF
+    bOk := driveSegment(seg)
+    status := statusBits & $FF
+
+PRI collectRecords() : bNotesOk | n, idx, typ, seg, nNotes
+' Read every record back, set the TIME records aside, and file the others under the segment
+' whose NOTE precedes them.
+'
+' @returns bNotesOk - TRUE when the NOTE records are tags 1..SD_SEGMENTS in order and every other
+'                     record was filed under one of them
+' @local n - the records written
+' @local idx - a record
+' @local typ - its type
+' @local seg - the segment of the last NOTE read, 0 before the first
+' @local nNotes - NOTE records read
+
+    n := logger.records()
+    if n < 0
+        n := 0
+    nRecs := 0
+    nStray := 0
+    seg := 0
+    nNotes := 0
+    bNotesOk := TRUE
+    idx := 0
+    repeat while idx < n
+        longfill(@oneRec, 0, 4)
+        logger.record(idx, @oneRec)
+        typ := oneRec[1] >> 28
+        if typ == T_NOTE
+            nNotes++
+            if oneRec[2] <> nNotes
+                bNotesOk := FALSE
+            seg := oneRec[2]
+        elseif typ <> T_TIME
+            if seg >= 1 AND seg <= SD_SEGMENTS AND nRecs < MAX_RECS
+                recL1[nRecs] := oneRec[1]
+                recL2[nRecs] := oneRec[2]
+                recL3[nRecs] := oneRec[3]
+                recSeg[nRecs] := seg
+                nRecs++
+            else
+                nStray++
+        idx++
+    bNotesOk := bNotesOk AND nNotes == SD_SEGMENTS AND nStray == 0
+
+PRI segmentTest(seg, pTitle) | nExp, nCmd, pExp, j, found, idx, e1, e2, e3, a1, a2, a3
+' One segment's test: the count of its records, then each expected record against the record
+' found in its place (zeros where none was).
+'
+' @param seg - the segment, 1..SD_SEGMENTS
+' @param pTitle - the test's title
+' @local nExp - the records the segment's frames call for
+' @local nCmd - how many of them are CMD records, each with a CRC7 check
+' @local pExp - its first expected record
+' @local j - an expected record
+' @local found - records filed under the segment
+' @local idx - a kept record
+' @local e1 - the expected long 1 (e2, e3: longs 2 and 3)
+' @local a1 - the record's long 1 (a2, a3: longs 2 and 3)
+
+    nExp := expCount[seg]
+    pExp := @expRecs + expFirst[seg] * 12
+    nCmd := 0
+    repeat j from 0 to 2
+        if j < nExp
+            if (LONG[pExp][j * 3] >> 28) == T_CMD
+                nCmd++
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(1 + nExp * 3 + nCmd - (nExp - nCmd))
+    found := 0
+    repeat idx from 0 to MAX_RECS - 1
+        if idx < nRecs
+            if recSeg[idx] == seg
+                found++
+    utils.evaluateSubValue(found, @"records between this segment's NOTE and the next, TIME records set aside", nExp)
+    j := 0
+    repeat while j < nExp
+        e1 := LONG[pExp][j * 3]
+        e2 := LONG[pExp][j * 3 + 1]
+        e3 := LONG[pExp][j * 3 + 2]
+        a1, a2, a3 := nthRecord(seg, j)
+        if (e1 >> 28) == T_CMD
+            utils.evaluateSubValueHex(a1, @"long 1: type, end, CRC byte as sent, flags, op", e1)
+            utils.evaluateSubValueHex(a2, @"long 2: the argument as sent", e2)
+            utils.evaluateSubValueHex(a3, @"long 3: the fold of the blocks' CRC16s, and the complete blocks", e3)
+            if crc7Ok(e1, e2)
+                utils.evaluateSubBool(crc7Ok(a1, a2), @"the CRC byte is the CRC7 of the frame's index and argument, with the end bit", TRUE)
+            else
+                utils.evaluateSubBool(crc7Ok(a1, a2), @"the CRC byte is the CRC7 of the frame's index and argument, with the end bit (it was made before the argument changed)", FALSE)
+        else
+            utils.evaluateSubValue(a1 >> 28, @"the record's type: LOST", e1 >> 28)
+            utils.evaluateSubValueHex(a2, @"long 2: the last four raw bytes, the newest in [7:0]", e2)
+        j++
+    utils.showSubTestResults()
+
+PRI nthRecord(seg, j) : l1, l2, l3 | idx, k
+' @param seg - a segment
+' @param j - which of its records, from 0
+' @returns l1 - long 1 of the segment's j-th kept record, or 0 when there is none (l2, l3 the same)
+' @local idx - a kept record
+' @local k - records of the segment passed
+
+    k := 0
+    repeat idx from 0 to MAX_RECS - 1
+        if idx < nRecs
+            if recSeg[idx] == seg
+                if k == j
+                    return recL1[idx], recL2[idx], recL3[idx]
+                k++
+
+PRI crc7Ok(l1, arg) : bOk | crcByte
+' Whether a CMD record's CRC byte is the CRC7 of its frame, with the end bit set.
+'
+' @param l1 - the record's long 1: the CRC byte in [23:16], the op in [7:0], whose low 6 bits are
+'             the frame's index
+' @param arg - the record's argument
+' @returns bOk - TRUE when they agree
+' @local crcByte - the CRC byte as sent
+
+    crcByte := (l1 >> 16) & $FF
+    bOk := (crcByte & 1) == 1 AND crc7Of(l1 & $3F, arg) == crcByte >> 1
+
+PRI crc7Of(index, arg) : crc | bitNum, bit, feedback
+' The CRC7 of a command's first 40 bits, start bit, transmission bit, index and argument, first
+' bit most significant: the remainder of M(x) * x^7 divided by x^7 + x^3 + 1.
+'
+' @param index - the command's index, 0..63
+' @param arg - its argument
+' @returns crc - the seven bits
+' @local bitNum - the bit, 39 down to 0
+' @local bit - its value
+' @local feedback - the bit leaving the register, XOR the bit coming in
+
+    crc := 0
+    repeat bitNum from 39 to 0
+        if bitNum >= 32
+            bit := (($40 | index) >> (bitNum - 32)) & 1
+        else
+            bit := (arg >> bitNum) & 1
+        feedback := ((crc >> 6) & 1) ^ bit
+        crc := (crc << 1) & $7F
+        if feedback
+            crc ^= $09
+
+PRI emit(pLine)
+' The logger's output: one transcript line a call, printed as it stands, so the debugger's
+' "Cog<n>  " prefix that tools/log_decode.py finds each line by comes straight before it.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
