@@ -104,7 +104,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
     # "#rec", "#recwrong", "#recpads" and "#recone" are the builds of the bus monitor's instrument
     # (src/regression-tests/isp_bus_monitor.spin2, -D BUS_INSTRUMENT), which no globbed target compiles:
-    # the globs reach no isp_* object, and a suite's plain entry compiles the monitor without its instrument.
+    # the globs reach no isp_* object, and a suite's plain entry compiles the monitor without its instrument,
+    # except the clock-rate suite's, which defines the one-shot instrument itself (BUS_ONESHOT) and so is built by its glob.
     # "#rec" is the multi-handle suite's recorded build, the ring recorder on the default pins and
     # depth; "#recwrong" the same suite's wrong-wiring build (MH_WRONG_PINS: an observer the recorder
     # refuses when it is armed, which still has to compile); "#recpads" its jumpered-layout build

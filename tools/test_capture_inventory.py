@@ -1817,7 +1817,7 @@ def _wire(tmp):
                                        "hp=7 hp_init=400 speed=default rep=1 win=REFUSED dt_us=0")]])
     r = row_of(rows, "W34", "W2", "TIME")
     check("a REFUSED capture grades its row WINDOW REFUSED, with no reading",
-          r.status == ci.REFUSED and "does not fit the hub" in r.reason and not un,
+          r.status == ci.REFUSED and "nothing was recorded" in r.reason and not un,
           r.status + r.reason)
     redo = ci.recapture_list(rows)
     check("a WINDOW REFUSED row is on the re-capture list", any(g["scenario"] == "W2" for g in redo))

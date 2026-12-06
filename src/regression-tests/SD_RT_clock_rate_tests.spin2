@@ -88,7 +88,8 @@
 '' with SD_PINS_EXTERNAL, which has no tests 4 and 7: its tests after 4 and before 7 are numbered
 '' one lower, and its clock-back test two lower).
 ''
-'' THE BUS MONITOR IS ARMED, in tests 4 and 7 only (isp_bus_monitor, cog 7): it records the Edge
+'' THE BUS MONITOR IS ARMED, in tests 4 and 7 only (isp_bus_monitor's one-shot instrument, its
+'' capture on cog 7, MON_DEPTH set to CAP_SAMPLES where it is declared): it records the Edge
 '' socket's lanes once per system clock from the first CS fall of the call it is armed for (a
 '' read in test 4, the unmount()'s flush in test 7), and the suite measures SCK's half-period from
 '' the record (measuredRead(), measuredFlush()). A record holds CAP_SAMPLES system clocks, about
@@ -114,6 +115,15 @@
 '' stretches the settle (one wrap is 21.47 s at 200 MHz).
 ''
 '' =================================================================================================
+
+' The bus monitor is the one-shot instrument (arm(), trigger(), finish() and its readouts) in a
+' build that measures the Edge socket; a build with SD_PINS_EXTERNAL declares it idle.
+#ifndef SD_PINS_EXTERNAL
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_ONESHOT
+#pragma exportdef BUS_ONESHOT
+#endif
 
 CON
 
@@ -254,7 +264,11 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
-    mon   : "isp_bus_monitor"                   ' armed in tests 4 and 7 only (measuredRead(), measuredFlush()), on cog 7; idle in a build with SD_PINS_EXTERNAL
+#ifdef SD_PINS_EXTERNAL
+    mon   : "isp_bus_monitor"                   ' idle: the external header's pins are not the ones it watches
+#else
+    mon   : "isp_bus_monitor" | MON_DEPTH = CAP_SAMPLES ' the one-shot, armed in tests 4 and 7 only (measuredRead(), measuredFlush()), on cog 7
+#endif
     cp    : "isp_rt_clockprobe"                 ' its settle wait only
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
@@ -271,12 +285,6 @@ secBuf_guard    BYTE    0[16]
                 ALIGNL
 
 #ifndef SD_PINS_EXTERNAL
-' The bus monitor's capture (measuredRead()): the samples, the reduced events and its control block
-capBuf          BYTE    0[CAP_SAMPLES]
-                ALIGNL
-capEvents       LONG    0[mon.EVENT_MAX]
-capCtl          LONG    0[mon.CTL_LONGS]
-
 ' The file test 7 writes: its name, the bytes written and the bytes read back
 flushFile       BYTE    "CLKFLUSH.TMP", 0
 flushData       BYTE    0[FLUSH_BYTES]
@@ -709,11 +717,9 @@ PRI measuredRead(expHp) : status, inTol, faster, captured | bArmed
 ' @returns inTol - Half-periods of the expected length
 ' @returns faster - Half-periods shorter than that
 ' @returns captured - The monitor armed, finished in time and reduced its record
-' @local bArmed - mon.capArm() succeeded
+' @local bArmed - The monitor armed and its trigger was released (armCapture())
 
-    bArmed := mon.capArm(@capBuf, CAP_SAMPLES, @capEvents, @capCtl)
-    if bArmed
-        mon.capTrigger()
+    bArmed := armCapture()
     bytefill(@secBuf, 0, SECTOR_BYTES)
     utils.initGuard(@secBuf_guard)
     status := sd.readSectorRaw(0, @secBuf)
@@ -733,13 +739,29 @@ PRI measuredFlush(expHp) : status, inTol, faster, captured | bArmed
 ' @returns inTol - Half-periods of the expected length
 ' @returns faster - Half-periods shorter than that
 ' @returns captured - The monitor armed, finished in time and reduced its record
-' @local bArmed - mon.capArm() succeeded
+' @local bArmed - The monitor armed and its trigger was released (armCapture())
 
-    bArmed := mon.capArm(@capBuf, CAP_SAMPLES, @capEvents, @capCtl)
-    if bArmed
-        mon.capTrigger()
+    bArmed := armCapture()
     status := sd.unmount()
     inTol, faster, captured := measureCapture(expHp, bArmed)
+
+PRI armCapture() : bArmed | status
+' Arm the bus monitor's one-shot on the CS fall the build arms on, and release its trigger. A
+' refusal is printed with its cause (errorText()); a trigger refused after the arm succeeded
+' gives the instrument back (stop()), so cog 7 is never left launched for the next arm.
+'
+' @returns bArmed - The monitor is armed and waiting for the CS fall
+' @local status - arm()'s, then trigger()'s result
+
+    status := mon.arm(mon.TRIG_CS_FALL_N, mon.CS_ARM_NTH)
+    if status == 0
+        status := mon.trigger()
+        if status
+            mon.stop()
+    if status
+        utils.noteValues2(@"  the bus monitor refused: %d: %s", status, mon.errorText(status))
+        return
+    bArmed := true
 
 PRI measureCapture(expHp, bArmed) : inTol, faster, captured | idx, nEvents, ev, sck, prevSck, lastEdge, gap
 ' Wait for the bus monitor's capture, reduced, and count in it the intervals, in samples (system
@@ -748,7 +770,7 @@ PRI measureCapture(expHp, bArmed) : inTol, faster, captured | idx, nEvents, ev, 
 ' not counted.
 '
 ' @param expHp - The half-period expected, in system clocks
-' @param bArmed - mon.capArm() succeeded: when it did not, nothing is measured
+' @param bArmed - armCapture() armed the monitor: when it did not, nothing is measured
 ' @returns inTol - Half-periods of the expected length
 ' @returns faster - Half-periods shorter than that
 ' @returns captured - The monitor finished in time and reduced its record
@@ -761,19 +783,19 @@ PRI measureCapture(expHp, bArmed) : inTol, faster, captured | idx, nEvents, ev, 
 ' @local gap - Samples since that change
 
     ifnot bArmed
-        utils.note(@"  the bus monitor did not arm: nothing was measured")
+        utils.note(@"  the bus monitor was not armed: nothing was measured")
         return
-    captured := mon.waitDone(CAP_WAIT_MS)
-    captured := captured AND capCtl[mon.CTL_STAGE] == mon.STAGE_REDUCED
+    if mon.finish(CAP_WAIT_MS) == 0
+        captured := mon.stageReached() == mon.STAGE_REDUCED
     ifnot captured
-        utils.noteValue(@"  the bus monitor's capture did not complete: stage %u", capCtl[mon.CTL_STAGE])
+        utils.noteValue(@"  the bus monitor's capture did not complete: stage %u", mon.stage())
         return
-    nEvents := capCtl[mon.CTL_EVENTS]
+    nEvents := mon.eventCount()
     prevSck := -1
     lastEdge := -1
     idx := 0
     repeat while idx < nEvents
-        ev := capEvents[idx]
+        ev := mon.event(idx)
         sck := (ev >> mon.CH_SCK) & 1
         if prevSck >= 0 AND sck <> prevSck
             if lastEdge >= 0

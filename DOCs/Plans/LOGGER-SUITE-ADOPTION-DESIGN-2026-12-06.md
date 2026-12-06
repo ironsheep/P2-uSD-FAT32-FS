@@ -1,5 +1,11 @@
 # Moving the regression suites onto the SD write logger — design (2026-12-06)
 
+> **WITHDRAWN (2026-12-06), as a plan.** Stephen ruled that the logger audits the media and replaces no regression
+> technique: there is no roll-out across the suites. The logger is proposed for a suite only where it is more
+> efficient than what that suite uses now, or sees what read-back, fsck and audit, and the transaction capture
+> cannot. This document's every-suite plan is therefore not built. Its inventory of the suites (what each writes,
+> how each checks it, the build budgets) stays as input to that case-by-case evaluation.
+
 **Revision 1 (2026-12-06).** This is a design. Nothing in it has been built, compiled or run. Every claim about existing
 code cites a file and line. A claim marked **(inferred)** comes from reasoning, not from something read. Each number
 names its source: a listing line, a transcript line, a grep, or the arithmetic shown beside it. §7 lists what was not

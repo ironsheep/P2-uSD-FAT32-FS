@@ -26,10 +26,10 @@ audit expects and gives each a status and the reason for it:
                         stamp, froze the recorder and dumped nothing. It gives no reading and is
                         not a reproduction attempt, so its window is repeated at the next run
                         (a NOT_REACHED capture that dumped anything is INVALID instead)
-    WINDOW REFUSED      a REC CAPTURE with win=REFUSED: nothing was armed, because the recording
-                        build does not fit the hub, the recorder could not be armed, or the
-                        recording was never started (the suite's note line says which), and the
-                        run was unrecorded. It gives no
+    WINDOW REFUSED      a REC CAPTURE with win=REFUSED: nothing was recorded, because the recorder
+                        refused a call (its arm, trigger or mark), its capture cog did not report
+                        done, or the recording was never started (the line under the label names
+                        the status), and the run was unrecorded. It gives no
                         reading, its window is repeated, and it is graded like NOT_REACHED
 
 A row with several captures takes the best one (VALID, then NOT RUN, then the last INVALID, then
@@ -1417,10 +1417,10 @@ def grade_unrecorded(label, chunk, source):
                 return Outcome(INVALID, "health: a %s capture reports ring_dump=%s, not 0" % (
                     win, f.get("ring_dump")), source)
     if win == REFUSED_WIN:
-        return Outcome(REFUSED, "nothing was armed: the recording build does not fit the hub, the "
-                       "recorder could not be armed, or the recording was never started (the "
-                       "suite's note line says which), and the "
-                       "run was unrecorded. It gives no reading; its window is repeated", source)
+        return Outcome(REFUSED, "nothing was recorded: the recorder refused a call (its arm, trigger "
+                       "or mark), its capture cog did not report done, or the recording was never "
+                       "started (the line under the label names the status), and the run was "
+                       "unrecorded. It gives no reading; its window is repeated", source)
     return Outcome(NOT_REACHED, "the window's stamp was never posted: the recorder was frozen and "
                    "nothing was dumped. The run gives no reading and is not a reproduction attempt; "
                    "its window is repeated at the next run", source)

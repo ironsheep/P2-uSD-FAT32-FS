@@ -1530,8 +1530,8 @@ A refusal by the pins, the depth or the trigger changes nothing: an owner keeps 
 | Record one read | arm, trigger, freeze at the call's return, `printAll`; the Edge socket, the external header (`-D SD_PINS_EXTERNAL`), a smaller ring (`-D EXAMPLE_SMALL_DEPTH`), and the same program without the recorder (`-D EXAMPLE_NO_RECORDER`) | `src/regression-tests/SD_bus_recorder_example.spin2` |
 | Log one write | the logger on the Edge socket with the jumper to P55; a wiring the logger refuses (`-D EXAMPLE_LOG_RX_52`); a four-record memory (`-D EXAMPLE_SMALL_DEPTH`) | `src/regression-tests/SD_bus_logger_example.spin2` |
 | Timed freeze with a helper cog | `freezeAfter`, a watcher, the claim between the two freezes | the crc validation suite's own watcher, which has the same loop shape (`SD_RT_crc_validation_tests.spin2`) |
-| One-shot measurement | measuring SCK from reduced events and `CH_SCK`; the program as it stands, not yet moved to the instrument's calls | `SD_RT_clock_rate_tests.spin2`, `measureCapture` |
-| Bus-triggered one-shot | CS fall N and the `ARM_` triggers; the program as it stands, not yet moved to the instrument's calls | `diagnostic-tests/SD_bus_capture.spin2` |
+| One-shot measurement | the one-shot build (`BUS_ONESHOT`, `MON_DEPTH`): arm on CS fall N, `trigger`, `finish`, then SCK measured from `eventCount`/`event` and `CH_SCK`; a refusal printed with `errorText` | `SD_RT_clock_rate_tests.spin2`, `armCapture` and `measureCapture` |
+| Bus-triggered one-shot | CS fall N and the `ARM_` triggers, through the engine underneath the instrument: the program checks the engine's own buffers, guard and reducer, so it stays on the engine's calls | `diagnostic-tests/SD_bus_capture.spin2` |
 | Jumpered pads | the landed-pad layout | `diagnostic-tests/SD_bus_capture.spin2` and the multi-handle suite's recorded build |
 
 **Wiring cases.**

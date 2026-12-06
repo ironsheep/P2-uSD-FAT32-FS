@@ -698,8 +698,20 @@ From G1, a program that drives the engine directly must still get it. It must **
   compiled only when `BUS_INSTRUMENT` is **not** defined. A program cannot use the fixed region and the instrument's
   memory together: a reference fails to compile. A CON change costs no image bytes.
 - Users see only `BUS_INSTRUMENT`. The user's guide does not mention `BUS_ENGINE`.
-- After the migrations (§9), `BUS_ENGINE` remains only for `RT_apparatus_busmon`, which tests the engine's own
-  lifecycle and refusals.
+- After the migrations (§9), `BUS_ENGINE` remains for three programs whose subject is the engine itself:
+  `RT_apparatus_busmon`, which tests the engine's own lifecycle and refusals; `SD_recorder_window_proof`, which proves
+  the engine's raw readings against known edges (it scores the guard band below `REC_NOTE`, the raw `CTL_STOPLEN`
+  beyond the ring, `CTL_STOPCT`, T0 and T1, none of which the instrument exposes); and `SD_bus_capture`, the old
+  vehicle, which checks its own `$CC` sentinel and guard, drives the reducer alone through `launch()`, reads
+  `CTL_T0`, `CTL_T1` and `CTL_ENDPTR`, and indexes its buffers directly. Neither carries a copy of the capture code;
+  each uses the one object. Moving them would mean growing the instrument with readouts only they need, so they stay
+  (decided 2026-12-06, when M4 found it). M4 is the clock-rate suite's one-shot alone; M5's constants stay while
+  these programs read them.
+- The erase and tail probes (M3) stay on the engine as well. Both print the newest segment's uncapped length
+  (`took=`, `RING WRAPPED`, from `CTL_STOPLEN`), which `newestWindow()` caps at `MON_DEPTH`; the wrapped case is
+  their usual one. They are diagnostics of finished investigations, not regression tests, so neither an instrument
+  readout for them alone nor a capped reading is worth its cost (decided 2026-12-06). §3.2's description of
+  `newestWindow()` as the decoders' `CTL_STOPPTR`/`CTL_STOPLEN` view holds for the pointer, not the uncapped length.
 
 ### 2.6 State, default builds, naming, location
 
@@ -1194,7 +1206,8 @@ is the price of the right storage class, and point 4 states it.
   recorder address in `tools/`. `REC META` stays contiguous by declaration order (:243-247).
 - **The six ring programs** of §1.3 use `REC_RING`, `REC_SEGS`, `REC_CTL` and `REC_NOTE` directly. Each keeps
   working on the engine's fixed constants, as a `BUS_ENGINE` program, until its migration (M2 in R2, S5 in R5, and
-  M1, M3 and M4, §9). The constants are deleted after the last one (M5). The cost is the migrations already planned.
+  M1, §9). The constants are deleted after the last one (M5). The cost is the migrations already planned. The window
+  proof, `SD_bus_capture` and the erase and tail probes stay on the engine (§2.5), so M5 waits on them as well.
 - **The crc suite's fit check and band** (`wireVarMark` :697, `WIRE_EXTENT_ALLOW` :575, the band :576-579, the test
   :3123-3129) are deleted at S5.
 - **The `REC HEALTH` words.** The grader requires `guard_changed` to be falsy (`capture_inventory.py:1518-1521`).
@@ -1221,7 +1234,9 @@ code.
 
 The clock-rate suite is a one-shot. At M4 its DAT buffers (32,768 + 81,920 + 36 = 114,724 bytes, §1.3) become the
 instrument's DAT with `MON_DEPTH = 32_768` (114,752 bytes). Its image, hub use and download each grow by 28 bytes,
-before the instrument's code. Each listing is newer than its program's source file.
+before the instrument's code. Each listing is newer than its program's source file. Measured at the move (2026-12-06):
+the default build grew by 5,000 bytes in all (OBJ 236,188 → 241,188, the instrument's state, error texts, line
+buffers and methods), leaving 259,360 bytes under the hub limit.
 
 **Rule NR (no recording in large programs): programs that carry a large VAR never record.** The filesystem-check
 and filesystem-audit programs carry the fsck utility's 256 KB cluster bitmap (`isp_fsck_utility.spin2:357`), and they are built **without** the
@@ -1491,9 +1506,9 @@ program has migrated (§9); until then it describes the program as it stands.
 | X4 A caller-written structural watcher | Freezing on the bus's own shape (flush, Nth segment, long segment) from `segments()`, `stage()` and `freeze()` | `diagnostic-tests/SD_bus_transaction_audit.spin2` (:2035-2186), after M1 |
 | X5 A hub dump with anchors | `setAnchors`, `dumpHub`, the `REC HUB` block | `SD_RT_multihandle_tests.spin2` (:513-557, its `BUS_INSTRUMENT` build) |
 | X6 Decoding on the P2 | `sampleAt`, `newestWindow`, finding a CS edge on target | `diagnostic-tests/SD_erase_busy_probe.spin2` and `SD_tail_write_probe.spin2`, after M3 |
-| X7 Proving the recorder's own window | Driving known traffic and checking what the ring holds | `diagnostic-tests/SD_recorder_window_proof.spin2`, after M4 |
-| X8 Measuring SCK with the one-shot | `BUS_ONESHOT`, `eventCount`, `event`, `CH_SCK` | `SD_RT_clock_rate_tests.spin2` `measureCapture` (:744), after M4 |
-| X9 Bus-triggered one-shot | CS fall N and the compiled `ARM_*` triggers | `diagnostic-tests/SD_bus_capture.spin2`, after M4 |
+| X7 Proving the recorder's own window | Driving known traffic and checking what the ring holds | `diagnostic-tests/SD_recorder_window_proof.spin2`, on the engine (§2.5) |
+| X8 Measuring SCK with the one-shot | `BUS_ONESHOT`, `eventCount`, `event`, `CH_SCK` | `SD_RT_clock_rate_tests.spin2` `armCapture` and `measureCapture` |
+| X9 Bus-triggered one-shot | CS fall N and the compiled `ARM_*` triggers | `diagnostic-tests/SD_bus_capture.spin2`, on the engine (§2.5) |
 
 `RT_apparatus_busmon.spin2` is not an example: it tests the engine layer, which the guide does not document.
 
@@ -2148,8 +2163,8 @@ user's guide); S6 and S6' (#41's C1 and C2); G1 + E1 in the fix set; M1, M3, M4,
 | **S6' = #41 C2** | The three check_compiles entries, unchanged from the WIRE-41 design §9 | `tools/check_compiles.sh` | none | deep (gate configuration) | with S6 |
 | **G1 + E1** | The engine's DAT launch record, methods and capture cogs go under `BUS_ENGINE`; `instrumented()` added; each of the nine programs not yet migrated defines and exports `BUS_ENGINE`. E1 with it: the engine records refusal causes instead of printing them (§3.1); `RT_apparatus_busmon` prints `capCauseText`, so its `.expect` text holds. `capArm` calls the pin check of §6.2 (§3.1) | `isp_bus_monitor.spin2`, the nine programs, `RT_apparatus_busmon.spin2` and its `.expect` files | **every declarer's binary, by design** | logic + full compile matrix + apparatus run + the hub figures of §1.5 re-read | inside the fix set, **before the final certification**, after the compared bench captures (#41, the card investigations); Q7 |
 | **M1** | The audit vehicle on the instrument (Q5: the readings semantics change) | `diagnostic-tests/SD_bus_transaction_audit.spin2` | the vehicle's own recording binaries; no other | logic + one graded scenario run | R5, its pending edits landed |
-| **M3** | The erase and tail probes' `sampleAt`/`findCsEdge`/`wireView` on `sampleAt`/`newestWindow` | the two probes | the two probes' own binaries; no other | deep | R4 |
-| **M4** | The window proof; then `SD_bus_capture` and the clock-rate suite's one-shot (on `stageReached`/`eventCount`/`event`, with `MON_DEPTH = 32_768`), last | the three | the three programs' own binaries. The clock-rate suite's **default** build moves: it arms the one-shot in its default build (`SD_RT_clock_rate_tests.spin2:273-287`, :714), so it is a certified suite's binary and lands in the fix set before the final certification | logic | R4 |
+| **M3** | Withdrawn: the erase and tail probes stay on the engine, because they print the uncapped `CTL_STOPLEN` that `newestWindow` caps (§2.5) | the two probes | the two probes' own binaries; no other | deep | R4 |
+| **M4** | The clock-rate suite's one-shot (on `stageReached`/`eventCount`/`event`, with `MON_DEPTH = 32_768`). The window proof and `SD_bus_capture` were planned here and stay on the engine (§2.5) | the suite | the suite's own binaries. The clock-rate suite's **default** build moves: it arms the one-shot in its default build (`SD_RT_clock_rate_tests.spin2:273-287`, :714), so it is a certified suite's binary and lands in the fix set before the final certification | logic | R4 |
 | **M5** | After the last ring migration: the fixed-region constants `REC_RING`…`REC_META_BYTES` are deleted. The `MON_*_PIN` aliases are deleted, after `SD_bus_capture` (:2065-2067) and `RT_apparatus_busmon` (:482, :492) read `MON_MOSI`, `MON_MISO`, `MON_SCK` (CON names only) | `isp_bus_monitor.spin2`, those two programs | none expected (CON only) | deep | M1-M4 |
 | **E3** | CT1 timed freeze (§7 b, with its hazards) and the `timed` word in the grader | `isp_bus_monitor.spin2`, the instrument, `tools/capture_inventory.py`, its tests | the instrumented builds after G1 | logic + S3 timing test | after 1.8 (Q2) |
 | **W1** | Any signal routed or read directly: a routed CS. The capture cog's set-up and release give each signal its own choice, made from constants and spending no register, since the recorder cog has none free (:1053-1062). One candidate: `MODZ` with a modifier of %1111 or %0000 computed in `CON` from `MON_x <> BUS_x` sets or clears Z (`p2kbPasm2Modz`, `modifier_rule`), and the route instructions run `IF_Z`; whether pnut-ts takes a constant expression in that field is not checked. Rule 5 of §6.2 is lifted | `isp_bus_monitor.spin2` | every declarer's image unless it lands after G1 | logic + S3 | after 1.8 |
