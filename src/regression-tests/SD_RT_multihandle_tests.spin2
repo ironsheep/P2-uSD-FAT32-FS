@@ -439,12 +439,12 @@ CON { flight recorder: a build that defines BUS_INSTRUMENT }
   ' to whole longs by rec_pad: the stack is shorter by the cut, in longs, and the pad adds
   ' its bytes. Re-size both from the first long of the build's listed image, the top object's
   ' length, which must be the default build's.
-  REC_STACK_CUT       = 238
-  REC_PAD_BYTES       = 3
-  REC_WRONG_STACK_CUT = 329
-  REC_WRONG_PAD_BYTES = 3
-  REC_PROBE_STACK_CUT = 287
-  REC_PROBE_PAD_BYTES = 0
+  REC_STACK_CUT       = 247
+  REC_PAD_BYTES       = 6
+  REC_WRONG_STACK_CUT = 338
+  REC_WRONG_PAD_BYTES = 6
+  REC_PROBE_STACK_CUT = 296
+  REC_PROBE_PAD_BYTES = 3
 #endif
 
 #ifdef MH_WRONG_PINS
@@ -476,6 +476,7 @@ DAT { suite cog }
     rec_trigger     LONG    0                   ' trigger()
     rec_mark        LONG    0                   ' mark()
     rec_finish      LONG    0                   ' finish(), made after the observer returns
+    worker_cog      LONG    0                   ' the cog the first mount's worker is expected on (expectedWorkerCog())
 ' Padding, and nothing else: the bytes the shorter stack freed and the recorder code did not
 ' use, so this image keeps its stock size (REC_PAD_BYTES).
 #ifdef MH_WRONG_PINS
@@ -609,6 +610,20 @@ PRI emit(pLine)
 
     debug(zstr_(pLine))
 
+PRI expectedWorkerCog() : cog
+' The cog the driver's worker starts on when it is started now. A NEWCOG launch takes a free
+' cog whose even/odd pair partner is running, and otherwise the lowest free cog (measured; see
+' isp_rt_utilities, NEWCOG's choice). With the recorder recording, its capture cog runs, and
+' its partner is the first choice; with nothing recorded (an arm() refused, as the wrong-wiring
+' build's is) the suite's cogs 0 and 1 leave COG_WORKER. Read on the suite cog, before the first
+' mount; every later mount starts the worker with the same cogs running.
+'
+' @returns cog - the expected worker cog
+
+    cog := utils.COG_WORKER
+    if cogchk(mon.CAPTURE_COG)
+        cog := mon.CAPTURE_COG ^ 1
+
 PRI recHeld(status, pCall) : bOk
 ' Hold one call of the recorder's to success. A status that is not 0 is scored as a failing
 ' test named for the call (utils.requireSetup()), followed by the status and its text; a
@@ -660,7 +675,11 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
+#ifdef BUS_INSTRUMENT
+    bWorkerRuns := cogchk(worker_cog) <> 0
+#else
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+#endif
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     if map.fat1Saved()
         bRestored := FALSE
@@ -671,7 +690,11 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+#ifdef BUS_INSTRUMENT
+    bWorkerNow := cogchk(worker_cog) <> 0
+#else
     bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+#endif
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -727,6 +750,9 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
 #ifdef MH_COG_PROBE
     probeCogs(@"before the first mount()")
 #endif
+#ifdef BUS_INSTRUMENT
+    worker_cog := expectedWorkerCog()
+#endif
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 #ifdef MH_COG_PROBE
     probeCogs(@"after the first mount()")
@@ -736,7 +762,11 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown, syncStatus, fsiFree
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
+#ifdef BUS_INSTRUMENT
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", worker_cog)
+#else
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+#endif
 
     ifnot cardMayBeWritten()
         return
