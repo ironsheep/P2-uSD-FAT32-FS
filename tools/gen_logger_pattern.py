@@ -222,10 +222,14 @@ def build():
     expect[9] = [(cmd_long1(ld.END_SINGLE_DONE, crc, F_FRAMED | F_DATA | F_UNEXP, 24), arg9,
                   (c16 << 16) | 1)]
 
-    # 10 (A11): $00 after $FF, a transmission bit of 0: one LOST record (LOST_AT_OP, n 0, 1 byte)
+    # 10 (A11): $00 after $FF, a transmission bit of 0: one LOST record. Long 1: LOST, END_LOST,
+    # no CRC byte, F_FRAMED, no op. Long 2: the last four raw bytes when the byte after the $00
+    # shows the bad transmission bit: the previous segment's last idle byte, this transaction's
+    # first byte, the $00 and that byte, oldest first. Long 3: LOST_AT_OP, n 0, 2 bytes received.
     seg("A11 LOST")
     b.transaction(bits_of([0xFF, 0x00, 0xFF, 0xFF]))
-    expect[10] = [((ld.T_LOST << 28) | (F_FRAMED << 8) | 0x00, 0xFFFF_FF00, (1 << 16) | (0 << 8) | 1)]
+    expect[10] = [((ld.T_LOST << 28) | (ld.END_LOST << 24) | (F_FRAMED << 8) | 0x00,
+                   0xFFFF_00FF, (ld.LOST_AT_OP << 16) | (0 << 8) | 2)]
 
     # 11: a fall and rise of CS with no clock: a runt, no record
     seg("runt")

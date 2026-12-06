@@ -43,6 +43,7 @@ SELF_TESTS=(
     "python3 -I test_derive_test_counts.py"
     "python3 -I test_find_singleton_diamonds.py"
     "python3 -I test_hub_diff.py"
+    "python3 -I test_log_decode.py"
     "python3 -I test_rec_extract.py"
     "python3 -I test_reconcile_test_counts.py"
     "python3 -I test_restore_replay.py"

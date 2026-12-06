@@ -13,8 +13,8 @@
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: sixteen tests of
-'' sub-checks (9, 2, 10, then the eleven segments' 5, 5, 5, 5, 5, 13, 13, 5, 5, 3 and 1, then 2
-'' and 2: 90 in all), no single score and no card-dependent test.
+'' sub-checks (9, 2, 10, then the eleven segments' 5, 5, 5, 5, 5, 13, 13, 5, 5, 4 and 1, then 2
+'' and 2: 91 in all), no single score and no card-dependent test.
 ''
 '' WHAT IT NEEDS ON THE BENCH. The P2 Edge card socket EMPTY: the frames are real SD frames, and a
 '' card left in SPI mode would act on them. Every write and erase address is at or above
@@ -62,8 +62,8 @@
 ''           which a wrap of the counter writes, set aside) are exactly the ones the segment's
 ''           frames call for (expRecs below). For a CMD record, longs 1, 2 and 3 are compared
 ''           whole, and its CRC byte is the CRC7 of its frame for every frame but segment 4's.
-''           For the LOST record, its type and long 2, the last four raw bytes; the layout of the
-''           rest of a LOST record is not compared. Long 0, the counter, is not compared.
+''           For the LOST record, longs 1, 2 and 3 are compared whole. Long 0, the counter, is not
+''           compared.
 ''             1  CMD0 ($40 00 00 00 00 95)
 ''             2  CMD24 $8000_0010, one block
 ''             3  CMD25 $8000_0100, five blocks ($FC each), then $FD
@@ -106,7 +106,7 @@ CON
      SUITE_STACK_LONGS = 1024
 
      EXPECT_TESTS      = 16
-     EXPECT_CHECKS     = 9 + 2 + 10 + (5 + 5 + 5 + 5 + 5 + 13 + 13 + 5 + 5 + 3 + 1) + 2 + 2
+     EXPECT_CHECKS     = 9 + 2 + 10 + (5 + 5 + 5 + 5 + 5 + 13 + 13 + 5 + 5 + 4 + 1) + 2 + 2
 
      ' The pins the table drives, on the Edge card socket: bit 0 of a step is P59, bit 1 P60 and
      ' bit 2 P61, written together into OUTB. P58 is the flash's data out, read during a status
@@ -184,8 +184,10 @@ DAT { the drive, and the records read back }
 ' byte as sent, the flags and the op; long 2 the argument; long 3 the fold of the blocks' CRC16s
 ' over the count of complete blocks), with the flags F_FRAMED 1, F_REALIGNED 2, F_DATA_CMD 4,
 ' F_PARTIAL 8 and F_UNEXPECTED 16 and the ends END_NONE 0, END_CS_RISE 1, END_STOP_TRAN 2 and
-' END_SINGLE_DONE 4. The LOST record's long 2 is the last four raw bytes, the newest in [7:0];
-' its long 1 and long 3 below are not compared beyond the type.
+' END_SINGLE_DONE 4. A LOST record's long 1 is the type 3, END_LOST 6, the CRC byte received (0
+' here), the flags and the op (0 here); its long 2 is the last four raw bytes, the oldest in
+' [31:24] and the newest in [7:0]; its long 3 is where the frame was lost in [23:16] (LOST_AT_OP
+' 1), n in [15:8] and the frame's bytes received in [7:0]. All three are compared.
     expFirst        BYTE    0, 0, 1, 2, 3, 4, 5, 8, 11, 12, 13, 14
     expCount        BYTE    0, 1, 1, 1, 1, 1, 3, 3, 1, 1, 1, 0
                     ALIGNL
@@ -202,7 +204,7 @@ DAT { the drive, and the records read back }
                     LONG    $12D1_0519, $8000_2000, $BFFB_0008        ' segment 7: CMD25, END_STOP_TRAN, x8
                     LONG    $10F5_0311, $8000_3000, $0000_0000        ' segment 8: CMD17, realigned and framed
                     LONG    $1483_1518, $8000_4000, $703E_0001        ' segment 9: CMD24, unexpected, x1
-                    LONG    $3000_0100, $FFFF_FF00, $0001_0001        ' segment 10: LOST; raw $FF, $FF, $FF, $00
+                    LONG    $3600_0100, $FFFF_00FF, $0001_0002        ' segment 10: LOST, END_LOST, framed; raw $FF, $FF, $00, $FF; LOST_AT_OP, n 0, 2 bytes
 
 DAT { the drive table }
 
@@ -547,7 +549,7 @@ PRI segmentTest(seg, pTitle) | nExp, nCmd, pExp, j, found, idx, e1, e2, e3, a1, 
             if (LONG[pExp][j * 3] >> 28) == T_CMD
                 nCmd++
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(1 + nExp * 3 + nCmd - (nExp - nCmd))
+    utils.setCheckCountPerTest(1 + nExp * 3 + nCmd)
     found := 0
     repeat idx from 0 to MAX_RECS - 1
         if idx < nRecs
@@ -569,8 +571,9 @@ PRI segmentTest(seg, pTitle) | nExp, nCmd, pExp, j, found, idx, e1, e2, e3, a1, 
             else
                 utils.evaluateSubBool(crc7Ok(a1, a2), @"the CRC byte is the CRC7 of the frame's index and argument, with the end bit (it was made before the argument changed)", FALSE)
         else
-            utils.evaluateSubValue(a1 >> 28, @"the record's type: LOST", e1 >> 28)
-            utils.evaluateSubValueHex(a2, @"long 2: the last four raw bytes, the newest in [7:0]", e2)
+            utils.evaluateSubValueHex(a1, @"long 1: LOST, END_LOST, the CRC byte received, flags, op", e1)
+            utils.evaluateSubValueHex(a2, @"long 2: the last four raw bytes, the oldest in [31:24]", e2)
+            utils.evaluateSubValueHex(a3, @"long 3: where the frame was lost, n, the frame's bytes received", e3)
         j++
     utils.showSubTestResults()
 

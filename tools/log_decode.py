@@ -26,10 +26,24 @@ THE RECORD (four little-endian longs)
             15:8   flags (FLAG_* below)
             7:0    op: 0..63 a command, 64..127 an ACMD
     long 2         CMD: the argument as sent | NOTE: the tag | LOST: the last four raw bytes,
-                   oldest in the top byte | TIME: the new epoch
+                   oldest in the top byte | TIME: the epoch of the records that follow it
     long 3  15:0   CMD: complete blocks
             31:16  CMD: the fold of the CRC16s the host sent with those blocks
-                   LOST: 7:0 state, 15:8 n, 31:16 byte count
+                   LOST: 23:16 where the frame was lost (1 OP, 2 ARG, 3 CRC, 4 IDLE), 15:8 n (the
+                   idle bits ahead of the frame's start bit), 7:0 the frame's bytes received
+
+A LOST record's long 1 carries END_LOST (6) in [27:24], the CRC byte as received when its end bit
+was 0 in [23:16], and the op (64 added after a CMD55, once the op byte was checked, else 0) in
+[7:0]; no CMD record carries END_LOST. A TIME record is written just before the first record of a
+new epoch: its long 0 is that record's CT, so its CT read with its epoch is that record's time.
+
+THE CONTROL BLOCK
+-----------------
+LOG META is the 16 notes (64 bytes) then the 18-long control block, 136 bytes. Note 0 is the LOG1
+magic, note 4 LOG_PROTOCOL, note 12 LOG_KEEP, note 14 the bytes of a record. The control block's
+last long, at byte 132, is the layout word: [31:24] the tag $B2, [23:16] LOG_PROTOCOL, [15:0] the
+bytes of a record. The tag names the control block's layout and the LOST layout above; a capture
+whose tag is another is refused.
 
 THE CRC7 AND THE LIST
 ---------------------
@@ -62,6 +76,14 @@ HEAD_META = "LOG META"
 HEAD_RECORDS = "LOG RECORDS"
 LOG_MAGIC = 0x3147_4F4C                         # "LOG1" in hub byte order
 RECORD_BYTES = 16
+NOTE_PROTOCOL, NOTE_KEEP, NOTE_REC_BYTES = 4, 12, 14    # the notes' longs the decoder reads
+META_NOTE_LONGS = 16
+META_CTL_LONGS = 18
+META_BYTES = (META_NOTE_LONGS + META_CTL_LONGS) * 4
+LAYOUT_OFFSET = (META_NOTE_LONGS + META_CTL_LONGS - 1) * 4
+LAYOUT_TAG = 0xB2
+PROTOCOL_SD = 1
+KEEP_GROUPS = 16                                # LOG_KEEP bit g keeps opcodes 8g..8g+7
 
 T_CMD, T_NOTE, T_LOST, T_TIME, T_MISO = 1, 2, 3, 4, 5
 TYPE_NAMES = {T_CMD: "CMD", T_NOTE: "NOTE", T_LOST: "LOST", T_TIME: "TIME", T_MISO: "MISO"}
@@ -84,7 +106,8 @@ FLAG_WORDS = ((FLAG_REALIGNED, "realigned"), (FLAG_PARTIAL, "partial"),
               (FLAG_UNEXPECTED, "unexpected"), (FLAG_BLOCKLEN, "blocklen?"),
               (FLAG_ALIGN_RISK, "align?"), (FLAG_KEEP_DROPPED, "dropped-before"))
 
-STATE_NAMES = {0: "IDLE", 1: "ARG", 2: "CRC", 3: "WAIT_TOKEN", 4: "DATA", 5: "RESYNC"}
+LOST_AT_OP, LOST_AT_ARG, LOST_AT_CRC, LOST_AT_IDLE = 1, 2, 3, 4
+LOST_NAMES = {LOST_AT_OP: "OP", LOST_AT_ARG: "ARG", LOST_AT_CRC: "CRC", LOST_AT_IDLE: "IDLE"}
 
 CMD_NAMES = {0: "GO_IDLE_STATE", 1: "SEND_OP_COND", 6: "SWITCH_FUNC", 8: "SEND_IF_COND",
              9: "SEND_CSD", 10: "SEND_CID", 12: "STOP_TRANSMISSION", 13: "SEND_STATUS",
@@ -98,6 +121,9 @@ ACMD_NAMES = {13: "SD_STATUS", 22: "SEND_NUM_WR_BLOCKS", 23: "SET_WR_BLK_ERASE_C
 
 ADDRESS_OPS = (24, 25, 32, 33)                  # commands whose argument is a sector
 DATA_OPS = (24, 25, 27, 42, 56)                 # commands that carry data blocks to the card
+# The opcodes whose records the changed list reads: CMD24, 25, 27, 32, 33, 38, 42, 56 and ACMD23
+# (opcode 64 + 23). A LOG_KEEP that drops any of their groups leaves the list incomplete.
+LIST_OPCODES = (24, 25, 27, 32, 33, 38, 42, 56, 64 + 23)
 SECTOR_BYTES = 512
 
 
@@ -212,6 +238,9 @@ class Record(object):
         self.fold = l3 >> 16
         self.is_acmd = self.op >= 64
         self.n = self.op & 0x3F                 # the frame's 6-bit index
+        self.lost_where = (l3 >> 16) & 0xFF     # LOST records: where, n and the bytes received
+        self.lost_n = (l3 >> 8) & 0xFF
+        self.lost_bytes = l3 & 0xFF
 
     def has(self, flag):
         return bool(self.flags & flag)
@@ -243,16 +272,44 @@ def assign_times(records):
         rec.abs_ct = (epoch << 32) | rec.ct
 
 
+def meta_long(capture, index, expect=None, what=""):
+    """Long `index` of the LOG META block, or None when the block or those bytes did not arrive.
+    With `expect`, a long that arrived and differs is refused."""
+    meta = capture.meta
+    lo = index * 4
+    if meta is None or len(meta.data) < lo + 4 or meta.known[lo:lo + 4] != b"\x01" * 4:
+        return None
+    value = struct.unpack_from("<I", bytes(meta.data), lo)[0]
+    if expect is not None and value != expect:
+        raise LogError("LOG META's long %d is $%08X, not %s $%08X" % (index, value, what, expect))
+    return value
+
+
+def dropped_groups(capture):
+    """The LOG_KEEP groups (0..15) the capture's keep mask drops, or [] when it keeps all or the
+    note did not arrive."""
+    keep = meta_long(capture, NOTE_KEEP)
+    if keep is None:
+        return []
+    return [g for g in range(KEEP_GROUPS) if not (keep >> g) & 1]
+
+
 def parse_records(capture):
     """The records of a capture: (records, error, holes). A record whose rows are not all
     present is a missing Record. Raises LogError when the capture cannot be read at all."""
     reading = capture.reading or {}
     dump = capture.records
-    if capture.meta is not None and len(capture.meta.data) >= 4:
-        magic = struct.unpack_from("<I", bytes(capture.meta.data), 0)[0]
-        if capture.meta.known[0:4] == b"\x01" * 4 and magic != LOG_MAGIC:
-            raise LogError("LOG META's first long is $%08X, not the LOG1 magic $%08X"
-                           % (magic, LOG_MAGIC))
+    meta_long(capture, 0, LOG_MAGIC, "the LOG1 magic")
+    layout = meta_long(capture, LAYOUT_OFFSET // 4)
+    if layout is not None:
+        if layout >> 24 != LAYOUT_TAG:
+            raise LogError("LOG META's layout word is $%08X: its tag is $%02X, not $%02X"
+                           % (layout, layout >> 24, LAYOUT_TAG))
+        if (layout >> 16) & 0xFF != PROTOCOL_SD:
+            raise LogError("LOG META's protocol is %d, and only %d (SD) is decoded"
+                           % ((layout >> 16) & 0xFF, PROTOCOL_SD))
+        if layout & 0xFFFF != RECORD_BYTES:
+            raise LogError("LOG META's record is %d bytes, not %d" % (layout & 0xFFFF, RECORD_BYTES))
     count = reading.get("records")
     if dump is None:
         if count:
@@ -326,11 +383,17 @@ def record_line(rec, origin, clk, byte_addressed):
 
 
 def lost_text(rec):
-    """`LOST state=DATA n=0 bytes=3 raw=$FF,$FF,$3A,$C1`: the state, n and byte count from
-    long 3 (state in 7:0, n in 15:8, count in 31:16) and the last four raw bytes, oldest first."""
-    state, n, count = rec.l3 & 0xFF, (rec.l3 >> 8) & 0xFF, rec.l3 >> 16
+    """`LOST at=OP n=0 bytes=2 raw=$FF,$FF,$00,$FF`: where the frame was lost (long 3 [23:16]),
+    n (15:8), the frame's bytes received (7:0) and the last four raw bytes, oldest first (long 2).
+    The op and the CRC byte follow when the record carries them, then its flag words."""
     raw = ",".join("$%02X" % ((rec.l2 >> s) & 0xFF) for s in (24, 16, 8, 0))
-    return "LOST state=%s n=%d bytes=%d raw=%s" % (STATE_NAMES.get(state, str(state)), n, count, raw)
+    text = "LOST at=%s n=%d bytes=%d raw=%s" % (
+        LOST_NAMES.get(rec.lost_where, str(rec.lost_where)), rec.lost_n, rec.lost_bytes, raw)
+    if rec.op:
+        text += " op=%d" % rec.op
+    if rec.crc_byte:
+        text += " crc=$%02X" % rec.crc_byte
+    return text + "".join(" " + w for b, w in FLAG_WORDS if rec.has(b))
 
 
 # --------------------------------------------------------------------------------------
@@ -516,10 +579,18 @@ def completeness(reading, records, holes):
     return (overflow == 0 and losts == 0 and holes == 0), overflow, losts
 
 
-def changed_list_lines(changed, suspect, not_changed, complete, overflow, losts, holes):
+def keep_gaps(capture):
+    """The LOG_KEEP groups the capture dropped that hold an opcode the changed list reads."""
+    needed = sorted(set(op // 8 for op in LIST_OPCODES))
+    return [g for g in dropped_groups(capture) if g in needed]
+
+
+def changed_list_lines(changed, suspect, not_changed, complete, overflow, losts, holes, gaps=()):
     counts = "overflow=%s losts=%d" % ("?" if overflow is None else overflow, losts)
     if holes:
         counts += " missing=%d" % holes
+    if gaps:
+        counts += " keep-dropped-groups=%s" % ",".join(str(g) for g in gaps)
     lines = ["CHANGED (%s: %s)" % ("complete" if complete else "INCOMPLETE", counts)]
     lines.extend(entry_line(e) for e in changed)
     if not changed:
@@ -550,9 +621,11 @@ def decode_capture(capture, byte_addressed, merge):
     lines = [record_line(r, origin, clk, byte_addressed) for r in records]
     changed, suspect, not_changed = classify(records, byte_addressed, merge)
     complete, overflow, losts = completeness(reading, records, holes)
+    gaps = keep_gaps(capture)
+    complete = complete and not gaps
     runts = numbers(reading, "runts")
     no_clock = (not records) and not runts
-    return {"records": records, "record_lines": lines, "holes": holes,
+    return {"records": records, "record_lines": lines, "holes": holes, "keep_gaps": gaps,
             "changed": changed, "suspect": suspect, "not_changed": not_changed,
             "complete": complete, "overflow": overflow, "losts": losts, "runts": runts,
             "no_clock": no_clock, "reading": reading, "label": capture.label}
@@ -572,6 +645,11 @@ def record_json(rec):
                      "fold": rec.fold, "end": END_NAMES.get(rec.end, rec.end),
                      "crc_byte": rec.crc_byte, "crc7_ok": rec.crc7_ok(),
                      "flags": [w for b, w in FLAG_WORDS if rec.has(b)]})
+    elif rec.type == T_LOST:
+        item.update({"where": LOST_NAMES.get(rec.lost_where, rec.lost_where), "n": rec.lost_n,
+                     "bytes": rec.lost_bytes, "raw": rec.l2, "op": rec.op,
+                     "crc_byte": rec.crc_byte,
+                     "flags": [w for b, w in FLAG_WORDS if rec.has(b)]})
     else:
         item.update({"long1": rec.l1, "long2": rec.l2, "long3": rec.l3})
     return item
@@ -586,6 +664,7 @@ def result_json(result):
             "complete": result["complete"], "overflow": result["overflow"],
             "losts": result["losts"], "runts": result["runts"],
             "no_clock_seen": result["no_clock"], "missing_records": result["holes"],
+            "keep_dropped_groups": result["keep_gaps"],
             "records": [record_json(r) for r in result["records"]],
             "changed": [entry(e) for e in result["changed"]],
             "suspect": [entry(e) for e in result["suspect"]],
@@ -640,7 +719,8 @@ def main(argv=None):
             print("")
         for line in changed_list_lines(result["changed"], result["suspect"],
                                        result["not_changed"], result["complete"],
-                                       result["overflow"], result["losts"], result["holes"]):
+                                       result["overflow"], result["losts"], result["holes"],
+                                       result["keep_gaps"]):
             print(line)
         if cap.label is not None:
             print("")
