@@ -1,0 +1,105 @@
+{{ =================================================================================================
+   File....... P2_newcog_order_probe.spin2
+   Purpose.... Measure which cog COGSPIN(NEWCOG, ...) starts, with other cogs started first by
+               number in different orders. The P2 documents no order for the free-cog choice;
+               this program reads it. It uses no card and no SD pin: every cog it starts runs an
+               idle loop and is stopped before the next case.
+   Author..... Stephen M Moraco
+   Started.... 06 DEC 2026
+================================================================================================= }}
+
+CON
+    _CLKFREQ        = 320_000_000
+    DEBUG_BAUD      = 2_000_000
+    DEBUG_COGS      = %0000_0011                                                ' as the regression suites declare it
+    DEBUG_PIN_RX    = 54                                                        ' as the regression suites declare it
+
+    STACK_LONGS     = 64
+    NEW_LAUNCHES    = 3                                                         ' NEWCOG launches made in each case
+
+DAT
+    stacks      LONG    0[STACK_LONGS * 8]                                      ' cogs started by number: one stack per cog id
+    newStacks   LONG    0[STACK_LONGS * NEW_LAUNCHES]                           ' cogs started by NEWCOG: one stack per launch of a case
+
+PUB go()
+
+    debug(" ")
+    debug("=== NEWCOG ORDER PROBE: which cog COGSPIN(NEWCOG) starts ===")
+    runCase(@"A none by number", -1, -1)
+    runCase(@"B cog 7 by number", 7, -1)
+    runCase(@"C cog 1 by number", 1, -1)
+    runCase(@"D cog 7 then cog 1 by number", 7, 1)
+    runCase(@"E cog 1 then cog 7 by number", 1, 7)
+    runCase(@"F cog 5 by number", 5, -1)
+    runCase(@"G cog 3 by number", 3, -1)
+    repeatedNew()
+    debug("NEWCOG-PROBE DONE")
+    debug("END_SESSION")
+
+PRI runCase(pName, firstCog, secondCog) | launched[NEW_LAUNCHES], idx, mask
+' Start up to two cogs by number, in the order given, then NEW_LAUNCHES cogs with NEWCOG;
+' print where each NEWCOG launch landed and the running mask before them; stop every cog
+' this case started.
+'
+' @param pName - the case's name
+' @param firstCog - the first cog to start by number, or -1 for none
+' @param secondCog - the second cog to start by number, or -1 for none
+' @local launched - each NEWCOG launch's cog id (negative when none was free)
+' @local idx - the launch being made
+' @local mask - running cogs before the NEWCOG launches, bit n for cog n
+
+    if firstCog >= 0
+        cogspin(firstCog, idle(), @stacks[firstCog * STACK_LONGS])
+    if secondCog >= 0
+        cogspin(secondCog, idle(), @stacks[secondCog * STACK_LONGS])
+    mask := runningMask()
+    repeat idx from 0 to NEW_LAUNCHES - 1
+        launched[idx] := newIdle(idx)
+    debug("NEWCOG-PROBE case ", zstr_(pName), ": running before=", uhex_byte_(mask), " newcog=", sdec_(launched[0]), " ", sdec_(launched[1]), " ", sdec_(launched[2]), " after=", uhex_byte_(runningMask()))
+    stopAllButMe()
+
+PRI repeatedNew() | first, second, third
+' One NEWCOG launch, stopped, then another, stopped, then another: does the choice move on
+' from the last cog started, or come back to the same one?
+'
+' @local first - the first launch's cog
+' @local second - the second launch's cog, made after the first was stopped
+' @local third - the third launch's cog, made after the second was stopped
+
+    first := newIdle(0)
+    cogstop(first)
+    second := newIdle(0)
+    cogstop(second)
+    third := newIdle(0)
+    cogstop(third)
+    debug("NEWCOG-PROBE case H start-stop three times: newcog=", sdec_(first), " ", sdec_(second), " ", sdec_(third))
+
+PRI newIdle(slot) : cog
+' Start one idle cog with NEWCOG on its own stack, and return the cog it landed on.
+'
+' @param slot - the stack to give it, 0..NEW_LAUNCHES-1; no running cog holds it
+' @returns cog - the cog started, negative when none was free
+
+    cog := cogspin(NEWCOG, idle(), @newStacks[slot * STACK_LONGS])
+
+PRI runningMask() : mask | cog
+' @returns mask - bit n set when cog n is running
+' @local cog - the cog being read
+
+    repeat cog from 0 to 7
+        if cogchk(cog)
+            mask |= 1 << cog
+
+PRI stopAllButMe() | cog
+' Stop every cog but this one.
+'
+' @local cog - the cog being stopped
+
+    repeat cog from 0 to 7
+        if cog <> cogid() AND cogchk(cog)
+            cogstop(cog)
+
+PRI idle()
+' The started cogs' only work: wait forever.
+
+    repeat
