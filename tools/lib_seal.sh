@@ -31,10 +31,10 @@
 #             the same edits and the commit the tag names now, its edits_md5 must be the md5 of those edits' text now
 #             (release_tree_edit.py --edits-md5), and its digest must be the digest of the tree's files now
 #             (seal_tree_digest: every file of src/ but the build's .bin, .lst and .map, and the tree's run_test.sh and
-#             lib_*.sh; a tree whose src/ holds a FILE directive naming a file the digest does not read is refused: a name
-#             ending in .bin, .lst or .map in any case, an absolute name, one with a .. component, a backslash or a / , or one
-#             that is not a regular file beside the including source, or one that cannot be parsed; a FILE of a file beside
-#             its source that the digest reads is allowed)
+#             lib_*.sh; a tree that holds a symbolic link, or a FILE directive that is not in the one form the seal reads
+#             (a label, FILE, one double-quoted plain name, nothing else), or one whose name ends in .bin, .lst or .map in any
+#             case, is not a plain file name, is not a regular file beside the including source, or is not the only file of
+#             that name (in any case) under src/, diagnostic-tests/ and tools/lib/, is refused: _seal_file_directive)
 #             and the digest of the tree rebuilt from the commit (git archive of src/, this tree's run_test.sh and lib_*.sh,
 #             the edits applied; release_tree.sh archives the same src/): the marker alone does not make a tree the tag's.
 #             The commit the tag names is also pinned in tools/release_tree_edits.json (sealable.<tag>.commit): a tag moved
@@ -103,7 +103,8 @@
 #                                1 with SEAL_WHY
 #   seal_tree_digest <tree>      prints the md5 of the list "<path><TAB><md5>" (sorted, one line per file) of the tree's
 #                                src/ (every file but the build's *.bin, *.lst and *.map) and its tools/run_test.sh and
-#                                tools/lib_*.sh; 1 when the tree has no src/
+#                                tools/lib_*.sh; 1 when the tree has no src/. It skips a build's files by suffix in lower
+#                                case only (a file X.BIN is read, which is more than a skip would read)
 #   seal_release_check <root> <content> [live]
 #                                a release row's content is well formed, and the tree it names (tools/logs/release-trees/
 #                                <tag>/ under the root) carries a marker with that tag, those edits and the 40-hex
@@ -450,22 +451,55 @@ seal_marker_load() {
 # FILE name that ends in one (in any case, because a case-insensitive file system resolves another case to the same file)
 _SEAL_DIGEST_SKIP="bin lst map"
 
-# _seal_file_name_rule <source dir> <kind> <name>: 0, printing the rule that refuses the name of a FILE directive, when the
-# file it names is not one the digest has read; 1 when the name is allowed. A FILE name is resolved against the directory of the
-# source that holds the directive. The rules, in the order they are tried:
-#   d  kind is U: the directive's name could not be parsed (an unterminated quote, an empty name, a tab in it)
-#   b  the name is absolute, has a .. component, or holds a backslash: it can reach outside src/
+# THE FILE DIRECTIVE. pnut-ts (PNut-TS v1.55.x, read in its bundled source) reads the operand of FILE as a list: getFilename takes
+# elements one after another, each a constant that is one character of the name, for as long as a comma follows, so a quoted
+# string, "x.b","in", "x.bi",$6E, a run of numbers and a CON symbol each spell a name; a trailing ... continues the line on the next
+# one; a doc comment {{ }} ends at the first }} and a { } comment nests; and a source is any name ending in .spin2 in any case.
+# The seal does not parse every spelling. It allows ONE form and refuses every other line that holds the word FILE, so a spelling
+# it does not know cannot get past it:
+#     <optional label> <blanks> FILE <blanks> "<one plain name>" <optional blanks>      (a ' comment may follow)
+# and judges the name: a plain file name (_SEAL_FILE_NAME_RE), not ending in a suffix the digest leaves out, a regular file (not a
+# symbolic link) beside the source that holds the directive, and the ONLY entry of that name, in any case, under the tree's src/,
+# diagnostic-tests/ and tools/lib/. pnut-ts looks for the name in the folder of the top-level program (not the including source's),
+# then ./lib of its working directory, then each -I folder; because exactly one entry of the name is in the tree, whichever of those
+# it searches it finds that file or none. A tree that holds a symbolic link in those directories is refused whole: the digest lists
+# a link by name only, and find does not follow a linked directory, so what it stands for is never read.
+
+# the name of a FILE directive: letters, digits, underscore, dot and hyphen, the first not a dot or a hyphen
+_SEAL_FILE_NAME_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+
+# _seal_scan_dirs <tree>: sets the array _SEAL_DIRS to the directories of the tree a program is built from or reads a FILE from:
+# src/, diagnostic-tests/ and tools/lib/, those that exist
+_seal_scan_dirs() {
+    local d
+    _SEAL_DIRS=()
+    for d in src diagnostic-tests tools/lib; do
+        [[ -d "$1/$d" ]] && _SEAL_DIRS+=("$1/$d")
+    done
+    return 0
+}
+
+# _seal_file_name_rule <source dir> <kind> <name> <tree>: 0, printing the rule that refuses a FILE directive, when the directive
+# is not one the digest has read; 1 when it is allowed. The kind is X (the line is not in the one form), U (the form, but the name
+# is empty or holds a tab) or N (the form and a name). The rules, in the order they are tried:
+#   e  kind is X: the line holds the word FILE and is not in the one form the seal reads
+#   d  kind is U: the name is empty or holds a tab
+#   b  the name is not a plain file name (_SEAL_FILE_NAME_RE): a / or \ or : in it, a .., a leading dot or hyphen, a space
 #   a  the name ends in a suffix of _SEAL_DIGEST_SKIP, in any case: the digest leaves such a file out
-#   b  the name holds a / (a directory part): only a plain file name beside the source is accepted
-#   c  the name is not a regular file (and not a symbolic link, which the digest lists without reading) in the source's directory
+#   c  the name is not a regular file (and is a symbolic link, which the digest lists without reading) in the source's directory
+#   f  the name is not the only entry of that name, in any case, under the tree's src/, diagnostic-tests/ and tools/lib/
 _seal_file_name_rule() {
-    local dir="$1" kind="$2" name="$3" lower x list
-    if [[ "$kind" == U || -z "$name" ]]; then
-        printf 'rule d: the directive'"'"'s name cannot be parsed (an unterminated quote, an empty name, or a tab in it)'
+    local dir="$1" kind="$2" name="$3" tree="$4" lower x list count
+    if [[ "$kind" == X ]]; then
+        printf 'rule e: the line holds the word FILE and is not in the one form the seal reads (an optional label, FILE, one double-quoted plain file name, and nothing else)'
         return 0
     fi
-    if [[ "$name" == /* || "$name" == *\\* || "$name" == .. || "$name" == ../* || "$name" == */../* || "$name" == */.. ]]; then
-        printf 'rule b: the name is absolute, has a .. component or holds a backslash, so it can name a file outside src/'
+    if [[ "$kind" == U || -z "$name" ]]; then
+        printf 'rule d: the directive'"'"'s name is empty or holds a tab'
+        return 0
+    fi
+    if [[ ! "$name" =~ $_SEAL_FILE_NAME_RE ]]; then
+        printf 'rule b: the name is not a plain file name (letters, digits, _ . and -, not beginning with a dot or a hyphen), so it can name a file outside the source'"'"'s directory'
         return 0
     fi
     lower="$(printf '%s' "$name" | LC_ALL=C tr 'A-Z' 'a-z')"
@@ -477,58 +511,141 @@ _seal_file_name_rule() {
             return 0
         fi
     done
-    if [[ "$name" == */* ]]; then
-        printf 'rule b: the name holds a /, and only a plain file name beside the source is accepted'
+    if [[ -L "$dir/$name" || ! -f "$dir/$name" ]]; then
+        printf 'rule c: the name is not a regular file beside the source that holds the directive, so the digest has not read it'
         return 0
     fi
-    if [[ -L "$dir/$name" || ! -f "$dir/$name" ]]; then
-        printf 'rule c: the name is not a regular file beside the source in src/, so the digest has not read it'
+    _seal_scan_dirs "$tree"
+    count="$(find "${_SEAL_DIRS[@]}" -iname "$name" -print 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ "$count" != 1 ]]; then
+        printf 'rule f: %s entries of the tree are named %s (in any case), and the one beside the source is allowed only when it is the only one: pnut-ts searches more than one folder, so a second file of the name could be the one it reads' "$count" "$name"
         return 0
     fi
     return 1
 }
 
-# _seal_file_directive <tree>: 0, printing two lines, when a source of the tree's src/ holds a FILE directive whose file the
-# digest has not read: the first "<file>: <line>" (the first such directive, in file name order), the second the rule that
-# refuses its name (_seal_file_name_rule); 1 when there is none. A directive is any code line with the word FILE, in any
-# case, outside a string and followed by optional blanks and a quote, whatever stands before it: a label, a local label, a
-# name joined to its quote; comments are not read. A FILE directive that names a file the digest reads (a regular file in
-# the source's own directory, not ending in .bin, .lst or .map) is allowed
+# The awk the seal's source scans share, one owner (D7). strip(line) returns the line's code: every comment is replaced by one
+# blank and the trailing blanks are cut, by the rules of pnut-ts's own comment scan (scanLineComments): a ' ends the line; a "
+# starts a string that ends at the next " or the end of the line, and nothing in it counts; a {{ opens a doc comment that the first
+# }} closes and in which nothing else counts, braces included; a { opens a comment in which { and } nest, and nothing else counts,
+# not a string or a '; after a backtick (DEBUG tick text) a " is plain text and a ' stops the scan, and the rest of the line is
+# kept as code, so a word after it is judged and never hidden. The state of a comment that runs on carries to the next line;
+# strip_reset() clears it at the start of a file.
+_SEAL_AWK_STRIP='
+function strip_reset() { doc = 0; depth = 0 }
+function strip(s,   out, n, i, c, j, tick) {
+    out = ""; n = length(s); tick = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (doc) {
+            if (c == "}" && substr(s, i + 1, 1) == "}") { doc = 0; i++ }
+            continue
+        }
+        if (depth > 0) {
+            if (c == "{") depth++
+            else if (c == "}") depth--
+            continue
+        }
+        if (c == "\"" && !tick) {
+            j = index(substr(s, i + 1), "\"")
+            if (j == 0) { out = out substr(s, i); break }
+            out = out substr(s, i, j + 1); i += j
+            continue
+        }
+        if (c == "\047") { if (tick) out = out substr(s, i); break }
+        if (c == "`") tick = 1
+        if (c == "{") {
+            if (substr(s, i + 1, 1) == "{") { doc = 1; i++ } else depth = 1
+            out = out " "
+            continue
+        }
+        out = out c
+    }
+    sub(/[ \t\r]+$/, "", out)
+    return out
+}
+'
+
+# The awk of _seal_file_directive: reads source files (after _SEAL_AWK_STRIP), joins a line that ends in ... with the next as
+# pnut-ts does (what follows the ... on its line is dropped; a next line that begins with ... is skipped), and for every joined
+# code line that holds the word FILE (any case, a whole word, outside a string) prints "<file>^_<kind>^_<name>^_<line>" with ^_
+# the byte 037: kind N when the line is in the one form and has a name, U when its name is empty or holds a tab, X otherwise
+_SEAL_AWK_FILE='
+function nfile(s,   n, i, c, w, cnt, j) {
+    n = length(s); cnt = 0; w = ""
+    for (i = 1; i <= n + 1; i++) {
+        c = (i <= n) ? substr(s, i, 1) : " "
+        if (c ~ /[A-Za-z0-9_]/) { w = w c; continue }
+        if (tolower(w) == "file") cnt++
+        w = ""
+        if (c == "\"") { j = index(substr(s, i + 1), "\""); if (j == 0) break; i += j }
+    }
+    return cnt
+}
+function dots(s,   n, i, j) {
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+        if (substr(s, i, 1) == "\"") { j = index(substr(s, i + 1), "\""); if (j == 0) return 0; i += j; continue }
+        if (substr(s, i, 3) == "...") return i
+    }
+    return 0
+}
+function judge(s, fname,   name, kind) {
+    if (nfile(s) == 0) return
+    if (nfile(s) == 1 && s ~ /^[ \t]*([.A-Za-z_][A-Za-z0-9_.]*[ \t]+)?[Ff][Ii][Ll][Ee][ \t]+"[^"]*"[ \t]*$/) {
+        name = s; sub(/^[^"]*"/, "", name); sub(/"[ \t]*$/, "", name)
+        kind = (name == "" || index(name, "\t") > 0) ? "U" : "N"
+        if (kind == "U") name = ""
+    } else { kind = "X"; name = "" }
+    gsub(/\t/, " ", s); sub(/^[ \t]+/, "", s)
+    printf "%s\037%s\037%s\037%s\n", fname, kind, name, s
+}
+FNR == 1 { if (cont) judge(acc, pf); cont = 0; acc = ""; strip_reset(); pf = FILENAME }
+# a plain line (no comment or string character, no ..., no word that holds file) outside a comment and a join has no FILE in it
+!doc && !depth && !cont && $0 !~ /[{}`\047"]/ && index($0, "...") == 0 && $0 !~ /[Ff][Ii][Ll][Ee]/ { next }
+{
+    c = strip($0)
+    if (cont) {
+        t = c; sub(/^[ \t]+/, "", t)
+        if (substr(t, 1, 3) == "...") next
+        c = acc " " t; cont = 0
+    }
+    p = dots(c)
+    if (p > 0) { acc = substr(c, 1, p - 1); cont = 1; next }
+    judge(c, FILENAME)
+}
+END { if (cont) judge(acc, pf) }
+'
+
+# _seal_file_directive <tree>: 0, printing two lines, when the tree holds what the seal does not allow; 1 when it holds none.
+# The first line is "<file>: <what>" and the second the rule that refuses it. Two things are refused, in this order:
+#   a symbolic link anywhere under the tree's src/, diagnostic-tests/ or tools/lib/ (rule g), the first in name order; and
+#   a FILE directive, in a source of those directories (a name ending in .spin2 or .spin in any case), that is not in the one
+#   form or whose name fails a rule of _seal_file_name_rule: the first in file name order. A directive is any code line with the
+#   word FILE (any case, a whole word, outside a string and a comment, after ... lines are joined: _SEAL_AWK_FILE)
+# The same check is made on a release tree (release_tree.sh, seal_release_check) and on the live tree a seal row is built from
+# (seal_add_check)
 _seal_file_directive() {
-    local f out rec kind rest name line why
+    local tree="$1" f link out rec kind name line why files=()
+    _seal_scan_dirs "$tree"
+    [[ ${#_SEAL_DIRS[@]} -gt 0 ]] || return 1
+    link="$(find "${_SEAL_DIRS[@]}" -type l -print 2>/dev/null | LC_ALL=C sort | head -1)"
+    if [[ -n "$link" ]]; then
+        printf '%s: a symbolic link\nrule g: a symbolic link is listed by the digest by its name only and find does not follow a linked directory, so the file or directory it stands for is never read' "${link#"$tree"/}"
+        return 0
+    fi
     while IFS= read -r f; do
-        out="$(_seal_code_lines "$f" | LC_ALL=C awk '
-            {
-                s = $0; n = length(s); q = 0; w = ""
-                for (i = 1; i <= n + 1; i++) {
-                    c = (i <= n) ? substr(s, i, 1) : " "
-                    if (q) { if (c == "\"") q = 0; continue }
-                    if (c ~ /[A-Za-z0-9_]/) { w = w c; continue }
-                    if (tolower(w) == "file") {
-                        j = i
-                        while (j <= n && (substr(s, j, 1) == " " || substr(s, j, 1) == "\t")) j++
-                        if (substr(s, j, 1) == "\"") {
-                            k = j + 1; name = ""
-                            while (k <= n && substr(s, k, 1) != "\"") { name = name substr(s, k, 1); k++ }
-                            kind = (k > n || index(name, "\t") > 0) ? "U" : "N"
-                            print kind "\t" name "\t" $0
-                            w = ""; i = (k > n) ? n + 1 : k
-                            continue
-                        }
-                    }
-                    w = ""
-                    if (c == "\"") q = 1
-                }
-            }' || true)"
-        [[ -n "$out" ]] || continue
-        while IFS= read -r rec; do
-            kind="${rec%%$'\t'*}"; rest="${rec#*$'\t'}"; name="${rest%%$'\t'*}"; line="${rest#*$'\t'}"
-            if why="$(_seal_file_name_rule "$(dirname "$f")" "$kind" "$name")"; then
-                printf '%s: %s\n%s' "${f#"$1"/}" "$(printf '%s' "$line" | sed 's/^[[:space:]]*//')" "$why"
-                return 0
-            fi
-        done <<< "$out"
-    done <<< "$(find "$1/src" -type f \( -name '*.spin2' -o -name '*.spin' \) -print 2>/dev/null | LC_ALL=C sort)"
+        [[ -n "$f" ]] && files+=("$f")
+    done <<< "$(find "${_SEAL_DIRS[@]}" -type f \( -iname '*.spin2' -o -iname '*.spin' \) -print 2>/dev/null | LC_ALL=C sort)"
+    [[ ${#files[@]} -gt 0 ]] || return 1
+    out="$(LC_ALL=C awk "$_SEAL_AWK_STRIP$_SEAL_AWK_FILE" "${files[@]}" 2>/dev/null || true)"
+    [[ -n "$out" ]] || return 1
+    while IFS=$'\037' read -r f kind name line; do
+        if why="$(_seal_file_name_rule "$(dirname "$f")" "$kind" "$name" "$tree")"; then
+            printf '%s: %s\n%s' "${f#"$tree"/}" "$line" "$why"
+            return 0
+        fi
+    done <<< "$out"
     return 1
 }
 
@@ -672,25 +789,11 @@ _seal_reaches() {
     return 1
 }
 
-# _seal_code_lines <file>: the file's lines with every comment taken out and the line count and indentation kept: a ' to
-# the end of the line, and a { } or {{ }} block (nested, across lines), none of it read inside a "string"; a line that was
-# only comment is empty
+# _seal_code_lines <file>: the file's lines with every comment taken out and the line count and indentation kept, by the rules
+# of pnut-ts's own comment scan (_SEAL_AWK_STRIP: a ' to the end of the line; a { } block that nests; a {{ }} block that the first
+# }} ends; none of it read inside a "string"); a comment becomes one blank, and a line that was only comment is empty
 _seal_code_lines() {
-    LC_ALL=C awk '
-        {
-            s = $0; out = ""; n = length(s); q = 0
-            for (i = 1; i <= n; i++) {
-                c = substr(s, i, 1)
-                if (q) { out = out c; if (c == "\"") q = 0; continue }
-                if (depth > 0) { if (c == "{") depth++; else if (c == "}") depth--; continue }
-                if (c == "\"") { q = 1; out = out c; continue }
-                if (c == "{") { depth++; continue }
-                if (c == "\047") break
-                out = out c
-            }
-            sub(/[ \t\r]+$/, "", out)
-            print out
-        }' "$1" 2>/dev/null
+    LC_ALL=C awk "$_SEAL_AWK_STRIP"'{ print strip($0) }' "$1" 2>/dev/null
 }
 
 # _seal_guard_calls <file> <method> <call>: 0 when, in the file's code (no comment), the method holds the line <call> as
@@ -865,7 +968,7 @@ seal_release_check() {
         return 1
     fi
     if names="$(_seal_file_directive "$tree")"; then
-        SEAL_WHY="$tree's src/ holds a FILE directive naming a file the digest has not read ($(_seal_file_why "$names")): a tree with such a directive is not sealed"
+        SEAL_WHY="$tree holds a FILE directive or a symbolic link the seal cannot vouch for ($(_seal_file_why "$names")): a tree with one is not sealed"
         return 1
     fi
     ndigest="$(seal_tree_digest "$tree")" || ndigest=""
@@ -1212,7 +1315,7 @@ _seal_release_map_work() {
 }
 
 seal_add_check() {
-    local root="$1" rt="$2" src="$3" content="${4:--}" words rel syms want_rt have_rt
+    local root="$1" rt="$2" src="$3" content="${4:--}" words rel syms want_rt have_rt ftree names
     shift 4
     words="$*"
     SEAL_WHY=""; SEAL_ADD_REL=""; SEAL_ADD_SYMS=""
@@ -1225,7 +1328,19 @@ seal_add_check() {
     fi
     seal_scope_load "$root" 2>/dev/null || { SEAL_WHY="the seal scope cannot be read"; return 1; }
     _seal_in_scope "$rel" "$content" "$root" || return 1
-    if [[ "$content" == tag=* ]]; then
+    if [[ "$content" != tag=* ]]; then
+        # The tree a live or seeded-fault row is built from gets the check a release tree gets (seal_release_check): a symbolic
+        # link, or a FILE directive the seal does not read, would put bytes into the binary that nothing holds to the commit
+        ftree="$root"
+        if [[ "$content" == seed=* ]]; then
+            ftree="${rel#"$SEAL_SEED_TREES"}"
+            ftree="$root/${SEAL_SEED_TREES}${ftree%%/*}"
+        fi
+        if names="$(_seal_file_directive "$ftree")"; then
+            SEAL_WHY="$ftree holds a FILE directive or a symbolic link the seal cannot vouch for ($(_seal_file_why "$names")): a tree with one is not sealed"
+            return 1
+        fi
+    else
         # A release source is built by its own tree's run_test.sh: the include paths a build takes are relative to the
         # run_test.sh that runs, so the same command from this tree's would link this tree's driver.
         want_rt="$root/${SEAL_RELEASE_TREES}${SEAL_REL_TAG}/tools/run_test.sh"

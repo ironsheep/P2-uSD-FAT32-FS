@@ -2674,7 +2674,8 @@ CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
         if [[ $COMPILE_RC -ne 0 && -n "$CACHE_FLAGS" ]] && grep -q "Invalid object image found" <<<"$COMPILE_OUT"; then
             echo -e "  ${YELLOW}CACHE${NC}: $FILE -- stale object image, retrying without the cache"
             COMPILE_RC=0
-            pnut-ts -d $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1 || COMPILE_RC=$?
+            # COMPILE_OUT becomes the retry's output: a failure below prints the errors of the build that decided it
+            COMPILE_OUT="$(pnut-ts -d $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1)" || COMPILE_RC=$?
         fi
         if [[ $COMPILE_RC -eq 0 ]]; then
             SIZE=$(wc -c < "${BASENAME}.bin" | tr -d ' ')
@@ -2682,7 +2683,7 @@ CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
             COMPILE_PASS=$((COMPILE_PASS + 1))
         else
             echo -e "  ${RED}FAIL${NC}: $FILE"
-            pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1 | grep -i error || true
+            printf '%s\n' "$COMPILE_OUT" | grep -i error || true
             COMPILE_FAIL=$((COMPILE_FAIL + 1))
             COMPILE_FAILED_FILES+=("$FILE")
         fi
@@ -2725,12 +2726,20 @@ if [[ ${#VEHICLES[@]} -gt 0 ]]; then
     for vehicle in "${VEHICLES[@]}"; do
         V_BASE="${vehicle%%:*}"
         V_ROLE="${vehicle#*:}"
-        if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" >/dev/null 2>&1; then
+        # a stale cache entry is built again once with the cache off, announced, as the suite loop above does
+        V_RC=0
+        V_OUT="$(pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" 2>&1)" || V_RC=$?
+        if [[ $V_RC -ne 0 && -n "$CACHE_FLAGS" ]] && grep -q "Invalid object image found" <<<"$V_OUT"; then
+            echo -e "  ${YELLOW}CACHE${NC}: ${V_BASE}.spin2 -- stale object image, retrying without the cache"
+            V_RC=0
+            V_OUT="$(pnut-ts -d $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" 2>&1)" || V_RC=$?
+        fi
+        if [[ $V_RC -eq 0 ]]; then
             V_SIZE=$(wc -c < "${V_BASE}.bin" | tr -d ' ')
             echo -e "  ${GREEN}OK${NC}: ${V_BASE}.spin2 (${V_SIZE} bytes) [${V_ROLE}]"
         else
             echo -e "  ${RED}FAIL${NC}: ${V_BASE}.spin2 [${V_ROLE}]"
-            pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG -I "$V_SRC_PATH" -I . -I "$V_DEMO_PATH" -I "$V_REGTEST_PATH" "${V_BASE}.spin2" 2>&1 | grep -i error || true
+            printf '%s\n' "$V_OUT" | grep -i error || true
             cd "$SCRIPT_DIR"
             echo ""
             if [[ "$V_BASE" == "$FORMAT_VEHICLE_BASE" ]]; then
@@ -2802,17 +2811,25 @@ _sweep_consumer_dir() {
     local dir="$1"; shift
     local includes="$1"; shift      # documented -I flags, verbatim
     local dbg="$1"; shift           # "-d" or ""
-    local spin_file base
+    local spin_file base c_rc c_out
 
     cd "$PROJECT_ROOT/$dir" || return
     for spin_file in *.spin2; do
         [[ -f "$spin_file" ]] || continue
         base="${spin_file%.spin2}"
-        if pnut-ts $dbg $CACHE_FLAGS $includes "$spin_file" >/dev/null 2>&1; then
+        # a stale cache entry is built again once with the cache off, announced, as the suite loop above does
+        c_rc=0
+        c_out="$(pnut-ts $dbg $CACHE_FLAGS $includes "$spin_file" 2>&1)" || c_rc=$?
+        if [[ $c_rc -ne 0 && -n "$CACHE_FLAGS" ]] && grep -q "Invalid object image found" <<<"$c_out"; then
+            echo -e "  ${YELLOW}CACHE${NC}: $dir/$spin_file -- stale object image, retrying without the cache"
+            c_rc=0
+            c_out="$(pnut-ts $dbg $includes "$spin_file" 2>&1)" || c_rc=$?
+        fi
+        if [[ $c_rc -eq 0 ]]; then
             CONSUMER_PASS=$((CONSUMER_PASS + 1))
         else
             echo -e "  ${RED}FAIL${NC}: $dir/$spin_file"
-            pnut-ts $dbg $CACHE_FLAGS $includes "$spin_file" 2>&1 | grep -i error || true
+            printf '%s\n' "$c_out" | grep -i error || true
             CONSUMER_FAIL=$((CONSUMER_FAIL + 1))
             CONSUMER_FAILED_FILES+=("$dir/$spin_file")
         fi
