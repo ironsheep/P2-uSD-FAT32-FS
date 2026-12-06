@@ -887,8 +887,12 @@ CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limi
     ' The receiver's WRPIN word: synchronous serial receive, A (the data) from BUS_MOSI and B
     ' (the clock) from LOG_CLK_PAD, each as the offset from the receiver, & %111
     ' (p2kbArchSmartPins, input_routing). TT is %00, so the output is disabled whatever DIR is.
-    ' WXPIN %0_00111: 8 bits a word, A sampled just before the B edge is registered, which asks
-    ' no hold time of the sender (p2kbArchSmartPin11101SyncSerialReceive, x_register). The
+    ' WXPIN %0_00111: 8 bits a word, A sampled just before the B edge is registered
+    ' (p2kbArchSmartPin11101SyncSerialReceive, x_register). The sender's sync-serial transmit
+    ' changes MOSI two sysclks after it registers SCK (p2kbArchSmartPin11100SyncSerialTransmit,
+    ' bit_timing), so this pin's sample must come before that change: the jumper's skew and
+    ' the pad delay between SCK at the sender and at LOG_CLK_PAD must stay under about two
+    ' sysclks, and a later sample reads the next bit. The
     ' receiver shifts each bit in at the top, so an 8-bit word sits in Z[31:24] with the first
     ' bit received in Z[24] (data_format). SD sends its bytes MSB first, so the first bit is the
     ' byte's bit 7: REV puts Z[24] at bit 7 and Z[31] at bit 0, and ZEROX #7 clears the bits
@@ -3296,7 +3300,8 @@ PRI captureCog(pBuf, nBytes, pEvents, pCtl) | pImg, nImg
 ' stopped or restarted by COGINIT (p2kbArchCogState, held_lock), and a block read and a jump
 ' are neither, so the launch's lock stays held by this cog, exactly as captureEntry() took it,
 ' until the decoder stops its own cog as its last act. The Spin2 interpreter that occupied
-' cog registers $120..$1D7 and LUT $010..$1FF is overwritten, which is why nothing returns.
+' cog registers $120..$1D7 is overwritten, and so is the interpreter's LUT, which the image's
+' two tables fill at $000..$17F, which is why nothing returns.
 ' Every contract of the engine is kept as it stands: launch() sees the lock held by
 ' CAPTURE_COG, waitDone() sees CTL_DONE and then the cog end on its own, a COGSTOP from outside
 ' ends the hold, and releaseLanes() returns the receiver.
@@ -3910,7 +3915,7 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     fmtPins13       BYTE  "E_PINS: %s receiver P%d is %d pins from the clock it reads, P%d; a receiver reaches 3 pins; wire SCK to a free pin within 3 of the receiver and name it LOG_CLK_PAD", 0
     fmtPins14       BYTE  "E_PINS: %s receiver P%d and P%d are on opposite sides of P31/P32, which is not supported", 0
     fmtPins15       BYTE  "E_PINS: %s and %s are both on P%d", 0
-    fmtPins16       BYTE  "E_PINS: LOG_RX_MISO is P%d, but this build has no MISO receiver; build with LOG_MISO or set LOG_RX_MISO = -1", 0
+    fmtPins16       BYTE  "E_PINS: LOG_RX_MISO is P%d, but this build has no MISO receiver; set LOG_RX_MISO = -1", 0
     txtReceiver     BYTE  "receiver", 0
     txtClockPad     BYTE  "clock pad", 0
     txtMosiReceiver BYTE  "the MOSI receiver", 0
@@ -4716,20 +4721,48 @@ DAT ' ---- the logger's decoder: a full-cog image, loaded by captureCog() ----
 ' opcode's LOG_KEEP bit in [31]. Every index read is 0..$17F, so no bit above the address is
 ' ever set in a RDLUT operand.
 '
-' The budget. A byte must be read before the next byte completes, and every path below is
-' laid out so that the poll's worst latency and the path's clocks together fit one byte time,
-' 102 sysclks at 25 MHz SCK and 320 MHz. Clocks are counted from the RDPIN to the next poll,
-' at ALU 2, branch 4 taken and 2 not, RDPIN 2, RDLUT 3, WFLONG 2 (p2kbSpin2InlinePasm;
-' p2kbPasm2Rdpin; p2kbPasm2Wflong). The poll's latency is at most a housekeeping pass, 26,
-' and the TESTP and the jump, 34 in all with TESTP's early sample. The heaviest paths are a
-' LOST record's write (.sLostW, 66), a frame starting where a token was awaited (.tNext, 65)
-' and a block completing a single-block command (64): 100 with that latency. Two paths exceed
-' the byte time, and borrow from the light byte that must follow: a TIME record, 22 more on
-' the one path that writes it, once per 2^32 sysclks at most, which exceeds it only on a
-' LOST_AT_IDLE (110); and an attention signal, which makes one round of housekeeping 12
-' longer, and comes only with the freeze. At 50 MHz SCK a byte is 51 sysclks, which only the
-' data, idle and argument bytes fit; the heavier paths then borrow from the bytes after them,
-' and none of this is measured here.
+' The budget. A byte must be read before the next byte completes. A byte lasts 16 times the
+' driver's half-period in sysclks, and that half-period is at least 4 (applySPISpeed clamps it),
+' so a byte is 112 sysclks at the driver's default 320 MHz half-period of 7, 102 at 25 MHz SCK
+' and 320 MHz, and 64 at the half-period of 4 that a 200 MHz default or 320 MHz high speed
+' gives. Clocks are counted from the RDPIN to the next TESTP, at ALU 2, branch 4 taken and 2
+' not, CALL 4, RET 4, RDPIN 2, RDLUT 3, WFLONG 2, with no FIFO stall (p2kbSpin2InlinePasm;
+' p2kbPasm2Rdpin; p2kbPasm2Wflong). The paths, RDPIN to TESTP: a data byte 18; the last data
+' byte of a single block 64, of a CMD25 block 48; a frame's op byte 44; its third argument
+' byte (.fA3) 50 where it writes a TIME record and 30 where it does not; .fCrc and its handler
+' 52 to 62, CMD16 and CMD55 62; .tNext 65; .sLostW 66; and a lost frame's snapshot, which is
+' the byte that finds it lost, 64 (.lostOp), 68 (.lostCrc) and 70 (.lostIdle), each with the
+' TIME record's 22 more included and 22 fewer without it. The TIME record is written once per
+' 2^32 sysclks at most. The poll's latency is at most a housekeeping pass, 26, and the TESTP
+' and the jump, 34 in all with TESTP's early sample. Take d as the sysclks from a word's
+' completion to the start of its RDPIN: d is at most 34 when the poll was waiting, and after a
+' path of P clocks the next byte's d is the larger of 34 and d + P + 8 - (the byte time). A
+' word is lost when d reaches the byte time, since the next word then completes: the P2KB does
+' not document the receiver as holding a word besides the one in Z, so no slack is counted.
+'
+' The result at each byte time, from this count alone, and none of it is measured:
+'   112 and 102: every path fits within 34 + P, which is 104 for .lostIdle with its TIME
+'     record, 2 over at 102, borrowed from the byte after it; d never passes 34, so the margin
+'     is 68 at 102 and more at 112.
+'   64: the worst d on every path the protocol sends is 43 (.tNext, 65, then the op byte), a
+'     margin of 21. A fault sequence does overrun: a block's last byte (64) or a CMD16 or
+'     CMD55 (62), then straight away a byte that is not $FF (.lostIdle, 70), then the LOST
+'     record's write (.sLostW, 66), gives d of 42, 56 and 66, or of 40, 54 and 64, so the byte
+'     after the LOST write is lost, or is read with no margin. That byte is a resync byte, and
+'     the resync waits for the next $FF, so a command that follows at once can go unrecorded.
+' The attention signal makes one round of housekeeping 12 longer and comes only with the
+' freeze, which closes the open frame whatever is left unread. Below 64 sysclks to a byte only
+' the data, idle and argument bytes fit, and nothing here covers it.
+'
+' An overrun inside a data block is not detected. The P2KB gives the receiver no overrun
+' flag, and the decoder cannot tell a lost word from one never sent: a lost byte is absorbed
+' by the block's byte count, the block ends one byte late with no flag, F_UNEXPECTED and LOST
+' do not report it, and the CRC16 fold takes the wrong bytes. After a LOST record the decoder
+' resyncs on the first raw $FF byte (.sResync). Inside a write's data block that can be a
+' data byte, and the byte after it is then taken as a frame's start; the frame's op byte
+' must still have its transmission bit and its end bit set, and only the host's check of the
+' CRC7 stops a false CMD record. This needs a LOST record first, and no guard is kept: a run
+' of $FF bytes of any length is also ordinary data.
 '
 ' Records go through the FIFO with WFLONG, in order, from the record memory's start, while
 ' lgRleft says one fits; past that each is counted in lgOvf. The epoch is the count of wraps of
