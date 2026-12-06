@@ -3,7 +3,8 @@
 ''   File....... isp_bus_monitor.spin2
 ''   Purpose.... SD-bus recorder. One dedicated cog (cog 7) records the four wires of an SD
 ''               card's SPI bus through the streamer, as a ring that keeps the newest bus
-''               activity or as a one-shot window reduced to events. A program that defines
+''               activity or as a one-shot window reduced to events, or decodes the commands
+''               the host sends into records (the logger). A program that defines
 ''               BUS_INSTRUMENT gets the instrument: an API that arms, freezes and prints a
 ''               recording held in the object's own memory. A suite declares the object and
 ''               leaves it idle, as the owner of the socket's pin numbers and of cog 7.
@@ -11,7 +12,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... OCT 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 05 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -23,7 +24,8 @@
 ''   CONDITIONAL section names. It then reduces the record to one long per change of the lane
 ''   bits. The caller reads the record from the buffers it supplied. A BUS_RECORDER build runs
 ''   the same cog as a flight recorder instead, which records from the trigger flag itself
-''   (THE RECORDER).
+''   (THE RECORDER), and a BUS_LOGGER build as a decoder of the commands the host sends, one
+''   record each (THE LOGGER).
 ''
 ''   Idle -- declared and never armed -- the object starts no cog, configures no pin, allocates
 ''   no lock and owns no capture buffer. Cog 7 stays free. A launch holds one hardware lock from
@@ -326,6 +328,36 @@
 ''   itself up to REC_RING_BYTES of it; a ring no longer than the tail holds the newest
 ''   segment alone.
 ''
+'' THE LOGGER
+''
+''   A BUS_LOGGER build runs cog 7 as a decoder of what the host sends, instead of the ring. One
+''   smart pin, LOG_RX, runs P_SYNC_RX: its A input reads BUS_MOSI and its B input reads SCK on
+''   LOG_CLK_PAD, and it delivers each byte the host clocks out. The cog frames commands from
+''   those bytes and writes one 16-byte record per command into the record memory (LOG_DEPTH
+''   bytes): the command, its argument and CRC byte, how its transaction ended, and for a data
+''   command the count of the blocks it sent and a fold of their CRC16s. The blocks themselves
+''   are counted, never kept. The record's layout is in the logger's CON section (LOG_REC_BYTES).
+''
+''   The logger configures LOG_RX alone, and never a bus pin. LOG_RX is 1 to 3 pins from
+''   BUS_MOSI and at most 3 from LOG_CLK_PAD, on BUS_MOSI's side of P31/P32; LOG_CLK_PAD is
+''   BUS_SCK itself or a pin of no bus signal, and LOG_RX_MISO is -1. arm() refuses any other
+''   wiring with E_PINS, and errorText() names the rule (logPinCheck()). The defaults suit the
+''   Edge socket with a jumper from SCK to P55: LOG_RX = 56, LOG_CLK_PAD = 55.
+''
+''   The receiver starts counting bits when it comes out of reset, so the cog resets it at every
+''   rise of CS: each transaction starts on a byte boundary. A frame whose start bit falls
+''   inside a received byte is realigned from the bit position of its start bit, and its record
+''   says so (F_REALIGNED). A frame the cog cannot decode is a LOST record, after which the cog
+''   waits for an idle byte. LOG_KEEP chooses the commands kept, in groups of 8 by command
+''   index (bit k keeps commands 8k..8k+7; application commands are indexed 64 and up); a
+''   dropped command marks the next record written (F_KEEP_DROPPED).
+''
+''   The calls are the instrument's (arm, trigger, freeze, finish, stop), with note(tag), which
+''   puts a NOTE record in its place among the commands, and the readings records(), overflow(),
+''   runts(), losts() and record(index, pRec). printAll() prints the label ("LOG CAPTURE"), the
+''   reading ("LOG READING") and two blocks: "** LOG META", the notes and the control block, and
+''   "** LOG RECORDS", the records written.
+''
 '' THE DECLARATION RULE
 ''
 ''   This object is a singleton: it owns cog 7, one launch record and, in a BUS_INSTRUMENT
@@ -386,9 +418,14 @@
 '   BUS_RECORDER        the cog records the bus into a ring until capFreeze() (THE RECORDER above);
 '                       the one-shot capture and its reducer are not assembled
 '   BUS_INSTRUMENT      compiles the instrument (THE INSTRUMENT above) and its recording memory;
-'                       defines BUS_ENGINE below, and BUS_RECORDER unless BUS_ONESHOT is defined
+'                       defines BUS_ENGINE below, and BUS_RECORDER unless BUS_ONESHOT or
+'                       BUS_LOGGER is defined
 '   BUS_ONESHOT         with BUS_INSTRUMENT: the instrument drives the one-shot capture instead
-'                       of the ring; it cannot be combined with BUS_RECORDER
+'                       of the ring; it cannot be combined with BUS_RECORDER or BUS_LOGGER
+'   BUS_LOGGER          with BUS_INSTRUMENT: the instrument drives the SD write logger instead
+'                       of the ring (THE LOGGER above); it cannot be combined with BUS_RECORDER
+'                       or BUS_ONESHOT
+'   BUS_PRINTS          defined below for BUS_RECORDER and BUS_LOGGER: the printing both share
 '   BUS_ENGINE          names the engine layer (the cap* methods and the capture cog), which
 '                       every build of this file compiles; BUS_INSTRUMENT defines it
 '
@@ -406,10 +443,27 @@
 #ifdef BUS_RECORDER
 #error "BUS_ONESHOT and BUS_RECORDER select different capture cogs: define one of them"
 #endif
+#ifdef BUS_LOGGER
+#error "BUS_LOGGER and BUS_ONESHOT select different capture cogs: define one of them"
+#endif
+#elseifdef BUS_LOGGER
+#ifdef BUS_RECORDER
+#error "BUS_LOGGER and BUS_RECORDER select different capture cogs: define one of them"
+#endif
 #else
 #ifndef BUS_RECORDER
 #define BUS_RECORDER
 #endif
+#endif
+#ifdef BUS_RECORDER
+#define BUS_PRINTS
+#endif
+#ifdef BUS_LOGGER
+#define BUS_PRINTS
+#endif
+#else
+#ifdef BUS_LOGGER
+#error "BUS_LOGGER is a mode of the instrument: define BUS_INSTRUMENT with it"
 #endif
 #endif
 
@@ -457,6 +511,16 @@ CON ' ---- The bus and the lanes that observe it ----
     ' BUS_ONESHOT build. It may be overridden where the object is declared. The ring takes a
     ' multiple of 64, at least 192 and at most 16_383 blocks of 64.
     MON_DEPTH      = 245_760
+
+    ' The logger (BUS_LOGGER, THE LOGGER above). Each may be overridden where the object is
+    ' declared, and each is defined in every build so that an override always names a symbol of
+    ' this object. The defaults are the P2 Edge card socket with one jumper from SCK (P61) to P55.
+    LOG_PROTOCOL   = 1                          ' 1: SD. 2 is reserved for a flash decoder; arm() refuses any value but 1 (E_PROTOCOL)
+    LOG_RX         = 56                         ' the MOSI receiver: a free pin within 3 of BUS_MOSI and of LOG_CLK_PAD
+    LOG_CLK_PAD    = 55                         ' the pin the receiver reads SCK on: BUS_SCK itself, or a free pin wired to it
+    LOG_RX_MISO    = -1                         ' a MISO receiver; -1 for none, the only value this build takes
+    LOG_DEPTH      = 65_536                     ' bytes of record memory: a multiple of 64, at least 64; 16 bytes a record
+    LOG_KEEP       = $FFFF_FFFF                 ' bit g keeps the records of opcodes 8g..8g+7 (0..63 CMD, 64..127 ACMD)
 
     ' The routed observers under the names two programs read them by.
     MON_MOSI_PIN   = MON_MOSI
@@ -570,7 +634,7 @@ CON ' ---- Streamer capture configuration ----
 
     ' The capture cog's stack, sized to its static worst case with the project's headroom rule
     ' (budget = ROUND_UP_16(peak + 32), tools/check_stack_budget.sh). The cog runs one chain,
-    ' captureEntry() > captureCog(), in either build (BUS_RECORDER or not):
+    ' captureEntry() > captureCog(), in every build (one-shot, BUS_RECORDER or BUS_LOGGER):
     '   captureEntry()  the COGSPIN root: 6 anchor longs + 5 parameters                  = 11
     '   captureCog()    7 (anchor and return slot) + 4 parameters + 12 locals            = 23
     '                   (its inline ORG..END needs 7 + 16 = 23 at least, which it meets)
@@ -636,12 +700,31 @@ CON ' ---- Control block, shared with the capture cog ----
     CTL_STOPCT   = 12                           ' GETCT at that stop
     CTL_STOPLEN  = 13                           ' samples that segment wrote, saturating at $FFFF_FFFF
     CTL_LONGS    = 16
+#elseifdef BUS_LOGGER
+    ' The logger's own fields, in longs 8..15; long 7 is the CTL_MODE capArm() writes, and long
+    ' 5 is unused. CTL_FREEZE, CTL_NOTE_REQ and CTL_NOTE_TAG are consecutive because the cog
+    ' reads them with one SETQ block read, and CTL_RECORDS..CTL_EPOCH because it writes them
+    ' with one SETQ block write. T0 is the trigger, T1 the freeze.
+    CTL_FREEZE   = 8                            ' set non-zero by capFreeze()
+    CTL_NOTE_REQ = 9                            ' set non-zero by note(); the cog clears it once the NOTE record is written
+    CTL_NOTE_TAG = 10                           ' the tag of that note
+    CTL_RECORDS  = 11                           ' records written to the record memory
+    CTL_OVERFLOW = 12                           ' records decoded after the memory was full, and not written
+    CTL_RUNTS    = 13                           ' falls of CS that saw no complete byte before CS rose
+    CTL_LOSTS    = 14                           ' LOST records decoded, written or not
+    CTL_EPOCH    = 15                           ' wraps of the system counter's low long seen since the trigger
+    CTL_LONGS    = 16
 #else
     CTL_LONGS    = 9
 #endif
-    ' The instrument's own long, in its 16-long control block: the lane map (LANE_MAP), written
-    ' after capArm() returns. The capture cog never reads or writes it.
+    ' The instrument's own long, in its 16-long control block: the lane map (LANE_MAP), or the
+    ' logger's layout word (LOG_LAYOUT), written after capArm() returns. The capture cog never
+    ' reads or writes it.
+#ifdef BUS_LOGGER
+    CTL_LAYOUT   = 6
+#else
     CTL_LAYOUT   = 14
+#endif
 
     CTLB_DONE    = 4
     CTLB_STAGE   = 8
@@ -654,6 +737,9 @@ CON ' ---- Control block, shared with the capture cog ----
 #ifdef BUS_RECORDER
     CTLB_FREEZE  = 36
     CTLB_SEGS    = 40
+#elseifdef BUS_LOGGER
+    CTLB_FREEZE  = 32
+    CTLB_RECORDS = 44
 #endif
 
     ' Stage markers: where a cog that launched and never finished stopped.
@@ -669,6 +755,10 @@ CON ' ---- Control block, shared with the capture cog ----
     STAGE_REC_QUIET   = 8                       ' recorder: no segment open, waiting for an edge
     STAGE_REC_OPEN    = 9                       ' recorder: a segment is open
     STAGE_REC_FROZEN  = 10                      ' recorder: frozen, FIFO flushed
+#elseifdef BUS_LOGGER
+    STAGE_LOG_WAIT    = 8                       ' logger: triggered, waiting for CS to be high to start the receiver
+    STAGE_LOG_RUN     = 9                       ' logger: decoding
+    STAGE_LOG_FROZEN  = 10                      ' logger: frozen, FIFO flushed, receiver released
 #endif
 
     ' ARM_AT_BUSY_RELEASE tells the busy hold (MISO held low) from an ordinary run of zero bits.
@@ -774,6 +864,72 @@ CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in 
 #endif
 #endif
 
+#ifdef BUS_LOGGER
+CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limits ----
+
+    ' The receiver's WRPIN word: synchronous serial receive, A (the data) from BUS_MOSI and B
+    ' (the clock) from LOG_CLK_PAD, each as the offset from the receiver, & %111
+    ' (p2kbArchSmartPins, input_routing). TT is %00, so the output is disabled whatever DIR is.
+    ' WXPIN %0_00111: 8 bits a word, A sampled just before the B edge is registered, which asks
+    ' no hold time of the sender (p2kbArchSmartPin11101SyncSerialReceive, x_register). The word
+    ' is MSB-justified in Z[31:24], and SD sends its bytes MSB first, so SHR #24 gives the byte.
+    LOG_RX_MODE      = P_SYNC_RX | (((BUS_MOSI - LOG_RX) & %111) << 28) | (((LOG_CLK_PAD - LOG_RX) & %111) << 24)
+    LOG_RX_X         = %0_00111
+
+    ' A record: four longs, written in order into the record memory.
+    '   long 0  CT[31:0] at the frame's first byte (NOTE, TIME: at the record's writing)
+    '   long 1  [31:28] type, [27:24] end, [23:16] the CRC byte as sent, [15:8] flags, [7:0] op
+    '   long 2  CMD: the argument as sent. NOTE: the tag. TIME: the new epoch. LOST: the last
+    '           four raw bytes, the newest in [7:0]
+    '   long 3  CMD: [31:16] the fold of the blocks' CRC16s, [15:0] complete blocks, saturating.
+    '           LOST: [23:16] the frame state (LOST_AT_), [15:8] n, the bits the receiver's
+    '           bytes lead the frame's by, [7:0] the frame's bytes decoded
+    LOG_REC_BYTES    = 16
+    LOG_T_CMD        = 1
+    LOG_T_NOTE       = 2
+    LOG_T_LOST       = 3
+    LOG_T_TIME       = 4
+
+    ' How a CMD record's transaction ended (long 1 [27:24]).
+    END_NONE         = 0                        ' a command that takes no data block
+    END_CS_RISE      = 1                        ' CS rose with the data command open
+    END_STOP_TRAN    = 2                        ' a CMD25 ended by the Stop Tran token $FD
+    END_NEXT_CMD     = 3                        ' the next command's frame came where a data token was awaited
+    END_SINGLE_DONE  = 4                        ' a single-block command's block completed
+    END_FREEZE       = 5                        ' the freeze came with the data command open
+
+    ' The flags of a CMD record (long 1 [15:8]), as bit masks of that byte.
+    F_FRAMED         = %0000_0001               ' the byte before the frame's start was idle ($FF)
+    F_REALIGNED      = %0000_0010               ' the frame's start bit was not on the receiver's byte boundary
+    F_DATA_CMD       = %0000_0100               ' a command that takes a data block from the host
+    F_PARTIAL        = %0000_1000               ' a block was cut part-way, by CS or the freeze, and not counted
+    F_UNEXPECTED     = %0001_0000               ' a byte that was neither idle, a token for this command nor a frame came where a token was awaited
+    F_BLOCKLEN       = %0010_0000               ' a CMD24 or CMD25 after a CMD16 whose argument was not 512
+    F_ALIGN_RISK     = %0100_0000               ' CS was already low when the receiver came out of its reset at the CS rise before
+    F_KEEP_DROPPED   = %1000_0000               ' LOG_KEEP dropped one or more CMD records since the last CMD or LOST record written
+    FB_ALIGN_RISK    = 6                        ' F_ALIGN_RISK's bit, for the cog's BITNC
+    FB_KEEP_DROPPED  = 7                        ' F_KEEP_DROPPED's bit, for the cog's BITH and BITL
+
+    ' Where a LOST record's frame was (long 3 [23:16]).
+    LOST_AT_OP       = 1                        ' its first byte: the transmission bit was 0, or CS rose or the freeze came before it
+    LOST_AT_ARG      = 2                        ' its argument
+    LOST_AT_CRC      = 3                        ' its CRC byte
+
+    ' The commands that take a data block on MOSI in SPI mode are CMD24, CMD25, CMD27, CMD42,
+    ' and CMD56 when its argument's bit 0 is 0; the cog compares each in turn. Their blocks:
+    LOG_BLOCK_BYTES  = 512                      ' CMD24, CMD25 and CMD56; CMD42's is the last CMD16 argument
+    LOG_CSD_BYTES    = 16                       ' CMD27 sends the CSD
+
+    ' Passes of the idle loop, and of the byte poll, between two reads of the freeze flag, the
+    ' note request (idle only) and the system counter. An idle pass is 8 sysclks and a poll
+    ' pass 12, so the reads come every 32_768 or 49_152 sysclks at most, far inside the 2^32 a
+    ' wrap of the counter's low long takes.
+    LOG_HOUSE_POLLS  = 4_096
+
+    ' The instrument's notes for the host, ahead of the control block.
+    LOG_NOTE_LONGS   = 16
+#endif
+
 DAT ' ---- launch record ----
 
     ' The stack, with sentinels after it because a Spin2 stack grows forward. launch() fills
@@ -810,7 +966,9 @@ DAT ' ---- launch record ----
     ' are one size, and everything after it sits at one address in either. Edit anything in a
     ' section of this file that only one of the two builds assembles and re-size it from the
     ' build maps of both.
+#ifndef BUS_LOGGER
     oneShotPad     BYTE 0[97]
+#endif
 #endif
 
 
@@ -1097,6 +1255,20 @@ PUB capFreeze() : ok
         return FALSE
     long[ctlAddr][CTL_FREEZE] := 1
     ok := TRUE
+#elseifdef BUS_LOGGER
+
+PUB capFreeze() : ok
+'' End a log. The cog closes the record a data command holds open, if any, publishes its
+'' counters, flushes the FIFO to hub, releases the receiver and sets CTL_DONE; waitDone() then
+'' reclaims the cog. A cog still waiting for the trigger or for CS to be high ends the same way.
+''
+'' @returns ok - TRUE when the flag was set; FALSE, and nothing written, when no launch is
+''               outstanding (launched() FALSE)
+
+    if capCog == 0 OR ctlAddr == 0
+        return FALSE
+    long[ctlAddr][CTL_FREEZE] := 1
+    ok := TRUE
 #endif
 
 #ifdef BUS_INSTRUMENT
@@ -1232,12 +1404,16 @@ PUB arm(trig, param) : status | me, bClaimed
 '' TABLE_FILL and resets the recording's state and lastError(). What the set-up calls hold is
 '' kept: the output, the cog prefix, the anchors and the watcher's cog.
 ''
-'' @param trig - the ring: TRIG_CALLER. A BUS_ONESHOT build: the kind that names the bus
+'' A BUS_LOGGER build checks LOG_PROTOCOL (E_PROTOCOL), the logger's pins with logPinCheck()
+'' (E_PINS), LOG_DEPTH (E_DEPTH) and the trigger in that order, clears the record memory, and
+'' launches the decoder on it; its trigger is TRIG_CALLER, as the ring's.
+''
+'' @param trig - the ring and the logger: TRIG_CALLER. A BUS_ONESHOT build: the kind that names the bus
 ''               condition its capture cog was built with (TRIG_CS_FALL_N, TRIG_BUSY_RELEASE
 ''               or TRIG_INIT_CLOCKS), and never TRIG_CALLER
 '' @param param - TRIG_CS_FALL_N: which fall of CS, which must be CS_ARM_NTH; otherwise unused
-'' @returns status - 0, E_ARMED, E_NOT_OWNER, E_PINS, E_DEPTH, E_TRIGGER_NOT_BUILT or
-''                   E_ENGINE_REFUSED
+'' @returns status - 0, E_ARMED, E_NOT_OWNER, E_PINS, E_DEPTH, E_TRIGGER_NOT_BUILT,
+''                   E_ENGINE_REFUSED, or in a BUS_LOGGER build E_PROTOCOL
 '' @local me - the calling cog
 '' @local bClaimed - TRUE when this call made the calling cog the owner, FALSE when it was already
 
@@ -1253,6 +1429,17 @@ PUB arm(trig, param) : status | me, bClaimed
     elseif launched() AND NOT insLaunchOpen     '  the engine is launched, and not by this instrument
         status := E_ARMED
     else
+#ifdef BUS_LOGGER
+        if LOG_PROTOCOL <> 1
+            status := E_PROTOCOL
+        else
+            status := logPinCheck(LOG_RX, LOG_CLK_PAD, LOG_RX_MISO, BUS_MISO, BUS_MOSI, BUS_CS, BUS_SCK)
+        if status == 0
+            if lengthRefused(LOG_DEPTH)
+                status := E_DEPTH
+            elseif triggerRefused(trig, param)
+                status := E_TRIGGER_NOT_BUILT
+#else
 #ifdef NEIGHBOUR_56
         status := pinCheck(BUS_MISO, MON_MISO, BUS_MOSI, MON_MOSI, BUS_CS, MON_CS, BUS_SCK, MON_SCK)
 #else
@@ -1263,7 +1450,8 @@ PUB arm(trig, param) : status | me, bClaimed
                 status := E_DEPTH
             elseif triggerRefused(trig, param)
                 status := E_TRIGGER_NOT_BUILT
-    if insOwner <> me                           '  another cog's claim was written over this one: yield, with nothing changed
+#endif
+    if insOwner <> me                          '  another cog's claim was written over this one: yield, with nothing changed
         return refused(E_ARMED)
     if status
         if bClaimed
@@ -1279,13 +1467,22 @@ PUB arm(trig, param) : status | me, bClaimed
         insLaunchOpen := FALSE                  '  a launch the engine refused it has already dropped (launch())
         insOwner := -1
         return refused(E_ENGINE_REFUSED)
+#elseifdef BUS_LOGGER
+    ifnot capArm(@logRecords, LOG_DEPTH, 0, @logCtl)
+        insLaunchOpen := FALSE                  '  a launch the engine refused it has already dropped (launch())
+        insOwner := -1
+        return refused(E_ENGINE_REFUSED)
 #else
     ifnot capArm(@recRing, MON_DEPTH, @recEvents, @recCtl)
         insLaunchOpen := FALSE                  '  a launch the engine refused it has already dropped (launch())
         insOwner := -1
         return refused(E_ENGINE_REFUSED)
 #endif
+#ifdef BUS_LOGGER
+    logCtl[CTL_LAYOUT] := LOG_LAYOUT
+#else
     recCtl[CTL_LAYOUT] := LANE_MAP
+#endif
 #ifdef BUS_RECORDER
     stampStart()                                '  the window's start until trigger() moves it
     insTrigMs := insGoMs
@@ -1416,6 +1613,14 @@ PUB finish(msLimit) : status
             insFrozenBy := BY_END
         insWatching := FALSE
         insState := ST_FROZEN
+#elseifdef BUS_LOGGER
+    if insState <> ST_FROZEN
+        if xFroze
+            insFrozenBy := BY_WATCHER
+        else
+            capFreeze()
+            insFrozenBy := BY_END
+        insState := ST_FROZEN
 #endif
     insDone := waitDone(msLimit)
     insLaunchOpen := FALSE                      '  waitDone() reclaimed the launch: its cog, its lanes and its lock
@@ -1426,6 +1631,8 @@ PUB finish(msLimit) : status
 #ifdef BUS_RECORDER
     takeReadings()
     takeHealth()
+#elseifdef BUS_LOGGER
+    takeLogReadings()
 #endif
     insState := ST_FINISHED
     status := 0
@@ -1465,6 +1672,10 @@ PUB stop() : status
     if launched() AND insLaunchOpen
         capFreeze()
         waitDone(STOP_WAIT_MS)
+#elseifdef BUS_LOGGER
+    if launched() AND insLaunchOpen
+        capFreeze()
+        waitDone(STOP_WAIT_MS)
 #else
     if launched() AND insLaunchOpen
         waitDone(STOP_WAIT_MS)
@@ -1481,8 +1692,13 @@ PUB stage() : now
 ''
 '' @returns now - the control block's CTL_STAGE
 
+#ifdef BUS_LOGGER
+    now := logCtl[CTL_STAGE]
+#else
     now := recCtl[CTL_STAGE]
+#endif
 
+#ifndef BUS_LOGGER
 
 PUB ringBase() : pRing
 '' @returns pRing - the address of the ring (the one-shot's sample buffer), inside this
@@ -1495,6 +1711,7 @@ PUB ringBytes() : nBytes
 '' @returns nBytes - the ring's length, MON_DEPTH
 
     nBytes := MON_DEPTH
+#endif
 
 
 PUB lastError() : code
@@ -1541,8 +1758,16 @@ PUB errorText(code) : pText
         E_PINS:
             pText := @txtPins
             if pinRule >= 1 AND pinRule <= PIN_RULES
+#ifdef BUS_LOGGER
+                formatLine(@insErrLine, ERR_LINE_MAX, lookup(pinRule : @fmtPins1, @fmtPins2, @fmtPins3, @fmtPins4, @fmtPins5, @fmtPins6, @fmtPins7, @fmtPins8, @fmtPins9, @fmtPins10, @fmtPins11, @fmtPins12, @fmtPins13, @fmtPins14, @fmtPins15, @fmtPins16), @pinArgs, PIN_ARGS)
+#else
                 formatLine(@insErrLine, ERR_LINE_MAX, lookup(pinRule : @fmtPins1, @fmtPins2, @fmtPins3, @fmtPins4, @fmtPins5, @fmtPins6, @fmtPins7, @fmtPins8, @fmtPins9, @fmtPins10), @pinArgs, PIN_ARGS)
+#endif
                 pText := @insErrLine
+#ifdef BUS_LOGGER
+        E_PROTOCOL:
+            pText := @txtProtocol
+#endif
         E_DEPTH:
             pText := @txtDepth
         E_TRIGGER_NOT_BUILT:
@@ -1563,7 +1788,7 @@ PUB errorText(code) : pText
             pText := @txtUnknown
 
 
-#ifdef BUS_RECORDER
+#ifdef BUS_PRINTS
 
 PUB setOutput(pEmit) : status
 '' Set where the printed lines go: a method emit(pLine) that is called once for each
@@ -1596,6 +1821,8 @@ PUB setCogPrefix(bOn) : status
     insCogPrefix := bOn <> 0
     status := 0
 
+#endif
+#ifdef BUS_RECORDER
 
 PUB setAnchors(anchorDat, anchorStk, hubBytes) : status
 '' Set the three notes that are the caller's: the address of a DAT symbol of the program,
@@ -2188,6 +2415,319 @@ PUB printNoCapture(seq, reason, pTail) : status | v[5]
         printHealth(seq)
     status := 0
 
+#elseifdef BUS_LOGGER
+
+PUB logPinCheck(rx, clkPad, rxMiso, busMiso, busMosi, busCs, busSck) : status | sig, sigB, gap, bus[4]
+'' Apply the rules of the logger's pin model to its pins: the MOSI receiver, the pin it reads
+'' SCK on, the MISO receiver (-1 for none) and the four bus pins. arm() calls it with the
+'' compiled pins before it launches anything. It touches no pin and may be called from any
+'' cog. The first rule broken, in this order, is the one kept for errorText(E_PINS):
+''
+''   1  every pin given is P0..P63 (the MISO receiver may also be -1)
+''   2  the four bus pins are distinct
+''   11 no receiver is a bus pin, and the clock pad is BUS_SCK or no bus pin at all: the cog
+''      configures a receiver, and must not configure a pin the driver runs
+''   12 each receiver is 1 to 3 pins from its data pin (MOSI's: BUS_MOSI; MISO's: BUS_MISO),
+''      the reach of the A input selector
+''   13 each receiver is at most 3 pins from the clock pad, the reach of the B input selector
+''   14 no receiver's route crosses P31/P32
+''   15 the receivers and the clock pad are three different pins
+''   16 the MISO receiver is -1: this build decodes MOSI alone
+''
+'' @param rx - the MOSI receiver
+'' @param clkPad - the pin the receivers read SCK on
+'' @param rxMiso - the MISO receiver, or -1
+'' @param busMiso - MISO's bus pin
+'' @param busMosi - MOSI's bus pin
+'' @param busCs - CS's bus pin
+'' @param busSck - SCK's bus pin
+'' @returns status - 0, or E_PINS with the rule and its pins kept for errorText()
+'' @local sig - A signal, SIG_MISO..SIG_SCK
+'' @local sigB - A second signal
+'' @local gap - Pins between a receiver and the pin it reads
+'' @local bus - The four bus pins, by signal
+
+    pinRule := 0
+    bus[SIG_MISO] := busMiso
+    bus[SIG_MOSI] := busMosi
+    bus[SIG_CS] := busCs
+    bus[SIG_SCK] := busSck
+    repeat sig from SIG_MISO to SIG_SCK
+        if bus[sig] < 0 OR bus[sig] > PIN_LAST
+            return pinRefused(1, signalName(sig), @txtBus, bus[sig], 0)
+    if rx < 0 OR rx > PIN_LAST
+        return pinRefused(1, @txtMosi, @txtReceiver, rx, 0)
+    if clkPad < 0 OR clkPad > PIN_LAST
+        return pinRefused(1, @txtSck, @txtClockPad, clkPad, 0)
+    if rxMiso < -1 OR rxMiso > PIN_LAST
+        return pinRefused(1, @txtMiso, @txtReceiver, rxMiso, 0)
+    repeat sig from SIG_MISO to SIG_CS
+        repeat sigB from sig + 1 to SIG_SCK
+            if bus[sig] == bus[sigB]
+                return pinRefused(2, signalName(sig), signalName(sigB), bus[sig], 0)
+    repeat sig from SIG_MISO to SIG_SCK
+        if rx == bus[sig]
+            return pinRefused(11, @txtReceiver, rx, signalName(sig), @txtAdviceRx)
+        if rxMiso == bus[sig]
+            return pinRefused(11, @txtReceiver, rxMiso, signalName(sig), @txtAdviceRx)
+        if clkPad <> busSck AND clkPad == bus[sig]
+            return pinRefused(11, @txtClockPad, clkPad, signalName(sig), @txtAdvicePad)
+    gap := abs(rx - busMosi)
+    if gap > 3
+        return pinRefused(12, @txtMosi, rx, gap, busMosi)
+    if rxMiso >= 0
+        gap := abs(rxMiso - busMiso)
+        if gap > 3
+            return pinRefused(12, @txtMiso, rxMiso, gap, busMiso)
+    gap := abs(rx - clkPad)
+    if gap > 3
+        return pinRefused(13, @txtMosi, rx, gap, clkPad)
+    if rxMiso >= 0
+        gap := abs(rxMiso - clkPad)
+        if gap > 3
+            return pinRefused(13, @txtMiso, rxMiso, gap, clkPad)
+    if (rx >> 5) <> (busMosi >> 5)
+        return pinRefused(14, @txtMosi, rx, busMosi, 0)
+    if (rx >> 5) <> (clkPad >> 5)
+        return pinRefused(14, @txtMosi, rx, clkPad, 0)
+    if rxMiso >= 0
+        if (rxMiso >> 5) <> (busMiso >> 5)
+            return pinRefused(14, @txtMiso, rxMiso, busMiso, 0)
+        if (rxMiso >> 5) <> (clkPad >> 5)
+            return pinRefused(14, @txtMiso, rxMiso, clkPad, 0)
+    if rx == clkPad
+        return pinRefused(15, @txtMosiReceiver, @txtTheClockPad, rx, 0)
+    if rxMiso >= 0
+        if rxMiso == rx
+            return pinRefused(15, @txtMosiReceiver, @txtMisoReceiver, rx, 0)
+        if rxMiso == clkPad
+            return pinRefused(15, @txtMisoReceiver, @txtTheClockPad, rxMiso, 0)
+    if rxMiso <> -1
+        return pinRefused(16, rxMiso, 0, 0, 0)
+    status := 0
+
+
+PUB note(tag) : status | startMs
+'' Put a NOTE record into the log, in its place among the commands: the cog writes it with the
+'' tag at its next pass while CS is high. Owner only, while logging. One note is taken at a
+'' time: a note still waiting is given JOIN_MS to be taken before this one is posted.
+''
+'' @param tag - the caller's long, kept as the record's long 2
+'' @returns status - 0 once the cog has taken the note; E_JOIN_TIMEOUT when it was not taken
+''                   within JOIN_MS (only while CS is held low that long), E_NOT_ARMED or
+''                   E_NOT_OWNER
+'' @local startMs - GETMS() as a wait began
+
+    status := ownerRefused()
+    if status
+        return
+    if insState <> ST_RECORDING
+        return refused(E_NOT_ARMED)
+    startMs := getms()
+    repeat while logCtl[CTL_NOTE_REQ] <> 0 AND getms() - startMs < JOIN_MS
+    if logCtl[CTL_NOTE_REQ] <> 0
+        return refused(E_JOIN_TIMEOUT)
+    logCtl[CTL_NOTE_TAG] := tag
+    logCtl[CTL_NOTE_REQ] := 1                   '  last: the cog reads the tag once it sees the request
+    startMs := getms()
+    repeat while logCtl[CTL_NOTE_REQ] <> 0 AND getms() - startMs < JOIN_MS
+    if logCtl[CTL_NOTE_REQ] <> 0
+        return refused(E_JOIN_TIMEOUT)
+    status := 0
+
+
+PUB freeze() : status
+'' Stop the log. On the owner's cog the decoder is told to freeze, and the log reads
+'' BY_CALLER; when another cog's freeze() came first it reads BY_WATCHER. A log already frozen
+'' is left as it is. On any other cog it is a watcher's freeze, taken only while the log is
+'' logging (ST_RECORDING); in every other state it returns E_NOT_ARMED and writes nothing. The
+'' decoder closes the record a data command holds open with END_FREEZE.
+''
+'' @returns status - 0; E_NOT_ARMED when the log is not logging (on the owner's cog a log
+''                   already frozen returns 0)
+
+    if insOwner <> cogid()
+        if insState <> ST_RECORDING
+            return refused(E_NOT_ARMED)
+        ifnot capFreeze()
+            return refused(E_NOT_ARMED)
+        xFroze := TRUE
+        return 0
+    if insState == ST_FROZEN
+        return 0
+    if insState <> ST_RECORDING
+        return refused(E_NOT_ARMED)
+    if xFroze
+        insFrozenBy := BY_WATCHER
+    else
+        capFreeze()
+        insFrozenBy := BY_CALLER
+    insState := ST_FROZEN
+    status := 0
+
+
+PUB records() : count
+'' @returns count - the records written to the record memory, at most LOG_DEPTH / 16;
+''                  E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdRecords
+
+
+PUB overflow() : count
+'' @returns count - the records decoded after the memory was full, and so not written;
+''                  E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdOverflow
+
+
+PUB runts() : count
+'' @returns count - the falls of CS that completed no byte before CS rose; E_NOT_FROZEN before
+''                  finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdRunts
+
+
+PUB losts() : count
+'' @returns count - the LOST frames decoded, written or not; E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdLosts
+
+
+PUB record(index, pRec) : status
+'' Copy one record's four longs (THE LOGGER above, the record).
+''
+'' @param index - the record, 0 for the first written
+'' @param pRec - four longs for it
+'' @returns status - 0; E_RANGE for a record not written; E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    if index < 0 OR index >= rdRecords
+        return refused(E_RANGE)
+    longmove(pRec, @logRecords + index * LOG_REC_BYTES, LOG_REC_BYTES / 4)
+    status := 0
+
+
+PUB printAll(seq, pTail) : status
+'' Print the whole log for the host: the label, the reading, then the notes and control block,
+'' and the records. A caller with a line of its own for the log prints that line before this
+'' call. Owner only, after finish().
+''
+'' @param seq - the log's number in this transcript
+'' @param pTail - the caller's own key=value words for the label, or 0
+'' @returns status - 0, E_NOT_OWNER, E_NOT_ARMED, E_NO_OUTPUT or E_NOT_FROZEN
+
+    status := printLabel(seq, pTail)
+    if status
+        return
+    printReading(seq)
+    dump(seq)
+
+
+PUB printLabel(seq, pTail) : status | v[9]
+'' Print the log's label: "LOG CAPTURE seq=<seq> clk=<clkfreq> proto=SD rx=<LOG_RX>
+'' data=<BUS_MOSI> clkpad=<LOG_CLK_PAD> cs=<BUS_CS> rxmiso=<LOG_RX_MISO> depth=<LOG_DEPTH>",
+'' then the caller's own key=value words. The host assigns every line that follows to this
+'' label. Owner only, after finish().
+''
+'' @param seq - the log's number in this transcript
+'' @param pTail - the caller's words, zero-terminated, or 0
+'' @returns status - 0, E_NOT_OWNER, E_NOT_ARMED, E_NO_OUTPUT or E_NOT_FROZEN
+'' @local v - the line's values
+
+    status := printRefused()
+    if status
+        return
+    v[0] := seq
+    v[1] := clkfreq
+    v[2] := @txtSd
+    v[3] := LOG_RX
+    v[4] := BUS_MOSI
+    v[5] := LOG_CLK_PAD
+    v[6] := BUS_CS
+    v[7] := LOG_RX_MISO
+    v[8] := LOG_DEPTH
+    sendFormat(@fmtLogLabel, @v, 9, pTail)
+
+
+PUB printReading(seq) : status | v[9]
+'' Print the "LOG READING" line: records(), overflow(), runts(), losts(), the stage, done, who
+'' froze the log and the epoch. Owner only, after finish().
+''
+'' @param seq - the log's number
+'' @returns status - 0, E_NOT_OWNER, E_NOT_ARMED, E_NO_OUTPUT or E_NOT_FROZEN
+'' @local v - the line's values
+
+    status := printRefused()
+    if status
+        return
+    v[0] := seq
+    v[1] := rdRecords
+    v[2] := rdOverflow
+    v[3] := rdRunts
+    v[4] := rdLosts
+    v[5] := rdStage
+    v[6] := insDone & 1
+    v[7] := frozenText()
+    v[8] := rdEpoch
+    sendFormat(@fmtLogReading, @v, 9, 0)
+
+
+PUB dump(seq) : status | blockBytes
+'' Complete the notes, then print the log: "** LOG META #$<bytes>:" with the notes and the
+'' control block, and "** LOG RECORDS #$<bytes>:" with the records written, each as rows of 16
+'' bytes headed by their offset in the block. The blocks carry no number of their own: the host
+'' reads them as the log whose label precedes them. Owner only, after finish().
+''
+'' @param seq - the log's number, as given to its label
+'' @returns status - 0, E_NOT_OWNER, E_NOT_ARMED, E_NO_OUTPUT or E_NOT_FROZEN
+'' @local blockBytes - the length a heading states for the block that follows it
+
+    status := printRefused()
+    if status
+        return
+    logNotes[NOTE_LOG_CLKFREQ] := clkfreq
+    blockBytes := META_LOG_BYTES
+    sendFormat(@fmtLogMeta, @blockBytes, 1, 0)
+    sendRows(@logNotes, META_LOG_BYTES)
+    blockBytes := rdRecords * LOG_REC_BYTES
+    sendFormat(@fmtLogRecords, @blockBytes, 1, 0)
+    sendRows(@logRecords, blockBytes)
+
+
+PRI takeLogReadings()
+' The counters the decoder published at its freeze, and cog 7's stack sentinels.
+
+    rdStage := logCtl[CTL_STAGE]
+    rdRecords := logCtl[CTL_RECORDS] <# LOG_REC_MAX
+    rdOverflow := logCtl[CTL_OVERFLOW]
+    rdRunts := logCtl[CTL_RUNTS]
+    rdLosts := logCtl[CTL_LOSTS]
+    rdEpoch := logCtl[CTL_EPOCH]
+    rdStackOk := stackIntact()
+
+
+PRI frozenText() : pText
+' @returns pText - the frozen_by word of the reading: caller, watcher, end, or none
+
+    case insFrozenBy
+        BY_CALLER:
+            pText := @txtCaller
+        BY_WATCHER:
+            pText := @txtWatcher
+        BY_END:
+            pText := @txtEnd
+        other:
+            pText := @txtNone
+
 #else
 
 PUB stageReached() : reached
@@ -2253,6 +2793,18 @@ PRI lengthRefused(nBytes) : bBad
 ' @returns bBad - TRUE when the recorder cannot run on it
 
     bBad := nBytes < 192 OR (nBytes & 63) <> 0 OR (nBytes >> 6) > 16_383
+#elseifdef BUS_LOGGER
+
+
+PRI lengthRefused(nBytes) : bBad
+' The logger's record memory: a multiple of 64 and at least 64, so it holds whole records of
+' LOG_REC_BYTES. Its upper bound is the compiler's: a LOG_DEPTH the hub cannot hold does not
+' build.
+'
+' @param nBytes - The record memory's length in bytes
+' @returns bBad - TRUE when the logger cannot run on it
+
+    bBad := nBytes < 64 OR (nBytes & 63) <> 0
 #else
 
 
@@ -2410,8 +2962,14 @@ PRI releaseLanes()
 ' Return the monitor lanes to the default (WRPIN #0), for a capture cog stopped before its own
 ' WRPIN #0. Neighbour layout only: the landed-pad layout configures no lane. DIR is never raised
 ' on them, so there is nothing else to undo.
+'
+' A BUS_LOGGER build returns its receiver, LOG_RX, instead. WRPIN #0 resets a running smart pin
+' without a DIR cycle (p2kbArchSmartPins, reset_before_configure); the DIR bit that enabled it
+' was the stopped cog's own, and this cog never raised it.
 
-#ifdef NEIGHBOUR_56
+#ifdef BUS_LOGGER
+    wrpin(LOG_RX, 0)
+#elseifdef NEIGHBOUR_56
     wrpin(MON_MOSI, 0)
     wrpin(MON_MISO, 0)
     wrpin(MON_SCK, 0)
@@ -2658,6 +3216,399 @@ PRI captureCog(pRing, ringLen, pSegs, pCtl) | mode, nextBlocks, entry, tmp, next
               MOV       PR5, pCtl
               ADD       PR5, #CTLB_DONE
               WRLONG    #1, PR5
+    END
+
+#elseifdef BUS_LOGGER
+PRI captureCog(w1, w2, w3, pCtl) | rb, ra, win, sh, state, cnt, op, arg, flags, ct0, t1, t2
+' Runs in its own cog: the logger (THE LOGGER above). Everything after ORG is cogexec, so the
+' FIFO is the cog's own, and nothing else runs on this cog until END: the Spin2 interpreter is
+' suspended inside the block and the cog is outside DEBUG_COGS.
+'
+' Sequence: configure the receiver (DIR low) -> WRFAST on the record memory -> trigger poll ->
+' wait for CS high -> DIRH -> IDLE (CS high) <-> TRANSACTION (CS low: each byte through the
+' frame state machine) ... freeze -> close what is open -> publish the counters -> flush ->
+' release the receiver -> done.
+'
+' The parameters arrive as capArm() passes them: w1 the record memory, w2 its length in bytes,
+' w3 the engine's pEvents, which the logger does not use, and pCtl the control block. Once
+' WRFAST and PR5 have taken the first two, w1..w3 are a record's longs 1..3, and pCtl is
+' CTL_STAGE's address; the other control longs are reached from it, or from lHouseP, which is
+' CTL_FREEZE's. The rest of the decoder's registers:
+'
+'   PR0  records written         PR4  epoch: wraps of CT's low long seen
+'   PR1  records not written     PR5  the records the memory holds
+'   PR2  runts                   PR6  housekeeping countdown, in passes
+'   PR3  LOST records            PR7  the last CT read
+'
+' and the longs after the code, which the interpreter loads with the code, so each launch
+' starts from the values given there. PR0..PR4 are CTL_RECORDS..CTL_EPOCH, in order, for one
+' SETQ block write; capArm() has cleared those longs, so one SETQ block read of them zeroes
+' PR0..PR4 at the start. The inline code area is 288 longs, and this block comes close to it.
+'
+' The bytes. rb is the byte as the receiver framed it (raw), and win the last four raw bytes,
+' the newest in [7:0]. A frame's start bit may fall anywhere in a raw byte: n is the count of
+' idle ones ahead of it, and sh = (8 - n) & 7. The byte on the frame's boundary (aligned) is
+' then (win >> sh) & $FF, in ra: the raw byte itself when n is 0, and otherwise the last n bits
+' of the previous raw byte with the first 8 - n of this one. IDLE and RESYNC read raw bytes;
+' the other states read aligned ones. rb is -1 until the transaction's first byte, which is how
+' a runt is told.
+'
+' The states, each a label whose address is in state, which every byte jumps through. Their
+' order in the code is relied on: .sIdle and .sResync (no frame open) come before .sOp, .sArg
+' and .sCrc (a frame open), which come before .sTok (a command open), which comes before
+' .sData, .sBcrc1 and .sBcrc2 (a block open).
+'
+'   .sIdle    raw $FF is idle. Any other raw byte holds a start bit: n is found, and the byte
+'             is the frame's first (n = 0), or completes it with the next raw byte (.sOp)
+'   .sResync  after a LOST frame: waits for a raw $FF
+'   .sOp      the frame's first byte: the transmission bit must be 1, or the frame is LOST
+'   .sArg     four argument bytes
+'   .sCrc     the CRC byte; a command with no data block is written at once (END_NONE),
+'             one with a block is held open
+'   .sTok     a data token is awaited: $FF is idle; $FC (CMD25) or $FE (the others) opens a
+'             block; $FD (CMD25) ends the command with END_STOP_TRAN; a byte %01xxxxxx is the
+'             next command (END_NEXT_CMD); anything else sets F_UNEXPECTED
+'   .sData    the block's bytes, counted and not kept
+'   .sBcrc1   the first CRC16 byte; .sBcrc2 the second, which completes the block
+'
+' A rise of CS resets the receiver (DIRL, DIRH) once its last byte is read, so its next byte
+' starts at the bus's next clock, then closes the transaction: an open command ends with
+' END_CS_RISE (F_PARTIAL if a block was cut), an open frame is LOST, and a CS-low that
+' completed no byte is a runt. When CS was already low again as the receiver came out of
+' reset, the next transaction's records carry F_ALIGN_RISK. A byte the receiver completed while
+' CS was high is read and dropped at the next fall of CS.
+'
+' Records are written through the FIFO with WFLONG, in order, from the record memory's start,
+' and only while fewer than PR5 have been written; past that each is counted in PR1. The
+' counter's low long is read at every frame's first byte and, between frames, every
+' LOG_HOUSE_POLLS passes; a reading below the last one is a wrap, which writes a TIME record
+' with the new epoch. The freeze flag is read on the same countdown, in and out of a
+' transaction, and the note request only while CS is high.
+'
+' It is called only by captureEntry(), which has taken the launch's lock (LOCK_HELD above) before
+' it; the cog holds that lock until it stops.
+
+    ORG
+              MOV       t1, pCtl
+              ADD       t1, #CTLB_RECORDS
+              SETQ      #4
+              RDLONG    PR0, t1                 '  CTL_RECORDS..CTL_EPOCH, cleared by capArm(): PR0..PR4 = 0
+              MOV       PR5, w2
+              SHR       PR5, #4                 '  LOG_REC_BYTES a record
+              MOV       PR6, lHouse
+              MOV       lHouseP, pCtl
+              ADD       lHouseP, #CTLB_FREEZE
+              MOV       t2, pCtl                '  CTL_TRIGGER's address (offset 0), for the poll
+              ADD       pCtl, #CTLB_STAGE
+
+              '  Configure while DIR is low (p2kbArchSmartPins, reset_before_configure); DIR is
+              '  raised only once the trigger has come and CS is high.
+              DIRL      #LOG_RX
+              WRPIN     lRxMode, #LOG_RX
+              WXPIN     #LOG_RX_X, #LOG_RX
+              WRFAST    #0, w1                  '  block count 0: no wrap; .put stops at PR5 records
+
+.trig         RDLONG    t1, lHouseP             '  CTL_FREEZE
+              TJNZ      t1, #.finish            '  frozen before the trigger
+              RDLONG    t1, t2                  '  CTL_TRIGGER
+              TJZ       t1, #.trig
+              WRLONG    #STAGE_LOG_WAIT, pCtl
+              GETCT     PR7                     '  T0, and the first counter reading
+              ADD       t2, #CTLB_T0
+              WRLONG    PR7, t2
+.waitHigh     RDLONG    t1, lHouseP
+              TJNZ      t1, #.finish
+              CALL      #.tick
+              TESTP     #BUS_CS                  wc  '  C = CS high: no transaction is under way
+    if_nc     JMP       #.waitHigh
+              DIRH      #LOG_RX                 '  the receiver runs from here
+              WRLONG    #STAGE_LOG_RUN, pCtl
+
+              '  IDLE: CS high. Eight sysclks a pass; every LOG_HOUSE_POLLS passes the counter,
+              '  the freeze flag and the note request are read.
+.idle         TESTP     #BUS_CS                  wc
+    if_nc     JMP       #.csfell
+              DJNZ      PR6, #.idle
+              MOV       PR6, lHouse
+              CALL      #.tick
+              SETQ      #2
+              RDLONG    w1, lHouseP             '  w1 CTL_FREEZE, w2 CTL_NOTE_REQ, w3 CTL_NOTE_TAG
+              TJNZ      w1, #.freeze
+              TJZ       w2, #.idle
+              MOV       w2, w3                  '  a NOTE record: long 2 the tag
+              MOV       w3, #0
+              MOV       w1, lNoteHdr
+              CALL      #.put
+              ADD       lHouseP, #(CTL_NOTE_REQ - CTL_FREEZE) * 4
+              WRLONG    #0, lHouseP             '  CTL_NOTE_REQ: the note is taken
+              SUB       lHouseP, #(CTL_NOTE_REQ - CTL_FREEZE) * 4
+              JMP       #.idle
+
+              '  CS fell: a transaction starts. A byte completed while CS was high is dropped.
+.csfell       TESTP     #LOG_RX                  wc
+    if_c      RDPIN     rb, #LOG_RX
+.txgo         NEG       win, #1                 '  the line taken as idle before the transaction
+              NEG       rb, #1                  '  no byte yet
+              MOV       state, #.sIdle
+
+              '  TRANSACTION: CS low. Twelve sysclks a pass with no byte waiting.
+.poll         TESTP     #LOG_RX                  wc  '  a byte?
+    if_c      JMP       #.byte
+              TESTP     #BUS_CS                  wc  '  C = CS high
+    if_c      JMP       #.csrose
+              DJNZ      PR6, #.poll
+              MOV       PR6, lHouse
+              RDLONG    t1, lHouseP
+              TJNZ      t1, #.freeze
+              CMP       state, #.sOp             wc  '  the counter is read here only between frames,
+    if_c      CALL      #.tick                  '  so no TIME record comes inside an open record
+              JMP       #.poll
+
+.byte         RDPIN     rb, #LOG_RX             '  the word, MSB-justified; acknowledges the receiver
+              SHR       rb, #24                 '  the byte as sent, MSB first
+              SHL       win, #8
+              OR        win, rb
+              MOV       ra, win
+              SHR       ra, sh
+              ZEROX     ra, #7                  '  the byte on the frame's boundary
+              JMP       state
+
+.sIdle        CMP       rb, #$FF                 wz  '  idle line
+    if_z      JMP       #.poll
+              CALL      #.tick                  '  the frame's first byte: its CT
+              MOV       flags, lTxFlags
+              MOV       op, #0                  '  a LOST record's op before the first byte is decoded
+              MOV       cnt, #5                 '  so a LOST record counts no byte decoded
+              MOV       sh, rb
+              XOR       sh, #$FF                '  ones where the byte has zeros
+              ENCOD     sh                      '  the top-most zero is the start bit, at bit 7 - n
+              INCMOD    sh, #7                  '  (8 - n) & 7
+              MOV       ra, rb
+              TJZ       sh, #.sOp               '  n = 0: this byte is the frame's first
+              MOV       state, #.sOp            '  otherwise the next raw byte completes it
+              JMP       #.poll
+
+.sResync      CMP       rb, #$FF                 wz
+    if_z      MOV       state, #.sIdle
+              JMP       #.poll
+
+.sOp          TJZ       sh, #.op1
+              OR        flags, #F_REALIGNED
+.op1          MOV       t1, win
+              SHR       t1, sh
+              GETBYTE   t1, t1, #1              '  the byte before the frame, on the frame's boundary
+              CMP       t1, #$FF                 wz
+    if_z      OR        flags, #F_FRAMED
+              MOV       op, ra
+              MOV       cnt, #4
+              TESTB     op, #6                   wc  '  the transmission bit
+    if_nc     MOV       t2, #LOST_AT_OP
+    if_nc     JMP       #.lostGo
+              AND       op, #$3F
+              TJZ       lAcmd, #.op2
+              OR        op, #64                 '  after CMD55: an application command
+.op2          MOV       lFB, #0
+              MOV       state, #.sArg
+              JMP       #.poll
+
+.sArg         ROLBYTE   arg, ra, #0
+              DJNZ      cnt, #.poll
+              MOV       state, #.sCrc
+              JMP       #.poll
+
+.sCrc         SETBYTE   flags, ra, #1           '  the CRC byte, above the flags until the record
+              CMP       op, #55                  wz
+              WRZ       lAcmd                   '  only a CMD55 makes the next command an application command
+              CMP       op, #16                  wz
+    if_z      MOV       lBlkLen, arg            '  CMD16: the block length CMD42 takes
+              CMP       op, #56                  wz
+    if_z      TESTBN    arg, #0                  wz  '  CMD56 sends a block only with argument bit 0 clear
+    if_nz     CMP       op, #24                  wz
+    if_nz     CMP       op, #25                  wz
+    if_nz     CMP       op, #27                  wz
+    if_nz     CMP       op, #42                  wz
+    if_nz     JMP       #.noData
+              MOV       lDlen, lBlock
+              CMP       op, #27                  wz
+    if_z      MOV       lDlen, #LOG_CSD_BYTES
+              CMP       op, #42                  wz
+    if_z      MOV       lDlen, lBlkLen
+    if_z      FGE       lDlen, #1
+              OR        flags, #F_DATA_CMD
+              CMP       op, #24                  wz
+    if_nz     CMP       op, #25                  wz
+              MODC      _Z                       wc  '  C = CMD24 or CMD25
+              CMP       lBlkLen, lBlock          wz
+    if_c_and_nz OR      flags, #F_BLOCKLEN
+              MOV       state, #.sTok
+              JMP       #.poll
+.noData       MOV       t2, #END_NONE
+              JMP       #.closeIdle
+
+.sTok         CMP       ra, #$FF                 wz
+    if_z      JMP       #.poll
+              MOV       t1, ra
+              CMP       op, #25                  wz
+    if_z      XOR       t1, #$FE ^ $FC          '  a CMD25's block token $FC compares as $FE
+              CMP       t1, #$FE                 wz
+    if_z      MOV       cnt, lDlen
+    if_z      MOV       state, #.sData
+    if_z      JMP       #.poll
+              CMP       ra, #$FD                 wz  '  Stop Tran, for a CMD25
+    if_z      CMP       op, #25                  wz
+    if_z      MOV       t2, #END_STOP_TRAN
+    if_z      JMP       #.closeIdle
+              TESTBN    ra, #7                   wz  '  %01xxxxxx, a start bit and a transmission
+              TESTB     ra, #6                   andz  '  bit: the next command
+    if_nz     OR        flags, #F_UNEXPECTED
+    if_nz     JMP       #.poll
+              MOV       t2, #END_NEXT_CMD
+              CALL      #.close
+              CALL      #.tick
+              MOV       flags, lTxFlags
+              JMP       #.sOp
+
+.sData        DJNZ      cnt, #.poll
+              MOV       state, #.sBcrc1
+              JMP       #.poll
+.sBcrc1       MOV       t2, ra
+              MOV       state, #.sBcrc2
+              JMP       #.poll
+.sBcrc2       ROLBYTE   t2, ra, #0              '  the CRC16 the host sent with the block
+              GETWORD   t1, lFB, #1             '  the fold: rotated left within 16 bits,
+              SHL       t1, #1
+              TESTB     t1, #16                  wc
+              BITC      t1, #0
+              XOR       t1, t2                  '  then XOR the CRC16
+              SETWORD   lFB, t1, #1
+              GETWORD   t1, lFB, #0             '  complete blocks, saturating at $FFFF
+              ADD       t1, #1
+              TESTB     t1, #16                  wc
+    if_nc     ADD       lFB, #1
+              CMP       op, #25                  wz
+    if_z      MOV       state, #.sTok
+    if_z      JMP       #.poll
+              MOV       t2, #END_SINGLE_DONE
+              JMP       #.closeIdle
+
+.lostGo       CALL      #.lost
+              MOV       state, #.sResync
+              JMP       #.poll
+.closeIdle    CALL      #.close
+              MOV       state, #.sIdle
+              JMP       #.poll
+
+              '  CS rose. The receiver is reset first, then the transaction is closed.
+.csrose       TESTP     #LOG_RX                  wc  '  a byte completed before the rise is decoded first
+    if_c      JMP       #.byte
+              DIRL      #LOG_RX
+              DIRH      #LOG_RX
+              TESTP     #BUS_CS                  wc  '  C = CS high
+              BITNC     lTxFlags, #FB_ALIGN_RISK  '  CS fell again while the receiver was held in reset
+              MOV       t2, #END_CS_RISE
+              CALL      #.end
+              TJNS      rb, #.cr1
+              ADD       PR2, #1                 '  a CS-low with no complete byte: a runt
+.cr1          TESTB     lTxFlags, #FB_ALIGN_RISK  wc
+    if_c      JMP       #.txgo                  '  the next transaction has begun: none of its bytes is dropped
+              MOV       state, #.sIdle
+              JMP       #.idle
+
+              '  The freeze: close what is open, publish, flush, release, done.
+.freeze       MOV       t2, #END_FREEZE
+              CALL      #.end
+.finish       MOV       t1, lHouseP
+              ADD       t1, #CTLB_RECORDS - CTLB_FREEZE
+              SETQ      #4
+              WRLONG    PR0, t1                 '  CTL_RECORDS, CTL_OVERFLOW, CTL_RUNTS, CTL_LOSTS, CTL_EPOCH
+              RDFAST    #0, pCtl                '  waits for the last WFLONG data to reach hub
+              GETCT     t2                      '  T1: frozen
+              WRLONG    #STAGE_LOG_FROZEN, pCtl
+              SUB       t1, #CTLB_RECORDS - CTLB_T1
+              WRLONG    t2, t1
+              WRPIN     #0, #LOG_RX             '  release the receiver BEFORE reporting done
+              DIRL      #LOG_RX
+              SUB       pCtl, #CTLB_STAGE - CTLB_DONE
+              WRLONG    #1, pCtl
+              RET
+
+              '  Close what the transaction holds open, at a rise of CS or the freeze; t2 holds
+              '  END_CS_RISE or END_FREEZE. With nothing open nothing is written.
+.end          CMP       state, #.sOp             wc
+    if_c      RET
+              CMP       state, #.sTok            wcz
+    if_a      OR        flags, #F_PARTIAL       '  a block cut part-way is not counted
+    if_nc     JMP       #.close
+              MOV       t2, #LOST_AT_OP         '  a frame cut short is LOST
+              CMP       state, #.sArg            wc
+    if_nc     ADD       t2, #1                  '  LOST_AT_ARG
+              CMP       state, #.sCrc            wc
+    if_nc     ADD       t2, #1                  '  LOST_AT_CRC
+
+              '  A LOST record: t2 the frame state (LOST_AT_); the frame's bytes decoded are 5 - cnt.
+.lost         ADD       PR3, #1
+              BITL      lTxFlags, #FB_KEEP_DROPPED
+              MOV       w2, win                 '  the last four raw bytes
+              MOV       w3, #5
+              SUB       w3, cnt
+              SETBYTE   w3, t2, #2
+              NEG       t1, sh
+              AND       t1, #7                  '  n
+              SETBYTE   w3, t1, #1
+              MOV       t2, #LOG_T_LOST << 4
+              JMP       #.rec1
+
+              '  A CMD record, ended as t2 says, unless LOG_KEEP drops its opcode's group.
+.close        MOV       t1, op
+              SHR       t1, #3
+              TESTB     lKeep, t1                wc
+    if_nc     BITH      lTxFlags, #FB_KEEP_DROPPED
+    if_nc     RET
+              BITL      lTxFlags, #FB_KEEP_DROPPED
+              MOV       w2, arg
+              MOV       w3, lFB
+              SETNIB    t2, #LOG_T_CMD, #1
+.rec1         MOV       w1, flags               '  [23:16] the CRC byte (CMD), [15:8] the flags
+              SHL       w1, #8
+              OR        w1, op
+              SETBYTE   w1, t2, #3              '  [31:28] the type, [27:24] the end
+              JMP       #.put
+
+              '  Read the counter into ct0: below the last reading, its low long has wrapped.
+.tick         GETCT     ct0
+              CMP       ct0, PR7                 wc
+              MOV       PR7, ct0
+    if_nc     RET
+              ADD       PR4, #1                 '  a TIME record with the new epoch
+              MOV       w1, lTimeHdr
+              MOV       w2, PR4
+              MOV       w3, #0
+
+              '  Write ct0 and w1..w3 as the next record, or count it when the memory is full.
+.put          CMP       PR0, PR5                 wc
+    if_nc     ADD       PR1, #1
+    if_nc     RET
+              WFLONG    ct0
+              WFLONG    w1
+              WFLONG    w2
+              WFLONG    w3
+              ADD       PR0, #1
+              RET
+
+              '  Constants, and the decoder's state that the registers above do not hold. Each
+              '  launch loads them with the code, so each starts from the value given.
+lRxMode       LONG      LOG_RX_MODE
+lKeep         LONG      LOG_KEEP
+lHouse        LONG      LOG_HOUSE_POLLS
+lBlock        LONG      LOG_BLOCK_BYTES
+lTimeHdr      LONG      LOG_T_TIME << 28
+lNoteHdr      LONG      LOG_T_NOTE << 28
+lBlkLen       LONG      LOG_BLOCK_BYTES         '  the last CMD16 argument
+lAcmd         LONG      0                       '  1: the last command decoded was CMD55
+lTxFlags      LONG      0                       '  F_ALIGN_RISK for this transaction; F_KEEP_DROPPED until the next CMD or LOST record
+lFB           LONG      0                       '  the open command's long 3: the fold, and the blocks
+lDlen         LONG      0                       '  the open command's block length
+lHouseP       LONG      0                       '  CTL_FREEZE's address
     END
 
 #else
@@ -2994,6 +3945,9 @@ CON ' ---- The instrument (BUS_INSTRUMENT): triggers, status codes, states ----
     E_JOIN_TIMEOUT      = -213                  ' the watcher did not answer within JOIN_MS
     E_ENGINE_REFUSED    = -214                  ' the engine refused the launch, with its own line
     E_NOT_DONE          = -215                  ' finish(): the capture cog did not report done inside the limit
+#ifdef BUS_LOGGER
+    E_PROTOCOL          = -216                  ' arm(): LOG_PROTOCOL is not 1 (SD), the only protocol this build decodes
+#endif
 
     ' lastError()'s record, one long so that a refusal is kept whole: the code's magnitude in
     ' the low word and, above it, the cog the code was returned to. 0 is "none".
@@ -3011,13 +3965,15 @@ CON ' ---- The instrument (BUS_INSTRUMENT): triggers, status codes, states ----
     ST_FROZEN           = 3
     ST_FINISHED         = 4
 
-    ' The control block is 16 longs in either build, so CTL_LAYOUT has its place in both; the
+    ' The control block is 16 longs in every build, so CTL_LAYOUT has its place in each; the
     ' one-shot cog uses the first CTL_LONGS of them.
     INS_CTL_LONGS       = 16
 
     ' The whole recording memory, in bytes of DAT.
 #ifdef BUS_RECORDER
     MEMORY_BYTES        = (REC_NOTE_LONGS + INS_CTL_LONGS + REC_SEG_MAX * REC_SEG_LONGS) * 4 + MON_DEPTH
+#elseifdef BUS_LOGGER
+    MEMORY_BYTES        = (LOG_NOTE_LONGS + INS_CTL_LONGS) * 4 + LOG_DEPTH
 #else
     MEMORY_BYTES        = INS_CTL_LONGS * 4 + ((MON_DEPTH + 3) & !3) + EVENT_MAX * 4
 #endif
@@ -3027,7 +3983,11 @@ CON ' ---- The instrument (BUS_INSTRUMENT): triggers, status codes, states ----
     ERR_LINE_MAX        = 200                   ' errorText()'s buffer: the longest text is under 160 characters
     NUMBER_MAX          = 14                    ' the longest rendered number: -2_147_483_648
     PIN_ARGS            = 4                     ' values a pinCheck() refusal keeps for its text
+#ifdef BUS_LOGGER
+    PIN_RULES           = 16                    ' pinCheck()'s rules 1..10 and logPinCheck()'s 11..16, and their refusal texts
+#else
     PIN_RULES           = 10                    ' pinCheck()'s rules, and its refusal texts
+#endif
     PIN_LAST            = 63                    ' the highest pin number
 
     ' pinCheck()'s signals, in the order of its parameters.
@@ -3091,6 +4051,39 @@ CON ' ---- The instrument's ring build: the notes, the watcher, the readings ---
     HP_INIT_HZ          = 400_000               ' the card-initialisation clock the label's hp_init is the half-period of
 #endif
 
+#ifdef BUS_LOGGER
+CON ' ---- The instrument's logger build: the notes, the readings ----
+
+    ' The 16 notes ahead of the control block, which let the dump describe itself to the host.
+    ' arm() writes all of them but NOTE_LOG_CLKFREQ, which dump() writes.
+    LOG_MAGIC           = $3147_4F4C            ' "LOG1" in hub byte order
+    NOTE_LOG_MAGIC      = 0                     ' LOG_MAGIC
+    NOTE_LOG_SELF       = 1                     ' the notes' own address: the LOG META block's start
+    NOTE_LOG_RECORDS    = 2                     ' the record memory's address
+    NOTE_LOG_DEPTH      = 3                     ' LOG_DEPTH
+    NOTE_LOG_PROTOCOL   = 4                     ' LOG_PROTOCOL
+    NOTE_LOG_RX         = 5                     ' LOG_RX
+    NOTE_LOG_CLK_PAD    = 6                     ' LOG_CLK_PAD
+    NOTE_LOG_RX_MISO    = 7                     ' LOG_RX_MISO
+    NOTE_LOG_MOSI       = 8                     ' BUS_MOSI
+    NOTE_LOG_CS         = 9                     ' BUS_CS
+    NOTE_LOG_SCK        = 10                    ' BUS_SCK
+    NOTE_LOG_MISO       = 11                    ' BUS_MISO
+    NOTE_LOG_KEEP       = 12                    ' LOG_KEEP
+    NOTE_LOG_CLKFREQ    = 13                    ' clkfreq at the dump
+    NOTE_LOG_REC_BYTES  = 14                    ' LOG_REC_BYTES
+
+    ' The control block's layout word (CTL_LAYOUT): [31:24] the tag, [23:16] LOG_PROTOCOL,
+    ' [15:0] the bytes of a record.
+    LOG_LAYOUT_TAG      = $B1
+    LOG_LAYOUT          = (LOG_LAYOUT_TAG << 24) | ((LOG_PROTOCOL & $FF) << 16) | LOG_REC_BYTES
+
+    LOG_REC_MAX         = LOG_DEPTH / LOG_REC_BYTES     ' the records the memory holds
+    META_LOG_BYTES      = (LOG_NOTE_LONGS + INS_CTL_LONGS) * 4  ' the notes and the control block
+    ROW_BYTES           = 16                    ' bytes in a dump row
+    JOIN_MS             = 200                   ' note() waits this long for the cog to take a note
+#endif
+
 DAT ' ---- the instrument's state: one recording, one owner ----
 
     insState        LONG  ST_IDLE
@@ -3104,10 +4097,12 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     ' is set before the engine writes any of its launch record, so a launch cut off at any point
     ' is known to have been begun. While it is FALSE this object touches no pin and stops no cog.
     insLaunchOpen   LONG  0
-#ifdef BUS_RECORDER
+#ifdef BUS_PRINTS
     ' What the set-up calls hold. arm() leaves them as they are.
     insEmit         LONG  0                     ' the caller's output method, or 0
     insCogPrefix    LONG  0                     ' TRUE: each line starts with the printing cog's "Cog<n>  "
+#endif
+#ifdef BUS_RECORDER
     insAnchorDat    LONG  0
     insAnchorStk    LONG  0
     insHubBytes     LONG  0
@@ -3153,6 +4148,18 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     rdMetaLen       LONG  0
     rdTableChanged  LONG  0
     rdStackOk       LONG  0
+#elseifdef BUS_LOGGER
+    insFrozenBy     LONG  BY_NONE
+    ' The slot of a freeze() made by a cog that is not the owner. That cog writes xFroze last.
+    xFroze          LONG  0
+    ' The readings finish() works out from the control block.
+    rdStage         LONG  0
+    rdRecords       LONG  0                     ' records written, at most LOG_REC_MAX
+    rdOverflow      LONG  0
+    rdRunts         LONG  0
+    rdLosts         LONG  0
+    rdEpoch         LONG  0
+    rdStackOk       LONG  0
 #endif
 
     insLine         BYTE  0[LINE_MAX]           ' the transcript line being built; the owner's
@@ -3177,6 +4184,22 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     fmtPins8        BYTE  "E_PINS: %s and %s share observer P%d; each signal needs its own lane", 0
     fmtPins9        BYTE  "E_PINS: %s observer P%d is outside P%d..P%d, the group of the CS lane; all four lanes must lie in one group of 8", 0
     fmtPins10       BYTE  "E_PINS: %s pad P%d is the %s bus pin itself, which the driver runs as a smart pin; a pad is a different pin, wired to the bus pin", 0
+#ifdef BUS_LOGGER
+    ' logPinCheck()'s six refusals, rules 11..16.
+    fmtPins11       BYTE  "E_PINS: %s P%d is the %s bus pin; %s", 0
+    fmtPins12       BYTE  "E_PINS: %s receiver P%d is %d pins from its data pin P%d; a receiver reaches 3 pins", 0
+    fmtPins13       BYTE  "E_PINS: %s receiver P%d is %d pins from the clock it reads, P%d; a receiver reaches 3 pins; wire SCK to a free pin within 3 of the receiver and name it LOG_CLK_PAD", 0
+    fmtPins14       BYTE  "E_PINS: %s receiver P%d and P%d are on opposite sides of P31/P32, which is not supported", 0
+    fmtPins15       BYTE  "E_PINS: %s and %s are both on P%d", 0
+    fmtPins16       BYTE  "E_PINS: LOG_RX_MISO is P%d, but this build has no MISO receiver; set LOG_RX_MISO = -1", 0
+    txtReceiver     BYTE  "receiver", 0
+    txtClockPad     BYTE  "clock pad", 0
+    txtMosiReceiver BYTE  "the MOSI receiver", 0
+    txtMisoReceiver BYTE  "the MISO receiver", 0
+    txtTheClockPad  BYTE  "the clock pad", 0
+    txtAdviceRx     BYTE  "a receiver must be a free pin", 0
+    txtAdvicePad    BYTE  "the clock is read on BUS_SCK itself or on a free pin wired to it", 0
+#endif
 
     txtOk           BYTE  "no error", 0
     txtUnknown      BYTE  "not a status code of this object", 0
@@ -3190,6 +4213,10 @@ DAT ' ---- the instrument's state: one recording, one owner ----
 #ifdef BUS_RECORDER
     txtDepth        BYTE  "E_DEPTH: MON_DEPTH must be a multiple of 64, at least 192 and at most 16_383 blocks of 64", 0
     txtTrigger      BYTE  "E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: the ring records from trigger() and takes TRIG_CALLER alone", 0
+#elseifdef BUS_LOGGER
+    txtDepth        BYTE  "E_DEPTH: LOG_DEPTH must be a multiple of 64 and at least 64", 0
+    txtTrigger      BYTE  "E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: the logger decodes from trigger() and takes TRIG_CALLER alone", 0
+    txtProtocol     BYTE  "E_PROTOCOL: LOG_PROTOCOL must be 1 (SD) in this build; 2 (flash) has no decoder here", 0
 #else
     txtDepth        BYTE  "E_DEPTH: MON_DEPTH must be at least 1", 0
     txtTrigger      BYTE  "E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: a one-shot takes only the bus condition its capture cog was built with, and has no TRIG_CALLER", 0
@@ -3201,12 +4228,14 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     txtEngine       BYTE  "E_ENGINE_REFUSED: the engine refused the launch; its own line, printed on the arming cog, says why", 0
     txtNotDone      BYTE  "E_NOT_DONE: the capture cog did not report done within finish()'s limit; it was stopped, and the recording is given up", 0
 
-#ifdef BUS_RECORDER
+#ifdef BUS_PRINTS
     txtCog          BYTE  "Cog"
     txtCaller       BYTE  "caller", 0
     txtWatcher      BYTE  "watcher", 0
     txtEnd          BYTE  "end", 0
     txtNone         BYTE  "none", 0
+#endif
+#ifdef BUS_RECORDER
     txtWinRefused   BYTE  "REFUSED", 0
     txtWinNotReached BYTE "NOT_REACHED", 0
     txtNotReached   BYTE  "the window of interest was not reached, so the recording was frozen at its end and nothing is dumped", 0
@@ -3229,6 +4258,16 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     fmtIndented     BYTE  "  %s", 0
     fmtText         BYTE  "%s", 0
 #endif
+#ifdef BUS_LOGGER
+    txtSd           BYTE  "SD", 0
+
+    ' The logger's transcript lines. Each % takes the next value, as formatLine() renders it.
+    fmtLogLabel     BYTE  "LOG CAPTURE seq=%u clk=%u proto=%s rx=%u data=%u clkpad=%u cs=%u rxmiso=%d depth=%u ", 0
+    fmtLogReading   BYTE  "LOG READING seq=%u records=%u overflow=%u runts=%u losts=%u stage=%u done=%u frozen_by=%s epoch=%u", 0
+    fmtLogMeta      BYTE  "** LOG META #%x:", 0
+    fmtLogRecords   BYTE  "** LOG RECORDS #%x:", 0
+    fmtText         BYTE  "%s", 0
+#endif
 
 DAT ' ---- the instrument's recording memory ----
 
@@ -3243,6 +4282,14 @@ DAT ' ---- the instrument's recording memory ----
     recCtl          LONG  0[INS_CTL_LONGS]
     recTable        LONG  0[REC_SEG_MAX * REC_SEG_LONGS]
     recRing         BYTE  0[MON_DEPTH]
+#elseifdef BUS_LOGGER
+    ' The logger's: the notes, the control block and the records, contiguous and in this
+    ' order. The notes and the control block are the LOG META block the host reads, and the
+    ' records the LOG RECORDS block. Every element is a whole number of longs (LOG_DEPTH by
+    ' E_DEPTH's rule), so the records start on a long, as WFLONG writes them.
+    logNotes        LONG  0[LOG_NOTE_LONGS]
+    logCtl          LONG  0[INS_CTL_LONGS]
+    logRecords      BYTE  0[LOG_DEPTH]
 #else
     recCtl          LONG  0[INS_CTL_LONGS]
     recRing         BYTE  0[MON_DEPTH]          ' the one-shot's samples
@@ -3287,6 +4334,8 @@ PRI triggerRefused(trig, param) : bBad
 ' @returns bBad - TRUE when this build did not compile it
 
 #ifdef BUS_RECORDER
+    bBad := trig <> TRIG_CALLER
+#elseifdef BUS_LOGGER
     bBad := trig <> TRIG_CALLER
 #elseifdef ARM_AT_BURST
     bBad := TRUE
@@ -3394,6 +4443,25 @@ PRI clearRecording()
 
     longfill(@insFinishStarted, 0, (@insLine - @insFinishStarted) / 4)
     insLastError := 0
+#ifdef BUS_LOGGER
+    longfill(@logCtl, 0, INS_CTL_LONGS)
+    bytefill(@logRecords, 0, LOG_DEPTH)
+    longfill(@logNotes, 0, LOG_NOTE_LONGS)
+    logNotes[NOTE_LOG_MAGIC] := LOG_MAGIC
+    logNotes[NOTE_LOG_SELF] := @logNotes
+    logNotes[NOTE_LOG_RECORDS] := @logRecords
+    logNotes[NOTE_LOG_DEPTH] := LOG_DEPTH
+    logNotes[NOTE_LOG_PROTOCOL] := LOG_PROTOCOL
+    logNotes[NOTE_LOG_RX] := LOG_RX
+    logNotes[NOTE_LOG_CLK_PAD] := LOG_CLK_PAD
+    logNotes[NOTE_LOG_RX_MISO] := LOG_RX_MISO
+    logNotes[NOTE_LOG_MOSI] := BUS_MOSI
+    logNotes[NOTE_LOG_CS] := BUS_CS
+    logNotes[NOTE_LOG_SCK] := BUS_SCK
+    logNotes[NOTE_LOG_MISO] := BUS_MISO
+    logNotes[NOTE_LOG_KEEP] := LOG_KEEP
+    logNotes[NOTE_LOG_REC_BYTES] := LOG_REC_BYTES
+#else
     longfill(@recCtl, 0, INS_CTL_LONGS)
     bytefill(@recRing, 0, MON_DEPTH)
 #ifdef BUS_RECORDER
@@ -3411,6 +4479,7 @@ PRI clearRecording()
     recNotes[NOTE_XFRQ] := REC_XFRQ
 #else
     longfill(@recEvents, 0, EVENT_MAX)
+#endif
 #endif
 
 
@@ -3793,6 +4862,8 @@ PRI takeHealth() | idx, fromLong
                 rdTableChanged++
     rdStackOk := stackIntact()
 
+#endif
+#ifdef BUS_PRINTS
 
 PRI printRefused() : status
 ' Whether a print of the recording must be refused: it is the owner's, it needs an output, and

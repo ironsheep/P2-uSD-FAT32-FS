@@ -69,6 +69,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recprobe" \
          "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#recone" \
+         "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#log" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exoff" \
          "$ROOT/src/regression-tests/SD_bus_recorder_example.spin2#exext" \
@@ -108,7 +109,9 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # (MON_LANDED_PADS, with the pads overridden where the suite declares the monitor). "#recone" is
     # the one-shot instrument (BUS_ONESHOT), compiled into the monitor's own apparatus probe, whose
     # default build is the one-shot engine; nothing there calls the instrument, and a method nothing
-    # calls is compiled all the same. Each binary goes to a scratch directory.
+    # calls is compiled all the same. "#log" is the SD write logger (BUS_LOGGER), compiled into the
+    # same probe in the same way, at the logger's default pins and depth. Each binary goes to a
+    # scratch directory.
     # The bus recorder's example (src/regression-tests/SD_bus_recorder_example.spin2) is named here
     # because no glob reaches it. Its plain entry is its default build, which defines BUS_INSTRUMENT
     # itself and records the Edge socket at the default depth. "#exoff" is the same program without
@@ -212,6 +215,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#recone"}"
             DEFS="-D BUS_INSTRUMENT -D BUS_ONESHOT"
             SCRATCH_BIN="RT_apparatus_busmon_recone" ;;
+        *"#log")
+            f="${f%"#log"}"
+            DEFS="-D BUS_INSTRUMENT -D BUS_LOGGER"
+            SCRATCH_BIN="RT_apparatus_busmon_log" ;;
         *"#exoff")
             f="${f%"#exoff"}"
             DEFS="-D EXAMPLE_NO_RECORDER"
