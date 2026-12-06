@@ -49,10 +49,11 @@
 '' WHAT PASSES
 ''
 ''   The program's last line is "SD logger known writes: ok" when every call succeeded, the
-''   restores and both FATs' first sectors read back exactly, the driver re-sent no write, and
-''   each log holds its window's first command (window 1's CMD24 and window 2's CMD32, each with
-''   its sector); otherwise "ERROR: ..." and the count. That says the program did what its list
-''   says and the logger saw each window. Whether the LOGGER agrees entry for entry is the
+''   restores and both FATs' first sectors read back exactly, the driver re-sent no write, each
+''   log holds its window's first command (window 1's CMD24 and window 2's CMD32, each with its
+''   sector), and each log is whole, with no LOST frame and no overflow; otherwise "ERROR: ..."
+''   and the count. That says the program did what its list says and the logger saw all of each
+''   window. Whether the LOGGER agrees entry for entry is the
 ''   host's comparison: for each seq,
 ''       python3 log_decode.py --changed-only --no-merge logs/<the run's log>
 ''   must print a CHANGED list equal, entry for entry, to the EXPECT lines of that seq (kind,
@@ -334,6 +335,7 @@ PRI windowRaw() | stSave, st1, st2, st3, retries, crcOne, foldMulti, foldRestore
         debug("EXPECT seq=1 END entries=3")
         printLog(1, @tail1)
         needCmd(1, CMD_WRITE_BLOCK, W1_BASE)
+        needWhole(1)
     logOk(log.stop(), @"log.stop()")
     checkStatus(st1, @"sd.writeSectorRaw(S, pattern)")
     checkStatus(st2, @"sd.writeSectorsRaw(S+1, 8, pattern)")
@@ -379,6 +381,7 @@ PRI windowErase(fat1, fat2) | eraseSpan, stSave, stE, stR, retries, crcMark, fol
         debug("EXPECT seq=2 END entries=4")
         printLog(2, @tail2)
         needCmd(2, CMD_ERASE_START, W2_BASE)
+        needWhole(2)
     logOk(log.stop(), @"log.stop()")
     checkStatus(stE, @"sd.debugEraseBlock(E)")
     checkStatus(stR, @"sd.writeSectorsRaw(E, n, kept): the restore")
@@ -446,6 +449,22 @@ PRI needCmd(seq, cmdIndex, sector) | count, idx, bFound
     ifnot bFound
         failures++
         debug("ERROR: log seq=", udec_(seq), " holds no CMD", udec_(cmdIndex), " record for sector ", udec_(sector), " in its ", udec_(count), " record(s): the logger did not see the window")
+
+
+PRI needWhole(seq) | lost, over
+' Require the frozen log to be whole: no frame the logger could not decode (losts) and no record
+' the memory had no room for (overflow). The driver's traffic in a window is all well-formed, so
+' either count means the log missed part of it, and its changed-blocks list is incomplete.
+'
+' @param seq - the log's number
+' @local lost - the log's LOST frames
+' @local over - the records it had no room for
+
+    lost := log.losts()
+    over := log.overflow()
+    if lost <> 0 OR over <> 0
+        failures++
+        debug("ERROR: log seq=", udec_(seq), " is not whole: losts=", sdec_(lost), " overflow=", sdec_(over), "; the driver's frames are well-formed, so the logger missed part of the window")
 
 
 PRI expectOne(seq, pKind, sector, crc)

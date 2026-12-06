@@ -178,13 +178,19 @@ def build():
     expect[5] = [(cmd_long1(ld.END_CS_RISE, crc, F_FRAMED | F_DATA | F_PARTIAL, 25), arg5,
                   (ld.fold_crc16s(crcs) << 16) | 2)]
 
-    # 6 (A6): CMD32, CMD33, CMD38, each its own transaction
+    # 6 (A6): CMD32, CMD33, CMD38, each its own transaction. CMD38's frame is the first byte after
+    # CS falls, with two idle bytes clocked while CS is high, as the driver sends its CMD13: the spec
+    # aligns a command to the fall of CS, so no idle byte need come first inside the transaction.
+    # The same step count as an idle byte inside it, so every later segment starts where it did.
     seg("A6 erase CMD32/33/38")
     expect[6] = []
-    for index, arg in ((32, 0x8000_1000), (33, 0x8000_107F), (38, 0)):
+    for index, arg in ((32, 0x8000_1000), (33, 0x8000_107F)):
         fr, crc = frame(index, arg)
         b.transaction(bits_of([0xFF] + fr + [0xFF, 0xFF]))
         expect[6].append((cmd_long1(ld.END_NONE, crc, F_FRAMED, index), arg, 0))
+    fr, crc = frame(38, 0)
+    b.transaction(bits_of(fr + [0xFF, 0xFF]), high_bytes=2)
+    expect[6].append((cmd_long1(ld.END_NONE, crc, F_FRAMED, 38), 0, 0))
 
     # 7 (A7): CMD55, ACMD23 32, CMD25 $8000_2000 eight blocks, $FD
     seg("A7 CMD55 ACMD23 CMD25 x8")

@@ -349,15 +349,21 @@
 ''   of the capture cog, which keeps the launch's lock, and the cog stops itself when it is done.
 ''
 ''   Frames are found in software, at every command, never from the receiver's byte boundary:
-''   a frame starts only at a start bit that follows a whole idle byte ($FF as received), its
-''   transmission bit must be 1 and its end bit 1, and a frame whose start bit falls inside a
-''   received byte is realigned from the bit position of that start bit (F_REALIGNED). The cog
-''   also resets the receiver at every rise of CS (DIR low, then high), but the decoding does not
-''   depend on that reset: the state a %11101 smart pin keeps through its reset is not
-''   documented (p2kbArchSmartPin11101SyncSerialReceive), and a receiver that kept a partial
-''   byte would only make the frames after it carry F_REALIGNED. A frame the cog cannot decode,
-''   or a byte that is not idle where a frame's start is awaited after no idle byte, is a LOST
-''   record, after which the cog waits for an idle byte.
+''   a frame starts only at a start bit that follows a whole idle byte ($FF as received) or that
+''   lies in a transaction's first byte, since the spec aligns a command to the fall of CS and a
+''   command may be the first byte a transaction carries. Its transmission bit must be 1 and its
+''   end bit 1, and a frame whose start bit falls inside a received byte is realigned from the
+''   bit position of that start bit (F_REALIGNED). The cog also resets the receiver at every rise
+''   of CS (DIR low, then high). A frame after an idle byte does not depend on that reset: the
+''   state a %11101 smart pin keeps through its reset is not documented
+''   (p2kbArchSmartPin11101SyncSerialReceive), and a receiver that kept a partial byte would only
+''   make the frames after it carry F_REALIGNED. A frame in a transaction's first byte does: the
+''   bits of that byte ahead of its start bit were received before CS fell, and they are idle
+''   when the clocks with CS high carried MOSI high (the driver clocks eight or sixteen); with
+''   no clock there, the reset decides, and a transaction that began during the reset carries
+''   F_ALIGN_RISK. A frame the cog cannot decode, or a byte that is not idle straight after a
+''   closed record with no idle byte between, is a LOST record, after which the cog waits for
+''   an idle byte.
 ''
 ''   LOG_KEEP is one long: bit g keeps the records of opcodes 8g..8g+7. The opcodes run 0..127
 ''   (0..63 the commands, 64..127 the application commands after CMD55), so bits 0..15 are the
@@ -917,7 +923,7 @@ CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limi
     '   long 0  as above
     '   long 1  [31:28] LOG_T_LOST. [27:24] END_LOST. [23:16] the CRC byte as received when its
     '           end bit was 0 (6 bytes received), else 0. [15:8] flags: F_FRAMED (the frame
-    '           followed an idle byte; never with LOST_AT_IDLE), F_REALIGNED (n not 0),
+    '           began at a frame boundary, as F_FRAMED below; never with LOST_AT_IDLE), F_REALIGNED (n not 0),
     '           F_ALIGN_RISK, F_KEEP_DROPPED; the others 0. [7:0] the op, with 64 added after a
     '           CMD55, once the op byte has been checked (2 or more bytes received, and not
     '           LOST_AT_OP), else 0
@@ -947,7 +953,7 @@ CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limi
                                                 '  (END_NEXT_CMD), at a rise of CS or at the freeze
 
     ' The flags of a CMD record (long 1 [15:8]), as bit masks of that byte.
-    F_FRAMED         = %0000_0001               ' the byte before the frame's start was idle ($FF); the decoder takes no other frame, so every CMD record carries it
+    F_FRAMED         = %0000_0001               ' the frame began at a frame boundary: the byte before its start was idle ($FF), or its start lay in the transaction's first byte; the decoder takes no other frame, so every CMD record carries it
     F_REALIGNED      = %0000_0010               ' the frame's start bit was not on the receiver's byte boundary (n not 0)
     F_DATA_CMD       = %0000_0100               ' a command that takes a data block from the host
     F_PARTIAL        = %0000_1000               ' a block was cut part-way, by CS or the freeze, and not counted
@@ -969,7 +975,7 @@ CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limi
     LOST_AT_ARG      = 2                        ' its argument, or the op byte not yet checked: CS rose or the freeze came
     LOST_AT_CRC      = 3                        ' its CRC byte: the end bit was 0, or CS rose or the freeze came before it
     LOST_AT_IDLE     = 4                        ' a byte that was not idle came where a frame's start was awaited and no idle byte had come
-                                                '  since the transaction began or the last record closed
+                                                '  since the last record closed (a transaction's first byte is a frame boundary, never this)
 
     ' The commands that take a data block on MOSI in SPI mode are CMD24, CMD25, CMD27, CMD42,
     ' and CMD56 when its argument's bit 0 is 0; the cog finds each through its opcode table in
@@ -3298,7 +3304,7 @@ PRI captureCog(pBuf, nBytes, pEvents, pCtl) | pImg, nImg
 '
 ' The hand-off. The ORGH block runs from hub (p2kbSpin2InlinePasm, orgh_inline), so the block
 ' read that loads the image into cog registers $000.. overwrites no instruction that is still
-' to run; the image is shorter than $1D8 longs (its FIT), so PR0..PR7 and this method's
+' to run; the image is at most $1D8 longs (its FIT, which it fills with no long to spare), so PR0..PR7 and this method's
 ' variables at $1E0..$1EF are not reached either. JMP #\0 then starts the image in cog
 ' execution at $000. The cog is not restarted: a lock is released when its holding cog is
 ' stopped or restarted by COGINIT (p2kbArchCogState, held_lock), and a block read and a jump
@@ -4698,17 +4704,21 @@ DAT ' ---- the logger's decoder: a full-cog image, loaded by captureCog() ----
 ' the frame states and the data states read aligned ones.
 '
 ' The states. Each is a label whose address is in lgState, which every byte jumps through.
-' Their order in the code is relied on at a rise of CS and at the freeze: .sFirst, .sGap,
-' .sResync, .sLostW and .sIdle (no frame open) come before .fOp, .fA1, .fA2, .fA3, .fA4 and
+' Their order in the code is relied on at a rise of CS and at the freeze: .sGap, .sResync,
+' .sLostW, .sFirst and .sIdle (no frame open) come before .fOp, .fA1, .fA2, .fA3, .fA4 and
 ' .fCrc (a frame open, in the order of its bytes), which come before .sTok (a command open),
-' which comes before .sData (a block open).
+' which comes before .sData (a block open). .sFirst sits directly ahead of .sIdle, into which it
+' falls through.
 '
-'   .sFirst   a transaction's first byte; the state at a rise of CS that saw no byte (a runt)
+'   .sFirst  a transaction's first byte: a raw $FF goes to .sIdle; any other raw byte is read as
+'             .sIdle reads it, since a command may be the first byte after CS falls; the state at
+'             a rise of CS that saw no byte (a runt)
 '   .sGap     after a record closed: a raw $FF goes to .sIdle; any other byte is LOST_AT_IDLE
 '   .sResync  after a LOST record: waits for a raw $FF, which goes to .sIdle
 '   .sLostW   the byte after a frame was found lost: writes its LOST record, then as .sResync
-'   .sIdle    raw $FF is idle; any other raw byte holds a start bit after a whole idle byte:
-'             the frame's CT, n, and the op byte (n = 0) or its first part (.fOp)
+'   .sIdle    raw $FF is idle; any other raw byte holds a start bit after a whole idle byte, or
+'             in a transaction's first byte (from .sFirst): the frame's CT, n, and the op byte
+'             (n = 0) or its first part (.fOp)
 '   .fA1      checks the op byte's transmission bit (else LOST_AT_OP), decodes the op, and
 '             takes the argument's first byte; .fA2, .fA3, .fA4 take the other three
 '   .fCrc     checks the end bit (else LOST_AT_CRC) and runs the opcode's handler: a command
@@ -4732,7 +4742,8 @@ DAT ' ---- the logger's decoder: a full-cog image, loaded by captureCog() ----
 ' gives. Clocks are counted from the RDPIN to the next TESTP, at ALU 2, branch 4 taken and 2
 ' not, CALL 4, RET 4, RDPIN 2, RDLUT 3, WFLONG 2, with no FIFO stall (p2kbSpin2InlinePasm;
 ' p2kbPasm2Rdpin; p2kbPasm2Wflong). The paths, RDPIN to TESTP: a data byte 18; the last data
-' byte of a single block 64, of a CMD25 block 48; a frame's op byte 44; its third argument
+' byte of a single block 64, of a CMD25 block 48; a frame's op byte 46 (48 when n is not 0), and
+' 4 more when it is a transaction's first byte (.sFirst's CMP and conditional MOV); its third argument
 ' byte (.fA3) 50 where it writes a TIME record and 30 where it does not; .fCrc and its handler
 ' 52 to 62, CMD16 and CMD55 62; .tNext 65; .sLostW 66; and a lost frame's snapshot, which is
 ' the byte that finds it lost, 64 (.lostOp), 68 (.lostCrc) and 70 (.lostIdle), each with the
@@ -4970,9 +4981,7 @@ lgEntry             SETINT1   #0                        '  no interrupt reaches 
                     OR        lgWin, lgRb
                     JMP       lgState
 
-.sFirst             JMP       #.sGap                    '  as .sGap; only its address differs
-
-.sGap               CMP       lgRb, #$FF                wz
+.sGap              CMP       lgRb, #$FF                wz
         if_z        MOV       lgState, #.sIdle
         if_z        JMP       #.poll
 .lostIdle           GETCT     lgCt0                     '  no idle byte came before it: LOST_AT_IDLE
@@ -5026,9 +5035,12 @@ lgEntry             SETINT1   #0                        '  no interrupt reaches 
         if_nc       ADD       lgOvf, #1
                     JMP       lgLwRet
 
+.sFirst             CMP       lgRb, #$FF                wz  '  a transaction's first byte: $FF makes the state
+        if_z        MOV       lgState, #.sIdle              '  .sIdle; either way the byte falls through to it,
+                                                            '  so a command sent as the first byte is a frame
 .sIdle              CMP       lgRb, #$FF                wz
         if_z        JMP       #.poll
-                    GETCT     lgCt0                     '  a start bit after an idle byte: the frame's CT
+                    GETCT     lgCt0                     '  a start bit at a frame boundary: the frame's CT
                     CMP       lgCt0, lgLastCt           wc
                     MOV       lgLastCt, lgCt0
         if_c        ADD       lgEpoch, #1

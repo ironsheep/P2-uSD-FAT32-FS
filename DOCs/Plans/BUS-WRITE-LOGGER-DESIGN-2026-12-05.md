@@ -440,7 +440,7 @@ returns the receiver to the default (`WRPIN #0`, `DIRL`), as the ring returns it
 `:61-65`).
 
 **Code space.** The decoder is a full-cog image (`lgEntry`, ORG 0), loaded by a block read into cog registers
-$000.. and entered by a jump, so it is not limited to the inline area's 288 longs. It must end below $1D8, under
+$000.. and entered by a jump, so it is not limited to the inline area's 288 longs. It must fit within $1D8 longs (it now fills them), under
 PR0..PR7 and the method variables the capture method keeps (a `FIT $1D8`). Its variables are longs of the image, and
 its two tables are built in LUT $000..$17F at set-up (§5.4). The interpreter that held those registers and that LUT is
 overwritten, so the cog stops itself as its last act and never returns.
@@ -492,7 +492,11 @@ DIRH is about 12 clocks (an estimate). The driver spends far longer than that be
 call into `cmdWithCRC` alone takes far more.
 
 **SD frames are found again in software at every command.** In state IDLE (no command open), a raw byte of `$FF` is
-idle line and is passed over. The first raw byte that is not `$FF` holds a start bit:
+idle line and is passed over. A transaction starts in IDLE, so its first byte may itself hold a command: the spec
+aligns commands to the fall of CS (spec :27218-27221) and requires no idle byte inside the transaction first. The
+driver's hand-built CMD13 is sent that way, after two `$FF` clocked with CS high (driver :25299-25306). Within a
+transaction, after a record closes, a non-idle byte with no idle byte before it is LOST (LOST_AT_IDLE). The first raw
+byte that is not `$FF` holds a start bit:
 - Let n be the number of leading 1 bits in that byte (0..7). The command's start bit is the first 0.
 - The aligned byte is then `(win >> (8 − n)) & $FF` from the next byte on, with the window keeping the previous raw
   byte. When n = 0 the aligned byte is the raw byte.
@@ -515,7 +519,7 @@ always 0, so a non-zero n is itself evidence of a fault.
 | CRC | keep the CRC byte. If op is CMD55, the next command is an ACMD (64 added to its op); the flag is kept across a rise of CS, because the driver deselects between CMD55 and its ACMD, and any other command frame, and any LOST record, ends it. If op is CMD16, keep the argument as the block length. If op takes a data block (§1.2), hold the record open; otherwise write it now | WAIT_TOKEN, or IDLE |
 | WAIT_TOKEN | `$FF`: nothing. `$FE` (single-block commands) or `$FC` (CMD25): count := block length + 2. `$FD` (CMD25): close with end STOP_TRAN. A start bit (`01xxxxxx` aligned): close with end NEXT_CMD, then handle it as IDLE does. Anything else: set `F_UNEXPECTED` and stay | DATA, IDLE or ARG |
 | DATA | count down. Keep the last two bytes as the block's CRC16. At 0: blocks += 1 and fold the CRC (§6.1). CMD25 goes back to wait for the next token; a single-block command closes with end SINGLE_DONE | WAIT_TOKEN, or IDLE |
-| RESYNC | wait for a raw `$FF`, the idle line every command is preceded by (driver :21716) | IDLE |
+| RESYNC | wait for a raw `$FF`: the idle line before a command inside a transaction (driver :21716), or the clocks with CS high before the next transaction | IDLE |
 
 **At a rise of CS:**
 - An open record closes with end CS_RISE.
