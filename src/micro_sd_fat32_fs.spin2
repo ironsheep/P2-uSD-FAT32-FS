@@ -2253,6 +2253,13 @@ DAT  ' ---- Singleton Control ----
         ' and passed over before it, so the card is sending nothing. Not set aside by
         ' quietTestHooks(), as test_force_token_timeout is not.
         test_force_token_byte                   LONG    -1                       ' The byte handed to the wait ($01..$FD; -1 = disarmed; one-shot)
+        ' The byte the next single-block read's start-token wait is handed in place of the card's
+        ' own start token, when that token arrives, so the card is sending its block when the read
+        ' is stopped; the stop that follows reads a start token in its reply slot
+        ' (test_force_stop_reply_token). Not set aside by quietTestHooks().
+        test_force_token_in_block               LONG    -1                       ' The byte handed in place of the token ($10..$FD; -1 = disarmed; one-shot)
+        test_force_stop_reply_token             LONG    0                        ' TRUE: the next read stop's reply slot reads as a start token (one-shot; armed by the hook above)
+        test_cmd12_blocks_drained               LONG    0                        ' Read stops that met a start token in their reply slot and clocked the card's block out, since load
         test_force_wcrc_after                   LONG    0                        ' Multi-block blocks still to be sent before the one whose CRC-16 goes out inverted: counts down per block, the block that takes it to 0 is corrupted (0 = disarmed)
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
         test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
@@ -7627,6 +7634,8 @@ PUB getLastCMD25DataResponse() : dresp
 
 PUB getLastCMD12R1() : r1
 '' Get last CMD12 R1 response - returns the R1 byte from the most recent sendStopTransmission().
+'' $FE there is no R1: it is a stopped read's start token, read in the reply slot, whose block
+'' the stop clocked out before it waited on the line (getLastCMD12Result() then reads 0 or 3).
 ''
 '' @returns r1 - R1 response byte ($FF if no response arrived)
 
@@ -7634,7 +7643,9 @@ PUB getLastCMD12R1() : r1
 
 PUB getLastCMD12Result() : code
 '' Get last CMD12 outcome - 0=ok, 1=R1 timeout, 2=R1 error bits (an R1 that was not $00; the
-'' stop of a read only: multi-block, single-block, register or init probe), 3=busy timeout. The stop of a refused multi-block write
+'' stop of a read only: multi-block, single-block, register or init probe), 3=busy timeout. A
+'' start token in a stopped read's reply slot is no R1 error: its block is clocked out and the
+'' outcome is 0 or 3. The stop of a refused multi-block write
 '' block takes any R1 and waits out its busy, so it reads 0, 1 or 3.
 ''
 '' @returns code - Outcome code
@@ -8888,6 +8899,26 @@ PUB setTestForceTokenByte(value)
   else
     test_force_token_byte := -1
 
+PUB setTestForceTokenInBlock(value)
+'' TEST HOOK: the next single-block read (readSector(): readSectorRaw(), and the filesystem's own
+'' reads) is handed this byte in place of the card's own start token, at the moment that token
+'' arrives, so the read ends as it does for a byte that is no token (E_BAD_RESPONSE, one CMD12
+'' stop) while the card is in fact sending its block. The stop that ends the read is told that
+'' its reply slot held a start token, which is what it reads when the card starts its block
+'' after the stop's stuff byte; the stop then clocks the block out (getTestCmd12BlocksDrained()
+'' rises by 1) and getLastCMD12R1() holds $FE.
+''
+'' One-shot: the read that takes the byte disarms it, and getTestErrorCount() rises by 1. A read
+'' whose token never comes leaves it armed. clearTestErrors() disarms it.
+''
+'' @param value - The byte to hand in place of the token, $10..$FD (a high-nibble bit set, so it
+''                is never taken as a data error token); any other value disarms
+
+  if value >= $10 AND value <= $FD
+    test_force_token_in_block := value
+  else
+    test_force_token_in_block := -1
+
 PUB getTestNoAnswer() : bNoAnswer
 '' TEST HOOK: whether the last command left the card marked as having given no usable answer
 '' (card_no_answer), as the worker reads it when the command ends. Read it straight after the
@@ -9300,6 +9331,16 @@ PUB getTestCmd12StopCount() : count
 
   count := test_cmd12_stops_sent
 
+PUB getTestCmd12BlocksDrained() : count
+'' Get the number of read stops, since the driver was loaded, that met a start token ($FE) in
+'' their reply slot and so clocked the card's block out before they judged the stop (see
+'' sendStopTransmission()). Never reset; clearTestErrors() leaves it alone, so a test takes the
+'' difference across a call.
+''
+'' @returns count - Read stops that clocked a block out, since load
+
+  count := test_cmd12_blocks_drained
+
 PUB setTestInvalidateCaches() : status
 '' Drop all three sector-cache tags (directory, FAT, data) so the next
 '' readSector() of any sector - whichever cache tier serves it - is a
@@ -9519,6 +9560,8 @@ PUB clearTestErrors()
   test_force_wcrc_after := 0
   test_force_token_timeout := 0
   test_force_token_byte := -1
+  test_force_token_in_block := -1
+  test_force_stop_reply_token := 0
   test_force_register_crc_error := 0
   test_force_register_crc_cmd := -1
   test_force_register_crc_skip := 0
@@ -22298,6 +22341,13 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
             test_error_count++
           else
             rxByte := $FF
+        if test_force_token_in_block >= 0 AND rxByte == $FE
+          ' The hook: the card's own start token is misread, so the card is sending its block
+          ' when the read is stopped, and the stop is told its reply slot held a start token.
+          rxByte := test_force_token_in_block
+          test_force_token_in_block := -1                                       ' one-shot
+          test_force_stop_reply_token := TRUE
+          test_error_count++
 #endif
         loop_ctr++
         if rxByte == $FE
@@ -24990,9 +25040,9 @@ PRI wtFinish(attempts, xfiLate) | idx, rec, last
 #endif
 
 #ifdef SD_INCLUDE_DEBUG
-PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, pre_long, pre_late
+PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_long, pre_late
 #else
-PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
+PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left
 #endif
 ' Send CMD12 to stop a data read: a multi-block read, or any read given up after its command
 ' went out and before its block was taken (a single-block read, a register read, an init probe
@@ -25017,6 +25067,20 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 ' drew no reply after 100 ms, and a data byte taken as the R1 reads as an R1 error; the caller
 ' recovers the bus the same way after either (recoverToIdle()).
 '
+' A START TOKEN ($FE) IN THE STUFF BYTE'S SLOT OR AS THE REPLY IS THE CARD STARTING ITS BLOCK, NOT
+' AN R1. A card whose read was given up before its token came may send that token after the
+' stop's frame, which reached it while it was still fetching the block; a card whose token wait
+' ran out may send it late. An R1 never has bit 7 set, and a card that has begun a block may
+' finish it before it acts on the stop. So the block and its CRC-16 are clocked out with CS still
+' low and not kept (514 bytes counted from the token, the capture's bytes among them), then the
+' line is waited on as after a clean R1. Without this the card would be deselected in the middle
+' of its block, which raising CS does not end (recoverToIdle()), and the bytes left in it would be
+' read as the replies to the next commands. The stop's R1 record keeps the $FE that was read; a
+' receive that expires inside the block reads as a stop with no reply (E_TIMEOUT).
+' What this cannot see: a token that arrives while the frame goes out (those MISO bytes are not
+' looked at, below), and a data byte of a stream that happens to be $FE, which is taken the same
+' way, as a data byte $00 is taken as a clean R1.
+'
 ' The frame goes out as the data commands' frames do in cmdWithCRC(): the command byte, the
 ' 32-bit argument in one transfer, then the CRC byte, which for this fixed frame is the
 ' constant CMD12_CRC. The capture after R1 is one sp_read_ff() call.
@@ -25029,12 +25093,14 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
 '
 ' @param bIdle - TRUE when the card was sending no data (a read whose token never came, or one
 '                that drew a data error token): the stuff byte is the R1 when its bit 7 is clear
-' @returns status - 0 on success; E_TIMEOUT when no byte came; E_IO_ERROR when the R1 was not
-'                   $00; the busy wait's code when the card stayed busy
+' @returns status - 0 on success, a start token whose block was clocked out included; E_TIMEOUT
+'                   when no byte came, or a receive expired inside a started block; E_IO_ERROR
+'                   when the R1 was not $00; the busy wait's code when the card stayed busy
 ' @local resp - Response byte
 ' @local idx - Capture buffer index
 ' @local timeout - GETCT() at the start of the R1 wait
 ' @local stuff - The byte received in the stuff byte's slot
+' @local left - Bytes of a started block still to clock out
 #ifdef SD_INCLUDE_DEBUG
 ' @local pre_long - SD_INCLUDE_DEBUG only: the MISO bytes received during the 32-bit argument
 ' @local pre_late - SD_INCLUDE_DEBUG only: the argument transfer expired
@@ -25078,8 +25144,8 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
   ' carries no local for it.
   timeout := GETCT()                                    ' the wait's start
   idx := 0
-  if bIdle AND stuff <> RX_EXPIRED AND (stuff & $80) == 0
-    cmd12_capture[0] := stuff                           ' a card sending no data: the stuff byte's slot holds its R1 (see the header)
+  if (bIdle AND stuff <> RX_EXPIRED AND (stuff & $80) == 0) OR stuff == $FE
+    cmd12_capture[0] := stuff                           ' a card sending no data: the stuff byte's slot holds its R1; or the card's start token arrived in it (see the header)
     idx := 1
     cmd12_capture_len := 1
     last_cmd12_r1 := stuff
@@ -25105,8 +25171,31 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
     if idx < 16
       sp_read_ff(@cmd12_capture + idx, 16 - idx)
 
-    ' Evaluate R1 response: the first byte that is not $FF is taken as the reply.
-    if last_cmd12_r1 <> $00
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_force_stop_reply_token                        ' the hook: this stop's reply slot reads as a start token
+    test_force_stop_reply_token := FALSE                '  one-shot
+    if status == 0
+      last_cmd12_r1 := $FE
+#endif
+
+  if status == 0
+    ' Evaluate R1 response: the first byte that is not $FF is taken as the reply, except a start
+    ' token in a stopped read's reply slot, which is the card starting its block (see the header).
+    if last_cmd12_r1 == $FE
+      left := SECTOR_SIZE + 2 - ((16 - idx) #> 0)       ' the block and its CRC-16, less what the capture above clocked
+      if sp_read_ff(0, left) < left                     ' clocked with CS low, and not kept
+        last_cmd12_busy := 1                            '  a receive expired: the block is not known to be over
+        status := E_TIMEOUT
+      else
+#ifdef SD_INCLUDE_TEST_HOOKS
+        test_cmd12_blocks_drained++
+#endif
+        status := waitBusyComplete()                    ' a card that took the stop inside its block may be busy after its R1
+        if status < 0
+          last_cmd12_busy := 3                          ' Busy timeout
+        else
+          last_cmd12_busy := 0                          ' The block is over and the line is released: the read is ended
+    elseif last_cmd12_r1 <> $00
       last_cmd12_busy := 2                              ' R1 error
       DEBUG[CH_RECOVER]("  [sendStopTransmission] R1 error: ", uhex_byte_(last_cmd12_r1))
       status := E_IO_ERROR

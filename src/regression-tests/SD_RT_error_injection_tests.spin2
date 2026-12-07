@@ -31,6 +31,8 @@
 ''   - clearTestErrors() - disarm everything, leaving no residue
 ''   - setTestForceStreamerStall() - expire the streamer on the next read burst
 ''   - setTestForceTokenByte() - hand a single-block read a byte that is no start token
+''   - setTestForceTokenInBlock() - misread a single-block read's own start token, so its stop
+''     meets a card sending its block and reads a start token in its reply slot
 ''   - setTestForceR1Lead() and setTestForcePreselect() - forge the one byte a card out of step
 ''     sends
 ''
@@ -277,8 +279,9 @@ CON
      ' content (5).
      TOKEN_BYTE_NOT_A_TOKEN       = $7F
      TOKEN_BYTE_ERROR_TOKEN       = $09
-     CHECKS_TOKEN_BYTE_LIMB       = 6
-     CHECKS_TOKEN_BYTES           = 19  ' 1 + 2 x CHECKS_TOKEN_BYTE_LIMB + 1 + 5
+     CHECKS_TOKEN_BYTE_LIMB       = 7
+     CHECKS_TOKEN_IN_BLOCK        = 8
+     CHECKS_TOKEN_BYTES           = 29  ' 1 + 2 x CHECKS_TOKEN_BYTE_LIMB + 1 + CHECKS_TOKEN_IN_BLOCK + 5
      NO_ANSWER_LINE_LOW           = 2   ' setTestForceNoAnswer(): the line is held low
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
@@ -530,12 +533,12 @@ CON { suite declaration }
   '   24 clean flush 4 | 25 failed flush 5 | 26 traffic 3 | 27 syncHandle 4 | 28 sync 4 |
   '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 8 | 34 extend 5 |
   '   35 nothing written 2 | 36 fixture 5 | 37 ignored 3 | 38 later write 3 | 39 reused 2 |
-  '   40 read stall 11 | 41 single-block read stall 4 | 42 no-token bytes 19 : 2..42 = 173
+  '   40 read stall 11 | 41 single-block read stall 4 | 42 no-token bytes 29 : 2..42 = 183
   '   44 preselect 5 | 45 scratch 6 | 46 FAT copies 7 | 47 free count 2 |
-  '   48 unmount and stop 2 : 22. 173 + 22 = 195.
+  '   48 unmount and stop 2 : 22. 183 + 22 = 205.
   ' Test 43 is on the list below and is held to the range declareListedChecks() gives it in go().
   EXPECT_TESTS         = 48
-  EXPECT_FIXED_CHECKS  = 195
+  EXPECT_FIXED_CHECKS  = 205
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 
@@ -2224,6 +2227,10 @@ PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnsw
 '   - a data error token (TOKEN_BYTE_ERROR_TOKEN), handed after the card's own block was clocked
 '     out and passed over, so the card is sending nothing: the same, and the stop's R1 is the
 '     card's own reply (bit 7 clear);
+'   - the card's own start token misread (tokenInBlockLimb()), so the card is sending its block
+'     when the stop goes out, and the stop reads a start token in its reply slot, as a card that
+'     starts its block after the stop's stuff byte gives: the stop clocks the block out, and the
+'     recovery read returns the sector;
 '   - the line held low (setTestForceNoAnswer(NO_ANSWER_LINE_LOW): the command is not sent and
 '     every byte reads $00): the read returns E_BAD_RESPONSE, sends no stop, and is marked as a
 '     card giving no answer.
@@ -2253,6 +2260,7 @@ PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnsw
     stopR1 := tokenByteLimb(testSector, TOKEN_BYTE_ERROR_TOKEN)
     utils.noteValue(@"  the stop after the data error token drew R1 %d (255 = none)", stopR1)
     utils.evaluateSubBool(stopR1 >= 0 AND (stopR1 & $80) == 0, @"error token: the stop's R1 is the card's own reply (bit 7 clear), read in the stuff byte's slot or after it", true)
+    tokenInBlockLimb(testSector)
 
     ' The line held low. The hook is sticky, so it is released before the recovery read.
     sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
@@ -2273,12 +2281,15 @@ PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnsw
     utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"line held low: and returns the sector the control read returned", true)
     utils.showSubTestResults()
 
-PRI tokenByteLimb(testSector, tokenByte) : stopR1 | status, injections, stops, stopsBefore, bNoAnswer, recoverStatus
+PRI tokenByteLimb(testSector, tokenByte) : stopR1 | status, injections, stops, stopsBefore, drains, drainsBefore, bNoAnswer, recoverStatus
 ' CHECKS_TOKEN_BYTE_LIMB checks of the open test: one raw read of the scratch sector handed
 ' tokenByte where its start token is due (setTestForceTokenByte()), then a recovery read. The
-' armed read must return E_BAD_RESPONSE, take the one injection, send exactly one CMD12 stop and
-' not be marked as a card giving no answer; the recovery read must succeed and return the
-' sector the control read left in compareBuffer.
+' armed read must return E_BAD_RESPONSE, take the one injection, send exactly one CMD12 stop that
+' clocks a block out exactly when its reply was the card's start token, and not be marked as a
+' card giving no answer; the recovery read must succeed and return the sector the control read
+' left in compareBuffer. Whether a card starts its block after the stop's stuff byte depends on
+' the card's access time, so the no-token byte meets that case on some runs and not on others;
+' the line printed says which.
 '
 ' @param testSector - The suite's scratch sector
 ' @param tokenByte - The byte handed to the read's start-token wait
@@ -2287,30 +2298,86 @@ PRI tokenByteLimb(testSector, tokenByte) : stopR1 | status, injections, stops, s
 ' @local injections - getTestErrorCount() after it
 ' @local stops - CMD12 stops it sent
 ' @local stopsBefore - getTestCmd12StopCount() before it
+' @local drains - blocks its stop clocked out
+' @local drainsBefore - getTestCmd12BlocksDrained() before it
 ' @local bNoAnswer - getTestNoAnswer() straight after it
 ' @local recoverStatus - The recovery read's status
 
     sd.clearTestErrors()
     sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
     stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the armed read's own stops are the difference
+    drainsBefore := sd.getTestCmd12BlocksDrained()
     sd.setTestForceTokenByte(tokenByte)
     utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     status := sd.readSectorRaw(testSector, @readBuffer)
     bNoAnswer := sd.getTestNoAnswer()                                           ' read before the next command clears the mark
     injections := sd.getTestErrorCount()
     stops := sd.getTestCmd12StopCount() - stopsBefore
+    drains := sd.getTestCmd12BlocksDrained() - drainsBefore
     stopR1 := sd.getLastCMD12R1()
     sd.clearTestErrors()
-    utils.noteValues4(@"  read handed %b: status %d, stops sent %d, the stop's R1 %d (255 = none)", tokenByte, status, stops, stopR1)
+    utils.noteValues5(@"  read handed %b: status %d, stops sent %d, the stop's R1 %d (255 = none), blocks clocked out %d", tokenByte, status, stops, stopR1, drains)
     utils.evaluateSubValue(status, @"armed: the read handed a byte that is no start token returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
     utils.evaluateSubValue(injections, @"armed: the byte was handed to the read once (injections)", 1)
     utils.evaluateSubValue(stops, @"armed: the read was ended with exactly one CMD12 stop", 1)
+    utils.evaluateSubValue(drains, @"armed: the stop clocked a block out exactly when its reply was the card's start token", (stopR1 == $FE) ? 1 : 0)
     utils.evaluateSubBool(bNoAnswer, @"armed: the read is not marked as a card giving no answer", false)
     utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     recoverStatus := sd.readSectorRaw(testSector, @readBuffer)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(recoverStatus, @"recovery: the next read succeeds", sd.SUCCESS)
     utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"recovery: and returns the sector the control read returned", true)
+
+PRI tokenInBlockLimb(testSector) | status, injections, stops, stopsBefore, drains, drainsBefore, stopR1, bNoAnswer
+' CHECKS_TOKEN_IN_BLOCK checks of the open test: one raw read of the scratch sector whose own
+' start token is misread as TOKEN_BYTE_NOT_A_TOKEN when it arrives (setTestForceTokenInBlock()),
+' so the card is sending its block when the read is stopped, and the stop reads a start token in
+' its reply slot. The armed read must return E_BAD_RESPONSE, take the one injection, send exactly
+' one CMD12 stop that keeps $FE as its R1 and clocks the block out once, and not be marked as a
+' card giving no answer; the recovery read must succeed and return the sector the control read
+' left in compareBuffer.
+'
+' What this shows and what it does not: the stop's start-token branch runs against a card that is
+' really sending its block, clocks it out, and leaves the card answering. The $FE in the reply
+' slot is the hook's, and the real stop frame has reached the card a few bytes into its block, so
+' a card that acts on the stop there would recover on the earlier code too. A card that starts
+' its block after the stuff byte is met by the no-token limb above, on the runs where it happens.
+'
+' @param testSector - The suite's scratch sector
+' @local status - The armed read's status, then the recovery read's
+' @local injections - getTestErrorCount() after the armed read
+' @local stops - CMD12 stops it sent
+' @local stopsBefore - getTestCmd12StopCount() before it
+' @local drains - blocks its stop clocked out
+' @local drainsBefore - getTestCmd12BlocksDrained() before it
+' @local stopR1 - getLastCMD12R1() after it
+' @local bNoAnswer - getTestNoAnswer() straight after it
+
+    sd.clearTestErrors()
+    sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
+    stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the armed read's own are the difference
+    drainsBefore := sd.getTestCmd12BlocksDrained()
+    sd.setTestForceTokenInBlock(TOKEN_BYTE_NOT_A_TOKEN)
+    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    bNoAnswer := sd.getTestNoAnswer()                                           ' read before the next command clears the mark
+    injections := sd.getTestErrorCount()
+    stops := sd.getTestCmd12StopCount() - stopsBefore
+    drains := sd.getTestCmd12BlocksDrained() - drainsBefore
+    stopR1 := sd.getLastCMD12R1()
+    sd.clearTestErrors()
+    utils.noteValues4(@"  token misread in its block: status %d, stops sent %d, blocks clocked out %d, the stop's R1 %d", status, stops, drains, stopR1)
+    utils.evaluateSubValue(status, @"in block: the read whose start token was misread returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(injections, @"in block: the token was misread once (injections)", 1)
+    utils.evaluateSubValue(stops, @"in block: the read was ended with exactly one CMD12 stop", 1)
+    utils.evaluateSubValue(stopR1, @"in block: the stop kept the start token it read in its reply slot as its R1 record ($FE)", $FE)
+    utils.evaluateSubValue(drains, @"in block: the stop clocked the card's block out once", 1)
+    utils.evaluateSubBool(bNoAnswer, @"in block: the read is not marked as a card giving no answer", false)
+    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(status, @"in block: the next read succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"in block: and returns the sector the control read returned", true)
 
 PRI cardHealthyBefore(testSector, pTitle) : bHealthy
 ' A read of the scratch sector, unscored, before a test arms a hook that disturbs the card on the
