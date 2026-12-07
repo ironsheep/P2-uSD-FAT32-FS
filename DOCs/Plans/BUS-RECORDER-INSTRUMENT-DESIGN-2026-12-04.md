@@ -1973,6 +1973,11 @@ Each step is one commit. The arbiter runs the gates after each step. "Logic" mea
 The project dispatches one task at a time (`arbiter-serial`). "Independent" below means the order is free, not that
 two steps run at once. "Hash check" is the binary identity check of §8.3.
 
+**Where the migration stands (2026-12-06):** the ring and one-shot migrations are done and certified on card 11,
+each against its old build's run on the same card: M4 (`ae5a1c83`), M1 (`d540d085`), S5 = R5 (`623a0569`). M3 is
+withdrawn and the window proof and `SD_bus_capture` stay on the engine (§2.5). M5 is next. The graded runs are in
+`DOCs/Analysis/migration-baselines/`, the audits in `DOCs/Analysis/RECORDER-MIGRATION-AUDITS-2026-12-06.md`.
+
 **The two build steps of the ruling** are S1 and G1:
 - **S1** lands the instrument under `BUS_INSTRUMENT`. No existing binary changes.
 - **G1** moves the engine's own code, which the 64 idle programs carry today, under `BUS_ENGINE`. Every declarer's
