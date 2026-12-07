@@ -102,11 +102,16 @@ The table's "Expected wire order" cell is prose. shape_tokens() reads it left to
 commands it names (cmd(N), REG(N, n), APP = CMD55, R1 body = CMD17, W1 body = CMD24, S1 =
 CMD13, CMDN) and drops a "no CMD13" clause. The decoder frames one command per CS-low
 envelope, so a command that continues an envelope (ACMD41 after CMD55, a mid-stream CMD12
-after CMD18) is not a separate transaction; the projection removes it. Consecutive CMD0 and
-CMD55 repeats (retries, ACMD41 polls) collapse to one. A guard CMD13 leads every row that has
-a guard. Then, by window:
+after CMD18) is not a separate transaction; the projection removes it. The table is written for
+a card that refuses CMD23; when the run's REC SETUP line says cmd23=1, the driver sends CMD23 as
+its own transaction ahead of each CMD18, and the projection expects it there unless the cell
+names cmd(23) itself. Consecutive CMD0 and CMD55 repeats (retries, ACMD41 polls) collapse to one.
+A guard CMD13 leads every row that has a guard. Then, by window:
     FULL, FULLB   a row the table says fits (no HEAD or MID window): equals the whole list;
-                  otherwise a non-empty tail of it
+                  otherwise a non-empty tail of it. A fitting row's capture that this check
+                  refuses, whose ring wrapped and whose call ran longer than the ring's span to
+                  its freeze, holds the call's tail only on this card: a tail that holds is NOT RUN
+                  BY DESIGN, with both spans (fit_outlived_ring)
     HEAD          a prefix of it, the guard and the call's first command at least
     MID           any contiguous run of it, possibly empty
     Q1            nothing is demanded: what an idle worker sends is the question
@@ -264,14 +269,20 @@ def shape_tokens(text):
     return out
 
 
-def project(tokens, crc_checking=None):
+def project(tokens, crc_checking=None, cmd23=None):
     """The commands the decoder frames as envelope leaders: a command that continues the CS-low
-    envelope of the one before it is not a transaction of its own."""
+    envelope of the one before it is not a transaction of its own. When the run's setup line says
+    the card takes CMD23 (cmd23=1), the driver sends CMD23 as a transaction of its own ahead of
+    every CMD18 (readSectorsRaw's CMD23 path); the table is written for the CMD12 path, and a
+    cell that names cmd(23) itself is taken as written."""
     out = []
     prev = None
     for tok in tokens:
         if tok.cond and crc_checking == 0:
             continue
+        if (cmd23 == 1 and tok.kind == "cmd" and tok.cmd == 18
+                and not (prev is not None and prev.kind == "cmd" and prev.cmd == 23)):
+            out.append(23)
         continues = prev is not None and (
             (prev.kind == "cmd" and prev.cmd == 55 and tok.kind == "cmd" and tok.cmd == 41)
             or (prev.kind == "cmd" and prev.cmd == 18 and tok.kind == "x" and tok.cmd == 12))
@@ -719,6 +730,11 @@ def init_order_problem(table, sid, win, got):
 
 
 GUARD_MARGIN_US = 100       # a fixed allowance for the time between the guard and the call's start
+# How far past a long window's position its watcher may stop the ring. Measured on the INIT
+# windows' rings, as the ring's stop stamp less the target segment's start, less the position:
+# 11-16 us under the capture engine, 18-23 us under the bus instrument, at 320 MHz. Twice the
+# largest, so a segment that closes inside it is a window that could not exist, not a failure.
+WATCHER_LATENCY_US = 50
 
 
 def guard_in_doubt(sid, win, reading, meta, label):
@@ -748,31 +764,75 @@ def guard_in_doubt(sid, win, reading, meta, label):
             "within %d us of the ring's span)" % (freeze_us, ring_us, clk // 1_000_000, GUARD_MARGIN_US))
 
 
-def order_with_guard(table, sdef, win, got, crc_checking, doubt):
+def order_with_guard(table, sdef, win, got, crc_checking, doubt, cmd23=None):
     """(problem or None, note or None): the order check with the guard CMD13 demanded, or, when
     doubt (guard_in_doubt's text) says the ring may have lost it, accepted either way with the note
     saying which one held. A capture that fits neither is the problem of the guarded reading."""
-    problem = order_problem(table, sdef, win, got, crc_checking)
+    problem = order_problem(table, sdef, win, got, crc_checking, cmd23=cmd23)
     if not doubt:
         return problem, None
     if problem is None:
         return None, "%s; the guard CMD13 held" % doubt
-    if order_problem(table, sdef, win, got, crc_checking, drop_guard=True) is None:
+    if order_problem(table, sdef, win, got, crc_checking, drop_guard=True, cmd23=cmd23) is None:
         return None, "%s; the guard CMD13 was overwritten and is not expected" % doubt
     return problem, None
 
 
-def order_problem(table, sdef, win, got, crc_checking, drop_guard=False):
+def fit_outlived_ring(sdef, win, reading, meta, label):
+    """The reason a row the table says fits did not fit on this card, or None.
+
+    A row with no HEAD or MID window is declared to fit the ring whole (WIRE ORDER, FULL). A card
+    whose busy time is longer than the card the table was written on can make the call outlast
+    the ring: the READING says wrapped=1 and the time from the call's start to the freeze is longer
+    than the ring's span (the clock as guard_in_doubt takes it), so the ring holds the call's tail
+    only. It is asked only when the ordinary order check (with the guard's
+    doubt, guard_in_doubt) has refused the capture: the capture is then judged as a tail
+    (order_problem's as_tail), and a tail that holds is NOT RUN BY DESIGN: the whole-call capture
+    the row asks for cannot exist on this card. Any other wrapped capture of a fitting row is left
+    to the ordinary checks, and so
+    are the scenarios with an order rule of their own (Q1, INIT, I15: init_order_problem is written
+    for an initialisation that always outlasts the ring)."""
+    if sdef.sid in ("Q1", "INIT", "I15"):
+        return None
+    if not sdef.fits or win not in CALLER_WINDOWS or reading.get("wrapped") != 1:
+        return None
+    freeze_us = reading.get("freeze_us")
+    clk = getattr(meta, "clkfreq", None)
+    if not isinstance(clk, int) or not clk:
+        clk = label.get("clk")
+    if not isinstance(clk, int) or not clk or not isinstance(freeze_us, int):
+        return None
+    ring_us = meta.ring_bytes * meta.sample_sysclks / (clk / 1_000_000.0)
+    if freeze_us <= ring_us:
+        return None
+    return ("the call ran %d us to its freeze and the ring holds %.0f us at %d MHz, so on this card "
+            "the ring holds the call's tail only" % (freeze_us, ring_us, clk // 1_000_000))
+
+
+def expected_commands(sdef, crc_checking, cmd23, drop_guard=False):
+    """The command list a generic row's capture is checked against (WIRE ORDER).
+
+    S2 stops its three-block read short on purpose. On the CMD23 path the driver then sends CMD12
+    in the CMD18 envelope and raises CS, with no CMD13 (readSectorsRaw: an early abort on the
+    CMD23 path infers nothing and leaves the recorded failure untouched), so the cell's closing
+    S1, written for the CMD12 path, is not expected there."""
+    want = ([] if sdef.sid in NO_GUARD or drop_guard else [13]) + project(
+        sdef.tokens, crc_checking, cmd23)
+    if sdef.sid == "S2" and cmd23 == 1 and want and want[-1] == 13:
+        want = want[:-1]
+    return collapse(want)
+
+
+def order_problem(table, sdef, win, got, crc_checking, drop_guard=False, cmd23=None, as_tail=False):
     sid = sdef.sid
     if sid == "Q1":
         return None
     if sid in ("INIT", "I15"):
         return init_order_problem(table, sid, win, got)
-    want = ([] if sid in NO_GUARD or drop_guard else [13]) + project(sdef.tokens, crc_checking)
-    want = collapse(want)
+    want = expected_commands(sdef, crc_checking, cmd23, drop_guard)
     got = collapse(got)
     if win in CALLER_WINDOWS:
-        if sdef.fits:
+        if sdef.fits and not as_tail:
             ok = got == want
             how = "equal"
         else:
@@ -857,8 +917,10 @@ def window_outlives_segment(win, label, segs, reading):
     first, the call returns and the caller freezes the ring, which then holds what FULL holds
     (scenario table 6.2). That is NOT RUN BY DESIGN only when the capture proves it: the caller
     froze it, and the last segment's whole span, from its start to its last edge, is shorter
-    than the window's position. Any other caller freeze of a watcher window is a watcher that
-    failed, and stays INVALID."""
+    than the window's position plus the watcher's latency (WATCHER_LATENCY_US): a watcher stops
+    the ring some microseconds past its position, so a segment whose last edge falls in that
+    interval closes before the watcher can act. Any other caller freeze of a watcher window is a
+    watcher that failed, and stays INVALID."""
     m = re.match(r"^L(\d+)$", win or "")
     if not m or reading.get("frozen_by") != "caller" or not segs:
         return None
@@ -871,11 +933,15 @@ def window_outlives_segment(win, label, segs, reading):
         return None
     span_us = ((last.last_ct - last.start_ct) & 0xFFFFFFFF) / (clk / 1_000_000.0)
     want_us = int(m.group(1))
-    if span_us >= want_us:
+    if span_us >= want_us + WATCHER_LATENCY_US:
         return None
-    return ("window %s: the segment it watches lasted %.0f us at %d MHz and closed before %d us, "
-            "so the call returned first and FULL holds the tail" % (
-                win, span_us, clk // 1_000_000, want_us))
+    if span_us < want_us:
+        return ("window %s: the segment it watches lasted %.0f us at %d MHz and closed before %d us, "
+                "so the call returned first and FULL holds the tail" % (
+                    win, span_us, clk // 1_000_000, want_us))
+    return ("window %s: the segment it watches lasted %.0f us at %d MHz, within the watcher's %d us "
+            "latency past %d us, so it closed before the watcher could freeze and FULL holds the "
+            "tail" % (win, span_us, clk // 1_000_000, WATCHER_LATENCY_US, want_us))
 
 
 # ---------------------------------------------------------------------------
@@ -1553,6 +1619,7 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
             return INVALID, "decode: segment %d: %s" % (seg.index, seg.decode_error)
     # 4. order
     crc_on = setup.get("crc_checking") if setup else None
+    cmd23_on = setup.get("cmd23") if setup else None
     w_target = reading.get("w_target", -1) if wanted_by == "watcher" else -1
     if rule is not None:
         ctx = WireCtx(table, row, label, reading, segs, w_target, chunk, lines)
@@ -1568,9 +1635,20 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
             return Graded(NOT_RUN, ctx.partial + "; " + "; ".join(notes), ctx.finding)
         return Graded(VALID, "all checks hold" + ("; " + "; ".join(notes) if notes else ""),
                       ctx.finding)
+    got_cmds = commands_of(segs, w_target)
     doubt = guard_in_doubt(sdef.sid, win, reading, meta, label) if needs_guard else None
-    problem, guard_note = order_with_guard(table, sdef, win, commands_of(segs, w_target), crc_on, doubt)
+    problem, guard_note = order_with_guard(table, sdef, win, got_cmds, crc_on, doubt, cmd23_on)
     if problem:
+        outlived = fit_outlived_ring(sdef, win, reading, meta, label)
+        if outlived and order_problem(table, sdef, win, got_cmds, crc_on, cmd23=cmd23_on,
+                                      as_tail=True) is None:
+            # The answer does not depend on the ring: a wrong status, count or read-back is
+            # INVALID whatever the ring held.
+            answer = answer_problem(sdef, fields.get("ANSWER"), segs)
+            if answer:
+                return INVALID, "answer: " + answer
+            return NOT_RUN, "%s, which held %s, a tail of the expected %s" % (
+                outlived, collapse(got_cmds), expected_commands(sdef, crc_on, cmd23_on))
         return INVALID, "order: " + problem
     # 5. answer
     problem = answer_problem(sdef, fields.get("ANSWER"), segs)

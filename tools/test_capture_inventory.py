@@ -201,6 +201,15 @@ def _run(tmp):
           and ci.project(ci.shape_tokens("cmd(59, 0) if CRC checking is on; cmd(0)"), 1) == [59, 0])
     check("poll repeats of CMD55 and CMD0 collapse and other repeats do not",
           ci.collapse([55, 55, 0, 0, 17, 17]) == [55, 0, 17, 17])
+    check("on a card that takes CMD23 a CMD18 is expected behind its own CMD23 transaction",
+          ci.project(ci.shape_tokens("cmd(18); CMD12 in the same envelope; S1"), None, 1) == [23, 18, 13]
+          and ci.project(ci.shape_tokens("cmd(18); CMD12 in the same envelope; S1"), None, 0) == [18, 13]
+          and ci.project(ci.shape_tokens("cmd(18); CMD12 in the same envelope; S1")) == [18, 13])
+    check("a cell that names cmd(23) itself gets no second CMD23",
+          ci.project(ci.shape_tokens("cmd(23, 3); cmd(18); CMD12 mid-stream"), None, 1) == [23, 18])
+    check("CMD23 is never added ahead of a command other than CMD18",
+          ci.project(ci.shape_tokens("cmd(25); S1"), None, 1) == [25, 13]
+          and ci.project(ci.shape_tokens("cmd(17); S1"), None, 1) == [17, 13])
 
     # A watcher window's commands are the target segment's onward, not the whole ring's: at
     # 250 MHz the ring also holds the tail of an earlier segment (a CMD12 quiesce).
@@ -238,12 +247,52 @@ def _run(tmp):
               "window L6200: the segment it watches lasted 5685 us"))
     check("the same window over a segment that outlived its position stays a failed watcher",
           ci.window_outlives_segment("L6200", lbl, long_seg, caller) is None)
+    edge_seg = [_Span(0, 6_203 * 320)]                  # 3 us past the position: the watcher's latency
+    check("a segment that closed within the watcher's latency past the position is NOT RUN BY "
+          "DESIGN, saying so",
+          "within the watcher's %d us latency" % ci.WATCHER_LATENCY_US in (
+              ci.window_outlives_segment("L6200", lbl, edge_seg, caller) or ""))
+    check("a segment that closed at the end of that latency or later is a failed watcher",
+          ci.window_outlives_segment("L6200", lbl, [_Span(0, (6_200 + ci.WATCHER_LATENCY_US) * 320)],
+                                     caller) is None)
     check("the span is taken modulo 2^32, across a CT wrap",
           ci.window_outlives_segment("L6200", lbl, wrap_seg, caller) is not None)
     check("a HEAD/MID window or a watcher freeze is never excused",
           ci.window_outlives_segment("HEAD", lbl, short_seg, caller) is None
           and ci.window_outlives_segment("L6200", lbl, short_seg, {"frozen_by": "watcher"}) is None
           and ci.window_outlives_segment("L6200", lbl, [], caller) is None)
+
+    # A row the table says fits, whose call outlasted the ring on a slower card.
+    _meta = type("M", (), {"ring_bytes": 245_760, "sample_sysclks": 2})()
+    _fits = type("D", (), {"sid": "W2-1", "fits": True})()
+    _parts = type("D", (), {"sid": "W2", "fits": False})()
+    _init = type("D", (), {"sid": "INIT", "fits": True})()
+    lbl_int = {"clk": 320_000_000}
+    wrapped_long = {"wrapped": 1, "freeze_us": 2_176, "call_us": 2_176}
+    check("a fitting row whose call outlasted the ring is excused, with both spans",
+          (ci.fit_outlived_ring(_fits, "FULL", wrapped_long, _meta, lbl_int) or "").startswith(
+              "the call ran 2176 us to its freeze and the ring holds 1536 us at 320 MHz"))
+    check("a fitting row that did not wrap, or froze within the ring's span, is not excused",
+          ci.fit_outlived_ring(_fits, "FULL", dict(wrapped_long, wrapped=0), _meta, lbl_int) is None
+          and ci.fit_outlived_ring(_fits, "FULL", dict(wrapped_long, freeze_us=1_500), _meta,
+                                   lbl_int) is None)
+    check("a freeze exactly at the ring's span is not excused; one microsecond past it is",
+          ci.fit_outlived_ring(_fits, "FULL", dict(wrapped_long, freeze_us=1_536), _meta,
+                               lbl_int) is None
+          and ci.fit_outlived_ring(_fits, "FULL", dict(wrapped_long, freeze_us=1_537), _meta,
+                                   lbl_int) is not None)
+    check("FULLB is a caller window like FULL",
+          ci.fit_outlived_ring(_fits, "FULLB", wrapped_long, _meta, lbl_int) is not None)
+    check("a row that is not declared to fit, a watcher window, Q1, INIT and I15 are never excused",
+          ci.fit_outlived_ring(_parts, "FULL", wrapped_long, _meta, lbl_int) is None
+          and ci.fit_outlived_ring(_fits, "L1400", wrapped_long, _meta, lbl_int) is None
+          and all(ci.fit_outlived_ring(type("D", (), {"sid": s, "fits": True})(), "FULL",
+                                       wrapped_long, _meta, lbl_int) is None
+                  for s in ("Q1", "INIT", "I15")))
+    check("the recorder meta's clock is used before the label's",
+          ci.fit_outlived_ring(_fits, "FULL", dict(wrapped_long, freeze_us=1_900),
+                               type("M", (), {"ring_bytes": 245_760, "sample_sysclks": 2,
+                                              "clkfreq": 250_000_000})(), lbl_int) is None)
 
     real = ci.DEFAULT_TABLE
     if os.path.exists(real):
@@ -1733,6 +1782,58 @@ def _wire(tmp):
         p, note = ci.order_with_guard(table, osd, "FULL", want, None, got(320, 5_000, sid=other))
         check("%s with its guard, on a wrapped long window, is graded as before: no note, no drop"
               % other, p is None and note is None, "%s / %s / %s" % (want, p, note))
+
+    # End to end: a W2-1 capture whose wrapped ring lost the call's start and holds only the
+    # closing CMD13, the shape a card with a long write busy leaves at 320 MHz.
+    tail_call = type("TailCall", (), {"samples": GUARD, "reference": w21_call.reference})()
+
+    def tail_row(blocks, freeze_us=5_000, **kw):
+        rows, _ = graded(setup_line(), [recorder_capture(
+            tail_call, 1, "W2-1", "FULL", 1, ring_blocks=blocks, wrapped=1, count=1,
+            freeze_us=freeze_us, **kw)])
+        return next(x for x in rows if x.sid == "W2-1" and x.win == "FULL" and x.rep == 1
+                    and x.clk == 320)
+    r = tail_row(120)
+    check("W2-1: a ring that holds only the closing CMD13 of a call longer than the ring is NOT "
+          "RUN BY DESIGN, naming both spans and what it held",
+          r.status == ci.NOT_RUN and "ran 5000 us to its freeze" in r.reason
+          and "held [13], a tail of the expected [13, 25, 13]" in r.reason, r.status + r.reason)
+    r = tail_row(120, status=-5)
+    check("W2-1: the same capture with a wrong status is INVALID at the answer, not excused",
+          r.status == ci.INVALID and r.reason.startswith("answer:"), r.status + r.reason)
+    r = tail_row(60)
+    check("W2-1: a wrapped ring that holds no command at all is not a tail, and is INVALID",
+          r.status == ci.INVALID and r.reason.startswith("order:"), r.status + r.reason)
+    r = tail_row(120, freeze_us=20)
+    check("W2-1: the same ring with a freeze inside its span is not excused",
+          r.status == ci.INVALID and r.reason.startswith("order:"), r.status + r.reason)
+
+    # A fitting row's capture judged as a tail, and the CMD23 path's expected lists.
+    check("W2-1 as a tail: [13] holds, [25] does not, and [13] alone is refused as a whole",
+          ci.order_problem(table, sdef, "FULL", [13], None, as_tail=True) is None
+          and ci.order_problem(table, sdef, "FULL", [25], None, as_tail=True) is not None
+          and ci.order_problem(table, sdef, "FULL", [], None, as_tail=True) is not None
+          and ci.order_problem(table, sdef, "FULL", [13], None) is not None)
+    r2d = next((d for defs in table.arms.values() for d in defs if d.sid == "R2"), None)
+    s2d = next((d for defs in table.arms.values() for d in defs if d.sid == "S2"), None)
+    if r2d is not None:
+        check("R2 expects [13, 18, 13] on the CMD12 path and [13, 23, 18, 13] on the CMD23 path",
+              ci.expected_commands(r2d, 1, 0) == [13, 18, 13]
+              and ci.expected_commands(r2d, 1, None) == [13, 18, 13]
+              and ci.expected_commands(r2d, 1, 1) == [13, 23, 18, 13],
+              "%s / %s" % (ci.expected_commands(r2d, 1, 0), ci.expected_commands(r2d, 1, 1)))
+        check("R2's CMD23-path capture is refused on the CMD12 path and accepted on the CMD23 path",
+              ci.order_problem(table, r2d, "FULL", [13, 23, 18, 13], 1, cmd23=0) is not None
+              and ci.order_problem(table, r2d, "FULL", [13, 23, 18, 13], 1, cmd23=1) is None
+              and ci.order_problem(table, r2d, "FULL", [13, 18, 13], 1, cmd23=1) is not None)
+    if s2d is not None:
+        check("S2, stopped short on the CMD23 path, expects no closing CMD13 (the driver sends none)",
+              ci.expected_commands(s2d, 1, 1) == [13, 23, 18]
+              and ci.expected_commands(s2d, 1, 0) == [13, 18, 13],
+              "%s / %s" % (ci.expected_commands(s2d, 1, 1), ci.expected_commands(s2d, 1, 0)))
+        check("S2's FULL tail on the CMD23 path: [18] holds, [18, 13] does not",
+              ci.order_problem(table, s2d, "FULL", [18], 1, cmd23=1) is None
+              and ci.order_problem(table, s2d, "FULL", [18, 13], 1, cmd23=1) is not None)
 
     rows, _ = graded(fp_setup, [fp([cmd_samples(24, 8195)], records=[])])
     r = row_of(rows, "FP", "FP", "DIAG")
