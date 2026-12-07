@@ -1,0 +1,808 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_last_cluster_sweep.spin2
+''   Purpose.... Say whether every sector of the volume's last whole cluster can be written and read
+''               back, one sector at a time and in one multi-block call, on the card in the socket
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 7 DEC 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT IS
+''
+''   The regression suites put their scratch sectors in the volume's last whole cluster
+''   (utils.scratchRegion()). A card whose data region is unsound at its end would fail there
+''   whatever the driver does. This program writes every sector of that cluster, reads it back and
+''   compares, by both write paths the suites use, and puts every sector's content back.
+''
+'' THE RUN, IN RAW MODE
+''
+''   1. The card gate. The CID is read and judged by the card table (cards.refusalToken()). A card
+''      the table says is never written ends the run, REFUSED, before any sector but the CID is read.
+''      The card's identity line is printed first.
+''   2. The cluster. Sector 0 (the MBR) and partition 1's boot sector are read raw;
+''      utils.scratchRegionRead() chooses the volume's last whole cluster, asked for as one cluster
+''      (the boot sector's sectors per cluster). The FAT1 sector of its cell and its FAT2 twin are
+''      read, and utils.scratchClustersFreeRead() requires the cell free in both. A cluster that is
+''      not free is reported, NOT-FREE, and nothing is written.
+''   3. The kept sectors. Five canary sectors are read and kept: LBA 0, the partition's boot sector,
+''      the FAT1 sector that holds the cluster's cell, the data area's first sector and the sector at
+''      the middle of the volume (a canary that lies inside the cluster is left out, because writing
+''      the cluster changes it by design). Then every sector of the cluster is read and kept. A
+''      sector that cannot be read leaves nothing to put back, so nothing is written. When every
+''      sector of the cluster reads byte-identical to one canary, an LCS ALIAS-SUSPECT line says so;
+''      the run goes on.
+''   4. The single-sector pass. For each sector in order: writeSectorRaw() of a pattern, then
+''      readSectorRaw() and a compare. The canaries are read and compared after the first write
+''      and after the pass.
+''   5. The sectors are put back with writeSectorRaw() and read back against the originals.
+''   6. The multi-block pass, with a nonce of its own: one writeSectorsRaw() of the whole cluster,
+''      one readSectorsRaw() of it, a compare sector by sector, the canaries read and compared after
+''      the write and after the read, then the sectors are put back as in 5.
+''
+''   THE PATTERN. Every 32-bit word of a sector holds the sector's LBA xor the pass's nonce xor the
+''   word's index (0..127), so a block that landed on another sector, or a read that returned an
+''   older block, differs from what was expected in every word. The nonce is random for each run;
+''   the multi-block pass uses a different one.
+''
+''   THE ALIAS GUARD. A card that wraps addresses past its real size lands a write to the last
+''   cluster on an early sector, and a write-then-read of the same address still agrees. When a
+''   canary differs from what was kept, the program stops writing at once, writes that canary's kept
+''   content back first, then puts the cluster back, then reads the canaries again and writes back
+''   any that the cluster's restore changed. The verdict is ALIAS: the card wraps.
+''
+''   BOUNDS. Every driver call is bounded by the driver's own timeouts. A pass stops when
+''   IO_FAIL_LIMIT of its calls have failed, and the multi-block pass does not run after the
+''   single-sector pass stopped that way. Reading the canaries and reading the originals stop at
+''   the limit too, and nothing is written then. After a call returns the wedged-card status, the
+''   program does no more card I/O except the restore of sectors it already wrote; that restore
+''   stops at the first sector that fails, and says so. The observer's budget (OBSERVE_MS) ends a
+''   session that still does not finish.
+''
+'' WHAT IT WRITES TO THE CARD
+''
+''   Only the sectors of the last whole cluster, and only after both FATs read the cluster free
+''   (FAT2 is read only when the volume has a second FAT and mirroring is on; otherwise FAT1 alone);
+''   each sector is restored from its saved original. A canary is written only to put its kept
+''   content back after it changed. A card the card table refuses is never written. A card whose
+''   CID fails its CRC-7 is refused by the card table unless a row names it; this program does not
+''   change that gate.
+''
+'' THE PRINTED LINES (cog 1)
+''
+''   LCS CARD     the card's identity from its CID, and the card table's name for it
+''   LCS GATE     the write gate's verdict
+''   LCS CLUSTER  the cluster: first and last LBA, its number, the data area's first and last LBA,
+''                the sectors that lie past the cluster in the data area; or why none was chosen
+''                (a failed MBR or boot-sector read, sectors per cluster above 128)
+''   LCS FREE     the FAT1 sector, the FAT2 twin's sector (0: none) and the free-check's words
+''   LCS FAIL     one line per failing sector: lba=, path=single|multi|orig|restore|canary (a restore
+''                line reads restore(single) or restore(multi); a canary's own restore reads
+''                restore(canary)), wst= and rst= the write's and the read's status, off= the first
+''                byte the read differs from what was written (-1 when none), got= and exp= that
+''                byte. At most 24 failing sectors are listed per path (LIST_LIMIT); a line says
+''                when the rest are counted and not listed
+''   LCS MULTI    the status each multi-block call returned (path=multi: writeSectorsRaw and
+''                readSectorsRaw)
+''   LCS ABORT    a pass or a read phase that stopped early: path=single|orig|canary|restore(single)|
+''                restore(multi), with the sector it stopped at; path=multi when the alias guard
+''                found a change after the multi-block write
+''   LCS ALIAS    lba=<canary> after=<the cluster LBA last written>: that canary changed
+''   LCS ALIAS-SUSPECT  every sector of the cluster read byte-identical to the named canary
+''   LCS: card=<psn> lba=<first>..<last> spc=<n> single=<ok>/<n> multi=<ok>/<n> restore=<ok|FAIL>
+''        verdict=<PASS|FAIL|NOT-FREE|REFUSED|ALIAS>
+''                the verdict, one line a run. Numbers print with underscores from four digits up.
+''                Where no cluster was chosen it reads lba=none spc=0 single=0/0 multi=0/0.
+''
+''   REFUSED and NOT-FREE are clean outcomes: the card was not swept, the run is green, and the
+''   sweep test is recorded NOT RUN. A failed read, a mismatch and ALIAS fail the run.
+''
+'' RUN (from tools/)
+''
+''   ./run_test.sh ../diagnostic-tests/SD_last_cluster_sweep.spin2 -t 120
+''
+'' =================================================================================================
+
+CON
+
+     ' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>).
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable: the observer (cog 0) and this program (cog 1). The driver's
+     ' worker is never in the mask.
+     DEBUG_COGS      = %0000_0011
+     DEBUG_PIN_RX    = 54                       ' off P63, which is the bus monitor's clock lane
+     DEBUG_BAUD      = 2_000_000
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The Edge socket, whose pins the bus monitor owns; -D SD_PINS_EXTERNAL selects the external header
+#ifdef SD_PINS_EXTERNAL
+     SD_CS           = 20
+     SD_MOSI         = 19
+     SD_MISO         = 18
+     SD_SCK          = 21
+#else
+     SD_CS           = mon.SD_CS
+     SD_MOSI         = mon.SD_MOSI
+     SD_MISO         = mon.SD_MISO
+     SD_SCK          = mon.SD_SCK
+#endif
+
+     SUITE_STACK_LONGS = 1024
+     OBSERVE_MS      = 100_000                  ' the observer's budget: a working card finishes in well under a minute
+
+     SECTOR          = 512
+     SECTOR_LONGS    = SECTOR / 4
+     MAX_SPC         = 128                      ' the most sectors a FAT32 cluster holds
+     CLUSTER_LONGS   = MAX_SPC * SECTOR_LONGS
+     FIRST_POISON    = $A5                      ' a buffer's fill before a read, so a read that delivered nothing is not taken for the sector
+     IO_FAIL_LIMIT   = 4                        ' failed calls in a pass after which the pass stops
+     LIST_LIMIT      = 24                       ' failing sectors listed per path; the rest are counted
+
+     CANARIES        = 5                        ' sectors kept and re-read to catch a write that lands elsewhere
+
+     ' What go() declares: SETUP (4 checks, always run), the sweep (6 checks, card-dependent: NOT RUN
+     ' when the card is refused or the cluster is not free), the closing unmount() and stop() (2)
+     EXPECT_TESTS        = 3
+     EXPECT_FIXED_CHECKS = 6
+     TEST_SWEEP          = 2
+     SWEEP_CHECKS        = 6
+
+#pragma exportdef SD_INCLUDE_ALL
+#ifndef RT_USER_BUILD                           ' set by run_regression.sh --user-build, the build a user ships
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the write gate, and the card's name
+    mon   : "isp_bus_monitor"                   ' declared idle: its pin constants only
+
+VAR { the cluster's buffers: longs, so each guard stays directly after its buffer }
+
+    LONG    origBuf[CLUSTER_LONGS]              ' the cluster as found
+    LONG    origGuard[utils.GUARD_SIZE / 4]
+    LONG    patBuf[CLUSTER_LONGS]               ' the pattern written
+    LONG    patGuard[utils.GUARD_SIZE / 4]
+    LONG    rdBuf[CLUSTER_LONGS]                ' what each read returned; the setup's reads before the sweep
+    LONG    rdGuard[utils.GUARD_SIZE / 4]
+    LONG    canBuf[CANARIES * SECTOR_LONGS]     ' the canary sectors as found
+    LONG    canGuard[utils.GUARD_SIZE / 4]
+    LONG    canTmp[SECTOR_LONGS]                ' a canary as just read
+    LONG    canTmpGuard[utils.GUARD_SIZE / 4]
+    LONG    touched[MAX_SPC]                    ' 1 for a sector a write was tried on since its last restore
+
+DAT { the run }
+
+                ALIGNL
+suite_stack     LONG    0[SUITE_STACK_LONGS]
+suite_guard     LONG    0                       ' MUST stay immediately after suite_stack
+suite_done      LONG    0
+cardDependent   LONG    TEST_SWEEP + utils.NEEDS_CARD_STATE, 0  ' the sweep is NOT RUN on a card refused or not free
+
+cidBuf          BYTE    0[16]
+cidBuf_guard    BYTE    0[utils.GUARD_SIZE]
+oidText         BYTE    0[4]                    ' the CID's OEM ID as text
+pnmText         BYTE    0[8]                    ' its product name as text
+
+                ALIGNL
+cardSectors     LONG    0
+cardPsn         LONG    0
+partStart       LONG    0                       ' the volume's first sector, from the MBR
+secPerClus      LONG    0
+dataSec         LONG    0                       ' the data area's first sector
+volEnd          LONG    0                       ' the first sector past the volume
+firstLba        LONG    -1                      ' the last whole cluster's first sector, -1 before one is chosen
+lastLba         LONG    -1
+gateRefused     LONG    0                       ' the gate refused the card
+freeStatus      LONG    0                       ' scratchClustersFreeRead()'s status; 0 once the cluster reads free
+setupOk         LONG    0
+nonce           LONG    0
+ioFails         LONG    0                       ' failed calls in the pass running
+bDead           LONG    0                       ' a call returned E_CARD_WEDGED: no more I/O
+nListed         LONG    0                       ' failing sectors listed in the pass running
+nUnlisted       LONG    0
+singleOk        LONG    0
+multiOk         LONG    0
+sweepRan        LONG    0                       ' the originals were read and the passes were made
+restoreOk       LONG    1                       ' every sector tried was put back and read back equal
+restoreWrote    LONG    1
+restoreRead     LONG    1
+notSwept        LONG    0                       ' a correct refusal: the gate refused the card, or the cluster is not free
+passLimitHit    LONG    0                       ' the single-sector pass stopped on IO_FAIL_LIMIT or a wedged card
+aliasLba        LONG    -1                      ' the first canary found changed, -1 for none
+aliasAfter      LONG    0                       ' the cluster LBA last written when it was found
+canaryFail      LONG    0                       ' a canary could not be read back, so the guard could not judge it
+canLba          LONG    0[CANARIES]
+canSkip         LONG    0[CANARIES]             ' 1 for a canary inside the cluster, which the sweep changes by design
+
+txtOk           BYTE    "ok", 0
+txtFail         BYTE    "FAIL", 0
+txtPass         BYTE    "PASS", 0
+txtNotFree      BYTE    "NOT-FREE", 0
+txtRefused      BYTE    "REFUSED", 0
+txtAlias        BYTE    "ALIAS", 0
+txtCanary       BYTE    "canary", 0
+txtSingle       BYTE    "single", 0
+txtMulti        BYTE    "multi", 0
+txtOrig         BYTE    "orig", 0
+txtRestore      BYTE    "restore", 0
+txtTitleSetup   BYTE    "SETUP: the card initialised, the write gate passed, the last whole cluster chosen and read free in FAT1 and FAT2", 0
+txtTitleSweep   BYTE    "SWEEP: every sector of the last cluster written and read back, singly and in one call, and put back", 0
+txtWhySetup     BYTE    "a SETUP check failed, so nothing is written", 0
+txtWhyRefused   BYTE    "the card table never writes this card, so the cluster was not swept", 0
+txtWhyNotFree   BYTE    "the cluster's FAT cell is not free, so the cluster was not swept", 0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the program on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependent)
+    utils.declareListedChecks(TEST_SWEEP, SWEEP_CHECKS, SWEEP_CHECKS, 0, 0)
+    utils.declareScores(0, 0)                   ' every score is a sub-check record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, OBSERVE_MS, 0)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, OBSERVE_MS, @sd.workerStackState)
+#endif
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set here so an early return still reaches the observer.
+
+    runTests()
+    bWorkerRuns := utils.workerRunning() <> 0   ' unmount() is E_NOT_MOUNTED exactly when no worker runs
+    status := sd.unmount()                      ' ends the RAW session
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := utils.workerRunning() <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests()
+' The setup, the sweep when the setup passed, then the one verdict line.
+
+    nonce := getrnd()
+    setupOk := setup()
+    if setupOk
+        sweep()
+    elseif notSwept
+        utils.skipTestForPremise(@txtTitleSweep, utils.NEEDS_CARD_STATE, @"sweep_withheld", gateRefused ? 1 : 2, gateRefused ? @txtWhyRefused : @txtWhyNotFree)
+    else
+        utils.skipTest(@txtTitleSweep, @txtWhySetup, TRUE)
+    noteVerdict()
+
+' ---- setup ------------------------------------------------------------------------------------
+
+PRI setup() : bOk | st, pTok, stRegion
+' Initialise the card in RAW mode, read its CID, print its identity and refuse a card the write
+' gate refuses, then choose the cluster and require it free. Four checks, made on every path so
+' the count stays fixed. A refusal by the gate and a cluster that is not free are correct answers,
+' not faults: the checks they leave unasked pass, notSwept is set, and bOk is FALSE so nothing is
+' written.
+'
+' @returns bOk - TRUE when the cluster was chosen and reads free on a card that may be written
+
+    utils.startTest(@txtTitleSetup)
+    utils.setCheckCountPerTest(4)
+    utils.initGuard(@origGuard)
+    utils.initGuard(@patGuard)
+    utils.initGuard(@rdGuard)
+    utils.initGuard(@cidBuf_guard)
+    utils.initGuard(@canGuard)
+    utils.initGuard(@canTmpGuard)
+    utils.markCogsBeforeWorker()
+    st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    utils.evaluateSubValue(st, @"initCardOnly()", sd.SUCCESS)
+    bOk := st == sd.SUCCESS
+
+    bytefill(@cidBuf, 0, 16)                    ' a CID never read is all zero, which the gate refuses
+    st := sd.E_NOT_MOUNTED
+    if bOk
+        st := sd.readCIDRaw(@cidBuf)
+    pTok := cards.refusalToken(@cidBuf)
+    noteIdentity(st, pTok)
+    gateRefused := (bOk AND st == sd.SUCCESS AND pTok <> 0) & 1     ' a CID that was never read is a fault, not a refusal
+    utils.evaluateSubBool(st == sd.SUCCESS, @"the CID was read, and the write gate gave its verdict (a refusal is the clean outcome REFUSED)", TRUE)
+    bOk := bOk AND st == sd.SUCCESS AND pTok == 0
+
+    stRegion := -1
+    if bOk                                      ' only a card that may be written is looked into further
+        stRegion := chooseCluster()
+    utils.evaluateSubBool(stRegion >= 0 OR gateRefused, @"the last whole cluster was chosen from the card's own MBR and boot sector (not asked of a refused card)", TRUE)
+    bOk := bOk AND stRegion >= 0
+
+    freeStatus := utils.SCRATCH_E_NO_REGION
+    if bOk
+        freeStatus := checkFree()
+    utils.evaluateSubBool(freeStatus == 0 OR freeStatus == utils.SCRATCH_E_CLUSTER_IN_USE OR gateRefused, @"the cluster's cells read free in FAT1 and its FAT2 twin (a cell in use is the clean outcome NOT-FREE; not asked of a refused card)", TRUE)
+    notSwept := (gateRefused OR (bOk AND freeStatus == utils.SCRATCH_E_CLUSTER_IN_USE)) & 1
+    bOk := bOk AND freeStatus == 0
+    utils.showSubTestResults()
+
+PRI noteIdentity(st, pTok) | psn, prv, mdt
+' The card's identity from its CID, the card table's name for it and the write gate's word.
+'
+' @param st - readCIDRaw()'s status
+' @param pTok - cards.refusalToken()'s word, or 0 when the card may be written
+
+    cidText(@oidText, 1, 2)
+    cidText(@pnmText, 3, 5)
+    psn := (BYTE[@cidBuf][9] << 24) | (BYTE[@cidBuf][10] << 16) | (BYTE[@cidBuf][11] << 8) | BYTE[@cidBuf][12]
+    cardPsn := psn
+    prv := BYTE[@cidBuf][8]
+    mdt := ((BYTE[@cidBuf][13] & $0F) << 4) | (BYTE[@cidBuf][14] >> 4)
+    utils.noteValues10(@"LCS CARD read=%d mid=%b oid=%s pnm=%s prv=%u.%u psn=%x mdt=%u/%u table=%s", st, BYTE[@cidBuf][0], @oidText, @pnmText, prv >> 4, prv & $0F, psn, 2000 + mdt, BYTE[@cidBuf][14] & $0F, cards.cardName(cards.findCard(@cidBuf)))
+    utils.noteValue(@"LCS GATE write gate: %s", pTok ? pTok : @"permitted")
+
+PRI cidText(pOut, first, count) | idx, ch
+' CID bytes first .. first + count - 1 as text, a byte that is not printable as "_".
+
+    repeat idx from 0 to count - 1
+        ch := BYTE[@cidBuf][first + idx]
+        if ch < $20 OR ch > $7E
+            ch := "_"
+        BYTE[pOut][idx] := ch
+    BYTE[pOut][count] := 0
+
+PRI chooseCluster() : st | mbrSt, bootSt, bootLba, totalSec, sc, clus
+' The last whole cluster, as the suites choose their scratch region: sector 0 read, the boot sector
+' partition entry 1 names read, then utils.scratchRegionRead() asked for one cluster's sectors. Reads
+' only, into rdBuf. Every refusal is printed.
+'
+' @returns st - 0 or above when the cluster was chosen (firstLba, lastLba and secPerClus are set),
+'               or a negative status
+
+    firstLba := -1
+    lastLba := -1
+    cardSectors := sd.cardSizeSectors()
+    mbrSt := readFilled(0, @rdBuf)
+    secPerClus := 0
+    if mbrSt <> sd.SUCCESS
+        utils.noteValue(@"LCS CLUSTER the MBR read failed: status %d", mbrSt)
+        return utils.SCRATCH_E_UNREAD
+    bootLba := utils.scratchBootSector(@rdBuf)
+    bootSt := readFilled(bootLba, @rdBuf + SECTOR)
+    if bootSt <> sd.SUCCESS
+        utils.noteValues2(@"LCS CLUSTER the boot sector read failed: LBA %u, status %d (spc=0)", bootLba, bootSt)
+        return utils.SCRATCH_E_UNREAD
+    secPerClus := BYTE[@rdBuf + SECTOR][utils.SCR_BPB_SEC_PER_CLUS]
+    if secPerClus > MAX_SPC
+        utils.noteValue(@"LCS CLUSTER refused: %u sectors per cluster is more than a FAT32 cluster holds", secPerClus)
+        secPerClus := 0
+        return utils.SCRATCH_E_SECTORS_PER_CLUS
+    sc := secPerClus #> 1                       ' a count of 0 is refused by the region's own checks
+    st := utils.scratchRegionRead(@rdBuf, mbrSt, @rdBuf + SECTOR, bootLba, bootSt, cardSectors, sc)
+    if st < 0
+        secPerClus := 0                         ' no cluster was chosen
+        return st
+
+    partStart := utils.rd32(@rdBuf, utils.SCR_PART1_LBA_OFFSET)
+    totalSec := utils.rd32(@rdBuf + SECTOR, utils.SCR_BPB_TOTSEC32)
+    volEnd := partStart + totalSec
+    dataSec := utils.scratchDataStart()
+    firstLba := st
+    lastLba := firstLba + secPerClus - 1
+    clus := (firstLba - dataSec) +/ secPerClus + 2
+    utils.noteValues7(@"LCS CLUSTER last whole cluster %u: LBA %u..%u (%u sectors); data area LBA %u..%u, %u sectors past the cluster", clus, firstLba, lastLba, secPerClus, dataSec, volEnd - 1, (volEnd - 1) - lastLba)
+
+PRI checkFree() : st | fatLba, twinLba, fatSt, twinSt
+' The FAT1 sector that holds the cluster's cell and its FAT2 twin, read, and the cell required free
+' in both by utils.scratchClustersFreeRead(). Reads only, into rdBuf.
+'
+' @returns st - 0 when free; else the utils SCRATCH_E_* status, printed by the helper
+
+    fatLba := utils.scratchFatSector()
+    twinLba := utils.scratchFatTwinSector()
+    fatSt := readFilled(fatLba, @rdBuf)
+    twinSt := sd.SUCCESS
+    if twinLba > 0
+        twinSt := readFilled(twinLba, @rdBuf + SECTOR)
+    st := utils.scratchClustersFreeRead(@rdBuf, fatLba, fatSt, @rdBuf + SECTOR, twinLba, twinSt)
+    utils.noteValues3(@"LCS FREE FAT1 sector %u, FAT2 twin %u (0: none): %s", fatLba, twinLba, utils.scratchStatusText(st))
+
+' ---- the sweep --------------------------------------------------------------------------------
+
+PRI sweep() | bKept, bGuards
+' Six checks, made on every path. The passes run only when every canary and every original was
+' read. The multi-block pass runs only when the single-sector pass did not stop on the failure
+' limit or a wedged card, no canary changed and the sectors were put back whole.
+
+    utils.startTest(@txtTitleSweep)
+    utils.setCheckCountPerTest(SWEEP_CHECKS)
+    ioFails := 0
+    bKept := readCanaries()
+    if bKept
+        bKept := readOriginals()
+    if bKept
+        sweepRan := TRUE
+        noteAliasSuspect()
+        singlePass(nonce)
+        restoreAll(@txtSingle)
+        if aliasLba < 0 AND NOT passLimitHit AND restoreOk
+            multiPass(nonce ^ $5A5A_5A5A ^ (nonce ROL 13))
+            restoreAll(@txtMulti)
+        if aliasLba >= 0                        ' the cluster's restore may have landed on a canary too
+            checkCanaries(lastLba)
+    utils.evaluateSubBool(sweepRan AND aliasLba < 0 AND NOT canaryFail, @"no write landed outside the cluster: every canary sector read back as kept, after the first write and after each pass", TRUE)
+    utils.evaluateSubBool(sweepRan AND singleOk == secPerClus, @"every sector wrote and read back as written, one sector at a time", TRUE)
+    utils.evaluateSubBool(sweepRan AND multiOk == secPerClus, @"every sector wrote and read back as written, in one multi-block call", TRUE)
+    utils.evaluateSubBool(sweepRan AND restoreWrote, @"every sector's original was written back", TRUE)
+    utils.evaluateSubBool(sweepRan AND restoreRead, @"and read back equal to it", TRUE)
+    bGuards := utils.checkGuard(@origGuard, @"origBuf guard")
+    bGuards := utils.checkGuard(@patGuard, @"patBuf guard") AND bGuards
+    bGuards := utils.checkGuard(@rdGuard, @"rdBuf guard") AND bGuards
+    bGuards := utils.checkGuard(@cidBuf_guard, @"cidBuf guard") AND bGuards
+    bGuards := utils.checkGuard(@canGuard, @"canBuf guard") AND bGuards
+    bGuards := utils.checkGuard(@canTmpGuard, @"canTmp guard") AND bGuards
+    utils.evaluateSubBool(bGuards, @"every buffer's guard zone is intact", TRUE)
+    utils.showSubTestResults()
+
+PRI readCanaries() : bOk | idx, st
+' Choose the canary sectors and read and keep each one. A canary inside the cluster is marked to be
+' left out. Stops at IO_FAIL_LIMIT failed calls or a wedged card. A canary that cannot be read is
+' listed.
+'
+' @returns bOk - TRUE when every canary was read
+
+    canLba[0] := 0                              ' the MBR
+    canLba[1] := partStart                      ' the partition's boot sector
+    canLba[2] := utils.scratchFatSector()       ' the FAT1 sector holding the cluster's cell
+    canLba[3] := dataSec                        ' the data area's first sector
+    canLba[4] := partStart + (volEnd - partStart) +/ 2  ' the middle of the volume
+    aliasLba := -1
+    canaryFail := FALSE
+    bOk := TRUE
+    repeat idx from 0 to CANARIES - 1
+        canSkip[idx] := (canLba[idx] +>= firstLba AND canLba[idx] +<= lastLba) & 1
+        if canSkip[idx]
+            next
+        if bDead OR ioFails >= IO_FAIL_LIMIT
+            utils.noteValues4(@"LCS ABORT path=%s: sector %u onward not read (%u failed calls, wedged=%u)", @txtCanary, canLba[idx], ioFails, bDead & 1)
+            bOk := FALSE
+            quit
+        st := doRead(canLba[idx], @canBuf + idx * SECTOR)
+        if st <> sd.SUCCESS
+            bOk := FALSE
+            utils.noteValues3(@"LCS FAIL lba=%u path=%s wst=0 rst=%d off=-1 got=- exp=- (the canary could not be read, so nothing is written)", canLba[idx], @txtCanary, st)
+
+PRI readOriginals() : bOk | idx, st
+' Read and keep every sector of the cluster. Stops at IO_FAIL_LIMIT failed calls or a wedged card.
+' A sector that cannot be read is listed.
+'
+' @returns bOk - TRUE when every sector was read
+
+    bOk := TRUE
+    repeat idx from 0 to secPerClus - 1
+        if bDead OR ioFails >= IO_FAIL_LIMIT
+            utils.noteValues4(@"LCS ABORT path=%s: sector %u onward not read (%u failed calls, wedged=%u)", @txtOrig, firstLba + idx, ioFails, bDead & 1)
+            bOk := FALSE
+            quit
+        st := doRead(firstLba + idx, @origBuf + idx * SECTOR)
+        if st <> sd.SUCCESS
+            bOk := FALSE
+            utils.noteValues3(@"LCS FAIL lba=%u path=%s wst=0 rst=%d off=-1 got=- exp=- (the original could not be read, so nothing is written)", firstLba + idx, @txtOrig, st)
+
+PRI noteAliasSuspect() | idx, can, bSame
+' When every sector of the cluster, as found, reads byte-identical to one canary, say so. A card
+' that wraps would show its early sector for the cluster. Only noted; nothing is done about it.
+
+    repeat can from 0 to CANARIES - 1
+        if canSkip[can]
+            next
+        bSame := TRUE
+        repeat idx from 0 to secPerClus - 1
+            if firstDiff(@origBuf + idx * SECTOR, @canBuf + can * SECTOR) >= 0
+                bSame := FALSE
+                quit
+        if bSame
+            utils.noteValues3(@"LCS ALIAS-SUSPECT all %u sectors of the cluster at LBA %u read byte-identical to the canary at LBA %u", secPerClus, firstLba, canLba[can])
+
+PRI checkCanaries(afterLba) | idx, st, off
+' Read every canary again and compare it with what was kept. A canary that differs is the alias
+' guard's finding: print it, remember the first, and write that canary's kept content back at once.
+' A canary that cannot be read is listed and fails the guard; on a wedged card none is read.
+'
+' @param afterLba - the cluster LBA last written, for the line
+
+    repeat idx from 0 to CANARIES - 1
+        if canSkip[idx]
+            next
+        if bDead
+            canaryFail := TRUE
+            utils.noteValue(@"LCS FAIL path=%s the card is wedged, so the canaries were not read again", @txtCanary)
+            return
+        st := doRead(canLba[idx], @canTmp)
+        if st <> sd.SUCCESS
+            canaryFail := TRUE
+            utils.noteValues3(@"LCS FAIL lba=%u path=%s wst=0 rst=%d off=-1 got=- exp=- (the canary could not be read again)", canLba[idx], @txtCanary, st)
+            next
+        off := firstDiff(@canTmp, @canBuf + idx * SECTOR)
+        if off >= 0
+            if aliasLba < 0
+                aliasLba := canLba[idx]
+                aliasAfter := afterLba
+            utils.noteValues2(@"LCS ALIAS lba=%u after=%u", canLba[idx], afterLba)
+            putCanaryBack(idx)
+
+PRI putCanaryBack(idx) | lba, wst, rst, off
+' Write a canary's kept content back and read it back against it. This restore is made on a wedged
+' card too: the sector was already written to.
+
+    lba := canLba[idx]
+    wst := sd.writeSectorRaw(lba, @canBuf + idx * SECTOR)
+    noteStatus(wst)
+    rst := readFilled(lba, @canTmp)
+    noteStatus(rst)
+    off := -1
+    if rst == sd.SUCCESS
+        off := firstDiff(@canTmp, @canBuf + idx * SECTOR)
+    if wst <> sd.SUCCESS
+        restoreWrote := FALSE
+    if rst <> sd.SUCCESS OR off >= 0
+        restoreRead := FALSE
+    if wst <> sd.SUCCESS OR rst <> sd.SUCCESS OR off >= 0
+        restoreOk := FALSE
+        utils.noteValues5(@"LCS FAIL lba=%u path=%s(%s) wst=%d rst=%d off=-1 got=- exp=- (the canary's kept content was not put back)", lba, @txtRestore, @txtCanary, wst, rst)
+
+PRI singlePass(passNonce) | idx, lba, wst, rst, lastWritten
+' For each sector in order: write its pattern, read it back, compare. The canaries are checked
+' after the first write, which stops the pass when one changed, and after the pass. The pass also
+' stops at IO_FAIL_LIMIT failed calls or a wedged card, and passLimitHit says so.
+'
+' @param passNonce - this pass's nonce
+
+    ioFails := 0
+    nListed := 0
+    nUnlisted := 0
+    singleOk := 0
+    passLimitHit := FALSE
+    lastWritten := firstLba
+    repeat idx from 0 to secPerClus - 1
+        if bDead OR ioFails >= IO_FAIL_LIMIT
+            utils.noteValues3(@"LCS ABORT path=single: sector %u onward not tried (%u failed calls, wedged=%u)", firstLba + idx, ioFails, bDead & 1)
+            quit
+        lba := firstLba + idx
+        fillPattern(@patBuf, lba, passNonce)
+        touched[idx] := 1
+        wst := doWrite(lba, @patBuf)
+        lastWritten := lba
+        rst := doRead(lba, @rdBuf)
+        if judge(@txtSingle, lba, wst, rst, @rdBuf, @patBuf)
+            singleOk++
+        if idx == 0
+            checkCanaries(lba)
+            if aliasLba >= 0
+                utils.noteValues2(@"LCS ABORT path=single: sector %u onward not written, a canary changed (alias; %u failed calls)", firstLba + 1, ioFails)
+                quit
+    passLimitHit := bDead OR ioFails >= IO_FAIL_LIMIT
+    if aliasLba < 0
+        checkCanaries(lastWritten)
+
+PRI multiPass(passNonce) | idx, wst, rst
+' One write of the whole cluster, one read of it, a compare of each sector. The canaries are checked
+' after the write, which ends the pass when one changed, and again after the compare.
+'
+' @param passNonce - this pass's nonce
+
+    ioFails := 0
+    nListed := 0
+    nUnlisted := 0
+    multiOk := 0
+    repeat idx from 0 to secPerClus - 1
+        fillPattern(@patBuf + idx * SECTOR, firstLba + idx, passNonce)
+        touched[idx] := 1
+    wst := sd.E_CARD_WEDGED
+    rst := sd.E_CARD_WEDGED
+    if NOT bDead
+        wst := sd.writeSectorsRaw(firstLba, secPerClus, @patBuf)
+        noteStatus(wst)
+        utils.noteValues3(@"LCS MULTI writeSectorsRaw(%u, %u) returned %d", firstLba, secPerClus, wst)
+        checkCanaries(lastLba)
+        if aliasLba >= 0
+            utils.noteValue(@"LCS ABORT path=multi: no read or compare, a canary changed after the write (alias; %u failed calls)", ioFails)
+            return
+    if NOT bDead
+        bytefill(@rdBuf, FIRST_POISON, secPerClus * SECTOR)
+        rst := sd.readSectorsRaw(firstLba, secPerClus, @rdBuf)
+        noteStatus(rst)
+        utils.noteValues3(@"LCS MULTI readSectorsRaw(%u, %u) returned %d", firstLba, secPerClus, rst)
+    repeat idx from 0 to secPerClus - 1
+        if judge(@txtMulti, firstLba + idx, wst, rst, @rdBuf + idx * SECTOR, @patBuf + idx * SECTOR)
+            multiOk++
+    checkCanaries(lastLba)
+
+PRI restoreAll(pPass) | idx, laterIdx, lba, wst, rst, off, left
+' Write every sector a pass touched back from its original and read it back against that original.
+' It is made on a wedged card too, because the sectors were already written to. It stops at the
+' first sector that fails, lists it, and counts the sectors it did not reach as not put back.
+'
+' @param pPass - the pass's name, for the lines
+
+    repeat idx from 0 to secPerClus - 1
+        if touched[idx] == 0
+            next
+        lba := firstLba + idx
+        wst := sd.writeSectorRaw(lba, @origBuf + idx * SECTOR)
+        noteStatus(wst)
+        rst := readFilled(lba, @rdBuf)
+        noteStatus(rst)
+        off := -1
+        if rst == sd.SUCCESS
+            off := firstDiff(@rdBuf, @origBuf + idx * SECTOR)
+        touched[idx] := 0
+        if wst <> sd.SUCCESS
+            restoreWrote := FALSE
+        if rst <> sd.SUCCESS OR off >= 0
+            restoreRead := FALSE
+        if wst <> sd.SUCCESS OR rst <> sd.SUCCESS OR off >= 0
+            restoreOk := FALSE
+            if off >= 0
+                utils.noteValues8(@"LCS FAIL lba=%u path=%s(%s) wst=%d rst=%d off=%u got=%b exp=%b", lba, @txtRestore, pPass, wst, rst, off, BYTE[@rdBuf][off], BYTE[@origBuf + idx * SECTOR][off])
+            else
+                utils.noteValues5(@"LCS FAIL lba=%u path=%s(%s) wst=%d rst=%d off=-1 got=- exp=-", lba, @txtRestore, pPass, wst, rst)
+            left := 0
+            repeat laterIdx from idx + 1 to secPerClus - 1
+                left += touched[laterIdx]
+            utils.noteValues4(@"LCS ABORT path=%s(%s): the restore stopped at its first failure, LBA %u; %u later touched sectors were not put back", @txtRestore, pPass, lba, left)
+            quit
+
+PRI judge(pPath, lba, wst, rst, pGot, pExp) : bOk | off
+' Compare one sector the read returned with what was written; list it when it fails.
+'
+' @param pPath - the path's name
+' @param lba - the sector
+' @param wst - the write's status
+' @param rst - the read's status
+' @param pGot - the 512 bytes the read returned
+' @param pExp - the 512 bytes written
+' @returns bOk - TRUE when both calls returned SUCCESS and the sector reads as written
+
+    off := -1
+    if rst == sd.SUCCESS
+        off := firstDiff(pGot, pExp)
+    bOk := wst == sd.SUCCESS AND rst == sd.SUCCESS AND off < 0
+    if bOk
+        return
+    if nListed >= LIST_LIMIT
+        nUnlisted++
+        if nUnlisted == 1
+            utils.noteValue(@"LCS FAIL more failing sectors on this path are counted, not listed (limit %u)", LIST_LIMIT)
+        return
+    nListed++
+    if off >= 0
+        utils.noteValues7(@"LCS FAIL lba=%u path=%s wst=%d rst=%d off=%u got=%b exp=%b", lba, pPath, wst, rst, off, BYTE[pGot][off], BYTE[pExp][off])
+    else
+        utils.noteValues4(@"LCS FAIL lba=%u path=%s wst=%d rst=%d off=-1 got=- exp=-", lba, pPath, wst, rst)
+
+PRI fillPattern(pBuf, lba, passNonce) | idx
+' One sector: every long is the sector's LBA xor the nonce xor the long's index.
+
+    repeat idx from 0 to SECTOR_LONGS - 1
+        LONG[pBuf][idx] := lba ^ passNonce ^ idx
+
+PRI firstDiff(pGot, pExp) : off | idx
+' The offset of the first byte of two sectors that differs, -1 when they are equal.
+
+    off := -1
+    repeat idx from 0 to SECTOR_LONGS - 1
+        if LONG[pGot][idx] <> LONG[pExp][idx]
+            off := idx * 4
+            repeat while BYTE[pGot][off] == BYTE[pExp][off]
+                off++
+            return
+
+PRI readFilled(lba, pBuf) : st
+' readSectorRaw() into a buffer filled with FIRST_POISON first, so a read that delivered nothing is
+' not taken for the sector.
+
+    bytefill(pBuf, FIRST_POISON, SECTOR)
+    st := sd.readSectorRaw(lba, pBuf)
+
+PRI doRead(lba, pBuf) : st
+' readFilled(), unless a call already found the card wedged: then no I/O is done.
+
+    st := sd.E_CARD_WEDGED
+    if NOT bDead
+        st := readFilled(lba, pBuf)
+        noteStatus(st)
+
+PRI doWrite(lba, pBuf) : st
+' writeSectorRaw(), unless a call already found the card wedged: then no I/O is done.
+
+    st := sd.E_CARD_WEDGED
+    if NOT bDead
+        st := sd.writeSectorRaw(lba, pBuf)
+        noteStatus(st)
+
+PRI noteStatus(st)
+' Count a failed call, and remember a wedged card.
+
+    if st <> sd.SUCCESS
+        ioFails++
+    if st == sd.E_CARD_WEDGED
+        bDead := TRUE
+
+PRI noteVerdict() | pVerdict, pRestore
+' The one summary line. The verdict is REFUSED when the gate refused the card, NOT-FREE when a FAT
+' cell of the cluster was not free, ALIAS when a canary sector changed (the card wraps its
+' addresses), PASS when both passes, the canaries and the restore were whole, else FAIL. Where no
+' cluster was chosen the line reads lba=none spc=0.
+
+    if gateRefused
+        pVerdict := @txtRefused
+    elseif freeStatus == utils.SCRATCH_E_CLUSTER_IN_USE
+        pVerdict := @txtNotFree
+    elseif aliasLba >= 0
+        pVerdict := @txtAlias
+    elseif setupOk AND sweepRan AND singleOk == secPerClus AND multiOk == secPerClus AND restoreOk AND NOT canaryFail
+        pVerdict := @txtPass
+    else
+        pVerdict := @txtFail
+    pRestore := restoreOk ? @txtOk : @txtFail
+    if NOT sweepRan
+        pRestore := @txtOk                      ' nothing was written, so nothing needs putting back
+    if firstLba < 0
+        utils.noteValues3(@"LCS: card=%x lba=none spc=0 single=0/0 multi=0/0 restore=%s verdict=%s", cardPsn, pRestore, pVerdict)
+    else
+        utils.noteValues10(@"LCS: card=%x lba=%u..%u spc=%u single=%u/%u multi=%u/%u restore=%s verdict=%s", cardPsn, firstLba, lastLba, secPerClus, singleOk, secPerClus, multiOk, secPerClus, pRestore, pVerdict)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

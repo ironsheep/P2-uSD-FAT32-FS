@@ -994,6 +994,17 @@ answered `$0D` (a write error) is still never sent again (`E_WRITE_REJECTED`).
 *What to change:* nothing; code that treated `E_CRC_ERROR` from `writeSectorsRaw()` as "retry the
 range" still works, and now sees it less.
 
+**The SPI framing gains two bytes.** A write's first data token now follows one `$FF` gap byte
+after the command's R1, and every transaction ends with CS raised and one `$FF` clocked, so the
+card lets go of its data-out line before the next command (the timing ChaN's *How to Use
+MMC/SDC* gives; the SD Simplified Specification omits SPI timing). A single-block write that gets
+no data response, whose busy wait runs out, or whose burst expires now clocks the card with CS
+high (`recoverToIdle()`), as a multi-block write already did. The added bytes are one per
+command or single-block read and three per single-block write (its gap, its end and its status check's
+end); on the wire that is well under 1% of a sector transfer, plus a short call per byte. The
+bench speed suite measures the whole cost. *What to change:* nothing. Another SPI device sharing the bus sees the card
+release the line at the end of each driver call rather than at the start of the next.
+
 **A read that gets no start token stops the card's read.** When `readSector()` waits out its
 start-token timeout, the driver now sends `CMD12`, so a card left in the read's data state (where
 it answers every later command as illegal) goes back to the transfer state. The call still returns

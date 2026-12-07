@@ -596,8 +596,10 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
 
   ' Every burst site carries the bound's outcome out of its PASM block in xfi_late: 0 when the
   ' burst finished, 1 when it expired and was torn down. An expired burst is never finished
-  ' on the card's side: nothing more is clocked into it, the card is deselected, and the call
-  ' returns E_TIMEOUT.
+  ' on the card's side: no more of the block is clocked into it, the card is deselected (a
+  ' single-block write then clocks it with CS high through recoverToIdle(), which ends nothing
+  ' on the card), and the call returns
+  ' E_TIMEOUT.
 
   ' The streamer NCO rate setTestForceStreamerStall() substitutes for one burst, read or write.
   '
@@ -855,6 +857,14 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_WRITE             = %010                                                 ' Fail writeSector() at the named LBA
   TF_BOTH              = %011                                                 ' Fail both directions at the named LBA
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
+
+CON ' line-timing flags [SD_INCLUDE_TEST_HOOKS]
+  {Spin2_Doc_CON}
+  ' Or-ed together and passed to setTestLineTiming(). 0 is the driver's line timing; each bit
+  ' drops one framing step from it.
+  LT_NO_TOKEN_GAP         = %001                                              ' sendStartToken() clocks no gap byte: a write's start token follows the command's R1 at once
+  LT_BARE_DESELECT        = %010                                              ' endTransaction() raises CS and clocks nothing after it
+  LT_NO_BUSY_AFTER_REFUSAL = %100                                             ' writeSector() ends a rejected block's transaction with no busy wait first
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
   TEST_QUIET_LONGS     = 21                                              ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
@@ -2102,7 +2112,7 @@ DAT  ' ---- Singleton Control ----
         '        3=data CRC reject, 4=data write-err reject, 5=data unknown reject,
         '        6=busy timeout, 7=success, 8=CMD24 R1 never arrived (cmd() timed out),
         '        9=CMD24 refused on its command CRC-7 (no data sent),
-        '        10=the data burst expired (torn down, nothing more clocked, E_TIMEOUT)
+        '        10=the data burst expired (torn down, nothing more of the block clocked, the card clocked with CS high by recoverToIdle(), E_TIMEOUT)
         ' They describe the LAST ATTEMPT of a writeSector call: a block the card rejected
         ' with $0B and that a re-send then landed reads 7 here, and the re-send is counted
         ' by diag_write_crc_retries instead.
@@ -2301,6 +2311,10 @@ DAT  ' ---- Singleton Control ----
         test_force_preselect_value              LONG    0                        ' The byte the judgement reads instead
         test_force_r1_lead_cmd                  LONG    -1                       ' Command whose reply gets a leading byte (-1 = disarmed; CMD13 reaches the status transaction)
         test_force_r1_lead_value                LONG    0                        ' The leading byte, bit 7 set
+        ' The line-timing flags (setTestLineTiming()): LT_* bits, each of which drops one framing
+        ' step from the driver's transactions. Sticky, not one-shot; neither clearTestErrors() nor
+        ' quietTestHooks() touches them, as they touch no other timing knob.
+        test_line_timing                        LONG    0                        ' LT_* bits (0 = the driver's line timing)
         ' The high-speed verify hook: how many verify reads still come back with a wrong long. Read
         ' by the worker in the high-speed attempt only.
         test_force_hs_mismatch                  LONG    0                        ' Verify reads still to be corrupted (0 = disarmed)
@@ -7072,8 +7086,9 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
 ''        3=data CRC reject, 4=data write-err, 5=data unknown reject,
 ''        6=busy timeout, 7=success, 8=CMD24 R1 never arrived,
 ''        9=CMD24 refused on its command CRC-7 (no data sent),
-''        10=data burst expired (the burst was torn down, nothing more was clocked
-''           into the card, and the call returned E_TIMEOUT)
+''        10=data burst expired (the burst was torn down, no more of the block was
+''           clocked into the card, the card was deselected and clocked with CS high by
+''           recoverToIdle(), and the call returned E_TIMEOUT)
 ''
 '' After code 10 the card was never asked for a data response, so data_resp is left from an
 '' earlier write.
@@ -8498,8 +8513,8 @@ PUB debugSetGapBeforeResend(nBytes)
 '' command, at exactly the point and under exactly the condition the resend CMD13 has: after the
 '' busy wait, immediately before the re-send, and only when that re-send will follow (the busy wait
 '' ended and attempts remain). The chip select follows the pattern of sendCmd13Transaction(): 2
-'' bytes with CS high, then CS low for the remaining nBytes - 2, then CS high as that transaction
-'' ends (nBytes of 2 or less is all with CS high). MOSI is held high throughout, which carries no
+'' bytes with CS high, then CS low for the remaining nBytes - 2, then the end that transaction has
+'' (CS high and one byte clocked; nBytes of 2 or less is all with CS high and no end). MOSI is held high throughout, which carries no
 '' start bit, so the card sees no command. The bytes the card sends meanwhile are discarded. The
 '' time it took is kept for debugGetResendInsertTicks(). What still differs from the CMD13: the Spin2
 '' between that transaction's primitive calls, and a CMD13 to a silent card polls for up to its
@@ -9073,12 +9088,13 @@ PUB setTestForceStreamerStall()
 '' Nothing here touches the timeout logic itself, so a bound that is inverted, dead, or
 '' never read still fails the test. What a caller sees:
 ''  - readSectorRaw(): E_TIMEOUT, after about XFI_POLL_LIMIT * 8 sysclks (0.4 s at
-''    320 MHz). The burst is torn down and the card deselected; nothing more is clocked.
+''    320 MHz). The burst is torn down, the read is stopped (CMD12) and the transaction ended.
 ''  - readSectorsRaw(): the stream stops at the first block with CS still low, the
 ''    multi-block stop sequence runs, and the call fails E_IO_ERROR with a count of 0 (the
 ''    dispatch's short-count catch-all: an expiry records no failure path of its own).
-''  - writeSectorRaw(): E_TIMEOUT, getWriteDiag() code 10. The burst is torn down and the card
-''    deselected; nothing more is clocked into it, and the block is not re-sent.
+''  - writeSectorRaw(): E_TIMEOUT, getWriteDiag() code 10. The burst is torn down; no more of
+''    the block is clocked into the card, which is deselected and clocked with CS high
+''    (recoverToIdle(), which ends nothing on the card), and the block is not re-sent.
 ''  - writeSectorsRaw(): the run stops at the first block, no stop is sent, and the card is
 ''    deselected. The call fails with a count of 0 written, getLastCMD25FailPath() path 10,
 ''    E_TIMEOUT.
@@ -9478,7 +9494,8 @@ PUB clearTestErrors()
 '' debugSetSampleMode, debugSetAlignDelayOffset, debugSetTxAlignDelay,
 '' debugSetTxWypinEarly, debugSetWriteTimeout,
 '' debugSetTxPadRuleEnabled, debugSetOverspeedAllowed, debugSetAlignFloorRuleEnabled
-'' and setCRCValidation -- SURVIVE this call and must be restored by their own setters.
+'' and setCRCValidation -- SURVIVE this call and must be restored by their own setters, and so
+'' does setTestLineTiming(), which sets how the lines are framed and injects no fault.
 '' Several of them are reset by the next mount()/initCardOnly() instead.
 
   test_force_read_crc_error := 0
@@ -9623,6 +9640,33 @@ PUB setTestForceR1Lead(cmdIndex, leadByte)
 
   test_force_r1_lead_value := leadByte & $FF
   test_force_r1_lead_cmd := cmdIndex
+
+PUB setTestLineTiming(ltBits)
+'' TEST HOOK: drop chosen framing steps from the driver's SPI transactions, so one card can be
+'' run with and without them. `ltBits` is LT_* bits or-ed together; 0, the default, is the
+'' driver's line timing.
+''   LT_NO_TOKEN_GAP: a write's start token ($FE, or the first $FC of a multi-block write and of
+''   each CMD25 sent again to resume one) goes out in the byte straight after the command's R1,
+''   with no gap byte clocked first (sendTokenGap()).
+''   LT_BARE_DESELECT: an end made by endTransaction() raises CS and clocks nothing after it. An
+''   end made by endTransactionClocked() (a CRC retry's deselect, the init busy wait's, the
+''   probes') clocks its byte either way.
+''   LT_NO_BUSY_AFTER_REFUSAL: writeSector() ends the transaction of a block the card refused
+''   ($0B, $0D or an unknown response) through endTransaction() with no busy wait first (CS
+''   raised with nothing clocked only together with LT_BARE_DESELECT). The card is taken as
+''   idle: the CMD13 after a $0D and the re-send after a $0B go out without waiting, and the
+''   busy-wait records (debugGetLastBusyMs() and the health records) keep the previous call's
+''   values.
+'' With LT_NO_TOKEN_GAP | LT_BARE_DESELECT, no transaction carries a gap byte before its first
+'' data token or a clocked byte after an endTransaction() end. No flag reaches writeSector()'s
+'' failure paths, which recover the card through recoverToIdle().
+''
+'' Sticky: the flags hold until set again. Neither clearTestErrors() nor quietTestHooks() clears or
+'' sets them aside, as for the [SD_INCLUDE_INSTRUMENT] knobs; a test that sets them restores 0.
+''
+'' @param ltBits - LT_* bits (0 = the driver's line timing)
+
+  test_line_timing := ltBits
 
 PUB setTestForceHighSpeedMismatch(count)
 '' TEST HOOK: the next `count` high-speed verify reads fail. One that passes its own CRC check
@@ -21799,8 +21843,8 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
   ' the $00 a held-low line gives (an R1 that arrived, clean), with CS left low for the
   ' token wait that follows, which the same mode reads as $00 (see readSector()).
   if test_force_no_answer == 1
-    bForged := true                                                                 '  nothing is sent
-    pinh(cs)
+    bForged := true                                                                 '  the frame is not sent
+    endTransaction()                                                                '  ended as the real timeout below ends its transaction
     response := false
     timed_out := true
     cmd_r1_ms := -1
@@ -21867,7 +21911,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
       if response <> $FF AND response <> RX_EXPIRED
         noteOutOfStep(RF_OFF_GRID, op, response)                                    '  skipped, and recorded
       if --polls_left == 0 OR (GETCT() - r1_start_ct) +>= span                      '  check timeout: the byte bound, or 1 s
-        pinh(cs)                                                                  '  CS HIGH = deselected (standard active-LOW)
+        endTransaction()                                                          '  CS HIGH = deselected (standard active-LOW), one byte clocked after
         response := false
         timed_out := true
         cmd_r1_ms := -1                                                        '  marker for timeout
@@ -21918,7 +21962,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
     ' erasing, so the erase would be reported done early. The spec does not state this for an
     ' erase; the driver applies the write's rule to it.
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55 AND op <> CMD38
-      pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
+      endTransaction()                                                              '  CS HIGH = deselected (standard active-LOW), one byte clocked after
 #ifdef SD_INCLUDE_DEBUG
   ' The frame is over. Safe as the last statement because this method has exactly one
   ' exit -- do not add a `return` above, which would skip this clear.
@@ -22011,8 +22055,7 @@ PRI initBusyWait() : waited_us | t0, seen, span, line_span
 #ifdef SD_INCLUDE_TEST_HOOKS
   test_init_line_ms := 0                                                        ' one-shot
 #endif
-  pinh(cs)
-  sp_transfer_8($FF)                                                            ' 8 clocks with CS high after the deselect
+  endTransactionClocked()                                                       ' deselect, then 8 clocks with CS high
 
 PRI noteOutOfStep(cause, op, seen)
 ' Record a reply an ordinary card has been seen to give that is not the plain answer: the
@@ -22210,7 +22253,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         if sendStopTransmission(FALSE) < 0
           recoverToIdle()
         else
-          pinh(cs)
+          endTransaction()
         status := E_IO_ERROR
         quit                                                                  ' deterministic -- no retry can help
 
@@ -22220,8 +22263,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         ' send the command again. Exhaustion is reported rather than retried
         ' forever, and E_CRC_ERROR is what this loop already returns when the CRC is
         ' what failed.
-        pinh(cs)
-        sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
+        endTransactionClocked()                                                 ' 8 NCS recovery clocks (CS HIGH, SD spec)
         if attempt < MAX_READ_CRC_RETRIES
           DEBUG[CH_SECTOR]("  [readSector] CMD17 REFUSED on command CRC attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " - retrying")
           next
@@ -22289,14 +22331,15 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
           ' answer.
           '
           ' $00 IS THE LINE HELD LOW, not a byte the card sent, and it keeps the exit it had: no
-          ' frame is sent into a card that is holding the line, the card is deselected, and the
-          ' no-answer mark above is what the caller's verdict reads.
+          ' frame is sent into a card that is holding the line, the card is deselected (with the
+          ' one byte every transaction's end clocks), and the no-answer mark above is what the
+          ' caller's verdict reads.
           if rxByte == 0
-            pinh(cs)
+            endTransaction()
           elseif sendStopTransmission((rxByte & $F0) == 0) < 0
             recoverToIdle()
           else
-            pinh(cs)
+            endTransaction()
           status := E_BAD_RESPONSE
           quit
         if (GETCT() - timeout) +>= span
@@ -22335,7 +22378,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
             if last_cmd12_busy == 1 OR last_cmd12_busy == 3
               card_no_answer := TRUE                                               ' the stop drew no R1, or its busy never ended: the card gave no answer
           else
-            pinh(cs)
+            endTransaction()
           quit
       if status < 0                                                             '  token error or timeout
         quit                                                                    '   exit retry loop
@@ -22470,7 +22513,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         if sendStopTransmission(FALSE) < 0
           recoverToIdle()
         else
-          pinh(cs)                                            '  deselect: the transfer is abandoned
+          endTransaction()                                    '  deselect: the transfer is abandoned
         ' NOT retried. The CRC retry loop exists for a DATA error, where a re-read can
         ' plausibly succeed. A streamer that never finished is a hardware-level
         ' non-completion, and re-arming the same burst would risk another full ceiling
@@ -22521,7 +22564,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' A targeted injection overrides the skip - an instrument that silently
       ' does nothing on one class of card is worse than no instrument.
       if ((NOT crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)) AND NOT inject_fail
-        pinh(cs)                                                                ' Deselect card - skip CRC check
+        endTransaction()                                                        ' Deselect card - skip CRC check
         quit                                                                    ' Exit retry loop (assume success)
       crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
       ' TEST HOOK: Force CRC mismatch for error injection testing
@@ -22537,14 +22580,13 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 #ifdef SD_INCLUDE_HEALTH
         diag_crc_matches++
 #endif
-        pinh(cs)                                                                ' Deselect card - CRC OK
+        endTransaction()                                                        ' Deselect card - CRC OK
         quit                                                                    ' Exit retry loop on success
       else
 #ifdef SD_INCLUDE_HEALTH
         diag_crc_mismatches++
 #endif
-        pinh(cs)                                                                ' Deselect card before retry
-        sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
+        endTransactionClocked()                                                 ' Deselect card before retry, 8 NCS recovery clocks (CS HIGH, SD spec)
         if attempt < MAX_READ_CRC_RETRIES
           DEBUG[CH_SECTOR]("  [readSector] CRC MISMATCH attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - retrying")
         else
@@ -22867,7 +22909,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         if stop_status < 0
           recoverToIdle()                                                       ' Force card back to idle
         else
-          pinh(cs)                                                              ' Deselect card
+          endTransaction()                                                      ' Deselect card
         if bCrcDeferred
           crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -22927,7 +22969,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           if sendStopTransmission(FALSE) < 0
             recoverToIdle()
           else
-            pinh(cs)
+            endTransaction()
           DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ABORTED at ", udec_(sectors_read), " of ", udec_(count), " - stream stopped deliberately, nothing inferred about CMD23")
         else
           ' CMD23 path: card should have auto-stopped after N sectors
@@ -22973,7 +23015,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             noteStatusCheck(SU_READ_SECTORS, CSTAT_NOT_CHECKED)                 ' no CMD13 was sent: the read is reported unverified
             DEBUG[CH_SECTOR]("  [readSectors] CMD23 demotion: CMD12 not confirmed, tolerated")
           else
-            pinh(cs)                                                            ' Deselect card
+            endTransaction()                                                    ' Deselect card
             DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, verify byte ", uhex_byte_(resp))
 
             ' CMD13: Verify card internal state after multi-block read
@@ -23300,16 +23342,18 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 '
 ' PNY COMPATIBILITY: This implementation follows strict SPI write protocol:
 ' 1. CMD24 with sector address
-' 2. Data start token ($FE)
+' 2. One gap byte ($FF), then the data start token ($FE) (sendStartToken())
 ' 3. 512 bytes of data via streamer (hub -> MOSI)
 ' 4. 2 CRC bytes (calculated CRC-16-CCITT, high byte first)
 ' 5. Wait for data-response token ($x5 = accepted)
 ' 6. Wait for MISO to go HIGH ($FF = programming complete)
 ' CRITICAL: CS must stay LOW and clocking must continue during entire busy period!
+' 7. CS high, one byte clocked (endTransaction()), then the status check (CMD13)
 ' A block answered with the CRC-error token ($0B), or a CMD24 refused on its own CRC-7
 ' (R1 bit 3), is re-sent from step 1 once the card is idle again, up to
-' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop. Nothing is sent between a
-' $0B refusal's busy wait and its re-send (an SD_INCLUDE_INSTRUMENT build can be told to send one
+' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop. Between a $0B refusal's busy
+' wait and its re-send only the transaction's end is sent (CS high, one byte clocked;
+' endTransaction()) (an SD_INCLUDE_INSTRUMENT build can be told to send one
 ' CMD13 there, or to clock the chip-select pattern of one with no command, only when the re-send
 ' will follow: debugSetCmd13BeforeResend(), debugSetGapBeforeResend()), and a re-send that fails
 ' returns its own error.
@@ -23434,7 +23478,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' write error ($0D) is the card reporting a fault of its own, an unknown token is not
   ' understood, a fatal R1 is deterministic, and a CMD24 that never answered left the
   ' card's state unknown -- none of those is re-sent. A $0B re-send follows the busy
-  ' wait the rejection branch already performs, with CS then raised and nothing else sent:
+  ' wait the rejection branch already performs, with CS then raised, the one idle byte every
+  ' transaction's end clocks, and nothing else sent:
   ' spec 7.3.3.1 names no step between a CRC refusal and the next command (it names CMD13
   ' only for a write error). A refused-CMD24 re-send follows the deselect and recovery
   ' clocks, as readSector's does. Either way the card is idle before it is addressed again.
@@ -23468,7 +23513,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
       diag_write_result := 1                                                    ' 1 = CMD24 fatal-R1
 #endif
-      pinh(cs)
+      endTransaction()
       status := E_IO_ERROR
     elseif resp & R1_CRC_ERROR                                                  ' Bit 3: the card REFUSED this CMD24 on its CRC-7 and did not execute it
       ' *** A REFUSED COMMAND MEANS THE CARD IS NOT LISTENING. *** Falling
@@ -23488,8 +23533,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
       diag_write_result := 9                                                    ' 9 = CMD24 refused on its command CRC (card never entered receive-data state)
 #endif
-      pinh(cs)
-      sp_transfer_8($FF)                                                        ' 8 NCS recovery clocks (CS HIGH, SD spec) -- as readSector's CMD17 arm
+      endTransactionClocked()                                                   ' 8 NCS recovery clocks (CS HIGH, SD spec) -- as readSector's CMD17 arm
       status := E_WRITE_REJECTED
       if attempt < MAX_WRITE_CRC_RETRIES
         DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC attempt ", udec_(attempt), "/", udec_(MAX_WRITE_CRC_RETRIES), " R1=", uhex_byte_(resp), " - re-sending")
@@ -23498,7 +23542,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     else
       if resp & R1_STALE_MASK                                                   ' Stale R1 bits: idle ($01), erase reset ($02), erase seq ($10). Bit 3 cannot reach here -- it is a refusal, and is taken above
         DEBUG[CH_SECTOR]("  [writeSector] CMD24 warning: R1=", uhex_byte_(resp), " (stale bits, proceeding)")
-      sp_transfer_8($FE)                                                        ' Data start token: the block is judged by its own data response
+      sendStartToken($FE)                                                       ' Gap byte, then the data start token: the block is judged by its own data response
 
       ' STREAMER BULK TRANSFER: Send 512 bytes from hub buffer to MOSI
       ' Pattern: SETXFRQ -> RDFAST -> DIRL/DRVL(SCK) -> WAITX -> XINIT -> WYPIN(clk) -> WAITXFI
@@ -23725,8 +23769,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
       ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so the
       ' bus is left usable; what is left is to make sure the caller is TOLD rather than handed
-      ' a success for a sector that was never sent. Nothing more is clocked into the card for
-      ' this block: it is deselected, and the call returns E_TIMEOUT (diagnostic code 10). A
+      ' a success for a sector that was never sent. Nothing more of this block is clocked into
+      ' the card: it is deselected and clocked as a multi-block write's expired burst is (CS high
+      ' and the clocks of recoverToIdle(), which ends nothing on the card: a card left in the
+      ' block's data phase may still be in it), and the call returns E_TIMEOUT (diagnostic code 10). A
       ' QUIT, not a return: the HEALTH counter after the loop must still see the re-sends that
       ' came before this attempt, and the post-loop success steps are skipped because status
       ' is not SUCCESS.
@@ -23736,7 +23782,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
         diag_write_result := 10                                                 '  10 = data burst expired
 #endif
-        pinh(cs)                                            '  deselect: the transfer is abandoned
+        recoverToIdle()                                     '  deselect and clock with CS high: the transfer is abandoned
         quit                                                '  never re-sent: the retry is for the card's CRC verdict, not for a burst that did not finish
 
       ' SD protocol: CRC high byte first, then low byte. In a shipping build every card
@@ -23765,7 +23811,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         diag_write_dresp := $FF
 #endif
         status := E_TIMEOUT
-        pinh(cs)
+        recoverToIdle()                                                         ' no response: the card's place in the block is not known, so it is recovered as writeSectors() recovers one
       else
 #ifdef SD_INCLUDE_HEALTH
         diag_write_dresp := resp                                                ' Capture data response token (masked)
@@ -23798,10 +23844,20 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           ' skipping the busy wait is not paid here -- it is paid by the NEXT operation,
           ' which fails for a reason that has nothing to do with itself. The re-send below
           ' IS that next operation, which is why it is taken only once the card is idle.
+#ifdef SD_INCLUDE_TEST_HOOKS
+          ' TEST HOOK (setTestLineTiming(), LT_NO_BUSY_AFTER_REFUSAL): the busy wait is skipped
+          ' and the transaction ends at once. The card is then taken as idle, as a busy wait
+          ' that read $FF reports it.
+          if test_line_timing & LT_NO_BUSY_AFTER_REFUSAL
+            busy_status := SUCCESS
+          else
+            busy_status := waitBusyComplete()
+#else
           busy_status := waitBusyComplete()
+#endif
           if busy_status < 0
             DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after a rejected block - next command may be refused")
-          pinh(cs)
+          endTransaction()
 
           ' $0D is the token for which the spec names CMD13 as the way to learn the cause
           ' (7.3.3.1). The write is already rejected, so the CMD13 does not change the status
@@ -23839,7 +23895,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
             resend_cmd13_count++
           ' debugSetGapBeforeResend(): the same moment and the same test, and the chip-select pattern
           ' of sendCmd13Transaction() with no command in it: the control for the CMD13 above. Two bytes
-          ' of $FF with CS high, then CS low for the rest, then CS high as that transaction ends. A
+          ' of $FF with CS high, then CS low for the rest, then the end that transaction has
+          ' (endTransaction()). A
           ' MOSI held high carries no start bit, so the card sees no command.
           if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES AND resend_gap_bytes > 0
             resend_insert_ticks := GETCT()
@@ -23847,7 +23904,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               sp_read_ff(0, 2)
               pinl(cs)
               sp_read_ff(0, resend_gap_bytes - 2)
-              pinh(cs)
+              endTransaction()                                                  ' ended as sendCmd13Transaction() ends
             else
               sp_read_ff(0, resend_gap_bytes)                                   ' no room for a selected part: CS stays high
             resend_insert_ticks := GETCT() - resend_insert_ticks
@@ -23856,7 +23913,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 
           ' THE RE-SEND. The card discarded the block, it is idle (its busy wait ended above,
           ' and CS is high), and attempts remain: send the same block again under a new
-          ' CMD24, with nothing between (an SD_INCLUDE_INSTRUMENT build asked with
+          ' CMD24, with nothing between but the transaction's end (an SD_INCLUDE_INSTRUMENT build asked with
           ' debugSetCmd13BeforeResend() sends one CMD13 first, and one asked with
           ' debugSetGapBeforeResend() clocks the same chip-select pattern with no command). A card
           ' still busy is not re-addressed -- E_WRITE_REJECTED stands.
@@ -23887,19 +23944,21 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
       diag_write_result := 6                                                    ' 6 = busy timeout
 #endif
-      ' *** THIS pinh(cs) DOES NOT STOP THE PROGRAM. *** Dropping CS leaves the card to
+      ' *** THIS DESELECT DOES NOT STOP THE PROGRAM. *** Dropping CS leaves the card to
       ' tri-state DataOut and keep going, so the caller's NEXT
       ' command reselects it mid-program and is rejected (E_BAD_RESPONSE, -3). Holding CS
       ' asserted across the timeout gives the same -3, so the deselect is not what
-      ' causes the rejection.
-      pinh(cs)
+      ' causes the rejection. The card is clocked with CS high as writeSectors() clocks one stuck busy
+      ' (recoverToIdle(): CS high and the idle clocks). Its MISO verdict is not used here: a
+      ' deselected card that is still programming may leave the line low or released.
+      recoverToIdle()
       status := E_CARD_BUSY
 
 #ifdef SD_WRITE_TRACE
   trace_rec := @trace_idle                                                      ' the last attempt's record is complete: the CMD13 below, and every later command, store elsewhere
 #endif
   if status == SUCCESS
-    pinh(cs)
+    endTransaction()
 #ifdef SD_INCLUDE_HEALTH
     diag_write_result := 7                                                      ' 7 = success
 #endif
@@ -24109,9 +24168,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       failure_msg_ptr := @msg_ws_cmd25_fatal
       last_cmd25_r1 := resp
       last_cmd25_fail := 2                                                       ' CMD25 refused; nothing was transferred
-      pinh(cs)
+      endTransaction()
     else
       ' Write each sector
+      sendTokenGap()                                                            ' the gap byte after CMD25's R1, ahead of the first $FC below
       sectors_written := 0
       failure_path := 0                                                         ' 0=ok, 1=no answer or an expired burst, 2=card answered the block, 3=stuck busy
       repeat count
@@ -24123,7 +24183,9 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         p_buf := p_buffer + (sectors_written * SECTOR_SIZE)                     ' Calculate buffer position
 
         ' Send multi-block write start token ($FC, NOT $FE!). The block is judged by its own
-        ' data response.
+        ' data response. The first $FC after each CMD25's R1 follows the gap byte sent where that
+        ' R1 was taken (sendTokenGap()); every later one follows the busy wait that ended the
+        ' block before it, which has read at least one $FF.
         sp_transfer_8(TOKEN_START_MULTI_WRITE)                                  ' $FC
 
         pinclear(_mosi)                                                         ' Clear smart pin mode
@@ -24244,7 +24306,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
               setPostLoopFail(6)                                                ' records nothing: the refusal stays the path
               recoverToIdle()                                                   ' Force card back to idle
             else
-              pinh(cs)                                                          ' Deselect card
+              endTransaction()                                                  ' Deselect card
               if noteStatusCheck(SU_WRITE_SECTORS, checkCardStatus(@"writeSectors")) < 0
                 postloop_msg_ptr := @msg_ws_cmd13_failed                        ' the card reports a fault: the block is not written again
               else
@@ -24275,8 +24337,9 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
                       failure_msg_ptr := @msg_ws_cmd25_fatal
                       last_cmd25_r1 := resp
                       last_cmd25_fail := 2                                      ' the resumed CMD25 refused; nothing of the rest was transferred
-                      pinh(cs)
+                      endTransaction()
                     else
+                      sendTokenGap()                                            ' the gap byte after the resumed CMD25's R1, ahead of its first $FC
                       failure_path := 0                                         ' open again: the next block is the next of the range
                       bResume := TRUE
             if bResume
@@ -24353,7 +24416,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           setPostLoopFail(6)
           recoverToIdle()                                                       ' Force card back to idle
         else
-          pinh(cs)                                                              ' Deselect card
+          endTransaction()                                                      ' Deselect card
 
           ' CMD13: Verify card internal state after multi-block write
           ' A skipped check (CSTAT_NOT_CHECKED) is not path 7: no fault was reported, so the
@@ -25058,6 +25121,56 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff
   test_cmd12_stops_sent++                               ' the stop has gone out and been answered or timed out: counted for getTestCmd12StopCount()
 #endif
 
+PRI sendTokenGap()
+' The gap byte between a write command's R1 and its first data packet: one $FF clocked with CS
+' low. The card answers the command, and the host's next byte after the R1 is the packet's start
+' token; this byte is the one byte the MMC/SDC SPI write timing leaves between the response and
+' the packet (at least one). Called by sendStartToken() and by writeSectors() ahead of the first
+' $FC after each CMD25's R1. Not sent between blocks of one CMD25: the busy wait that ends a
+' block has already read at least one $FF.
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_line_timing & LT_NO_TOKEN_GAP
+    return                                              ' LT_NO_TOKEN_GAP: the token follows the R1 at once
+#endif
+  sp_transfer_8($FF)
+
+PRI sendStartToken(token)
+' Send a write's data start token after its command's R1: the gap byte (sendTokenGap()), then
+' the token. Called with CS low, straight after the R1 of the command that opens the write.
+'
+' @param token - The start token ($FE for a single block)
+
+  sendTokenGap()
+  sp_transfer_8(token)
+
+PRI endTransaction()
+' End a transaction: raise CS, then clock one byte with CS high. The card releases DataOut in
+' step with SCLK, so a transaction that ends with CS raised and no clock after it leaves the card
+' driving the line until something clocks it. The driver's next command clocks its own lead byte
+' with CS high first, so for the driver the byte changes nothing; it releases the line at the end
+' of each call for another device on the same SPI pins (the P2 Edge module's flash shares the
+' onboard socket's). Called where the transaction is over and nothing follows on the card but the
+' next command's own lead.
+' Not used where CS is raised for another reason: between CMD55 and its ACMD, in init's own
+' recovery clocks, in recoverToIdle() and in do_release_card, each of which clocks what it needs.
+
+  pinh(cs)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_line_timing & LT_BARE_DESELECT
+    return                                              ' LT_BARE_DESELECT: CS raised, nothing clocked
+#endif
+  sp_transfer_8($FF)
+
+PRI endTransactionClocked()
+' End a transaction: raise CS, clock one byte with CS high. The same wire as endTransaction() at
+' flags 0; unlike it, setTestLineTiming() never takes the byte away. Used by the ends whose byte
+' is part of their own recovery (a CRC retry's deselect, the init busy wait, the probes, the
+' debug raw frames), so LT_BARE_DESELECT changes only the plain ends.
+
+  pinh(cs)
+  sp_transfer_8($FF)
+
 PRI endAbandonedRead(bIdle)
 ' End a data read that is being given up after its command went out and before its block was
 ' taken, then deselect the card. Called with CS low, in place of the bare pinh(cs) such an exit
@@ -25086,15 +25199,17 @@ PRI endAbandonedRead(bIdle)
   if sendStopTransmission(bIdle) < 0
     recoverToIdle()
   else
-    pinh(cs)
+    endTransaction()
 
 PRI endTokenlessRead(rxByte)
 ' End a byte-by-byte CMD17 read whose start token was not found, for the readers that send
 ' the command with cmd() and poll for the token themselves (the two init probes and the DEBUG
 ' slow read). The rule is the single-block read's own (readSector()), by the last byte the
 ' wait read:
-'   - the command drew no R1: cmd() has already raised CS, and nothing more is sent;
-'   - $00, the line held low: the card is deselected and nothing is sent into it;
+'   - the command drew no R1: cmd() has already ended the transaction (endTransaction()), so CS
+'     is only confirmed high; nothing else is sent;
+'   - $00, the line held low: the card is deselected (one idle byte with CS high) and nothing is
+'     sent into it;
 '   - $FF, or a receive that expired (the wait ran out), or a data error token ($01..$0F): the
 '     card is sending nothing, and the read is stopped with the stuff byte's slot read as the
 '     stop's R1;
@@ -25104,14 +25219,17 @@ PRI endTokenlessRead(rxByte)
 '
 ' @param rxByte - The last byte the token wait read
 
-  if cmd_r1_ms < 0 OR rxByte == 0
-    pinh(cs)
+  if cmd_r1_ms < 0
+    pinh(cs)                                                                    ' cmd() ended the transaction when no R1 came
+  elseif rxByte == 0
+    endTransaction()
   else
     endAbandonedRead(rxByte == $FF OR rxByte == RX_EXPIRED OR (rxByte & $F0) == 0)
 
 #ifdef SD_INCLUDE_INSTRUMENT
 PRI do_debug_raw_command(op, arg) : r1 | st
-' Worker side of debugRawCommand(): one command frame, its reply, CS high and 8 recovery clocks.
+' Worker side of debugRawCommand(): one command frame, its reply, CS high and at least 8 recovery
+' clocks (16 where the command's own end has already clocked a byte).
 ' CMD12 goes out as init's CMD12 ahead of its first CMD0 does: the byte before the frame is clocked
 ' as cmd() clocks it and NOT judged (no wait for a busy level), then sendStopTransmission(): stuff
 ' byte, the first non-$FF byte as R1, and the busy wait after a $00. CMD13 is
@@ -25136,12 +25254,12 @@ PRI do_debug_raw_command(op, arg) : r1 | st
       r1 := -1
     else
       r1 := last_cmd12_r1
-  pinh(cs)
-  sp_transfer_8($FF)                                    ' 8 recovery clocks with CS high
+  endTransactionClocked()                               ' CS high and 8 recovery clocks
 
 PRI do_debug_raw_frame(op, arg, crcByte) : r1
 ' Worker side of debugRawFrame(): one frame through cmdWithCRC(), the one frame builder, carrying
-' the frame's own CRC-7 or the caller's byte; its R1; CS high and 8 recovery clocks. cmdWithCRC()
+' the frame's own CRC-7 or the caller's byte; its R1; CS high and 16 recovery clocks, the first 8
+' clocked by cmdWithCRC()'s own end and the rest here. cmdWithCRC()
 ' raises CS itself for all four commands. Its return is the R3/R7 register for CMD8 and CMD58,
 ' so the R1 is taken from diag_cmd_last_r1, which it latches for every command before that tail
 ' (an SD_INCLUDE_DEBUG field; SD_INCLUDE_INSTRUMENT implies SD_INCLUDE_DEBUG). Any other op, or a
@@ -25160,8 +25278,7 @@ PRI do_debug_raw_frame(op, arg, crcByte) : r1
     return -1                                           ' no end bit: nothing is sent
   cmdWithCRC(op, arg, crcByte)
   r1 := diag_cmd_last_r1                                ' the R1 itself; -1 when its wait timed out
-  pinh(cs)
-  sp_transfer_8($FF)                                    ' 8 recovery clocks with CS high
+  endTransactionClocked()                               ' CS high and 8 recovery clocks
 
 #endif
 
@@ -25379,7 +25496,7 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout, pre_long, pre_late
     else
       status := sp_transfer_8($FF)
 
-  pinh(cs)                                              '  deselect card
+  endTransaction()                                      '  deselect card, one byte clocked after
 
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' *** THE ONE WAY TO MAKE A CARD REPORT A FAULT ABOUT ITSELF. ***
@@ -25869,8 +25986,7 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token, span
       BYTE[@buf + idx] := sp_transfer_8($FF)
     recv_crc := sp_transfer_8($FF) << 8
     recv_crc |= sp_transfer_8($FF)
-    pinh(cs)                                                                    ' Deselect card
-    sp_transfer_8($FF)                                                          ' 8 NCS recovery clocks (CS HIGH, SD spec)
+    endTransactionClocked()                                                     ' Deselect card, 8 NCS recovery clocks (CS HIGH, SD spec)
 
     calc_crc := calcDataCRC(@buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -26020,8 +26136,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
     BYTE[@fat_buf + idx] := sp_transfer_8($FF)
   sp_transfer_8($FF)                                                            ' discard CRC byte 1
   sp_transfer_8($FF)                                                            ' discard CRC byte 2
-  pinh(cs)
-  sp_transfer_8($FF)                                                            ' NCS recovery clocks (CS HIGH, SD spec)
+  endTransactionClocked()                                                       ' deselect, NCS recovery clocks (CS HIGH, SD spec)
 
   truth_crc := calcDataCRC(@fat_buf, SECTOR_SIZE)
   DEBUG[CH_INIT]("    [probeSpiCeiling] ground truth captured at 1 MHz (CRC=", uhex_word_(truth_crc), ")")
@@ -26470,11 +26585,11 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
   ' byte. That card is busy, not reading, and it is deselected as before, as the single-block
   ' read deselects one (endTokenlessRead()).
   if status == E_TIMEOUT AND resp == $00
-    pinh(cs)                                            '  CS HIGH = deselected
+    endTransaction()                                    '  CS HIGH = deselected
   elseif status == E_TIMEOUT OR status == E_BAD_RESPONSE
     endAbandonedRead(status == E_TIMEOUT)
   else
-    pinh(cs)                                            '  CS HIGH = deselected
+    endTransaction()                                    '  CS HIGH = deselected
 
 PRI fetchCSD(p_csd) : status
 ' Read CSD register using CMD9 - reads 16-byte CSD register into buffer.
@@ -27218,7 +27333,7 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout, span
       else
         diag_crc_mismatches++
         DEBUG[CH_SECTOR]("  [readSectorSlow] CRC MISMATCH! recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc))
-    pinh(cs)                                            '  Deselect card
+    endTransaction()                                    '  Deselect card
   else
     endTokenlessRead(rxByte)                            '  no start token: the read is ended as readSector() ends its own, then the card is deselected
 
@@ -27298,7 +27413,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         failed_cmd := 38
         failed_r1 := resp
         failed_msg_ptr := @msg_erase_fatal
-        pinh(cs)
+        endTransaction()
         status := E_BAD_RESPONSE
       else
         ' Wait for busy completion (MISO returns to $FF). cmd() leaves CS low after CMD38's
@@ -27320,7 +27435,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
             failed_cmd := 38
             failed_msg_ptr := @msg_erase_busy
             quit
-        pinh(cs)
+        endTransaction()
 
   ' The erase is over, whether or not it completed: clean handle buffers inside the range
   ' now hold what the card holds, whatever that is (see reloadHandleBuffers()).

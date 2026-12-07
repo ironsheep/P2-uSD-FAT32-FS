@@ -163,13 +163,16 @@ Same as CMD17, but continues sending blocks until CMD12 (STOP_TRANSMISSION)
 ### CMD24 - WRITE_BLOCK
 ```
 Argument: address
-Response: R1, then host sends: Start token (0xFE) + 512 bytes + 2-byte CRC
+Response: R1, then host sends: one 0xFF gap byte (at least one byte is required between the
+R1 and the packet), then Start token (0xFE) + 512 bytes + 2-byte CRC
 Card responds with data response token, then goes busy (DO=LOW)
+Each transaction ends with CS raised and one 0xFF clocked with CS high
 ```
 
 ### CMD25 - WRITE_MULTIPLE_BLOCK
 ```
-Same as CMD24, but use token 0xFC for each block, 0xFD to stop
+Same as CMD24, but use token 0xFC for each block, 0xFD to stop. The gap byte follows the
+CMD25 R1 only; each later block's token follows the busy wait that ended the block before it.
 ```
 
 ### CMD12 - STOP_TRANSMISSION

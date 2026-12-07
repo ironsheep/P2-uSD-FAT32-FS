@@ -895,6 +895,16 @@ Invariance is not merely argued — it was **measured**: sweeping the streamer's
 
 **The general lesson, which outlives this bug.** When a smart pin's timing is anchored by an instruction you execute, every instruction between that anchor and the dependent event is part of the timing contract. A hub-touching instruction in that window silently converts a timing constant into something that is not one. What *else* it then depends on can be genuinely hard to pin down — in this driver's case it was never identified, and the fault was observed exactly once despite the ordering being present in eighteen releases. The remedy does not require knowing: move the variable-latency instruction out of the window and the question stops mattering.
 
+### How a Write Block Begins and a Transaction Ends
+
+**A write's start token follows a gap byte.** ChaN's *How to Use MMC/SDC* (its write-timing figure) leaves at least one byte between CMD24's R1 and the data packet. The driver clocks exactly one `$FF` with CS low after the R1, then the token: R1, `$FF`, `$FE` for a single block, and R1, `$FF`, `$FC` for the first block of a `CMD25` (and of each `CMD25` sent again to resume a multi-block write after a refused block). The blocks after the first in one `CMD25` need no gap byte of their own: each follows the busy wait that ended the block before it, which has read at least one `$FF`. The data response, the busy wait and the `$FD` stop follow as the SD specification gives them.
+
+**A transaction ends with CS raised and one `$FF` clocked.** The card releases DataOut in step with SCLK, so the byte lets it let go before the next command begins; the same source says the dummy byte tends to resolve compatibility problems on some cards. Every end of a card transaction takes this one byte: a read or write's success, the refusal and give-up exits, the register reads, the erase, the CMD13 status transaction and the tail of a command that releases CS itself, CMD0 included. Four things are deliberately different: the deselect between CMD55 and its ACMD (`cmd()` leaves CS low for a command that follows), the stop frames sent with CS low inside a stream, the two clock bytes with CS high that open the CMD13 transaction, and the recovery paths (`recoverToIdle()`, the card release, init's power-up and recovery clocks), each of which clocks what it needs. Every command also opens with one byte clocked with CS high and one with CS low (the preselect byte) before its frame. A single-block write that gets no data response, whose busy wait runs out, or whose burst expires is recovered as a multi-block write's failure is, by `recoverToIdle()`.
+
+`setTestLineTiming()` (`SD_INCLUDE_TEST_HOOKS`) drops the gap byte, the end byte or the busy wait after a refused block, so one card can be run with and without each; its default, 0, is the framing described here.
+
+**What it costs.** One byte is 8 SPI clocks, about 0.35 µs at 22.9 MHz. A single-block write gains three (its gap, its end and the end of its `CMD13` status check), a single-block read and each other command one; on the wire that is under 1% of the roughly 4,150 clocks of a sector transfer, and each byte is also one short call. A multi-block write gains one gap byte per `CMD25`, not per block.
+
 ### Receive Alignment and Socket Timing
 
 The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.8.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. Its passing band has been measured directly on hardware, with three results a reader of this driver should know.
@@ -1356,8 +1366,8 @@ it off until the next mount.
 
 **A refused block is sent again.** `writeSector()` re-sends a block the card answers
 with `$0B`, after the card's busy period, up to `MAX_WRITE_CRC_RETRIES` (3) attempts in
-all — the mirror of the read path's retry. Nothing is sent between the refusal's busy wait
-and the re-send: the specification names no step there (7.3.3.1 names `CMD13` only for a
+all — the mirror of the read path's retry. Between the refusal's busy wait and the re-send
+only the transaction's end is sent (CS high, one byte clocked): the specification names no step there (7.3.3.1 names `CMD13` only for a
 write error). A re-send is an attempt like the first: when its own answer is a failure — no
 data response, a token whose status the spec does not define, a write error — the write
 returns that attempt's error, and no other recovery is tried. A `CMD24` the card refuses on its own CRC-7
@@ -2009,7 +2019,8 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 | `setTestMaxClusters(max)` | Set artificial cluster limit (disk-full testing) |
 | `setTestMaxDirEntries(max)` | Set artificial directory size limit in entries (directory-limit testing) |
 | `getTestErrorCount() : count` | Count of injected test errors triggered |
-| `clearTestErrors()` | Reset all injection state, leaving no residue |
+| `setTestLineTiming(ltBits)` | Drop framing steps from the driver's transactions: `LT_NO_TOKEN_GAP` (no gap byte before a write's start token), `LT_BARE_DESELECT` (a transaction's end clocks nothing after CS rises), `LT_NO_BUSY_AFTER_REFUSAL` (`writeSector()` ends a refused block's transaction with no busy wait). 0 is the default; sticky; not cleared by `clearTestErrors()` |
+| `clearTestErrors()` | Reset all injection state, leaving no residue (the line-timing flags are a timing setting, not injected state, and stay) |
 
 **Destructive card operations.** Same flag, and for the same reason. These two do not
 make an operation fail -- they succeed, and the card's contents go with them. They were

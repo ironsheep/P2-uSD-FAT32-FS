@@ -568,7 +568,11 @@ session's history of that write.
 makes on the card is bounded: a command's R1, a read's start token, a write's busy, a streamer
 burst. A call that meets a fault returns that fault's error (`E_TIMEOUT`, `E_BAD_RESPONSE`,
 `E_CRC_ERROR`, `E_IO_ERROR` and so on), raises CS, and the next call talks to the card as it
-would have. The driver runs no recovery of its own between calls. A card that a fault has left
+would have. The only recovery inside the failed call is on the line: the transaction ends with
+CS raised and one byte clocked, and a write whose burst expired, which got no data response, or
+whose busy wait ran out, or a read whose stop went unanswered, first clocks the card with CS
+high (80 clocks or more). That ends nothing on the card: a card left inside a transfer may still
+be in it at the next call. The driver runs no recovery of its own between calls. A card that a fault has left
 out of step answers the next call wrongly or not at all, and that call returns its own error in
 turn. `unmount()` then `mount()` (or `initCardOnly()`) initialises the card again from CMD0.
 
