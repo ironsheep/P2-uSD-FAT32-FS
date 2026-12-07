@@ -13,6 +13,7 @@ Comprehensive card identification, compatibility, and performance rankings for t
 - [5. Tested Card Library](#5-tested-card-library)
 - [6. Performance Rankings](#6-performance-rankings)
 - [7. Key Observations](#7-key-observations)
+  - [Choosing the system clock](#choosing-the-system-clock-default-speed-against-high-speed)
 - [8. Socket Timing Differences](#8-socket-timing-differences)
 
 ---
@@ -452,6 +453,46 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
 
 - **Samsung PRO Endurance and Amazon Basics lead at both speeds** with near-identical scores (98–99). At 250 MHz, Samsung PRO Endurance takes the top spot; at 350 MHz, Amazon Basics edges ahead due to stronger single-sector write performance.
 
+### Choosing the system clock: default speed against high speed
+
+The SPI clock is always `sysclk / (2 × hp)`. The half-period, hp, is a whole number of system clocks, never less
+than 4. The driver picks the smallest hp that keeps the clock at or under the mode's limit: 25 MHz at default speed,
+50 MHz at high speed. Because hp never goes below 4, high speed runs at exactly `sysclk / 8` at every supported clock.
+It would reach 50 MHz only at 400 MHz, beyond the P2's range.
+
+| sysclk | Default speed | High speed | High speed over default |
+|---|---:|---:|---:|
+| 200 MHz | 25.000 MHz (hp 4) | 25.000 MHz (hp 4) | none |
+| 250 MHz | 25.000 MHz (hp 5) | 31.250 MHz (hp 4) | +25% |
+| 300 MHz | 25.000 MHz (hp 6) | 37.500 MHz (hp 4) | +50% |
+| 320 MHz, the documented maximum | 22.857 MHz (hp 7) | 40.000 MHz (hp 4) | +75% |
+
+- **An exact 25 MHz at default speed** needs a sysclk that is a multiple of 50 MHz. The best of those for high speed
+  is 300 MHz, where high speed runs at 37.5 MHz, +50% over default.
+- **The fastest high speed** comes from the highest sysclk: 40 MHz at 320 MHz. There default speed rounds down to
+  22.857 MHz, 8.6% under 25.
+- **So it is a trade-off.** Going from 300 to 320 MHz costs default speed 8.6% of its bus clock and gains high speed
+  6.7%. No clock in the supported range gives both 25 MHz and the fastest high speed; only 400 MHz would (hp 8 and 4).
+- **At 200 MHz high speed gains nothing.** Both modes run at 25 MHz, because high speed cannot go below hp 4.
+
+**A clock rate is not a throughput.** Only transfers that the bus limits scale with the SPI clock: multi-block raw
+reads and writes. Single-sector and file-level operations are bounded by the card's access time and by the driver's
+work between bursts, and a higher sysclk shortens that work. Measured on one card at 320 MHz, with the same driver in
+the same session (Lexar Red 64 GB, KB/s):
+
+| Operation | Default, 22.857 MHz | High speed, 40 MHz |
+|---|---:|---:|
+| Raw multi-block read, 32 KB | 2,181 | 3,261 |
+| Raw multi-block write, 32 KB | 1,943 | 2,759 |
+| Raw single-sector read | 937 | 1,098 |
+| File read, 256 KB | 1,218 | 1,514 |
+| File write, 32 KB | 470 | 427 |
+
+**What we recommend.** 320 MHz gives the fastest high speed and the least time between bursts. A program that stays
+at default speed and moves mostly large raw transfers could gain at 300 MHz, by up to the 9% bus-clock difference,
+less the extra time between bursts at the lower sysclk. We have not benchmarked 300 MHz, so that net gain is
+unmeasured.
+
 ---
 
 ## 8. Socket Timing Differences
@@ -496,6 +537,7 @@ resolution. The full account, including the method and its limits, is in [Socket
 
 | Date | Change |
 |------|--------|
+| 2026-12-07 | Added *Choosing the system clock* to section 7: the clock each mode reaches at each system clock, the trade-off between an exact 25 MHz and the fastest high speed, and one card's throughput in both modes |
 | 2026-08-17 | Added section 8: socket timing differences (onboard vs. external adapter), from the socket characterization campaign |
 | 2026-02-25 | Added purchase recommendations with images; reordered sections; expanded to 15 benchmarked cards; added register markings and rank columns; merged 350/250 MHz ranking tables; added correlation analysis |
 | 2026-02-24 | Initial release — 11 benchmarked cards, 22-card library |
