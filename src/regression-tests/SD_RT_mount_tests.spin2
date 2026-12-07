@@ -756,18 +756,18 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
 ' @local bWorkerAtStop - the worker's cog was running just before the closing stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFound(TRUE)
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bWorkerRuns, @"the worker's cog runs at the end of the run, which ends mounted", true)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0      ' read again, immediately before stop(): restoreFound() may have started a worker of its own
+    bWorkerAtStop := utils.workerRunning() <> 0         ' read again, immediately before stop(): restoreFound() may have started a worker of its own
     status := sd.stop()
     utils.noteValues2(@"   the worker's cog ran before the closing unmount() %d and just before stop() %d", bWorkerRuns, bWorkerAtStop)
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped after stop() (0 = stopped)", 0)
+    utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped after stop()", true)
     utils.evaluateSubValue(countFreeLocks(), @"free hardware locks after stop(): both of the driver's are back", locksFreeAtStart)
     utils.showSubTestResults()
     suite_done := 1
@@ -818,10 +818,11 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' stop() with no driver running has nothing to stop and says SUCCESS, not E_NOT_MOUNTED
     utils.startTest(@"stop() with no driver running returns SUCCESS")
     utils.setCheckCountPerTest(3)
+    utils.markCogsBeforeWorker()
     result := sd.stop()
     utils.evaluateSubValue(result, @"stop() with no driver", sd.SUCCESS)
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"no worker's cog runs (0 = stopped)", 0)
+    utils.evaluateSubValue(utils.cogsStartedSinceMark(), @"cogs the stop() started (0 = none)", 0)
     utils.showSubTestResults()
 
     ' ----------------------------------
@@ -908,7 +909,9 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' caller can tell from data, so a mount that counted one is a failure whatever it returned.
     utils.startTest(@"mount() with valid pins succeeds, counts no receive timeout, and sets the mount-default clock")
     utils.setCheckCountPerTest(3)
+    utils.markCogsBeforeWorker()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateSubValue(result, @"mount()", sd.SUCCESS)
     rxTimeouts := sd.getRxTimeoutCount()
     utils.evaluateSubValue(rxTimeouts, @"getRxTimeoutCount() after the mount", 0)
@@ -1059,7 +1062,9 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' call that is not refused has its worker stopped before the result is scored.
     utils.startTest(@"A valid pin set differing from the running one in CS, MOSI, MISO or SCK is refused by mount() and by initCardOnly()")
     utils.setCheckCountPerTest(8)
+    utils.markCogsBeforeWorker()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)         ' a worker is running (the pin refusals above may have stopped it)
+    utils.recordWorkerCog()
     utils.evaluateSubValue(result, @"mount() on the real pins (precondition: a worker runs on them)", sd.SUCCESS)
     utils.evaluateSubValue(probeRefused(sd.mount(SD_CS, otherDataPin(SD_MOSI), SD_MISO, SD_SCK), sd.E_BAD_PIN_CONFIG), @"mount() with another MOSI", sd.E_BAD_PIN_CONFIG)
     utils.evaluateSubValue(probeRefused(sd.mount(SD_CS, SD_MOSI, otherDataPin(SD_MISO), SD_SCK), sd.E_BAD_PIN_CONFIG), @"mount() with another MISO", sd.E_BAD_PIN_CONFIG)
@@ -1071,7 +1076,9 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     utils.showSubTestResults()
 
     utils.startTest(@"The real pins still mount after the refusals")
+    utils.markCogsBeforeWorker()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateSingleValue(result, @"mount()", sd.SUCCESS)
 
     ' ----------------------------------
@@ -1287,7 +1294,9 @@ PRI rawModeGroup() | result, bRaw, rawSpc, bRead, freeAfter
     utils.startTest(@"RAW -> FILESYSTEM upgrade mounts the card's volume")
     utils.setCheckCountPerTest(3)
     utils.evaluateSubBool(bRead, @"the MBR and the boot sector read raw before the upgrade (precondition)", true)
+    utils.markCogsBeforeWorker()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateSubValue(result, @"mount() upgrades from RAW", sd.SUCCESS)
     freeAfter := sd.sectorsPerCluster()
     utils.noteValues2(@"   sectorsPerCluster() %u after the upgrade; BPB_SecPerClus %u", freeAfter, rawSpc)
@@ -1815,7 +1824,7 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
 ' @local errCount - How many CMD24 frames the hook refused
 ' @local stopStatus - stop()'s return; -1 when no session was made
 ' @local stopErr - ERROR() straight after it; -1 when no session was made
-' @local workerCog - cogchk() of the worker's cog straight after the stop; -1 when no session was made
+' @local workerCog - workerStopped() straight after the stop (TRUE when the recorded cog is stopped); FALSE when no session was made
 ' @local locksAfter - Free hardware locks straight after the stop; -1 when no session was made
 ' @local bSession - No restore had failed, FAT1 was counted, the FSInfo sector was written and every read the restores need succeeded, so the session is made
 ' @local seedFree - FAT1's free clusters counted raw before the session; FSI_UNKNOWN when not counted
@@ -1841,7 +1850,7 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
     errCount := 0
     stopStatus := -1
     stopErr := -1
-    workerCog := -1
+    workerCog := 0                                      ' FALSE until workerStopped() has read a recorded, stopped cog
     locksAfter := -1
     seedFree := FSI_UNKNOWN
     bSeeded := FALSE
@@ -1869,7 +1878,9 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
             bSession := TRUE
     if bSession
         bSessionCellsKnown := FALSE                     ' until FAT1's first sector has been read after the session too
+        utils.markCogsBeforeWorker()
         mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        utils.recordWorkerCog()
         sd.clearTestErrors()
         bStaged := stageFsInfoChange()                  ' last before the stop, so no idle flush falls between and writes the FSInfo sector first
         sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
@@ -1879,7 +1890,7 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
         locksAfter := countFreeLocks()
         sd.setTestForceR1(-1, 0, 0)
         sd.clearTestErrors()
-        workerCog := cogchk(utils.COG_WORKER)
+        workerCog := utils.workerStopped()
     utils.noteValues4(@"   stop() %d, ERROR() %d, CMD24 frames refused %u, free hardware locks after it %d", stopStatus, stopErr, errCount, locksAfter)
     utils.evaluateSubValue(initStatus, @"initCardOnly() enters RAW mode (precondition)", sd.SUCCESS)
     utils.evaluateSubValue(mountStatus, @"mount() the volume, an upgrade from RAW (precondition)", sd.SUCCESS)
@@ -1887,7 +1898,7 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
     utils.evaluateSubBool(errCount > 0, @"precondition: the hook refused the unmount's write (the arm ran)", true)
     utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(workerCog, @"the worker's cog is stopped (0 = stopped)", 0)
+    utils.evaluateSubBool(workerCog <> 0, @"the worker's cog is stopped", true)
     utils.evaluateSubValue(locksAfter, @"free hardware locks straight after the failed unmount's stop(): both of the driver's are back", locksFreeAtStart)
     utils.showSubTestResults()
 
@@ -2025,7 +2036,9 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
         utils.setCheckCountPerTest(6)
         utils.evaluateSubValueHex(tranBefore, @"the card's CSD TRAN_SPEED before the mount, read raw in default speed (the specification fixes it at $32; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
         utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting", sd.HS_ALWAYS)
+        utils.markCogsBeforeWorker()
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        utils.recordWorkerCog()
         utils.evaluateSubValue(status, @"mount()", sd.SUCCESS)
         utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the mount (TRUE only on a card the table says switches)", cards.isYes(hsExpect))
         utils.evaluateSubValueHex(readTranSpeed(), @"the card's CSD TRAN_SPEED after the mount, read raw (high speed on a card the table says switches, else default; -1 = CSD unread)", cards.isYes(hsExpect) ? TRAN_SPEED_HIGH : TRAN_SPEED_DEFAULT)
@@ -2036,7 +2049,9 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     utils.setCheckCountPerTest(6)
     utils.evaluateSubValueHex(tranBefore, @"the card's CSD TRAN_SPEED before the mount, read raw in default speed (the specification fixes it at $32; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting", sd.HS_AUTO)
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateSubValue(status, @"mount()", sd.SUCCESS)
     utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the mount", false)
     utils.evaluateSubValueHex(readTranSpeed(), @"the card's CSD TRAN_SPEED after the mount, read raw (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
@@ -2046,7 +2061,9 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
 
     ' One HS_ALWAYS session, judged by the two tests after it
     setStatus := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     bHsMounted := sd.isHighSpeedActive()
     settingMounted := sd.highSpeedNegotiation()
     tranMounted := readTranSpeed()
@@ -2061,7 +2078,9 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     ' A second session, under HS_NEVER: a setting that is not the start mode in either build, so an
     ' unmount that reset only HS_ALWAYS leaves HS_NEVER in place and fails the last check.
     neverSetStatus := sd.setHighSpeedNegotiation(sd.HS_NEVER)
+    utils.markCogsBeforeWorker()
     neverMountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     neverSettingMounted := sd.highSpeedNegotiation()
     neverUnmountStatus := sd.unmount()
     neverSettingAfter := sd.highSpeedNegotiation()
@@ -2323,7 +2342,9 @@ PRI backToRaw() : bRaw
 ' @returns bRaw - TRUE when the driver is in RAW mode
 
     sd.unmount()
+    utils.markCogsBeforeWorker()
     bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.recordWorkerCog()
 
 PRI foundCopyOf(lba) : pFound
 ' The copy saveFound() kept of a sector, when the sector is one it recorded: sector 0, the boot
@@ -3161,7 +3182,10 @@ PRI probeCrcMismatchMount() | status, errCount, cardIdx, crcExpect
     sd.clearTestErrors()
     if status <> sd.SUCCESS
         utils.requireSetup(sd.unmount() == sd.SUCCESS, @"SETUP: unmount the refused mount of the probe CRC group")
-        utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the probe CRC group")
+        utils.markCogsBeforeWorker()
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        utils.recordWorkerCog()
+        utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount again after the probe CRC group")
 
 PRI workerStoppedElsewhere() | bRunning, status, stopErr
 ' One test, on stop()'s clause for a worker that was stopped some other way than stop() (a
@@ -3176,9 +3200,10 @@ PRI workerStoppedElsewhere() | bRunning, status, stopErr
 
     utils.startTest(@"stop() after the worker was stopped some other way returns E_NOT_MOUNTED, and returns both locks")
     utils.setCheckCountPerTest(4)
-    bRunning := cogchk(utils.COG_WORKER) <> 0
+    bRunning := utils.workerRunning() <> 0
     utils.evaluateSubBool(bRunning, @"the worker's cog runs before it is stopped (precondition)", true)
-    cogstop(utils.COG_WORKER)
+    if bRunning
+        cogstop(utils.workerCog())
     status := sd.stop()
     stopErr := sd.ERROR()
     utils.noteValues2(@"   stop() %d, ERROR() %d", status, stopErr)
@@ -3210,7 +3235,9 @@ PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus, spcAfter, 
     utils.setCheckCountPerTest(3)
     fatLba := 0
     bFound := FALSE
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     if status == sd.SUCCESS
         bRead := readRaw(0, @sectorBuffer) == sd.SUCCESS
         if bRead
@@ -3236,7 +3263,8 @@ PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus, spcAfter, 
         ' which writes nothing (no unmount runs), and stop() then ends the dead session.
         if mountStatus == sd.SUCCESS AND NOT bWriteOk
             utils.note(@"   the mount was accepted over a failed FAT read on a card that is not written: the worker is stopped without an unmount, so nothing is written")
-            cogstop(utils.COG_WORKER)
+            if utils.workerRunning()
+                cogstop(utils.workerCog())
             sd.stop()
     utils.noteValues4(@"   the FAT sector at %u made unreadable: mount() %d; then sectorsPerCluster() %d, clusterBytes() %d", fatLba, mountStatus, spcAfter, bytesAfter)
     utils.evaluateSubValue(mountStatus, @"mount() returns the failed read's own code", sd.E_CRC_ERROR)
@@ -3950,7 +3978,7 @@ PRI startCall(bRaw) : status
     else
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
-PRI refusedStartNoLock(pTitle, bRaw) | held, status, errCode
+PRI refusedStartNoLock(pTitle, bRaw) | held, status, errCode, started
 ' One test: with every free hardware lock held by this cog, mount() or initCardOnly() is refused
 ' with start()'s E_NO_LOCK, ERROR() says the same, and no worker is launched. A call that was
 ' not refused has its worker stopped, and the locks are given back, before anything is scored.
@@ -3960,11 +3988,14 @@ PRI refusedStartNoLock(pTitle, bRaw) | held, status, errCode
 ' @local held - Locks this cog took
 ' @local status - The call's return
 ' @local errCode - ERROR() right after it
+' @local started - The cogs that appeared across the call (0 = none)
 
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(4)
     held := holdAllLocks()
+    utils.markCogsBeforeWorker()
     status := startCall(bRaw)
+    started := utils.cogsStartedSinceMark()
     errCode := sd.ERROR()
     if status >= 0                                      ' a call that was not refused: stop its worker so the next test starts clean
         sd.stop()
@@ -3973,7 +4004,7 @@ PRI refusedStartNoLock(pTitle, bRaw) | held, status, errCode
     utils.evaluateSubBool(held > 0, @"at least one lock was free to hold, and every free one is held (precondition)", true)
     utils.evaluateSubValue(status, @"the call with no lock free", sd.E_NO_LOCK)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped (0 = stopped)", 0)
+    utils.evaluateSubValue(started, @"cogs the refused call started (0 = none)", 0)
     utils.showSubTestResults()
 
 PRI refusedStartNoCog(pTitle, bRaw) | occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
@@ -4685,7 +4716,7 @@ PRI refusedMountSessionCases() | bCaptured, status
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         utils.evaluateSubValue(status, @"mount() is refused after its worker started", sd.E_NOT_FAT32)
         utils.evaluateSubValue(sd.unmount(), @"unmount() after the refused mount", sd.SUCCESS)
-        utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is still running", true)
+        utils.evaluateSubBool(utils.workerRunning() <> 0, @"the worker's cog is still running", true)
         unplantByte(0, bCaptured)
         utils.showSubTestResults()
 
@@ -4698,7 +4729,7 @@ PRI refusedMountSessionCases() | bCaptured, status
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         utils.evaluateSubValue(status, @"mount() is refused after its worker started", sd.E_NOT_FAT32)
         utils.evaluateSubValue(sd.stop(), @"stop() after the refused mount", sd.SUCCESS)
-        utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped (0 = stopped)", 0)
+        utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped", true)
         utils.evaluateSubValue(countFreeLocks(), @"free hardware locks: as many as before any driver ran", locksFreeAtStart)
         unplantByte(0, bCaptured)
         utils.showSubTestResults()

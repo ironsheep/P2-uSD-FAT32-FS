@@ -598,12 +598,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
 ' @local bWorkerAtStop - the worker cog was running just before stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0
+    bWorkerAtStop := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -633,7 +633,9 @@ PRI runTests() | result, cardSectors, bTailOk
     ' Initialize the card for raw access (starts the worker cog the multi-block calls need).
     ' No filesystem is mounted: raw multi-block I/O needs only the card.
     debug(zstr_(@mMounting))
+    utils.markCogsBeforeWorker()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card for raw access")
         debug(zstr_(@mMountFailed))
         return
@@ -808,11 +810,13 @@ PRI testNoWorkerRefusals() | bNoWorker, bPrimedRead, readStatus, readErr, readCo
 ' own floor and is checked as that.
 '
 ' The test runs before the write gate, so nothing here may reach a card: neither call is made
-' unless the worker's cog reads stopped first, and both name NO_WORKER_LBA, which no catalog
-' card reaches. With the worker running the calls are skipped and the checks of their results
-' fail, as the precondition does.
+' unless no worker is observed: no cog runs outside those running at the run's first mark
+' (made at the start of this test, before any worker of the suite), and none appeared across the
+' refused call before it. Both calls name NO_WORKER_LBA, which no catalog card reaches. With a
+' worker observed the calls are skipped and the checks of their results fail, as the
+' precondition does.
 '
-' @local bNoWorker - the worker's cog is not running
+' @local bNoWorker - no worker was running before the test and none started across the refused calls
 ' @local bPrimedRead - ERROR() read E_BAD_PIN_CONFIG before the read
 ' @local readStatus - the read's return
 ' @local readErr - ERROR() after it
@@ -824,7 +828,6 @@ PRI testNoWorkerRefusals() | bNoWorker, bPrimedRead, readStatus, readErr, readCo
 
     utils.startTest(@"With no worker running, readSectorsRaw() and writeSectorsRaw() return E_NOT_MOUNTED, count 0, and touch no buffer")
     utils.setCheckCountPerTest(11)
-    bNoWorker := cogchk(utils.COG_WORKER) == 0
     utils.fillBufferWithValue(@read_buf, 4 * BLOCK_BYTES, NOWORKER_READ_FILL)
     utils.fillBufferWithValue(@write_buf, 4 * BLOCK_BYTES, NOWORKER_WRITE_FILL)
     armGuards(BUF_READ)
@@ -837,15 +840,25 @@ PRI testNoWorkerRefusals() | bNoWorker, bPrimedRead, readStatus, readErr, readCo
     writeCount := -1
     bPrimedRead := false
     bPrimedWrite := false
+    utils.markCogsBeforeWorker()
+    sd.initCardOnly(SD_CS, BAD_DATA_PIN, SD_MISO, SD_SCK)
+    bNoWorker := utils.stopStartedWorker(utils.cogsStartedSinceMark())          ' a refused call that started a cog has started a worker: it is stopped on the cog it runs on
+    bNoWorker := utils.noWorkerRunning() AND bNoWorker                          ' and no cog outside the run's first reading, which this is the first mark of, is running
     if bNoWorker
-        sd.initCardOnly(SD_CS, BAD_DATA_PIN, SD_MISO, SD_SCK)
         bPrimedRead := sd.ERROR() == sd.E_BAD_PIN_CONFIG
         readStatus := sd.readSectorsRaw(NO_WORKER_LBA, 4, @read_buf)
         readErr := sd.ERROR()
         readCount := sd.lastRawSectorCount()
 
-    if bNoWorker AND cogchk(utils.COG_WORKER) == 0
+    ' The write is made only when no worker was running before the test and none started across
+    ' either refused call (noWorkerRunning() and cogsStartedSinceMark() read again just before
+    ' it) and the read was refused for want of a worker, so the write reaches no card.
+    if bNoWorker AND readStatus == sd.E_NOT_MOUNTED AND readCount == 0
+        utils.markCogsBeforeWorker()
         sd.initCardOnly(SD_CS, BAD_DATA_PIN, SD_MISO, SD_SCK)
+        bNoWorker := utils.stopStartedWorker(utils.cogsStartedSinceMark())
+        bNoWorker := utils.noWorkerRunning() AND bNoWorker
+    if bNoWorker AND readStatus == sd.E_NOT_MOUNTED AND readCount == 0
         bPrimedWrite := sd.ERROR() == sd.E_BAD_PIN_CONFIG
         writeStatus := sd.writeSectorsRaw(NO_WORKER_LBA, 4, @write_buf)
         writeErr := sd.ERROR()
@@ -853,7 +866,7 @@ PRI testNoWorkerRefusals() | bNoWorker, bPrimedRead, readStatus, readErr, readCo
     checkGuards(BUF_READ)
 
     utils.noteValues6(@"  [no-worker] read %d count %u ERROR() %d; write %d count %u ERROR() %d", readStatus, readCount, readErr, writeStatus, writeCount, writeErr)
-    utils.evaluateSubBool(bNoWorker, @"precondition: the worker's cog is not running", true)
+    utils.evaluateSubBool(bNoWorker, @"precondition: no worker was running before the test and none started across the refused calls", true)
     utils.evaluateSubBool(bPrimedRead, @"precondition: ERROR() read E_BAD_PIN_CONFIG before the read", true)
     utils.evaluateSubValue(readStatus, @"readSectorsRaw() with no worker returns E_NOT_MOUNTED", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(readCount, @"readSectorsRaw() with no worker leaves lastRawSectorCount() at 0", 0)

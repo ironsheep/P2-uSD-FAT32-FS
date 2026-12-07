@@ -462,7 +462,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
 ' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
 #ifdef RT_FAT1_RESTORE
     if map.fat1Saved()
@@ -475,7 +475,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -529,13 +529,15 @@ PRI runTestGroups() | status, bOwnSlotsOk, rootGrowth
     debug("==============================================")
     debug(" ")
 
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting async tests!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
 
 #ifdef RT_CID_GATE
     ifnot cardMayBeWritten()
@@ -1409,7 +1411,9 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
     orphanCog := orphan_cog
     utils.evaluateSubBool(bUncollected, @"STAGING: the stopped helper's slot read as async outstanding just before stop() was called", true)
     utils.evaluateSubValue(sd.stop(), @"stop() after a helper was stopped with its operation uncollected (its final unmount)", sd.SUCCESS)
+    utils.markCogsBeforeWorker()
     utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount() after that stop()", sd.SUCCESS)
+    utils.recordWorkerCog()
     bInFlight, bAsync, _ := sd.debugCogSlotState(orphanCog)
     utils.evaluateSubBool(NOT bInFlight AND NOT bAsync, @"after the new mount the stopped helper's slot reads idle (no request in flight, no async operation)", true)
 
@@ -2277,7 +2281,7 @@ PRI runTest16_StartWithNoWorker() : bOk | hRead, bNoWorker, stopStatus, armErr, 
     bytefill(@asyncBuf, $A5, BUF_SIZE)
     stopStatus := sd.stop()
     armErr := sd.error()
-    bNoWorker := cogchk(utils.COG_WORKER) == 0
+    bNoWorker := utils.workerStopped()
     sRead := sd.startReadHandle(hRead, @asyncBuf, 16)
     eRead := sd.error()
     sWrite := sd.startWriteHandle(hRead, @asyncContent, 16)
@@ -2484,7 +2488,10 @@ PRI endOwnSlotTest() : bOk | idx, cog, wkCog
     stopLeftoverCallers()
     sd.testFlagsClear()
     sd.stop()
-    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the async-slot test")
+    utils.markCogsBeforeWorker()
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.recordWorkerCog()
+    bOk := utils.requireSetup(bOk, @"SETUP: mount again after the async-slot test")
 
 PRI stopLeftoverCallers() | cog, wkCog
 ' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still

@@ -853,12 +853,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - it was running just before stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -897,7 +897,9 @@ PRI runTests() | status, cardIdx, cardHas, cardLacks, bWriteOk, bSnapped, bAllWr
 
     ' Initialize card only (no filesystem mount - we're doing raw sector access)
     debug(zstr_(@qInitializing))
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == 0, @"SETUP: initialize SD card")
         debug(zstr_(@qInitFailed))
         return
@@ -1844,7 +1846,7 @@ PRI verifyMarkers(sector, expectedPattern) : bOk | secLow, nonce, gotHead, gotTa
         debug(zstr_(@qErrTailSectorId))
         bOk := false
 
-PRI testRawCallsWithoutWorker() | status, errCode, c0, sent
+PRI testRawCallsWithoutWorker() | status, errCode, c0, sent, bNoneStarted
 ' Before any initCardOnly() or mount(): no worker cog runs, so every raw call must refuse
 ' with E_NOT_MOUNTED, say so in ERROR(), send the card nothing, and leave the caller's buffer as
 ' it was given. Runs first in the suite, while that is still true. Before each ERROR() check,
@@ -1855,14 +1857,17 @@ PRI testRawCallsWithoutWorker() | status, errCode, c0, sent
 ' cardSizeSectors()' no-worker refusals are held by the suites that own those calls.
 '
 ' The test runs before the write gate, so its write may not reach a card: it is made only when
-' the read just before it was refused with E_NOT_MOUNTED and the worker's cog reads stopped,
-' and it names NO_WORKER_LBA. Otherwise it is skipped, and the three checks of its result fail.
+' the read just before it was refused with E_NOT_MOUNTED, no cog appeared across the read (a cog
+' that did is stopped by its number) and, after the stop() that follows it, no cog runs outside
+' those running at this test's first mark, which is made before any worker of the suite; it names
+' NO_WORKER_LBA. Otherwise it is skipped, and the three checks of its result fail.
 '
 ' @local status - the call's own return
 ' @local errCode - ERROR() straight after the call
 ' @local c0 - getRxCallCount() straight before the call
 ' @local sent - the transfers the call made (getRxCallCount() after it, less c0); -1 when the
 '               write was not made
+' @local bNoneStarted - no cog appeared across the read, and none runs outside the first mark's reading
 
     utils.startTest(@"Raw calls with no worker running return E_NOT_MOUNTED, send nothing and write no buffer")
     utils.setCheckCountPerTest(12)
@@ -1870,10 +1875,12 @@ PRI testRawCallsWithoutWorker() | status, errCode, c0, sent
     utils.evaluateSubValue(sd.ERROR(), @"stop() with no worker left SUCCESS in ERROR() (precondition)", sd.SUCCESS)
     utils.fillBufferWithValue(@read_buf, BLOCK_BYTES, UNTOUCHED_FILL)
     utils.initGuard(@read_buf_guard)
+    utils.markCogsBeforeWorker()
     c0 := sd.getRxCallCount()
     status := sd.readSectorRaw(0, @read_buf)
     sent := sd.getRxCallCount() - c0
     errCode := sd.ERROR()
+    bNoneStarted := utils.stopStartedWorker(utils.cogsStartedSinceMark())      ' read before the stop() below: no cog appeared across the read
     utils.checkGuard(@read_buf_guard, @"read_buf guard")
     debug[utils.CH_DETAIL](zstr_(@qNoWorker), "=", sdec_(status), " ERROR()=", sdec_(errCode), " transfers=", sdec_(sent))
     utils.evaluateSubValue(status, @"readSectorRaw() returns E_NOT_MOUNTED", sd.E_NOT_MOUNTED)
@@ -1882,13 +1889,14 @@ PRI testRawCallsWithoutWorker() | status, errCode, c0, sent
     utils.evaluateSubBool(utils.verifyBufferValue(@read_buf, BLOCK_BYTES, UNTOUCHED_FILL), @"and the buffer is as it was given", true)
     sd.stop()
     utils.evaluateSubValue(sd.ERROR(), @"stop() with no worker left SUCCESS in ERROR() (precondition)", sd.SUCCESS)
-    if status == sd.E_NOT_MOUNTED AND cogchk(utils.COG_WORKER) == 0
+    bNoneStarted := utils.noWorkerRunning() AND bNoneStarted                    ' and no cog outside the first mark's reading runs now: no worker exists to take the write
+    if status == sd.E_NOT_MOUNTED AND bNoneStarted
         c0 := sd.getRxCallCount()
         status := sd.writeSectorRaw(NO_WORKER_LBA, @write_buf)
         sent := sd.getRxCallCount() - c0
         errCode := sd.ERROR()
     else
-        utils.note(@"  the no-worker write is not made: the read was not refused for want of a worker, or the worker's cog runs")
+        utils.note(@"  the no-worker write is not made: the read was not refused for want of a worker, or a worker's cog was observed")
         status := sd.SUCCESS
         errCode := sd.SUCCESS
         sent := -1
@@ -1931,7 +1939,7 @@ PRI testInitRefusesBadPinsCold()
     coldProbe(PROBE_CS, TOP_A, TOP_B, PIN_ABOVE_63, @"an SCK of 64, within 3 of MOSI and MISO, is refused with E_BAD_PIN_CONFIG")
     utils.showSubTestResults()
 
-PRI coldProbe(_cs, _mosi, _miso, _sck, pWhat) | armRead, status, errCode, worker
+PRI coldProbe(_cs, _mosi, _miso, _sck, pWhat) | armRead, status, errCode, started
 ' Four sub-checks, with no worker running: a raw read first returns E_NOT_MOUNTED, which also
 ' leaves E_NOT_MOUNTED in ERROR(); initCardOnly() with this pin set then returns
 ' E_BAD_PIN_CONFIG, ERROR() reads the same, and no worker runs straight after it. A worker the
@@ -1946,19 +1954,21 @@ PRI coldProbe(_cs, _mosi, _miso, _sck, pWhat) | armRead, status, errCode, worker
 ' @local armRead - the raw read's return before the probe
 ' @local status - initCardOnly()'s return
 ' @local errCode - ERROR() straight after it
-' @local worker - cogchk() of the worker's cog straight after it (0 = stopped)
+' @local started - the cogs that appeared across initCardOnly() (0 = none)
 
     armRead := readPoisoned(0, READ_POISON_A)
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(_cs, _mosi, _miso, _sck)
     errCode := sd.ERROR()
-    worker := cogchk(utils.COG_WORKER)
-    if worker <> 0
-        sd.stop()                                                               ' a worker the refusal should not have started
-    debug[utils.CH_DETAIL](zstr_(@qColdProbe), " CS=", sdec_(_cs), " MOSI=", sdec_(_mosi), " MISO=", sdec_(_miso), " SCK=", sdec_(_sck), ": status=", sdec_(status), " ERROR()=", sdec_(errCode), " worker=", sdec_(worker))
+    started := utils.cogsStartedSinceMark()
+    if started <> 0
+        sd.stop()                                                               ' a worker the refusal should not have started, and its cog if stop() left it
+        utils.stopStartedWorker(started)
+    debug[utils.CH_DETAIL](zstr_(@qColdProbe), " CS=", sdec_(_cs), " MOSI=", sdec_(_mosi), " MISO=", sdec_(_miso), " SCK=", sdec_(_sck), ": status=", sdec_(status), " ERROR()=", sdec_(errCode), " started=", uhex_(started))
     utils.evaluateSubValue(armRead, @"no worker before the probe: a raw read returns E_NOT_MOUNTED and leaves it in ERROR() (precondition)", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(status, pWhat, sd.E_BAD_PIN_CONFIG)
     utils.evaluateSubValue(errCode, @"and ERROR() names it", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(worker, @"the worker's cog is running after it (0 = stopped)", 0)
+    utils.evaluateSubValue(started, @"the cogs the refused call started (0 = none)", 0)
 
 PRI testInitRechecksPins() | mosiFar, misoFar, csOther, mosiOther, misoOther, sckOther, callsBefore, callsAfter, bArmed, readStatus, readErr
 ' initCardOnly() checks its pins on every call, not only the one that starts the worker: with

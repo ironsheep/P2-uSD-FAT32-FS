@@ -612,9 +612,10 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
 '
 ' What they return is judged against the hardware, not the history of the session. The driver
 ' documents E_NOT_MOUNTED from unmount() exactly when no worker is running, and the worker runs
-' on a fixed cog (utils.COG_WORKER), so cogchk() of that cog, read before unmount(), says which
-' it is: unmount() returns SUCCESS when the worker is running (a volume mounted, a raw session, or
-' a mount refused after the worker started) and E_NOT_MOUNTED when it is not (the first
+' on the cog the first start showed (utils.workerCog()), so cogchk() of that cog, read before
+' unmount() (utils.workerRunning()), says which it is: unmount() returns SUCCESS when the
+' worker is running (a volume mounted, a raw session, or a mount refused after the worker
+' started) and E_NOT_MOUNTED when it is not (the first
 ' initCardOnly() refused before a worker started). stop() is documented to return SUCCESS whether
 ' or not a worker is running, a call refused before or after its worker started included. The one
 ' documented E_NOT_MOUNTED here is after a start refused with E_DRIVER_BUSY (an earlier session
@@ -633,9 +634,9 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
 ' @local expectStop - What stop() is documented to return in that case
 
     bCardLost := runTests()
-    bWorkerRunning := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRunning := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0
+    bWorkerAtStop := utils.workerRunning() <> 0
     expectStop := (startStatus == sd.E_DRIVER_BUSY AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS
     stopStatus := sd.stop()
     utils.startTest(@"unmount() and stop() return what the driver documents for the worker they find")
@@ -666,14 +667,16 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     ' latches no failure and its unmount and stop() write no sector, so the CID gate, the read-only
     ' tests of a card that is never written, and every setup read below that may fail run raw. The
     ' volume is mounted once all of them have passed, by remountTrusted().
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     startStatus := status
     ifnot utils.requireSetup(status == 0, @"SETUP: start the driver and initialize the card raw, with no volume mounted")
         debug("ERROR: Could not initialize the SD card!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
 
     ' The card's size, asked of the worker once, here: asking again later is a command sent to the
     ' card, which the groups below do not want between their own calls.
@@ -1781,10 +1784,10 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     status := sd.stop()
     errCount := sd.getTestErrorCount()
     locksAfter := freeLockCount()
-    debug[utils.CH_DETAIL]("  [stop] status=", sdec_(status), " injections=", udec_(errCount), " worker cog running=", udec_(cogchk(utils.COG_WORKER)), " free locks ", udec_(locksBefore), "->", udec_(locksAfter))
+    debug[utils.CH_DETAIL]("  [stop] status=", sdec_(status), " injections=", udec_(errCount), " worker cog running=", udec_(utils.workerRunning()), " free locks ", udec_(locksBefore), "->", udec_(locksAfter))
     utils.evaluateSubBool(errCount > 0, @"the write injection fired in the unmount", true)
     utils.evaluateSubValue(status, @"stop() returns the failed handle sync's own code", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is not running", 0)
+    utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped", true)
     utils.evaluateSubValue(locksAfter - locksBefore, @"the driver's two locks are free again", 2)
 
     ' Bring the driver back up for the cleanup below.
@@ -2753,7 +2756,9 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     ' The session ends, and the next begins with nothing behind it. The silence is the
     ' same, and the write that preceded it belonged to the session that ended.
     sd.stop()
+    utils.markCogsBeforeWorker()
     wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     wedgeError := sd.error()
     utils.evaluateSubValue(wedgeStatus, @"new session: silence at mount is E_NO_CARD, not E_CARD_WEDGED", sd.E_NO_CARD)
     utils.evaluateSubValue(wedgeError, @"new session: error() agrees with the mount() status", sd.E_NO_CARD)
@@ -3664,7 +3669,9 @@ PRI remountTrusted() : status | statusPlant, statusMount
 ' @local statusMount - The mount's status
 
   sd.unmount()                                          ' E_NOT_MOUNTED after stop(): nothing to release; SUCCESS and no sector written in a raw session
+  utils.markCogsBeforeWorker()
   statusPlant := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  utils.recordWorkerCog()
   if statusPlant == sd.SUCCESS
     statusPlant := restoreFatFlags(1, fatFlagsAtStart1 | SPEC_FAT1_CLEAN_BIT | SPEC_FAT1_NO_ERROR_BIT)
   if statusPlant == sd.SUCCESS
@@ -3683,7 +3690,9 @@ PRI putFatFlagsBack() | statusRaw, status1, status2
 ' @local status2 - FAT2's write-back
 
   sd.unmount()                                          ' ends the session the failed remount left: raw, or a refused mount's, with no volume and no sector written; or, when the plant failed and the mount succeeded, a volume the suite has not used, whose unmount may write FAT[1], which the write-back below then replaces
+  utils.markCogsBeforeWorker()
   statusRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  utils.recordWorkerCog()
   status1 := status2 := statusRaw
   if statusRaw == sd.SUCCESS
     status1 := restoreFatFlags(1, fatFlagsAtStart1)

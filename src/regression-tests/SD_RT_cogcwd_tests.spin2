@@ -449,12 +449,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -513,13 +513,15 @@ PRI runTests() | status
 #endif
 
     ' Mount the filesystem
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         utils.note(@"ERROR: Could not mount SD card - aborting CWD tests!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
 
     debug("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
 
@@ -2260,7 +2262,9 @@ PRI runDeathAcrossStop() | appenderCog, bDied, bInFlight, stopResult, mountResul
     bInFlight, _, _ := sd.debugCogSlotState(appenderCog)    ' read before the stop(): V's slot is what the stop's close must answer
     stopResult := sd.stop()
     startActor(0, appenderCog)
+    utils.markCogsBeforeWorker()
     mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     post(0, ACT_TELL, 0)
     waitDone(0, WAIT_CALL_MS)
     replyResult := act_result[0]
@@ -2530,7 +2534,10 @@ PRI endCallerTest() : bOk | idx, cog, wkCog
             act_cog[idx] := -1
     stopLeftoverCallers()
     sd.stop()
-    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the multi-cog test")
+    utils.markCogsBeforeWorker()
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.recordWorkerCog()
+    bOk := utils.requireSetup(bOk, @"SETUP: mount again after the multi-cog test")
 
 PRI stopLeftoverCallers() | cog, wkCog
 ' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still

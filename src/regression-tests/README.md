@@ -687,24 +687,26 @@ PUB go() | suiteCog
 
 PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0     ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
+    bWorkerRuns := utils.workerRunning() <> 0        ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0      ' read again, just before stop(): a worker that ran before unmount() and is gone now was stopped some other way
+    bWorkerNow := utils.workerRunning() <> 0         ' read again, just before stop(): a worker that ran before unmount() and is gone now was stopped some other way
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' SUCCESS with no worker running before unmount() and for the stop that ran; E_NOT_MOUNTED only for a worker that was running before unmount() and is gone by stop()
     utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
 
 PRI runTests() | status, pLabel
+    utils.markCogsBeforeWorker()            ' the cogs running now: the one the mount starts is the worker's
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()                 ' records the one cog that appeared, even when the mount was refused after the worker started; bracket every later restart the same way
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")   ' the one score a refused mount gets
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
 
     utils.startTestGroup(@"Group Name")
 
@@ -740,7 +742,7 @@ fails the run once for that cog, whether the cog still runs then or has ended.
 |-----|------|
 | 0 | Observer: `go()` |
 | 1 | Suite body: `COG_SUITE` |
-| 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()`. While the driver is stopped a suite may launch its own cog here too, behind `cogFreeForLaunch()` and on a `workerStack()` stack (the clock_start suite parks one, the session suite starts a spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7) |
+| 2 | Driver worker in a plain build: `COG_WORKER`, started by `mount()` or `initCardOnly()` (the cog it is on in any build is `utils.workerCog()`, see *Where the worker lands*). While the driver is stopped a suite may launch its own cog here too, behind `cogFreeForLaunch()` and on a `workerStack()` stack (the clock_start suite parks one, the session suite starts a spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7) |
 | 3-7 | The suite's helpers and callers, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6. Every guarded launch from cog 2 to cog 7 is the suite's own and is paired with the registered stack it runs on. One `prepWorkerStacks()` array holds at most `HELPER_SLOTS` (5) stacks, so a suite whose own cogs span cogs 2 to 7 registers two arrays |
 | 3 | Also the wire watcher's cog in the crc validation suite's `WIRE_34` recording build with `W34_SILENT` or `W34_REFUSED`; it prints nothing and is stopped by `wireFinish()` |
 | 6 | Also the write watch's cog in an `RT_WATCH` build, and the cog-0 witness's in an `RT_MEM_WATCH` build; a worker started while it runs with only cogs 0 and 1 besides goes to cog 7 (see the note below) |
@@ -754,7 +756,19 @@ even/odd partner is running (the lowest such), and otherwise the lowest free cog
 running that is cog 2, `COG_WORKER`. A cog a build starts by number before the worker can move it:
 the bus monitor armed on cog 7 moves it to cog 6 (the multihandle suite's recorder build expects
 that), and a cog on 6 with only 0 and 1 besides moves it to cog 7; any set with cog 3 running
-keeps it on cog 2.
+keeps it on cog 2. So no test reads `COG_WORKER` as the worker's cog, with two exceptions that read it as
+a cog number and not as a claim: a suite that launches its own cog onto cog 2 while the driver is stopped, and the
+multicog suite's start-race test, whose five callers hold cogs 3 to 7 so that cog 2 is the only cog the worker can
+take. A suite calls `utils.markCogsBeforeWorker()` on the line before a `mount()`, `initCardOnly()` or `start()` that
+starts the worker, and `utils.recordWorkerCog()` on the line after it; each pair records afresh, so the latest start wins,
+and every restart after a `stop()` that a later check depends on is bracketed the same way. The one cog that appeared is the
+worker's, and `utils.workerCog()` reads it (-1 when none appeared and no recorded worker still runs, or several appeared,
+after a `WORKER COG: not identified` line, which fails every check of the worker's cog). The mark waits, for at most 2 s,
+until cog 0 has started the cog-0 witness of an `RT_MEM_WATCH` build, so the witness does not appear as a second cog.
+`utils.workerRunning()` is `cogchk()` of the recorded cog, 0 when none is recorded, and the hang signature's `worker_cog=`
+reads it too (`running`, `stopped` or `unknown`). To show that a refused call started no worker, mark before it and read
+`utils.cogsStartedSinceMark()` after it: the mask of cogs that appeared, 0 when none did. `utils.stopStartedWorker(mask)`
+settles such a call: TRUE for 0, else a line and each cog of the mask stopped by its number.
 
 **Why `stop()` is required and scored.** `unmount()` releases the filesystem, but only `stop()`
 stops the worker cog, returns the driver's two hardware locks and returns the final unmount's
@@ -786,13 +800,13 @@ fails its totals (`*  EXPECT MISMATCH: the suite was never watched by observeSui
 nothing would then judge its stack, its done flag or its worker.
 
 **The closing test asks the hardware which value the driver documents, and a refused mount scores once.**
-`unmount()` returns E_NOT_MOUNTED exactly when no worker is running, so the body reads `cogchk(utils.COG_WORKER)`
+`unmount()` returns E_NOT_MOUNTED exactly when no worker is running, so the body reads `utils.workerRunning()`
 just before the closing `unmount()` and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does (a mount
 refused before a worker started leaves none). `stop()` is expected to return SUCCESS on nearly every path: the driver's
 `stop()` documentation gives SUCCESS when no driver was running and, for the stop that ran, the final unmount's
 status, which is SUCCESS once the closing `unmount()` has run. It gives E_NOT_MOUNTED only for a worker that was
 running before the closing `unmount()` and is gone by the time `stop()` is called (stopped some other way, a COGSTOP or
-a COGINIT over its cog). So the body reads `bWorkerNow := cogchk(utils.COG_WORKER) <> 0` immediately before `stop()`
+a COGINIT over its cog). So the body reads `bWorkerNow := utils.workerRunning() <> 0` immediately before `stop()`
 and expects `(bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS`: a worker that ran before `unmount()`
 and is still there stops cleanly, and one that never ran leaves nothing to stop. The expected value never comes from
 the status under test. Both checks are made on every path, so the refused mount is scored once, by `requireSetup()`. A
@@ -803,6 +817,11 @@ its own purposes starts it again (`mount()` or `initCardOnly()`) before `runTest
 **Key Functions:**
 | Function | Purpose |
 |----------|---------|
+| `markCogsBeforeWorker()` | Read the cogs running, on the line before a `mount()`, `initCardOnly()` or `start()` that may start the worker; in an `RT_MEM_WATCH` build it first waits (at most 2 s) for cog 0's witness launch |
+| `recordWorkerCog()` | On the line after that call: record the one cog that appeared as the worker's (the latest pair wins); -1 and a `WORKER COG: not identified` line when none or several appeared and no recorded worker runs |
+| `workerCog()`, `workerRunning()`, `workerStopped()` | The recorded worker cog (-1 when none); `cogchk()` of it, for a check that expects the worker running (0 when none is recorded); and TRUE only when a cog is recorded and stopped, for a check that expects it stopped (with none recorded it prints a line and returns FALSE, so that check fails) |
+| `noWorkerRunning()` | TRUE when no cog runs outside the cogs running at the run's first `markCogsBeforeWorker()` and the cogs the suite registered through `cogFreeForLaunch()`; it sees a worker that was already running before a mark, which `cogsStartedSinceMark()` cannot. It gates the raw writes of the no-worker tests |
+| `cogsStartedSinceMark()`, `stopStartedWorker(mask)` | The mask of cogs that appeared since the mark (0 = none), for showing a refused call started no worker; and the settle of such a call: TRUE for 0, else each cog of the mask is stopped by its number |
 | `startTestGroup(pName)` | Begin a logical group of related tests |
 | `startTest(pName)` | Begin a single test case |
 | `evaluateBool(result, pMsg, expected)` | Check boolean result |

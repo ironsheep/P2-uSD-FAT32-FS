@@ -396,12 +396,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -494,7 +494,9 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     ' ----------------------------------
     utils.startTestGroup(@"A running driver, and stop()")
     startFromStopped()
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw (initCardOnly)")
         return
     findCardInTable()
@@ -522,7 +524,7 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     crcSetterNoWorker()
     debug(" ")
 
-PRI crcSetterNoWorker() | armErr, bEnable, bBefore, status, errCode, bAfter
+PRI crcSetterNoWorker() | armErr, bEnable, bBefore, status, errCode, bAfter, started
 ' One test: with no worker running, setCommandCRCChecking() has no session to send the CMD59 to. It
 ' returns E_NOT_MOUNTED, writes it to ERROR(), and on that status commandCRCChecking() reads as it
 ' did before the call, which its documentation states for every status but SUCCESS. A refused
@@ -541,18 +543,21 @@ PRI crcSetterNoWorker() | armErr, bEnable, bBefore, status, errCode, bAfter
 ' @local status - setCommandCRCChecking(bEnable)'s return
 ' @local errCode - ERROR() after it
 ' @local bAfter - commandCRCChecking() after it
+' @local started - the cogs that appeared across the refused start() and the setter (0 = none)
 
     utils.startTest(@"setCommandCRCChecking() with no worker returns E_NOT_MOUNTED, writes it to ERROR() and leaves commandCRCChecking() as it was")
     utils.setCheckCountPerTest(5)
     bEnable := (sd.cardWarnings() & sd.CW_NO_CMD_CRC) == 0
+    utils.markCogsBeforeWorker()
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     armErr := sd.ERROR()
     bBefore := sd.commandCRCChecking()
     status := sd.setCommandCRCChecking(bEnable)
     errCode := sd.ERROR()
     bAfter := sd.commandCRCChecking()
+    started := utils.cogsStartedSinceMark()
     utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped) (precondition)", 0)
+    utils.evaluateSubValue(started, @"the cogs the refused start() and the setter started (0 = none) (precondition)", 0)
     utils.evaluateSubValue(status, @"setCommandCRCChecking(TRUE, or FALSE on a CW_NO_CMD_CRC card) with no worker", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NOT_MOUNTED)
     utils.evaluateSubBool(bAfter == bBefore, @"commandCRCChecking() reads as it did before the call", true)
@@ -599,20 +604,21 @@ PRI startRefused(_cs, _mosi, _miso, _sck, pWhat) | armErr, status, errCode, work
 ' @local armErr - ERROR() after the stop() that resets it
 ' @local status - start()'s return
 ' @local errCode - ERROR() straight after it
-' @local worker - cogchk() of the worker's cog straight after it (0 = stopped)
+' @local worker - the cogs that appeared across the call (0 = none)
 
     sd.stop()
     armErr := sd.ERROR()
+    utils.markCogsBeforeWorker()
     status := sd.start(_cs, _mosi, _miso, _sck)
     errCode := sd.ERROR()
-    worker := cogchk(utils.COG_WORKER)
+    worker := utils.cogsStartedSinceMark()
     if status >= 0 OR worker <> 0
         sd.stop()
-    debug("   ", zstr_(pWhat), ": ", sdec_(status), ", ERROR() ", sdec_(errCode), ", worker ", sdec_(worker))
+    debug("   ", zstr_(pWhat), ": ", sdec_(status), ", ERROR() ", sdec_(errCode), ", started ", uhex_(worker))
     utils.evaluateSubValue(armErr, @"ERROR() reads SUCCESS before the probe (precondition)", sd.SUCCESS)
     utils.evaluateSubValue(status, pWhat, sd.E_BAD_PIN_CONFIG)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(worker, @"the worker's cog is running after it (0 = stopped)", 0)
+    utils.evaluateSubValue(worker, @"the cogs the refused call started (0 = none)", 0)
 
 PRI startReachBoundaryAccepted()
 ' One test: with no worker running, start() accepts a data pin exactly 3 from SCK, the farthest
@@ -646,18 +652,20 @@ PRI startAccepted(_cs, _mosi, _miso, _sck, pWhat) | armErr, workerCog, errCode, 
     sd.stop()
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     armErr := sd.ERROR()
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(_cs, _mosi, _miso, _sck)
+    utils.recordWorkerCog()
     errCode := sd.ERROR()
-    worker := cogchk(utils.COG_WORKER)
+    worker := utils.workerRunning()
     stopStatus := sd.stop()
     debug("   ", zstr_(pWhat), ": ", sdec_(workerCog), ", ERROR() ", sdec_(errCode), ", worker ", sdec_(worker), "; stop() ", sdec_(stopStatus))
     utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(workerCog, pWhat, utils.COG_WORKER)
+    utils.evaluateSubValue(workerCog, pWhat, utils.workerCog())
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.SUCCESS)
     utils.evaluateSubBool(worker <> 0, @"the worker's cog is running", true)
-    utils.evaluateSubBool(stopStatus == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"stop() returns SUCCESS and halts it", true)
+    utils.evaluateSubBool(stopStatus == sd.SUCCESS AND utils.workerStopped(), @"stop() returns SUCCESS and halts it", true)
 
-PRI startNoLock() | armErr, held, status, errCode
+PRI startNoLock() | armErr, held, status, errCode, started
 ' One test: with every free hardware lock held by this cog, start() returns E_NO_LOCK, ERROR()
 ' says the same, and no worker is launched. A refused start() first leaves E_BAD_PIN_CONFIG in
 ' ERROR(), and that is checked, so the E_NO_LOCK read afterwards was written by this call. A
@@ -669,8 +677,10 @@ PRI startNoLock() | armErr, held, status, errCode
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     armErr := sd.ERROR()
     held := holdAllLocks()
+    utils.markCogsBeforeWorker()
     status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errCode := sd.ERROR()
+    started := utils.cogsStartedSinceMark()
     if status >= 0
         sd.stop()
     releaseLocks(held)
@@ -679,10 +689,10 @@ PRI startNoLock() | armErr, held, status, errCode
     utils.evaluateSubBool(held > 0, @"at least one lock was free to hold, and every free one is held (precondition)", true)
     utils.evaluateSubValue(status, @"start() with no lock free", sd.E_NO_LOCK)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubValue(started, @"the cogs the refused call started (0 = none)", 0)
     utils.showSubTestResults()
 
-PRI startOneLockFree() | armErr, held, freeBefore, freeAfter, status, errCode
+PRI startOneLockFree() | armErr, held, freeBefore, freeAfter, status, errCode, started
 ' One test: with exactly one hardware lock free, start() takes it, cannot take its second,
 ' returns E_NO_LOCK, ERROR() says the same, and the lock it took is given back: one lock is free
 ' after the refusal, as before it, and no worker is launched. A refused start() first leaves
@@ -699,8 +709,10 @@ PRI startOneLockFree() | armErr, held, freeBefore, freeAfter, status, errCode
         held--
         lockret(heldLocks[held])                        ' leave exactly one lock free
     freeBefore := countFreeLocks()
+    utils.markCogsBeforeWorker()
     status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errCode := sd.ERROR()
+    started := utils.cogsStartedSinceMark()
     freeAfter := countFreeLocks()
     if status >= 0
         sd.stop()
@@ -710,7 +722,7 @@ PRI startOneLockFree() | armErr, held, freeBefore, freeAfter, status, errCode
     utils.evaluateSubValue(status, @"start() with one lock free", sd.E_NO_LOCK)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
     utils.evaluateSubValue(freeAfter, @"free locks after the refusal: the lock it took was given back", freeBefore)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubValue(started, @"the cogs the refused call started (0 = none)", 0)
     utils.showSubTestResults()
 
 PRI startNoCog() | armErr, occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
@@ -776,8 +788,10 @@ PRI initialPair() | lq, la, workerCog
     utils.evaluateSubValue(lq, @"queue_lock before any call", -1)
     utils.evaluateSubValue(la, @"alive_lock before any call", -1)
     sd.testFlagsClear()
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(workerCog, @"the first start()", utils.COG_WORKER)
+    utils.recordWorkerCog()
+    utils.evaluateSubValue(workerCog, @"the first start()", utils.workerCog())
     readLockLog()
     utils.evaluateSubValue(returnEventCount(ANY), @"lock-return events (RP_*) the first start() logged", 0)
     utils.showSubTestResults()
@@ -792,21 +806,22 @@ PRI handshakeTimeout() | status, t0, ms, running
 ' @local status - start()'s return
 ' @local t0 - GETCT() just before the call
 ' @local ms - Milliseconds the call took
-' @local running - cogchk() of the worker's cog just after it (0 = stopped)
+' @local running - the cogs that appeared across the call and still run just after it (0 = none)
 
     sd.stop()
     sd.testSkipAliveTake(1)
+    utils.markCogsBeforeWorker()
     t0 := getct()
     status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ms := msSince(t0)
-    running := cogchk(utils.COG_WORKER)
+    running := utils.cogsStartedSinceMark()
     sd.testSkipAliveTake(0)
     utils.startTest(@"A worker that never takes its lock: start() returns E_NO_COG after its handshake bound, stops that cog and returns both locks")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubValue(status, @"start()", sd.E_NO_COG)
     utils.evaluateSubBool(ms < HANDSHAKE_BOUND_MS, @"start() returned within the handshake bound and its margin", true)
     utils.evaluateSubBool(ms >= HANDSHAKE_FLOOR_MS, @"start() waited out the handshake bound, less a margin, before it gave up", true)
-    utils.evaluateSubValue(running, @"the launched cog is running after start() returned (0 = stopped)", 0)
+    utils.evaluateSubValue(running, @"the cogs the call started that still run after start() returned (0 = none)", 0)
     utils.evaluateSubValue(countFreeLocks(), @"free locks after start() returned (the count before any session)", lockBoot)
     utils.showSubTestResults()
     if status >= 0
@@ -825,13 +840,15 @@ PRI servedStopper() | workerCog, sess, status, lq, la, done
 ' @local done - worker_done at stop()'s return
 
     sd.stop()
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     _, _, sess, _ := sd.debugPairState()
     status := sd.stop()
     lq, la, _, done := sd.debugPairState()
     utils.startTest(@"The stop() that ran returns the pair: both lock variables -1, worker_done the session, the lock count restored")
     utils.setCheckCountPerTest(6)
-    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.COG_WORKER)
+    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.workerCog())
     utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
     utils.evaluateSubValue(lq, @"queue_lock at stop()'s return", -1)
     utils.evaluateSubValue(la, @"alive_lock at stop()'s return", -1)
@@ -851,14 +868,16 @@ PRI waitOrder() | workerCog, status
 ' @local status - stop()'s return
 
     sd.stop()
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     sd.testFlagsClear()
     sd.testAwaitSplit(cogid())
     status := sd.stop()
     sd.testAwaitSplit(sd.NO_COG)
     utils.startTest(@"The served stopper reads liveness before its counter and keeps the worker's answer")
     utils.setCheckCountPerTest(4)
-    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.COG_WORKER)
+    utils.evaluateSubValue(workerCog, @"STAGING: start() launched the worker the stop() ends", utils.workerCog())
     utils.evaluateSubValue(status, @"stop() (the worker's own status)", sd.SUCCESS)
     utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out", 0)
     utils.evaluateSubValue(countFreeLocks(), @"free locks after stop()", lockBoot)
@@ -882,7 +901,9 @@ PRI publishGate() | startedCog, la, chk, sessStart, sessInit, status, rawStatus
 
     sd.stop()
     sd.testStartPauseAfterLaunchMs(START_PAUSE_MS)
+    utils.markCogsBeforeWorker()
     startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     sd.testStartPauseAfterLaunchMs(0)
     pauseMs(GATE_CHECK_MS)
     _, la, sessStart, _ := sd.debugPairState()
@@ -896,7 +917,7 @@ PRI publishGate() | startedCog, la, chk, sessStart, sessInit, status, rawStatus
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     utils.startTest(@"A worker held at its publish gate keeps its alive lock, and the initCardOnly() after start() uses it")
     utils.setCheckCountPerTest(5)
-    utils.evaluateSubValue(startedCog, @"start()", utils.COG_WORKER)
+    utils.evaluateSubValue(startedCog, @"start()", utils.workerCog())
     utils.evaluateSubValueHex(chk, @"LOCKCHK of the alive lock 10 ms after start() (held by the worker)", sd.LOCK_HELD | startedCog)
     utils.evaluateSubValue(status, @"initCardOnly()", sd.SUCCESS)
     utils.evaluateSubValue(sessInit, @"session number after initCardOnly() (the one start() opened)", sessStart)
@@ -931,8 +952,10 @@ PRI selfExit() | orphanCog, la, t0, running, chk, nextCog, nextRunning, status
     chk := (la >= 0) ? lockchk(la) : 0
     if running
         cogstop(orphanCog)                              ' a worker that did not leave: stopped, so the rest can run
+    utils.markCogsBeforeWorker()
     nextCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    nextRunning := (nextCog >= 0) ? cogchk(nextCog) : 0
+    utils.recordWorkerCog()
+    nextRunning :=(nextCog >= 0) ? cogchk(nextCog) : 0
     status := sd.stop()
     utils.startTest(@"A worker start() never published leaves by itself, and the next start() returns its pair")
     utils.setCheckCountPerTest(6)
@@ -944,7 +967,7 @@ PRI selfExit() | orphanCog, la, t0, running, chk, nextCog, nextRunning, status
     utils.evaluateSubValue(countFreeLocks(), @"free locks after stop()", lockBoot)
     utils.showSubTestResults()
 
-PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laOrphan, orphanCog, nextCog, iRel, iRet, fillAfterOrphan
+PRI stackNotReused() | firstCog, firstObserved, status, running, restartCog, fillAfterStop, laOrphan, orphanCog, nextCog, iRel, iRet, fillAfterOrphan
 ' One test: no worker runs on the worker's stack while start() fills its guard or launches on it.
 ' Each worker runs a 100 ms tail on its stack after it writes worker_done (testWorkerTailMs), and
 ' start() logs ST_FILL with the tail flag just before its guard fill.
@@ -958,6 +981,7 @@ PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laO
 ' The worker the last start() launched is stopped afterwards, as cleanup.
 '
 ' @local firstCog - start()'s return for the worker the first stop() ends
+' @local firstObserved - The cog that appeared across that start() (-1 when none or several did)
 ' @local status - the first stop()'s return
 ' @local running - cogchk() of that worker's cog at stop()'s return (0 = stopped)
 ' @local restartCog - The start() after that stop()
@@ -972,7 +996,9 @@ PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laO
     sd.stop()
     sd.testFlagsClear()
     sd.testWorkerTailMs(WORKER_TAIL_MS)
+    utils.markCogsBeforeWorker()
     firstCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    firstObserved := utils.recordWorkerCog()
     status := sd.stop()
     running := (firstCog >= 0) ? cogchk(firstCog) : -1
     restartCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -985,7 +1011,9 @@ PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laO
     orphanCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     sd.testStartOrphan(0)
     _, laOrphan, _, _ := sd.debugPairState()
+    utils.markCogsBeforeWorker()
     nextCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     sd.testWorkerTailMs(0)
     readLockLog()
     iRel := logFind(sd.LK_WK_REL, laOrphan, orphanCog, 0)
@@ -994,7 +1022,7 @@ PRI stackNotReused() | firstCog, status, running, restartCog, fillAfterStop, laO
 
     utils.startTest(@"No start() fills or launches on the worker stack while a finished worker still runs on it")
     utils.setCheckCountPerTest(8)
-    utils.evaluateSubBool(firstCog == utils.COG_WORKER, @"(i) start() launched the worker the first stop() ends", true)
+    utils.evaluateSubBool(firstCog >= 0 AND firstCog == firstObserved, @"(i) start() returned the cog of the worker it launched, which the first stop() ends", true)
     utils.evaluateSubValue(status, @"(i) stop()", sd.SUCCESS)
     utils.evaluateSubValue(running, @"(i) the old worker's cog at stop()'s return (0 = stopped)", 0)
     utils.evaluateSubBool(restartCog >= 0, @"(i) the start() after it", true)
@@ -1024,18 +1052,20 @@ PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, st
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     setupErr := sd.ERROR()
     freeBefore := countFreeLocks()
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     errCode := sd.ERROR()
     freeAfter := countFreeLocks()
     debug[utils.CH_DETAIL]("   start() ", sdec_(workerCog), ", ERROR() ", sdec_(errCode), "; free locks before ", udec_(freeBefore), ", after ", udec_(freeAfter))
     utils.evaluateSubValue(setupErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(workerCog, @"start(): the worker's cog", utils.COG_WORKER)
+    utils.evaluateSubValue(workerCog, @"start(): the worker's cog", utils.workerCog())
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.SUCCESS)
-    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is running", true)
+    utils.evaluateSubBool(utils.workerRunning() <> 0, @"the worker's cog is running", true)
     utils.evaluateSubValue(freeAfter, @"free locks after start(): two fewer than before", freeBefore - 2)
     utils.showSubTestResults()
     status := sd.stop()
-    utils.requireSetup(status == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"CLEANUP: stop() the worker start() launched")
+    utils.requireSetup(status == sd.SUCCESS AND utils.workerStopped(), @"CLEANUP: stop() the worker start() launched")
 
 PRI startWhileRunning() | setupErr, workerCog
 ' One test: start() on a running driver launches nothing and returns the worker's cog, on the
@@ -1050,9 +1080,9 @@ PRI startWhileRunning() | setupErr, workerCog
     setupErr := sd.ERROR()
     workerCog := sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     utils.evaluateSubValue(setupErr, @"a refused initCardOnly() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
-    utils.evaluateSubValue(workerCog, @"start(bad pins) on a running driver: the worker's cog", utils.COG_WORKER)
+    utils.evaluateSubValue(workerCog, @"start(bad pins) on a running driver: the worker's cog", utils.workerCog())
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
-    utils.evaluateSubValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"start(the real pins): the same cog", utils.COG_WORKER)
+    utils.evaluateSubValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"start(the real pins): the same cog", utils.workerCog())
     utils.showSubTestResults()
 
 PRI stopReleases() | freeRunning, status
@@ -1068,7 +1098,7 @@ PRI stopReleases() | freeRunning, status
     freeRunning := countFreeLocks()
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop() of a raw session", sd.SUCCESS)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped", true)
     utils.evaluateSubValue(countFreeLocks(), @"free locks after stop(): two more than while it ran", freeRunning + 2)
     utils.initGuard(@sectorBuffer_guard)
     utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, BUFFER_PATTERN_START)
@@ -1091,10 +1121,12 @@ PRI initAfterStop() : bOk | status
 
     utils.startTest(@"After stop(), initCardOnly() starts a new worker and initializes the card")
     utils.setCheckCountPerTest(3)
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bOk := status == sd.SUCCESS AND cogchk(utils.COG_WORKER) <> 0
+    utils.recordWorkerCog()
+    bOk := status == sd.SUCCESS AND utils.workerRunning() <> 0
     utils.evaluateSubValue(status, @"initCardOnly() after stop()", sd.SUCCESS)
-    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"a worker runs on its mapped cog", true)
+    utils.evaluateSubBool(utils.workerRunning() <> 0, @"a worker runs on its mapped cog", true)
     utils.initGuard(@sectorBuffer_guard)
     utils.evaluateSubValue(sd.readSectorRaw(0, @sectorBuffer), @"the new worker reads the card", sd.SUCCESS)
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
@@ -1163,7 +1195,9 @@ PRI stopCrcRestore() : bOk | status, errCount, bAfter, bBefore, errCode
         utils.evaluateSubBool(bAfter, @"commandCRCChecking() after the refusal (the card may still be checking)", true)
         utils.showSubTestResults()
 
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card initialized raw again after the stop")
         return false
 
@@ -1173,13 +1207,15 @@ PRI stopCrcRestore() : bOk | status, errCount, bAfter, bBefore, errCode
         sd.clearTestErrors()
         status := sd.stop()
         bAfter := sd.commandCRCChecking()
-        debug[utils.CH_DETAIL]("   CMD59(0) taken: stop() ", sdec_(status), ", commandCRCChecking() ", sdec_(bAfter), ", worker ", sdec_(cogchk(utils.COG_WORKER)))
+        debug[utils.CH_DETAIL]("   CMD59(0) taken: stop() ", sdec_(status), ", commandCRCChecking() ", sdec_(bAfter), ", worker ", sdec_(utils.workerRunning()))
         utils.evaluateSubValue(status, @"stop() of a raw session with checking on", sd.SUCCESS)
         utils.evaluateSubBool(bAfter, @"commandCRCChecking() after the card took the CMD59(0)", false)
-        utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+        utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped", true)
         utils.showSubTestResults()
 
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == sd.SUCCESS, @"CLEANUP: the card initialized again after the stop")
         return false
     ' The CMD59(0) that hands the card back as it powered up is judged against the setter's
@@ -1230,7 +1266,7 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
     utils.setCheckCountPerTest(6)
     status := sd.unmount()
     utils.evaluateSubValue(status, @"unmount() of the raw session", sd.SUCCESS)
-    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is still running after unmount(): it ends the session and not the worker", true)
+    utils.evaluateSubBool(utils.workerRunning() <> 0, @"the worker's cog is still running after unmount(): it ends the session and not the worker", true)
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"initCardOnly() initializes the card again", sd.SUCCESS)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
@@ -1249,8 +1285,10 @@ PRI stopHandsCardBack() : bOk | status, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
     utils.setCheckCountPerTest(6)
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop() of a raw session", sd.SUCCESS)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubBool(utils.workerStopped(), @"the worker's cog is stopped", true)
+    utils.markCogsBeforeWorker()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateSubValue(status, @"initCardOnly() after the stop()", sd.SUCCESS)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
     debug[utils.CH_DETAIL]("   after stop(): CMD12 R1 ", sdec_(cmd12R1), ", CMD0 tries ", udec_(cmd0Tries), ", CMD0 last R1 ", sdec_(cmd0Last))
@@ -1485,7 +1523,7 @@ PRI stopSession() | status
 ' @local status - stop()'s return
 
     status := sd.stop()
-    utils.requireSetup(status == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"CLEANUP: stop() the worker the test left running")
+    utils.requireSetup(status == sd.SUCCESS AND utils.workerStopped(), @"CLEANUP: stop() the worker the test left running")
 
 PRI readLockLog()
 ' Copy the driver's lock event log, oldest first.

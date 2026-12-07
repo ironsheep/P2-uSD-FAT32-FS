@@ -471,7 +471,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
 ' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     if map.fat1Saved()
         bRestored := FALSE
@@ -482,7 +482,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -539,7 +539,7 @@ PRI sweepQuietly() | dirIdx, fileIdx, pDir
             sd.deleteFile(@enum_path)
         sd.deleteFile(pDir)
 
-PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa, wkCog, wkBefore, freeAtEnd, bCleaned
+PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa, wkCog, wkBefore, freeAtEnd, bCleaned
 '' The test groups, in order. An early return leaves its fixtures to runTests().
 
     debug(" ")
@@ -564,14 +564,16 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
     utils.startTestGroup(@"Singleton Pattern Verification")
 
     utils.startTest(@"First start() returns valid cog ID")
+    utils.markCogsBeforeWorker()
     firstCogId := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     utils.evaluateRange(firstCogId, @"start() cog ID", 0, 7)
 
     utils.startTest(@"Second start() returns the running worker's cog (singleton), and leaves SUCCESS in error()")
     utils.setCheckCountPerTest(2)
     sd.tellHandle(BAD_HANDLE)                           ' error() holds a failure the start() must replace
     result := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"second start() (the worker's mapped cog)", utils.COG_WORKER)
+    utils.evaluateSubValue(result, @"second start() (the worker's mapped cog)", utils.workerCog())
     utils.evaluateSubValue(sd.error(), @"error() after the second start()", sd.SUCCESS)
     utils.showSubTestResults()
 
@@ -582,7 +584,7 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
 
     ' The worker was launched by the first start() above
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(firstCogId, @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(firstCogId, @"worker cog", utils.workerCog())
 
     ' Every worker test reads or writes files, so the card is gated first, and FAT[1] is kept before
     ' the session's first write so the cleanup can put it back as found.
@@ -644,7 +646,7 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
     utils.startTest(@"start() from other cogs launches no second worker and takes no lock")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(freeBefore - freeAfter, @"hardware locks the three start() calls took (free count before minus after)", 0)
-    utils.evaluateSubBool(wkBefore == utils.COG_WORKER AND wkCog == wkBefore, @"the one worker is still the published worker, on its mapped cog", true)
+    utils.evaluateSubBool(wkBefore == utils.workerCog() AND wkCog == wkBefore, @"the one worker is still the published worker, on its mapped cog", true)
     utils.showSubTestResults()
     stopWorkerCogs()
 
@@ -860,7 +862,10 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
     runStartRace()
 
     ' The cleanup below needs the volume again
-    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after stop()")
+    utils.markCogsBeforeWorker()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    ifnot utils.requireSetup(mountStatus == sd.SUCCESS, @"SETUP: mount again after stop()")
         return
 
     ' ----------------------------------
@@ -882,7 +887,7 @@ PRI runTestGroups() | result, idx, firstCogId, allSame, totalErrors, deadline, s
     freeAtEnd := sd.freeSpaceExact()
     utils.evaluateSubBool(bCleaned AND housekeeping_failures == 0 AND scrub_removed == 0, @"every file and directory the run made is deleted, no delete of a test failed, and nothing the run did not make was in its directories", true)
     utils.evaluateSubValue(freeAtEnd + (rootChainLength() - root_chain_start) * sd.sectorsPerCluster(), @"free sectors after the cleanup, plus the root directory's growth in sectors, equal those before the first fixture", free_at_start)
-    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0 AND workerCog() == utils.COG_WORKER, @"the driver's worker is still running on its mapped cog (the closing test unmounts)", true)
+    utils.evaluateSubBool(utils.workerRunning() <> 0 AND workerCog() == utils.workerCog(), @"the driver's worker is still running on its mapped cog (the closing test unmounts)", true)
     utils.showSubTestResults()
 
     ' ----------------------------------
@@ -2430,16 +2435,20 @@ PRI cleanupTestFiles() : bOk
 ' THE ARRIVAL QUEUE: cogs are served in the order they asked
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI runQueueTests() : bOk
+PRI runQueueTests() : bOk | mountStatus
 ' The arrival-queue tests. Each starts and ends with a mounted volume and every caller stopped
 ' (endQueueTest()). A caller that must wait inside the driver while the suite looks is a helper
 ' cog, never the suite, so every wait the suite makes is bounded by its own clock.
 '
 ' @returns bOk - FALSE when a mount between two tests failed (a scored setup failure)
+' @local mountStatus - mount()'s return for the group's own session
 
     sd.stop()
     lock_base := freeLockCount()                        ' no session open: the driver holds no lock
-    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount for the arrival-queue group")
+    utils.markCogsBeforeWorker()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    ifnot utils.requireSetup(mountStatus == sd.SUCCESS, @"SETUP: mount for the arrival-queue group")
         return false
     runTwoLocksOnly()
     ifnot endQueueTest()
@@ -2962,6 +2971,9 @@ PRI runStartRace() | roundNo, idx, release, freeBase, bStaged, bOneCog, bOneSess
         worst #>= spread
         if spread > clkfreq / START_RACE_SPREAD
             bStaged := FALSE
+        ' The five callers hold cogs 3 to 7 with the observer and the suite on 0 and 1, so cog 2
+        ' is the only cog the worker can take: here the constant is the cog's number by
+        ' construction, and the checks below compare each call's return with it.
         repeat idx from 0 to ACTOR_COUNT - 1
             if act_result[idx] <> utils.COG_WORKER
                 bOneCog := FALSE
@@ -3173,7 +3185,10 @@ PRI endQueueTest() : bOk | idx
         endActor(idx)
     stopLeftoverCallers()
     sd.stop()
-    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the arrival-queue test")
+    utils.markCogsBeforeWorker()
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.recordWorkerCog()
+    bOk := utils.requireSetup(bOk, @"SETUP: mount again after the arrival-queue test")
 
 PRI stopLeftoverCallers() | cog, wkCog
 ' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still

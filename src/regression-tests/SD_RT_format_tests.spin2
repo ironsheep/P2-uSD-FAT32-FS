@@ -701,12 +701,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     if bFirstWrite
         ifnot bRestoreRan
             runWholeCardRestoreGroup(cardSectorsRun)
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -749,7 +749,9 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     ' Nothing is written until the size check below has passed.
     utils.startTestGroup(@"Pre-Flight (before anything is erased)")
 
+    utils.markCogsBeforeWorker()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card for size pre-flight")
         debug(zstr_(@fCannotInitNothing))
         return
@@ -837,7 +839,9 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedS
     utils.showSubTestResults()
 
     ' Re-initialize card for raw-access verification of what the format wrote
+    utils.markCogsBeforeWorker()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(result == 0, @"SETUP: re-initialize SD card for verification")
         debug(zstr_(@fCannotInitVerify))
         return
@@ -1704,7 +1708,10 @@ PRI mountedGuardTest() | bStarted, started, bDone, bResult, status
 
     ifnot utils.requireSetup(keepFingerprint(), @"SETUP: the MBR, boot sector, FSInfo and backup boot sector are read before the guarded formats")
         return
-    ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: the volume the last format made is mounted")
+    utils.markCogsBeforeWorker()
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the volume the last format made is mounted")
         return
     utils.startTest(@"A format started while a volume is mounted is refused with E_NOT_MOUNTED, says nothing was written, and leaves the card's first sectors as they were")
     utils.setCheckCountPerTest(8)
@@ -3001,7 +3008,7 @@ PRI silentCardTest() | result, bStopped
     result := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     sd.clearTestErrors()
     fmt.stop()
-    bStopped := cogchk(utils.COG_WORKER) == 0
+    bStopped := utils.workerStopped()
     utils.evaluateSubBool(result, @"format() returns false", false)
     utils.evaluateSubBool(bStopped, @"the worker's cog is stopped after stop()", true)
     ifnot restoreInitCard()
@@ -3792,14 +3799,17 @@ PRI snapshotUnchanged() : bSame | slot
     else
         debug(zstr_(@fNoSnapshot))
 
-PRI restoreInitCard() : bOk
+PRI restoreInitCard() : bOk | status
 ' Bring the suite's own raw-access driver back after a format, which stopped it. A failure is
 ' one named failing test, and the caller stops its group: every check after it reads the card
 ' through this driver.
 '
 ' @returns bOk - TRUE when the card is in RAW mode again
 
-    bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the format")
+    utils.markCogsBeforeWorker()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: re-initialize SD card after the format")
 
 con { license }
 

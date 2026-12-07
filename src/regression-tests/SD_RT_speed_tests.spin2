@@ -28,7 +28,7 @@
 ''     real data CRC, E_IO_ERROR when the CRC of the query that confirms the switch back is corrupted
 ''   - attemptHighSpeed(): its three outcomes, its refusal with no worker running, and, in a
 ''     build with the fault-injection hooks, the error it reports when the card cannot be asked,
-''     when the baseline read fails, when the 50 MHz verify read fails and when it differs from
+''     when the baseline read fails, when the high-speed verify read fails and when it differs from
 ''     the baseline. The failure of the CMD6 switch itself is not tested: no hook fails the switch
 ''     without failing the query that precedes it
 ''   - setHighSpeedNegotiation() / highSpeedNegotiation(), and, with the hooks, that HS_NEVER
@@ -352,7 +352,7 @@ DAT { suite declaration }
 '   20  Leaving high speed (a card the table holds a high-speed answer for): high-speed
 '   27  The failed baseline read (a card the table records as switching): high-speed, and
 '       build in a build without the hooks
-'   28  The failed 50 MHz verify read (the same): high-speed, and build in a build without the hooks
+'   28  The failed high-speed verify read (the same): high-speed, and build in a build without the hooks
 ' and, in a build without SD_INCLUDE_TEST_HOOKS, which marks them NOT RUN for the build:
 '   13  The refused CMD55 of the high-speed query
 '   29  The refused CMD6 status read
@@ -461,12 +461,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - it was running just before stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -492,7 +492,9 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
 
     ' The speed commands sit outside the worker's filesystem-mode gate, so the card is
     ' initialized raw and no volume is mounted.
+    utils.markCogsBeforeWorker()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: initialize the card raw (initCardOnly)")
         debug("ERROR: Could not initialize the SD card, initCardOnly() returned ", sdec_(result))
         return
@@ -793,7 +795,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx)
 #else
     utils.skipTestForBuild(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the card cannot be asked", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
-    utils.skipTestForBuild(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the 50 MHz verify read differs from the baseline, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the verify read")
+    utils.skipTestForBuild(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the high-speed verify read differs from the baseline, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the verify read")
 #endif
     negotiationRefused()
     negotiationNever(computedSpeed)
@@ -1003,7 +1005,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     negotiationNeverNotAsked(computedSpeed)
 #else
     utils.skipTestForBuild(@"attemptHighSpeed() returns the read's code, not a decline, when the baseline read fails, and sends no switch", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the baseline read")
-    utils.skipTestForBuild(@"attemptHighSpeed() goes on to its next read delay when a 50 MHz verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read")
+    utils.skipTestForBuild(@"attemptHighSpeed() goes on to its next read delay when a high-speed verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to fail the verify read")
     utils.skipTestForBuild(@"readSwitchStatusRaw() returns E_BAD_RESPONSE when the card refuses CMD6 with an error R1", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD6")
     utils.skipTestForBuild(@"HS_NEVER makes attemptHighSpeed() decline without asking the card", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to refuse the CMD55")
 #endif
@@ -1299,7 +1301,7 @@ PRI attemptCannotAsk(computedSpeed) | spiFreq, hsResult, errCode, writeStatus, r
     utils.showSubTestResults()
 
 PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch, resetsBefore
-' One test, on a card the card table records as switching to high speed: when every 50 MHz verify
+' One test, on a card the card table records as switching to high speed: when every high-speed verify
 ' read fails (setTestForceHighSpeedMismatch(), armed for the three read delays: a read that passes
 ' its CRC comes back with a wrong long), the verify fails at every read delay, all three are tried
 ' (the hook fires exactly three times), and attemptHighSpeed() returns
@@ -1326,7 +1328,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
 ' @local readStatus - The round trip's raw read status
 ' @local bMatch - The round trip read back what it wrote
 
-    utils.startTest(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the 50 MHz verify read differs from the baseline, and puts the card back in default speed mode")
+    utils.startTest(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the high-speed verify read differs from the baseline, and puts the card back in default speed mode")
     if cards.isNo(expHighSpeed)
         utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches the verify read")
         return
@@ -1432,7 +1434,7 @@ PRI attemptBaselineReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, e
     utils.showSubTestResults()
 
 PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, readCalls, bActive, hz, tranSpeed, writeStatus, readStatus, bMatch
-' One test, on a card the card table records as switching to high speed: a 50 MHz verify read
+' One test, on a card the card table records as switching to high speed: a high-speed verify read
 ' that fails its CRC (setTestFailReadAfter(2): the baseline is the attempt's first card read, the
 ' first verify read its second) is a read delay that does not carry the bytes, not the end of the
 ' attempt, so the attempt goes on to its next delay (the card reads more than twice). With every
@@ -1460,7 +1462,7 @@ PRI attemptVerifyReadFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, err
 ' @local readStatus - The round trip's raw read status
 ' @local bMatch - The round trip read back what it wrote
 
-    utils.startTest(@"attemptHighSpeed() goes on to its next read delay when a 50 MHz verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode")
+    utils.startTest(@"attemptHighSpeed() goes on to its next read delay when a high-speed verify read fails its CRC, reports E_IO_ERROR when no delay verifies, and puts the card back in default speed mode")
     if cards.isNo(expHighSpeed)
         utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the card table records this card as not switching to high speed, so its attempt never reaches the verify read")
         return

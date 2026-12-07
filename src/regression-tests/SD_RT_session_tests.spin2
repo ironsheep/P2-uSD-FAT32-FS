@@ -334,7 +334,7 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     if bWorkerRuns AND fixtures_made
         removeFixtures()
     status := sd.unmount()                            ' ends any session runTests() left mounted, early return included
@@ -347,7 +347,7 @@ PRI runSuiteBody() | status, bRestored, bWorkerRuns, bWorkerNow
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -364,14 +364,16 @@ PRI runTests() | status
 
     lock_boot := freeLockCount()                        ' before any session: the driver holds no lock
 
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
         return
 
     ifnot cardMayBeWritten()
         return
 
-    ifnot utils.requireSetup(workerCog() == utils.COG_WORKER, @"SETUP: the driver's worker runs on its mapped cog")
+    ifnot utils.requireSetup(workerCog() == utils.workerCog(), @"SETUP: the driver's worker runs on its mapped cog")
         return
 
     ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the session's first write, so the clean-up can put it back as found")
@@ -778,7 +780,7 @@ PRI stopperResumesInNewStart() | startedCog, lqOld, laOld, la, wkCog, chk, bOrde
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     sd.testStartPauseBeforeSpawnMs(200)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     sd.testStartPauseBeforeSpawnMs(0)
     waitDone(2, WAIT_CALL_MS)
     wkCog := workerCog()
@@ -821,7 +823,7 @@ PRI varsBeforeSession() | startedCog, wkCog, chk, la, lqOld, laOld, bOrdered
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     sd.testStartPauseBeforeSpawnMs(50)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     sd.testStartPauseBeforeSpawnMs(0)
     waitDone(2, WAIT_CALL_MS)
     wkCog := workerCog()
@@ -877,7 +879,7 @@ PRI stopperOutsideInNewStart() | startedCog, lqOld, laOld, la, wkCog, chk, bOrde
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
     sd.testStartPauseBeforeSpawnMs(200)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     sd.testStartPauseBeforeSpawnMs(0)
     waitDone(2, WAIT_CALL_MS)
     wkCog := workerCog()
@@ -940,7 +942,7 @@ PRI varsBeforeSessionOutside() | startedCog, wkCog, chk, la, lqOld, laOld, bOrde
     waitDone(0, WAIT_CALL_MS)
     bHeld := act_seq[2] == act_posted[2]
     sd.testStartPauseAfterSessionMs(100)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     sd.testStartPauseAfterSessionMs(0)
     waitDone(2, WAIT_CALL_MS)
     wkCog := workerCog()
@@ -1014,7 +1016,7 @@ PRI staleLockNumber() | lqOld, actorCog, status, bGot, startedCog, lqNew, iRelOl
     pauseMs(5)
     status := sd.stop()
     bGot := takeLock(lqOld)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     waitDone(0, WAIT_CALL_MS)
     lqNew, _, _, _ := sd.debugPairState()
     readLockLog()
@@ -1107,10 +1109,10 @@ PRI workerStoppedByCogstop() | tKill, h1, t1, c1, w1, h2, t2, c2, w2, tell, s1, 
     s2 := sd.stop()
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
-    stageMount := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    stageMount := mountWorker()
     killed := killWorker()
     killedRuns := (killed >= 0) ? cogchk(killed) : -1
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     tell2 := sd.tellHandle(BAD_HANDLE)
     utils.startTest(@"A worker stopped by COGSTOP: waiters return, a post is refused, stop() reclaims, and mount() works")
     utils.setCheckCountPerTest(13)
@@ -1177,7 +1179,7 @@ PRI restartInPlace() | wkCog, tKill, bA, bB, mountResult, tell, status
     if not (bA and bB)
         cogstop(spin_cog)                               ' the id stopped: a waiter that read COGCHK now returns
         spin_cog := -1
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     tell := sd.tellHandle(BAD_HANDLE)
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
@@ -1265,7 +1267,7 @@ PRI reclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, asyncC
     lq, la, _, _ := sd.debugPairState()
     waitDone(0, WAIT_CALL_MS)
 
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     post(1, ACT_COLLECT, 0, 0, 0)
     waitDone(1, 50)
     bB := (act_seq[1] <> act_posted[1]) and act_result[1] == sd.E_NOT_MOUNTED and (act_t1[1] - act_t0[1]) < clkfreq / 500
@@ -1317,7 +1319,7 @@ PRI answerBeforeLaunch() | waiterCog, sessOld, mountResult, sample
     killWorker()
     post(2, ACT_WATCH_LAUNCH, waiterCog, sessOld, 0)
     sd.testStartPauseAfterLaunchMs(200)
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     sd.testStartPauseAfterLaunchMs(0)
     waitDone(2, WAIT_CALL_MS)
     sample := act_result[2]
@@ -1408,7 +1410,7 @@ PRI deadSessionPins() | r1, wkCog1, run1, pin1, s1, mountResult, r2, wkCog2, run
     run1 := (wkCog1 >= 0) ? cogchk(wkCog1) : 0
     pin1 := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     s1 := sd.stop()
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     killed2 := killWorker()
     post(0, ACT_MOUNT_FREE, 0, 0, 0)
     waitDone(0, CARD_INIT_MS)
@@ -1551,7 +1553,7 @@ PRI boundedWaits() | bClosed, r1, ms1, s1, holdCog, lq, bHeld, t0, r2, ms2, rh, 
     ' (iii)
     sd.testStartOrphan(1)
     sd.testNoSelfExit(1)
-    startedCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startedCog := startWorker()
     sd.testStartOrphan(0)
     post(1, ACT_START, 0, 0, 0)
     waitDone(1, 3_000)
@@ -1757,7 +1759,7 @@ PRI startWaitsForPostedStop() | bWindow, sessBefore, sessAfter, rStart, rStop, m
     _, _, sessAfter, _ := sd.debugPairState()
     waitDone(1, WAIT_CALL_MS)
     rStop := act_result[1]
-    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    mountResult := mountWorker()
     countRunning := freeLockCount()
     post(0, ACT_COLLECT, 0, 0, 0)
     waitDone(0, WAIT_CALL_MS)
@@ -2064,7 +2066,10 @@ PRI endTest() : bOk | idx
         spin_cog := -1
     stopLeftoverCallers()
     sd.stop()
-    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the test")
+    utils.markCogsBeforeWorker()
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.recordWorkerCog()
+    bOk := utils.requireSetup(bOk, @"SETUP: mount again after the test")
 
 PRI stopLeftoverCallers() | cog, wkCog
 ' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still
@@ -2357,6 +2362,25 @@ PRI writeFile(pPath, length) : bOk | createdHandle, written
         return false
     written := sd.writeHandle(createdHandle, @fillText, length)
     bOk := (sd.closeFileHandle(createdHandle) == sd.SUCCESS) and written == length
+
+PRI startWorker() : cog
+' start() on the suite's pins, with the cog it starts recorded, so the checks of the worker read
+' the worker this call started and not one a stop() or a death ended.
+'
+' @returns cog - start()'s return
+
+    utils.markCogsBeforeWorker()
+    cog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+
+PRI mountWorker() : status
+' mount() on the suite's pins, with the cog it starts (when it starts one) recorded.
+'
+' @returns status - mount()'s return
+
+    utils.markCogsBeforeWorker()
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
 
 con { license }
 

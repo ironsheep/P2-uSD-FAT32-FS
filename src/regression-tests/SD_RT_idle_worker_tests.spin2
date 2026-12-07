@@ -241,12 +241,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before the closing stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -288,13 +288,15 @@ PRI runTests() | status
     debug("==============================================")
     debug(" ")
 
+    utils.markCogsBeforeWorker()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting idle worker tests!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
 
     ifnot cardMayBeWritten()
         return
@@ -513,11 +515,12 @@ PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, resul
     bPhased := waitWakeAdvance(sd.IDLE_WAKE_MS + 500)   ' a timed duty has just run
     tPhase := GETCT()
     w0 := sd.debugWorkerWakes()
-    COGATN(1 << utils.COG_WORKER)
+    if utils.workerCog() >= 0                           ' no recorded worker, no attention to send: the checks below fail
+        COGATN(1 << utils.workerCog())
     cp.waitSlicesMs(ATTN_WAIT_MS)
     wakes := sd.debugWorkerWakes() - w0
     windowMs := cp.msSince(tPhase)
-    bRunning := cogchk(utils.COG_WORKER) <> 0
+    bRunning := utils.workerRunning() <> 0
     status := sd.startTestHold(0)
     result := sd.getResult()
     debug[utils.CH_DETAIL]("  ", udec_(wakes), " wakes in ", udec_(ATTN_WAIT_MS), " ms after the attention")
@@ -605,7 +608,9 @@ PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUn
         if NOT bStopOk
             bStopBad := TRUE
         waitRollover()                                  ' cogs 4-7 are stopped through a rollover: their group is a wrap behind
+        utils.markCogsBeforeWorker()
         workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        utils.recordWorkerCog()
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         bUp := (workerCog >= 0 AND status == sd.SUCCESS)
         _, _, hi0, bSettled := sd.debugClockBase()
@@ -670,7 +675,9 @@ PRI startSession() : bOk | workerCog, status
 ' @local workerCog - start()'s result
 ' @local status - mount()'s result
 
+    utils.markCogsBeforeWorker()
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bOk := (workerCog >= 0 AND status == sd.SUCCESS)
 

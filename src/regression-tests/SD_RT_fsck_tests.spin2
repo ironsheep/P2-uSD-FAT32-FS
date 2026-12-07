@@ -682,12 +682,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
     runTests()
-    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @msgUnmount, bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-    bWorkerNow := cogchk(utils.COG_WORKER) <> 0
+    bWorkerNow := utils.workerRunning() <> 0
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -727,12 +727,14 @@ PRI runTests() | result, cardSectors, bReady
     ' Nothing destructive may happen above this point.
     utils.startTestGroup(@"Fixture (a formatted volume of a chosen size)")
 
+    utils.markCogsBeforeWorker()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
     ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card for size pre-flight")
         debug("ERROR: Cannot initialize card! Nothing was erased.")
         return
 
-    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.COG_WORKER, @"SETUP: driver worker runs on its mapped cog")
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
         return
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. This
@@ -771,7 +773,7 @@ PRI runTests() | result, cardSectors, bReady
     fmt.stop()
     bReady := utils.requireSetup(result, @"SETUP: format the volume the groups run on")
     if bReady
-        bReady := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card for the groups")
+        bReady := utils.requireSetup(rawInit() == sd.SUCCESS, @"SETUP: re-initialize SD card for the groups")
     if bReady
         bReady := utils.requireSetup(readFixtureGeometry(), @"SETUP: the volume's partition starts on the formatter's boundary, holds SMALL_VOLUME_SECTORS sectors and has FATs")
 
@@ -836,7 +838,7 @@ PRI cardUnchanged() : bSame | status
 
     bSame := false
     sd.stop()
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if rawInit() == sd.SUCCESS
         bytefill(@cidNow, 0, cards.CID_BYTES)
         utils.initGuard(@cidNow_guard)
         status := sd.readCIDRaw(@cidNow)
@@ -862,7 +864,7 @@ PRI restoreWholeCard(cardSectors) | bOk, partSectors
         bOk := utils.requireSetup(fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"SETUP: format the whole card again with the default label")
         fmt.stop()
     if bOk
-        bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the whole-card format")
+        bOk := utils.requireSetup(rawInit() == sd.SUCCESS, @"SETUP: re-initialize SD card after the whole-card format")
     if bOk
         partSectors := -1
         if readVerifySector(0, @buf, @buf_guard)
@@ -2995,7 +2997,7 @@ PRI runAuditWithReadFault(readIndex) : bFinished
 
     sd.stop()
     sd.clearTestErrors()
-    ifnot utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: initialize the card to count the reads its initialisation makes")
+    ifnot utils.requireSetup(rawInit() == sd.SUCCESS, @"SETUP: initialize the card to count the reads its initialisation makes")
         return false                                                            '  no run on a stopped driver: the case's checks fail, the setup says why
     readIndex += sd.getTestReadCallCount()
     sd.clearTestErrors()
@@ -3757,7 +3759,7 @@ PRI restoreSector(lba, pOriginal) : bRestored
 PRI restoreInitCard()
 ' Bring the suite's own raw-access driver back after an audit, which stopped it.
 
-    utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the audit")
+    utils.requireSetup(rawInit() == sd.SUCCESS, @"SETUP: re-initialize SD card after the audit")
 
 
 PRI runAudit() : bFinished
@@ -3946,7 +3948,7 @@ PRI restoreFormattedVbr() | bBack
 ' @local bBack - TRUE when the formatted VBR (and the MBR and backup boot sector, when planted) was written back
 
     bBack := false
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if rawInit() == sd.SUCCESS
         bBack := (sd.writeSectorRaw(partitionStart, @buf2) == sd.SUCCESS)
         if geoMbrOnCard
             if sd.writeSectorRaw(0, @bkVbrSave) == sd.SUCCESS AND sd.writeSectorRaw(partitionStart + WORD[@buf2 + BPB_BACKUP_BOOT_OFFSET], @fat1Save) == sd.SUCCESS
@@ -4166,6 +4168,16 @@ PRI lineHas(pLine, pNeedle) : bFound | needleLen, lineLen, idx, jdx
             if jdx == needleLen
                 bFound := true
                 quit
+
+PRI rawInit() : status
+' Start the driver in RAW mode on the suite's pins and record the cog its worker runs on, so the
+' checks of the worker read the worker this call started and not one a stop() ended.
+'
+' @returns status - initCardOnly()'s return
+
+    utils.markCogsBeforeWorker()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
 
 con { license }
 

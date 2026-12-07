@@ -133,16 +133,20 @@ CON
   ' what was started or stopped before. With cogs 0 and 1 running it is cog 2, and with cogs 0,
   ' 1 and 7 running (the bus recorder armed) it is cog 6. By the same rule, cogs 0, 1 and 6 (a
   ' diagnostic witness on cog 6) give cog 7, and any set with cog 3 running gives cog 2. So
-  ' COG_WORKER below holds only while no cog the build started by number moves it.
+  ' COG_WORKER below holds only while no cog the build started by number moves it. The cog the
+  ' worker is on is the one the latest mount or start showed (markCogsBeforeWorker(),
+  ' recordWorkerCog()), read through workerCog() and workerRunning(). A test reads COG_WORKER
+  ' only to launch a cog on it while the driver is stopped, and in the multicog suite, whose
+  ' callers hold cogs 3 to 7 so that cog 2 is the only one the worker can take.
   '
   ' *** THE COG MAP: ONE FIXED ID PER ROLE, THE SAME IN EVERY SUITE. ***
   ' A suite launches its own cogs onto these ids with COGSPIN(id, ...), each behind
-  ' cogFreeForLaunch(); asserts after its first mount that the driver's worker is on
-  ' COG_WORKER; and sets DEBUG_COGS in its CON to the cogs that print -- the observer, the
+  ' cogFreeForLaunch(); records the driver's worker's cog around its first mount and asserts that
+  ' start() names it; and sets DEBUG_COGS in its CON to the cogs that print -- the observer, the
   ' suite, and exactly the helper cogs it starts. The worker is never in DEBUG_COGS.
   COG_OBSERVER       = 0      ' go(): launches the suite, watches it, reports, END_SESSION
   COG_SUITE          = 1      ' the suite body: COGSPIN(COG_SUITE, runSuiteBody(), @suite_stack)
-  COG_WORKER         = 2      ' the driver's worker: NEWCOG from mount() or start(), with cogs 0 and 1 running (see NEWCOG's choice above)
+  COG_WORKER         = 2      ' where the driver's worker lands in a plain build (NEWCOG from mount() or start(), cogs 0 and 1 running, see NEWCOG's choice above); a cog number to launch from, never a claim of where the worker is: workerCog() says that
   COG_HELPER_BASE    = 3      ' the first cog a suite's helpers and callers start on, while the driver's worker runs
   ' A suite's helpers and callers start at COG_HELPER_BASE and may reach cog 7: the multicog and
   ' session suites launch callers on COG_HELPER_BASE + idx for idx 0 to 4 (cogs 3 to 7), and the
@@ -376,6 +380,7 @@ CON
   ' The addresses are fixed by the debugger: SAVE_BUF holds registers $010..$1F7 of the cog
   ' inside its debug interrupt, COG0_REGBUF holds registers $000..$00F of cog 0.
   COG_WITNESS        = 6
+  WITNESS_SETTLE_MS  = 2000                    ' the longest markCogsBeforeWorker() waits for cog 0 to launch the witness
   WITNESS_FREEZE_MS  = 1_000
   WITNESS_SAMPLES    = 20
   WITNESS_SAMPLE_MS  = 50
@@ -580,6 +585,12 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   helperUnregistered LONG   0            ' reportWorkerStacks() calls for an array no entry holds
   helperLaunchMask  LONG    0            ' Cogs from COG_WORKER up that cogFreeForLaunch() cleared for the suite
 
+  ' THE DRIVER'S WORKER COG, AS THE FIRST MOUNT (OR start()) SHOWED IT (see recordWorkerCog()).
+  workerCogNum      LONG    -1           ' The worker's cog, -1 until exactly one cog appeared across a mount
+  cogsBeforeWorker  LONG    0            ' The cogs running when markCogsBeforeWorker() last read them
+  cogsBaseline      LONG    0            ' The cogs running at the first markCogsBeforeWorker(), before any worker of the run
+  bBaselineSet      LONG    0            ' 1 once cogsBaseline is read
+
   ' Each launch paired with the stack it runs on: cogFreeForLaunch() clears the cog and
   ' workerStack() hands out the base, in either order, on the cog that launches (see
   ' workerStack()). One entry per launching cog, so two cogs that launch never pair each other's.
@@ -636,14 +647,16 @@ DAT { memory watch -- written and read by cog 0 only }
   mwQueue           LONG    0[MW_QUEUE * MW_RECORD_LONGS]
 
 ' The witness state lies here, between the CRC table and the copy, so the watch skips it too.
-' Cog 0 writes obsBeat, mwSerial, mwLast and witnessArmed; the witness cog writes everything
-' else in this group; the suite cog writes witnessSaid. Read the group as follows:
+' Cog 0 writes obsBeat, mwSerial, mwLast, witnessArmed and witnessSettled; the witness cog writes
+' everything else in this group; the suite cog writes witnessSaid. Read the group as follows:
 '   obsBeat       cog 0's poll counter; it also moves just before each MEM WATCH record
 '   mwSerial      the number printed after "#" on each MEM WATCH record
 '   mwLast        the six values of the record cog 0 was building: t, address, old, new, block, report
 '   cog0Frame     an address in cog 0's stack frame; the stack copy starts WITNESS_FRAME_BACK below it
 '   witnessArmed  1 while cog 0 is polling; cleared when its poll loop ends, so the witness
 '                 never mistakes the end of the observation for a freeze
+'   witnessSettled 1 once cog 0 has launched the witness or refused to; the suite cog reads it in
+'                 markCogsBeforeWorker()
 '   witnessDone   1 once the capture is complete and cog 0 has been stopped
 '   witnessSaid   1 once the suite cog has printed the record
 '   witnessLock   LOCKCHK(WITNESS_LOCK): bit 31 = captured, bits 3:0 = owning cog
@@ -657,6 +670,7 @@ DAT { memory watch -- written and read by cog 0 only }
   mwLast            LONG    0[6]
   cog0Frame         LONG    0
   witnessArmed      LONG    0
+  witnessSettled    LONG    0                  ' 1 once cog 0 has made its launch of the witness, or has refused it; markCogsBeforeWorker() waits for it
   witnessDone       LONG    0
   witnessSaid       LONG    0
   witnessLock       LONG    0
@@ -3006,6 +3020,139 @@ PUB prepWatchedStack(pStack, nStackLongs)
   watchedStack := pStack
   watchedLongs := nStackLongs
 
+PUB markCogsBeforeWorker() | t0
+'' Read the cogs running, for recordWorkerCog() and cogsStartedSinceMark() to compare with. Call
+'' it on the suite's cog on the line before a mount() or start() that may start the worker, after
+'' every cog the build starts by number has been started, so a cog that appears across the call
+'' is the worker's.
+''
+'' In a RT_MEM_WATCH build cog 0 starts the witness on COG_WITNESS at the same time as the suite
+'' runs, so this waits, at most WITNESS_SETTLE_MS by getms(), until cog 0 has made that launch.
+'' If the bound runs out a line says so and the mark is read as it stands. The RT_WATCH watch cog
+'' and the bus recorder are started by the suite's own calls, so they are running whenever the
+'' suite reaches a mark placed after them.
+''
+'' The first mark of a run also reads the baseline that noWorkerRunning() compares with: the cogs
+'' running before any worker of the run. A suite that starts a cog of its own before its first mark
+'' registers it through cogFreeForLaunch() (or must mark before that launch), so it is not taken
+'' for a worker.
+''
+'' @local t0 - getms() when the wait began
+
+#ifdef RT_MEM_WATCH
+    if witnessSettled == 0
+        t0 := getms()
+        repeat while witnessSettled == 0 AND getms() - t0 < WITNESS_SETTLE_MS
+        if witnessSettled == 0
+            note(@"  WORKER COG: the cog-0 witness was not started within the settle bound; the mark is read without it")
+#endif
+    cogsBeforeWorker := runningCogs()
+    if bBaselineSet == 0
+        cogsBaseline := cogsBeforeWorker        ' the first mark of the run: no worker has run yet
+        bBaselineSet := 1
+
+PUB recordWorkerCog() : cog | added, bKept
+'' Record the driver's worker's cog as the last mount() or start() showed it: the cogs running
+'' now, less those markCogsBeforeWorker() read. Call it on the line after that call. Each
+'' mark and record pair records afresh, so after a stop() and a new start the latest one wins.
+''
+'' Exactly one cog must have appeared, or none while the cog recorded before is still running
+'' (the call found that worker and started no other). Otherwise (none appeared and no recorded
+'' worker runs, or several appeared because a cog the build starts has not been marked) a line
+'' says so, the record is cleared, workerCog() reads -1, workerRunning() reads 0 and
+'' workerStopped() FALSE, so a check that expects the worker running and a check that expects it
+'' stopped both fail instead of reading another cog.
+''
+'' The hardware chooses the cog (see NEWCOG's choice in CON); nothing here assumes it.
+''
+'' @returns cog - The worker's cog, or -1 when exactly one cog did not appear
+'' @local added - The cogs running now that were not running at the mark
+'' @local bKept - No cog appeared and the cog recorded before is still running
+
+    added := cogsStartedSinceMark()
+    if added <> 0 AND (added & (added - 1)) == 0
+        workerCogNum := encod added
+    else
+        bKept := (added == 0 AND workerCogNum >= 0)
+        if bKept
+            bKept := (cogchk(workerCogNum) <> 0)
+        ifnot bKept
+            workerCogNum := -1
+            noteValue(@"  WORKER COG: not identified; the cogs that appeared across the call are %x, and exactly one is needed", added)
+    cog := workerCogNum
+
+PUB cogsStartedSinceMark() : added
+'' The cogs running now that were not running at markCogsBeforeWorker(): a mask with bit n set
+'' for cog n, 0 when none started. Use it to observe that a refused mount() or start() started
+'' no worker, and to find the cog of one that did.
+''
+'' @returns added - The mask of cogs that appeared since the mark
+
+    added := runningCogs() & !cogsBeforeWorker
+
+PUB stopStartedWorker(started) : bNone | cog
+'' Settle a call that was to start no worker: started is cogsStartedSinceMark() read right after
+'' it. TRUE when it is 0. When a cog appeared, a line names it and each cog of the mask is
+'' stopped by its number, so the leaked worker does not outlive the check; the return is then
+'' FALSE. The driver's locks that worker held are not returned: that run has failed already.
+''
+'' @param started - The mask of cogs that appeared across the call
+'' @returns bNone - TRUE when no cog appeared
+'' @local cog - A cog of the mask
+
+    bNone := (started == 0)
+    if bNone
+        return
+    noteValue(@"  WORKER COG: a call that was to start no worker started the cogs %x; they are stopped", started)
+    repeat cog from 0 to 7
+        if started & (1 << cog) AND cogchk(cog)
+            cogstop(cog)
+
+PUB workerCog() : cog
+'' The driver's worker's cog as recordWorkerCog() recorded it, or -1 when none is. The cog
+'' this returns is the one the latest recorded mount or start started; it is not COG_WORKER
+'' unless the hardware's choice was left there. Do not pass -1 to COGCHK or COGSTOP: use
+'' workerRunning().
+''
+'' @returns cog - The worker's cog, or -1
+
+    cog := workerCogNum
+
+PUB workerRunning() : running
+'' COGCHK of the driver's worker's cog: -1 while it runs, 0 when it is stopped or no worker's
+'' cog was recorded. Use it where the worker is expected to RUN; a check that expects it stopped
+'' uses workerStopped(), because 0 here also means "nothing recorded".
+''
+'' @returns running - -1 when the recorded worker's cog is running, else 0
+
+    if workerCogNum >= 0
+        running := cogchk(workerCogNum)
+
+PUB workerStopped() : bStopped
+'' TRUE only when a worker's cog is recorded and it does not run. With no cog recorded nothing
+'' was observed: a line says so and the return is FALSE, so a check that expects the worker
+'' stopped fails instead of passing on nothing.
+''
+'' @returns bStopped - TRUE when the recorded worker's cog is stopped
+
+    if workerCogNum < 0
+        note(@"  WORKER COG: no worker's cog is recorded, so its being stopped was not observed")
+        return FALSE
+    bStopped := (cogchk(workerCogNum) == 0)
+
+PUB noWorkerRunning() : bNone
+'' TRUE when no cog runs outside the baseline (the cogs running at the run's first
+'' markCogsBeforeWorker()) and outside the cogs the suite registered through cogFreeForLaunch().
+'' It sees a worker that was already running before a mark, which cogsStartedSinceMark() cannot.
+'' With no baseline read (no mark made yet) it returns FALSE and says so.
+''
+'' @returns bNone - TRUE when no worker, or other unregistered cog, runs
+
+    if bBaselineSet == 0
+        note(@"  WORKER COG: no baseline is read, so a worker's absence was not observed")
+        return FALSE
+    bNone := ((runningCogs() & !cogsBaseline & !helperLaunchMask & !ownCogMask) == 0)
+
 PUB cogFreeForLaunch(cogNum, pRole) : bFree
 '' The guard every fixed-id launch sits behind: TRUE when cog cogNum is stopped, so
 '' COGSPIN(cogNum, ...) may start there. Call it immediately before the launch, and launch
@@ -3347,6 +3494,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   witnessArmed := 1
   if cogFree(COG_WITNESS, @"cog-0 witness", false)
     cogspin(COG_WITNESS, witness(), @witnessStack)
+  witnessSettled := 1
 #endif
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
@@ -3532,6 +3680,17 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     scoreRecord(false)
 
 CON ' ---- Private helpers ----
+PRI runningCogs() : mask | cog
+' The cogs running, one bit each, read with COGCHK, which does not disturb them (P2KB
+' p2kbSpin2Cogchk).
+'
+' @returns mask - Bit n set when cog n is running
+' @local cog - The cog being read
+
+    repeat cog from 0 to 7
+        if cogchk(cog)
+            mask |= 1 << cog
+
 PRI noteRefusedResult(executed, declared)
 ' Print the "Sub-Test Results" line of a test the framework refuses to score as it ran
 '
@@ -4845,7 +5004,8 @@ PRI reportHangSignature(pLead, pSignature, elapsedMs, silentMs, seenMs, pWorkerS
 ' it names a run the observer ends early, and run_test.sh and run_regression.sh read it
 ' as-is; with "* SUITE STALL:" it is an advisory note they do not score. The line, built by
 ' the note family so its text costs nothing against the DEBUG cap:
-'   <lead> <letter> <name> last_test=<n> t=<s> silent=<s> seen=<s> worker=<depth>,<size>,<end>,<guard> worker_cog=<running|stopped>
+'   <lead> <letter> <name> last_test=<n> t=<s> silent=<s> seen=<s> worker=<depth>,<size>,<end>,<guard> worker_cog=<running|stopped|unknown>
+' worker_cog reads the cog recordWorkerCog() recorded, and "unknown" when none is recorded.
 ' worker= carries workerStackState()'s four words raw: depth (-1 "never ran", -2 no
 ' instrument), size in longs, and the end-mark and guard flags (-1 intact, 0 broken or not
 ' read). seen= is when the worker was first seen running, -1 if never. Every value is read
@@ -4865,7 +5025,7 @@ PRI reportHangSignature(pLead, pSignature, elapsedMs, silentMs, seenMs, pWorkerS
         bGuardOk := 0
     else
         wDepth, wLongs, bEndOk, bGuardOk := pWorkerState():4
-    noteValues11(@"%s %s last_test=%u t=%u silent=%u seen=%d worker=%d,%u,%d,%d worker_cog=%s", pLead, pSignature, openTest, elapsedMs / 1000, silentMs / 1000, seenMs < 0 ? -1 : seenMs / 1000, wDepth, wLongs, bEndOk, bGuardOk, cogchk(COG_WORKER) ? @"running" : @"stopped")
+    noteValues11(@"%s %s last_test=%u t=%u silent=%u seen=%d worker=%d,%u,%d,%d worker_cog=%s", pLead, pSignature, openTest, elapsedMs / 1000, silentMs / 1000, seenMs < 0 ? -1 : seenMs / 1000, wDepth, wLongs, bEndOk, bGuardOk, workerCogNum < 0 ? @"unknown" : (cogchk(workerCogNum) ? @"running" : @"stopped"))
 
 PRI initIfNotAlready()
 ' Initialize test counters if not already done
