@@ -29,13 +29,16 @@
 ''      (the boot sector's sectors per cluster). The FAT1 sector of its cell and its FAT2 twin are
 ''      read, and utils.scratchClustersFreeRead() requires the cell free in both. A cluster that is
 ''      not free is reported, NOT-FREE, and nothing is written.
-''   3. The kept sectors. Five canary sectors are read and kept: LBA 0, the partition's boot sector,
-''      the FAT1 sector that holds the cluster's cell, the data area's first sector and the sector at
-''      the middle of the volume (a canary that lies inside the cluster is left out, because writing
-''      the cluster changes it by design). Then every sector of the cluster is read and kept. A
-''      sector that cannot be read leaves nothing to put back, so nothing is written. When every
-''      sector of the cluster reads byte-identical to one canary, an LCS ALIAS-SUSPECT line says so;
-''      the run goes on.
+''   3. The kept sectors. Canary sectors are read and kept: five fixed ones (LBA 0, the partition's
+''      boot sector, the FAT1 sector that holds the cluster's cell, the data area's first sector and
+''      the sector at the middle of the volume) and the image of the cluster's first sector under
+''      each power-of-two wrap, firstLba mod 2^k, for every 2^k sectors from 2^20 (512 MB) up to the
+''      largest power of two below the card's claimed size. A canary that lies inside the cluster, or
+''      that equals an earlier canary, is left out (writing the cluster changes the first by design).
+''      Then every sector of the cluster is read and kept. A sector that cannot be read leaves
+''      nothing to put back, so nothing is written. When every sector of the cluster reads
+''      byte-identical to one canary and that canary is not a single repeated byte value, an LCS
+''      ALIAS-SUSPECT line says so; the run goes on.
 ''   4. The single-sector pass. For each sector in order: writeSectorRaw() of a pattern, then
 ''      readSectorRaw() and a compare. The canaries are read and compared after the first write
 ''      and after the pass.
@@ -50,18 +53,22 @@
 ''   the multi-block pass uses a different one.
 ''
 ''   THE ALIAS GUARD. A card that wraps addresses past its real size lands a write to the last
-''   cluster on an early sector, and a write-then-read of the same address still agrees. When a
-''   canary differs from what was kept, the program stops writing at once, writes that canary's kept
-''   content back first, then puts the cluster back, then reads the canaries again and writes back
-''   any that the cluster's restore changed. The verdict is ALIAS: the card wraps.
+''   cluster on an early sector, and a write-then-read of the same address still agrees. The guard
+''   watches the fixed sectors and the image of the cluster under each power-of-two wrap from
+''   512 MB up. A wrap at a size that is not a power of two is not caught. When a canary differs
+''   from what was kept, the program stops writing at once, writes that canary's kept content back
+''   first, then puts the cluster back, then reads the canaries again and writes back any that the
+''   cluster's restore changed. The verdict is ALIAS: the card wraps.
 ''
-''   BOUNDS. Every driver call is bounded by the driver's own timeouts. A pass stops when
-''   IO_FAIL_LIMIT of its calls have failed, and the multi-block pass does not run after the
-''   single-sector pass stopped that way. Reading the canaries and reading the originals stop at
-''   the limit too, and nothing is written then. After a call returns the wedged-card status, the
-''   program does no more card I/O except the restore of sectors it already wrote; that restore
-''   stops at the first sector that fails, and says so. The observer's budget (OBSERVE_MS) ends a
-''   session that still does not finish.
+''   BOUNDS. Every driver call is bounded by the driver's own timeouts, but the run's total is not
+''   bounded against the observer's budget (OBSERVE_MS). A pass stops when IO_FAIL_LIMIT of its
+''   calls have failed, and the multi-block pass does not run after the single-sector pass stopped
+''   that way. Reading the canaries and reading the originals stop at the limit too, and nothing is
+''   written then. After a call returns the wedged-card status, the program does no more card I/O
+''   except the restore of sectors it already wrote; that restore stops at the first sector that
+''   fails, and says so. A run the observer stops mid-pass leaves the cluster patterned (it is
+''   FAT-free scratch, so no file data is lost), and a stop inside putCanaryBack() could leave a
+''   canary sector unrestored.
 ''
 '' WHAT IT WRITES TO THE CARD
 ''
@@ -77,8 +84,14 @@
 ''   LCS CARD     the card's identity from its CID, and the card table's name for it
 ''   LCS GATE     the write gate's verdict
 ''   LCS CLUSTER  the cluster: first and last LBA, its number, the data area's first and last LBA,
-''                the sectors that lie past the cluster in the data area; or why none was chosen
-''                (a failed MBR or boot-sector read, sectors per cluster above 128)
+''                the sectors that lie past the cluster in the data area. It also gives the reason
+''                for three refusals only: a failed MBR read, a failed boot-sector read and sectors
+''                per cluster above 128. Every other refusal of the cluster's choice (a geometry or
+''                signature check, a boot sector the MBR does not name) prints only utils'
+''                "SCRATCH REGION REFUSED" lines, the reason and then the numbers it was found from.
+''                A refusal by the free check prints those lines too, and its reason again in LCS FREE.
+''                A refused card's reason is in LCS GATE.
+''   LCS CANARIES the canaries chosen, and how many of them are the fixed five
 ''   LCS FREE     the FAT1 sector, the FAT2 twin's sector (0: none) and the free-check's words
 ''   LCS FAIL     one line per failing sector: lba=, path=single|multi|orig|restore|canary (a restore
 ''                line reads restore(single) or restore(multi); a canary's own restore reads
@@ -92,7 +105,8 @@
 ''                restore(multi), with the sector it stopped at; path=multi when the alias guard
 ''                found a change after the multi-block write
 ''   LCS ALIAS    lba=<canary> after=<the cluster LBA last written>: that canary changed
-''   LCS ALIAS-SUSPECT  every sector of the cluster read byte-identical to the named canary
+''   LCS ALIAS-SUSPECT  every sector of the cluster read byte-identical to the named canary, which
+''                is not one repeated byte value
 ''   LCS: card=<psn> lba=<first>..<last> spc=<n> single=<ok>/<n> multi=<ok>/<n> restore=<ok|FAIL>
 ''        verdict=<PASS|FAIL|NOT-FREE|REFUSED|ALIAS>
 ''                the verdict, one line a run. Numbers print with underscores from four digits up.
@@ -159,7 +173,10 @@ CON
      IO_FAIL_LIMIT   = 4                        ' failed calls in a pass after which the pass stops
      LIST_LIMIT      = 24                       ' failing sectors listed per path; the rest are counted
 
-     CANARIES        = 5                        ' sectors kept and re-read to catch a write that lands elsewhere
+     FIXED_CANARIES  = 5                        ' the canaries that are always chosen: LBA 0, the boot sector, the FAT1 sector, the data start, the middle
+     MIN_WRAP_SHIFT  = 20                       ' the smallest wrap watched: 2^20 sectors, 512 MB
+     MAX_WRAP_SHIFT  = 31                       ' the largest wrap that can lie below a 2 TB claim (2^32 sectors)
+     CANARIES        = FIXED_CANARIES + MAX_WRAP_SHIFT - MIN_WRAP_SHIFT + 1  ' the most sectors kept and re-read to catch a write that lands elsewhere
 
      ' What go() declares: SETUP (4 checks, always run), the sweep (6 checks, card-dependent: NOT RUN
      ' when the card is refused or the cluster is not free), the closing unmount() and stop() (2)
@@ -234,8 +251,9 @@ passLimitHit    LONG    0                       ' the single-sector pass stopped
 aliasLba        LONG    -1                      ' the first canary found changed, -1 for none
 aliasAfter      LONG    0                       ' the cluster LBA last written when it was found
 canaryFail      LONG    0                       ' a canary could not be read back, so the guard could not judge it
+canCount        LONG    0                       ' the canaries chosen, FIXED_CANARIES and the wrap images
 canLba          LONG    0[CANARIES]
-canSkip         LONG    0[CANARIES]             ' 1 for a canary inside the cluster, which the sweep changes by design
+canSkip        LONG    0[CANARIES]             ' 1 for a canary inside the cluster, which the sweep changes by design
 
 txtOk           BYTE    "ok", 0
 txtFail         BYTE    "FAIL", 0
@@ -470,8 +488,8 @@ PRI sweep() | bKept, bGuards
     utils.showSubTestResults()
 
 PRI readCanaries() : bOk | idx, st
-' Choose the canary sectors and read and keep each one. A canary inside the cluster is marked to be
-' left out. Stops at IO_FAIL_LIMIT failed calls or a wedged card. A canary that cannot be read is
+' Choose the canary sectors (the fixed five and the wrap images) and read and keep each one. A
+' fixed canary inside the cluster is marked to be left out. Stops at IO_FAIL_LIMIT failed calls or a wedged card. A canary that cannot be read is
 ' listed.
 '
 ' @returns bOk - TRUE when every canary was read
@@ -481,10 +499,13 @@ PRI readCanaries() : bOk | idx, st
     canLba[2] := utils.scratchFatSector()       ' the FAT1 sector holding the cluster's cell
     canLba[3] := dataSec                        ' the data area's first sector
     canLba[4] := partStart + (volEnd - partStart) +/ 2  ' the middle of the volume
+    canCount := FIXED_CANARIES
+    addWrapCanaries()
+    utils.noteValues2(@"LCS CANARIES %u chosen: %u fixed and the rest the cluster's image under a power-of-two wrap from 512 MB up", canCount, FIXED_CANARIES)
     aliasLba := -1
     canaryFail := FALSE
     bOk := TRUE
-    repeat idx from 0 to CANARIES - 1
+    repeat idx from 0 to canCount - 1
         canSkip[idx] := (canLba[idx] +>= firstLba AND canLba[idx] +<= lastLba) & 1
         if canSkip[idx]
             next
@@ -496,6 +517,39 @@ PRI readCanaries() : bOk | idx, st
         if st <> sd.SUCCESS
             bOk := FALSE
             utils.noteValues3(@"LCS FAIL lba=%u path=%s wst=0 rst=%d off=-1 got=- exp=- (the canary could not be read, so nothing is written)", canLba[idx], @txtCanary, st)
+
+PRI addWrapCanaries() | wrapShift, wrapSize, wrapImage, idx, bDup
+' Append, after the fixed canaries, the image of the cluster's first sector under each power-of-two
+' wrap: firstLba mod 2^k for every 2^k sectors from 2^MIN_WRAP_SHIFT up to the largest power of two
+' below the card's claimed size. A card that wraps its addresses at such a size folds the cluster
+' onto that sector. An image that lies inside the cluster, or equals a canary already chosen, is
+' left out. A wrap at a size that is not a power of two is not watched.
+
+    repeat wrapShift from MIN_WRAP_SHIFT to MAX_WRAP_SHIFT
+        wrapSize := 1 << wrapShift
+        if wrapSize +>= cardSectors
+            quit
+        wrapImage := firstLba & (wrapSize - 1)
+        if wrapImage +>= firstLba AND wrapImage +<= lastLba
+            next
+        bDup := FALSE
+        repeat idx from 0 to canCount - 1
+            if canLba[idx] == wrapImage
+                bDup := TRUE
+                quit
+        if NOT bDup
+            canLba[canCount] := wrapImage
+            canCount++
+
+PRI oneByteValue(pSector) : bOne | idx, firstByte
+' TRUE when all 512 bytes of a sector hold one value, as a freshly formatted or erased sector does.
+
+    firstByte := BYTE[pSector][0]
+    bOne := TRUE
+    repeat idx from 1 to SECTOR - 1
+        if BYTE[pSector][idx] <> firstByte
+            bOne := FALSE
+            quit
 
 PRI readOriginals() : bOk | idx, st
 ' Read and keep every sector of the cluster. Stops at IO_FAIL_LIMIT failed calls or a wedged card.
@@ -518,8 +572,10 @@ PRI noteAliasSuspect() | idx, can, bSame
 ' When every sector of the cluster, as found, reads byte-identical to one canary, say so. A card
 ' that wraps would show its early sector for the cluster. Only noted; nothing is done about it.
 
-    repeat can from 0 to CANARIES - 1
+    repeat can from 0 to canCount - 1
         if canSkip[can]
+            next
+        if oneByteValue(@canBuf + can * SECTOR)  ' a sector of one repeated value is no sign of a wrap: a fresh format holds such sectors
             next
         bSame := TRUE
         repeat idx from 0 to secPerClus - 1
@@ -536,7 +592,7 @@ PRI checkCanaries(afterLba) | idx, st, off
 '
 ' @param afterLba - the cluster LBA last written, for the line
 
-    repeat idx from 0 to CANARIES - 1
+    repeat idx from 0 to canCount - 1
         if canSkip[idx]
             next
         if bDead

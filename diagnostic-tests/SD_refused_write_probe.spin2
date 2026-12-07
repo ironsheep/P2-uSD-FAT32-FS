@@ -15,9 +15,9 @@
 ''
 '' WHAT IT IS
 ''
-''   Built for card 8 (SanDisk MAX Endurance 32 GB, PSN $5BFE_CCD8); any card the write gate permits
-''   and whose data CRC the card checks may run it. Its runs are the ones
-''   DOCs/Analysis/CARD8-REFUSED-WRITE-INVESTIGATION.md asks for.
+''   It studies whether a card, after refusing a block for its CRC, returns that refused block when the
+''   accepted block written next to the same sector is read back. Any card the write gate permits and
+''   whose data CRC the card checks may run it.
 ''
 ''   The reference sequence is the crc validation suite's stranded-read test (readNotStrandedTest()):
 ''   block A written with its CRC-16 inverted on every attempt (setTestForceWriteError(3)), so the
@@ -68,8 +68,9 @@
 ''
 '' THE SEQUENCE
 ''
-''   The steps are made back to back. Between two driver calls the program prints nothing and waits
-''   for nothing; it does only the work the suite's test does there: after the refused write it
+''   The steps follow each other with only the suite's own buffer work between them (a per-byte fill
+''   of a buffer, which takes on the order of a millisecond). Between two driver calls the program
+''   prints nothing and waits for nothing; it does only the work the suite's test does there: after the refused write it
 ''   reads getTestErrorCount(), clears the test errors and fills the write buffer with B's pattern,
 ''   and before each read it fills the read buffer with the complement of B's pattern. It also reads
 ''   the driver's own counters (the retry count, getWriteDiag(), the busy readings, the CRC sent or
@@ -97,8 +98,8 @@
 ''     - writeSector()'s failure paths recover through recoverToIdle(), which the line-timing
 ''       switch does not reach, so only the path of a refusal by data response ($0B) runs the old
 ''       line timing exactly;
-''     - the suite prints between its calls, so its steps are milliseconds apart; here they follow
-''       each other at once.
+''     - the suite prints between its calls, so its steps are milliseconds apart; here only the
+''       suite's own buffer work lies between them.
 ''
 ''   The crc validation suite's -D OLD_LINE_TIMING build is the run that keeps the suite's history.
 ''
@@ -108,7 +109,8 @@
 ''   armed at the start of the run, before the driver starts its worker. The bus is left idle for
 ''   two quiet times before the trigger and two after it, and the recorder's mark is taken just
 ''   before the first step. The ring is frozen once, as the sequence's last write (B) returns, so
-''   B's busy end, its CS rise and its CMD13 are held. The reads after it run at once, unrecorded,
+''   B's busy end, its CS rise and its CMD13 are held. The reads after it run with only the suite's own
+''   buffer work between them, unrecorded,
 ''   and the ring is finished, printed and dumped only after the whole sequence is done. In R1 the
 ''   read between the refusals and B is inside the ring. A base read that fails freezes the ring
 ''   where it returns and ends the sequence before anything is written.
@@ -154,7 +156,7 @@
 ''   RWP RING    the ring budget, before the sequence
 ''   RWP STEP    n= call= status= t_us=<start>..<end> errs= recorded= and the call's own readings
 ''   RWP RING-FIT     the freeze's time, and for each recorded step its distance before the freeze
-''                    against the ring: held, unsure or lost
+''                    against the ring: held, unsure or lost (none when no ring recorded)
 ''   RWP RESTORE lba= write= read= equal= restore=      (the arms with a base read)
 ''   RWP BASE    the base content's edges                (the arms with a base read)
 ''   RWP READ    each read judged against A, B and the base content: bytes equal to each, its class
@@ -167,6 +169,12 @@
 ''                              the hook inverted. A class is B, A, BASE, an approximate A~, B~ or
 ''                              BASE~ (256 or more bytes equal, the most of the three), or OTHER;
 ''                              <n> is the most bytes equal to any of the three
+''   RWP: arm=<arm> setup=<REFUSED|FAILED|NO-SITE> flags= init=<status> lba=<site|none> refused=none
+''        wrote=none read1=none restore=none
+''                              the verdict of a run whose setup failed (the card was refused, the
+''                              init or a setup step failed, or no site was chosen), printed in place
+''                              of the line above, so every run prints one verdict. It gives what is
+''                              known and none for the rest.
 ''
 '' RUN (from tools/)
 ''
@@ -515,6 +523,7 @@ initStatus      LONG    0
 cardSectors     LONG    0
 hpNow           LONG    0                       ' the SPI half-period after the init, in system clocks
 siteLba         LONG    -1                      ' the sector every step addresses, -1 before one is chosen
+pSetupWhy       LONG    0                       ' the word for the first setup failure (REFUSED, FAILED or NO-SITE), 0 while none
 partStart       LONG    0                       ' the volume's geometry, from the MBR and the boot sector
 secPerClus      LONG    0
 fatSec          LONG    0
@@ -601,6 +610,9 @@ txtClassOther   BYTE    "OTHER", 0
 txtOk           BYTE    "ok", 0
 txtFail         BYTE    "FAIL", 0
 txtNone         BYTE    "none", 0
+txtSetupRefused BYTE    "REFUSED", 0
+txtSetupFailed  BYTE    "FAILED", 0
+txtSetupNoSite  BYTE    "NO-SITE", 0
 txtFitHeld      BYTE    "held", 0
 txtFitUnsure    BYTE    "unsure", 0
 txtFitLost      BYTE    "lost", 0
@@ -660,6 +672,18 @@ PRI runTests()
         runRun()
     else
         utils.skipTest(@txtTitleRun, @txtWhySetup, TRUE)
+        noteSetupVerdict()
+
+PRI noteSetupVerdict() | pWhy
+' The one verdict line of a run whose setup failed, so every run prints one: the arm, the setup's
+' outcome, the flags, the init's status and the site when one was chosen, and none for what the run
+' never made. The line of a run that reached the sequence is noteVerdict()'s.
+
+    pWhy := pSetupWhy ? pSetupWhy : @txtSetupFailed
+    if siteLba < 0
+        utils.noteValues5(@"RWP: arm=%s setup=%s flags=%s init=%d lba=%s refused=none wrote=none read1=none restore=none", @txtArmName, pWhy, @txtFlagBits, initStatus, @txtNone)
+    else
+        utils.noteValues5(@"RWP: arm=%s setup=%s flags=%s init=%d lba=%u refused=none wrote=none read1=none restore=none", @txtArmName, pWhy, @txtFlagBits, initStatus, siteLba)
 
 ' ---- setup ------------------------------------------------------------------------------------
 
@@ -668,7 +692,7 @@ PRI setup() : bOk | st, pTok, bCrc, warn
 ' refuse a card the write gate refuses or whose CRC checking the refusals cannot rely on, and choose
 ' the site. Five checks, made on every path so the count stays fixed.
 '
-' @returns bOk - TRUE when every check passed
+' @returns bOk - TRUE when the card may be written and a site was chosen
 
     utils.startTest(@txtTitleSetup)
     utils.setCheckCountPerTest(5)
@@ -685,6 +709,9 @@ PRI setup() : bOk | st, pTok, bCrc, warn
     utils.recordWorkerCog()
     utils.evaluateSubValue(initStatus, @"initCardOnly()", sd.SUCCESS)
     bOk := initStatus == sd.SUCCESS
+    pSetupWhy := 0
+    if NOT bOk
+        pSetupWhy := @txtSetupFailed
 
     bytefill(@cidBuf, 0, 16)                    ' a CID never read is all zero, which the gate refuses
     st := sd.E_NOT_MOUNTED
@@ -693,6 +720,10 @@ PRI setup() : bOk | st, pTok, bCrc, warn
     pTok := cards.refusalToken(@cidBuf)
     noteIdentity(st, pTok)
     utils.evaluateSubBool(st == sd.SUCCESS AND pTok == 0, @"the CID was read and names a card that may be written (the write gate)", TRUE)
+    if bOk AND st <> sd.SUCCESS
+        pSetupWhy := @txtSetupFailed            ' a CID that was never read is a fault, not a refusal
+    elseif bOk AND pTok <> 0
+        pSetupWhy := @txtSetupRefused
     bOk := bOk AND st == sd.SUCCESS AND pTok == 0
 
     bCrc := FALSE
@@ -703,15 +734,21 @@ PRI setup() : bOk | st, pTok, bCrc, warn
         hpNow := hpOf(sd.getSPIFrequency())
     utils.noteValues4(@"RWP GATE crc_checking=%u warnings=%x no_data_crc=%u spi_hz=%u", bCrc & 1, warn, ((warn & sd.CW_NO_DATA_CRC) <> 0) & 1, sd.getSPIFrequency())
     utils.evaluateSubBool(bCrc AND (warn & sd.CW_NO_DATA_CRC) == 0, @"the card's CRC checking is in force and its data CRC is real, so it can refuse a block", TRUE)
+    if bOk AND NOT (bCrc AND (warn & sd.CW_NO_DATA_CRC) == 0)
+        pSetupWhy := @txtSetupRefused           ' the card cannot refuse a block, so the arm has nothing to study
     bOk := bOk AND bCrc AND (warn & sd.CW_NO_DATA_CRC) == 0
 
     siteLba := -1
     if bOk                                      ' only a card that may be written is looked into further
         siteLba := chooseSite()
+        if siteLba < 0
+            pSetupWhy := @txtSetupNoSite
     utils.evaluateSubBool(siteLba >= 0, @"the site was chosen, in a cluster whose FAT1 and FAT2 cells read free", TRUE)
     bOk := bOk AND siteLba >= 0
 
     utils.evaluateSubValue(armStatus, @"the recorder was armed at the start of the run (arm())", 0)
+    if bOk AND armStatus <> 0
+        pSetupWhy := @txtSetupFailed
     bOk := bOk AND armStatus == 0
     utils.showSubTestResults()
 
@@ -809,9 +846,9 @@ PRI chooseSite() : lba | st, mbrSt, bootSt, bootLba, start, fatLba, twinLba, twi
     else
         lba := scanFree(LOW_FIRST_CLUSTER, @txtSiteLow)
 
-PRI scanFree(firstClus, pSite) : lba | fatIdx, lastIdx, idx, clus, cell1, st1, st2
+PRI scanFree(firstClus, pSite) : lba | fatIdx, firstIdx, lastIdx, idx, clus, cell1, st1, st2
 ' The first sector of the first cluster from firstClus whose FAT1 and FAT2 cells both read free,
-' searching SITE_SCAN_SECTORS FAT sectors up to endClus. Where FAT2 mirrors FAT1, each FAT sector
+' searching up to SITE_SCAN_SECTORS FAT sectors, fewer where endClus ends the data area first. Where FAT2 mirrors FAT1, each FAT sector
 ' searched must equal its FAT2 twin byte for byte, or the search is refused: one of them is stale.
 ' The root directory's first cluster, clusters 2 and below and the clusters from endClus are passed
 ' over.
@@ -822,6 +859,7 @@ PRI scanFree(firstClus, pSite) : lba | fatIdx, lastIdx, idx, clus, cell1, st1, s
 
     lba := utils.SCRATCH_E_NO_ROOM
     fatIdx := firstClus / (SECTOR / 4)
+    firstIdx := fatIdx
     lastIdx := fatIdx + SITE_SCAN_SECTORS - 1
     repeat while fatIdx <= lastIdx AND fatIdx * (SECTOR / 4) < endClus
         st1 := readFilled(fatSec + fatIdx, @rdBuf)
@@ -843,10 +881,10 @@ PRI scanFree(firstClus, pSite) : lba | fatIdx, lastIdx, idx, clus, cell1, st1, s
             if cell1 == 0                       ' FAT2's cell is the same: the two sectors are equal
                 lba := dataSec + (clus - 2) * secPerClus
                 utils.noteValues6(@"RWP SITE %s: LBA %u, the first sector of cluster %u (data area from %u, %u sectors per cluster, clusters 2..%u)", pSite, lba, clus, dataSec, secPerClus, endClus - 1)
-                utils.noteValues5(@"RWP SITE %s: the first cluster from %u whose FAT1 cell (sector %u, cell %u) reads free; FAT2 mirrors FAT1 and its sector is equal (%u)", pSite, firstClus, fatSec + fatIdx, idx, fatTwin)
+                utils.noteValues5(@"RWP SITE %s: the first cluster from %u whose FAT1 cell (sector %u, cell %u) reads free; %s", pSite, firstClus, fatSec + fatIdx, idx, fatTwin ? @"FAT2 mirrors FAT1 and its sector is equal" : @"FAT1 alone was read: the volume keeps one FAT, or mirroring is off")
                 return
         fatIdx++
-    utils.noteValues3(@"RWP SITE %s: no cluster from %u reads free in %u FAT sectors", pSite, firstClus, SITE_SCAN_SECTORS)
+    utils.noteValues3(@"RWP SITE %s: no cluster from %u reads free in the %u FAT sectors searched", pSite, firstClus, fatIdx - firstIdx)
 
 PRI readFilled(lba, pBuf) : st
 ' readSectorRaw() into a buffer filled with FIRST_POISON first, so a read that delivered nothing is
@@ -908,8 +946,8 @@ PRI lastWriteIndex() : idx | stepScan
         stepScan++
 
 PRI runSequence() | idx, code
-' The bus idle, the trigger, the bus idle, the mark; then the steps of stepList back to back, with
-' nothing printed and nothing waited for between them, and the ring frozen as the last write
+' The bus idle, the trigger, the bus idle, the mark; then the steps of stepList, with
+' nothing printed and nothing waited for between them (only the suite's own buffer work), and the ring frozen as the last write
 ' returns. A base read that fails freezes the ring there and ends the sequence before anything is
 ' written. Instrument refusals are kept and printed by finishRing().
 
@@ -1026,7 +1064,7 @@ PRI noteSteps() | idx, rec
 ' mark, getTestErrorCount(), whether the ring holds it, and the call's own readings.
 
     repeat idx from 0 to nSteps - 1
-        rec := (idx <= freezeIdx) & 1
+        rec := (idx <= freezeIdx AND recArmed AND ringOk) & 1   ' the ring holds a step only when it was armed, triggered and recorded whole
         case stCode[idx]
             ST_BASE:
                 utils.noteValues8(@"RWP STEP n=%u call=%s status=%d t_us=%u..%u errs=%u recorded=%u rx_crc=%w", idx + 1, @txtCallBase, stStatus[idx], stT0[idx], stT1[idx], stErrs[idx], rec, stA1[idx])
@@ -1095,9 +1133,12 @@ PRI noteRingFit() | idx, frzUs, heldUs, ringUs, lastRec
         utils.noteValues6(@"RWP RING-FIT step %u %s: start %u us before the freeze (%s), end %u us before it (%s)", idx + 1, callText(stCode[idx]), frzUs - stT0[idx], fitText(frzUs - stT0[idx], heldUs, ringUs), frzUs - stT1[idx], fitText(frzUs - stT1[idx], heldUs, ringUs))
 
 PRI fitText(beforeUs, heldUs, ringUs) : pText
-' held, unsure or lost, for a point beforeUs before the freeze.
+' held, unsure or lost, for a point beforeUs before the freeze; none when the ring did not record,
+' since there is then no ring to hold it.
 
-    if beforeUs <= heldUs
+    if NOT (recArmed AND ringOk)
+        pText := @txtNone
+    elseif beforeUs <= heldUs
         pText := @txtFitHeld
     elseif beforeUs <= ringUs
         pText := @txtFitUnsure
