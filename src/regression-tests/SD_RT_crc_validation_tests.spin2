@@ -148,8 +148,9 @@
 ''
 '' THE RECORDING BUILD (-D WIRE_34, with exactly one window symbol)
 ''
-'' The suite runs as it does, with the bus recorder (isp_bus_monitor, cog 7) armed at the start of the
-'' run, to put the wire of the stranded-read test (34) on a log. One window a run:
+'' The suite runs as it does, with the bus recorder (isp_bus_monitor's instrument, BUS_INSTRUMENT, its
+'' capture cog on cog 7) armed at the start of the run and triggered as the stranded-read test (34)
+'' begins, to put that test's wire on a log. One window a run:
 ''
 ''   -D W34_ZERO      the suite cog freezes the recorder as the second read returns (id W1, FULL)
 ''   -D W34_SILENT    the watcher (cog 3) freezes it 500 us after a stamp taken just before the read
@@ -159,19 +160,24 @@
 ''   -D W34_REFUSED   the watcher freezes it 400 us after a stamp taken just before the write that
 ''                    follows the refused one (id W0, TIME)
 ''
-'' After the closing test the suite prints the capture's REC CAPTURE, REC READING and REC HEALTH lines
-'' and dumps REC META and REC RING (tools/rec_extract.py, SEVERAL CAPTURES IN ONE TRANSCRIPT;
-'' tools/capture_inventory.py grades it as arm WIRE34). A window whose stamp was never reached prints
-'' win=NOT_REACHED and dumps nothing; a program too large for the recorder's notes, a recorder that
-'' mon.capArm() refuses, or a recording never started (the suite cog was not launched) prints win=REFUSED,
-'' arms nothing and runs unrecorded (the suite's note line says which). A run whose suite cog does not finish is frozen, dumped and stopped by cog 0 as the
-'' observer gives up, after WIRE_OBSERVE_MS. A reading whose
-'' segs_in_call and guard_joined cannot be computed (the window opened too far before the newest stop,
-'' or the segment table wrapped inside it) prints them as na. The build adds no test and no check to a
-'' healthy run, and every other build is unchanged; a watcher stack that reportWorkerStacks() finds
-'' damaged, or a cog 3 that is not free for the watcher, is a scored failure. Each window takes a
-'' hub-only stamp as its call starts: wireMark() for the two the suite cog freezes, wirePost()'s
-'' for the two the watcher freezes. The build takes -D NEIGHBOUR_56 on the run
+'' After the closing test the suite finishes the recording (mon.finish()) and the instrument prints
+'' the capture's REC CAPTURE, REC READING and REC HEALTH lines and dumps REC META and REC RING
+'' (tools/rec_extract.py, SEVERAL CAPTURES IN ONE TRANSCRIPT; tools/capture_inventory.py grades it as
+'' arm WIRE34); the label's own words (id, row, arm, hp, speed, rep, win, dt_us) are the suite's. A
+'' window whose stamp was never reached (test 34 never ran its window) prints win=NOT_REACHED and dumps
+'' nothing. A recording the instrument refuses (arm() or trigger() refused, a recording never started
+'' because the suite cog was not launched, or a capture cog that does not report done) prints
+'' win=REFUSED with the status and its text, and dumps nothing; the run is then unrecorded. An
+'' instrument call that returns a status other than 0 also prints a "wire recording:" line naming it. The recording memory is the instrument's own
+'' DAT, so a build that does not fit the hub fails to compile. A run whose suite cog does not finish
+'' is adopted, finished, dumped and stopped by cog 0 as the observer gives up, after WIRE_OBSERVE_MS.
+'' A reading whose segs_in_call and guard_joined cannot be computed (the window opened too far before
+'' the newest stop, the segment table wrapped inside it, or the recording ran longer than the system
+'' counter's signed span) prints them as na. The build adds no test and no check to a healthy run,
+'' and every other build is unchanged; a watcher stack that reportWorkerStacks() finds damaged, or a
+'' cog 3 that is not free for the watcher, is a scored failure. Each window takes a stamp as its call
+'' starts: mon.mark() for the two the suite cog freezes, mon.freezeAfter()'s for the two the watcher
+'' freezes. The build takes -D NEIGHBOUR_56 on the run
 '' line, as every recording does, and is refused with RT_USER_BUILD (a recording is of the suite as
 '' it was run with the stack check, the default build, and its captures are graded against that build
 '' only), with SD_PINS_EXTERNAL (the recorder watches the Edge socket's pins) and with any
@@ -402,8 +408,8 @@ CON
 #ifdef SD_PINS_EXTERNAL
 #error "WIRE_34 cannot build with SD_PINS_EXTERNAL: the bus recorder watches the Edge socket's pins"
 #endif
-#define BUS_RECORDER
-#pragma exportdef BUS_RECORDER
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
 #ifdef W34_SILENT
 #define WIRE_WATCHED
 #endif
@@ -416,7 +422,7 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
-    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free (the WIRE_34 build arms it)
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free (the WIRE_34 build arms its instrument)
 
 DAT
 
@@ -561,53 +567,12 @@ DAT { report text held outside debug() }
 #ifdef WIRE_34
 CON { recording build }
 
-  ' The recorder's fixed layout (isp_bus_monitor, THE RECORDER) and the notes that make each dump
-  ' describe itself (tools/rec_extract.py)
+  ' The recording's number in the transcript, the watcher's stack, and the waits
   WIRE_SEQ         = 1                          ' the run's one capture
   WIRE_WATCH_STACK_LONGS = 160
-  WIRE_RING_BYTES  = mon.REC_RING_BYTES
-  WIRE_MARGIN      = mon.REC_MARGIN
-  WIRE_BLOCK       = 64
-  WIRE_TABLE_BYTES = mon.REC_SEG_MAX * mon.REC_SEG_LONGS * 4
-  WIRE_META_FIXED  = (mon.REC_NOTE_LONGS + mon.CTL_LONGS) * 4    ' notes and control block
-  WIRE_AGE_LIMIT   = $4000_0000                 ' the oldest time compared, in sysclks before the newest stop: half the span a signed difference holds
-  WIRE_EXTENT_SLACK = 2_048                    ' bytes of doubt kept when deciding the ring wrapped
-  WIRE_EXTENT_ALLOW = 4_096                     ' VAR of the objects and cog 0's stack, above @wireVarMark
-  WIRE_GUARD_BASE  = $3_0000                    ' the guard band lies between here and the recorder's notes
-  WIRE_GUARD_TOP   = mon.REC_NOTE
-  WIRE_FILL        = $5A
-  WIRE_FILL_LONG   = $5A5A_5A5A
-  WIRE_JOIN_MS     = 200                        ' the longest wait for the watcher to stand down
+  WIRE_TAIL_MAX    = 96                         ' the label's own words, built by wireTail(), with their zero
   WIRE_DONE_MS     = 1_000                      ' the longest wait for the recorder to finish after its freeze
   WIRE_OBSERVE_MS  = 300_000                    ' the observer's budget in a recording build: several times a passing run, and short of the run line's -t, because cog 0 freezes and dumps when the budget ends
-
-  REC_MAGIC        = $3143_4552                 ' "REC1" in hub byte order
-  NOTE_MAGIC       = 0
-  NOTE_SELF        = 1
-  NOTE_CTL         = 2
-  NOTE_SEGS        = 3
-  NOTE_SEG_MAX     = 4
-  NOTE_RING        = 5
-  NOTE_RING_BYTES  = 6
-  NOTE_HUB_BYTES   = 7                          ' 0: no REC HUB block is dumped
-  NOTE_ANCHOR_DAT  = 8
-  NOTE_ANCHOR_STK  = 9
-  NOTE_CLKFREQ     = 10
-  NOTE_SUITE_DONE  = 11
-  NOTE_FROZEN      = 12
-  NOTE_QUIET       = 13
-  NOTE_MARGIN      = 14
-  NOTE_XFRQ        = 15
-
-  ' The watcher's one mode, its results, and who froze the recorder
-  WM_TIME          = 1                          ' freeze wDt after the stamp in wGo
-  W_IDLE           = 0
-  W_FROZE          = 1
-  W_CANCELLED      = 2
-  BY_NONE          = 0
-  BY_CALLER        = 1
-  BY_WATCHER       = 2
-  BY_END           = 3
 
   ' The window this build records: its id, the offset of its freeze past the stamp, and its kind
 #ifdef W34_REFUSED
@@ -634,67 +599,34 @@ wireId          BYTE    "W2b", 0
 wireWin         BYTE    "FULL", 0
 #endif
 wireArm         BYTE    "WIRE34", 0
-wireWinNotReached BYTE  "NOT_REACHED", 0
-wireWinRefused  BYTE    "REFUSED", 0
-wireTxtCaller   BYTE    "caller", 0
-wireTxtWatcher  BYTE    "watcher", 0
-wireTxtEnd      BYTE    "end", 0
-wireTxtNone     BYTE    "none", 0
 wireTxtDefault  BYTE    "default", 0
 wireTxtHigh     BYTE    "high", 0
-wireHeadBuf     BYTE    0[48]                   ' a dump block's heading, built by wireHeading()
+wireTailBuf     BYTE    0[WIRE_TAIL_MAX]        ' the label's own words, built by wireTail()
 
                 ALIGNL
 #ifdef WIRE_WATCHED
-' The watcher's mailbox. The suite cog posts a request with wReq last; the watcher clears wReq last.
-wReq            LONG    0
-wMode           LONG    0
-wDt             LONG    0                       ' sysclks
-wGo             LONG    0                       ' GETCT the TIME mode counts from: the stamp
-wCancel         LONG    0
-wResult         LONG    0
-wFrozeCT        LONG    0
-wireWatchCog    LONG    -1                      ' the watcher's cog, -1 when none runs
-wireWatching    LONG    0                       ' the stamp was posted to the watcher
 wireRegistered  LONG    0                       ' the watcher's stack was registered with the framework
 #endif
 
-wireFrozenBy    LONG    0                       ' BY_NONE until a freeze is made, then who made it
-wirePosted      LONG    0                       ' TRUE once the window's stamp was taken
-wireArmed       LONG    0                       ' the recorder was armed
+wireArmStatus   LONG    0                       ' arm()'s status
+wireTriggered   LONG    0                       ' trigger() succeeded: the ring records from there
+wireReached     LONG    0                       ' the window's stamp was taken, or its freeze was made
+' The statuses of setWatcher() (made at the start of the run) and of the calls made inside test 34,
+' printed by wireFinish() when not 0, so that a print never lands between a window's stamp and its call
+wireWatchStatus LONG    0                       ' setWatcher()'s
+wireTrigStatus  LONG    0                       ' trigger()'s
+wireMarkStatus  LONG    0                       ' mark()'s
+wirePostStatus  LONG    0                       ' freezeAfter()'s
+wireFreezeStatus LONG   0                       ' freeze()'s
 wireFinishStarted LONG  0                       ' wireFinish() has begun, on either cog, and is not run again
-wireStartRan    LONG    0                       ' wireStart() was reached
-wireTooBig      LONG    0                       ' the program reaches the recorder's notes, so nothing was armed
-wireSuiteDone   LONG    0                       ' wireFinish() ran on the suite cog at the end of the body
-wireGuardOn    LONG    0                       ' the guard band lies clear of the program and was filled
-wireGoCT        LONG    0                       ' the window's start: the stamp, or the mark before the call
-wireEndCT       LONG    0                       ' the call's return
-wireFreezeCT    LONG    0
 wireStopsBefore LONG    0                       ' the CMD12 stop count before the read after
 wireHp          LONG    0                       ' the SPI half-period as the window closed
 wireHigh        LONG    0                       ' high speed was active as the window closed
-
-recStage        LONG    0
-recSegs         LONG    0
-recDone         LONG    0
-recStopCT       LONG    0
-recSegsInCall   LONG    0
-recGuardJoined  LONG    0
-recCountsKnown  LONG    0                       ' recSegsInCall and recGuardJoined were computed
-recWrapped      LONG    0
-recRingLen      LONG    0
-recMetaLen      LONG    0
-recHealthGuard  LONG    0
-recHealthTable  LONG    0
-recHealthStack  LONG    0
 
 #ifdef WIRE_WATCHED
 ' The watcher's stack, with the guard long registered after it
 wire_watch_stack LONG   0[WIRE_WATCH_STACK_LONGS + 1]
 #endif
-
-VAR
-    LONG wireVarMark                            ' the end of the program's own VAR is found from here
 #endif
 
 PUB go() | suiteCog
@@ -746,9 +678,10 @@ PUB go() | suiteCog
 
 #ifdef WIRE_34
     ' A suite that did not finish (the observer gave up and stopped its cog) never reached its own
-    ' wireFinish(): the recorder is frozen, stopped and dumped here, and the watcher stopped, so the
-    ' log still holds the capture. A finish that began on the suite cog and was cut off is not
-    ' repeated: its partial dump is what the log holds.
+    ' wireFinish(): cog 0 adopts the recording here, which the stopped suite cog owned, and the
+    ' recorder is frozen, dumped and stopped, and the watcher stopped, so the log still holds the
+    ' capture. A finish that began on the suite cog and was cut off is not repeated: its partial
+    ' dump is what the log holds.
     if suite_done == 0 AND wireFinishStarted == 0
         wireFinish(0)
 #endif
@@ -2689,6 +2622,9 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     sd.clearTestErrors()
     utils.initGuard(@writeBuffer_guard)
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STRAND_REFUSED)
+#ifdef WIRE_34
+    wireTrigger()                                                               ' the ring records from here: every window this build names comes after
+#endif
     sd.setTestForceWriteError(WRITE_CRC_ATTEMPTS_DOC)                           ' every attempt of the next write goes out with a wrong CRC-16
     refusedStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
     injected := sd.getTestErrorCount()
@@ -2700,14 +2636,14 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
 #endif
     writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
 #ifdef W34_REFUSED
-    wireClose()
+    wireFreeze()
 #endif
     utils.evaluateSubValue(writeStatus, @"the write after it, unarmed, lands", sd.SUCCESS)
     stopsBefore := sd.getTestCmd12StopCount()
     poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
     utils.initGuard(@readBuffer_guard)
 #ifdef W34_ZERO
-    wireMark()                                                                  ' the window opens with the first read
+    wireMarkStatus := mon.mark()                                                ' the window opens with the first read
 #endif
     firstStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
     stops := sd.getTestCmd12StopCount() - stopsBefore
@@ -2717,7 +2653,7 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
     secondStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
 #ifdef W34_ZERO
-    wireFreezeCaller()                                                          ' the window closes as the second read returns
+    wireFreeze()                                                                ' the window closes as the second read returns
 #endif
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
@@ -2732,11 +2668,11 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     sd.setTestForceTokenTimeout()
     poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
 #ifdef W34_SILENT_B
-    wireMark()                                                                  ' the window opens with the forced read
+    wireMarkStatus := mon.mark()                                                ' the window opens with the forced read
 #endif
     forcedStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
 #ifdef W34_SILENT_B
-    wireFreezeCaller()                                                          ' the window closes as the forced read returns
+    wireFreeze()                                                                ' the window closes as the forced read returns
 #endif
     bNoAnswer := sd.getTestNoAnswer()                                           ' read straight after the call: the next command clears it
     stops := sd.getTestCmd12StopCount() - stopsBefore
@@ -3107,134 +3043,69 @@ PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 ' ---- the recording build ---------------------------------------------------------------------------
 ' Nothing below touches the bus or opens a test, and in a healthy run none of it scores a check; a
 ' watcher stack found damaged (reportWorkerStacks) or a cog 3 not free for the watcher is a scored
-' failure. The recorder runs on cog 7 from the start of the run; the window this build names ends it,
-' and the closing code dumps it.
-
-PRI wireStart() | extent
-' Runs on the suite cog before the first test. The program must end below the recorder's notes; if it
-' does not, nothing is armed and the suite runs unrecorded. Otherwise the guard band below the notes
-' is filled (where the program leaves it clear), the ring zeroed, the segment table filled, and the
-' recorder armed and triggered. A timed window then gets its watcher.
+' failure. The recording is the instrument's (isp_bus_monitor, THE INSTRUMENT): the suite cog arms it
+' at the start of the run and is its owner, test 34 triggers it, the window this build names freezes
+' it, and the closing code finishes it, has the instrument print and dump it, and stops it.
 '
-' @local extent - The hub address above which the program's own data cannot lie
+' Arming at the start puts the capture cog on cog 7, and a timed window's watcher on cog 3, before
+' the driver starts its worker, so the worker takes its cog with both already running. The trigger waits for test 34 because the instrument compares the recording's system-counter
+' stamps only while the time from trigger() to the freeze is shorter than the counter's signed span
+' (6.7 s at 320 MHz); triggered at the start of the run, segs_in_call and guard_joined would print as
+' na. Every frame a window's checks look for is sent by test 34 after the trigger.
 
-    wireArmed := FALSE
-    wireStartRan := TRUE
-    extent := @wireVarMark + WIRE_EXTENT_ALLOW
-    if extent >= mon.REC_NOTE
-        wireTooBig := TRUE
-        return
-    wireGuardOn := extent < WIRE_GUARD_BASE
-    if wireGuardOn
-        bytefill(WIRE_GUARD_BASE, WIRE_FILL, WIRE_GUARD_TOP - WIRE_GUARD_BASE)
-    longfill(mon.REC_RING, 0, WIRE_RING_BYTES / 4)
-    bytefill(mon.REC_SEGS, WIRE_FILL, WIRE_TABLE_BYTES)
-    wireArmed := mon.capArm(mon.REC_RING, WIRE_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
-    if wireArmed
-        mon.capTrigger()
-    else
-        longfill(mon.REC_CTL, 0, mon.CTL_LONGS)
+PRI wireStart()
+' Runs on the suite cog before the first test: arm the recording, and start a timed window's watcher.
+' The capture cog then waits for wireTrigger(). A recording the instrument refuses is not retried;
+' the suite runs unrecorded and wireFinish() prints the refusal.
+
+    wireArmStatus := mon.arm(mon.TRIG_CALLER, 0)
 #ifdef WIRE_WATCHED
-    if wireArmed
+    ifnot wireArmStatus
         wireStartWatcher()
 #endif
 
+PRI wireTrigger()
+' Runs on the suite cog as test 34 begins, before the refused write: the ring records from here.
+
+    ifnot wireArmStatus
+        wireTrigStatus := mon.trigger()
+        wireTriggered := wireTrigStatus == 0
+
 #ifdef WIRE_WATCHED
 PRI wireStartWatcher()
-' Register the watcher's stack with the framework and start the watcher on the first helper cog. The
-' registration, the guard and the stack all come from this cog, so the framework pairs the launch with
-' its stack. A cog that is not free is a scored failure of the guard; the window is then frozen by the
-' suite cog as its call returns.
+' Register the watcher's stack with the framework, start the instrument's watcher loop on the first
+' helper cog, and name that cog to the instrument. The recording is armed and not yet triggered: the
+' watcher's loop only waits for a request, which freezeAfter() posts once the ring records. The
+' registration, the guard and the stack all come from this cog, so the framework pairs the launch
+' with its stack. A cog that is not free is a scored failure of the guard; no watcher is named then,
+' and the window is frozen by the suite cog as its call returns.
 
     utils.prepWorkerStacks(@wire_watch_stack, 1, WIRE_WATCH_STACK_LONGS)
     wireRegistered := TRUE
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire watcher")
-        wireWatchCog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, wireWatcher(), utils.workerStack(@wire_watch_stack, 0, WIRE_WATCH_STACK_LONGS)))
-
-PRI wireWatcher()
-' Runs on the watcher's cog for the whole run and prints nothing. It waits for a request, runs the
-' window, publishes the outcome and clears wReq last.
-
-    repeat
-        repeat while wReq == 0
-        wResult := wireWatchOnce()
-        wReq := 0
-
-PRI wireWatchOnce() : outcome
-' One window: freeze the recorder wDt sysclks after the stamp in wGo, unless the suite cog cancels it
-' first. A request of any other mode is cancelled.
-'
-' @returns outcome - W_FROZE if this cog froze the recorder, W_CANCELLED if the call came back first
-
-    if wMode <> WM_TIME
-        return W_CANCELLED
-    repeat
-        if wCancel
-            return W_CANCELLED
-        if getct() - wGo >= wDt
-            quit
-    mon.capFreeze()
-    wFrozeCT := getct()
-    outcome := W_FROZE
+        wireWatchStatus := mon.setWatcher(utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, mon.watcherBody(), utils.workerStack(@wire_watch_stack, 0, WIRE_WATCH_STACK_LONGS))))
 
 PRI wirePost(dtUs)
-' Take the stamp and post a timed window to the watcher. wReq is written last. With no watcher
-' running, the stamp is still taken and the suite cog freezes as the call returns.
+' Take the window's stamp and post its timed freeze to the watcher (mon.freezeAfter()). With no
+' watcher running the stamp is still taken (E_NO_WATCHER), and the suite cog freezes as the call
+' returns.
 '
 ' @param dtUs - microseconds after the stamp at which the watcher freezes the recorder
 
-    if NOT wireArmed
-        return
-    wMode := WM_TIME
-    wDt := clkfreq / 1_000_000 * dtUs
-    wGo := getct()
-    wireGoCT := wGo
-    wCancel := 0
-    wResult := W_IDLE
-    wirePosted := TRUE
-    if wireWatchCog >= 0
-        wireWatching := TRUE
-        wReq := 1
-
-PRI wireClose() | startMs
-' The call under study has returned. The watcher is told, and given WIRE_JOIN_MS to stand down; if it
-' did not freeze the recorder, this cog does, at once.
-'
-' @local startMs - GETMS() as the wait for the watcher began
-
-    if NOT wirePosted OR wireFrozenBy <> BY_NONE
-        return
-    wireEndCT := getct()
-    if wireWatching
-        wCancel := 1
-        startMs := getms()
-        repeat while wReq <> 0 AND getms() - startMs < WIRE_JOIN_MS
-        if wResult == W_FROZE
-            wireFrozenBy := BY_WATCHER
-            wireFreezeCT := wFrozeCT
-    if wireFrozenBy == BY_NONE
-        wireFreezeCT := getct()
-        mon.capFreeze()
-        wireFrozenBy := BY_CALLER
-    wireSnapshot()
+    wirePostStatus := mon.freezeAfter(dtUs)
+    if wirePostStatus == 0 OR wirePostStatus == mon.E_NO_WATCHER
+        wireReached := TRUE
 #endif
 
-PRI wireMark()
-' The window of a freeze made by this cog opens here: the time its call starts, for the label.
+PRI wireFreeze()
+' The call under study has returned: freeze the recording from the suite cog (mon.freeze()). A timed
+' freeze still outstanding is settled there: the watcher's, if it froze first, and otherwise this
+' cog's, at once (E_JOIN_TIMEOUT when the watcher did not answer).
 
-    if wireArmed
-        wireGoCT := getct()
-
-PRI wireFreezeCaller()
-' Freeze the recorder from this cog, as the call under study returns.
-
-    if NOT wireArmed OR wireFrozenBy <> BY_NONE
-        return
-    wireEndCT := getct()
-    wireFreezeCT := wireEndCT
-    mon.capFreeze()
-    wireFrozenBy := BY_CALLER
-    wireSnapshot()
+    wireFreezeStatus := mon.freeze()
+    if wireFreezeStatus == 0 OR wireFreezeStatus == mon.E_JOIN_TIMEOUT
+        wireReached := TRUE
+        wireSnapshot()
 
 PRI wireSnapshot()
 ' What the label says of the bus, taken from the driver's hub variables. A window the suite cog
@@ -3256,81 +3127,139 @@ PRI wireReadAfterReturned(status) | bNoAnswer, stops
 
     bNoAnswer := sd.getTestNoAnswer()
     stops := sd.getTestCmd12StopCount() - wireStopsBefore
-    wireClose()
+    wireFreeze()
     utils.noteValues4(@"[wire34] seq=%u read after %d, no-answer %d, CMD12 stops %u", WIRE_SEQ, status, bNoAnswer & 1, stops)
 #endif
 
-PRI wireFinish(bSuiteDone) | bReached
+PRI wireFinish(bSuiteDone) | status
 ' Runs on the suite cog after the closing test, or on cog 0 when the observer stopped a suite that did
-' not finish, and runs once: a second call returns at once. The watcher is stopped and its stack
-' judged; the recorder is frozen if no window froze it; and the capture is printed and dumped, or,
-' where nothing was armed or the window was never reached, printed with its reason and nothing dumped.
+' not finish, and runs once: a second call returns at once. Cog 0 first adopts the recording, which
+' the stopped suite cog owned. A recording test 34 never triggered is triggered here, so finish()
+' freezes it at once and the window reads as not reached. The recording is then finished
+' (mon.finish(): the watcher stopped, the recorder frozen if no window froze it, the readings worked
+' out, and cog 7 and its lock given back), the watcher's stack judged, and the capture printed and
+' dumped by the instrument; or, where the recording was refused or the window was never reached,
+' printed with its reason and nothing dumped.
+'
+' stop() is called once on each path. A refused or cut-off recording is stopped before the watcher's
+' stack is judged, since stop() is then what stops the watcher and gives back cog 7, its lock and the
+' observers; the instrument prints the refusal afterwards, which it allows once no recording has an
+' owner. A finished recording is stopped after it is printed, which ends its ownership; finish() has
+' already given back everything it held.
+'
+' Every instrument call's status is held: one that is not 0 prints a line with the call, the status
+' and its text through utils.noteValues3(), which does not go through the instrument's output, so a
+' refused setOutput() or adopt() is still reported. arm() and setWatcher(), made at the start of the
+' run, and the calls made inside test 34 are reported here too. Nothing is scored.
 '
 ' @param bSuiteDone - 1 when the suite cog runs it at the end of the body, 0 when cog 0 runs it
-' @local bReached - the window's stamp was taken, or its freeze was made
+' @local status - the first refusal: arm()'s, adopt()'s, trigger()'s or finish()'s; 0 for none
 
     if wireFinishStarted
         return
     wireFinishStarted := TRUE
-    wireSuiteDone := bSuiteDone
+    wireHeld(wireArmStatus, @"arm()")
+    wireHeld(wireWatchStatus, @"setWatcher()")
+    wireHeld(wireTrigStatus, @"trigger()")
+    wireHeld(wireMarkStatus, @"mark()")
+    wireHeld(wirePostStatus, @"freezeAfter()")
+    wireHeld(wireFreezeStatus, @"freeze()")
+    status := wireArmStatus
+    if status == 0 AND bSuiteDone == 0
+        status := wireHeld(mon.adopt(), @"adopt()")
+    if status == 0 AND NOT wireTriggered
+        status := wireHeld(mon.trigger(), @"trigger() at the finish")
+    ifnot status
+        status := wireHeld(mon.finish(WIRE_DONE_MS), @"finish()")
+    wireHeld(mon.setOutput(@utils.note), @"setOutput()")
+    wireHeld(mon.setAnchors(@suite_stack, 0, 0), @"setAnchors()")
+    if status
+        wireHeld(mon.stop(), @"stop()")
 #ifdef WIRE_WATCHED
-    if wireWatchCog >= 0
-        cogstop(wireWatchCog)
-        wireWatchCog := -1
     if wireRegistered
         utils.reportWorkerStacks(@wire_watch_stack, 1, WIRE_WATCH_STACK_LONGS)
 #endif
-    if NOT wireArmed
-        wireNoCapture(@wireWinRefused)
+    if status
+        wireHeld(mon.printNoCapture(WIRE_SEQ, status, wireTail(FALSE)), @"printNoCapture()")
         return
-    bReached := wirePosted OR wireFrozenBy <> BY_NONE
-    if wireFrozenBy == BY_NONE
-        wireEndCT := getct()
-        wireFreezeCT := wireEndCT
-        mon.capFreeze()
-        wireFrozenBy := BY_END
-    recDone := mon.waitDone(WIRE_DONE_MS)
-    wireReadings()
-    wireHealth()
-    if NOT bReached
-        wireNoCapture(@wireWinNotReached)
-        return
-    wirePrintLabel()
-    wireDump()
-
-PRI wireNoCapture(pWin)
-' The label of a capture that holds no ring, with a reading that says nothing was dumped.
-'
-' @param pWin - the win= the label names: not reached, or refused
-
-    utils.noteValues11(@"REC CAPTURE seq=%u id=%s row=%s arm=%s clk=%u hp=%u hp_init=%u speed=%s rep=%u win=%s dt_us=%u", WIRE_SEQ, @wireId, @wireId, @wireArm, clkfreq, wireHp, wireHpOf(400_000), @wireTxtDefault, 1, pWin, WIRE_DT_US)
-    if pWin == @wireWinRefused
-        if wireTooBig
-            utils.note(@"  wire recording: nothing was armed, because the program reaches the recorder's notes (the recording build does not fit the hub)")
-        elseif wireStartRan
-            utils.note(@"  wire recording: nothing was armed, because the recorder could not be armed")
-        else
-            utils.note(@"  wire recording: nothing was armed, because the recording was never started")
+    if wireReached
+        wireHeld(mon.printLabel(WIRE_SEQ, wireTail(TRUE)), @"printLabel()")
+        utils.note(@"  the suite's stranded-read test, recorded: the window is the one this build names")
+        wireHeld(mon.printReading(WIRE_SEQ, -1), @"printReading()")
+        wireHeld(mon.printHealth(WIRE_SEQ), @"printHealth()")
+        wireHeld(mon.dump(WIRE_SEQ, bSuiteDone), @"dump()")
     else
-        utils.note(@"  wire recording: the window's stamp was never reached, so the recorder was frozen at the end and nothing was dumped")
-    utils.noteValues5(@"REC READING seq=%u segs=%u stage=%u done=%u frozen_by=%s freeze_us=0 call_us=0 segs_in_call=na guard_joined=na wrapped=0 ring_dump=0 w_target=-1", WIRE_SEQ, recSegs, recStage, recDone & 1, wireFrozenText())
-    if pWin <> @wireWinRefused
-        utils.noteValues5(@"REC HEALTH seq=%u guard_changed=%u table_changed=%u cog7_stack=%u guard_on=%u", WIRE_SEQ, recHealthGuard, recHealthTable, recHealthStack & 1, wireGuardOn & 1)
+        wireHeld(mon.printNoCapture(WIRE_SEQ, 0, wireTail(FALSE)), @"printNoCapture()")
+    wireHeld(mon.stop(), @"stop()")
 
-PRI wireFrozenText() : pText
-' The frozen_by= word of the reading.
+PRI wireHeld(status, pCall) : held
+' Report an instrument call's status when it is not 0, on a line of its own that does not go
+' through the instrument's output. Nothing is scored.
 '
-' @returns pText - the text of who froze the recorder: caller, watcher, end, or none
+' @param status - the call's status
+' @param pCall - the call's name
+' @returns held - the same status
 
-    case wireFrozenBy
-        BY_CALLER:
-            pText := @wireTxtCaller
-        BY_WATCHER:
-            pText := @wireTxtWatcher
-        BY_END:
-            pText := @wireTxtEnd
-        other:
-            pText := @wireTxtNone
+    held := status
+    if status
+        utils.noteValues3(@"  wire recording: %s returned %d: %s", pCall, status, mon.errorText(status))
+
+PRI wireTail(bWin) : pTail | pOut
+' The label's own words, after the instrument's seq, clk and hp_init: "id=<id> row=<id> arm=WIRE34
+' hp=<n> speed=<default|high> rep=1 win=<window> dt_us=<n>", into wireTailBuf. A label the instrument
+' prints with no capture adds its own win= last, so that one is built without it.
+'
+' @param bWin - TRUE to include this build's win=
+' @returns pTail - wireTailBuf
+' @local pOut - where the next character goes
+
+    pOut := wireText(@wireTailBuf, @"id=")
+    pOut := wireText(pOut, @wireId)
+    pOut := wireText(pOut, @" row=")
+    pOut := wireText(pOut, @wireId)
+    pOut := wireText(pOut, @" arm=")
+    pOut := wireText(pOut, @wireArm)
+    pOut := wireText(pOut, @" hp=")
+    pOut := wireNumber(pOut, wireHp)
+    pOut := wireText(pOut, @" speed=")
+    pOut := wireText(pOut, wireHigh ? @wireTxtHigh : @wireTxtDefault)
+    pOut := wireText(pOut, @" rep=1")
+    if bWin
+        pOut := wireText(pOut, @" win=")
+        pOut := wireText(pOut, @wireWin)
+    pOut := wireText(pOut, @" dt_us=")
+    pOut := wireNumber(pOut, WIRE_DT_US)
+    pTail := @wireTailBuf
+
+PRI wireText(pOut, pText) : pEnd
+' Copy a zero-terminated text to pOut and terminate it there.
+'
+' @param pOut - where the text goes
+' @param pText - the text
+' @returns pEnd - the address of its terminating zero, where the next text goes
+
+    pEnd := pOut + strsize(pText)
+    bytemove(pOut, pText, strsize(pText))
+    BYTE[pEnd] := 0
+
+PRI wireNumber(pOut, value) : pEnd | divisor
+' Write a number as unsigned decimal, with no grouping, and terminate it.
+'
+' @param pOut - where the number goes
+' @param value - the number
+' @returns pEnd - the address of its terminating zero, where the next text goes
+' @local divisor - the place value of the digit being written
+
+    divisor := 1
+    repeat while value +/ divisor >= 10
+        divisor *= 10
+    pEnd := pOut
+    repeat
+        BYTE[pEnd++] := "0" + ((value +/ divisor) +// 10)
+        divisor /= 10
+        if divisor == 0
+            quit
+    BYTE[pEnd] := 0
 
 PRI wireHpOf(hz) : hp
 ' The SPI half-period from the driver's frequency, rounded to the nearest whole clock: the driver
@@ -3343,170 +3272,6 @@ PRI wireHpOf(hz) : hp
     if hz > 0
         hp := (clkfreq + hz) / (hz * 2)
 
-PRI wireReadings() | idx, entry, goAge, startAge, lastAge, bFoundOlder
-' The control block, the segments that opened inside the window, whether the window began inside a
-' segment that was already open, and how much of the ring to dump.
-'
-' The segments are walked newest first, and every time is taken as its age before the newest stop
-' (recStopCT), so no compared difference spans more than WIRE_AGE_LIMIT sysclks and none can wrap. A
-' time outside that range belongs to a segment older than the window. The two counts are computed
-' (recCountsKnown) unless the window opened further back than WIRE_AGE_LIMIT before the newest stop,
-' or the table has wrapped and its oldest segment is still inside the window.
-'
-' @local idx - How many segments back from the newest
-' @local entry - Table offset of that segment, in longs
-' @local goAge - How long before the newest stop the window opened
-' @local startAge - How long before the newest stop that segment opened
-' @local lastAge - How long before the newest stop its last edge was
-' @local bFoundOlder - A segment from before the window was reached
-
-    recStage := LONG[mon.REC_CTL][mon.CTL_STAGE]
-    recSegs := LONG[mon.REC_CTL][mon.CTL_SEGS]
-    recStopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
-    recSegsInCall := 0
-    recGuardJoined := FALSE
-    recCountsKnown := TRUE
-    if recSegs > 0
-        goAge := recStopCT - wireGoCT
-        if goAge < -WIRE_AGE_LIMIT OR goAge > WIRE_AGE_LIMIT
-            recCountsKnown := FALSE
-        else
-            bFoundOlder := FALSE
-            repeat idx from 0 to (recSegs <# mon.REC_SEG_MAX) - 1
-                entry := ((recSegs - 1 - idx) & (mon.REC_SEG_MAX - 1)) * mon.REC_SEG_LONGS
-                startAge := recStopCT - LONG[mon.REC_SEGS][entry + 1]
-                lastAge := recStopCT - LONG[mon.REC_SEGS][entry + 3]
-                if startAge >= -WIRE_AGE_LIMIT AND startAge <= WIRE_AGE_LIMIT AND startAge <= goAge
-                    recSegsInCall++
-                else
-                    bFoundOlder := TRUE
-                    if lastAge >= -WIRE_AGE_LIMIT AND lastAge <= goAge
-                        recGuardJoined := TRUE
-                    quit
-            if NOT bFoundOlder AND recSegs > mon.REC_SEG_MAX
-                recCountsKnown := FALSE
-    wireRingExtent()
-    recMetaLen := WIRE_META_FIXED + (recSegs <# mon.REC_SEG_MAX) * mon.REC_SEG_LONGS * 4
-
-PRI wireRingExtent() | idx, entry, startCT, lastCT, estimate, lastOffset
-' Decide whether the ring wrapped, from the segment table and the CT stamps as tools/rec_extract.py
-' lays segments end to end, with WIRE_EXTENT_SLACK of doubt counted as wrapped. Unwrapped, the data
-' starts at the ring base and runs to the newest segment's last edge plus the margin; wrapped, the
-' whole ring is dumped. A table that has wrapped holds only the newest segments, so the ring is
-' taken as wrapped then.
-'
-' @local idx - The segment being added
-' @local entry - Its table offset, in longs
-' @local startCT - Its first edge's CT
-' @local lastCT - Its last edge's CT, then the newest segment's
-' @local estimate - Bytes the segments laid end to end are taken to fill
-' @local lastOffset - The newest segment's last edge, as a byte offset into the ring
-
-    recWrapped := FALSE
-    recRingLen := 0
-    if recSegs == 0
-        return
-    if recSegs > mon.REC_SEG_MAX
-        recWrapped := TRUE
-        recRingLen := WIRE_RING_BYTES
-        return
-    estimate := 0
-    lastCT := 0
-    repeat idx from 0 to recSegs - 1
-        entry := idx * mon.REC_SEG_LONGS
-        startCT := LONG[mon.REC_SEGS][entry + 1]
-        lastCT := LONG[mon.REC_SEGS][entry + 3]
-        estimate += ((lastCT - startCT) >> 1) + WIRE_MARGIN + WIRE_BLOCK
-    estimate += (recStopCT - lastCT) >> 1       ' the newest segment's tail past its last edge
-    if estimate + WIRE_EXTENT_SLACK >= WIRE_RING_BYTES
-        recWrapped := TRUE
-        recRingLen := WIRE_RING_BYTES
-    else
-        lastOffset := LONG[mon.REC_SEGS][(recSegs - 1) * mon.REC_SEG_LONGS + 2] - mon.REC_RING
-        recRingLen := ((lastOffset + WIRE_MARGIN + 15) & !15) <# WIRE_RING_BYTES
-
-PRI wireHealth() | idx, fromLong
-' What changed outside the ring: the guard band, the table entries past the closed segments, and
-' cog 7's stack sentinels.
-'
-' @local idx - The long or table entry being read
-' @local fromLong - The first table long past the closed segments
-
-    recHealthGuard := 0
-    if wireGuardOn
-        repeat idx from WIRE_GUARD_BASE to WIRE_GUARD_TOP - 4 step 4
-            if LONG[idx] <> WIRE_FILL_LONG
-                recHealthGuard++
-    recHealthTable := 0
-    fromLong := (recSegs <# mon.REC_SEG_MAX) * mon.REC_SEG_LONGS
-    if fromLong < mon.REC_SEG_MAX * mon.REC_SEG_LONGS
-        repeat idx from fromLong to mon.REC_SEG_MAX * mon.REC_SEG_LONGS - 1
-            if LONG[mon.REC_SEGS][idx] <> WIRE_FILL_LONG
-                recHealthTable++
-    recHealthStack := mon.stackIntact()
-
-PRI wirePrintLabel() | clkUs
-' The label, the readings and the health line, each on one note line (tools/rec_extract.py, SEVERAL
-' CAPTURES IN ONE TRANSCRIPT).
-'
-' @local clkUs - System clocks in a microsecond
-
-    clkUs := clkfreq / 1_000_000
-    utils.noteValues11(@"REC CAPTURE seq=%u id=%s row=%s arm=%s clk=%u hp=%u hp_init=%u speed=%s rep=%u win=%s dt_us=%u", WIRE_SEQ, @wireId, @wireId, @wireArm, clkfreq, wireHp, wireHpOf(400_000), wireHigh ? @wireTxtHigh : @wireTxtDefault, 1, @wireWin, WIRE_DT_US)
-    utils.note(@"  the suite's stranded-read test, recorded: the window is the one this build names")
-    if recCountsKnown
-        utils.noteValues12(@"REC READING seq=%u segs=%u stage=%u done=%u frozen_by=%s freeze_us=%d call_us=%u segs_in_call=%u guard_joined=%u wrapped=%u ring_dump=%u w_target=%d", WIRE_SEQ, recSegs, recStage, recDone & 1, wireFrozenText(), (wireFreezeCT - wireGoCT) / clkUs, (wireEndCT - wireGoCT) / clkUs, recSegsInCall, recGuardJoined & 1, recWrapped & 1, recRingLen, -1)
-    else
-        utils.noteValues10(@"REC READING seq=%u segs=%u stage=%u done=%u frozen_by=%s freeze_us=%d call_us=%u segs_in_call=na guard_joined=na wrapped=%u ring_dump=%u w_target=%d", WIRE_SEQ, recSegs, recStage, recDone & 1, wireFrozenText(), (wireFreezeCT - wireGoCT) / clkUs, (wireEndCT - wireGoCT) / clkUs, recWrapped & 1, recRingLen, -1)
-    utils.noteValues5(@"REC HEALTH seq=%u guard_changed=%u table_changed=%u cog7_stack=%u guard_on=%u", WIRE_SEQ, recHealthGuard, recHealthTable, recHealthStack & 1, wireGuardOn & 1)
-
-PRI wireDump()
-' The notes, then the META and RING blocks with their lengths in their headings, in the form
-' tools/rec_extract.py reads.
-
-    LONG[mon.REC_NOTE][NOTE_MAGIC] := REC_MAGIC
-    LONG[mon.REC_NOTE][NOTE_SELF] := mon.REC_NOTE
-    LONG[mon.REC_NOTE][NOTE_CTL] := mon.REC_CTL
-    LONG[mon.REC_NOTE][NOTE_SEGS] := mon.REC_SEGS
-    LONG[mon.REC_NOTE][NOTE_SEG_MAX] := mon.REC_SEG_MAX
-    LONG[mon.REC_NOTE][NOTE_RING] := mon.REC_RING
-    LONG[mon.REC_NOTE][NOTE_RING_BYTES] := mon.REC_RING_BYTES
-    LONG[mon.REC_NOTE][NOTE_HUB_BYTES] := 0
-    LONG[mon.REC_NOTE][NOTE_ANCHOR_DAT] := @suite_stack
-    LONG[mon.REC_NOTE][NOTE_ANCHOR_STK] := 0
-    LONG[mon.REC_NOTE][NOTE_CLKFREQ] := clkfreq
-    LONG[mon.REC_NOTE][NOTE_SUITE_DONE] := wireSuiteDone
-    LONG[mon.REC_NOTE][NOTE_FROZEN] := recDone
-    LONG[mon.REC_NOTE][NOTE_QUIET] := mon.REC_QUIET_CLKS
-    LONG[mon.REC_NOTE][NOTE_MARGIN] := mon.REC_MARGIN
-    LONG[mon.REC_NOTE][NOTE_XFRQ] := mon.REC_XFRQ
-    wireHeading(@"REC META #", recMetaLen)
-    utils.dbgMemDump(@wireHeadBuf, mon.REC_NOTE, recMetaLen)
-    wireHeading(@"REC RING #", recRingLen)
-    utils.dbgMemDump(@wireHeadBuf, mon.REC_RING, recRingLen)
-
-PRI wireHeading(pName, nBytes) | headPos, shift, nibble
-' "<name>$XXXX_XXXX" into wireHeadBuf: the block's name and the bytes dumped, as the offsets of
-' dbgMemDump() read: 8 hex digits, an underscore after the fourth.
-'
-' @param pName - the block's name, ending in #
-' @param nBytes - the bytes the block holds
-' @local headPos - where the next character goes
-' @local shift - the nibble being written, from the top
-' @local nibble - its value
-
-    bytemove(@wireHeadBuf, pName, strsize(pName))
-    headPos := strsize(pName)
-    BYTE[@wireHeadBuf][headPos] := "$"
-    headPos++
-    repeat shift from 7 to 0
-        nibble := (nBytes >> (shift * 4)) & $F
-        BYTE[@wireHeadBuf][headPos] := nibble < 10 ? "0" + nibble : "A" + nibble - 10
-        headPos++
-        if shift == 4
-            BYTE[@wireHeadBuf][headPos] := "_"
-            headPos++
-    BYTE[@wireHeadBuf][headPos] := 0
 #endif
 
 con { license }
