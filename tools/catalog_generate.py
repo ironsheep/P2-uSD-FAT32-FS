@@ -556,10 +556,13 @@ _HS_EVIDENCE = (
     ("switch_sent", "[applyHighSpeed] Sending CMD6 switch command"),
     ("switched", "[applyHighSpeed] Successfully switched to high-speed mode"),
     ("switch_failed", "[do_attempt_high_speed] Failed to switch to high-speed"),
-    ("verify_reached", "[do_attempt_high_speed] SPI set to 50 MHz, verifying"),
+    ("verify_reached", "[do_attempt_high_speed] SPI set to"),
     ("verify_unusable", "[do_attempt_high_speed] Verify sector holds one byte value"),
-    ("verified", "[do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE"),
+    ("verified", "[do_attempt_high_speed] VERIFIED - "),
 )
+# The two prefixes above match the driver's lines in both of their forms: the current one, which names the clock it
+# set ("SPI set to 40_000_000 Hz, verifying", "VERIFIED - high-speed mode ACTIVE at 40_000_000 Hz"), and the one archived
+# census logs carry ("SPI set to 50 MHz, verifying", "VERIFIED - 50 MHz high-speed mode ACTIVE").
 # The driver's one verify-failure line carries its status: HS_VERIFY_MISMATCH (1) is a read that passed and differed
 # from the baseline; any other status is a failed read.
 _HS_VERIFY_FAILED = re.compile(r"\[do_attempt_high_speed\] VERIFICATION FAILED \((-?\d+)\)")

@@ -324,6 +324,18 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     fi
 done
 
+# The guide says the programs a user runs are compile-checked with flexspin; that check runs here
+# so the claim is proved wherever this gate is, and a missing flexspin fails it (no check, no claim).
+echo ""
+echo "flexspin: the programs a user runs (check_flexspin.sh)"
+"$(dirname "$0")/check_flexspin.sh"
+fx_rc=$?
+if [[ $fx_rc -eq 0 ]]; then
+    pass=$((pass+1))
+else
+    fail=$((fail+1)); failed+="  check_flexspin.sh (exit $fx_rc)"$'\n'
+fi
+
 echo ""
 echo "TOTAL pass=$pass fail=$fail"
 # Reported, never hidden: a cache that goes stale often enough to notice is a fact about the

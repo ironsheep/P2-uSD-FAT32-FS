@@ -466,7 +466,7 @@ CON ' command codes for worker cog
 #ifndef SD_INCLUDE_REGISTERS
 #error "SD_INCLUDE_SPEED requires SD_INCLUDE_REGISTERS"
 #endif
-  CMD_ATTEMPT_HIGH_SPEED   = 83                                               ' Attempt 50 MHz high-speed: returns data0=boolean
+  CMD_ATTEMPT_HIGH_SPEED   = 83                                               ' Attempt high-speed mode (clock up to 50 MHz): returns data0=boolean
   CMD_CHECK_HS_CAPABILITY  = 84                                               ' Check CMD6 high-speed support: returns data0=boolean
   CMD_SET_SPI_SPEED        = 85                                               ' Set SPI clock frequency: param0=target Hz, returns data0=actual Hz
   CMD_READ_SWITCH_STATUS   = 96                                               ' Read the CMD6 mode-0 status block: param0=buffer ptr (64 bytes); switches nothing
@@ -2704,8 +2704,8 @@ PUB stop() : status | me, bAlive, data, sess
 '' unmount() does NOT do this: after an unmount the card is still this driver's, and the next
 '' mount() re-initializes it. A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THE HAND-BACK,
 '' so the card is left in the state the last command put it in. Whether CMD0 clears the
-'' CMD59 setting is not stated by the spec (7.2.2 says checking follows CMD59) and is not
-'' measured; the CMD59(0) is therefore sent first.
+'' CMD59 setting is not stated by the spec (7.2.2 says checking follows CMD59), so no card
+'' can be relied on to clear it; the CMD59(0) is therefore sent first.
 ''
 '' @returns status - SUCCESS (0), the negative error code from the final unmount,
 ''                   E_NOT_MOUNTED when the worker had been stopped some other way, or
@@ -6540,10 +6540,10 @@ PUB highSpeedNegotiation() : mode
   mode := hs_negotiation_mode
 
 PUB attemptHighSpeed() : bHsActive | status, data
-'' Attempt to enable 50 MHz high-speed mode with verification.
+'' Attempt to enable high-speed mode (a clock of up to 50 MHz) with verification.
 '' Routes through worker cog which owns the SPI pins.
 '' Queries capability, switches mode, then verifies READ-ONLY: a baseline
-'' sector captured at the pre-switch speed is re-read at 50 MHz and compared.
+'' sector captured at the pre-switch speed is re-read at the high-speed clock and compared.
 '' Nothing is written to the card at the unverified speed.
 '' Safe to call on a mounted volume: a failed attempt falls back to the card's default-mode
 '' rate (25 MHz at most) and leaves the volume and its open files usable.
@@ -6583,7 +6583,7 @@ PUB attemptHighSpeed() : bHsActive | status, data
 ''
 '' Heat and card wear at the high-speed clock were not evaluated.
 ''
-'' RETURNS AN HONEST BOOLEAN -- TRUE means 50 MHz is active, FALSE means it is not, and
+'' RETURNS AN HONEST BOOLEAN -- TRUE means high-speed mode is active, FALSE means it is not, and
 '' that is all. "The card does not offer high speed" and "the card could not be asked" are
 '' both FALSE here, but they call for completely different responses, so which one it was
 '' is in ERROR(): SUCCESS when the card simply said no, an error code when the query or
@@ -12466,6 +12466,23 @@ PRI onWorker() : bOn | here
     if here < @cog_stack_guard + STACK_GUARD_LONGS * 4
       bOn := TRUE
 
+#ifdef __FLEXSPIN__
+PRI lockchk(lockId) : state
+' flexspin has no LOCKCHK built in; this is the same operation for it. LOCKREL with WC writes the
+' lock's current or last owner cog into the register and whether the lock is taken into C, which
+' becomes bit 31, as LOCKCHK returns them. Like LOCKCHK it releases the lock when the cog running
+' it holds that lock, so the same rule applies to every caller: never on the holding cog.
+'
+' @param lockId - Lock ID, 0..15
+' @returns state - Bit 31 set while the lock is taken; bits 3:0 the owner cog
+
+  state := lockId
+  org
+                lockrel state           wc
+                bitc    state, #31
+  end
+#endif
+
 PRI aliveHeld() : bHeld | lk
 ' TRUE while a driver worker holds the alive lock. On the worker it is TRUE without LOCKCHK,
 ' because LOCKCHK is LOCKREL with WC, and on the cog holding the lock it would release it.
@@ -17462,17 +17479,17 @@ PRI clampUserSpeed(freq) : hz
     hz := hz <# INIT_SPI_FREQ
 
 PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
-' Internal attempt high-speed mode - queries, switches, and verifies at 50 MHz.
+' Internal attempt high-speed mode - queries, switches, and verifies at the high-speed clock.
 ' Runs on worker cog where smart pins are configured.
 ' Uses existing DAT buffers (@buf and @dir_buf) instead of stack locals
 ' to stay within worker cog stack limits (see STACK_SIZE).
 '
 ' VERIFY IS READ-ONLY. The baseline copy of
 ' the verification sector is captured at the CURRENT, known-good speed BEFORE
-' CMD6, then the same sector is force-re-read at 50 MHz and compared. Doing both
-' reads at the suspect speed would let consistent corruption compare
+' CMD6, then the same sector is force-re-read at the high-speed clock and compared.
+' Doing both reads at the suspect speed would let consistent corruption compare
 ' equal, and writing the sector back at that suspect speed would let a bad
-' 50 MHz link destroy it during the very check meant to detect it.
+' high-speed link destroy it during the very check meant to detect it.
 '
 ' THE VERIFY SECTOR IS THE VOLUME BOOT SECTOR (vbr_sec; sector 0 when no volume is mounted),
 ' because the check must be able to see a misaligned read. A read one bit early or late
@@ -17500,7 +17517,7 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
 ' the attempt's own failure when the card ends usable, and is the re-initialisation's code
 ' (last_init_error) when it could not be re-initialised.
 '
-' @returns hs_ok - TRUE if 50 MHz active, FALSE if fell back to 25 MHz
+' @returns hs_ok - TRUE if high-speed mode is active, FALSE if the clock fell back to the card's default-mode rate
 ' @local rd_status - The baseline read's status, then the delay selection's, then the settled switch back's
 ' @local bIoFailedBefore - vol_io_failed before the verify reads
 
@@ -17523,7 +17540,7 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
     DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Card does not support high-speed")
   else
     ' Baseline capture at the current known-good speed. Without a trusted baseline the
-    ' 50 MHz verify proves nothing, so no switch is attempted. A card not yet in High-Speed is
+    ' high-speed verify proves nothing, so no switch is attempted. A card not yet in High-Speed is
     ' read at the shipped default-mode delay; one already in it (a second attempt) is read at
     ' the delay its entry chose, which hs_read_delay still holds.
     ifnot hs_mode_active
@@ -17561,9 +17578,9 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
         if rd_status < 0
           hs_query_error := rd_status                   ' the card could not be re-initialised: that is what the caller must act on
       else
-        ' Set 50 MHz SPI clock
+        ' Raise the SPI clock to the high-speed rate: the fastest at or below 50 MHz this sysclk allows
         applySPISpeed(50_000_000)
-        DEBUG[CH_HSPEED]("  [do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)...")
+        DEBUG[CH_HSPEED]("  [do_attempt_high_speed] SPI set to ", udec_(spi_freq), " Hz, verifying (read-only)...")
         bIoFailedBefore := vol_io_failed
 #ifdef SD_INCLUDE_INSTRUMENT
         if floor_rule_disabled
@@ -17581,7 +17598,7 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
           ' Every failure exit here sets hs_query_error; were this one to skip it,
           ' it would return FALSE with ERROR() == SUCCESS -- which attemptHighSpeed's
           ' own contract defines as "the card simply said no". A card whose data
-          ' comes back corrupted at 50 MHz would therefore be reported as a
+          ' comes back corrupted at the high-speed clock would therefore be reported as a
           ' card that merely lacks the feature, which is exactly the confusion that
           ' docstring exists to prevent, on the one path where it matters most.
           '
@@ -17595,7 +17612,7 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
           else
             hs_query_error := rd_status
           hs_read_delay := 0
-          setOptimalSpeed()                             ' An unverified 50 MHz link must not stay active: the card's own default-mode rate, never above its CSD ceiling
+          setOptimalSpeed()                             ' An unverified high-speed link must not stay active: the card's own default-mode rate, never above its CSD ceiling
           ' ...and neither may the CARD stay in high-speed mode: it is switched back, and the
           ' switch back is settled (confirmed, or the card re-initialised). The attempt's own
           ' failure stays in hs_query_error unless the re-initialisation failed.
@@ -17604,7 +17621,7 @@ PRI do_attempt_high_speed() : hs_ok | rd_status, bIoFailedBefore
             hs_query_error := rd_status
           sec_in_buf := -1                              ' buf holds the suspect-speed bytes, or the sector a re-initialisation's probe read: neither stays cached
         else
-          DEBUG[CH_HSPEED]("  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE, read delay ", sdec_(effectiveAlignDelay()))
+          DEBUG[CH_HSPEED]("  [do_attempt_high_speed] VERIFIED - high-speed mode ACTIVE at ", udec_(spi_freq), " Hz, read delay ", sdec_(effectiveAlignDelay()))
           hs_mode_active := true                        ' The ONE place the card enters high-speed mode
           hs_ok := true
 

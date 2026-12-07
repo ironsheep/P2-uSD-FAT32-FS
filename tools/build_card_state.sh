@@ -163,7 +163,7 @@ END {
     printf "| **No card record yet** (name shows blank) | %d |\n", noname
     print ""
     print "*** THERE IS NO CARD-SIDE HIGH-SPEED FAILURE IN THIS DRAWER. *** Every failure is"
-    print "stage 4 — the card was asked, said yes, switched, and then our 50 MHz verify read"
+    print "stage 4 — the card was asked, said yes, switched, and then our high-speed verify read"
     print "failed. Across three silicon keys and two vendors they share one fingerprint,"
     print "`crc_hs = 2/3`. That is a driver signature, not a card property."
     print ""

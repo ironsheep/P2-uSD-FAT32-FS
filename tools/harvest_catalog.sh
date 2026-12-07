@@ -1172,7 +1172,7 @@ END {
         print "already off by the time attemptHighSpeed() returns."
         print ""
         print "CRC is three separate windows, because one delta spanning all of them"
-        print "conflates a FAILED 50 MHz verify with standard-speed bus margin: a stage-4"
+        print "conflates a FAILED high-speed verify with standard-speed bus margin: a stage-4"
         print "card published 2/3 that way where the benchmark measured 0/0 on the same"
         print "card at the same clock. std = ranges A and B at 25 MHz. hs = the high-speed"
         print "attempt itself. post = range C afterwards."

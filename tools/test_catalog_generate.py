@@ -440,7 +440,7 @@ def hs_trace(kind):
     if kind == "switch_failed":
         return switching + ["  [applyHighSpeed] CMD6 switch failed: -7", "  [do_attempt_high_speed] Failed to switch to high-speed"]
     switched = switching + ["  [applyHighSpeed] Successfully switched to high-speed mode",
-                            "  [do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)..."]
+                            "  [do_attempt_high_speed] SPI set to 40_000_000 Hz, verifying (read-only)..."]
     if kind == "verify_failed":
         return switched + ["  [do_attempt_high_speed] VERIFICATION FAILED (-4) - falling back to the default-mode rate"]
     if kind == "mismatch":
@@ -453,7 +453,12 @@ def hs_trace(kind):
         return switched + ["  [do_attempt_high_speed] VERIFICATION FAILED - 3 long mismatches",
                            "  [do_attempt_high_speed] Falling back to the default-mode rate"]
     if kind == "verified":
-        return switched + ["  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE, read delay 4"]
+        return switched + ["  [do_attempt_high_speed] VERIFIED - high-speed mode ACTIVE at 40_000_000 Hz, read delay 4"]
+    if kind == "legacy_verified":
+        # both lines in the form archived census logs carry
+        return switching + ["  [applyHighSpeed] Successfully switched to high-speed mode",
+                            "  [do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)...",
+                            "  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE, read delay 4"]
     raise ValueError(kind)
 
 
@@ -811,6 +816,10 @@ class Parsing(unittest.TestCase):
         self.assertTrue(self.failed("lv.log", "legacy_verify_failed")["hs_evidence"].get("verify_failed"))
         self.assertTrue(self.failed("lm.log", "legacy_mismatch")["hs_evidence"].get("mismatch"))
         self.assertEqual(CG.hs_vocab(self.failed("lm2.log", "legacy_mismatch")), "stage4")
+        # the verified line in its archived form ("VERIFIED - 50 MHz ...") is read as verified too
+        lv = CG.parse_log(self.write("lvok.log", census_text(trace="legacy_verified")))
+        self.assertTrue(lv["hs_evidence"].get("verified"))
+        self.assertTrue(lv["hs_evidence"].get("verify_reached"))
 
     def test_a_failed_negotiation_is_classed_from_the_traced_stage_and_never_from_the_august_label(self):
         # The card switched and our verify read failed: the D1 fingerprint (crc_hs 2/3) is pending D1, whatever August said.
