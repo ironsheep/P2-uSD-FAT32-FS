@@ -1975,7 +1975,8 @@ two steps run at once. "Hash check" is the binary identity check of §8.3.
 
 **Where the migration stands (2026-12-06):** the ring and one-shot migrations are done and certified on card 11,
 each against its old build's run on the same card: M4 (`ae5a1c83`), M1 (`d540d085`), S5 = R5 (`623a0569`). M3 is
-withdrawn and the window proof and `SD_bus_capture` stay on the engine (§2.5). M5 is next. The graded runs are in
+withdrawn and the window proof and `SD_bus_capture` stay on the engine (§2.5). M5 and G1 + E1 change the instrument's
+file, which every declarer carries, so they land with the release's fix set and ride its certification. The graded runs are in
 `DOCs/Analysis/migration-baselines/`, the audits in `DOCs/Analysis/RECORDER-MIGRATION-AUDITS-2026-12-06.md`.
 
 **The two build steps of the ruling** are S1 and G1:
