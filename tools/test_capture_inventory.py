@@ -95,7 +95,8 @@ GUARD = synth.synth_read(tre.small_cfg(command=13)).samples[:5500]
 
 def recorder_capture(call, seq, cid, win, rep, clk=320, arm="DEFAULT", hp=None, frozen_by=None,
                      stack=1, match=1, status=0, expect=0, drop_row=None, reference=None,
-                     ring_blocks=1024, wrapped=0, freeze_us=1000, count=0, quiet=2_000):
+                     ring_blocks=1024, wrapped=0, freeze_us=1000, count=0, quiet=2_000, dt_us=0,
+                     call_us=900, speed="default", aux=0):
     """The lines the vehicle prints for one capture: the guard's segment, then the call's. A
     wrapped capture is dumped whole, and a ring smaller than the two segments loses the guard's."""
     model = tre.RecorderModel(ring_blocks=ring_blocks, quiet=quiet)
@@ -105,8 +106,8 @@ def recorder_capture(call, seq, cid, win, rep, clk=320, arm="DEFAULT", hp=None, 
     # the half-period a CRC-checking card's label shows at each clock: 7 at 320, 6 at 300, 5 at 250
     hp = hp if hp else {320: 7, 300: 6}.get(clk, 5)
     frozen_by = frozen_by or ("caller" if win in ("FULL", "FULLB") else "watcher")
-    label = ("seq=%d id=%s row=%s arm=%s clk=%d_000_000 hp=%d hp_init=400 speed=default rep=%d "
-             "win=%s dt_us=0" % (seq, cid, cid, arm, clk, hp, rep, win))
+    label = ("seq=%d id=%s row=%s arm=%s clk=%d_000_000 hp=%d hp_init=400 speed=%s rep=%d "
+             "win=%s dt_us=%d" % (seq, cid, cid, arm, clk, hp, speed, rep, win, dt_us))
     victim = None
     if drop_row:
         victim = (model.segments[1]["abs_start"] + 300) // 16
@@ -114,13 +115,13 @@ def recorder_capture(call, seq, cid, win, rep, clk=320, arm="DEFAULT", hp=None, 
     crc = synth.crc16_ccitt_zero(reference if reference else call.reference)
     extra = [
         STAMP + "Cog1  REC READING seq=%d segs=2 stage=10 done=1 frozen_by=%s freeze_us=%d "
-        "call_us=900 segs_in_call=1 guard_joined=1 wrapped=%d ring_dump=%d w_target=-1\n"
-        % (seq, frozen_by, freeze_us, wrapped, ring_dump),
+        "call_us=%d segs_in_call=1 guard_joined=1 wrapped=%d ring_dump=%d w_target=-1\n"
+        % (seq, frozen_by, freeze_us, call_us, wrapped, ring_dump),
         STAMP + "Cog1  REC HEALTH seq=%d guard_changed=0 table_changed=0 cog7_stack=%d guard_on=1\n"
         % (seq, stack),
         STAMP + "Cog1  REC ANSWER seq=%d id=%s status=%d expect=%d match=%d count=%d errs=0 "
-        "crc16=$%04X crc16_2=$0000 crc16_3=$0000 aux=0\n" % (
-            seq, cid, status, expect, match, count, crc),
+        "crc16=$%04X crc16_2=$0000 crc16_3=$0000 aux=%d\n" % (
+            seq, cid, status, expect, match, count, crc, aux),
     ]
     return [lines[0]] + extra + lines[2:]
 
@@ -1834,6 +1835,190 @@ def _wire(tmp):
         check("S2's FULL tail on the CMD23 path: [18] holds, [18, 13] does not",
               ci.order_problem(table, s2d, "FULL", [18], 1, cmd23=1) is None
               and ci.order_problem(table, s2d, "FULL", [18, 13], 1, cmd23=1) is not None)
+
+    # A HEAD or MID window whose call returned before the window came (window_outlived_call).
+    def early(win="HEAD", frozen_by="caller", dt_us=1200, call_us=900, wrapped=0):
+        return ci.window_outlived_call(win, {"dt_us": dt_us},
+                                       {"frozen_by": frozen_by, "call_us": call_us,
+                                        "wrapped": wrapped})
+    e = early()
+    check("early window: a caller-frozen HEAD whose call ran 900 us against 1200 us is excused, "
+          "the ring holding the call whole", e is not None and e[1] is True
+          and "ran 900 us and returned before the window's 1200 us" in e[0], str(e))
+    e = early(call_us=1_240)
+    check("early window: a call that ends within the watcher's latency past the window is excused",
+          e is not None and "within the watcher's %d us latency" % ci.WATCHER_LATENCY_US in e[0],
+          str(e))
+    check("early window: a call that ran past the window plus the latency is not excused",
+          early(call_us=1_200 + ci.WATCHER_LATENCY_US) is None)
+    check("early window: a watcher freeze, a FULL window, an L window and a zero dt are not asked",
+          early(frozen_by="watcher") is None and early(win="FULL") is None
+          and early(win="L6200") is None and early(dt_us=0) is None)
+    e = early(win="MID", dt_us=2400, call_us=1970, wrapped=1)
+    check("early window: a MID whose call returned first but wrapped the ring holds its tail",
+          e is not None and e[1] is False, str(e))
+
+    def head_row(**kw):
+        rows, _ = graded(setup_line(), [recorder_capture(
+            w21_call, 1, "W2", "HEAD", 1, frozen_by="caller", dt_us=1200, count=2, **kw)])
+        return next(x for x in rows if x.arm == "A" and x.sid == "W2" and x.win == "HEAD"
+                    and x.rep == 1)
+    r = head_row(call_us=900)
+    check("W2 HEAD frozen by the caller after a 900 us call is NOT RUN BY DESIGN and holds the "
+          "whole call", r.status == ci.NOT_RUN
+          and "holds the whole call, [13, 25, 13], as expected" in r.reason, r.status + r.reason)
+    r = head_row(call_us=900, status=-5)
+    check("W2 HEAD on a short call with a wrong status is INVALID at the answer",
+          r.status == ci.INVALID and r.reason.startswith("answer:"), r.status + r.reason)
+    r = head_row(call_us=1_300)
+    check("W2 HEAD frozen by the caller after a call longer than the window is a failed watcher",
+          r.status == ci.INVALID and "degraded to FULL" in r.reason, r.status + r.reason)
+
+    # A card that declines high speed (LogScan.hs_decline, hs_decline_def).
+    sp1d = next(d for d in table.arms[("6.4", False)] if d.sid == "SP1")
+    sp2d = next(d for d in table.arms[("6.4", False)] if d.sid == "SP2")
+    check("decline: SP1 is graded on ACMD51 and the CMD6 query, no switch",
+          ci.expected_commands(ci.hs_decline_def(table, sp1d), 1, 1) == [13, 55, 51, 6],
+          str(ci.expected_commands(ci.hs_decline_def(table, sp1d), 1, 1)))
+    check("decline: SP2 sends no CMD6 with high speed off, so it is the default arm's [13], on "
+          "this arm's windows", ci.expected_commands(ci.hs_decline_def(table, sp2d), 1, 1) == [13]
+          and ci.hs_decline_def(table, sp2d).windows == sp2d.windows)
+    ans = {"status": 0, "expect": 0, "aux": 0}
+    check("decline: SP1's answer is high speed off; high speed on is the failure",
+          ci.answer_problem(sp1d, ans, [], hs_decline=True) is None
+          and ci.answer_problem(sp1d, dict(ans, aux=1), [], hs_decline=True) is not None
+          and ci.answer_problem(sp1d, ans, []) is not None)
+
+    sp3d = next(d for d in table.arms[("6.4", False)] if d.sid == "SP3")
+    check("decline: SP3 is the default arm's [13] too", ci.expected_commands(
+        ci.hs_decline_def(table, sp3d), 1, 1) == [13])
+    lab = {"clk": 320_000_000, "hp": 400, "speed": "default"}
+    check("decline: SP1's label is held to the default half-period on a card that declined, and "
+          "not otherwise", ci.hp_problem(sp1d, lab, True) is not None
+          and ci.hp_problem(sp1d, dict(lab, hp=7), True) is None and ci.hp_problem(sp1d, lab) is None)
+
+    # attemptHighSpeed() on the wire: CMD55, ACMD51, then CMD6 with the card's 64-byte answer,
+    # whose byte 13 says whether high speed is offered ($01: no, $03: yes).
+    def sp1_call(byte13, arg=ci.CMD6_QUERY_ARG):
+        answer = bytearray(512)
+        answer[13] = byte13
+        samples = cmd_samples(55) + cmd_samples(51) + cmd_samples(6, arg=arg, payload=bytes(answer))
+        return type("Sp1Call", (), {"samples": samples, "reference": w21_call.reference})()
+    ok_att = "REC HS-ATTEMPT seq=%d at=SP1 ret=0 error=0 spi_hz=22_857_143 hp=7 active=0"
+    off = "REC HS active=0 spi_hz=22_857_143: HIGH SPEED IS NOT ACTIVE"
+
+    def hs_log(captures, lines=None, byte13=0x01, arg=ci.CMD6_QUERY_ARG):
+        """A high-speed arm's log: its attempt and arm lines, SP1's FULL capture (seq 1) holding
+        the CMD6 answer, then the given captures (seq 2 on)."""
+        lines = [ok_att % 1, off] if lines is None else lines
+        caps = [recorder_capture(sp1_call(byte13, arg), 1, "SP1", "FULL", 1, arm="HS")]
+        caps += [cap(seq) for seq, cap in enumerate(captures, start=2)]
+        rows, unmatched = graded(setup_line(arm="HS") + [rline(x) for x in lines], caps)
+        log = os.path.join(tmp, "wire%d.log" % log_no[0])
+        return rows, unmatched, ci.LogScan(log)
+
+    def hs_cap(sid, win, call, **kw):
+        return lambda seq: recorder_capture(call, seq, sid, win, 1, arm="HS", **kw)
+
+    def d_row(rows, sid, win):
+        return next(x for x in rows if x.arm == "D" and x.sid == sid and x.win == win
+                    and x.rep == 1)
+    rows, _, scan = hs_log([])
+    check("decline: clean attempt lines and a ring whose CMD6 answer offers no high speed are a "
+          "decline, carried in the setup fields every grader reads",
+          scan.hs_decline is True and scan.setup.get("hs_decline") is True, scan.hs_decline_refused)
+    r = d_row(rows, "SP1", "FULL")
+    check("decline: SP1 FULL holding the guard, CMD55, ACMD51 and the CMD6 check is VALID",
+          r.status == ci.VALID, r.status + r.reason)
+    _, _, scan = hs_log([], byte13=0x03)
+    check("decline: a CMD6 answer that offers high speed refuses the decline",
+          scan.hs_decline is False and "offers high speed" in (scan.hs_decline_refused or ""),
+          str(scan.hs_decline_refused))
+    _, _, scan = hs_log([], arg=0x80FFFFF1)
+    check("decline: a CMD6 switch in any ring refuses the decline",
+          scan.hs_decline is False and "CMD6 switch" in (scan.hs_decline_refused or ""),
+          str(scan.hs_decline_refused))
+    for name, lines in (
+            ("an attempt with ERROR() not 0", [ok_att % 1, (ok_att % 2).replace("error=0",
+                                                                                 "error=-7"), off]),
+            ("an attempt that left high speed on", [(ok_att % 1).replace("active=0", "active=1"),
+                                                    off]),
+            ("an attempt that returned non-zero", [(ok_att % 1).replace("ret=0", "ret=-1"), off]),
+            ("an attempt line that does not parse", [ok_att % 1, "REC HS-ATTEMPT seq=2 garbled",
+                                                     off]),
+            ("no arm line", [ok_att % 1]),
+            ("an arm line saying active=1", [ok_att % 1, off,
+                                             "REC HS active=1 spi_hz=40_000_000 hp=4"]),
+            ("no attempt line", [off])):
+        _, _, scan = hs_log([], lines=lines)
+        check("decline: %s is not a decline, whatever the wire shows" % name,
+              scan.hs_decline is False)
+    rows, _ = graded(setup_line(arm="HS") + [rline(ok_att % 1), rline(off)],
+                     [recorder_capture(w21_call, 1, "W2", "FULL", 1, arm="HS", count=2)])
+    r = d_row(rows, "W2", "FULL")
+    check("decline: clean lines with no ring holding the CMD6 answer are not a decline, and the "
+          "reason says so", r.status == ci.INVALID and "not graded as a decline" in r.reason
+          and "no ring holds the CMD6 check" in r.reason, r.status + r.reason)
+
+    rows, _, _ = hs_log([hs_cap("W2", "FULL", w21_call, count=2)])
+    check("decline: a data capture labelled speed=default is graded, not refused for its speed",
+          d_row(rows, "W2", "FULL").status == ci.VALID, d_row(rows, "W2", "FULL").reason)
+    rows, _, _ = hs_log([hs_cap("W2", "FULL", w21_call, count=2, speed="high")])
+    r = d_row(rows, "W2", "FULL")
+    check("decline: a data capture labelled speed=high on a card that declined is INVALID",
+          r.status == ci.INVALID and "declined high speed" in r.reason, r.status + r.reason)
+
+    _, unmatched, _ = hs_log([hs_cap("SP1-E", "ENSURE", sp1_call(0x01), frozen_by="caller")])
+    ens = [u for u in unmatched if "checked" in u]
+    check("decline: an ENSURE window holding the decline is VALID, listed, not left unmatched",
+          len(ens) == 1 and ens[0]["checked"] == ci.VALID
+          and not [u for u in unmatched if "checked" not in u], str(unmatched))
+    _, unmatched, _ = hs_log([hs_cap("SP1-E", "ENSURE", w21_call, frozen_by="caller")])
+    ens = [u for u in unmatched if "checked" in u]
+    check("decline: an ENSURE window holding some other call is INVALID at its order",
+          len(ens) == 1 and ens[0]["checked"] == ci.INVALID and "order:" in ens[0]["why"],
+          str(ens))
+    log = os.path.join(tmp, "wire%d.log" % log_no[0])
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        code = ci.main([log, "--recorder-only", "--json"])
+    summary = json.loads(out.getvalue())["summary"]
+    check("decline: a failed ENSURE window fails the exit and is counted in the summary",
+          code == 1 and summary["ensure_invalid"] == 1, "%s %s" % (code, summary))
+
+    def ensure_tail(freeze_us):
+        _, unmatched, _ = hs_log([hs_cap("SP1-E", "ENSURE", tail_call, frozen_by="caller",
+                                         ring_blocks=60, wrapped=1, freeze_us=freeze_us)])
+        return next(u for u in unmatched if "checked" in u)
+    u = ensure_tail(5_000)
+    check("decline: an ENSURE attempt that outran the ring and holds no command frame is NOT RUN "
+          "BY DESIGN, naming both spans", u["checked"] == ci.NOT_RUN
+          and "ran 5000 us to its freeze" in u["why"] and "no command frame" in u["why"], str(u))
+    u = ensure_tail(20)
+    check("decline: the same empty ring with a freeze inside its span is INVALID",
+          u["checked"] == ci.INVALID and "order:" in u["why"], str(u))
+    rows, _ = graded(setup_line(arm="HS") + [rline(ok_att % 1), rline(off)], [
+        recorder_capture(sp1_call(0x01), 1, "SP1", "FULL", 1, arm="HS"),
+        recorder_capture(tail_call, 2, "SP1", "FULL", 2, arm="HS", ring_blocks=60, wrapped=1,
+                         freeze_us=5_000)])
+    r = find(rows, "D", "SP1", "FULL", 320, 2)
+    check("decline: the scored SP1 FULL row takes the same empty-tail rule as ENSURE",
+          r.status == ci.NOT_RUN and "no command frame" in r.reason, r.status + r.reason)
+
+    # The early window's tail needs the call to have outrun the ring.
+    def wrapped_head(freeze_us):
+        rows, _ = graded(setup_line(), [recorder_capture(
+            w21_call, 1, "W2", "HEAD", 1, frozen_by="caller", dt_us=1200, call_us=900, count=2,
+            ring_blocks=3840, wrapped=1, freeze_us=freeze_us)])
+        return next(x for x in rows if x.arm == "A" and x.sid == "W2" and x.win == "HEAD"
+                    and x.rep == 1)
+    r = wrapped_head(900)
+    check("early window: a wrapped ring from a call shorter than the ring is INVALID, not a tail",
+          r.status == ci.INVALID and "short of the ring" in r.reason, r.status + r.reason)
+    r = wrapped_head(1_500)
+    check("early window: a wrapped ring from a call that reached the ring's span is judged as a "
+          "tail", r.status == ci.NOT_RUN and "a tail of the expected" in r.reason,
+          r.status + r.reason)
 
     rows, _ = graded(fp_setup, [fp([cmd_samples(24, 8195)], records=[])])
     r = row_of(rows, "FP", "FP", "DIAG")

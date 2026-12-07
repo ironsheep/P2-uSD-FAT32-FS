@@ -73,14 +73,32 @@ Recorder captures (diagnostic-tests/SD_bus_transaction_audit.spin2, one per REC 
   2. health      REC READING / REC HEALTH / REC ANSWER lines exist for the label's seq; the
                  recorder finished (stage 10, done 1); nothing outside the ring changed; the
                  window froze by the party the window names (a watcher window that degraded to
-                 FULL is invalid); the call began inside the guard's segment where there is a
-                 guard; the label's half-period is the driver's for its clock (4 at high speed).
+                 FULL is invalid, except a HEAD or MID window whose call returned before the
+                 window's position plus the watcher's latency: the ring holds what FULL holds,
+                 its order and answer are checked as FULL's, and when they hold the row is NOT RUN
+                 BY DESIGN, with both times, window_outlived_call); the call began inside the
+                 guard's segment where there is a guard; the label's half-period is the driver's
+                 for its clock (4 at high speed).
   3. decode      every segment still in the ring decodes.
   4. order       the command-bearing transactions, in wire order, match the table's expected
                  wire order for the row and the window (see WIRE ORDER).
   5. answer      status, count and hook count equal the table's known answer, the bytes match
                  where the table says so, the scenario's aux value holds, and every 512-byte
                  payload on the wire has a CRC-16 the vehicle printed.
+
+High speed declined. The high-speed arm's log shows a card that declined high speed when the
+lines say so and the wire agrees (LogScan.hs_decline). The lines: at least one REC HS-ATTEMPT line,
+each one readable and reading ret=0 error=0 active=0, and REC HS active=0 the arm's only state.
+The wire (hs_decline_wire): one ring holds the CMD6 check (argument $00FFFFF1) with the card's
+64-byte answer whole and its high-speed bit (byte 13, $02) clear, and no ring holds a CMD6 switch
+or an answer that offers high speed. Then SP1 is graded on the decline's wire (HS_DECLINE_SP1_WIRE:
+the guard, CMD55, ACMD51, the CMD6 check) with high speed off as its answer and the default
+half-period on its label, SP2 and SP3 as the default arm's (no CMD6 with high speed off), and the
+data rows at speed=default. Each ENSURE window is graded as SP1's FULL without the answer and
+listed with its verdict. An SP1 FULL or ENSURE ring from an attempt that ran past the ring's span
+by more than its last command, which decodes a transaction but no command frame, is NOT RUN BY
+DESIGN. Lines that say decline on a wire that does not are not a decline, and the high-speed rows'
+reason names why.
 
 One-shot captures (diagnostic-tests/SD_bus_capture.spin2 with -D NEIGHBOUR_56 -D EXPORT_CAP,
 one [[CAP-BEGIN]] block each):
@@ -114,6 +132,10 @@ A guard CMD13 leads every row that has a guard. Then, by window:
                   BY DESIGN, with both spans (fit_outlived_ring)
     HEAD          a prefix of it, the guard and the call's first command at least
     MID           any contiguous run of it, possibly empty
+                  A HEAD or MID whose call returned before the window came is checked as FULL:
+                  equal to the whole list when its ring did not wrap; a non-empty tail when it
+                  wrapped and the call ran to within GUARD_MARGIN_US of the ring's span, and
+                  INVALID when it wrapped on a shorter call
     Q1            nothing is demanded: what an idle worker sends is the question
     INIT, I15     the init windows (table 6.2): FLUSH equals [12]; NEXT1 is a prefix of its
                   commands; the L windows and FULL may hold only commands the table names for
@@ -122,8 +144,8 @@ A guard CMD13 leads every row that has a guard. Then, by window:
 Run:  python3 tools/capture_inventory.py tools/logs/SD_bus_transaction_audit_*.log tools/logs/SD_bus_capture_*.log
       python3 tools/capture_inventory.py DIR [DIR ...] --json
       python3 tools/capture_inventory.py LOG... --expect-arms FI,RO     (grade exactly these groups)
-Exit: 0 when every expected row is VALID or NOT RUN BY DESIGN, 1 otherwise (a WINDOW NOT REACHED
-row is not covered, so it is 1), 2 for bad usage, a scenario table this tool cannot read, or an
+Exit: 0 when every expected row is VALID or NOT RUN BY DESIGN and no ENSURE window is INVALID, 1
+otherwise (a WINDOW NOT REACHED row is not covered, so it is 1), 2 for bad usage, a scenario table this tool cannot read, or an
 --expect-arms group that the other options leave with no row.
 """
 
@@ -150,6 +172,7 @@ NOT_REACHED_WIN = "NOT_REACHED"             # the win= a capture prints when its
 REFUSED = "WINDOW REFUSED"
 REFUSED_WIN = "REFUSED"                     # the win= a recording build prints when nothing was armed
 UNRECORDED = ((NOT_REACHED_WIN, NOT_REACHED), (REFUSED_WIN, REFUSED))
+ENSURE_WIN = "ENSURE"                       # the high-speed arm's attempt ahead of a data capture
 # The status column is 17 wide; these two statuses are shown shorter in the text report (the
 # JSON and the summary line carry the full names).
 DISPLAY_STATUS = {NOT_REACHED: "NOT REACHED", REFUSED: "WIN REFUSED"}
@@ -530,6 +553,9 @@ def parse_fields(text):
 
 
 RE_REC_LINE = re.compile(r"REC (READING|HEALTH|ANSWER)\s+(.*?)\s*$")
+RE_HS_ATTEMPT = re.compile(r"REC HS-ATTEMPT seq=(\d+) at=(\S+) ret=(-?\d+) error=(-?\d+) "
+                           r"spi_hz=\S+ hp=\d+ active=(\d)")
+RE_HS_ARM_STATE = re.compile(r"REC HS active=([01])\b")
 RE_SETUP = re.compile(r"REC SETUP arm=(\S+)\s+(.*?)\s*$")
 RE_TEST = re.compile(r"\* Test #\d+: (\S+) rep (\d+) (\S+?):")
 RE_NOT_RUN = re.compile(r"-> NOT RUN: (.*?)\s*$")
@@ -620,6 +646,28 @@ class LogScan(object):
         self.test_ids = set()               # the id of every "* Test #n: <id> rep .." title
         self.fp_not_run = None              # the text of a "REC FP NOT RUN:" line
         self.fp_not_run_mhz = None          # its clk=, in MHz; None for a line that carries none
+        # The high-speed arm's lines on a card that declines high speed: the arm says high speed is
+        # not active and says nothing else, and every attemptHighSpeed() it made returned 0 with
+        # ERROR() 0 and high speed off, every attempt line read as one. The wire must say so too
+        # (hs_decline_wire(), at the end).
+        self.hs_attempts = []               # (seq, at, ret, error, active)
+        raw_attempts = 0
+        arm_states = set()
+        for raw in self.lines:
+            if "REC HS-ATTEMPT" in raw:
+                raw_attempts += 1
+            m = RE_HS_ATTEMPT.search(raw)
+            if m:
+                self.hs_attempts.append((int(m.group(1)), m.group(2), int(m.group(3)),
+                                         int(m.group(4)), int(m.group(5))))
+            m = RE_HS_ARM_STATE.search(raw)
+            if m:
+                arm_states.add(m.group(1))
+        lines_say_decline = bool(self.hs_attempts) and len(self.hs_attempts) == raw_attempts \
+            and arm_states == {"0"} and all(ret == 0 and err == 0 and active == 0
+                                            for _, _, ret, err, active in self.hs_attempts)
+        self.hs_decline = False
+        self.hs_decline_refused = None      # why lines that say decline were not taken as one
         for raw in self.lines:
             if "REC FP NOT RUN" in raw:
                 rest = raw.split("REC FP NOT RUN", 1)[1]
@@ -652,6 +700,74 @@ class LogScan(object):
             self.recorder = [(lab, chunk) for lab, chunk in
                              rec_extract.split_captures(self.lines) if lab is not None]
         self.blocks, self.truncated = cap_extract.scan(self.lines)
+        if lines_say_decline:
+            self.hs_decline, self.hs_decline_refused = hs_decline_wire(self.recorder)
+        if self.setup is not None:
+            # Carried in the setup fields, so every grader of this log's captures reads it.
+            self.setup["hs_decline"] = self.hs_decline
+            self.setup["hs_decline_refused"] = self.hs_decline_refused
+
+
+CMD6_FRAME = 0x40 | 6                       # the first byte of a CMD6 frame on MOSI
+CMD6_QUERY_ARG = 0x00FFFFF1                 # probeHighSpeed()'s check: function group 1, function 1
+HS_FUNCTION_BIT = 0x02                      # byte 13 of the 64-byte answer: high speed is offered
+
+
+def cmd6_frames(label, chunk):
+    """(argument, byte 13 of the card's 64-byte answer) for every CMD6 a capture's ring decodes
+    whole: its frame on MOSI, and its answer block after the $FE token on MISO when the block is
+    there whole (None when it is not). A CMD6 whose frame the ring cut is left out."""
+    out = []
+    try:
+        dumps = rec_extract.parse_dumps(chunk)
+        meta, _, segs, _ = rec_extract.build(dumps, label.get("hp"))
+        rec_extract.decode_segments(meta, segs, rec_extract.layout_for(meta))
+    except (rec_extract.RecError, KeyError, ValueError):
+        return out
+    for seg in segs:
+        if seg.decoded is None:
+            continue
+        for txn in seg.decoded.transactions:
+            if txn.command != 6:
+                continue
+            mosi = [b.mosi for b in txn.bytes]
+            miso = [b.miso for b in txn.bytes]
+            if CMD6_FRAME not in mosi:
+                continue
+            at = mosi.index(CMD6_FRAME)
+            if at + 5 > len(mosi):
+                continue
+            arg = (mosi[at + 1] << 24) | (mosi[at + 2] << 16) | (mosi[at + 3] << 8) | mosi[at + 4]
+            byte13 = None
+            if 0xFE in miso[at + 6:]:
+                token = miso.index(0xFE, at + 6)
+                if token + 64 < len(miso):
+                    byte13 = miso[token + 1 + 13]
+            out.append((arg, byte13))
+    return out
+
+
+def hs_decline_wire(recorder):
+    """(True, None) when the high-speed arm's rings show a card declining high speed, else
+    (False, why). A decline needs one ring that holds the CMD6 check (CMD6_QUERY_ARG) with the
+    card's answer whole and its high-speed bit clear; any ring that holds a CMD6 switch (bit 31
+    of the argument), or an answer offering high speed, refuses it."""
+    seen_query = False
+    for label, chunk in recorder:
+        if label.get("arm") != "HS":
+            continue
+        for arg, byte13 in cmd6_frames(label, chunk):
+            if arg & 0x80000000:
+                return False, "seq %s's ring holds a CMD6 switch (argument $%08X)" % (
+                    label.get("seq"), arg)
+            if byte13 is not None and byte13 & HS_FUNCTION_BIT:
+                return False, "seq %s's ring holds a CMD6 answer that offers high speed (byte 13 " \
+                    "$%02X)" % (label.get("seq"), byte13)
+            if arg == CMD6_QUERY_ARG and byte13 is not None:
+                seen_query = True
+    if not seen_query:
+        return False, "no ring holds the CMD6 check with the card's whole answer"
+    return True, None
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +852,12 @@ GUARD_MARGIN_US = 100       # a fixed allowance for the time between the guard a
 # largest, so a segment that closes inside it is a window that could not exist, not a failure.
 WATCHER_LATENCY_US = 50
 
+# What attemptHighSpeed() puts on the wire for a card that declines high speed (probeHighSpeed():
+# the SCR by ACMD51, then the CMD6 query; no switch follows and the clock is not touched), in the
+# scenario table's wire notation so it is read as the table's own cells are. Graded in place of
+# SP1's cell when the high-speed arm's log shows a clean decline (LogScan.hs_decline).
+HS_DECLINE_SP1_WIRE = "APP + REG(51, 8); REG(6, 64) arg $00FFFFF1"
+
 
 def guard_in_doubt(sid, win, reading, meta, label):
     """The reason text when the ring may not hold the guard CMD13 that precedes a call, or None.
@@ -797,16 +919,30 @@ def fit_outlived_ring(sdef, win, reading, meta, label):
     if not sdef.fits or win not in CALLER_WINDOWS or reading.get("wrapped") != 1:
         return None
     freeze_us = reading.get("freeze_us")
-    clk = getattr(meta, "clkfreq", None)
-    if not isinstance(clk, int) or not clk:
-        clk = label.get("clk")
-    if not isinstance(clk, int) or not clk or not isinstance(freeze_us, int):
+    ring_us = ring_span_us(meta, label)
+    if not ring_us or not isinstance(freeze_us, int):
         return None
-    ring_us = meta.ring_bytes * meta.sample_sysclks / (clk / 1_000_000.0)
     if freeze_us <= ring_us:
         return None
     return ("the call ran %d us to its freeze and the ring holds %.0f us at %d MHz, so on this card "
-            "the ring holds the call's tail only" % (freeze_us, ring_us, clk // 1_000_000))
+            "the ring holds the call's tail only" % (freeze_us, ring_us, ring_clock(meta, label)
+                                                     // 1_000_000))
+
+
+def ring_clock(meta, label):
+    """The sysclk the ring was recorded at: META's, else the label's; None when neither has one."""
+    clk = getattr(meta, "clkfreq", None)
+    if not isinstance(clk, int) or not clk:
+        clk = label.get("clk")
+    return clk if isinstance(clk, int) and clk else None
+
+
+def ring_span_us(meta, label):
+    """How many microseconds the ring holds at its clock, or None when the clock is unknown."""
+    clk = ring_clock(meta, label)
+    if clk is None:
+        return None
+    return meta.ring_bytes * meta.sample_sysclks / (clk / 1_000_000.0)
 
 
 def expected_commands(sdef, crc_checking, cmd23, drop_guard=False):
@@ -823,7 +959,10 @@ def expected_commands(sdef, crc_checking, cmd23, drop_guard=False):
     return collapse(want)
 
 
-def order_problem(table, sdef, win, got, crc_checking, drop_guard=False, cmd23=None, as_tail=False):
+def order_problem(table, sdef, win, got, crc_checking, drop_guard=False, cmd23=None, as_tail=False,
+                  whole=False):
+    """A caller window is held to equality when its row fits the ring, or when whole says this
+    capture holds its call whole (window_outlived_call); otherwise to a non-empty tail."""
     sid = sdef.sid
     if sid == "Q1":
         return None
@@ -832,7 +971,7 @@ def order_problem(table, sdef, win, got, crc_checking, drop_guard=False, cmd23=N
     want = expected_commands(sdef, crc_checking, cmd23, drop_guard)
     got = collapse(got)
     if win in CALLER_WINDOWS:
-        if sdef.fits and not as_tail:
+        if (sdef.fits or whole) and not as_tail:
             ok = got == want
             how = "equal"
         else:
@@ -849,7 +988,9 @@ def order_problem(table, sdef, win, got, crc_checking, drop_guard=False, cmd23=N
     return "decoded commands %s are not %s the expected %s" % (got, how, want)
 
 
-def answer_problem(sdef, ans, segments):
+def answer_problem(sdef, ans, segments, hs_decline=False):
+    """The answer's problem text, or None. With hs_decline (the card declined high speed), SP1's
+    answer is high speed off after the call, not on."""
     sid = sdef.sid
     if sid == "Q1":
         return None
@@ -874,7 +1015,9 @@ def answer_problem(sdef, ans, segments):
     if "reference" in text and ans.get("match") != 1:
         return "match=%s: the bytes do not equal the reference" % ans.get("match")
     aux = ans.get("aux")
-    aux_rule = {"SP1": (aux == 1, "aux %s: high speed is not active after SP1" % aux),
+    sp1_rule = (aux == 0, "aux %s: high speed is active after SP1 on a card that declined it" % aux) \
+        if hs_decline else (aux == 1, "aux %s: high speed is not active after SP1" % aux)
+    aux_rule = {"SP1": sp1_rule,
                 "SP2": (aux == 0, "aux %s: high speed is still active after SP2" % aux),
                 "SP3": (aux == 0, "aux %s: the re-init after SP3 did not return 0" % aux),
                 "LC1": (aux == 0, "aux %s: the re-init after LC1 did not return 0" % aux),
@@ -896,9 +1039,11 @@ def answer_problem(sdef, ans, segments):
     return None
 
 
-def hp_problem(sdef, label):
+def hp_problem(sdef, label, hs_decline=False):
+    """The label's half-period problem, or None. SP1 sets the clock, so its label is not held to
+    one, except on a card that declined high speed, where the attempt leaves the clock as it was."""
     sid = sdef.sid
-    if sid in ("INIT", "I15", "SP1"):
+    if sid in ("INIT", "I15") or (sid == "SP1" and not hs_decline):
         return None
     clk, hp, speed = label.get("clk"), label.get("hp"), label.get("speed")
     if not isinstance(clk, int) or not isinstance(hp, int):
@@ -942,6 +1087,48 @@ def window_outlives_segment(win, label, segs, reading):
     return ("window %s: the segment it watches lasted %.0f us at %d MHz, within the watcher's %d us "
             "latency past %d us, so it closed before the watcher could freeze and FULL holds the "
             "tail" % (win, span_us, clk // 1_000_000, WATCHER_LATENCY_US, want_us))
+
+
+def window_outlived_call(win, label, reading):
+    """(reason, whole) for a HEAD or MID window whose call returned before the window came, or None.
+
+    HEAD and MID freeze the ring dt_us after the call's start, for a call too long for the ring
+    to hold whole on the card the table was written on. On a faster card the call can return
+    first, and the caller then freezes the ring. That is a window the card's own timing cannot
+    give only when the capture shows it: the caller froze it, and the call ran less than the
+    window's position plus the watcher's latency (WATCHER_LATENCY_US). The ring then holds the
+    call whole when it did not wrap (whole is True), else its tail. Any other caller freeze of a
+    HEAD or MID window is a watcher that failed, and stays INVALID."""
+    if win not in ("HEAD", "MID") or reading.get("frozen_by") != "caller" or \
+            reading.get("wrapped") not in (0, 1):
+        return None
+    dt_us, call_us = label.get("dt_us"), reading.get("call_us")
+    if not isinstance(dt_us, int) or dt_us <= 0 or not isinstance(call_us, int) or call_us < 0:
+        return None
+    if call_us >= dt_us + WATCHER_LATENCY_US:
+        return None
+    where = "before" if call_us < dt_us else "within the watcher's %d us latency past" % (
+        WATCHER_LATENCY_US)
+    return ("window %s: the call ran %d us and returned %s the window's %d us, so the caller froze "
+            "the ring" % (win, call_us, where, dt_us), reading.get("wrapped") == 0)
+
+
+def hs_decline_def(table, sdef):
+    """The scenario a high-speed-arm capture is graded on when the card declined high speed.
+
+    SP1 is graded on the decline's wire (HS_DECLINE_SP1_WIRE). SP2 and SP3 send their CMD6 back to
+    the default speed only from high speed, so with it off they are the default arm's SP2 and SP3
+    (section 6.1), on this arm's windows. Every other row is unchanged: the data captures run at
+    the default speed, on the same commands."""
+    if sdef.sid == "SP1":
+        return ScenarioDef(sdef.sid, sdef.row, sdef.calls, sdef.answer, HS_DECLINE_SP1_WIRE,
+                           sdef.active, sdef.windows, sdef.reading)
+    if sdef.sid in ("SP2", "SP3"):
+        for base in table.arms.get(("6.1", False)) or []:
+            if base.sid == sdef.sid:
+                return ScenarioDef(base.sid, base.row, base.calls, base.answer, base.wire,
+                                   base.active, sdef.windows, base.reading)
+    return sdef
 
 
 # ---------------------------------------------------------------------------
@@ -1531,10 +1718,18 @@ def os_read_problem(got):
     return None
 
 
-def check_recorder(table, row, label, chunk, setup, lines=None):
-    """(status, reason) for one recorder capture against its row."""
+def check_recorder(table, row, label, chunk, setup, lines=None, ensure=False):
+    """(status, reason) for one recorder capture against its row.
+
+    setup is the log's REC SETUP fields, with hs_decline added (LogScan.hs_decline): on a card
+    that declined high speed the high-speed arm's rows are graded as hs_decline_def() gives them,
+    at the default speed. ensure grades an ENSURE window, which scores nothing in the vehicle and
+    prints no answer: every check but the answer's."""
     sdef, win = row.sdef, row.win
     rule = row.rule
+    hs_decline = row.vlabel == "HS" and bool(setup) and bool(setup.get("hs_decline"))
+    if hs_decline:
+        sdef = hs_decline_def(table, sdef)
     dumps = rec_extract.parse_dumps(chunk)
     fields = {}
     for raw in chunk:
@@ -1586,6 +1781,7 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
         return INVALID, "health: guard_changed=%s table_changed=%s cog7_stack=%s" % (
             health.get("guard_changed"), health.get("table_changed"), health.get("cog7_stack"))
     notes = []
+    early = None                            # window_outlived_call(): the call returned first
     if rule is not None:
         accepted = ("caller", "watcher") if rule.by == "either" else (rule.by,)
         if reading.get("frozen_by") not in accepted:
@@ -1602,16 +1798,25 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
             short = window_outlives_segment(win, label, segs, reading)
             if short:
                 return NOT_RUN, short
-            return INVALID, "health: window %s was frozen by %s, not the %s (it degraded to FULL)" % (
-                win, reading.get("frozen_by"), wanted_by)
+            early = window_outlived_call(win, label, reading)
+            if early is None:
+                return INVALID, "health: window %s was frozen by %s, not the %s (it degraded to " \
+                    "FULL)" % (win, reading.get("frozen_by"), wanted_by)
+            wanted_by = "caller"
         needs_guard = sdef.sid not in NO_GUARD
     if needs_guard and reading.get("guard_joined") != 1:
         return INVALID, "health: the call did not begin inside the guard's segment"
-    problem = hp_problem(sdef, label) if rule is None or rule.hp else None
+    if hs_decline and label.get("speed") != "default":
+        return INVALID, "health: the card declined high speed but the label says speed=%s" % (
+            label.get("speed"))
+    problem = hp_problem(sdef, label, hs_decline) if rule is None or rule.hp else None
     if problem:
         return INVALID, "health: " + problem
-    if row.vlabel == "HS" and sdef.sid != "SP1" and label.get("speed") != "high":
-        return INVALID, "health: high speed not active (speed=%s)" % label.get("speed")
+    if not hs_decline and row.vlabel == "HS" and sdef.sid != "SP1" and \
+            label.get("speed") != "high":
+        refused = setup.get("hs_decline_refused") if setup else None
+        return INVALID, "health: high speed not active (speed=%s)%s" % (
+            label.get("speed"), "; not graded as a decline: " + refused if refused else "")
     # 3. decode
     rec_extract.decode_segments(meta, segs, layout)
     for seg in segs:
@@ -1636,6 +1841,33 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
         return Graded(VALID, "all checks hold" + ("; " + "; ".join(notes) if notes else ""),
                       ctx.finding)
     got_cmds = commands_of(segs, w_target)
+    if early is not None:
+        # The ring holds what a FULL capture of the call holds: the whole call when it did not
+        # wrap, else its tail. Its order and answer are checked as FULL's; when both hold, the
+        # window the row asks for is one this card's timing cannot give.
+        reason, whole = early
+        if not whole:
+            # A wrapped ring is a tail only when the call outran it: a call shorter than the ring
+            # (less the guard's allowance) cannot fill it, so its wrap is the recorder's fault.
+            span = ring_span_us(meta, label)
+            freeze_us = reading.get("freeze_us")
+            if not span or not isinstance(freeze_us, int) or freeze_us < span - GUARD_MARGIN_US:
+                return INVALID, "health: window %s was frozen by the caller with its ring " \
+                    "wrapped, but the call ran %s us to its freeze, short of the ring's %s us" % (
+                        win, freeze_us, "%.0f" % span if span else "unknown")
+        problem = order_problem(table, sdef, "FULL", got_cmds, crc_on, cmd23=cmd23_on,
+                                as_tail=not whole, whole=whole)
+        if problem:
+            return INVALID, "order: " + problem
+        if not ensure:
+            problem = answer_problem(sdef, fields.get("ANSWER"), segs, hs_decline)
+            if problem:
+                return INVALID, "answer: " + problem
+        if whole:
+            return NOT_RUN, "%s, which holds the whole call, %s, as expected" % (
+                reason, collapse(got_cmds))
+        return NOT_RUN, "%s, which holds %s, a tail of the expected %s" % (
+            reason, collapse(got_cmds), expected_commands(sdef, crc_on, cmd23_on))
     doubt = guard_in_doubt(sdef.sid, win, reading, meta, label) if needs_guard else None
     problem, guard_note = order_with_guard(table, sdef, win, got_cmds, crc_on, doubt, cmd23_on)
     if problem:
@@ -1644,14 +1876,32 @@ def check_recorder(table, row, label, chunk, setup, lines=None):
                                       as_tail=True) is None:
             # The answer does not depend on the ring: a wrong status, count or read-back is
             # INVALID whatever the ring held.
-            answer = answer_problem(sdef, fields.get("ANSWER"), segs)
+            answer = None if ensure else answer_problem(sdef, fields.get("ANSWER"), segs,
+                                                        hs_decline)
             if answer:
                 return INVALID, "answer: " + answer
             return NOT_RUN, "%s, which held %s, a tail of the expected %s" % (
                 outlived, collapse(got_cmds), expected_commands(sdef, crc_on, cmd23_on))
+        if (ensure or (hs_decline and sdef.sid == "SP1" and win in CALLER_WINDOWS)) and \
+                not got_cmds:
+            # On a card that declined, an attempt that outran the ring by more than its last
+            # command leaves a ring that holds only that command's data phase: a decoded
+            # transaction whose frame the ring cut. The decline itself is proven on the log's
+            # other rings (hs_decline_wire). A ring that decodes no transaction at all is not this.
+            span = ring_span_us(meta, label)
+            freeze_us = reading.get("freeze_us")
+            held = any(seg.decoded is not None and seg.decoded.transactions for seg in segs)
+            if held and span and reading.get("wrapped") == 1 and isinstance(freeze_us, int) and \
+                    freeze_us > span:
+                answer = None if ensure else answer_problem(sdef, fields.get("ANSWER"), segs,
+                                                            hs_decline)
+                if answer:
+                    return INVALID, "answer: " + answer
+                return NOT_RUN, ("the attempt ran %d us to its freeze and the ring holds %.0f us, "
+                                 "its last part, which holds no command frame" % (freeze_us, span))
         return INVALID, "order: " + problem
     # 5. answer
-    problem = answer_problem(sdef, fields.get("ANSWER"), segs)
+    problem = None if ensure else answer_problem(sdef, fields.get("ANSWER"), segs, hs_decline)
     if problem:
         return INVALID, "answer: " + problem
     return VALID, "all checks hold" + ("; " + guard_note if guard_note else "")
@@ -1929,6 +2179,22 @@ def inventory(table, files, include_extra=True, oneshot_reps=2, recorder=True, o
                 continue
             key = (label.get("arm"), mhz, label.get("id"), label.get("win"), label.get("rep"))
             row = row_by_key.get(key)
+            if row is None and scan.hs_decline and label.get("win") == ENSURE_WIN:
+                # An ENSURE window is no row: the vehicle tries high speed again ahead of a data
+                # capture and scores nothing. On a card that declined, each is graded as SP1's
+                # decline, FULL's checks without the answer, and is listed with its verdict.
+                sp1 = [r for r in rows if r.kind == "rec" and r.vlabel == "HS" and r.clk == mhz
+                       and r.sid == "SP1" and r.win == "FULL"]
+                if sp1:
+                    status, reason = check_recorder(table, sp1[0], label, chunk, arm_setup,
+                                                    scan.lines, ensure=True)
+                    unmatched.append({"source": scan.name, "checked": status,
+                                      "what": "recorder seq=%s id=%s win=%s rep=%s" % (
+                                          label.get("seq"), label.get("id"), label.get("win"),
+                                          label.get("rep")),
+                                      "why": "%s: %s" % (DISPLAY_STATUS.get(status, status),
+                                                         reason)})
+                    continue
             if row is None:
                 unmatched.append({"source": scan.name, "what": "recorder seq=%s %s" % (
                     label.get("seq"), " ".join("%s=%s" % kv for kv in sorted(label.items())
@@ -2360,7 +2626,8 @@ def counts(rows):
 
 def render(rows, unmatched, problems, redo, findings=()):
     ungraded = [u for u in unmatched if "group" in u]
-    unmatched = [u for u in unmatched if "group" not in u]
+    checked = [u for u in unmatched if "checked" in u]
+    unmatched = [u for u in unmatched if "group" not in u and "checked" not in u]
     lines = []
     lines.append("%-17s %-8s %-28s %-6s %5s %3s  %s" % (
         "STATUS", "ARM", "SCENARIO", "WINDOW", "MHz", "REP", "REASON"))
@@ -2373,6 +2640,11 @@ def render(rows, unmatched, problems, redo, findings=()):
         lines.append("")
         lines.append("unmatched captures (not graded):")
         for u in unmatched:
+            lines.append("  %s: %s -- %s" % (u["source"], u["what"], u["why"]))
+    if checked:
+        lines.append("")
+        lines.append("ENSURE windows on a card that declined high speed (no row; each graded as a decline):")
+        for u in checked:
             lines.append("  %s: %s -- %s" % (u["source"], u["what"], u["why"]))
     if ungraded:
         lines.append("")
@@ -2402,6 +2674,10 @@ def render(rows, unmatched, problems, redo, findings=()):
     lines.append("%d expected: %d VALID, %d INVALID, %d MISSING, %d NOT RUN BY DESIGN%s"
                  % (len(rows), c[VALID], c[INVALID], c[MISSING], c[NOT_RUN],
                     "".join(", %d %s" % (c[st], st) for st in (NOT_REACHED, REFUSED) if c[st])))
+    if checked:
+        bad = sum(1 for u in checked if u["checked"] == INVALID)
+        lines.append("%d ENSURE windows (no row): %d INVALID%s" % (
+            len(checked), bad, ", which fails the run" if bad else ""))
     return "\n".join(lines)
 
 
@@ -2462,11 +2738,13 @@ def main(argv=None):
     redo = recapture_list(rows)
     findings = findings_list(rows)
     c = counts(rows)
+    ensure_invalid = sum(1 for u in unmatched if u.get("checked") == INVALID)
     ok = c[INVALID] == 0 and c[MISSING] == 0 and c[NOT_REACHED] == 0 \
-        and c[REFUSED] == 0 and not problems and not findings
+        and c[REFUSED] == 0 and not problems and not findings and not ensure_invalid
     if args.json:
         print(json.dumps({"summary": {"expected": len(rows), "valid": c[VALID],
                                       "invalid": c[INVALID], "missing": c[MISSING],
+                                      "ensure_invalid": ensure_invalid,
                                       "not_run_by_design": c[NOT_RUN],
                                       "window_not_reached": c[NOT_REACHED],
                                       "window_refused": c[REFUSED], "ok": ok},
